@@ -15,7 +15,7 @@ window { padding: 0; gap: 0; font-size: 12px; --back: #e4e4e4; --card: #f1f1f1; 
 .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 12px 10px }
 .card { position: relative; display: flex; flex-direction: column; gap: 0; padding: 10px 9px 7px 9px; border-radius: 9px; background: var(--card); box-shadow: 0 1px 2px var(--shade); min-width: 0 }
 .wide { grid-column: span 2 }
-.card > .corner { position: absolute; top: 9px; right: 9px }
+.card > .corner { position: absolute; top: 9px; right: 9px; height: 20px; display: flex; align-items: center }
 .number { display: flex; align-items: baseline; gap: 4px }
 .big { font-size: 26px; font-weight: 600; line-height: 28px; letter-spacing: -0.3px }
 .unit { font-size: 15px; font-weight: 500 }

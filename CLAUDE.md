@@ -103,6 +103,12 @@ the issue.
 - Marks belong to what they measure: a knob at its largest value is exactly on the last mark, at zero on the middle one.
 - Measure it, do not judge by eye: print the edges (`print(screen)`, or `getBoundingClientRect` in a page) and compare the numbers.
 
+**Nothing jumps.** When something changes, such as a plug, a number or an icon, only what it shows changes, never where it is. Give
+what is swapped room of a fixed size and one middle, and let a test compare the places before and after.
+
+**React, do not ask in a loop.** Listen with `changed` or to an event of the system, and `wake()` the window. A timer is only for what the
+system counts and never announces, such as the load or traffic. Try each event for real: some never come, and some come too early.
+
 ## Testing
 
 Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.

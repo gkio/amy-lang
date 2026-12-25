@@ -89,6 +89,10 @@ export struct Ui {
   busy: bool = false
   /// Whether the body wants to run again for the next picture.
   lively: bool = false
+  /// What the body listens to, what of that is new since it began to run, and what was before: a bit for each `Change`.
+  listens: i64 = 0
+  news: i64 = 0
+  fresh: i64 = 0
   /// What draws the window.
   gpu: string = ""
 
@@ -253,6 +257,8 @@ function describe(ui: Ptr<Ui>) {
     own.themes.clear();
     own.themes.push(own.given);
     own.lively = false;
+    own.fresh = own.news;
+    own.news = 0;
     own.chord.records = false;
     if (!own.pressed && !own.chord.waits(own.time)) own.chord.steps.clear();
     const theme = own.given;
@@ -274,6 +280,8 @@ function describe(ui: Ptr<Ui>) {
     own.hit = 0;
     own.typed.clear();
     own.touched = 0;
+    // What was above the question is told as well.
+    own.again = own.again || own.fresh != 0;
     if (own.pressed) {
       own.pressed = own.chord.granted == 0 && own.chord.decide(own.time);
       own.loose = own.chord.unused;

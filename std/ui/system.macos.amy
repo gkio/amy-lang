@@ -4,10 +4,10 @@
 //! draws. While pictures follow each other, a display link does that once for each picture of the screen. Otherwise it
 //! stands still, and the program waits for the next event.
 import { nanoseconds } from "clock/system";
-import { Event, Key, What, WindowOptions } from "ui/events";
+import { Change, Event, Key, What, WindowOptions } from "ui/events";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
-import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
+import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, send4, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
 import { Ui, find, newUi, pointerOf, reaches, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
@@ -32,6 +32,9 @@ extern function objc_msgSendSuper as sizeAbove(to: Ptr<Super>, what: Ptr<u8>, si
 extern function object_getInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, into: Ptr<Ptr<u8>>): Ptr<u8>;
 extern function object_setInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, value: Ptr<u8>): Ptr<u8>;
 extern function class_addIvar(class: Ptr<u8>, name: Ptr<u8>, size: i64, alignment: i64, types: Ptr<u8>): bool;
+extern function CFNotificationCenterGetDarwinNotifyCenter(): Ptr<u8>;
+extern function CFNotificationCenterAddObserver(center: Ptr<u8>, me: Ptr<u8>, does: Ptr<u8>, name: Ptr<u8>, of: Ptr<u8>, late: i64): void;
+extern function CFNotificationCenterRemoveObserver(center: Ptr<u8>, me: Ptr<u8>, name: Ptr<u8>, of: Ptr<u8>): void;
 extern function pthread_main_np(): i32;
 extern function getenv(name: Ptr<u8>): Ptr<u8>;
 extern function NSAccessibilityPostNotification(element: Ptr<u8>, what: Ptr<u8>): void;
@@ -552,6 +555,7 @@ function makeClasses() {
     finishClass(part);
     // The application is there as long as the program, so that any thread can ask it.
     method(classOf("NSApplication\0"), "amyWake\0", "v@:\0", __codeHere(onWake(null, null)));
+    method(classOf("NSApplication\0"), "amyDisks:\0", "v@:@\0", __codeHere(onDisks(null, null, null)));
   }
 }
 
@@ -627,15 +631,49 @@ export function wakeAll() {
   }
 }
 
-function onWake(app: Ptr<u8>, what: Ptr<u8>) {
+function onWake(app: Ptr<u8>, what: Ptr<u8>) { tell(app, 0); }
+
+const POWER = "com.apple.system.powersources";
+const NETWORK = "com.apple.system.config.network_change";
+
+/// From now on, windows hear about it. For the second window it replaces what the first one asked for, which is the same.
+export function listen(what: Change) {
   unsafe {
+    if (what == Change.Disks) {
+      // The kernel says it as well, but some milliseconds before a new disk is in the list of all disks.
+      const app = constant("NSApp\0");
+      const center = send(send(classOf("NSWorkspace\0"), "sharedWorkspace\0"), "notificationCenter\0");
+      for (const each of ["NSWorkspaceDidMountNotification\0", "NSWorkspaceDidUnmountNotification\0"]) {
+        send3(center, "removeObserver:name:object:\0", app, constant(each), null);
+        send4(center, "addObserver:selector:name:object:\0", app, selector("amyDisks:\0"), constant(each), null);
+      }
+      return;
+    }
+    const center = CFNotificationCenterGetDarwinNotifyCenter();
+    const [does, name] = [__codeHere(onChange(null, null, null, null, null)), textFor(what == Change.Power ? POWER : NETWORK)];
+    CFNotificationCenterRemoveObserver(center, does, name, null);
+    // 4 is at once, also while the program is not the one in front.
+    CFNotificationCenterAddObserver(center, does, does, name, null, 4);
+  }
+}
+
+function onChange(center: Ptr<u8>, me: Ptr<u8>, name: Ptr<u8>, of: Ptr<u8>, more: Ptr<u8>) {
+  tell(constant("NSApp\0"), 1 << (textOf(name) == POWER ? Change.Power : Change.Network) as i64);
+}
+function onDisks(app: Ptr<u8>, what: Ptr<u8>, notice: Ptr<u8>) { tell(app, 1 << Change.Disks as i64); }
+
+/// Runs the bodies of all windows again, or only of those that listen to `change`.
+function tell(app: Ptr<u8>, change: i64) {
+  unsafe {
+    if (app == null) return;
     const windows = send(app, "windows\0");
     const count = getNumber(windows, "count\0");
     for (let i = 0; i < count; i++) {
       const view = send(sendNumber(windows, "objectAtIndex:\0", i), "contentView\0");
       if (view == null || !isTrue1(view, "isKindOfClass:\0", classOf("AmyView\0"))) continue;
       const window = windowOf(view);
-      if (window == null) continue;
+      if (window == null || change != 0 && (window[0].ui.listens & change) == 0) continue;
+      window[0].ui.news = window[0].ui.news | change;
       window[0].ui.events.push({ what: What.Wake });
       if (!window[0].runs) step(window);
       if (window[0].ui.closed || window[0].ui.error != null) stir();
