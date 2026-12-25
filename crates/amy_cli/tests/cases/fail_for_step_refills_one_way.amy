@@ -1,0 +1,8 @@
+let ps: string[][] = [["a"], ["b"]]
+let out: string[][] = []
+let n = 0
+for (let p = ps.pop(); p != null; n += 1) {
+  out.push(p)
+  if (n == 0) p = ps.pop()
+}
+//! 5: `p` is moved inside a loop, so the next round would not have it

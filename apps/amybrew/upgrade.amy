@@ -1,0 +1,147 @@
+//! `upgrade` and `outdated`: which formulae are there in an older version, and how they get the newest one.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type } from "./json"
+import { Answer, arrow, leave } from "./answer"
+import { formulaOf, closureOf, nameOfFormula } from "./formula"
+import { add, choose, isOutdated, thereOf, wasAsked } from "./plan"
+import { minimumsOf } from "./bottle"
+import { copyOf, fetch } from "./fetch"
+import { Order, Wishes } from "./order"
+import { inColumns } from "./view"
+import { carryOut } from "./pour"
+import { comparePackages } from "./version"
+import { foldersIn, isFromCore, receipt } from "./cellar"
+import { isLink, nameOf } from "./unix"
+
+/// A formula that is there in older versions only.
+export struct Old { name: string, versions: string[], newest: string, pinned: bool }
+
+/// All formulae of Homebrew itself that are old, in the order of the folder. The names of those from other taps go to `foreign`.
+export function outdatedFormulae(settings: Settings, packages: Packages, mut foreign: string[]): Old[] throws {
+  const found: Old[] = []
+  for (const name of foldersIn(settings.cellar)) {
+    if (name.startsWith(".") || isLink(`${settings.cellar}/${name}`)) continue
+    if (!packages.hasFormula(name) || !isFromCore(settings, name)) { foreign.push(name.clone()); continue }
+    const old = try oldOf(settings, packages, name)
+    if (old != null) found.push({ name: old.name.clone(), versions: old.versions.map(version => version), newest: old.newest.clone(), pinned: old.pinned })
+  }
+  return found
+}
+
+function oldOf(settings: Settings, packages: Packages, name: string): Old | null throws {
+  const formula = try formulaOf(packages, name)
+  const there = thereOf(settings, name)
+  if (!isOutdated(settings, name, there, formula.version, formula.entry.numberAt("version_scheme"))) return null
+  const versions = there.versions.map(version => version)
+  versions.sort((a, b) => comparePackages(a, b))
+  return { name: name.clone(), versions, newest: formula.version.clone(), pinned: there.pinned }
+}
+
+export function upgrade(settings: Settings, packages: Packages, names: string[], wishes: Wishes): Answer throws {
+  let first: Answer = {}
+  const wanted: string[] = []
+  const pinned: string[] = []
+  if (names.length == 0) {
+    let foreign: string[] = []
+    for (const old of try outdatedFormulae(settings, packages, mut foreign)) {
+      if (old.pinned) pinned.push(old.name.clone())
+      else wanted.push(old.name.clone())
+    }
+  }
+  for (const given of names) {
+    const name = try nameOfFormula(packages, given)
+    const there = thereOf(settings, name)
+    if (there.versions.length == 0) {
+      first.errors += `Error: ${name} not installed\n`
+      first.status = 1
+      continue
+    }
+    if (!isFromCore(settings, name)) throw leave(`${name} is from another tap`)
+    if ((try oldOf(settings, packages, name)) == null) first.errors += `Warning: ${name} ${there.used != "" ? there.used : there.versions[0]} already installed\n`
+    else if (there.pinned) pinned.push(name)
+    else wanted.push(name)
+  }
+  if (pinned.length > 0 && names.length > 0) {
+    first.errors += `Error: Not upgrading ${pinned.length} pinned ${pinned.length == 1 ? "package" : "packages"}:\n`
+    first.status = 1
+  }
+  const kept = try pinnedText(settings, packages, pinned)
+  const order: Order = { verb: "upgrade", names: names.length == 0 ? [] : wanted.map(name => name), jobs: [], notes: [] }
+  // What others need goes first. It is there for itself, and not only for them.
+  const seen: string[] = []
+  for (const name of wanted) try inOrder(settings, packages, name, wanted, seen)
+  for (const name of seen) try add(settings, packages, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
+  if (order.jobs.length == 0) {
+    if (names.length == 0 && settings.terminal) first.out += "Everything is up to date\n"
+    first.out += kept
+    return first
+  }
+  if (names.length > 0) try addDependents(settings, packages, order)
+  const answer = try carryOut(settings, packages, order, wishes, "")
+  return { out: `${answer.out}${kept}`, errors: `${first.errors}${answer.errors}`, status: first.status > answer.status ? first.status : answer.status }
+}
+
+/// What stays old because the user has pinned it.
+function pinnedText(settings: Settings, packages: Packages, pinned: string[]): string throws {
+  if (pinned.length == 0) return ""
+  const rows: string[][] = []
+  for (const name of pinned) rows.push([name.clone(), `${thereOf(settings, name).used} -> ${(try formulaOf(packages, name)).version}`])
+  return settings.terminal ? `Pinned, and stays as it is:\n${inColumns(rows)}` : `${arrow(`${rows.length} Pinned ${rows.length == 1 ? "formula" : "formulae"}`)}${inColumns(rows)}`
+}
+
+function inOrder(settings: Settings, packages: Packages, name: string, wanted: string[], seen: string[]) throws {
+  if (seen.some(other => other == name)) return
+  for (const need of try closureOf(settings, packages, name)) {
+    if (wanted.some(other => other == need) && !seen.some(other => other == need)) seen.push(need.clone())
+  }
+  seen.push(name.clone())
+}
+
+/// Adds what is old too, and may not work any more with the new versions of what it needs: if its bottle was built with a version
+/// that will not be there. All others stay as they are, and a note says so.
+export function addDependents(settings: Settings, packages: Packages, mut order: Order) throws {
+  const changed: string[] = []
+  for (const job of order.jobs) if (job.owner == job.bottle.formula.name && job.old != "" && !job.owner.includes("@")) changed.push(job.owner.clone())
+  if (changed.length == 0) return
+  for (const name of foldersIn(settings.cellar)) {
+    if (name.startsWith(".") || order.jobs.some(job => job.bottle.formula.name == name) || !packages.hasFormula(name) || !isFromCore(settings, name)) continue
+    const there = thereOf(settings, name)
+    if (there.pinned || !needsOne(settings, name, there.used, changed)) continue
+    if ((try oldOf(settings, packages, name)) == null) continue
+    const bottle = try choose(settings, packages, name, false)
+    try fetch(settings, [copyOf(bottle.manifest)])
+    const least = try minimumsOf(settings, bottle)
+    let fits = true
+    for (let i = 0; i < least.keys.length; i++) {
+      const need = least.keys[i]
+      let after = thereOf(settings, need).used
+      for (const job of order.jobs) if (job.bottle.formula.name == need) after = job.bottle.formula.version.clone()
+      if (after == "" || comparePackages(after, least.items[i].text) < 0) fits = false
+    }
+    if (fits) order.notes.push(settings.terminal ? `${name} ${there.used} works with this, and can be upgraded too` : `Not upgrading ${name}: installed runtime dependencies satisfy bottle metadata`)
+    else try add(settings, packages, name, wasAsked(settings, name, there.used), order.jobs)
+  }
+}
+
+function needsOne(settings: Settings, name: string, version: string, others: string[]): bool {
+  try {
+    const paper = receipt(settings, name, version)
+    const list = paper.place("runtime_dependencies")
+    return list >= 0 && paper.items[list].type == Type.List && paper.items[list].items.some(need => others.some(other => other == nameOf(need.textAt("full_name"))))
+  } catch (e) { return false }
+}
+
+/// `outdated`, as brew prints it.
+export function outdated(settings: Settings, packages: Packages, names: string[], verbose: bool, quiet: bool, asJson: bool): Answer throws {
+  let foreign: string[] = []
+  const all = try outdatedFormulae(settings, packages, mut foreign)
+  all.sort((a, b) => a.name < b.name ? -1 : 1)
+  let answer: Answer = {}
+  for (const old of all) {
+    if (names.length > 0 && !names.some(name => name == old.name)) continue
+    answer.out += verbose ? `${old.name} (${old.versions.join(", ")}) < ${old.newest}${old.pinned ? ` [pinned at ${thereOf(settings, old.name).used}]` : ""}\n` : `${old.name}\n`
+    if (names.length > 0) answer.status = 1
+  }
+  return answer
+}

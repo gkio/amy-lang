@@ -1,0 +1,12 @@
+const READ = 1
+const WRITE = 2
+function name(n: i64): string {
+  switch (n) {
+    case READ | WRITE: return "both"
+    case 1 + 4: return "five"
+    case 8 | 16 | 32: return "large"
+    default: return "other"
+  }
+}
+print(name(3))
+//! 7: `|` puts the bits of these numbers together, so this is one number; for any of them, write `case 8: case 16: case 32:`

@@ -10,9 +10,11 @@ import { hasOwnTap } from "./taps"
 import { place, versions, versionsAsJson } from "./list"
 import { search } from "./search"
 import { uninstall } from "./uninstall"
-import { install } from "./install"
+import { install, reinstall } from "./install"
+import { outdated, upgrade } from "./upgrade"
 import { update } from "./update"
 import { refresh } from "./refresh"
+import { Wishes } from "./order"
 import { installCask, uninstallCasks } from "./cask"
 
 /// The words of a command: `flags` in the order given, and `names`.
@@ -91,6 +93,16 @@ function answer(settings: Settings, words: Words): Answer throws {
     }
     return try uninstall(settings, try packagesFor(settings), words.names, given[0] || given[1])
   }
+  if (words.command == "reinstall" || words.command == "upgrade") {
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "-y", "--yes"])
+    const wishes: Wishes = { dry: given[0] || given[1], asks: !given[4] && !given[5] && !given[6] }
+    const packages = try packagesFor(settings, settings.updateAfter)
+    return words.command == "upgrade" ? try upgrade(settings, packages, words.names, wishes) : try reinstall(settings, packages, words.names, wishes)
+  }
+  if (words.command == "outdated") {
+    const given = try flagsOf(words, ["--verbose", "-v", "--quiet", "-q", "--formula", "--formulae"])
+    return try outdated(settings, try packagesFor(settings), words.names, given[0] || given[1] || settings.terminal && !given[2] && !given[3], given[2] || given[3], false)
+  }
   if (words.command == "install") {
     const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "--cask", "--casks"])
     const packages = try packagesFor(settings, settings.updateAfter)
@@ -99,7 +111,7 @@ function answer(settings: Settings, words: Words): Answer throws {
       if (given[2] || given[3] || words.names.length != 1) throw leave("only one cask at a time is done here")
       return try installCask(settings, packages, words.names[0], given[0] || given[1])
     }
-    return try install(settings, packages, words.names, { dry: given[0] || given[1], formula: given[2] || given[3], asks: !given[4] })
+    return try install(settings, packages, words.names, { dry: given[0] || given[1], asks: !given[4] })
   }
   throw leave("AmyBrew cannot do it yet")
 }

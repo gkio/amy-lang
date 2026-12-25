@@ -17,7 +17,7 @@ import { caskVersion, foldersIn, isCaskFromCore, caskReceipt } from "./cellar"
 import { survey, neededByCasks, unneeded } from "./installed"
 import { makeFixedFolders, partsOf, workFolder, cleanWork } from "./keg"
 import { timeText } from "./bottle"
-import { brewVersion, cleanupIsDue } from "./install"
+import { brewVersion } from "./pour"
 import { systemNumber } from "./settings"
 import { QUARANTINE, attribute, giveToAdmins, languages, propertiesOf, quarantine, setAttribute } from "./mac"
 import {
@@ -182,7 +182,6 @@ const ENDINGS = [".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".dmg", ".ttf
 export function installCask(settings: Settings, packages: Packages, token: string, dry: bool): Answer throws {
   if (!isPlainName(token)) throw leave(`the name ${token}`)
   if (entryAt(`${settings.caskroom}/${token}`).kind != Kind.None) return try alreadyThere(settings, packages, token)
-  if (cleanupIsDue(settings)) throw leave("brew cleans up after this")
   if (settings.terminal && isUnknown(settings, packages, token)) return unknown(settings, packages, token, "install")
   const about = packages.aboutCask(token)
   const entry = try packages.cask(token)
@@ -321,7 +320,7 @@ function unpack(settings: Settings, path: string, name: string, work: string, re
   } else if (name.endsWith(".ttf") || name.endsWith(".otf")) words = ["/bin/cp", "-p", path, `${ready}/${name}`]
   const all = ["/usr/bin/env", "TZ=UTC"]
   for (const word of words) all.push(word)
-  if (try run(sandboxed(all, ready, [path]), "", "/dev/null") != 0) throw leave("the download could not be unpacked")
+  if (try run(sandboxed(all, [ready], [path], []), "", "/dev/null") != 0) throw leave("the download could not be unpacked")
   if (isFolder(`${ready}/__MACOSX`)) try removeTree(`${ready}/__MACOSX`)
   const inside = try readFolder(ready)
   if (inside.length == 1 && ENDINGS.some(ending => inside[0].name.endsWith(ending)) && !name.endsWith(inside[0].name)) throw leave("there is another archive in the download")
@@ -380,7 +379,7 @@ function unpackImage(path: string, work: string, ready: string): i64 throws {
         words.push(`${volume}/${entry.name}`)
       }
       words.push(`${ready}/`)
-      fits = fits && words.length > 3 && run(sandboxed(words, ready, [volume]), "", "/dev/null") == 0
+      fits = fits && words.length > 3 && run(sandboxed(words, [ready], [volume], []), "", "/dev/null") == 0
     }
   } catch (e) { fits = false }
   if (fits) return try start(["/bin/sh", "-c", DETACH, "sh", `${mounts}/${volumes[0]}`], "/dev/null", "/dev/null")
@@ -489,7 +488,7 @@ const OTHER_NAMES = "com.apple.metadata:kMDItemAlternateNames"
 
 function receiptOf(settings: Settings, packages: Packages, version: string, entry: Json, list: Json, things: Thing[], time: i64): Json throws {
   const paper = Json.object()
-  paper.set("homebrew_version", Json.of(try brewVersion(settings)))
+  paper.set("homebrew_version", Json.of(brewVersion(settings)))
   paper.set("loaded_from_api", Json.bool(true))
   paper.set("loaded_from_internal_api", Json.bool(true))
   paper.set("uninstall_flight_blocks", Json.bool(false))

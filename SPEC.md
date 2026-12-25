@@ -358,7 +358,8 @@ take a text that its parameter borrows: say `own` there, or `clone()` it first. 
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.
 - `const b = a` borrows it instead.
 - `let b = a.items` moves a field out of `a`. The other fields can still be used, and are dropped when `a` ends. `a` as a whole
-  can be used again once the field has a new value.
+  can be used again once the field has a new value. The same holds after a check: in `if (a != null)` or
+  `if (a instanceof Add)`, a field of what `a` is can be moved out. Until it has a new value, `a` cannot be checked again.
 - A value cannot be moved out of an array item, something borrowed, or a value with a `drop` method.
 
 ```ts
@@ -396,7 +397,9 @@ Declared with `mut` instead of `const`, it can also give that place another valu
 Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither.
 
 A function that returns a borrow says so with `ref`. The result counts as borrowed from every argument
-the function borrowed.
+the function borrowed. Only the declared types can rule an argument out: if the result is declared with type
+parameters, as in `get(key: K): ref V | null`, a parameter whose type names none of them lends nothing. So a key can be
+a text that was just made, as in ``scores.get(`a${n}`)``, and the function cannot return a part of such a parameter.
 
 ```ts
 function longer(a: string, b: string): ref string { return a.length > b.length ? a : b }
@@ -867,6 +870,9 @@ for (const word of ["if", "while", "x"]) {
 
 switch (Light.Red) { case Light.Red: print(1) }   // error: this `switch` has no `case` for Light.Yellow and Light.Green
 ```
+
+Several values share code as `case 1: case 2:`. `case 1 | 2:` would be the one number 3, as in JavaScript, so `|` between
+numbers is refused there. Between constants with names it puts their bits together: `case READ | WRITE:`.
 
 A `case` can also look inside the value, with the same [patterns](#taking-values-apart) as a declaration, and have a condition:
 

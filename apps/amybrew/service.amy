@@ -1,0 +1,152 @@
+//! The files in a keg that let macOS, or systemd, run a formula in the background. Brew writes them after each installation.
+import { Settings } from "./settings"
+import { Json, Type } from "./json"
+import { leave } from "./answer"
+import { Kind, entryAt, environment, tidy } from "./unix"
+import { inShell } from "./shell"
+
+export struct Service {
+  /// The name for macOS and the one for systemd. The files have these names too.
+  label: string
+  unitName: string
+  /// Whether it has to run as root, and so starts with the computer.
+  root: bool
+  /// Whether there is anything to run, and not only the name of a file that comes with the formula.
+  runs: bool
+  plist: string = ""
+  unit: string = ""
+  timer: string = ""
+  /// How to start it by hand.
+  manual: string = ""
+}
+
+/// What stands for a place in the packages, replaced by the place.
+export function placed(settings: Settings, text: string): string {
+  return text.replaceAll("$HOMEBREW_PREFIX", settings.prefix).replaceAll("$HOMEBREW_CELLAR", settings.cellar).replaceAll("/$HOME", environment("HOME") ?? "")
+}
+
+export function serviceOf(settings: Settings, name: string, entry: Json): Service | null throws {
+  if (!["service_args", "service_run_args", "service_run_kwargs", "service_name_args"].some(key => entry.has(key))) return null
+  const own = entry.place("service_name_args")
+  const words = try commandOf(settings, entry)
+  const service: Service = {
+    label: own < 0 || !entry.items[own].has(":macos") ? `sh.brew.${name}` : entry.items[own].textAt(":macos"),
+    unitName: own < 0 || !entry.items[own].has(":linux") ? `sh.brew.${name}` : entry.items[own].textAt(":linux"),
+    root: false, runs: words.length > 0,
+  }
+  if (entryAt(`${settings.config}/services/${name}.env`).kind != Kind.None) throw leave(`the user has settings for the service ${name}`)
+
+  const plist = Json.object()
+  const list = (texts: string[]): Json => { const all = Json.list(); for (const text of texts) all.items.push(Json.of(text)); return all }
+  plist.set("Label", Json.of(service.label))
+  plist.set("LimitLoadToSessionType", list(["Aqua", "Background", "LoginWindow", "StandardIO", "System"]))
+  plist.set("ProgramArguments", list(words))
+  plist.set("RunAtLoad", Json.bool(true))
+  let [type, restart, rest, interval, manual] = ["simple", "", "", 0, ""]
+  let every = false
+  const options = ["", "", "", "", "", "", "", ""]
+  const at = entry.place("service_args")
+  if (at >= 0) for (const pair of entry.items[at].items) {
+    const value = pair.items[1]
+    const text = placed(settings, value.text)
+    switch (pair.items[0].text) {
+      case ":run_type": {
+        if (text != ":immediate" && text != ":interval") throw leave(`the service ${name} runs at fixed times`)
+        every = text == ":interval"
+      }
+      case ":interval": interval = parseInt(text) ?? 0
+      case ":require_root": service.root = text == "true"
+      case ":keep_alive": {
+        if (value.isTrue(":always")) { plist.set("KeepAlive", Json.bool(true)); restart = "Restart=on-failure\n" }
+        else if (value.has(":successful_exit")) {
+          plist.set("KeepAlive", only("SuccessfulExit", value.isTrue(":successful_exit")))
+          restart = value.isTrue(":crashed") ? "Restart=on-failure\n" : `Restart=${value.isTrue(":successful_exit") ? "on-success" : "on-failure"}\n`
+        } else if (value.has(":crashed")) {
+          plist.set("KeepAlive", only("Crashed", value.isTrue(":crashed")))
+          if (value.isTrue(":crashed")) restart = "Restart=on-failure\n"
+        } else if (!value.has(":always")) throw leave(`the service ${name} is kept alive in a way that is not known here`)
+      }
+      case ":environment_variables": {
+        const all = Json.object()
+        for (let i = 0; i < value.keys.length; i++) {
+          const key = value.keys[i].slice(1, value.keys[i].length)
+          const content = placed(settings, value.items[i].text)
+          all.set(key, Json.of(content))
+          rest += `Environment="${key}=${content}"\n`
+          if (key != "PATH") manual += `${key}="${content}" `
+        }
+        plist.set("EnvironmentVariables", all)
+      }
+      case ":restart_delay": { plist.set("TimeOut", Json.number(parseInt(text) ?? 0)); options[0] = `RestartSec=${text}` }
+      case ":stop_timeout": { plist.set("ExitTimeOut", Json.number(parseInt(text) ?? 0)); options[1] = `TimeoutStopSec=${text}` }
+      case ":nice": { plist.set("Nice", Json.number(parseInt(text) ?? 0)); options[2] = `Nice=${text}` }
+      case ":working_dir": { plist.set("WorkingDirectory", Json.of(tidy(text))); options[3] = `WorkingDirectory=${tidy(text)}` }
+      case ":input_path": { plist.set("StandardInPath", Json.of(tidy(text))); options[5] = `StandardInput=file:${tidy(text)}` }
+      case ":log_path": { plist.set("StandardOutPath", Json.of(tidy(text))); options[6] = `StandardOutput=append:${tidy(text)}` }
+      case ":error_log_path": { plist.set("StandardErrorPath", Json.of(tidy(text))); options[7] = `StandardError=append:${tidy(text)}` }
+      case ":process_type": plist.set("ProcessType", Json.of(text == ":background" ? "Background" : text == ":interactive" ? "Interactive" : text == ":adaptive" ? "Adaptive" : "Standard"))
+      case ":macos_legacy_timers": plist.set("LegacyTimers", Json.bool(true))
+      default: throw leave(`the service ${name} has ${pair.items[0].text}`)
+    }
+  }
+  if (!service.runs) return service
+  if (every) {
+    plist.set("StartInterval", Json.number(interval))
+    service.timer = `[Unit]\nDescription=Homebrew generated timer for ${name}\n\n[Install]\nWantedBy=timers.target\n\n[Timer]\nUnit=${service.unitName}.service\nOnUnitActiveSec=${interval}\n`
+  }
+  service.plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+${asPlist(plist, "")}</plist>
+`
+  const middle = options.filter(line => line != "").map(line => `${line}\n`).join("")
+  const run = words.map(word => `"${word.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n").replaceAll("\t", "\\t")}"`).join(" ")
+  service.unit = `[Unit]\nDescription=Homebrew generated unit for ${name}\n\n[Install]\nWantedBy=default.target\n\n[Service]\nType=${type}\nExecStart=${run}\n${restart}${middle}${rest}`
+  service.manual = `${manual}${words.map(word => inShell(word)).join(" ")}`
+  return service
+}
+
+function only(key: string, value: bool): Json {
+  const one = Json.object()
+  one.set(key, Json.bool(value))
+  return one
+}
+
+/// The program with its words. Empty if this formula only runs on Linux, or brings its own file.
+function commandOf(settings: Settings, entry: Json): string[] throws {
+  const home = environment("HOME") ?? ""
+  const wordsOf = (from: Json): string[] => (from.type == Type.Text ? [from.text] : from.items.map(word => word.text)).map(word => {
+    const text = placed(settings, word)
+    return text.startsWith("~") ? `${home}${text.slice(1, text.length)}` : text
+  })
+  const everywhere = entry.place("service_run_args")
+  if (everywhere >= 0) {
+    if (entry.items[everywhere].items.length != 1) throw leave("a service has two commands")
+    return wordsOf(entry.items[everywhere].items[0])
+  }
+  const systems = entry.place("service_run_kwargs")
+  const here = systems < 0 ? -1 : entry.items[systems].place(":macos")
+  return here < 0 ? [] : wordsOf(entry.items[systems].items[here])
+}
+
+/// Every key in the order of the alphabet, as Ruby's writer of these files has it.
+function asPlist(value: Json, indent: string): string {
+  switch (value.type) {
+    case Type.Object: {
+      const order: i64[] = []
+      for (let i = 0; i < value.keys.length; i++) order.push(i)
+      order.sort((a, b) => value.keys[a] < value.keys[b] ? -1 : 1)
+      let text = `${indent}<dict>\n`
+      for (const i of order) text += `${indent}\t<key>${inXml(value.keys[i])}</key>\n${asPlist(value.items[i], `${indent}\t`)}`
+      return `${text}${indent}</dict>\n`
+    }
+    case Type.List: return `${indent}<array>\n${value.items.map(item => asPlist(item, `${indent}\t`)).join("")}${indent}</array>\n`
+    case Type.Bool: return `${indent}<${value.text}/>\n`
+    case Type.Number: return `${indent}<integer>${value.text}</integer>\n`
+    default: return `${indent}<string>${inXml(value.text)}</string>\n`
+  }
+}
+
+function inXml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;").replaceAll("'", "&#39;")
+}
