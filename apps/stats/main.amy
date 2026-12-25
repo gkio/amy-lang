@@ -4,21 +4,22 @@ import { Mutex } from "shared"
 import { Group } from "tasks"
 import { tray, wake } from "ui"
 import { pooled, remember, remembered, show } from "./apple"
-import { Bell } from "./bell"
+import { Bell, CHANGES } from "./bell"
 import { Board, SHOWS, Sampler } from "./board"
 import { Panel, signOf } from "./panel"
 import { model } from "./system"
 
 let shows = SHOWS[remembered("shows")]
 const board = new Mutex(new Board(shows))
-const bell = new Bell()
+const bell = new Bell(CHANGES)
 const group = new Group()
 group.thread(() => {
   let sampler = new Sampler()
+  let changed = false
   while (true) {
-    const rest = pooled(() => sampler.take(board))
+    const rest = pooled(() => sampler.take(board, changed))
     wake()
-    bell.wait(rest)
+    changed = bell.wait(rest)
   }
 })
 

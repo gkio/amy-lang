@@ -1,13 +1,13 @@
 //! `amybuild build`: reads a project, lets `bundle` make the chunks, and writes files that any server can hand out. Everything
 //! but the pages has a hash of its content in its name, so browsers can keep it for ever.
 
-import { exists, readFile, readFolder, remove, writeFile } from "fs"
+import { exists, fileInfo, readFile, readFolder, remove, writeFile } from "fs"
 import { Chunk, bundle, closure, fileOf } from "./bundle"
 import { shrinkStyle } from "./css"
 import { Type } from "./graph"
 import { Form } from "./link"
 import { Spot, mapOf } from "./maps"
-import { Project, environment, find, isFolder, openProject } from "./project"
+import { Project, environment, find, isFolder, makeFolder, openProject } from "./project"
 import { readJs } from "./read"
 import { realOf } from "./resolve"
 import { Part, scanPage } from "./scan"
@@ -16,13 +16,12 @@ import { ASSETS, Hashes, assetOf, filled, hashesOf, printOf } from "./stamp"
 import { addressOf, sheetOf } from "./style"
 import { isExternal, joinPath } from "./url"
 
-extern function mkdir(path: Ptr<u8>, mode: i32): i32
-
 /// `pages` are files below `folder`, and `base` is where the result will stand on its server.
 export struct Plan { folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false }
 
 /// A file of the result, below its folder.
-export struct Output { path: string, text: string }
+/// `named` says that the name has a hash of the whole content in it.
+export struct Output { path: string, text: string, named: bool = false }
 
 export struct Built { root: string, outputs: Output[], modules: i64 }
 
@@ -187,6 +186,7 @@ export function build(plan: Plan): Built throws {
         text += `//# sourceMappingURL=${name}.map\n`
       }
       builder.put(`${ASSETS}${name}`, text)
+      builder.outputs[builder.outputs.length - 1].named = true
     }
     if (styles[c] != "") builder.put(`${ASSETS}${filled(fileOf(chunks, c, true), hashes)}`, styles[c].clone())
   }
@@ -215,6 +215,8 @@ export function store(built: Built, folder: string) throws {
   const list = `${folder}/${LIST}`
   let before: string[] = []
   if (exists(list)) for (const line of (try readFile(list)).split("\n")) if (line != "") before.push(line.clone())
+  const old = new Map<string, bool>()
+  for (const name of before) old.set(name.clone(), true)
   let names = ""
   let made = new Map<string, bool>()
   makeFolder(folder)
@@ -229,13 +231,14 @@ export function store(built: Built, folder: string) throws {
     names += `${output.path}\n`
     made.set(output.path.clone(), true)
   }
-  try built.outputs.parallelMap(output => { try writeFile(`${folder}/${output.path}`, output.text); return true })
+  try built.outputs.parallelMap(output => {
+    const path = `${folder}/${output.path}`
+    // The last build has written the same. A half-written file is shorter.
+    const info = output.named && old.has(output.path) ? fileInfo(path) : null
+    if (info == null || info.size != output.text.length) try writeFile(path, output.text)
+    return true
+  })
   // Only what this program has written itself, and nothing that leads out.
   for (const name of before) if (!made.has(name) && !name.startsWith("/") && !name.includes("..") && exists(`${folder}/${name}`)) try remove(`${folder}/${name}`)
   try writeFile(list, names)
-}
-
-function makeFolder(path: string) {
-  const whole = `${path}\0`
-  unsafe { mkdir(__address(whole.bytes()[0]), 0o777) }
 }

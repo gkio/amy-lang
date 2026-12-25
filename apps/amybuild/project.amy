@@ -1,22 +1,25 @@
 //! The files below one folder: what they import, what a browser gets for them, and what a change of one means.
 
 import { Channel, Sender } from "channels"
-import { FileWatcher, fileInfo, openFile, readFile, readFolder, watchFiles } from "fs"
+import { FileInfo, FileWatcher, fileInfo, openFile, readFile, readFolder, remove, watchFiles } from "fs"
 import { Group } from "tasks"
 import { client } from "./client"
 import { Graph, Change, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
 import { allFrom, bundleOf, mapOf } from "./page"
+import { Pack, Packer, emptyPack, newPacker, openPack } from "./pack"
 import { Read, languageOf, read, readJs, typeOf } from "./read"
 import { EMPTY, Resolver, Way, filesOf, folderOf, joined, newResolver, realOf } from "./resolve"
 import { Link, Part, scanPage } from "./scan"
 import { Glob, Script, Use, expand, problemAt } from "./script"
 import { Known, open } from "./source"
+import { hashOf } from "./stamp"
 import { asksOf, sheetOf } from "./style"
 import { Options } from "./types"
 import { decode, isExternal, joinPath, plain, urlOf } from "./url"
 
 extern function getpid(): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
 
 /// What is known of the file of a module.
 struct State {
@@ -47,7 +50,8 @@ struct Answer { id: i64, code: Text[] }
 
 /// What many threads read at once.
 struct Job { id: i64, path: string, file: string, options: Options, to: Sender<Loaded> }
-struct Loaded { id: i64, found: bool = false, content: Read = {}, size: i64 = -1, modified: i64 = 0 }
+/// `kept` says that the text comes from the pack. If a new one is made, `raw` is what is in the file.
+struct Loaded { id: i64, found: bool = false, content: Read = {}, info: FileInfo = { size: -1, modified: 0, changed: 0 }, kept: bool = false, raw: string = "" }
 
 /// A few looks after a change, so that it covers the coarsest clock of a file system. Only if it does not tell itself.
 const RECHECKS = 4
@@ -101,6 +105,8 @@ export struct Project {
   cursor: i64 = 0
   /// Files that are gone or empty, but maybe only for a moment.
   waiting: i64[] = []
+  /// The files of the last run were looked at, which only helps once.
+  unpacked: bool = false
   /// The system refused to watch something, so only asking finds changes there.
   deaf: bool = false
 
@@ -230,6 +236,13 @@ export struct Project {
     let wanted = ids
     const known = sharedOf(this.known)
     let done = new Channel<Loaded>(256)
+    const place = this.unpacked ? "" : packOf(this.root, this.known == null)
+    this.unpacked = true
+    const pack = place == "" ? emptyPack() : openPack(place)
+    let packer: Packer | null = place != "" && pack.places.size == 0 ? newPacker() : null
+    const isNew = packer != null
+    let missed = 0
+    let all = 0
     const group = new Group()
     let open = 0
     while (true) {
@@ -238,22 +251,33 @@ export struct Project {
         const file = this.states[id].file
         this.enter(file)
         const job: Job = { id, path: this.units[id].path.clone(), file: file.clone(), options: this.optionsOf(file), to: done.sender() }
-        group.task(own => load(own, known), job)
+        group.task(own => load(own, known, pack, isNew), job)
         open++
       }
-      if (open == 0) return
+      if (open == 0) {
+        if (packer != null) {
+          makeFolder(folderOf(place))
+          packer.store(place)
+        }
+        // The next run makes a new one.
+        else if (place != "" && missed > 20 && missed > all / 10) try { try remove(place) } catch {}
+        return
+      }
       open--
+      all++
       let next: Loaded | null = null
       try { next = try done.receive() } catch {}
       if (next == null) return
       const id = next.id
       this.unwatched.push(id)
-      this.states[id].size = next.size
-      this.states[id].modified = next.modified
+      this.states[id].size = next.info.size
+      this.states[id].modified = next.info.modified
       this.states[id].loaded = next.found
       this.states[id].gone = !next.found
       this.units[id].missing = !next.found
       if (!next.found) continue
+      if (!next.kept) missed++
+      if (packer != null) packer.add(this.states[id].file, next.info, next.raw)
       let { content } = next
       this.accept(id, content, mut wanted)
     }
@@ -834,13 +858,32 @@ export function openProject(folder: string, own known: Known | null = null): Pro
   }
 }
 
+/// Where the pack is, or nothing if there is no place for it. Projects can share `node_modules` through a link, and other
+/// modules are asked for while developing.
+function packOf(root: string, isDev: bool): string {
+  const packages = `${root}/node_modules`
+  if (!isFolder(packages)) return ""
+  return `${packages}/.amybuild/${isDev ? "dev" : "build"}-${hashOf(root)}`
+}
+
+export function makeFolder(path: string) {
+  const whole = `${path}\0`
+  unsafe { mkdir(__address(whole.bytes()[0]), 0o777) }
+}
+
 /// Reads and parses one file.
-function load(own job: Job, known: Known | null) {
+function load(own job: Job, known: Known | null, pack: Pack, isNew: bool) {
   let loaded: Loaded = { id: job.id }
   const info = fileInfo(job.file)
   if (info != null) {
     // Not with `readInto`: that leaves room for more, which a thousand files would keep.
-    try { loaded = { id: job.id, found: true, content: read(job.path, try readFile(job.file), job.options, known), size: info.size, modified: info.modified } } catch {}
+    try {
+      const old = pack.textOf(job.file, info)
+      const kept = old != null
+      const text = try old ?? readFile(job.file)
+      const raw = isNew ? text.clone() : ""
+      loaded = { id: job.id, found: true, content: read(job.path, text, job.options, known), info, kept, raw }
+    } catch {}
   }
   // Nobody stops listening before all have come.
   try { try job.to.send(loaded) } catch {}

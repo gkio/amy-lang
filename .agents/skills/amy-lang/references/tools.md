@@ -189,6 +189,8 @@ end by itself: `--timeout 10`.
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | a text or array that grew by `push` and is kept for long: up to half of its room is empty | keep `text.clone()`, which takes only what it needs. In AmyBuild, 6,000 such texts held 8.6 MB for nothing. Not worth it for what is soon gone |
+| many files are opened on macOS: 10 to 14 µs each against 1 µs for `fileInfo`, and more threads do not help, they only burn time (`IORWLock` in `--collect kernel`) | open fewer: compare `size`, `modified` and `changed` of `fileInfo` with those of the last run, and keep the texts in one file. AmyBuild: 72 to 30 ms for 6,300 files. Fewer readers, as in Bun, gained nothing |
+| files or folders are made, renamed or deleted while others are opened, or right before: opening takes twice as long for the next 100 ms | write at the end, all at once. In a benchmark, delete nothing between two runs |
 | `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |
 | `i64 \| null` or `f64 \| null` in millions of items: 16 bytes each | a number that does not occur, such as -1. Texts, arrays, `bool`, enums, functions and structs with one of these need no more room for `null` |
 | a loop that reads one field of millions of large structs: 1.02 ns an item with 64 bytes each | an array for that field alone: 0.10 ns. Not for structs up to 12 bytes, whole items or items in any order: that was as fast or slower |
