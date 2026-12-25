@@ -395,7 +395,10 @@ print(grid)                      // [[1, 2], [30, 4]]
 Declared with `mut` instead of `const`, it can also give that place another value: `mut row = grid[1]`, then
 `row = [7]`.
 
-Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither.
+Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither. That holds wherever
+the choice is only looked at, as in `(short ? a : b).length` and `for (const x of short ? a : b)`. After a borrowed value
+that may be `null`, an empty array can stand in: `const group = groups.get(name) ?? []` borrows what the map has, or an
+empty array that needs no memory. Nothing can be added to it; `groups.getOrInsert(name, [])` gives the one in the map.
 
 A function that returns a borrow says so with `ref`. The result counts as borrowed from every argument
 the function borrowed. Only the declared types can rule an argument out: if the result is declared with type

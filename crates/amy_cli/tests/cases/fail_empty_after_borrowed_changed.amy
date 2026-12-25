@@ -1,0 +1,4 @@
+const groups = new Map<string, string[]>()
+const group = groups.get("a") ?? []
+group.push("x")
+//! 2: a change to that one would be lost; to change what the map has, write `map.getOrInsert(key, [])`

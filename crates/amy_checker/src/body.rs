@@ -16,6 +16,9 @@ pub(super) const WHOLE: &str = "(whole)";
 /// A `switch` with so many texts compares one after the other. For more, it asks for the length first.
 const FEW_TEXTS: usize = 4;
 
+/// For a change to `map.get(key) ?? []`: if the key is not there, the new array is nobody's.
+const LOST_CHANGE: &str = "this is the value of the map or the `[]` after `??`, and a change to that one would be lost; to change what the map has, write `map.getOrInsert(key, [])`";
+
 impl Checker<'_> {
     pub(super) fn declare(&mut self, name: Name, ty: Ty, binding: Binding, span: Span) -> L {
         self.f.locals.push(Local { name, ty, binding, span });
@@ -189,6 +192,7 @@ impl Checker<'_> {
     }
 
     /// Whether `e` is one of several values that have names already, which of them only being known when it runs.
+    /// (`LOST_CHANGE` below is for the one case in which one of them belongs to nobody.)
     pub(super) fn chooses(&self, e: &E) -> bool {
         let named = |side: &E| side.is_place() || self.chooses(side);
         let is_new = |value: &E| !named(value) && !self.types.is_borrow(value.ty);
@@ -338,6 +342,10 @@ impl Checker<'_> {
         }
         let changed = bind == Bind::Const && self.is_changed(span);
         if changed && self.chooses(&init) {
+            // `map.get(key) ?? []`
+            if matches!(&init.k, K::Seq(_, choice) if matches!(&choice.k, K::If(_, _, other) if matches!(&other.k, K::Deref(table) if matches!(table.k, K::Table(_))))) {
+                return err(span, LOST_CHANGE);
+            }
             return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
         }
         let borrows = bind == Bind::Mut || changed && init.is_place();
@@ -521,8 +529,10 @@ impl Checker<'_> {
             return self.loop_anyway(error, &[name], body, span);
         }
         if !array.is_place() {
-            // The loop is the only user of this array, and keeps it until it is done.
-            array = self.keep(array, Binding::Let, &mut code);
+            // The loop is the only user of this array, and keeps it until it is done. One of several that have names
+            // already stays whose it is, and is only borrowed: `for (const x of first ?? second)`.
+            let binding = if self.chooses(&array) { Binding::Const } else { Binding::Let };
+            array = self.keep(array, binding, &mut code);
         }
         if bind == Bind::Const {
             self.link(span, &array);
@@ -1243,11 +1253,20 @@ impl Checker<'_> {
         let present = node(K::IsMember(self.place_of(l, span).into(), 0), BOOL, span);
         let value = self.member(self.place_of(l, span), 0)?;
         let before = self.f.known.clone();
+        let empty = matches!(self.ast().exprs[b].kind, ExprKind::Array(items) if items.ids().next().is_none());
         let b = self.expr(b, hint.or(Some(value.ty)))?;
         self.f.known = before;
         self.forget_changed(span);
-        let (value, b) = self.join_as(value, b, hint)?;
+
+        let (value, mut b) = self.join_as(value, b, hint)?;
         let ty = value.ty;
+        // The left side is borrowed, so the result is. An empty array needs no memory: the program has one for good, as
+        // it has its texts, and that can be borrowed like the other side.
+        if empty && self.types.borrows(self.f.locals[l].ty) && !self.types.has_vars(ty) {
+            let borrow = self.types.add(T::Ref(ty));
+            self.tables.push(node(K::Items(Vec::new()), ty, span));
+            b = node(K::Deref(node(K::Table(self.tables.len() - 1), borrow, span).into()), ty, span);
+        }
         Ok(node(K::Seq(code, node(K::If(present.into(), value.into(), b.into()), ty, span).into()), ty, span))
     }
 
@@ -1790,10 +1809,10 @@ impl Checker<'_> {
                     (Some(l), _) => {
                         err(e.span, format!("`{}` is borrowed; declare it as `mut` to change it", self.f.locals[l].name))
                     }
-                    _ if let K::Table(table) = b.k => {
-                        let name = self.table_name(table);
-                        err(e.span, format!("cannot change `{name}`: it is a constant that functions share; pass them a variable instead"))
-                    }
+                    _ if let K::Table(table) = b.k => match self.table_name(table) {
+                        Some(name) => err(e.span, format!("cannot change `{name}`: it is a constant that functions share; pass them a variable instead")),
+                        None => err(e.span, LOST_CHANGE),
+                    },
                     _ => self.lend_out(b),
                 }
             }

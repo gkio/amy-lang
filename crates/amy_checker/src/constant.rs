@@ -275,8 +275,9 @@ impl<'a> Checker<'a> {
     }
 
     /// The name of the constant that a table was made for.
-    pub(super) fn table_name(&self, table: usize) -> Name {
-        self.constants.iter().find(|c| c.table.is_some_and(|(_, id)| id == table)).expect("every table has a constant").name
+    /// The constant that a table is for. None for the empty array that stands after a `??` whose left side is borrowed.
+    pub(super) fn table_name(&self, table: usize) -> Option<Name> {
+        self.constants.iter().find(|c| c.table.is_some_and(|(_, id)| id == table)).map(|c| c.name)
     }
 
     // ---- defaults ----
