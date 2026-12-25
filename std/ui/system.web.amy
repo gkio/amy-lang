@@ -381,7 +381,7 @@ function onLost(window: Ptr<Window>) {
     mut own = window[0];
     forgetFonts(own.fonts);
     forgetPictures(own.gpu);
-    own.ui.texts.forget(true);
+    own.ui.texts.forget();
     own.painter.scale = 0.0;
     own.painter.before.clear();
     own.ui.events.push({ what: What.Wake });

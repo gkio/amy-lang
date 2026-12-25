@@ -1498,7 +1498,7 @@ function useFonts(ui: Ptr<Ui>, kit: Ptr<Kit>) {
   unsafe {
     ui[0].texts.shape = kit == null ? __codeHere(shapePlain(null, null)) : __codeHere(shape(null, null));
     ui[0].texts.fonts = kit == null ? null : __address(kit[0].fonts) as Ptr<u8>;
-    ui[0].texts.forget(true);
+    ui[0].texts.forget();
   }
 }
 

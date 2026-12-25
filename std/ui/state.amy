@@ -301,7 +301,7 @@ export function settle(ui: Ptr<Ui>) {
       describe(ui);
       if (own.error != null || own.closed) return;
       if (own.again) continue;
-      // Right before the nodes get their texts: this gives other numbers to those that are left.
+      // Right before the nodes get their texts: the numbers of those that go can stand for others then.
       own.texts.prune();
       arrange(own);
       if (own.leap != 0) { endLeap(own); continue; }

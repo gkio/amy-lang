@@ -182,7 +182,10 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** if there are more or fewer nodes than before, compare them from the end as well, and move what is known to the new numbers. A box that is still the same at the same number keeps all that is in it: a new
   card at the end of a list ends with the same texts as the card before it, and would otherwise take the places of those.
 - **Not taken:** looking up each node by its key in a map. That also finds several places that changed, but costs a map for each such pass. With two places, what is between them is still laid out again.
+- **Texts keep their numbers too:** every 120 passes, texts that nobody uses are forgotten, and with more than 20,000 new letters every second pass. The others got new numbers, and that made all answers void. Now they keep them, and
+  new texts get the numbers that are free. The price: about 100 bytes for each free number, as many as there were texts at once.
 - **Numbers:** a menu that opens or closes in front of 1,605 nodes 17.7 → 4.2 million instructions and 6,409 → 10 boxes laid out, with 6,405 nodes 70.4 → 16.5 million.
+  The worst of 260 passes in which nothing changes 18.2 → 4.2 million. A letter in a text of 23,000 letters, with 1,606 nodes around it, 29.3 → 15.1 million, and 6,421 → 5 boxes.
 
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 
