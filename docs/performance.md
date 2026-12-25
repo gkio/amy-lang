@@ -132,7 +132,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** no memory, since `_used` gave half of its 8 bytes. `delete` takes 1.5 to 4 % more instructions.
 - **Numbers:** a cache of 256,000 entries 15.9 → 0.54 s. Taking all of 320,000 out, one after the other, 20.0 → 0.08 s. Bun has the same trap.
 
-### A loop over a map passes deleted entries in one step
+### A loop over a map passes deleted entries in one step ([#187](https://github.com/gkio/amy-lang/pull/187))
 
 - **Why:** `_gone` (above) only helps until the first entry that is left. With one old entry that stays, such as one in use in a cache or a stuck job in a queue, each short loop passed all
   deleted ones behind it again.
