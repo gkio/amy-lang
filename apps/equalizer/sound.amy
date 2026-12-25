@@ -2,12 +2,14 @@
 //! `look` takes in the news before a picture, and `send` passes on afterwards what was changed.
 import { max, min } from "math"
 import { now, sleep } from "clock"
+import { quit } from "process"
 import { Atomic, Mutex } from "shared"
 import { Group } from "tasks"
 import { demoReport, demoSound } from "./demo"
 import { Output, Program } from "./devices"
 import { Engine, SOURCES, heard, loudest, newEngine, set, watch } from "./engine"
 import { Report, Route, Shared, Status, Wish, keep, newShared, numberOf, pointer, ring } from "./keeper"
+import { ThisMac } from "./mac"
 import { decibelsOf } from "./filters"
 import { Hand, Heard, Loudness, keepLoudness, newLoudness } from "./loudness"
 import { Settings, load, store } from "./state"
@@ -17,8 +19,8 @@ import { SILENT, Spectrum } from "./spectrum"
 export const POINTS = 210
 
 /// What the threads and the window share. `end` is 0 as long as it goes on, 1 once it should end, and 2 once it has.
-export struct Links { shared: Mutex<Shared>, loudness: Mutex<Loudness>, end: Atomic<i64>, demo: bool }
-export function newLinks(demo: bool): Links { return { shared: new Mutex(newShared()), loudness: new Mutex(newLoudness()), end: new Atomic(0), demo } }
+struct Links { shared: Mutex<Shared>, loudness: Mutex<Loudness>, end: Atomic<i64>, demo: bool }
+function newLinks(demo: bool): Links { return { shared: new Mutex(newShared()), loudness: new Mutex(newLoudness()), end: new Atomic(0), demo } }
 
 /// A volume that belongs to the Mac. It follows only what is new: a device that knows only some steps would otherwise put it back after each
 /// small turn, which would never get it to the next step. `volume` is below 0 if there is none.
@@ -99,6 +101,9 @@ export struct Sound {
   _known: i64 = 0
   _placed: string = ""
   _heard: i64 = 0
+  /// Only while `withSound` runs, which has them. In a test there is nothing outside.
+  _links: Ptr<Links> = null
+  _before: i64 = 0
 
   static new(own settings: Settings, engine: Ptr<Engine>, own report: Report): Sound {
     let slots = [""]
@@ -192,15 +197,27 @@ export struct Sound {
 
   // ---- between the pictures ----
 
-  /// Takes in what is new. `seconds` is how long ago that was done last. Returns whether something moves, so that there should be another picture.
-  mut look(links: Links, seconds: f64): bool {
-    if (!links.demo) {
-      let news: Report | null = null
-      links.shared.use(s => { if (s.version != this._known) { this._known = s.version; news = s.report.copy() } })
-      if (news != null) this.learn(news)
-      const output = links.loudness.use(s => s.heardOutput)
-      const input = links.loudness.use(s => s.heardInput)
-      this.hear(output, input)
+  /// Around each picture: takes in what is new, lets `draw` show and change it, and passes on what was changed. Returns whether something moves,
+  /// so that there should be another picture.
+  mut picture(draw: (mut sound: Sound) => void): bool {
+    const time = now()
+    const moves = this._look(this._before == 0 ? 0.0 : (time - this._before) as f64 / 1000000000.0)
+    this._before = time
+    draw(mut this)
+    this._send()
+    return moves
+  }
+
+  mut _look(seconds: f64): bool {
+    if (this._links == null) return this.listen(seconds)
+    unsafe {
+      const links = this._links[0]
+      if (!links.demo) {
+        let news: Report | null = null
+        links.shared.use(s => { if (s.version != this._known) { this._known = s.version; news = s.report.copy() } })
+        if (news != null) this.learn(news)
+        this.hear(links.loudness.use(s => s.heardOutput), links.loudness.use(s => s.heardInput))
+      }
     }
     return this.listen(seconds)
   }
@@ -242,35 +259,42 @@ export struct Sound {
     return moves || this.live || this._unsaved
   }
 
-  /// Passes on what was changed. Settings are kept every two seconds.
-  mut send(links: Links) {
+  /// Settings are kept every two seconds.
+  mut _send() {
     if (this._touched) this.publish()
-    if (links.demo) { this._unsaved = false; this.report.status = this.on ? Status.On : Status.Off; return }
-    const hands = links.loudness.use(s => {
-      const [output, input] = [this.output.give(mut s.output), this.input.give(mut s.input)]
-      return output || input
-    })
-    if (hands) ring(links.loudness.use(s => s.bell))
-    if (this._asks) {
-      this._asks = false
-      const wish = this.wish()
-      links.shared.use(s => { s.wish = wish.copy() })
-      ring(links.shared.use(s => s.bell))
+    if (this._links == null) return
+    unsafe {
+      const links = this._links[0]
+      if (links.demo) { this._unsaved = false; this.report.status = this.on ? Status.On : Status.Off; return }
+      const hands = links.loudness.use(s => {
+        const [output, input] = [this.output.give(mut s.output), this.input.give(mut s.input)]
+        return output || input
+      })
+      if (hands) ring(links.loudness.use(s => s.bell))
+      if (this._asks) {
+        this._asks = false
+        const wish = this.wish()
+        links.shared.use(s => { s.wish = wish.copy() })
+        ring(links.shared.use(s => s.bell))
+      }
     }
     const time = now()
     if (this._unsaved && time - this._savedAt > 2000000000) { this._savedAt = time; this._unsaved = false; store(this.settings) }
   }
 
-  /// The end. The taps should be gone before the program is. If that takes too long, the system removes them anyway, so nobody waits for more
-  /// than 3 seconds.
-  mut close(links: Links) {
-    if (!links.demo) store(this.settings)
-    if (links.end.load() == 0) links.end.store(1)
-    links.shared.use(s => { s.wish.quit = true })
-    ring(links.shared.use(s => s.bell))
-    links.loudness.use(s => { s.quit = true })
-    ring(links.loudness.use(s => s.bell))
-    for (let i = 0; i < 300 && links.end.load() != 2; i++) sleep(10)
+  /// The taps should be gone before the program is. If that takes more than 3 seconds, the program ends, and the system removes them.
+  mut _close() {
+    unsafe {
+      const links = this._links[0]
+      if (!links.demo) store(this.settings)
+      if (links.end.load() == 0) links.end.store(1)
+      links.shared.use(s => { s.wish.quit = true })
+      ring(links.shared.use(s => s.bell))
+      links.loudness.use(s => { s.quit = true })
+      ring(links.loudness.use(s => s.bell))
+      for (let i = 0; i < 300 && links.end.load() != 2; i++) sleep(10)
+      if (links.end.load() != 2) quit(0)
+    }
   }
 
   wish(): Wish {
@@ -317,18 +341,26 @@ export struct Sound {
   }
 }
 
-/// The thread of the taps, or with `demo` that of a made-up sound which nobody hears. Then nothing changes on this Mac.
-export function play(links: Links, engine: i64) {
-  if (links.demo) demoSound(engine, links.end)
-  else keep(links.shared, engine)
-  links.end.store(2)
+/// Runs `body` with the sound of this Mac, or with a made-up one that nobody hears. Afterwards all of it has ended, also if `body` fails.
+export function withSound<E>(madeUp: bool, body: (mut sound: Sound) => void throws E) throws {
+  const links = newLinks(madeUp)
+  const engine = newEngine(48000)
+  const at = numberOf(engine as Ptr<u8>)
+  const group = new Group()
+  group.thread(() => play(links, at))
+  group.thread(() => { if (!madeUp) keepLoudness(links.loudness) })
+  let sound = madeUp ? demo(engine) : new Sound(load(), engine, links.shared.use(s => s.report.copy()))
+  unsafe { sound._links = __address(links) }
+  try { try body(mut sound) } catch (e) { sound._close(); throw e }
+  sound._close()
 }
 
-/// The thread of the volumes and devices of the Mac.
-export function follow(links: Links) { if (!links.demo) keepLoudness(links.loudness) }
-
-/// What the window works with. `engine` is the one that `play` got.
-export function openSound(links: Links, engine: Ptr<Engine>): Sound { return links.demo ? demo(engine) : new Sound(load(), engine, links.shared.use(s => s.report.copy())) }
+/// The thread of the taps, or of the made-up sound.
+function play(links: Links, engine: i64) {
+  if (links.demo) demoSound(engine, links.end)
+  else unsafe { keep(links.shared, engine, new ThisMac(pointer(links.shared.use(s => s.bell)))) }
+  links.end.store(2)
+}
 
 /// With made-up programs and without threads, for tests and pictures.
 export function demo(engine: Ptr<Engine>): Sound {

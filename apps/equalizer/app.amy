@@ -69,7 +69,7 @@ export struct App {
       }
       block("panel") {
         this._title(mut sound, made)
-        if (sound.report.status == Status.Failed) text(sound.report.message, "bad")
+        if (sound.report.message != "") text(sound.report.message, "bad")
         this._output(mut sound, made)
         this._boost(mut sound, made)
         this._input(mut sound, made)

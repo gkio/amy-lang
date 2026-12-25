@@ -1,0 +1,59 @@
+//! This Mac, for the keeper: what plays, where it can go, and the taps that are open. It rings the bell of the keeper when any of that changes.
+import { ALL, INPUT, OUTPUT, Output, Program, SYSTEM, What, code, inputs, numbers, outputs, programs, usual, words } from "./devices"
+import { Engine } from "./engine"
+import { Part, pointer } from "./keeper"
+import { Tap } from "./tap"
+
+extern function AudioObjectAddPropertyListener(object: u32, what: Ptr<What>, code: (object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>) => i32, bell: Ptr<u8>): i32
+extern function dispatch_semaphore_signal(bell: Ptr<u8>): i64
+
+function told(object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>): i32 { unsafe { dispatch_semaphore_signal(bell) }; return 0 }
+
+struct Open { key: string, tap: Tap }
+
+export struct ThisMac {
+  _bell: Ptr<u8>
+  /// What the system already tells about.
+  _asked: string[]
+  _open: Open[]
+
+  static new(bell: Ptr<u8>): ThisMac {
+    let mac: ThisMac = { _bell: bell, _asked: [], _open: [] }
+    for (const name of ["prs#", "dev#", "dOut", "dIn "]) mac._follow(SYSTEM, name)
+    return mac
+  }
+
+  mut programs(): Program[] {
+    for (const each of numbers(SYSTEM, "prs#")) this._follow(each, "piro")
+    return programs()
+  }
+
+  mut devices(scope: u32): Output[] {
+    const found = scope == INPUT ? inputs() : outputs()
+    if (scope == OUTPUT) for (const each of found) this._follow(each.object, "nsrt")
+    return found
+  }
+
+  usual(scope: u32): string { return words(usual(scope), "uid ") }
+
+  mut open(key: string, part: Part): void throws {
+    this._open.push({ key: key.clone(), tap: try Tap.open(pointer(part.engine) as Ptr<Engine>, part.output, part.groups, part.others) })
+  }
+
+  /// The tap ends with its place in the list.
+  mut close(key: string) {
+    const at = this._open.findIndex(each => each.key == key) ?? -1
+    if (at < 0) return
+    this._open.swap(at, this._open.length - 1)
+    this._open.pop()
+  }
+
+  /// Hears of it from now on when this changes.
+  mut _follow(object: u32, name: string) {
+    const key = `${object} ${name}`
+    if (this._asked.includes(key)) return
+    this._asked.push(key)
+    const what: What = { name: code(name), scope: ALL, element: 0 }
+    unsafe { AudioObjectAddPropertyListener(object, __address(what), told, this._bell) }
+  }
+}

@@ -6,7 +6,7 @@ import { Program } from "./devices"
 import { demoReport } from "./demo"
 import { Status, split } from "./keeper"
 import { Hand } from "./loudness"
-import { demo, newKnob } from "./sound"
+import { demo, newKnob, withSound } from "./sound"
 
 test("a volume follows the Mac and turns it, and does not jump back meanwhile", t => {
   let [knob, hand] = [newKnob(), {} as Hand]
@@ -99,4 +99,10 @@ test("setting everything back leaves the volume of the Mac alone", t => {
   t.is([sound.settings.boost, sound.settings.gainOf("demo.Music", 0), sound.volume()], [0.0, 0.0, 0.62])
   let hand: Hand = {}
   t.ok(!sound.output.give(mut hand))
+})
+
+test("if the window fails, the threads end, and the reason is passed on", t => {
+  let why = ""
+  try { try withSound(true, sound => { throw new Error("no screen", "ENODEV") }) } catch (error) { why = error.message.clone() }
+  t.is(why, "no screen")
 })
