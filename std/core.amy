@@ -827,8 +827,12 @@ function enterShelves(): bool {
     let shelves = depot.shelves;
     if (shelves != null) depot.shelves = postOf(shelves)[0].next;
     releaseDepot();
-    if (shelves == null) shelves = calloc(POST + 8, __size<Shelf>()) as Ptr<Shelf>;
-    if (shelves == null) return false;
+    if (shelves == null) {
+      // They share no line of the cache with those of another thread.
+      shelves = aligned_alloc(128, (POST + 8) * __size<Shelf>()) as Ptr<Shelf>;
+      if (shelves == null) return false;
+      for (let i = 0; i < POST + 8; i++) shelves[i] = { page: null, others: null };
+    }
     amy_setShelves(shelves, __codeHere(leaveShelves(null, null)));
     return true;
   }
