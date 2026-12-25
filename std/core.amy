@@ -1799,6 +1799,20 @@ extend<Integer> Integer {
     return rotated(this as u64, places as u64) as Integer;
   }
   rotateRight(places: i64): Integer { return this.rotateLeft(-places); }
+
+  /// The number in `count` bits from bit `from` on, where 0 is the lowest. In a type with a sign, the highest of them is the sign.
+  bits(from: i64, count: i64): Integer {
+    const others = __size<Integer>() * 8 - count;
+    if (count < 1 || from < 0 || from > others) panic(`there are no ${count} bits from bit ${from} on`);
+    return this << (others - from) as Integer >> others as Integer;
+  }
+  /// The same number, but with `value` in these bits. Stops if it needs more of them.
+  withBits(from: i64, count: i64, value: Integer): Integer {
+    const mask = (~(0 as u64) >> (64 - count) as u64 << from as u64) as Integer;
+    const changed = this & ~mask | value << from as Integer & mask;
+    if (changed.bits(from, count) != value) panic(`${value} needs more than ${count} bits`);
+    return changed;
+  }
 }
 
 function isSigned<T>(): bool { return ~(0 as T) < 0; }

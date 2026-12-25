@@ -1,0 +1,47 @@
+// Fields of a few bits in one number, as in the headers of files and protocols.
+
+/// The first byte of a frame: 3 bits for the version, and 5 above them for its kind.
+struct Header {
+  byte: u8 = 0
+  version(): u8 { return this.byte.bits(0, 3) }
+  kind(): u8 { return this.byte.bits(3, 5) }
+  mut setVersion(value: u8) { this.byte = this.byte.withBits(0, 3, value) }
+  mut setKind(value: u8) { this.byte = this.byte.withBits(3, 5, value) }
+}
+let header: Header = {}
+header.setVersion(5)
+header.setKind(18)
+unsafe { print(`${header.byte} ${header.version()} ${header.kind()} ${__size<Header>()} byte`) }
+//= 149 5 18 1 byte
+header.setVersion(0)
+header.setKind(31)
+print(`${header.byte} ${header.version()} ${header.kind()}`)
+//= 248 0 31
+
+// What others have written: version 4 and 5 words, then an ACK and SYN, and -100 in 11 bits that begin in the middle of a byte.
+const bytes: u8[] = [0x45, 0x12, 0x9c, 0xe7]
+print([bytes[0].bits(4, 4), bytes[0].bits(0, 4), bytes[1].bits(4, 1), bytes[1].bits(1, 1), bytes[1].bits(0, 1)])
+//= [4, 5, 1, 1, 0]
+const word = (bytes[3] as u16 << 8 | bytes[2] as u16) as i16
+print([word.bits(0, 11), word.bits(11, 5), word.bits(0, 16)])
+//= [-100, -4, -6244]
+
+// Every field of every type gives back what was put in, and leaves all other bits alone.
+function check<T>(old: T, width: i64): i64 {
+  let wrong = 0
+  for (let count = 1; count <= width; count++) for (let from = 0; from + count <= width; from++) {
+    for (const value of [old.bits(from, count), (0 as T), (1 as T).bits(0, count), (~(0 as T)).bits(0, count)]) {
+      const next = old.withBits(from, count, value)
+      if (next.bits(from, count) != value) wrong++
+      if (from > 0 && next.bits(0, from) != old.bits(0, from)) wrong++
+      if (from + count < width && next.bits(from + count, width - from - count) != old.bits(from + count, width - from - count)) wrong++
+    }
+  }
+  return wrong
+}
+const long: u64 = 0xa53cf10e96c3b478
+print([check(0xa5 as u8, 8), check(-91 as i8, 8), check(0xa53c as u16, 16), check(-23236 as i16, 16), check(0xa53cf10e as u32, 32), check(-1522733810 as i32, 32), check(long, 64), check(-6540091872325979016, 64)])
+//= [0, 0, 0, 0, 0, 0, 0, 0]
+
+header.setVersion(8)
+//! 8: 8 needs more than 3 bits

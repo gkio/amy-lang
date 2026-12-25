@@ -134,6 +134,9 @@ All for `f64`: `PI`, `E`, `sqrt`, `pow(x, y)`, `hypot(x, y)`, `exp`, `log` (natu
 For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`. Whole numbers wrap around: `a.checkedAdd(b)`, `checkedSub` and
 `checkedMul` return `null` instead, `saturatingAdd`, `saturatingSub` and `saturatingMul` the largest or smallest number. Bits: `countOnes()`,
 `rotateLeft(places)`, `rotateRight(places)`, and on a `u64` `trailingZeros()`: the position of the lowest bit that is 1, or 64 for 0.
+`n.bits(from, count)` is the number in these bits, from the lowest on and with a sign if the type has one, and `n.withBits(from, count, value)` puts
+one in, or stops if it does not fit. A header of 3 and 5 bits is a struct with a `u8` and methods that use them: as fast as masks by hand and as
+Zig's `packed struct`. Reading a field of a few bits takes 2 to 3 times as long as one of its own, so do it for formats, or for millions of records.
 To visit only the bits that are 1: `while (mask != 0) { use(mask.trailingZeros()); mask &= mask - 1 }`.
 
 ## `"bits"`

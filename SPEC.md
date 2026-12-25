@@ -63,11 +63,27 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - Shifts use the amount modulo the width of the type.
 - `n.countOnes()` is how many bits are 1. `n.rotateLeft(places)` and `n.rotateRight(places)` let the bits that leave on one side come back
   on the other, for any number of places.
+- `n.bits(from, count)` is the number in `count` bits, where `from` 0 is the lowest. If the type of `n` has a sign, the highest of
+  these bits is the sign, as in `(n as i8).bits(4, 4)`. `n.withBits(from, count, value)` is `n` with `value` in them, and all other
+  bits as they were. Bits that the type does not have are a panic, and so is a value that needs more than `count`.
 - `n.trailingZeros()` on a `u64` is the position of its lowest bit that is 1, counted from 0, as an `i64`. For 0 it is 64.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 - It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
   they are the same one. A value that has something in it that cannot be compared, such as a `Map`, cannot be either.
+
+Several small numbers in one are a struct with methods for its parts, which costs the same as shifts and masks written by hand. In
+memory, the bytes of `u16` and larger types are in the order of the processor, lowest first, so a header of a network is put together
+from its bytes:
+
+```ts
+struct Header {
+  byte: u8
+  version(): u8 { return this.byte.bits(0, 3) }
+  kind(): u8 { return this.byte.bits(3, 5) }
+  mut setKind(value: u8) { this.byte = this.byte.withBits(3, 5, value) }
+}
+```
 
 ```ts
 struct Point { x: i64, y: i64 }
@@ -84,6 +100,8 @@ print((255 as u8).checkedAdd(1)) // null
 print((255 as u8).saturatingAdd(1)) // 255
 print((129 as u8).rotateLeft(1)) // 3
 print((40 as u64).trailingZeros()) // 3
+print((0x45 as u8).bits(4, 4))   // 4
+print((0x45 as u8).withBits(0, 4, 15)) // 79
 if (1) print("one")              // error: expected bool, found integer
 ```
 
