@@ -160,13 +160,23 @@ function wordsOf(job: Job, size: i64): string[] {
 
 /// Several lines get columns with two spaces between them, and one line has only one.
 export function inColumns(rows: string[][]): string {
-  const widths = [0, 0, 0, 0]
-  for (const row of rows) for (let i = 0; i < row.length; i++) if (row[i].length > widths[i]) widths[i] = row[i].length
-  let text = ""
+  // Old versions get as much room as the widest version, so that the arrows are below each other.
+  let old = 0
   for (const row of rows) {
+    const size = row.length > 1 ? row[1].indexOf(" -> ") ?? row[1].length : 0
+    if (size > old) old = size
+  }
+  const all = rows.map(row => row.map((word, i) => {
+    const at = i == 1 ? word.indexOf(" -> ") : null
+    return at == null ? word : `${word.slice(0, at)}${" ".repeat(old - at)}${word.slice(at, word.length)}`
+  }))
+  const widths = [0, 0, 0, 0]
+  for (const row of all) for (let i = 0; i < row.length; i++) if (row[i].length > widths[i]) widths[i] = row[i].length
+  let text = ""
+  for (const row of all) {
     for (let i = 0; i < row.length; i++) {
       const last = i + 1 == row.length
-      text += last ? row[i] : rows.length == 1 ? `${row[i]} ` : `${row[i]}${" ".repeat(widths[i] - row[i].length + 2)}`
+      text += last ? row[i] : all.length == 1 ? `${row[i]} ` : `${row[i]}${" ".repeat(widths[i] - row[i].length + 2)}`
     }
     text += "\n"
   }

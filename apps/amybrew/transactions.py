@@ -272,7 +272,11 @@ for name in WANTED:
         ours_told = re.sub(r"amybrew: [^\n]*\n", "", told(b[2]))
         for what, x, y in (("status", a[0], b[0]), ("output", told(a[1]), told(b[1])), ("errors", told(a[2]), ours_told)):
             if x != y and not (what != "status" and "says otherwise" in name):
-                wrong.append(f"{command}: {what}\n    brew:    {x!r}\n    amybrew: {y!r}")
+                if what == "status":
+                    wrong.append(f"{command}: status\n    brew:    {x}\n    amybrew: {y}")
+                    continue
+                lines_of = difflib.unified_diff(x.splitlines(), y.splitlines(), "brew", "amybrew", lineterm="", n=0)
+                wrong.append(f"{command}: {what}\n    " + "\n    ".join(line for line in list(lines_of)[:60] if not line.startswith("@@")))
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
         if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED:
