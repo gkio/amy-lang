@@ -43,6 +43,13 @@ const HELPERS = [
   ["load", `(f,l)=>Promise.all(l.map(u=>{let h=new URL(u,import.meta.url).href,s=h.endsWith(".css");if(document.querySelector('link[href="'+h+'"]'))return;let e=document.createElement("link");e.rel=s?"stylesheet":"modulepreload";e.href=h;if(!s)e.crossOrigin="";let p=s&&new Promise((y,n)=>{e.onload=y;e.onerror=()=>n(Error("cannot load "+h))});document.head.append(e);return p})).then(f)`],
   ["missing", `n=>{throw Object.assign(Error("Cannot find module '"+n+"'"),{code:"MODULE_NOT_FOUND"})}`],
 ]
+/// What React offers and never changes. So each gets a name of its own, and no call has to look for it in the module. Their
+/// symbols are behind `SPACE`.
+// ponytail: only React. For others, somebody has to prove that nobody changes the exports later.
+const RUNTIME = ["jsx", "jsxs", "Fragment", "jsxDEV"]
+const REACT = ["useState", "useEffect", "useRef", "useMemo", "useCallback", "useContext", "useReducer", "useLayoutEffect", "useId", "createElement", "createContext", "forwardRef", "memo",
+  "Fragment", "cloneElement", "isValidElement", "Children", "lazy", "Suspense", "startTransition", "useTransition", "useDeferredValue", "useImperativeHandle", "useSyncExternalStore"]
+const NOTHING: string[] = []
 const CJS = 0
 const ESM = 1
 const NS = 2
@@ -99,6 +106,7 @@ struct Linker {
     this.include(units, id)
     if (symbol == source.own + SPACE) this.offer(units, id)
     else if (symbol == source.own + INTEROP) this.used[id][source.own + WRAPPER] = true
+    else if (symbol > source.own + SPACE) this.need(units, id, source.own + INTEROP)
     else if (symbol == source.own + DEFAULT) {
       for (const edit of source.edits) if (edit.symbol == symbol) this.want(id, partAt(source, edit.start))
     } else if (symbol < source.own) {
@@ -253,7 +261,9 @@ export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool):
   for (const unit of units) {
     const source = unit.source
     linker.alive.push(source == null ? [] : source.parts.map(_ => false))
-    linker.used.push(source == null ? [] : source.names.symbols.map(_ => false))
+    const used = source == null ? [] : source.names.symbols.map(_ => false)
+    for (const _ of fixedOf(unit)) used.push(false)
+    linker.used.push(used)
     linker.bound.push([])
     linker.members.push(new Map())
     let symbols = new Map<i64, i64>()
@@ -293,12 +303,20 @@ function all(units: Unit[], id: i64): Want {
   return { module: id, symbol: source.own + (units[id].form == Form.Common || units[id].form == Form.External ? INTEROP : SPACE), member: "" }
 }
 
+function fixedOf(unit: Unit): ref string[] {
+  if (unit.form != Form.Common) return NOTHING
+  if (unit.path.endsWith("/react/index.js")) return REACT
+  return unit.path.endsWith("/react/jsx-runtime.js") || unit.path.endsWith("/react/jsx-dev-runtime.js") ? RUNTIME : NOTHING
+}
+
 /// What the export `name` of a module is. No name is the default one.
 function lookup(units: Unit[], tables: Map<string, i64>[], id: i64, name: string, depth: i64): Want {
   const unit = units[id]
   const source = unit.source
   // Two modules that only send each other on have no such name.
   if (source == null || depth > 64) return none()
+  const fixed = fixedOf(unit).indexOf(name)
+  if (fixed != null) return { module: id, symbol: source.own + SPACE + 1 + fixed, member: "" }
   if (unit.form == Form.Common || unit.form == Form.External) return { module: id, symbol: source.own + INTEROP, member: name == "" ? "default" : name.clone() }
   if (unit.form != Form.Script) return { module: id, symbol: source.own + DEFAULT, member: name == "default" ? "" : name.clone() }
   let at = tables[id].get(name) ?? -1
@@ -493,6 +511,7 @@ const RESERVED = ["do", "if", "in", "as", "is", "of", "for", "let", "new", "try"
 function originalName(unit: Unit, source: Source, symbol: i64): string {
   const own = symbol - source.own
   if (own < 0) return source.names.names[source.names.symbols[symbol].name].clone()
+  if (own > SPACE) return fixedOf(unit)[own - SPACE - 1].clone()
   const name = stem(unit.path)
   return own == DEFAULT ? `${name}_default` : own == WRAPPER ? `require_${name}` : own == INTEROP ? `import_${name}` : `${name}_exports`
 }
@@ -551,7 +570,7 @@ struct Writer {
         else this.want(units, c, linker.bound[id][from], 1)
       }
     }
-    for (let k = 0; k < 4; k++) if (linker.used[id][source.own + k]) this.tallies[c].add(id << 32 | (source.own + k), originalName(unit, source, source.own + k), 1)
+    for (let k = 0; source.own + k < linker.used[id].length; k++) if (linker.used[id][source.own + k]) this.tallies[c].add(id << 32 | (source.own + k), originalName(unit, source, source.own + k), 1)
     for (let i = 0; i < unit.script.requests.length; i++) {
       const use = unit.script.requests[i].use
       if (use == Use.Require || use == Use.Whole) this.want(units, c, asked(units, unit.targets[i], use), 1)
@@ -771,7 +790,11 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
           body += text.endsWith(";") ? text.slice(0, text.length - 1) : text
           body += `});${line}`
         }
-        if (linker.used[id][source.own + INTEROP]) body += `var ${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}());${line}`
+        if (linker.used[id][source.own + INTEROP]) {
+          body += `var ${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}());${line}`
+          const fixed = fixedOf(unit)
+          for (let i = 0; i < fixed.length; i++) if (linker.used[id][source.own + SPACE + 1 + i]) body += `var ${nameOf(SPACE + 1 + i)}=${nameOf(INTEROP)}.${fixed[i]};${line}`
+        }
         else if (linker.runs[id]) body += `${nameOf(WRAPPER)}();${line}`
       } else if (!writer.spaces[id] || unit.form == Form.Script) body += text
       if (mapped && (unit.form == Form.Script || unit.form == Form.Common && !unit.script.loose)) chunks[c].spots.push({ module: id, start, marks: marks.map(x => x) })

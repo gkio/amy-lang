@@ -27,6 +27,8 @@ export function shrink(tree: Tree, node: i64, mut places: Places, mut edits: Edi
   switch (tree.kind(node)) {
     // A semicolon alone. As the body of a loop, it must not go with the brace behind it.
     case Kind.Empty: edits.push({ start, end, text: (places.meanings[node] & LISTED) != 0 ? "" : ";" })
+    // Only a program that is wrong would notice, by changing a constant.
+    case Kind.Variables: if ((tree.flags(node) & 7) == CONST) edits.push({ start, end: start + "const".length, text: "let" })
     case Kind.Block: case Kind.Case: statements(tree, node, mut places, mut edits)
     case Kind.If: choice(tree, node, mut places, mut edits)
     case Kind.While: case Kind.ForIn: case Kind.ForOf: unwrap(tree, last, false, mut places, mut edits)
@@ -343,16 +345,19 @@ function statements(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]
       writer.end(tree.end(part), STOP, mut edits)
     }
   }
-  // `const a = 1; const b = 2` is `const a=1,b=2`.
+  // `const a = 1; let b = 2` is `let a=1,b=2`.
   for (; part != 0; part = tree.before(node, part)) {
-    if (next != 0 && tree.kind(part) == Kind.Variables && tree.kind(next) == Kind.Variables && (tree.flags(part) & 7) == (tree.flags(next) & 7) && (tree.flags(part) & 7) <= CONST) {
+    if (next != 0 && tree.kind(part) == Kind.Variables && tree.kind(next) == Kind.Variables && isLike(tree.flags(part) & 7, tree.flags(next) & 7)) {
       edits.push({ start: tree.end(tree.last(part)), end: tree.start(tree.firstPart(next)), text: "," })
-      places.meanings[part] |= QUIET
+      places.meanings[next] |= QUIET
     }
     if (tree.kind(node) == Kind.Case && tree.has(node, HAS_TEST) && tree.before(node, part) == 0) return
     next = part
   }
 }
+
+/// Whether two declarations can share their word: both `var`, or none.
+export function isLike(a: u8, b: u8): bool { return a <= CONST && b <= CONST && (a == 0) == (b == 0) }
 
 /// `{ a() }` as the body of something is `a()`, and `{ a(); b() }` is `a(),b()`.
 function unwrap(tree: Tree, node: i64, hasElse: bool, mut places: Places, mut edits: Edit[]) {

@@ -389,5 +389,6 @@ function joinsOf(tree: Tree, node: i64): u8 {
   const inner = tree.kind(node) == Kind.ExportNamed && tree.has(node, HAS_DECLARATION) ? tree.last(node) : node
   if (tree.kind(inner) != Kind.Variables) return 0
   const kind = tree.flags(inner) & 7
-  return kind <= CONST ? kind + 1 : 0
+  // A `const` becomes a `let`.
+  return kind == 0 ? 1 : kind <= CONST ? 2 : 0
 }
