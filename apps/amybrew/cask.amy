@@ -5,13 +5,14 @@
 //! everything is made ready in a folder of its own, all files are visited once, and apps only ever change their place.
 import { readFile, readFolder, writeFile } from "fs"
 import { Settings } from "./settings"
-import { Packages, Package, packagesAge, packagesPath, replaceFile } from "./packages"
+import { Packages, Package, packagesPath, replaceFile } from "./packages"
 import { Json, Type, parseJson, plain, pretty, copyOf } from "./json"
 import { Answer, arrow, leave, isPlainName } from "./answer"
 import { Board, Look, Row, Tone, counted, loading, timed } from "./look"
 import { now } from "clock"
 import { Download, announced, fetch, loaded } from "./fetch"
-import { isDeprecated, isDisabled, isUnknown, unknown } from "./search"
+import { isUnknown, unknown } from "./search"
+import { isDeprecated, isDisabled } from "./state"
 import { caskVersion, foldersIn, isCaskFromCore, caskReceipt } from "./cellar"
 import { survey, neededByCasks, unneeded } from "./installed"
 import { makeFixedFolders, partsOf, workFolder, cleanWork } from "./keg"
@@ -180,7 +181,6 @@ const ENDINGS = [".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".dmg", ".ttf
 
 export function installCask(settings: Settings, packages: Packages, token: string, dry: bool): Answer throws {
   if (!isPlainName(token)) throw leave(`the name ${token}`)
-  if (settings.updateAfter >= 0 && packagesAge(settings) > settings.updateAfter) throw leave("brew updates itself first")
   if (entryAt(`${settings.caskroom}/${token}`).kind != Kind.None) return try alreadyThere(settings, packages, token)
   if (cleanupIsDue(settings)) throw leave("brew cleans up after this")
   if (settings.terminal && isUnknown(settings, packages, token)) return unknown(settings, packages, token, "install")

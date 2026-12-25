@@ -80,6 +80,7 @@ amy run hello.amy
 | `amy watch file.amy [args]` | run again whenever a file of the program changes; does not optimize, to start sooner |
 | `amy test [file or folder]` | [run tests](#tests-in-amy): a file, or every `*.test.amy` in a folder and those inside it |
 | `amy build file.amy -o out` | make an executable that needs nothing else |
+| `amy build --app file.amy` | make [an app for the Mac](.agents/skills/amy-lang/references/tools.md#mac-apps), and with `--dmg` a disk image to give to others |
 | `amy record file.amy [args]` | run, and keep what the program does often, so that `amy build --recorded file.amy` can [make it faster](#faster-with-a-recorded-run) |
 | `amy ir file.amy` | show the generated LLVM IR |
 | `amy profile run file.amy` | [say what is slow](#profiler) and which line causes it, as JSON for coding agents |
@@ -363,6 +364,9 @@ try window("Counter") {
   }
 }
 ```
+
+`amy build --app counter.amy` makes `Counter.app` of it, and `amy build --dmg counter.amy` a disk image from which people drag it to
+their applications. What else can be said, such as the icon, is in [Mac apps](.agents/skills/amy-lang/references/tools.md#mac-apps).
 
 **A game for the terminal**, with everything from the library. To build it, Linux needs the package `libasound2-dev`.
 [`dungeon.amy`](examples/dungeon.amy) is a larger one, with sprites and a replay:

@@ -1,0 +1,78 @@
+// `JSON.parse` reads a text where it is, and only its end from a copy. Whatever is behind the text must not matter, wherever the
+// text ends: every beginning of a few texts is read, and many that were changed at random.
+extern function malloc(size: i64): Ptr<u8>
+extern function free(at: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+
+struct Item { name: string, price: f64 | null }
+struct Order { id: i64, items: Item[], notes: Map<string, string>, aFieldWithANameOfMoreThanThirtyTwoBytes: bool | null }
+
+struct Run {
+  sum: u64
+  count: i64
+  state: u64
+  mut note(text: string) {
+    for (const byte of text.bytes()) this.sum = (this.sum ^ byte as u64) * 1099511628211
+    this.count++
+  }
+  mut random(below: i64): i64 {
+    this.state = this.state ^ this.state << 13
+    this.state = this.state ^ this.state >> 7
+    this.state = this.state ^ this.state << 17
+    return (this.state >> 11) as i64 % below
+  }
+}
+let run: Run = { sum: 14695981039346656037, count: 0, state: 88172645463325252 }
+function read<T>(text: string): string {
+  try { return JSON.stringify(JSON.parse<T>(text)) } catch (e) { return e.toString() }
+}
+// Once in memory that ends where the text ends, which the sanitizer watches, and once in front of something that would end most
+// texts well.
+function both<T>(mut run: Run, text: string) {
+  const inside = text + `","a":1}]}\n  \t ,"b":2]`
+  const second = read<T>(inside.slice(0, text.length))
+  unsafe {
+    const exact = malloc(text.length)
+    if (text.length > 0) memcpy(exact, __address(text.bytes()[0]), text.length)
+    const first = read<T>(__text(exact, text.length))
+    free(exact)
+    if (first != second) print(`differs: ${text}\n  ${first}\n  ${second}`)
+    run.note(first)
+  }
+}
+const parts = ["\"", "\\", "{", "}", "[", "]", ",", ":", "0", "9", "-", ".", "e", "\\u", "\\ud83d", "\n", "  ", "                 ", "\n                                        ", "/*", "*/", "//", "é", "null", "true", "\t", "\r", "1234567890123456789012", "\0", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "\"id\":", "\"items\":"]
+function all<T>(mut run: Run, text: string, rounds: i64) {
+  for (let i = 0; i <= text.length; i++) both<T>(mut run, text.slice(0, i))
+  for (let i = 0; i < rounds; i++) {
+    let changed = text.clone()
+    for (let n = run.random(3); n >= 0; n--) {
+      const at = run.random(changed.length + 1)
+let end = at + (run.random(3) == 0 ? 0 : run.random(8))
+      if (end > changed.length) end = changed.length
+      changed = changed.slice(0, at) + (run.random(4) == 0 ? "" : parts[run.random(parts.length)]) + changed.slice(end, changed.length)
+    }
+    both<T>(mut run, changed)
+    both<T>(mut run, changed.slice(0, run.random(changed.length + 1)))
+  }
+}
+const rounds = 200
+const orders = [
+  `{"id":-12,"skipped":{"a":[1.5e3,"\\u00e9",null]},"items":[{"name":"\\ud83d\\ude00\\n","price":1.25},{"name":"b"}],"notes":{"k\\t":"v"}/**/}`,
+  "{\n  \"id\": 1,\n  \"items\": [\n    {\n      \"name\": \"a name that is longer than twenty-three bytes and than sixty-four bytes too, really\",\n      \"price\": -123456.7890123456789012e-12\n    }\n  ],\n  // a comment\n  \"notes\": {},\n  \"aFieldWithANameOfMoreThanThirtyTwoBytes\" : true\n}\n",
+  `{"i\\u0064":7,"x":"a skipped text \\" with \\\\ and \\ud83d\\ude00 in it, over more than one part","y":[[[]],{}],"items":[],"notes":{"a key that is longer than sixteen bytes":"é","b":"\\u00e9\\ud800x"},"aFieldWithANameOfMoreThanThirtyTwoBytes":false}   /* the end */  `,
+]
+for (const text of orders) all<Order>(mut run, text, rounds)
+all<f64[]>(mut run, "[0,-1.5,3.14159265358979323846264338327950288,1e400,123456789012345678901234567890,1.7976931348623157e308 ,5e-324]", rounds)
+all<f64>(mut run, "1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890.25e-3", rounds)
+all<i64[]>(mut run, "[\n\t9223372036854775807,\r\n\t-9223372036854775808, 0, 12345678, 1234567890123456]", rounds)
+all<i64[]>(mut run, `[${"1,".repeat(200)}2]`, rounds)
+all<Order>(mut run, `{"id":1,"x":${"[".repeat(110)}{"a":[]}${"]".repeat(110)},"items":[],"notes":{}}`, rounds)
+all<Order>(mut run, `{"id":1,"x":"${"\\n".repeat(150)}","items":[],"notes":{}}`, rounds)
+all<f64>(mut run, `${"1234567890".repeat(30)}.${"1234567890".repeat(30)}e-${"0".repeat(200)}5`, rounds)
+all<u64>(mut run, "                                                                                 18446744073709551615", rounds)
+all<string>(mut run, `"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n"`, rounds)
+all<(bool | null)[]>(mut run, "[true , false,null,/* a comment that is quite long, longer than what is copied at the end of a text */ true]// x", rounds)
+all<[i64, string]>(mut run, `[ 1 , "two" ]`, rounds)
+print(`${run.count} texts, ${run.sum}`)
+// What the reader that copied each text said about these.
+//= 8722 texts, 3845945175601092033

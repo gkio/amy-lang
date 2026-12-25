@@ -1,0 +1,63 @@
+//! What there is to know about a package before anybody installs it: whether it is on its way out, and which version is new.
+import { Settings } from "./settings"
+import { Packages, Package } from "./packages"
+import { comparePackages, isHead } from "./version"
+import { formulaOf } from "./formula"
+import { foldersIn, linkedVersion, OPT } from "./cellar"
+
+/// Whether a package is deprecated or disabled on a day: a day in the future to disable it makes it deprecated already.
+export function isDisabled(about: Package, day: string): bool { return about.disabled != "" && about.disabled <= day }
+
+export function isDeprecated(about: Package, day: string): bool {
+  return about.deprecated != "" ? about.deprecated <= day : about.disabled > day
+}
+
+/// The headline that a package stands below if there is something wrong with it, or "".
+export function troubleOf(about: Package, day: string): string {
+  return about.incompatible ? "Not for this Mac" : isDisabled(about, day) ? "Disabled" : isDeprecated(about, day) ? "Deprecated" : ""
+}
+
+/// Until when a package can be installed, or since when it cannot, such as `until 17 October 2027`, or "".
+export function timeOf(about: Package, trouble: string): string {
+  if (about.disabled == "" || trouble == "Not for this Mac") return ""
+  return `${trouble == "Disabled" ? "since" : "until"} ${written(about.disabled)}`
+}
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+/// `17 October 2027` for `2027-10-17`.
+function written(date: string): string {
+  const parts = date.split("-")
+  const month = parts.length == 3 ? parseInt(parts[1]) ?? 0 : 0
+  return month < 1 || month > 12 ? date : `${parseInt(parts[2]) ?? 0} ${MONTHS[month - 1]} ${parts[0]}`
+}
+
+/// The version of a formula that is in use, or the newest one that is there.
+export function versionHere(settings: Settings, name: string): string {
+  const used = linkedVersion(settings, OPT, name)
+  if (used != "") return used
+  let newest = ""
+  for (const version of foldersIn(`${settings.cellar}/${name}`)) if (newest == "" || comparePackages(version, newest) > 0) newest = version
+  return newest
+}
+
+/// `3.54.1 → 3.55.0` if there is a newer version of a formula, or only the one that is here.
+export function formulaVersions(packages: Packages, name: string, here: string): string {
+  if (isHead(here)) return here
+  try {
+    const newest = formulaOf(packages, name).version
+    if (comparePackages(here, newest) < 0) return `${here} → ${newest}`
+  } catch (e) { }
+  return here
+}
+
+/// The same for a cask. One that updates itself, or that has no versions, is never old for brew.
+export function caskVersions(packages: Packages, token: string, here: string): string {
+  try {
+    const entry = packages.cask(token)
+    if (entry == null || entry.isTrue("auto_updates")) return here
+    const newest = entry.textAt("version")
+    if (newest != "" && newest != "latest" && newest != here) return `${here} → ${newest}`
+  } catch (e) { }
+  return here
+}

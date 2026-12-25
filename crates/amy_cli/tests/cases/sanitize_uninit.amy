@@ -1,0 +1,6 @@
+// What nobody filled is no zero here, so that a mistake shows.
+unsafe {
+  let bytes: u8[4096] = __uninit()
+  print(bytes[4095])
+}
+//= 170
