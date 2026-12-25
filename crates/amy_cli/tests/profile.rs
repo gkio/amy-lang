@@ -288,11 +288,12 @@ print(sum)
 }
 
 /// Clang knows much about `malloc`, and once left out what tells samples in it from the profiler's own.
+/// Texts of up to 1 KiB would not come from it.
 #[test]
 fn time_in_the_allocator_counts() {
     let amy = Profiler::new("allocator");
     let program = amy.0.join("many.amy");
-    fs::write(&program, fs::read_to_string("tests/profile/copies.amy").unwrap().replace("print(`${people(\"x\".repeat(1000), 5000).length}`);", "for (let i = 0; i < 200; i++) print(`${people(\"x\".repeat(100), 10000).length}`);")).unwrap();
+    fs::write(&program, fs::read_to_string("tests/profile/copies.amy").unwrap().replace("print(`${people(\"x\".repeat(1000), 5000).length}`);", "for (let i = 0; i < 200; i++) print(`${people(\"x\".repeat(2000), 2000).length}`);")).unwrap();
     let run = amy.run(&[program.to_str().unwrap()]);
     let rows = amy.rows(&run, "operations");
     let cpu = |operation: &str| rows.iter().filter(|row| row["operation"] == operation).filter_map(|row| row["cpu_ms"].as_f64()).sum::<f64>();
