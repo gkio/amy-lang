@@ -1,0 +1,498 @@
+//! The window. It shows and changes what `Sound` knows, and has only itself to remember: which row and which menu is open.
+import { log, max, min, pow, round } from "math"
+import { Image, Pen, block, button, canvas, closeWindow, css, fade, fold, image, input, key, shortcut, text } from "ui"
+import { BRASS, CHOICES, EDGE, FAINT, INK, Icon, QUIET, SHAPE_ICONS, SLOT, centered, choices, decibels, fixed, hertz, knob, lever, lineAt, marks, meter, percent, press, rail, slot, symbol, tick, tool, value } from "./controls"
+import { Graph, HIGH, frequencyIn, gainIn } from "./curve"
+import { Output } from "./devices"
+import { Band, GAIN, NARROWEST, SHAPES, Shape, WIDEST, frequencyAt, hasGain, placeOf } from "./filters"
+import { Status } from "./keeper"
+import { CLOTH_HIGH, CLOTH_WIDE, LEATHER, Materials, Sign } from "./materials"
+import { iconOf } from "./picture"
+import { COLORS, MODES, MODE_NAMES, Mode, OCTAVES } from "./presets"
+import { SHEET } from "./sheet"
+import { Sound } from "./sound"
+
+enum Menu { None, Device, Presets, Keep, More, Shapes, Edit }
+const ALL_SHAPES = [Shape.Peak, Shape.LowShelf, Shape.HighShelf, Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch]
+
+/// Rows that belong to no program. Those of programs have their id.
+const OUTPUT = ""
+const INPUT = "-input"
+const NOBODY = "-"
+
+struct Known { id: string, picture: Image }
+/// The button that the menu of a band belongs to: how far its middle is from that of the band, and its upper and lower edge.
+struct Anchor { middle: f64 = 0.0, top: f64 = 0.0, bottom: f64 = 0.0 }
+
+/// Where the bands begin on both sides, and how high they are with their names.
+const SIDE = 18.0
+const BANDS = SLOT + 44.0
+/// The same in Expert, and how narrow each can get there.
+const STRIPS = 292.0
+const NARROW = 72.0
+
+export struct App {
+  /// Which equalizer is open: that of a program, "" for everything, and "-" for none.
+  open: string = "-"
+  _menu: Menu = Menu.None
+  /// The row that the menu belongs to.
+  _of: string = ""
+  _icons: Known[] = []
+  /// What is written in a menu.
+  _words: string[]
+
+  // ---- Expert ----
+  _chosen: i64 = -1
+  _anchor: Anchor
+  _graph: Graph
+  /// How far the bands are scrolled, where the first one begins, how wide each is, and how much room there is.
+  _across: f64 = 0.0
+  _start: f64 = 0.0
+  _wide: f64 = 0.0
+  _room: f64 = 0.0
+
+  static new(): App { return { _words: ["", "", "", ""], _anchor: {}, _graph: new Graph() } }
+
+  mut show(mut sound: Sound, made: Materials) {
+    css(SHEET)
+    canvas((pen: Pen) => frame(pen, made), "frame")
+    block("light")
+    block("dim")
+    block("strip")
+    block("line-of-gold")
+    block("inside") {
+      block("head") {
+        image(made.patch, "Amy with a guitar", "patch")
+        block("gap")
+        if (button("Sound settings", "solid")) openSettings()
+        this._more(mut sound, made)
+      }
+      block("panel") {
+        this._title(mut sound, made)
+        if (sound.report.status == Status.Failed) text(sound.report.message, "bad")
+        this._output(mut sound, made)
+        this._boost(mut sound, made)
+        this._input(mut sound, made)
+      }
+      block("panel programs") {
+        block("line title") { text("Active applications", "name") }
+        let some = false
+        for (let i = 0; i < sound.report.programs.length; i++) {
+          // Those that never made a sound have nothing to turn.
+          if (sound.report.programs[i].objects.length == 0) continue
+          some = true
+          key(sound.report.programs[i].id) { this._program(mut sound, made, i) }
+        }
+        if (!some) text("An application appears here as soon as it plays something.", "none")
+      }
+    }
+    if (this._menu != Menu.None) { if (shortcut("escape")) this._menu = Menu.None }
+    else if (this.open == OUTPUT && sound.settings.mode == Mode.Expert) {
+      if (this._chosen >= 0 && shortcut("escape")) this._chosen = -1
+      if (this._chosen >= 0 && (shortcut("backspace") || shortcut("delete"))) this._remove(mut sound, this._chosen)
+    }
+    sound.watch(this.open)
+  }
+
+  /// What is changed here only works while the sound goes through this program, so that begins with it.
+  _changed(mut sound: Sound) { sound.changed(); sound.power(true) }
+
+  // ---- the rows ----
+
+  _title(mut sound: Sound, made: Materials) {
+    block("line title") {
+      text("System", "name")
+      text(!sound.on ? "Off" : sound.report.status == Status.On ? "On" : "Starting", "state")
+      let on = sound.on
+      canvas((pen: Pen) => { if (lever(pen, made, "Equalize the sound of this Mac", mut on)) sound.power(on) }, "main")
+    }
+  }
+
+  mut _output(mut sound: Sound, made: Materials) {
+    block("line row") {
+      canvas((pen: Pen) => symbol(pen, made, Sign.Speaker, pen.width / 2.0, pen.height / 2.0), "sign")
+      text("Output", "name")
+      let volume = sound.volume()
+      canvas((pen: Pen) => { rail(pen, made, "Volume of the output", mut volume, 0, 1, 0.01, volume, 0); sound.turnOutput(volume, pen.held) }, "rail")
+      text(sound.output.muted ? "Muted" : percent(volume), "share")
+      canvas((pen: Pen) => meter(pen, sound.level(OUTPUT)), "meter")
+      const picked = this._device(OUTPUT, sound.report.outputs, sound.report.usual, "", made)
+      if (picked != null) sound.pickOutput(picked)
+      this._opener(OUTPUT, "the output", made)
+    }
+    fold(this.open == OUTPUT, "under") { this._everything(mut sound, made) }
+  }
+
+  /// Louder than the Mac can. The lamps say how much the limiter has to hold back.
+  mut _boost(mut sound: Sound, made: Materials) {
+    block("line row") {
+      canvas((pen: Pen) => symbol(pen, made, Sign.Bolt, pen.width / 2.0, pen.height / 2.0), "sign")
+      text("Boost", "name")
+      canvas((pen: Pen) => { if (rail(pen, made, "Boost", mut sound.settings.boost, 0, 1, 0.01, 0, 0)) this._changed(mut sound) }, "rail")
+      text(`+${percent(sound.settings.boost)}`, "share")
+      canvas((pen: Pen) => meter(pen, sound.limiting), "meter")
+    }
+  }
+
+  /// Its level stays unknown: to find it out, the microphone would have to record.
+  mut _input(mut sound: Sound, made: Materials) {
+    block("line row") {
+      canvas((pen: Pen) => symbol(pen, made, Sign.Microphone, pen.width / 2.0, pen.height / 2.0), "sign")
+      text("Input", "name")
+      let volume = max(sound.input.volume, 0.0)
+      const none = sound.input.volume < 0.0
+      canvas((pen: Pen) => { rail(pen, made, "Volume of the input", mut volume, 0, 1, 0.01, volume, 0, none); sound.turnInput(volume, pen.held) }, "rail")
+      text(none ? "" : sound.input.muted ? "Muted" : percent(volume), "share")
+      const picked = this._device(INPUT, sound.report.inputs, sound.report.usualInput, "", made)
+      if (picked != null) sound.pickInput(picked)
+    }
+  }
+
+  mut _program(mut sound: Sound, made: Materials, index: i64) {
+    const [id, name] = [sound.report.programs[index].id.clone(), sound.report.programs[index].name.clone()]
+    block("line row") {
+      image(this._icons[this._icon(sound, index)].picture, "", "sign app")
+      text(name, "name")
+      let volume = sound.settings.fader(id)
+      canvas((pen: Pen) => { if (rail(pen, made, name, mut volume, 0, 1, 0.01, 1, 0)) { sound.settings.setFader(id, name, volume); this._changed(mut sound) } }, "rail")
+      text(percent(volume), "share")
+      // One without anything of its own is not known alone, but whether it plays is.
+      const level = max(sound.level(id), sound.report.programs[index].playing ? 0.2 : 0.0)
+      canvas((pen: Pen) => meter(pen, level * volume), "meter")
+      const picked = this._device(id, sound.report.outputs, sound.settings.outputOf(id), sound.report.usual, made)
+      if (picked != null) { sound.settings.setOutput(id, name, picked); this._changed(mut sound) }
+      this._opener(id, name, made)
+    }
+    fold(this.open == id, "under") {
+      block("line first") {
+        let on = sound.settings.isEqualizing(id)
+        canvas((pen: Pen) => { if (lever(pen, made, `Equalize ${name}`, mut on)) { sound.settings.setEqualizing(id, name, on); this._changed(mut sound) } }, "lever")
+        text("Equalizer (10 bands)", "name long")
+        text("Preset", "about")
+        const preset = sound.settings.presetOf(id)
+        block("pick") {
+          if (this._choose(id, Menu.Presets, preset, sound.settings.isChanged(id), made)) block("menu") {
+            for (const each of sound.settings.programPresets()) if (button(each.setup.preset, { chosen: each.setup.preset == preset })) { sound.settings.choosePreset(id, name, each.setup.preset); this._menu = Menu.None; this._changed(mut sound) }
+          }
+        }
+      }
+      const off = !sound.settings.isEqualizing(id)
+      canvas((pen: Pen) => {
+        const wide = (pen.width - SIDE * 2.0) / OCTAVES.length as f64
+        marks(pen, OCTAVES.length, SIDE, wide, 0)
+        for (let i = 0; i < OCTAVES.length; i++) key(i) {
+          let gain = sound.settings.gainOf(id, i)
+          if (this._band(pen, made, octave(i), "Hz", mut gain, SIDE + wide * (i as f64 + 0.5), sound.band(OCTAVES[i]), off)) { sound.settings.setGain(id, name, i, gain); this._changed(mut sound) }
+        }
+        pen.passWheel()
+      }, { height: BANDS }, `Bands of ${name}`)
+    }
+  }
+
+  /// A slot with its name below. While somebody has it, its gain stands there instead of the unit.
+  _band(pen: Pen, made: Materials, name: string, unit: string, mut gain: f64, x: f64, level: f64, off: bool): bool {
+    const changed = slot(pen, made, `Gain ${name}`, mut gain, GAIN, x, 0, level, off)
+    const mine = pen.over && pen.x >= x - 16.0 && pen.x < x + 16.0
+    centered(pen, name, x - 32.0, SLOT + 8.0, 64, 16, 12, INK, false)
+    centered(pen, mine ? decibels(gain) : unit, x - 32.0, SLOT + 23.0, 64, 16, 11.5, mine ? BRASS : QUIET)
+    return changed
+  }
+
+  // ---- parts of a row ----
+
+  /// The menu with the devices. Returns the one that was picked. With `like`, one can also be as the system, which is "" and now `like`.
+  mut _device(id: string, devices: Output[], chosen: string, like: string, made: Materials): string | null {
+    let at = devices.findIndex(each => each.uid == chosen) ?? devices.findIndex(each => each.uid == like) ?? -1
+    let picked: string | null = null
+    block("pick") {
+      const open = this._choose(id, Menu.Device, at < 0 ? "No device" : devices[at].name, false, made, id == INPUT ? Sign.Microphone : at < 0 ? Sign.Box : devices[at].headphones ? Sign.Headphones : devices[at].name.includes("MacBook") ? Sign.Laptop : Sign.Box)
+      if (open) block("menu") {
+        if (like != "") { if (button("As the system", { chosen: chosen == "" })) picked = ""; block("rule") }
+        for (const each of devices) if (button(each.name, { chosen: each.uid == chosen })) picked = each.uid.clone()
+        if (picked != null) this._menu = Menu.None
+      }
+    }
+    return picked
+  }
+
+  /// The button that a menu belongs to. Returns whether that is open.
+  mut _choose(id: string, menu: Menu, shown: string, changed: bool, made: Materials, sign: Sign | null = null): bool {
+    if (button(changed ? `${shown} (changed)` : shown, sign == null ? "" : "icon")) { this._menu = menu; this._of = id.clone() }
+    canvas((pen: Pen) => {
+      if (sign != null) symbol(pen, made, sign, 17, pen.height / 2.0, 0.85)
+      symbol(pen, made, Sign.Chevron, pen.width - 14.0, pen.height / 2.0, 0.85)
+    }, "over")
+    const open = this._menu == menu && this._of == id
+    if (open) this._veil()
+    return open
+  }
+
+  /// Opens the equalizer of a row, and closes that of another one.
+  mut _opener(id: string, name: string, made: Materials) {
+    const open = this.open == id
+    block("more") {
+      if (button(open ? `Close the equalizer of ${name}` : `Equalizer of ${name}`)) { this.open = open ? NOBODY : id.clone(); this._menu = Menu.None; this._chosen = -1 }
+      canvas((pen: Pen) => symbol(pen, made, open ? Sign.Cross : Sign.Sliders, pen.width / 2.0, pen.height / 2.0, 0.85), "over")
+    }
+  }
+
+  mut _more(mut sound: Sound, made: Materials) {
+    block({ css: "position: relative" }) {
+      if (button("More", "solid few")) { this._menu = Menu.More; this._of = "" }
+      canvas((pen: Pen) => symbol(pen, made, Sign.Dots, pen.width / 2.0, pen.height / 2.0), "over")
+      if (this._menu != Menu.More) return
+      this._veil()
+      block("menu wide") {
+        if (button("Set everything back")) { sound.reset(); this._chosen = -1; this._menu = Menu.None }
+        block("rule")
+        if (button("Quit Amy Equalizer")) closeWindow()
+      }
+    }
+  }
+
+  /// Closes a menu with a press beside it.
+  mut _veil() { canvas((pen: Pen) => { if (pen.pressed) this._menu = Menu.None }, "veil", "Close the menu") }
+
+  /// Where the icon of a program is. Each is asked for only once.
+  mut _icon(sound: Sound, index: i64): i64 {
+    const program = sound.report.programs[index]
+    for (let i = 0; i < this._icons.length; i++) if (this._icons[i].id == program.id) return i
+    this._icons.push({ id: program.id.clone(), picture: iconOf(program.path) })
+    return this._icons.length - 1
+  }
+
+  // ---- what is open below the output ----
+
+  mut _everything(mut sound: Sound, made: Materials) {
+    block("line first") {
+      canvas((pen: Pen) => { if (lever(pen, made, "Equalize everything", mut sound.settings.equalizing)) this._changed(mut sound) }, "lever")
+      text("Equalizer", "name")
+      canvas((pen: Pen) => {
+        let mode = sound.settings.mode as i64
+        if (choices(pen, MODE_NAMES, mut mode, 0, 0, pen.width)) { sound.settings.mode = MODES[mode]; this._chosen = -1; this._across = 0; this._changed(mut sound) }
+      }, "rail")
+      text("Preset", "about")
+      this._presets(mut sound, made)
+    }
+    if (sound.settings.mode == Mode.Expert) this._expert(mut sound, made)
+    else canvas((pen: Pen) => {
+      const basic = sound.settings.mode == Mode.Basic
+      const count = sound.settings.setup().bands.length
+      const wide = (pen.width - SIDE * 2.0) / count as f64
+      marks(pen, count, SIDE, wide, 0)
+      for (let i = 0; i < count; i++) key(i) {
+        const band = sound.settings.setup().bands[i]
+        let gain = band.gain
+        if (this._band(pen, made, basic ? ["Bass", "Middle", "Treble"][i] : octave(i), basic ? ["below 200 Hz", "around 1 kHz", "above 4 kHz"][i] : "Hz", mut gain, SIDE + wide * (i as f64 + 0.5), sound.band(band.frequency), !sound.settings.equalizing)) {
+          sound.settings.setups[sound.settings.mode as i64].bands[i].gain = gain
+          this._changed(mut sound)
+        }
+      }
+      pen.passWheel()
+    }, { height: BANDS }, "Bands of the output")
+    block("line") {
+      text("Gain", "name")
+      const setup = sound.settings.setup()
+      let all = setup.global
+      canvas((pen: Pen) => { if (rail(pen, made, "Gain for everything", mut all, -GAIN, GAIN, 0.1, 0, 0, !sound.settings.equalizing)) { sound.settings.setups[sound.settings.mode as i64].global = all; this._changed(mut sound) } }, "rail")
+      text(decibels(all), "share")
+    }
+    block("line") {
+      text("Balance", "name")
+      canvas((pen: Pen) => {
+        if (!rail(pen, made, "Balance", mut sound.settings.balance, -1, 1, 0.02, 0, 0)) return
+        // The middle holds on a little.
+        if (sound.settings.balance > -0.03 && sound.settings.balance < 0.03) sound.settings.balance = 0
+        this._changed(mut sound)
+      }, "rail")
+      const at = sound.settings.balance
+      text(at == 0.0 ? "Middle" : `${percent(at < 0.0 ? 0.0 - at : at)} ${at < 0.0 ? "left" : "right"}`, "share")
+    }
+  }
+
+  mut _presets(mut sound: Sound, made: Materials) {
+    const name = sound.settings.setup().preset.clone()
+    block("pick") {
+      if (this._choose(OUTPUT, Menu.Presets, name, sound.settings.changed(), made)) block("menu") {
+        let mine = false
+        for (const each of sound.settings.presets()) {
+          if (!mine && sound.settings.isOwn(each.setup.preset)) { block("rule"); mine = true }
+          if (button(each.setup.preset, { chosen: each.setup.preset == name })) { sound.settings.choose(each.setup.preset); this._menu = Menu.None; this._chosen = -1; this._across = 0; this._changed(mut sound) }
+        }
+        block("rule")
+        if (button("Keep as a preset")) { this._menu = Menu.Keep; this._words[0] = "" }
+        if (sound.settings.isOwn(name) && button(`Remove ${name}`)) { sound.settings.forget(name); this._menu = Menu.None; this._changed(mut sound) }
+      }
+      if (this._menu == Menu.Keep) {
+        this._veil()
+        block("menu form") {
+          input(mut this._words[0], "Name of the preset", { class: "all", autofocus: true })
+          if (button("Keep") || shortcut("enter")) if (sound.settings.keep(this._words[0].trim())) { this._menu = Menu.None; sound.changed() }
+        }
+      }
+    }
+  }
+
+  // ---- Expert ----
+
+  mut _expert(mut sound: Sound, made: Materials) {
+    canvas((pen: Pen) => this._curve(pen, mut sound), { class: "glass", height: HIGH }, "Curve")
+    block("strips") {
+      canvas((pen: Pen) => this._strips(pen, mut sound, made), { height: STRIPS }, "Bands")
+      this._menuOfBand(mut sound)
+    }
+    if (button("Add a band", { class: "add", disabled: sound.settings.setup().bands.length >= 32 })) { this._pick(sound.settings.addBand()); this._changed(mut sound) }
+  }
+
+  mut _curve(pen: Pen, mut sound: Sound) {
+    const at = Mode.Expert as i64
+    const before = this._graph.held
+    const now = this._graph.act(pen, mut sound.settings.setups[at].bands, this._chosen, true)
+    if (before >= 0 && pen.moved || pen.wheelY != 0.0 || pen.pressed && pen.clicks == 2) this._changed(mut sound)
+    if (pen.pressed && pen.clicks == 2 && now < 0) {
+      const index = sound.settings.addBand()
+      if (index >= 0) {
+        mut band = sound.settings.setups[at].bands[index]
+        band.frequency = nice(frequencyIn(pen, pen.x))
+        band.gain = round(gainIn(pen.y) * 10.0) / 10.0
+      }
+      this._pick(index)
+    } else if (pen.pressed) this._pick(now)
+    this._graph.fit(sound.settings.setup(), sound.report.rate)
+    this._graph.draw(pen, sound.settings.setup().bands, this._chosen, sound.spectrum, sound.live, !sound.settings.equalizing)
+  }
+
+  /// They share the width that there is, but there can be more than fit, and then the row scrolls.
+  mut _strips(pen: Pen, mut sound: Sound, made: Materials) {
+    const count = sound.settings.setup().bands.length
+    if (count == 0) { centered(pen, "Add a band, or press the curve twice", 0, 0, pen.width, pen.height, 13, QUIET); pen.passWheel(); return }
+    const wide = max(NARROW, (pen.width - SIDE * 2.0) / count as f64)
+    const most = max(0.0, wide * count as f64 - pen.width + SIDE * 2.0)
+    if (pen.wheelX != 0.0) this._across += pen.wheelX
+    this._across = max(0.0, min(this._across, most))
+    this._start = SIDE - this._across
+    this._wide = wide
+    this._room = pen.width
+    pen.clip(SIDE - 5.0, 0, pen.width - SIDE * 2.0 + 10.0, pen.height, pen => {
+      for (let i = 0; i < count; i++) {
+        const x = this._start + wide * i as f64
+        if (x + wide >= 0.0 && x <= pen.width) key(i) { this._strip(pen, mut sound, made, i, x, wide) }
+      }
+    })
+    pen.passWheel()
+    if (most <= 0.0) return
+    const [room, share] = [pen.width - SIDE * 2.0, (pen.width - SIDE * 2.0) / (wide * count as f64)]
+    pen.slider("Scroll the bands", mut this._across, 0, most, 0, SIDE, STRIPS - 10.0, room, 10)
+    pen.box(SIDE + (room - room * share) * this._across / most, STRIPS - 7.0, room * share, 4, { color: fade(BRASS, 0.6), radius: 2 })
+  }
+
+  mut _strip(pen: Pen, mut sound: Sound, made: Materials, index: i64, x: f64, wide: f64) {
+    // A band is only numbers, so it is changed as a copy.
+    let band = sound.settings.setup().bands[index]
+    const [middle, number, off] = [x + wide / 2.0, `${index + 1}`, !band.on || !sound.settings.equalizing]
+    const [left, broad] = [middle - 30.0, 60.0]
+    let changed = false
+    if (index == this._chosen) pen.box(middle - NARROW / 2.0 + 1.0, 0, NARROW - 2.0, STRIPS - 14.0, { color: 0x2a2723, border: EDGE, radius: 6 })
+    if (pen.pressed && pen.x >= x && pen.x < x + wide && pen.y < STRIPS - 12.0) this._chosen = index
+    if (tick(pen, `Band ${number}`, mut band.on, middle - 19.0, 8)) changed = true
+    const color = press(pen, `Color of band ${number}`, middle + 4.0, 5, 18, 18)
+    pen.box(middle + 7.0, 8, 12, 12, { color: band.color, border: fade(0x000000, 0.4), radius: 3 })
+    if (tool(pen, `Shape of band ${number}`, SHAPE_ICONS[band.shape as i64], left, 28, broad, band.on ? BRASS : FAINT)) { this._menu = Menu.Shapes; this._chosen = index; this._anchor = { middle: 0, top: 28, bottom: 46 } }
+    // The scales of both are those of the ear: each octave, and each time twice as narrow, is equally far.
+    let place = placeOf(band.frequency)
+    if (pen.dial(`Frequency of band ${number}`, mut place, 0, 1, 0.004, place, left, 50, broad, 18, 400)) { band.frequency = nice(frequencyAt(place)); changed = true }
+    value(pen, hertz(band.frequency), left, 50, broad, !band.on)
+    if (slot(pen, made, `Gain of band ${number}`, mut band.gain, GAIN, middle, 74, band.on ? sound.band(band.frequency) : 0.0, off || !hasGain(band.shape))) changed = true
+    value(pen, hasGain(band.shape) ? decibels(band.gain) : "—", left, 197, broad, !band.on)
+    let narrow = narrowness(band.q)
+    if (pen.dial(`Q of band ${number}`, mut narrow, 0, 1, 0.01, narrowness(1), left + 1.0, 219, 32, 34)) { band.q = max(WIDEST, round(WIDEST * pow(NARROWEST / WIDEST, narrow) * 100.0) / 100.0); changed = true }
+    knob(pen, made, left + 17.0, 237, narrow, off)
+    pen.text(fixed(band.q, band.q < 10.0 ? 2 : 1), left + 38.0, lineAt(237, 10.5), { size: 10.5, color: band.on ? INK : FAINT })
+    sound.settings.setups[Mode.Expert as i64].bands[index] = band
+    if (changed) this._changed(mut sound)
+    const edit = tool(pen, `Edit band ${number}`, Icon.Pencil, left, 258, 29)
+    if (color || edit) { this._edit(band, index); this._anchor = color ? { middle: 13, top: 8, bottom: 20 } : { middle: -15.5, top: 258, bottom: 276 } }
+    if (tool(pen, `Remove band ${number}`, Icon.Minus, left + 31.0, 258, 29)) this._remove(mut sound, index)
+  }
+
+  /// Shows a band wherever it is in the row.
+  mut _pick(index: i64) {
+    this._chosen = index
+    if (index >= 0) this._across = max(min(this._across, this._wide * index as f64), this._wide * (index + 1) as f64 - this._room + SIDE * 2.0)
+  }
+
+  mut _remove(mut sound: Sound, index: i64) {
+    if (index >= sound.settings.setup().bands.length) return
+    sound.settings.removeBand(index)
+    this._chosen = -1
+    this._graph.held = -1
+    this._changed(mut sound)
+  }
+
+  mut _edit(band: Band, index: i64) {
+    this._menu = Menu.Edit
+    this._chosen = index
+    this._words = ["", fixed(band.frequency, 0), fixed(band.gain, 1), fixed(band.q, 2)]
+  }
+
+  /// Something at the height of the button on the canvas, so that the menu finds its place below or above it.
+  _beside(width: f64): string {
+    const at = this._anchor
+    const middle = this._start + this._wide * (this._chosen as f64 + 0.5) + at.middle
+    return `left: ${max(8.0, min(middle - width / 2.0, this._room - width - 8.0))}px; width: ${width}px; top: ${at.top}px; height: ${at.bottom - at.top}px`
+  }
+
+  mut _menuOfBand(mut sound: Sound) {
+    if (this._menu != Menu.Shapes && this._menu != Menu.Edit) return
+    if (this._chosen < 0 || this._chosen >= sound.settings.setup().bands.length) { this._menu = Menu.None; return }
+    this._veil()
+    let band = sound.settings.setup().bands[this._chosen]
+    let changed = false
+    if (this._menu == Menu.Shapes) block({ class: "anchor", css: this._beside(140) }) { block("menu") {
+      for (let i = 0; i < SHAPES.length; i++) if (button(SHAPES[i], { chosen: band.shape as i64 == i })) { band.shape = ALL_SHAPES[i]; this._menu = Menu.None; changed = true }
+    } } else block({ class: "anchor", css: this._beside(200) }) { block("menu form") {
+      const names = ["Frequency", "Gain", "Q"]
+      for (let i = 0; i < 3; i++) block("field") {
+        text(names[i])
+        if (input(mut this._words[i + 1], names[i], { autofocus: i == 0, disabled: i == 1 && !hasGain(band.shape) })) {
+          // Whatever is not a number yet waits until it is one.
+          const typed = parseFloat(this._words[i + 1])
+          if (typed != null && typed == typed) {
+            if (i == 0) band.frequency = max(20.0, min(typed, 20000.0))
+            if (i == 1) band.gain = max(-GAIN, min(typed, GAIN))
+            if (i == 2) band.q = max(WIDEST, min(typed, NARROWEST))
+            changed = true
+          }
+        }
+      }
+      block("colors") { for (let i = 0; i < 9; i++) if (button(`Color ${i + 1}`, { class: "color", background: COLORS[i], chosen: band.color == COLORS[i] })) { band.color = COLORS[i]; changed = true } }
+      if (shortcut("enter")) this._menu = Menu.None
+    } }
+    sound.settings.setups[Mode.Expert as i64].bands[this._chosen] = band
+    if (changed) this._changed(mut sound)
+  }
+}
+
+/// Leather all around, and the cloth inside of the line of gold.
+function frame(pen: Pen, made: Materials) {
+  const [across, down] = [pen.width, pen.height]
+  // The middle is behind the cloth.
+  for (let y = 0.0; y < down; y += LEATHER) for (let x = 0.0; x < across; x += LEATHER) {
+    if (x < 24.0 || y < 24.0 || x + LEATHER > across - 24.0 || y + LEATHER > down - 24.0) pen.image(made.leather, x, y, LEATHER, LEATHER)
+  }
+  pen.clip(25, 25, across - 50.0, down - 50.0, pen => {
+    for (let y = 25.0; y < down - 25.0; y += CLOTH_HIGH) for (let x = 25.0; x < across - 25.0; x += CLOTH_WIDE) pen.image(made.cloth, x, y, CLOTH_WIDE, CLOTH_HIGH)
+  })
+}
+
+extern function system(command: Ptr<u8>): i32
+function openSettings() { const command = "open x-apple.systempreferences:com.apple.Sound-Settings.extension &\0".bytes(); unsafe { system(__address(command[0])) } }
+
+/// The name of one of the ten bands, whose unit stands below it.
+function octave(index: i64): string { const at = OCTAVES[index]; return at < 1000.0 ? fixed(at, 0) : `${fixed(at / 1000.0, 0)}k` }
+
+/// Q from 0.1 to 20, as a place from 0 to 1.
+function narrowness(q: f64): f64 { return log(q / WIDEST) / log(NARROWEST / WIDEST) }
+
+/// A frequency with three digits, as people say it.
+function nice(x: f64): f64 { const step = x < 1000.0 ? 1.0 : 10.0; return round(x / step) * step }

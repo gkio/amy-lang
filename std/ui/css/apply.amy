@@ -161,6 +161,7 @@ export function put(css: Css, mut limits: Limit[], said: Said, mut own: Styled, 
       }
     }
     case Prop.Position: own.position = value.n;
+    case Prop.Flips: own.flips = value.n == word("flip-block");
     case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: own.inset[side(prop, Prop.Top, flips)] = sizeOf(css, limits, value, em);
     case Prop.ZIndex: { own.z = value.what == What.Word ? 0 : value.a as i64; own.layered = value.what != What.Word; }
     case Prop.Order: own.order = value.a as i64;
@@ -278,6 +279,7 @@ export function take(prop: Prop, flips: bool, mut own: Styled, from: Styled) {
   switch (prop) {
     case Prop.Display: own.display = from.display;
     case Prop.Position: own.position = from.position;
+    case Prop.Flips: own.flips = from.flips;
     case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: { const i = side(prop, Prop.Top, flips); own.inset[i] = from.inset[i]; }
     case Prop.ZIndex: { own.z = from.z; own.layered = from.layered; }
     case Prop.Order: own.order = from.order;

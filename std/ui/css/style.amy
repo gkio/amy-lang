@@ -89,6 +89,8 @@ export struct Styled {
   display: i64
   position: i64
   inset: Size[4]
+  /// Whether something `absolute` goes to the other side of its box, above or below, if there is more room to be seen.
+  flips: bool = false
   z: i64 = 0
   /// Whether it has a `z-index`.
   layered: bool = false

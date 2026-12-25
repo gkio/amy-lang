@@ -1,0 +1,34 @@
+//! An equalizer for everything that this Mac plays, in the menu bar: `amy build --app apps/equalizer/main.amy`.
+import { args, quit } from "process"
+import { now } from "clock"
+import { Group } from "tasks"
+import { animate, tray } from "ui"
+import { App } from "./app"
+import { newEngine } from "./engine"
+import { numberOf } from "./keeper"
+import { Materials } from "./materials"
+import { follow, newLinks, openSound, play } from "./sound"
+
+const links = newLinks(args().includes("--demo"))
+const engine = newEngine(48000)
+const at = numberOf(engine as Ptr<u8>)
+const group = new Group()
+group.thread(() => play(links, at))
+group.thread(() => follow(links))
+
+let sound = openSound(links, engine)
+const made = new Materials()
+let app = new App()
+let before = now()
+try tray("Amy Equalizer", open => {
+  const time = now()
+  const moves = sound.look(links, (time - before) as f64 / 1000000000.0)
+  before = time
+  if (open) { app.show(mut sound, made); if (moves) animate() }
+  else sound.watch("-")
+  sound.send(links)
+  // Three bands, and flat while it is off.
+  return { bars: sound.on ? [0.5, 0.95, 0.65] : [0.35, 0.35, 0.35] }
+}, { width: 784 })
+sound.close(links)
+quit(0)

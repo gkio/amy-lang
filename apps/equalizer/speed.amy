@@ -1,4 +1,4 @@
-//! How long the audio thread works on one buffer of 512 frames: `amy run examples/equalizer/speed.amy`. Plays nothing.
+//! How long the audio thread works on one buffer of 512 frames: `amy run apps/equalizer/speed.amy`. Plays nothing.
 import { now } from "clock"
 import { sin } from "math"
 import { Engine, freeEngine, newEngine, render, set } from "./engine"

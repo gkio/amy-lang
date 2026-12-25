@@ -72,7 +72,7 @@ export function css(text: string) {
       const box = takeBox(__size<Dresser>()) as Ptr<Dresser>;
       __write(box[0], {
         css: newCss(false), initial: plain(), made: new Map(), themed: new Map(),
-        flow: { nodes: null, looks: null, styles: null, texts: null, letters: null, limits: null, css: null },
+        flow: { nodes: null, slots: null, looks: null, styles: null, texts: null, letters: null, limits: null, css: null },
       });
       ui.engine.state = box as Ptr<u8>;
       ui.engine.code = __codeHere(work(null, null));
@@ -599,6 +599,7 @@ function wear(own: Dresser, mut ui: Ui, i: i64) {
 function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
   unsafe {
     own.flow.nodes = ui.trees[1].nodes._items;
+    own.flow.slots = ui.slots.items._items;
     own.flow.looks = own.looks._items;
     own.flow.styles = own.styles._items;
     own.flow.texts = __address(ui.texts);

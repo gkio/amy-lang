@@ -847,8 +847,9 @@ function placeIn(way: Way, size: f64, margin: f64[2]): f64 {
   return alignIn(low, high, whole, start) + margin[0];
 }
 
-/// Places something `absolute` in a box of this size. `corner` is where that is, seen from the parent of the node.
-export function placeAbsolute(mut flow: Flow, node: i64, area: f64[2], corner: f64[2], back: bool, scrolls: bool[2]) {
+/// Places something `absolute` in a box of this size. `corner` is where that is, seen from the parent of the node, and `seen` what
+/// of its height can be seen, for those that go to the other side.
+export function placeAbsolute(mut flow: Flow, node: i64, area: f64[2], corner: f64[2], back: bool, scrolls: bool[2], seen: f64[2]) {
   const f = frameOf(flow, node, area, true);
   const own = styleOf(flow.styles, flow.looks, node);
   const [aspect, size] = [own.aspect, own.size];
@@ -864,7 +865,7 @@ export function placeAbsolute(mut flow: Flow, node: i64, area: f64[2], corner: f
   let selfY = own.self[1];
   if ((selfY & 31) == AT_SELF_END) selfY = AT_END | (selfY & SAFE);
   const x: Way = { size: area[0], inset: [inset[0], inset[2]], margin: [margin[0], margin[2]], area: [mine.area[0] - corner[0], mine.area[2] - corner[0]], at: mine.align[0], self: selfX, back, scrolls: scrolls[0], inline: true };
-  const y: Way = { size: area[1], inset: [inset[1], inset[3]], margin: [margin[1], margin[3]], area: [mine.area[1] - corner[1], mine.area[3] - corner[1]], at: mine.align[1], self: selfY, back: false, scrolls: scrolls[1], inline: false };
+  let y: Way = { size: area[1], inset: [inset[1], inset[3]], margin: [margin[1], margin[3]], area: [mine.area[1] - corner[1], mine.area[3] - corner[1]], at: mine.align[1], self: selfY, back: false, scrolls: scrolls[1], inline: false };
   const low: f64[2] = [max(or(f.least[0], f.sum[0]), f.sum[0]), max(or(f.least[1], f.sum[1]), f.sum[1])];
   let known: f64[2] = [clamp(f.size[0], low[0], f.most[0]), clamp(f.size[1], low[1], f.most[1])];
   const stretch: f64[2] = [fitsIn(x), fitsIn(y)];
@@ -895,9 +896,43 @@ export function placeAbsolute(mut flow: Flow, node: i64, area: f64[2], corner: f
     const got = boxOf(flow, node, { known, parent: area, room, joins: [false, false] });
     for (let i = 0; i < 2; i++) known[i] = clamp(or(known[i], got.size[i]), low[i], f.most[i]);
   }
+  if (own.flips && has(inset[1]) != has(inset[3])) {
+    const other: Way = { size: y.size, inset: [y.inset[1], y.inset[0]], margin: [y.margin[1], y.margin[0]], area: y.area, at: y.at, self: y.self, back: false, scrolls: y.scrolls, inline: false };
+    const [here, there] = [roomOf(y, known[1], seen), roomOf(other, known[1], seen)];
+    if (here < known[1] && there > here) y = other;
+    // What still does not fit scrolls, if it can.
+    known[1] = max(min(known[1], max(here, there)), low[1]);
+  }
   boxOf(flow, node, { known, loose, parent: area, room, place: true, joins: [false, false] });
   putAt(flow, node, placeIn(x, known[0], marginsOf(x, known[0])) + corner[0], placeIn(y, known[1], marginsOf(y, known[1])) + corner[1], known);
 }
+
+/// How high something can get there without leaving what can be seen.
+function roomOf(way: Way, size: f64, seen: f64[2]): f64 {
+  const at = placeIn(way, size, marginsOf(way, size));
+  return has(way.inset[0]) ? seen[1] - at : at + size - seen[0];
+}
+
+/// What can be seen of a box and of all that is around it: from where to where, counted from its upper edge, with some room to the edges.
+function seenAround(flow: Flow, inner: i64, height: f64): f64[2] {
+  let [box, y, low, high] = [inner, 0.0, TIGHT, WIDE];
+  while (box >= 0) {
+    const own = styleOf(flow.styles, flow.looks, box);
+    const hidden = box == 0 || hides(own.overflow[1]);
+    if (hidden) {
+      unsafe { if (nodeOf(flow, box).scroll) y -= flow.slots[nodeOf(flow, box).slot].scroll; }
+      const size = box == 0 ? height : flow.work[box].size[1];
+      low = max(low, own.border[1] + AWAY - y);
+      high = min(high, size - own.border[3] - AWAY - y);
+    }
+    if (box == 0) break;
+    y += flow.work[box].at[1];
+    box = flow.work[box].up;
+  }
+  return [low, high];
+}
+/// So far from the edge something stays that goes to the other side.
+const AWAY = 6.0;
 
 // ---- the whole window ----
 
@@ -927,7 +962,9 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
       corner = [cage[0], cage[1]];
       area = [cage[2] - cage[0], cage[3] - cage[1]];
     } else corner = [corner[0] + line[0], corner[1] + line[1]];
-    placeAbsolute(flow, i, area, corner, outer.back, [hides(outer.overflow[0]), hides(outer.overflow[1])]);
+    let seen: f64[2] = [TIGHT, WIDE];
+    if (own.flips) { seen = seenAround(flow, box, or(height, got.size[1])); seen = [seen[0] - line[1], seen[1] - line[1]]; }
+    placeAbsolute(flow, i, area, corner, outer.back, [hides(outer.overflow[0]), hides(outer.overflow[1])], seen);
   }
   // What was told to nodes before is gone, since the body made new ones.
   for (let i = 0; i < count; i++) unsafe {

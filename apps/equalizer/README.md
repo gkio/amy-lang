@@ -5,7 +5,7 @@ something, and three ways to change the sound. Basic has three sliders, Advanced
 to 32 bands are pulled around. It needs macOS 14.2.
 
 ```sh
-amy build examples/equalizer/main.amy -o equalizer
+amy build apps/equalizer/main.amy -o equalizer
 ./equalizer --demo       # made-up programs and a made-up sound that nobody hears
 ./equalizer              # the real ones
 ```
@@ -54,7 +54,7 @@ From an M1 Max that was busy with other work, so the times are rather too high. 
 | 31 bands | 88 ns | 0.42 % |
 | 10 bands, 8 programs | 40 ns | 0.19 % |
 
-`amy run examples/equalizer/speed.amy` measures this again. Everything is 128 frames late, which is 2.7 ms, plus what the
+`amy run apps/equalizer/speed.amy` measures this again. Everything is 128 frames late, which is 2.7 ms, plus what the
 device needs. Each shape differs from its formula by less than 0.01 dB, and without any change the sound stays the same to the last bit.
 
 One picture of the window with moving sound takes 0.98 million instructions. It was 1.53 million as long as the

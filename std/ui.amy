@@ -177,7 +177,8 @@ export function block<E>(look: Look | null = null, body: () => void throws E = (
 export function fold<E>(open: bool, look: Look | null = null, body: () => void throws E = () => {}, place: string = __caller): void throws E {
   const share = onItsWay(open ? 1.0 : 0.0, 18.0, place);
   if (share <= 0.0) return;
-  begin(Shape.Column, { css: "display: block; flex: none; overflow: hidden" }, place);
+  // Once it is open, a menu in it can be larger than it.
+  begin(Shape.Column, { css: share < 1.0 ? "display: flex; flex-direction: column; flex: none; overflow: hidden" : "display: flex; flex-direction: column; flex: none" }, place);
   unsafe { mut ui = current("fold")[0]; ui.trees[0].nodes[top(ui).node].opened = min(share, 1.0); }
   begin(Shape.Column, look, place);
   try body();

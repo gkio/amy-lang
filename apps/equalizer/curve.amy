@@ -69,7 +69,7 @@ export struct Graph {
       pen.text(words, pen.width - 14.0 - pen.widthOf(words, { size: 9 }), y - 6.0, { size: 9, color: 0xa79c8a })
       pen.text(`${20 - 29 * i}`, 13, y - 6.0, { size: 9, color: 0x7d7466 })
     }
-    const names = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"]
+    const names = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
     for (let i = 0; i < 10; i++) {
       const x = LEFT + wide * placeOf(31.25 * (1 << i) as f64)
       pen.box(x - 0.25, TOP, 0.5, BOTTOM - TOP, { color: 0x37322a })
