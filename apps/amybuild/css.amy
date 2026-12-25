@@ -16,20 +16,24 @@ struct Reader {
   suffix: string
   edits: Edit[] = []
   locals: Local[] = []
+  /// Where each name is in `locals`.
+  places: Map<string, i64>
   /// Names of keyframes, and the words that may mean one.
-  frames: string[] = []
+  frames: Map<string, bool>
   words: Edit[] = []
-  /// The classes of the rule around, which `composes` adds to.
-  current: string[] = []
+  /// The classes of the rule around, which `composes` adds to, by their places.
+  current: i64[] = []
 
-  mut local(name: string) {
-    if (!this.locals.some(one => one.name == name)) this.locals.push({ name: name.clone(), parts: [{ name: `${name}${this.suffix}` }] })
+  mut local(name: string): i64 {
+    const place = this.places.getOrInsert(name, this.locals.length)
+    if (place == this.locals.length) this.locals.push({ name: name.clone(), parts: [{ name: `${name}${this.suffix}` }] })
+    return place
   }
 }
 
 /// `suffix` goes behind each name.
 export function scopeStyle(text: string, suffix: string): Scoped {
-  let reader: Reader = { suffix: suffix.clone() }
+  let reader: Reader = { suffix: suffix.clone(), places: new Map(), frames: new Map() }
   const blocks: Block[] = []
   let from = 0
   let at = 0
@@ -61,7 +65,7 @@ export function scopeStyle(text: string, suffix: string): Scoped {
     at++
   }
   for (const one of reader.words) {
-    if (reader.frames.includes(one.text)) reader.edits.push({ start: one.start, end: one.end, text: `${one.text}${suffix}` })
+    if (reader.frames.has(one.text)) reader.edits.push({ start: one.start, end: one.end, text: `${one.text}${suffix}` })
   }
   reader.edits.sort((a, b) => a.start != b.start ? a.start - b.start : a.end - b.end)
   let out = ""
@@ -119,9 +123,8 @@ function selector(text: string, start: i64, end: i64, mut reader: Reader) {
     if ((byte == "." || byte == "#") && at + 1 < end && isName(text[at + 1])) {
       const stop = nameEnd(text, at + 1)
       if (!global) {
-        const name = text.slice(at + 1, stop)
-        reader.local(name)
-        if (byte == ".") reader.current.push(name.clone())
+        const place = reader.local(text.slice(at + 1, stop))
+        if (byte == ".") reader.current.push(place)
         reader.edits.push({ start: stop, end: stop, text: reader.suffix.clone() })
       }
       at = stop
@@ -142,7 +145,7 @@ function frames(text: string, start: i64, end: i64, mut reader: Reader) {
   }
   if (stop == start) return
   const name = text.slice(start, stop)
-  reader.frames.push(name.clone())
+  reader.frames.set(name.clone(), true)
   reader.local(name)
   reader.edits.push({ start: stop, end: stop, text: reader.suffix.clone() })
 }
@@ -164,12 +167,14 @@ function declaration(text: string, start: i64, end: i64, after: i64, mut reader:
       const one = words[i].trim()
       // One of this file brings what it composes itself.
       const parts: Part[] = []
-      const own = from == "" ? reader.locals.findIndex(known => known.name == one) : null
+      const own = from == "" ? reader.places.get(one) : null
       if (own != null) for (const known of reader.locals[own].parts) parts.push({ name: known.name.clone(), from: known.from.clone() })
       else parts.push({ name: from == "" ? `${one}${reader.suffix}` : one.clone(), from: from == "global" ? "" : from.clone() })
-      for (mut local of reader.locals) {
-        if (!reader.current.includes(local.name) || local.name == one) continue
-        for (const part of parts) local.parts.push({ name: part.name.clone(), from: part.from.clone() })
+      for (let k = 0; k < reader.current.length; k++) {
+        const place = reader.current[k]
+        // Once each, also in `.a.a`.
+        if (reader.locals[place].name == one || reader.current.indexOf(place) != k) continue
+        for (const part of parts) reader.locals[place].parts.push({ name: part.name.clone(), from: part.from.clone() })
       }
     }
     reader.edits.push({ start, end: after, text: "" })

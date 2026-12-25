@@ -193,6 +193,7 @@ test("a CSS module renames its own names, and nothing that only looks like one",
 @keyframes spin_1 { 12.5% { width: .5em } }
 @media (min-width: 10.5px) { .m_1 { &:hover .n_1 { content: ".no" } } } /* .no */ [data-x=".no"] .p\\:q_1 { }`)
   t.is(made.locals[0].parts.map(part => `${part.name}<${part.from}`).join(" "), "a_1< base<./b.css d_1<")
+  t.is(scopeStyle(".a.a { composes: b }", "_1").locals[0].parts.map(part => part.name).join(" "), "a_1 b_1")
   t.is(scopeStyle("@keyframes a { } .b { animation: global(a) 1s, local(a) 2s }", "_1").text, "@keyframes a_1 { } .b_1 { animation: a 1s, a_1 2s }")
 })
 

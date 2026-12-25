@@ -94,6 +94,13 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** JavaScript 3.6 % smaller to 2.0 % larger than Vite's, CSS 4 % smaller. Time and memory of the builds stay the same, and so do the files of the generated projects.
 - **Still open:** with gzip up to 5 % larger than Vite's.
 
+### AmyBuild finds the names of a CSS module by a map
+
+- **Why:** for each class in a sheet, `Reader.local` compared all names before it, `composes` went through all classes again, and each word of an `animation` through all `@keyframes`.
+- **Decision:** a map from the name to its place in the list, which keeps the order. `composes` goes from the classes of its rule straight to their places.
+- **Cost:** two maps for each sheet. 2,000 sheets with two classes each take 3 % more instructions and no more time.
+- **Numbers:** M instructions of a whole build with one sheet, before and after: 5,000 classes 1,374 → 179, 20,000: 17,698 → 652, 80,000: 326,387 → 2,591 (22.5 → 0.2 s of processor time). With `composes` in each of 20,000: 124,453 → 798. The files are the same.
+
 ### Sass is compiled without a tree of the result ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** compilers for Sass run a sheet into a tree of CSS and print that, since `@media` and nested rules move out of the rule around them. That is one object for each rule and property.
