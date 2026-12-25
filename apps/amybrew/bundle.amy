@@ -1,0 +1,633 @@
+//! `bundle`: installs what a Brewfile lists, says what is missing, and writes such a list.
+import { readFile, writeFile, writeOutput } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { packagesFor } from "./refresh"
+import { parseJson, Json, Type } from "./json"
+import { Answer, refusal } from "./answer"
+import { Words, placesFrom, unknownFlag } from "./words"
+import { Entry, KINDS, readBrewfile } from "./brewfile"
+import { Installed, needsOfCask, survey } from "./installed"
+import { caskVersion, foldersIn, receipt, tapOf } from "./cellar"
+import { conflictNames, formulaOf, nameOfFormula } from "./formula"
+import { thereOf } from "./plan"
+import { install } from "./install"
+import { outdatedFormulae } from "./upgrade"
+import { Old, outdatedCasks } from "./aging"
+import { How, installCasks, uninstallCasks } from "./cask"
+import { uninstall } from "./uninstall"
+import { cleanup } from "./cleanup"
+import { linkAll, markAsked, pin, unlinkAll } from "./keeping"
+import { placesOfInstalled } from "./papers"
+import { services } from "./services"
+import { Target, tokenOf } from "./relations"
+import { counted } from "./look"
+import { taps } from "./taps"
+import { confirm } from "./view"
+import { Hush, currentFolder, environment, isFolder, isLink, entryAt, Kind, run } from "./unix"
+
+/// What the user wants. `kinds` are those that were named, and `not` those that were ruled out.
+struct Want {
+  command: string
+  path: string
+  force: bool = false
+  details: bool = false
+  upgrades: bool = true
+  zaps: bool = false
+  cleans: bool = false
+  describes: bool = true
+  restarts: bool = true
+  first: bool = false
+  all: bool = false
+  kinds: string[] = []
+  not: string[] = []
+
+  /// Whether a kind is meant. Without any word about it, all are, or only `usual`.
+  has(kind: string, usual: string = ""): bool {
+    if (this.not.some(other => other == kind)) return false
+    return this.all || (this.kinds.length > 0 ? this.kinds.some(other => other == kind) : usual == "" || usual == kind)
+  }
+}
+
+export function bundleFor(settings: Settings, words: Words): Answer throws {
+  const names = words.names.filter((name, i) => i > 0)
+  const want = try wantOf(settings, words, words.names.length == 0 ? "install" : words.names[0])
+  if (want.command == "add" || want.command == "remove") {
+    if (names.length == 0) throw new Error("This subcommand requires at least 1 name.", "USAGE")
+  } else if (names.length > 0) throw new Error(`\`bundle ${want.command}\` does not take named arguments.`, "USAGE")
+  let first: Answer = {}
+  if (want.first && want.command != "install") {
+    first = try fill(settings, try packagesFor(settings, settings.updateAfter), try entriesOf(want), want)
+    if (first.status != 0) return first
+  }
+  let answer: Answer = {}
+  switch (want.command) {
+    case "install": answer = try fill(settings, try packagesFor(settings, settings.updateAfter), try entriesOf(want), want)
+    case "check": answer = try check(settings, try packagesFor(settings), try entriesOf(want), want)
+    case "list": answer.out = (try entriesOf(want)).map(entry => want.has(entry.kind, "brew") ? `${entry.name}\n` : "").join("")
+    case "dump": answer = try dump(settings, try packagesFor(settings), want)
+    case "cleanup": answer = try tidy(settings, try packagesFor(settings), try entriesOf(want), want)
+    case "add": answer = try addTo(settings, names, want)
+    case "remove": answer = try removeFrom(settings, names, want)
+    default: throw refusal(`AmyBrew has no \`bundle ${want.command}\`. All about this command: amybrew help bundle`)
+  }
+  return { out: `${first.out}${answer.out}`, errors: `${first.errors}${answer.errors}`, status: answer.status }
+}
+
+// ---- What the user has written ----
+
+const FLAGS = ["install --upgrade --no-upgrade --force-cleanup --zap", "check --no-upgrade --install", "cleanup --all --zap --install", "dump --no-describe --no-restart --install", "list --all --install", "add --no-describe --install", "remove --install"]
+
+/// What a flag such as `--casks` means, or "".
+function kindOf(flag: string): string {
+  if (["--formula", "--formulae", "--brews"].some(other => other == flag)) return "brew"
+  for (const kind of KINDS) if (flag == `--${kind}` || flag == `--${kind}s`) return kind.clone()
+  return ""
+}
+
+function wantOf(settings: Settings, words: Words, given: string): Want throws {
+  const isOn = (name: string) => { const value = environment(`HOMEBREW_BUNDLE_${name}`) ?? ""; return value != "" && value != "0" && value != "false" }
+  const want: Want = { command: given == "upgrade" ? "install" : given.clone(), path: "", upgrades: !isOn("NO_UPGRADE") || given == "upgrade", describes: !isOn("NO_DESCRIBE") }
+  if (want.command == "dump" || want.command == "cleanup") for (const kind of ["brew", "cask", "tap"]) {
+    if (isOn(`${want.command == "dump" ? "DUMP" : "CLEANUP"}_NO_${kind == "brew" ? "BREW" : kind == "cask" ? "CASK" : "TAP"}`)) want.not.push(kind)
+  }
+  const own = (FLAGS.find(line => line.startsWith(`${want.command} `)) ?? "").split(" ")
+  let file = ""
+  let everywhere = false
+  for (const flag of words.flags) {
+    const kind = kindOf(flag)
+    const other = flag.startsWith("--no-") ? kindOf(`--${flag.slice(5, flag.length)}`) : ""
+    const choosy = want.command != "install" && want.command != "check"
+    if (flag.startsWith("--file=")) file = flag.slice(7, flag.length)
+    else if (flag == "--global" || flag == "-g") everywhere = true
+    else if (flag == "--verbose" || flag == "-v") want.details = true
+    else if ((flag == "--force" || flag == "-f") && ["install", "cleanup", "dump"].some(name => name == want.command)) want.force = true
+    else if (kind != "" && choosy) want.kinds.push(kind)
+    else if (other != "" && (want.command == "dump" || want.command == "cleanup")) want.not.push(other)
+    else if (!own.some(name => name == flag)) throw unknownFlag(`bundle ${want.command}`, flag)
+    else switch (flag) {
+      case "--upgrade": want.upgrades = true
+      case "--no-upgrade": want.upgrades = false
+      case "--zap": want.zaps = true
+      case "--force-cleanup": want.cleans = true
+      case "--install": want.first = true
+      case "--all": want.all = true
+      case "--no-describe": want.describes = false
+      case "--no-restart": want.restarts = false
+      default: { }
+    }
+  }
+  if (file != "" && everywhere) throw new Error("--file and --global are mutually exclusive.", "USAGE")
+  if (want.zaps && want.command == "install" && !want.cleans) throw new Error("`--zap` cannot be passed without `--force-cleanup`.", "USAGE")
+  want.path = try pathOf(settings, file, everywhere, want.command == "dump")
+  return want
+}
+
+/// Which Brewfile is meant.
+function pathOf(settings: Settings, file: string, everywhere: bool, writes: bool): string throws {
+  const own = environment("HOMEBREW_BUNDLE_FILE") ?? ""
+  let path = file != "" ? file : own != "" ? own : "Brewfile"
+  if (file == "-") return writes ? "-" : "/dev/stdin"
+  if (everywhere) {
+    const home = `${environment("HOME") ?? ""}/.Brewfile`
+    path = environment("HOMEBREW_BUNDLE_FILE_GLOBAL") ?? ""
+    if (path == "" && own != "") throw new Error("'HOMEBREW_BUNDLE_FILE' cannot be specified with '--global'", "USAGE")
+    if (path == "") path = isFolder(settings.config) && (isThere(`${settings.config}/Brewfile`) || !isThere(home)) ? `${settings.config}/Brewfile` : home
+  }
+  if (path.startsWith("~/")) return `${environment("HOME") ?? ""}${path.slice(1, path.length)}`
+  return path.startsWith("/") ? path : `${currentFolder()}/${path}`
+}
+
+function isThere(path: string): bool { return entryAt(path).kind != Kind.None }
+
+function entriesOf(want: Want): Entry[] throws {
+  if (want.path != "/dev/stdin" && !isThere(want.path)) throw new Error(`No Brewfile found at ${want.path}`, "MISSING")
+  return try readBrewfile(try readFile(want.path))
+}
+
+// ---- What is there ----
+
+/// What is installed, and what of it is old and may be upgraded.
+struct Here { formulae: string[], old: string[], casks: string[], oldCasks: string[], greedyCasks: string[] }
+
+function lookAround(settings: Settings, packages: Packages): Here throws {
+  let foreign: string[] = []
+  const names = (list: Old[]) => list.map(old => old.pinned ? "" : old.name.clone()).filter(name => name != "")
+  return {
+    formulae: foldersIn(settings.cellar).filter(name => foldersIn(`${settings.cellar}/${name}`).length > 0),
+    old: names(try outdatedFormulae(settings, packages, mut foreign)),
+    casks: foldersIn(settings.caskroom).filter(token => caskVersion(settings, token) != ""),
+    oldCasks: names(try outdatedCasks(settings, packages, false)),
+    greedyCasks: names(try outdatedCasks(settings, packages, true)),
+  }
+}
+
+function has(list: string[], name: string): bool { return list.some(other => other == name) }
+
+/// The part behind the last `/`.
+function last(name: string): string { const words = name.split("/"); return words[words.length - 1].clone() }
+
+/// What a line stands for today: `gfortran` is `gcc`.
+function meant(packages: Packages, entry: Entry): string {
+  const name = last(entry.name)
+  if (entry.kind == "cask") { const token = tokenOf(packages, name); return token == "" ? name : token }
+  try { return isForeign(entry) ? name : nameOfFormula(packages, name) } catch (e) { return name }
+}
+
+/// Whether a line names a package of another tap.
+function isForeign(entry: Entry): bool { return entry.full.split("/").length == 3 && !entry.name.startsWith("homebrew/core/") && !entry.full.startsWith("homebrew/cask/") }
+
+enum State { Missing, Old, Ready }
+
+function stateOf(here: Here, entry: Entry, name: string, upgrades: bool): State {
+  const isCask = entry.kind == "cask"
+  if (!has(isCask ? here.casks : here.formulae, name)) return State.Missing
+  if (!upgrades || entry.at("pin") == "true") return State.Ready
+  return has(isCask ? entry.at("greedy") == "true" ? here.greedyCasks : here.oldCasks : here.old, name) ? State.Old : State.Ready
+}
+
+function isTrue(value: string): bool { return value != "" && value != "false" && value != "nil" }
+
+/// Whether a formula should be linked. Those that macOS has itself are not, unless the line says so.
+function wantsLink(packages: Packages, entry: Entry, name: string): bool {
+  const link = entry.at("link")
+  if (link != "" && link != "nil") return link != "false"
+  try { return !packages.hasFormula(name) || !(formulaOf(packages, name).entry.has("keg_only_args")) } catch (e) { return true }
+}
+
+/// The services that run or wait for their time.
+function startedOnes(settings: Settings, packages: Packages): string[] throws {
+  const all = try parseJson((try services(settings, packages, "list", [], { json: true })).out)
+  return all.items.map(one => one.textAt("status") == "stopped" || one.textAt("status") == "none" ? "" : one.textAt("name")).filter(name => name != "")
+}
+
+/// Taps that everybody has: what they offered is in the list of packages.
+const OWN = ["homebrew/core", "homebrew/cask", "homebrew/bundle", "homebrew/services", "homebrew/cask-fonts", "homebrew/cask-versions", "homebrew/cask-drivers"]
+
+function hasTap(settings: Settings, name: string): bool { return OWN.some(other => other == name) || taps(settings).some(tap => tap.name == name) }
+
+/// Lines that HOMEBREW_BUNDLE_BREW_SKIP and others say to leave out.
+function isSkipped(entry: Entry): bool {
+  const words = (environment(`HOMEBREW_BUNDLE_${entry.kind == "brew" ? "BREW" : entry.kind == "cask" ? "CASK" : entry.kind == "tap" ? "TAP" : entry.kind == "mas" ? "MAS" : "NONE"}_SKIP`) ?? "").split(" ")
+  return has(words, entry.name) || entry.at("id") != "" && has(words, entry.at("id"))
+}
+
+// ---- check ----
+
+function check(settings: Settings, packages: Packages, entries: Entry[], want: Want): Answer throws {
+  const here = try lookAround(settings, packages)
+  let answer: Answer = {}
+  const lacks: string[] = []
+  const end = want.upgrades ? "needs to be installed or updated." : "needs to be installed."
+  for (const entry of entries) if (entry.kind == "tap" && !isSkipped(entry) && !hasTap(settings, entry.name)) lacks.push(`Tap ${entry.name} needs to be tapped.`)
+  for (const entry of entries) {
+    if (entry.kind == "cask" && !isSkipped(entry) && stateOf(here, entry, meant(packages, entry), want.upgrades) != State.Ready) lacks.push(`Cask ${lowered(entry)} ${end}`)
+  }
+  for (const entry of entries) if (!CORE.some(kind => kind == entry.kind)) lacks.push(`${entry.kind} ${entry.name} is nothing that AmyBrew can look for.`)
+  let runs = false
+  for (const entry of entries) {
+    if (entry.kind != "brew" || isSkipped(entry)) continue
+    const name = meant(packages, entry)
+    if (isTrue(entry.at("start_service")) || isTrue(entry.at("restart_service"))) runs = true
+    if (stateOf(here, entry, name, want.upgrades) != State.Ready) lacks.push(`Formula ${entry.name} ${end}`)
+    else if ((want.upgrades || entry.at("link") != "") && (thereOf(settings, name).linked != "") != wantsLink(packages, entry, name)) lacks.push(`Formula ${entry.name} needs to be ${wantsLink(packages, entry, name) ? "linked" : "unlinked"}.`)
+  }
+  if (runs) {
+    const started = try startedOnes(settings, packages)
+    for (const entry of entries) {
+      if (entry.kind == "brew" && !isSkipped(entry) && (isTrue(entry.at("start_service")) || isTrue(entry.at("restart_service"))) && !has(started, meant(packages, entry))) lacks.push(`Service ${entry.name} needs to be started.`)
+    }
+  }
+  if (lacks.length == 0) { answer.out = "The Brewfile's dependencies are satisfied.\n"; return answer }
+  const details = want.details || settings.terminal
+  answer.errors = `Some Brewfile dependencies are not met.\n${details ? lacks.map(lack => `→ ${lack}\n`).join("") : "Rerun this check with `--verbose` for details.\n"}Run \`${settings.terminal ? "amybrew" : "brew"} bundle install\` to install missing dependencies.\n`
+  answer.status = 1
+  return answer
+}
+
+const CORE = ["tap", "brew", "cask"]
+
+function lowered(entry: Entry): string { return entry.full.split("/").length == 3 ? `${entry.full.split("/")[0]}/${entry.full.split("/")[1]}/${entry.name}` : entry.name }
+
+// ---- install ----
+
+/// What is told while it goes on, as an installation can take long.
+function tell(settings: Settings, text: string, mut answer: Answer) { if (settings.terminal) try { writeOutput(text) } catch (e) { } else answer.out += text }
+
+/// What a command inside has said. Without --verbose only if it did not work.
+function keep(settings: Settings, want: Want, part: Answer, mut answer: Answer): bool {
+  if (settings.terminal || want.details || part.status != 0) { answer.out += part.out; answer.errors += part.errors }
+  return part.status == 0
+}
+
+struct Line { name: string, at: i64, state: State, verb: string }
+
+function fill(settings: Settings, packages: Packages, entries: Entry[], want: Want): Answer throws {
+  let answer: Answer = {}
+  let failed = 0
+  let done = 0
+  const simple: Line[] = []
+  const special: Line[] = []
+  const here = try lookAround(settings, packages)
+  const names = entries.map(entry => entry.kind == "brew" ? meant(packages, entry) : "")
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    if (isSkipped(entry)) { answer.errors += `Warning: Skipping ${entry.name}\n`; continue }
+    if (entry.kind == "tap") {
+      if (hasTap(settings, entry.name)) { tell(settings, `Using ${entry.name}\n`, mut answer); done += 1; continue }
+      answer.errors += `Tapping ${entry.name} failed. AmyBrew only knows the packages of Homebrew itself.\n`
+      failed += 1
+      continue
+    }
+    if (entry.kind != "brew" && entry.kind != "cask") {
+      answer.errors += `Installing ${entry.name} failed. AmyBrew cannot install anything from ${entry.kind}.\n`
+      failed += 1
+      continue
+    }
+    const name = meant(packages, entry)
+    const state = stateOf(here, entry, name, want.upgrades)
+    const pins = entry.at("pin") == "true" && !isLink(`${settings.prefix}/var/homebrew/${entry.kind == "cask" ? "pinned_casks" : "pinned"}/${name}`)
+    const verb = state == State.Missing ? "Installing" : state == State.Old ? "Upgrading" : pins ? "Pinning" : "Using"
+    const isSimple = !entry.options.some(option => option.key != "trusted") && !isForeign(entry) && !(entry.kind == "brew" && clashes(packages, name, here.formulae, names))
+    if (isSimple) simple.push({ name, at: i, state, verb })
+    else special.push({ name, at: i, state, verb })
+  }
+  for (const line of simple) tell(settings, `${line.verb} ${entries[line.at].name}\n`, mut answer)
+  const formulae = simple.map(line => entries[line.at].kind == "brew" && line.state != State.Ready ? line.name : "").filter(name => name != "")
+  const casks = simple.map(line => entries[line.at].kind == "cask" && line.state != State.Ready ? line.name : "").filter(name => name != "")
+  if (formulae.length > 0) installAll(settings, packages, formulae, false, want, [], mut answer)
+  if (casks.length > 0) installAll(settings, packages, casks, true, want, [], mut answer)
+  const now = try lookAround(settings, packages)
+  for (const line of simple) {
+    const entry = entries[line.at]
+    if (stateOf(now, entry, line.name, want.upgrades) == State.Ready && settle(settings, packages, entry, line, want, mut answer)) done += 1
+    else { answer.errors += `${line.verb} ${entry.name} failed.\n`; failed += 1 }
+  }
+  for (const line of special) {
+    const entry = entries[line.at]
+    tell(settings, `${line.verb} ${entry.name}\n`, mut answer)
+    if (line.state != State.Ready) {
+      if (entry.kind == "brew") makeRoom(settings, packages, entry, line.name, want, mut answer)
+      if (isForeign(entry)) answer.errors += `${entry.name} is from another tap, which AmyBrew cannot install.\n`
+      else if (entry.kind == "brew" && entry.listAt("args").length > 0) answer.errors += `${entry.name}: AmyBrew installs what Homebrew has built, and cannot build it with ${entry.listAt("args").join(", ")}.\n`
+      else installAll(settings, packages, [line.name], entry.kind == "cask", want, flagsFor(entry), mut answer)
+    }
+    if (stateOf(try lookAround(settings, packages), entry, line.name, want.upgrades) == State.Ready && settle(settings, packages, entry, line, want, mut answer)) done += 1
+    else { answer.errors += `${line.verb} ${entry.name} failed.\n`; failed += 1 }
+  }
+  // Whoever writes it down wants it, also if it once came for something else.
+  const wished = (try survey(settings, packages)).map(one => !one.asked && has(names, one.name) ? one.name : "").filter(name => name != "")
+  if (wished.length > 0) try markAsked(settings, wished.map(name => ({ name, isCask: false }) as Target), true)
+  if (failed > 0) {
+    answer.errors += `${failed} Brewfile ${failed == 1 ? "dependency" : "dependencies"} failed to install.\n`
+    answer.status = 1
+    return answer
+  }
+  answer.out += `\`${settings.terminal ? "amybrew" : "brew"} bundle\` complete. ${done} Brewfile ${done == 1 ? "dependency" : "dependencies"} now installed.\n`
+  if (!want.cleans) return answer
+  const more = try tidy(settings, packages, entries, { command: "cleanup", path: want.path, force: true, zaps: want.zaps })
+  return { out: `${answer.out}${more.out}`, errors: `${answer.errors}${more.errors}`, status: more.status }
+}
+
+/// Whether a formula and one that is installed or wanted cannot be linked together.
+function clashes(packages: Packages, name: string, here: string[], wanted: string[]): bool {
+  try { return conflictNames(formulaOf(packages, name).entry).some(other => has(here, other) || has(wanted, other)) } catch (e) { return false }
+}
+
+/// Unlinks what cannot be there together with a formula, as brew does here, and only here.
+function makeRoom(settings: Settings, packages: Packages, entry: Entry, name: string, want: Want, mut answer: Answer) {
+  let others = entry.listAt("conflicts_with")
+  try { for (const other of conflictNames(formulaOf(packages, name).entry)) others.push(other.clone()) } catch (e) { }
+  for (const other of others) {
+    if (thereOf(settings, other).versions.length == 0) continue
+    try {
+      keep(settings, want, unlinkAll(settings, [other], false), mut answer)
+      if (isTrue(entry.at("restart_service")) && has(startedOnes(settings, packages), other)) keep(settings, want, services(settings, packages, "stop", [other], {}), mut answer)
+    } catch (e) { answer.errors += `Error: ${e.message}\n` }
+  }
+}
+
+/// `args: { appdir: "~/Apps" }` as flags.
+function flagsFor(entry: Entry): string[] {
+  const flags: string[] = []
+  for (const option of entry.options) {
+    if (!option.key.startsWith("args.")) continue
+    const name = option.key.slice(5, option.key.length).replaceAll("_", "-")
+    const value = option.values.join(",")
+    if (value == "true") flags.push(`--${name}`)
+    else if (isTrue(value)) flags.push(`--${name}=${value.startsWith("~/") ? `${environment("HOME") ?? ""}${value.slice(1, value.length)}` : value}`)
+  }
+  return flags
+}
+
+/// Installs or upgrades these. If all together do not work, those that do are still installed.
+function installAll(settings: Settings, packages: Packages, names: string[], isCask: bool, want: Want, flags: string[], mut answer: Answer) {
+  let part: Answer = {}
+  let wrong = ""
+  let said = ""
+  try {
+    const hush = settings.terminal || want.details ? null : Hush.start()
+    try {
+      let how: How = { adopts: !want.force }
+      const rest = placesFrom({ command: "install", flags: flags.map(flag => flag), names: [] }, mut how)
+      if (rest.flags.length > 0) throw refusal(`AmyBrew has no flag ${rest.flags[0]} for casks`)
+      if (want.force) how.force = true
+      part = isCask ? installCasks(settings, packages, names, how) : install(settings, packages, names, { asks: false })
+    } catch (e) { wrong = e.message }
+    if (hush != null) said = hush.heard()
+  } catch (e) { wrong = e.message }
+  if (wrong != "" && names.length > 1) { for (const name of names) installAll(settings, packages, [name], isCask, want, flags, mut answer); return }
+  if (wrong != "" || part.status != 0) answer.out += said
+  keep(settings, want, part, mut answer)
+  if (wrong != "") answer.errors += `Error: ${wrong}\n`
+}
+
+/// Everything about a package that is there: its service, its links, its pin, and what the line says to run after it.
+function settle(settings: Settings, packages: Packages, entry: Entry, line: Line, want: Want, mut answer: Answer): bool {
+  const name = line.name
+  const isNew = line.state != State.Ready
+  let fine = true
+  try {
+    if (entry.kind == "brew") {
+      const again = entry.at("restart_service")
+      const starts = entry.at("start_service") == "" ? again : entry.at("start_service")
+      if (isTrue(again) && (again == "always" || isNew)) fine = keep(settings, want, services(settings, packages, "restart", [name], {}), mut answer) && fine
+      else if (isTrue(starts) && !has(startedOnes(settings, packages), name)) fine = keep(settings, want, services(settings, packages, "start", [name], {}), mut answer) && fine
+      const linked = thereOf(settings, name).linked != ""
+      const wanted = wantsLink(packages, entry, name)
+      if (wanted && !linked) fine = keep(settings, want, linkAll(settings, packages, [name], { force: true, overwrite: entry.at("link") == "overwrite" }), mut answer) && fine
+      if (!wanted && linked) fine = keep(settings, want, unlinkAll(settings, [name], false), mut answer) && fine
+    }
+    if (line.verb == "Pinning" || entry.at("pin") == "true" && isNew) fine = keep(settings, want, pin(settings, [{ name, isCask: entry.kind == "cask" }]), mut answer) && fine
+    const after = entry.at("postinstall")
+    if (after != "" && isNew) fine = run(["/bin/sh", "-c", after]) == 0 && fine
+    const file = entry.at("version_file")
+    if (file != "" && entry.kind == "brew") writeFile(file, `${thereOf(settings, name).used.split("_")[0]}\n`)
+  } catch (e) {
+    answer.errors += `Error: ${e.message}\n`
+    return false
+  }
+  return fine
+}
+
+// ---- dump ----
+
+function dump(settings: Settings, packages: Packages, want: Want): Answer throws {
+  if (want.path != "-" && isThere(want.path) && !want.force) throw new Error(`${want.path} already exists`, "EXISTS")
+  const parts: string[] = []
+  if (want.has("tap")) for (const line of tapLines(settings)) parts.push(line)
+  if (want.has("brew")) for (const line of try formulaLines(settings, packages, want)) parts.push(line)
+  if (want.has("cask")) for (const line of try caskLines(settings, packages, want)) parts.push(line)
+  const text = `${parts.join("\n")}\n`
+  if (want.path == "-") return { out: text }
+  try writeFile(want.path, text)
+  return { out: settings.terminal ? `Wrote ${counted(parts.length, "line")} to ${want.path}\n` : "" }
+}
+
+function tapLines(settings: Settings): string[] {
+  const lines: string[] = []
+  for (const tap of taps(settings)) {
+    let remote = ""
+    try {
+      for (const line of readFile(`${tap.path}/.git/config`).split("\n")) if (line.trim().startsWith("url = ")) { remote = line.trim().slice(6, line.trim().length); break }
+    } catch (e) { }
+    const words = tap.name.split("/")
+    lines.push(`tap "${tap.name}"${remote == "" || remote == `https://github.com/${words[0]}/homebrew-${words[1]}` ? "" : `, "${remote}"`}`)
+  }
+  lines.sort()
+  return lines
+}
+
+function commented(text: string): string { return text == "" ? "" : text.split("\n").map(line => `# ${line}\n`).join("") }
+
+function formulaLines(settings: Settings, packages: Packages, want: Want): string[] throws {
+  const all = try survey(settings, packages)
+  const started = want.restarts ? try startedOnes(settings, packages) : []
+  const order: string[] = []
+  // What others need comes first, and then by name, with other taps at the end.
+  const names: string[] = []
+  for (const own of [true, false]) for (const one of all) if (one.core == own) names.push(one.name.clone())
+  for (const name of names) inOrder(all, name, order)
+  const lines: string[] = []
+  for (const name of order) for (const one of all) {
+    if (one.name != name || !one.asked) continue
+    const there = thereOf(settings, name)
+    const paper = try receipt(settings, name, one.version)
+    const tap = tapOf(paper)
+    const formula = one.core ? try formulaOf(packages, name) : null
+    const kegOnly = formula != null && formula.entry.has("keg_only_args")
+    let line = want.describes ? commented(formula == null ? describedIn(`${settings.cellar}/${name}/${one.version}/.brew/${name}.rb`) : formula.entry.textAt("desc")) : ""
+    line += `brew "${one.core || tap == "" ? "" : `${tap}/`}${name}"`
+    const args = paper.textsAt("used_options").map(option => `"${option.startsWith("--") ? option.slice(2, option.length) : option}"`)
+    if (one.version.startsWith("HEAD")) args.push("\"HEAD\"")
+    args.sort()
+    if (args.length > 0) line += `, args: [${args.join(", ")}]`
+    if (has(started, name)) line += ", restart_service: :changed"
+    if (kegOnly && there.linked != "") line += ", link: true"
+    if (!kegOnly && there.linked == "") line += ", link: false"
+    if (there.pinned) line += ", pin: true"
+    lines.push(line)
+  }
+  return lines
+}
+
+function inOrder(all: Installed[], name: string, order: string[]): i64 {
+  if (has(order, name)) return 0
+  for (const one of all) if (one.name == name) {
+    const needs = one.needs.filter(need => need != name && all.some(other => other.name == need))
+    needs.sort()
+    for (const need of needs) inOrder(all, need, order)
+  }
+  if (!has(order, name)) order.push(name.clone())
+  return order.length
+}
+
+/// What a formula of another tap says about itself.
+function describedIn(path: string): string {
+  try { for (const line of readFile(path).split("\n")) if (line.trim().startsWith("desc \"")) return line.trim().slice(6, line.trim().length - 1) } catch (e) { }
+  return ""
+}
+
+function caskLines(settings: Settings, packages: Packages, want: Want): string[] throws {
+  const lines: string[] = []
+  const home = environment("HOME") ?? "-"
+  for (const token of foldersIn(settings.caskroom)) {
+    if (caskVersion(settings, token) == "") continue
+    const entry = packages.hasCask(token) ? try packages.cask(token) : null
+    const args: string[] = []
+    const places = placesOfInstalled(settings, token)
+    const at = places == null ? -1 : places.place("explicit")
+    if (places != null && at >= 0) for (let i = 0; i < places.items[at].keys.length; i++) {
+      const key = places.items[at].keys[i]
+      const value = places.items[at].items[i]
+      const text = value.type == Type.List ? value.items.map(item => item.text).join(",") : value.text
+      args.push(`${key == "languages" ? "language" : key}: "${text.startsWith(home) ? `~${text.slice(home.length, text.length)}` : text}"`)
+    }
+    const pinned = isLink(`${settings.prefix}/var/homebrew/pinned_casks/${token}`)
+    lines.push(`${want.describes && entry != null ? commented(entry.textAt("desc")) : ""}cask "${token}"${args.length == 0 ? "" : `, args: { ${args.join(", ")} }`}${pinned ? ", pin: true" : ""}`)
+  }
+  return lines
+}
+
+// ---- cleanup ----
+
+function tidy(settings: Settings, packages: Packages, entries: Entry[], want: Want): Answer throws {
+  const all = try survey(settings, packages)
+  const casks = foldersIn(settings.caskroom).filter(token => caskVersion(settings, token) != "")
+  const kept: string[] = []
+  const keptCasks: string[] = []
+  const waiting: string[] = []
+  for (const entry of entries) {
+    if (entry.kind == "brew") kept.push(meant(packages, entry))
+    if (entry.kind == "cask") waiting.push(meant(packages, entry))
+  }
+  while (waiting.length > 0) {
+    const token = waiting.pop() ?? ""
+    if (has(keptCasks, token)) continue
+    keptCasks.push(token.clone())
+    const entry = packages.hasCask(token) ? try packages.cask(token) : null
+    if (entry == null) continue
+    for (const need of needsOfCask(entry)) kept.push(need.clone())
+    for (const need of needsOfCask(entry, ":cask")) waiting.push(need.clone())
+  }
+  // What something needs that stays has to stay too.
+  for (let i = 0; i < kept.length; i++) for (const one of all) if (one.name == kept[i]) for (const need of one.needs) if (!has(kept, need)) kept.push(need.clone())
+  const formulae = want.has("brew") ? all.map(one => has(kept, one.name) ? "" : one.name).filter(name => name != "") : []
+  const tokens = want.has("cask") ? casks.filter(token => !has(keptCasks, token)) : []
+  let answer: Answer = {}
+  if (!want.force) {
+    if (tokens.length > 0) answer.out += `Would uninstall casks:\n${tokens.join("\n")}\n`
+    if (formulae.length > 0) answer.out += `Would uninstall formulae:\n${formulae.join("\n")}\n`
+    const rest = (try cleanup(settings, packages, [], { dry: true })).out.split("\n").filter(line => line != "" && !line.startsWith("==> This operation"))
+    if (rest.length > 0) answer.out += `Would \`${settings.terminal ? "amybrew" : "brew"} cleanup\`:\n${rest.join("\n")}\n`
+    if (tokens.length + formulae.length + rest.length == 0) return answer
+    if (settings.terminal && settings.asks) {
+      try writeOutput(answer.out)
+      answer.out = ""
+      if (!(try confirm("Remove all this?"))) return answer
+    } else {
+      answer.out += "Run `brew bundle cleanup --force` with the same options to make these changes.\n"
+      answer.status = tokens.length + formulae.length > 0 ? 1 : 0
+      return answer
+    }
+  }
+  if (tokens.length > 0) {
+    keep(settings, { command: "", path: "", details: true }, try uninstallCasks(settings, packages, tokens, { force: true, zaps: want.zaps }), mut answer)
+    answer.out += `Uninstalled ${counted(tokens.length, "cask")}\n`
+  }
+  if (formulae.length > 0) {
+    keep(settings, { command: "", path: "", details: true }, try uninstall(settings, packages, formulae, { force: true }), mut answer)
+    answer.out += `Uninstalled ${formulae.length} ${formulae.length == 1 ? "formula" : "formulae"}\n`
+  }
+  answer.out += (try cleanup(settings, packages, [], {})).out
+  return answer
+}
+
+// ---- add and remove ----
+
+function onlyKind(want: Want): string throws {
+  if (want.kinds.length > 1) throw new Error(`\`${want.command}\` supports only one type of entry at a time.`, "USAGE")
+  return want.kinds.length == 0 ? "" : want.kinds[0].clone()
+}
+
+function addTo(settings: Settings, names: string[], want: Want): Answer throws {
+  const only = try onlyKind(want)
+  const kind = only == "" ? "brew" : only
+  if (kind == "mas") throw new Error("`add` does not support `--mas`.", "USAGE")
+  const packages = try packagesFor(settings)
+  let text = isThere(want.path) ? try readFile(want.path) : ""
+  if (text != "" && !text.endsWith("\n")) text += "\n"
+  try readBrewfile(text)
+  for (const name of names) {
+    if (name.includes("\"") || name.includes("\\") || name.includes("#{")) throw new Error(`${name} is no name of a package`, "USAGE")
+    let about = ""
+    if (kind == "brew" && name.split("/").length < 3) about = (try formulaOf(packages, try nameOfFormula(packages, name))).entry.textAt("desc")
+    if (kind == "cask" && name.split("/").length < 3) {
+      const entry = try packages.cask(tokenOf(packages, name))
+      if (entry == null) throw new Error(`Cask '${name}' is unavailable: No Cask with this name exists.`, "UNKNOWN")
+      about = entry.textAt("desc")
+    }
+    text += `${want.describes ? commented(about) : ""}${kind} "${name}"\n`
+  }
+  try writeFile(want.path, text)
+  return {}
+}
+
+function removeFrom(settings: Settings, names: string[], want: Want): Answer throws {
+  const kind = try onlyKind(want)
+  const text = try readFile(want.path)
+  const entries = try entriesOf(want)
+  const packages = try packagesFor(settings)
+  let kept = ""
+  let from = 0
+  let some = false
+  for (const entry of entries) {
+    if (kind != "" && entry.kind != kind) continue
+    const real = entry.kind == "brew" && kind == "brew" ? meant(packages, entry) : ""
+    let gone = false
+    for (const name of names) if (name == entry.full || real != "" && meant(packages, { kind: "brew", name, full: name, options: [], from: 0, to: 0 }) == real) gone = true
+    if (!gone) continue
+    some = true
+    // The whole line goes, and the description that `add` or `dump` has written above it.
+    let start = entry.from
+    while (start > 0 && text[start - 1] != "\n") start--
+    let end = entry.to
+    if (end < text.length) end++
+    const before = text.slice(from, start)
+    const about = aboutOf(packages, entry)
+    const comment = `# ${about}\n`
+    kept += about != "" && before.endsWith(comment) ? before.slice(0, before.length - comment.length) : before
+    from = end
+  }
+  if (!some) return { errors: kind == "" && names.some(name => packages.target("formula_aliases", name) != "" || packages.target("formula_renames", name) != "") ? "Warning: No matching entries found in Brewfile. Try again with `--formula` to match formula aliases and old formula names.\n" : "" }
+  try writeFile(want.path, `${kept}${text.slice(from, text.length)}`)
+  return {}
+}
+
+function aboutOf(packages: Packages, entry: Entry): string {
+  try {
+    if (entry.kind == "brew") return formulaOf(packages, meant(packages, entry)).entry.textAt("desc")
+    const cask = entry.kind == "cask" ? packages.cask(meant(packages, entry)) : null
+    return cask == null ? "" : cask.textAt("desc")
+  } catch (e) { return "" }
+}

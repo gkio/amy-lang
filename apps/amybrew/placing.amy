@@ -24,6 +24,8 @@ export struct Site {
   away: string
   force: bool = false
   adopts: bool = false
+  /// Whether an app that was there already has stayed.
+  adopted: bool = false
   updatesItself: bool = false
   comesBack: bool = false
   kept: string[] = []
@@ -135,6 +137,7 @@ function moveIn(thing: Thing, mut site: Site, mut journal: Journal, mut answer: 
       }
       try journal.move(thing.source, site.free())
       try journal.link(thing.target, thing.source)
+      if (thing.word == "app") site.adopted = true
       return
     }
     if (!site.force) throw new Error(`${occupied(thing)}.`, "PLACE")

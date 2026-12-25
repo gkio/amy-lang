@@ -6,12 +6,17 @@
 //! because more work is in it.
 import {
   Child, LATER, NEVER, NOW, Part, Range, Worker, amy_pause, amy_peek, amy_rarely, amy_set, callThreads, cancellation, finishTask, giveBlock, hold,
-  isCancelled, keepError, offer, release, takeBlock, thisWorker, trim, usePool, waitFor, waitForOthers,
+  isCancelled, keepError, offer, put, release, takeBlock, thisWorker, trim, usePool, waitFor, waitForOthers,
 } from "threads/pool";
 import { now } from "threads/system";
 
 /// How many nanoseconds the first thread works alone. Waking others takes about as long.
 const ALONE = 5000;
+/// Nobody knows how long an item takes before it is over, so all others are offered before the first one. If that was over
+/// before `ALONE`, it was in vain, and happens again only after this many nanoseconds. Those that were called look for work for
+/// up to 0.2 ms, so this costs at most a hundredth. Only the first item counts: whoever is called can take the processor away
+/// from this thread, so that all later ones seem to be long.
+const AGAIN = 20000000;
 /// The least and the most nanoseconds that a block of items should take, between two looks at who wants work. In arrays
 /// with fewer items than `MANY`, each item is a block, since looking costs less than the clock.
 const SHORT = 10000;
@@ -57,7 +62,10 @@ function mapRange<T, U, E>(me: Ptr<Worker>, mapping: Ptr<Mapping<T, U>>, change:
       code: __code(mapPart(null, change)), captured: __address(change) as Ptr<u8>, whole: mapping as Ptr<u8>, outer: me[0].innermost, inner: null,
     };
     const range = __address(own);
-    enter(me, range);
+    // Until the others are called, and whether offering them the items before the first one was in vain.
+    let isEarly = enter(me, range);
+    let inVain = false;
+    const start = isEarly ? now() : 0;
     const items = mapping[0].items;
     const results = mapping[0].results;
     const many = end - from >= MANY;
@@ -98,6 +106,13 @@ function mapRange<T, U, E>(me: Ptr<Worker>, mapping: Ptr<Mapping<T, U>>, change:
         leaveOut(mapping, range, at, keepError(error));
         break;
       }
+      if (isEarly) {
+        if (now() - start < ALONE) inVain = true;
+        else {
+          isEarly = false;
+          amy_rarely(__code(callMore(null, null)), me as Ptr<u8>, range as Ptr<u8>);
+        }
+      }
       if (many) {
         const after = now();
         slow = after - before > SLOW * (at - from);
@@ -106,7 +121,7 @@ function mapRange<T, U, E>(me: Ptr<Worker>, mapping: Ptr<Mapping<T, U>>, change:
       }
     }
     if (range[0].given != null) amy_rarely(__code(finishParts(null, null)), me as Ptr<u8>, range as Ptr<u8>);
-    leave(me, range);
+    leave(me, range, inVain);
   }
 }
 
@@ -119,22 +134,28 @@ function mapPart<T, U, E>(part: Ptr<Part>, change: (item: T, index: i64) => U th
   }
 }
 
-function enter(me: Ptr<Worker>, range: Ptr<Range>) {
+/// Returns whether others were called for this array before its first item.
+function enter(me: Ptr<Worker>, range: Ptr<Range>): bool {
   unsafe {
     const outer = me[0].innermost;
     me[0].innermost = range;
-    if (outer != null) { outer[0].inner = range; return; }
+    if (outer != null) { outer[0].inner = range; return false; }
     me[0].outermost = range;
-    if (me[0].gives == LATER) me[0].start = now();
+    if (me[0].gives != LATER) return false;
+    me[0].start = now();
+    if (me[0].start < amy_peek(__address(me[0].pool[0].early)) || toGive(range) == 0) return false;
+    amy_rarely(__code(callEarly(null, null)), me as Ptr<u8>, range as Ptr<u8>);
+    return true;
   }
 }
 
-function leave(me: Ptr<Worker>, range: Ptr<Range>) {
+function leave(me: Ptr<Worker>, range: Ptr<Range>, inVain: bool) {
   unsafe {
     const outer = range[0].outer;
     me[0].innermost = outer;
     if (me[0].outermost == range) me[0].outermost = outer;
     if (outer != null) { outer[0].inner = null; return; }
+    if (inVain) amy_set(__address(me[0].pool[0].early), me[0].start + AGAIN);
     // The next array may have less work in it.
     if (me[0].stack == null && me[0].gives == NOW) me[0].gives = LATER;
   }
@@ -162,10 +183,38 @@ function giveAway(me: Ptr<Worker>, unused: Ptr<u8>) {
       me[0].gives = NOW;
       callThreads(me[0].pool, left < threads ? left : threads);
     }
-    for (let without = threads; without > 0; without /= 2) {
+    giveParts(me, range, false);
+  }
+}
+
+/// Offers all items but the first one, and calls one thread, which calls the next. Calling more would keep the first item
+/// waiting, since starting a thread takes longer than most items.
+function callEarly(me: Ptr<Worker>, range: Ptr<Range>) {
+  unsafe {
+    giveParts(me, range, true);
+    if (amy_peek(__address(me[0].pool[0].free)) > 0) callThreads(me[0].pool, 1);
+  }
+}
+
+/// Calls all others at once after `ALONE`, as `giveAway` does. That is faster than one after the other.
+function callMore(me: Ptr<Worker>, range: Ptr<Range>) {
+  unsafe {
+    if (me[0].gives != LATER) return;
+    let left = range[0].end - range[0].next;
+    for (let part = range[0].given; part != null; part = part[0].before) left += part[0].end - part[0].from;
+    me[0].gives = NOW;
+    callThreads(me[0].pool, left / 2);
+  }
+}
+
+/// Half of what is left, then half of the rest, until there is something for everyone.
+function giveParts(me: Ptr<Worker>, first: Ptr<Range>, quietly: bool) {
+  unsafe {
+    let range = first;
+    for (let without = me[0].pool[0].most; without > 0; without /= 2) {
       while (range != null && toGive(range) == 0) range = range[0].inner;
       if (range == null) return;
-      give(me, range);
+      give(me, range, quietly);
     }
   }
 }
@@ -175,7 +224,7 @@ function toGive(range: Ptr<Range>): i64 {
   unsafe { return (range[0].end - range[0].next + (range[0].inner == null ? 0 : 1)) / 2; }
 }
 
-function give(me: Ptr<Worker>, range: Ptr<Range>) {
+function give(me: Ptr<Worker>, range: Ptr<Range>, quietly: bool) {
   unsafe {
     const part = takeBlock(me) as Ptr<Part>;
     const from = range[0].end - toGive(range);
@@ -186,7 +235,7 @@ function give(me: Ptr<Worker>, range: Ptr<Range>) {
     range[0].end = from;
     range[0].given = part;
     range[0].group.open += 1;
-    offer(me, part as Ptr<Child>);
+    if (quietly) put(me, part as Ptr<Child>); else offer(me, part as Ptr<Child>);
   }
 }
 

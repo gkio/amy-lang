@@ -1,0 +1,4 @@
+import { Bits } from "bits"
+//! one set has a limit of 65 bits, the other 66
+let a = new Bits<u64[]>(65)
+a.unionWith(new Bits<u64[]>(66))

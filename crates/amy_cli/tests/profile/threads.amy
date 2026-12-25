@@ -1,4 +1,4 @@
-// Eight threads that do the same amount of work, and make texts.
+// Eight threads that do the same amount of work, and make texts of more than 1 KiB, which `malloc` gives.
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, start: (sum: Ptr<i64>) => Ptr<u8>, sum: Ptr<i64>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
 function spin(seed: i64): i64 {
@@ -9,7 +9,7 @@ function spin(seed: i64): i64 {
 function work(sum: Ptr<i64>): Ptr<u8> {
   unsafe {
     const first = sum[0];
-    for (let seed = first; seed < first + 8; seed++) sum[0] += spin(seed) + "abc".repeat(seed + 8).length;
+    for (let seed = first; seed < first + 8; seed++) sum[0] += spin(seed) + "abc".repeat(seed + 400).length;
   }
   return null;
 }

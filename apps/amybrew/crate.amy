@@ -313,7 +313,7 @@ function unpackImage(path: string, work: string, ready: string, mut closing: i64
 }
 
 /// Something may still look at the volume, such as Spotlight, so that it can take more than one try.
-const DETACH = "hdiutil detach -quiet \"$1\" || { sleep 1; hdiutil detach -quiet \"$1\"; } || { sleep 1; hdiutil detach -quiet -force \"$1\"; }"
+export const DETACH = "hdiutil detach -quiet \"$1\" || { sleep 1; hdiutil detach -quiet \"$1\"; } || { sleep 1; hdiutil detach -quiet -force \"$1\"; }"
 
 function bigAt(bytes: u8[], at: i64): i64 {
   let value = 0

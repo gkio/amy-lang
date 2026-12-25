@@ -5,7 +5,7 @@ use amy_ast::symbol::CALLER;
 use amy_ast::symbol::Sym::{self, *};
 use amy_common::pool::{Id, List};
 use amy_common::source::{err, Res, Span};
-use crate::lex::{Tok, Token, Tokens};
+use crate::lex::{is_number_type, Tok, Token, Tokens};
 
 /// Bounds recursion so hostile input is a diagnostic, not a stack overflow.
 const MAX_DEPTH: u32 = 200;
@@ -814,7 +814,7 @@ impl Parser<'_> {
         } else {
             let name = self.ident()?;
             // No number has type arguments, so in `a as i64 < b` this compares.
-            let compares = self.is(Lt) && matches!(name.text(), "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "f32" | "f64");
+            let compares = self.is(Lt) && is_number_type(name.text());
             let args = if !compares && self.eat_angle() { self.ty_list()? } else { List::default() };
             TyExpr { kind: TyKind::Name(name, args), span: self.since(lo) }
         };

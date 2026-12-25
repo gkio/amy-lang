@@ -123,6 +123,8 @@ export struct Pool {
   /// These can be read without the lock: how many threads could still be called, and how many look for work.
   free: i64
   searching: i64
+  /// From when on `parallelMap` offers items before the first one again, after it did so in vain. Without the lock too.
+  early: i64
   after: Space
 }
 
@@ -303,7 +305,7 @@ function makePool(unused: Ptr<u8>, unused2: Ptr<u8>) {
     __write(pool[0], {
       threads: { stop: __code(stopPool(null, null)) }, lock: noSpace(), key: 0, workers: 0, most: most, started: 0,
       sleeping: 0, called: 0, work: noSpace(), resting: null, stopping: false, lights: 0, before: noSpace(), free: most,
-      searching: 0, after: noSpace(),
+      searching: 0, early: 0, after: noSpace(),
     });
     pthread_mutex_init(__address(pool[0].lock), null);
     pthread_cond_init(__address(pool[0].work), null);
@@ -479,25 +481,30 @@ function callThread(pool: Ptr<Pool>): bool {
       }
       pool[0].started += 1;
     }
-    // It counts from now on, so that nobody calls another for the same task.
-    amy_add(__address(pool[0].free), -1);
-    amy_add(__address(pool[0].searching), 1);
     return true;
   }
 }
 
 /// Calls up to `count` threads at once. If each called the next, the last would come too late for something short.
 export function callThreads(pool: Ptr<Pool>, count: i64) {
-  hold(pool);
-  for (let i = 0; i < count; i++) if (!callThread(pool)) break;
-  release(pool);
+  unsafe {
+    hold(pool);
+    const free = amy_peek(__address(pool[0].free));
+    const wanted = count < free ? count : free;
+    // They count before they are there. Otherwise, one that has just taken a task would wait here to call another.
+    amy_add(__address(pool[0].free), -wanted);
+    amy_add(__address(pool[0].searching), wanted);
+    let called = 0;
+    while (called < wanted && callThread(pool)) called += 1;
+    if (called < wanted) {
+      amy_add(__address(pool[0].free), wanted - called);
+      amy_add(__address(pool[0].searching), called - wanted);
+    }
+    release(pool);
+  }
 }
 
-function callForTask(pool: Ptr<Pool>, unused: Ptr<u8>) {
-  hold(pool);
-  callThread(pool);
-  release(pool);
-}
+function callForTask(pool: Ptr<Pool>, unused: Ptr<u8>) { callThreads(pool, 1); }
 
 /// What each thread that shares the work does.
 function serve(me: Ptr<Worker>): Ptr<u8> {
@@ -515,7 +522,11 @@ function serve(me: Ptr<Worker>): Ptr<u8> {
         continue;
       }
       tries = 0;
-      amy_add(__address(pool[0].searching), -1);
+      // The last one that looks calls the next if there is more. Otherwise that waits until somebody is done.
+      if (amy_add(__address(pool[0].searching), -1) == 1 && amy_peek(__address(pool[0].free)) > 0) {
+        amy_settle();
+        if (hasWork(me)) callForTask(pool, null);
+      }
       const start = now();
       runTaken(me, child);
       // Taking one costs both threads more than such a task. If there are only those, the other is faster alone.
@@ -537,6 +548,7 @@ function sleep(me: Ptr<Worker>): bool {
   unsafe {
     const pool = me[0].pool;
     flush();
+    restShelves();
     hold(pool);
     pool[0].sleeping += 1;
     amy_add(__address(pool[0].free), 1);
@@ -700,6 +712,11 @@ function placesOf(ring: Ptr<Ring>): Ptr<i64> { unsafe { return __address(ring[1]
 
 /// Lets other threads take a task, until this one wants it back.
 export function offer(me: Ptr<Worker>, child: Ptr<Child>) {
+  unsafe { if (put(me, child)) amy_rarely(__code(callForTask(null, null)), me[0].pool as Ptr<u8>, null); }
+}
+
+/// The same without calling a thread. Returns whether one should be.
+export function put(me: Ptr<Worker>, child: Ptr<Child>): bool {
   unsafe {
     const at = me[0].end;
     child[0].at = at;
@@ -714,7 +731,10 @@ export function offer(me: Ptr<Worker>, child: Ptr<Child>) {
     if (top > at) amy_set(__address(me[0].top), at);
     const pool = me[0].pool;
     // One more thread for every task that waits, until all have come.
-    if (amy_peek(__address(pool[0].free)) > 0 && at - top >= amy_peek(__address(pool[0].searching))) amy_rarely(__code(callForTask(null, null)), pool as Ptr<u8>, null);
+    if (amy_peek(__address(pool[0].free)) == 0) return false;
+    // A thread that looks can have found something else just now. This way, it sees the new task or this sees that it is gone.
+    amy_settle();
+    return at - top >= amy_peek(__address(pool[0].searching));
   }
 }
 
@@ -858,6 +878,7 @@ function serveOne(me: Ptr<Worker>): Ptr<u8> {
       amy_store(__address(me[0].task[0].taker), me as i64);
       runTaken(me, me[0].task);
       flush();
+      restShelves();
       amy_pause();
       hold(pool);
       me[0].resting = pool[0].resting;

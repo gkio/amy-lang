@@ -1667,6 +1667,39 @@ and only shown as `…`. It never calls a `format` of the program.
   `pow(1.0, y)` are 1, and `hypot` is infinite if either side is. In JavaScript, `Math.pow(1, NaN)` is NaN.
 - `min` and `max` take 0 to be larger than -0, and return NaN if either is.
 
+### Sets of numbers
+
+`"bits"` has a set of whole numbers below a limit, with one bit for each. It is for flags of many things, such as which of a million
+entries match: 125 KB instead of the 1 MB of a `bool[]`.
+
+```ts
+import { Bits } from "bits"
+
+let found = new Bits<u64[]>(1000000)
+found.add(7)
+found.add(70)
+let old = new Bits<u64[]>(1000000)
+old.add(7)
+found.differenceWith(old)
+for (const n of found.values()) print(n)      // 70
+
+let vowels = new Bits<u64[4]>(256)            // in place, without memory of its own
+for (const byte of "aeiou".bytes()) vowels.add(byte as i64)
+print(vowels.has(101))                        // true
+```
+
+What is in `<` and `>` says where the bits are: a `u64[]` is as long as it has to be, and `u64[4]` has room for 256.
+
+| | |
+| --- | --- |
+| `add(n)`, `delete(n)`, `has(n)` | one number; one that is not below the limit ends the program, as an index does |
+| `count()`, `clear()` | how many there are; deletes all |
+| `values()` | a [generator](#generators) of all numbers, from the smallest to the largest |
+| `unionWith(other)`, `intersectWith(other)`, `differenceWith(other)` | adds what the other set has, keeps only that, or deletes it; both sets need the same limit |
+
+**Different from JavaScript:** its `union`, `intersection` and `difference` make another set. These change the one they are called on, so
+nothing is allocated.
+
 ### Time
 
 `"clock"` has a clock that only goes forward, for measuring and waiting. It does not know the time of day.

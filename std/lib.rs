@@ -14,6 +14,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("bench/system", include_str!("bench/system.linux.amy")),
     #[cfg(not(target_os = "linux"))]
     ("bench/system", include_str!("bench/system.macos.amy")),
+    ("bits", include_str!("bits.amy")),
     ("cleanup", include_str!("cleanup.amy")),
     ("cleanup/registry", include_str!("cleanup/registry.amy")),
     ("clock", include_str!("clock.amy")),

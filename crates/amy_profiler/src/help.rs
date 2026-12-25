@@ -79,7 +79,7 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("waiting_ms", "ms", DERIVED, "In `parts`: the rest of the time, in which it had no processor or nothing to do."),
     ("machine_instructions", "count", EXACT, "In `code` of `compare`: how many instructions the code has, not how many run. null: the function is not there."),
     ("peak_footprint_bytes", "bytes", EXACT, "On Macs: the most memory that the system charged the process for. Only what it wrote to, also if that was compressed, but no files."),
-    ("allocations", "count", EXACT, "New blocks. With one thread, values of up to 1 KiB share blocks of 64 KiB, and only `--collect memory` sees each of them. Per place an estimate unless `--collect memory`."),
+    ("allocations", "count", EXACT, "New blocks. Values of up to 1 KiB share blocks of 64 KiB, and only `--collect memory` sees each of them. Per place an estimate unless `--collect memory`."),
     ("allocated_bytes", "bytes", EXACT, "Sizes asked for, summed; a reallocation counts with its whole new size. Traffic: most of it may be free again. Per place an estimate unless `--collect memory`."),
     ("reallocations", "count", EXACT, "Blocks that were given another size. They are not in allocations."),
     ("moved_bytes", "bytes", EXACT, "What the system had to copy because a reallocated block got another address."),

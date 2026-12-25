@@ -4,10 +4,10 @@ import { Settings } from "./settings"
 import { refusal } from "./answer"
 import { replaceFile } from "./packages"
 import { Json, parseJson, plain } from "./json"
-import { foldersIn } from "./cellar"
+import { foldersIn, LINKED } from "./cellar"
 import {
-  Kind, Entry, entryAt, targetAt, isFolder, linkTarget, makeLink, renamePath, removeFile, removeEmptyFolder, makeFolders, folderOf, nameOf,
-  resolved, tidy, relativePath, removeTree, lockFile, processId, isRunning, run,
+  Kind, Entry, entryAt, targetAt, isFolder, isLink, linkTarget, makeLink, renamePath, removeFile, removeEmptyFolder, makeFolders, folderOf, nameOf,
+  resolved, tidy, relativePath, lockFile, run,
 } from "./unix"
 
 /// The folders whose content is linked into the prefix, in the order of brew.
@@ -285,6 +285,7 @@ function spread(from: string, to: string) throws {
 /// Replaces a link such as `opt/jq`, so that there is one at any time.
 export function setLink(path: string, keg: string) throws {
   try makeFolders(folderOf(path))
+  if (isLink(`${path}.amybrew`)) try removeFile(`${path}.amybrew`)
   try makeLink(relativePath(folderOf(path), keg), `${path}.amybrew`)
   try renamePath(`${path}.amybrew`, path)
 }
@@ -359,23 +360,35 @@ export function lockFormulae(settings: Settings, names: string[], command: strin
   }
 }
 
-/// A folder on the same disk as the Cellar, where things are made ready and where they go before they are deleted. What a
-/// process that was killed has left is deleted.
-export function workFolder(settings: Settings): string throws {
-  const all = `${settings.prefix}/var/homebrew/tmp/amybrew`
-  try makeFolders(all)
-  for (const entry of try readFolder(all)) {
-    const id = parseInt(entry.name)
-    if (id != null && id != processId() && !isRunning(id)) try removeTree(`${all}/${entry.name}`)
-  }
-  const mine = `${all}/${processId()}`
-  try makeFolders(mine)
-  return mine
+export function lockCasks(settings: Settings, tokens: string[]) throws {
+  try makeFolders(`${settings.prefix}/var/homebrew/locks`)
+  for (const token of tokens) if (!(try lockFile(`${settings.prefix}/var/homebrew/locks/${token}.cask.lock`))) throw new Error(`Another process is already at work on ${token}.`, "BUSY")
 }
 
-/// Deletes the folder that `workFolder` made. What could not be deleted, the next one deletes.
-export function cleanWork(folder: string) {
-  try { removeTree(folder) } catch (e) { }
-  removeEmptyFolder(folderOf(folder))
-  removeEmptyFolder(folderOf(folderOf(folder)))
+/// How a formula was before a keg takes its place: the keg that was linked, the older one that others use, and its names in `opt`.
+export struct Before { name: string, keg: string, linked: string, older: string, names: string[], again: bool }
+
+/// Everything as before, however much of it was done. `own` has the old keg if the new one is of the same version.
+export function putBack(settings: Settings, was: Before, own: string) throws {
+  const opt = `${settings.prefix}/opt`
+  const aside = `${own}/before`
+  if (entryAt(was.keg).kind != Kind.None && (!was.again || entryAt(aside).kind != Kind.None)) {
+    try unlinkFiles(settings, was.keg, try partsOf(was.keg))
+    for (const other of namesFor(opt, was.keg)) try removeFile(`${opt}/${other}`)
+    for (const path of [`${settings.prefix}/${LINKED}/${was.name}`, `${settings.prefix}/${LINKED}/${was.name}.amybrew`]) if (isLink(path)) try removeFile(path)
+    try renamePath(was.keg, `${own}/after`)
+  }
+  if (was.again && entryAt(aside).kind != Kind.None) {
+    try makeFolders(folderOf(was.keg))
+    try renamePath(aside, was.keg)
+  }
+  for (const other of was.names) try setLink(`${opt}/${other}`, was.older)
+  if (was.linked != "") {
+    const parts = try partsOf(was.linked)
+    // Some of its links may still be there.
+    try unlinkFiles(settings, was.linked, parts)
+    try link(settings, try planLinks(settings, was.linked, was.linked, parts, "", []))
+    try setLink(`${settings.prefix}/${LINKED}/${was.name}`, was.linked)
+  }
+  removeEmptyFolder(folderOf(was.keg))
 }

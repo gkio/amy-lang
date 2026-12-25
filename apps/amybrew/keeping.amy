@@ -23,7 +23,7 @@ function newestOf(settings: Settings, name: string): string {
   return newest
 }
 
-function notHere(name: string): Error { return new Error(`No such keg: ${name} is not installed`, "MISSING") }
+function notHere(settings: Settings, name: string): Error { return new Error(`No such keg: ${settings.cellar}/${name}`, "MISSING") }
 
 export struct Force { dry: bool = false, force: bool = false, overwrite: bool = false }
 
@@ -31,7 +31,7 @@ export function linkAll(settings: Settings, packages: Packages, names: string[],
   let answer: Answer = {}
   for (const name of names) {
     const version = newestOf(settings, name)
-    if (version == "") throw notHere(name)
+    if (version == "") throw notHere(settings, name)
     const keg = `${settings.cellar}/${name}/${version}`
     const formula = packages.hasFormula(name) ? try formulaOf(packages, name) : null
     const reasons = formula == null ? [] : formula.entry.textsAt("keg_only_args")
@@ -43,10 +43,6 @@ export function linkAll(settings: Settings, packages: Packages, names: string[],
       continue
     }
     const parts = try partsOf(keg)
-    if (kegOnly && settings.prefix == "/opt/homebrew" && reasons.some(reason => reason == ":provided_by_macos" || reason == ":shadowed_by_macos")) {
-      answer.errors += `Warning: Homebrew did not link ${name} because it could override software supplied by macOS.\n${pathAdvice(settings, name, keg)}`
-      continue
-    }
     if (kegOnly && !how.force && !how.dry) {
       answer.errors += `Warning: ${name} is keg-only and must be linked with \`--force\`.\n`
       answer.out += pathAdvice(settings, name, keg)
@@ -86,7 +82,7 @@ export function unlinkAll(settings: Settings, names: string[], dry: bool): Answe
   for (const name of names) {
     const there = thereOf(settings, name)
     const version = there.linked != "" ? there.linked : newestOf(settings, name)
-    if (version == "") throw notHere(name)
+    if (version == "") throw notHere(settings, name)
     const keg = `${settings.cellar}/${name}/${version}`
     const parts = try partsOf(keg)
     let folders: string[] = []
@@ -135,7 +131,7 @@ export function postinstall(settings: Settings, packages: Packages, names: strin
   let answer: Answer = {}
   for (const name of names) {
     const version = thereOf(settings, name).used
-    if (version == "") throw notHere(name)
+    if (version == "") throw notHere(settings, name)
     const keg = `${settings.cellar}/${name}/${version}`
     const now = try formulaOf(packages, name)
     answer.out += arrow(`Postinstalling ${name}`)

@@ -1,0 +1,34 @@
+// Threads that end leave their pages for small values to the next ones. What they made lives on. Those of Amy stay for
+// the next task, but those of C end at once.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (data: Ptr<i64>) => Ptr<u8>, data: Ptr<i64>): i32
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32
+
+struct Node { value: i64, left: Node | null, right: Node | null, check: i64 }
+
+function build(depth: i64, value: i64): Node {
+  const left = depth == 0 ? null : build(depth - 1, value * 2)
+  const right = depth == 0 ? null : build(depth - 1, value * 2 + 1)
+  return { value: value, left: left, right: right, check: ~value }
+}
+function look(node: Node): i64 {
+  if (node.check != ~node.value) print(`a node of ${node.value} was overwritten`)
+  let count = 1
+  const left = node.left
+  if (left != null) count += look(left)
+  const right = node.right
+  if (right != null) count += look(right)
+  return count
+}
+function expect(found: i64, wanted: i64) { if (found != wanted) print(`${found} instead of ${wanted}`) }
+
+struct Slot { tree: Node | null }
+unsafe {
+  for (let round = 0; round < 4; round++) {
+    let slots: Slot[4] = [{ tree: null }, { tree: null }, { tree: null }, { tree: null }]
+    let threads: i64[4] = [0, 0, 0, 0]
+    for (let i = 0; i < 4; i++) pthread_create(__address(threads[i]), null, data => { unsafe { const slot = data as Ptr<Slot>; slot[0].tree = build(4, 7); expect(look(build(3, 1)), 15) } return null }, __address(slots[i]) as Ptr<i64>)
+    for (let i = 0; i < 4; i++) pthread_join(threads[i], null)
+    for (let i = 0; i < 4; i++) { const tree = slots[i].tree; expect(tree == null ? 0 : look(tree), 31) }
+  }
+}
+print("done")

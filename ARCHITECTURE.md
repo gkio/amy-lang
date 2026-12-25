@@ -353,7 +353,11 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
 **`parallelMap` splits when someone asks.** It is a loop. After each block of items it looks whether its queue is empty, and only
 then gives away half of what is left, first from the outermost of the arrays it is in the middle of. Splitting everything
 beforehand would need a guess at how long an item takes. The first thread works alone for 5 µs before it calls the
-others, because waking one takes about as long.
+others, because waking one takes about as long. But if the first item takes long, all others would wait for it: ten items of
+200 ms took 650 ms on ten processors. So all others are offered before the first one, which costs a short array more than its
+items. If the first item was over within 5 µs, it was in vain, and does not happen again for 20 ms, a hundred times as long as
+those that were called look for work. Whoever takes something calls the next thread if there is more, as in Go, so that a
+thread that is busy with a long item does not have to.
 
 **A light task is a stack.** A function that waits needs its variables afterwards, and other tasks may have borrowed them, so they
 must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
@@ -508,7 +512,25 @@ for each page it stays faster than `malloc`: 400 million cycles instead of 929, 
 Arrays and texts of up to 1 KiB come from pages as well, and a page without any box in use is free for another size.
 It never goes back to `malloc`, which rarely finds a use for such a block: reading a file full of numbers again and again
 took 14 MiB that way and 11 without. Of more than 256 empty pages, the system gets the memory back, but not the addresses.
-A page belongs to one thread, so programs that start threads use `malloc`.
+If such a page is needed again after all, one more may stay from then on: a program that frees and takes 50 MB again and again
+spent half of its time on asking for the same memory.
+
+**Each thread has pages of its own**, as in mimalloc, so that no thread waits for another one to get or free a box. Whoever frees
+a box of another thread puts it into a list of that thread, which takes the whole list at once when a page is used up. A list for
+each thread without owners, as in Zig's `SmpAllocator`, would need no such list. But then boxes that one thread makes and
+another frees pile up at the second one, and boxes from everywhere mix, with the cost described above.
+
+- *Threads that end or sleep* leave their pages to the next one that needs some, and others empty them meanwhile. Without
+  that, a program whose threads make 50 MB that the first thread frees needed 97 MB instead of 53, and with `malloc` 69.
+- *Empty pages* belong to nobody, so memory that one thread needed once serves all others later.
+- *Finding the pages of this thread* is assembly: a register and a load. LLVM would keep the address of a variable of a
+  thread across a call, and a light task can be on another thread by then. The system calls a function when a thread ends,
+  also for those that C started.
+
+On an M1 Max, 40 trees of half a million nodes next to an unrelated `parallelMap` took 1,215 million cycles with `malloc` and
+take 509, as many as without threads. Eight tasks that make trees, some for others, went from 128 to 48 ms. A service that
+answers with JSON needs 13 % fewer instructions for each request, and 1.2 MB more memory for its ten threads. Intel Macs,
+libraries, and programs that check themselves use `malloc` if they have threads.
 
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
 and parts of strings need no copy.

@@ -1,0 +1,4 @@
+import { Bits } from "bits"
+//! 2 words have no room for 129 bits
+const bits = new Bits<u64[2]>(129)
+print(bits.count())

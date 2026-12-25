@@ -15,8 +15,9 @@ import { Order, Wishes } from "./order"
 import { receipt, LINKED } from "./cellar"
 import { comparePackages, isHead } from "./version"
 import {
-  Action, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, workFolder, cleanWork, BUSY,
+  Action, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, putBack, BUSY,
 } from "./keg"
+import { cleanWork, forget, remember, workFolder } from "./work"
 import {
   Kind, entryAt, targetAt, environment, isLink, makeFolders, folderOf, removeEmptyFolder, removeFile, renamePath, setInterruptible, setMode,
   unixTime, wait, readFirstLine, isTerminal,
@@ -197,23 +198,25 @@ function putInPlace(settings: Settings, job: Job, work: string) throws {
   const name = formula.name
   const keg = `${settings.cellar}/${name}/${formula.version}`
   const before = inUse(settings, job)
-  const aside = `${work}/${name}-before`
+  const own = `${work}/${name}`
   try makeFolders(folderOf(keg))
   const again = entryAt(keg).kind != Kind.None
-  if (before != "") try unlinkFiles(settings, before, try partsOf(before))
-  if (again) try renamePath(keg, aside)
-  try renamePath(`${work}/${name}/${formula.version}`, keg)
-  const parts = try partsOf(keg)
   const opt = `${settings.prefix}/opt`
   const older = job.old == "" ? "" : `${settings.cellar}/${name}/${job.old}`
   // Other names that lead to the old version: its aliases, and names that it had before.
   const names = older == "" ? [] : namesFor(opt, older)
+  const was: Before = { name, keg, linked: before, older, names, again }
+  try remember(own, was)
+  if (before != "") try unlinkFiles(settings, before, try partsOf(before))
+  if (again) try renamePath(keg, `${own}/before`)
+  try renamePath(`${own}/${formula.version}`, keg)
+  const parts = try partsOf(keg)
   try {
     const aliases = formula.entry.textsAt("aliases")
     const dropped = older == "" || again ? [] : receipt(settings, name, job.old).textsAt("aliases").filter(alias => !aliases.some(other => other == alias))
     setLink(`${opt}/${name}`, keg)
     for (const alias of aliases) setLink(`${opt}/${alias}`, keg)
-    for (const other of names) {
+    for (const other of was.names) {
       if (other == name || aliases.some(alias => alias == other)) continue
       if (dropped.some(alias => alias == other)) removeFile(`${opt}/${other}`)
       else setLink(`${opt}/${other}`, keg)
@@ -223,20 +226,12 @@ function putInPlace(settings: Settings, job: Job, work: string) throws {
       setLink(`${settings.prefix}/${LINKED}/${name}`, keg)
     }
   } catch (e) {
-    try unlinkFiles(settings, keg, parts)
-    for (const other of namesFor(opt, keg)) try removeFile(`${opt}/${other}`)
-    if (isLink(`${settings.prefix}/${LINKED}/${name}`)) try removeFile(`${settings.prefix}/${LINKED}/${name}`)
-    try renamePath(keg, `${work}/${name}/${formula.version}`)
-    if (again) try renamePath(aside, keg)
-    for (const other of names) try setLink(`${opt}/${other}`, older)
-    if (before != "") {
-      try link(settings, try planLinks(settings, before, before, try partsOf(before), "", []))
-      try setLink(`${settings.prefix}/${LINKED}/${name}`, before)
-    }
-    removeEmptyFolder(folderOf(keg))
+    try putBack(settings, was, own)
+    try forget(own)
     throw new Error(`${name} could not be linked, and everything is as before: ${e.message}`, "LINK")
   }
   forgetLibraries(settings, keg)
+  try forget(own)
 }
 
 /// Takes away older versions of what was upgraded, and their downloads.
