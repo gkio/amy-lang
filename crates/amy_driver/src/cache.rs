@@ -2,14 +2,14 @@
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use crate::{Input, clang};
-use crate::loader::{Contents, Stamp, is_unchanged};
+use crate::loader::{Contents, is_unchanged};
 use std::fmt::Write;
 use std::fs::{self, File};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Programs that nobody ran for this long are deleted. The time is the one Go settled on.
@@ -39,9 +39,8 @@ pub struct Programs {
 impl Programs {
     pub fn new(mode: Mode) -> Result<Programs, String> {
         let folder = folder().ok_or_else(|| look::error(NO_HOME))?;
-        // Several threads of a process can build at the same time.
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let unfinished = folder.join(format!("unfinished.{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        // Several threads can build at the same time, and so can containers that share the folder, in which processes have the same numbers.
+        let unfinished = folder.join(format!("unfinished.{:016x}", RandomState::new().hash_one(())));
         Ok(Programs { mode, folder, unfinished, waiting: None, libraries: Vec::new(), ir: 0, build: env!("AMY_BUILD") })
     }
 
@@ -87,8 +86,13 @@ impl Programs {
     /// Where it is noted what `input` was made of when it was compiled last. The compiler and the folders are in the name:
     /// reports show paths from the current folder or the home folder. `None` for programs that are always compiled again.
     fn note(&self, input: Input<'_>) -> Option<PathBuf> {
-        let what = (self.build, self.mode as u8, input, std::env::current_dir().ok(), std::env::home_dir());
-        (!self.mode.checks()).then(|| self.folder.join(format!("{:016x}.note", hash(&what))))
+        if self.mode.checks() {
+            return None;
+        }
+        // Its file as well, as cargo can miss a change of its source.
+        let compiler = (self.build, version(&std::env::current_exe().ok()?)?);
+        let what = (compiler, self.mode as u8, input, std::env::current_dir().ok(), std::env::home_dir());
+        Some(self.folder.join(format!("{:016x}.note", hash(&what))))
     }
 
     /// Notes what the last program was made of, so that `unchanged` finds it. Where that fails, only the next start takes longer.
@@ -99,7 +103,7 @@ impl Programs {
             write!(note, "\0{hash:016x}{path}").expect("a text takes all");
         }
         // It gets its name when it is complete, as programs do.
-        let whole = format!("{:016x}{note}", hash(&note));
+        let whole = format!("{:016x}{note}", hash(&(&place, &note)));
         if fs::write(&self.unfinished, whole).and_then(|()| fs::rename(&self.unfinished, place)).is_err() {
             let _ = fs::remove_file(&self.unfinished);
         }
@@ -109,11 +113,12 @@ impl Programs {
     /// time of a change can be wrong, but parses nothing.
     pub fn unchanged(&self, input: Input<'_>) -> Option<PathBuf> {
         let number = |text: &str| u64::from_str_radix(text, 16).ok();
-        let mut file = File::open(self.note(input)?).ok()?;
+        let place = self.note(input)?;
+        let mut file = File::open(&place).ok()?;
         let mut whole = String::new();
         file.read_to_string(&mut whole).ok()?;
         let (sum, note) = whole.split_at_checked(16)?;
-        if number(sum)? != hash(&note) {
+        if number(sum)? != hash(&(&place, note)) {
             return None;
         }
         let mut parts = note.split('\0');
@@ -175,7 +180,7 @@ pub fn folder() -> Option<PathBuf> {
 
 /// What tells versions of these libraries apart that someone keeps outside of the system, since they can end up inside
 /// of a program. Those of the system are updated with it, and stay compatible.
-pub fn own_libraries(libraries: &[String]) -> Vec<(Stamp, PathBuf)> {
+pub fn own_libraries(libraries: &[String]) -> Vec<(Option<Version>, PathBuf)> {
     if libraries.is_empty() {
         return Vec::new();
     }
@@ -185,7 +190,16 @@ pub fn own_libraries(libraries: &[String]) -> Vec<(Stamp, PathBuf)> {
         let names = libraries.iter().flat_map(|l| ["a", "so", "dylib", "tbd"].map(|kind| format!("lib{l}.{kind}")));
         names.map(move |name| folder.join(name)).collect::<Vec<_>>()
     });
-    files.map(|file| (Stamp::of(&file), file)).collect()
+    files.map(|file| (version(&file), file)).collect()
+}
+
+/// The number of a file, its size, when its contents changed, and when anything about it did. Setting the first time back sets the
+/// second one.
+type Version = [i64; 6];
+
+fn version(file: &Path) -> Option<Version> {
+    let data = file.metadata().ok()?;
+    Some([data.ino() as i64, data.len() as i64, data.mtime(), data.mtime_nsec(), data.ctime(), data.ctime_nsec()])
 }
 
 /// Returns whether `program` exists.
@@ -236,6 +250,9 @@ mod tests {
         let program = programs.place(7, &programs.libraries);
         fs::write(&program, "").unwrap();
         assert_eq!(unchanged(), Some(program.clone()));
+        assert_eq!(programs.unchanged(Input::Eval("print(1)")), None);
+        // The note of another program, under the name of this one.
+        fs::copy(programs.note(input).unwrap(), programs.note(Input::Eval("print(1)")).unwrap()).unwrap();
         assert_eq!(programs.unchanged(Input::Eval("print(1)")), None);
 
         let text = fs::read_to_string(&one).unwrap();

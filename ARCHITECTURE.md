@@ -102,7 +102,8 @@ texts are still the same, so is the program. That leaves no question about which
   what is on the disk a moment later.
 - Two paths to one file are one module, and two files with the same text are two. The note has that as well.
 - What else the IR depends on is in the name of the note: the path as it was given or the text after `-e`, the current folder and the
-  home folder, since reports show paths from there, and the compiler. That is a hash of its source and of the standard library, which `build.rs` makes.
+  home folder, since reports show paths from there, and the compiler. That is a hash of its source and of the standard library, which `build.rs` makes,
+  and what the system says of the executable: its number, its size and its times.
 - `clang`, its options and the libraries are looked at on each start, as they are after compiling.
 
 A damaged note does not fit its own hash, and whatever is wrong with one, the answer is to compile. Pipes and `/dev/stdin` are never

@@ -1,6 +1,6 @@
 //! Tells the compiler which one it is, for the notes of `amy run` in `cache.rs`: two that make different programs of the same
-//! source must not take each other's. A version number is the same for every change in between, and the time of the
-//! executable says nothing about what is in it.
+//! source must not take each other's. A version number is the same for every change in between. When and where the executable was
+//! written is in the notes too, but that can be the same for all compilers, as where a build sets all times to 1970.
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
