@@ -8,7 +8,7 @@ set -eu
 
 VERSION=0.1.0
 # Of the file in the release. It stands here, in the repository, so that nobody can exchange only the file.
-SHA256=SUM
+SHA256=b64e420e03ea3c3dc0c70c437e8c37bc5dfa3179ec6cc0889e23b4141a038e81
 
 fail() {
   echo "amybrew: $1. Nothing was installed." >&2

@@ -18,7 +18,7 @@ import {
   Part, Action, measure, readableSize, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries,
   lockFormulae, workFolder, cleanWork,
 } from "./keg"
-import {
+import { setEnvironment,
   Kind, entryAt, targetAt, environment, isLink, isTerminal, isWritable, makeFolders, nameOf, folderOf, readKey, realPath, removeEmptyFolder,
   removeFile, renamePath, setInterruptible, today, unixTime, wait, readFirstLine,
 } from "./unix"
@@ -58,6 +58,8 @@ export function install(settings: Settings, packages: Packages, names: string[],
     view.refresh(settings, bottles)
     if (wishes.dry) return { out: settings.terminal ? view.plan() : try planText(settings, bottles) }
     if (!view.asked()) return { status: 1 }
+    // If brew has to do it after all, it does not ask again.
+    setEnvironment("HOMEBREW_NO_ASK", "1")
   }
   if (!settings.terminal) printError(`==> Fetching downloads for: ${name}`)
   const downloads = bottles.map(bottle => copyOf(bottle.manifest))
