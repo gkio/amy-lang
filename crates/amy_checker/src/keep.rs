@@ -58,9 +58,10 @@ impl Kept {
     /// The mistakes in a program with this entry file. `None` if that depends on more than the file, because it uses
     /// something of an import in a way that changes how that has to be checked.
     pub fn check(&mut self, entry: &'static Loaded) -> Option<Vec<Diag>> {
+        let mut spared = Map::default();
         let errors = loop {
             self.c.last(entry);
-            match self.c.outcome() {
+            match self.c.outcome(&mut spared) {
                 Ok(errors) => break Some(errors),
                 Err(found) if found.iter().any(|implied| !implied.is_new() && implied.span().lo < entry.source.base) => break None,
                 Err(found) => {
@@ -104,6 +105,7 @@ impl Checker<'static> {
     fn settled(&mut self, modules: &'static [Loaded]) -> Option<Mark> {
         let before = self.mark();
         let (first, base) = (self.modules.len(), modules.first().map_or(0, |m| m.source.base));
+        let mut spared = Map::default();
         loop {
             self.modules.extend(modules);
             self.declare_items(first, &[]);
@@ -111,7 +113,7 @@ impl Checker<'static> {
                 self.needed();
             }
             self.uncertain_functions(before.instances);
-            match self.outcome() {
+            match self.outcome(&mut spared) {
                 Ok(errors) if errors.is_empty() => return Some(self.mark()),
                 Err(found) if found.iter().all(|implied| implied.is_new() || implied.span().lo >= base) => {
                     self.rewind(&before);

@@ -3,7 +3,8 @@
 //! the rest must run without an invalid access, a leak or a data race, whichever paths they take.
 //!
 //! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops. A third one gives away texts
-//! that are parts of structs, which the compiler moves if it can and copies otherwise.
+//! that are parts of structs, which the compiler moves if it can and copies otherwise. A fourth one names texts in a struct while its
+//! methods change that or leave it alone, and has to do the same as with a copy of each.
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
@@ -12,6 +13,9 @@ const FUNCTIONS: usize = 400;
 const PROGRAMS: u64 = 4;
 /// Functions with a loop over rows in each program of the second kind.
 const LOOPS: usize = 100;
+/// Methods, and functions that call them, in each program of the fourth kind.
+const METHODS: usize = 24;
+const READERS: usize = 120;
 
 struct Rng(u64);
 
@@ -1409,6 +1413,133 @@ fn giving_away_a_text_does_the_same_as_a_copy() {
     std::thread::scope(|s| {
         for seed in first..first + PROGRAMS {
             s.spawn(move || check_texts(seed));
+        }
+    });
+}
+
+/// Something in a page called `it` that a method does. It changes one of its texts, or what those are in, or neither.
+fn on_page(it: &str, rng: &mut Rng, depth: usize) -> String {
+    let inside = |rng: &mut Rng| on_page(it, rng, depth + 1);
+    let method = rng.below(METHODS);
+    match rng.below(if depth > 2 { 18 } else { 27 }) {
+        0..4 => format!("{it}.at += {};", 1 + rng.below(3)),
+        4..8 => format!("n += {it}.m{method}(n % 5, deep - 1);"),
+        8 => format!("n += {it}.with{method}({it}.{}§, deep - 1);", ["text", "note.name", "names[0]", "text.slice(1, 3)"][rng.below(4)]),
+        9 => format!("{it}.note.size += n % 7;"),
+        10 => ["{it}.text = fresh(n);", "{it}.text += \" and more of it, so that it has to move\";", "swapTexts(mut {it}.text, mut {it}.title);"][rng.below(3)].replace("{it}", it),
+        11 => ["{it}.note.name = fresh(n);", "{it}.note = newNote(n);", "{it}.note.rename(n);", "{it}.noted().name = fresh(n);", "{ const note = {it}.noted(); note.rename(n); }"][rng.below(5)].replace("{it}", it),
+        12 => ["{it}.names[0] = fresh(n);", "{it}.names = [fresh(n)];", "for (let i = 0; i < 9; i++) {it}.names.push(fresh(i));", "{it}.names.swap(0, {it}.names.length - 1);"][rng.below(4)].replace("{it}", it),
+        13 => ["{it}.notes[0].name = fresh(n);", "for (let i = 0; i < 9; i++) {it}.notes.push(newNote(i));", "{it}.notes[0].size += 1;", "{it}.notes[0].rename(n);"][rng.below(4)].replace("{it}", it),
+        14 => ["{it}.hint = null;", "{it}.hint = fresh(n);"][rng.below(2)].replace("{it}", it),
+        15 => [format!("{it} = newPage(n);"), format!("replaced(mut {it}, n);"), format!("n += counted(mut {it}).length;")][rng.below(3)].clone(),
+        16 => format!("{it}.title = fresh(n);"),
+        17 => format!("n += {it}.moved().length;"),
+        18 => format!("if (n % 3 == 0) {{ {} }} else {{ {} }}", inside(rng), inside(rng)),
+        19 => format!("for (let i = 0; i < 2; i++) {{ {} }}", inside(rng)),
+        20 => format!("each([1, 2], x => {{ {} n += x; }});", inside(rng)),
+        21 => format!("for (const x of upTo(2)) {{ {} n += x; }}", inside(rng)),
+        22 => {
+            let name = ["me", "same", "that"][depth];
+            format!("{{ mut {name} = {it}; {} }}", on_page(name, rng, depth + 1))
+        }
+        23 => {
+            let name = ["a", "b", "c"][depth];
+            format!("n += handed(mut {it}, {name} => {{ let n = 0; {} return n; }});", on_page(name, rng, depth + 1))
+        }
+        24 => format!("{{ const group = new Group(); group.run(() => {{ {} }}); }}", inside(rng)),
+        25 => format!("{{ const text = {it}.text§; {} n += sum(text); }}", inside(rng)),
+        _ => format!("try {{ fails(n); {} }} catch {{ {} }}", inside(rng), inside(rng)),
+    }
+}
+
+/// A function that names texts of a page and uses them after something was done to it.
+fn read_page(id: usize, rng: &mut Rng) -> String {
+    let places = [
+        "p.text§", "p.text§", "p.title§", "p.note.name§", "p.names[0]§", "p.notes[0].name§", "p.text.slice(1, p.text.length - 1)§", "(p.hint ?? p.text)§",
+        "(n % 2 == 0 ? p.title : p.names[0])§", "p.shown()§", "longer(p.text, p.note.name)§",
+    ];
+    let mut code = format!("function f{id}(mut p: Page, deep: i64): i64 {{\n  let n = p.at;\n");
+    let names = 1 + rng.below(3);
+    for i in 0..names {
+        writeln!(code, "  const t{i} = {};", places[rng.below(places.len())]).unwrap();
+    }
+    if rng.below(4) == 0 {
+        code += "  const { text, note } = p;\n  n += sum(text) + sum(note.name);\n";
+    }
+    for _ in 0..1 + rng.below(3) {
+        writeln!(code, "  {}\n  n = (n * 31 + sum(t{})) % 1000003;", on_page("p", rng, 0), rng.below(names)).unwrap();
+        if rng.below(3) == 0 {
+            // The last two come from functions, and are no texts to name but what those return.
+            writeln!(code, "  n += both({}, p.m{}(n % 5, deep - 1)) % 1000;", places[rng.below(places.len() - 2)], rng.below(METHODS)).unwrap();
+        }
+    }
+    let used: Vec<_> = (0..names).map(|i| format!("sum(t{i})")).collect();
+    code + &format!("  return (n + {}) % 1000003;\n}}\n", used.join(" * 3 + "))
+}
+
+/// Each text is short in half of the pages, and then in the struct itself.
+const PAGES: &str = r#"import { Group } from "tasks";
+struct Note { name: string, size: i64
+  mut rename(n: i64) { this.name = fresh(n); }
+}
+struct Page { title: string, text: string, hint: string | null, note: Note, names: string[], notes: Note[], at: i64
+  shown(): ref string { return this.text; }
+  noted(): ref Note { return this.note; }
+  mut moved(): string { const old = this.title; this.title = fresh(old.length); return old; }
+"#;
+const AROUND_PAGES: &str = r#"
+function fresh(n: i64): string { return n % 2 == 0 ? `in ${n % 10}` : `a text with number ${n} that is too long to be stored in place`; }
+function newNote(n: i64): Note { return { name: fresh(n), size: n }; }
+function newPage(n: i64): Page { return { title: fresh(n / 2), text: fresh(n), hint: n % 3 == 0 ? null : fresh(n / 4), note: newNote(n / 8), names: [fresh(n), fresh(n + 1)], notes: [newNote(n + 1)], at: n }; }
+function replaced(mut p: Page, n: i64) { p = newPage(n); }
+function counted(mut p: Page): ref string { p.at += 1; return p.title; }
+function handed(mut p: Page, change: (mut p: Page) => i64): i64 { return change(mut p); }
+function each(xs: i64[], visit: (x: i64) => void) { for (const x of xs) visit(x); }
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i; }
+function fails(n: i64) throws { if (n % 4 == 1) throw new Error("no"); }
+function swapTexts(mut a: string, mut b: string) { const c = a.clone(); a = b.clone(); b = c; }
+function longer(a: string, b: string): ref string { return a.length > b.length ? a : b; }
+function both(text: string, n: i64): i64 { return sum(text) + n; }
+function sum(text: string): i64 { let sum = text.length; for (let i = 0; i < text.length; i++) sum = (sum * 31 + (text[i] as i64)) % 1000003; return sum; }
+"#;
+
+fn check_pages(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut source = PAGES.to_string();
+    for id in 0..METHODS {
+        // Most of them do little, or nearly every one would end up changing every text.
+        let mut body = on_page("this", &mut rng, 2);
+        if rng.below(2) == 0 {
+            body += &on_page("this", &mut rng, 1);
+        }
+        writeln!(source, "  mut m{id}(from: i64, deep: i64): i64 {{\n    if (deep <= 0) return 0;\n    let n = from;\n    {body}\n    return n;\n  }}").unwrap();
+        writeln!(source, "  mut with{id}(given: string, deep: i64): i64 {{\n    let n = sum(given);\n    n += this.m{id}(n % 5, deep);\n    return n + sum(given);\n  }}").unwrap();
+    }
+    source += "}\n";
+    source += AROUND_PAGES;
+    for id in 0..READERS {
+        source += &read_page(id, &mut rng);
+    }
+    for id in 0..READERS {
+        writeln!(source, "for (let i = 0; i < 4; i++) {{ let p = newPage(i); print(`f{id} ${{f{id}(mut p, 3)}} ${{p.at}} ${{sum(p.text)}}`); }}").unwrap();
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let [file, twin] = ["texts", "copies"].map(|kind| dir.join(format!("{kind}-{seed}.amy")));
+    std::fs::write(&file, source.replace('§', "")).unwrap();
+    std::fs::write(&twin, source.replace('§', ".clone()")).unwrap();
+    compare(seed, &file, true);
+    let [(ok, borrowed, errors), (_, copied, _)] = [&file, &twin].map(|file| amy(&["run"], file));
+    assert!(ok && borrowed.lines().count() == READERS * 4, "seed {seed}, program {}:\n{errors}", file.display());
+    let differs = borrowed.lines().zip(copied.lines()).find(|(a, b)| a != b);
+    assert!(borrowed == copied, "seed {seed}, program {}: a copy of each text changes {differs:?}", file.display());
+}
+
+#[test]
+fn texts_that_stay_in_a_struct_are_the_same_as_copies() {
+    let first = std::env::var("AMY_FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
+    std::thread::scope(|s| {
+        for seed in first..first + PROGRAMS {
+            s.spawn(move || check_pages(seed));
         }
     });
 }

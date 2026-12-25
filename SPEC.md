@@ -373,7 +373,9 @@ Memory is managed without a garbage collector or reference counts. Arrays, strin
 out of scope, the value is freed. All other values, such as numbers and plain structs, are copied.
 
 **None of this concerns text.** A string can be used as often and wherever you like. Where the rules below would
-not allow it, the compiler makes a copy, and nobody can tell a copy of a text from the text. Only a function that is kept cannot
+not allow it, the compiler makes a copy, and nobody can tell a copy of a text from the text, except by the time that a long one takes.
+A call only makes one needed if it can change the text itself: after `const text = this.text`, `this.skip()` may change
+`this.at` as often as it likes. Only a function that is kept cannot
 take a text that its parameter borrows: say `own` there, or `clone()` it first. For everything else:
 
 - `let b = a` moves an owned value to `b`; `a` cannot be used until it is given a new value.

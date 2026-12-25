@@ -190,6 +190,7 @@ end by itself: `--timeout 10`.
 | a method that returns a text it has, as in `source(): string { return this.text }`: a copy at each call, 0.18 s for 64,000 calls with 64 KB | `source(): ref string`: 0.002 s |
 | `(Ping \| User)[]`: each item is as large as the largest member, 191 MB for a million `Ping` of 8 bytes | an array for each type |
 | a list of more than 1 KB of constants inside of a function: made at each call | a `const` outside of functions, which is data in the program |
+| `const text = this.text`, then a call that changes `this.text`: a copy (`implicit-copy`). A call that only does `this.at += 1` needs none | read what you need before that call |
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | a text or array that grew by `push` and is kept for long: up to half of its room is empty | keep `text.clone()`, which takes only what it needs. In AmyBuild, 6,000 such texts held 8.6 MB for nothing. Not worth it for what is soon gone |

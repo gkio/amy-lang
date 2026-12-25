@@ -65,6 +65,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `limit.rs` | interfaces, and the check of functions where they are written |
 | `layout.rs` | where fields are in memory |
 | `own.rs` | who owns what, which borrows are in the way, where values are dropped |
+| `change.rs` | which part of a struct a function changes, so that a text in another part needs no copy |
 | `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
@@ -189,6 +190,15 @@ struct it passes, which then belongs to the function. A variable that every `ret
 start. The other side of it: a function that is not inlined knows the address of what it fills in, so LLVM keeps that in
 memory, in the caller too. Where such a call is rare and the same variable usually gets its value in another way, as with
 the digits of a float, the call gets a variable of its own.
+
+**A function changes only the part that it changes.** After `const text = this.text`, a call of `this.skip()`, which does
+`this.at += 1`, borrows all of `this` to change it. That alone would copy the text, so a lexer would copy its whole source for
+each token. `own.rs` cannot look into `skip` yet, because it may not have been checked. It notes the text as spared and goes on.
+At the end of a round, `change.rs` looks in the finished code of `skip`, and of all that it passes that part on to, for something
+that changes it. If there is, the text gets its copy in the next round. An unknown function, one that is kept, a method of an
+array and unsafe code count as changing everything. This is only for texts, because a copy is a way out if it goes wrong: an array
+in the same place is an error with or without a look into `skip`, so what a function does inside never decides whether its
+callers compile.
 
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
@@ -688,7 +698,8 @@ The ownership rules carry the promise of memory safety, so most of the testing i
 - **Random programs.** `crates/amy_cli/tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
   values at random, and call others that fail at times. Whatever the compiler accepts has to run without an invalid access or a leak, and
   has to print the same when optimised. This matters because the rules are also passed to LLVM as
-  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
+  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs. Another kind of program names texts in
+  structs while methods change things around them, once as written and once with a `.clone()` at each name: both have to print the same.
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
   each of them. Four more were planted when closures were added and six with errors, and each was noticed. Of nine
