@@ -81,7 +81,7 @@ function frameOf(line: string): Frame throws {
   return { at: fields[2], span: fields[3], high: try hex(line, at), low: try hex(line, at + 16), flags: 0 }
 }
 
-function hex(line: string, from: i64): u64 throws {
+export function hex(line: string, from: i64): u64 throws {
   if (from + 16 > line.length) throw new Error(`a line of FFmpeg that is not known here: ${line}`, "UNSUPPORTED")
   let value: u64 = 0
   for (let i = from; i < from + 16; i++) {
@@ -156,10 +156,16 @@ export function packets(media: Media, index: i64, until: i64): Frames throws {
 // ---- Comparing ----
 
 /// Only when the packets are shown, in this order, for a video that was encoded anew.
-export function timesOf(frames: Frames): Frames {
-  const list = frames.list.map(frame => ({ at: frame.at, span: 0, high: 0, low: 0, flags: frame.flags & 2 }) as Frame)
-  list.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0)
-  return { list, looks: [], base: frames.base }
+export function timesOf(own frames: Frames): Frames {
+  for (const frame of frames.list) {
+    frame.span = 0
+    frame.high = 0
+    frame.low = 0
+    frame.flags &= 2
+  }
+  frames.list.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0)
+  frames.looks.clear()
+  return frames
 }
 
 function common(a: i64, b: i64): i64 {
