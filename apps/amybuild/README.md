@@ -169,7 +169,7 @@ Types are only removed, never checked: that is what `tsc --noEmit` is for. What 
 - **Commands:** `preview` and `analyze`.
 - While you write, a changed `tsconfig.json` or `package.json` needs a new start, and `import()` is loaded with the rest of the page.
 
-What comes next is in [#45](https://github.com/gkio/amy-lang/issues/45).
+What comes next: the two commands ([#153](https://github.com/gkio/amy-lang/issues/153)), the other features ([#154](https://github.com/gkio/amy-lang/issues/154)), and faster, smaller builds ([#155](https://github.com/gkio/amy-lang/issues/155)).
 
 **Addresses of a router.** Whoever opens `/people/7` while developing gets `index.html`, if there is no such file. On your own server, set up the same for what was built.
 
