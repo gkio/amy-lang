@@ -5,19 +5,28 @@ import { Channel, Sender } from "channels"
 import { Mutex } from "shared"
 import { Socket, listen } from "net"
 import { Group } from "tasks"
-import { client } from "./client"
 import { Change } from "./graph"
 import { Project } from "./project"
+import { urlOf } from "./url"
 import { acceptKey, textFrame } from "./websocket"
 
-struct Update { boundary: string, path: string, url: string }
-struct Message { type: string, path: string = "", message: string = "", updates: Update[] = [], disposed: string[] = [] }
+/// What `client.amy` understands.
+struct Update { boundary: i64, id: i64 }
+struct Text { id: i64, path: string, text: string }
+struct Message {
+  type: string
+  message: string = ""
+  path: string = ""
+  url: string = ""
+  text: string | null = null
+  updates: Update[] = []
+  disposed: i64[] = []
+  code: Text[] = []
+}
 
 /// How long to wait, in milliseconds, for the system to say that a file changed. Looking anyway covers what it does not
 /// tell, and often if it refused to watch something.
-// ponytail: a look asks about every file that was served, which is nothing for hundreds. For 100,000, the system has to
-// say which one changed.
-const PATIENCE = 100
+const PATIENCE = 5000
 const DEAF_PATIENCE = 5
 
 /// The project, and the pages that want to hear about it.
@@ -34,35 +43,41 @@ struct Hub {
       this.told = problems.clone()
       send(mut this.clients, { type: "errors", message: problems })
     }
-    announce(this.project, change, mut this.clients)
+    announce(mut this.project, change, mut this.clients)
   }
 
-  mut join(own client: Sender<string>) {
+  /// `at` is the version that the page has.
+  mut join(own client: Sender<string>, at: string) {
+    if (at != this.project.at()) {
+      try { try client.send(textFrame(JSON.stringify({ type: "reload" } as Message))) } catch (gone) {}
+    }
     this.clients.push(client)
     if (this.told != "") send(mut this.clients, { type: "errors", message: this.told.clone() })
   }
 }
 
-function announce(project: Project, change: Change, mut clients: Sender<string>[]) {
+function announce(mut project: Project, change: Change, mut clients: Sender<string>[]) {
   if (change.reload) {
     print("reload")
     send(mut clients, { type: "reload" })
     return
   }
   for (const id of change.styles) {
-    print(`style ${project.graph.modules[id].path}`)
-    send(mut clients, { type: "css", path: project.url(id) })
+    const path = project.graph.modules[id].path
+    print(`style ${path}`)
+    const text = project.whole(id) ? project.style(id) : null
+    send(mut clients, { type: "css", path: urlOf(path, 0), url: project.url(id), text })
   }
   if (change.updates.length == 0) return
   const updates: Update[] = []
   for (const update of change.updates) {
-    const path = project.graph.modules[update.path].path.clone()
-    print(`update ${path}`)
-    updates.push({ boundary: project.graph.modules[update.boundary].path.clone(), path, url: project.url(update.path) })
+    print(`update ${project.graph.modules[update.path].path}`)
+    updates.push({ boundary: update.boundary, id: update.path })
   }
-  const disposed: string[] = []
-  for (const id of change.replaced) disposed.push(project.graph.modules[id].path.clone())
-  send(mut clients, { type: "update", updates, disposed })
+  const code: Text[] = []
+  for (const id of project.fresh) code.push({ id, path: urlOf(project.units[id].path, 0), text: project.units[id].code.text.clone() })
+  project.fresh.clear()
+  send(mut clients, { type: "update", updates, disposed: change.replaced.map(x => x), code })
 }
 
 function send(mut clients: Sender<string>[], message: Message) {
@@ -103,8 +118,11 @@ function isLocal(host: string, port: i64): bool {
 
 function answer(mut socket: Socket, status: string, type: string, body: string, headOnly: bool) throws {
   let out = `HTTP/1.1 ${status}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\nCache-Control: no-store\r\n\r\n`
-  if (!headOnly) out.push(body)
+  // A large one is not worth a copy.
+  const apart = body.length > 65536
+  if (!headOnly && !apart) out.push(body)
   try socket.write(out)
+  if (!headOnly && apart) try socket.write(body)
 }
 
 function talk(mut connection: Connection, hub: Mutex<Hub>) throws {
@@ -129,28 +147,23 @@ function talk(mut connection: Connection, hub: Mutex<Hub>) throws {
       return
     }
     const target = line[1].slice(0, line[1].indexOf("?") ?? line[1].length)
-    if (target == "/@amybuild/socket") {
+    if (target.startsWith("/@amybuild/socket/")) {
       const origin = header(head, "origin")
       if (!origin.startsWith("http://") || !isLocal(origin.slice(7, origin.length), connection.port)) return
       const key = header(head, "sec-websocket-key").clone()
-      try listenFor(mut connection, hub, key)
+      try listenFor(mut connection, hub, key, target.slice(18, target.length))
       return
     }
-    if (target == "/@amybuild/client.js") {
-      try answer(mut connection.socket, "200 OK", "text/javascript", client, method == "HEAD")
-    } else {
-      const page = hub.use(state => state.project.get(target))
-      const status = page.status == 200 ? "200 OK" : page.status == 404 ? "404 Not Found" : "500 Internal Server Error"
-      try answer(mut connection.socket, status, page.type, page.body, method == "HEAD")
-    }
+    const page = hub.use(state => state.project.get(target))
+    try answer(mut connection.socket, page.status == 200 ? "200 OK" : "404 Not Found", page.type, page.body, method == "HEAD")
     request = request.slice(end + 4, request.length).clone()
   }
 }
 
-function listenFor(mut connection: Connection, hub: Mutex<Hub>, key: string) throws {
+function listenFor(mut connection: Connection, hub: Mutex<Hub>, key: string, at: string) throws {
   try connection.socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`)
   const messages = new Channel<string>(64)
-  hub.use(state => state.join(messages.sender()))
+  hub.use(state => state.join(messages.sender(), at))
   while (true) {
     const message = try messages.receive()
     if (message == null) return
@@ -172,13 +185,15 @@ export function serve(own project: Project, port: i64) throws {
   const group = new Group()
   const signal = hub.use(state => state.project.watcher.signal())
   group.thread(() => {
-    let wait = PATIENCE
+    let wait = 0
     let changed: i64[] = []
+    // Before anybody asks.
+    hub.use(state => { if (state.project.find("/index.html") != null) state.project.prepare("/index.html") })
     while (true) {
       signal.wait(wait, mut changed)
       wait = hub.use(state => {
         state.look(changed)
-        return state.project.unsettled ? 1 : state.project.deaf ? DEAF_PATIENCE : PATIENCE
+        return state.project.unsettled() ? 1 : state.project.deaf ? DEAF_PATIENCE : PATIENCE
       })
     }
   })

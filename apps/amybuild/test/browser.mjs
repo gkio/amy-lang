@@ -96,7 +96,7 @@ const page = await openPage()
 /** Types into the input and leaves a mark that only survives without a reload. */
 const mark = async () => {
   await until(page, `document.readyState`, 'complete')
-  await until(page, `performance.getEntriesByType('resource').some((r) => r.name.endsWith('client.js'))`, true)
+  await until(page, `performance.getEntriesByType('resource').some((r) => r.name.includes('/@amybuild/'))`, true)
   await sleep(200)
   await page(`document.querySelector('#name').value = 'typed'; window.marker = 1`)
 }

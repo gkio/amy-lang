@@ -151,7 +151,7 @@ async function measure(tool, size, round) {
     await page.go(site)
     await until(() => page.run(`document.querySelector('#out')?.textContent === ${expected}`), `${tool} shows the page`)
     const first = performance.now() - started
-    await sleep(1500)
+    await sleep(500)
 
     const scripts = [], styles = [], frames = []
     for (let i = 0; i < edits; i++) {
@@ -167,9 +167,11 @@ async function measure(tool, size, round) {
       styles.push(change)
     }
     const before = usage(server.pid)
+    const times = { ready: [ready], first: [first], scripts, frames, styles, memory: [before.memory] }
+    // Hardly differs between rounds, and `ps` counts in steps of 10 ms, so once, and long enough.
+    if (round > 0) return times
     await sleep(10000)
-    const after = usage(server.pid)
-    return { ready: [ready], first: [first], scripts, frames, styles, memory: [after.memory], idle: [(after.time - before.time) * 10] }
+    return { ...times, idle: [(usage(server.pid).time - before.time) * 10] }
   } catch (error) {
     return { failed: `${error.message} ${errors.slice(-400)}` }
   } finally {

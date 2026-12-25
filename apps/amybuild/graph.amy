@@ -2,7 +2,8 @@
 //!
 //! A module is a number and keeps it for good, and so does its version: the browser never loads a URL twice.
 
-export enum Type { Script, Style, Page, Other }
+/// `External` is what another server has: `https://...`.
+export enum Type { Script, Style, Page, Other, External }
 
 export struct Module {
   path: string

@@ -1,0 +1,333 @@
+//! Makes one function of each module, and says which modules run in a circle or have to wait. Pure: no files.
+//!
+//! A module gets its imports as constants, because whatever it imports has run before it. That is much faster in the
+//! browser than looking them up at each use. Only what gets another value later, and what is in a circle, is looked up:
+//!
+//!     __d[7]=[[3],(function(__e,__m){const{add}=__e[3]; ... return{sum}}),0]
+//!
+//! `__d` has the modules by number, `__e` what they export, and `__m` is `import.meta`. See `client.amy` for who runs it.
+
+import { replaceUses } from "./scope"
+import { Edit, Script, Use, problemAt } from "./script"
+import { urlOf } from "./url"
+
+/// `None` is one that never could be read. `Url` is a file that a script only wants the address of.
+export enum Form { None, Script, Json, Url, External }
+
+export struct Unit {
+  path: string
+  form: Form
+  /// There is no such file, and there never was.
+  missing: bool
+  /// The last version without a mistake in it.
+  text: string
+  script: Script
+  /// The module that each request leads to.
+  targets: i64[]
+  /// What has to run before, once each, in the order of the text.
+  deps: i64[]
+  /// The names that others import, or `open` if they can ask for any. What was needed once stays, so that a page that has
+  /// the module does not have to run it again.
+  used: string[]
+  open: bool
+  /// Modules that need each other have the same number.
+  group: i64
+  cyclic: bool
+  waits: bool
+  /// What a browser gets, unless `stale` says that it has to be made again.
+  code: Code
+  stale: bool
+}
+
+export struct Code {
+  text: string = ""
+  /// Where the text of the module starts in it, for source maps.
+  start: i64 = 0
+  /// Why it cannot be linked, or nothing.
+  problem: string = ""
+}
+
+export function newUnit(path: string): Unit {
+  return { path: path.clone(), form: Form.None, missing: false, text: "", script: {}, targets: [], deps: [], used: [], open: false, group: 0, cyclic: false, waits: false, code: {}, stale: true }
+}
+
+// ---- what a name means ----
+
+/// Where an export comes from. Two that are the same name in the same module are the same thing.
+struct Binding { found: bool, live: bool, module: i64, at: i64 }
+
+const MISSING: Binding = { found: false, live: false, module: -1, at: 0 }
+
+/// The empty name is the default export.
+function find(units: Unit[], id: i64, name: string, depth: i64): Binding {
+  const unit = units[id]
+  if (unit.form == Form.Json || unit.form == Form.Url) return name == "" ? { found: true, live: false, module: id, at: 0 } : MISSING
+  if (unit.form != Form.Script) return { found: true, live: false, module: id, at: 0 }
+  // Two modules that only send each other on have no such name.
+  if (depth > 64) return MISSING
+  for (const one of unit.script.exports) {
+    if (one.name.of(unit.text) != name) continue
+    if (one.request < 0) return { found: true, live: one.live, module: id, at: one.local.from as i64 }
+    const to = unit.targets[one.request]
+    if (one.whole) return { found: true, live: false, module: to, at: -1 }
+    return find(units, to, one.local.of(unit.text), depth + 1)
+  }
+  if (name == "") return MISSING
+  let result = MISSING
+  for (const star of unit.script.stars) {
+    const one = find(units, unit.targets[star], name, depth + 1)
+    if (!one.found) continue
+    if (result.found && (result.module != one.module || result.at != one.at)) return MISSING
+    result = one
+  }
+  return result
+}
+
+/// The names that `export * from` this module gives to others.
+function namesOf(units: Unit[], id: i64, mut seen: i64[], mut names: string[]) {
+  if (seen.includes(id)) return
+  seen.push(id)
+  const unit = units[id]
+  if (unit.form != Form.Script) return
+  for (const one of unit.script.exports) {
+    if (one.name.isEmpty()) continue
+    const name = one.name.of(unit.text)
+    if (!names.includes(name)) names.push(name.clone())
+  }
+  for (const star of unit.script.stars) namesOf(units, unit.targets[star], mut seen, mut names)
+}
+
+// ---- the function ----
+
+/// A name as the key of an object, where nothing is the default export.
+function key(name: string): string {
+  if (name == "") return "default"
+  for (const byte of name.bytes()) {
+    const plain = (byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$" || byte > 127
+    if (!plain) return JSON.stringify(name)
+  }
+  return name.clone()
+}
+
+function read(module: i64, name: string): string { return `__e[${module}]${member(name)}` }
+
+function member(name: string): string {
+  const field = key(name)
+  return field[0] == "\"" ? `[${field}]` : `.${field}`
+}
+
+/// `a:value` or `get a(){return value}`, with what goes between two.
+function give(mut out: string, name: string, value: string, live: bool) {
+  if (out != "") out.push(",")
+  if (live) out += `get ${key(name)}(){return ${value}}`
+  else if (name == value) out.push(name)
+  else out += `${key(name)}:${value}`
+}
+
+/// What the module offers, as the inside of an object: what others need, and the rest of it. An export costs the browser
+/// more than the function that it is, and most have nobody who wants them.
+function offers(units: Unit[], id: i64, mut rest: string): string {
+  const unit = units[id]
+  const all = unit.open || unit.cyclic
+  let out = ""
+  for (const one of unit.script.exports) {
+    const name = one.name.of(unit.text)
+    if (!all && !unit.used.includes(name)) {
+      const value = one.request < 0 ? (one.local.isEmpty() ? "__default" : one.local.of(unit.text)) : one.whole ? `__e.ns(${unit.targets[one.request]})` : read(unit.targets[one.request], one.local.of(unit.text))
+      give(mut rest, name, value, one.live || one.request >= 0)
+      continue
+    }
+    if (one.request < 0) {
+      give(mut out, name, one.local.isEmpty() ? "__default" : one.local.of(unit.text), one.live || unit.cyclic)
+      continue
+    }
+    const to = unit.targets[one.request]
+    if (one.whole) give(mut out, name, `__e.ns(${to})`, unit.cyclic)
+    else give(mut out, name, read(to, one.local.of(unit.text)), unit.cyclic || find(units, to, one.local.of(unit.text), 0).live)
+  }
+  if (unit.script.stars.length == 0) return out
+  const own = unit.script.exports.map(one => one.name.of(unit.text).clone())
+  let names: string[] = []
+  for (const star of unit.script.stars) {
+    const to = unit.targets[star]
+    if (units[to].form == Form.External) { out += `${out == "" ? "" : ","}...__e[${to}]`; continue }
+    let some: string[] = []
+    let seen: i64[] = []
+    namesOf(units, to, mut seen, mut some)
+    for (const name of some) {
+      if (own.includes(name) || names.includes(name)) continue
+      const binding = find(units, id, name, 0)
+      if (!binding.found) continue
+      names.push(name.clone())
+      if (all || unit.used.includes(name)) give(mut out, name, read(to, name), unit.cyclic || binding.live)
+      else give(mut rest, name, read(to, name), true)
+    }
+  }
+  return out
+}
+
+/// The text of one module for the browser. Every line of the file is one line of it.
+export function link(units: Unit[], id: i64): Code {
+  const unit = units[id]
+  let code: Code = {}
+  const head = `__d[${id}]=[[${unit.deps.join()}],(`
+  switch (unit.form) {
+    case Form.None: code.text = `${head}function(){throw new Error(${JSON.stringify(`${unit.path} cannot be used`)})}),0];\n`
+    case Form.External: code.text = `${head}async function(){return await import(${JSON.stringify(unit.path)})}),2];\n`
+    case Form.Url: code.text = `${head}function(){return{default:${JSON.stringify(urlOf(unit.path, 0))}}}),0];\n`
+    case Form.Json: code.text = `${head}function(){return{default:JSON.parse(${JSON.stringify(unit.text)})}}),0];\n`
+    case Form.Script: linkScript(units, id, head, mut code)
+  }
+  return code
+}
+
+function linkScript(units: Unit[], id: i64, head: string, mut code: Code) {
+  const unit = units[id]
+  const script = unit.script
+  let rest = ""
+  let given = offers(units, id, mut rest)
+  // For an update that needs more than anybody did before. If the module is plain, it can simply run again.
+  if (rest != "" && !script.plain) given += `${given == "" ? "" : ","}" ":()=>({${rest}})`
+  let out = head.clone()
+  out += `${unit.waits ? "async " : ""}function${unit.cyclic ? "*" : ""}(__e,__m${unit.cyclic ? ",__x" : ""}){`
+  // Before anybody in the circle runs, all can see what this one offers: its functions work already.
+  if (unit.cyclic) out += `__x({${given}});yield;`
+
+  const names: string[] = []
+  const values: string[] = []
+  const kept: i64[] = []
+  for (let request = 0; request < script.requests.length; request++) {
+    const to = unit.targets[request]
+    if (units[to].missing && code.problem == "") {
+      code.problem = problemAt(unit.text, script.requests[request].start, `cannot resolve "${script.requests[request].spec}": there is no such file`)
+    }
+    if (script.requests[request].use != Use.Static) continue
+    const near = unit.cyclic && units[to].cyclic && units[to].group == unit.group
+    let open = false
+    for (const one of script.imports) {
+      if (one.request != request) continue
+      const name = one.name.of(unit.text)
+      const local = one.local.of(unit.text)
+      if (one.whole) {
+        if (near) {
+          names.push(local.clone())
+          values.push(`__e.ns(${to})`)
+        }
+        continue
+      }
+      const binding = find(units, to, name, 0)
+      if (!binding.found && code.problem == "") {
+        const what = name == "" ? "default export" : `export \`${name}\``
+        code.problem = problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, `${units[to].path} has no ${what}`)
+      }
+      if (near || binding.live) {
+        names.push(local.clone())
+        values.push(near ? read(to, name) : `__${to}${member(name)}`)
+        // By a name of its own, because an update can put another module in the same place.
+        if (!near && !kept.includes(to)) kept.push(to)
+        continue
+      }
+      out.push(open ? "," : "const{")
+      out.push(name == local ? local : `${key(name)}:${local}`)
+      open = true
+    }
+    if (open) out += `}=__e[${to}];`
+    if (!near) for (const one of script.imports) if (one.request == request && one.whole) out += `const ${one.local.of(unit.text)}=__e.ns(${to});`
+  }
+  for (const to of kept) out += `const __${to}=__e[${to}];`
+  // A page that gets it anyway has to stop here.
+  if (code.problem != "") {
+    code.text = `${head}function(){throw new Error(${JSON.stringify(`${unit.path} cannot be used`)})}),0];\n`
+    return
+  }
+
+  let edits = script.edits.map(one => {
+    return { start: one.start, end: one.end, text: one.request < 0 ? one.text.clone() : unit.targets[one.request].toString() } as Edit
+  })
+  if (names.length > 0) replaceUses(unit.text, names, values, mut edits)
+  code.start = out.length
+  let done = 0
+  for (const edit of edits) {
+    out.push(unit.text.slice(done, edit.start))
+    out.push(edit.text)
+    done = edit.end
+  }
+  out.push(unit.text.slice(done, unit.text.length))
+  // On a line of its own, because the last line of the file may be a comment.
+  out += unit.cyclic ? "\n" : `\nreturn{${given}}`
+  const kind = (unit.cyclic ? 1 : 0) + (unit.waits ? 2 : 0) + (script.meta ? 4 : 0) + (script.plain ? 8 : 0)
+  out += `}),${kind}${script.meta ? `,${JSON.stringify(urlOf(unit.path, 0))}` : ""}];\n`
+  code.text = out
+}
+
+/// What the importers of a module depend on. If it stays the same, their text does too.
+export function shapeOf(unit: Unit): string {
+  let shape = `${unit.form as i64} ${unit.missing}`
+  for (const one of unit.script.exports) {
+    const to = one.request < 0 ? -1 : unit.targets[one.request]
+    shape += `,${one.name.of(unit.text)} ${to} ${one.whole} ${one.live}`
+    if (to >= 0) shape += one.local.of(unit.text)
+  }
+  for (const star of unit.script.stars) shape += `*${unit.targets[star]}`
+  return shape
+}
+
+// ---- circles ----
+
+/// Finds the modules that need each other, and those that wait for one with `await`. Marks as stale whose text depends on
+/// that. This is the algorithm of Tarjan, without calling itself: a chain of imports can be as long as the project.
+export function findCircles(mut units: Unit[]) {
+  const order: i64[] = []
+  const low: i64[] = []
+  const inside: bool[] = []
+  const next: i64[] = []
+  for (let i = 0; i < units.length; i++) { order.push(-1); low.push(0); inside.push(false); next.push(0) }
+  let count = 0
+  const path: i64[] = []
+  const open: i64[] = []
+  for (let root = 0; root < units.length; root++) {
+    if (order[root] >= 0) continue
+    path.push(root)
+    while (path.length > 0) {
+      const id = path[path.length - 1]
+      if (order[id] < 0) {
+        order[id] = count
+        low[id] = count
+        count++
+        open.push(id)
+        inside[id] = true
+      }
+      if (next[id] < units[id].deps.length) {
+        const to = units[id].deps[next[id]]
+        next[id]++
+        if (order[to] < 0) path.push(to)
+        else if (inside[to] && order[to] < low[id]) low[id] = order[to]
+        continue
+      }
+      path.pop()
+      if (path.length > 0) {
+        const parent = path[path.length - 1]
+        if (low[id] < low[parent]) low[parent] = low[id]
+      }
+      if (low[id] != order[id]) continue
+      // Everything that was opened since belongs to this circle, and what it needs is known already.
+      let from = open.length - 1
+      while (open[from] != id) from--
+      const cyclic = from < open.length - 1 || units[id].deps.includes(id)
+      let waits = false
+      for (let i = from; i < open.length; i++) {
+        if (units[open[i]].script.waits || units[open[i]].form == Form.External) waits = true
+        for (const to of units[open[i]].deps) if (units[to].waits && !inside[to]) waits = true
+      }
+      while (open.length > from) {
+        const one = open.pop() ?? 0
+        inside[one] = false
+        // Who is in a circle with whom may have changed, so all of them are made again.
+        if (cyclic || units[one].cyclic || units[one].waits != waits) units[one].stale = true
+        units[one].cyclic = cyclic
+        units[one].waits = waits
+        units[one].group = id
+      }
+    }
+  }
+}
