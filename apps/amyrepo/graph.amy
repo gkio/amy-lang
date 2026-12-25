@@ -1,0 +1,266 @@
+//! Which project needs which, and why: for each pair, the first place that says so.
+
+import { readFile } from "fs"
+import { Tree } from "../jsparse/tree"
+import { Imports, importsOf, isSource } from "./imports"
+import { lineOf, parseJson } from "./json"
+import { folderOf, isIn, joined } from "./path"
+import { Level } from "./problem"
+import { Workspace, fitsProject } from "./workspace"
+
+/// `Import` and `Dynamic` come from a source file, `Package` from a package.json, `Implicit` from a project.json, and
+/// `Settings` from the settings of a tool.
+export enum Reason { Import, Dynamic, Package, Implicit, Settings }
+export const reasons = ["import", "dynamic import", "package.json", "implicitDependencies", "settings"]
+
+export struct Edge { to: i64, reason: Reason, file: string, line: i64, spec: string }
+
+export struct Graph {
+  /// For each project what it needs, in the order of their numbers.
+  needs: Edge[][]
+  /// For each project who needs it.
+  users: i64[][]
+  /// Projects that need each other in a circle. Those that stand alone are left out.
+  circles: i64[][]
+}
+
+/// `paths` of the tsconfig at the top: `["@acme/ui", "libs/ui/src/index.ts"]`.
+struct Alias { start: string, end: string, isExact: bool, targets: string[] }
+
+struct Resolver { aliases: Alias[], base: string, packages: Map<string, i64> }
+
+/// Files that one thread takes at a time.
+const CHUNK = 32
+
+export function connect(mut ws: Workspace): Graph {
+  let graph: Graph = { needs: [], users: [], circles: [] }
+  for (const _ of ws.projects) { graph.needs.push([]); graph.users.push([]) }
+  const resolver = newResolver(mut ws)
+  const plugins = ws.settings.get("pluginsConfig")
+  const own = plugins == null ? null : plugins.get("@nx/js")
+  const readsFiles = own == null || !own.isFalse("analyzeSourceFiles")
+  const readsPackages = own == null || !own.isFalse("analyzePackageJson")
+  if (readsFiles) addImports(mut ws, resolver, mut graph)
+  if (readsPackages) addPackages(mut ws, resolver, mut graph)
+  addLinks(ws, resolver, mut graph)
+  addImplicit(mut ws, mut graph)
+  for (mut list of graph.needs) list.sort((a, b) => a.to - b.to)
+  for (let i = 0; i < graph.needs.length; i++) for (const edge of graph.needs[i]) graph.users[edge.to].push(i)
+  graph.circles = circlesOf(graph.needs.map(list => list.map(edge => edge.to)))
+  return graph
+}
+
+function addEdge(mut graph: Graph, from: i64, own edge: Edge) {
+  // ponytail: looks through the list. Few projects need more than some hundred others; a set per project if one does.
+  if (from != edge.to && !graph.needs[from].some(one => one.to == edge.to)) graph.needs[from].push(edge)
+}
+
+// ---- Source files ----
+
+struct Chunk { from: i64, to: i64 }
+
+function addImports(mut ws: Workspace, resolver: Resolver, mut graph: Graph) {
+  const paths: string[] = []
+  const owners: i64[] = []
+  for (const path of ws.files.all) {
+    if (!isSource(path)) continue
+    const owner = ws.owner(path)
+    if (owner < 0) continue
+    paths.push(path)
+    owners.push(owner)
+  }
+  const chunks: Chunk[] = []
+  for (let at = 0; at < paths.length; at += CHUNK) chunks.push({ from: at, to: at + CHUNK < paths.length ? at + CHUNK : paths.length })
+  const root = ws.files.root
+  const results = chunks.parallelMap(chunk => scan(root, paths, chunk))
+  let at = 0
+  for (const result of results) {
+    for (const found of result) {
+      const path = paths[at]
+      const owner = owners[at]
+      at++
+      if (found.error != "") ws.problems.push({ level: Level.Open, code: "UNREADABLE", message: `what it imports is not known: ${found.error}`, file: path, line: found.line, project: ws.projects[owner].name })
+      for (const one of found.list) {
+        const to = resolver.find(ws, path, one.spec)
+        if (to >= 0 && to != owner) addEdge(mut graph, owner, { to, reason: one.dynamic ? Reason.Dynamic : Reason.Import, file: path, line: one.line, spec: one.spec })
+      }
+    }
+  }
+}
+
+function scan(root: string, paths: string[], chunk: Chunk): Imports[] {
+  const all: Imports[] = []
+  let tree: Tree = { text: "", nodes: [], long: [], comments: [], problem: null }
+  for (let i = chunk.from; i < chunk.to; i++) {
+    let text = ""
+    let error = ""
+    try { text = readFile(`${root}/${paths[i]}`) } catch (e) { error = e.message }
+    if (error != "") all.push({ error })
+    else all.push(importsOf(paths[i], text, mut tree))
+  }
+  return all
+}
+
+extend Resolver {
+  /// The project that `spec` means in the file `from`, or -1 for a package from elsewhere.
+  find(ws: Workspace, from: string, spec: string): i64 {
+    if (spec.startsWith(".") && (spec.length == 1 || spec[1] == "/" || spec[1] == ".")) {
+      const path = joined(folderOf(from), spec)
+      return path.startsWith("..") ? -1 : this.allowed(ws, from, ws.owner(path))
+    }
+    let best = -1
+    for (let i = 0; i < this.aliases.length; i++) {
+      const alias = this.aliases[i]
+      if (alias.isExact) { if (alias.start == spec) { best = i; break } }
+      else if (spec.length >= alias.start.length + alias.end.length && spec.startsWith(alias.start) && spec.endsWith(alias.end) && (best < 0 || alias.start.length > this.aliases[best].start.length)) best = i
+    }
+    if (best >= 0) {
+      const alias = this.aliases[best]
+      const middle = alias.isExact ? "" : spec.slice(alias.start.length, spec.length - alias.end.length)
+      for (const target of alias.targets) {
+        const path = joined(this.base, target.replaceAll("*", middle))
+        if (path.startsWith("..") || path.startsWith("node_modules/")) continue
+        const owner = this.allowed(ws, from, ws.owner(path))
+        if (owner >= 0) return owner
+      }
+    }
+    // `@acme/ui/button` is a part of `@acme/ui`.
+    let end = spec.length
+    while (end > 0) {
+      const to = this.packages.get(spec.slice(0, end))
+      if (to != null) return to
+      end--
+      while (end > 0 && spec[end] != "/") end--
+    }
+    return -1
+  }
+
+  /// Everything belongs to a project at the top, so needing that would say nothing.
+  allowed(ws: Workspace, from: string, owner: i64): i64 {
+    return owner >= 0 && ws.projects[owner].root == "." && ws.owner(from) != owner ? -1 : owner
+  }
+}
+
+function newResolver(mut ws: Workspace): Resolver {
+  let resolver: Resolver = { aliases: [], base: ".", packages: new Map() }
+  for (let i = 0; i < ws.projects.length; i++) if (ws.projects[i].package != "") resolver.packages.set(ws.projects[i].package, i)
+  const path = ws.files.has("tsconfig.base.json") ? "tsconfig.base.json" : "tsconfig.json"
+  if (!ws.files.has(path)) return resolver
+  try {
+    const json = parseJson(ws.files.read(path))
+    const options = json.get("compilerOptions")
+    if (options == null) return resolver
+    if (options.textAt("baseUrl") != "") resolver.base = joined(".", options.textAt("baseUrl"))
+    const paths = options.get("paths")
+    if (paths == null) return resolver
+    for (let i = 0; i < paths.keys.length; i++) {
+      const key = paths.keys[i]
+      const star = key.indexOf("*")
+      resolver.aliases.push({
+        start: star == null ? key : key.slice(0, star).clone(), end: star == null ? "" : key.slice(star + 1, key.length).clone(), isExact: star == null,
+        targets: paths.textsAt(key).map(one => one.replaceAll("${configDir}/", ""))
+      })
+    }
+  } catch (e) { ws.problems.push({ level: Level.Open, code: "BAD_JSON", message: e.message, file: path }) }
+  return resolver
+}
+
+// ---- Settings ----
+
+function addPackages(mut ws: Workspace, resolver: Resolver, mut graph: Graph) {
+  for (let i = 0; i < ws.projects.length; i++) {
+    if (ws.projects[i].package == "") continue
+    const path = joined(ws.projects[i].root, "package.json")
+    try {
+      const text = ws.files.read(path)
+      const json = parseJson(text)
+      for (const key of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+        const list = json.get(key)
+        if (list == null) continue
+        for (let k = 0; k < list.keys.length; k++) {
+          const to = resolver.packages.get(list.keys[k])
+          // The version is not compared: if it is another one from the registry, this is one edge too many, never one too few.
+          if (to != null) addEdge(mut graph, i, { to, reason: Reason.Package, file: path, line: lineOf(text, list.items[k].at as i64), spec: `${list.keys[k]}@${list.items[k].text}` })
+        }
+      }
+    } catch (e) { ws.problems.push({ level: Level.Open, code: "BAD_JSON", message: e.message, file: path, project: ws.projects[i].name }) }
+  }
+}
+
+/// Plugins that a linter loads from the workspace.
+function addLinks(ws: Workspace, resolver: Resolver, mut graph: Graph) {
+  for (const link of ws.links) {
+    const to = resolver.find(ws, link.file, link.spec)
+    if (to < 0) continue
+    for (let i = 0; i < ws.projects.length; i++) {
+      const project = ws.projects[i]
+      if (isIn(link.folder, project.root) && project.targets.some(target => target.config.textAt("executor") == "@nx/oxlint:lint")) addEdge(mut graph, i, { to, reason: Reason.Settings, file: link.file, line: 0, spec: link.spec })
+    }
+  }
+}
+
+function addImplicit(mut ws: Workspace, mut graph: Graph) {
+  for (let i = 0; i < ws.projects.length; i++) {
+    const project = ws.projects[i]
+    if (project.implicit.length == 0) continue
+    const file = joined(project.root, ws.files.has(joined(project.root, "project.json")) ? "project.json" : "package.json")
+    for (const pattern of project.implicit) {
+      const not = pattern.startsWith("!")
+      const wanted = [not ? pattern.slice(1, pattern.length).clone() : pattern.clone()]
+      let hits = 0
+      for (let to = 0; to < ws.projects.length; to++) {
+        const other = ws.projects[to]
+        if (to == i || !fitsProject(wanted, other.name, other.root, other.tags)) continue
+        hits++
+        if (!not) { addEdge(mut graph, i, { to, reason: Reason.Implicit, file, line: 0, spec: pattern }); continue }
+        const at = graph.needs[i].findIndex(edge => edge.to == to)
+        if (at != null) { graph.needs[i].swap(at, graph.needs[i].length - 1); graph.needs[i].pop() }
+      }
+      if (hits == 0) ws.problems.push({ level: Level.Error, code: "NO_PROJECT", message: `implicitDependencies names ${pattern}, and there is no such project`, file, project: project.name })
+    }
+  }
+}
+
+// ---- Circles ----
+
+/// The groups that need each other, as Tarjan finds them, without recursion since a chain can be as long as there are projects.
+export function circlesOf(needs: i64[][]): i64[][] {
+  const circles: i64[][] = []
+  const order: i64[] = []
+  const lowest: i64[] = []
+  const isOpen: bool[] = []
+  const next: i64[] = []
+  for (const _ of needs) { order.push(-1); lowest.push(0); isOpen.push(false); next.push(0) }
+  const open: i64[] = []
+  const path: i64[] = []
+  let count = 0
+  for (let start = 0; start < needs.length; start++) {
+    if (order[start] >= 0) continue
+    path.push(start)
+    while (path.length > 0) {
+      const node = path[path.length - 1]
+      if (order[node] < 0) { order[node] = count; lowest[node] = count; count++; open.push(node); isOpen[node] = true }
+      if (next[node] < needs[node].length) {
+        const to = needs[node][next[node]]
+        next[node] += 1
+        if (order[to] < 0) path.push(to)
+        else if (isOpen[to] && order[to] < lowest[node]) lowest[node] = order[to]
+        continue
+      }
+      path.pop()
+      if (path.length > 0 && lowest[node] < lowest[path[path.length - 1]]) lowest[path[path.length - 1]] = lowest[node]
+      if (lowest[node] != order[node]) continue
+      const circle: i64[] = []
+      while (true) {
+        const one = open.pop()
+        if (one == null) break
+        isOpen[one] = false
+        circle.push(one)
+        if (one == node) break
+      }
+      circle.sort((a, b) => a - b)
+      if (circle.length > 1 || needs[node].includes(node)) circles.push(circle)
+    }
+  }
+  return circles
+}

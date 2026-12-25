@@ -1,0 +1,61 @@
+import { remove, writeFile } from "fs"
+import { test } from "test"
+import { isPattern, readGlob, readGlobs } from "./glob"
+import { connect, reasons } from "./graph"
+import { parseJson, plain } from "./json"
+import { openWorkspace } from "./workspace"
+
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function getpid(): i32
+
+function makeFolder(path: string) { const text = `${path}\0`; unsafe { mkdir(__address(text.bytes()[0]), 0o700) } }
+
+test("patterns fit as in Nx", t => {
+  const cases: [string, string, bool][] = [
+    ["libs/a/**/*", "libs/a/x.ts", true], ["libs/a/**/*", "libs/a/b/c/x.ts", true], ["libs/a/**/*", "libs/ab/x.ts", false],
+    ["libs/a/**/*.spec.[jt]s?(x)", "libs/a/s/x.spec.tsx", true], ["libs/a/**/*.spec.[jt]s?(x)", "libs/a/x.spec.css", false],
+    ["libs/a/**/?(*.)+(spec|test).[jt]s?(x)?(.snap)", "libs/a/x.test.ts.snap", true],
+    ["libs/a/**/?(*.)+(spec|test).[jt]s?(x)?(.snap)", "libs/a/test.ts", true],
+    ["libs/a/**/?(*.)+(spec|test).[jt]s?(x)?(.snap)", "libs/a/testing.ts", false],
+    ["**/*.stories.@(js|tsx)", "a/b.stories.tsx", true], ["**/*.stories.@(js|tsx)", "a/b.stories.ts", false],
+    ["a/!(b|c)/x", "a/d/x", true], ["a/!(b|c)/x", "a/b/x", false], ["a/*.{ts,js}", "a/x.js", true],
+    ["tools", "tools/x/y.ts", true], ["tools", "toolsmith/y.ts", false], ["a/", "a/b/c", true], ["*", "a/b", false],
+    ["a/**/b", "a/b", true], ["a/**/**/b", "a/x/b", true], ["**/.storybook/main.{js,ts}", ".storybook/main.ts", true]
+  ]
+  for (const [pattern, path, fits] of cases) t.is(`${pattern} ${path} ${readGlob(pattern).fits(path)}`, `${pattern} ${path} ${fits}`)
+  t.ok(readGlobs(["!a/**"]).fits("b/x"))
+  t.ok(!readGlobs(["**/*", "!a/**"]).fits("a/x"))
+  t.ok(!isPattern("a/b(c).ts"))
+})
+
+test("JSON keeps where a value stands, and reads what people write", t => {
+  const json = try parseJson("{ // why\n \"a\": [1, 2,],\n /* b */ \"b\": \"x\\ny\", }", 3)
+  t.is(plain(json), "{\"a\":[1,2],\"b\":\"x\\ny\"}")
+  t.is(json.items[0].from, 3)
+  t.is(json.items[0].at, 15)
+  let message = ""
+  try { parseJson("{\n\"a\" 1}") } catch (e) { message = e.message }
+  t.is(message, "line 2: invalid JSON")
+})
+
+test("a project needs another for the first reason that is found", t => {
+  let root = ""
+  unsafe { root = `/tmp/amyrepo-${getpid()}` }
+  for (const folder of ["", "/apps", "/apps/shop", "/libs", "/libs/button", "/libs/theme"]) makeFolder(root + folder)
+  const files: [string, string][] = [
+    ["package.json", "{\"name\":\"all\",\"workspaces\":[\"apps/*\",\"libs/*\"]}"], ["nx.json", "{}"],
+    ["apps/shop/package.json", "{\"name\":\"shop\",\"dependencies\":{\"button\":\"*\",\n\"theme\":\"*\"}}"],
+    ["apps/shop/index.ts", "// the shop\nimport { button } from \"button\"\n"],
+    ["libs/button/package.json", "{\"name\":\"button\"}"], ["libs/theme/package.json", "{\"name\":\"theme\"}"]
+  ]
+  for (const [path, text] of files) try writeFile(`${root}/${path}`, text)
+  let ws = try openWorkspace(root)
+  const graph = connect(mut ws)
+  let found: string[] = []
+  for (let i = 0; i < ws.projects.length; i++) {
+    for (const edge of graph.needs[i]) found.push(`${ws.projects[i].name} ${ws.projects[edge.to].name}: ${reasons[edge.reason as i64]} ${edge.file}:${edge.line}`)
+  }
+  found.sort()
+  t.is(found.join("\n"), "shop button: import apps/shop/index.ts:2\nshop theme: package.json apps/shop/package.json:2")
+  for (const [path, _] of files) try remove(`${root}/${path}`)
+})
