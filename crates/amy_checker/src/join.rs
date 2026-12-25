@@ -31,10 +31,10 @@ pub(super) fn join(program: &mut Program, sources: &Sources, makers: Map<usize, 
     }
     let mut joiner = Joiner { program, sources, makers, works: Works::default(), joined: Map::default(), counts: Map::default(), notes: Vec::new() };
     for i in 0..joiner.program.functions.len() {
-        joiner.function(|program| &mut program.functions[i]);
+        joiner.function(&|program| &mut program.functions[i]);
     }
     for i in 0..joiner.program.mains.len() {
-        joiner.function(|program| &mut program.mains[i]);
+        joiner.function(&|program| &mut program.mains[i]);
     }
     joiner.notes
 }
@@ -60,23 +60,24 @@ struct Round<'e> {
 }
 
 impl Joiner<'_> {
-    fn function(&mut self, get: impl Fn(&mut Program) -> &mut Function) {
-        let function = get(self.program);
-        let (params, locals) = (function.params.clone(), function.locals.clone());
-        let mut code = std::mem::replace(&mut function.code, node(K::Void, VOID, Span::default()));
-        self.walk(&mut code, &params, &locals);
+    fn function(&mut self, get: &dyn Fn(&mut Program) -> &mut Function) {
+        let mut code = std::mem::replace(&mut get(self.program).code, node(K::Void, VOID, Span::default()));
+        self.walk(&mut code, get);
         get(self.program).code = code;
     }
 
-    fn walk(&mut self, e: &mut E, params: &[L], locals: &[Local]) {
+    fn walk(&mut self, e: &mut E, get: &dyn Fn(&mut Program) -> &mut Function) {
         if let Some((end, maker)) = self.pair(e) {
-            let result = self.unnoticed(e, params, locals).and_then(|()| self.both(end, maker));
+            // Only here, since most functions have nothing to join.
+            let function = get(self.program);
+            let (params, locals) = (function.params.clone(), function.locals.clone());
+            let result = self.unnoticed(e, &params, &locals).and_then(|()| self.both(end, maker));
             self.notes.push((e.span, result.as_ref().err().cloned()));
             if let Ok((both, _)) = result {
                 replace(e, both);
             }
         }
-        e.each_mut(&mut |child| self.walk(child, params, locals));
+        e.each_mut(&mut |child| self.walk(child, get));
     }
 
     /// Whether `e` goes through an array that was just made for it: the function that does, and the one that made it.
