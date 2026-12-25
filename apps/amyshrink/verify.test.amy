@@ -36,12 +36,15 @@ test("a shift has to be the same for all tracks", t => {
 })
 
 test("for video that was encoded anew, only the times count, in the order in which it is shown", t => {
-  const other = frames(4)
-  other.list.swap(1, 2)
-  other.list[3].high = 99
-  t.is(compared(timesOf(frames(4)), timesOf(other)), "the same")
-  other.list[3].at += 1
-  t.is(compared(timesOf(frames(4)), timesOf(other)) != "the same", true)
+  const other = (later: i64) => {
+    const made = frames(4)
+    made.list.swap(1, 2)
+    made.list[3].high = 99
+    made.list[3].at += later
+    return made
+  }
+  t.is(compared(timesOf(frames(4)), timesOf(other(0))), "the same")
+  t.is(compared(timesOf(frames(4)), timesOf(other(1))) != "the same", true)
 })
 
 test("only the filling at the end of sound may differ", t => {
