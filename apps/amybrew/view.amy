@@ -1,5 +1,6 @@
 //! What is seen of an installation or an upgrade: a table that fills with colour in a terminal, and brew's words anywhere else.
 import { now } from "clock"
+import { writeOutput } from "fs"
 import { Settings } from "./settings"
 import { arrow } from "./answer"
 import { Board, Look, Row, Shade, Tone, loading, sized, timed } from "./look"
@@ -9,6 +10,20 @@ import { sizesIn } from "./bottle"
 import { arrived, loaded } from "./fetch"
 import { readableSize } from "./keg"
 import { readKey } from "./unix"
+
+/// Asks something that is answered with y or n.
+export function confirm(question: string): bool throws {
+  try writeOutput(`${question} [y/n] `)
+  while (true) {
+    const key = readKey()
+    const yes = key == "y" || key == "Y"
+    if (!yes && key != "n" && key != "N" && key != 27 && key >= 5) continue
+    try writeOutput(yes ? "\n" : "\nNothing was changed\n")
+    return yes
+  }
+  return false
+}
+
 
 export struct View {
   look: Look
@@ -131,7 +146,8 @@ export struct View {
       const owner = order.jobs[i].bottle.formula.name
       for (const fresh of [true, false]) {
         const rows: string[][] = []
-        for (const job of order.jobs) if (job.owner == owner && job.bottle.formula.name != owner && (job.old == "") == fresh) rows.push(wordsOf(job, 0))
+        // Also what another of the named formulae brings first.
+        for (const need of order.jobs[i].bottle.needs) for (const job of order.jobs) if (job.bottle.formula.name == need && (job.old == "") == fresh) rows.push(wordsOf(job, 0))
         if (rows.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${rows.length} ${rows.length == 1 ? "dependency" : "dependencies"} for ${owner}:`)}${inColumns(rows)}`
       }
     }

@@ -1,7 +1,7 @@
 //! AmyBrew: the commands of Homebrew without waiting for Ruby. What it cannot do, it says, and changes nothing.
 import { args, quit } from "process"
 import { writeOutput } from "fs"
-import { entryAt, folderOf, isTerminal, nameOf, Kind } from "./unix"
+import { openMore, entryAt, folderOf, isTerminal, nameOf, Kind } from "./unix"
 import { Settings, readSettings } from "./settings"
 import { Answer, REFUSED, refusal } from "./answer"
 import { Packages } from "./packages"
@@ -19,12 +19,14 @@ import { update } from "./update"
 import { packagesFor } from "./refresh"
 import { Wishes } from "./order"
 import { How, installCasks, reinstallCasks, uninstallCasks, upgradeCasks } from "./cask"
+import { bundleFor } from "./bundle"
 import { Words, flagsOf, kindsOf, placesFrom, unknownFlag, withKinds, wordsOf } from "./words"
 import { Kinds, Shape, Target, deps, describe, homepage, leaves, missing, targetsOf, tokenOf, uses } from "./relations"
 import { info, infoOfAll, statistics } from "./info"
 import { linkAll, markAsked, pin, postinstall, unlinkAll, unpin } from "./keeping"
 import { autoremove, cleanup } from "./cleanup"
 import { Wish, services } from "./services"
+import { recover } from "./work"
 
 /// Takes `--quiet` out of the words, and `-q` where it means nothing else.
 function isQuiet(words: Words): bool { return words.command != "outdated" && words.flags.some(flag => flag == "--quiet" || flag == "-q") }
@@ -42,6 +44,11 @@ function answer(settings: Settings, words: Words): Answer throws {
   }
   if (!isCommand(words.command)) throw refusal(`AmyBrew has no command ${words.command}. All commands: amybrew commands`)
   if (settings.foreign != "") throw refusal(settings.foreign)
+  if (isChange(words.command) || words.command == "bundle") {
+    openMore()
+    const before = try recover(settings)
+    if (before != "") printError(before.slice(0, before.length - 1))
+  }
   const about = try question(settings, words)
   if (about != null) return about
   if (hasOwnTap(settings)) throw refusal("Homebrew's own formulae are tapped here, and AmyBrew cannot read them. To use the list of packages instead: brew untap homebrew/core homebrew/cask")
@@ -160,6 +167,7 @@ function question(settings: Settings, words: Words): Answer | null throws {
       return try doctor(settings, try packagesFor(settings))
     }
     case "services": return try servicesFor(settings, words)
+    case "bundle": return try bundleFor(settings, words)
   }
   return null
 }

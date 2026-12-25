@@ -6,10 +6,10 @@ import { Json, Type, parseJson, pretty, copyOf } from "./json"
 import { refusal } from "./answer"
 import { Formula, formulaOf, needsOf, Use } from "./formula"
 import { Download } from "./fetch"
-import { isLinked, relink, signAgain, Linkage } from "./macho"
+import { Role, isExecutable, isLinked, relink, signAgain } from "./macho"
 import { Part, partsOf } from "./keg"
 import { versionOf } from "./version"
-import { Kind, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, sandboxed } from "./unix"
+import { Kind, Mapped, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, sandboxed } from "./unix"
 
 /// Where Homebrew builds its bottles.
 const BUILT_IN = "/opt/homebrew"
@@ -111,18 +111,20 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
   const home = `${settings.cellar}/${name}/${bottle.formula.version}`
   if (entryAt(root).kind != Kind.Folder) throw refusal(`the bottle of ${name} has another version in it`)
   const notes = try notesOf(settings, bottle)
-  for (const key of ["built_prefix", "padded_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw refusal(`the bottle of ${name} has its own ${key}`)
-  if (!notes.tab.has("changed_files")) throw refusal(`the bottle of ${name} does not say which files have paths in them`)
+  const built = notes.tab.textAt("built_prefix")
+  if (built != "" && built != settings.prefix) throw refusal(`the bottle of ${name} was built for ${built}`)
   const parts = try partsOf(root)
   for (const part of parts) {
     if (part.entry.kind == Kind.Link) try turn(settings, root, home, part.path)
   }
-  // The same Perl and Java that the formula was built with.
+  // The Perl that the formula asks for itself, or the one of macOS that it was built with, if it is here too.
   const own = notes.tab.place("built_on")
-  const perl = bottle.needs.some(need => need == "perl") ? `${settings.prefix}/opt/perl/bin/perl`
-    : `/usr/bin/perl${own < 0 ? "" : notes.tab.items[own].textAt("preferred_perl")}`
+  const version = own < 0 ? "" : notes.tab.items[own].textAt("preferred_perl")
+  const ownPerl = name == "perl" || (try needsOf(settings, bottle.formula.entry)).some(need => need.name == "perl" && need.use == Use.Run)
+  const perl = ownPerl ? `${settings.prefix}/opt/perl/bin/perl` : `/usr/bin/perl${version != "" && entryAt(`/usr/bin/perl${version}`).kind != Kind.None ? version : "5.34"}`
   const java = bottle.needs.find(need => need == "openjdk" || need.startsWith("openjdk@")) ?? ""
-  for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`, perl, java)
+  if (notes.tab.has("changed_files")) for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`, perl, java)
+  else for (const part of parts) if (part.entry.kind == Kind.File && isText(`${root}/${part.path}`)) try replaceText(settings, `${root}/${part.path}`, perl, java)
   if (bottle.formula.entry.has("bottle_cellar")) {
     // Older bottles do not say which programs have paths in them.
     if (notes.tab.has("linkage_files")) for (const path of notes.tab.textsAt("linkage_files")) try connect(settings, bottle, root, home, path)
@@ -154,7 +156,6 @@ function replaceText(settings: Settings, path: string, perl: string, java: strin
   if (!old.includes("@@HOMEBREW_")) return
   let text = filled(settings, old).replaceAll("@@HOMEBREW_PERL@@", perl)
   if (java != "") text = text.replaceAll("@@HOMEBREW_JAVA@@", `${settings.prefix}/opt/${java}/libexec/openjdk.jdk/Contents/Home`)
-  if (text.includes("@@HOMEBREW_")) throw refusal(`${path} needs a path that only brew knows`)
   try setMode(path, entry.mode | 0o200)
   try writeFile(path, text)
   try setMode(path, entry.mode)
@@ -165,40 +166,53 @@ function filled(settings: Settings, text: string): string {
     .replaceAll("@@HOMEBREW_REPOSITORY@@", settings.repository).replaceAll("@@HOMEBREW_LIBRARY@@", `${settings.repository}/Library`)
 }
 
-/// Gives a program or library the paths of the libraries here, and makes sure that this is all that brew would do.
+/// Whether a file has no byte 0 at its start.
+function isText(path: string): bool {
+  try {
+    const file = Mapped.open(path)
+    return !file.text(0, file.size < 8192 ? file.size : 8192).bytes().some(c => c == 0)
+  } catch (e) { return false }
+}
+
+/// Gives a program or library the paths of the libraries here, as brew does: a library is called by its place in `opt`, what it loads
+/// by a whole path, and it does not look into folders in which it was built.
 function connect(settings: Settings, bottle: Bottle, root: string, home: string, path: string) throws {
   const file = `${root}/${path}`
   const entry = entryAt(file)
-  if (entry.kind != Kind.File || entry.links > 1) throw refusal(`${path} is no file of its own`)
-  try setMode(file, entry.mode | 0o200)
-  const linkage = try relink(file, name => name.startsWith("@@HOMEBREW_") ? filled(settings, name) : null)
-  if (linkage.unsigned) try signAgain(file)
-  try setMode(file, entry.mode)
+  if (entry.kind != Kind.File) throw refusal(`${path} is no file`)
   const name = bottle.formula.name
-  if (linkage.id != "" && !linkage.id.startsWith("/usr/lib/swift/libswift") && linkage.id != `${settings.prefix}/opt/${name}/${folderOf(path)}/${nameOf(linkage.id)}`) {
-    throw refusal(`${path} has the name ${linkage.id}`)
-  }
-  for (const library of linkage.libraries) {
-    if (library.startsWith("@")) continue
-    if (!library.startsWith("/")) throw refusal(`${path} loads ${library}`)
-    const owner = ownerOf(settings, library)
-    if (owner != "" && owner != name && !bottle.needs.some(need => need == owner)) throw refusal(`${path} loads ${library}, which ${name} does not ask for`)
-  }
-  for (let i = 0; i < linkage.folders.length; i++) {
-    const folder = linkage.folders[i]
-    if (linkage.folders.indexOf(folder) != i) throw refusal(`${path} looks into ${folder} twice`)
-    if (folder.startsWith(`${settings.cellar}/`) && !folder.startsWith(`${home}/`) || folder.startsWith("/tmp") || folder.startsWith("/private/tmp") && !folder.startsWith(settings.prefix)) {
-      throw refusal(`${path} looks into ${folder}`)
+  const isProgram = isExecutable(file)
+  try setMode(file, entry.mode | 0o200)
+  const linkage = try relink(file, (old, role) => {
+    const now = old.startsWith("@@HOMEBREW_") ? filled(settings, old) : old
+    switch (role) {
+      case Role.Own: {
+        if (now.startsWith("/usr/lib/swift/libswift") || now.startsWith("@rpath") && keepsName(root, name)) return now
+        return `${settings.prefix}/opt/${name}/${path.includes("/") ? `${folderOf(path)}/` : ""}${nameOf(now)}`
+      }
+      case Role.Library: return now.startsWith("/") || now.startsWith("@") ? now : wholePath(root, home, path, now, isProgram)
+      case Role.Folder: {
+        if (now.startsWith("/tmp/") || now.startsWith("/private/tmp/") && !now.startsWith(settings.prefix)) return ""
+        const owner = now.startsWith(`${settings.cellar}/`) && !`${now}/`.startsWith(`${home}/`) ? now.slice(settings.cellar.length + 1, now.length).split("/") : []
+        return owner.length < 2 ? now : `${settings.prefix}/opt/${owner[0]}${owner.filter((part, i) => i > 1).map(part => `/${part}`).join("")}`
+      }
     }
-  }
+    return now
+  })
+  // After codesign it is a file of its own, and the other names of it have to be signed too.
+  if (linkage.unsigned || entry.links > 1) try signAgain(file)
+  try setMode(file, entry.mode)
 }
 
-/// The formula that a path in `opt` or in the Cellar belongs to, or "".
-function ownerOf(settings: Settings, path: string): string {
-  for (const folder of [`${settings.prefix}/opt/`, `${settings.cellar}/`]) {
-    if (path.startsWith(folder)) return path.slice(folder.length, path.indexOf("/", folder.length) ?? path.length)
-  }
-  return ""
+/// Whether a formula says that its libraries keep the names that they have.
+function keepsName(root: string, name: string): bool { try { return readFile(`${root}/.brew/${name}.rb`).includes("preserve_rpath") } catch (e) { return false } }
+
+/// Where a library is that a program only knows by its name.
+function wholePath(root: string, home: string, path: string, library: string, isProgram: bool): string {
+  if (!isProgram && entryAt(`${root}/${folderOf(path)}/${library}`).kind != Kind.None) return `@loader_path/${library}`
+  if (isProgram) for (const folder of ["lib", "libexec/lib"]) if (entryAt(`${root}/${folder}/${library}`).kind != Kind.None) return `${home}/${folder}/${library}`
+  try { for (const part of partsOf(`${root}/lib`)) if (part.path.endsWith(`/${nameOf(library)}`) || part.path == nameOf(library)) return `${home}/lib/${part.path}` } catch (e) { }
+  return library
 }
 
 /// The receipt, in the order of brew, and the list of everything in the package with who installed it.
@@ -228,6 +242,9 @@ function writePapers(settings: Settings, packages: Packages, bottle: Bottle, not
   versions.set("version_scheme", Json.number(entry.numberAt("version_scheme")))
   versions.set("compatibility_version", Json.nothing())
   const source = Json.object()
+  // Some bottles say which revision of the source they were made from.
+  const from = notes.tab.place("source")
+  if (from >= 0) for (const key of notes.tab.items[from].keys) copyInto(source, notes.tab.items[from], key)
   source.set("spec", Json.of("stable"))
   source.set("versions", versions)
   source.set("path", Json.of(packagesPath(settings)))

@@ -16,7 +16,8 @@ import { isDeprecated, isDisabled, whyNot } from "./state"
 import { caskReceipt, caskVersion, foldersIn } from "./cellar"
 import { needsOfCask } from "./installed"
 import { tokenOf } from "./relations"
-import { cleanWork, makeFixedFolders, workFolder } from "./keg"
+import { lockCasks, makeFixedFolders } from "./keg"
+import { cleanWork, workFolder } from "./work"
 import { timeText } from "./bottle"
 import { Order, Wishes } from "./order"
 import { add, thereOf } from "./plan"
@@ -24,7 +25,7 @@ import { carryOut } from "./pour"
 import { inColumns } from "./view"
 import { autoremove } from "./cleanup"
 import { sha256 } from "./verify"
-import { Journal, asRoot } from "./journal"
+import { Journal, empty } from "./journal"
 import { Thing, Way, copyOfThing, languagesIn, noted, onlyPath, placeIn, placesOf, thingsOf, toRemove } from "./parts"
 import { Crate, crateOf, markAll, nameAgain, open } from "./crate"
 import { Means, follow, openAgain } from "./removal"
@@ -374,10 +375,10 @@ export function noteRenewed(settings: Settings, packages: Packages, token: strin
   if (!isFolder(old) || [`${root}/${newest}`, `${root}/.metadata/${newest}`].some(path => entryAt(path).kind != Kind.None)) return
   if (newest.includes("/") || newest.startsWith(".") || plain(toRemove(list)) != plain(parts)) return
   try lockCasks(settings, [token])
-  let journal = Journal.start()
   let time = ""
   for (const one of foldersIn(`${root}/.metadata/${here}`)) if (one > time) time = one
   const work = try workFolder(settings)
+  let journal = Journal.start(`${work}/${token}`)
   try {
     for (const thing of thingsOf(settings, parts, places, sourceOf(settings, token, here))) {
       if (thing.way != Way.Link || linkTarget(thing.target) != thing.source || !thing.source.startsWith(`${old}/`)) continue
@@ -395,6 +396,7 @@ export function noteRenewed(settings: Settings, packages: Packages, token: strin
     paper.set("uninstall_artifacts", toRemove(list))
     paper.set("source", source)
     replaceFile(`${root}/.metadata/INSTALL_RECEIPT.json`, pretty(paper))
+    journal.finish()
   } catch (e) {
     journal.undo()
     throw e
@@ -537,11 +539,6 @@ function intended(jobs: Job[], hasVersions: bool): string {
   return text
 }
 
-function lockCasks(settings: Settings, tokens: string[]) throws {
-  try makeFolders(`${settings.prefix}/var/homebrew/locks`)
-  for (const token of tokens) if (!(try lockFile(`${settings.prefix}/var/homebrew/locks/${token}.cask.lock`))) throw new Error(`Another process is already at work on ${token}.`, "BUSY")
-}
-
 /// Opens a cask in the work folder, and makes sure that everything is in it.
 function makeReady(settings: Settings, job: Job, work: string, mut closing: i64[]) throws {
   const own = `${work}/${job.token}`
@@ -565,7 +562,7 @@ function bring(settings: Settings, packages: Packages, job: Job, work: string, v
   const token = job.token
   const own = `${work}/${token}`
   const root = `${settings.caskroom}/${token}`
-  let journal = Journal.start()
+  let journal = Journal.start(own)
   let site: Site = { token, version: job.old, folder: `${root}/${job.old}`, apps: placeIn(job.places, "appdir"), away: `${own}/away`, force: how.force, updatesItself: job.entry.isTrue("auto_updates"), comesBack: job.old != "" }
   let ended: string[] = []
   const before: Known[] = []
@@ -598,10 +595,11 @@ function bring(settings: Settings, packages: Packages, job: Job, work: string, v
     journal.move(`${own}/notes`, `${root}/.metadata/${job.version}/${notes}`)
     journal.move(`${own}/ready`, site.folder)
     for (const thing of job.things) if (how.binaries || thing.word != "binary" && thing.word != "command_wrapper") putIn(settings, thing, mut site, mut journal, mut answer)
-    if (job.version == "latest" && job.crate.only == "") replaceFile(`${root}/.metadata/LATEST_DOWNLOAD_SHA256`, sha256(job.crate.files[0].path(settings)))
-    replaceFile(`${root}/.metadata/config.json`, plain(job.places))
-    const coming: Coming = { asked: wasAsked, time, adopted: site.adopts }
-    replaceFile(`${root}/.metadata/INSTALL_RECEIPT.json`, pretty(receiptOf(settings, packages, job.version, job.entry, toRemove(job.list), job.things, coming)))
+    if (job.version == "latest" && job.crate.only == "") journal.write(`${root}/.metadata/LATEST_DOWNLOAD_SHA256`, sha256(job.crate.files[0].path(settings)), site.free())
+    journal.write(`${root}/.metadata/config.json`, plain(job.places), site.free())
+    const coming: Coming = { asked: wasAsked, time, adopted: site.adopted }
+    journal.write(`${root}/.metadata/INSTALL_RECEIPT.json`, pretty(receiptOf(settings, packages, job.version, job.entry, toRemove(job.list), job.things, coming)), site.free())
+    journal.finish()
   } catch (e) {
     const rest = journal.undo()
     if (verb != "upgrade") answer.out += arrow(`Purging files for version ${job.version} of Cask ${token}`)
@@ -628,15 +626,10 @@ function appsIn(things: Thing[]): string[] {
   return apps
 }
 
-/// Deletes what was taken away. Some of it can belong to the administrator.
-function empty(folder: string) throws {
-  try { removeAll(folder) } catch (e) { try asRoot(["/bin/rm", "-rf", "--", folder]) }
-}
-
 /// The work folder is deleted some time. What could not go back to its place must not be.
 function keep(settings: Settings, folder: string, token: string): string throws {
   const to = `${settings.prefix}/var/homebrew/amybrew-kept/${token}-${unixTime()}`
-  let journal = Journal.start()
+  let journal = Journal.start("")
   try journal.move(folder, to)
   return to
 }
@@ -716,7 +709,7 @@ export function uninstallCasks(settings: Settings, packages: Packages, tokens: s
     const version = caskVersion(settings, token)
     const root = `${settings.caskroom}/${token}`
     const places = try placesOfInstalled(settings, token) ?? placesOf([])
-    let journal = Journal.start()
+    let journal = Journal.start(`${work}/${token}`)
     let site: Site = { token, version, folder: `${root}/${version}`, apps: placeIn(places, "appdir"), away: `${work}/${token}/away`, force: true }
     const said = answer.out.length
     answer.out += arrow(`${how.zaps ? "Zapping" : "Uninstalling"} Cask ${token}`)
@@ -730,6 +723,7 @@ export function uninstallCasks(settings: Settings, packages: Packages, tokens: s
       if (how.zaps || how.force || !foldersIn(root).some(name => name != ".metadata")) { if (entryAt(root).kind != Kind.None) journal.move(root, site.free()) }
       const pin = `${settings.prefix}/var/homebrew/pinned_casks/${token}`
       if (isLink(pin)) removeFile(pin)
+      journal.finish()
       empty(site.away)
     } catch (e) {
       const rest = journal.undo()

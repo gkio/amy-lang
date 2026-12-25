@@ -1,0 +1,85 @@
+//! The folder in which everything is made ready, and what an AmyBrew that was stopped in the middle has left there.
+import { readFile, readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Json, parseJson, plain } from "./json"
+import { sentence } from "./answer"
+import { Journal, empty } from "./journal"
+import { foldersIn } from "./cellar"
+import { DETACH } from "./crate"
+import { Before, lockCasks, lockFormulae, putBack } from "./keg"
+import { Kind, entryAt, folderOf, isRunning, lockFile, makeFolders, processId, removeEmptyFolder, removeFile, removeTree, renamePath, run, unixTime } from "./unix"
+
+function allWork(settings: Settings): string { return `${settings.prefix}/var/homebrew/tmp/amybrew` }
+
+/// A folder on the same disk as the Cellar, where things are made ready and where they go before they are deleted. It is locked for as
+/// long as this program runs.
+export function workFolder(settings: Settings): string throws {
+  const mine = `${allWork(settings)}/${processId()}`
+  try makeFolders(mine)
+  try lockFile(`${mine}/lock`)
+  return mine
+}
+
+/// Deletes the folder that `workFolder` made. What could not be deleted, the next one deletes.
+export function cleanWork(folder: string) {
+  try { removeTree(folder) } catch (e) { }
+  removeEmptyFolder(folderOf(folder))
+  removeEmptyFolder(folderOf(folderOf(folder)))
+}
+
+/// Notes how a formula was, until `forget`.
+export function remember(own: string, was: Before) throws {
+  const note = Json.object()
+  for (const pair of [["name", was.name], ["keg", was.keg], ["linked", was.linked], ["older", was.older]]) note.set(pair[0], Json.of(pair[1]))
+  const names = Json.list()
+  for (const name of was.names) names.items.push(Json.of(name))
+  note.set("names", names)
+  note.set("again", Json.bool(was.again))
+  try writeFile(`${own}/before.json`, plain(note))
+}
+
+export function forget(own: string) throws { try removeFile(`${own}/before.json`) }
+
+/// Puts back what programs that are gone have left half done, and says what that was. Nobody else does the same at the same time, as
+/// the lock of a folder ends with the program that made it.
+export function recover(settings: Settings): string throws {
+  const all = allWork(settings)
+  if (entryAt(all).kind != Kind.Folder) return ""
+  const names: string[] = []
+  let wrong = ""
+  for (const id of foldersIn(all)) {
+    const folder = `${all}/${id}`
+    const number = parseInt(id)
+    // One that has no lock yet is just being made.
+    if (entryAt(`${folder}/lock`).kind == Kind.None) { if (number != null && isRunning(number)) continue }
+    else if (!(try lockFile(`${folder}/lock`))) continue
+    for (const name of foldersIn(folder)) {
+      const own = `${folder}/${name}`
+      for (const mounts of foldersIn(own)) {
+        if (mounts.startsWith("mounts-")) for (const volume of foldersIn(`${own}/${mounts}`)) try run(["/bin/sh", "-c", DETACH, "sh", `${own}/${mounts}/${volume}`], "/dev/null", "/dev/null")
+      }
+      let rest = ""
+      if (entryAt(`${own}/journal`).kind != Kind.None) {
+        try lockCasks(settings, [name])
+        let journal = try Journal.left(own)
+        rest = journal.undo()
+      } else if (entryAt(`${own}/before.json`).kind != Kind.None) {
+        try lockFormulae(settings, [name], "brew")
+        const note = try parseJson(try readFile(`${own}/before.json`))
+        const was: Before = { name, keg: note.textAt("keg"), linked: note.textAt("linked"), older: note.textAt("older"), names: note.textsAt("names"), again: note.isTrue("again") }
+        try { putBack(settings, was, own) } catch (e) { rest = `${e.message}\n` }
+      } else continue
+      names.push(name)
+      if (rest == "") continue
+      const kept = `${settings.prefix}/var/homebrew/amybrew-kept/${name}-${unixTime()}`
+      try makeFolders(folderOf(kept))
+      try renamePath(own, kept)
+      wrong += `${rest}What belongs to ${name} is in ${kept}\n`
+    }
+    // A program that it had started may still write into it. Then the next one deletes the rest.
+    try { empty(folder) } catch (e) { }
+  }
+  if (names.length == 0) return ""
+  const start = `Warning: AmyBrew was stopped in the middle of ${sentence(names)}.`
+  return wrong == "" ? `${start} It is as it was before.\n` : `${start} Not everything could be put back:\n${wrong}`
+}

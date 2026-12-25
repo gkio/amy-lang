@@ -34,8 +34,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last" }
-          - { os: macos-26, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last" }
+          - { os: macos-15, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last two damaged half bundle" }
+          - { os: macos-26, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last two damaged half bundle" }
           - { os: macos-26, what: casks, cases: "cask system" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
@@ -58,6 +58,13 @@ jobs:
         run: ALONE=1 python3 apps/amybrew/transactions.py "$LAB" amybrew $CASES
         env:
           CASES: ${{ matrix.cases }}
+      - name: Is nothing left half done if it is killed?
+        if: ${{ !cancelled() }}
+        run: ALONE=1 EXACT=1 KILL=60 python3 apps/amybrew/transactions.py "$LAB" amybrew "$ONE" "$TWO" "$THREE"
+        env:
+          ONE: ${{ matrix.what == 'formulae' && 'upgrade' || 'cask, app and program in an image' }}
+          TWO: ${{ matrix.what == 'formulae' && 'reinstall' || 'cask, uninstall' }}
+          THREE: ${{ matrix.what == 'formulae' && 'uninstall, dependency was asked for' || 'cask, upgrade one' }}
       - name: Does it say what brew says?
         if: ${{ !cancelled() && matrix.what == 'formulae' }}
         run: |

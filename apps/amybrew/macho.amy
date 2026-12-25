@@ -42,21 +42,57 @@ export function isLinked(path: string): bool {
   } catch (e) { return false }
 }
 
-/// Gives every path in a file the one that `change` returns, and keeps those for which it returns `null`.
-export function relink(path: string, change: (name: string) => string | null): Linkage throws {
+/// Whether it is a program, and no library or bundle.
+export function isExecutable(path: string): bool {
+  try {
+    const file = Mapped.open(path)
+    const head = file.text(0, 32)
+    const from = numberAt(head.bytes(), 0) == 0xbebafeca ? bigAt(head.bytes(), 16) : 0
+    const own = file.text(from, from + 16)
+    return numberAt(own.bytes(), 12) == 2
+  } catch (e) { return false }
+}
+
+/// What a path in a program is: its own name, a library that it loads, or a folder in which it looks for them.
+export enum Role { Own, Library, Folder }
+
+/// Gives every path in a file the one that `change` returns, and keeps those for which it returns `null`. With "" a folder goes, and so
+/// does one that is there twice.
+export function relink(path: string, change: (name: string, role: Role) => string | null): Linkage throws {
   const file = try Mapped.open(path)
-  const head = file.text(0, 32)
-  // ponytail: files for several processors are left to brew; bottles for Apple silicon hardly have any
-  if (file.size < 32 || numberAt(head.bytes(), 0) != 0xfeedfacf) throw refusal(`${path} has an unusual format`)
+  const head = file.text(0, file.size < 4096 ? file.size : 4096)
+  const bytes = head.bytes()
+  if (file.size < 32) throw refusal(`${path} is damaged`)
+  if (numberAt(bytes, 0) != 0xbebafeca) return try relinkPart(path, file, 0, file.size, change)
+  // For several processors: one program after the other. Those of 32 bits can run nowhere any more, and stay as they are.
+  let all: Linkage = {}
+  for (let i = 0; i < bigAt(bytes, 4) && 28 + i * 20 <= bytes.length; i++) {
+    const from = bigAt(bytes, 16 + i * 20)
+    const size = bigAt(bytes, 20 + i * 20)
+    if (from + size > file.size) throw refusal(`${path} is damaged`)
+    if (size < 32 || numberAt(file.text(from, from + 4).bytes(), 0) != 0xfeedfacf) continue
+    const one = try relinkPart(path, file, from, size, change)
+    if (all.id == "") all.id = one.id.clone()
+    for (const library of one.libraries) if (!all.libraries.some(other => other == library)) all.libraries.push(library.clone())
+    all.changed = all.changed || one.changed
+    all.unsigned = all.unsigned || one.unsigned
+  }
+  return all
+}
+
+function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (name: string, role: Role) => string | null): Linkage throws {
+  const head = file.text(base, base + 32)
+  if (whole < 32 || numberAt(head.bytes(), 0) != 0xfeedfacf) throw refusal(`${path} has an unusual format`)
   const count = numberAt(head.bytes(), 16)
   const size = numberAt(head.bytes(), 20)
-  const old = file.text(32, 32 + size)
+  const old = file.text(base + 32, base + 32 + size)
   const bytes = old.bytes()
   if (bytes.length != size) throw refusal(`${path} is damaged`)
 
   let found: Linkage = {}
   const next: u8[] = Array.withRoom(size + 1024)
-  let room = file.size
+  let room = whole
+  let gone = 0
   let signature = 0
   let at = 0
   for (let i = 0; i < count; i++) {
@@ -71,11 +107,16 @@ export function relink(path: string, change: (name: string) => string | null): L
       let end = at + start
       while (end < at + length && bytes[end] != 0) end += 1
       const name = old.slice(at + start, end)
-      const other = change(name)
+      const other = change(name, loads ? Role.Library : command == LC_ID ? Role.Own : Role.Folder)
       const now = other ?? name
       if (loads) found.libraries.push(now.clone())
       else if (command == LC_ID) found.id = now.clone()
-      else found.folders.push(now.clone())
+      else if (now == "" || found.folders.some(before => before == now)) {
+        found.changed = true
+        gone += 1
+        at += length
+        continue
+      } else found.folders.push(now.clone())
       if (now != name) {
         found.changed = true
         const from = next.length
@@ -95,18 +136,19 @@ export function relink(path: string, change: (name: string) => string | null): L
   if (!found.changed) return found
   if (32 + next.length > room) throw refusal(`${path} has no room for longer paths`)
   // What the longer commands cover has to be empty, and what shorter ones uncover becomes empty.
-  const grown = file.text(32 + size, 32 + next.length)
+  const grown = file.text(base + 32 + size, base + 32 + (next.length > size ? next.length : size))
   if (grown.bytes().some(c => c != 0)) throw refusal(`${path} has something behind its commands`)
   const used = next.length
   while (next.length < size) next.push(0)
 
-  const sums = signature == 0 ? null : signed(file, signature)
+  const sums = signature == 0 ? null : signed(file, base, whole, signature)
   // Every page that the change touches, as a whole.
   const page = sums == null ? 4096 : sums.page
-  const limit = sums == null ? file.size : sums.limit
+  const limit = sums == null ? whole : sums.limit
   const pages = (32 + next.length + page - 1) / page
-  const start = file.text(0, pages * page < limit ? pages * page : limit)
+  const start = file.text(base, base + (pages * page < limit ? pages * page : limit))
   const now: u8[] = start.bytes().map(c => c)
+  putNumber(now, 16, count - gone)
   putNumber(now, 20, used)
   for (let i = 0; i < next.length; i++) now[32 + i] = next[i]
   if (sums == null) found.unsigned = true
@@ -116,7 +158,7 @@ export function relink(path: string, change: (name: string) => string | null): L
     for (let i = 0; i < pages; i++) putSha256(now, i * page, (i + 1) * page < now.length ? (i + 1) * page : now.length, mut slots, i * 32)
     try overwrite(path, sums.at, slots)
   }
-  try overwrite(path, 0, now)
+  try overwrite(path, base, now)
   return found
 }
 
@@ -124,8 +166,9 @@ export function relink(path: string, change: (name: string) => string | null): L
 struct Sums { at: i64, page: i64, limit: i64 }
 
 /// The sums in a signature that is nothing but them. `null` for any other kind, which only `codesign` can renew.
-function signed(file: Mapped, from: i64): Sums | null {
-  const text = file.text(from, from + 4096 < file.size ? from + 4096 : file.size)
+function signed(file: Mapped, base: i64, whole: i64, place: i64): Sums | null {
+  const from = base + place
+  const text = file.text(from, from + 4096 < base + whole ? from + 4096 : base + whole)
   const bytes = text.bytes()
   if (bytes.length < 12 || bigAt(bytes, 0) != 0xfade0cc0) return null
   const count = bigAt(bytes, 8)
@@ -143,7 +186,7 @@ function signed(file: Mapped, from: i64): Sums | null {
     if (bigAt(bytes, at + 44) != 0) return null
     sums = { at: from + at + bigAt(bytes, at + 16), page: 1 << (bytes[at + 39] as i64), limit: bigAt(bytes, at + 32) }
   }
-  if (sums != null && (sums.limit <= 0 || sums.limit > file.size || sums.at < from || sums.at > file.size)) return null
+  if (sums != null && (sums.limit <= 0 || sums.limit > whole || sums.at < from || sums.at > base + whole)) return null
   return sums
 }
 

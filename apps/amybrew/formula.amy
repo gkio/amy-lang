@@ -34,6 +34,12 @@ export function nameOfFormula(packages: Packages, given: string): string throws 
   throw new Error(`No available formula with the name "${given}".${last == "" ? "" : ` Did you mean ${either}?`}`, "UNKNOWN")
 }
 
+/// The formulae that cannot be linked together with this one.
+export function conflictNames(entry: Json): string[] {
+  const at = entry.place("conflicts")
+  return at < 0 ? [] : entry.items[at].items.map(one => one.type == Type.Text ? one.text : one.items[0].text)
+}
+
 export enum Use { Run, Build, Test }
 
 export struct Need { name: string, use: Use }
