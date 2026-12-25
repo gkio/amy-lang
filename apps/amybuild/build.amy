@@ -8,12 +8,12 @@ import { Type } from "./graph"
 import { Form } from "./link"
 import { Spot, mapOf } from "./maps"
 import { EnvPlan, environment } from "./env"
-import { Project, find, isFolder, makeFolder, openProject } from "./project"
+import { Project, find, isFolder, keptAt, makeFolder, openProject } from "./project"
 import { readJs } from "./read"
-import { realOf } from "./resolve"
+import { folderOf, realOf } from "./resolve"
 import { Part, scanPage } from "./scan"
 import { Known } from "./source"
-import { ASSETS, Hashes, assetOf, filled, hashesOf, printOf } from "./stamp"
+import { ASSETS, Hashes, assetOf, filled, hashOf, hashesOf, printOf } from "./stamp"
 import { addressOf, sheetOf } from "./style"
 import { isExternal, joinPath } from "./url"
 
@@ -208,12 +208,13 @@ function copyPublic(folder: string, path: string, mut builder: Builder) {
   } catch {}
 }
 
-/// Which files the last build has written.
+/// Which files the last build has written, if there are no `node_modules` to remember it in.
 const LIST = ".amybuild"
 
 /// Writes the files into `folder`, and removes those of the last time that are none any more.
 export function store(built: Built, folder: string) throws {
-  const list = `${folder}/${LIST}`
+  const kept = keptAt(built.root, `out-${hashOf(folder)}`)
+  const list = kept == "" ? `${folder}/${LIST}` : kept
   let before: string[] = []
   if (exists(list)) for (const line of (try readFile(list)).split("\n")) if (line != "") before.push(line.clone())
   const old = new Map<string, bool>()
@@ -241,5 +242,6 @@ export function store(built: Built, folder: string) throws {
   })
   // Only what this program has written itself, and nothing that leads out.
   for (const name of before) if (!made.has(name) && !name.startsWith("/") && !name.includes("..") && exists(`${folder}/${name}`)) try remove(`${folder}/${name}`)
+  makeFolder(folderOf(list))
   try writeFile(list, names)
 }

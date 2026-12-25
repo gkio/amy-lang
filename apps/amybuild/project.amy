@@ -960,18 +960,27 @@ export function openProject(folder: string, own env: EnvPlan, own known: Known |
 
 /// Where the pack is, or nothing if there is no place for it. Projects can share `node_modules` through a link, and other
 /// modules are asked for while developing.
-function packOf(root: string, isDev: bool): string {
+function packOf(root: string, isDev: bool): string { return keptAt(root, `${isDev ? "dev" : "build"}-${hashOf(root)}`) }
+
+/// Where a file called `name` can stay for the next run, or nothing if there are no `node_modules`.
+export function keptAt(root: string, name: string): string {
   // An app of a workspace often has none of its own.
   let above = root.clone()
   while (!isFolder(`${above}/node_modules`)) {
     if (above.length <= 1) return ""
     above = folderOf(above).clone()
   }
-  return `${above}/node_modules/.amybuild/${isDev ? "dev" : "build"}-${hashOf(root)}`
+  return `${above}/node_modules/.amybuild/${name}`
 }
 
+/// Also those that it is in.
 export function makeFolder(path: string) {
   const whole = `${path}\0`
+  let failed = false
+  unsafe { failed = mkdir(__address(whole.bytes()[0]), 0o777) != 0 }
+  const above = folderOf(path)
+  if (!failed || above.length <= 1 || isFolder(above)) return
+  makeFolder(above)
   unsafe { mkdir(__address(whole.bytes()[0]), 0o777) }
 }
 

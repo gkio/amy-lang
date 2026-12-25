@@ -380,16 +380,7 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
   // A bit for each module: with thousands of `import()`s, these are the largest tables of a build.
   const words = (count + 63) / 64
   const reach: u64[][] = []
-  for (const entry of entries) {
-    const own = bits(words, 0)
-    const todo = [entry]
-    own[entry >> 6] |= bitOf(entry)
-    while (todo.length > 0) for (const to of linker.edges[todo.pop() ?? 0]) if (!hasBit(own, to)) {
-      own[to >> 6] |= bitOf(to)
-      todo.push(to)
-    }
-    reach.push(own)
-  }
+  for (const entry of entries) reach.push(needs(linker, entry, words))
   const there: u64[][] = []
   for (let e = 0; e < entries.length; e++) there.push(bits(words, e >= pages.length ? ~(0 as u64) : 0))
   // Whatever one of those who load it may lack goes, until nothing goes any more.
@@ -412,6 +403,30 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
     }
   }
 
+  // What waits outside of functions, maybe for an `import()`, is apart from the rest, with all that needs it. What it waits for may
+  // need the rest, and if they were one chunk, both would wait for each other forever.
+  // ponytail: its neighbors run before it starts instead of right after, as in other bundlers.
+  const loading = bits(words, 0)
+  for (const one of linker.lazy) for (const loader of linker.loaders.get(one) ?? []) loading[loader >> 6] |= bitOf(loader)
+  const waits = units.map(_ => "")
+  for (const id of order) if (linker.included[id] && units[id].script.waits) {
+    const own = needs(linker, id, words)
+    let loads = false
+    for (let w = 0; w < words; w++) if ((own[w] & loading[w]) != 0) loads = true
+    if (!loads) continue
+    const behind = bits(words, 0)
+    behind[id >> 6] |= bitOf(id)
+    let grows = true
+    while (grows) {
+      grows = false
+      for (const one of order) if (!hasBit(behind, one) && linker.edges[one].some(to => hasBit(behind, to))) {
+        behind[one >> 6] |= bitOf(one)
+        grows = true
+      }
+    }
+    for (const one of order) if (hasBit(behind, one)) waits[one] += `w${id}`
+  }
+
   // ponytail: one chunk for each set of entries. If there are too many small ones, join them up to some size.
   let chunks: Chunk[] = []
   const chunkOf = units.map(_ => -1)
@@ -427,11 +442,13 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
       sets++
     }
     if (first < 0) continue
+    key += waits[id]
+    const isEntry = sets == 1 && waits[id] == waits[entries[first]]
     let at = known.get(key) ?? -1
     if (at < 0) {
       at = chunks.length
       known.set(key, at)
-      chunks.push({ name: sets > 1 ? "shared" : stem(units[entries[first]].path), entry: sets == 1 ? entries[first] : -1, page: sets == 1 && first < pages.length ? pages[first] : -1, modules: [] })
+      chunks.push({ name: sets > 1 ? "shared" : stem(units[entries[first]].path), entry: isEntry ? entries[first] : -1, page: isEntry && first < pages.length ? pages[first] : -1, modules: [] })
     }
     chunkOf[id] = at
     if (units[id].form == Form.Style) chunks[at].styles.push(id)
@@ -446,6 +463,18 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
   }
   write(units, linker, mut chunks, chunkOf, minify, mapped)
   return chunks
+}
+
+/// A bit for each module that `id` needs before it runs, and for itself.
+function needs(linker: Linker, id: i64, words: i64): u64[] {
+  const own = bits(words, 0)
+  const todo = [id]
+  own[id >> 6] |= bitOf(id)
+  while (todo.length > 0) for (const to of linker.edges[todo.pop() ?? 0]) if (!hasBit(own, to)) {
+    own[to >> 6] |= bitOf(to)
+    todo.push(to)
+  }
+  return own
 }
 
 function bits(words: i64, value: u64): u64[] {
