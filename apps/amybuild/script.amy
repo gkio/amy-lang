@@ -57,9 +57,14 @@ export function problemAt(text: string, at: i64, message: string): string {
   for (let i = 0; i < at && i < text.length; i++) {
     if (text[i] == "\n") { line++; start = i + 1 }
   }
-  const end = text.indexOf("\n", start) ?? text.length
-  const column = at - start
-  return `${line}:${column + 1}: ${message}\n\n${text.slice(start, end)}\n${" ".repeat(column)}^`
+  const column = at - start + 1
+  let end = text.indexOf("\n", start) ?? text.length
+  // Of a very long line, only what is around, and no half characters.
+  if (at - start > 100) start = at - 100
+  if (end - start > 200) end = start + 200
+  while (start < at && (text[start] & 0xc0) == 0x80) start++
+  while (end < text.length && (text[end] & 0xc0) == 0x80) end--
+  return `${line}:${column}: ${message}\n\n${text.slice(start, end)}\n${" ".repeat(at - start)}^`
 }
 
 export function readScript(text: string): Script {

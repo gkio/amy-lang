@@ -13,7 +13,7 @@ amy build apps/amybuild/amybuild.amy -o amybuild
 
 | Changed | The page |
 | --- | --- |
-| a style sheet, also one that another `@import`s | loads that sheet again |
+| a style sheet, also one that another `@import`s | gets the new rules |
 | a module that accepts itself, or that whoever imports it accepts | runs the new module, and keeps its state |
 | a module that nobody accepts, a page, any other file | loads again |
 | a module in an import cycle that a change has to go through | loads again |
@@ -28,7 +28,7 @@ if (import.meta.hot) {
 
 ## What it does not do yet
 
-TypeScript and JSX, packages of npm (`import "react"`), CSS imported by JavaScript, CSS modules, source maps, and
+TypeScript and JSX, packages of npm (`import "react"`), CSS imported by JavaScript, CSS modules, columns in source maps, and
 `amybuild build`, `preview` and `analyze`. Imports need `./`, `../` or `/`; `.js` and `/index.js` may be left out.
 
 Only files below the folder are served, none that start with a dot, none through a link that leads outside, and only to
@@ -36,33 +36,61 @@ requests for `localhost` or `127.0.0.1`.
 
 ## How it works
 
+A browser that has to ask for 1,000 files takes half a second for that alone. So it gets one script for the page, in which
+each module is a function, and after an edit only the modules that changed, over a WebSocket. Nothing is minified, and every
+line stays a line.
+
 | File | |
 | --- | --- |
-| `scan.amy` | what a script, a style sheet or a page imports, with [jsparse](../jsparse) for scripts |
+| `script.amy`, `scan.amy` | what a script, a style sheet or a page needs and offers, with [jsparse](../jsparse) for scripts |
+| `link.amy`, `scope.amy` | makes a function of a module, finds circles, and says when an import leads nowhere |
 | `graph.amy` | who imports whom, and what a change means; no files and no connections |
 | `project.amy` | the files: which are served, what has changed, what a browser gets |
 | `server.amy`, `websocket.amy` | HTTP and WebSocket |
-| `client.amy` | the script in the page |
+| `client.amy` | the script in the page: runs the modules, and puts new ones in their place |
 
-A changed module gets a new URL (`?v=1`), and so does every module between it and the one that accepts it. That way the
-browser never has two instances of one module by accident.
+- The server starts reading before anybody asks, with all processors, and sends the page at once, while it still reads the
+  rest.
+- An import is a constant of the function, since whatever it comes from has run before. Only what changes later
+  (`export let`), and what is in a circle, is looked up at each use.
+- A module offers only what somebody imports. That made the first page a third faster to run. If an edit needs more, the
+  module that is already running gives it, without running again.
+- `import()` of a name that is only known in the browser asks the server, so that no module exists twice.
+- The system says which file has changed (kqueue on macOS, inotify on Linux). A file that is empty or gone has to stay so
+  for 50 looks, since a program may be about to write it.
 
-The system tells the server that a file has changed (kqueue on macOS, inotify on Linux), and the server then asks for size
-and time of each file that a browser has asked for, and reads those that differ. A file that is empty or gone is looked at a
-second time, since an editor may be writing it. With 1,000 files, an idle server uses 2 % of one processor core.
+`test/browser.mjs` runs `test/app/forms` twice, as AmyBuild sends it and as the browser loads the same files by itself. Both
+have to do the same in the same order.
 
 ## Measured
 
-Against Bun 1.5.0 on the same generated app in the same headless Chrome, taking turns, on a busy M1 Max (load 13 to 30),
-so small differences mean nothing. Median; 3 or 4 rounds of 100 edits each.
+The same generated app in the same headless Chrome, taking turns, on a busy M1 Max (load 18 to 39), so small differences
+mean nothing. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10; medians of 3 rounds with 25 to 30 edits each, and of 14 rounds with 12
+edits for 10 modules, where Vite and Rsbuild are from a run of their own.
 
-| | AmyBuild, 10 modules | Bun | AmyBuild, 1,000 modules | Bun |
+| 10 modules | AmyBuild | Bun | Vite | Rsbuild |
 | --- | ---: | ---: | ---: | ---: |
-| JS edit to changed page | 3.0 ms | 4.6 ms | 2.4 ms | 2.5 ms |
-| CSS edit to changed page | 3.1 ms | 3.2 ms | 2.2 ms | 1.7 ms |
-| first page | 49 ms | 67 ms | 592 ms | 119 ms |
-| memory | 2.9 MiB | 40 MiB | 4.8 MiB | 92 MiB |
+| first page | 56 ms | 62 ms | 466 ms | 552 ms |
+| JS edit to changed page | 1.4 ms | 3.4 ms | 68 ms | 65 ms |
+| CSS edit to changed page | 1.6 ms | 2.3 ms | 67 ms | 67 ms |
+| memory | 3.3 MiB | 39 MiB | 131 MiB | 205 MiB |
 
-The first page of a large app is where it loses: Bun sends one bundle, AmyBuild a file for each module.
+| 1,000 modules | AmyBuild | Bun | Vite | Rsbuild |
+| --- | ---: | ---: | ---: | ---: |
+| first page | 98 ms | 213 ms | 882 ms | 1,050 ms |
+| JS edit to changed page | 1.6 ms | 5.4 ms | 67 ms | 95 ms |
+| the same, slowest of 20 | 4.3 ms | 19 ms | 87 ms | 184 ms |
+| CSS edit to changed page | 1.7 ms | 3.3 ms | 67 ms | 104 ms |
+| memory | 9.4 MiB | 91 MiB | 250 MiB | 380 MiB |
+
+| 10,000 modules | AmyBuild | Bun |
+| --- | ---: | ---: |
+| first page | 477 ms | 785 ms |
+| JS edit to changed page | 1.6 ms | 3.6 ms |
+| CSS edit to changed page | 1.5 ms | 2.5 ms |
+| memory | 60 MiB | 553 MiB |
+
+The others can do more: TypeScript, JSX and npm. Here all of them only had plain JavaScript to serve. Of the first page with
+10,000 modules, 0.15 s are the server, nearly all of it opening files.
 
 `node benchmarks/amybuild/compare.mjs ./amybuild` repeats it, with Vite and Rsbuild as well.
