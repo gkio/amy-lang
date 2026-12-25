@@ -20,6 +20,8 @@ first message, run again. `...` stands for a name or a type here.
 | `cannot change ... here` + `this still borrows it` | a `const` into it is used further down. Move that use up, keep an index, or copy the value |
 | `cannot use ... here` | something that changes it is still in use: a `mut` variable, an arrow function or a task |
 | `cannot change a borrowed value` | an item of a slice. Keep an index into the array |
+| ``an array of a fixed length has no `push` `` | `let a: i64[4]` always has four items. Give them new values with `a[i] = ...`, or use `i64[]` |
+| ``a chain has no `first` `` | after `values()` come `map`, `filter` and `take`, and then one of the ends that the message lists |
 | `... is moved inside a loop` | make the value inside the loop, or copy it in each round |
 | `... is passed twice, and the function changes it` | pass a copy as one of them |
 | `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
@@ -71,7 +73,7 @@ first message, run again. `...` stands for a name or a type here.
 | `` `x` is not defined here: it is no constant`` | functions do not see variables of the top level: pass it |
 | `` `f` calls itself, so it needs an explicit return type`` | add it. An arrow function cannot call itself: use `function` |
 | `... must return ... on every path` | a `return` at the end, or `panic("...")` where it cannot come |
-| `` `slice` takes 2 arguments, but 1 were given`` | `s.slice(from, s.length)` |
+| `` `slice` takes 2 arguments, but 1 was given`` | `s.slice(from, s.length)` |
 | `` `x` would hold no value`` | `sort`, `push` and `reserve` return nothing |
 | `this function is kept, so it cannot change ...` | put what changes into a struct with a `mut` method |
 | `cannot change ...: the function here has its own copy` | the function was made before the change: make it after that, or pass the value as a parameter |

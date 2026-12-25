@@ -23,9 +23,9 @@ a(); b(); c(); d(); e({ x: 1 } as A); f(); g(); h(); i(); j()
 //! 7: this yields i64, and not string
 //! 8: expected i64, found string
 //! 13: which `walk` this is depends on what the value is; find that out with `switch` first
-//! 14: `count` takes 1 arguments, but 2 were given
+//! 14: `count` takes 1 argument, but 2 were given
 //! 15: expected bool, found integer
-//! 16: `map` takes 1 arguments, but 2 were given
+//! 16: `map` takes 1 argument, but 2 were given
 //! 17: expected i64, found string
 //! 18: expected i64, found string
 //! 19: unknown type `Generator`
