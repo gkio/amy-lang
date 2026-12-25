@@ -1,0 +1,137 @@
+//! Makes packages of other taps known to a command, so that it can treat them as those of Homebrew itself. Only what the user trusts is
+//! read: a formula is a program.
+import { exists, readFile } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type } from "./json"
+import { readRecipe } from "./recipe"
+import { Tap, Trust, caskNames, formulaNames, fileOf, headOf, isTrusted, notTrusted, taps } from "./taps"
+import { caskReceipt, foldersIn, receipt, tapOf } from "./cellar"
+import { sha256OfText } from "./verify"
+import { packagesFor } from "./refresh"
+import { Kind, entryAt, nameOf } from "./unix"
+
+/// What a command calls something of another tap: `user/repo/name`.
+struct Full { tap: string, name: string }
+
+function fullOf(given: string): Full | null {
+  const parts = given.split("/")
+  return parts.length != 3 || parts[0] == "homebrew" ? null : { tap: `${parts[0]}/${parts[1].startsWith("homebrew-") ? parts[1].slice(9, parts[1].length) : parts[1]}`, name: parts[2] }
+}
+
+/// Reads the file of a package and everything of other taps that it needs. An error says why that cannot be done.
+export function adopt(settings: Settings, mut packages: Packages, all: Tap[], trust: Trust, tap: string, name: string, isCask: bool): void throws {
+  const at = packages.adoptedAt(name, isCask)
+  if (at >= 0) { if (packages.adopted[at].entry.textAt("tap") == tap) return; throw new Error(`two taps have ${name}: ${packages.adopted[at].entry.textAt("tap")} and ${tap}`, "TAP") }
+  const home = all.find(one => one.name == tap)
+  if (home == null) throw new Error(`the tap ${tap} is not there. To add it: amybrew tap ${tap}`, "TAP")
+  const path = fileOf(home, name, isCask)
+  if (path == "") throw new Error(`No available ${isCask ? "cask" : "formula"} with the name "${tap}/${name}".`, "UNKNOWN")
+  if (!isTrusted(trust, tap, name, isCask)) {
+    throw notTrusted(tap, name, isCask)
+  }
+  const recipe = try readRecipe(settings, tap, path, isCask)
+  const entry = recipe.entry
+  entry.set("tap_git_head", Json.of(headOf(home)))
+  if (isCask) {
+    entry.set("tap_string", Json.of(tap))
+    entry.set("ruby_source_checksum", Json.of(sha256OfText(try readFile(path))))
+    entry.set("ruby_source_path", Json.of(path.slice(home.path.length + 1, path.length)))
+  }
+  const needs: string[] = []
+  // Everywhere else they only have their short names.
+  if (!isCask) shorten(entry, needs)
+  packages.adopted.push({ name: name.clone(), isCask, entry: entryOf(entry) })
+  for (const need of needs) {
+    const full = fullOf(need)
+    if (full != null) try adopt(settings, mut packages, all, trust, full.tap, full.name, false)
+  }
+}
+
+function entryOf(entry: Json): Json { const all = Json.object(); for (let i = 0; i < entry.keys.length; i++) all.set(entry.keys[i], copy(entry.items[i])); return all }
+function copy(json: Json): Json { return { type: json.type, text: json.text, keys: json.keys.map(key => key), items: json.items.map(item => copy(item)) } }
+
+function shorten(entry: Json, needs: string[]) {
+  const at = entry.place("stable_dependencies")
+  if (at >= 0) for (const item of entry.items[at].items) {
+    const name = item.type == Type.Text ? item.text : item.keys[0]
+    if (!name.includes("/")) continue
+    needs.push(name.clone())
+    if (item.type == Type.Text) item.text = nameOf(name)
+    else item.keys[0] = nameOf(name)
+  }
+}
+
+/// What a name of a command stands for: what the taps offer, what is installed, or that too, but where it does not matter much if a file
+/// of a tap cannot be read, as for `unlink`.
+export enum Meant { Offered, Installed, There }
+
+/// The packages for a command, with those of other taps that it is about. Its names are short afterwards. Without names it is about
+/// everything that is installed.
+export function packagesWith(settings: Settings, mut names: string[], meant: Meant, limit: i64 = 604800): Packages throws {
+  let packages = try packagesFor(settings, limit)
+  try adoptNames(settings, mut packages, mut names, meant)
+  return packages
+}
+
+export function adoptNames(settings: Settings, mut packages: Packages, mut names: string[], meant: Meant) throws {
+  const all = taps(settings)
+  const trust = Trust.of(settings)
+  if (names.length == 0 && meant != Meant.Offered) try adoptInstalled(settings, mut packages, all, trust, meant == Meant.Installed)
+  for (let i = 0; i < names.length; i++) {
+    const given = names[i].clone()
+    const full = fullOf(given)
+    if (full != null) names[i] = full.name.clone()
+    else if (all.length == 0 || given.includes("/")) continue
+    if (meant == Meant.There) { try { known(settings, mut packages, all, trust, names[i]) } catch (e) { } ; continue }
+    if (full != null) {
+      const home = all.find(one => one.name == full.tap)
+      const isCask = home != null && fileOf(home, full.name, false) == "" && fileOf(home, full.name, true) != ""
+      try adopt(settings, mut packages, all, trust, full.tap, full.name, isCask)
+      continue
+    }
+    if (meant == Meant.Installed && (try known(settings, mut packages, all, trust, given))) continue
+    if (packages.hasFormula(given) || packages.hasCask(given) || ["formula_aliases", "formula_renames", "cask_renames"].some(list => packages.target(list, given) != "")) continue
+    // Homebrew itself has nothing with this name.
+    const homes: string[] = []
+    let isCask = false
+    for (const tap of all) {
+      if (fileOf(tap, given, false) != "") homes.push(tap.name.clone())
+      else if (fileOf(tap, given, true) != "") { homes.push(tap.name.clone()); isCask = true }
+    }
+    if (homes.length > 1) throw new Error(`More than one tap has ${given}. Say which one you mean: ${homes.map(home => `${home}/${given}`).join(" or ")}`, "TAP")
+    if (homes.length == 1) try adopt(settings, mut packages, all, trust, homes[0], given, isCask)
+  }
+}
+
+/// Everything that is installed from other taps. Only what one of them offers can be from there, and the rest is not even looked at.
+function adoptInstalled(settings: Settings, mut packages: Packages, all: Tap[], trust: Trust, warns: bool) throws {
+  for (const tap of all) {
+    if (tap.name.startsWith("homebrew/")) continue
+    for (const isCask of [false, true]) for (const name of isCask ? caskNames(tap) : formulaNames(tap)) {
+      if (entryAt(`${isCask ? settings.caskroom : settings.cellar}/${name}`).kind == Kind.None) continue
+      try { if (isCask) knownCask(settings, mut packages, all, trust, name); else known(settings, mut packages, all, trust, name) }
+      catch (e) { if (warns) printError(`Warning: ${name} is left as it is: ${e.message}`) }
+    }
+  }
+}
+
+/// Whether something with this name is installed from another tap, which is made known then.
+function known(settings: Settings, mut packages: Packages, all: Tap[], trust: Trust, name: string): bool throws {
+  for (const version of foldersIn(`${settings.cellar}/${name}`)) {
+    let tap = ""
+    try { tap = tapOf(receipt(settings, name, version)) } catch (e) { continue }
+    if (tap == "" || tap.startsWith("homebrew/")) continue
+    try adopt(settings, mut packages, all, trust, tap, name, false)
+    return true
+  }
+  return try knownCask(settings, mut packages, all, trust, name)
+}
+
+function knownCask(settings: Settings, mut packages: Packages, all: Tap[], trust: Trust, token: string): bool throws {
+  if (!exists(`${settings.caskroom}/${token}`)) return false
+  const tap = tapOf(caskReceipt(settings, token))
+  if (tap == "" || tap.startsWith("homebrew/")) return false
+  try adopt(settings, mut packages, all, trust, tap, token, true)
+  return true
+}

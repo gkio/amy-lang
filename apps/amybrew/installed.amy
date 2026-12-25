@@ -5,7 +5,7 @@ import { Packages } from "./packages"
 import { Json, Type, parseJson } from "./json"
 import { closureOf, needsOf, formulaOf, Use } from "./formula"
 import { comparePackages } from "./version"
-import { racks, receipt, tapOf, linkedVersion, foldersIn, caskVersion, isCaskFromCore, OPT } from "./cellar"
+import { racks, receipt, tapOf, linkedVersion, foldersIn, caskVersion, isCaskKnown, OPT } from "./cellar"
 
 /// The version of a formula that others use.
 export struct Installed {
@@ -96,7 +96,7 @@ export function neededByCask(settings: Settings, packages: Packages, token: stri
   const version = caskVersion(settings, token)
   if (version == "") return []
   const entry = try packages.cask(token)
-  if (entry != null && isCaskFromCore(settings, token)) return needsOfCask(entry)
+  if (entry != null && isCaskKnown(settings, packages, token)) return needsOfCask(entry)
   // The kept file of a cask from another tap: everything in quotes where it speaks of formulae. Better too much than too little.
   const names: string[] = []
   const root = `${settings.caskroom}/${token}/.metadata/${version}`

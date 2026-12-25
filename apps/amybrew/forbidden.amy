@@ -1,0 +1,99 @@
+//! What somebody who looks after this Mac does not want on it, as `HOMEBREW_FORBIDDEN_FORMULAE` and others say.
+import { Json, Type } from "./json"
+import { Settings } from "./settings"
+import { remoteOf, taps } from "./taps"
+import { small } from "./spelling"
+import { withoutColon } from "./parts"
+import { environment } from "./unix"
+
+function words(name: string): string[] { return (environment(`HOMEBREW_${name}`) ?? "").replaceAll("\n", " ").split(" ").filter(word => word != "") }
+
+/// `what` is in it, under one of its names.
+function has(list: string, name: string, tap: string): bool {
+  return words(list).some(word => word == name || word == `${tap}/${name}`)
+}
+
+function refused(what: string, list: string): Error {
+  const contact = environment("HOMEBREW_FORBIDDEN_OWNER_CONTACT") ?? ""
+  return new Error(`${what} by ${environment("HOMEBREW_FORBIDDEN_OWNER") ?? "you"} in \`$HOMEBREW_${list}\`.${contact == "" ? "" : `\n${contact}`}`, "FORBIDDEN")
+}
+
+/// Stops if a formula may not be installed, whoever needs it. `tap` is "" for one of Homebrew.
+export function checkFormula(settings: Settings, name: string, tap: string, entry: Json) throws {
+  if (tap != "") try checkTap(settings, tap)
+  if (has("FORBIDDEN_FORMULAE", name, tap == "" ? "homebrew/core" : tap)) throw refused(`The installation of ${name} was forbidden`, "FORBIDDEN_FORMULAE")
+  const at = entry.place("license")
+  let list = small(words("FORBIDDEN_LICENSES").join(" "))
+  if (at < 0 || list == "") return
+  for (const special of ["public domain", "cannot represent"]) list = list.replaceAll(special, special.replaceAll(" ", "_"))
+  if (isForbidden(entry.items[at], list.split(" "))) throw refused(`The licenses of ${name} were forbidden`, "FORBIDDEN_LICENSES")
+}
+
+/// The same for a cask. `kinds` are those of its parts, such as `pkg`.
+export function checkCask(settings: Settings, token: string, tap: string, kinds: string[]) throws {
+  if (tap != "") try checkTap(settings, tap)
+  if ((environment("HOMEBREW_FORBID_CASKS") ?? "") != "") throw refused(`The installation of ${token} was forbidden`, "FORBID_CASKS")
+  if (has("FORBIDDEN_CASKS", token, tap == "" ? "homebrew/cask" : tap)) throw refused(`The installation of ${token} was forbidden`, "FORBIDDEN_CASKS")
+  for (const word of words("FORBIDDEN_CASK_ARTIFACTS")) {
+    if (kinds.some(kind => kind.replaceAll("_", "") == small(word).replaceAll("_", ""))) throw refused(`${token} has a part of the kind ${word}, which was forbidden`, "FORBIDDEN_CASK_ARTIFACTS")
+  }
+}
+
+/// Stops if nothing of a tap may be used. `remote` is where it is loaded from, if it is not there yet.
+export function checkTap(settings: Settings, name: string, remote: string = "") throws {
+  const allowed = words("ALLOWED_TAPS")
+  const forbidden = words("FORBIDDEN_TAPS")
+  if (allowed.length == 0 && forbidden.length == 0) return
+  let from = remote
+  for (const tap of taps(settings)) if (from == "" && tap.name == name) from = remoteOf(tap)
+  const usual = `github.com/${name.split("/")[0]}/homebrew-${name.split("/")[1]}`
+  const place = from == "" ? usual : repository(from)
+  const means = (word: string): bool => isRemote(word) ? repository(word) == place : place == usual && small(word).replaceAll("/homebrew-", "/") == name
+  if (forbidden.some(word => means(word))) throw refused(`The tap ${name} was forbidden`, "FORBIDDEN_TAPS")
+  if (allowed.length > 0 && !allowed.some(word => means(word))) throw refused(`The tap ${name} was not allowed`, "ALLOWED_TAPS")
+}
+
+function isRemote(word: string): bool { return word.includes(":") || ["/", ".", "~"].some(first => word.startsWith(first)) }
+
+/// `github.com/user/homebrew-repo`, however it is written.
+function repository(remote: string): string {
+  let text = small(remote)
+  const start = text.indexOf("://")
+  if (start != null) text = text.slice(start + 3, text.length)
+  const user = text.indexOf("@")
+  if (user != null) text = text.slice(user + 1, text.length).replaceAll(":", "/")
+  while (text.endsWith("/")) text = text.slice(0, text.length - 1)
+  return text.endsWith(".git") ? text.slice(0, text.length - 4) : text
+}
+
+/// `{":any_of": ["MIT", {":all_of": […]}]}`: one of them is enough, or all of them count.
+function isForbidden(license: Json, list: string[]): bool {
+  if (license.type != Type.Object) return list.some(word => covers(word, small(withoutColon(license.text))))
+  if (license.keys.length == 0) return false
+  const all = license.items[0]
+  if (license.keys[0] == ":any_of") return all.items.length > 0 && !all.items.some(one => !isForbidden(one, list))
+  if (license.keys[0] == ":all_of") return all.items.some(one => isForbidden(one, list))
+  return list.some(word => covers(word, small(withoutColon(license.keys[0]))))
+}
+
+/// `gpl-2.0-or-later` in the list stands for all later versions too, and `gpl-2.0-only` for this one in both ways to write it.
+function covers(word: string, license: string): bool {
+  if (word == license) return true
+  const [name, version, later] = versionOf(word)
+  const [other, its, _later] = versionOf(license)
+  return version != "" && name == other && (later == "later" ? version <= its : version == its)
+}
+
+/// The name, the version, and "later" if it stands for later versions too.
+function versionOf(license: string): [string, string, string] {
+  const parts = license.split("-")
+  const last = parts.length - 1
+  const isLater = license.endsWith("-or-later") || license.endsWith("+")
+  for (let i = 1; i <= last; i++) {
+    const first = parts[i].length > 0 ? parts[i][0] : 0
+    if (first >= '0' && first <= '9') {
+      return [parts.slice(0, i).join("-"), parts[i].replaceAll("+", ""), isLater ? "later" : ""]
+    }
+  }
+  return [license.clone(), "", ""]
+}

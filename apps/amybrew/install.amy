@@ -7,7 +7,7 @@ import { formulaOf, nameOfFormula } from "./formula"
 import { add, thereOf, wasAsked } from "./plan"
 import { Order, Wishes } from "./order"
 import { carryOut } from "./pour"
-import { isFromCore, receipt } from "./cellar"
+import { isKnown, receipt } from "./cellar"
 import { replaceFile } from "./packages"
 import { Json, pretty } from "./json"
 import { lockFormulae } from "./keg"
@@ -21,7 +21,7 @@ export function install(settings: Settings, packages: Packages, names: string[],
     const name = try nameOfFormula(packages, given)
     if (order.names.some(other => other == name)) continue
     const now = thereOf(settings, name)
-    if (now.versions.length > 0 && !isFromCore(settings, name)) throw refusal(`${name} is installed from another tap. First: amybrew uninstall ${name}`)
+    if (now.versions.length > 0 && !isKnown(settings, packages, name)) throw refusal(`${name} is installed from another tap. First: amybrew uninstall ${name}`)
     const formula = try formulaOf(packages, name)
     const isNewest = now.versions.some(version => version == formula.version)
     if (now.versions.length > 0 && now.used != "") {
@@ -68,7 +68,7 @@ export function reinstall(settings: Settings, packages: Packages, names: string[
   for (const given of names) {
     const name = try nameOfFormula(packages, given)
     if (thereOf(settings, name).versions.length == 0) throw new Error(`${name} is not installed. To install it: amybrew install ${name}`, "MISSING")
-    if (!isFromCore(settings, name)) throw refusal(`${name} is from another tap`)
+    if (!isKnown(settings, packages, name)) throw refusal(`${name} is from another tap`)
     if (order.names.some(other => other == name)) continue
     order.names.push(name.clone())
     if (!order.jobs.some(job => job.bottle.formula.name == name)) try add(settings, packages, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)

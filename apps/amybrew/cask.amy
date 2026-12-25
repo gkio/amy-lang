@@ -3,6 +3,8 @@
 //! Brew unpacks a cask, goes through all files once for each right and mark, and to take an app away copies it back first. Here
 //! everything is made ready in a folder of its own, all files are visited once, and apps only ever change their place. Until all
 //! casks are opened and checked, nothing that anybody else can see has changed, and a cask that fails is as it was before.
+import { checkCask } from "./forbidden"
+import { fullName } from "./taps"
 import { writeFile, writeOutput } from "fs"
 import { now } from "clock"
 import { Settings, systemNumber } from "./settings"
@@ -196,7 +198,6 @@ function planned(settings: Settings, packages: Packages, token: string, old: str
     if (at >= 0) for (let i = 0; i < before.items[at].keys.length; i++) if (!places.items[now].has(before.items[at].keys[i])) places.items[now].set(before.items[at].keys[i], copyOf(before.items[at].items[i]))
   }
   const entry = inLanguage(whole, languagesIn(places))
-  if (entry.textAt("tap_string") != "homebrew/cask") throw refusal(`${token} is from another tap`)
   try checkNeeds(settings, entry)
   const others = entry.place("conflicts_with_args")
   if (others >= 0) for (const list of entry.items[others].items) {
@@ -212,6 +213,7 @@ function planned(settings: Settings, packages: Packages, token: string, old: str
   const things = try thingsOf(settings, list, places, `${settings.caskroom}/${token}/${version}${only == "" ? "" : "/"}${only}`)
   if (things.length == 0) throw refuse("there is nothing in it to install")
   for (const thing of things) try checkThing(thing, token)
+  try checkCask(settings, token, entry.textAt("tap"), things.map(thing => thing.word))
   const crate = try crateOf(settings, token, version, entry, things)
   if (how.needsSum && crate.files[0].sum == "") throw refuse(`Cask '${token}' does not have a sha256 checksum defined and was not installed.`)
   let caveats = entry.textAt("raw_caveats").replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix)
@@ -247,7 +249,7 @@ export function installCasks(settings: Settings, packages: Packages, tokens: str
     const token = tokenNow(packages, given)
     const here = caskVersion(settings, token)
     if (here == "") {
-      if (settings.terminal && tokens.length == 1 && isPlainName(token) && isUnknown(settings, packages, token)) return unknown(settings, packages, token, "install")
+      if (settings.terminal && tokens.length == 1 && isPlainName(token) && isUnknown(packages, token)) return unknown(settings, packages, token, "install")
       try { plan(settings, packages, token, "", true, how, jobs, formulae) } catch (e) { fail(settings, token, e, mut answer) }
       continue
     }
@@ -444,7 +446,7 @@ function carry(settings: Settings, packages: Packages, jobs: Job[], formulae: st
   const files: Download[] = []
   const owners: i64[] = []
   for (let i = 0; i < jobs.length; i++) for (const file of jobs[i].crate.files) { files.push(copyOfDownload(file)); owners.push(i) }
-  if (!settings.terminal) printError(`==> Fetching downloads for: ${sentence(jobs.map(job => job.asked ? job.token : "").filter(token => token != ""))}`)
+  if (!settings.terminal) printError(`==> Fetching downloads for: ${sentence(jobs.map(job => job.asked ? fullName(job.entry, job.token) : "").filter(token => token != ""))}`)
   const wrong = try fetchAll(settings, files, look.live, () => {
     for (let i = 0; i < rows.length; i++) rows[i].got = 0
     for (let i = 0; i < files.length; i++) rows[owners[i]].got += loaded(settings, files[i])

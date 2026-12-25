@@ -1,0 +1,42 @@
+//! Where a formula of another tap comes from: the address of its source, and those of everything that it needs besides.
+import { Json, Type, copyOf } from "./json"
+import { Formula } from "./formula"
+import { Download } from "./fetch"
+import { endingOf, nameIn, wordsFor } from "./crate"
+
+function trouble(text: string): Error { return new Error(text, "MAKE") }
+
+/// What has to be loaded: the source first, and then each resource.
+export function sourcesOf(formula: Formula): Download[] throws {
+  const entry = formula.entry
+  const at = entry.place("stable_url_args")
+  if (at < 0) throw trouble(`${formula.name} has no address for this Mac`)
+  const more = entry.items[at].items.length > 1 ? copyOf(entry.items[at].items[1]) : Json.object()
+  const all: Download[] = []
+  if (!isRepository(entry)) all.push(try downloadOf(entry.items[at].items[0].text, more, entry.textAt("stable_checksum"), `${formula.name}--${formula.version}`))
+  const others = entry.place("resources")
+  if (others >= 0) for (let i = 0; i < entry.items[others].keys.length; i++) {
+    const one = entry.items[others].items[i]
+    // A patch can be written in the file itself.
+    if (one.has("data")) { all.push({ url: "", sum: "", name: "", link: "" }); continue }
+    all.push(try downloadOf(one.textAt("url"), one.has("more") ? copyOf(one.items[one.place("more")]) : Json.object(), one.textAt("sha256"), `${formula.name}--${entry.items[others].keys[i].replaceAll("/", "-")}--${one.textAt("version")}`))
+  }
+  return all
+}
+
+/// Whether the source is cloned with Git.
+export function isRepository(entry: Json): bool {
+  const args = entry.items[entry.place("stable_url_args")]
+  return args.items[0].text.endsWith(".git") || args.items.length > 1 && (args.items[1].has(":tag") || args.items[1].has(":revision") || args.items[1].textAt(":using") == ":git")
+}
+
+function downloadOf(url: string, more: Json, sum: string, link: string): Download throws {
+  if (!url.startsWith("https://") && !(url.startsWith("http://") && sum != "")) throw trouble(`${url} is not encrypted, and nothing says what it has to be`)
+  for (const key of more.keys) if (![":using", ":header", ":headers", ":cookies", ":referer", ":user_agent", ":verified"].some(known => known == key)) throw trouble(`its address has ${key}`)
+  const using = more.has(":using") ? copyOf(more.items[more.place(":using")]) : Json.nothing()
+  if (using.type == Type.Object) throw trouble(`it is loaded in a way of its own, ${using.items.length > 0 ? using.items[0].text : ""}`)
+  if (using.type == Type.Text && ![":nounzip", ":homebrew_curl", ":curl"].some(known => known == using.text)) throw trouble(`it is loaded with ${using.text}`)
+  if (more.has(":headers")) more.set(":header", copyOf(more.items[more.place(":headers")]))
+  const name = nameIn(url)
+  return { url, sum, name, link: `${link}${endingOf(name)}`, words: try wordsFor(more, false) }
+}

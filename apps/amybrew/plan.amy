@@ -1,17 +1,18 @@
 //! What has to be installed or upgraded so that some formulae are there in their newest version, in the order in which it is done.
+import { checkFormula } from "./forbidden"
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { refusal, sentence } from "./answer"
-import { formulaOf, closureOf } from "./formula"
-import { Bottle, bottleOf, fitsHere, minimumsOf } from "./bottle"
+import { Use, closureOf, formulaOf, needsOf } from "./formula"
+import { Bottle, bottleOf, fitsHere, minimumsOf, isMade } from "./bottle"
 import { copyOfDownload, fetch } from "./fetch"
 import { Service, serviceOf } from "./service"
 import { checkSteps } from "./steps"
 import { isDisabled, isDeprecated, whyNot } from "./state"
 import { comparePackages, isHead } from "./version"
-import { foldersIn, isFromCore, linkedVersion, receipt, LINKED, OPT, PINNED } from "./cellar"
-import { Kind, entryAt, isFolder, isLink, isWritable, linkTarget, resolved, targetAt, today } from "./unix"
+import { foldersIn, isKnown, linkedVersion, receipt, LINKED, OPT, PINNED } from "./cellar"
+import { Kind, entryAt, isFolder, isLink, isWritable, linkTarget, nameOf, resolved, targetAt, today } from "./unix"
 
 export struct Job {
   bottle: Bottle
@@ -41,11 +42,12 @@ export function thereOf(settings: Settings, name: string): There {
 export function add(settings: Settings, packages: Packages, name: string, asked: bool, mut jobs: Job[]) throws {
   const bottle = try choose(settings, packages, name, asked)
   let minimums: Json | null = null
-  for (const need of bottle.needs) {
+  const needs = bottle.made ? bottle.tools.map(tool => tool) : bottle.needs.map(need => need)
+  for (const need of needs) {
     if (jobs.some(job => job.bottle.formula.name == need)) continue
     const there = thereOf(settings, need)
     if (there.versions.length > 0) {
-      if (!isFromCore(settings, need)) throw refusal(`${name} needs ${need}, and the one that is installed is from another tap`)
+      if (!isKnown(settings, packages, need)) throw refusal(`${name} needs ${need}, and the one that is installed is from another tap`)
       const newest = (try formulaOf(packages, need)).version
       if (there.used != "" && there.versions.some(version => version == newest)) continue
       if (there.used != "") {
@@ -110,17 +112,19 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
   if (about == null) throw refusal(`there is no formula ${name}`)
   if (about.incompatible) throw refusal(`${name} does not work on this Mac`)
   if (isDisabled(about, today())) throw new Error(`${name} has been ${whyNot(entry, true)}`, "DISABLED")
+  try checkFormula(settings, name, entry.textAt("tap"), entry)
   try checkSteps(entry, name)
-  const only = entry.place("pour_bottle_args")
+  const made = isMade(settings, entry)
+  const only = made ? -1 : entry.place("pour_bottle_args")
   const condition = only < 0 ? "" : entry.items[only].textAt(":only_if")
   if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw refusal(`${name} needs the Command Line Tools: xcode-select --install`)
   if (condition == ":default_prefix" && settings.prefix != "/opt/homebrew") throw refusal(`the bottle of ${name} only works in /opt/homebrew`)
-  if (!fitsHere(settings, entry)) throw refusal(`the bottle of ${name} only works in ${entry.textAt("bottle_cellar")}`)
-  try checkRequirements(settings, name, entry)
+  if (!made && !fitsHere(settings, entry)) throw refusal(`the bottle of ${name} only works in ${entry.textAt("bottle_cellar")}`)
+  try checkRequirements(settings, name, entry, made)
   const conflicts = entry.place("conflicts")
   if (conflicts >= 0) for (const one of entry.items[conflicts].items) {
     const other = one.type == Type.Text ? one.text : one.items[0].text
-    if (isLink(`${settings.prefix}/${LINKED}/${other}`)) throw new Error(`${name} and ${other} cannot be linked at the same time. \`amybrew unlink ${other}\` makes room for ${name}.`, "CONFLICT")
+    if (other != name && isLink(`${settings.prefix}/${LINKED}/${nameOf(other)}`)) throw new Error(`${name} and ${other} cannot be linked at the same time. \`amybrew unlink ${other}\` makes room for ${name}.`, "CONFLICT")
   }
   for (const other of entry.textsAt("oldnames")) {
     if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw refusal(`${name} is installed under its old name ${other}`)
@@ -131,18 +135,30 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
   }
   if (!isWritable(settings.cellar) && entryAt(settings.cellar).kind != Kind.None || !isWritable(settings.prefix)) throw refusal(`${settings.prefix} belongs to somebody else`)
   const warning = isDeprecated(about, today()) ? `${name} has been ${whyNot(entry, false)}` : ""
-  let bottle = try bottleOf(settings, formula, try closureOf(settings, packages, name), asked)
+  const needs = try closureOf(settings, packages, name)
+  const tools: string[] = []
+  if (made) {
+    for (const need of needs) tools.push(need.clone())
+    for (const need of try needsOf(settings, entry)) {
+      if (need.use != Use.Build) continue
+      for (const other of try closureOf(settings, packages, need.name)) if (!tools.some(tool => tool == other)) tools.push(other.clone())
+      if (!tools.some(tool => tool == need.name)) tools.push(need.name.clone())
+    }
+  }
+  let bottle = try bottleOf(settings, formula, needs, asked)
   bottle.warning = warning
+  bottle.tools = tools
   return bottle
 }
 
 /// Requirements such as `{":macos": [":ventura"]}`. What is only needed to build does not matter.
-function checkRequirements(settings: Settings, name: string, entry: Json) throws {
+function checkRequirements(settings: Settings, name: string, entry: Json, made: bool) throws {
   const at = entry.place("stable_dependencies")
   if (at < 0) return
   for (const item of entry.items[at].items) {
     const what = item.type == Type.Text ? item.text : item.keys[0]
     if (!what.startsWith(":") || what == ":macos" && item.type == Type.Text) continue
+    if (made && what == ":xcode") { if (!isFolder("/Applications/Xcode.app/Contents/Developer")) throw refusal(`${name} needs Xcode`); continue }
     if (item.type == Type.Text) throw refusal(`${name} needs ${what}`)
     const words = item.items[0].type == Type.Text ? [item.items[0].text] : item.items[0].items.map(word => word.text)
     if (words.some(word => word == ":build")) continue

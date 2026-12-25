@@ -1,12 +1,12 @@
 //! `cleanup` and `autoremove`: takes away what nobody needs any more. Old versions, old downloads, links that lead nowhere.
 import { fitsHere } from "./bottle"
 import { readFolder, writeFile } from "fs"
-import { Settings } from "./settings"
+import { Settings, logsFolder } from "./settings"
 import { Packages } from "./packages"
 import { Answer, arrow } from "./answer"
 import { Look, Shade } from "./look"
 import { formulaOf } from "./formula"
-import { caskVersion, foldersIn, isFromCore, racks } from "./cellar"
+import { caskVersion, foldersIn, isKnown, racks } from "./cellar"
 import { isOutdated, thereOf } from "./plan"
 import { comparePackages, isHead } from "./version"
 import { survey, neededByCasks, unneeded } from "./installed"
@@ -52,7 +52,7 @@ function isKept(name: string): bool { return (environment("HOMEBREW_NO_CLEANUP_F
 
 function oldKegs(settings: Settings, packages: Packages, name: string, broom: Broom, work: string, mut dirt: Dirt) throws {
   const there = thereOf(settings, name)
-  if (there.versions.length < 2 || !packages.hasFormula(name) || !isFromCore(settings, name)) return
+  if (there.versions.length < 2 || !packages.hasFormula(name) || !isKnown(settings, packages, name)) return
   const newest = (try formulaOf(packages, name)).version
   const versions = there.versions.filter(version => !isHead(version))
   versions.sort((a, b) => comparePackages(a, b))
@@ -140,7 +140,7 @@ function downloads(settings: Settings, packages: Packages, names: string[], broo
 
 /// What a formula has written while it was installed goes after 30 days.
 function oldLogs(settings: Settings, broom: Broom, mut dirt: Dirt) {
-  const logs = environment("HOMEBREW_LOGS") ?? `${environment("HOME") ?? ""}/Library/Logs/Homebrew`
+  const logs = logsFolder()
   const days = broom.days < 30 ? broom.days : 30
   for (const name of foldersIn(logs)) {
     if (!name.startsWith(".") && unixTime() - entryAt(`${logs}/${name}`).modified / 1000000000 > days * 86400) take(settings, `${logs}/${name}`, broom.dry, mut dirt)

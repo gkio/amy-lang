@@ -1,0 +1,66 @@
+//! The list of parts that belongs to what was made here, as programs read it that look for known weaknesses. A bottle has its own.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, parseJson, plain, pretty } from "./json"
+import { Formula, formulaOf, licenseOf } from "./formula"
+import { Bottle, timeText } from "./bottle"
+import { fullName } from "./taps"
+import { versionOf } from "./version"
+import { nameOf } from "./unix"
+
+/// One part. `more` are the checksums and the address of the package, each a list or "".
+function part(id: string, name: string, version: string, from: string, license: string, built: string, sum: string, full: string): string {
+  const said = (text: string): string => plain(Json.of(text == "" ? "NOASSERTION" : text))
+  const sums = sum == "" ? "" : `{"algorithm":"SHA256","checksumValue":${plain(Json.of(sum))}}`
+  const place = full == "" ? "" : `{"referenceCategory":"PACKAGE-MANAGER","referenceLocator":${plain(Json.of(`pkg:brew/${full.replaceAll("@", "%40").replaceAll("+", "%2B")}@${version}`))},"referenceType":"purl"}`
+  return `{"SPDXID":${plain(Json.of(id))},"name":${plain(Json.of(name))},"versionInfo":${plain(Json.of(version))},"filesAnalyzed":false,"licenseDeclared":"NOASSERTION",${built == "" ? "" : `"builtDate":"${built}",`}"licenseConcluded":${said(license)},"downloadLocation":${said(from)},"copyrightText":"NOASSERTION","externalRefs":[${place}],"checksums":[${sums}]}`
+}
+
+function relation(from: string, kind: string, to: string): string { return `{"spdxElementId":${plain(Json.of(from))},"relationshipType":"${kind}","relatedSpdxElement":${plain(Json.of(to))}}` }
+
+/// In an id, everything besides letters, digits and `-` is written as a number: `.40.` for `@`.
+function idOf(kind: string, name: string): string {
+  let id = `SPDXRef-${kind}-`
+  const digits = "0123456789abcdef"
+  const bytes = name.bytes()
+  for (let i = 0; i < bytes.length; i++) {
+    const c = bytes[i]
+    if (c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-") id += name.slice(i, i + 1)
+    else id += `.${digits.slice(c as i64 / 16, c as i64 / 16 + 1)}${digits.slice(c as i64 % 16, c as i64 % 16 + 1)}.`
+  }
+  return id
+}
+
+/// The whole list for a formula. `newest` is when its source was made, and `compiler` the version of Clang.
+export function listOfParts(settings: Settings, packages: Packages, bottle: Bottle, newest: i64, compiler: string): string throws {
+  const formula = bottle.formula
+  const name = formula.name
+  const version = versionOf(formula.version)
+  const time = timeText(newest)
+  const source = idOf("Archive", `${name}-src`)
+  const url = formula.entry.items[formula.entry.place("stable_url_args")].items[0].text
+  const sum = formula.entry.textAt("stable_checksum")
+  const parts = [part(source, name, version, url, licenseOf(formula.entry), time, sum, fullName(formula.entry, name))]
+  const ids = [source.clone()]
+  const relations: string[] = []
+  for (const need of bottle.needs) {
+    const other = try formulaOf(packages, need)
+    if (other.entry.textAt("bottle_checksum") == "") continue
+    const id = idOf("Package", `SPDXRef-${need}-${other.version}`)
+    const at = `https://ghcr.io/v2/homebrew/core/${need.replaceAll("@", "/").replaceAll("+", "x")}/blobs/sha256:${other.entry.textAt("bottle_checksum")}`
+    parts.push(part(id, need, other.version, at, licenseOf(other.entry), "", other.entry.textAt("bottle_checksum"), fullName(other.entry, need)))
+    relations.push(relation(id, "RUNTIME_DEPENDENCY_OF", source))
+    ids.push(id)
+  }
+  parts.push(part("SPDXRef-Compiler", "clang", compiler, "", "", "", "", ""))
+  ids.push("SPDXRef-Compiler")
+  let files = ""
+  if (sum != "") {
+    files = `{"SPDXID":${plain(Json.of(idOf("File", name)))},"fileName":${plain(Json.of(nameOf(url)))},"checksums":[{"algorithm":"SHA256","checksumValue":${plain(Json.of(sum))}}]}`
+    relations.push(relation(idOf("File", name), "PACKAGE_OF", source))
+  }
+  relations.push(relation("SPDXRef-Compiler", "BUILD_TOOL_OF", source))
+  const told = plain(Json.of(`SBOM-SPDX-${name}-${version}`))
+  const place = plain(Json.of(`https://formulae.brew.sh/spdx/${name}-${version}.json`))
+  return pretty(try parseJson(`{"SPDXID":"SPDXRef-DOCUMENT","spdxVersion":"SPDX-2.3","name":${told},"creationInfo":{"created":"${time}","creators":["Tool: https://github.com/Homebrew/brew"]},"dataLicense":"CC0-1.0","documentNamespace":${place},"documentDescribes":[${ids.map(id => plain(Json.of(id))).join(",")}],"files":[${files}],"packages":[${parts.join(",")}],"relationships":[${relations.join(",")}]}`))
+}

@@ -1,0 +1,850 @@
+//! Reads Ruby as far as formulae and casks use it, and makes a tree of it. It runs nothing: what a call means is for others to say.
+//! A body that it cannot read becomes a `Broken` part, which only matters if somebody needs it.
+
+export enum Is {
+  Nil, True, False, Self, Number, Text, Symbol, List, Hash, Pattern, Const, Call, Field, And, Or, Not, If, Case, When, Set, Def, Class,
+  Body, Block, Return, Next, Break, Splat, Range, Try, While, Broken,
+}
+
+/// A part of the tree. Which of its fields say something depends on what it is.
+export struct Node {
+  is: Is
+  line: i64
+  text: string = ""
+  /// What a method is called on, or -1.
+  on: i64 = -1
+  parts: i64[] = []
+  block: i64 = -1
+  names: string[] = []
+}
+
+enum Sort { Word, Const, Field, Number, Text, Symbol, Label, Sign, Line, Pattern, Words, End }
+
+/// `pieces` of a text: what is written there and Ruby in `#{ }`, in turns.
+struct Token { sort: Sort, text: string, line: i64, spaced: bool, tight: bool, pieces: string[] }
+
+const OPENING = ["do", "def", "class", "module", "case", "begin", "if", "unless", "while", "until", "for"]
+const WORDS = ["do", "if", "unless", "and", "or", "then", "while", "until", "rescue", "ensure", "end", "in", "when", "else", "elsif"]
+/// Longer ones first.
+const SIGNS = [
+  "**=", "<=>", "===", "...", "<<=", "||=", "&&=", "&.", "=>", "==", "=~", "!=", "!~", "<=", ">=", "<<", ">>", "&&", "||", "+=", "-=",
+  "*=", "/=", "->", "..", "**", "::", "(", ")", "[", "]", "{", "}", ",", ".", "=", "<", ">", "!", "?", ":", "+", "-", "*", "/", "%", "&", "|", "^", "~",
+]
+
+function letter(c: u8): bool { return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c == "_" || c >= 128 }
+function digit(c: u8): bool { return c >= "0" && c <= "9" }
+function wide(c: u8): bool { return c >= "A" && c <= "Z" }
+function blank(c: u8): bool { return c == " " || c == "\t" || c == "\r" }
+
+function wrong(line: i64, what: string): Error { return new Error(`line ${line}: ${what}`, "RUBY") }
+
+struct Heredoc { token: i64, word: string, raw: bool, strips: bool, dash: bool }
+
+struct Lexer {
+  source: string
+  at: i64
+  line: i64
+  tokens: Token[] = []
+  open: Heredoc[] = []
+
+  peek(more: i64): u8 { return this.at + more < this.source.length ? this.source[this.at + more] : 0 as u8 }
+
+  /// Whether a value comes next, and not something between two values.
+  wants(): bool {
+    if (this.tokens.length == 0) return true
+    const last = this.tokens[this.tokens.length - 1]
+    switch (last.sort) {
+      case Sort.Line: case Sort.Label: return true
+      case Sort.Sign: return last.text != ")" && last.text != "]" && last.text != "}"
+      case Sort.Word: return WORDS.some(word => word == last.text && word != "end") || last.text == "return" || last.text == "not"
+      default: return false
+    }
+  }
+
+  mut add(sort: Sort, text: string, from: i64, own pieces: string[]) {
+    const spaced = from == 0 || blank(this.source[from - 1]) || this.source[from - 1] == "\n"
+    const after = this.at < this.source.length ? this.source[this.at] : "\n"
+    this.tokens.push({ sort, text, line: this.line, spaced, tight: !blank(after) && after != "\n", pieces })
+  }
+
+  mut all(): Token[] throws {
+    // Behind `__END__` there are only patches.
+    while (this.at < this.source.length && !(this.source[this.at] == "_" && this.source.slice(this.at, this.source.length).startsWith("__END__\n"))) try this.one()
+    this.add(Sort.Line, "", this.at, [])
+    this.add(Sort.End, "", this.at, [])
+    return this.tokens.map(token => ({ sort: token.sort, text: token.text, line: token.line, spaced: token.spaced, tight: token.tight, pieces: token.pieces.map(piece => piece) } as Token))
+  }
+
+  mut one() throws {
+    const from = this.at
+    const c = this.source[from]
+    if (blank(c)) { this.at += 1; return }
+    if (c == "\\" && this.peek(1) == "\n") { this.at += 2; this.line += 1; return }
+    if (c == "#") { while (this.at < this.source.length && this.source[this.at] != "\n") this.at += 1; return }
+    if (c == "\n" || c == ";") {
+      this.at += 1
+      if (c == "\n") { this.line += 1; if (this.open.length > 0) try this.bodies(); if (this.goesOn()) return }
+      if (this.tokens.length == 0 || this.tokens[this.tokens.length - 1].sort != Sort.Line) this.add(Sort.Line, "", from, [])
+      return
+    }
+    const wants = this.wants()
+    const spaced = from == 0 || blank(this.source[from - 1]) || this.source[from - 1] == "\n"
+    // Behind a word and a space, such as in `regex /v/` and `%w[a b]`, a value can start too.
+    const starts = wants || spaced && this.tokens[this.tokens.length - 1].sort == Sort.Word && !blank(this.peek(1)) && this.peek(1) != "="
+    if (c == "\"" || c == "'" || c == "`") {
+      this.at += 1
+      const pieces = try this.quoted(c, c, c != "'")
+      if (this.peek(0) == ":" && this.peek(1) != ":" && c != "`") { this.at += 1; this.add(Sort.Label, pieces.join(""), from, []); return }
+      return this.add(Sort.Text, c == "`" ? "`" : "", from, pieces)
+    }
+    if (c == "%" && starts) {
+      const kind = this.peek(1)
+      const at = letter(kind) ? 2 : 1
+      const open = this.peek(at)
+      if (!letter(open) && !digit(open) && !blank(open) && open != "\n" && open != "=" && open != 0) {
+        const close = open == "(" ? ")" : open == "[" ? "]" : open == "{" ? "}" : open == "<" ? ">" : open
+        this.at += at + 1
+        const pieces = try this.quoted(open, close, kind != "q" && kind != "w" && kind != "i")
+        if (kind == "w" || kind == "W" || kind == "i" || kind == "I") {
+          return this.add(Sort.Words, kind == "i" || kind == "I" ? ":" : "", from, pieces.join("").replaceAll("\n", " ").split(" ").filter(word => word != ""))
+        }
+        if (kind == "r") { while (letter(this.peek(0))) this.at += 1; return this.add(Sort.Pattern, pieces.join(""), from, []) }
+        return this.add(Sort.Text, "", from, pieces)
+      }
+    }
+    if (c == "/" && starts) {
+      this.at += 1
+      const text = (try this.quoted("/", "/", false)).join("")
+      while (letter(this.peek(0))) this.at += 1
+      return this.add(Sort.Pattern, text, from, [])
+    }
+    if (c == "<" && this.peek(1) == "<" && (this.peek(2) == "~" || this.peek(2) == "-" || starts && wide(this.peek(2)))) {
+      const marks = this.peek(2) == "~" || this.peek(2) == "-"
+      let at = this.at + (marks ? 3 : 2)
+      const mark = at < this.source.length ? this.source[at] : 0 as u8
+      const inQuotes = mark == "'" || mark == "\""
+      if (inQuotes) at += 1
+      const word = at
+      while (at < this.source.length && (letter(this.source[at]) || digit(this.source[at]))) at += 1
+      if (at > word) {
+        this.open.push({ token: this.tokens.length, word: this.source.slice(word, at), raw: mark == "'", strips: this.peek(2) == "~", dash: marks })
+        this.at = inQuotes ? at + 1 : at
+        return this.add(Sort.Text, "", from, [])
+      }
+    }
+    if (c == ":" && this.peek(1) == "\"") {
+      this.at += 2
+      return this.add(Sort.Symbol, (try this.quoted("\"", "\"", false)).join(""), from, [])
+    }
+    if (c == ":" && letter(this.peek(1))) {
+      this.at += 1
+      this.name()
+      return this.add(Sort.Symbol, this.source.slice(from + 1, this.at), from, [])
+    }
+    if (c == "@" || c == "$" && letter(this.peek(1))) {
+      while (this.peek(0) == "@" || this.peek(0) == "$") this.at += 1
+      this.name()
+      return this.add(Sort.Field, this.source.slice(from, this.at), from, [])
+    }
+    if (digit(c)) {
+      while (letter(this.peek(0)) || digit(this.peek(0)) || this.peek(0) == "." && digit(this.peek(1))) this.at += 1
+      return this.add(Sort.Number, this.source.slice(from, this.at).replaceAll("_", ""), from, [])
+    }
+    if (letter(c)) {
+      this.name()
+      // `Hardware::CPU` is one name.
+      while (wide(c) && this.peek(0) == ":" && this.peek(1) == ":" && wide(this.peek(2))) { this.at += 2; this.name() }
+      const text = this.source.slice(from, this.at)
+      if (this.peek(0) == ":" && this.peek(1) != ":" && !(this.tokens.length > 0 && this.tokens[this.tokens.length - 1].text == "?")) {
+        this.at += 1
+        return this.add(Sort.Label, text, from, [])
+      }
+      return this.add(wide(c) ? Sort.Const : Sort.Word, text, from, [])
+    }
+    for (const sign of SIGNS) if (this.source.slice(from, this.source.length).startsWith(sign)) {
+      this.at += sign.length
+      return this.add(Sort.Sign, sign, from, [])
+    }
+    throw wrong(this.line, `this is no Ruby: ${this.source.slice(from, from + 1)}`)
+  }
+
+  mut name() {
+    while (letter(this.peek(0)) || digit(this.peek(0))) this.at += 1
+    if ((this.peek(0) == "?" || this.peek(0) == "!") && this.peek(1) != "=") this.at += 1
+  }
+
+  /// Whether the next line starts with `.name`, and so belongs to this one.
+  goesOn(): bool {
+    let at = this.at
+    while (true) {
+      while (at < this.source.length && (blank(this.source[at]) || this.source[at] == "\n")) at += 1
+      if (at >= this.source.length || this.source[at] != "#") break
+      while (at < this.source.length && this.source[at] != "\n") at += 1
+    }
+    if (at + 1 >= this.source.length) return false
+    return this.source[at] == "." && letter(this.source[at + 1]) || this.source[at] == "&" && this.source[at + 1] == "."
+  }
+
+  /// What is written up to the sign that ends it, and the Ruby in it.
+  mut quoted(open: u8, close: u8, replaces: bool): string[] throws {
+    const start = this.line
+    let deep = 0
+    const pieces: string[] = []
+    const now: u8[] = []
+    while (true) {
+      if (this.at >= this.source.length) throw wrong(start, "this text does not end")
+      const c = this.source[this.at]
+      if (c == "\n") this.line += 1
+      if (c == close && deep == 0) { this.at += 1; break }
+      if (open != close && c == open) deep += 1
+      if (open != close && c == close) deep -= 1
+      if (c == "\\" && this.at + 1 < this.source.length) {
+        const next = this.source[this.at + 1]
+        this.at += 2
+        // In a pattern and in '…' only the end can be written this way.
+        if (!replaces) { if (next != close && next != "\\" || open == "/") now.push("\\"); now.push(next) }
+        else if (next == "n") now.push("\n")
+        else if (next == "t") now.push("\t")
+        else if (next == "e") now.push(27)
+        else if (next == "0") now.push(0)
+        else if (next == "\n") this.line += 1
+        else now.push(next)
+        continue
+      }
+      if (replaces && c == "#" && this.peek(1) == "{") {
+        pieces.push(textOf(now))
+        while (now.length > 0) now.pop()
+        pieces.push(try this.code())
+        continue
+      }
+      now.push(c)
+      this.at += 1
+    }
+    pieces.push(textOf(now))
+    return pieces
+  }
+
+  /// The Ruby in `#{ }`.
+  mut code(): string throws {
+    this.at += 2
+    const from = this.at
+    let deep = 0
+    while (this.at < this.source.length) {
+      const c = this.source[this.at]
+      if (c == "\"" || c == "'") { this.at += 1; try this.quoted(c, c, c == "\""); continue }
+      if (c == "{") deep += 1
+      if (c == "}") { if (deep == 0) break; deep -= 1 }
+      if (c == "\n") this.line += 1
+      this.at += 1
+    }
+    if (this.at >= this.source.length) throw wrong(this.line, "#{ does not end")
+    this.at += 1
+    return this.source.slice(from, this.at - 1)
+  }
+
+  /// The texts whose place was marked with `<<~WORD` in the line before.
+  mut bodies() throws {
+    while (this.open.length > 0) {
+      const doc = this.open[0]
+      const lines: string[] = []
+      while (true) {
+        if (this.at >= this.source.length) throw wrong(this.line, `there is no ${doc.word} at the end of the text`)
+        const end = this.source.indexOf("\n", this.at) ?? this.source.length
+        const line = this.source.slice(this.at, end)
+        this.at = end < this.source.length ? end + 1 : end
+        this.line += 1
+        if ((doc.dash ? line.trim() : line) == doc.word) break
+        lines.push(line.clone())
+      }
+      let margin = -1
+      if (doc.strips) for (const line of lines) {
+        if (line.trim() == "") continue
+        let deep = 0
+        while (deep < line.length && blank(line[deep])) deep += 1
+        if (margin < 0 || deep < margin) margin = deep
+      }
+      let text = ""
+      for (const line of lines) text += `${margin <= 0 ? line : line.length >= margin ? line.slice(margin, line.length) : line.trim()}\n`
+      let pieces: string[] = [text]
+      if (!doc.raw) {
+        // A byte 0 ends it, as no text has one.
+        let inner: Lexer = { source: `${text}\0`, at: 0, line: this.line - lines.length - 1 }
+        pieces = try inner.quoted(0, 0, true)
+      }
+      const place = doc.token
+      this.tokens[place].pieces = pieces
+      const rest: Heredoc[] = []
+      for (let i = 1; i < this.open.length; i++) rest.push({ token: this.open[i].token, word: this.open[i].word, raw: this.open[i].raw, strips: this.open[i].strips, dash: this.open[i].dash })
+      this.open = rest
+    }
+  }
+}
+
+function textOf(bytes: u8[]): string {
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+/// The tree of a file. The last node is its body.
+export struct Tree {
+  nodes: Node[] = []
+
+  static of(source: string): Tree throws {
+    let parser: Parser = { tokens: try tokensOf(source, 1), nodes: [] }
+    try parser.body([])
+    return { nodes: parser.nodes.map(node => copyOf(node)) }
+  }
+
+  root(): i64 { return this.nodes.length - 1 }
+}
+
+function copyOf(node: Node): Node {
+  return { is: node.is, line: node.line, text: node.text, on: node.on, parts: node.parts.map(part => part), block: node.block, names: node.names.map(name => name) }
+}
+
+function tokensOf(source: string, line: i64): Token[] throws {
+  let lexer: Lexer = { source, at: 0, line }
+  return try lexer.all()
+}
+
+struct Parser {
+  tokens: Token[]
+  nodes: Node[]
+  at: i64 = 0
+  /// Above 0 in the arguments of a call without parentheses: a `do` there belongs to the call.
+  waits: i64 = 0
+  known: string[] = []
+
+  mut make(own node: Node): i64 { this.nodes.push(node); return this.nodes.length - 1 }
+
+  now(): ref Token { return this.tokens[this.at] }
+  line(): i64 { return this.tokens[this.at].line }
+  isSign(text: string): bool { return this.tokens[this.at].sort == Sort.Sign && this.tokens[this.at].text == text }
+  isWord(text: string): bool { return this.tokens[this.at].sort == Sort.Word && this.tokens[this.at].text == text }
+  mut takes(text: string): bool { if (!this.isSign(text) && !this.isWord(text)) return false; this.at += 1; return true }
+  mut need(text: string) throws { if (!this.takes(text)) throw wrong(this.line(), `there should be ${text}`) }
+  mut skipLines() { while (this.tokens[this.at].sort == Sort.Line) this.at += 1 }
+
+  /// Statements up to one of the words, which stays, or up to the end of the file.
+  mut body(ends: string[]): i64 throws {
+    const line = this.line()
+    const start = this.at
+    const parts: i64[] = []
+    while (true) {
+      this.skipLines()
+      if (this.now().sort == Sort.End) { if (ends.length == 0) break; throw wrong(line, "there is no end to this") }
+      if (this.now().sort == Sort.Word && ends.some(end => end == this.now().text) || ends.length == 1 && this.isSign(ends[0])) break
+      parts.push(try this.statement())
+      if (this.now().sort != Sort.Line && this.now().sort != Sort.End && !(this.now().sort == Sort.Word && ends.some(end => end == this.now().text)) && !(ends.length == 1 && this.isSign(ends[0]))) {
+        throw wrong(this.line(), `${this.now().text == "" ? "this" : this.now().text} is not expected here`)
+      }
+    }
+    return this.make({ is: Is.Body, line, parts, on: start })
+  }
+
+  /// The body of a block or a method, up to its `end`. What is not understood is skipped as a whole.
+  mut closed(): i64 throws {
+    const start = this.at
+    const count = this.nodes.length
+    const waits = this.waits
+    this.waits = 0
+    let trouble = ""
+    let found = -1
+    try { found = this.guarded() } catch (e) { trouble = e.message }
+    this.waits = waits
+    if (trouble == "") return found
+    while (this.nodes.length > count) this.nodes.pop()
+    this.at = start
+    let deep = 0
+    while (true) {
+      const token = this.now()
+      if (token.sort == Sort.End) throw new Error(trouble, "RUBY")
+      if (token.sort == Sort.Word) {
+        const before = this.tokens[this.at == 0 ? 0 : this.at - 1]
+        const isMethod = before.sort == Sort.Sign && (before.text == "." || before.text == "&.")
+        const isFirst = this.at == 0 || before.sort == Sort.Line || before.sort == Sort.Sign && !isMethod || before.sort == Sort.Word && WORDS.some(word => word == before.text && word != "end")
+        if (token.text == "end" && !isMethod) { if (deep == 0) break; deep -= 1 }
+        else if (!isMethod && OPENING.some(word => word == token.text) && (token.text == "do" || token.text == "def" || isFirst)) deep += 1
+      }
+      this.at += 1
+    }
+    this.at += 1
+    return this.make({ is: Is.Broken, line: this.tokens[start].line, text: trouble })
+  }
+
+  /// A body with `rescue` and `ensure`, and the `end`.
+  mut guarded(): i64 throws {
+    const line = this.line()
+    const main = try this.body(["end", "rescue", "ensure", "else"])
+    if (this.takes("end")) return main
+    const parts = [main]
+    let last = -1
+    while (!this.takes("end")) {
+      const isLast = this.isWord("ensure")
+      this.at += 1
+      // Which errors it is for does not matter here: everything that fails is one.
+      while (this.now().sort != Sort.Line && !this.isWord("then")) {
+        if (this.now().sort == Sort.Word) this.known.push(this.now().text.clone())
+        this.at += 1
+      }
+      this.takes("then")
+      const other = try this.body(["end", "rescue", "ensure", "else"])
+      if (isLast) last = other
+      else parts.push(other)
+    }
+    return this.make({ is: Is.Try, line, parts, block: last })
+  }
+
+  mut statement(): i64 throws {
+    let found = try this.expression()
+    while (this.now().sort == Sort.Word) {
+      const line = this.line()
+      const word = this.now().text.clone()
+      if (word != "if" && word != "unless" && word != "while" && word != "until" && word != "rescue") break
+      this.at += 1
+      let other = try this.expression()
+      if (word == "rescue") { found = this.make({ is: Is.Try, line, parts: [found, other] }); continue }
+      if (word == "unless" || word == "until") other = this.make({ is: Is.Not, line, parts: [other] })
+      found = this.make({ is: word == "while" || word == "until" ? Is.While : Is.If, line, parts: [other, found] })
+    }
+    return found
+  }
+
+  /// With `not`, `and` and `or`, which bind less than everything else.
+  mut expression(): i64 throws {
+    if (this.isWord("not")) {
+      const line = this.line()
+      this.at += 1
+      return this.make({ is: Is.Not, line, parts: [try this.expression()] })
+    }
+    let left = try this.value()
+    while (this.isWord("and") || this.isWord("or")) {
+      const line = this.line()
+      const is = this.isWord("and") ? Is.And : Is.Or
+      this.at += 1
+      this.skipLines()
+      const right = this.isWord("not") ? try this.expression() : try this.value()
+      left = this.make({ is, line, parts: [left, right] })
+    }
+    return left
+  }
+
+  /// With `=`, and with `? :`.
+  mut value(): i64 throws {
+    const line = this.line()
+    const left = try this.binary(0)
+    const token = this.now()
+    if (token.sort == Sort.Sign) {
+      const sign = token.text.clone()
+      if (sign == "=" || sign == "||=" || sign == "&&=" || sign == "+=" || sign == "-=" || sign == "/=" || sign == "<<=") return try this.assign(left, sign, line)
+      if (sign == "," && this.isTarget(left) && this.isList()) return try this.assign(left, sign, line)
+      if (sign == "?") {
+        this.at += 1
+        this.skipLines()
+        const yes = try this.value()
+        this.skipLines()
+        // `a ? b : c` can look like the label `b:`.
+        if (!this.takes(":")) throw wrong(line, "there should be a : after the ?")
+        this.skipLines()
+        const no = try this.value()
+        return this.make({ is: Is.If, line, parts: [left, yes, no] })
+      }
+    }
+    return left
+  }
+
+  isTarget(node: i64): bool { return this.nodes[node].is == Is.Call && this.nodes[node].on < 0 && this.nodes[node].parts.length == 0 && this.waits == 0 }
+
+  /// Whether this is `a, b = …`.
+  isList(): bool {
+    let at = this.at
+    while (this.tokens[at].sort == Sort.Sign && this.tokens[at].text == "," && this.tokens[at + 1].sort == Sort.Word) at += 2
+    return this.tokens[at].sort == Sort.Sign && this.tokens[at].text == "="
+  }
+
+  mut assign(left: i64, sign: string, line: i64): i64 throws {
+    const names: string[] = []
+    if (this.nodes[left].is == Is.Call && this.nodes[left].on < 0 || this.nodes[left].is == Is.Field) names.push(this.nodes[left].text.clone())
+    while (sign == "," && this.takes(",")) { names.push(this.now().text.clone()); this.at += 1 }
+    this.at += 1
+    for (const name of names) this.known.push(name.clone())
+    this.skipLines()
+    let right = try this.value()
+    if (this.isSign(",") && this.waits == 0) {
+      // `a = 1, 2` is a list.
+      const parts = [right]
+      while (this.takes(",")) { this.skipLines(); parts.push(try this.value()) }
+      right = this.make({ is: Is.List, line, parts })
+    }
+    if (this.isWord("rescue")) { this.at += 1; right = this.make({ is: Is.Try, line, parts: [right, try this.value()] }) }
+    return this.make({ is: Is.Set, line, text: sign == "," ? "=" : sign, on: left, parts: [right], names })
+  }
+
+  mut binary(least: i64): i64 throws {
+    let left = try this.unary()
+    while (this.now().sort == Sort.Sign) {
+      const sign = this.now().text.clone()
+      const rank = rankOf(sign)
+      if (rank < 0 || rank < least) break
+      const line = this.line()
+      this.at += 1
+      if (rank == 0 && (this.now().sort == Sort.Line || this.isSign(")") || this.isSign("]"))) { left = this.make({ is: Is.Range, line, text: sign, parts: [left] }); break }
+      this.skipLines()
+      const right = try this.binary(sign == "**" ? rank : rank + 1)
+      if (sign == "||" || sign == "&&") left = this.make({ is: sign == "||" ? Is.Or : Is.And, line, parts: [left, right] })
+      else if (rank == 0) left = this.make({ is: Is.Range, line, text: sign, parts: [left, right] })
+      else if (sign == "!=" || sign == "!~") {
+        const same = this.make({ is: Is.Call, line, text: sign == "!=" ? "==" : "=~", on: left, parts: [right] })
+        left = this.make({ is: Is.Not, line, parts: [same] })
+      } else left = this.make({ is: Is.Call, line, text: sign, on: left, parts: [right] })
+    }
+    return left
+  }
+
+  mut unary(): i64 throws {
+    const line = this.line()
+    if (this.takes("!")) return this.make({ is: Is.Not, line, parts: [try this.unary()] })
+    if (this.takes("-")) return this.make({ is: Is.Call, line, text: "-@", on: try this.unary() })
+    if (this.takes("*") || this.takes("**")) return this.make({ is: Is.Splat, line, parts: [try this.unary()] })
+    return try this.postfix(try this.primary())
+  }
+
+  /// `.name`, `[ ]` and blocks behind a value.
+  mut postfix(start: i64): i64 throws {
+    let found = start
+    while (true) {
+      const line = this.line()
+      const isDot = this.isSign(".") || this.isSign("&.") || this.isSign("::")
+      if (isDot) {
+        const safe = this.isSign("&.")
+        this.at += 1
+        if (this.isSign("(")) { found = try this.call("call", found, line); continue }
+        const sort = this.now().sort
+        const text = this.now().text.clone()
+        if (sort != Sort.Word && sort != Sort.Const) throw wrong(line, `there should be a name after the ., and not ${text}`)
+        this.at += 1
+        if (this.isSign("=") && this.tokens[this.at + 1].text != "=") return this.make({ is: Is.Call, line, text, on: found })
+        found = try this.call(text, found, line)
+        if (safe) this.nodes[found].names.push("&.")
+      } else if (this.isSign("[") && !this.now().spaced) {
+        this.at += 1
+        const parts = try this.list("]")
+        found = this.make({ is: Is.Call, line, text: "[]", on: found, parts })
+      } else break
+    }
+    return found
+  }
+
+  /// The arguments and the block of a call whose name was just read.
+  mut call(name: string, on: i64, line: i64): i64 throws {
+    let parts: i64[] = []
+    let block = -1
+    let plain = false
+    if (this.isSign("(") && !this.now().spaced) {
+      this.at += 1
+      parts = try this.list(")")
+    } else if (this.startsArgument()) {
+      this.waits += 1
+      plain = true
+      const more = try this.list("")
+      this.waits -= 1
+      parts = more
+    }
+    if (parts.length > 0) {
+      const last = parts[parts.length - 1]
+      if (this.nodes[last].is == Is.Block) { block = last; parts.pop() }
+    }
+    if (this.isSign("{") && !plain) { this.at += 1; block = try this.inBlock("}") }
+    else if (this.isWord("do") && this.waits == 0) { this.at += 1; block = try this.inBlock("end") }
+    return this.make({ is: Is.Call, line, text: name, on, parts, block })
+  }
+
+  /// Whether what follows a name can be the first argument of a call without parentheses.
+  startsArgument(): bool {
+    const token = this.now()
+    if (!token.spaced) return false
+    switch (token.sort) {
+      case Sort.Text: case Sort.Symbol: case Sort.Label: case Sort.Number: case Sort.Const: case Sort.Field: case Sort.Pattern: case Sort.Words: return true
+      case Sort.Word: return !WORDS.some(word => word == token.text) || token.text == "if" && false
+      case Sort.Sign: return ["(", "[", "->", "!", "::"].some(sign => sign == token.text) || ["*", "**", "&", "-", ":"].some(sign => sign == token.text) && token.tight
+      default: return false
+    }
+  }
+
+  /// Values up to a sign, or without parentheses up to the end of the line. Pairs become one hash at the end.
+  mut list(end: string): i64[] throws {
+    const waits = this.waits
+    if (end != "") this.waits = 0
+    const line = this.line()
+    const parts: i64[] = []
+    const pairs: i64[] = []
+    while (true) {
+      if (end != "") { this.skipLines(); if (this.takes(end)) break }
+      if (this.isSign("&")) {
+        // `&:name` and `&block`.
+        this.at += 1
+        const inner = try this.unary()
+        parts.push(this.make({ is: Is.Block, line, parts: [inner], text: "&" }))
+      } else if (this.now().sort == Sort.Label) {
+        const text = this.now().text.clone()
+        this.at += 1
+        pairs.push(this.make({ is: Is.Symbol, line, text }))
+        this.skipLines()
+        // `{ a:, b: }` takes the values of variables with these names.
+        if (this.isSign(",") || end != "" && this.isSign(end)) pairs.push(this.make({ is: Is.Call, line, text }))
+        else pairs.push(try this.value())
+      } else {
+        const one = try this.value()
+        if (this.takes("=>")) { this.skipLines(); pairs.push(one); pairs.push(try this.value()) }
+        else parts.push(one)
+      }
+      if (end != "") this.skipLines()
+      if (this.takes(",")) { this.skipLines(); continue }
+      if (end == "") break
+      try this.need(end)
+      break
+    }
+    this.waits = waits
+    if (pairs.length > 0) {
+      const hash = this.make({ is: Is.Hash, line, parts: pairs })
+      // A block that is given with & is always the last.
+      const last = parts.length == 0 ? -1 : parts[parts.length - 1]
+      if (last >= 0 && this.nodes[last].is == Is.Block) { parts[parts.length - 1] = hash; parts.push(last) }
+      else parts.push(hash)
+    }
+    return parts
+  }
+
+  mut inBlock(end: string): i64 throws {
+    const line = this.line()
+    const names: string[] = []
+    if (this.takes("|")) {
+      while (!this.takes("|")) {
+        if (this.now().sort == Sort.Word) { names.push(this.now().text.clone()); this.known.push(this.now().text.clone()) }
+        if (this.now().sort == Sort.Line || this.now().sort == Sort.End) throw wrong(line, "there should be a | after the names")
+        this.at += 1
+      }
+    }
+    if (end == "end") return this.make({ is: Is.Block, line, names, parts: [try this.closed()] })
+    const waits = this.waits
+    this.waits = 0
+    const inner = try this.body(["}"])
+    this.waits = waits
+    try this.need("}")
+    return this.make({ is: Is.Block, line, names, parts: [inner] })
+  }
+
+  mut primary(): i64 throws {
+    const token = this.now()
+    const line = token.line
+    const text = token.text.clone()
+    const sort = token.sort
+    const pieces = token.pieces.map(piece => piece)
+    this.at += 1
+    switch (sort) {
+      case Sort.Number: return this.make({ is: Is.Number, line, text })
+      case Sort.Symbol: return this.make({ is: Is.Symbol, line, text })
+      case Sort.Pattern: return this.make({ is: Is.Pattern, line, text })
+      case Sort.Field: return this.make({ is: Is.Field, line, text })
+      case Sort.Words: {
+        const parts: i64[] = []
+        for (const piece of pieces) parts.push(this.make({ is: text == ":" ? Is.Symbol : Is.Text, line, parts: text == ":" ? [] : [this.make({ is: Is.Text, line, text: piece })], text: text == ":" ? piece : "" }))
+        return this.make({ is: Is.List, line, parts })
+      }
+      case Sort.Text: {
+        const parts = try this.inText(pieces, line)
+        // Two texts one after the other are one.
+        while (this.now().sort == Sort.Text) {
+          const more = this.now().pieces.map(piece => piece)
+          this.at += 1
+          for (const part of try this.inText(more, line)) parts.push(part)
+        }
+        return this.make({ is: Is.Text, line, text: text == "`" ? "`" : "", parts })
+      }
+      case Sort.Const: {
+        if (this.isSign("(") && !this.now().spaced) return try this.call(text, -1, line)
+        return this.make({ is: Is.Const, line, text })
+      }
+      case Sort.Sign: switch (text) {
+        case "(": {
+          const waits = this.waits
+          this.waits = 0
+          const inner = try this.body([")"])
+          this.waits = waits
+          try this.need(")")
+          return inner
+        }
+        case "[": return this.make({ is: Is.List, line, parts: try this.list("]") })
+        case "{": {
+          const parts = try this.list("}")
+          if (parts.length == 0) return this.make({ is: Is.Hash, line })
+          if (parts.length == 1 && this.nodes[parts[0]].is == Is.Hash) return parts[0]
+          throw wrong(line, "this is neither a hash nor a block")
+        }
+        case "->": {
+          const names: string[] = []
+          if (this.takes("(")) while (!this.takes(")")) { if (this.now().sort == Sort.Word) names.push(this.now().text.clone()); this.at += 1 }
+          const ends = this.isWord("do") ? "end" : "}"
+          this.at += 1
+          const block = try this.inBlock(ends)
+          for (const name of names) this.nodes[block].names.push(name)
+          return block
+        }
+        case "::": return try this.primary()
+        default: throw wrong(line, `${text} is not expected here`)
+      }
+      case Sort.Word: return try this.word(text, line)
+      case Sort.Label: throw wrong(line, `${text}: is not expected here`)
+      default: throw wrong(line, "something is missing here")
+    }
+  }
+
+  mut inText(pieces: string[], line: i64): i64[] throws {
+    const parts: i64[] = []
+    for (let i = 0; i < pieces.length; i++) {
+      if (i % 2 == 0) { if (pieces[i] != "") parts.push(this.make({ is: Is.Text, line, text: pieces[i] })); continue }
+      // The Ruby in a text is read as a file of its own, into the same tree.
+      const tokens = try tokensOf(pieces[i], line)
+      const old = this.tokens.map(token => ({ sort: token.sort, text: token.text, line: token.line, spaced: token.spaced, tight: token.tight, pieces: token.pieces.map(piece => piece) } as Token))
+      const at = this.at
+      const waits = this.waits
+      this.tokens = tokens
+      this.at = 0
+      this.waits = 0
+      const inner = try this.body([])
+      this.tokens = old
+      this.at = at
+      this.waits = waits
+      parts.push(inner)
+    }
+    return parts
+  }
+
+  mut word(text: string, line: i64): i64 throws {
+    switch (text) {
+      case "nil": return this.make({ is: Is.Nil, line })
+      case "true": return this.make({ is: Is.True, line })
+      case "false": return this.make({ is: Is.False, line })
+      case "self": return this.make({ is: Is.Self, line })
+      case "if": case "unless": return try this.choice(text, line)
+      case "while": case "until": {
+        const ask = try this.expression()
+        this.takes("do")
+        const inner = try this.closed()
+        return this.make({ is: Is.While, line, parts: [text == "while" ? ask : this.make({ is: Is.Not, line, parts: [ask] }), inner] })
+      }
+      case "case": return try this.cases(line)
+      case "for": {
+        const name = this.now().text.clone()
+        this.known.push(name.clone())
+        this.at += 1
+        try this.need("in")
+        const list = try this.expression()
+        this.takes("do")
+        const block = this.make({ is: Is.Block, line, names: [name], parts: [try this.closed()] })
+        return this.make({ is: Is.Call, line, text: "each", on: list, block })
+      }
+      case "begin": return try this.closed()
+      case "def": return try this.method(line)
+      case "class": case "module": {
+        const name = this.now().text.clone()
+        while (this.now().sort != Sort.Line) this.at += 1
+        const above = this.tokens[this.at - 1].text.clone()
+        return this.make({ is: Is.Class, line, text: name, names: [above], parts: [try this.closed()] })
+      }
+      case "return": case "next": case "break": {
+        const parts: i64[] = []
+        if (this.now().sort != Sort.Line && this.now().sort != Sort.End && !(this.now().sort == Sort.Word && WORDS.some(word => word == this.now().text)) && !this.isSign("}")) parts.push(try this.value())
+        return this.make({ is: text == "return" ? Is.Return : text == "next" ? Is.Next : Is.Break, line, parts })
+      }
+      default: {
+        if (WORDS.some(word => word == text)) throw wrong(line, `${text} is not expected here`)
+        if (this.known.some(name => name == text)) return this.make({ is: Is.Call, line, text })
+        if (this.isSign("=") || this.isSign("||=") || this.isSign("+=") || this.isSign("/=") || this.isSign("<<=")) return this.make({ is: Is.Call, line, text })
+        return try this.call(text, -1, line)
+      }
+    }
+  }
+
+  mut choice(word: string, line: i64): i64 throws {
+    const waits = this.waits
+    this.waits = 0
+    let ask = try this.expression()
+    if (word == "unless") ask = this.make({ is: Is.Not, line, parts: [ask] })
+    this.takes("then")
+    const parts = [ask, try this.body(["elsif", "else", "end"])]
+    if (this.takes("elsif")) parts.push(try this.choice("elsif", this.line()))
+    else {
+      if (this.takes("else")) parts.push(try this.body(["end"]))
+      try this.need("end")
+    }
+    this.waits = waits
+    return this.make({ is: Is.If, line, parts })
+  }
+
+  mut cases(line: i64): i64 throws {
+    const waits = this.waits
+    this.waits = 0
+    const subject = this.now().sort == Sort.Line ? -1 : try this.expression()
+    this.skipLines()
+    const parts: i64[] = []
+    while (this.takes("when")) {
+      const one = [try this.value()]
+      while (this.takes(",")) { this.skipLines(); one.push(try this.value()) }
+      this.takes("then")
+      const body = try this.body(["when", "else", "end"])
+      parts.push(this.make({ is: Is.When, line, parts: one, block: body }))
+    }
+    const other = this.takes("else") ? try this.body(["end"]) : -1
+    try this.need("end")
+    this.waits = waits
+    return this.make({ is: Is.Case, line, on: subject, parts, block: other })
+  }
+
+  mut method(line: i64): i64 throws {
+    // The names of one method mean nothing in the next.
+    const before = this.known.length
+    const found = try this.wholeMethod(line)
+    while (this.known.length > before) this.known.pop()
+    return found
+  }
+
+  mut wholeMethod(line: i64): i64 throws {
+    if (this.isWord("self")) this.at += 2
+    const name = this.now().text.clone()
+    this.at += 1
+    const names: string[] = []
+    const inBrackets = this.takes("(")
+    while (inBrackets ? !this.takes(")") : this.now().sort != Sort.Line && !this.isSign("=")) {
+      if (this.now().sort == Sort.Word || this.now().sort == Sort.Label) {
+        const one = this.now().text.clone()
+        this.known.push(one.clone())
+        names.push(one)
+      }
+      if (this.now().sort == Sort.End) throw wrong(line, "there should be a ) after the names")
+      this.at += 1
+      // What a parameter is if it is not given.
+      if (inBrackets && this.isSign("=")) throw wrong(line, "a method has parameters that need not be given")
+    }
+    // `def name = value` has no end.
+    if (this.takes("=")) return this.make({ is: Is.Def, line, text: name, names, parts: [try this.statement()] })
+    return this.make({ is: Is.Def, line, text: name, names, parts: [try this.closed()] })
+  }
+}
+
+function rankOf(sign: string): i64 {
+  switch (sign) {
+    case "..": case "...": return 0
+    case "||": return 1
+    case "&&": return 2
+    case "==": case "!=": case "=~": case "!~": case "===": case "<=>": return 3
+    case "<": case ">": case "<=": case ">=": return 4
+    case "|": case "^": return 5
+    case "&": return 6
+    case "<<": case ">>": return 7
+    case "+": case "-": return 8
+    case "*": case "/": case "%": return 9
+    case "**": return 10
+    default: return -1
+  }
+}

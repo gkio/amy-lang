@@ -3,6 +3,7 @@ import { exists, readFile } from "fs"
 import { sleep } from "clock"
 import { Settings } from "./settings"
 import { sha256, sha256OfText } from "./verify"
+import { curl, greeting, mayFallBack, mirrored } from "./mirrors"
 import { small } from "./spelling"
 import { ended, start, wait, makeFolders, makeLink, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
 
@@ -32,6 +33,7 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
   const missing: i64[] = []
   for (let i = 0; i < downloads.length; i++) {
     const one = downloads[i]
+    if (one.url == "") continue
     const path = one.path(settings)
     if (one.sum == "") for (const old of [path, partOf(path)]) if (exists(old)) try removeFile(old)
     if (exists(path)) {
@@ -45,18 +47,18 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
   }
   if (missing.length > 0) {
     // What is left of an interrupted download goes on where it was. If that does not work out, it starts again.
-    const status = try load(settings, missing.map(i => copyOfDownload(downloads[i])), live, watch)
+    const status = try load(settings, missing.map(i => copyOfDownload(downloads[i])), true, live, watch)
     const rest: i64[] = []
     for (const i of missing) if (downloads[i].sum == "" ? status != 0 : !isRight(settings, downloads[i])) rest.push(i)
     for (const i of rest) if (exists(partOf(downloads[i].path(settings)))) try removeFile(partOf(downloads[i].path(settings)))
-    const again = rest.length == 0 ? 0 : try load(settings, rest.map(i => copyOfDownload(downloads[i])), live, watch)
+    const again = rest.length == 0 ? 0 : try load(settings, rest.map(i => copyOfDownload(downloads[i])), !mayFallBack(), live, watch)
     for (const i of missing) {
       const one = downloads[i]
       const part = partOf(one.path(settings))
       if (one.sum == "" && again != 0 && rest.length > 1) {
         // Without a sum only curl knows whether it is all here, and it speaks of all of them together.
         if (exists(part)) try removeFile(part)
-        if (try load(settings, [copyOfDownload(one)], live, watch) != 0) wrong[i] = "Download failed."
+        if (try load(settings, [copyOfDownload(one)], !mayFallBack(), live, watch) != 0) wrong[i] = "Download failed."
       } else if (one.sum == "" && again != 0 || !exists(part)) wrong[i] = "Download failed."
       if (wrong[i] != "") { wrong[i] += `\n     URL: ${one.url}`; continue }
       const sum = one.sum == "" ? "" : try sha256(part)
@@ -108,20 +110,23 @@ export function announced(settings: Settings, one: Download): i64 {
 
 function headOf(path: string): string { return `${path}.amybrew.head.incomplete` }
 
-function load(settings: Settings, downloads: Download[], live: bool, watch: () => void): i64 throws {
+/// With `mirrors`, the places that the user has set are asked instead of Homebrew.
+function load(settings: Settings, downloads: Download[], mirrors: bool, live: bool, watch: () => void): i64 throws {
   // One process for all, so that they share connections.
-  const words = ["/usr/bin/curl", "--disable", "--parallel", "--parallel-max", "16"]
+  const words = curl()
+  for (const word of ["--parallel", "--parallel-max", "16"]) words.push(word)
+  const first = words.length
   const head = headOf(downloads[0].path(settings))
   for (const one of downloads) {
-    if (words.length > 5) words.push("--next")
+    if (words.length > first) words.push("--next")
+    const asked = mirrors ? mirrored(one.url, one.name) : one.url.clone()
     // An address without encryption is only good if it is known what has to come.
-    const ways = one.sum != "" && one.url.startsWith("http:") ? "=http,https" : "=https"
+    const ways = one.sum != "" && asked.startsWith("http:") ? "=http,https" : "=https"
     for (const word of ["--fail", "--location", "--globoff", "--proto", ways, "--silent", "--show-error", "--retry", "3", "--connect-timeout", "15", "--continue-at", "-"]) words.push(word)
-    // What GitHub gives to everybody.
-    if (one.url.startsWith("https://ghcr.io/")) for (const word of ["--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ=="]) words.push(word)
+    for (const word of greeting(one.url, asked)) words.push(word)
     if (live && downloads.length == 1) for (const word of ["--dump-header", head]) words.push(word)
     for (const word of one.words) words.push(word)
-    for (const word of ["--output", partOf(one.path(settings)), one.url]) words.push(word)
+    for (const word of ["--output", partOf(one.path(settings)), asked]) words.push(word)
   }
   const id = try start(words)
   if (!live) return wait(id)

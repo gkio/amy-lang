@@ -5,7 +5,9 @@ import { openMore, entryAt, folderOf, isTerminal, nameOf, Kind } from "./unix"
 import { Settings, readSettings } from "./settings"
 import { Answer, REFUSED, refusal } from "./answer"
 import { Packages } from "./packages"
-import { hasOwnTap, taps } from "./taps"
+import { hasOwnTap } from "./taps"
+import { endTrust, fromTaps, invite, listTaps, tap, trust, untapAll, untrust } from "./tapping"
+import { Meant, packagesWith } from "./adopt"
 import { files, filtered, names, pinned, place, versions, versionsAsJson } from "./list"
 import { foldersIn } from "./cellar"
 import { Field, namesOf, search, searchDescriptions } from "./search"
@@ -40,7 +42,6 @@ function answer(settings: Settings, words: Words): Answer throws {
     case "shellenv": { try flagsOf(words, []); return shellenv(settings, words.names.length == 0 ? "" : words.names[0]) }
     case "config": { try flagsOf(words, []); return try config(settings) }
     case "--taps": { try flagsOf(words, []); return { out: `${settings.repository}/Library/Taps\n` } }
-    case "tap": { try flagsOf(words, []); if (words.names.length == 0) return { out: taps(settings).map(tap => `${tap.name}\n`).join("") } }
   }
   if (!isCommand(words.command)) throw refusal(`AmyBrew has no command ${words.command}. All commands: amybrew commands`)
   if (settings.foreign != "") throw refusal(settings.foreign)
@@ -71,13 +72,14 @@ function question(settings: Settings, words: Words): Answer | null throws {
       try flagsOf(words, [])
       if (words.names.length == 0) return { out: `${settings.caskroom}\n` }
       let errors = ""
-      return { out: (try targetsOf(try packagesFor(settings), words.names, false, true, mut errors)).map(one => `${settings.caskroom}/${one.name}\n`).join("") }
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
+      return { out: (try targetsOf(list, words.names, false, true, mut errors)).map(one => `${settings.caskroom}/${one.name}\n`).join("") }
     }
     case "--cache": {
       const kinds = try kindsOf(words)
       try withKinds(words, [])
       if (words.names.length == 0) return { out: `${settings.cache}\n` }
-      const list = try packagesFor(settings)
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
       let answer: Answer = {}
       const found = try cachePaths(settings, list, try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors))
       answer.out = found.out
@@ -99,7 +101,8 @@ function question(settings: Settings, words: Words): Answer | null throws {
     case "outdated": {
       const kinds = try kindsOf(words)
       const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates"])
-      return try outdated(settings, try packagesFor(settings), words.names, {
+      const list = try packagesWith(settings, mut words.names, Meant.Installed)
+      return try outdated(settings, list, words.names, {
         formulae: !kinds.casks, casks: !kinds.formulae, verbose: (given[0] || given[1] || settings.terminal) && !given[2] && !given[3],
         json: given[4] || given[5], greedy: given[6] || given[7] || given[8],
       })
@@ -112,23 +115,25 @@ function question(settings: Settings, words: Words): Answer | null throws {
         tree: given[0], direct: given[1] || given[2] || given[3] || given[4], installed: given[5], missing: given[6], union: given[7], topological: given[8] || given[9],
         each: given[10], kinds: { build: given[11], test: given[12] } as Kinds, formulae: kinds.formulae, casks: kinds.casks,
       }
-      return words.command == "deps" ? try deps(settings, try packagesFor(settings), words.names, shape) : try uses(settings, try packagesFor(settings), words.names, shape, given[13])
+      const list = words.names.length > 0 ? try packagesWith(settings, mut words.names, Meant.Offered) : try packagesWith(settings, mut words.names, Meant.There)
+      return words.command == "deps" ? try deps(settings, list, words.names, shape) : try uses(settings, list, words.names, shape, given[13])
     }
     case "leaves": {
       const given = try flagsOf(words, ["--installed-on-request", "-r", "--installed-as-dependency", "-p"])
-      return try leaves(settings, try packagesFor(settings), given[0] || given[1], given[2] || given[3])
+      return try leaves(settings, try packagesWith(settings, mut words.names, Meant.There), given[0] || given[1], given[2] || given[3])
     }
     case "missing": {
       try flagsOf(words, [])
-      return try missing(settings, try packagesFor(settings), words.names)
+      const list = try packagesWith(settings, mut words.names, Meant.There)
+      return try missing(settings, list, words.names)
     }
     case "desc": {
       const kinds = try kindsOf(words)
       const given = try withKinds(words, ["-s", "--search", "-n", "--name", "-d", "--description"])
       if (words.names.length == 0) throw new Error("This command requires at least 1 formula, cask or text or regex argument.", "USAGE")
-      const list = try packagesFor(settings)
       const looks = given.some((on, i) => on && i < 6)
-      if (looks) return try searchDescriptions(settings, list, words.names.join(" "), given[0] || given[1] ? Field.Either : given[2] || given[3] ? Field.Name : Field.Description, !kinds.casks, !kinds.formulae)
+      if (looks) return try searchDescriptions(settings, try packagesFor(settings), words.names.join(" "), given[0] || given[1] ? Field.Either : given[2] || given[3] ? Field.Name : Field.Description, !kinds.casks, !kinds.formulae)
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
       let answer: Answer = {}
       const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors)
       answer.out = try describe(list, targets)
@@ -138,7 +143,7 @@ function question(settings: Settings, words: Words): Answer | null throws {
       const kinds = try kindsOf(words)
       const given = try withKinds(words, ["--installed"])
       if (words.names.length == 0 && !given[0]) return try statistics(settings)
-      const list = try packagesFor(settings)
+      const list = given[0] ? try packagesWith(settings, mut words.names, Meant.There) : try packagesWith(settings, mut words.names, Meant.Offered)
       if (given[0]) return { out: try infoOfAll(settings, list) }
       let answer: Answer = {}
       const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors)
@@ -149,7 +154,7 @@ function question(settings: Settings, words: Words): Answer | null throws {
       const kinds = try kindsOf(words)
       try withKinds(words, [])
       if (words.names.length == 0) { try browse(["https://brew.sh"]); return {} }
-      const list = try packagesFor(settings)
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
       let answer: Answer = {}
       const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut answer.errors)
       const pages: string[] = []
@@ -164,7 +169,7 @@ function question(settings: Settings, words: Words): Answer | null throws {
     }
     case "doctor": case "dr": {
       try flagsOf(words, [])
-      return try doctor(settings, try packagesFor(settings))
+      return try doctor(settings, try packagesWith(settings, mut words.names, Meant.There))
     }
     case "services": return try servicesFor(settings, words)
     case "bundle": return try bundleFor(settings, words)
@@ -189,7 +194,11 @@ function listFor(settings: Settings, words: Words): Answer throws {
     for (const name of words.names) {
       if (formulae && foldersIn(`${settings.cellar}/${name}`).length > 0) targets.push({ name: name.clone(), isCask: false })
       else if (casks && foldersIn(`${settings.caskroom}/${name}`).length > 0) targets.push({ name: name.clone(), isCask: true })
-      else for (const one of try targetsOf(try packagesFor(settings), [name], !casks, !formulae, mut answer.errors)) targets.push({ name: one.name.clone(), isCask: one.isCask })
+      else {
+        let wanted = [name.clone()]
+        const list = try packagesWith(settings, mut wanted, Meant.There)
+        for (const one of try targetsOf(list, wanted, !casks, !formulae, mut answer.errors)) targets.push({ name: one.name.clone(), isCask: one.isCask })
+      }
     }
     return try files(settings, targets)
   }
@@ -213,11 +222,42 @@ function servicesFor(settings: Settings, words: Words): Answer throws {
     else if (flag.startsWith("--sudo-service-user=")) wish.user = value
     else throw unknownFlag(words.command, flag)
   }
-  return try services(settings, try packagesFor(settings), words.names.length == 0 ? "" : words.names[0], words.names.filter((name, i) => i > 0), wish)
+  let names = words.names.filter((name, i) => i > 0)
+  const list = try packagesWith(settings, mut names, Meant.There)
+  return try services(settings, list, words.names.length == 0 ? "" : words.names[0], names, wish)
+}
+
+const KINDS = ["--tap", "--taps", "--formula", "--formulae", "--cask", "--casks", "--command", "--commands"]
+
+/// `tap`, `untap`, `trust` and `untrust`, or null.
+function tapsFor(settings: Settings, words: Words): Answer | null throws {
+  switch (words.command) {
+    case "tap": {
+      try flagsOf(words, [])
+      if (words.names.length > 2) throw new Error("This command does not take more than 2 named arguments.", "USAGE")
+      return words.names.length == 0 ? listTaps(settings) : try tap(settings, words.names[0], words.names.length > 1 ? words.names[1] : "")
+    }
+    case "untap": {
+      const given = try flagsOf(words, ["--force", "-f"])
+      if (words.names.length == 0) throw new Error("This command requires at least 1 tap argument.", "USAGE")
+      return try untapAll(settings, words.names, given[0] || given[1])
+    }
+    case "trust": case "untrust": {
+      const flags = KINDS.map(flag => flag)
+      if (words.command == "trust") flags.push("--json=v1")
+      const given = try flagsOf(words, flags)
+      let kind = -1
+      for (let i = 0; i < 8; i++) if (given[i]) { if (kind >= 0 && kind != i / 2) throw new Error("Only one of --tap, --formula, --cask and --command can be given.", "USAGE"); kind = i / 2 }
+      return words.command == "trust" ? try trust(settings, words.names, kind, given[8]) : try untrust(settings, words.names, kind)
+    }
+  }
+  return null
 }
 
 /// The commands that change something.
 function change(settings: Settings, words: Words): Answer throws {
+  const done = try tapsFor(settings, words)
+  if (done != null) return done
   const kinds = try kindsOf(words)
   switch (words.command) {
     case "install": case "reinstall": case "upgrade": return try installFor(settings, words)
@@ -230,7 +270,7 @@ function change(settings: Settings, words: Words): Answer throws {
     case "fetch": {
       const given = try withKinds(words, ["--force", "-f", "--deps", "--verbose", "-v", "--retry"])
       if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
-      const list = try packagesFor(settings)
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
       let warnings = ""
       const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut warnings)
       const done = try load(settings, list, targets, { again: given[0] || given[1], needs: given[2], details: given[3] || given[4] })
@@ -238,16 +278,19 @@ function change(settings: Settings, words: Words): Answer throws {
     }
     case "link": case "ln": {
       const given = try withKinds(words, ["--dry-run", "-n", "--force", "-f", "--overwrite"])
-      return try linkAll(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], force: given[2] || given[3], overwrite: given[4] })
+      const list = try packagesWith(settings, mut words.names, Meant.There)
+      return try linkAll(settings, list, words.names, { dry: given[0] || given[1], force: given[2] || given[3], overwrite: given[4] })
     }
     case "unlink": {
       const given = try withKinds(words, ["--dry-run", "-n"])
+      for (let i = 0; i < words.names.length; i++) words.names[i] = nameOf(words.names[i])
       return try unlinkAll(settings, words.names, given[0] || given[1])
     }
     case "pin": case "unpin": {
       try withKinds(words, [])
       let warnings = ""
-      const targets = try targetsOf(try packagesFor(settings), words.names, kinds.formulae, kinds.casks, mut warnings)
+      const list = try packagesWith(settings, mut words.names, Meant.There)
+      const targets = try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut warnings)
       return words.command == "pin" ? try pin(settings, targets) : try unpin(settings, targets)
     }
     case "tab": {
@@ -255,22 +298,25 @@ function change(settings: Settings, words: Words): Answer throws {
       if (given[0] == given[1]) throw new Error(given[0] ? "--installed-on-request and --no-installed-on-request are mutually exclusive." : "No marking option specified.", "USAGE")
       if (words.names.length == 0) throw new Error("This command requires at least 1 installed formula or cask argument.", "USAGE")
       let warnings = ""
-      return try markAsked(settings, try targetsOf(try packagesFor(settings), words.names, kinds.formulae, kinds.casks, mut warnings), given[0])
+      const list = try packagesWith(settings, mut words.names, Meant.There)
+      return try markAsked(settings, try targetsOf(list, words.names, kinds.formulae, kinds.casks, mut warnings), given[0])
     }
     case "postinstall": {
       try flagsOf(words, [])
-      return try postinstall(settings, try packagesFor(settings), words.names)
+      const list = try packagesWith(settings, mut words.names, Meant.Installed)
+      return try postinstall(settings, list, words.names)
     }
     case "autoremove": {
       const given = try flagsOf(words, ["--dry-run", "-n"])
-      return try autoremove(settings, try packagesFor(settings), given[0] || given[1])
+      return try autoremove(settings, try packagesWith(settings, mut words.names, Meant.There), given[0] || given[1])
     }
     case "cleanup": {
       const prune = words.flags.find(flag => flag.startsWith("--prune=")) ?? ""
       const given = try flagsOf(words, ["--dry-run", "-n", "-s", "--scrub", prune])
       const days = prune == "" ? 120 : prune == "--prune=all" ? 0 : parseInt(prune.slice(8, prune.length)) ?? -1
       if (days < 0) throw new Error("`--prune=` expects a number of days, or `all`.", "USAGE")
-      return try cleanup(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], scrub: given[2] || given[3], days })
+      const list = try packagesWith(settings, mut words.names, Meant.There)
+      return try cleanup(settings, list, words.names, { dry: given[0] || given[1], scrub: given[2] || given[3], days })
     }
   }
   throw refusal(`AmyBrew has no command ${words.command}`)
@@ -280,14 +326,18 @@ function uninstallFor(settings: Settings, words: Words): Answer throws {
   const isZap = words.command == "zap"
   const kinds = try kindsOf(words)
   const given = try withKinds(words, ["--dry-run", "-n", "--force", "-f", "--ignore-dependencies", "--zap"])
-  const packages = try packagesFor(settings)
+  const packages = try packagesWith(settings, mut words.names, Meant.There)
   const isHere = (folder: string, name: string): bool => entryAt(`${folder}/${name}`).kind != Kind.None
   const parted = partedOf(words, kinds.formulae, isZap || given[5] || kinds.casks, name => !isHere(settings.cellar, name) && (isHere(settings.caskroom, name) || !packages.hasFormula(name) && tokenOf(packages, name) != ""))
+  const isDry = given[0] || given[1]
+  const known = [fromTaps(settings, parted.formulae, false), fromTaps(settings, parted.casks, true)]
   // Casks go first, as they can be the only ones that need a formula.
   const first = parted.casks.length == 0 ? {} as Answer
     : try uninstallCasks(settings, packages, parted.casks, { dry: given[0] || given[1], force: given[2] || given[3], needed: given[4], zaps: isZap || given[5] } as How)
-  if (parted.formulae.length == 0 && parted.casks.length > 0) return first
-  return joined(first, try uninstall(settings, packages, parted.formulae, { dry: given[0] || given[1], force: given[2] || given[3], needed: given[4] }))
+  const done = parted.formulae.length == 0 && parted.casks.length > 0 ? first
+    : joined(first, try uninstall(settings, packages, parted.formulae, { dry: given[0] || given[1], force: given[2] || given[3], needed: given[4] }))
+  if (!isDry) for (const isCask of [false, true]) try endTrust(settings, known[isCask ? 1 : 0], isCask)
+  return done
 }
 
 function installFor(settings: Settings, words: Words): Answer throws {
@@ -301,7 +351,8 @@ function installFor(settings: Settings, words: Words): Answer throws {
   own.greedy = given[5] || given[6] || given[7]
   if (own.greedy && words.command != "upgrade") throw unknownFlag(words.command, "--greedy")
   const wishes: Wishes = { dry: own.dry, asks: settings.asks && !given[2] && !given[3] && !given[4] }
-  const packages = try packagesFor(settings, settings.updateAfter)
+  if (!own.dry || isInstall) try invite(settings, words.names)
+  const packages = try packagesWith(settings, mut words.names, isInstall ? Meant.Offered : Meant.Installed, settings.updateAfter)
   if (words.command == "upgrade" && words.names.length == 0) return try upgradeAll(settings, packages, wishes, own, !kinds.casks, !kinds.formulae)
   if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
   const parted = partedOf(words, kinds.formulae, kinds.casks, name => {

@@ -1,0 +1,1162 @@
+//! Carries out the Ruby of a formula or cask. While it reads one, it notes what is said, in the shape of the signed packages, so that
+//! everything else treats it as one of these. While it makes one, `install` moves files and starts programs through `hands`. What it
+//! does not know is an error with the line, and never left out.
+import { Settings, systemNumber } from "./settings"
+import { Json, Type, copyOf } from "./json"
+import { Tree, Node, Is } from "./ruby"
+import { PATTERN, isTruthy, joined, methodOf, replaced, said, same, symbol, textList, thing } from "./values"
+import { Site, children, copy, files, installInto, isLinkAt, linkInto, makeFolder, mode, move, placeFor, program, remove, setVariable, variable, whole, write } from "./hands"
+import { Place } from "./steps"
+import { rankOf } from "./parts"
+import { versionIn } from "./urlversion"
+import { small, capitals } from "./spelling"
+import { readFile } from "fs"
+import { Kind, entryAt, folderOf, isFolder, nameOf, realPath, systemCount, targetAt, tidy } from "./unix"
+
+enum Leave { No, Return, Next, Break }
+
+/// `context` is the block that is just read, such as `bottle`, or "".
+export struct Recipe {
+  /// The tap, such as `charmbracelet/tap`, and the file.
+  tap: string
+  path: string
+  name: string
+  isCask: bool
+  entry: Json
+  /// Where it is made. Before that, only its paths count.
+  site: Site
+  making: bool = false
+  /// What is loaded besides the source, by name: an address and a sum.
+  resources: Json
+  options: string[] = []
+  methods: Map<string, i64>
+  frames: Map<string, Json>[]
+  context: string = ""
+  leaving: Leave = Leave.No
+  result: Json
+  /// What it wants to say.
+  notes: string = ""
+
+  // ---- Values ----
+
+  mut value(settings: Settings, tree: Tree, at: i64): Json throws {
+    const node = tree.nodes[at]
+    switch (node.is) {
+      case Is.Nil: return Json.nothing()
+      case Is.True: return Json.bool(true)
+      case Is.False: return Json.bool(false)
+      case Is.Self: return thing(":self", this.name)
+      case Is.Number: return { type: Type.Number, text: node.text.replaceAll("_", "") }
+      case Is.Symbol: return symbol(node.text)
+      case Is.Pattern: return thing(PATTERN, node.text)
+      case Is.Field: return this.known(`@${node.text}`) ?? Json.nothing()
+      case Is.Text: {
+        if (node.parts.length == 0) return Json.of(node.text)
+        let text = ""
+        for (const part of node.parts) text += said(try this.value(settings, tree, part))
+        if (node.text != "`") return Json.of(text)
+        return try this.asked(settings, node, [text], [])
+      }
+      case Is.List: {
+        const list = Json.list()
+        for (const part of node.parts) {
+          if (tree.nodes[part].is != Is.Splat) { list.items.push(try this.value(settings, tree, part)); continue }
+          const more = try this.value(settings, tree, tree.nodes[part].parts[0])
+          if (more.type == Type.List) for (const item of more.items) list.items.push(copyOf(item))
+          else if (more.type != Type.Null) list.items.push(copyOf(more))
+        }
+        return list
+      }
+      case Is.Hash: {
+        const hash = Json.object()
+        for (let i = 0; i + 1 < node.parts.length; i += 2) {
+          const key = try this.value(settings, tree, node.parts[i])
+          hash.set(key.text, try this.value(settings, tree, node.parts[i + 1]))
+        }
+        return hash
+      }
+      case Is.Const: {
+        if (node.text == "HOMEBREW_PREFIX") return Json.of(settings.prefix)
+        if (node.text == "HOMEBREW_CELLAR") return Json.of(settings.cellar)
+        const found = this.frames[0].get(node.text)
+        if (found != null) return copyOf(found)
+        return thing(":const", node.text)
+      }
+      case Is.And: {
+        const left = try this.value(settings, tree, node.parts[0])
+        return isTruthy(left) ? try this.value(settings, tree, node.parts[1]) : left
+      }
+      case Is.Or: {
+        const left = try this.value(settings, tree, node.parts[0])
+        return isTruthy(left) ? left : try this.value(settings, tree, node.parts[1])
+      }
+      case Is.Not: return Json.bool(!isTruthy(try this.value(settings, tree, node.parts[0])))
+      case Is.If: {
+        if (isTruthy(try this.value(settings, tree, node.parts[0]))) return try this.value(settings, tree, node.parts[1])
+        return node.parts.length > 2 ? try this.value(settings, tree, node.parts[2]) : Json.nothing()
+      }
+      case Is.Case: return try this.chosen(settings, tree, node)
+      case Is.Set: return try this.assign(settings, tree, node)
+      case Is.Def: { this.methods.set(node.text, at); return symbol(node.text) }
+      case Is.Class: {
+        // Classes that load something in a way of their own only matter if they are used, and that is said then.
+        return node.names[0] == "Formula" ? try this.value(settings, tree, node.parts[0]) : Json.nothing()
+      }
+      case Is.Body: {
+        let last = Json.nothing()
+        for (const part of node.parts) {
+          last = try this.value(settings, tree, part)
+          if (this.leaving != Leave.No) return last
+        }
+        return last
+      }
+      case Is.Call: return try this.call(settings, tree, at)
+      case Is.Return: case Is.Next: case Is.Break: {
+        const result = node.parts.length > 0 ? try this.value(settings, tree, node.parts[0]) : Json.nothing()
+        this.leaving = node.is == Is.Return ? Leave.Return : node.is == Is.Next ? Leave.Next : Leave.Break
+        this.result = copyOf(result)
+        return result
+      }
+      case Is.Range: {
+        const range = Json.object()
+        range.set(":from", try this.value(settings, tree, node.parts[0]))
+        range.set(":to", node.parts.length > 1 ? try this.value(settings, tree, node.parts[1]) : Json.nothing())
+        range.set(":dots", Json.of(node.text))
+        return range
+      }
+      case Is.Try: {
+        let found = Json.nothing()
+        let failed: Error | null = null
+        try { found = this.value(settings, tree, node.parts[0]) } catch (e) {
+          // What is not understood here is no mistake that the formula could have thought of.
+          if (e.code == "RUBY" || node.parts.length < 2) failed = e
+          else found = try this.value(settings, tree, node.parts[1])
+        }
+        if (node.block >= 0) try this.value(settings, tree, node.block)
+        if (failed != null) throw failed
+        return found
+      }
+      case Is.While: {
+        while (isTruthy(try this.value(settings, tree, node.parts[0]))) {
+          try this.value(settings, tree, node.parts[1])
+          if (this.leaving == Leave.Return) break
+          const ends = this.leaving == Leave.Break
+          this.leaving = Leave.No
+          if (ends) break
+        }
+        return Json.nothing()
+      }
+      case Is.Broken: throw this.unknown(node, node.text)
+      default: throw this.unknown(node, "something")
+    }
+  }
+
+  unknown(node: Node, what: string): Error { return new Error(`line ${node.line} of ${nameOf(this.path)} has ${what}, which AmyBrew does not understand`, "RUBY") }
+
+  known(name: string): Json | null {
+    const found = this.frames[this.frames.length - 1].get(name)
+    if (found != null) return copyOf(found)
+    const above = name.startsWith("@") ? this.frames[0].get(name) : null
+    return above == null ? null : copyOf(above)
+  }
+
+  mut keep(name: string, own value: Json) { this.frames[name.startsWith("@") || name[0] >= "A" && name[0] <= "Z" ? 0 : this.frames.length - 1].set(name, value) }
+
+  mut chosen(settings: Settings, tree: Tree, node: Node): Json throws {
+    const subject = node.on < 0 ? Json.bool(true) : try this.value(settings, tree, node.on)
+    for (const part of node.parts) {
+      const when = tree.nodes[part]
+      for (const one of when.parts) {
+        const value = try this.value(settings, tree, one)
+        const fits = node.on < 0 ? isTruthy(value) : value.has(PATTERN) ? isTruthy(try methodOf(subject, "=~", [value]) ?? Json.nothing()) : same(value, subject)
+        if (fits) return try this.value(settings, tree, when.block)
+      }
+    }
+    return node.block < 0 ? Json.nothing() : try this.value(settings, tree, node.block)
+  }
+
+  mut assign(settings: Settings, tree: Tree, node: Node): Json throws {
+    const left = tree.nodes[node.on]
+    let value = Json.nothing()
+    if (node.text == "||=" || node.text == "&&=") {
+      const old = try this.value(settings, tree, node.on)
+      if (isTruthy(old) == (node.text == "||=")) return old
+      value = try this.value(settings, tree, node.parts[0])
+    } else {
+      value = try this.value(settings, tree, node.parts[0])
+      if (node.text != "=") {
+        const sum = try methodOf(try this.value(settings, tree, node.on), node.text.slice(0, node.text.length - 1), [copyOf(value)])
+        if (sum == null) throw this.unknown(node, node.text)
+        value = sum
+      }
+    }
+    if (node.names.length > 1) {
+      for (let i = 0; i < node.names.length; i++) this.keep(node.names[i], i < value.items.length ? copyOf(value.items[i]) : Json.nothing())
+      return value
+    }
+    if (left.is == Is.Call && left.on >= 0) {
+      const of = tree.nodes[left.on]
+      if (left.text == "[]" && of.is == Is.Const && of.text == "ENV") {
+        const name = said(try this.value(settings, tree, left.parts[0]))
+        setVariable(mut this.site, name, value.type == Type.Null ? null : said(value))
+        return value
+      }
+      if (left.text == "[]" && of.is == Is.Call && of.on < 0) {
+        const all = this.known(of.text)
+        if (all != null && all.type == Type.Object) { all.set((try this.value(settings, tree, left.parts[0])).text, copyOf(value)); this.keep(of.text, all); return value }
+      }
+      throw this.unknown(node, `${left.text} =`)
+    }
+    this.keep(left.is == Is.Field ? `@${left.text}` : left.text, copyOf(value))
+    return value
+  }
+
+  // ---- Calls ----
+
+  mut given(settings: Settings, tree: Tree, node: Node): Json[] throws {
+    const all: Json[] = []
+    for (const part of node.parts) {
+      if (tree.nodes[part].is != Is.Splat) { all.push(try this.value(settings, tree, part)); continue }
+      const more = try this.value(settings, tree, tree.nodes[part].parts[0])
+      if (more.type == Type.List) for (const item of more.items) all.push(copyOf(item))
+      else if (more.type != Type.Null) all.push(copyOf(more))
+    }
+    return all
+  }
+
+  /// Does a block or a method with values for its names.
+  mut does(settings: Settings, tree: Tree, at: i64, values: Json[]): Json throws {
+    const node = tree.nodes[at]
+    if (node.is == Is.Block && node.text == "&") {
+      // `&:name` calls this method of the value.
+      const what = tree.nodes[node.parts[0]]
+      if (what.is != Is.Symbol || values.length == 0) throw this.unknown(node, "&")
+      const found = try this.method(settings, node, copyOf(values[0]), what.text, [])
+      if (found == null) throw this.unknown(node, `.${what.text}`)
+      return found
+    }
+    const only = values.length == 1 && values[0].type == Type.List && node.names.length > 1
+    for (let i = 0; i < node.names.length; i++) {
+      const from = only ? values[0].items : values
+      const last = from.length == 0 ? Json.nothing() : copyOf(from[from.length - 1])
+      this.keep(node.names[i], i < from.length && !(last.type == Type.Object && last.has(`:${node.names[i]}`)) ? copyOf(from[i]) : last.type == Type.Object && last.has(`:${node.names[i]}`) ? copyOf(last.items[last.place(`:${node.names[i]}`)]) : Json.nothing())
+    }
+    const result = try this.value(settings, tree, node.parts[0])
+    if (this.leaving == Leave.Next) { this.leaving = Leave.No; return copyOf(this.result) }
+    return result
+  }
+
+  /// Does a method of the formula itself, such as `install`.
+  mut own(settings: Settings, tree: Tree, name: string, values: Json[]): Json throws {
+    const at = this.methods.get(name) ?? -1
+    if (at < 0) return Json.nothing()
+    this.frames.push(new Map<string, Json>())
+    let result = Json.nothing()
+    let failed: Error | null = null
+    try { result = this.does(settings, tree, at, values) } catch (e) { failed = e }
+    this.frames.pop()
+    if (failed != null) throw failed
+    if (this.leaving == Leave.Return) { this.leaving = Leave.No; return copyOf(this.result) }
+    return result
+  }
+
+  mut call(settings: Settings, tree: Tree, at: i64): Json throws {
+    const node = tree.nodes[at]
+    if (node.on < 0) return try this.bare(settings, tree, at)
+    const args = try this.given(settings, tree, node)
+    const module = moduleOf(tree, node.on)
+    if (module != "" && this.frames[0].get(module) == null) {
+      const found = try this.ofModule(settings, tree, node, module, args)
+      if (found == null) throw this.unknown(node, `${module}.${node.text}`)
+      return found
+    }
+    const on = try this.value(settings, tree, node.on)
+    if (on.type == Type.Null && node.names.some(name => name == "&.")) return on
+    if (node.block >= 0) {
+      const found = try this.withBlock(settings, tree, node, on, args)
+      if (found != null) return found
+    }
+    const result = try this.method(settings, node, on, node.text, args)
+    if (result == null) throw this.unknown(node, `.${node.text}`)
+    // These change the list itself.
+    const receiver = tree.nodes[node.on]
+    if (on.type == Type.List && receiver.on < 0 && (receiver.is == Is.Call || receiver.is == Is.Field) && ["<<", "push", "append", "concat"].some(name => name == node.text)) {
+      this.keep(receiver.is == Is.Field ? `@${receiver.text}` : receiver.text, copyOf(result))
+    }
+    return result
+  }
+
+  mut withBlock(settings: Settings, tree: Tree, node: Node, on: Json, args: Json[]): Json | null throws {
+    const some = Json.list()
+    if (on.type == Type.Object && on.has(":resource") && node.text == "stage") return try this.within(settings, tree, try this.stagedAt(on.textAt(":resource")), node.block)
+    if (on.type == Type.Text && (node.text == "cd" || node.text == "chdir")) return try this.within(settings, tree, on.text, node.block)
+    if (on.type == Type.Text && (node.text == "each_child" || node.text == "glob")) {
+      const names = node.text == "glob" ? files(this.site, joined(on.text, said(args[0]))) : try children(this.site, on.text)
+      for (const name of names) try this.does(settings, tree, node.block, [Json.of(name)])
+      return Json.nothing()
+    }
+    if (on.type != Type.List && on.type != Type.Object) return null
+    let count = 0
+    const size = on.items.length
+    for (let i = 0; i < size; i++) {
+      const pair = Json.list()
+      if (on.type == Type.Object) { pair.items.push(on.keys[i].startsWith(":") ? symbol(on.keys[i].slice(1, on.keys[i].length)) : Json.of(on.keys[i])); pair.items.push(copyOf(on.items[i])) }
+      const one = on.type == Type.Object ? pair : copyOf(on.items[i])
+      const values = [copyOf(one)]
+      if (node.text == "each_with_index") values.push(Json.number(i))
+      const result = try this.does(settings, tree, node.block, values)
+      if (this.leaving == Leave.Return) return result
+      if (this.leaving == Leave.Break) { this.leaving = Leave.No; return result }
+      switch (node.text) {
+        case "each": case "each_with_index": case "each_pair": { }
+        case "map": case "collect": some.items.push(result)
+        case "flat_map": if (result.type == Type.List) { for (const item of result.items) some.items.push(copyOf(item)) } else some.items.push(result)
+        case "filter_map": if (isTruthy(result)) some.items.push(result)
+        case "select": case "filter": if (isTruthy(result)) some.items.push(one)
+        case "reject": if (!isTruthy(result)) some.items.push(one)
+        case "any?": if (isTruthy(result)) return Json.bool(true)
+        case "all?": if (!isTruthy(result)) return Json.bool(false)
+        case "none?": if (isTruthy(result)) return Json.bool(false)
+        case "find": case "detect": if (isTruthy(result)) return one
+        case "count": if (isTruthy(result)) count += 1
+        default: return null
+      }
+    }
+    switch (node.text) {
+      case "each": case "each_with_index": case "each_pair": return copyOf(on)
+      case "any?": return Json.bool(false)
+      case "all?": case "none?": return Json.bool(true)
+      case "find": case "detect": return Json.nothing()
+      case "count": return Json.number(count)
+      default: return some
+    }
+  }
+
+  /// Something that belongs to Ruby or brew, such as `OS.mac?`.
+  mut ofModule(settings: Settings, tree: Tree, node: Node, module: string, args: Json[]): Json | null throws {
+    const name = node.text
+    const first = args.length > 0 ? said(args[0]) : ""
+    switch (module) {
+      case "Version": case "PkgVersion": return name == "new" || name == "create" || name == "parse" ? Json.of(first) : null
+      case "OS": return name == "mac?" ? Json.bool(true) : name == "linux?" ? Json.bool(false) : name == "kernel_name" ? Json.of("Darwin") : null
+      case "Hardware::CPU": switch (name) {
+        case "arm?": case "is_64_bit?": case "physical_cpu_arm64?": case "arm64?": return Json.bool(true)
+        case "intel?": case "is_32_bit?": case "in_rosetta2?": case "ppc?": return Json.bool(false)
+        case "arch": case "type": return symbol(name == "arch" ? "arm64" : "arm")
+        case "bits": return Json.number(64)
+        case "cores": return Json.number(systemCount("hw.ncpu"))
+        default: return null
+      }
+      case "MacOS": switch (name) {
+        case "version": return thing(":macos", settings.system.toString())
+        case "sdk_path": case "sdk_path_if_needed": return Json.of(isFolder("/Applications/Xcode.app/Contents/Developer") ? "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk" : "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk")
+        default: return null
+      }
+      case "MacOS::CLT": return name == "installed?" ? Json.bool(isFolder("/Library/Developer/CommandLineTools/usr/bin")) : null
+      case "MacOS::Xcode": return name == "installed?" ? Json.bool(isFolder("/Applications/Xcode.app/Contents/Developer")) : null
+      case "Formula": return name == "[]" ? thing(":formula", first) : null
+      case "Pathname": switch (name) {
+        case "new": case "[]": return Json.of(first)
+        case "pwd": return Json.of(this.site.folder)
+        case "glob": return textList(files(this.site, first))
+        default: return null
+      }
+      case "Dir": switch (name) {
+        case "[]": case "glob": {
+          if (!this.making) throw this.unknown(node, "a question about files")
+          const all: string[] = []
+          for (const arg of args) for (const pattern of arg.type == Type.List ? arg.items.map(item => said(item)) : [said(arg)]) for (const file of files(this.site, pattern)) all.push(file)
+          if (node.block < 0) return textList(all)
+          for (const file of all) try this.does(settings, tree, node.block, [Json.of(file)])
+          return Json.nothing()
+        }
+        case "pwd": return Json.of(this.site.folder)
+        case "exist?": return try this.method(settings, node, copyOf(args[0]), "directory?", [])
+        case "chdir": return node.block < 0 ? null : try this.within(settings, tree, first, node.block)
+        default: return null
+      }
+      case "File": switch (name) {
+        case "join": return try methodOf(Json.of(first), "join", behindFirst(args))
+        case "basename": return try methodOf(Json.of(first), "basename", behindFirst(args))
+        case "expand_path": return Json.of(whole(this.site, first))
+        case "write": return try this.method(settings, node, copyOf(args[0]), "write", [copyOf(args[1])])
+        case "exist?": case "file?": case "directory?": case "symlink?": case "executable?": case "read": case "dirname": case "extname": return try this.method(settings, node, copyOf(args[0]), name, [])
+        default: return null
+      }
+      case "FileUtils": return try this.command(settings, tree, node, args)
+      case "Utils": return name == "safe_popen_read" || name == "popen_read" ? try this.asked(settings, node, args.map(arg => said(arg)), []) : null
+      case "Time": return name == "now" ? thing(":time", "") : null
+      case "ENV": return try this.environment(settings, node, name, args)
+      case "Language::Node": return name == "std_npm_install_args" ? try this.npmWords(settings, first) : name == "local_npm_install_args" ? try this.npmWords(settings, "") : null
+      default: return null
+    }
+  }
+
+  mut environment(settings: Settings, node: Node, name: string, args: Json[]): Json | null throws {
+    if (!this.making) throw this.unknown(node, "ENV")
+    const key = args.length > 0 ? said(args[0]) : ""
+    const value = args.length > 1 ? said(args[1]) : ""
+    const old = variable(this.site, key)
+    switch (name) {
+      case "[]": return old == null ? Json.nothing() : Json.of(old)
+      case "fetch": return old != null ? Json.of(old) : args.length > 1 ? copyOf(args[1]) : null
+      case "key?": case "include?": return Json.bool(old != null)
+      case "delete": setVariable(mut this.site, key, null)
+      case "append_path": setVariable(mut this.site, key, old == null || old == "" ? value : `${old}:${value}`)
+      case "prepend_path": setVariable(mut this.site, key, old == null || old == "" ? value : `${value}:${old}`)
+      case "append": setVariable(mut this.site, key, old == null || old == "" ? value : `${old} ${value}`)
+      case "prepend": setVariable(mut this.site, key, old == null || old == "" ? value : `${value} ${old}`)
+      case "append_to_cflags": for (const flags of ["CFLAGS", "CXXFLAGS"]) { const now = variable(this.site, flags) ?? ""; setVariable(mut this.site, flags, now == "" ? key : `${now} ${key}`) }
+      case "deparallelize": case "j1": setVariable(mut this.site, "MAKEFLAGS", "-j1")
+      case "O0": case "O1": case "O3": for (const flags of ["CFLAGS", "CXXFLAGS"]) setVariable(mut this.site, flags, `${variable(this.site, flags) ?? ""} -${name}`)
+      case "make_jobs": return Json.number(systemCount("hw.ncpu"))
+      case "cc": return Json.of("clang")
+      case "cxx": return Json.of("clang++")
+      case "cflags": return Json.of(variable(this.site, "CFLAGS") ?? "")
+      case "ldflags": return Json.of(variable(this.site, "LDFLAGS") ?? "")
+      case "permit_arch_flags": case "runtime_cpu_detection": case "libcxx": case "refurbish_args": { }
+      case "debug_symbols?": return Json.bool(false)
+      default: return null
+    }
+    return Json.nothing()
+  }
+
+  /// A method of a value, or `null` if there is none with this name.
+  mut method(settings: Settings, node: Node, on: Json, name: string, args: Json[]): Json | null throws {
+    const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
+    if (on.type == Type.Object && on.keys.length == 1) switch (on.keys[0]) {
+      case ":self": return placeFor(settings, this.site, name) != "" ? Json.of(placeFor(settings, this.site, name)) : name == "name" ? Json.of(this.name) : name == "version" ? Json.of(this.version()) : null
+      case ":formula": {
+        const other = nameOf(on.items[0].text)
+        const keg = realPath(`${settings.prefix}/opt/${other}`) ?? `${settings.prefix}/opt/${other}`
+        const place: Place = { prefix: settings.prefix, name: other, version: nameOf(keg), keg }
+        if (name == "version") return Json.of(nameOf(keg))
+        if (name == "name" || name == "full_name") return Json.of(other)
+        if (name == "any_version_installed?" || name == "installed?" || name == "latest_version_installed?") return Json.bool(isFolder(keg))
+        const path = placeFor(settings, { place, build: "", folder: "", variables: [], logs: "" }, name == "opt_prefix" ? "opt_prefix" : name)
+        return path == "" ? null : Json.of(path)
+      }
+      case ":resource": {
+        if (name == "stage") { try this.installStaged(settings, on.textAt(":resource"), said(first)); return Json.nothing() }
+        const at = this.resources.place(on.textAt(":resource"))
+        return at >= 0 && name == "version" ? Json.of(this.resources.items[at].textAt("version")) : at >= 0 && name == "url" ? Json.of(this.resources.items[at].textAt("url")) : null
+      }
+      case ":macos": {
+        const here = parseInt(on.items[0].text) ?? 0
+        const other = first.type == Type.Text ? systemNumber(said(first)) != 0 ? systemNumber(said(first)) : parseInt(said(first).split(".")[0]) ?? 0 : parseInt(first.text) ?? 0
+        switch (name) {
+          case ">=": return Json.bool(here >= other)
+          case "<=": return Json.bool(here <= other)
+          case ">": return Json.bool(here > other)
+          case "<": return Json.bool(here < other)
+          case "==": return Json.bool(here == other)
+          case "to_s": case "major": return Json.of(here.toString())
+          default: return null
+        }
+      }
+      case ":build": {
+        const word = said(first)
+        const has = this.options.some(option => option == `without-${word}`) || this.entry.has("stable_dependencies") && this.entry.items[this.entry.place("stable_dependencies")].items.some(item => item.text == word || item.has(word))
+        switch (name) {
+          case "with?": return Json.bool(has)
+          case "without?": return Json.bool(!has)
+          case "head?": case "bottle?": case "include?": case "universal?": return Json.bool(false)
+          case "stable?": return Json.bool(true)
+          default: return null
+        }
+      }
+      case ":tap": return name == "user" ? Json.of(this.tap.split("/")[0]) : name == "name" || name == "to_s" ? Json.of(this.tap) : null
+      case ":replace": {
+        const path = on.items[0].text
+        if (name != "gsub!" && name != "sub!" || args.length < 2) return null
+        const old = try readFile(whole(this.site, path))
+        const isPattern = first.type == Type.Object && first.has(PATTERN)
+        const text = isPattern ? try replaced(old, first.textAt(PATTERN), said(args[1]), name == "gsub!") : old.replaceAll(said(first), said(args[1]))
+        if (text == old) throw new Error(`${path} has nothing to replace in line ${node.line}`, "MAKE")
+        try write(settings, this.site, path, text, false)
+        return Json.nothing()
+      }
+      case ":ran": {
+        // The answer decides what comes next, so that the program runs now. It may change nothing.
+        if (name != "exit_status" && name != "success?" && name != "stdout") return null
+        throw this.unknown(node, `system_command.${name}`)
+      }
+      case ":const": case PATTERN: case ":time": return null
+    }
+    if (on.type == Type.Text && on.keys.length == 0) {
+      const found = try this.file(settings, node, on.text, name, args)
+      if (found != null) return found
+    }
+    return try methodOf(on, name, args)
+  }
+
+  /// What a path can do, or `null`.
+  mut file(settings: Settings, node: Node, path: string, name: string, args: Json[]): Json | null throws {
+    const asksFiles = ["exist?", "file?", "directory?", "symlink?", "executable?", "read", "children", "glob", "realpath"].some(word => word == name)
+    if (asksFiles && !this.making) throw this.unknown(node, "a question about files")
+    switch (name) {
+      case "exist?": return Json.bool(targetAt(whole(this.site, path)).kind != Kind.None)
+      case "file?": return Json.bool(targetAt(whole(this.site, path)).kind == Kind.File)
+      case "directory?": return Json.bool(isFolder(whole(this.site, path)))
+      case "symlink?": return Json.bool(isLinkAt(this.site, path))
+      case "executable?": return Json.bool((targetAt(whole(this.site, path)).mode & 0o111) != 0)
+      case "read": return Json.of(try readFile(whole(this.site, path)))
+      case "children": return textList(try children(this.site, path))
+      case "glob": return textList(files(this.site, joined(path, said(args[0]))))
+      case "realpath": return Json.of(realPath(whole(this.site, path)) ?? path)
+    }
+    if (!this.making) return null
+    switch (name) {
+      case "install": case "install_symlink": {
+        const isLink = name == "install_symlink"
+        for (const arg of args) {
+          const all = arg.type == Type.List ? arg.items.map(item => copyOf(item)) : [copyOf(arg)]
+          if (arg.type == Type.List && all.length == 0) this.notes += `Warning: tried to install empty array to ${path}\n`
+          for (const one of all) {
+            if (one.type == Type.Object && one.has(":resource")) { try this.installStaged(settings, one.textAt(":resource"), path); continue }
+            if (one.type != Type.Object) { if (isLink) try linkInto(settings, this.site, said(one), path, ""); else try installInto(settings, this.site, said(one), path, ""); continue }
+            for (let i = 0; i < one.keys.length; i++) {
+              if (isLink) try linkInto(settings, this.site, one.keys[i], path, said(one.items[i]))
+              else try installInto(settings, this.site, one.keys[i], path, said(one.items[i]))
+            }
+          }
+        }
+      }
+      case "write": case "atomic_write": case "binwrite": {
+        if (name == "write" && entryAt(whole(this.site, path)).kind != Kind.None) throw new Error(`${path} is there already`, "MAKE")
+        try write(settings, this.site, path, said(args[0]), false)
+      }
+      case "append_lines": try write(settings, this.site, path, `${said(args[0])}\n`, true)
+      case "mkpath": case "mkdir": try makeFolder(settings, this.site, path)
+      case "unlink": case "rmtree": case "rmdir": try remove(settings, this.site, path, true)
+      case "chmod": try mode(settings, this.site, path, octal(args[0]))
+      case "write_exec_script": for (const arg of args) for (const target of arg.type == Type.List ? arg.items.map(item => said(item)) : [said(arg)]) try this.script(settings, joined(path, nameOf(target)), `exec "${target}" "$@"`)
+      case "write_env_script": {
+        const values = args[args.length - 1]
+        let line = ""
+        for (let i = 0; i < values.keys.length; i++) line += `${values.keys[i].startsWith(":") ? values.keys[i].slice(1, values.keys[i].length) : values.keys[i]}="${said(values.items[i])}" `
+        try this.script(settings, path, `${line}exec "${said(args[0])}" ${args.length > 2 ? `${said(args[1])} ` : ""}"$@"`)
+      }
+      case "make_symlink": try linkInto(settings, this.site, said(args[0]), folderOf(path), nameOf(path))
+      default: return null
+    }
+    return Json.nothing()
+  }
+
+  mut script(settings: Settings, path: string, line: string) throws {
+    try write(settings, this.site, path, `#!/bin/bash\n${line}\n`, false)
+    try mode(settings, this.site, path, "0555")
+  }
+
+  mut within(settings: Settings, tree: Tree, folder: string, block: i64): Json throws {
+    if (!this.making) throw this.unknown(tree.nodes[block], "cd")
+    const before = this.site.folder.clone()
+    const to = whole(this.site, folder)
+    if (!isFolder(to)) throw new Error(`there is no folder ${folder}`, "MAKE")
+    this.site.folder = to
+    let result = Json.nothing()
+    let failed: Error | null = null
+    try { result = this.does(settings, tree, block, [Json.of(to)]) } catch (e) { failed = e }
+    this.site.folder = before
+    if (failed != null) throw failed
+    return result
+  }
+
+  /// Where a resource was unpacked before, next to the source.
+  stagedAt(name: string): string throws {
+    const from = `${this.site.build}/.resources/${name}`
+    if (!isFolder(from)) throw new Error(`there is no resource ${name}`, "MAKE")
+    return from
+  }
+
+  mut installStaged(settings: Settings, name: string, folder: string) throws {
+    for (const file of files(this.site, `${try this.stagedAt(name)}/*`)) try installInto(settings, this.site, file, folder, "")
+  }
+
+  /// What a program answers.
+  mut asked(settings: Settings, node: Node, words: string[], more: string[]): Json throws {
+    if (!this.making) throw this.unknown(node, "a program that is asked for something")
+    let text = ""
+    const status = try program(settings, mut this.site, words, more, true, mut text)
+    if (status != 0) throw new Error(`${words.join(" ")} ended with ${status}`, "MAKE")
+    return Json.of(text)
+  }
+
+  // ---- Names without a receiver ----
+
+  mut bare(settings: Settings, tree: Tree, at: i64): Json throws {
+    const node = tree.nodes[at]
+    const name = node.text
+    if (node.parts.length == 0 && node.block < 0) {
+      const own = this.known(name)
+      if (own != null) return own
+    }
+    if (this.context == "service") return try this.service(settings, tree, node)
+    if (this.methods.has(name)) return try this.own(settings, tree, name, try this.given(settings, tree, node))
+    if (name.startsWith("on_") && node.block >= 0) {
+      if (try this.fitsHere(settings, tree, node)) return try this.value(settings, tree, tree.nodes[node.block].parts[0])
+      return Json.nothing()
+    }
+    const common = try this.common(settings, tree, node)
+    if (common != null) return common
+    const args = try this.given(settings, tree, node)
+    const found = this.making ? try this.command(settings, tree, node, args) : this.isCask ? try this.caskSays(settings, tree, node, args) : try this.formulaSays(settings, tree, node, args)
+    if (found == null) throw this.unknown(node, name)
+    return found
+  }
+
+  /// `on_macos`, `on_arm`, `on_sequoia :or_newer` and `on_system :linux, macos: :sequoia_or_newer`.
+  mut fitsHere(settings: Settings, tree: Tree, node: Node): bool throws {
+    const args = try this.given(settings, tree, node)
+    const word = node.text.slice(3, node.text.length)
+    const fits = (name: string, how: string): bool => {
+      const system = systemNumber(name)
+      return how == "or_newer" ? settings.system >= system : how == "or_older" ? settings.system <= system : settings.system == system
+    }
+    if (word == "macos" || word == "arm") return true
+    if (word == "linux" || word == "intel") return false
+    if (word == "system") {
+      for (const arg of args) for (let i = 0; i < arg.keys.length; i++) if (arg.keys[i] == ":macos") {
+        const name = said(arg.items[i])
+        for (const end of ["_or_newer", "_or_older"]) if (name.endsWith(end)) return fits(name.slice(0, name.length - end.length), end.slice(1, end.length))
+        return fits(name, "")
+      }
+      return args.some(arg => arg.type == Type.Text && said(arg) == "macos")
+    }
+    if (systemNumber(word) == 0) throw this.unknown(node, node.text)
+    return fits(word, args.length > 0 ? said(args[0]) : "")
+  }
+
+  /// What means the same everywhere.
+  mut common(settings: Settings, tree: Tree, node: Node): Json | null throws {
+    const name = node.text
+    if (node.parts.length == 0 && node.block < 0) {
+      if (name == "version") return Json.of(this.version())
+      if (name == "name" || name == "token") return Json.of(this.name)
+      if (name == "full_name") return Json.of(`${this.tap}/${this.name}`)
+      if (name == "tap") return thing(":tap", this.tap)
+      if (name == "build") return thing(":build", "")
+      if (name == "staged_path") return Json.of(this.site.place.keg)
+      if (name == "appdir") return Json.of("$APPDIR")
+      if (name == "caskroom_path") return Json.of(folderOf(this.site.place.keg))
+      if (name == "language") return Json.of("en")
+      if (name == "buildpath" || name == "testpath") return Json.of(this.site.build)
+      if (name == "std_service_path_env") return Json.of(`${settings.prefix}/bin:${settings.prefix}/sbin:/usr/bin:/bin:/usr/sbin:/sbin`)
+      if (name == "super" || name == "private" || name == "yield") return Json.nothing()
+      const path = placeFor(settings, this.site, name)
+      if (path != "") return Json.of(path)
+    }
+    const word = name.startsWith("formula_opt_") ? name.slice(8, name.length) : name == "formula_etc" || name == "formula_var" ? name.slice(8, name.length) : ""
+    const isCommon = word != "" || ["shared_library", "raise", "define_method", "on_arch_conditional", "on_system_conditional", "format", "Pathname", "String", "Integer", "Array"].some(one => one == name)
+    if (!isCommon) return null
+    if (name == "define_method") {
+      this.methods.set(said(try this.value(settings, tree, node.parts[0])), node.block)
+      return Json.nothing()
+    }
+    const args = try this.given(settings, tree, node)
+    const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
+    if (word != "") return try this.method(settings, node, thing(":formula", said(first)), word, [])
+    switch (name) {
+      case "shared_library": return Json.of(`${said(first)}${args.length > 1 && args[1].type != Type.Null ? `.${said(args[1])}` : ""}.dylib`)
+      case "raise": throw new Error(said(args[args.length - 1]), "MAKE")
+      case "on_arch_conditional": return first.has(":arm") ? copyOf(first.items[first.place(":arm")]) : Json.nothing()
+      case "on_system_conditional": return first.has(":macos") ? copyOf(first.items[first.place(":macos")]) : Json.nothing()
+      case "format": return args.length == 2 ? try methodOf(first, "%", [copyOf(args[1])]) : null
+      case "Integer": return Json.number(parseInt(said(first)) ?? 0)
+      case "Array": { if (first.type == Type.List) return first; const list = Json.list(); if (first.type != Type.Null) list.items.push(first); return list }
+      default: return Json.of(said(first))
+    }
+  }
+
+  mut push(key: string, own value: Json) {
+    if (!this.entry.has(key)) this.entry.set(key, Json.list())
+    this.entry.items[this.entry.place(key)].items.push(value)
+  }
+
+  /// Reads a block in which the same words mean something else.
+  mut inside(settings: Settings, tree: Tree, context: string, block: i64) throws {
+    const before = this.context.clone()
+    this.context = context.clone()
+    let failed: Error | null = null
+    try { this.value(settings, tree, tree.nodes[block].parts[0]) } catch (e) { failed = e }
+    this.context = before
+    if (failed != null) throw failed
+  }
+
+  mut formulaSays(settings: Settings, tree: Tree, node: Node, args: Json[]): Json | null throws {
+    const name = node.text
+    const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
+    const more = args.length > 0 && args[args.length - 1].type == Type.Object ? copyOf(args[args.length - 1]) : Json.object()
+    if (this.context == "bottle") {
+      switch (name) {
+        case "root_url": this.entry.set("bottle_root_url", first)
+        case "rebuild": this.entry.set("bottle_rebuild", first)
+        case "sha256": {
+          // Now `cellar: :any, arm64_tahoe: "…"`, and before `"…" => :arm64_tahoe`.
+          const cellar = more.has(":cellar") ? copyOf(more.items[more.place(":cellar")]) : Json.of("/opt/homebrew/Cellar")
+          for (let i = 0; i < more.keys.length; i++) {
+            const isOld = !more.keys[i].startsWith(":")
+            const tag = isOld ? said(more.items[i]) : more.keys[i].slice(1, more.keys[i].length)
+            if (tag == "cellar" || !(tag == "all" || tag.startsWith("arm64_"))) continue
+            const system = tag == "all" ? 0 : systemNumber(tag.slice(6, tag.length))
+            // The newest one that is not too new.
+            const old = this.entry.numberAt("bottle_system", -1)
+            if (tag != "all" && system == 0 || system > settings.system || old > system) continue
+            this.entry.set("bottle_system", Json.number(system))
+            this.entry.set("bottle_tag", symbol(tag))
+            this.entry.set("bottle_checksum", Json.of(isOld ? more.keys[i] : said(more.items[i])))
+            this.entry.set("bottle_cellar", cellar.keys.length > 0 ? Json.of(cellar.text) : copyOf(cellar))
+          }
+        }
+        case "cellar": case "prefix": { }
+        default: return null
+      }
+      return Json.nothing()
+    }
+    if (this.context.startsWith("resource ")) {
+      const own = this.resources.items[this.resources.place(this.context.slice(9, this.context.length))]
+      switch (name) {
+        case "url": { if (!own.has("version")) own.set("version", Json.of(try versionIn(said(first)))); own.set("url", first); own.set("more", more) }
+        case "sha256": case "version": own.set(name, first)
+        case "apply": case "directory": own.set(name, textList(args.map(arg => said(arg))))
+        case "mirror": case "livecheck": { }
+        default: return null
+      }
+      return Json.nothing()
+    }
+    switch (name) {
+      case "desc": case "homepage": case "revision": case "version_scheme": case "compatibility_version": this.entry.set(name, first)
+      case "license": this.entry.set(name, first.type == Type.Text ? Json.of(said(first)) : first)
+      case "version": this.entry.set("stable_version", Json.of(said(first)))
+      case "sha256": this.entry.set("stable_checksum", first)
+      case "url": {
+        const list = Json.list()
+        list.items.push(Json.of(said(first)))
+        if (more.keys.length > 0) list.items.push(more)
+        this.entry.set("stable_url_args", list)
+      }
+      case "depends_on": {
+        if (first.type != Type.Object) { this.push("stable_dependencies", first); return Json.nothing() }
+        for (let i = 0; i < first.keys.length; i++) {
+          const one = Json.object()
+          one.set(first.keys[i], copyOf(first.items[i]))
+          this.push("stable_dependencies", one)
+        }
+      }
+      case "uses_from_macos": {
+        const list = Json.list()
+        const what = Json.object()
+        const rest = Json.object()
+        for (let i = 0; i < more.keys.length; i++) if (more.keys[i] == ":since") rest.set(":since", copyOf(more.items[i])); else what.set(more.keys[i], copyOf(more.items[i]))
+        list.items.push(what.keys.length > 0 ? what : first)
+        if (rest.keys.length > 0) list.items.push(rest)
+        this.push("stable_uses_from_macos", list)
+      }
+      case "conflicts_with": for (const arg of args) if (arg.type == Type.Text) {
+        const list = Json.list()
+        list.items.push(copyOf(arg))
+        if (more.has(":because")) { const why = Json.object(); why.set(":because", copyOf(more.items[more.place(":because")])); list.items.push(why) }
+        this.push("conflicts", list)
+      }
+      case "keg_only": this.push("keg_only_args", first)
+      case "deprecate!": this.entry.set("deprecate_args", more)
+      case "disable!": this.entry.set("disable_args", more)
+      case "link_overwrite": for (const arg of args) this.push("link_overwrite_paths", copyOf(arg))
+      case "skip_clean": for (const arg of args) { if (arg.type == Type.List) { for (const item of arg.items) this.push("skip_clean", Json.of(said(item))) } else this.push("skip_clean", Json.of(arg.keys.length > 0 ? arg.text : said(arg))) }
+      case "pour_bottle?": if (more.has(":only_if")) this.entry.set("pour_bottle_args", more)
+      case "option": this.options.push(said(first))
+      case "bottle": { if (node.block < 0) return null; try this.inside(settings, tree, "bottle", node.block) }
+      case "stable": { if (node.block < 0) return null; try this.inside(settings, tree, this.context, node.block) }
+      case "service": { if (node.block < 0) return null; try this.inside(settings, tree, "service", node.block) }
+      case "resource": {
+        if (node.block < 0) return null
+        this.resources.set(said(first), Json.object())
+        try this.inside(settings, tree, `resource ${said(first)}`, node.block)
+      }
+      case "patch": {
+        // Loaded and noted like the other things that it needs.
+        const own = Json.object()
+        own.set("patch", Json.of("p1"))
+        for (const arg of args) {
+          const text = said(arg)
+          if (arg.keys.length > 0 && (text == "p0" || text == "p1" || text == "p2")) own.set("patch", Json.of(text))
+          else if (arg.keys.length > 0 && text == "DATA") {
+            const file = try readFile(this.path)
+            const end = file.indexOf("\n__END__\n")
+            if (end == null) return null
+            own.set("data", Json.of(file.slice(end + 9, file.length)))
+          } else if (arg.type == Type.Text && arg.keys.length == 0) own.set("data", Json.of(text))
+          else return null
+        }
+        const key = `patch ${this.resources.keys.length}`
+        this.resources.set(key, own)
+        if (node.block >= 0) try this.inside(settings, tree, `resource ${key}`, node.block)
+        else if (!this.resources.items[this.resources.place(key)].has("data")) return null
+      }
+      case "deny_network_access!": this.entry.set("offline", Json.bool(true))
+      // These say nothing that matters for what is installed from here.
+      case "livecheck": case "test": case "head": case "mirror": case "no_autobump!": case "fails_with": case "cxxstdlib_check": case "allow_network_access!":
+      case "preserve_rpath": case "include": case "extend": case "attr_reader": case "require": case "require_relative": case "plist_options": case "env":
+      case "deprecated_option": case "bottle_disabled": case "pypi_packages": case "cask": case "sig": case "opoo": case "ohai": { }
+      default: return null
+    }
+    return Json.nothing()
+  }
+
+  /// `run [opt_bin/"x"]` and everything else in a `service` block.
+  mut service(settings: Settings, tree: Tree, node: Node): Json throws {
+    const name = node.text
+    const common = try this.common(settings, tree, node)
+    if (common != null && !(name == "name" && node.parts.length > 0)) return common
+    const args = try this.given(settings, tree, node)
+    if (args.length == 0) throw this.unknown(node, name)
+    let value = copyOf(args[0])
+    if (name == "run") {
+      if (value.type == Type.Object) this.entry.set("service_run_kwargs", value)
+      else {
+        const list = Json.list()
+        if (value.type == Type.List) list.items.push(value)
+        else for (const arg of args) list.items.push(copyOf(arg))
+        this.entry.set("service_run_args", list)
+      }
+      return Json.nothing()
+    }
+    if (name == "name") { this.entry.set("service_name_args", value); return Json.nothing() }
+    if (name == "keep_alive" && value.type == Type.Bool) { const always = Json.object(); always.set(":always", value); value = always }
+    const pair = Json.list()
+    pair.items.push(Json.of(`:${name}`))
+    pair.items.push(value)
+    this.push("service_args", pair)
+    return Json.nothing()
+  }
+
+  mut caskSays(settings: Settings, tree: Tree, node: Node, args: Json[]): Json | null throws {
+    const name = node.text
+    const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
+    const more = args.length > 0 && args[args.length - 1].type == Type.Object ? copyOf(args[args.length - 1]) : Json.object()
+    if (this.context == "flight") return try this.flight(settings, node, name, args, more)
+    if (this.context == "caveats") {
+      const token = this.name
+      switch (name) {
+        case "reboot": this.push("raw_caveats", Json.of(`Restart your computer to finish installing ${token}.\n`))
+        case "logout": this.push("raw_caveats", Json.of(`Log out and back in to finish installing ${token}.\n`))
+        case "license": this.push("raw_caveats", Json.of(`By installing ${token}, you agree to the licence at:\n  ${said(first)}\n`))
+        case "free_license": this.push("raw_caveats", Json.of(`The vendor offers a free licence for ${token} at:\n  ${said(first)}\n`))
+        case "path_environment_variable": this.push("raw_caveats", Json.of(`If your shell cannot find ${token}, add ${said(first)} to your PATH.\nIn Bash, run:\n  export PATH=${said(first)}:"$PATH"\n`))
+        case "zsh_path_helper": this.push("raw_caveats", Json.of(`To add ${said(first)} to your PATH in zsh, add this line to ~/.zprofile:\n  eval \`/usr/libexec/path_helper -s\`\n`))
+        case "requires_rosetta": this.entry.set("caveats_rosetta", Json.bool(true))
+        case "files_in_usr_local": { }
+        default: return null
+      }
+      return Json.nothing()
+    }
+    switch (name) {
+      case "cask": {
+        if (node.block < 0) return null
+        this.name = said(first)
+        return try this.value(settings, tree, tree.nodes[node.block].parts[0])
+      }
+      case "version": this.entry.set("version", first.keys.length > 0 ? Json.of(first.text) : first)
+      case "sha256": {
+        const sum = first.type == Type.Object ? first.has(":arm") ? copyOf(first.items[first.place(":arm")]) : first.has(":arm64") ? copyOf(first.items[first.place(":arm64")]) : Json.nothing() : first
+        this.entry.set("sha256", Json.of(sum.text))
+      }
+      case "arch": case "os": {
+        const key = name == "arch" ? ":arm" : ":macos"
+        this.keep(name, first.has(key) ? copyOf(first.items[first.place(key)]) : Json.nothing())
+      }
+      case "url": {
+        if (node.block >= 0 || args.length == 0) return null
+        this.entry.set("url_args", textList([said(first)]))
+        if (more.keys.length > 0) this.entry.set("url_kwargs", more)
+      }
+      case "name": for (const arg of args) this.push("names", Json.of(said(arg)))
+      case "desc": case "homepage": case "auto_updates": this.entry.set(name, first)
+      case "depends_on": case "conflicts_with": {
+        const key = `${name}_args`
+        const all = this.entry.has(key) ? copyOf(this.entry.items[this.entry.place(key)]) : Json.object()
+        if (first.type == Type.Text) { all.set(first.text, Json.of(":any")); this.entry.set(key, all); return Json.nothing() }
+        for (let i = 0; i < first.keys.length; i++) {
+          let value = copyOf(first.items[i])
+          if (first.keys[i] == ":macos" && value.type == Type.Text) value = Json.of(value.text.replaceAll(">= ", "").replaceAll("\"", ""))
+          if ((first.keys[i] == ":cask" || first.keys[i] == ":formula") && value.type == Type.Text) value = textList([value.text])
+          if (all.has(first.keys[i]) && value.type == Type.List) for (const item of value.items) all.items[all.place(first.keys[i])].items.push(copyOf(item))
+          else all.set(first.keys[i], value)
+        }
+        this.entry.set(key, all)
+      }
+      case "deprecate!": this.entry.set("deprecate_args", more)
+      case "disable!": this.entry.set("disable_args", more)
+      case "container": this.entry.set("container_args", more)
+      case "rename": this.push("renames", textList(args.map(arg => said(arg))))
+      case "caveats": {
+        if (node.block < 0) { this.push("raw_caveats", Json.of(said(first))); return Json.nothing() }
+        const before = this.entry.has("raw_caveats") ? this.entry.items[this.entry.place("raw_caveats")].items.length : 0
+        this.context = "caveats"
+        let text = Json.nothing()
+        let failed: Error | null = null
+        try { text = this.value(settings, tree, tree.nodes[node.block].parts[0]) } catch (e) { failed = e }
+        this.context = ""
+        if (failed != null) throw failed
+        if (text.type == Type.Text && text.text != "") this.push("raw_caveats", text)
+        if (before > 0) this.context = ""
+      }
+      case "preflight": case "postflight": case "uninstall_preflight": case "uninstall_postflight": {
+        if (node.block < 0) return null
+        this.entry.set("steps", Json.list())
+        try this.inside(settings, tree, "flight", node.block)
+        const steps = Json.object()
+        steps.set(":steps", copyOf(this.entry.items[this.entry.place("steps")]))
+        this.entry.set("steps", Json.list())
+        const part = textList([`:${name}_steps`])
+        part.items.push(steps)
+        this.push("raw_artifacts", part)
+      }
+      case "livecheck": case "no_autobump!": case "require": case "require_relative": { }
+      default: {
+        if (name != "stage_only" && rankOf(name) < 0) return null
+        const part = textList([`:${name}`])
+        const words = Json.list()
+        // `zap :not_required` has nothing to say.
+        for (const arg of args) if (arg.type != Type.Object && name != "zap") words.items.push(copyOf(arg))
+        if (words.items.length > 0) part.items.push(words)
+        if (more.keys.length > 0) part.items.push(more)
+        this.push("raw_artifacts", part)
+      }
+    }
+    return Json.nothing()
+  }
+
+  /// What a cask does before or after its parts are in place, noted as steps, which are done later.
+  mut flight(settings: Settings, node: Node, name: string, args: Json[], more: Json): Json | null throws {
+    const step = Json.object()
+    const place = (path: Json): Json => { const one = Json.object(); one.set(":path", Json.of(said(path))); return one }
+    const places = (paths: Json[]): Json => { const list = Json.list(); for (const path of paths) if (path.type != Type.Object) list.items.push(place(path)); return list }
+    if (args.length == 0) return null
+    switch (name) {
+      case "system_command": case "system_command!": {
+        step.set(":type", Json.of("run"))
+        step.set(":command", place(args[0]))
+        if (more.has(":args")) { const words = Json.list(); for (const word of more.items[more.place(":args")].items) words.items.push(Json.of(said(word))); step.set(":args", words) }
+        for (const key of more.keys) if (![":args", ":sudo", ":must_succeed", ":print_stderr", ":print_stdout"].some(known => known == key)) return null
+        if (more.isTrue(":sudo")) step.set(":sudo", Json.bool(true))
+        if (name == "system_command" && !more.isTrue(":must_succeed")) step.set(":allow_failure", Json.bool(true))
+      }
+      case "set_permissions": { step.set(":type", Json.of(name)); step.set(":paths", places(args[0].type == Type.List ? args[0].items.map(item => copyOf(item)) : [copyOf(args[0])])); step.set(":permissions", Json.of(said(args[1]))) }
+      case "set_ownership": { step.set(":type", Json.of(name)); step.set(":paths", places(args[0].type == Type.List ? args[0].items.map(item => copyOf(item)) : [copyOf(args[0])])); step.set(":sudo", Json.bool(true)) }
+      case "mkdir_p": { step.set(":type", Json.of(name)); step.set(":path", place(args[0])) }
+      case "touch": { step.set(":type", Json.of(name)); step.set(":path", place(args[0])) }
+      case "rm": case "rm_f": case "rm_r": case "rm_rf": {
+        step.set(":type", Json.of("remove"))
+        step.set(":paths", places(args[0].type == Type.List ? args[0].items.map(item => copyOf(item)) : [copyOf(args[0])]))
+        if (name == "rm_r" || name == "rm_rf") step.set(":recursive", Json.bool(true))
+      }
+      case "ln_s": case "ln_sf": case "mv": case "cp": case "cp_r": {
+        step.set(":type", Json.of(name.startsWith("ln") ? "symlink" : name == "mv" ? "move" : "copy"))
+        step.set(":source", place(args[0]))
+        step.set(":target", place(args[1]))
+        if (name == "ln_sf" || more.isTrue(":force")) step.set(":force", Json.bool(true))
+        if (name == "cp_r") step.set(":recursive", Json.bool(true))
+      }
+      case "ohai": case "opoo": case "puts": { }
+      default: return null
+    }
+    if (step.keys.length > 0) this.push("steps", step)
+    return thing(":ran", "")
+  }
+
+  /// What `install` can do by a name of its own, or as `FileUtils.name`.
+  mut command(settings: Settings, tree: Tree, node: Node, args: Json[]): Json | null throws {
+    const name = node.text
+    if (!this.making) return this.context == "flight" ? try this.flight(settings, node, name, args, args.length > 0 && args[args.length - 1].type == Type.Object ? copyOf(args[args.length - 1]) : Json.object()) : null
+    const first = args.length > 0 ? copyOf(args[0]) : Json.nothing()
+    const more = args.length > 0 && args[args.length - 1].type == Type.Object ? copyOf(args[args.length - 1]) : Json.object()
+    const paths: string[] = []
+    for (const arg of args) if (arg.type == Type.List) { for (const item of arg.items) paths.push(said(item)) } else if (arg.type != Type.Object) paths.push(said(arg))
+    const last = paths.length > 0 ? paths[paths.length - 1] : ""
+    switch (name) {
+      case "system": case "safe_system": case "quiet_system": {
+        const words: string[] = []
+        const variables: string[] = []
+        for (const arg of args) if (arg.type == Type.Object) { for (let i = 0; i < arg.keys.length; i++) if (!arg.keys[i].startsWith(":")) variables.push(`${arg.keys[i]}=${said(arg.items[i])}`) } else if (arg.type == Type.List) { for (const item of arg.items) words.push(said(item)) } else words.push(said(arg))
+        let text = ""
+        const status = try program(settings, mut this.site, words, variables, name == "quiet_system", mut text)
+        if (name == "quiet_system") return Json.bool(status == 0)
+        if (status != 0) throw new Error(`${words.join(" ")} ended with ${status}:\n${text}`, "MAKE")
+        return Json.bool(true)
+      }
+      case "inreplace": {
+        const files = first.type == Type.List ? first.items.map(item => said(item)) : [said(first)]
+        for (const path of files) {
+          if (node.block >= 0) { try this.does(settings, tree, node.block, [thing(":replace", path)]); continue }
+          if (args.length < 3) return null
+          try this.method(settings, node, thing(":replace", path), "gsub!", [copyOf(args[1]), copyOf(args[2])])
+        }
+      }
+      case "cd": case "chdir": case "mkdir": {
+        if (name == "mkdir") try makeFolder(settings, this.site, said(first))
+        if (node.block >= 0) return try this.within(settings, tree, said(first), node.block)
+        if (name != "mkdir") this.site.folder = whole(this.site, said(first))
+      }
+      case "mkdir_p": case "makedirs": for (const path of paths) try makeFolder(settings, this.site, path)
+      case "rm": case "rm_r": case "rmtree": case "remove": for (const path of paths) try remove(settings, this.site, path, !more.isTrue(":force"))
+      case "rm_f": case "rm_rf": for (const path of paths) try remove(settings, this.site, path, false)
+      case "cp": case "cp_r": case "copy": for (let i = 0; i + 1 < paths.length; i++) try copy(settings, this.site, paths[i], last)
+      case "mv": case "move": for (let i = 0; i + 1 < paths.length; i++) try move(settings, this.site, paths[i], last)
+      case "ln_s": case "ln_sf": for (let i = 0; i + 1 < paths.length; i++) try linkInto(settings, this.site, paths[i], isFolder(whole(this.site, last)) ? whole(this.site, last) : folderOf(whole(this.site, last)), isFolder(whole(this.site, last)) ? "" : nameOf(last))
+      case "touch": for (const path of paths) try write(settings, this.site, path, "", entryAt(whole(this.site, path)).kind != Kind.None)
+      case "chmod": case "chmod_R": for (let i = 1; i < paths.length; i++) try mode(settings, this.site, paths[i], octal(first))
+      case "ohai": case "puts": case "print": this.notes += `${said(first)}\n`
+      case "opoo": case "onoe": this.notes += `Warning: ${said(first)}\n`
+      case "odie": throw new Error(said(first), "MAKE")
+      case "resource": return thing(":resource", said(first))
+      case "which": {
+        for (const folder of (variable(this.site, "PATH") ?? "").split(":")) if (targetAt(`${folder}/${said(first)}`).kind == Kind.File) return Json.of(`${folder}/${said(first)}`)
+        return Json.nothing()
+      }
+      case "time": return thing(":time", "")
+      case "libexec": case "require": case "deparallelize": { }
+      case "generate_completions_from_executable": try this.completions(settings, node, paths, more)
+      case "std_go_args": case "std_cargo_args": case "std_configure_args": case "std_cmake_args": case "std_meson_args": case "std_npm_args": case "std_zig_args": return try this.usual(settings, name, more)
+      case "install_metafiles": case "prefix": { }
+      default: return null
+    }
+    return Json.nothing()
+  }
+
+  mut completions(settings: Settings, node: Node, words: string[], more: Json) throws {
+    const tool = nameOf(words[0])
+    const inBin = ["bin", "sbin"].some(folder => words[0].startsWith(`${this.site.place.keg}/${folder}/`))
+    const base = more.has(":base_name") ? said(more.items[more.place(":base_name")]) : inBin ? tool : this.name
+    const form = more.has(":shell_parameter_format") ? copyOf(more.items[more.place(":shell_parameter_format")]) : Json.nothing()
+    const shells = more.has(":shells") ? more.items[more.place(":shells")].items.map(item => said(item)) : form.keys.length > 0 && (said(form) == "cobra" || said(form) == "typer") ? ["bash", "zsh", "fish", "pwsh"] : ["bash", "zsh", "fish"]
+    for (const shell of shells) {
+      const all = words.map(word => word)
+      const word = shell == "pwsh" ? "powershell" : shell
+      const variables = [`SHELL=${shell}`]
+      switch (form.type == Type.Null ? "" : form.keys.length > 0 ? said(form) : "text") {
+        case "": all.push(word)
+        case "arg": all.push(`--shell=${word}`)
+        case "clap": variables.push(`COMPLETE=${word}`)
+        case "click": variables.push(`_${capitals(tool).replaceAll("-", "_")}_COMPLETE=${word}_source`)
+        case "cobra": { all.push("completion"); all.push(word) }
+        case "flag": all.push(`--${word}`)
+        case "none": { }
+        case "typer": { variables.push("_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION=1"); all.push("--show-completion"); all.push(word) }
+        case "text": all.push(`${form.text}${shell}`)
+        default: throw this.unknown(node, `:${said(form)}`)
+      }
+      const text = said(try this.asked(settings, node, all, variables))
+      const file = shell == "bash" ? base : shell == "zsh" ? `_${base}` : shell == "fish" ? `${base}.fish` : `_${base}.ps1`
+      try write(settings, this.site, `${placeFor(settings, this.site, `${shell}_completion`)}/${file}`, text, false)
+    }
+  }
+
+  /// The arguments that brew has for the usual tools.
+  mut usual(settings: Settings, tool: string, more: Json): Json throws {
+    const keg = this.site.place.keg
+    const at = (key: string, otherwise: string): string => more.has(`:${key}`) ? said(more.items[more.place(`:${key}`)]) : otherwise
+    const jobs = systemCount("hw.ncpu").toString()
+    switch (tool) {
+      case "std_go_args": {
+        const all = ["-trimpath", `-o=${at("output", `${keg}/bin/${this.name}`)}`]
+        const flags = more.has(":ldflags") ? copyOf(more.items[more.place(":ldflags")]) : Json.nothing()
+        const user = this.tap.split("/")[0]
+        const own = flags.keys.length > 0 && said(flags) == "goreleaser" ? `-X 'main.version=${this.version()}' -X 'main.commit=${user}' -X 'main.builtBy=${user}'` : said(flags)
+        if (more.has(":tags")) all.push(`-tags=${more.items[more.place(":tags")].type == Type.List ? more.items[more.place(":tags")].items.map(item => said(item)).join(",") : at("tags", "").replaceAll(" ", ",")}`)
+        all.push(`-ldflags=-s -w${own == "" ? "" : ` ${own}`}`)
+        if (more.has(":gcflags")) all.push(`-gcflags=${at("gcflags", "")}`)
+        return textList(all)
+      }
+      case "std_cargo_args": {
+        const all = ["--jobs", jobs, "--locked", `--root=${at("root", keg)}`, `--path=${at("path", ".")}`]
+        if (more.has(":features")) all.push(`--features=${more.items[more.place(":features")].type == Type.List ? more.items[more.place(":features")].items.map(item => said(item)).join(",") : at("features", "")}`)
+        return textList(all)
+      }
+      case "std_configure_args": return textList(["--disable-debug", "--disable-dependency-tracking", `--prefix=${at("prefix", keg)}`, `--libdir=${joined(at("prefix", keg), at("libdir", "lib"))}`])
+      case "std_cmake_args": return textList([
+        `-DCMAKE_INSTALL_PREFIX=${at("install_prefix", keg)}`, `-DCMAKE_INSTALL_LIBDIR=${at("install_libdir", "lib")}`, "-DCMAKE_BUILD_TYPE=Release",
+        `-DCMAKE_FIND_FRAMEWORK=${at("find_framework", "LAST")}`, "-DCMAKE_VERBOSE_MAKEFILE=ON", "-Wno-author", "-DBUILD_TESTING=OFF", "-DCCACHE_FOUND=OFF",
+      ])
+      case "std_meson_args": return textList([`--prefix=${at("prefix", keg)}`, `--libdir=${at("libdir", "lib")}`, "--buildtype=release", "--wrap-mode=nofallback"])
+      case "std_npm_args": return try this.npmWords(settings, more.has(":prefix") && !isTruthy(more.items[more.place(":prefix")]) ? "" : at("prefix", `${keg}/libexec`))
+      default: return textList(["--prefix", keg, `--release=${at("release_mode", "fast")}`, `-Doptimize=Release${capitals(at("release_mode", "fast").slice(0, 1))}${at("release_mode", "fast").slice(1, at("release_mode", "fast").length)}`, "--summary", "all"])
+    }
+  }
+
+  /// npm only copies a package if it gets it as one file.
+  mut npmWords(settings: Settings, prefix: string): Json throws {
+    const all = ["--loglevel=silly", "--build-from-source", `--cache=${settings.cache}/npm_cache`, "--ignore-scripts"]
+    if (prefix == "") return textList(all)
+    let text = ""
+    if (try program(settings, mut this.site, ["npm", "pack", "--ignore-scripts"], [], true, mut text) != 0 || text.trim() == "") throw new Error("npm could not pack it", "MAKE")
+    const lines = text.trim().split("\n")
+    try makeFolder(settings, this.site, `${prefix}/lib`)
+    for (const word of ["--global", `--prefix=${prefix}`, `${this.site.folder}/${lines[lines.length - 1]}`]) all.push(word)
+    return textList(all)
+  }
+
+  version(): string {
+    const said = this.entry.textAt(this.isCask ? "version" : "stable_version")
+    if (said != "" || this.isCask) return said
+    const at = this.entry.place("stable_url_args")
+    if (at < 0) return ""
+    const args = this.entry.items[at]
+    try { return versionIn(args.items.length > 1 && args.items[1].has(":tag") ? args.items[1].textAt(":tag") : args.items[0].text) } catch (e) { return "" }
+  }
+}
+
+/// Such as `Hardware::CPU`, or "" if this is no name of a module.
+function moduleOf(tree: Tree, at: i64): string {
+  const node = tree.nodes[at]
+  if (node.is == Is.Const) return node.text.startsWith("HOMEBREW_") ? "" : node.text
+  if (node.is != Is.Call || node.on < 0 || node.parts.length > 0 || node.block >= 0 || node.text == "" || node.text[0] < "A" || node.text[0] > "Z") return ""
+  const above = moduleOf(tree, node.on)
+  return above == "" ? "" : `${above}::${node.text}`
+}
+
+function behindFirst(args: Json[]): Json[] {
+  const rest: Json[] = []
+  for (let i = 1; i < args.length; i++) rest.push(copyOf(args[i]))
+  return rest
+}
+
+/// `0755`, which Ruby writes as a number.
+function octal(value: Json): string { return value.text.replaceAll("o", "") }
+
+/// A file of which nothing is read yet.
+export function recipeOf(settings: Settings, tap: string, path: string, isCask: bool): Recipe {
+  const name = nameOf(path).slice(0, nameOf(path).length - 3)
+  const place: Place = { prefix: settings.prefix, name, version: "", keg: `${isCask ? settings.caskroom : settings.cellar}/${name}` }
+  return {
+    tap, path, name, isCask, entry: Json.object(), site: { place, build: "", folder: "", variables: [], logs: "" }, resources: Json.object(),
+    methods: new Map<string, i64>(), frames: [new Map<string, Json>()], result: Json.nothing(),
+  }
+}
+
+/// Reads a file twice: only then it is known where its version belongs, and what it says about its own place.
+export function readRecipe(settings: Settings, tap: string, path: string, isCask: bool): Recipe throws {
+  const tree = try Tree.of(try readFile(path))
+  let first = recipeOf(settings, tap, path, isCask)
+  try first.value(settings, tree, tree.root())
+  const version = first.version()
+  if (version == "") throw new Error(`${nameOf(path)} has no version`, "RUBY")
+  const revision = first.entry.numberAt("revision")
+  const whole = revision > 0 && !isCask ? `${version}_${revision}` : version
+  let recipe = recipeOf(settings, tap, path, isCask)
+  recipe.site.place.version = version
+  recipe.site.place.keg = `${isCask ? settings.caskroom : settings.cellar}/${recipe.name}/${whole}`
+  try recipe.value(settings, tree, tree.root())
+  if (!isCask) {
+    recipe.entry.set("stable_version", Json.of(version))
+    recipe.entry.set("resources", copyOf(recipe.resources))
+    recipe.entry.set("options", textList(recipe.options))
+    if (recipe.methods.has("caveats")) {
+      const text = try recipe.own(settings, tree, "caveats", [])
+      if (text.type == Type.Text && text.text != "") recipe.entry.set("caveats", text)
+    }
+  }
+  recipe.entry.set("tap", Json.of(tap))
+  recipe.entry.set("file", Json.of(path))
+  return recipe
+}

@@ -148,3 +148,28 @@ export function capitals(text: string): string {
   if (bytes.length == 0) return ""
   unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
 }
+
+/// What people look for under a name that no package has, and where it really is.
+const ELSEWHERE = [
+  ["gem rubygem rubygems", "macOS provides gem as part of Ruby. To install a newer version:", "install ruby"],
+  ["pip", "pip is part of the python formula:", "install python"],
+  ["pil", "Instead of PIL, consider pillow:", "install pillow"],
+  ["macruby", "MacRuby has been discontinued. Consider RubyMotion:", "install --cask rubymotion"],
+  ["lzma liblzma", "lzma is now part of the xz formula:", "install xz"],
+  ["gsutil", "gsutil is available through pip:", "=pip3 install gsutil"],
+  ["gfortran", "GNU Fortran is part of the GCC formula:", "install gcc"],
+  ["haskell-platform", "The parts of the Haskell Platform are available separately:", "install ghc cabal-install haskell-stack"],
+  ["ngrok", "ngrok 2 is not open-source, so it is a cask:", "install --cask ngrok"],
+  ["cargo cargo-completion", "cargo is part of the rust formula:", "install rust"],
+  ["uconv", "uconv is part of the icu4c formula:", "install icu4c"],
+  ["postgresql postgres", "postgresql breaks existing databases on upgrade without human intervention.\n\nSee a more specific version to install with:", "search postgresql@"],
+  ["xcode", "Xcode can be installed from the App Store.", ""],
+]
+
+/// The advice for a name that no package has, or "". `command` is how the user calls this program.
+export function insteadOf(name: string, command: string): string {
+  for (const [names, text, next] of ELSEWHERE.map(row => [row[0], row[1], row[2]] as [string, string, string])) {
+    if (names.split(" ").some(other => other == small(name))) return `${text}${next == "" ? "" : `\n  ${next.startsWith("=") ? next.slice(1, next.length) : `${command} ${next}`}`}`
+  }
+  return ""
+}

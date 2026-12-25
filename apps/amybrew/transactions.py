@@ -16,9 +16,11 @@ LAB, AMYBREW, WANTED = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[
 PREFIX, CACHE = os.environ.get("LAB_PREFIX", f"{LAB}/prefix"), f"{LAB}/cache"
 FOLDERS = ["Cellar", "Caskroom", "Frameworks", "bin", "etc", "include", "lib", "opt", "sbin", "share", "var"]
 # Where casks put things outside of the prefix. `brew-lab` has to say so with HOMEBREW_CASK_OPTS.
-OUTSIDE = [f"{LAB}/apps"] + [f"{LAB}/home/Library/{name}" for name in ["Fonts", "Dictionaries", "Input Methods", "PreferencePanes", "QuickLook", "Screen Savers", "Services"]]
-assert LAB.startswith(("/private/tmp/", "/private/var/"))
-assert PREFIX.startswith(("/private/tmp/", "/private/var/")) or os.environ.get("GITHUB_ACTIONS") == "true", "this is no disposable Homebrew"
+TAPS = [f"{PREFIX}/Library/Taps", f"{LAB}/home/.homebrew"]
+OUTSIDE = [f"{LAB}/apps"] + [f"{LAB}/home/Library/{name}" for name in ["Fonts", "Dictionaries", "Input Methods", "PreferencePanes", "QuickLook", "Screen Savers", "Services"]] + TAPS
+# Brew makes nothing from its source below /private/tmp, so that needs a LAB in `reports`, which Git leaves alone.
+assert LAB.startswith(("/private/tmp/", "/private/var/")) or "/reports/lab" in LAB
+assert PREFIX.startswith(LAB + "/") or os.environ.get("GITHUB_ACTIONS") == "true", "this is no disposable Homebrew"
 
 # name: what brew does before, and then what both do
 PLUGINS = "cursorcerer quickjson clocksaver symboliclinker ia-markdown-dictionary openvanilla"
@@ -95,9 +97,20 @@ CASES = {
     "bundle, something is not there": ([], ['BREWFILE brew "jq"; brew "nothing-like-this"; cask "nothing-like-this"', "bundle install --global"]),
     "bundle, cleanup": (["install jq lua", "install --cask sloth hex-fiend"], ['BREWFILE brew "jq"; cask "hex-fiend"', "bundle cleanup --global", "bundle cleanup --global --cask", "bundle cleanup --global --force", "bundle cleanup --global"]),
     "bundle, change the list": ([], ['BREWFILE # The most important; brew "jq"; brew "lua" # for scripts; cask "sloth"', "bundle add --global wget", "bundle add --global --cask hex-fiend --no-describe", "bundle remove --global lua sloth", "bundle remove --global --formula wget", "SHOW"]),
+    "tap, cask": ([], ["install --cask goreleaser/tap/chglog", "list --versions", "info --cask goreleaser/tap/chglog", "reinstall --cask chglog", "uninstall --cask chglog", "untap goreleaser/tap"]),
+    "tap, bundle": ([], ['BREWFILE tap "goreleaser/tap", trusted: { formulae: ["nfpm"] }; cask "goreleaser/tap/chglog"; brew "jq"', "bundle check --global --verbose", "bundle --global", "bundle dump --file=-", "bundle check --global", "bundle cleanup --global"]),
+    "tap, trust": ([], ["tap", "tap goreleaser/tap", "tap goreleaser/tap", "tap nobody", "untrust", "trust goreleaser/tap", "trust goreleaser/tap", "trust", "trust --json=v1", "untrust goreleaser/tap", "untrust goreleaser/tap",
+        "trust goreleaser/tap/nfpm goreleaser/tap/mcp", "untrust", "trust nfpm", "trust homebrew/core", "untap goreleaser/tap", "untap goreleaser/tap", "untrust"]),
+    "tap, search": (["tap charmbracelet/tap", "tap goreleaser/tap"], ["search chrome", "search gum", "search glow", "search mcp", "search /^gore/", "search --formula freeze", "search --cask freeze", "search charmbracelet/tap/gum", "search charmbracelet/tap/nothing"]),
+    "tap, not trusted": (["tap goreleaser/tap"], ["info goreleaser/tap/nfpm", "deps goreleaser/tap/nfpm"]),
     # Only what looks: starting something would reach the services of whoever runs this.
     "services, files and list": ([], ["install beanstalkd asimov automysqlbackup", "services", "services list --json", "services info --all --json", "services info beanstalkd asimov --verbose", "services info jq"]),
 }
+if PREFIX.startswith("/private/tmp/") is False:
+    CASES |= {
+        "tap, make a formula": ([], ["install charmbracelet/tap/gum", "list --versions", "tap", "trust", "info charmbracelet/tap/gum", "untap charmbracelet/tap", "uninstall gum", "untap charmbracelet/tap", "trust"]),
+        "tap, several formulae": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install skate charmbracelet/tap/sequin melt", "outdated", "reinstall skate", "uninstall melt sequin skate"]),
+        }
 if PREFIX == "/opt/homebrew":
     # Eleven packages, and some of them only work there.
     CASES |= {
@@ -115,6 +128,7 @@ if PREFIX == "/opt/homebrew":
         "system, services and scripts": ([], ["install --cask setshot dnsmonitor", "uninstall --cask --zap setshot dnsmonitor"]),
         "system, kernel extensions": ([], ["install --cask prolific-pl2303 radio-silence", "uninstall --cask prolific-pl2303 radio-silence"]),
         "system, packages by name": ([], ["install --cask jgrasp trezor-bridge-app", "uninstall --cask jgrasp trezor-bridge-app"]),
+        "tap, dependencies": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install --dry-run charmbracelet/tap/vhs", "deps charmbracelet/tap/vhs"]),
         "many, install": ([], ["install neovim"]),
         "many, uninstall": (["install neovim"], ["uninstall neovim"]),
         "many, upgrade": (["install neovim", "OLD neovim 0.9", "OLD libuv 1.1", "OLD gettext 0.20"], ["upgrade --dry-run", "upgrade"]),
@@ -326,7 +340,7 @@ def tree():
                 path = os.path.join(folder, name).rstrip("/")
                 info, real = os.lstat(path), path
                 # Lock files stay, and which ones there are says nothing. `tmp` is only for the work itself.
-                if "/var/homebrew/locks" in path or "/var/homebrew/tmp" in path or name == ".DS_Store":
+                if "/var/homebrew/locks" in path or "/var/homebrew/tmp" in path or name == ".DS_Store" or "/.git/" in path or path.endswith(("trust.json.lock", "/Library/Taps", "/home/.homebrew")):
                     continue
                 path = re.sub(r"(/\.metadata/[^/]+)/\d{14}\.\d{3}", r"\1/TIME", path) if "/.metadata/" in path else path
                 if stat.S_ISLNK(info.st_mode):
@@ -335,7 +349,7 @@ def tree():
                     found[path] = "folder %o" % stat.S_IMODE(info.st_mode)
                 else:
                     found[path] = "file %o %s" % (stat.S_IMODE(info.st_mode), content(real))
-                if root in OUTSIDE or "/Caskroom" in path:
+                if root in OUTSIDE and root not in TAPS or "/Caskroom" in path:
                     found[path] += " " + marks(real) + (f" group {info.st_gid}" if root == OUTSIDE[0] and path != root else "")
     if os.path.exists(f"{CACHE}/linkage.json"):
         for keg, libraries in json.load(open(f"{CACHE}/linkage.json")).items():
@@ -349,6 +363,12 @@ def told(text):
     text = re.sub(r"Warning: Your Homebrew's prefix is not /opt/homebrew\..*?default prefix\.\n\n?", "", text, flags=re.S)
     text = re.sub(r"\nThis is a Tier 3 configuration:.*?discussions\n", "", text, flags=re.S)
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    text = text.replace("`amybrew trust", "`brew trust")
+    text = re.sub(r"Run brew tap-new [^\n]*\n|Cloning into '[^\n]*\n", "", text)
+    # Git packs a repository a little differently each time.
+    text = re.sub(r"(apped [^\n]*files, )[\d.]+KB", r"\1", text)
+    text = re.sub(r"built in [^\n]*", "built in a moment", text)
+    text = re.sub(r"\nWarning: The following taps are not trusted:.*?Tap-Trust\n", "", text, flags=re.S)
     # What nobody needs any more in the cache is there only for the first of the two.
     text = re.sub(rf"(Would remove: |Removing: ){CACHE}/[^\n]*\n", "", text).replace("Would `brew cleanup`:\nRun", "Run")
     # Only said by the first of the two, as the second one finds them in the cache.

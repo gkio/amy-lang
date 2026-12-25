@@ -1,21 +1,24 @@
 //! Carries out a plan: downloads all bottles, makes them ready in a folder of their own, and then puts one after the other in place.
 //! Until all of them are unpacked and checked, nothing that anybody else can see has changed.
 import { writeFile, writeOutput } from "fs"
+import { now } from "clock"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Answer, arrow, sentence } from "./answer"
 import { Job, thereOf } from "./plan"
 import { View } from "./view"
 import { unpack, prepare } from "./bottle"
+import { make, openSources } from "./make"
 import { copyOfDownload, fetch } from "./fetch"
 import { Advice, adviceOf, adviceText } from "./advice"
 import { placeSettings, finish } from "./steps"
 import { oldDownloads, drop } from "./cached"
+import { brewVersion } from "./taps"
 import { Order, Wishes } from "./order"
 import { receipt, LINKED } from "./cellar"
 import { comparePackages, isHead } from "./version"
 import {
-  Action, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, putBack, BUSY,
+  Action, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, Part, putBack, BUSY,
 } from "./keg"
 import { cleanWork, forget, remember, workFolder } from "./work"
 import {
@@ -46,7 +49,7 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
     if (!view.asked(order)) return { status: 1 }
   }
   const downloads = jobs.map(job => copyOfDownload(job.bottle.manifest))
-  for (const job of jobs) downloads.push(copyOfDownload(job.bottle.file))
+  for (const job of jobs) { downloads.push(copyOfDownload(job.bottle.file)); for (const other of job.bottle.others) downloads.push(copyOfDownload(other)) }
   try fetch(settings, downloads, view.look.live, () => {
     view.refresh(settings, order)
     view.showLoading()
@@ -60,12 +63,12 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
     makeReady(settings, packages, order, work)
     if (!settings.terminal) {
       if (!wishes.forCask) printError(`==> Fetching downloads for: ${sentence(view.wanted(order))}`)
-      for (const job of jobs) printError(`✔︎ Bottle ${job.bottle.formula.name} (${job.bottle.formula.version})`)
+      for (const job of jobs) printError(`✔︎ ${job.bottle.made ? "Formula" : "Bottle"} ${job.bottle.formula.name} (${job.bottle.formula.version})`)
       if (first != "") writeOutput(first)
       if (!wishes.forCask && (more || order.verb == "upgrade" && order.names.length == 0)) writeOutput(view.asText(order))
     }
     setInterruptible(false)
-    answer = putAll(settings, order, work, wishes.forCask)
+    answer = putAll(settings, packages, order, work, wishes.forCask)
   } catch (e) {
     cleanWork(work)
     throw e
@@ -94,24 +97,21 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
 /// Unpacks everything at the same time, and makes sure that all of it can go to its place.
 function makeReady(settings: Settings, packages: Packages, order: Order, work: string) throws {
   const running: i64[] = []
-  for (const job of order.jobs) running.push(try unpack(settings, job.bottle, work))
+  for (const job of order.jobs) running.push(job.bottle.made ? -1 : try unpack(settings, job.bottle, work))
+  for (const job of order.jobs) if (job.bottle.made) try openSources(settings, job.bottle, work)
   const broken: string[] = []
-  for (let i = 0; i < running.length; i++) if (wait(running[i]) != 0) broken.push(order.jobs[i].bottle.formula.name)
+  for (let i = 0; i < running.length; i++) if (running[i] >= 0 && wait(running[i]) != 0) broken.push(order.jobs[i].bottle.formula.name)
   if (broken.length > 0) throw new Error(`the bottle of ${sentence(broken)} could not be unpacked. Is the disk full? Nothing was changed.`, "UNPACK")
   const brew = brewVersion(settings)
   const time = unixTime()
   const taken = new Map<string, string>()
   for (const job of order.jobs) {
+    if (job.bottle.made) continue
     const name = job.bottle.formula.name
     const version = job.bottle.formula.version
     const root = `${work}/${name}/${version}`
     const parts = try prepare(settings, packages, job.bottle, root, time, brew)
-    const service = job.service
-    if (service != null && service.runs) {
-      try writeService(`${root}/${service.label}.plist`, service.plist)
-      try writeService(`${root}/${service.unitName}.service`, service.unit)
-      if (service.timer != "") try writeService(`${root}/${service.unitName}.timer`, service.timer)
-    }
+    try writeServices(job, root)
     if (!job.links) continue
     for (const step of try planLinks(settings, root, `${settings.cellar}/${name}/${version}`, parts, inUse(settings, job), job.bottle.formula.entry.textsAt("link_overwrite_paths"))) {
       // Two of them can share a folder, but not a file.
@@ -121,6 +121,14 @@ function makeReady(settings: Settings, packages: Packages, order: Order, work: s
       taken.set(step.path, name)
     }
   }
+}
+
+function writeServices(job: Job, root: string) throws {
+  const service = job.service
+  if (service == null || !service.runs) return
+  try writeService(`${root}/${service.label}.plist`, service.plist)
+  try writeService(`${root}/${service.unitName}.service`, service.unit)
+  if (service.timer != "") try writeService(`${root}/${service.unitName}.timer`, service.timer)
 }
 
 function writeService(path: string, text: string) throws {
@@ -135,16 +143,7 @@ function inUse(settings: Settings, job: Job): string {
   return linked == "" ? "" : `${settings.cellar}/${name}/${linked}`
 }
 
-/// Such as 7.0.22-30-g56fb96c, from where brew keeps it. Without brew it is the one whose rules AmyBrew follows.
-export function brewVersion(settings: Settings): string {
-  const git = `${settings.repository}/.git`
-  const head = readFirstLine(`${git}/HEAD`)
-  const commit = head.startsWith("ref: ") ? readFirstLine(`${git}/${head.slice(5, head.length)}`) : head
-  const version = commit == "" ? "" : readFirstLine(`${git}/describe-cache/${commit}`)
-  return version == "" ? "7.0.22" : version
-}
-
-function putAll(settings: Settings, order: Order, work: string, forCask: bool): Answer throws {
+function putAll(settings: Settings, packages: Packages, order: Order, work: string, forCask: bool): Answer throws {
   let answer: Answer = {}
   const quiet = settings.terminal
   try makeFixedFolders(settings)
@@ -161,10 +160,13 @@ function putAll(settings: Settings, order: Order, work: string, forCask: bool): 
       }
       if (name != job.owner) try writeOutput(arrow(`${job.old == "" ? "Installing" : "Upgrading"} ${job.owner} dependency: ${name} (${job.old == "" ? "" : `${job.old} -> `}${version})`))
       else if (order.verb == "reinstall") try writeOutput(arrow(`Reinstalling ${name} `))
-      else if (others.length > 0 || forCask) try writeOutput(arrow(`Installing ${name}`))
-      try writeOutput(arrow(`Pouring ${job.bottle.file.name}`))
+      else if (others.length > 0 || forCask || job.bottle.formula.entry.has("tap")) try writeOutput(arrow(`Installing ${name}${job.bottle.formula.entry.has("tap") ? ` from ${job.bottle.formula.entry.textAt("tap")}` : ""}`))
+      if (!job.bottle.made) try writeOutput(arrow(`Pouring ${job.bottle.file.name}`))
     }
-    try putInPlace(settings, job, work)
+    const began = now()
+    if (job.bottle.made) answer.errors += try makeInPlace(settings, packages, job, work)
+    else try putInPlace(settings, job, work)
+    const took = job.bottle.made ? `, built in ${inWords((now() - began) / 1000000000)}` : ""
     try {
       const said = lastSteps(settings, job.bottle.formula.name, job)
       if (said != "") answer.errors += said
@@ -173,7 +175,7 @@ function putAll(settings: Settings, order: Order, work: string, forCask: bool): 
       answer.status = 1
     }
     if (job.unlinked != "") answer.errors += `Warning: ${name} was installed but not linked because ${job.unlinked}.\nTo link this version, run:\n  brew link ${name}\n`
-    if (!quiet) try writeOutput(`${try told(settings, job)}\n`)
+    if (!quiet) try writeOutput(`${try told(settings, job)}${took}\n`)
   }
   for (const note of order.notes) if (!quiet) try writeOutput(arrow(note))
   return answer
@@ -212,19 +214,7 @@ function putInPlace(settings: Settings, job: Job, work: string) throws {
   try renamePath(`${own}/${formula.version}`, keg)
   const parts = try partsOf(keg)
   try {
-    const aliases = formula.entry.textsAt("aliases")
-    const dropped = older == "" || again ? [] : receipt(settings, name, job.old).textsAt("aliases").filter(alias => !aliases.some(other => other == alias))
-    setLink(`${opt}/${name}`, keg)
-    for (const alias of aliases) setLink(`${opt}/${alias}`, keg)
-    for (const other of was.names) {
-      if (other == name || aliases.some(alias => alias == other)) continue
-      if (dropped.some(alias => alias == other)) removeFile(`${opt}/${other}`)
-      else setLink(`${opt}/${other}`, keg)
-    }
-    if (job.links) {
-      link(settings, planLinks(settings, keg, keg, parts, "", formula.entry.textsAt("link_overwrite_paths")))
-      setLink(`${settings.prefix}/${LINKED}/${name}`, keg)
-    }
+    linkUp(settings, job, was, keg, parts)
   } catch (e) {
     try putBack(settings, was, own)
     try forget(own)
@@ -232,6 +222,70 @@ function putInPlace(settings: Settings, job: Job, work: string) throws {
   }
   forgetLibraries(settings, keg)
   try forget(own)
+}
+
+/// Such as `1 minute 5 seconds`.
+function inWords(seconds: i64): string {
+  const said = (count: i64, what: string): string => `${count} ${what}${count == 1 ? "" : "s"}`
+  if (seconds < 60) return said(seconds, "second")
+  const minutes = seconds / 60
+  if (minutes >= 60) return minutes % 60 == 0 ? said(minutes / 60, "hour") : `${said(minutes / 60, "hour")} ${said(minutes % 60, "minute")}`
+  return seconds > 300 || seconds % 60 == 0 ? said(minutes, "minute") : `${said(minutes, "minute")} ${said(seconds % 60, "second")}`
+}
+
+/// Makes a formula that has no bottle. That has to be done where it stays, so that an old keg of the same version goes aside first.
+function makeInPlace(settings: Settings, packages: Packages, job: Job, work: string): string throws {
+  const name = job.bottle.formula.name
+  const keg = `${settings.cellar}/${name}/${job.bottle.formula.version}`
+  const before = inUse(settings, job)
+  const own = `${work}/${name}`
+  const again = entryAt(keg).kind != Kind.None
+  const older = job.old == "" ? "" : `${settings.cellar}/${name}/${job.old}`
+  const was: Before = { name, keg, linked: before, older, names: older == "" ? [] : namesFor(`${settings.prefix}/opt`, older), again }
+  try remember(own, was)
+  if (again) {
+    if (before != "") try unlinkFiles(settings, before, try partsOf(before))
+    try renamePath(keg, `${own}/before`)
+  }
+  let said = ""
+  let step = "made"
+  try {
+    // This can take long, and the next AmyBrew puts everything back if somebody stops it.
+    setInterruptible(true)
+    said = make(settings, packages, job.bottle, work, unixTime())
+    setInterruptible(false)
+    writeServices(job, keg)
+    step = "linked"
+    if (!again && before != "") unlinkFiles(settings, before, partsOf(before))
+    linkUp(settings, job, was, keg, partsOf(keg))
+  } catch (e) {
+    setInterruptible(false)
+    try putBack(settings, was, own)
+    try forget(own)
+    throw new Error(`${name} could not be ${step}, and everything is as before: ${e.message}`, "MAKE")
+  }
+  forgetLibraries(settings, keg)
+  try forget(own)
+  return said
+}
+
+/// Gives a keg that is in its place the names in `opt`, and links its files.
+function linkUp(settings: Settings, job: Job, was: Before, keg: string, parts: Part[]) throws {
+  const formula = job.bottle.formula
+  const name = formula.name
+  const opt = `${settings.prefix}/opt`
+  const aliases = formula.entry.textsAt("aliases")
+  const dropped = was.older == "" || was.again ? [] : (try receipt(settings, name, job.old)).textsAt("aliases").filter(alias => !aliases.some(other => other == alias))
+  try setLink(`${opt}/${name}`, keg)
+  for (const alias of aliases) try setLink(`${opt}/${alias}`, keg)
+  for (const other of was.names) {
+    if (other == name || aliases.some(alias => alias == other)) continue
+    if (dropped.some(alias => alias == other)) try removeFile(`${opt}/${other}`)
+    else try setLink(`${opt}/${other}`, keg)
+  }
+  if (!job.links) return
+  try link(settings, try planLinks(settings, keg, keg, parts, "", formula.entry.textsAt("link_overwrite_paths")))
+  try setLink(`${settings.prefix}/${LINKED}/${name}`, keg)
 }
 
 /// Takes away older versions of what was upgraded, and their downloads.

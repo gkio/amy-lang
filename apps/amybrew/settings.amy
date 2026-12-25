@@ -5,10 +5,7 @@ import { environment, setEnvironment, environmentLines, folderOf, realPath, isFo
 
 /// What the user can ask of Homebrew and AmyBrew does not do. These say where something may come from or who may do what, so that it
 /// would be wrong to go on without them.
-const MISSING = [
-  "API_DOMAIN", "ARTIFACT_DOMAIN", "BOTTLE_DOMAIN", "CURLRC", "DOCKER_REGISTRY_BASIC_AUTH_TOKEN", "DOCKER_REGISTRY_TOKEN", "FORBIDDEN_LICENSES",
-  "NO_INSTALL_FROM_API", "NO_SUDO", "VERIFY_ATTESTATIONS",
-]
+const MISSING = ["NO_INSTALL_FROM_API", "VERIFY_ATTESTATIONS"]
 
 export struct Settings {
   prefix: string
@@ -120,6 +117,9 @@ function loadFile(path: string) {
     }
   } catch (e) { }
 }
+
+/// Where programs that make a formula leave what they say.
+export function logsFolder(): string { return environment("HOMEBREW_LOGS") ?? `${environment("HOME") ?? ""}/Library/Logs/Homebrew` }
 
 function missingVariable(): string {
   for (const name of MISSING) if (isOn(name)) return `HOMEBREW_${name} is set, and AmyBrew cannot do what it asks for`

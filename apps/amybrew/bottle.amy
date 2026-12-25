@@ -5,7 +5,9 @@ import { Packages, packagesPath } from "./packages"
 import { Json, Type, parseJson, pretty, copyOf } from "./json"
 import { refusal } from "./answer"
 import { Formula, formulaOf, needsOf, Use } from "./formula"
-import { Download } from "./fetch"
+import { Download, copyOfDownload } from "./fetch"
+import { isRepository, sourcesOf } from "./source"
+import { fullName } from "./taps"
 import { Role, isExecutable, isLinked, relink, signAgain } from "./macho"
 import { Part, partsOf } from "./keg"
 import { versionOf } from "./version"
@@ -25,12 +27,22 @@ export struct Bottle {
   kegOnly: bool
   /// What the user should know because the formula will go away, or "".
   warning: string = ""
+  /// Whether there is no bottle and it is made here, from `file` and `others`. `tools` are formulae that are only needed for that.
+  made: bool = false
+  others: Download[] = []
+  tools: string[] = []
 }
 
 /// Whether the bottle of a formula works in the cellar that is used here.
 export function fitsHere(settings: Settings, entry: Json): bool { return ["", ":any", ":any_skip_relocation", settings.cellar].some(cellar => cellar == entry.textAt("bottle_cellar")) }
 
+/// Whether a formula has to be made here, as its tap has no bottle for this Mac.
+export function isMade(settings: Settings, entry: Json): bool {
+  return entry.has("tap") && !(entry.has("bottle_checksum") && entry.has("bottle_root_url") && fitsHere(settings, entry))
+}
+
 export function bottleOf(settings: Settings, own formula: Formula, own needs: string[], asked: bool): Bottle throws {
+  if (isMade(settings, formula.entry)) return try sourceOf(formula, needs, asked)
   const entry = formula.entry
   const rebuild = entry.numberAt("bottle_rebuild")
   const tag = entry.has("bottle_tag") ? withoutColon(entry.textAt("bottle_tag")) : settings.tag
@@ -38,7 +50,7 @@ export function bottleOf(settings: Settings, own formula: Formula, own needs: st
   const place = `https://ghcr.io/v2/homebrew/core/${name.replaceAll("@", "/").replaceAll("+", "x")}`
   const sum = entry.textAt("bottle_checksum")
   const manifestSum = entry.textAt("bottle_manifest_checksum")
-  if (sum.length != 64 || manifestSum.length != 64) throw refusal(`there is no bottle of ${name}`)
+  if (sum.length != 64 || manifestSum.length != 64 && !entry.has("tap")) throw refusal(`there is no bottle of ${name}`)
   const version = rebuild > 0 ? `${formula.version}-${rebuild}` : formula.version
   const file: Download = {
     url: `${place}/blobs/sha256:${sum}`, sum, name: `${name}--${formula.version}.${tag}.bottle${rebuild > 0 ? `.${rebuild}` : ""}.tar.gz`,
@@ -49,7 +61,26 @@ export function bottleOf(settings: Settings, own formula: Formula, own needs: st
     link: `${name}_bottle_manifest--${version}`,
   }
   const kegOnly = entry.has("keg_only_args")
+  if (entry.has("tap")) {
+    // A bottle of a tap has no manifest whose sum is known. What it would say is in the bottle too.
+    const root = entry.textAt("bottle_root_url")
+    file.url = root.startsWith("https://ghcr.io/") ? `${root}/${name.replaceAll("@", "/").replaceAll("+", "x")}/blobs/sha256:${sum}`
+      : `${root}/${name}-${formula.version}.${tag}.bottle${rebuild > 0 ? `.${rebuild}` : ""}.tar.gz`
+    return { formula, asked, needs, file, manifest: { url: "", sum: "", name: "", link: "" }, kegOnly }
+  }
   return { formula, asked, needs, file, manifest, kegOnly }
+}
+
+/// For something without a bottle: its sources are loaded, and it is made here.
+function sourceOf(own formula: Formula, own needs: string[], asked: bool): Bottle throws {
+  const files = try sourcesOf(formula)
+  const none: Download = { url: "", sum: "", name: "", link: "" }
+  const cloned = isRepository(formula.entry)
+  const file = cloned ? none : copyOfDownload(files[0])
+  const others: Download[] = []
+  for (let i = cloned ? 0 : 1; i < files.length; i++) others.push(copyOfDownload(files[i]))
+  const kegOnly = formula.entry.has("keg_only_args")
+  return { asked, needs, file, manifest: { url: "", sum: "", name: "", link: "" }, kegOnly, made: true, others, formula }
 }
 
 function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
@@ -57,7 +88,9 @@ function withoutColon(text: string): string { return text.startsWith(":") ? text
 /// What Homebrew wrote about a bottle when it built it.
 struct Notes { tab: Json, supplement: Json }
 
-function notesOf(settings: Settings, bottle: Bottle): Notes throws {
+/// `root` is where the bottle was unpacked, or "" if it was not yet.
+function notesOf(settings: Settings, bottle: Bottle, root: string): Notes throws {
+  if (bottle.manifest.url == "") return { tab: root == "" ? Json.object() : try parseJson(try readFile(`${root}/INSTALL_RECEIPT.json`)), supplement: Json.object() }
   const manifest = try parseJson(try readFile(bottle.manifest.path(settings)))
   const at = manifest.place("annotations")
   const tab = at < 0 ? "" : manifest.items[at].textAt("sh.brew.tab")
@@ -87,7 +120,7 @@ export function sizesIn(path: string): Sizes throws {
 
 /// The versions of everything it needs that the bottle was built with, by name.
 export function minimumsOf(settings: Settings, bottle: Bottle): Json throws {
-  const notes = try notesOf(settings, bottle)
+  const notes = try notesOf(settings, bottle, "")
   const tab = notes.tab
   const versions = Json.object()
   const at = tab.place("runtime_dependencies")
@@ -110,7 +143,7 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
   const name = bottle.formula.name
   const home = `${settings.cellar}/${name}/${bottle.formula.version}`
   if (entryAt(root).kind != Kind.Folder) throw refusal(`the bottle of ${name} has another version in it`)
-  const notes = try notesOf(settings, bottle)
+  const notes = try notesOf(settings, bottle, root)
   const built = notes.tab.textAt("built_prefix")
   if (built != "" && built != settings.prefix) throw refusal(`the bottle of ${name} was built for ${built}`)
   const parts = try partsOf(root)
@@ -176,7 +209,7 @@ function isText(path: string): bool {
 
 /// Gives a program or library the paths of the libraries here, as brew does: a library is called by its place in `opt`, what it loads
 /// by a whole path, and it does not look into folders in which it was built.
-function connect(settings: Settings, bottle: Bottle, root: string, home: string, path: string) throws {
+export function connect(settings: Settings, bottle: Bottle, root: string, home: string, path: string) throws {
   const file = `${root}/${path}`
   const entry = entryAt(file)
   if (entry.kind != Kind.File) throw refusal(`${path} is no file`)
@@ -226,8 +259,9 @@ function writePapers(settings: Settings, packages: Packages, bottle: Bottle, not
   const cellar = entry.textAt("bottle_cellar")
   if (cellar.startsWith("/")) paper.set("built_prefix", Json.of(folderOf(cellar)))
   paper.set("poured_from_bottle", Json.bool(true))
-  paper.set("loaded_from_api", Json.bool(true))
-  paper.set("loaded_from_internal_api", Json.bool(true))
+  const isOwn = !entry.has("tap")
+  paper.set("loaded_from_api", Json.bool(isOwn))
+  paper.set("loaded_from_internal_api", Json.bool(isOwn))
   paper.set("installed_on_request", Json.bool(bottle.asked))
   for (const key of ["changed_files", "linkage_files", "binary_relocation_files"]) copyInto(paper, notes.tab, key)
   paper.set("time", Json.number(time))
@@ -247,9 +281,9 @@ function writePapers(settings: Settings, packages: Packages, bottle: Bottle, not
   if (from >= 0) for (const key of notes.tab.items[from].keys) copyInto(source, notes.tab.items[from], key)
   source.set("spec", Json.of("stable"))
   source.set("versions", versions)
-  source.set("path", Json.of(packagesPath(settings)))
-  source.set("tap_git_head", Json.nothing())
-  source.set("tap", Json.of("homebrew/core"))
+  source.set("path", Json.of(isOwn ? packagesPath(settings) : entry.textAt("file")))
+  source.set("tap_git_head", isOwn ? Json.nothing() : Json.of(entry.textAt("tap_git_head")))
+  source.set("tap", Json.of(isOwn ? "homebrew/core" : entry.textAt("tap")))
   paper.set("source", source)
   paper.set("arch", Json.of("arm64"))
   if (notes.tab.has("built_on")) copyInto(paper, notes.tab, "built_on")
@@ -287,7 +321,7 @@ function listOf(texts: string[]): Json {
 }
 
 /// What the receipt says about everything that is needed to run.
-function needsAsJson(settings: Settings, packages: Packages, bottle: Bottle): Json throws {
+export function needsAsJson(settings: Settings, packages: Packages, bottle: Bottle): Json throws {
   const direct = (try needsOf(settings, bottle.formula.entry)).map(need => need.name)
   const list = Json.list()
   for (const name of bottle.needs) {
@@ -299,7 +333,7 @@ function needsAsJson(settings: Settings, packages: Packages, bottle: Bottle): Js
 /// How a receipt speaks of a formula that something needs, `direct` or because of another one.
 export function needAsJson(formula: Formula, direct: bool): Json {
   const item = Json.object()
-  item.set("full_name", Json.of(formula.name))
+  item.set("full_name", Json.of(fullName(formula.entry, formula.name)))
   item.set("version", Json.of(versionOf(formula.version)))
   item.set("revision", Json.number(formula.entry.numberAt("revision")))
   if (formula.entry.has("bottle_checksum")) item.set("bottle_rebuild", Json.number(formula.entry.numberAt("bottle_rebuild")))
