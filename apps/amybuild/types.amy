@@ -20,6 +20,8 @@ export struct Options {
   source: string = "react"
   /// Tells the page about the components, for React Refresh.
   refresh: bool = false
+  /// Without what only helps to find mistakes.
+  production: bool = false
 }
 
 /// Either the text or the reason why there is none.
@@ -27,6 +29,7 @@ export struct Compiled { text: string = "", error: string = "" }
 
 struct Work {
   define: bool
+  production: bool
   edits: Edit[] = []
   /// Nodes whose parent has written something for them already.
   done: i64[] = []
@@ -69,7 +72,7 @@ export function compile(text: string, language: Language, options: Options): Com
   const problem = check(tree, language)
   if (problem != null) return { error: problemAt(text, problem.at, problem.message) }
   const typed = language != Language.Jsx
-  let work: Work = { define: options.define || !typed }
+  let work: Work = { define: options.define, production: options.production || !typed }
   if (typed) {
     for (const one of tree.parts(tree.nodes.length - 1)) {
       if (tree.kind(one) == Kind.ImportEquals) work.imported.push(tree.source(tree.firstPart(one)).clone())
@@ -84,7 +87,8 @@ export function compile(text: string, language: Language, options: Options): Com
   const end = options.refresh && options.source == "react" ? components(tree, mut work) : ""
   if (work.at >= 0) return { error: problemAt(text, work.at, work.message) }
   let head = ""
-  if (work.jsx) head += `import{jsxDEV as __jsx,Fragment as __Fragment}from"${options.source}/jsx-dev-runtime";`
+  if (work.jsx) head += options.production ? `import{jsx as __jsx,jsxs as __jsxs,Fragment as __Fragment}from"${options.source}/jsx-runtime";`
+    : `import{jsxDEV as __jsx,Fragment as __Fragment}from"${options.source}/jsx-dev-runtime";`
   if (work.decorators) head.push(HELPERS)
   // ponytail: `#!` in a module that has JSX or decorators ends up in the middle of the line.
   if (head != "") work.insert(0, head)
@@ -739,6 +743,8 @@ function element(tree: Tree, node: i64, mut work: Work) {
   let key = "void 0"
   // Where the opening tag ends: at `>` or `/>`.
   const shut = tree.end(opening) - (closes ? 1 : 2)
+  const call = work.edits.length
+  let what = "__Fragment"
   if (isFragment) work.edits.push({ start, end: shut, text: `${glue}__jsx(__Fragment,{` })
   else {
     const inner = tree.parts(opening)
@@ -750,7 +756,8 @@ function element(tree: Tree, node: i64, mut work: Work) {
       while (tree.kind(first) == Kind.JsxMember) first = tree.firstPart(first)
       use(tree, first, mut work)
     }
-    work.edits.push({ start, end: tree.end(name), text: isTag ? `${glue}__jsx("${word}",{` : `${glue}__jsx(${word},{` })
+    what = isTag ? `"${word}"` : word.clone()
+    work.edits.push({ start, end: tree.end(name), text: `${glue}__jsx(${what},{` })
     for (let i = 1; i < inner.length; i++) {
       const one = inner[i]
       if (tree.kind(one) != Kind.JsxAttribute || tree.source(tree.firstPart(one)) != "key" || tree.firstPart(one) == one - 1) { attribute(tree, one, mut work); continue }
@@ -773,7 +780,9 @@ function element(tree: Tree, node: i64, mut work: Work) {
     children.push(parts[i])
   }
   work.done.push(opening)
-  const end = `},${key},${several})`
+  const isLean = work.production
+  if (isLean && several) work.edits[call].text = `${glue}__jsxs(${what},{`
+  const end = isLean ? (key == "void 0" ? "})" : `},${key})`) : `},${key},${several})`
   work.edits.push({ start: shut, end: tree.end(opening), text: !closes ? end : children.length == 0 ? "" : several ? "children:[" : "children:" })
   for (const one of children) {
     const kind = tree.kind(one)

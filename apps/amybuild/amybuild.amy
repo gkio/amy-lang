@@ -1,26 +1,51 @@
 import { args, quit } from "process"
+import { now } from "clock"
+import { build, store } from "./build"
 import { openProject } from "./project"
 import { serve } from "./server"
+
+const USAGE = "usage: amybuild dev [folder] [--port N]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap]"
 
 const words = args()
 let folder = "."
 let port = 5173
+let out = "dist"
+let base = "/"
+const pages: string[] = []
+let minify = true
+let maps = false
 let named = false
+let wrong = words.length == 0 || words[0] != "dev" && words[0] != "build"
 for (let i = 1; i < words.length; i++) {
-  if (words[i] == "--port" && i + 1 < words.length) {
-    i++
-    port = parseInt(words[i]) ?? -1
-  } else if (!words[i].startsWith("-") && !named) {
-    folder = words[i].clone()
-    named = true
-  } else port = -1
+  const word = words[i]
+  const hasMore = i + 1 < words.length
+  if (word == "--port" && hasMore) { i++; port = parseInt(words[i]) ?? -1 }
+  else if (word == "--out" && hasMore) { i++; out = words[i].clone() }
+  else if (word == "--base" && hasMore) { i++; base = words[i].clone() }
+  else if (word == "--page" && hasMore) { i++; pages.push(words[i].clone()) }
+  else if (word == "--no-minify") minify = false
+  else if (word == "--sourcemap") maps = true
+  else if (!word.startsWith("-") && !named) { folder = word.clone(); named = true }
+  else wrong = true
 }
-if (words.length == 0 || words[0] != "dev" || port < 0 || port > 65535) {
-  printError("usage: amybuild dev [folder] [--port N]")
+if (wrong || port < 0 || port > 65535) {
+  printError(USAGE)
   quit(2)
 }
 try {
-  serve(openProject(folder), port)
+  if (words[0] == "dev") serve(openProject(folder), port)
+  else {
+    const start = now()
+    if (pages.length == 0) pages.push("index.html")
+    const built = build({ folder, pages, out, base, minify, maps })
+    store(built, out.startsWith("/") ? out : `${built.root}/${out}`)
+    let total = 0
+    for (const output of built.outputs) {
+      total += output.text.length
+      print(`${out}/${output.path}  ${(output.text.length as f64 / 1000.0).toString()} kB`)
+    }
+    print(`${built.project.units.length} modules in ${built.outputs.length} files, ${total / 1000} kB, ${(now() - start) / 1000000} ms`)
+  }
 } catch (e) {
   printError(e)
   quit(1)

@@ -1,0 +1,288 @@
+//! Which name in a JavaScript module means which variable. Two passes over the tree, both from the root down: the first finds
+//! what is declared where, the second what each use means. Pure.
+//!
+//! Variables inside of functions get a slot instead of a name. Those that never see each other can share one, so a few
+//! dozen slots are enough for any program, and the ones used most get the shortest names. esbuild does it like this.
+
+import { unescaped } from "../jsparse/characters"
+import { COMPUTED, ESCAPED, HAS_BODY, HAS_NAME, HAS_PARAMETER, HAS_TEST, Kind, SHORTHAND, Tree, VAR } from "../jsparse/tree"
+
+/// How a use is written when the variable has another name. `Short` is `{ a }`, which becomes `{ a: b }`, and `Called` is
+/// `a()`, where a function must not get what is in front of a dot as `this`. `Member` is `a.b` of an `import * as a`.
+export enum Role { Plain, Short, Called, Declared, Member, MemberCalled }
+
+/// `slot` is -1 for one that all of the module can see. `name` is a place in `names`.
+/// `at` is where it is declared first, and `again` if that is not the only place.
+export struct Symbol { name: i64, slot: i64 = -1, count: i64 = 0, at: i64 = -1, again: bool = false }
+
+/// `symbol` is -1 for something that the browser has to know.
+export struct NameUse { from: u32, to: u32, symbol: i32, role: Role }
+
+export struct Names {
+  names: string[]
+  symbols: Symbol[]
+  /// In the order of the text.
+  uses: NameUse[]
+  /// Names of things that the browser has to know.
+  free: string[]
+  /// Those of the whole module, by name.
+  top: Map<string, i64>
+  /// How many slots it needs.
+  slots: i64
+  /// `eval` can see every name.
+  sealed: bool
+}
+
+/// `node` opens it, and all from `first` to there are in it.
+struct Scope { node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool, symbols: i64[] = [], slots: i64 = 0 }
+
+/// What a part means to the node around it. The first is an expression.
+const USE: u8 = 0
+/// Not a variable at all.
+export const SKIP: u8 = 1
+/// Declares a name in the closest scope, and in the closest function.
+const NEAR: u8 = 2
+const FAR: u8 = 3
+/// The block of a function.
+const BODY: u8 = 4
+const SHORT: u8 = 8
+const CALLED: u8 = 16
+/// The variables in the head of a loop, and a statement that has others beside it.
+export const HEAD: u8 = 32
+export const LISTED: u8 = 64
+
+export struct Places {
+  scopes: Scope[] = []
+  /// For each node, its scope and what it means.
+  places: i32[]
+  meanings: u8[]
+  /// Nodes that declare a name.
+  declared: i64[] = []
+
+  mut open(node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool = false): i64 {
+    this.scopes.push({ node, first, parent, isFunction, isBody })
+    return this.scopes.length - 1
+  }
+  mut put(node: i64, scope: i64, meaning: u8) {
+    this.places[node] = scope as i32
+    this.meanings[node] = meaning
+  }
+}
+
+struct Table {
+  all: Names
+  ids: Map<string, i64>
+  /// The symbol of a name in a scope.
+  inScope: Map<i64, i64>
+
+  mut idOf(tree: Tree, node: i64): i64 { return this.ids.get(tree.source(node)) ?? intern(mut this.ids, mut this.all.names, tree, node) }
+  mut id(name: string): i64 {
+    this.ids.set(name.clone(), this.all.names.length)
+    this.all.names.push(name.clone())
+    return this.all.names.length - 1
+  }
+  mut declare(mut scopes: Scope[], scope: i64, name: i64): i64 {
+    const key = scope << 32 | name
+    const known = this.inScope.get(key)
+    if (known != null) return known
+    this.all.symbols.push({ name })
+    const symbol = this.all.symbols.length - 1
+    this.inScope.set(key, symbol)
+    scopes[scope].symbols.push(symbol)
+    return symbol
+  }
+}
+
+/// The number of a name that was not seen yet, at least not written like this.
+function intern(mut ids: Map<string, i64>, mut names: string[], tree: Tree, node: i64): i64 {
+  const text = tree.source(node)
+  const name = tree.has(node, ESCAPED) ? unescaped(text) : text.clone()
+  const same = ids.get(name)
+  if (same != null) return same
+  ids.set(name.clone(), names.length)
+  names.push(name)
+  return names.length - 1
+}
+
+export function readPlaces(tree: Tree): Places {
+  let reader: Places = { places: tree.nodes.map(_ => 0 as i32), meanings: tree.nodes.map(_ => USE) }
+  const root = tree.root()
+  reader.open(root, 0, -1, true)
+  for (let node = root; node > 0; node--) visit(tree, node, mut reader)
+  return reader
+}
+
+/// What is inside of the nodes `dead` does not run, and uses nothing. With `isCommon`, all is inside of a function.
+export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon: bool): Names {
+  const root = tree.root()
+
+  let table: Table = {
+    all: { names: [], symbols: [], uses: [], free: [], top: new Map(), slots: 0, sealed: false },
+    ids: new Map(), inScope: new Map(),
+  }
+  const symbolAt: i32[] = tree.nodes.map(_ => -1 as i32)
+
+  // ---- what is declared ----
+  if (isCommon) for (const name of ["exports", "module"]) table.declare(mut reader.scopes, 0, table.id(name))
+  // In the order of the text, where parameters come before the variables of the body.
+  for (let i = reader.declared.length - 1; i >= 0; i--) {
+    const node = reader.declared[i]
+    const name = table.idOf(tree, node)
+    let scope = reader.places[node] as i64
+    if ((reader.meanings[node] & 7) == FAR) while (!reader.scopes[scope].isFunction) scope = reader.scopes[scope].parent
+    // `var a` in the body of a function with a parameter `a` means the parameter.
+    const outer = reader.scopes[scope].isBody ? table.inScope.get(reader.scopes[scope].parent << 32 | name) : null
+    const symbol = outer ?? table.declare(mut reader.scopes, scope, name)
+    symbolAt[node] = symbol as i32
+    if (table.all.symbols[symbol].at >= 0) table.all.symbols[symbol].again = true
+    else table.all.symbols[symbol].at = tree.start(node)
+  }
+  let { all, ids } = table
+  for (let i = 0; i < reader.scopes.length; i++) {
+    const parent = reader.scopes[i].parent
+    let slot = parent < 0 ? 0 : reader.scopes[parent].slots
+    if (i > 0 || isCommon) {
+      for (const symbol of reader.scopes[i].symbols) {
+        all.symbols[symbol].slot = slot
+        slot++
+      }
+    } else for (const symbol of reader.scopes[i].symbols) all.top.set(all.names[all.symbols[symbol].name], symbol)
+    reader.scopes[i].slots = slot
+    if (slot > all.slots) all.slots = slot
+  }
+
+  // ---- what is used ----
+  const open: i64[] = []
+  /// What each name means right now, and what it meant before a scope was entered, for all open scopes.
+  let current: i64[] = all.names.map(_ => -1)
+  const isFree: bool[] = []
+  const before: i64[] = []
+  let next = 0
+  let node = root
+  while (node > 0) {
+    while (open.length > 0 && node < reader.scopes[open[open.length - 1]].first) {
+      const scope = open.pop() ?? 0
+      const symbols = reader.scopes[scope].symbols
+      for (let i = symbols.length - 1; i >= 0; i--) current[all.symbols[symbols[i]].name] = before.pop() ?? -1
+    }
+    while (next < reader.scopes.length && reader.scopes[next].node > node) next++
+    while (next < reader.scopes.length && reader.scopes[next].node == node) {
+      open.push(next)
+      for (const symbol of reader.scopes[next].symbols) {
+        const name = all.symbols[symbol].name
+        before.push(current[name])
+        current[name] = symbol
+      }
+      next++
+    }
+    if (dead.length > 0 && dead.includes(node)) {
+      node = tree.nodes[node].first as i64 - 1
+      continue
+    }
+    const meaning = reader.meanings[node]
+    if (tree.kind(node) == Kind.Name && (meaning & 7) != SKIP) {
+      const isDeclared = symbolAt[node] >= 0
+      // A name that nobody declares is new here.
+      const name = isDeclared ? 0 : ids.get(tree.source(node)) ?? intern(mut ids, mut all.names, tree, node)
+      while (current.length < all.names.length) current.push(-1)
+      while (isFree.length < all.names.length) isFree.push(false)
+      const symbol = isDeclared ? symbolAt[node] as i64 : current[name]
+      const role = (meaning & SHORT) != 0 ? Role.Short : (meaning & CALLED) != 0 ? Role.Called : isDeclared ? Role.Declared : Role.Plain
+      all.uses.push({ from: tree.start(node) as u32, to: tree.end(node) as u32, symbol: symbol as i32, role })
+      if (symbol >= 0) all.symbols[symbol].count += 1
+      else {
+        if (!isFree[name]) all.free.push(all.names[name].clone())
+        isFree[name] = true
+        if ((meaning & CALLED) != 0 && all.names[name] == "eval") all.sealed = true
+      }
+    }
+    node--
+  }
+  for (let i = 0; i < all.uses.length / 2; i++) all.uses.swap(i, all.uses.length - 1 - i)
+  return all
+}
+
+/// Says for each part of a node in which scope it is and what it means.
+function visit(tree: Tree, node: i64, mut reader: Places) {
+  const scope = reader.places[node] as i64
+  const meaning = reader.meanings[node]
+  const base = meaning & 7
+  const start = tree.nodes[node].first as i64
+  const last = tree.last(node)
+  switch (tree.kind(node)) {
+    case Kind.Name: if (base == NEAR || base == FAR) reader.declared.push(node)
+    case Kind.Block:
+      const inner = reader.open(node, start, scope, base == BODY, base == BODY)
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, USE | LISTED)
+    case Kind.StaticBlock:
+      const inner = reader.open(node, start, scope, true)
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, USE | LISTED)
+    case Kind.Program:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, USE | LISTED)
+    case Kind.Case:
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        reader.put(part, scope, tree.has(node, HAS_TEST) && tree.nodes[part].first as i64 == start ? USE : USE | LISTED)
+      }
+    case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow:
+      const inner = reader.open(node, start, scope, true)
+      const isArrow = tree.kind(node) == Kind.Arrow
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        const isName = !isArrow && tree.has(node, HAS_NAME) && tree.nodes[part].first as i64 == start
+        if (isName && tree.kind(node) == Kind.Function) reader.put(part, scope, NEAR)
+        else if (part == last && tree.has(node, HAS_BODY)) reader.put(part, inner, BODY)
+        else reader.put(part, inner, part == last && isArrow ? USE : NEAR)
+      }
+    case Kind.Class: case Kind.ClassExpression:
+      const own = tree.kind(node) == Kind.Class ? scope : reader.open(node, start, scope, false)
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        reader.put(part, own, tree.has(node, HAS_NAME) && tree.nodes[part].first as i64 == start ? NEAR : USE)
+      }
+    case Kind.For: case Kind.ForIn: case Kind.ForOf:
+      const inner = reader.open(node, start, scope, false)
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, tree.kind(part) == Kind.Variables ? HEAD : USE)
+    case Kind.Switch:
+      // What it asks for is outside.
+      const first = tree.firstPart(node)
+      const inner = last == first ? scope : reader.open(last, first + 1, scope, false)
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, part == first ? scope : inner, USE)
+    case Kind.Catch:
+      const inner = reader.open(node, start, scope, false)
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, part != last && tree.has(node, HAS_PARAMETER) ? NEAR : USE)
+    case Kind.Variables:
+      const how = (tree.flags(node) & 7) == VAR ? FAR : NEAR
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, how)
+    case Kind.Declarator: case Kind.Default:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, tree.nodes[part].first as i64 == start ? meaning : USE)
+    case Kind.ObjectPattern: case Kind.ArrayPattern: case Kind.Rest:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, base)
+    case Kind.Property:
+      if (tree.has(node, SHORTHAND)) {
+        reader.put(last, scope, base | SHORT)
+        return
+      }
+      reader.put(last, scope, base)
+      const key = tree.before(node, last)
+      if (key != 0) reader.put(key, scope, tree.has(node, COMPUTED) ? USE : SKIP)
+    case Kind.Method: case Kind.Field: case Kind.Accessor:
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        reader.put(part, scope, tree.nodes[part].first as i64 == start && !tree.has(node, COMPUTED) ? SKIP : USE)
+      }
+    case Kind.Member:
+      reader.put(last, scope, SKIP)
+      reader.put(tree.before(node, last), scope, USE)
+    case Kind.Call: case Kind.Tagged:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, tree.nodes[part].first as i64 == start ? CALLED : USE)
+    case Kind.Paren: reader.put(last, scope, meaning)
+    case Kind.Labeled:
+      const first = tree.firstPart(node)
+      reader.put(last, scope, USE)
+      reader.put(first, scope, SKIP)
+    case Kind.ImportDefault: case Kind.ImportNamespace: reader.put(last, scope, NEAR)
+    case Kind.ImportSpecifier:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, part == last ? NEAR : SKIP)
+    case Kind.Break: case Kind.Continue: case Kind.ExportSpecifier: case Kind.ExportAll: case Kind.ImportAttribute:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, SKIP)
+    // An object as an expression has properties that mean nothing special.
+    default: for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, USE)
+  }
+}

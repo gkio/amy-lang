@@ -12,7 +12,7 @@ import raw from './data.json?raw'
 import address from './shape.ts?url'
 
 const props: AppProps = { title: `${name} ${data.name}` }
-window.log = [...log, old(), said, code, Object.keys(all), both, inner, import.meta.env.MODE, import.meta.env.VITE_OPEN, import.meta.env.HIDDEN ?? 'hidden',
+window.log = [...log, old(), said, code, Object.keys(all).sort(), both, inner, import.meta.env.MODE, import.meta.env.VITE_OPEN, import.meta.env.HIDDEN ?? 'hidden',
   raw, address]
 window.styles = { ...styles, box }
 const pages = import.meta.glob<{ page: string }>(['./pages/**/*.{ts,js}', '!**/not.ts'])

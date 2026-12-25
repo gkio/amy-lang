@@ -33,7 +33,7 @@ note("before later")
 const { default: late, side } = await later
 note("later", late, side, (await import("./later.js")).side === side)
 const where = "./later.js"
-note("computed", (await import(where)).default)
+note("computed", await import(where).then((all) => all.default, () => "nowhere"))
 await import("./throws.js").catch((error) => note("throws", error.message))
 await import("./throws.js").catch((error) => note("throws again", error.message))
 window.finished = (window.finished ?? 0) + 1

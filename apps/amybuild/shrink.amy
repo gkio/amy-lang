@@ -1,0 +1,15 @@
+//! Shorter ways to write the same, as edits of the text. Pure.
+
+import { Kind, Tree } from "../jsparse/tree"
+import { LISTED } from "./names"
+import { Edit } from "./script"
+
+export function shrink(tree: Tree, node: i64, meaning: u8, isCommon: bool, mut edits: Edit[]) {
+  const start = tree.start(node)
+  const end = tree.end(node)
+  switch (tree.kind(node)) {
+    // A semicolon alone. As the body of a loop, it must not go with the brace behind it.
+    case Kind.Empty: edits.push({ start, end, text: (meaning & LISTED) != 0 ? "" : ";" })
+    default: {}
+  }
+}

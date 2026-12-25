@@ -6,6 +6,7 @@ import { unescaped } from "../jsparse/characters"
 import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
 import { COMPUTED, Kind, Tree } from "../jsparse/tree"
+import { alternatives, fits, isPattern } from "./glob"
 import { Options } from "./types"
 
 extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
@@ -59,6 +60,8 @@ struct Config {
 }
 
 export struct Resolver {
+  /// `development` or `production`, which packages can ask for.
+  mode: string
   /// The names in each folder, and whether they are folders themselves.
   folders: Map<string, Map<string, bool>>
   packages: Map<string, Json>
@@ -166,6 +169,25 @@ export struct Resolver {
     return ""
   }
 
+  /// Whether the package of a file says that it does nothing but offer names.
+  mut isCalm(file: string): bool {
+    const own = this.packageOf(folderOf(file))
+    const json = this.packages.get(own)
+    if (json == null) return false
+    const field = json.field(json.root(), "sideEffects")
+    if (field == 0) return false
+    if (json.tree.kind(field) == Kind.False) return true
+    if (json.tree.kind(field) != Kind.Array && json.tree.kind(field) != Kind.String) return false
+    const loud = json.tree.kind(field) == Kind.Array ? json.tree.parts(field) : [field]
+    const path = file.slice(own.length + 1, file.length)
+    for (const one of loud) {
+      const text = json.text(one)
+      const pattern = text.startsWith("./") ? text.slice(2, text.length) : text
+      for (const own of alternatives(pattern.includes("/") ? pattern : `**/${pattern}`)) if (fits(own, path)) return false
+    }
+    return true
+  }
+
   mut open(folder: string) {
     if (this.packages.has(folder)) return
     this.packages.set(folder.clone(), readJson(`${folder}/package.json`))
@@ -226,9 +248,9 @@ export struct Resolver {
     if (json == null || map == 0) return ""
     const tree = json.tree
     const isMap = tree.kind(map) == Kind.Object && tree.parts(map).some(part => tree.kind(part) == Kind.Property && (json.name(part).startsWith(".") || json.name(part).startsWith("#")))
-    if (!isMap) return name == "." ? target(json, map, "", way) : ""
+    if (!isMap) return name == "." ? target(json, map, "", way, this.mode) : ""
     const exact = json.field(map, name)
-    if (exact != 0) return target(json, exact, "", way)
+    if (exact != 0) return target(json, exact, "", way, this.mode)
     // The longest one with a star that fits.
     let best = 0
     let length = -1
@@ -243,7 +265,7 @@ export struct Resolver {
       length = at
       star = name.slice(at, name.length - after.length).clone()
     }
-    return best == 0 ? "" : target(json, best, star, way)
+    return best == 0 ? "" : target(json, best, star, way, this.mode)
   }
 
   /// What the field `browser` of a package puts in the place of a name: a path, `EMPTY`, or nothing.
@@ -298,9 +320,9 @@ export struct Resolver {
     let places: string[] = []
     let best = -1
     for (const alias of this.known[at].aliases) {
-      const fits = alias.star ? spec.length >= alias.before.length + alias.after.length && spec.startsWith(alias.before) && spec.endsWith(alias.after) : spec == alias.before
+      const isMeant = alias.star ? spec.length >= alias.before.length + alias.after.length && spec.startsWith(alias.before) && spec.endsWith(alias.after) : spec == alias.before
       const length = alias.star ? alias.before.length : spec.length + 1
-      if (!fits || length <= best) continue
+      if (!isMeant || length <= best) continue
       best = length
       const middle = alias.star ? spec.slice(alias.before.length, spec.length - alias.after.length) : ""
       places = alias.targets.map(to => {
@@ -318,7 +340,7 @@ export struct Resolver {
   }
 }
 
-export function newResolver(): Resolver { return { folders: new Map(), packages: new Map(), configs: new Map() } }
+export function newResolver(mode: string = "development"): Resolver { return { mode: mode.clone(), folders: new Map(), packages: new Map(), configs: new Map() } }
 
 function mainIn(json: Json, folder: string, way: Way): string {
   const root = json.root()
@@ -331,7 +353,7 @@ function mainIn(json: Json, folder: string, way: Way): string {
 }
 
 /// What a value in `exports` leads to: a text, the first condition that holds, or the first of a list.
-function target(json: Json, node: i64, star: string, way: Way): string {
+function target(json: Json, node: i64, star: string, way: Way, mode: string): string {
   const tree = json.tree
   switch (tree.kind(node)) {
     case Kind.String:
@@ -341,14 +363,14 @@ function target(json: Json, node: i64, star: string, way: Way): string {
       return full.startsWith(".") ? joined(json.folder, full) : full
     case Kind.Object:
       for (const part of tree.parts(node)) {
-        if (tree.kind(part) != Kind.Property || !holds(json.name(part), way)) continue
-        const found = target(json, part - 1, star, way)
+        if (tree.kind(part) != Kind.Property || !holds(json.name(part), way, mode)) continue
+        const found = target(json, part - 1, star, way, mode)
         if (found != "") return found
       }
       return ""
     case Kind.Array:
       for (const part of tree.parts(node)) {
-        const found = target(json, part, star, way)
+        const found = target(json, part, star, way, mode)
         if (found != "") return found
       }
       return ""
@@ -356,9 +378,10 @@ function target(json: Json, node: i64, star: string, way: Way): string {
   }
 }
 
-function holds(condition: string, way: Way): bool {
+function holds(condition: string, way: Way, mode: string): bool {
   switch (condition) {
-    case "browser": case "module": case "development": case "default": return true
+    case "browser": case "module": case "default": return true
+    case "development": case "production": return mode == condition
     case "import": return way == Way.Import
     case "require": return way == Way.Require
     case "style": return way == Way.Style
@@ -459,5 +482,45 @@ export function realOf(path: string): string | null {
     const text = __text(real, strlen(real)).clone()
     free(real)
     return text
+  }
+}
+
+// ---- files for a pattern ----
+
+/// All files that fit one of the patterns, and none of those with `!` in front, as whole paths in the order of their names.
+export function filesOf(mut resolver: Resolver, folder: string, root: string, patterns: string[]): string[] {
+  let found: string[] = []
+  const wanted: string[] = []
+  const unwanted: string[] = []
+  for (const pattern of patterns) {
+    const not = pattern.startsWith("!")
+    const own = not ? pattern.slice(1, pattern.length) : pattern
+    for (const one of alternatives(own.startsWith("/") ? `${root}${own}` : joined(folder, own))) {
+      if (not) unwanted.push(one.clone())
+      else wanted.push(one.clone())
+    }
+  }
+  for (const pattern of wanted) {
+    const parts = pattern.split("/")
+    // As much of it as is a plain path.
+    let start = 0
+    while (start < parts.length - 1 && !isPattern(parts[start])) start++
+    walk(mut resolver, parts.slice(0, start).join("/"), pattern, unwanted, mut found)
+  }
+  found.sort()
+  return found
+}
+
+function walk(mut resolver: Resolver, folder: string, pattern: string, unwanted: string[], mut found: string[]) {
+  const deep = pattern.includes("**")
+  const depth = pattern.split("/").length
+  for (const entry of resolver.names(folder)) {
+    const isFolder = entry.endsWith("/")
+    const name = isFolder ? entry.slice(0, entry.length - 1) : entry
+    if (name.startsWith(".") || name == "node_modules") continue
+    const path = `${folder}/${name}`
+    if (isFolder) {
+      if (deep || path.split("/").length < depth) walk(mut resolver, path, pattern, unwanted, mut found)
+    } else if (fits(pattern, path) && !unwanted.some(not => fits(not, path)) && !found.includes(path)) found.push(path)
   }
 }

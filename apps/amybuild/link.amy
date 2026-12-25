@@ -9,6 +9,7 @@
 
 import { replaceUses } from "./scope"
 import { Edit, Script, Use, problemAt } from "./script"
+import { Source } from "./source"
 import { plain, urlOf } from "./url"
 
 /// `None` is one that never could be read. `Common` is written for Node, `Url` a file that a script only wants the address of,
@@ -38,6 +39,9 @@ export struct Unit {
   /// What a browser gets, unless `stale` says that it has to be made again.
   code: Code
   stale: bool
+  /// For a production build. `calm` if its package says that it does nothing but offer names.
+  source: Source | null
+  calm: bool
 }
 
 export struct Code {
@@ -49,7 +53,7 @@ export struct Code {
 }
 
 export function newUnit(path: string): Unit {
-  return { path: path.clone(), form: Form.None, missing: false, text: "", script: {}, targets: [], deps: [], used: [], open: false, group: 0, cyclic: false, waits: false, code: {}, stale: true }
+  return { path: path.clone(), form: Form.None, missing: false, text: "", script: {}, targets: [], deps: [], used: [], open: false, group: 0, cyclic: false, waits: false, code: {}, stale: true, source: null, calm: false }
 }
 
 // ---- what a name means ----

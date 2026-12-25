@@ -3,13 +3,13 @@
 import { FileWatcher, fileInfo, openFile, readFile, readFolder, watchFiles } from "fs"
 import { client } from "./client"
 import { scopeStyle } from "./css"
-import { filesOf } from "./glob"
 import { Graph, Change, Type } from "./graph"
 import { Language } from "../jsparse/scan"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
-import { EMPTY, Resolver, Way, folderOf, joined, newResolver, realOf } from "./resolve"
+import { EMPTY, Resolver, Way, filesOf, folderOf, joined, newResolver, realOf } from "./resolve"
 import { Link, Part, scanPage, scanStyle } from "./scan"
 import { Glob, Script, Use, expand, problemAt, readScript } from "./script"
+import { Known, Source, open, readSource } from "./source"
 import { Options, compile } from "./types"
 import { decode, isExternal, joinPath, plain, textOf, urlOf } from "./url"
 
@@ -48,7 +48,7 @@ struct Answer { id: i64, code: Text[] }
 
 /// What many threads read at once.
 struct Job { file: string, type: Type, options: Options }
-struct Loaded { found: bool = false, text: string = "", script: Script = {}, size: i64 = -1, modified: i64 = 0 }
+struct Loaded { found: bool = false, text: string = "", script: Script = {}, size: i64 = -1, modified: i64 = 0, source: Source | null = null }
 
 /// A few looks after a change, so that it covers the coarsest clock of a file system. Only if it does not tell itself.
 const RECHECKS = 4
@@ -70,6 +70,8 @@ export struct Project {
   /// Without links, and without `/` at the end.
   root: string
   graph: Graph
+  /// For a production build: what is the same in each run of the program.
+  known: Known | null = null
   units: Unit[] = []
   states: State[] = []
   /// Mistakes in files, and names that lead nowhere.
@@ -223,13 +225,14 @@ export struct Project {
   mut optionsOf(file: string): Options {
     if (languageOf(file) == null) return {}
     let options = this.resolver.options(file)
-    options.refresh = !isPackaged(file)
+    options.production = this.known != null
+    options.refresh = !options.production && !isPackaged(file)
     return options
   }
   /// The file in `buffer` as the browser understands it, or why it cannot.
   mut made(id: i64): Loaded {
     const file = this.states[id].file.clone()
-    return compiled(this.graph.modules[id].type, file, this.buffer.clone(), this.optionsOf(file))
+    return compiled(this.graph.modules[id].type, file, this.buffer.clone(), this.optionsOf(file), null)
   }
 
   /// Reads modules and all that they import, one generation after the other, each with all processors.
@@ -242,7 +245,8 @@ export struct Project {
         this.enter(file)
         jobs.push({ file: file.clone(), type: this.graph.modules[id].type, options: this.optionsOf(file) })
       }
-      let all = jobs.parallelMap(job => load(job))
+      const known = this.known
+      let all = jobs.parallelMap(job => load(job, known))
       let next: i64[] = []
       while (wanted.length > 0) {
         const id = wanted.pop() ?? 0
@@ -269,7 +273,7 @@ export struct Project {
     const type = this.graph.modules[id].type
     const path = this.graph.modules[id].path.clone()
     const before = shapeOf(this.units[id])
-    let { text, script } = loaded
+    let { text, script, source } = loaded
     let problem = script.error == "" ? "" : `${path}:${script.error}`
     const targets: i64[] = []
     const accepts: i64[] = []
@@ -280,7 +284,9 @@ export struct Project {
       const files = this.states[id].names.split("\n")
       for (let i = 0; i < script.globs.length; i++) {
         const count = parseInt(files[from]) ?? 0
-        expand(mut script, i, files.slice(from + 1, from + 1 + count))
+        const own = files.slice(from + 1, from + 1 + count)
+        if (source != null) open(mut source, mut script, i, own)
+        else expand(mut script, i, own)
         from += count + 1
       }
     }
@@ -367,6 +373,8 @@ export struct Project {
     this.units[id].targets = targets
     this.units[id].deps = deps
     this.units[id].script = script
+    this.units[id].source = source
+    if (this.known != null && this.states[id].file != "") this.units[id].calm = this.resolver.isCalm(this.states[id].file)
     this.graph.link(id, imports, accepts, accepted)
     if (type == Type.Style) {
       let seen: i64[] = []
@@ -455,11 +463,11 @@ export struct Project {
         let lines = ""
         for (const byte of text.slice(0, ref.start).bytes()) if (byte == "\n") lines.push("\n")
         const own = `${lines}${text.slice(ref.start, ref.end)}`
-        const script = readScript(own)
+        const loaded = scripted(own, this.known)
         this.graph.modules[id].type = Type.Script
         this.states[id].loaded = true
         this.states[id].file = ""
-        this.accept(id, { found: true, text: own, script }, mut next)
+        this.accept(id, loaded, mut next)
         ids.push(id)
       }
     }
@@ -787,7 +795,7 @@ export struct Project {
   }
 
   /// The start of every script for a page, in one line more than `client` has.
-  head(): string { return `const __at="${this.at()}",__env=${environment(this.root)};${client}` }
+  head(): string { return `const __at="${this.at()}",__env=${objectOf(environment(this.root, "development", "/"))};${client}` }
 
   mut bundle(id: i64): string {
     const orders = this.orders(id)
@@ -892,10 +900,23 @@ export struct Project {
   }
 }
 
-/// `import.meta.env`: the mode, and what the `.env` files say about names that start with `VITE_`. All others are secrets.
-function environment(root: string): string {
+function objectOf(values: Map<string, string>): string {
+  let out = ""
+  for (const [name, value] of values) out += `${out == "" ? "" : ","}${JSON.stringify(name)}:${value}`
+  return `{${out}}`
+}
+
+/// `import.meta.env`, with JavaScript as values: the mode, and what the `.env` files say about names that start with `VITE_`.
+/// All others are secrets.
+export function environment(root: string, mode: string, base: string): Map<string, string> {
   const values = new Map<string, string>()
-  for (const name of [".env", ".env.local", ".env.development", ".env.development.local"]) {
+  const isDevelopment = mode == "development"
+  values.set("BASE_URL", JSON.stringify(base))
+  values.set("MODE", JSON.stringify(mode))
+  values.set("DEV", isDevelopment ? "true" : "false")
+  values.set("PROD", isDevelopment ? "false" : "true")
+  values.set("SSR", "false")
+  for (const name of [".env", ".env.local", `.env.${mode}`, `.env.${mode}.local`]) {
     let text = ""
     if (!readInto(`${root}/${name}`, mut text)) continue
     for (const whole of text.split("\n")) {
@@ -904,12 +925,10 @@ function environment(root: string): string {
       if (at == null || !line.startsWith("VITE_")) continue
       const value = line.slice(at + 1, line.length).trim()
       const quote = value.length > 1 && (value[0] == "\"" || value[0] == "'") ? value.indexOf(value.slice(0, 1), 1) : null
-      values.set(line.slice(0, at).trim().clone(), quote != null ? value.slice(1, quote).clone() : value.slice(0, value.indexOf(" #") ?? value.length).trim().clone())
+      values.set(line.slice(0, at).trim().clone(), JSON.stringify(quote != null ? value.slice(1, quote) : value.slice(0, value.indexOf(" #") ?? value.length).trim()))
     }
   }
-  let out = `{BASE_URL:"/",MODE:"development",DEV:true,PROD:false,SSR:false`
-  for (const [name, value] of values) out += `,${JSON.stringify(name)}:${JSON.stringify(value)}`
-  return `${out}}`
+  return values
 }
 
 /// The answer for a page. It needs only that file, so a browser gets it while all others are still being read. `null` if the
@@ -931,7 +950,7 @@ function pageWith(path: string, text: string): string {
   const bundle = `${PAGE}${urlOf(path, 0)}.js`
   let placed = false
   for (const ref of scanPage(text)) {
-    if (ref.part == Part.Style || ref.part == Part.Script && isExternal(ref.spec)) continue
+    if (ref.part == Part.Style || ref.part == Part.Asset || ref.part == Part.Script && isExternal(ref.spec)) continue
     out.push(text.slice(done, ref.start))
     if (ref.part == Part.Script) out.push(placed ? "data:text/javascript," : bundle)
     else if (!placed) out += `import "${bundle}"`
@@ -947,7 +966,7 @@ function pageWith(path: string, text: string): string {
 }
 
 /// `path`, if it is a file that is really below the root.
-function find(root: string, path: string): string | null {
+export function find(root: string, path: string): string | null {
   const file = `${root}${path}`
   const real = realOf(file)
   if (real == null || !isBelow(root, real) || isFolder(file)) return null
@@ -955,41 +974,51 @@ function find(root: string, path: string): string | null {
 }
 
 /// A project of the files below `folder`, which has to exist.
-export function openProject(folder: string): Project throws {
+export function openProject(folder: string, own known: Known | null = null): Project throws {
   const root = realOf(folder)
   if (root == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
+  const mode = known == null ? "development" : "production"
   return {
-    root, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
-    watches: new Map(), folders: new Map(), resolver: newResolver(),
+    root, known, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
+    watches: new Map(), folders: new Map(), resolver: newResolver(mode),
   }
 }
 
 /// Reads and parses one file.
-function load(job: Job): Loaded {
+function load(job: Job, known: Known | null): Loaded {
   const info = fileInfo(job.file)
   if (info == null) return {}
   let text = ""
   // Not with `readInto`: that leaves room for more, which a thousand files would keep.
   try { text = try readFile(job.file) } catch { return {} }
-  let loaded = compiled(job.type, job.file, text, job.options)
+  let loaded = compiled(job.type, job.file, text, job.options, known)
   loaded.size = info.size
   loaded.modified = info.modified
   return loaded
 }
 
 /// The text of a file as JavaScript, if it is a script, and what is in it.
-function compiled(type: Type, file: string, own text: string, options: Options): Loaded {
+function compiled(type: Type, file: string, own text: string, options: Options, known: Known | null): Loaded {
   if (type != Type.Script) return { found: true, text }
   const language = languageOf(file)
   if (language != null) {
     const result = compile(text, language, options)
     if (result.error != "") return { found: true, text, script: { error: result.error } }
-    let script = readScript(result.text)
-    script.typed = language != Language.Jsx
-    return { found: true, text: result.text, script }
+    let loaded = scripted(result.text, known)
+    loaded.script.typed = language != Language.Jsx
+    return loaded
   }
-  const script = readScript(text)
-  return { found: true, text, script }
+  return scripted(text, known)
+}
+
+function scripted(own text: string, known: Known | null): Loaded {
+  if (known == null) {
+    const script = readScript(text)
+    return { found: true, text, script }
+  }
+  let script: Script = {}
+  const source = readSource(text, known, mut script)
+  return { found: true, text, script, source }
 }
 
 /// What has to become JavaScript first.
@@ -999,10 +1028,10 @@ function languageOf(file: string): Language | null {
 }
 
 /// A CSS module: its classes are only its own.
-function isScoped(path: string): bool { return path.endsWith(".module.css") }
+export function isScoped(path: string): bool { return path.endsWith(".module.css") }
 
 /// What makes its names different from those of others.
-function suffixOf(path: string): string {
+export function suffixOf(path: string): string {
   let hash: u32 = 2166136261
   for (const byte of path.bytes()) hash = (hash ^ byte as u32) * 16777619
   const digits = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -1031,7 +1060,7 @@ function isBelow(root: string, path: string): bool {
   return path.length > root.length && path.startsWith(root) && path[root.length] == "/" && !path.slice(root.length, path.length).includes("/.")
 }
 
-function isFolder(path: string): bool {
+export function isFolder(path: string): bool {
   try {
     readFolder(path)
     return true

@@ -1,0 +1,196 @@
+//! Writes one module as a part of a chunk: without statements that nobody needs, with other names, and if wanted without
+//! spaces and comments. It goes through the text once, along lists that are in the order of the text. Pure.
+
+import { Role } from "./names"
+import { Source, isRead } from "./source"
+
+/// What stands for each symbol that all of the module can see, for each request, and for each use of `a.b` with an
+/// `import * as a`.
+export struct Words { symbols: Map<i64, string>, requests: string[], members: Map<i64, string> }
+
+/// A place in the text of the module that goes to a place in the printed one.
+export struct Mark { to: u32, from: u32 }
+
+struct Printer {
+  out: string = ""
+  /// A semicolon that is only written if something other than `}` follows.
+  pending: bool = false
+  /// What follows belongs to a template.
+  glued: bool = false
+  torn: bool = false
+  legal: string = ""
+  marks: Mark[] = []
+  marked: bool
+
+  mut put(text: string) {
+    if (text == "") return
+    if (this.pending && text[0] != "}") this.out.push(";")
+    this.pending = false
+    if (this.out.length > 0 && !this.glued && isApart(this.out[this.out.length - 1], text[0])) this.out.push(" ")
+    this.glued = false
+    this.out.push(text)
+  }
+  /// With all spaces as they were. Only where something was replaced, two words can meet.
+  mut keep(text: string) {
+    if (text == "") return
+    if (this.torn && this.out.length > 0 && isApart(this.out[this.out.length - 1], text[0])) this.out.push(" ")
+    this.torn = false
+    this.out.push(text)
+  }
+  mut word(text: string, minify: bool) {
+    if (minify) this.put(text)
+    else this.keep(text)
+  }
+  mut mark(from: i64) { if (this.marked) this.marks.push({ to: this.out.length as u32, from: from as u32 }) }
+}
+
+export struct Printed { text: string, legal: string, marks: Mark[] }
+
+/// `slots` are the names of variables inside of functions, or nothing if they keep theirs.
+export function print(text: string, source: Source, isCommon: bool, alive: bool[], words: Words, slots: string[], minify: bool, marked: bool): Printed {
+  let printer: Printer = { marked }
+  const { uses } = source.names
+  let edit = 0
+  let use = 0
+  let raw = 0
+  let stop = 0
+  for (let i = 0; i < source.parts.length; i++) {
+    const part = source.parts[i]
+    if (!alive[i] || part.gone) continue
+    let at = part.from
+    const end = part.to
+    while (true) {
+      while (edit < source.edits.length && source.edits[edit].start < at) edit++
+      while (use < uses.length && (uses[use].from as i64) < at) use++
+      while (raw < source.raws.length && (source.raws[raw].from as i64) < at) raw++
+      while (stop < source.stops.length && source.stops[stop] < at) stop++
+      let next = end
+      if (edit < source.edits.length && source.edits[edit].start < next) next = source.edits[edit].start
+      if (use < uses.length && (uses[use].from as i64) < next) next = uses[use].from as i64
+      if (minify && raw < source.raws.length && (source.raws[raw].from as i64) < next) next = source.raws[raw].from as i64
+      if (minify && stop < source.stops.length && source.stops[stop] < next) next = source.stops[stop]
+      if (next > at) {
+        if (minify) squeeze(text, at, next, mut printer)
+        else {
+          printer.mark(at)
+          printer.keep(text.slice(at, next))
+        }
+        at = next
+        continue
+      }
+      if (minify && stop < source.stops.length && source.stops[stop] == at) {
+        printer.pending = true
+        stop++
+        continue
+      }
+      if (at >= end) break
+      if (edit < source.edits.length && source.edits[edit].start == at) {
+        const one = source.edits[edit]
+        printer.mark(at)
+        const own = one.request >= 0 ? words.requests[one.request] : one.symbol >= 0 ? words.symbols.get(one.symbol) ?? "" : one.text
+        printer.torn = true
+        printer.word(own, minify)
+        printer.torn = true
+        at = one.end
+        edit++
+        continue
+      }
+      if (minify && raw < source.raws.length && source.raws[raw].from as i64 == at) {
+        const to = source.raws[raw].to as i64
+        const isTemplate = text[to] == "`" || text[to] == "$" && text[to + 1] == "{"
+        if (isTemplate) printer.glued = true
+        printer.put(text.slice(at, to))
+        printer.glued = isTemplate
+        at = to
+        raw++
+        continue
+      }
+      const one = uses[use]
+      at = one.to as i64
+      printer.mark(one.from as i64)
+      const written = text.slice(one.from as i64, at)
+      const symbol = one.symbol as i64
+      let name = written
+      if (symbol < 0) {
+        if (isCommon && written == "global") name = "globalThis"
+        else if (minify && one.role == Role.Plain && written == "undefined" && !isRead(text, at)) name = "void 0"
+      } else if (one.role == Role.Member || one.role == Role.MemberCalled) name = words.members.get(use) ?? written
+      else if (source.names.symbols[symbol].slot < 0) name = words.symbols.get(symbol) ?? written
+      else if (slots.length > 0 && !source.names.sealed) name = slots[source.names.symbols[symbol].slot]
+      use++
+      if (one.role == Role.Short && name != written) {
+        printer.word(written, minify)
+        printer.word(":", minify)
+        printer.word(name, minify)
+      } else if (one.role == Role.Called && name.includes(".")) printer.word(`(0,${name})`, minify)
+      else printer.word(name, minify)
+    }
+    if (!minify && printer.out.length > 0) printer.keep("\n")
+  }
+  if (printer.pending) printer.out.push(";")
+  let { out, legal, marks } = printer
+  return { text: out, legal, marks }
+}
+
+/// Copies code without spaces and comments.
+function squeeze(text: string, from: i64, to: i64, mut printer: Printer) {
+  let at = from
+  while (at < to) {
+    const byte = text[at]
+    if (byte <= " ") { at++; continue }
+    if (byte == ";") {
+      if (printer.pending) printer.out.push(";")
+      printer.pending = true
+      at++
+      continue
+    }
+    if (byte == "/" && at + 1 < to && (text[at + 1] == "/" || text[at + 1] == "*")) {
+      const start = at
+      at = text[at + 1] == "/" ? text.indexOf("\n", at) ?? to : (text.indexOf("*/", at + 2) ?? to - 2) + 2
+      const comment = text.slice(start, at)
+      if (comment.startsWith("/*!") || comment.startsWith("//!") || comment.includes("@license") || comment.includes("@preserve")) {
+        if (!printer.legal.includes(comment)) printer.legal += `${comment}\n`
+      }
+      continue
+    }
+    if (byte > 127) {
+      const wide = wideSpace(text, at)
+      if (wide > 0) { at += wide; continue }
+    }
+    let end = at
+    while (end < to) {
+      const one = text[end]
+      if (one == "\"" || one == "'") {
+        end++
+        while (end < to && text[end] != one) end += text[end] == "\\" ? 2 : 1
+        end++
+        continue
+      }
+      if (one <= " " || one == ";" || one == "/" && end + 1 < to && (text[end + 1] == "/" || text[end + 1] == "*")) break
+      if (one > 127 && wideSpace(text, end) > 0) break
+      end++
+    }
+    if (end > to) end = to
+    printer.mark(at)
+    printer.put(text.slice(at, end))
+    at = end
+  }
+}
+
+/// How long a space is that is no ASCII, or 0.
+function wideSpace(text: string, at: i64): i64 {
+  const byte = text[at]
+  if (byte == 0xc2 && text[at + 1] == 0xa0) return 2
+  if (byte == 0xef && text[at + 1] == 0xbb && text[at + 2] == 0xbf) return 3
+  return byte == 0xe2 && text[at + 1] == 0x80 && (text[at + 2] == 0xa8 || text[at + 2] == 0xa9) ? 3 : 0
+}
+
+/// Whether two bytes next to each other would mean something else than apart.
+function isApart(a: u8, b: u8): bool {
+  if (isWord(a)) return isWord(b) || b == "." && a >= "0" && a <= "9"
+  return a == b && (a == "+" || a == "-" || a == "/")
+}
+
+function isWord(byte: u8): bool {
+  return (byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$" || byte == "\\" || byte > 127
+}

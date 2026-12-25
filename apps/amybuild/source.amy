@@ -1,0 +1,374 @@
+//! All that a production build has to know of one JavaScript module: its names, its statements, which of them do something
+//! when they run, and what has to be written in another way. Pure: many threads do it at once.
+
+import { check } from "../jsparse/check"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { COMPUTED, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING } from "../jsparse/tree"
+import { HEAD, LISTED, NameUse, Names, Places, Role, readNames, readPlaces } from "./names"
+import { Edit, Script, Span, Use, content, describe, problemAt, spanOf } from "./script"
+import { shrink } from "./shrink"
+
+/// A statement of the module itself, with the comments before it. `uses` are places in `names.uses`. A `pure` one does
+/// nothing that anybody could see, and one that is `gone` only linked modules.
+export struct Part { from: i64, to: i64, uses: i64, usesEnd: i64, pure: bool, gone: bool }
+
+/// The symbols that every module has behind its own: the default export, the function around code for Node, what that
+/// gives to an `import`, and an object with all exports.
+export const DEFAULT = 0
+export const WRAPPER = 1
+export const INTEROP = 2
+export const SPACE = 3
+
+export struct Source {
+  names: Names
+  /// The first of the four symbols.
+  own: i64
+  /// In the order of the text. One that starts inside of another does not count.
+  edits: Edit[]
+  /// Where spaces mean something: regular expressions and templates.
+  raws: Span[]
+  /// Where a statement ends without a semicolon.
+  stops: i64[]
+  parts: Part[]
+  /// `this` is somewhere in it.
+  hasThis: bool
+}
+
+/// What is known before the program runs.
+export struct Known {
+  /// `import.meta.env`, with JavaScript as values.
+  env: Map<string, string>
+  minify: bool
+}
+
+export function readSource(text: string, known: Known, mut script: Script): Source | null {
+  let tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  const problem = check(tree, Language.JavaScript)
+  if (problem != null) {
+    script.error = problemAt(text, problem.at, problem.message)
+    if (!text.includes("exports")) return null
+    tree = parse(text.clone(), Language.JavaScript, Goal.Script)
+    if (check(tree, Language.JavaScript) != null) return null
+    script.error = ""
+    script.loose = true
+  }
+  let places = readPlaces(tree)
+  let edits: Edit[] = []
+  let dead: i64[] = []
+  if (text.includes("process.env.NODE_ENV") || text.includes("import.meta")) prune(tree, known, places.meanings, mut edits, mut dead)
+  describe(tree, dead.map(node => spanOf(tree, node)), mut script)
+  script.edits.clear()
+  let names = readNames(tree, mut places, dead, script.common)
+  // It runs through `eval`, away from the names of the chunk.
+  if (script.loose) names.sealed = true
+  const own = names.symbols.length
+  for (const name of ["default", "require", "import", "exports"]) {
+    names.names.push(name.clone())
+    names.symbols.push({ name: names.names.length - 1 })
+  }
+
+  let source: Source = { names, own, edits, raws: [], stops: [], parts: [], hasThis: false }
+  const requests = new Map<i64, i64>()
+  for (let i = 0; i < script.requests.length; i++) requests.set(script.requests[i].start, i)
+  const spaces = script.imports.filter(one => one.whole).map(one => source.names.top.get(one.local.of(text)) ?? -1)
+  let node = tree.root()
+  while (node > 0) {
+    if (dead.length > 0 && dead.includes(node)) {
+      node = tree.nodes[node].first as i64 - 1
+      continue
+    }
+    const meaning = places.meanings[node]
+    const start = tree.start(node)
+    const end = tree.end(node)
+    switch (tree.kind(node)) {
+      case Kind.Regex: case Kind.TemplateElement: if (end > start) source.raws.push(spanOf(tree, node))
+      case Kind.ExpressionStatement: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue: case Kind.Debugger:
+      case Kind.DoWhile: case Kind.Field: case Kind.Accessor:
+        if (text[end - 1] != ";") source.stops.push(end)
+      case Kind.Variables: if (text[end - 1] != ";" && (meaning & HEAD) == 0) source.stops.push(end)
+      case Kind.ExportDefault:
+        const inner = tree.last(node)
+        if (text[end - 1] != ";" && tree.kind(inner) != Kind.Function && tree.kind(inner) != Kind.Class) source.stops.push(end)
+        exportDefault(tree, node, inner, own, mut source.edits)
+      case Kind.ExportNamed: if (tree.has(node, HAS_DECLARATION)) source.edits.push({ start, end: tree.start(tree.last(node)), text: "" })
+      case Kind.ImportCall:
+        const from = tree.firstPart(node)
+        const request = tree.kind(from) == Kind.String ? requests.get(tree.start(from) + 1) : null
+        if (request != null) source.edits.push({ start, end, text: "", request })
+      case Kind.Call:
+        const request = script.common && tree.kind(node - 1) == Kind.String && tree.source(tree.firstPart(node)) == "require" ? requests.get(tree.start(node - 1) + 1) : null
+        if (request != null) source.edits.push({ start, end, text: "", request })
+      case Kind.Member:
+        const value = valueOf(tree, node, known)
+        if (value != null) source.edits.push({ start, end, text: isRead(text, end) ? `(${value})` : value })
+        else if (spaces.length > 0) member(tree, node, spaces, mut source.names.uses)
+      case Kind.This: source.hasThis = true
+      default: {}
+    }
+    if (known.minify) shrink(tree, node, meaning, script.common, mut source.edits)
+    node--
+  }
+  for (let i = 0; i < source.raws.length / 2; i++) source.raws.swap(i, source.raws.length - 1 - i)
+  source.stops.sort((a, b) => a - b)
+  sortEdits(mut source.edits)
+
+  let at = 0
+  let use = 0
+  for (const node of tree.parts(tree.root())) {
+    const end = tree.end(node)
+    const first = use
+    while (use < source.names.uses.length && source.names.uses[use].from as i64 < end) use++
+    const kind = tree.kind(node)
+    const gone = kind == Kind.Import || kind == Kind.ExportAll || kind == Kind.Hashbang || kind == Kind.Empty || kind == Kind.ExportNamed && !tree.has(node, HAS_DECLARATION)
+      || kind == Kind.ExpressionStatement && tree.kind(node - 1) == Kind.String && !script.common
+    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: gone || isPure(tree, node, known), gone })
+    at = end
+  }
+  return source
+}
+
+/// Puts an object with all that a glob has found in its place. A request stands for all that loads the module.
+export function open(mut source: Source, mut script: Script, at: i64, files: string[]) {
+  const { start, end, eager } = script.globs[at]
+  const name = script.globs[at].name.clone()
+  const query = script.globs[at].query.clone()
+  const field = name == "" || name == "*" ? "" : `[${JSON.stringify(name)}]`
+  source.edits.push({ start, end: start, text: "({" })
+  for (const file of files) {
+    script.requests.push({ start, end: start, spec: `${file}${query}`, use: eager ? Use.Whole : Use.Dynamic })
+    source.edits.push({ start, end: start, text: `${JSON.stringify(file)}:${eager ? "" : "()=>"}` })
+    source.edits.push({ start, end: start, text: "", request: script.requests.length - 1 })
+    source.edits.push({ start, end: start, text: eager ? `${field},` : field == "" ? "," : `.then(m=>m${field}),` })
+  }
+  source.edits.push({ start, end, text: "})" })
+  source.edits.sort((a, b) => a.start - b.start)
+}
+
+/// Those at the same place in the order in which they came, but what only adds text first.
+export function sortEdits(mut edits: Edit[]) {
+  edits.sort((a, b) => a.start != b.start ? a.start - b.start : (a.end > a.start ? 1 : 0) - (b.end > b.start ? 1 : 0))
+}
+
+/// Whether something of the value is used right away, as in `a.b` or `a()`.
+export function isRead(text: string, end: i64): bool {
+  let at = end
+  while (at < text.length && text[at] <= " ") at++
+  return at < text.length && (text[at] == "." || text[at] == "[" || text[at] == "(" || text[at] == "*" || text[at] == "?" || text[at] == "`")
+}
+
+/// `export default` becomes a declaration of the symbol for it, or goes if there is a name.
+function exportDefault(tree: Tree, node: i64, inner: i64, own: i64, mut edits: Edit[]) {
+  const start = tree.start(node)
+  const at = tree.start(inner)
+  const kind = tree.kind(inner)
+  if (kind != Kind.Function && kind != Kind.Class) {
+    edits.push({ start, end: start, text: "const " })
+    edits.push({ start, end: start, text: "", symbol: own + DEFAULT })
+    edits.push({ start, end: at, text: "=" })
+    return
+  }
+  edits.push({ start, end: at, text: "" })
+  if (tree.has(inner, HAS_NAME)) return
+  let place = kind == Kind.Class ? at + 5 : (tree.text.indexOf("function", at) ?? at) + 8
+  if (kind == Kind.Function) {
+    let star = place
+    while (tree.text[star] <= " ") star++
+    if (tree.text[star] == "*") place = star + 1
+  }
+  edits.push({ start: place, end: place, text: " " })
+  edits.push({ start: place, end: place, text: "", symbol: own + DEFAULT })
+}
+
+/// `ns.a` means the export `a` of the other module, if nobody else has the name `ns`.
+function member(tree: Tree, node: i64, spaces: i64[], mut uses: NameUse[]) {
+  const object = tree.before(node, tree.last(node))
+  if (tree.kind(object) != Kind.Name || tree.has(node, OPTIONAL)) return
+  const at = tree.start(object) as u32
+  let low = 0
+  let high = uses.length
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (uses[middle].from < at) low = middle + 1
+    else high = middle
+  }
+  if (low == uses.length || uses[low].from != at || uses[low].role != Role.Plain || !spaces.includes(uses[low].symbol as i64)) return
+  uses[low].to = tree.end(node) as u32
+  uses[low].role = Role.Member
+}
+
+// ---- what is known already ----
+
+/// The value of a node as JavaScript, or `null`.
+function valueOf(tree: Tree, node: i64, known: Known): string | null {
+  const kind = tree.kind(node)
+  if (kind == Kind.Paren) return valueOf(tree, node - 1, known)
+  if (kind == Kind.String) return JSON.stringify(content(tree, node))
+  if (kind == Kind.True) return "true"
+  if (kind == Kind.False) return "false"
+  if (kind != Kind.Member) return null
+  const size = tree.end(node) - tree.start(node)
+  const start = tree.text[tree.start(node)]
+  if (size < 15 || size > 200 || start != "p" && start != "i") return null
+  const text = tree.source(node)
+  if (text == "process.env.NODE_ENV") return `"production"`
+  if (text == "import.meta.hot") return "void 0"
+  if (text == "import.meta.env") {
+    let all = ""
+    for (const [name, value] of known.env) all += `${all == "" ? "" : ","}${JSON.stringify(name)}:${value}`
+    return `{${all}}`
+  }
+  if (!text.startsWith("import.meta.env.") && !text.startsWith("import.meta.env?.")) return null
+  const name = text.slice((text.indexOf(".", 14) ?? 0) + 1, text.length)
+  const value = known.env.get(name)
+  return value == null ? "void 0" : value.clone()
+}
+
+/// Whether a condition holds in every run, or `null`.
+function decided(tree: Tree, node: i64, known: Known): bool | null {
+  switch (tree.kind(node)) {
+    case Kind.Paren: return decided(tree, node - 1, known)
+    case Kind.Unary:
+      const inner = tree.text[tree.start(node)] == "!" ? decided(tree, node - 1, known) : null
+      return inner == null ? null : !inner
+    case Kind.Logical:
+      const parts = tree.parts(node)
+      const left = decided(tree, parts[0], known)
+      if (left == null) return null
+      const sign = signOf(tree, parts[0], parts[1])
+      if (sign == "&&") return left ? decided(tree, parts[1], known) : false
+      return sign == "||" ? (left ? true : decided(tree, parts[1], known)) : null
+    case Kind.Binary:
+      const parts = tree.parts(node)
+      const sign = signOf(tree, parts[0], parts[1])
+      if (sign != "===" && sign != "==" && sign != "!==" && sign != "!=") return null
+      const left = valueOf(tree, parts[0], known)
+      const right = left == null ? null : valueOf(tree, parts[1], known)
+      return left == null || right == null ? null : (left == right) == sign.startsWith("=")
+    default:
+      const value = tree.kind(node) == Kind.String ? null : valueOf(tree, node, known)
+      return value == null ? null : value != "false" && value != "void 0" && value != "\"\"" && value != "0" && value != "null"
+  }
+}
+
+function signOf(tree: Tree, left: i64, right: i64): string {
+  const between = tree.text.slice(tree.end(left), tree.start(right))
+  for (const sign of ["===", "!==", "==", "!=", "&&", "||", "??"]) if (between.includes(sign)) return sign.clone()
+  return ""
+}
+
+/// Of an `if`, `? :`, `&&` or `||` whose outcome is known: the part that remains, or 0 if none does. `null` if it is not
+/// known.
+function remains(tree: Tree, node: i64, known: Known): i64 | null {
+  const kind = tree.kind(node)
+  if (kind != Kind.If && kind != Kind.Conditional && kind != Kind.Logical) return null
+  const parts = tree.parts(node)
+  const holds = decided(tree, parts[0], known)
+  if (holds == null) return null
+  if (kind != Kind.Logical) return holds ? parts[1] : parts.length > 2 ? parts[2] : 0
+  const sign = signOf(tree, parts[0], parts[1])
+  if (sign == "??") return null
+  return (sign == "&&") == holds ? parts[1] : parts[0]
+}
+
+/// Takes out what never runs.
+function prune(tree: Tree, known: Known, meanings: u8[], mut edits: Edit[], mut dead: i64[]) {
+  let node = tree.root()
+  while (node > 0) {
+    const chosen = remains(tree, node, known)
+    if (chosen == null) { node--; continue }
+    const start = tree.start(node)
+    const end = tree.end(node)
+    for (const part of tree.parts(node)) if (part != chosen) dead.push(part)
+    if (chosen == 0) edits.push({ start, end, text: (meanings[node] & LISTED) != 0 ? "" : ";" })
+    else {
+      // `(a ? b.c : d)()` must not give `b` to the function.
+      const kind = tree.kind(chosen)
+      const isBare = (kind == Kind.Member || kind == Kind.Index) && node + 1 < tree.nodes.length && tree.kind(node + 1) == Kind.Paren && isRead(tree.text, tree.end(node + 1))
+      edits.push({ start, end: tree.start(chosen), text: isBare ? "0," : "" })
+      edits.push({ start: tree.end(chosen), end, text: "" })
+    }
+    // What is inside of a part that goes needs no look.
+    if (chosen == 0) node = tree.nodes[node].first as i64 - 1
+    else node--
+    while (node > 0 && dead.includes(node)) node = tree.nodes[node].first as i64 - 1
+  }
+}
+
+// ---- what does something ----
+
+/// Objects of the browser that may be looked into without any effect.
+const CALM = ["Object", "Array", "Math", "Symbol", "Number", "String", "JSON", "Reflect", "Promise", "Date", "Function", "Error", "RegExp", "Map", "Set", "Boolean"]
+
+/// Whether a statement or an expression has no effect that anybody could see. As in Rollup, texts and numbers made of
+/// values count as none, and a name that nobody declares does not either.
+function isPure(tree: Tree, node: i64, known: Known): bool {
+  const chosen = remains(tree, node, known)
+  if (chosen != null) return chosen == 0 || isPure(tree, chosen, known)
+  switch (tree.kind(node)) {
+    case Kind.Name: case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.BigInt:
+    case Kind.String: case Kind.Regex: case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: case Kind.Empty:
+    case Kind.TemplateElement: case Kind.Hole: case Kind.ImportMeta: return true
+    case Kind.ExpressionStatement: case Kind.Paren: case Kind.ExportNamed: case Kind.ExportDefault: return isPure(tree, node - 1, known)
+    case Kind.Template: case Kind.Array: case Kind.Object: case Kind.Logical: case Kind.Conditional: case Kind.Sequence: case Kind.ClassBody:
+      return tree.parts(node).every(part => isPure(tree, part, known))
+    case Kind.Property:
+      const value = tree.last(node)
+      const key = tree.before(node, value)
+      return isPure(tree, value, known) && (key == 0 || !tree.has(node, COMPUTED) || isPure(tree, key, known))
+    case Kind.Unary: return !tree.source(node).startsWith("delete") && isPure(tree, node - 1, known)
+    case Kind.Binary:
+      const parts = tree.parts(node)
+      const between = tree.text.slice(tree.end(parts[0]), tree.start(parts[1]))
+      return !between.includes("in") && parts.every(part => isPure(tree, part, known))
+    case Kind.Variables: return (tree.flags(node) & 7) < USING && tree.parts(node).every(part => isPure(tree, part, known))
+    case Kind.Declarator:
+      return tree.kind(tree.firstPart(node)) == Kind.Name && (!tree.has(node, HAS_VALUE) || isPure(tree, node - 1, known))
+    case Kind.Class: case Kind.ClassExpression:
+      const parts = tree.parts(node)
+      const at = tree.has(node, HAS_NAME) ? 1 : 0
+      if (tree.has(node, HAS_PARENT) && !isPure(tree, parts[at], known)) return false
+      return isPure(tree, node - 1, known)
+    case Kind.Method:
+      return !tree.has(node, COMPUTED) || isPure(tree, tree.firstPart(node), known)
+    case Kind.Field: case Kind.Accessor:
+      if (tree.has(node, COMPUTED) && !isPure(tree, tree.firstPart(node), known)) return false
+      return !tree.has(node, STATIC) || !tree.has(node, HAS_VALUE) || isPure(tree, node - 1, known)
+    case Kind.Member:
+      if (valueOf(tree, node, known) != null) return true
+      let object = tree.before(node, tree.last(node))
+      if (tree.kind(object) == Kind.Member && tree.source(tree.last(object)) == "prototype") object = tree.before(object, tree.last(object))
+      return tree.kind(object) == Kind.Name && CALM.includes(tree.source(object))
+    case Kind.Call: case Kind.New:
+      const parts = tree.parts(node)
+      if (!isMarked(tree, tree.start(node)) && !isCalm(tree, node, parts)) return false
+      for (let i = 1; i < parts.length; i++) if (!isPure(tree, parts[i], known)) return false
+      return true
+    default: return false
+  }
+}
+
+/// `/* @__PURE__ */` stands before it.
+function isMarked(tree: Tree, start: i64): bool {
+  const text = tree.text
+  let at = start
+  // Also in front of the parentheses around it.
+  while (at > 0 && (text[at - 1] <= " " || text[at - 1] == "(")) at--
+  if (at < 4 || text[at - 1] != "/" || text[at - 2] != "*") return false
+  let from = at - 3
+  while (from > 1 && (text[from - 1] != "/" || text[from] != "*")) from--
+  const comment = text.slice(from, at)
+  return comment.includes("@__PURE__") || comment.includes("#__PURE__")
+}
+
+/// Calls of the browser that only make something.
+function isCalm(tree: Tree, node: i64, parts: i64[]): bool {
+  const callee = tree.source(parts[0])
+  if (tree.kind(node) == Kind.New) {
+    if (callee != "Map" && callee != "Set" && callee != "WeakMap" && callee != "WeakSet") return false
+    return parts.length == 1 || parts.length == 2 && (tree.kind(parts[1]) == Kind.Null || tree.kind(parts[1]) == Kind.Array)
+  }
+  if (callee == "Symbol" || callee == "Symbol.for" || callee == "__jsx" || callee == "__jsxs") return true
+  if (callee == "Object.create") return parts.length == 2 && tree.kind(parts[1]) == Kind.Null
+  return callee == "Object.freeze" && parts.length == 2 && (tree.kind(parts[1]) == Kind.Object || tree.kind(parts[1]) == Kind.Array)
+}

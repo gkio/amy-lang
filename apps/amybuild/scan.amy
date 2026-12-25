@@ -52,9 +52,10 @@ export function scanStyle(text: string): StyleRef[] {
   return refs
 }
 
-/// What a page loads itself. The place of `Script` and `Style` is the URL, that of `Inline` the script.
-export enum Part { Script, Inline, Style }
-export struct PageRef { start: i64, end: i64, spec: string, part: Part }
+/// What a page loads itself. The place of `Script`, `Style` and `Asset` is the URL, that of `Inline` the script, and the whole
+/// element goes from `from` to `to`.
+export enum Part { Script, Inline, Style, Asset }
+export struct PageRef { start: i64, end: i64, spec: string, part: Part, from: i64, to: i64 }
 
 /// The module scripts and style sheets of a page. The content of other scripts and comments is left alone.
 export function scanPage(text: string): PageRef[] {
@@ -73,6 +74,7 @@ export function scanPage(text: string): PageRef[] {
     let kind = ""
     let rel = ""
     let url: PageRef | null = null
+    const assets: PageRef[] = []
     while (i < text.length && text[i] != ">") {
       if (!isNamePart(text[i])) { i++; continue }
       const nameStart = i
@@ -95,19 +97,23 @@ export function scanPage(text: string): PageRef[] {
       const value = text.slice(start, end)
       if (name == "type") kind = value.clone()
       if (name == "rel") rel = value.clone()
-      if (name == "src" && tag == "script") url = { start, end, spec: value.clone(), part: Part.Script }
-      if (name == "href" && tag == "link") url = { start, end, spec: value.clone(), part: Part.Style }
+      if (name == "src" && tag == "script") url = { start, end, spec: value.clone(), part: Part.Script, from: open, to: 0 }
+      else if (name == "href" && tag == "link") url = { start, end, spec: value.clone(), part: Part.Style, from: open, to: 0 }
+      else if (name == "src" || name == "poster") assets.push({ start, end, spec: value.clone(), part: Part.Asset, from: open, to: 0 })
     }
     at = i + 1
-    if (tag == "link" && rel == "stylesheet") {
-      if (url != null) refs.push(url)
+    for (const asset of assets) refs.push({ start: asset.start, end: asset.end, spec: asset.spec.clone(), part: Part.Asset, from: open, to: at })
+    if (tag == "link" && url != null) {
+      const isStyle = rel == "stylesheet"
+      if (isStyle || rel.includes("icon") || rel == "manifest") refs.push({ start: url.start, end: url.end, spec: url.spec.clone(), part: isStyle ? Part.Style : Part.Asset, from: open, to: at })
       continue
     }
     if (tag != "script" && tag != "style") continue
     const close = text.indexOf(`</${tag}`, at) ?? text.length
     if (tag == "script" && kind == "module") {
-      if (url != null) refs.push(url)
-      else if (at < close) refs.push({ start: at, end: close, spec: "", part: Part.Inline })
+      const to = (text.indexOf(">", close) ?? text.length - 1) + 1
+      if (url != null) refs.push({ start: url.start, end: url.end, spec: url.spec.clone(), part: Part.Script, from: open, to })
+      else if (at < close) refs.push({ start: at, end: close, spec: "", part: Part.Inline, from: open, to })
     }
     at = close
   }
