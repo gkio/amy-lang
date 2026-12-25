@@ -1177,7 +1177,14 @@ impl Pass<'_, '_> {
         }
         if e.is_place() {
             self.place(e)?;
-            return self.close(e, outer);
+            self.close(e, outer)?;
+            // Nobody takes the value, and a borrowed text is only an address and a length.
+            if e.is_place() && self.needs_drop(e.ty) {
+                let (ty, span) = (self.c.types.add(T::Ref(e.ty)), e.span);
+                let place = std::mem::replace(e, node(K::Void, VOID, span));
+                *e = node(K::Borrow(place.into(), false), ty, span);
+            }
+            return Ok(());
         }
         self.value(e)?;
         if self.needs_drop(e.ty) {
