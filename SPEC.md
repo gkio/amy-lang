@@ -870,6 +870,9 @@ for (const word of ["if", "while", "x"]) {
 switch (Light.Red) { case Light.Red: print(1) }   // error: this `switch` has no `case` for Light.Yellow and Light.Green
 ```
 
+Several values share code as `case 1: case 2:`. `case 1 | 2:` would be the one number 3, as in JavaScript, so `|` between
+numbers is refused there. Between constants with names it puts their bits together: `case READ | WRITE:`.
+
 A `case` can also look inside the value, with the same [patterns](#taking-values-apart) as a declaration, and have a condition:
 
 ```ts

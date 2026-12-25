@@ -45,6 +45,7 @@ first message, run again. `...` stands for a name or a type here.
 | `this operator does not apply to ...` | no `<` for `bool`, arrays and structs; no `==` for functions and types of the library such as `Map`: compare parts |
 | `nothing in ... has exactly these fields` | the object fits no member of the `type`: check the names, or add `as Member` |
 | `this switch has no case for ...` | add it, or a `default` |
+| `` `|` puts the bits of these numbers together, so this is one number `` | `case 1 \| 2:` would mean `case 3:`. Write `case 1: case 2:` |
 | `... contains itself, so it would have infinite size` | put `T \| null` or an array in between |
 | `` `...` is an interface, and no type of its own `` | `function show<T extends Named>(x: T)`. For a list of several types, `type Any = Cat \| Dog` |
 
