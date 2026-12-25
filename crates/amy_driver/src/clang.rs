@@ -85,6 +85,12 @@ pub fn link_arguments(libraries: &[String]) -> Vec<String> {
     told.iter().map(|library| format!("-l{library}")).collect()
 }
 
+/// Has the first call of something in these frameworks load them, and not the start of the program. The module names them as
+/// well, but cannot say this: the linker would believe it and forget to load them. Linkers from before 2024 do not know it.
+pub fn late(frameworks: &[String]) -> Vec<String> {
+    frameworks.iter().map(|name| format!("-Wl,-delay_framework,{name}")).collect()
+}
+
 /// Starts `clang`, which then waits for the IR to make `output` from.
 pub fn start(clang: &mut Command, output: &Path, libraries: &[String]) -> Result<Child, String> {
     // The linker takes from a library what it knows by then to be missing, so they come last.

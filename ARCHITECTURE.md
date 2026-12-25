@@ -545,6 +545,15 @@ rest.
 which both the linker and `object.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
 that the program can call are named, so `import` alone makes no program larger or slower to start.
 
+**A framework waits for its first call.** Loading `Security` takes longer than everything else in the start of a small program. So
+`amy build` has the linker put a check in front of each such call (`-delay_framework`, works from macOS 15 on, before that it loads
+at the start). Three things need care. The linker makes these checks only if clang passes the option: in the object file it marks the
+framework and forgets them, and the first call runs into a library that was never prepared. A constant found with `dlsym` is not there
+yet, so if a name is missing, `@amy.dlsym` loads the frameworks and asks again. And classes of Objective-C are found by name in too
+many ways, so programs that use it, which are all those with windows, or C code of someone else load everything at the start as before.
+`amy run`, `amy test` and `amy profile run` still do as well. If linking fails, `amy build` tries again without: linkers before Xcode 16 do not
+know the option.
+
 **The device never waits for the program.** Sounds reach the mixer through a ring with one writer and one reader, without a
 lock. The thread of the device takes no memory, frees none and prints nothing. The samples of a sound stay until the
 device is closed, so there is nothing to agree on about when they can go.

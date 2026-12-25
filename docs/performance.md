@@ -290,6 +290,21 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### A framework is loaded by its first call ([#103](https://github.com/gkio/amy-lang/issues/103))
+
+- **Why:** a program that names a framework of macOS loaded it at each start, with some 280 libraries that it needs, also if it never called it. For AmyBrew that was half of the start.
+- **Decision:** `amy build` passes `-delay_framework` to clang, so the linker puts a check in front of each call. `dlsym` finds constants as before: if a name is missing, the frameworks are loaded and it is asked again.
+  Programs that use Objective-C, such as all with windows, or a library of someone else load everything at the start, since they look for classes by name.
+- **Not taken:** `-lazy_framework` saves another half a millisecond, but only in programs built for macOS 27, and AmyBrew is built for 15. The option in the module, next to `-framework`: the linker takes it, but makes no checks, and the first call crashes.
+- **Cost:** a program that does call them starts slower, since loading them later is more work: 14.4 → 17.0 M cycles, 6.9 → 7.2 ms. If linking fails, it is done twice. `amy run` and `amy profile run` load them at the start as before.
+- **Numbers:** least of 40 starts in turns on a busy M1 Max with macOS 27, cycles least of 7:
+
+| | Time | Cycles | Memory |
+| --- | --- | --- | --- |
+| `amybrew --version` | 5.4 → 3.0 ms | 12.7 → 8.6 M | 5.2 → 2.2 MB |
+| `amybrew list`, 60 packages | 5.7 → 3.4 ms | 12.8 → 9.0 M | 5.7 → 2.7 MB |
+| `amybrew info jq` | 7.2 → 4.4 ms | 16.0 → 10.9 M | 7.0 → 4.0 MB |
+
 ### Other work of the same days
 
 | Change | Commit | Result |

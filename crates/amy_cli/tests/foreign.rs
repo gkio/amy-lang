@@ -165,6 +165,27 @@ fn links_only_what_is_used() {
     assert_eq!(said(&place.amy(&["run", "program.amy"])), "done\n");
 }
 
+/// The start of a program does not load its frameworks. The first call does, and so does whoever looks for something by its name.
+#[test]
+#[cfg(target_os = "macos")]
+fn frameworks_wait_for_the_first_call() {
+    let place = Place::new("foreign-late");
+    let declared = "extern framework \"CoreFoundation\"
+        extern function CFStringGetTypeID(): u64
+        extern function CFGetTypeID(object: Ptr<u8>): u64
+        extern function CFStringCreateWithCString(allocator: Ptr<u8>, text: Ptr<u8>, encoding: u32): Ptr<u8>
+        extern function dlsym(library: i64, name: Ptr<u8>): Ptr<Ptr<u8>>
+        extern function _dyld_image_count(): u32
+        const name = \"kCFPreferencesAnyUser\\0\".bytes()
+        unsafe { const before = _dyld_image_count()\n";
+    // Without having been loaded, the framework would have no memory for a text.
+    for wants in ["CFStringCreateWithCString(null, __address(name[0]), 0x08000100)", "dlsym(-2, __address(name[0]))[0]"] {
+        place.write("program.amy", &format!("{declared}const text = {wants}\nprint(CFGetTypeID(text) == CFStringGetTypeID())\nprint(_dyld_image_count() > before) }}\n"));
+        said(&place.amy(&["build", "program.amy"]));
+        assert_eq!(said(&Command::new(place.0.join("program")).output().unwrap()), "true\ntrue\n", "{wants}");
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn links_only_what_is_used() {

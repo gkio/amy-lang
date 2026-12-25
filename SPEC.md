@@ -1623,6 +1623,9 @@ Whoever imports `checksum` does not have to know. `extern framework "AudioToolbo
 macOS. Only the name counts, without `lib`, a path or options. A library is part of the program only if the program can
 call something in it. The linker looks for it where it always does, and in the folders of `LIBRARY_PATH`.
 
+A program that `amy build` makes loads a framework of macOS at the first call of something in it, or when `dlsym` does not find a
+name without it. With Objective-C (`objc_msgSend` and the like) or an `extern library`, it loads all of them when it starts.
+
 ## Standard library
 
 Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
