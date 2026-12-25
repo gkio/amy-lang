@@ -104,6 +104,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 550 sheets on one thread, with reading them: 14 ms, grass (Rust) 60, native Dart Sass 262. Without reading 3.2 ms, so that is where any further gain would be.
 - **No gain in time:** exact room for the list of nodes. It saved 5 % of the allocated bytes.
 
+### Sass CLI indexes discovered import paths
+
+- **Why:** Looking up an import scanned the list of every source file seen so far.
+- **Decision:** Keep the ordered file list and index exact paths by file ID. Resolution and evaluation order are unchanged.
+- **Measured:** For a full 4,000-import CLI run, Linux x86-64 took 38.8 to 20.2 ms and Apple Silicon took 198 to 169 ms. Ten alternating samples after two warm-ups. Small controls were noisy; CSS and error output were identical.
+
 ### Equal parts of a key do not cancel each other out ([#81](https://github.com/gkio/amy-lang/pull/81))
 
 - **Why:** the hash of a key `[i, i]` was `mix(hash ^ next, ...)`, a product with 0 for equal parts. All such keys had one place in the map. Who can choose the keys of a server could use

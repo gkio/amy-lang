@@ -77,6 +77,15 @@ def is_changed(old, new):
     return abs(new - old) >= max(old * THRESHOLD, LEAST)
 
 
+def summary(counts):
+    """What to say of all programs, from the instructions and the cost of each, both before and now. Only the cost says what is more
+    and what is less: other instructions at the same cost are neither."""
+    more, less = (sum(is_changed(*cost) and (cost[1] > cost[0]) == is_more for _, cost in counts) for is_more in (True, False))
+    other = sum(is_changed(*instructions) and not is_changed(*cost) for instructions, cost in counts)
+    text = f"{more} of {len(counts)} programs cost more than before, and {less} less." if more or less else f"All {len(counts)} programs cost as much as before."
+    return text + (f" With other instructions, but at the same cost: {other}." if other else "")
+
+
 def count(amy, who, number, source, arguments):
     """How many instructions a program runs that `amy` builds, what it prints, and the estimated cycles of each function, if they are
     known. `None` if it cannot build it."""
@@ -110,19 +119,18 @@ def main():
             continue
         if old[1] != new[1]:
             sys.exit(f"{title}: the programs print different things")
-        cycles = [sum(one[2].values()) for one in (old, new)]
-        name, by = most_changed(old[2], new[2])
-        is_other = is_changed(old[0], new[0]) or is_changed(*cycles)
-        where = f"`{name}` {by / 1e6:+,.1f} M" if name and is_other else ""
+        instructions, cycles = [old[0], new[0]], [sum(one[2].values()) for one in (old, new)]
         # A Mac does not say the cycles.
-        change = cycles[1] / cycles[0] - 1 if cycles[0] else new[0] / old[0] - 1
-        rows.append((title, old[0], new[0], cycles, change, is_other, where))
-    rows.sort(key=lambda row: -row[4])
-    changed = [row for row in rows if row[5]]
-    more = [row for row in changed if row[4] > 0]
-    verdict = f"{len(more)} of {len(rows)} programs cost more than before, and {len(changed) - len(more)} less." if changed else f"All {len(rows)} programs cost as much as before."
+        cost = cycles if cycles[0] else instructions
+        name, by = most_changed(old[2], new[2])
+        where = f"`{name}` {by / 1e6:+,.1f} M" if name and (is_changed(*instructions) or is_changed(*cost)) else ""
+        rows.append((title, instructions, cycles, cost, where))
+    change = lambda cost: cost[1] / cost[0] - 1
+    rows.sort(key=lambda row: -change(row[3]))
+    more = [row for row in rows if is_changed(*row[3]) and row[3][1] > row[3][0]]
+    verdict = summary([(instructions, cost) for _, instructions, _, cost, _ in rows])
     percent = lambda old, new: "" if not old else f"{new / old - 1:+.2%}" if is_changed(old, new) else "same"
-    table = "\n".join(f"| {title} | {old / 1e6:,.1f} M | {new / 1e6:,.1f} M | {percent(old, new)} | {percent(*cycles)} | {where} |" for title, old, new, cycles, *_, where in rows)
+    table = "\n".join(f"| {title} | {old / 1e6:,.1f} M | {new / 1e6:,.1f} M | {percent(old, new)} | {percent(*cycles)} | {where} |" for title, (old, new), cycles, _, where in rows)
     text = f"""{HEADING}
 
 {verdict} Before is <code>{before}</code>. The cycles are estimated from the instructions and from data that a cache of 32 KB and one of 8 MB
@@ -137,7 +145,7 @@ would not have. More is not always slower, but worth a look.
         page = compare.root / "benchmarks/COMPARE.md"
         page.write_text(page.read_text().split(HEADING)[0].rstrip("\n") + "\n\n" + text)
     if more and "GITHUB_ACTIONS" in os.environ:
-        print(f"::warning title=Programs that cost more than before::{', '.join(f'{row[0]} {row[4]:+.2%} {row[6]}' for row in more)}")
+        print(f"::warning title=Programs that cost more than before::{', '.join(f'{title} {change(cost):+.2%} {where}' for title, *_, cost, where in more)}")
 
 
 if __name__ == "__main__":

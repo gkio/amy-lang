@@ -1290,7 +1290,13 @@ impl Pass<'_, '_> {
         let path = Path::of(place, self.c);
         let refills = path.as_ref().is_some_and(|path| self.flow.parts.iter().any(|(gone, _)| gone == path));
         if !matches!(place.k, K::Local(l) if self.locals[l].ty == place.ty) {
-            if refills { self.steps(place)? } else { self.place(place)? }
+            if refills {
+                self.steps(place)?;
+                // What it is in may have changed since it was taken out.
+                self.confirm(place);
+            } else {
+                self.place(place)?;
+            }
             self.hold(place);
         }
         self.value(value)?;

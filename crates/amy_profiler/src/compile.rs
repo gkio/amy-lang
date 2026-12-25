@@ -49,6 +49,8 @@ pub fn build(program: &str) -> Result<Recording, Failure> {
         let _ = std::fs::remove_dir(&folder);
         Failure::new(Kind::Build, report)
     })?;
+    // Reading what clang says about itself and the finished program takes more than compiling a small one.
+    let peak = system::own_peak();
     effort.functions = phases.get("generate a function").map_or(0, |phase| phase.count as usize);
 
     let [object, trace, executable] = ["made.o", "trace.json", "made"].map(|name| folder.join(name));
@@ -99,7 +101,7 @@ pub fn build(program: &str) -> Result<Recording, Failure> {
         "elapsed_ms": ms(elapsed), "other_ms": ((elapsed as f64 / 1e6 - known).max(0.0) * 1e3).round() / 1e3,
         "files": effort.files, "source_bytes": effort.source_bytes, "library_bytes": effort.library_bytes, "functions": effort.functions,
         "checked_functions": phases.get("check a function").map_or(0, |phase| phase.count), "ir_bytes": effort.ir_bytes, "object_bytes": object_bytes, "executable_bytes": executable_bytes, "code_bytes": code.values().sum::<u64>(),
-        "peak_resident_bytes": whole(system::own_peak()), "clang_peak_resident_bytes": whole(clang.resident),
+        "peak_resident_bytes": whole(peak), "clang_peak_resident_bytes": whole(clang.resident),
     });
     // For whoever asks for the code of a function.
     let _ = std::fs::write(object.with_extension("ll"), &generated.ir);

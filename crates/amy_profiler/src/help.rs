@@ -148,7 +148,7 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("ir_bytes", "bytes", EXACT, "Size of the LLVM IR."),
     ("object_bytes", "bytes", EXACT, "Size of the object file."),
     ("executable_bytes", "bytes", EXACT, "Size of the executable."),
-    ("clang_peak_resident_bytes", "bytes", EXACT, "Most physical memory of clang."),
+    ("clang_peak_resident_bytes", "bytes", EXACT, "Most physical memory of the clang that compiles. That of Amy, `peak_resident_bytes`, is taken before it starts, and neither has the other in it."),
     ("held_bytes", "bytes", EXACT, "By how much the compiler's live memory grew during a phase, with the phases inside. Not a peak."),
     ("bytes", "bytes", EXACT, "Size of what the row is about."),
     ("value", "", DERIVED, "The number of a finding, in the unit of the metric named by `metric`."),
@@ -662,7 +662,7 @@ fn everything(amy: &str) -> Value {
         "this_system": {
             "system": system,
             "processor": std::env::consts::ARCH,
-            "time": if system == "macos" { "a thread in the program looks every 0.5 to 1.5 ms" } else { "a thread in the program asks the others with a signal every 0.5 to 1.5 ms" },
+            "time": if system == "macos" { "a thread in the program looks every 0.5 to 1.5 ms" } else { "each thread is asked where it is with a signal, by a timer after every 2 ms of its own processor time, however busy the computer is, and by a thread in the program every 0.5 to 1.5 ms" },
             "instructions_and_cycles": super::system::counts(),
             "queued_ms": system == "macos" || std::path::Path::new("/proc/self/schedstat").exists(),
             "names_of_system_functions": system == "macos",

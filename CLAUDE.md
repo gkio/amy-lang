@@ -118,6 +118,9 @@ system counts and never announces, such as the load or traffic. Try each event f
 
 Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
 
+**Do not overdo tests and checks.** Once you have checked that it works and is better, move on. There is no need to test every
+possible variation.
+
 - Prefer small, meaningful tests over exhaustive coverage.
 - Do not add redundant, trivial, or speculative tests.
 - Run relevant tests once after the change and the full suite once before finishing.
