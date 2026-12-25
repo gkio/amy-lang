@@ -268,9 +268,9 @@ fn count(address: u64, is_like: impl Fn(u8) -> bool) -> u64 {
     bytes(address, 16).iter().take_while(|byte| is_like(**byte)).count() as u64
 }
 
-/// One bit for each of 64 bytes.
-fn mask(address: u64, is_like: impl Fn(u8) -> bool) -> u64 {
-    bytes(address, 64).iter().enumerate().fold(0, |mask, (at, byte)| mask | u64::from(is_like(*byte)) << at)
+/// One bit for each of `count` bytes.
+fn mask(address: u64, count: usize, is_like: impl Fn(u8) -> bool) -> u64 {
+    bytes(address, count).iter().enumerate().fold(0, |mask, (at, byte)| mask | u64::from(is_like(*byte)) << at)
 }
 
 /// The smaller of two numbers. As in JavaScript, -0 is smaller than 0, and if one is no number, neither is the result.
@@ -324,6 +324,7 @@ helpers! {
     "amy_leadingZeros": |n| n.leading_zeros().into();
     "amy_trailingZeros": |n| n.trailing_zeros().into();
     "amy_plainText": |text| count(text, is_plain);
+    "amy_escapes": |text| mask(text, 16, |byte| !is_plain(byte));
     "amy_foresee": |n| n;
     "amy_hide": |n| n;
     "amy_keep": |value| value;
@@ -333,10 +334,10 @@ helpers! {
         let both = bytes(one, 64).iter().zip(bytes(two, 64)).map(|(x, y)| *x == a as u8 && *y == b as u8);
         both.enumerate().fold(0, |mask, (at, same)| mask | u64::from(same) << at)
     };
-    "amy_same": |text, byte| mask(text, |found| u64::from(found) == byte);
-    "amy_marks": |text, bits, a, b, c, d| mask(text, |byte| [a, b, c, d].contains(&(u64::from(byte) | bits)));
-    "amy_words": |text| mask(text, |byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$');
-    "amy_between": |text, first, last| mask(text, |byte| byte.wrapping_sub(first as u8) <= (last as u8).wrapping_sub(first as u8));
+    "amy_same": |text, byte| mask(text, 64, |found| u64::from(found) == byte);
+    "amy_marks": |text, bits, a, b, c, d| mask(text, 64, |byte| [a, b, c, d].contains(&(u64::from(byte) | bits)));
+    "amy_words": |text| mask(text, 64, |byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$');
+    "amy_between": |text, first, last| mask(text, 64, |byte| byte.wrapping_sub(first as u8) <= (last as u8).wrapping_sub(first as u8));
     "amy_digits": |number| {
         let digits = [number, number + 8].map(|half| format!("{:08}", unsafe { *(half as *const u64) }));
         let bytes: Vec<u8> = digits.concat().bytes().map(|digit| digit - b'0').collect();

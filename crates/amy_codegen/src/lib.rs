@@ -263,10 +263,15 @@ define internal i16 @amy.special(<16 x i8> %bytes) alwaysinline nounwind {
   %mask = bitcast <16 x i1> %special to i16
   ret i16 %mask
 }
-define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
+; Which of 16 bytes cannot be in a text of JSON as they are.
+define internal i64 @amy_escapes(ptr %text) alwaysinline nounwind {
   %bytes = load <16 x i8>, ptr %text, align 1
   %mask = call i16 @amy.special(<16 x i8> %bytes)
   %wide = zext i16 %mask to i64
+  ret i64 %wide
+}
+define internal i64 @amy_plainText(ptr %text) alwaysinline nounwind {
+  %wide = call i64 @amy_escapes(ptr %text)
   %bounded = or i64 %wide, 65536
   %count = call i64 @llvm.cttz.i64(i64 %bounded, i1 true)
   ret i64 %count
