@@ -1,0 +1,69 @@
+name: AmyBrew
+# Builds what a release has, and uses it in a new Homebrew in /opt/homebrew, which no other test can do: here the computer is
+# thrown away afterwards.
+on:
+  push:
+    branches: [main]
+    paths: [apps/amybrew/**, .github/workflows/amybrew.yml]
+  pull_request:
+    paths: [apps/amybrew/**, .github/workflows/amybrew.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - run: target/release/amy test apps/amybrew
+      - run: |
+          MACOSX_DEPLOYMENT_TARGET=15.0 target/release/amy build apps/amybrew/main.amy -o amybrew
+          vtool -show-build amybrew | grep "minos 15.0"
+          tar -czf amybrew-macos-arm64.tar.gz amybrew
+          shasum -a 256 amybrew-macos-arm64.tar.gz | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: amybrew
+          path: amybrew-macos-arm64.tar.gz
+  homebrew:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      LAB_PREFIX: /opt/homebrew
+      LAB: /private/tmp/lab
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          name: amybrew
+      - run: tar -xzf amybrew-macos-arm64.tar.gz
+      - name: A new Homebrew in /opt/homebrew
+        run: |
+          sudo mv /opt/homebrew /opt/homebrew-before
+          sudo install -d -o "$USER" -g admin /opt/homebrew
+          apps/amybrew/lab.sh "$LAB" /opt/homebrew
+          "$LAB/brew-lab" --version
+      - name: Are all files the same as after brew?
+        run: ALONE=1 python3 apps/amybrew/transactions.py "$LAB" amybrew
+      - name: Does it say what brew says?
+        if: ${{ !cancelled() }}
+        run: |
+          "$LAB/brew-lab" install jq
+          VERBOSE=1 python3 apps/amybrew/parity.py "$LAB" amybrew
+          "$LAB/brew-lab" uninstall jq
+      - name: What is seen in a terminal
+        if: ${{ !cancelled() }}
+        run: python3 apps/amybrew/screens.py "$LAB" amybrew --save screens.json --size 72x40 --color --keys y "search sqlite" "install neovim" "uninstall neovim"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: screens-${{ matrix.os }}
+          path: screens.json

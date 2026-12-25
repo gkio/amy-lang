@@ -7,9 +7,8 @@ parity.py LAB AMYBREW [words of one command]
 import concurrent.futures, datetime, glob, hashlib, json, os, subprocess, sys
 
 lab, amybrew = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-prefix = f"{lab}/prefix"
-if lab.startswith(("/opt/homebrew", "/usr/local")):
-    sys.exit("this is a real Homebrew")
+PREFIX = prefix = os.environ.get("LAB_PREFIX", f"{lab}/prefix")
+assert PREFIX.startswith(("/private/tmp/", "/private/var/")) or os.environ.get("GITHUB_ACTIONS") == "true", "this is no disposable Homebrew"
 ENVIRONMENT = {
     "HOME": f"{lab}/home", "USER": os.environ["USER"], "PATH": f"{prefix}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "xterm-256color",
     "LANG": "en_US.UTF-8", "HOMEBREW_CACHE": f"{lab}/cache", "HOMEBREW_LOGS": f"{lab}/logs", "HOMEBREW_TEMP": f"{lab}/tmp",

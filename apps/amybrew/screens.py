@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Runs commands of AmyBrew in a terminal and shows what somebody sees there, also in between.
 
-    screens.py LAB AMYBREW [--size 80x40] [--color] [--frames] [--keys y] "install jq" "search sqlite" ...
+    screens.py LAB AMYBREW [--save FILE] [--size 80x40] [--color] [--frames] [--keys y] "install jq" "search sqlite" ...
 
 It works in LAB itself, which has to be a disposable Homebrew as for transactions.py. Fails if something wraps or cannot be painted over."""
-import argparse, fcntl, os, pty, re, select, struct, subprocess, sys, termios, time
+import argparse, fcntl, json, os, pty, re, select, struct, subprocess, sys, termios, time
 
+# Only on a computer that is thrown away.
+PREFIX = os.environ.get("LAB_PREFIX") if os.environ.get("GITHUB_ACTIONS") == "true" else None
 SIGNS = re.compile(r"\x1b\[(\??)([\d;]*)([A-Za-z])")
 
 
@@ -14,7 +16,7 @@ class Screen:
 
     def __init__(self, width, height):
         self.width, self.height, self.lines, self.x, self.y = width, height, [[]], 0, 0
-        self.frames, self.wrong, self.style = [], [], ""
+        self.frames, self.times, self.wrong, self.style = [], [], [], ""
 
     def feed(self, text):
         at = 0
@@ -56,6 +58,7 @@ class Screen:
             del self.lines[self.y][self.x:], self.lines[self.y + 1:]
         elif what == "l" and private and number == "2026":
             self.frames.append(self.text())
+            self.times.append(time.time())
         elif not (what == "h" and private and number == "2026"):
             self.wrong.append(f"unknown sign {private}{number}{what}")
 
@@ -67,7 +70,7 @@ def look(lab, program, words, size, keys="", color=False, term="xterm-256color")
     """The screen at the end, and the status."""
     controller, terminal = pty.openpty()
     fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
-    more = f"TERM={term} AMYBREW_PREFIX={lab}/prefix AMYBREW_EXPLAIN=1 " + ("COLORTERM=truecolor" if color else "HOMEBREW_NO_COLOR=1")
+    more = f"TERM={term} AMYBREW_PREFIX={PREFIX or lab + "/prefix"} AMYBREW_EXPLAIN=1 " + ("COLORTERM=truecolor" if color else "HOMEBREW_NO_COLOR=1")
     child = subprocess.Popen([f"{lab}/brew-lab", *words], stdin=terminal, stdout=terminal, stderr=subprocess.PIPE, env=dict(os.environ, LAB_BIN=program, LAB_ENV=more))
     screen, rest, until = Screen(*size), b"", time.time() + 60
     # The terminal stays open here until all is read: macOS throws away what is left when the last program closes it.
@@ -94,13 +97,16 @@ def look(lab, program, words, size, keys="", color=False, term="xterm-256color")
 if __name__ == "__main__":
     options = argparse.ArgumentParser()
     options.add_argument("lab"), options.add_argument("amybrew"), options.add_argument("commands", nargs="+")
-    options.add_argument("--size", default="80x40"), options.add_argument("--keys", default="")
+    options.add_argument("--size", default="80x40"), options.add_argument("--keys", default=""), options.add_argument("--save")
     options.add_argument("--color", action="store_true"), options.add_argument("--frames", action="store_true"), options.add_argument("--term", default="xterm-256color")
     given = options.parse_args()
-    lab, bad = os.path.realpath(given.lab), 0
+    lab, bad, saved = os.path.realpath(given.lab), 0, []
     assert lab.startswith(("/private/tmp/", "/private/var/")), "this is no disposable Homebrew"
     for command in given.commands:
+        began = time.time()
         screen, status, errors = look(lab, os.path.realpath(given.amybrew), command.split(), tuple(map(int, given.size.split("x"))), given.keys, given.color, given.term)
+        frames = [[round(at - began, 3), frame] for at, frame in zip(screen.times, screen.frames)]
+        saved.append({"command": command, "frames": frames + [[round(time.time() - began, 3), screen.text()]]})
         if given.frames:
             few = screen.frames[:: max(1, len(screen.frames) // 4)]
             print("\n".join(f"$ amybrew {command}   (picture {i + 1} of {len(few)}, from {len(screen.frames)})\n{frame}\n" for i, frame in enumerate(few)))
@@ -108,4 +114,6 @@ if __name__ == "__main__":
         for wrong in sorted(set(screen.wrong)):
             print(f"WRONG: {wrong}")
         bad += bool(screen.wrong)
+    if given.save:
+        json.dump(saved, open(given.save, "w"), ensure_ascii=False)
     sys.exit(bad > 0)

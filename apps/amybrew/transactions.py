@@ -4,17 +4,18 @@ say and every file that they leave.
 
     transactions.py LAB AMYBREW [start of a name ...]
 
-It works in copies of LAB, LAB-1 to LAB-3, at the same time. LAB has `prefix`, `cache`, and `brew-lab`, which runs its first argument's program with an environment of its own. Never a real
-Homebrew: everything that is installed there is replaced."""
+It works in copies of LAB, LAB-1 to LAB-3, at the same time. `lab.sh` makes LAB. Never a real Homebrew: everything that is installed
+there is replaced. On a computer that is thrown away, `ALONE=1 LAB_PREFIX=/opt/homebrew` takes that one."""
 import difflib, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
 
 AT_ONCE = 3
 LAB, AMYBREW, WANTED = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3:]
-PREFIX, CACHE = f"{LAB}/prefix", f"{LAB}/cache"
+PREFIX, CACHE = os.environ.get("LAB_PREFIX", f"{LAB}/prefix"), f"{LAB}/cache"
 FOLDERS = ["Cellar", "Caskroom", "Frameworks", "bin", "etc", "include", "lib", "opt", "sbin", "share", "var"]
 # Where casks put things outside of the prefix. `brew-lab` has to say so with HOMEBREW_CASK_OPTS.
 OUTSIDE = [f"{LAB}/apps", f"{LAB}/home/Library/Fonts"]
-assert LAB.startswith(("/private/tmp/", "/private/var/")), "this is no disposable Homebrew"
+assert LAB.startswith(("/private/tmp/", "/private/var/"))
+assert PREFIX.startswith(("/private/tmp/", "/private/var/")) or os.environ.get("GITHUB_ACTIONS") == "true", "this is no disposable Homebrew"
 
 # name: what brew does before, and then what both do
 CASES = {
@@ -36,6 +37,14 @@ CASES = {
     "cask, uninstall fonts": (["install --cask font-fira-code"], ["uninstall font-fira-code"]),
     "cask, installed here and removed by brew": ([], ["install --cask hex-fiend", "BREW uninstall --cask hex-fiend"]),
 }
+if PREFIX == "/opt/homebrew":
+    # Eleven packages, and some of them only work there.
+    CASES |= {
+        "many, install": ([], ["install neovim"]),
+        "many, uninstall": (["install neovim"], ["uninstall neovim"]),
+        "many, installed here and removed by brew": ([], ["install neovim", "BREW uninstall neovim"]),
+        "many, checked by brew": ([], ["install neovim", "BREW linkage --test neovim", "BREW missing", "BREW list --versions"]),
+    }
 
 
 WANTED = [name for name in CASES if not WANTED or name in WANTED or "ALONE" not in os.environ and any(name.startswith(part) for part in WANTED)]
@@ -58,7 +67,7 @@ def run(program, command):
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX} AMYBREW_EXPLAIN=1")
-    done = subprocess.run([f"{LAB}/brew-lab", *command.split()], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+    done = subprocess.run([f"{LAB}/brew-lab", *command.split()], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -198,7 +207,7 @@ for name in WANTED:
         state.restore()
         state.drop()
     wrong = []
-    alone = all("done without brew" in errors for _, _, errors in ours)
+    alone = all("done without brew" in errors for command, (_, _, errors) in zip(commands, ours) if not command.startswith("BREW "))
     for command, a, b in zip(commands, theirs, ours):
         ours_told = re.sub(r"amybrew: [^\n]*\n", "", told(b[2]))
         for what, x, y in (("status", a[0], b[0]), ("output", told(a[1]), told(b[1])), ("errors", told(a[2]), ours_told)):

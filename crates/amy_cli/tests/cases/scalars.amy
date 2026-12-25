@@ -85,3 +85,7 @@ show(true || crash() ? 3 : 4);
 const five: i32 = 5;
 show((-five as u8) as i64);
 //= 251
+
+// After `as i64`, `<` compares. No number has type arguments.
+show(five as i64 < 6 ? 1 : 2);
+//= 1
