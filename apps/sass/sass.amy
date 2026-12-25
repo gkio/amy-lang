@@ -1,0 +1,43 @@
+//! `sass input.scss`: prints the CSS.
+import { exists, readFile, writeOutput } from "fs"
+import { args, quit } from "process"
+import { SassFile, compile } from "./compile"
+import { namesOf } from "./names"
+import { parse } from "./parse"
+
+const words = args()
+if (words.length != 1) {
+  printError("usage: sass <file.scss>")
+  quit(2)
+}
+const paths = [words[0].clone()]
+const files: SassFile[] = []
+for (let i = 0; i < paths.length; i++) {
+  let text = ""
+  try { text = readFile(paths[i]) } catch (e) {
+    printError(e)
+    quit(1)
+  }
+  const sheet = parse(text)
+  const targets: i64[] = []
+  const folder = paths[i].slice(0, paths[i].length - (paths[i].split("/").pop() ?? "").length).clone()
+  for (const need of sheet.needs) {
+    let target = -1
+    for (const name of namesOf(need.spec)) {
+      const path = `${folder}${name}`
+      if (!exists(path)) continue
+      target = paths.indexOf(path) ?? paths.length
+      if (target == paths.length) paths.push(path)
+      break
+    }
+    targets.push(target)
+  }
+  files.push({ sheet, targets })
+}
+const { css, problem, file, at } = compile(files, 0)
+if (problem != "") {
+  const before = files[file].sheet.text.slice(0, at)
+  printError(`${paths[file]}:${before.split("\n").length}: ${problem}`)
+  quit(1)
+}
+try writeOutput(css)

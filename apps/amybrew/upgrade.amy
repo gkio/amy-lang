@@ -4,7 +4,7 @@ import { Packages } from "./packages"
 import { Json, Type, pretty } from "./json"
 import { Answer, arrow, refusal } from "./answer"
 import { formulaOf, closureOf, nameOfFormula } from "./formula"
-import { Wishes, add, choose, isOutdated, schemeOf, thereOf, wasAsked } from "./plan"
+import { Wishes, add, choose, canBeNewer, isOutdated, schemeOf, thereOf, wasAsked } from "./plan"
 import { minimumsOf } from "./bottle"
 import { copyOfDownload, fetch } from "./fetch"
 import { Order } from "./order"
@@ -17,7 +17,7 @@ import { Old, isPinned, outdatedCasks } from "./aging"
 import { How, noteRenewed, renewCasks } from "./cask"
 import { propertiesOf } from "./mac"
 import { isDisabled } from "./state"
-import { targetsOf } from "./relations"
+import { fullName, targetsOf } from "./relations"
 import { Target } from "./needs"
 import { Look, Row } from "./look"
 import { isLink, nameOf, today } from "./unix"
@@ -54,7 +54,7 @@ export function countOld(settings: Settings, packages: Packages): i64 throws {
 function oldOf(settings: Settings, packages: Packages, name: string): Old | null throws {
   const formula = try formulaOf(packages, name)
   const there = thereOf(settings, name)
-  if (!isOutdated(settings, name, there, formula.version, formula.entry.numberAt("version_scheme"))) return null
+  if (!canBeNewer(settings, packages, there, formula)) return null
   const versions = there.versions.map(version => version)
   versions.sort((a, b) => comparePackages(a, b))
   return { name: name.clone(), versions, newest: formula.version.clone(), pinned: there.pinned }
@@ -93,9 +93,17 @@ export function upgrade(settings: Settings, packages: Packages, names: string[],
   // What others need goes first. It is there for itself, and not only for them.
   const seen: string[] = []
   for (const name of wanted) try inOrder(settings, packages, name, wanted, seen)
-  for (const name of seen) try add(settings, packages, wishes, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
+  for (const name of seen) {
+    const count = order.jobs.length
+    try { add(settings, packages, wishes, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs) } catch (e) {
+      // If it is about everything, one that cannot be installed here does not keep the others from it.
+      if (names.length > 0 || e.code == "DOWNLOAD") throw e
+      while (order.jobs.length > count) order.jobs.pop()
+      first.errors += `Warning: ${name} is left as it is: ${e.message}\n`
+    }
+  }
   if (order.jobs.length == 0) {
-    if (names.length == 0 && settings.terminal) first.out += UP_TO_DATE
+    if (names.length == 0 && settings.terminal && first.errors == "") first.out += UP_TO_DATE
     first.out += kept
     return first
   }
@@ -210,10 +218,12 @@ export function outdated(settings: Settings, packages: Packages, names: string[]
       if (names.length > 0 && !wanted.some(one => one.name == old.name && one.isCask == old.isCask)) continue
       if (show.onlyHoles && !show.holes.some(name => name == old.name)) continue
       if (names.length > 0) answer.status = 1
+      // Formulae of other taps have the name of the tap with them, and casks do not.
+      const name = old.isCask ? old.name : try fullName(packages, { name: old.name.clone(), isCask: false })
       const at = !old.pinned ? "" : old.isCask ? old.versions[0] : thereOf(settings, old.name).used
       if (show.json) {
         const one = Json.object()
-        one.set("name", Json.of(old.name))
+        one.set("name", Json.of(name))
         const versions = Json.list()
         for (const version of old.versions) versions.items.push(Json.of(version))
         one.set("installed_versions", versions)
@@ -221,8 +231,8 @@ export function outdated(settings: Settings, packages: Packages, names: string[]
         one.set("pinned", Json.bool(old.pinned))
         one.set("pinned_version", old.pinned ? Json.of(at) : Json.nothing())
         list.items.push(one)
-      } else if (settings.terminal && show.verbose) rows.push({ name: old.name.clone(), beside: `${old.versions.join(", ")} → ${old.newest}${old.pinned ? ", pinned" : ""}` })
-      else answer.out += show.verbose ? `${old.name} (${old.versions.join(", ")}) ${old.isCask && show.least == "" ? "!=" : "<"} ${old.newest}${old.pinned ? ` [pinned at ${at}]` : ""}\n` : `${old.name}\n`
+      } else if (settings.terminal && show.verbose) rows.push({ name: name.clone(), beside: `${old.versions.join(", ")} → ${old.newest}${old.pinned ? ", pinned" : ""}` })
+      else answer.out += show.verbose ? `${name} (${old.versions.join(", ")}) ${old.isCask && show.least == "" ? "!=" : "<"} ${old.newest}${old.pinned ? ` [pinned at ${at}]` : ""}\n` : `${name}\n`
     }
     all.set(i == 0 ? "formulae" : "casks", list)
   }

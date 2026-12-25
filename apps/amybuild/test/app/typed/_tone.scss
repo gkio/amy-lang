@@ -1,0 +1,2 @@
+$blue: 3;
+@mixin paint { color: rgb(1, 2, $blue) }

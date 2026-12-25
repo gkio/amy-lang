@@ -28,7 +28,7 @@ import { inColumns, timesText } from "./view"
 import { autoremove } from "./cleanup"
 import { sha256 } from "./verify"
 import { Journal, empty } from "./journal"
-import { Thing, Way, copyOfThing, inLanguage, languagesIn, noted, onlyPath, placeIn, placesOf, realText, thingsOf, toRemove } from "./parts"
+import { Thing, Way, copyOfThing, deadOptions, inLanguage, languagesIn, noted, onlyPath, placeIn, placesOf, realText, thingsOf, toRemove } from "./parts"
 import { Crate, crateOf, markAll, nameAgain, open } from "./crate"
 import { Means, follow, openAgain } from "./removal"
 import { Site, checkThing, putIn, takeOut } from "./placing"
@@ -394,6 +394,8 @@ export function noteRenewed(settings: Settings, packages: Packages, token: strin
 /// Loads, opens and places all casks of a command. What fails is said, and the others go on.
 function carry(settings: Settings, packages: Packages, jobs: Job[], formulae: string[], verb: string, how: How, mut answer: Answer) throws {
   const look = Look.of(settings)
+  const dead = deadOptions()
+  if (settings.terminal && dead.length > 0) answer.errors += `Warning: HOMEBREW_CASK_OPTS has ${sentence(dead)}, which ${dead.length == 1 ? "does" : "do"} nothing\n`
   const rows: Row[] = []
   for (const job of jobs) rows.push({ name: job.title.clone(), beside: job.old == "" || job.old == job.version ? job.version.clone() : `${job.old} → ${job.version}`, asked: job.asked, tone: Tone.Filling })
   for (const job of jobs) if (job.warning != "") {

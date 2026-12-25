@@ -9,7 +9,10 @@ import { Graph, Change, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
 import { allFrom, bundleOf, mapOf } from "./page"
 import { Pack, Packer, emptyPack, newPacker, openPack } from "./pack"
-import { Read, languageOf, read, readJs, typeOf } from "./read"
+import { SassFile, compile } from "../sass/compile"
+import { namesOf } from "../sass/names"
+import { Sheet } from "../sass/sheet"
+import { Read, isSass, languageOf, read, readJs, typeOf } from "./read"
 import { EMPTY, Resolver, Way, filesOf, folderOf, joined, newResolver, realOf } from "./resolve"
 import { Link, Part, scanPage } from "./scan"
 import { Glob, Script, Use, expand, problemAt } from "./script"
@@ -43,6 +46,10 @@ struct State {
   vanished: i64 = 0
   /// What a script gets from a style sheet, or what the globs of a script have found.
   names: string = ""
+  /// The place among the `sheets`, or -1 if it is no Sass, the modules of what it uses, and whether its CSS is up to date.
+  sheet: i64 = -1
+  needs: i64[] = []
+  styled: bool = false
 }
 
 /// A module as a page gets it later than the others.
@@ -83,6 +90,10 @@ export struct Project {
   errors: Map<i64, string>
   unlinked: Map<i64, string>
   buffer: string = ""
+  /// The style sheets in Sass, and which module each one is. Some may need new CSS if they are `unstyled`.
+  sheets: SassFile[] = []
+  owners: i64[] = []
+  unstyled: bool = false
   /// Counts what a page could have missed.
   version: i64 = 0
 
@@ -257,6 +268,8 @@ export struct Project {
         open++
       }
       if (open == 0) {
+        this.compileSheets(mut wanted)
+        if (wanted.length > 0) continue
         if (packer != null) {
           makeFolder(folderOf(place))
           packer.store(place)
@@ -288,6 +301,11 @@ export struct Project {
   /// Takes a new version of a module, and puts what it imports for the first time into `next`. False, with an entry in
   /// `errors`, if there is a mistake in it. All else then stays as it was.
   mut accept(id: i64, own content: Read, mut next: i64[]): bool {
+    if (content.sheet != null) {
+      let { sheet } = content
+      if (sheet != null) this.acceptSheet(id, sheet, mut next)
+      return true
+    }
     const type = this.graph.modules[id].type
     const path = this.graph.modules[id].path.clone()
     const before = shapeOf(this.units[id])
@@ -361,6 +379,7 @@ export struct Project {
         deps.push(to)
         this.units[to].form = Form.Style
       }
+      for (const to of this.states[id].needs) if (to >= 0 && !imports.includes(to)) imports.push(to)
     } else if (type == Type.Page) {
       for (const ref of scanPage(text)) {
         const isOther = isExternal(ref.spec)
@@ -380,6 +399,8 @@ export struct Project {
       if (script.accepts) this.need(id, "", true)
     }
     if (this.units[id].deps != deps || this.units[id].script.waits != script.waits) this.rewired = true
+    // Maybe it is the first one to ask for a style sheet.
+    this.unstyled = true
     const accepted = script.accepts
     this.units[id].text = text
     this.units[id].targets = targets
@@ -396,6 +417,102 @@ export struct Project {
       this.spread(id, mut seen)
     }
     return true
+  }
+
+  // ---- Sass ----
+
+  /// Takes a new version of a style sheet in Sass. It becomes CSS later, when all that it uses is there, and mistakes are
+  /// only looked at then: nobody has to use it.
+  mut acceptSheet(id: i64, own sheet: Sheet, mut next: i64[]) {
+    const path = this.units[id].path.clone()
+    const needs: i64[] = []
+    const imports: i64[] = []
+    for (const need of sheet.needs) {
+      const to = need.spec.startsWith("sass:") ? -1 : this.needed(path, need.spec, mut next)
+      needs.push(to)
+      if (to >= 0 && !imports.includes(to)) imports.push(to)
+    }
+    const targets = needs.map(to => to < 0 ? -1 : this.placeOf(to))
+    const place = this.placeOf(id)
+    this.sheets[place] = { sheet, targets }
+    this.states[id].needs = needs
+    this.states[id].gone = false
+    this.units[id].missing = false
+    this.graph.link(id, imports, [], false)
+    let seen: i64[] = []
+    this.unstyle(id, mut seen)
+  }
+
+  /// The place of a module among the sheets.
+  mut placeOf(id: i64): i64 {
+    if (this.states[id].sheet < 0) {
+      this.states[id].sheet = this.sheets.length
+      this.owners.push(id)
+      this.sheets.push({ sheet: { problem: "only .scss can be used like this" }, targets: [] })
+    }
+    return this.states[id].sheet
+  }
+
+  /// The module of the style sheet that `spec` means in `from`.
+  mut needed(from: string, spec: string, mut next: i64[]): i64 {
+    const file = this.fileOf(from)
+    const name = spec.startsWith("/") ? `${this.root}${spec}` : spec.clone()
+    // If there is none, whoever makes that file later is heard.
+    const found = this.resolver.sheet(file, name) ?? joined(folderOf(file), namesOf(name)[0])
+    const path = this.pathOf(found)
+    const old = this.graph.ids.get(path)
+    if (old != null) return old
+    const id = this.idOf(path)
+    next.push(id)
+    return id
+  }
+
+  /// All that use it need new CSS as well.
+  mut unstyle(id: i64, mut seen: i64[]) {
+    if (seen.includes(id)) return
+    seen.push(id)
+    this.states[id].styled = false
+    this.unstyled = true
+    const importers = this.graph.modules[id].importers.filter(one => this.states[one].needs.includes(id))
+    for (const importer of importers) this.unstyle(importer, mut seen)
+  }
+
+  /// Whether somebody wants the CSS, and not only what is in it for other sheets.
+  isSeen(id: i64): bool {
+    return this.graph.modules[id].entry || this.graph.modules[id].importers.some(one => !this.states[one].needs.includes(id))
+  }
+
+  /// Makes the CSS that is wanted and not there yet. What that asks for goes into `next`.
+  mut compileSheets(mut next: i64[]) {
+    if (!this.unstyled) return
+    this.unstyled = false
+    const places: i64[] = []
+    for (let place = 0; place < this.owners.length; place++) {
+      const id = this.owners[place]
+      // The line that asks for a file that is not there says more than the file.
+      for (let i = 0; i < this.states[id].needs.length; i++) {
+        const to = this.states[id].needs[i]
+        this.sheets[place].targets[i] = to < 0 || this.units[to].missing ? -1 : this.states[to].sheet
+      }
+      if (this.states[id].loaded && !this.states[id].styled && isSass(this.units[id].path) && this.isSeen(id)) places.push(place)
+    }
+    if (places.length == 0) return
+    const sheets = this.sheets
+    const made = places.parallelMap(place => compile(sheets, place))
+    for (let i = 0; i < places.length; i++) {
+      const id = this.owners[places[i]]
+      this.states[id].styled = true
+      if (made[i].problem == "") {
+        this.accept(id, { text: made[i].css.clone() }, mut next)
+        continue
+      }
+      const wrong = made[i].file
+      const text = this.sheets[wrong].sheet.text
+      this.errors.set(id, `${this.units[this.owners[wrong]].path}:${problemAt(text, made[i].at, made[i].problem)}`)
+      this.units[id].stale = this.units[id].form == Form.None
+      this.dirty = true
+    }
+    this.unstyled = false
   }
 
   /// The files that each glob of a script means, below their number.
@@ -540,7 +657,7 @@ export struct Project {
   gap(id: i64): string {
     const type = this.graph.modules[id].type
     if (type != Type.Page && type != Type.Style) return ""
-    for (const to of this.graph.modules[id].imports) if (this.units[to].missing) return ` cannot resolve "${this.units[to].path}": there is no such file`
+    for (const to of this.graph.modules[id].imports) if (this.units[to].missing && !this.states[id].needs.includes(to)) return ` cannot resolve "${this.units[to].path}": there is no such file`
     return ""
   }
 
@@ -616,7 +733,7 @@ export struct Project {
     let next: i64[] = []
     for (const id of ids) if (this.look(id, mut next)) change.reload = true
     if (around || changed.length == 0 && this.errors.size > 0) this.retry(mut next)
-    if (next.length > 0) this.crawl(next)
+    if (next.length > 0 || this.unstyled) this.crawl(next)
     this.connect()
     for (let id = 0; id < this.states.length && this.errors.size > 0; id++) if (this.graph.dropped(id)) this.errors.delete(id)
     for (const [id, _] of this.unlinked) if (!this.graph.dropped(id)) return change
@@ -639,7 +756,7 @@ export struct Project {
       if (this.globbed(id, own) != this.states[id].names) again.push(id)
     }
     for (let id = 0; id < this.units.length; id++) {
-      if (this.units[id].missing) for (const importer of this.graph.modules[id].importers) if (!again.includes(importer) && this.graph.modules[importer].type == Type.Script) again.push(importer)
+      if (this.units[id].missing) for (const importer of this.graph.modules[id].importers) if (!again.includes(importer) && (this.graph.modules[importer].type == Type.Script || this.states[importer].needs.includes(id))) again.push(importer)
     }
     for (const id of again) {
       const file = this.states[id].file
@@ -680,7 +797,7 @@ export struct Project {
       return false
     }
     const content = gone ? ({} as Read) : this.made(id)
-    const isOld = !gone && content.text == (this.states[id].broken != "" ? this.states[id].broken : this.units[id].text)
+    const isOld = !gone && (content.sheet != null ? this.isSame(id, content) : content.text == (this.states[id].broken != "" ? this.states[id].broken : this.units[id].text))
     if (isOld) {
       this.states[id].vanished = 0
       if (!this.states[id].gone) return false
@@ -709,10 +826,16 @@ export struct Project {
     return false
   }
 
+  isSame(id: i64, content: Read): bool {
+    const sheet = content.sheet
+    return sheet != null && this.states[id].sheet >= 0 && sheet.text == this.sheets[this.states[id].sheet].sheet.text
+  }
+
   /// All that is wrong now, or nothing.
   problems(): string {
     let all = ""
-    for (const [_, message] of this.errors) all += all == "" ? message.clone() : `\n\n${message}`
+    // One mistake in a style sheet is one for all that use it.
+    for (const [_, message] of this.errors) if (!all.includes(message)) all += all == "" ? message.clone() : `\n\n${message}`
     for (const [id, message] of this.unlinked) if (!this.graph.dropped(id)) all += all == "" ? message.clone() : `\n\n${message}`
     return all
   }
@@ -912,7 +1035,7 @@ function readInto(path: string, mut text: string): bool {
 function mime(path: string): string {
   const types = [
     [".html", "text/html; charset=utf-8"], [".js", "text/javascript; charset=utf-8"], [".mjs", "text/javascript; charset=utf-8"],
-    [".css", "text/css; charset=utf-8"], [".json", "application/json"], [".svg", "image/svg+xml"], [".png", "image/png"],
+    [".css", "text/css; charset=utf-8"], [".scss", "text/css; charset=utf-8"], [".json", "application/json"], [".svg", "image/svg+xml"], [".png", "image/png"],
     [".jpg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"], [".ico", "image/x-icon"], [".woff2", "font/woff2"],
     [".wasm", "application/wasm"], [".avif", "image/avif"], [".woff", "font/woff"], [".ttf", "font/ttf"], [".mp3", "audio/mpeg"], [".mp4", "video/mp4"], [".txt", "text/plain; charset=utf-8"],
   ]

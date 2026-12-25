@@ -4,7 +4,7 @@
 //!
 //! The folder has the key in `key`, and the board is kept there in `board.json`.
 
-import { Board, change, emptyBoard, listing, wrong } from "./board"
+import { Board, change, columns, emptyBoard, listing } from "./board"
 import { readFields } from "./form"
 import { embedText, exists, readFile, writeFile } from "fs"
 import { Request, serve } from "http"
@@ -69,7 +69,7 @@ Change, each answers with the card as JSON
   curl '${url}/delete' -d id=3
 A plain address does the same: ${url}/move?id=3&column=doing
 
-Columns  todo, doing, review, done
+Columns  ${columns.join(", ")}
 Fields   title, text, column, by, new=1 or new=0, before=ID to put it above that card
 NEW      is on each card that was added or copied, until somebody opens it or calls seen. Without an id, seen is for all.
 `

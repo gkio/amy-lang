@@ -147,7 +147,7 @@ export function deps(settings: Settings, packages: Packages, names: string[], sh
 }
 
 /// The name with that of the tap, unless it is one of Homebrew's own.
-function fullName(packages: Packages, one: Target): string throws {
+export function fullName(packages: Packages, one: Target): string throws {
   const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
   const tap = entry == null ? "" : entry.textAt("tap")
   return tap == "" || tap == "homebrew/core" || tap == "homebrew/cask" ? one.name.clone() : `${tap}/${one.name}`
@@ -269,9 +269,10 @@ export function leaves(settings: Settings, packages: Packages, asked: bool, came
     const entry = try packages.cask(token)
     if (entry != null) for (const name of needsOfCask(entry)) needed.set(name, true)
   }
-  let out = ""
-  for (const one of installed) if (!needed.has(one.name) && (!asked || one.asked) && (!came || !one.asked)) out += `${one.name}\n`
-  return { out }
+  const found: string[] = []
+  for (const one of installed) if (!needed.has(one.name) && (!asked || one.asked) && (!came || !one.asked)) found.push(one.full.clone())
+  found.sort()
+  return { out: found.map(name => `${name}\n`).join("") }
 }
 
 /// What is needed by something installed, and is not there.

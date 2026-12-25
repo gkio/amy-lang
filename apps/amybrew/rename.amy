@@ -7,7 +7,7 @@ import { Json, parseJson, plain, pretty } from "./json"
 import { Answer, arrow } from "./answer"
 import { LINKED, OPT, PINNED, foldersIn, isCaskFromCore, isFromCore, receipt } from "./cellar"
 import { FOLDERS, link, lockCasks, lockFormulae, partsOf, planLinks, setLink, unlinkFiles } from "./keg"
-import { isOutdated, thereOf } from "./plan"
+import { canBeNewer, thereOf } from "./plan"
 import { formulaOf } from "./formula"
 import { Kind, entryAt, isLink, linkTarget, makeLink, nameOf, removeFile, renamePath, resolved } from "./unix"
 
@@ -79,7 +79,7 @@ function renameFormula(settings: Settings, packages: Packages, old: string, name
     try replaceFile(`${to}/${version}/INSTALL_RECEIPT.json`, pretty(paper))
   }
   const formula = try formulaOf(packages, name)
-  if (isOutdated(settings, name, thereOf(settings, name), formula.version, formula.entry.numberAt("version_scheme"))) {
+  if (canBeNewer(settings, packages, thereOf(settings, name), formula)) {
     answer.errors += `Warning: ${name} is outdated.\nTo avoid broken installations, as soon as possible please run:\n  brew upgrade\nOr, if you're OK with a less reliable fix:\n  brew upgrade ${name}\n`
   }
 }

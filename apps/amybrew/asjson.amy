@@ -8,7 +8,7 @@ import { LINKED, caskReceipt, caskVersion, foldersIn, linkedVersion, receipt } f
 import { placed } from "./service"
 import { inLanguage, languagesIn, noted, placesOf, placeIn, realText, thingsOf } from "./parts"
 import { placesOfInstalled } from "./papers"
-import { isOutdated, thereOf } from "./plan"
+import { canBeNewer, thereOf } from "./plan"
 import { comparePackages } from "./version"
 import { Target } from "./needs"
 import { installedOnes, targetsOf } from "./relations"
@@ -151,7 +151,7 @@ function formulaAsJson(settings: Settings, packages: Packages, name: string): Js
   const there = thereOf(settings, name)
   all.set("linked_keg", textOr(isMine ? linkedVersion(settings, LINKED, name) : ""))
   all.set("pinned", Json.bool(isMine && there.pinned))
-  all.set("outdated", Json.bool(isMine && isOutdated(settings, name, there, formula.version, entry.numberAt("version_scheme"))))
+  all.set("outdated", Json.bool(isMine && canBeNewer(settings, packages, there, formula)))
   addEnd(entry, all)
   all.set("post_install_steps", partOf(entry, "post_install_steps", Json.list()))
   all.set("post_install_defined", Json.bool(entry.isTrue("post_install_defined")))

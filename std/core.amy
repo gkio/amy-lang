@@ -270,6 +270,16 @@ export struct String {
   replaceAll(part: string, other: string): string {
     if (part.length == 0) panic("cannot replace an empty string");
     let result = "";
+    // The length stays the same, so many bytes can be done at once.
+    if (part.length == 1 && other.length == 1) {
+      const [old, fresh] = [part[0], other[0]];
+      unsafe {
+        const to = result._add(this.length);
+        const bytes = this._bytes._items;
+        for (let i = 0; i < this.length; i++) to[i] = bytes[i] == old ? fresh : bytes[i];
+      }
+      return result;
+    }
     let from = 0;
     while (true) {
       const to = this.indexOf(part, from) ?? this.length;
@@ -563,28 +573,37 @@ function mix(a: u64, b: u64): u64 { unsafe { return a * b ^ amy_highHalf(a, b); 
 
 extend string {
   _hash(): u64 {
-    unsafe {
-      const secrets = amy_secrets();
-      const bytes = this._bytes._items;
-      const length = this.length;
-      let start = secrets[0] ^ length as u64;
-      let a: u64 = 0;
-      let b: u64 = 0;
-      if (length >= 8) {
-        for (let at = 0; at + 16 < length; at += 16) start = mix(eightBytes(bytes, at) ^ secrets[1], eightBytes(bytes, at + 8) ^ start);
-        // The last 16 bytes, some of which may have been read already.
-        a = eightBytes(bytes, length >= 16 ? length - 16 : 0);
-        b = eightBytes(bytes, length - 8);
-      } else if (length >= 4) {
-        a = fourBytes(bytes, 0);
-        b = fourBytes(bytes, length - 4);
-      } else if (length > 0) {
-        a = (bytes[0] as u64) << 16 | (bytes[length / 2] as u64) << 8 | bytes[length - 1];
-      }
-      return mix(a ^ secrets[1], b ^ start);
-    }
+    __inline();
+    unsafe { return hashBytes(this._bytes._items, this.length); }
   }
   _keep(): string { return this.clone(); }
+}
+
+/// 16 at a time, as for texts. Other arrays add the hash of each item, since equal items can have other bytes.
+extend u8[] {
+  _hash(): u64 { unsafe { return hashBytes(this._items, this.length); } }
+}
+
+function hashBytes(bytes: Ptr<u8>, length: i64): u64 {
+  __inline();
+  unsafe {
+    const secrets = amy_secrets();
+    let start = secrets[0] ^ length as u64;
+    let a: u64 = 0;
+    let b: u64 = 0;
+    if (length >= 8) {
+      for (let at = 0; at + 16 < length; at += 16) start = mix(eightBytes(bytes, at) ^ secrets[1], eightBytes(bytes, at + 8) ^ start);
+      // The last 16 bytes, some of which may have been read already.
+      a = eightBytes(bytes, length >= 16 ? length - 16 : 0);
+      b = eightBytes(bytes, length - 8);
+    } else if (length >= 4) {
+      a = fourBytes(bytes, 0);
+      b = fourBytes(bytes, length - 4);
+    } else if (length > 0) {
+      a = (bytes[0] as u64) << 16 | (bytes[length / 2] as u64) << 8 | bytes[length - 1];
+    }
+    return mix(a ^ secrets[1], b ^ start);
+  }
 }
 
 extend<T> T[] {

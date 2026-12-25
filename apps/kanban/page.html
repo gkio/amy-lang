@@ -29,7 +29,7 @@
   button.main { color: var(--on-pink); background: var(--pink); border-color: var(--pink) }
   button.main:hover { filter: brightness(1.08) }
   :focus-visible { outline: 2px solid var(--pink); outline-offset: 1px }
-  main { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px }
+  main { display: grid; grid: auto / auto-flow minmax(0, 1fr); gap: 16px }
   section { display: flex; flex-direction: column; min-height: calc(100vh - 104px) }
   h2 { display: flex; justify-content: space-between; font-size: 14px; padding: 0 var(--inset) 8px }
   h2 span, .empty, .meta, .text { color: var(--quiet); font-weight: 400 }
@@ -59,7 +59,7 @@
   #problem:empty { display: none }
   @media (max-width: 760px) {
     body { padding: 16px }
-    main { grid-template-columns: minmax(0, 1fr); gap: 24px }
+    main { grid: auto-flow / minmax(0, 1fr); gap: 24px }
     section { min-height: 0 }
     .cards { min-height: 28px }
     #status { flex-basis: 50%; order: 1; padding-left: var(--inset) }
@@ -99,7 +99,7 @@
 </dialog>
 
 <script>
-  const names = { todo: 'To do', doing: 'Doing', review: 'Review', done: 'Done' }
+  const names = { todo: 'To do', doing: 'Doing', review: 'Review', github: 'Moved to GitHub', done: 'Done' }
   const base = location.pathname.replace(/\/+$/, '')
   const $ = id => document.getElementById(id)
   const main = document.querySelector('main'), dialog = document.querySelector('dialog'), form = document.querySelector('form')

@@ -1,0 +1,81 @@
+//! A style sheet in Sass (`.scss`), parsed. All nodes are in one list and only point into the text, so a sheet costs little
+//! memory, and many compilations can read the same one at once.
+
+/// What a node is. `start` and `end` are the part of the text that is named first; behind it are its children in their order.
+export enum Kind {
+  /// The first in the list, so that 0 can stand for no node, and the value `null`.
+  Nothing,
+
+  // Statements
+  Rule,        // selector: Template? statement*; PLAIN
+  Property,    // name: Template? value; PLAIN
+  Prefix,      // name: Template? statement*, as in `font: { size: 1px }`; PLAIN
+  Variable,    // name: value; DEFAULT GLOBAL
+  At,          // name: prelude? Block?
+  Block,       // : statement*
+  Mixin,       // name: Parameter* Block
+  Function,    // name: Parameter* Block
+  Parameter,   // name: value?; REST
+  Include,     // name: Argument* Block?
+  Content,     // :
+  Return,      // : value
+  If,          // : value Block (If | Block)?
+  Each,        // : Name* value Block
+  Name,        // name
+  For,         // name: from to Block; THROUGH
+  While,       // : value Block
+  Use,         // namespace: Argument*; the file is in `uses`
+  Forward,     // :
+  Import,      // :
+  Fail,        // : value
+  AtRoot,      // : Template? statement*
+  Comment,     // the comment, which is one that has to stay
+
+  // Values
+  Raw,         // the text itself
+  Template,    // : (Raw | Hole | value)*
+  Hole,        // : value, whose quotes do not count
+  Quoted,      // what is between the quotes: (Raw | Hole)*; PLAIN
+  Number,      // the number with its unit
+  Get,         // name or space.name
+  Call,        // name or space.name: Argument*
+  Argument,    // name, or nothing: value; REST
+  Binary,      // the operator: left right; LITERAL
+  Minus,       // : value
+  Plus,        // : value
+  Not,         // : value
+  List,        // : value*; COMMA SLASH BRACKETS
+  Map,         // : (key value)*
+  Paren,       // : value
+  Parent,      // &
+}
+
+/// The text between `start` and `end` is all of it, without `#{}` and without comments.
+export const PLAIN = 1
+export const DEFAULT = 1
+export const GLOBAL = 2
+export const REST = 1
+export const THROUGH = 1
+/// Both sides of a `/` are numbers that are written there, so it may be no division, as in `font: 12px/16px`.
+export const LITERAL = 1
+export const COMMA = 1
+export const SLASH = 2
+export const BRACKETS = 4
+
+export struct Node { kind: Kind, flags: u8 = 0, start: u32 = 0, end: u32 = 0, child: u32 = 0, next: u32 = 0 }
+
+/// Another file that a sheet needs. `node` is the `@use`, `@forward` or `@import`, and `start` is where the name stands.
+export struct Need { node: i64, start: i64, spec: string }
+
+export struct Sheet {
+  text: string = ""
+  nodes: Node[] = []
+  /// The first statement.
+  first: i64 = 0
+  needs: Need[] = []
+  /// What is wrong, and where.
+  problem: string = ""
+  at: i64 = 0
+
+  source(node: Node): ref string { return this.text.slice(node.start as i64, node.end as i64) }
+}
