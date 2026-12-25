@@ -52,13 +52,13 @@ export function filled(text: string, hashes: Hashes): string {
   return out
 }
 
-/// `/pictures/logo.svg` with this content is `assets/logo-k3j5h2g4a.svg`.
+/// `/pictures/logo.svg` with this content is `assets/logo-k3j5h2g4a.svg`. What was Sass is CSS by now.
 export function assetOf(path: string, content: string): string {
   const parts = path.split("/")
   const name = parts[parts.length - 1]
   let dot = name.length
   for (let i = 1; i < name.length; i++) if (name[i] == ".") dot = i
-  return `${ASSETS}${name.slice(0, dot)}-${hashOf(content)}${name.slice(dot, name.length)}`
+  return `${ASSETS}${name.slice(0, dot)}-${hashOf(content)}${name.endsWith(".scss") ? ".css" : name.slice(dot, name.length)}`
 }
 
 /// As long as a mark, so that no column moves.

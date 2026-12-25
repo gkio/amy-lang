@@ -75,8 +75,14 @@ export struct Graph {
     if (this.modules[id].type == Type.Style) {
       let seen: i64[] = []
       this.restyle(id, mut seen, mut change)
-      if (!this.modules[id].renamed) return
-      this.modules[id].renamed = false
+      // Those that import it can have other names now, too.
+      for (const one of seen) {
+        if (!this.modules[one].renamed) continue
+        this.modules[one].renamed = false
+        let above: i64[] = []
+        if (!this.climb(one, mut above, mut change)) change.reload = true
+      }
+      return
     }
     let above: i64[] = []
     if (!this.climb(id, mut above, mut change)) change.reload = true

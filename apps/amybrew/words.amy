@@ -3,7 +3,7 @@ import { refusal } from "./answer"
 import { How } from "./cask"
 import { Wishes } from "./plan"
 import { environment } from "./unix"
-import { caskOptions } from "./parts"
+import { caskOptions, isPlace } from "./parts"
 
 /// The flags that have a value, which can also be the next word.
 const VALUES = ["--tap", "--set-name", "--set-version", "--set-license", "--os", "--arch", "--bottle-tag", "--file", "--language", "--branch", "--max-count", "--max-wait", "--sudo-service-user", "--days", "--category", "--minimum-version", "--min-version",
@@ -113,7 +113,7 @@ export function placesFrom(words: Words, mut own: How): Words throws {
       case "--require-sha": own.needsSum = true
       case "--binaries": own.binaries = true
       case "--no-binaries": own.binaries = false
-      default: if (flag.includes("dir=") || flag.startsWith("--language=")) { if (words.flags.some(other => other == flag)) own.places.push(flag.clone()) }
+      default: if (isPlace(flag)) { if (words.flags.some(other => other == flag)) own.places.push(flag.clone()) }
         else rest.flags.push(flag.clone())
     }
   }
@@ -124,7 +124,7 @@ export function placesFrom(words: Words, mut own: How): Words throws {
 const FOR_FORMULAE = ["--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--force-bottle", "--overwrite", "--build-from-source", "--HEAD",
   "--fetch-HEAD", "--build-bottle", "--keep-tmp", "--debug-symbols", "--interactive", "--git"]
 const FOR_CASKS = ["--adopt", "--skip-cask-deps", "--require-sha", "--binaries", "--no-binaries", "--no-quit", "--greedy", "--greedy-latest", "--greedy-auto-updates"]
-const FOR_INSTALL = ["--HEAD", "--build-bottle", "--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--as-dependency", "--adopt"]
+const FOR_INSTALL = ["--HEAD", "--build-bottle", "--skip-link", "--skip-post-install", "--only-dependencies", "--ignore-dependencies", "--include-test", "--as-dependency"]
 const FOR_UPGRADE = ["--no-quit", "--greedy", "--greedy-latest", "--greedy-auto-updates"]
 
 /// The same flags by their whole names. One letter can mean something else for each command.
@@ -145,7 +145,7 @@ export function wishesFrom(words: Words, mut wishes: Wishes, mut own: How) throw
   const command = words.command
   const kinds = try kindsOf(words)
   for (const flag of words.flags) {
-    if (FOR_INSTALL.some(other => other == flag) && command != "install" || FOR_UPGRADE.some(other => other == flag) && command != "upgrade" || (flag == "--overwrite" || flag == "--fetch-HEAD") && command == "reinstall") throw unknownFlag(command, flag)
+    if (FOR_INSTALL.some(other => other == flag) && command != "install" || FOR_UPGRADE.some(other => other == flag) && command != "upgrade" || (flag == "--overwrite" || flag == "--fetch-HEAD") && command == "reinstall" || flag == "--adopt" && command == "upgrade") throw unknownFlag(command, flag)
     if (kinds.casks && FOR_FORMULAE.some(other => other == flag)) throw new Error(`Options --cask and ${flag} are mutually exclusive.`, "USAGE")
     if (kinds.formulae && FOR_CASKS.some(other => other == flag)) throw new Error(`Options --formula and ${flag} are mutually exclusive.`, "USAGE")
   }

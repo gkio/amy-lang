@@ -1,5 +1,6 @@
 //! Sockets that wait for connections, for `net` and `http`.
 import { familyAt, socketOptions, reuseAddress } from "http/system";
+import { openMoreFiles } from "fs/system";
 import { systemError } from "system";
 
 extern function socket(family: i32, kind: i32, protocol: i32): i32;
@@ -55,6 +56,7 @@ export struct Ear { file: File, port: i64 }
 export function openEar(port: i64, address: string): Ear throws {
   let place = try placeOf(port, address);
   const name = `${address}:${port}`;
+  openMoreFiles();
   const file = try newSocket("cannot listen on", name);
   let size: i32 = 16;
   // Otherwise the port stays taken for a while after the program ends.

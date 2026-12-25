@@ -21,7 +21,7 @@ import { textList } from "./values"
 import { sdkFor } from "./compiler"
 import { timed } from "./look"
 import { capitals, small } from "./spelling"
-import { Kind, ask, entryAt, environment, isFolder, isWritable, realPath, targetAt, today } from "./unix"
+import { Kind, ask, entryAt, environment, isFolder, isLink, isWritable, realPath, targetAt, today } from "./unix"
 
 /// The checks, in the order in which they run. The last two take the longest.
 const CHECKS = [
@@ -285,7 +285,7 @@ function check(settings: Settings, packages: Packages, room: Room, name: string,
       if (loose.length > 0) found.push({ text: "Some kegs in your Cellar are not linked.\nFormulae that depend on them may fail to build or run.\n", affects: loose.map(one => one), advice: lined("Run `brew link` on these:", loose), commands: loose.map(one => `brew link ${one}`) })
     }
     case "check_cask_corrupt_dirs": {
-      const bad = foldersIn(settings.caskroom).filter(token => !token.startsWith(".") && caskVersion(settings, token) == "")
+      const bad = foldersIn(settings.caskroom).filter(token => !token.startsWith(".") && !isLink(`${settings.caskroom}/${token}`) && caskVersion(settings, token) == "")
       bad.sort()
       if (bad.length == 0) return
       const commands = bad.map(token => `brew reinstall --cask --force ${token}`)

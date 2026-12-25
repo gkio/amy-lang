@@ -51,6 +51,7 @@ target/release/amy build apps/edit/main.amy -o edit
 | <kbd>⌘P</kbd> | go to a file. With `:120` to a line, with `@name` to a function, and with `>` to a command. That list shows the keys of all commands |
 | <kbd>⌘D</kbd> | one more cursor at the next place with the same word. <kbd>⌘</kbd> with a click puts one anywhere, <kbd>⌥</kbd> with a drag chooses columns |
 | <kbd>⌘F</kbd>, <kbd>⇧⌘F</kbd> | find in this file, or in all |
+| <kbd>⌘K</kbd> <kbd>M</kbd>, or a click on the language below | takes other colors, for a text that has no name yet or one that says nothing. It is remembered |
 | Hold <kbd>⌘</kbd> | shows the number of each tab: <kbd>⌘2</kbd> goes to the second |
 | In the list of files | <kbd>↑</kbd> and <kbd>↓</kbd> go through it, <kbd>→</kbd> and <kbd>←</kbd> open and close a folder, <kbd>Space</kbd> opens a file |
 

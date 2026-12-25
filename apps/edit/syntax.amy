@@ -1,7 +1,7 @@
 //! Colors for code. A language is a table, and one function reads them all: line by line, with one number that says what a
 //! line begins in, such as a comment. So only the lines that can be seen are looked at.
 import { Buffer } from "./buffer"
-import { LONGEST, isSpace, isWord } from "./letters"
+import { LONGEST, isSpace, isWord, small } from "./letters"
 
 export enum Tone { Plain, Comment, Text, Number, Keyword, Type, Call, Constant, Mark, Name, Heading }
 export struct Run { from: i64, to: i64, tone: Tone }
@@ -63,8 +63,9 @@ export struct Syntax {
   /// What every 128th line begins in, as far as that is known.
   _states: u8[]
 
-  static new(path: string): Syntax {
-    const table = tableFor(path)
+  /// `language` is the name of the one that somebody chose. Without one, the ending of the path says it.
+  static new(path: string, language: string = ""): Syntax {
+    const table = TABLES.findIndex(t => t.name == language) ?? tableFor(path)
     const words = new Map<string, Tone>()
     for (const word of TABLES[table].keywords.split(" ")) words.set(word.clone(), Tone.Keyword)
     for (const word of TABLES[table].constants.split(" ")) words.set(word.clone(), Tone.Constant)
@@ -232,6 +233,16 @@ function readMarkdown(line: string, state: u8, mut runs: Run[]): u8 {
     }
   }
   return CODE
+}
+
+/// The names of all languages, from A to Z, whatever is large or small.
+export function languages(): string[] {
+  const names = TABLES.map(t => t.name.clone())
+  names.sort((a, b) => {
+    for (let i = 0; i < a.length && i < b.length; i++) if (small(a[i]) != small(b[i])) return small(a[i]) as i64 - small(b[i]) as i64
+    return a.length - b.length
+  })
+  return names
 }
 
 function tableFor(path: string): i64 {

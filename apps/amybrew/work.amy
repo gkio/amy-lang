@@ -2,6 +2,7 @@
 import { readFile, readFolder, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Json, parseJson, plain } from "./json"
+import { listOf } from "./bottle"
 import { sentence } from "./answer"
 import { Journal, empty } from "./journal"
 import { foldersIn } from "./cellar"
@@ -31,9 +32,9 @@ export function cleanWork(folder: string) {
 export function remember(own: string, was: Before) throws {
   const note = Json.object()
   for (const pair of [["name", was.name], ["keg", was.keg], ["linked", was.linked], ["older", was.older]]) note.set(pair[0], Json.of(pair[1]))
-  const names = Json.list()
-  for (const name of was.names) names.items.push(Json.of(name))
-  note.set("names", names)
+  note.set("names", listOf(was.names))
+  note.set("taken", listOf(was.taken))
+  note.set("targets", listOf(was.targets))
   note.set("again", Json.bool(was.again))
   try writeFile(`${own}/before.json`, plain(note))
 }
@@ -66,7 +67,7 @@ export function recover(settings: Settings): string throws {
       } else if (entryAt(`${own}/before.json`).kind != Kind.None) {
         try lockFormulae(settings, [name], "brew")
         const note = try parseJson(try readFile(`${own}/before.json`))
-        const was: Before = { name, keg: note.textAt("keg"), linked: note.textAt("linked"), older: note.textAt("older"), names: note.textsAt("names"), again: note.isTrue("again") }
+        const was: Before = { name, keg: note.textAt("keg"), linked: note.textAt("linked"), older: note.textAt("older"), names: note.textsAt("names"), again: note.isTrue("again"), taken: note.textsAt("taken"), targets: note.textsAt("targets") }
         try { putBack(settings, was, own) } catch (e) { rest = `${e.message}\n` }
       } else continue
       names.push(name)

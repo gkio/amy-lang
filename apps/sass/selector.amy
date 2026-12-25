@@ -1,0 +1,103 @@
+//! What a rule inside of another one is called. Pure.
+
+/// `problem` says why there is none.
+export struct Selector { text: string, problem: string = "" }
+
+/// One selector of a list. `spots` are the `&` outside of parentheses, each of which stands for one of those around.
+struct Part { text: string, spots: i64[] = [], hasParent: bool = false }
+
+/// `text` inside of the rule `around`, or on its own if that is empty. A loose one only has in it what `&` says.
+export function selectorIn(around: string, text: string, isLoose: bool): Selector {
+  const isAlone = around == "" || isLoose
+  if (!text.includes("&") && !text.includes("%") && !text.includes("/*") && (isAlone || !text.includes(",") && !around.includes(","))) {
+    return { text: isAlone ? text.clone() : `${around} ${text}` }
+  }
+  const parts = split(text)
+  const outer = split(around)
+  const counts: i64[] = []
+  let rounds = 0
+  for (const part of parts) {
+    if (part.hasParent && around == "") return { text: "", problem: "`&` only means something inside of another rule" }
+    let count = part.hasParent || isAlone ? 1 : outer.length
+    for (const _ of part.spots) count *= outer.length
+    // The original has no limit, but nobody wants a million selectors either.
+    if (count > 100000) return { text: "", problem: "this makes too many selectors" }
+    counts.push(count)
+    if (count > rounds) rounds = count
+  }
+  let out = ""
+  for (let round = 0; round < rounds; round++) {
+    for (let p = 0; p < parts.length; p++) {
+      if (round >= counts[p]) continue
+      const part = parts[p]
+      let one = ""
+      if (!part.hasParent) one = isAlone ? part.text.clone() : `${outer[round].text} ${part.text}`
+      else {
+        let done = 0
+        let rest = counts[p]
+        let next = 0
+        for (let i = 0; i < part.text.length; i++) {
+          if (part.text[i] == "\\") { i++; continue }
+          if (part.text[i] == "\"" || part.text[i] == "'") { i = quoted(part.text, i) - 1; continue }
+          if (part.text[i] != "&") continue
+          one.push(part.text.slice(done, i))
+          if (next < part.spots.length && part.spots[next] == i) {
+            next++
+            rest /= outer.length
+            one.push(outer[round / rest % outer.length].text)
+          } else one.push(around)
+          done = i + 1
+        }
+        one.push(part.text.slice(done, part.text.length))
+      }
+      if (isPlaceholder(one)) continue
+      if (out != "") out.push(", ")
+      out += one
+    }
+  }
+  return { text: out }
+}
+
+function split(text: string): Part[] {
+  const parts: Part[] = []
+  let part: Part = { text: "" }
+  let depth = 0
+  let from = 0
+  let i = 0
+  while (from < text.length && text[from] <= " ") from++
+  i = from
+  while (true) {
+    const byte = i < text.length ? text[i] : 0
+    if (i >= text.length || byte == "," && depth == 0) {
+      part.text = text.slice(from, i < text.length ? i : text.length).trim().clone()
+      if (part.text != "") parts.push(part)
+      if (i >= text.length) return parts
+      part = { text: "" }
+      from = i + 1
+      while (from < text.length && text[from] <= " ") from++
+      i = from
+      continue
+    }
+    if (byte == "\\") { i += 2; continue }
+    if (byte == "\"" || byte == "'") { i = quoted(text, i); continue }
+    if (byte == "(" || byte == "[") depth++
+    if (byte == ")" || byte == "]") depth--
+    if (byte == "&") {
+      part.hasParent = true
+      if (depth == 0) part.spots.push(i - from)
+    }
+    i++
+  }
+}
+
+function quoted(text: string, at: i64): i64 {
+  let i = at + 1
+  while (i < text.length && text[i] != text[at]) i += text[i] == "\\" ? 2 : 1
+  return i + 1
+}
+
+/// `%name` is only there for `@extend` and is never seen.
+function isPlaceholder(text: string): bool {
+  const at = text.indexOf("%")
+  return at != null && at + 1 < text.length && (at == 0 || text[at - 1] != "\\") && ((text[at + 1] | 32) >= "a" && (text[at + 1] | 32) <= "z" || text[at + 1] == "-" || text[at + 1] == "_") && !text.slice(0, at).includes("\"")
+}

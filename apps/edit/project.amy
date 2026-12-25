@@ -1,4 +1,5 @@
 //! The folder that is open: its files, and how well a name fits what somebody typed.
+import { small } from "./letters"
 import { fileInfo, readFile, readFolder } from "fs"
 import { lastOf } from "./syntax"
 import { within } from "./buffer"
@@ -65,7 +66,6 @@ export function fits(path: string, typed: string): i64 {
   if (within(path, typed, name, false) >= 0) points += 40
   return points * 100 - path.length
 }
-function small(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte }
 function isLetter(byte: u8): bool { return small(byte) >= "a" && small(byte) <= "z" }
 
 export struct Found { path: string, line: i64, text: string }

@@ -180,8 +180,12 @@ export function names(settings: Settings, formulae: bool, casks: bool, how: stri
     return {}
   }
   let out = ""
-  if (formulae) for (const rack of racks(settings)) out += `${rack.name}\n`
-  if (hasCasks) for (const token of try caskTokens(settings)) out += `${token}\n`
+  for (const folder of [formulae ? settings.cellar : "", casks ? settings.caskroom : ""]) {
+    // Also the links that a new name leaves behind.
+    const found = foldersIn(folder).filter(name => !name.startsWith("."))
+    found.sort()
+    for (const name of found) out += `${name}\n`
+  }
   return { out }
 }
 
