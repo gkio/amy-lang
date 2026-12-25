@@ -61,6 +61,7 @@ impl<'a> Checker<'a> {
         self.functions(&mut first.clone());
         self.spared[spared..].iter_mut().for_each(|text| text.to = None);
         self.instances.truncate(first);
+        self.lenders.written.retain(|(of, _)| !matches!(of, Of::Instance(id) if *id >= first));
         self.instance_ids.retain(|_, id| *id < first);
         self.works.retain(|id, _| *id < first);
         self.shapes.drops.retain(|_, id| *id < first);

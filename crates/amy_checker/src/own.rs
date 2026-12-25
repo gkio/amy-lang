@@ -1143,13 +1143,18 @@ impl Pass<'_, '_> {
                 self.sources(b, holder);
             }
             K::Call(callee, args) if self.is_borrow(e.ty) => {
-                let decl = if let Callee::Fn(function) = callee { self.c.instances[*function].decl } else { None };
+                let function = if let Callee::Fn(function) = callee { Some(*function) } else { None };
+                let (decl, first) = (function.and_then(|function| self.c.instances[function].decl), self.loans.len());
                 // Nothing a function passed in borrows can be returned: it only gives back values of its own.
                 let lends = |(i, a): &(usize, &E)| {
                     self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty) && !decl.is_some_and(|decl| self.c.lends_nothing(decl, *i))
                 };
                 for (_, arg) in args.iter().enumerate().filter(lends).collect::<Vec<_>>() {
                     self.sources(arg, holder);
+                }
+                // If one of them is in the way, the version of the function that copies will do.
+                if holder.is_none() && function.is_some_and(|function| self.c.is_lender(function)) {
+                    self.loans[first..].iter_mut().for_each(|loan| loan.span = e.span);
                 }
             }
             K::Closure(captures) => {

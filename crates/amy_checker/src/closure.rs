@@ -9,6 +9,7 @@
 //! copied and everything else moves in. It can be called through any number of borrows at once, so it cannot change them.
 use super::call::{Arg, Target};
 use super::follow::Root;
+use super::lend::Of;
 use super::own::{numbered, Need, Part};
 use super::{node, Checker, Frame, Instance, Item, State};
 use amy_ast::{Arrow, Expr, ExprKind, Mode, Param, Signature, TyExpr, TyKind};
@@ -508,7 +509,9 @@ impl Checker<'_> {
         // The function around this one has to confirm it.
         self.f.followed.extend(used.needs.iter().map(|(_, need)| need.at()));
         self.closures[id].needs = numbered(used.needs, at);
-        self.instances[self.closures[id].function].state = State::Done(Box::new(function));
+        let instance = self.closures[id].function;
+        self.name_written(Of::Instance(instance));
+        self.instances[instance].state = State::Done(Box::new(function));
         Ok(())
     }
 

@@ -602,6 +602,17 @@ test(\"a text that gets shorter is not copied\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { let rest = word(0); while (rest.length > 30) rest = rest.slice(1, rest.length); t.is(rest.length, 30) })
   t.within({ allocations: 1, copies: 1 }, () => { t.is(behind(text, \"a \").length, 33) })
 })
+interface Titled { title(): string }
+struct Doc { text: string, hint: string | null
+  source(): string { return this.text }
+  title(): string { return this.hint ?? this.source() }
+}
+function lengthOf<T extends Titled>(it: T): i64 { return it.title().length }
+test(\"a method that returns a text lends it to who only looks at it\", t => {
+  const doc: Doc = { text: word(0), hint: null }
+  t.within({ allocations: 0, copies: 0 }, () => { const text = doc.source(); t.is(text.length + lengthOf(doc), 70) })
+  t.within({ allocations: 1, copies: 1 }, () => { let text = doc.title(); t.is(text.length, 35) })
+})
 ",
     );
     let ran = project.run(&["test"]);
