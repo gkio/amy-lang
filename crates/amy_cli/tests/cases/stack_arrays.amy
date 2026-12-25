@@ -103,3 +103,43 @@ function lastOf(pair: Pair, n: i64): i64 {
 }
 print(lastOf({ a: 1, b: "" }, 4))
 //= 144
+
+// If all items are constants, the array is a part of the program, however long it is, and all calls share it. One that changes
+// is not: the second call has to find what stands there.
+struct Item { name: string, sizes: i64[], next: Item | null, note: string | null = null }
+struct Loud { n: i64
+  mut drop() { print(`${this.n} goes`) } }
+function add(mut n: i64) { n += 100 }
+function rename(mut item: Item | null) { if (item != null) item.name += "c" }
+function item(): i64 { const xs = [1, 2, 3]; xs[1] += 10; return xs[0] * 100 + xs[1] }
+function lent(): i64 { const xs = [1, 2, 3]; add(mut xs[2]); return xs[2] }
+function looped(): i64 { const xs = [1, 2, 3]; for (mut x of xs) x *= 10; return sum(xs) }
+function row(): i64 { const rows = [[1, 2], [3, 4]]; rows[1][0] = 30; rows[0].push(7); return rows[1][0] + rows[0].length }
+function part(): string { const all: Item[] = [{ name: "a", sizes: [1], next: null }]; all[0].name += "b"; all[0].sizes.push(2); return `${all[0].name}${all[0].sizes}` }
+function inside(): string {
+  const all: Item[] = [{ name: "a", sizes: [], next: { name: "b", sizes: [1], next: null } }]
+  rename(mut all[0].next)
+  const next = all[0].next
+  return next == null ? "" : next.name
+}
+function address(): i64 { const xs = [1, 2, 3]; unsafe { __address(xs[0])[0] = 50 } return xs[0] }
+function captured(): i64 { const xs = [1, 2]; const more = () => { xs[0] += 1 }; more(); more(); return xs[0] }
+function loud(): i64 { const all: Loud[] = [{ n: 1 }, { n: 2 }]; return all[1].n }
+for (let i = 0; i < 2; i++) { print([item(), lent(), looped(), row(), address(), captured(), loud()]); print([part(), inside()]) }
+//= 1 goes
+//= 2 goes
+//= [112, 103, 60, 33, 50, 3, 2]
+//= [ab[1, 2], bc]
+//= 1 goes
+//= 2 goes
+//= [112, 103, 60, 33, 50, 3, 2]
+//= [ab[1, 2], bc]
+function constants(at: i64): string {
+  const all: Item[] = [{ name: "a name that is too long to be in place", sizes: [], next: null }, { name: "b", sizes: [3, -4], next: null, note: "n" }]
+  const bytes: u8[] = [1, 255]
+  const numbers = [0.5, -1.25]
+  const maybe: (i64 | null)[] = [null, 7]
+  return `${all[at].name} ${all[at].sizes} ${all[at].note ?? "none"} ${bytes[at]} ${numbers[at]} ${maybe[at]} ${[true, false][at]}`
+}
+print([constants(0), constants(1)])
+//= [a name that is too long to be in place [] none 1 0.5 null true, b [3, -4] n 255 -1.25 7 false]

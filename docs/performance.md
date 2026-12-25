@@ -138,6 +138,22 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** two maps in the checker. The IR of 457 programs is the same to the byte. Two others have such constants, and `clang` makes the same machine code of them.
 - **Numbers:** the 32 lines take 0.1 s and 10 MB, as much as a program of one line.
 
+### A list of constants is a part of the program, also inside of a function
+
+- **Why:** `const xs = [...]` in a function was filled at each call. Up to 1,024 bytes of such lists lay on the stack, a longer one or one with lists in it was allocated.
+- **Decision:** `stack.rs` already knows which arrays are only read. If all items are constants too, the array becomes a table in the program, as a `const` outside of functions is, whatever its size.
+- **Not taken:** keeping track of `unsafe` code that writes through the address of what it only got for reading. That is not allowed, and for a constant outside of functions it never worked: `amy test` crashes, and an ordinary build leaves the write out.
+- **Cost:** none found. A list that changes in any way, or whose items have a `drop`, is made at each call as before.
+- **Numbers** (M1 Max in use, the least of 10 rounds in turns, ns for a call):
+
+| | Before | After |
+| --- | ---: | ---: |
+| one of 200 numbers | 62.8 | 0.16 |
+| `for (const d of [[0, 1], [1, 0], [0, -1], [-1, 0]])` | 18.9 | 0 |
+| one of 12 numbers | 1.20 | 0.16 |
+| one of 4 texts | 1.13 | 0.54 |
+| one of 2 structs | 1.12 | 0.68 |
+
 ### A grid keeps what is taken, not who took it ([#84](https://github.com/gkio/amy-lang/pull/84))
 
 - **Why:** to place a cell, `wayEnd` looked at all cells: quadratic, and cubic with `dense`.
@@ -259,7 +275,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [Tools with one thread](#16-tools-with-one-thread) | `amy test` 8 times, `amy tla` 4.5 | medium | code |
-| 17 | [Long lists of constants in a function](#17-long-lists-of-constants-in-a-function) | 75 times for 200 numbers | low to medium | run |
 
 ### 1. `parallelMap` in a light task uses one thread
 
@@ -359,13 +374,6 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 
 - **`amy test` runs files one after the other** (`run_all`). 96 files that calculate take 3.6 s, and 0.8 with ten processes at a time. Files that use the same port or path would then disturb each other. Bun has a flag for it.
 - **`amy tla` gives TLC one worker**, so that two runs find the same. 1.9 million states take 24 s, and 5.4 with ten. A first pass with all of them, and one worker only after a violation, would keep the promise.
-
-### 17. Long lists of constants in a function
-
-- **Case:** `const xs = [...]` with 200 constant numbers inside of a function that reads one of them: 5 million calls take 1.13 s, and 0.015 if the list stands outside (Linux, one run).
-- **Cause:** a short list that is only read stays on the stack (`stack.rs`), but one function has room for 1,024 bytes of them. A longer one is allocated and filled at each call. Below that limit it is nearly solved: 20 million calls with 12 numbers take 0.16 against 0.07 s, and with eight texts as long as outside.
-- **Fix:** a list in which all is constant, and which is only read, can be the same table in the program that a `const` outside of functions becomes (`constant.rs`), whatever its size. `stack.rs` knows already whether it is only read.
-- **Until then:** put the list outside of the function.
 
 ### Smaller ones
 
