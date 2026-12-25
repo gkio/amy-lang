@@ -63,7 +63,8 @@ function renewed(text: string): string { let rest = text; rest = rest.slice(1, r
 function failing(text: string): string throws { let rest = text; while (true) { if (rest == "") throw new Error("nothing left"); rest = rest.slice(1, rest.length); } }
 // Nobody can tell how long a text behind a pointer stays, so this is a copy.
 function raw(): string {
-  const bytes = "a text behind a pointer".bytes();
+  const whole = `a text behind a ${"pointer"}`;
+  const bytes = whole.bytes();
   unsafe {
     const at = __address(bytes[0]);
     let first = __text(at, bytes.length);
