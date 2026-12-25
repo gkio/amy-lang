@@ -2,9 +2,11 @@
 import { args, quit } from "process"
 import { animate, tray } from "ui"
 import { App } from "./app"
+import { closeOthers } from "./devices"
 import { Materials } from "./materials"
 import { withSound } from "./sound"
 
+if (!args().includes("--demo")) closeOthers()
 try withSound(args().includes("--demo"), (mut sound) => {
   let app = new App()
   // They take 25 ms and more, so the sign in the menu bar comes first.
@@ -13,7 +15,7 @@ try withSound(args().includes("--demo"), (mut sound) => {
   try tray("Amy Equalizer", open => {
     if (made.length == 0 && (open || started)) made.push(new Materials())
     started = true
-    const moves = sound.picture((mut sound) => { if (open) app.show(mut sound, made[0]); else sound.watch("-") })
+    const moves = sound.picture((mut sound) => { sound.show(open); if (open) app.show(mut sound, made[0]) })
     if (open && moves) animate()
     // Three bands, and flat while it is off.
     return { bars: sound.on ? [0.5, 0.95, 0.65] : [0.35, 0.35, 0.35] }

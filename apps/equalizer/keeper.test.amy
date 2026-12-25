@@ -1,6 +1,6 @@
 //! When taps are opened and closed, on a made-up Mac: nothing on this one is touched.
 import { test } from "test"
-import { OUTPUT, Output, Program } from "./devices"
+import { OUTPUT, Output, Program, ownerOf } from "./devices"
 import { newEngine } from "./engine"
 import { Part, Status, Watch, Wish, numberOf } from "./keeper"
 
@@ -11,7 +11,7 @@ struct Fake {
   mut programs(): Program[] { return [{ id: "music", name: "Music", path: "", pid: 1, objects: [7], playing: true }] }
   mut devices(scope: u32): Output[] { return scope != OUTPUT ? [] : [{ object: 1, uid: "a", name: "A", headphones: false }, { object: 2, uid: "b", name: "B", headphones: false }] }
   usual(scope: u32): string { return this.uses.clone() }
-  mut open(key: string, part: Part): void throws { if (part.output == this.refuses) throw new Error("no device", "ENODEV"); this.did.push(`open ${part.output}`) }
+  mut open(key: string, part: Part): void throws { if (part.output == this.refuses) throw new Error("no device", "ENODEV"); this.did.push(`${part.listens ? "listen" : "open"} ${part.output}`) }
   mut close(key: string) { this.did.push(`close ${key.slice(0, 1)}`) }
 }
 const SECOND = 1000000000
@@ -53,4 +53,21 @@ test("a device that does not want to leaves the others alone", t => {
   const report = watch.round({ on: true, slots: ["", "music"], places: ["", "b"], routes: [{ output: "b", engine: watch.engine }] }, 0)
   t.ok(report.status == Status.On && report.message == "no device")
   t.is(watch.mac.did, ["open a"])
+})
+
+test("whoever only listens is quiet about it, and makes room before the sound is taken", t => {
+  let watch = watching()
+  let wish: Wish = { on: false, slots: [""], places: [""], routes: [], listens: true }
+  t.ok(watch.round(wish, 0).status == Status.Off)
+  t.is(watch.round(wish, 9 * SECOND).message, "")
+  wish.on = true
+  t.ok(watch.round(wish, 10 * SECOND).status == Status.On)
+  t.is(watch.mac.did, ["listen a", "close a", "open a"])
+})
+
+test("a helper belongs to the program that started it, whatever it is called", t => {
+  const named = (id: string, pid: i64): Program => { return { id, name: "", path: "", pid, objects: [], playing: false } }
+  const programs = [named("com.spotify.client", 5), named("company.thebrowser.dia", 10), named("com.apple.Safari", 20)]
+  const parent = (pid: i64) => pid == 12 ? 11 : pid == 11 ? 10 : 1
+  t.is([ownerOf(programs, "company.thebrowser.browser.helper", 12, parent), ownerOf(programs, "com.apple.WebKit.GPU", 30, parent), ownerOf(programs, "com.spotify.client.helper", 31, parent), ownerOf(programs, "com.apple.Siri", 32, parent)], [1, 2, 0, -1])
 })

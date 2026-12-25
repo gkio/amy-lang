@@ -37,7 +37,7 @@ export struct ThisMac {
   usual(scope: u32): string { return words(usual(scope), "uid ") }
 
   mut open(key: string, part: Part): void throws {
-    this._open.push({ key: key.clone(), tap: try Tap.open(pointer(part.engine) as Ptr<Engine>, part.output, part.groups, part.others) })
+    this._open.push({ key: key.clone(), tap: try Tap.open(pointer(part.engine) as Ptr<Engine>, part.output, part.groups, part.others, part.listens) })
   }
 
   /// The tap ends with its place in the list.

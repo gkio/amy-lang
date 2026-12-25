@@ -106,3 +106,24 @@ test("if the window fails, the threads end, and the reason is passed on", t => {
   try { try withSound(true, sound => { throw new Error("no screen", "ENODEV") }) } catch (error) { why = error.message.clone() }
   t.is(why, "no screen")
 })
+
+test("the lamps wait for the sound while something plays, also when it is off, but only once the permission is there", t => {
+  let sound = demo(newEngine(48000))
+  sound.show(true)
+  t.ok(!sound.wish().listens && !sound.listen(0.1))
+  // Nothing has arrived yet, and still there is a next picture.
+  sound.power(true)
+  t.ok(sound.listen(0.1))
+  sound.settings.heard = true
+  sound.power(false)
+  sound.show(true)
+  t.ok(sound.wish().listens && sound.listen(0.1))
+  t.is(sound.wish().slots, ["", "demo.Music", "demo.Safari"])
+  // Whatever starts later gets lamps of its own too.
+  let more = demoReport()
+  more.programs[4].playing = true
+  sound.learn(more)
+  t.is(sound.wish().slots, ["", "demo.Music", "demo.Safari", "demo.TV"])
+  sound.show(false)
+  t.ok(!sound.wish().listens && !sound.listen(0.1))
+})

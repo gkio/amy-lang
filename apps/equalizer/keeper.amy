@@ -16,11 +16,11 @@ extern function dispatch_time(from: u64, nanoseconds: i64): u64
 /// A device that some programs have for themselves, with an engine of its own.
 export struct Route { output: string, engine: i64 }
 /// What is wanted. `slots` says which source of the engine each program has; the first one, without a name, is all others. `places` has
-/// the device of each of them, and "" for the one that the Mac uses. `tries` is how often somebody switched it so far.
+/// the device of each of them, and "" for the one that the Mac uses. With `listens`, the sound is only looked at while it is not `on`. `tries` is how often somebody switched it so far.
 export struct Wish {
-  on: bool, slots: string[], places: string[], routes: Route[], tries: i64 = 0, quit: bool = false
+  on: bool, slots: string[], places: string[], routes: Route[], tries: i64 = 0, quit: bool = false, listens: bool = false
 
-  copy(): Wish { return { on: this.on, slots: this.slots.map(x => x.clone()), places: this.places.map(x => x.clone()), routes: this.routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), tries: this.tries, quit: this.quit } }
+  copy(): Wish { return { on: this.on, slots: this.slots.map(x => x.clone()), places: this.places.map(x => x.clone()), routes: this.routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), tries: this.tries, quit: this.quit, listens: this.listens } }
 }
 export enum Status { Off, On, Failed }
 /// What is so. `usual` and `usualInput` are what the Mac uses itself, and `rate` is that of the device that plays, or would.
@@ -46,13 +46,13 @@ export function newShared(): Shared {
 /// Wakes the thread up.
 export function ring(bell: i64) { unsafe { dispatch_semaphore_signal(pointer(bell)) } }
 
-/// What plays on one device. `others` has all processes that are not its business, or is `null` if it takes only those in `groups`.
-export struct Part { output: string, engine: i64, rate: f64, groups: Group[], others: i64[] | null
+/// What plays on one device, or is only looked at if it `listens`. `others` has all processes that are not its business, or is `null` if it takes only those in `groups`.
+export struct Part { output: string, engine: i64, rate: f64, groups: Group[], others: i64[] | null, listens: bool = false
 
   /// A text that differs if anything does.
   key(): string {
     const others = this.others != null ? `all but ${this.others}` : "own"
-    return `${this.output} ${this.rate} ${this.groups.map(each => `${each.slot}:${each.objects}`)} ${others}`
+    return `${this.output} ${this.listens ? "listens" : "plays"} ${this.rate} ${this.groups.map(each => `${each.slot}:${each.objects}`)} ${others}`
   }
 }
 struct Running { key: string, engine: i64 }
@@ -82,6 +82,7 @@ export function split(wish: Wish, found: Program[], places: Output[], own: strin
   }
   for (const part of parts) for (const group of part.groups) for (const each of group.objects) others.push(each)
   parts[0].others = others
+  for (let i = 0; i < parts.length; i++) parts[i].listens = !wish.on
   return parts
 }
 
@@ -118,14 +119,16 @@ export struct Watch<M extends Mac> {
     const own = this.mac.usual(OUTPUT)
     if (wish.tries != this._tries) { this._tries = wish.tries; this._message = "" }
     if (wish.on) this._fit(split(wish, found, places, own, this.engine), time)
+    // Whoever only listens does not say why that is not possible, and does not wipe out why it stopped.
+    else if (wish.listens && this._message == "") { this._fit(split(wish, found, places, own, this.engine), time); this._message = "" }
     else this._closeAll()
     if (this._running.length > 0 && this._heard() != this._heardAt) this._proven = true
-    if (this.waits() && found.some(each => each.playing) && time - this._startedAt > PATIENCE * 1000000000) {
+    if (wish.on && this.waits() && found.some(each => each.playing) && time - this._startedAt > PATIENCE * 1000000000) {
       // Without the permission, the system hands over silence. Nobody hears anything then, so it is better to stop.
       this._closeAll()
       this._message = "Only silence arrives. Allow it in System Settings › Privacy & Security › Screen & System Audio Recording, and switch it on again."
     }
-    const status = this._running.length > 0 ? Status.On : this._message != "" ? Status.Failed : Status.Off
+    const status = wish.on && this._running.length > 0 ? Status.On : this._message != "" ? Status.Failed : Status.Off
     const at = places.findIndex(each => each.uid == own) ?? -1
     const rate = at < 0 ? 48000.0 : places[at].rate
     return { status, message: this._message.clone(), programs: found, outputs: places, inputs: recorders, usual: own, usualInput: this.mac.usual(INPUT), rate, answered: wish.tries }
@@ -134,13 +137,13 @@ export struct Watch<M extends Mac> {
   /// Closes what is not wanted any more before it opens anything: a program can only be in one tap.
   mut _fit(parts: Part[], time: i64) {
     const keys = parts.map(each => each.key())
-    if (this._running.length == 0) this._startedAt = time
     for (let i = this._running.length - 1; i >= 0; i--) {
       if (keys.includes(this._running[i].key)) continue
       this.mac.close(this._running[i].key)
       this._running.swap(i, this._running.length - 1)
       this._running.pop()
     }
+    if (this._running.length == 0) this._startedAt = time
     if (this._running.length == keys.length) return
     this._message = ""
     for (let i = 0; i < parts.length; i++) {
