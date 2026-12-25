@@ -1,0 +1,181 @@
+//! Shapes and draws letters with the canvas of a browser, which knows the fonts of the system and all scripts. `fonts.macos.amy` has the
+//! same functions for macOS.
+//!
+//! A browser only says how wide a text is. So `std/web/window.js` measures each word once, letter by letter, and here lines are made of that.
+import { floor, max } from "math";
+import { Glyph, GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
+
+extern function ui_font(families: Ptr<u8>, length: i32, size: f64, weight: f64, italic: i32, mono: i32, heights: Ptr<f64>): i32;
+extern function ui_shape(font: i32, text: Ptr<u8>, length: i32, count: Ptr<i32>): Ptr<Letter>;
+extern function ui_letter(font: i32, id: i32, quarter: i32, scale: f64, about: Ptr<i32>): Ptr<u8>;
+extern function free(memory: Ptr<u8>): void;
+
+/// A letter as the browser measured it: its number in the font, the byte it begins with, and what it is.
+struct Letter { id: i32, at: i32, kind: i32, width: f32 }
+const BACK = 1;
+const SPACE = 2;
+/// A line can end before it, also without a space.
+const ENDS = 4;
+const BREAK = 8;
+/// A letter that is not drawn: a space, or one that another draws with it.
+const EMPTY = 65535;
+
+/// A font at a size that the program asked for, with what lines of it need.
+struct Look { size: f64, bold: bool, mono: bool, face: i64, spacing: f64, font: i32, lineHeight: f64, baseline: f64 }
+
+export struct Fonts {
+  looks: Look[] = []
+  /// The points of the last letter that was drawn.
+  points: Ptr<u8> = null
+}
+
+export function newFonts(): Fonts { return {}; }
+export function closeFonts(mut fonts: Fonts) { unsafe { free(fonts.points); fonts.points = null; } }
+
+function lookFor(mut fonts: Fonts, wanted: Ptr<Shaping>): i64 {
+  unsafe {
+    const own = wanted[0];
+    for (let i = 0; i < fonts.looks.length; i++) {
+      const known = fonts.looks[i];
+      if (known.size == own.size && known.bold == own.bold && known.mono == own.mono && known.face == own.faceNumber) return i;
+    }
+    let heights: f64[2] = [0.0, 0.0];
+    const families = own.face == null ? "" : own.face[0].families.clone();
+    // Semibold is what macOS uses for titles.
+    const weight = own.face != null ? own.face[0].weight : own.bold ? 600.0 : 400.0;
+    const font = ui_font(families._bytes._items, families.length as i32, own.size, weight, own.face != null && own.face[0].italic ? 1 : 0, own.mono ? 1 : 0, __address(heights[0]));
+    const lineHeight = floor(own.size * 1.45 + 0.5);
+    fonts.looks.push({
+      size: own.size, bold: own.bold, mono: own.mono, face: own.faceNumber, spacing: own.face == null ? 0.0 : own.face[0].spacing, font, lineHeight,
+      baseline: (lineHeight - heights[0] - heights[1]) / 2.0 + heights[0],
+    });
+    return fonts.looks.length - 1;
+  }
+}
+
+/// After fonts of the page have loaded, their letters are others.
+export function forgetFonts(mut fonts: Fonts) { fonts.looks.clear(); }
+
+export function shape(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
+  unsafe {
+    mut fonts = (wanted[0].fonts as Ptr<Fonts>)[0];
+    mut paragraph = into[0];
+    const look = fonts.looks[lookFor(fonts, wanted)];
+    paragraph.lineHeight = look.lineHeight;
+    paragraph.baseline = look.baseline;
+    let count: i32 = 0;
+    const letters = wanted[0].length == 0 ? null : ui_shape(look.font, wanted[0].text, wanted[0].length as i32, __address(count));
+    breakLines(letters, count as i64, wanted[0].length, wanted[0].room, look, paragraph);
+    free(letters as Ptr<u8>);
+  }
+}
+
+/// Fills each line with as many words as fit, and spaces behind the last one that do not count. A word that is longer than a line goes on
+/// in the next one after any letter.
+function breakLines(letters: Ptr<Letter>, count: i64, length: i64, room: f64, look: Look, mut paragraph: Paragraph) {
+  unsafe {
+    let from = 0;
+    while (true) {
+      // Where the line ends, and how wide it is up to there without its spaces.
+      let to = from;
+      let good = -1;
+      let x = 0.0;
+      let ink = 0.0;
+      let word = 0.0;
+      let widest = 0.0;
+      let ends = false;
+      while (to < count) {
+        const letter = letters[to];
+        const kind = letter.kind as i64;
+        if ((kind & BREAK) != 0) { ends = true; break; }
+        const wide = letter.width as f64 + look.spacing;
+        const space = (kind & SPACE) != 0;
+        if (to > from && ((kind & ENDS) != 0 || !space && (letters[to - 1].kind as i64 & SPACE) != 0)) { good = to; word = 0.0; }
+        if (!space && x + wide > room + 0.01 && to > from) { to = good > from ? good : to; break; }
+        x += wide;
+        if (!space) { ink = x; word += wide; widest = max(widest, word); }
+        to += 1;
+      }
+      const last = to >= count;
+      paragraph.least = max(paragraph.least, widest);
+      addLine(letters, from, to, last && !ends ? length : letters[to].at as i64, last || ends, look, paragraph);
+      if (last) return;
+      // After a last line break, there is one more line.
+      from = ends ? to + 1 : to;
+    }
+  }
+}
+
+function addLine(letters: Ptr<Letter>, from: i64, to: i64, end: i64, whole: bool, look: Look, mut paragraph: Paragraph) {
+  unsafe {
+    const first = paragraph.glyphs.length;
+    const y = paragraph.lines.length as f64 * paragraph.lineHeight;
+    let width = 0.0;
+    let ink = 0.0;
+    let back = false;
+    for (let i = from; i < to; i++) {
+      const letter = letters[i];
+      const kind = letter.kind as i64;
+      back = back || (kind & BACK) != 0;
+      const wide = letter.width as f64 + look.spacing;
+      paragraph.glyphs.push({ id: letter.id as i64, font: look.font as i64, x: width, y, width: wide, at: letter.at as i64, back: (kind & BACK) != 0 });
+      width += wide;
+      if ((kind & SPACE) == 0) ink = width;
+    }
+    if (back) turn(paragraph.glyphs, first);
+    // Spaces at the end of a line that goes on do not count.
+    const seen = whole ? width : ink;
+    paragraph.lines.push({ from: from < to ? letters[from].at as i64 : end, to: end, first, last: paragraph.glyphs.length, width: seen });
+    paragraph.width = max(paragraph.width, seen);
+  }
+}
+
+/// Puts the letters of a line into the order in which they are seen, if some are read from the right. The line begins on that side if its
+/// first word does.
+// ponytail: whole words, without the marks of Unicode that change the direction. The rules of UAX #9 if somebody needs them.
+function turn(mut glyphs: Glyph[], first: i64) {
+  const count = glyphs.length;
+  if (first < count && glyphs[first].back) {
+    reverse(glyphs, first, count);
+    // Words that are read from the left stay as they are.
+    let from = first;
+    while (from < count) {
+      let to = from + 1;
+      if (!glyphs[from].back) while (to < count && !glyphs[to].back) to += 1;
+      if (to > from + 1) reverse(glyphs, from, to);
+      from = to;
+    }
+  } else {
+    let from = first;
+    while (from < count) {
+      let to = from + 1;
+      if (glyphs[from].back) while (to < count && glyphs[to].back) to += 1;
+      if (to > from + 1) reverse(glyphs, from, to);
+      from = to;
+    }
+  }
+  let x = 0.0;
+  for (let i = first; i < count; i++) { glyphs[i].x = x; x += glyphs[i].width; }
+}
+
+function reverse(mut glyphs: Glyph[], from: i64, to: i64) {
+  let [low, high] = [from, to - 1];
+  while (low < high) { glyphs.swap(low, high); low += 1; high -= 1; }
+}
+
+/// Draws one glyph into the room for it, which the next one takes.
+export function draw(wanted: Ptr<GlyphWanted>, into: Ptr<Picture>) {
+  unsafe {
+    if (wanted[0].id == EMPTY) return;
+    mut fonts = (wanted[0].fonts as Ptr<Fonts>)[0];
+    let about: i32[5] = [0, 0, 0, 0, 0];
+    free(fonts.points);
+    fonts.points = ui_letter(wanted[0].font as i32, wanted[0].id as i32, wanted[0].quarter as i32, wanted[0].scale, __address(about[0]));
+    into[0].points = fonts.points;
+    into[0].width = about[0] as i64;
+    into[0].height = about[1] as i64;
+    into[0].left = about[2] as i64;
+    into[0].top = about[3] as i64;
+    into[0].colored = about[4] == 1;
+  }
+}

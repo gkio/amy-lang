@@ -1,0 +1,147 @@
+//! Draws quads with WebGL 2. `gpu.macos.amy` has the same functions for macOS.
+import { Pixels, hold, letGo } from "ui/image";
+import { Painter, PictureWanted, Quad, Spot } from "ui/paint";
+import { Picture } from "ui/text";
+
+extern function ui_openGpu(shown: i32): i32;
+extern function ui_closeGpu(gpu: i32): void;
+extern function ui_nameOf(gpu: i32, length: Ptr<i32>): Ptr<u8>;
+extern function ui_renew(gpu: i32, size: i32, larger: i32): void;
+extern function ui_put(gpu: i32, colored: i32, x: i32, y: i32, width: i32, height: i32, points: Ptr<u8>): void;
+extern function ui_load(gpu: i32, picture: i32, width: i32, height: i32, points: Ptr<u8>): void;
+extern function ui_unload(gpu: i32, picture: i32): void;
+extern function ui_draw(gpu: i32, quads: Ptr<Quad>, count: i32, numbers: Ptr<f32>, numberCount: i32, batches: Ptr<i32>, batchCount: i32, width: i32, height: i32, color: i32, into: Ptr<u8>): void;
+extern function free(memory: Ptr<u8>): void;
+
+/// A picture of the program, the number that its texture has, and when it was drawn last.
+struct Shown { pixels: Ptr<Pixels>, texture: i64, version: i64, used: i64 }
+/// After so many pictures of the window without it, a texture goes.
+const PATIENCE = 300;
+
+export struct Gpu {
+  /// Its number in the page.
+  number: i32
+  pictures: Shown[] = []
+  textures: i64 = 0
+  /// For each batch its first quad, how many it has, and its texture.
+  batches: i32[] = []
+  /// Counts pictures of the window.
+  now: i64 = 0
+  /// For measuring.
+  calls: i64 = 0
+}
+
+export function openGpu(): Gpu throws { return try openFor(0); }
+/// The one that draws into the canvas of the page.
+export function openShown(): Gpu throws { return try openFor(1); }
+
+function openFor(shown: i32): Gpu throws {
+  unsafe {
+    const number = ui_openGpu(shown);
+    if (number < 0) throw new Error("this browser has no WebGL 2, or not for this page", "ENODEV");
+    return { number };
+  }
+}
+
+export function closeGpu(mut gpu: Gpu) {
+  unsafe { for (const shown of gpu.pictures) letGo(shown.pixels); }
+  gpu.pictures.clear();
+  unsafe { ui_closeGpu(gpu.number); }
+}
+
+/// What draws, for people who want to know: "WebGL, ANGLE (Apple, ANGLE Metal Renderer: Apple M4 Pro, Unspecified Version)".
+export function nameOf(gpu: Gpu): string {
+  unsafe {
+    let length: i32 = 0;
+    const text = ui_nameOf(gpu.number, __address(length));
+    const name = __text(text, length as i64).clone();
+    free(text);
+    return name;
+  }
+}
+
+/// Makes new textures for letters.
+export function renew(at: Ptr<Gpu>, by: Ptr<Painter>) {
+  unsafe { ui_renew(at[0].number, by[0].shelves[0].size as i32, by[0].shelves[1].size as i32); }
+}
+
+/// Puts a glyph where the painter found room for it.
+export function put(picture: Ptr<Picture>, spot: Ptr<Spot>) {
+  unsafe {
+    const own = picture[0];
+    ui_put((own.gpu as Ptr<Gpu>)[0].number, own.colored ? 1 : 0, spot[0].x as i32, spot[0].y as i32, own.width as i32, own.height as i32, own.points);
+  }
+}
+
+/// Finds the texture of a picture, and fills it again if its points changed.
+export function load(at: Ptr<Gpu>, wanted: Ptr<PictureWanted>) {
+  unsafe {
+    mut gpu = at[0];
+    const pixels = wanted[0].pixels;
+    let place = pixels[0].place;
+    if (place >= gpu.pictures.length || gpu.pictures[place].pixels != pixels) {
+      place = gpu.pictures.length;
+      for (let i = 0; i < gpu.pictures.length; i++) if (gpu.pictures[i].pixels == pixels) place = i;
+      if (place == gpu.pictures.length) {
+        hold(pixels);
+        gpu.pictures.push({ pixels, texture: gpu.textures, version: -1, used: 0 });
+        gpu.textures += 1;
+      }
+      pixels[0].place = place;
+    }
+    mut shown = gpu.pictures[place];
+    shown.used = gpu.now;
+    if (pixels[0].points == null) return;
+    if (shown.version != pixels[0].version) {
+      ui_load(gpu.number, shown.texture as i32, pixels[0].width as i32, pixels[0].height as i32, pixels[0].points);
+      shown.version = pixels[0].version;
+    }
+    wanted[0].place = place;
+  }
+}
+
+/// Everything has to be loaded again: the page had to give up its textures.
+export function forgetPictures(mut gpu: Gpu) { for (let i = 0; i < gpu.pictures.length; i++) gpu.pictures[i].version = -1; }
+
+/// Lets go of pictures that the program dropped, and of textures that were not drawn for long.
+function prune(mut gpu: Gpu) {
+  gpu.now += 1;
+  if (gpu.now % 60 != 0) return;
+  for (let i = gpu.pictures.length - 1; i >= 0; i--) {
+    unsafe {
+      const gone = gpu.pictures[i].pixels[0].users == 1;
+      if (!gone && gpu.now - gpu.pictures[i].used < PATIENCE) continue;
+      ui_unload(gpu.number, gpu.pictures[i].texture as i32);
+      gpu.pictures[i].version = -1;
+      if (!gone) continue;
+      letGo(gpu.pictures[i].pixels);
+      gpu.pictures.swap(i, gpu.pictures.length - 1);
+      gpu.pictures.pop();
+    }
+  }
+}
+
+/// Draws all quads, into the canvas or to `into`.
+export function drawInto(mut gpu: Gpu, painter: Painter, width: i64, height: i64, color: i64, into: Ptr<u8>) {
+  gpu.batches.clear();
+  for (const batch of painter.batches) {
+    gpu.batches.push(batch.first as i32);
+    gpu.batches.push(batch.count as i32);
+    gpu.batches.push((batch.picture < 0 ? -1 : gpu.pictures[batch.picture].texture) as i32);
+  }
+  unsafe {
+    ui_draw(gpu.number, painter.quads._items, painter.quads.length as i32, painter.numbers._items, painter.numbers.length as i32, gpu.batches._items, painter.batches.length as i32,
+      width as i32, height as i32, color as i32, into);
+  }
+  gpu.calls += painter.batches.length;
+  prune(gpu);
+}
+
+/// Draws a picture without a window, and returns its points as blue, green, red and opacity.
+export function drawApart(mut gpu: Gpu, painter: Painter, width: i64, height: i64, color: i64): u8[] {
+  let points: u8[] = [];
+  points.reserve(width * height * 4);
+  for (let i = 0; i < width * height * 4; i++) points.push(0);
+  unsafe { drawInto(gpu, painter, width, height, color, points._items); }
+  return points;
+}

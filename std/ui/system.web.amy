@@ -1,0 +1,426 @@
+//! The window of a page. `system.macos.amy` has the same functions for macOS.
+//!
+//! `std/web/window.js` listens to the page, and calls the functions in the second half of this file. The program itself is put aside until
+//! its window is closed. Moves of the pointer are only noted, and handled before the next picture. All else is handled at once: only during
+//! an event lets a browser write to the clipboard, and only then can the window say that it had a use for a key.
+import { nanoseconds } from "clock/system";
+import { Change, Event, Key, What, WindowOptions } from "ui/events";
+import { Fonts, closeFonts, draw, forgetFonts, newFonts, shape } from "ui/fonts";
+import { Gpu, closeGpu, drawInto, forgetPictures, load, nameOf, openShown, put, renew } from "ui/gpu";
+import { Painter, newPainter, paint } from "ui/paint";
+import { Ui, newUi, pointerOf, reaches, rowHeight, scrolls, settle, update, writes } from "ui/state";
+import { dark, highContrast, light } from "ui/theme";
+import { Pointer, Role, Shape } from "ui/tree";
+import { max } from "math";
+
+/// 0 if the page has no place for a window, 1 if there is one already, and 2 if it can open.
+extern function ui_mayOpen(): i32;
+extern function ui_open(window: Ptr<Window>, tick: Ptr<u8>, pointer: Ptr<u8>, key: Ptr<u8>, text: Ptr<u8>, choose: Ptr<u8>, size: Ptr<u8>, told: Ptr<u8>, part: Ptr<u8>, parts: Ptr<u8>, lost: Ptr<u8>): void;
+/// Puts the program aside until `ui_close`.
+extern function ui_wait(): void;
+extern function ui_close(): void;
+extern function ui_title(title: Ptr<u8>, length: i32): void;
+extern function ui_least(width: f64, height: f64): void;
+/// When to call `tick`: at the next picture, after so many milliseconds, or below 0 only if something happens.
+extern function ui_next(milliseconds: f64): void;
+extern function ui_point(pointer: Pointer): void;
+extern function ui_copy(text: Ptr<u8>, length: i32): void;
+extern function ui_paste(): void;
+extern function ui_menu(x: f64, y: f64): void;
+/// Where texts go: 0 is nowhere, 1 one line, 2 several, and 3 what nobody may see. The text is what is around the cursor.
+extern function ui_write(kind: i32, x: f64, y: f64, height: f64, text: Ptr<u8>, length: i32, from: i32, to: i32, first: i32): void;
+/// Has `onParts` called soon, which describes each part and then says that these were all.
+extern function ui_speak(): void;
+extern function ui_part(id: i64, role: i32, state: i32, name: Ptr<u8>, nameLength: i32, value: Ptr<u8>, valueLength: i32, x: f64, y: f64, width: f64, height: f64, at: f64, from: f64, to: f64): void;
+extern function ui_parts(focus: i64, name: Ptr<u8>, length: i32): void;
+extern function ui_wake(): void;
+extern function free(memory: Ptr<u8>): void;
+
+/// So many bytes on each side of the cursor are what an input method knows of a text.
+const AROUND = 1000;
+
+export struct Window {
+  ui: Ui
+  painter: Painter
+  fonts: Fonts
+  gpu: Gpu
+  opened: bool = false
+  /// Whether one picture follows the other, so that time goes on from the last one.
+  runs: bool = false
+  /// When something changes by itself, and whether the body has to say how: see `plan`.
+  due: i64 = -1
+  asks: bool = false
+  pointer: Pointer = Pointer.Auto
+  /// Whether an input has the keyboard.
+  writes: bool = false
+  /// How often the window had been described when screen readers heard about it.
+  told: i64 = -1
+}
+
+// ---- opening and closing ----
+
+/// Shows a window until it is closed, or until its body fails.
+export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, options: WindowOptions): Ptr<Error> throws {
+  unsafe {
+    const may = ui_mayOpen();
+    if (may == 0) throw new Error("there is no page to show a window in: `start` needs a `canvas`", "ENODEV");
+    if (may == 1) throw new Error("a page can only show one window at a time", "EBUSY");
+    const window = malloc(__size<Window>()) as Ptr<Window>;
+    if (window == null) panic("out of memory");
+    __write(window[0], { ui: newUi(__codeHere(shape(null, null))), painter: newPainter(), fonts: newFonts(), gpu: try openShown() });
+    mut own = window[0];
+    own.ui.code = code;
+    own.ui.body = body;
+    own.ui.texts.fonts = __address(own.fonts) as Ptr<u8>;
+    own.painter.fonts = own.ui.texts.fonts;
+    own.painter.gpu = __address(own.gpu) as Ptr<u8>;
+    own.painter.draw = __codeHere(draw(null, null));
+    own.painter.renew = __codeHere(renew(null, null));
+    own.painter.put = __codeHere(put(null, null));
+    own.painter.load = __codeHere(load(null, null));
+    own.ui.gpu = nameOf(own.gpu);
+    ui_title(title._bytes._items, title.length as i32);
+    ui_least(options.minWidth, options.fits ? 0.0 : options.minHeight);
+    // This also says how large the window is and what people chose for their system, and only notes both.
+    ui_open(window, __codeHere(tick(null)), __codeHere(onPointer(null, What.Move, 0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0.0)), __codeHere(onKey(null, What.Key, Key.Other, null, 0, 0, false, 0.0)),
+      __codeHere(onText(null, What.Text, null, 0, 0, 0, 0, false)), __codeHere(onChoose(null, 0, 0)), __codeHere(onSize(null, 0.0, 0.0, 0.0)), __codeHere(onTold(null, What.Wake, 0)),
+      __codeHere(onPart(null, What.Press, 0)), __codeHere(onParts(null)), __codeHere(onLost(null)));
+    own.ui.events.clear();
+    own.ui.time = nanoseconds();
+    own.ui.before = own.ui.time;
+    own.opened = true;
+    settle(__address(own.ui));
+    if (own.ui.error == null && !own.ui.closed) { show(own); after(own); }
+    while (own.ui.error == null && !own.ui.closed) ui_wait();
+    const error = own.ui.error;
+    own.ui.error = null;
+    ui_close();
+    closeGpu(own.gpu);
+    closeFonts(own.fonts);
+    __drop(window[0]);
+    free(window as Ptr<u8>);
+    return error;
+  }
+}
+
+// ---- the loop ----
+
+/// Handles what happened. `picture` says whether one follows right after it.
+function step(mut window: Window, picture: bool) {
+  unsafe {
+    const ui = __address(window.ui);
+    if (!window.opened || ui[0].busy || ui[0].closed || ui[0].error != null) return;
+    // Between two pictures no time goes by, so that nothing that moves takes a step for each event.
+    if (picture || !window.runs) {
+      const now = nanoseconds();
+      ui[0].before = window.runs ? ui[0].time : now - 8333333;
+      ui[0].time = now;
+      if (window.due >= 0 && now >= window.due) { ui[0].stale = true; ui[0].again = ui[0].again || window.asks; }
+      if (picture && ui[0].lively) ui[0].again = true;
+    }
+    update(ui);
+    exchange(window);
+    if (ui[0].closed || ui[0].error != null) ui_close(); else after(window);
+  }
+}
+
+/// Tells the page what is different now, and when the next picture is due.
+function after(mut window: Window) {
+  unsafe {
+    // Only a panel can be put away.
+    window.ui.hides = false;
+    const pointer = pointerOf(window.ui);
+    if (pointer != window.pointer) { window.pointer = pointer; ui_point(pointer); }
+    write(window);
+    if (window.told != window.ui.counts.passes) { window.told = window.ui.counts.passes; ui_speak(); }
+    plan(window);
+  }
+}
+
+function plan(mut window: Window) {
+  unsafe {
+    const ui = window.ui;
+    window.runs = ui.stale || ui.moving || ui.lively || ui.events.length > 0;
+    window.due = -1;
+    if (window.runs) { ui_next(0.0); return; }
+    const now = nanoseconds();
+    const blinks = ui.blinksIn(now);
+    const changes = ui.chord.changesIn(now);
+    const sleeps = blinks < 0 || changes >= 0 && changes < blinks ? changes : blinks;
+    if (sleeps < 0) { ui_next(-1.0); return; }
+    window.due = now + sleeps;
+    // What an app draws itself, it also has to draw again itself.
+    const node = ui.nodeOf(ui.focus);
+    window.asks = sleeps == changes || node >= 0 && ui.trees[1].nodes[node].role == Role.Writer;
+    ui_next(sleeps as f64 / 1000000.0);
+  }
+}
+
+/// Paints the window, and draws it if it looks different than before.
+function show(mut window: Window) {
+  if (!paint(window.ui, window.painter)) return;
+  const scale = window.ui.scale;
+  drawInto(window.gpu, window.painter, max(window.ui.width * scale + 0.5, 1.0) as i64, max(window.ui.height * scale + 0.5, 1.0) as i64, window.ui.themes[0].background, null);
+  window.ui.counts.frames += 1;
+}
+
+/// Copies and pastes what an input asked for, and opens its menu.
+function exchange(mut window: Window) {
+  unsafe {
+    if (window.ui.wantsMenu) { window.ui.wantsMenu = false; ui_menu(window.ui.x, window.ui.y); }
+    if (window.ui.hasCopied) { window.ui.hasCopied = false; ui_copy(window.ui.copied._bytes._items, window.ui.copied.length as i32); }
+    if (window.ui.wantsPaste) { window.ui.wantsPaste = false; ui_paste(); }
+  }
+}
+
+/// Tells the page about the input that has the keyboard: where its cursor is, and what is around that.
+function write(mut window: Window) {
+  unsafe {
+    const node = writingIn(window.ui);
+    if (node < 0) {
+      if (window.writes) { window.writes = false; ui_write(0, 0.0, 0.0, 0.0, null, 0, 0, 0, 0); }
+      return;
+    }
+    window.writes = true;
+    const ui = window.ui;
+    const own = ui.trees[1].nodes[node];
+    const editor = ui.editors[ui.slots.items[own.slot].editor];
+    let [x, y, high] = [own.x, own.y, own.height];
+    if (own.role != Role.Writer) {
+      const paragraph = ui.texts.items[own.paragraph];
+      const start = own.checked ? 0 : editor.start();
+      high = rowHeight(ui.texts, own);
+      x += own.left + paragraph.xOf(start) - editor.shift;
+      y += own.top - ui.slots.items[own.slot].scroll + paragraph.lineOf(start) as f64 * high;
+    }
+    // What stands there while it is empty is no text.
+    const text = ui.trees[1].letters.slice(own.from, own.checked ? own.from : own.to);
+    let from = max((editor.start() - AROUND) as f64, 0.0) as i64;
+    let to = editor.end() + AROUND < text.length ? editor.end() + AROUND : text.length;
+    if (editor.end() > text.length) { from = 0; to = 0; }
+    // Neither begins nor ends within a letter.
+    while (from > 0 && (text[from] & 0xc0) == 0x80) from -= 1;
+    while (to < text.length && (text[to] & 0xc0) == 0x80) to += 1;
+    const part = text.slice(from, to);
+    const start = to == from ? 0 : editor.start() - from;
+    const end = to == from ? 0 : editor.end() - from;
+    ui_write(own.wrap && own.role == Role.Input || own.role == Role.Writer ? 2 : 1, x, y, high, part._bytes._items, part.length as i32, start as i32, end as i32, from as i32);
+  }
+}
+
+/// The node of the input that has the keyboard, or -1.
+function writingIn(ui: Ui): i64 {
+  const node = ui.nodeOf(ui.focus);
+  return node >= 0 && writes(ui.trees[1].nodes[node].role) && ui.slots.items[ui.trees[1].nodes[node].slot].editor >= 0 ? node : -1;
+}
+
+// ---- what the page calls ----
+
+/// A text that the page made room for.
+function take(text: Ptr<u8>, length: i32): string {
+  unsafe {
+    const own = __text(text, length as i64).clone();
+    free(text);
+    return own;
+  }
+}
+
+/// Once for each picture of the screen, while there is something to do.
+function tick(window: Ptr<Window>) {
+  unsafe {
+    step(window[0], true);
+    // Nothing is left of it once it is closed.
+    if (window[0].ui.closed || window[0].ui.error != null) return;
+    if (window[0].ui.stale || window[0].ui.moving) show(window[0]);
+    plan(window[0]);
+  }
+}
+
+/// Of a wheel, returns whether anything below the pointer scrolls, so that the page does not. Of a finger, which comes as a move
+/// with the bit 32 in `held`, whether what is below it is dragged.
+function onPointer(window: Ptr<Window>, what: What, x: f64, y: f64, dx: f64, dy: f64, button: i32, clicks: i32, held: i32, time: f64): bool {
+  unsafe {
+    mut own = window[0];
+    const keys = held as i64;
+    let made: Event = {
+      what, x, y, dx, dy, button: button as i64, clicks: clicks as i64, shift: (keys & 1) != 0, control: (keys & 2) != 0, alt: (keys & 4) != 0, command: (keys & 8) != 0,
+      time: (time * 1000000.0) as i64,
+    };
+    // As everywhere on macOS, a click with the control key is one of the right button.
+    if (own.ui.apple && made.control && made.button == 0 && (what == What.Down || what == What.Up)) made.button = 1;
+    own.ui.events.push(made);
+    if (what == What.Down || what == What.Up || (keys & 32) != 0) step(own, false); else plan(own);
+    if (what == What.Wheel) return turns(own.ui, x, y);
+    if ((keys & 32) == 0) return true;
+    const node = own.ui.nodeOf(own.ui.over);
+    return node >= 0 && (own.ui.trees[1].nodes[node].role == Role.Slider || own.ui.trees[1].nodes[node].role == Role.Area);
+  }
+}
+
+/// Whether anything at this place takes a wheel.
+function turns(ui: Ui, x: f64, y: f64): bool {
+  for (const node of ui.trees[1].nodes) {
+    if ((scrolls(node) || node.role == Role.Area) && x >= node.x && y >= node.y && x < node.x + node.width && y < node.y + node.height) return true;
+  }
+  return false;
+}
+
+/// Returns whether the window had a use for it. `types` says that it brings up a text: the page gives that to the input itself, and what
+/// comes of it arrives in `onText`.
+function onKey(window: Ptr<Window>, what: What, key: Key, letters: Ptr<u8>, length: i32, held: i32, types: bool, time: f64): bool {
+  unsafe {
+    mut own = window[0];
+    const said = take(letters, length);
+    const parts = said.split("\0");
+    const keys = held as i64;
+    let made: Event = {
+      what, key, text: key == Key.Other ? parts[0].clone() : "", typed: key == Key.Other ? parts[1].clone() : "", digit: key == Key.Other ? parts[2].clone() : "",
+      shift: (keys & 1) != 0, control: (keys & 2) != 0, alt: (keys & 4) != 0, command: (keys & 8) != 0, repeated: (keys & 16) != 0, time: (time * 1000000.0) as i64,
+    };
+    // What came before may decide who gets this key.
+    if (own.ui.events.length > 0) step(own, false);
+    if (what == What.Key && writingIn(own.ui) >= 0 && !own.ui.chord.takesAll(nanoseconds())) {
+      if (types) return false;
+      if (own.ui.apple && made.control && !made.command && !made.alt) mean(made);
+    }
+    const free = !made.control && !made.alt && !made.command && !(key == Key.Other && parts[0].length > 1);
+    own.ui.chord.unused = false;
+    own.ui.events.push(made);
+    step(own, false);
+    // Whatever nobody needs is for the browser, if it may be one of its shortcuts.
+    return free || !own.ui.chord.unused;
+  }
+}
+
+/// The keys that move the cursor of all texts on macOS, which come from Emacs. A native window hears from the system what they mean.
+function mean(mut event: Event) {
+  const [letters, meant] = ["bfpnhdaek", [Key.Left, Key.Right, Key.Up, Key.Down, Key.Backspace, Key.Delete, Key.Left, Key.Right, Key.Delete]];
+  const at = letters.indexOf(event.text);
+  if (event.text.length != 1 || at == null) return;
+  event.key = meant[at];
+  event.control = false;
+  event.command = at >= 6;
+}
+
+/// What was typed, pasted or dictated, or what an input method shows. `from` and `to` are the part of the text that it replaces, or -1 for
+/// what is chosen, and `at` is where the cursor is in it.
+function onText(window: Ptr<Window>, what: What, text: Ptr<u8>, length: i32, from: i32, to: i32, at: i32, pasted: bool) {
+  unsafe {
+    mut own = window[0];
+    const written = take(text, length);
+    if (from >= 0) choose(own.ui, from as i64, to as i64);
+    if (what == What.Text && written == "") own.ui.events.push({ what: What.Key, key: Key.Backspace });
+    else own.ui.events.push({ what, text: written, at: what == What.Compose ? at as i64 : 0, pasted });
+    step(own, false);
+  }
+}
+
+/// Chooses a part of the text of the input that has the keyboard.
+function choose(mut ui: Ui, from: i64, to: i64) {
+  const node = writingIn(ui);
+  if (node < 0 || ui.trees[1].nodes[node].checked) return;
+  const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
+  ui.editors[editor].place(from, false);
+  ui.editors[editor].place(to, true);
+}
+
+/// The page chose another part, such as all of it in its menu.
+function onChoose(window: Ptr<Window>, from: i32, to: i32) {
+  unsafe {
+    choose(window[0].ui, from as i64, to as i64);
+    window[0].ui.stale = true;
+    window[0].ui.follow = true;
+    step(window[0], false);
+  }
+}
+
+/// The page shows the window in its new size only once this returns, so the picture for that has to be there by then.
+function onSize(window: Ptr<Window>, width: f64, height: f64, scale: f64) {
+  unsafe {
+    mut own = window[0];
+    if (own.ui.scale != scale) { own.ui.scale = scale; own.ui.stale = true; }
+    if (own.ui.width == width && own.ui.height == height && !own.ui.stale) return;
+    if (!own.opened) { own.ui.width = width; own.ui.height = height; return; }
+    own.ui.events.push({ what: What.Resize, x: width, y: height });
+    step(own, false);
+    if (own.ui.busy || own.ui.closed || own.ui.error != null) return;
+    show(own);
+    plan(own);
+  }
+}
+
+/// `look` has a bit each for dark, much contrast, no motion and computers of Apple. Of `Held`, it says whether the main key is.
+function onTold(window: Ptr<Window>, what: What, look: i32) {
+  unsafe {
+    mut own = window[0];
+    const bits = look as i64;
+    if (what == What.Appearance) {
+      own.ui.given = (bits & 2) != 0 ? highContrast((bits & 1) != 0) : (bits & 1) != 0 ? dark() : light();
+      if ((bits & 4) != 0) own.ui.given.fades = 0.0;
+      own.ui.apple = (bits & 8) != 0;
+    }
+    if (what == What.Deactivate && !own.opened) own.ui.active = false;
+    own.ui.events.push({ what, command: what == What.Held && bits != 0 });
+    step(own, false);
+  }
+}
+
+/// The graphics processor lost everything, or fonts of the page have loaded: all letters and pictures are made again.
+function onLost(window: Ptr<Window>) {
+  unsafe {
+    mut own = window[0];
+    forgetFonts(own.fonts);
+    forgetPictures(own.gpu);
+    own.ui.texts.forget(true);
+    own.painter.scale = 0.0;
+    own.painter.before.clear();
+    own.ui.events.push({ what: What.Wake });
+    step(own, false);
+  }
+}
+
+/// Tells the window that something is new, also from inside of a task.
+export function wakeAll() { unsafe { ui_wake(); } }
+
+// ponytail: a page hears neither of batteries nor of disks, and nothing in the library asks about a connection.
+export function listen(what: Change) {}
+
+// ---- screen readers ----
+
+/// One of them presses a part, or chooses it.
+function onPart(window: Ptr<Window>, what: What, id: i64) {
+  unsafe { window[0].ui.events.push({ what, id }); step(window[0], false); }
+}
+
+/// All parts of the window that say or do something, in the order in which they are read.
+function onParts(window: Ptr<Window>) {
+  unsafe {
+    const ui = window[0].ui;
+    const letters = ui.trees[1].letters;
+    const writing = writingIn(ui);
+    for (let i = 0; i < ui.trees[1].nodes.length; i++) {
+      const node = ui.trees[1].nodes[i];
+      // The input with the keyboard is there already: it is the one that takes texts.
+      if (node.role == Role.None || !node.seen || i == writing || !reaches(ui, i)) continue;
+      const clip = ui.trees[1].clips[node.clip];
+      if (node.y + node.height <= clip.top - 2000.0 || node.y >= clip.bottom + 2000.0) continue;
+      // The line of a `splitter`. The knobs of a canvas can be pulled too.
+      const line = node.handle && ui.trees[1].nodes[node.parent].shape != Shape.Canvas;
+      const text = letters.slice(node.from, node.to);
+      const name = node.nameTo > node.nameFrom ? letters.slice(node.nameFrom, node.nameTo) : text;
+      const value = writes(node.role) && !node.checked ? text : "";
+      let [from, to] = [0.0, 1.0];
+      if (node.role == Role.Slider) for (const one of ui.trees[1].limits) if (one.id == node.id) { from = one.from; to = one.to; }
+      const state = (node.disabled ? 1 : 0) | (node.checked ? 2 : 0) | (node.wrap ? 4 : 0) | (node.pointer == Pointer.Sideways ? 8 : 0);
+      ui_part(node.id, (line ? 13 : node.role as i64) as i32, state as i32, name._bytes._items, name.length as i32, value._bytes._items, value.length as i32, node.x, node.y, node.width, node.height,
+        from + node.value * (to - from), from, to);
+    }
+    const focused = ui.nodeOf(ui.focus);
+    let name = "";
+    if (focused >= 0) {
+      const node = ui.trees[1].nodes[focused];
+      if (node.nameTo > node.nameFrom) name = letters.slice(node.nameFrom, node.nameTo);
+    }
+    ui_parts(ui.focus, name._bytes._items, name.length as i32);
+  }
+}

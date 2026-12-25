@@ -6,6 +6,9 @@ class Ended {
   constructor(status) { this.status = status; }
 }
 
+/// Leaves a program that waits, in a browser that cannot put it aside.
+class Waits {}
+
 /// Whether the browser can put a running program aside until something happened: Chrome 137, Firefox 153, Safari 27.
 const canPark = "Suspending" in WebAssembly && "promising" in WebAssembly;
 
@@ -23,6 +26,15 @@ export async function start(source, { args = [], write = toConsole(), isTerminal
     try { return page.table.get(code)(...values); } finally { page.inside -= 1; }
   };
   page.park = work => canPark ? new WebAssembly.Suspending(work) : work;
+  /// Room for something that the program lets go of.
+  page.room = size => page.exports.amy_room(size) >>> 0;
+  /// The program waits for its window. If it cannot be put aside, it ends here, but what it has in memory stays: only what comes after
+  /// the window is never done.
+  page.wait = () => {
+    page.closed = new Promise((go, fail) => { page.go = go; page.fail = fail; });
+    if (canPark) return page.closed;
+    throw new Waits();
+  };
 
   const env = {
     write(file, at, size) { write(file, page.bytes(at, size)); return size; },
@@ -42,19 +54,28 @@ export async function start(source, { args = [], write = toConsole(), isTerminal
     amy_mayPark: () => canPark && page.inside === 0 ? 1 : 0,
     amy_park: page.park(milliseconds => new Promise(done => setTimeout(done, Math.ceil(milliseconds)))),
     ...numbers,
-    ...typeof connectWindow === "function" ? connectWindow(page) : {},
+    ...typeof connectWindow === "function" ? connectWindow(page) : { ui_mayOpen: () => 0, ui_openGpu: () => -1 },
     ...own,
   };
   const module = await compile(source);
-  const missing = WebAssembly.Module.imports(module).filter(({ name }) => !(name in env)).map(({ name }) => name);
+  const missing = WebAssembly.Module.imports(module).filter(({ name }) => !(name in env)).map(({ name }) => name).filter(name => {
+    // Without a page there is no window, and so nobody calls these.
+    if (name.startsWith("ui_")) env[name] = () => { throw new Error("there is no page"); };
+    return !name.startsWith("ui_");
+  });
   if (missing.length > 0) throw new Error(`the program calls ${missing.join(", ")}, so \`start\` needs \`own\` with that`);
   const { exports } = await WebAssembly.instantiate(module, { env });
+  page.exports = exports;
   page.memory = exports.memory;
   page.table = exports.__indirect_function_table;
 
   const main = canPark ? WebAssembly.promising(exports.main) : exports.main;
   try {
-    return await main(args.length + 1, writeArguments(page, exports, args));
+    try { return await main(args.length + 1, writeArguments(page, args)); } catch (error) {
+      if (!(error instanceof Waits)) throw error;
+      await page.closed;
+      return 0;
+    }
   } catch (error) {
     if (error instanceof Ended) return error.status;
     write(2, encoder.encode(`error ${explain(error)}\n`));
@@ -82,11 +103,11 @@ function explain(error) {
 }
 
 /// Texts with a zero at the end, and before them the address of each and a last one that is null, as C has them.
-function writeArguments(page, exports, args) {
+function writeArguments(page, args) {
   const texts = ["amy", ...args].map(text => encoder.encode(`${text}\0`));
   const table = (texts.length + 1) * 4;
   const size = texts.reduce((sum, text) => sum + text.length, table);
-  const at = exports.amy_room(size);
+  const at = page.room(size);
   let next = at + table;
   const addresses = new Uint32Array(page.memory.buffer, at, texts.length + 1);
   texts.forEach((text, i) => { addresses[i] = next; page.bytes(next, text.length).set(text); next += text.length; });

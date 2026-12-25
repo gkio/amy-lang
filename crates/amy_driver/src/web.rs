@@ -20,10 +20,16 @@ pub fn build(file: &Path, compiled: &Generated, folder: &Path) -> Result<(), Str
     let name = file.file_stem().unwrap_or_default().to_string_lossy();
     std::fs::create_dir_all(folder).map_err(|e| cannot_write(folder, &e))?;
     program(compiled, &folder.join(format!("{name}.wasm")))?;
-    let script = format!("<script type=\"module\">\n  import {{ start }} from \"./{name}.js\";\n");
-    let body = format!("<pre></pre>\n{script}  const page = document.querySelector(\"pre\");\n  const text = new TextDecoder();\n  start(\"{name}.wasm\", {{ write: (file, bytes) => page.append(text.decode(bytes)) }});\n</script>");
+    // Only a program that opens a window has this in it.
+    let window = compiled.ir.contains("@ui_open(");
+    let script = if window { format!("{}\n{}", amy_std::HOST, amy_std::WINDOW) } else { amy_std::HOST.into() };
+    let body = if window {
+        format!("<style>html, body {{ height: 100%; margin: 0; overflow: hidden }} canvas {{ display: block; width: 100%; height: 100% }}</style>\n<canvas></canvas>\n<script type=\"module\">\n  import {{ start }} from \"./{name}.js\";\n  start(\"{name}.wasm\", {{ canvas: document.querySelector(\"canvas\"), title: text => {{ document.title = text; }} }});\n</script>")
+    } else {
+        format!("<pre></pre>\n<script type=\"module\">\n  import {{ start }} from \"./{name}.js\";\n  const page = document.querySelector(\"pre\");\n  const text = new TextDecoder();\n  start(\"{name}.wasm\", {{ write: (file, bytes) => page.append(text.decode(bytes)) }});\n</script>")
+    };
     let page = amy_std::PAGE.replace("TITLE", &name).replace("BODY", &body);
-    for (file, text) in [(format!("{name}.js"), amy_std::HOST), ("index.html".into(), &page)] {
+    for (file, text) in [(format!("{name}.js"), &script), ("index.html".into(), &page)] {
         let path = folder.join(file);
         std::fs::write(&path, text).map_err(|e| cannot_write(&path, &e))?;
     }
@@ -51,6 +57,8 @@ fn program(compiled: &Generated, output: &Path) -> Result<(), String> {
     let object = output.with_extension(format!("{}.o", std::process::id()));
     let mut clang = clang::command_for(Mode::Fast, Target::WEB);
     let made = clang::start(clang.args(FEATURES).arg("-c"), &object, &[]).and_then(|clang| clang::finish(clang, &compiled.ir));
+    // Apple left it out of its own for years.
+    let made = made.map_err(|e| if e.contains("No available targets") { look::error("this `clang` cannot make WebAssembly: `brew install llvm` has one that can, and `AMY_CLANG` says where it is") } else { e });
     let linked = made.and_then(|()| link(&object, output));
     let _ = std::fs::remove_file(&object);
     linked

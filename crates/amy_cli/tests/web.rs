@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Modules that need something a page does not have.
-const NOT_ON_WEB: [&str; 7] = ["audio", "bench", "fs", "http", "net", "terminal", "ui"];
+const NOT_ON_WEB: [&str; 6] = ["audio", "bench", "fs", "http", "net", "terminal"];
 /// Cases about something else that is not there.
 const OTHERS: [(&str, &str); 12] = [
     ("call_wishes", "calls C"),
@@ -26,8 +26,10 @@ fn amy(args: &[&str], file: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_amy")).args(args).arg(file).stdin(Stdio::null()).output().unwrap()
 }
 
-fn has_node() -> bool {
-    Command::new("node").arg("--version").output().is_ok_and(|output| output.status.success())
+/// Whether this computer can make such programs and run them.
+fn can_run() -> bool {
+    let says = |program: &str, what: &str| Command::new(program).arg(what).output().map(|output| String::from_utf8_lossy(&output.stdout).into_owned()).unwrap_or_default();
+    says("node", "--version").starts_with('v') && says("clang", "-print-targets").contains("wasm32")
 }
 
 fn check(path: &Path) -> Result<(), String> {
@@ -52,7 +54,7 @@ fn check(path: &Path) -> Result<(), String> {
 
 #[test]
 fn cases_in_node() {
-    if !has_node() {
+    if !can_run() {
         return;
     }
     let all = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases")).unwrap().map(|entry| entry.unwrap().path());

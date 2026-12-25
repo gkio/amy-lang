@@ -964,7 +964,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         g.want(Wanted::Function(id));
         prepare = Some(id);
     }
-    if g.called.contains(POWERS) {
+    if g.called.contains(POWERS) && !web {
         g.powers();
     }
     let mut places = Vec::new();
@@ -2298,6 +2298,8 @@ done:
                 Some(Intrinsic::Inline) => "alwaysinline ",
                 Some(Intrinsic::Rare) => "cold noinline ",
                 Some(_) => "noinline ",
+                // People wait until a page has it, and a window has to be done only once for each picture.
+                None if self.p.target.web() && self.sources.file_of(f.code.span).0.starts_with("std/ui") => "minsize optsize ",
                 None => "",
             },
         };

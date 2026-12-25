@@ -11,6 +11,8 @@ extern function amy_heapStart(): i64;
 
 const UNUSED = 118;
 const END = 119;
+/// Where `powersOfTen` has its table, or 0.
+const POWERS = 120;
 /// In front of each block is its size, with room so that all blocks begin at a multiple of 16.
 const HEAD = 16;
 
@@ -157,4 +159,64 @@ function lengthOfText(text: Ptr<u8>): i64 {
   let length = 0;
   unsafe { while (text[length] != 0) length++; }
   return length;
+}
+
+// ---- fractions ----
+
+/// The first 128 bits of 10^-292 up to 10^324, rounded up: the table that `powers.rs` of the code generator puts into other programs. Here it
+/// is worked out when the first fraction is printed, in the same way: it would be 10 KB of each page, and nothing makes those smaller.
+function powersOfTen(): Ptr<u64> {
+  unsafe {
+    const heap = amy_heap();
+    if (heap[POWERS] != 0) return amy_pointer(heap[POWERS]) as Ptr<u64>;
+    const table = takeBlock(617 * 16) as Ptr<u64>;
+    // Whole numbers in parts of 32 bits, the lowest first.
+    const parts = takeBlock(40 * 8) as Ptr<u64>;
+    if (table == null || parts == null) panic("out of memory");
+    // Dividing 2^1152 by ten again and again and rounding down is as exact as dividing once.
+    let count = 37;
+    for (let i = 0; i < 40; i++) parts[i] = i == 36 ? 1 : 0;
+    for (let power = 291; power >= 0; power--) {
+      let rest: u64 = 0;
+      for (let i = count - 1; i >= 0; i--) {
+        const part = rest << 32 | parts[i];
+        parts[i] = part / 10;
+        rest = part % 10;
+      }
+      if (parts[count - 1] == 0) count -= 1;
+      firstBits(parts, count, __address(table[power * 2]));
+    }
+    count = 6;
+    for (let i = 0; i < 40; i++) parts[i] = i == 5 ? 1 : 0;
+    for (let power = 292; power < 617; power++) {
+      firstBits(parts, count, __address(table[power * 2]));
+      let carry: u64 = 0;
+      for (let i = 0; i < count; i++) {
+        const product = parts[i] * 10 + carry;
+        parts[i] = product & 0xffffffff;
+        carry = product >> 32;
+      }
+      if (carry > 0) { parts[count] = carry; count += 1; }
+    }
+    freeBlock(parts as Ptr<u8>);
+    heap[POWERS] = table as i64;
+    return table;
+  }
+}
+
+/// The first 128 bits of a whole number that has more, rounded up, with the higher half first.
+function firstBits(parts: Ptr<u64>, count: i64, to: Ptr<u64>) {
+  unsafe {
+    const missing = (leadingZeros(parts[count - 1]) - 32) as u64;
+    const next = parts[count - 5] << missing;
+    let above = (next & 0xffffffff) != 0;
+    for (let i = 0; i < count - 5; i++) above = above || parts[i] != 0;
+    const high = parts[count - 1] << 32 | parts[count - 2];
+    const low = parts[count - 3] << 32 | parts[count - 4];
+    to[0] = high << missing | (missing == 0 ? 0 : low >> 64 - missing);
+    to[1] = low << missing | next >> 32;
+    if (!above) return;
+    to[1] += 1;
+    if (to[1] == 0) to[0] += 1;
+  }
 }

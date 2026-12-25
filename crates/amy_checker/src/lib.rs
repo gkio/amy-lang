@@ -70,10 +70,11 @@ const MAX_LEAVES: usize = 1 << 12;
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
 
-/// The functions of `std/core/memory.web.amy`, which only programs for the web have, and those of C that they stand for.
-const INSTEAD_OF_C: [(&str, &str); 9] = [
+/// The functions of `std/core/memory.web.amy`, which only programs for the web have, and what they stand for: functions of C, and a table.
+const INSTEAD_OF_C: [(&str, &str); 10] = [
     ("malloc", "takeBlock"), ("realloc", "resizeBlock"), ("calloc", "takeEmpty"), ("free", "freeBlock"), ("aligned_alloc", "takeAligned"),
     ("amy.copyBlock", "copyBlock"), ("memcmp", "compareBlocks"), ("memchr", "findByte"), ("strlen", "lengthOfText"),
+    ("amy_powersOfTen", "powersOfTen"),
 ];
 
 /// Where `std/test.amy` calls this, the program calls `spend` before each allocation and copy.

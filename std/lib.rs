@@ -94,12 +94,18 @@ const LINUX: &[(&str, &str)] = &[
 const WEB: &[(&str, &str)] = &[
     ("core", concat!(include_str!("core.amy"), include_str!("core/memory.web.amy"))),
     ("clock/system", include_str!("clock/system.web.amy")),
+    ("ui/fonts", include_str!("ui/fonts.web.amy")),
+    ("ui/gpu", include_str!("ui/gpu.web.amy")),
+    ("ui/system", include_str!("ui/system.web.amy")),
+    ("ui/tray", include_str!("ui/tray.web.amy")),
     ("threads/light", include_str!("threads/light.web.amy")),
     ("threads/system", include_str!("threads/system.web.amy")),
 ];
 
 /// What a page needs besides the program, and what runs it in Node instead.
 pub const HOST: &str = include_str!("web/host.js");
+/// The part of it for programs with a window.
+pub const WINDOW: &str = include_str!("web/window.js");
 pub const NODE: &str = include_str!("web/node.mjs");
 /// The page itself, with TITLE and BODY to fill in.
 pub const PAGE: &str = include_str!("web/index.html");
@@ -112,7 +118,6 @@ const NOT_ON_WEB: &[(&str, &str)] = &[
     ("http", "a page cannot wait for connections"),
     ("net", "a page cannot open connections of its own"),
     ("terminal", "a page has no terminal"),
-    ("ui", "windows in a page are not there yet, see https://github.com/gkio/amy-lang/issues/54"),
 ];
 
 /// The text of a module for a system, or why there is none.

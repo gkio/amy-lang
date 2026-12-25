@@ -15,6 +15,7 @@ pub const PROTOTYPES: &[(&str, &str, &str)] = &[
     ("memcmp", "i32", "ptr, ptr, i64"),
     ("memchr", "ptr", "ptr, i32, i64"),
     ("strlen", "i64", "ptr"),
+    ("amy_powersOfTen", "ptr", ""),
 ];
 
 /// One bit for each of 64 answers, from four times 16. LLVM 21 and 22 put the parts of a single `bitcast` together in the wrong
@@ -73,7 +74,7 @@ const ANSWERS: &[(&str, &str, &str, &str)] = &[
 /// Functions of the page, and what the program calls them with.
 const LIBRARY: &str = r#"
 @__heap_base = external hidden global i8
-@amy.heap = internal global [120 x i64] zeroinitializer
+@amy.heap = internal global [121 x i64] zeroinitializer
 @amy.noCalls = internal constant [4 x i32] zeroinitializer
 define internal ptr @amy_heap() alwaysinline nounwind { ret ptr @amy.heap }
 define internal i64 @amy_heapStart() alwaysinline nounwind {
