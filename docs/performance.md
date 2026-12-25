@@ -171,6 +171,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** the exact count in reports deeper than 128 calls. A shallow `throw` has 2 to 10 % more instructions.
 - **Numbers:** 10,240 levels 57,950 → 386 ns for each. `null` instead of an error takes 12, so an error in deep recursion is still expensive.
 
+### Type completion remembers visited types by identity
+
+- **Why:** The completion pass searched an ever-growing list on each revisit.
+- **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
+- **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
+
 ### A constant is worked out once for each type ([#93](https://github.com/gkio/amy-lang/pull/93))
 
 - **Why:** the value of a constant was put together again at each use, with all constants in it. 32 lines like `const c3 = c2 + c1` took 48 s and 2.3 GB.
@@ -390,6 +396,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Give each existing worker the same compiler stack size and run its fixture jobs there. Keep the fixtures, questions, assertions and worker count unchanged.
 - **Measured:** Four affected tests took 309 to 256 seconds in two alternating Linux release pairs on four pinned CPUs, with 6,684 to 12 thread creations. This is the test sweep, not whole CI.
 
+### Idle connections let go of large buffers ([#94](https://github.com/gkio/amy-lang/pull/94))
+
+- **Why:** a connection of `server.answer` kept the buffers of its largest request and answer, and each large body was copied behind its head first.
+- **Decision:** buffers over 64 KiB go when there is nothing to do. A body over 4 KiB is sent from where it is, with one `writev`. After a request over 64 KiB the
+  memory stays for 100 ms more, in case that the client goes on.
+- **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show.
+  Also rejected: room for all of `Content-Length` at once, since then 60 bytes make the server ask for 16 MB.
+- **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
+  uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -401,6 +417,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | `T \| null` needs no more room if `T` has a value to spare | fd9313e | see ARCHITECTURE.md |
 | JSON is read where it is | 3511d0e | no copy of the text |
 | A choice between borrowed values stays a borrow | 333d013 | `(m.get(k) ?? "").length` copies nothing |
+
+### Slice printable ASCII when making a source excerpt
+
+- **Why:** For each bounds-check site, the renderer built a separate string for every character, even on a line of plain ASCII.
+- **Decision:** Use byte offsets as columns for printable ASCII. Use cached line ends and keep the original renderer for tabs and Unicode.
+- **Measured:** Full `amy ir` with 1,024 indexed accesses on one generated line: 5,436 to 93 ms on Linux x86-64 and 1,432 to 83 ms on Apple Silicon. IR and diagnostics matched byte for byte.
 
 ### Wrong results that came up
 
@@ -421,7 +443,6 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 
 | | What | Gain | What to know |
 | --- | --- | --- | --- |
-| [#94](https://github.com/gkio/amy-lang/pull/94) | idle connections let go of buffers over 64 KiB, large answers are sent without a copy | 1,000 clients with 1 MB each: 968 → 12 MiB | Many answers at once took up to 23 % more cycles when last measured. 16 KiB as the limit cost 9 % |
 | [#98](https://github.com/gkio/amy-lang/pull/98) | an item of a `bool[]` is read as a byte, so loops use SIMD | 10 to 40 times on x86-64 for counting, inverting, comparing and copying | On x86-64 without AVX2, game of life takes 1.6 times as long and `xs.map(x => x > 500)` 1.7 times |
 | [#99](https://github.com/gkio/amy-lang/pull/99) | a cancelled group wakes only what waits in it | next to 16,000 waiting tasks: 1 ms → 0.2 µs | High risk: a mistake is a task that waits for ever |
 
@@ -475,7 +496,6 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 
 - **Types:** `struct S2 { a: S1[], b: S1 | null }` and so on: `amy ir` takes 0.14 s for 128 layers and 5.0 s for 512. `complete` calls `contains` for each type, which searches a list of all types it has seen. Finding the circles once
   with Tarjan's algorithm takes about 60 lines, and 512 layers took 1 % of the instructions with it.
-- **One long line:** `s += xs[i]` 256 times on one line takes 0.35 s, 1,024 times 5.4 s. For each check, the excerpt for a report makes a text for every character of the line. Work out the characters of a line once. Only generated code is like that.
 
 ### 13. `amy run` after an edit
 
