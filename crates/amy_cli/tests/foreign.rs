@@ -74,18 +74,23 @@ fn c_and_amy_agree() {
     assert_eq!(said(&place.amy_with_library(&["run", "program.amy"])), expected);
 }
 
-/// What was printed has to be written before C prints, but nobody notices a copy in memory. Asking every time took a
-/// tenth of the time of a program that copies short pieces.
+/// What was printed has to be written before C prints, but nobody notices a copy in memory or what the time is. Asking every
+/// time took a tenth of the time of a program that copies short pieces, and printing takes 70 times as long if each line is
+/// written on its own.
 #[test]
 fn writes_only_before_c_that_can_be_noticed() {
     let place = Place::new("foreign-noticed");
     let program = "extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+        extern function snprintf(to: Ptr<u8>, size: i64, format: Ptr<u8>, ...): i32
+        extern function time(to: Ptr<i64>): i64
         extern function write(file: i32, from: Ptr<u8>, size: i64): i64
         const text = \"b\\n\".bytes()
         const copy: u8[] = [0, 0]
         print(\"a\")
         unsafe {
           memcpy(__address(copy[0]), __address(text[0]), 2)
+          snprintf(null, 0, __address(text[0]))
+          time(null)
           write(1 as i32, __address(copy[0]), 2)
         }
         print(\"c\")\n";
@@ -97,7 +102,9 @@ fn writes_only_before_c_that_can_be_noticed() {
     };
     let without = |name: &str| program.lines().filter(|line| !line.contains(&format!("{name}("))).collect::<Vec<_>>().join("\n");
     let all = flushes(program);
-    assert_eq!(flushes(&without("memcpy")), all);
+    for quiet in ["memcpy", "snprintf", "time"] {
+        assert_eq!(flushes(&without(quiet)), all, "{quiet}");
+    }
     assert_eq!(flushes(&without("write")), all - 1);
 }
 

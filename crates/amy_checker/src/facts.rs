@@ -3,7 +3,7 @@
 //!
 //! It errs on the safe side: what it does not know counts as `UNKNOWN`. Running out of memory is left out, as nearly
 //! everything can.
-use crate::{Program, QUIET};
+use crate::{Program, MEMORY};
 use amy_ast::intern::{Map, Set};
 use amy_ast::BinOp;
 use amy_common::source::Sources;
@@ -198,7 +198,7 @@ impl<'p> Look<'p> {
                 match name {
                     _ if external.pure || SPECIAL_NAMES.contains(&name) => {}
                     "malloc" | "calloc" | "realloc" | "aligned_alloc" => self.note(ALLOCATES),
-                    _ if QUIET.contains(&name) || external.module == 0 && INWARD.contains(&name) => self.raw(),
+                    _ if MEMORY.contains(&name) || external.module == 0 && INWARD.contains(&name) => self.raw(),
                     _ if self.node.written || name == "amy_call" => self.note(UNKNOWN),
                     _ => self.note(OUTSIDE),
                 }
