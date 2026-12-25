@@ -22,8 +22,12 @@ typedef struct { Media *media; int64_t from, length; } MediaPiece;
 // A picture over the video: `points` has blue, green, red and opacity, multiplied, for each of width * height.
 typedef struct { const uint8_t *points; int64_t width, height, from, length; double x, y; } MediaTitle;
 
-// Null if it cannot be read; `error` says why then.
-Media *media_open(const char *path, MediaRate timeline, MediaInfo *info, char *error, int64_t room);
+// Begins to read a file and returns at once, so that many can be read at the same time. Thumbnails and sound levels are
+// kept in the folder for caches of the user, and are there again the next time.
+Media *media_open(const char *path, MediaRate timeline);
+// Waits until it is known what is in it. To be called once, before everything else. Not 0 if it cannot be read; `error`
+// says why then.
+int32_t media_about(Media *media, MediaInfo *info, char *error, int64_t room);
 void media_close(Media *media);
 
 // A small picture of a frame as a CVPixelBuffer that belongs to the caller, or null until it is there. Only the ones that
