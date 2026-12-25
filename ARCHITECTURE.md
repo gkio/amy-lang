@@ -254,6 +254,10 @@ types: a parameter that cannot contain what is returned, such as the key, stays 
 only true in that version apart, so a program that changes nothing gets the same code as before. An error in there names
 the call that wanted to change something.
 
+**A method that returns a text of `this` lends it.** The parser notes whether each `return` of a method that only reads names a part of `this`
+or a text in the source (`returns_part`). If the method says `string`, the checker reads that as `ref string`. The callers need no rule of their own: where a borrowed text
+is in the way, `Implied::Copied` names the call, and the next attempt copies what it returned. Only methods, since a variable can hide a parameter but not `this`.
+
 **A check of a field is confirmed by the ownership pass.** After `if (user.city != null)`, TypeScript goes on believing it when a call
 sets the field to null, and Kotlin and Dart refuse to believe it if anybody could change the field. Neither knows what a call does. Amy
 does, but only once the types are known, and the types need the answer. So the check of the types assumes that a field stays as

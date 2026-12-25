@@ -36,3 +36,24 @@ print(look(kept) == kept.text)
 //= true
 print(`${either(page(), true) == long("t")} ${either(page(), false) == long("x")}`)
 //= true true
+
+// The method lends the text, and whoever called it gets a copy only if something changes the text meanwhile.
+interface Viewed { view(): string }
+struct Lexer { text: string, name: string | null = null
+  view(): string { return this.text }
+  called(other: string): string { if (other == "") return "none"; return this.name ?? (other == "text" ? this.text : "no name") }
+  mut add(more: string) { this.text += more; this.text += more } }
+function add(mut lexer: Lexer, more: string) { lexer.text += more; lexer.text += more }
+function show<T extends Viewed>(x: T): string { return x.view() }
+let lexer: Lexer = { text: "a" }
+const first = lexer.view()
+lexer.add("b")
+lexer.add(lexer.view())
+print([first, lexer.view(), show(lexer), lexer.called(""), lexer.called("x"), lexer.called("text")])
+//= [a, abbabbabb, abbabbabb, none, no name, abbabbabb]
+add(mut lexer, lexer.view())
+lexer.text = lexer.view()
+const whole = lexer.view()
+lexer = { text: "new" }
+print([`${whole.length}`, lexer.view()])
+//= [27, new]

@@ -1155,6 +1155,9 @@ impl<'a> Checker<'a> {
     /// function returns, `own` checks that this is so, because `K` and `V` can be the same type.
     fn lends_nothing(&self, decl: usize, i: usize) -> bool {
         let Decl { func, owner, module, .. } = self.decls[decl];
+        if func.returns_part && i > 0 {
+            return true;
+        }
         let (Some(ret), Some(Param { ty: Some(param), .. })) = (func.ret, func.params.get(i)) else { return false };
         let ast = &self.modules[module].module.ast;
         let mut named = self.written_tparams(owner, func).map(|p| p.name).filter(|p| names(ast, ret, *p)).peekable();
@@ -1300,7 +1303,7 @@ impl<'a> Checker<'a> {
         let fails = self.f.fails;
         let types = self.declared_params(decl)?;
         self.f.ret = match func.ret {
-            Some(t) => self.returned_ty(t)?,
+            Some(t) => self.lent_text(func, t)?,
             None if !func.returns_value => VOID,
             None => self.types.var(false),
         };
@@ -1421,7 +1424,7 @@ impl<'a> Checker<'a> {
         let env = self.tparams(id).into_iter().zip(targs.iter().copied()).collect();
         self.within(module, env, |c| {
             let ret = match func.ret {
-                Some(t) => Some(c.returned_ty(t)?),
+                Some(t) => Some(c.lent_text(func, t)?),
                 None if func.returns_value => None,
                 None => Some(VOID),
             };
@@ -1615,6 +1618,13 @@ impl<'a> Checker<'a> {
             }
             _ => self.ty(t),
         }
+    }
+
+    /// What `func` returns if it says `t`. A method that only gives back a text of `this` lends it, as if it said `ref string`, so that
+    /// a copy is made only where one is needed.
+    fn lent_text(&mut self, func: &Func, t: TyExpr) -> Res<Ty> {
+        let ty = self.returned_ty(t)?;
+        Ok(if ty == STR && func.returns_part && !self.modules[self.module].standard { self.types.add(T::Ref(STR)) } else { ty })
     }
 
     /// The type of a field in a `ref struct`. Numbers are copied, as for a parameter, and everything else is borrowed.

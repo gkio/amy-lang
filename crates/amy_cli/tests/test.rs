@@ -490,9 +490,13 @@ export function chain(depth: i64): Node | null {
 }
 
 export struct Node { next: Node | null }
+
+export struct Lexer { text: string
+  source(): string { return this.text }
+}
 ";
     let tests = "import { test } from \"test\"
-import { add, chain } from \"./work\"
+import { add, chain, Lexer } from \"./work\"
 
 test(\"reuses\", t => {
   let list: i64[] = []
@@ -525,6 +529,8 @@ test(\"a text behind another\", t => {
 test(\"counts without a list\", t => {
   const list = [1, 2, 3]
   t.within({ allocations: 0, copies: 0 }, () => { list.filter(x => x > 1).length })
+  const lexer: Lexer = { text: \"x\".repeat(1000) }
+  t.within({ allocations: 0, copies: 0 }, () => { const text = lexer.source(); text.length })
 })
 ";
     project.write("work.test.amy", tests);

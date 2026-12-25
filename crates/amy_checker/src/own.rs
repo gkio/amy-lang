@@ -788,6 +788,12 @@ impl Pass<'_, '_> {
 
     /// Like `base`, for the outer part of a place that is checked as a whole.
     fn inside(&mut self, e: &mut E) -> Res<()> {
+        if self.is_text(e.ty) && matches!(&e.k, K::Deref(call) if matches!(call.k, K::Call(..)) && self.c.implied.contains(&Implied::Copied(call.span))) {
+            self.steps(e)?;
+            self.copy(e);
+            self.keep(e);
+            return Ok(());
+        }
         if e.is_place() {
             return self.steps(e);
         }
@@ -1148,8 +1154,13 @@ impl Pass<'_, '_> {
                 let lends = |(i, a): &(usize, &E)| {
                     self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty) && !decl.is_some_and(|decl| self.c.lends_nothing(decl, *i))
                 };
+                let first = self.loans.len();
                 for (_, arg) in args.iter().enumerate().filter(lends).collect::<Vec<_>>() {
                     self.sources(arg, holder);
+                }
+                // Where a text is in the way, a copy of what was returned will do, unless what it is a part of is a text itself.
+                if matches!(self.c.types.kind(e.ty), T::Ref(inner) if *inner == STR) {
+                    self.loans[first..].iter_mut().filter(|loan| !loan.text).for_each(|loan| (loan.text, loan.span) = (true, e.span));
                 }
             }
             K::Closure(captures) => {

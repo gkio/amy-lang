@@ -26,7 +26,7 @@ pub fn parse_partly(tokens: &Tokens) -> Module {
 }
 
 fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
-    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, returned: Vec::new(), fails: false, generator: false, case: None, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.part(|p| p.item(&mut m))?;
@@ -44,6 +44,8 @@ struct Parser<'a> {
     depth: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
+    /// The values that the current function returns.
+    returned: Vec<Id<Expr>>,
     /// Whether this is in a `function*`, and not in an arrow function in there.
     generator: bool,
     /// Set by a `throw` or `try` in the function being parsed that no `catch` handles.
@@ -660,6 +662,7 @@ impl Parser<'_> {
         let throws = has_body && self.eat_word("throws");
         let error = if throws && !self.is(LBrace) { Some(self.ident()?) } else { None };
         (self.returns_value, self.fails) = (false, false);
+        self.returned.clear();
         let before = self.ast.changed.len();
         let outer = std::mem::replace(&mut self.generator, generator);
         let mut body = if has_body { Some(self.block()?) } else { None };
@@ -690,7 +693,25 @@ impl Parser<'_> {
             body = Some(self.ast.stmts.add_list(stmts));
             (ret, self.returns_value) = (Some(bool), true);
         }
-        Ok(Func { name, symbol: name, tparams, params, ret, body, for_c, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
+        let reads = !generator && params.first().is_some_and(|p| p.name.text() == "this" && p.mode == Mode::Borrow);
+        let mut named = false;
+        let returns_part = reads && self.returned.iter().all(|e| self.is_part(*e, &mut named)) && named;
+        Ok(Func { name, symbol: name, tparams, params, ret, body, for_c, variadic: dots.is_some(), returns_value: self.returns_value, returns_part, fails: self.fails || throws, error, generator, exported, span })
+    }
+
+    /// Whether `e` is a part of `this` or a text in the source, or chooses from these. Sets `named` if `this` is in there.
+    fn is_part(&self, mut e: Id<Expr>, named: &mut bool) -> bool {
+        match self.ast.exprs[e].kind {
+            ExprKind::Str(_) => return true,
+            ExprKind::Cond(_, a, b) | ExprKind::Logic(Logic::Coalesce, a, b) => return self.is_part(a, named) && self.is_part(b, named),
+            _ => {}
+        }
+        while let ExprKind::Member(base, _) = self.ast.exprs[e].kind {
+            e = base;
+        }
+        let is_this = matches!(self.ast.exprs[e].kind, ExprKind::This);
+        *named |= is_this;
+        is_this
     }
 
     fn return_bool(&mut self, value: bool, span: Span) -> Stmt {
@@ -1108,6 +1129,7 @@ impl Parser<'_> {
                     self.mistake(self.ast.exprs[value].span, "a `function*` hands out its values with `yield`; `return` only ends it")?;
                 }
                 self.returns_value = true;
+                self.returned.push(value);
                 StmtKind::Return(Some(value))
             }
         } else if self.generator && self.is_word("yield") {
@@ -1408,7 +1430,7 @@ impl Parser<'_> {
 
     fn arrow_body(&mut self, lo: Span, params: Vec<Param>, ret: Option<TyExpr>, follows: bool) -> Res<Expr> {
         // What happens in here belongs to the arrow, not to the function around it.
-        let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
+        let outer = (std::mem::take(&mut self.returns_value), std::mem::take(&mut self.returned), self.fails, self.case.take());
         let generator = std::mem::take(&mut self.generator);
         let body = if self.is(LBrace) {
             self.block()?
@@ -1419,7 +1441,7 @@ impl Parser<'_> {
             self.ast.stmts.add_list(vec![Stmt { kind, span: value.span }])
         };
         let returns_value = self.returns_value;
-        (self.returns_value, self.fails, self.case) = outer;
+        (self.returns_value, self.returned, self.fails, self.case) = outer;
         self.generator = generator;
         let arrow = self.ast.arrows.add(amy_ast::Arrow { params, ret, body, returns_value, follows });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))

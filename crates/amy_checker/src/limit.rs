@@ -107,6 +107,8 @@ impl<'a> Checker<'a> {
         targs.resize(self.tparams(decl).len(), VOID);
         let (has, needs) = (self.signature(decl, &targs)?, self.abstract_signature(wanted)?);
         let ret = match has.ret {
+            // It says `string`, and lends it all the same.
+            Some(ret) if matches!(self.types.kind(ret), T::Ref(STR)) && !matches!(func.ret, Some(TyExpr { kind: TyKind::Ref(_), .. })) => STR,
             Some(ret) => ret,
             None => self.inferred_return(decl, &targs, span)?,
         };

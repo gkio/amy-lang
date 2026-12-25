@@ -129,6 +129,8 @@ pub struct Func {
     pub variadic: bool,
     /// Whether some `return` carries a value. If none does, no inference is needed.
     pub returns_value: bool,
+    /// Whether it is a method that only reads, and each value it returns is a part of `this`, or a text in the source instead.
+    pub returns_part: bool,
     /// Whether an error can leave it: it says `throws`, or has a `throw` or `try` that no `catch` handles.
     pub fails: bool,
     /// The type parameter that says whether it really does, as in `throws E`: not if that is `never`.

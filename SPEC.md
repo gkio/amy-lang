@@ -444,6 +444,9 @@ function longer(a: string, b: string): ref string { return a.length > b.length ?
 print(longer("one", "three"))
 ```
 
+A method that only gives back a text of `this`, as in `source(): string { return this.text }`, does not have to say it. The caller
+borrows the text, and gets a copy only where it needs one.
+
 If what it was called with can be changed, so can the result, and the function says nothing about that:
 
 ```ts

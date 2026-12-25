@@ -238,6 +238,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
+### A method that returns a text of `this` lends it
+
+- **Why:** `source(): string { return this.text }` copied the whole text at each call, so a lexer that asked for it at each step was quadratic. Only `ref string` prevented that.
+- **Decision:** the compiler reads the `string` of such a method as `ref string`. If something changes the text while it is in use, or it is given away, the caller makes the copy that the method made before.
+- **Not taken:** a second version of the method for callers that only read. Callers can do with a borrowed text all that they can do with a text of their own, so one is enough.
+- **Left:** functions that return a text of a parameter, methods that say no type or change `this`, and those that return what another call gave them. They copy as before: say `ref string`.
+- **Numbers:** 64,000 calls for a text of 64 KB: 904 → 12 million instructions for the whole program.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
@@ -328,7 +336,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | ---: | --- | --- | --- | --- |
 | 1 | [`parallelMap` in a light task uses one thread](#1-parallelmap-in-a-light-task-uses-one-thread) | 4.6 to 6.6 times | low, together with 9 | run |
 | 6 | [`sort` of what is nearly in order](#6-sort-does-not-use-parts-that-are-in-order) | 6 to 34 times | medium | run |
-| 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 9 | [Workers of tasks that are over](#9-light-tasks-that-used-grouprun-stay-in-a-list) | 300 times the processor time after a burst | medium to high | code |
 | 10 | [JSON texts with many escapes](#10-jsonstringify-of-texts-with-many-escapes) | 7 to 17 times slower than Bun | low to medium | run |
@@ -364,18 +371,6 @@ group.task(() => { print(xs.parallelMap(x => work(x)).length) })   // as slow as
 - **Fix that was tried:** find a rising or falling part at the start, turn a falling one round, and merge if it is an eighth of the rest or more. With a million rows, reversed 47 → 2.4 ns for each, two sorted halves 84 → 7.5, random the
   same within the noise. About 90 lines, and it passed 60,000 random mixes for order, stability and lost items. It only sees parts at the start. Rust's driftsort sees them anywhere, so rather port that.
 - **Check before merging:** random structs (3 to 6 % slower in single runs) and code size (88 → 105 KB with three sorts).
-
-### 7. A method that returns a text copies it
-
-```js
-struct Lexer { text: string
-  source(): string { return this.text }      // a copy for each call
-  view(): ref string { return this.text } }  // none
-```
-
-- **Case:** 64,000 calls for a text of 64 KB: 0.18 s, and 0.002 with `ref string`. For 16 KB it was 0.01, so it is quadratic.
-- **Fix:** if each `return` gives a part of a parameter, make a second version that returns a borrow, for callers that only read. `Implied::Lent` does that for other functions.
-- **Until then:** write `ref string`. Texts of up to 23 bytes need no memory, so it only matters for longer ones.
 
 ### 8. A hover that only changes a colour lays out again
 
