@@ -3,7 +3,7 @@ import { test } from "test"
 import { Key, Screen, block, button, css, fold, input, key, option, radio, row, scroll, slider, space, splitter, text } from "ui"
 
 /// One page for each question. `Screen.show` gets a function that changes this, so all of it is one struct.
-enum Page { Row, Covered, Words, Off, Busy, List, Part }
+enum Page { Row, Covered, Words, Off, Busy, List, Part, Long }
 struct Shown {
   page: Page, pressed: i64 = 0, off: bool = false, open: bool = true, name: string = "", rows: string[] = [], chosen: string = "b"
 
@@ -26,9 +26,14 @@ struct Shown {
         if (button("Details")) this.open = !this.open
         fold(this.open) { input(mut this.name, "Name") }
         button("After")
+      case Page.Long:
+        input(mut this.name, "Name")
+        scroll({ height: 200 }) { for (let i = 0; i < 40; i++) button(`Row ${i}`, { height: 20 }) }
     }
   }
   mut show(mut screen: Screen) { screen.show(() => this.body()) }
+  /// Returns where the first row is after the key.
+  mut press(mut screen: Screen, pressed: Key, shift: bool = false): f64 { screen.type(pressed, shift); this.show(mut screen); return screen.place("Row 0").y }
   mut click(label: string): i64 {
     let screen = new Screen(300, 300)
     this.show(mut screen)
@@ -218,4 +223,23 @@ test("one movement of the wheel stays with what it began to scroll", t => {
   screen.turnWheel(20.0)
   page.show(mut screen)
   t.is(screen.place("End").y, start - 20.0)
+})
+
+test("keys that nobody wants scroll what is around the keyboard, or under the pointer", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Long }
+  shown.show(mut screen)
+  const top = screen.place("Row 0").y
+  t.is(shown.press(mut screen, Key.PageDown), top - 175.0)
+  t.is(shown.press(mut screen, Key.Down), top - 215.0)
+  t.is(shown.press(mut screen, Key.Space, true), top - 40.0)
+  t.is(shown.press(mut screen, Key.Home), top)
+  const all = shown.press(mut screen, Key.End)
+  t.ok(all < top - 600.0)
+  t.is(shown.press(mut screen, Key.PageDown), all)
+  screen.type(Key.Tab)                            // into the input, which has a use for these
+  shown.show(mut screen)
+  t.is(shown.press(mut screen, Key.Up), all)
+  t.is(shown.press(mut screen, Key.Home), all)
+  t.is(shown.press(mut screen, Key.PageUp), all + 175.0)
 })

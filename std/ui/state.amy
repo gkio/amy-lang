@@ -265,7 +265,7 @@ function describe(ui: Ptr<Ui>) {
     own.touched = 0;
     if (own.pressed) {
       own.pressed = own.chord.granted == 0 && own.chord.decide(own.time);
-      if (own.chord.unused) leaveLine(own);
+      if (own.chord.unused) { leaveLine(own); if (scrollBy(own)) { own.chord.unused = false; own.again = true; } }
       own.again = own.again || !own.chord.unused;
       if (!own.pressed) own.chord.granted = 0;
     }
@@ -719,6 +719,41 @@ export function wheelFrom(mut ui: Ui, from: i64, own event: Event): bool {
     if (scrollTo(ui, node, ui.slots.items[own.slot].scroll + event.dy)) { ui.wheeled = id; ui.wheeledAt = ui.time; return true; }
   }
   return false;
+}
+
+/// A key that nobody had a use for scrolls: what is around the keyboard, or else under the pointer, or else the largest part.
+function scrollBy(mut ui: Ui): bool {
+  const event = ui.press;
+  const focus = ui.nodeOf(ui.focus);
+  const line = event.key == Key.Up || event.key == Key.Down;
+  if (event.control || event.alt || event.command || line && focus >= 0 && ui.trees[1].nodes[focus].role == Role.Input) return false;
+  let [lines, pages] = [0.0, 0.0];
+  switch (event.key) {
+    case Key.Up: lines = -40.0;
+    case Key.Down: lines = 40.0;
+    case Key.PageUp: pages = -0.875;
+    case Key.PageDown: pages = 0.875;
+    case Key.Home: lines = -1.0e12;
+    case Key.End: lines = 1.0e12;
+    case Key.Space: { if (focus >= 0) return false; pages = event.shift ? -0.875 : 0.875; }
+    default: return false;
+  }
+  for (let step = 0; step < 3; step++) {
+    let found = false;
+    for (let node = step == 0 ? focus : step == 1 ? topAt(ui, ui.x, ui.y) : largest(ui.trees[1].nodes); node >= 0; node = ui.trees[1].nodes[node].parent) {
+      const own = ui.trees[1].nodes[node];
+      if (!scrolls(own)) continue;
+      found = true;
+      if (scrollTo(ui, node, ui.slots.items[own.slot].scroll + lines + pages * own.height)) return true;
+    }
+    if (found) return false;
+  }
+  return false;
+}
+function largest(nodes: Node[]): i64 {
+  let [best, room] = [-1, 0.0];
+  for (let i = 0; i < nodes.length; i++) if (scrolls(nodes[i]) && nodes[i].width * nodes[i].height > room) { best = i; room = nodes[i].width * nodes[i].height; }
+  return best;
 }
 
 /// Scrolls everything around a slot's node so that it can be seen. Returns whether that changed something.
