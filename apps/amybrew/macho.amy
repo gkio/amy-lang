@@ -3,7 +3,7 @@
 //! Brew rewrites the whole file and has `codesign` sign it again. The paths are all at the start of the file, and an ad-hoc
 //! signature is only a list with the SHA-256 of each page. So it is enough to write the start, and the sums of the pages that
 //! this changes. The size of the file does not matter then, and no other program has to run.
-import { Mapped, overwrite } from "./unix"
+import { Mapped, overwrite, run } from "./unix"
 import { putSha256 } from "./verify"
 import { leave } from "./answer"
 
@@ -175,4 +175,11 @@ function bigAt(bytes: u8[], at: i64): i64 {
 
 function putNumber(bytes: u8[], at: i64, value: i64) {
   for (let i = 0; i < 4; i++) bytes[at + i] = (value >> (i * 8) & 0xff) as u8
+}
+
+/// Lets `codesign` renew a signature that is more than a list of sums, and keeps what it allows the program.
+export function signAgain(file: string) throws {
+  if (try run(["/usr/bin/codesign", "--sign", "-", "--force", "--preserve-metadata=entitlements,requirements,flags,runtime", file], "/dev/null", "/dev/null") != 0) {
+    throw new Error(`${file} could not be signed`, "SIGN")
+  }
 }

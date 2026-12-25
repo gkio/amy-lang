@@ -4,6 +4,8 @@ import { Packages, Package } from "./packages"
 import { comparePackages, isHead } from "./version"
 import { formulaOf } from "./formula"
 import { foldersIn, linkedVersion, OPT } from "./cellar"
+import { Json } from "./json"
+import { today } from "./unix"
 
 /// Whether a package is deprecated or disabled on a day: a day in the future to disable it makes it deprecated already.
 export function isDisabled(about: Package, day: string): bool { return about.disabled != "" && about.disabled <= day }
@@ -60,4 +62,34 @@ export function caskVersions(packages: Packages, token: string, here: string): s
     if (newest != "" && newest != "latest" && newest != here) return `${here} → ${newest}`
   } catch (e) { }
   return here
+}
+
+const REASONS = [
+  ["does_not_build", "does not build"], ["no_license", "has no license"], ["repo_archived", "has an archived upstream repository"],
+  ["repo_removed", "has a removed upstream repository"], ["unmaintained", "is not maintained upstream"],
+  ["unreachable", "is no longer reliably reachable upstream"], ["unsupported", "is not supported upstream"],
+  ["deprecated_upstream", "is deprecated upstream"], ["versioned_formula", "is a versioned formula"],
+  ["checksum_mismatch", "was built with an initially released source file that had a different checksum than the current one. Upstream's repository might have been compromised. We can re-package this once upstream has confirmed that they retagged their release"],
+]
+
+/// Why a formula is on its way out, in brew's words: `deprecated because it is not maintained upstream. It will be disabled on ...`.
+export function whyNot(entry: Json, disabled: bool): string {
+  const own = entry.place(disabled ? "disable_args" : entry.has("deprecate_args") ? "deprecate_args" : "disable_args")
+  if (own < 0) return disabled ? "disabled!" : "deprecated!"
+  const because = entry.items[own].textAt(":because")
+  let reason = because
+  for (const [short, long] of REASONS.map(pair => [pair[0], pair[1]] as [string, string])) if (because == `:${short}`) reason = long
+  let text = `${disabled ? "disabled" : "deprecated"}${reason == "" ? "." : ` because it ${reason}.`}`
+  const end = entry.place("disable_args")
+  const date = end < 0 ? "" : entry.items[end].textAt(":date")
+  if (date != "") text += disabled ? ` It was disabled on ${date}.` : ` It will be disabled on ${date}.`
+  else {
+    const since = entry.items[own].textAt(":date")
+    const next = since.length < 10 ? "" : `${(parseInt(since.slice(0, 4)) ?? 0) + 1}${since.slice(4, since.length)}`
+    if (next >= today()) text += ` The estimated disable date is ${next}.`
+  }
+  const formula = entry.items[own].textAt(":replacement_formula")
+  const cask = entry.items[own].textAt(":replacement_cask")
+  const other = formula != "" && formula == cask ? formula : formula != "" ? `--formula ${formula}` : cask != "" ? `--cask ${cask}` : ""
+  return other == "" ? text : `${text}\nReplacement:\n  brew install ${other}\n`
 }

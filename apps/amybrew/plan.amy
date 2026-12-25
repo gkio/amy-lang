@@ -1,0 +1,152 @@
+//! What has to be installed or upgraded so that some formulae are there in their newest version, in the order in which it is done.
+import { Settings, systemNumber } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type } from "./json"
+import { leave } from "./answer"
+import { formulaOf, closureOf } from "./formula"
+import { Bottle, bottleOf, minimumsOf } from "./bottle"
+import { copyOf, fetch } from "./fetch"
+import { Service, serviceOf } from "./service"
+import { checkSteps } from "./steps"
+import { isDisabled, isDeprecated, whyNot } from "./state"
+import { comparePackages, isHead } from "./version"
+import { foldersIn, isFromCore, linkedVersion, receipt, LINKED, OPT, PINNED } from "./cellar"
+import { Kind, entryAt, isFolder, isLink, isWritable, linkTarget, resolved, targetAt, today } from "./unix"
+
+export struct Job {
+  bottle: Bottle
+  /// The version that others use now, or "".
+  old: string
+  /// The formula that this is needed for, or its own name if it was asked for.
+  owner: string
+  /// Whether its files are linked into the prefix, and not only its folder in `opt`.
+  links: bool
+  service: Service | null
+  /// What brew says about a formula that will go away, or "".
+  warning: string
+}
+
+/// One formula as it is installed.
+export struct There { versions: string[], used: string, linked: string, pinned: bool }
+
+export function thereOf(settings: Settings, name: string): There {
+  const versions = foldersIn(`${settings.cellar}/${name}`)
+  return { versions, used: linkedVersion(settings, OPT, name), linked: linkedVersion(settings, LINKED, name), pinned: isLink(`${settings.prefix}/${PINNED}/${name}`) }
+}
+
+/// Adds a formula to the jobs, after everything that it needs and that is not there in a version that is new enough. `asked` is
+/// whether the user wants it for itself; an upgrade does not change that.
+export function add(settings: Settings, packages: Packages, name: string, asked: bool, mut jobs: Job[]) throws {
+  const bottle = try choose(settings, packages, name, asked)
+  let minimums: Json | null = null
+  for (const need of bottle.needs) {
+    if (jobs.some(job => job.bottle.formula.name == need)) continue
+    const there = thereOf(settings, need)
+    if (there.versions.length > 0) {
+      if (!isFromCore(settings, need)) throw leave(`${name} needs ${need}, and the one that is installed is from another tap`)
+      const newest = (try formulaOf(packages, need)).version
+      if (there.used != "" && there.versions.some(version => version == newest)) continue
+      if (there.used != "") {
+        // An older one is good enough if it is not older than what the bottle was built with.
+        if (minimums == null) {
+          try fetch(settings, [copyOf(bottle.manifest)])
+          minimums = try minimumsOf(settings, bottle)
+        }
+        const least = minimums.textAt(need)
+        if (least != "" && comparePackages(there.used, least) >= 0) continue
+      }
+      if (there.pinned) throw new Error(`${name} needs a newer ${need}, and that is pinned. \`amybrew unpin ${need}\` lets it be upgraded.`, "PINNED")
+    }
+    const inner = try choose(settings, packages, need, there.versions.length > 0 && wasAsked(settings, need, there.used))
+    jobs.push(try jobFor(settings, inner, name, there))
+  }
+  jobs.push(try jobFor(settings, bottle, name, thereOf(settings, name)))
+}
+
+export function wasAsked(settings: Settings, name: string, version: string): bool {
+  if (version == "") return true
+  try { return receipt(settings, name, version).isTrue("installed_on_request") } catch (e) { return true }
+}
+
+function jobFor(settings: Settings, own bottle: Bottle, owner: string, there: There): Job throws {
+  const name = bottle.formula.name.clone()
+  const entry = bottle.formula.entry
+  // One that the user has unlinked stays so, and a keg-only one that the user has linked too.
+  const links = there.used == "" ? !bottle.kegOnly : there.linked != ""
+  const service = try serviceOf(settings, name, entry)
+  const old = there.used
+  const warning = bottle.warning.clone()
+  return { bottle, old: old.clone(), owner: owner.clone(), links, service, warning }
+}
+
+/// The bottle of a formula, if it can be installed here.
+export function choose(settings: Settings, packages: Packages, name: string, asked: bool): Bottle throws {
+  const formula = try formulaOf(packages, name)
+  const entry = formula.entry
+  const about = packages.aboutFormula(name)
+  if (about == null) throw leave(`there is no formula ${name}`)
+  if (about.incompatible) throw leave(`${name} does not work on this Mac`)
+  if (isDisabled(about, today())) throw new Error(`${name} has been ${whyNot(entry, true)}`, "DISABLED")
+  try checkSteps(entry, name)
+  const only = entry.place("pour_bottle_args")
+  const condition = only < 0 ? "" : entry.items[only].textAt(":only_if")
+  if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw leave(`${name} needs the Command Line Tools: xcode-select --install`)
+  if (condition == ":default_prefix" && settings.prefix != "/opt/homebrew") throw leave(`the bottle of ${name} only works in /opt/homebrew`)
+  const cellar = entry.textAt("bottle_cellar")
+  if (cellar != "" && cellar != ":any" && cellar != ":any_skip_relocation" && cellar != settings.cellar) throw leave(`the bottle of ${name} only works in ${cellar}`)
+  try checkRequirements(settings, name, entry)
+  const conflicts = entry.place("conflicts")
+  if (conflicts >= 0) for (const one of entry.items[conflicts].items) {
+    const other = one.type == Type.Text ? one.text : one.items[0].text
+    if (isLink(`${settings.prefix}/${LINKED}/${other}`)) throw new Error(`${name} and ${other} cannot be linked at the same time. \`amybrew unlink ${other}\` makes room for ${name}.`, "CONFLICT")
+  }
+  for (const other of entry.textsAt("oldnames")) {
+    if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw leave(`${name} is installed under its old name ${other}`)
+  }
+  for (const other of entry.textsAt("aliases")) {
+    const path = `${settings.prefix}/opt/${other}`
+    if (targetAt(path).kind != Kind.None && !resolved(path).startsWith(`${settings.cellar}/${name}/`)) throw leave(`opt/${other} is taken`)
+  }
+  if (!isWritable(settings.cellar) && entryAt(settings.cellar).kind != Kind.None || !isWritable(settings.prefix)) throw leave(`${settings.prefix} belongs to somebody else`)
+  const warning = isDeprecated(about, today()) ? `${name} has been ${whyNot(entry, false)}` : ""
+  let bottle = try bottleOf(settings, formula, try closureOf(settings, packages, name), asked)
+  bottle.warning = warning
+  return bottle
+}
+
+/// Requirements such as `{":macos": [":ventura"]}`. What is only needed to build does not matter.
+function checkRequirements(settings: Settings, name: string, entry: Json) throws {
+  const at = entry.place("stable_dependencies")
+  if (at < 0) return
+  for (const item of entry.items[at].items) {
+    const what = item.type == Type.Text ? item.text : item.keys[0]
+    if (!what.startsWith(":") || what == ":macos" && item.type == Type.Text) continue
+    if (item.type == Type.Text) throw leave(`${name} needs ${what}`)
+    const words = item.items[0].type == Type.Text ? [item.items[0].text] : item.items[0].items.map(word => word.text)
+    if (words.some(word => word == ":build")) continue
+    const system = systemNumber(words[0].slice(1, words[0].length))
+    const fits = what == ":macos" && system > 0 && settings.system >= system || what == ":maximum_macos" && system >= settings.system
+      || what == ":arch" && words.some(word => word == ":arm64")
+    if (!fits) throw leave(`${name} needs ${what} ${words.join(" ")}`)
+  }
+}
+
+/// Whether what is installed is not the newest version, as `outdated_kegs` of brew decides it.
+export function isOutdated(settings: Settings, name: string, there: There, version: string, scheme: i64): bool {
+  if (there.versions.length == 0) return false
+  for (const one of there.versions) {
+    if (isHead(one)) return false
+    let own = 0
+    try {
+      const paper = receipt(settings, name, one)
+      const source = paper.place("source")
+      const versions = source < 0 ? -1 : paper.items[source].place("versions")
+      if (versions >= 0) own = paper.items[source].items[versions].numberAt("version_scheme")
+    } catch (e) { }
+    if (scheme > own && version != one || scheme == own && comparePackages(version, one) > 0) continue
+    // The newest one only counts if it is in use.
+    if (there.used != one && there.linked != one && !there.pinned) continue
+    return false
+  }
+  return true
+}

@@ -1,0 +1,390 @@
+//! What a formula still has to do once its files are in place: settings in `etc` and `var`, and its own last steps, which Homebrew
+//! lists as data. Programs run in a sandbox that can only write where brew lets them.
+import { readFile, readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Json, Type } from "./json"
+import { Formula } from "./formula"
+import { Part, partsOf } from "./keg"
+import { relink, signAgain } from "./macho"
+import { matching } from "./glob"
+import { leave } from "./answer"
+import { scriptFor } from "./bootstrap"
+import {
+  Kind, entryAt, targetAt, environment, folderOf, isFolder, linkTarget, makeFolders, makeLink, nameOf, realPath, relativePath, removeFile, removeTree,
+  renamePath, run, sandboxed, setMode, touch,
+} from "./unix"
+
+/// Settings that come with a formula go to `etc` and `var`. What the user has changed stays, and the new file lies beside it.
+export function placeSettings(settings: Settings, keg: string) throws {
+  for (const folder of ["etc", "var"]) {
+    const from = `${keg}/.bottle/${folder}`
+    if (!isFolder(from)) continue
+    const target = `${settings.prefix}/${folder}`
+    try makeFolders(target)
+    for (const part of try partsOf(from)) {
+      const to = `${target}/${part.path}`
+      if (part.entry.kind == Kind.Folder) { try makeFolders(to); continue }
+      try makeFolders(folderOf(to))
+      const free = targetAt(to).kind != Kind.File || isSame(`${from}/${part.path}`, to) || isUntouched(keg, `.bottle/${folder}/${part.path}`, to)
+      try copyFile(`${from}/${part.path}`, free ? to : `${to}.default`)
+    }
+  }
+}
+
+/// Whether the file is as an older version of the formula has brought it.
+function isUntouched(keg: string, path: string, file: string): bool {
+  const rack = folderOf(keg)
+  try {
+    for (const version of readFolder(rack)) {
+      const old = `${rack}/${version.name}/${path}`
+      if (version.name != nameOf(keg) && targetAt(old).kind == Kind.File && isSame(old, file)) return true
+    }
+  } catch (e) { }
+  return false
+}
+
+function isSame(a: string, b: string): bool {
+  if (targetAt(a).size != targetAt(b).size) return false
+  try { return readFile(a) == readFile(b) } catch (e) { return false }
+}
+
+function copyFile(from: string, to: string) throws {
+  if (try run(["/bin/cp", from, to]) != 0) throw new Error(`cannot copy ${from} to ${to}`, "COPY")
+}
+
+/// The formula that the steps are about.
+struct Place { prefix: string, name: string, version: string, keg: string }
+
+/// The kinds of steps that `finish` can do. Steps for Linux do nothing here.
+const STEPS = [
+  "mkdir", "mkdir_p", "touch", "move", "move_children", "move_contents", "copy", "remove", "inreplace", "link_dir", "link_children", "symlink", "write",
+  "set_permissions", "install_gzipped_executable", "run", "terminate_process", "warn", "change_dylib_id", "init_data_dir", "compile_gsettings_schemas",
+  "gio_querymodules", "gdk_pixbuf_query_loaders", "gtk_update_icon_cache", "update_mime_database", "update_desktop_database", "configure_gcc_runtime",
+  "configure_glibc_runtime", "configure_php", "bootstrap_cpython", "bootstrap_pypy", "configure_clang_system",
+]
+
+/// An error if there is a step that is not known here, so that it is said before anything is changed.
+export function checkSteps(entry: Json, name: string) throws {
+  const at = entry.place("post_install_steps")
+  if (at >= 0) for (const step of entry.items[at].items) {
+    const type = step.textAt("type")
+    if (!STEPS.some(known => known == type) || step.isTrue("sudo")) throw leave(`${name} ends its installation with ${type}`)
+  }
+}
+
+/// Does the last steps of a formula. Returns what they want to say, and throws if one does not work.
+export function finish(settings: Settings, formula: Formula, keg: string): string throws {
+  const at = formula.entry.place("post_install_steps")
+  if (at < 0) return ""
+  const place: Place = {
+    prefix: settings.prefix.clone(), name: formula.name.clone(), keg: keg.clone(), version: formula.version.slice(0, formula.version.indexOf("_") ?? formula.version.length),
+  }
+  let said = ""
+  // What a condition says is found out once, before the first step that asks for it.
+  const known = new Map<string, bool>()
+  for (const step of formula.entry.items[at].items) if (applies(settings, place, step, known)) said += try doStep(settings, place, step)
+  return said
+}
+
+function applies(settings: Settings, place: Place, step: Json, known: Map<string, bool>): bool {
+  const at = step.place("guards")
+  if (at >= 0) for (const guard of step.items[at].items) {
+    const condition = guard.textAt("condition")
+    const key = `${condition} ${guard.textAt("value")} ${guard.textAt("base")} ${guard.textAt("path")} ${guard.textAt("id")}`
+    const seen = known.get(key)
+    const fits = seen ?? (condition == "on" ? guard.textAt("value") == "macos"
+      : condition == "if_exists" ? isThere(settings, place, guard) : condition == "unless_exists" && !isThere(settings, place, guard))
+    known.set(key, fits)
+    if (!fits) return false
+  }
+  return true
+}
+
+function isThere(settings: Settings, place: Place, guard: Json): bool {
+  return matching(pathOf(settings, place, guard)).some(path => targetAt(path).kind != Kind.None)
+}
+
+function doStep(settings: Settings, place: Place, step: Json): string throws {
+  const at = (key: string): string => { const i = step.place(key); return i < 0 ? "" : pathOf(settings, place, step.items[i]) }
+  const type = step.textAt("type")
+  switch (type) {
+    case "mkdir": case "mkdir_p": try makeFolders(at("path"))
+    case "touch": {
+      try makeFolders(folderOf(at("path")))
+      if (targetAt(at("path")).kind == Kind.None) try writeFile(at("path"), "")
+      else try touch(at("path"))
+    }
+    case "move": {
+      const from = try sourceOf(settings, place, step)
+      const to = inFolder(from, at("target"))
+      try makeFolders(folderOf(to))
+      if (step.has("overwrite") && !step.isTrue("overwrite") && !step.isTrue("force") && targetAt(to).kind != Kind.None) throw new Error(`${to} is there already`, "EXISTS")
+      if (step.isTrue("overwrite") && to != from) try removeAll(to)
+      try mustRun(settings, place, ["/bin/mv", "-f", from, to])
+    }
+    case "move_children": case "move_contents": {
+      try makeFolders(at("target"))
+      for (const child of try readFolder(at("source"))) {
+        const from = `${at("source")}/${child.name}`
+        if (from != at("target")) try mustRun(settings, place, ["/bin/mv", "-f", from, `${at("target")}/${child.name}`])
+      }
+    }
+    case "copy": {
+      const from = try sourceOf(settings, place, step)
+      const to = inFolder(from, at("target"))
+      try makeFolders(folderOf(at("target")))
+      if (step.has("overwrite") && !step.isTrue("overwrite") && targetAt(to).kind != Kind.None) throw new Error(`${to} is there already`, "EXISTS")
+      if (step.isTrue("recursive")) {
+        try removeAll(to)
+        try mustRun(settings, place, ["/bin/cp", "-R", from, to])
+      } else {
+        if (entryAt(to).kind == Kind.Link) try removeFile(to)
+        try mustRun(settings, place, ["/bin/cp", from, to])
+      }
+    }
+    case "remove": {
+      for (const path of pathsOf(settings, place, step)) {
+        if (entryAt(path).kind == Kind.None) continue
+        const link = step.textAt("symlink_target_contains")
+        const content = step.textAt("content_contains")
+        if (link != "" && !(linkTarget(path) ?? "").includes(link)) continue
+        if (content != "" && (targetAt(path).kind != Kind.File || !(try readFile(path)).includes(content))) continue
+        if (step.isTrue("recursive")) try removeAll(path)
+        else if (entryAt(path).kind != Kind.Folder) try removeFile(path)
+      }
+    }
+    case "inreplace": if (step.isTrue("regexp")) {
+      const mark = "\x01"
+      const rule = `s${mark}${filled(settings, place, step.textAt("before"))}${mark}${filled(settings, place, step.textAt("after"))}${mark}${step.isTrue("first_only") ? "" : "g"}`
+      try mustRun(settings, place, ["/usr/bin/sed", "-i", "", "-E", rule, at("path")])
+    } else {
+      const old = try readFile(at("path"))
+      const before = filled(settings, place, step.textAt("before"))
+      const after = filled(settings, place, step.textAt("after"))
+      const first = old.indexOf(before)
+      if (first == null) { if (!step.isTrue("skip_audit")) throw new Error(`${at("path")} has no ${before}`, "REPLACE") }
+      else try writeFile(at("path"), step.isTrue("first_only") ? `${old.slice(0, first)}${after}${old.slice(first + before.length, old.length)}` : old.replaceAll(before, after))
+    }
+    case "link_dir": {
+      const from = at("source")
+      try makeFolders(at("target"))
+      for (const part of try partsOf(from)) {
+        const to = `${at("target")}/${part.path}`
+        if (nameOf(part.path) == ".DS_Store" || entryAt(to).kind == Kind.Folder) continue
+        if (entryAt(to).kind != Kind.None) try removeFile(to)
+        if (part.entry.kind == Kind.Folder) try makeFolders(to)
+        else try linkFrom(`${from}/${part.path}`, to)
+      }
+    }
+    case "link_children": {
+      try makeFolders(at("target"))
+      for (const child of try readFolder(at("source"))) {
+        const name = `${filled(settings, place, step.textAt("prefix"))}${child.name}${filled(settings, place, step.textAt("suffix"))}`
+        if (entryAt(`${at("target")}/${name}`).kind != Kind.None) try removeFile(`${at("target")}/${name}`)
+        try linkFrom(`${at("source")}/${child.name}`, `${at("target")}/${name}`)
+      }
+    }
+    case "symlink": {
+      const from = step.items[step.place("source")]
+      const sources = step.isTrue("source_glob") ? matching(at("source")) : [from.textAt("base") == "relative" ? filled(settings, place, from.textAt("path")) : at("source")]
+      const many = step.isTrue("source_glob") && (sources.length > 1 || isFolder(at("target")))
+      for (const source of sources) {
+        const to = many ? `${at("target")}/${nameOf(source)}` : at("target")
+        try makeFolders(folderOf(to))
+        if (step.isTrue("force") && entryAt(to).kind != Kind.None) try removeFile(to)
+        try makeLink(source, to)
+      }
+    }
+    case "write": if (step.isTrue("overwrite") || targetAt(at("path")).kind == Kind.None) {
+      try makeFolders(folderOf(at("path")))
+      try writeFile(at("path"), filled(settings, place, step.textAt("content")))
+    }
+    case "set_permissions": {
+      const words = ["/bin/chmod"]
+      if (!step.isTrue("non_recursive")) words.push("-R")
+      words.push("--")
+      words.push(step.textAt("permissions"))
+      const count = words.length
+      for (const path of pathsOf(settings, place, step)) if (targetAt(path).kind != Kind.None) words.push(path)
+      if (words.length > count) try mustRun(settings, place, words)
+    }
+    case "install_gzipped_executable": if (targetAt(at("source")).kind != Kind.None) {
+      try makeFolders(folderOf(at("target")))
+      if (try run(["/usr/bin/gunzip", "--stdout", at("source")], `${at("target")}.new`) != 0) throw new Error(`cannot unpack ${at("source")}`, "UNPACK")
+      try setMode(`${at("target")}.new`, 0o755)
+      try renamePath(`${at("target")}.new`, at("target"))
+      try removeFile(at("source"))
+    }
+    case "run": {
+      const from = step.items[step.place("command")]
+      const isWord = from.textAt("base") == "" || from.textAt("base") == "relative"
+      const words = [isWord ? filled(settings, place, from.textAt("path")) : at("command")]
+      for (const word of step.textsAt("args")) words.push(filled(settings, place, word))
+      try runStep(settings, place, step, words, at("stdin_path"), at("stdout_path"), at("chdir"))
+    }
+    case "terminate_process": {
+      const name = filled(settings, place, step.textAt("name"))
+      const full = step.textAt("match") == "full"
+      let left = step.numberAt("attempts", 1)
+      while (try left > 0 && run(full ? ["/usr/bin/pkill", "-f", name] : ["/usr/bin/killall", name], "/dev/null", "/dev/null") != 0) {
+        left -= 1
+        if (left > 0) try run(["/bin/sleep", "1"])
+      }
+      if (left == 0 && step.isTrue("must_succeed")) throw new Error(filled(settings, place, step.textAt("failure_message")), "STEP")
+      return ""
+    }
+    case "warn": return `Warning: ${filled(settings, place, step.textAt("message"))}\n`
+    case "change_dylib_id": {
+      const file = step.isTrue("resolve_source") ? realPath(at("source")) ?? at("source") : at("source")
+      const now = filled(settings, place, step.textAt("id"))
+      const old = (try relink(file, name => null)).id
+      const mode = entryAt(file).mode
+      try setMode(file, mode | 0o200)
+      if (old != "" && old != now && (try relink(file, name => name == old ? now : null)).unsigned) try signAgain(file)
+      try setMode(file, mode)
+    }
+    case "init_data_dir": try makeData(settings, place, step.textAt("using"), at("path"), step.textAt("locale"))
+    case "compile_gsettings_schemas": try mustRun(settings, place, [`${settings.prefix}/opt/glib/bin/glib-compile-schemas`, at("path")])
+    case "gio_querymodules": try mustRun(settings, place, [`${settings.prefix}/opt/glib/bin/gio-querymodules`, at("path")])
+    case "gdk_pixbuf_query_loaders": try mustRun(settings, place, [`${settings.prefix}/opt/gdk-pixbuf/bin/gdk-pixbuf-query-loaders`, "--update-cache"])
+    case "gtk_update_icon_cache": {
+      const four = isFolder(`${settings.prefix}/opt/gtk4`)
+      try mustRun(settings, place, [`${settings.prefix}/opt/${four ? "gtk4/bin/gtk4" : "gtk+3/bin/gtk3"}-update-icon-cache`, "-q", "-t", "-f", at("path")])
+    }
+    case "update_mime_database": try mustRun(settings, place, [`${settings.prefix}/opt/shared-mime-info/bin/update-mime-database`, at("path")])
+    case "update_desktop_database": try mustRun(settings, place, [`${settings.prefix}/opt/desktop-file-utils/bin/update-desktop-database`, at("path")])
+    default: {
+      const script = scriptFor(type)
+      if (script == "") return ""
+      const numbers = place.version.split(".")
+      const short = numbers.length > 1 ? `${numbers[0]}.${numbers[1]}` : numbers[0]
+      try mustRun(settings, place, ["/bin/bash", "-ec", script, "bash", place.keg, place.prefix, place.name, short, step.textAt("abi_version")])
+    }
+  }
+  return ""
+}
+
+/// The first database of a server. One that is there already stays as it is.
+function makeData(settings: Settings, place: Place, kind: string, path: string, locale: string) throws {
+  const mark = kind == "postgresql_initdb" ? "PG_VERSION" : kind == "mysql_initialize" ? "mysql/general_log.CSM" : "mysql/user.frm"
+  try makeFolders(path)
+  if (targetAt(`${path}/${mark}`).kind != Kind.None) return
+  const user = environment("USER") ?? ""
+  switch (kind) {
+    case "postgresql_initdb": try mustRun(settings, place, [`${place.keg}/bin/initdb`, `--locale=${locale == "" ? "en_US.UTF-8" : locale}`, "-E", "UTF-8", path])
+    case "mysql_initialize": try mustRun(settings, place, [`${place.keg}/bin/mysqld`, "--initialize-insecure", `--user=${user}`, `--basedir=${place.keg}`, `--datadir=${path}`, "--tmpdir=/tmp"])
+    default: try mustRun(settings, place, [`${place.keg}/bin/mysql_install_db`, "--verbose", `--user=${user}`, `--basedir=${place.keg}`, `--datadir=${path}`, "--tmpdir=/tmp"])
+  }
+}
+
+/// A command of a formula with everything that it asks for: variables, a file to read from or to write to, and a folder.
+function runStep(settings: Settings, place: Place, step: Json, command: string[], input: string, output: string, folder: string) throws {
+  let words = command.map(word => word)
+  if (input != "" || folder != "" || step.has("env")) {
+    // The shell gets each path as a word of its own, and none as a part of the script.
+    const all = ["/usr/bin/env"]
+    const at = step.place("env")
+    if (at >= 0) for (let i = 0; i < step.items[at].keys.length; i++) all.push(`${step.items[at].keys[i]}=${filled(settings, place, step.items[at].items[i].text)}`)
+    for (const word of ["/bin/sh", "-c", "cd \"$1\" && exec < \"$2\" && shift 2 && exec \"$@\"", "sh", folder == "" ? "/" : folder, input == "" ? "/dev/null" : input]) all.push(word)
+    for (const word of words) all.push(word)
+    words = all
+  }
+  if (output != "") try makeFolders(folderOf(output))
+  const status = try run(confined(settings, words), output == "" ? "/dev/null" : `${output}.new`, step.isTrue("suppress_stderr") ? "/dev/null" : "")
+  if (output != "" && status == 0) try renamePath(`${output}.new`, output)
+  if (status != 0 && !step.isTrue("allow_failure")) throw new Error(`${nameOf(command[0])} ended with ${status}`, "STEP")
+}
+
+function mustRun(settings: Settings, place: Place, words: string[]) throws {
+  const status = try run(confined(settings, words), "/dev/null")
+  if (status != 0) throw new Error(`${nameOf(words[0])} ended with ${status}`, "STEP")
+}
+
+/// The same words, for a program that may write where the files of formulae are, and to the folders for temporary files.
+function confined(settings: Settings, words: string[]): string[] {
+  const writes = ["Cellar", "etc", "var", "bin", "sbin", "lib", "include", "share", "Frameworks", "libexec"].map(folder => `${settings.prefix}/${folder}`)
+  for (const folder of [settings.cache, "/private/tmp", "/private/var/tmp", environment("TMPDIR") ?? "/private/tmp"]) writes.push(folder.clone())
+  const own = ["locks", "tmp"].map(folder => `${settings.prefix}/var/homebrew/${folder}`)
+  if (settings.repository != settings.prefix) own.push(settings.repository.clone())
+  return sandboxed(words, writes, [settings.prefix, settings.repository], own)
+}
+
+function linkFrom(from: string, to: string) throws {
+  try makeFolders(folderOf(to))
+  try makeLink(relativePath(folderOf(to), from), to)
+}
+
+function removeAll(path: string) throws {
+  const kind = entryAt(path).kind
+  if (kind == Kind.Folder) try removeTree(path)
+  else if (kind != Kind.None) try removeFile(path)
+}
+
+/// Where something from `from` ends up: in the target, if that is a folder.
+function inFolder(from: string, to: string): string { return isFolder(to) ? `${to}/${nameOf(from)}` : to }
+
+function sourceOf(settings: Settings, place: Place, step: Json): string throws {
+  const path = pathOf(settings, place, step.items[step.place("source")])
+  if (!step.isTrue("source_glob")) return path
+  const found = matching(path)
+  if (found.length != 1) throw new Error(`${path} is not exactly one file`, "STEP")
+  return found[0].clone()
+}
+
+function pathsOf(settings: Settings, place: Place, step: Json): string[] {
+  const all: string[] = []
+  const at = step.place("paths")
+  if (at >= 0) for (const one of step.items[at].items) for (const path of matching(pathOf(settings, place, one))) all.push(path.clone())
+  return all
+}
+
+/// A path such as `{"base": "var", "path": "log"}`.
+function pathOf(settings: Settings, place: Place, spec: Json): string {
+  const path = filled(settings, place, spec.textAt("path"))
+  const base = spec.textAt("base")
+  if (base == "" || base == "absolute" || base == "relative") return path
+  const formula = spec.textAt("formula")
+  const root = base == "formula_pkgetc" ? `${settings.prefix}/etc/${nameOf(formula)}` : base == "formula_opt_prefix" ? `${settings.prefix}/opt/${nameOf(formula)}`
+    : base == "homebrew_prefix" ? settings.prefix : folderFor(settings, place, base)
+  return path == "" ? root : `${root}/${path}`
+}
+
+/// What a word such as `pkgetc` stands for, or "".
+function folderFor(settings: Settings, place: Place, word: string): string {
+  switch (word) {
+    case "prefix": return place.keg
+    case "opt_prefix": return `${settings.prefix}/opt/${place.name}`
+    case "bin": case "sbin": case "lib": case "libexec": case "share": case "include": return `${place.keg}/${word}`
+    case "frameworks": return `${place.keg}/Frameworks`
+    case "pkgshare": return `${place.keg}/share/${place.name}`
+    case "etc": case "var": return `${settings.prefix}/${word}`
+    case "pkgetc": return `${settings.prefix}/etc/${place.name}`
+    case "home": return environment("HOME") ?? ""
+    case "temp": return "/private/tmp"
+    case "rack": return `${settings.cellar}/${place.name}`
+    case "bash_completion": return `${place.keg}/etc/bash_completion.d`
+    case "zsh_completion": return `${place.keg}/share/zsh/site-functions`
+    case "fish_completion": return `${place.keg}/share/fish/vendor_completions.d`
+    case "pwsh_completion": return `${place.keg}/share/pwsh/completions`
+    default: return ""
+  }
+}
+
+/// A text with everything in `{{ }}` replaced.
+function filled(settings: Settings, place: Place, text: string): string {
+  let out = ""
+  let from = 0
+  while (true) {
+    const start = text.indexOf("{{", from)
+    const end = start == null ? null : text.indexOf("}}", start)
+    if (start == null || end == null) return out + text.slice(from, text.length)
+    const word = text.slice(start + 2, end)
+    out += text.slice(from, start)
+    const numbers = place.version.split(".")
+    const value = word == "HOMEBREW_PREFIX" ? settings.prefix : word == "HOMEBREW_CELLAR" ? settings.cellar : word == "HOMEBREW_BREW_FILE" ? settings.brew
+      : word == "formula_name" || word == "name" ? place.name : word == "version" ? place.version : word == "arch" ? "arm64" : word == "user" ? environment("USER") ?? ""
+      : word == "version.major" ? numbers[0] : word == "version.major_minor" ? (numbers.length > 1 ? `${numbers[0]}.${numbers[1]}` : numbers[0]) : folderFor(settings, place, word)
+    out += value == "" ? text.slice(start, end + 2) : value
+    from = end + 2
+  }
+}

@@ -1,0 +1,32 @@
+//! Downloads that are kept. Brew has a link for each of them, such as `jq--1.8.2`, that leads into the folder `downloads`.
+import { readFolder } from "fs"
+import { Settings } from "./settings"
+import { Bottle } from "./bottle"
+import { readableSize } from "./keg"
+import { Kind, entryAt, isLink, removeFile, resolved, targetAt } from "./unix"
+
+/// The links to downloads of other versions of a formula.
+export function oldDownloads(settings: Settings, bottle: Bottle): string[] {
+  const name = bottle.formula.name
+  const found: string[] = []
+  try {
+    for (const entry of readFolder(settings.cache)) {
+      const link = entry.name
+      if (!link.startsWith(`${name}--`) && !link.startsWith(`${name}_bottle_manifest--`) || link == bottle.file.link || link == bottle.manifest.link) continue
+      found.push(`${settings.cache}/${link}`)
+    }
+  } catch (e) { }
+  found.sort()
+  return found
+}
+
+/// Deletes a download with its link, and says so. Returns how many bytes that were.
+export function drop(settings: Settings, path: string, mut text: string): i64 throws {
+  const target = isLink(path) ? resolved(path) : path.clone()
+  const entry = targetAt(path)
+  const size = entry.kind == Kind.File ? entry.size : entryAt(path).size
+  text += `Removing: ${path}... (${readableSize(size)})\n`
+  if (target != path && target.startsWith(`${settings.cache}/downloads/`) && entry.kind == Kind.File) try removeFile(target)
+  try removeFile(path)
+  return size
+}

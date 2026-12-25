@@ -1,0 +1,59 @@
+//! Paths with `*`, `**`, `?`, `[ ]` and `{a,b}` in them, as Ruby's `Dir.glob` finds them.
+import { readFolder } from "fs"
+import { Kind, entryAt } from "./unix"
+
+extern function fnmatch(pattern: Ptr<u8>, text: Ptr<u8>, flags: i32): i32
+
+/// Every path that fits, by name. A path without such signs is returned as it is, also if there is nothing.
+export function matching(pattern: string): string[] {
+  const found: string[] = []
+  for (const one of branches(pattern)) {
+    if (!isPattern(one)) { found.push(one.clone()); continue }
+    walk("", one.split("/"), 1, found)
+  }
+  return found
+}
+
+function isPattern(text: string): bool { return text.includes("*") || text.includes("?") || text.includes("[") }
+
+/// `a{b,c}` as `ab` and `ac`.
+function branches(pattern: string): string[] {
+  const start = pattern.indexOf("{")
+  const end = start == null ? null : pattern.indexOf("}", start)
+  if (start == null || end == null) return [pattern]
+  const all: string[] = []
+  for (const middle of pattern.slice(start + 1, end).split(",")) {
+    for (const one of branches(`${pattern.slice(0, start)}${middle}${pattern.slice(end + 1, pattern.length)}`)) all.push(one)
+  }
+  return all
+}
+
+function walk(folder: string, words: string[], at: i64, found: string[]) {
+  if (at == words.length) { found.push(folder.clone()); return }
+  const word = words[at]
+  if (!isPattern(word)) {
+    if (entryAt(`${folder}/${word}`).kind != Kind.None) walk(`${folder}/${word}`, words, at + 1, found)
+    return
+  }
+  if (word == "**") walk(folder, words, at + 1, found)
+  for (const name of namesIn(folder)) {
+    const path = `${folder}/${name}`
+    if (word == "**") { if (!name.startsWith(".") && entryAt(path).kind == Kind.Folder) walk(path, words, at, found) }
+    else if (fits(word, name)) walk(path, words, at + 1, found)
+  }
+}
+
+function namesIn(folder: string): string[] {
+  try {
+    const names = readFolder(folder == "" ? "/" : folder).map(entry => entry.name)
+    names.sort()
+    return names
+  } catch (e) { return [] }
+}
+
+function fits(pattern: string, name: string): bool {
+  const a = `${pattern}\0`
+  const b = `${name}\0`
+  // FNM_PERIOD: a name with a point at the start only fits a pattern that has it too.
+  unsafe { return fnmatch(__address(a.bytes()[0]), __address(b.bytes()[0]), 4) == 0 }
+}

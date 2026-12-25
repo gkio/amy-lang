@@ -1,0 +1,44 @@
+import { test } from "test"
+import { readFile, writeFile } from "fs"
+import { parseJson } from "./json"
+import { readSettings } from "./settings"
+import { finish, placeSettings } from "./steps"
+import { entryAt, Kind, linkTarget, makeFolders, removeTree, setEnvironment } from "./unix"
+
+// Every kind of step that changes files itself. Those that run programs of formulae are compared with brew in `transactions.py`.
+const STEPS = `{"post_install_steps": [
+  {"type": "mkdir_p", "path": {"base": "var", "path": "log/{{name}}"}},
+  {"type": "copy", "source": {"base": "pkgshare", "path": "a.conf"}, "target": {"base": "etc", "path": "a.conf"}},
+  {"type": "copy", "source": {"base": "pkgshare", "path": "a.conf"}, "target": {"base": "etc", "path": "linux.conf"}, "guards": [{"condition": "on", "value": "linux", "id": "1"}]},
+  {"type": "inreplace", "path": {"base": "etc", "path": "a.conf"}, "before": "PORT", "after": "{{version.major_minor}}"},
+  {"type": "inreplace", "path": {"base": "etc", "path": "a.conf"}, "before": "^user=.*", "after": "user={{name}}", "regexp": true},
+  {"type": "symlink", "source": {"base": "pkgshare", "path": "*.conf"}, "source_glob": true, "target": {"base": "var", "path": "log"}},
+  {"type": "write", "path": {"base": "etc", "path": "own"}, "content": "new"},
+  {"type": "run", "command": {"base": "absolute", "path": "/bin/cat"}, "stdin_path": {"base": "etc", "path": "own"}, "stdout_path": {"base": "var", "path": "out"}},
+  {"type": "remove", "paths": [{"base": "var", "path": "{x,y}*"}]},
+  {"type": "warn", "message": "look at {{etc}}"}]}`
+
+test("last steps of a formula", t => {
+  const root = "/private/tmp/amybrew-steps-test"
+  try removeTree(root)
+  setEnvironment("AMYBREW_PREFIX", root)
+  const keg = `${root}/Cellar/demo/1.2.3`
+  for (const folder of [`${keg}/share/demo`, `${keg}/.bottle/etc/demo`, `${root}/etc/demo`, `${root}/var`]) try makeFolders(folder)
+  try writeFile(`${keg}/share/demo/a.conf`, "port=PORT\nuser=nobody\n")
+  try writeFile(`${root}/etc/own`, "mine")
+  try writeFile(`${root}/var/x1`, "")
+  try writeFile(`${keg}/.bottle/etc/demo/kept`, "new")
+  try writeFile(`${root}/etc/demo/kept`, "changed by the user")
+  const settings = readSettings()
+  try placeSettings(settings, keg)
+  const said = try finish(settings, { name: "demo", version: "1.2.3", entry: try parseJson(STEPS) }, keg)
+
+  t.is(said, `Warning: look at ${root}/etc\n`)
+  t.is(try readFile(`${root}/etc/a.conf`), "port=1.2\nuser=demo\n")
+  t.is(try readFile(`${root}/var/out`), "mine")
+  t.is(try readFile(`${root}/etc/demo/kept`), "changed by the user")
+  t.is(try readFile(`${root}/etc/demo/kept.default`), "new")
+  t.is(linkTarget(`${root}/var/log/a.conf`) ?? "", `${keg}/share/demo/a.conf`)
+  t.ok(entryAt(`${root}/etc/linux.conf`).kind == Kind.None && entryAt(`${root}/var/x1`).kind == Kind.None)
+  try removeTree(root)
+})

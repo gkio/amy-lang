@@ -6,7 +6,7 @@ import { Json, Type, parseJson, pretty, copyOf } from "./json"
 import { leave } from "./answer"
 import { Formula, formulaOf, needsOf, Use } from "./formula"
 import { Download } from "./fetch"
-import { isLinked, relink, Linkage } from "./macho"
+import { isLinked, relink, signAgain, Linkage } from "./macho"
 import { Part, partsOf } from "./keg"
 import { versionOf } from "./version"
 import { Kind, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, sandboxed } from "./unix"
@@ -23,6 +23,8 @@ export struct Bottle {
   file: Download
   manifest: Download
   kegOnly: bool
+  /// What the user should know because the formula will go away, or "".
+  warning: string = ""
 }
 
 export function bottleOf(settings: Settings, own formula: Formula, own needs: string[], asked: bool): Bottle throws {
@@ -58,7 +60,14 @@ function notesOf(settings: Settings, bottle: Bottle): Notes throws {
   const tab = at < 0 ? "" : manifest.items[at].textAt("sh.brew.tab")
   if (tab == "") throw leave(`the bottle of ${bottle.formula.name} does not say how it was built`)
   const more = manifest.items[at].textAt("sh.brew.sbom.supplement")
-  return { tab: try parseJson(tab), supplement: more == "" ? Json.object() : try parseJson(more) }
+  let supplement = more == "" ? Json.object() : try parseJson(more)
+  // A bottle for all systems has one for each of them.
+  const tags = supplement.place("tags")
+  if (tags >= 0) {
+    const own = supplement.items[tags].place(settings.tag)
+    supplement = own < 0 ? Json.object() : copyOf(supplement.items[tags].items[own])
+  }
+  return { tab: try parseJson(tab), supplement }
 }
 
 /// How many bytes the download has, and how many it takes when it is unpacked.
@@ -73,10 +82,23 @@ export function sizesIn(path: string): Sizes throws {
   return { file: parseInt(notes.textAt("sh.brew.bottle.size")) ?? 0, disk: parseInt(notes.textAt("sh.brew.bottle.installed_size")) ?? 0 }
 }
 
+/// The versions of everything it needs that the bottle was built with, by name.
+export function minimumsOf(settings: Settings, bottle: Bottle): Json throws {
+  const notes = try notesOf(settings, bottle)
+  const tab = notes.tab
+  const versions = Json.object()
+  const at = tab.place("runtime_dependencies")
+  if (at >= 0) for (const need of tab.items[at].items) {
+    const revision = need.numberAt("revision")
+    versions.set(nameOf(need.textAt("full_name")), Json.of(revision > 0 ? `${need.textAt("version")}_${revision}` : need.textAt("version")))
+  }
+  return versions
+}
+
 /// Starts to unpack a bottle into a folder.
 export function unpack(settings: Settings, bottle: Bottle, folder: string): i64 throws {
   const file = bottle.file.path(settings)
-  return try start(sandboxed(["/usr/bin/tar", "--extract", "--no-same-owner", "--file", file, "--directory", folder], folder, [file]))
+  return try start(sandboxed(["/usr/bin/tar", "--extract", "--no-same-owner", "--file", file, "--directory", folder], [folder], [file], []))
 }
 
 /// Gives an unpacked keg the paths of this Homebrew and the papers that brew wants to see. Leaves the command to brew if there is
@@ -88,11 +110,9 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
   const notes = try notesOf(settings, bottle)
   for (const key of ["built_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw leave(`the bottle of ${name} has its own ${key}`)
   if (!notes.tab.has("changed_files")) throw leave(`the bottle of ${name} does not say which files have paths in them`)
-  if (entryAt(`${root}/.bottle`).kind != Kind.None) throw leave(`${name} has settings for etc or var`)
   const parts = try partsOf(root)
   for (const part of parts) {
     if (part.entry.kind == Kind.Link) try turn(settings, root, home, part.path)
-    if (bottle.asked && !part.path.includes("/") && part.path.endsWith(".plist")) throw leave(`${name} has a service`)
   }
   for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`)
   if (bottle.formula.entry.has("bottle_cellar")) {
@@ -143,8 +163,8 @@ function connect(settings: Settings, bottle: Bottle, root: string, home: string,
   if (entry.kind != Kind.File || entry.links > 1) throw leave(`${path} is no file of its own`)
   try setMode(file, entry.mode | 0o200)
   const linkage = try relink(file, name => name.startsWith("@@HOMEBREW_") ? filled(settings, name) : null)
+  if (linkage.unsigned) try signAgain(file)
   try setMode(file, entry.mode)
-  if (linkage.unsigned) throw leave(`${path} has an unusual signature`)
   const name = bottle.formula.name
   if (linkage.id != "" && !linkage.id.startsWith("/usr/lib/swift/libswift") && linkage.id != `${settings.prefix}/opt/${name}/${folderOf(path)}/${nameOf(linkage.id)}`) {
     throw leave(`${path} has the name ${linkage.id}`)
@@ -204,7 +224,8 @@ function writePapers(settings: Settings, packages: Packages, bottle: Bottle, not
   source.set("tap", Json.of("homebrew/core"))
   paper.set("source", source)
   paper.set("arch", Json.of("arm64"))
-  copyInto(paper, notes.tab, "built_on")
+  if (notes.tab.has("built_on")) copyInto(paper, notes.tab, "built_on")
+  else paper.set("built_on", Json.nothing())
   try writeFile(`${root}/INSTALL_RECEIPT.json`, pretty(paper))
 
   const list = `${root}/sbom.spdx.json`

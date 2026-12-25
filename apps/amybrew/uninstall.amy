@@ -9,7 +9,7 @@ import { Installed, survey, neededByCasks, unneeded } from "./installed"
 import { caskVersion, linkedVersion, LINKED, OPT, PINNED, receipt } from "./cellar"
 import { isHead } from "./version"
 import {
-  partsOf, measure, weigh, linksTo, unlinkFiles, hasListedManuals, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
+  partsOf, measure, weigh, linksTo, unlinkFiles, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
 } from "./keg"
 import { Kind, entryAt, targetAt, isWritable, isLink, removeFile, removeEmptyFolder, renamePath, setInterruptible, folderOf } from "./unix"
 
@@ -128,7 +128,6 @@ function canRemove(settings: Settings, all: Installed[], name: string) throws {
       if (other != name && !other.startsWith(`${name}@`) && !aliases.some(alias => alias == other)) throw leave(`${other} is an old name of ${name}`)
     }
     if (!isWritable(settings.cellar) || !isWritable(`${settings.cellar}/${name}`) || !isWritable(keg)) throw leave(`${keg} belongs to somebody else`)
-    if (hasListedManuals(settings, try partsOf(keg))) throw leave("install-info has to remove a manual")
     return
   }
   throw leave(`${name} is not as it should be`)
