@@ -3,7 +3,7 @@
 //! Brew rewrites the whole file and has `codesign` sign it again. The paths are all at the start of the file, and an ad-hoc
 //! signature is only a list with the SHA-256 of each page. So it is enough to write the start, and the sums of the pages that
 //! this changes. The size of the file does not matter then, and no other program has to run.
-import { Mapped, overwrite, run, shortenFile } from "./unix"
+import { Mapped, firstBytes, overwrite, run, shortenFile } from "./unix"
 import { putSha256 } from "./verify"
 import { refusal } from "./answer"
 
@@ -13,6 +13,8 @@ export struct Linkage {
   id: string = ""
   libraries: string[] = []
   folders: string[] = []
+  /// Those among the libraries without which it runs as well.
+  optional: string[] = []
   changed: bool = false
   unsigned: bool = false
 }
@@ -24,22 +26,13 @@ const LC_FOLDER = 0x8000001c
 /// To load a library: always, if it is there, for others too, later, and upward.
 const LC_LOAD = [0xc, 0x80000018, 0x8000001f, 0x20, 0x80000023]
 
-export function isMachO(path: string): bool {
-  try {
-    const start = Mapped.open(path).text(0, 4)
-    return start.length == 4 && (start[0] == 0xcf && start[1] == 0xfa || start[0] == 0xca && start[1] == 0xfe && start[2] == 0xba)
-  } catch (e) { return false }
-}
-
 /// Whether it is a program, a library or a bundle, and so may load others. For one processor or for several.
 export function isLinked(path: string): bool {
-  try {
-    const head = Mapped.open(path).text(0, 16)
-    const bytes = head.bytes()
-    if (numberAt(bytes, 0) == 0xfeedfacf) return [2, 6, 8].some(kind => kind == numberAt(bytes, 12))
-    // A class of Java starts with the same four bytes, and then has its version where the number of processors is.
-    return numberAt(bytes, 0) == 0xbebafeca && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] < 43
-  } catch (e) { return false }
+  const bytes = firstBytes(path)
+  if (bytes.length < 16) return false
+  if (numberAt(bytes, 0) == 0xfeedfacf) { const kind = numberAt(bytes, 12); return kind == 2 || kind == 6 || kind == 8 }
+  // A class of Java starts with the same four bytes, and then has its version where the number of processors is.
+  return numberAt(bytes, 0) == 0xbebafeca && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] < 43
 }
 
 /// Whether it is a program, and no library or bundle.
@@ -47,6 +40,7 @@ export function isExecutable(path: string): bool {
   try {
     const file = Mapped.open(path)
     const head = file.text(0, 32)
+    if (head.length < 32) return false
     const from = numberAt(head.bytes(), 0) == 0xbebafeca ? bigAt(head.bytes(), 16) : 0
     const own = file.text(from, from + 16)
     return numberAt(own.bytes(), 12) == 2
@@ -57,13 +51,13 @@ export function isExecutable(path: string): bool {
 export enum Role { Own, Library, Folder }
 
 /// Gives every path in a file the one that `change` returns, and keeps those for which it returns `null`. With "" a folder goes, and so
-/// does one that is there twice.
-export function relink(path: string, change: (name: string, role: Role) => string | null): Linkage throws {
+/// does one that is there twice. With `reads` the file stays as it is in any case.
+export function relink(path: string, change: (name: string, role: Role) => string | null, reads: bool = false): Linkage throws {
   const file = try Mapped.open(path)
   const head = file.text(0, file.size < 4096 ? file.size : 4096)
   const bytes = head.bytes()
   if (file.size < 32) throw refusal(`${path} is damaged`)
-  if (numberAt(bytes, 0) != 0xbebafeca) return try relinkPart(path, file, 0, file.size, change)
+  if (numberAt(bytes, 0) != 0xbebafeca) return try relinkPart(path, file, 0, file.size, change, reads)
   // For several processors: one program after the other. Those of 32 bits can run nowhere any more, and stay as they are.
   let all: Linkage = {}
   for (let i = 0; i < bigAt(bytes, 4) && 28 + i * 20 <= bytes.length; i++) {
@@ -71,16 +65,18 @@ export function relink(path: string, change: (name: string, role: Role) => strin
     const size = bigAt(bytes, 20 + i * 20)
     if (from + size > file.size) throw refusal(`${path} is damaged`)
     if (size < 32 || numberAt(file.text(from, from + 4).bytes(), 0) != 0xfeedfacf) continue
-    const one = try relinkPart(path, file, from, size, change)
+    const one = try relinkPart(path, file, from, size, change, reads)
     if (all.id == "") all.id = one.id.clone()
     for (const library of one.libraries) if (!all.libraries.some(other => other == library)) all.libraries.push(library.clone())
+    for (const library of one.optional) if (!all.optional.some(other => other == library)) all.optional.push(library.clone())
+    for (const folder of one.folders) if (!all.folders.some(other => other == folder)) all.folders.push(folder.clone())
     all.changed = all.changed || one.changed
     all.unsigned = all.unsigned || one.unsigned
   }
   return all
 }
 
-function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (name: string, role: Role) => string | null): Linkage throws {
+function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (name: string, role: Role) => string | null, reads: bool): Linkage throws {
   const head = file.text(base, base + 32)
   if (whole < 32 || numberAt(head.bytes(), 0) != 0xfeedfacf) throw refusal(`${path} has an unusual format`)
   const count = numberAt(head.bytes(), 16)
@@ -111,7 +107,7 @@ function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (
       const name = old.slice(at + start, end)
       const other = change(name, loads ? Role.Library : command == LC_ID ? Role.Own : Role.Folder)
       const now = other ?? name
-      if (loads) found.libraries.push(now.clone())
+      if (loads) { found.libraries.push(now.clone()); if (command == LC_LOAD[1]) found.optional.push(now.clone()) }
       else if (command == LC_ID) found.id = now.clone()
       else if (now == "" || found.folders.some(before => before == now)) {
         found.changed = true
@@ -140,7 +136,7 @@ function relinkPart(path: string, file: Mapped, base: i64, whole: i64, change: (
     for (let k = at; k < at + length; k++) next.push(bytes[k])
     at += length
   }
-  if (!found.changed) return found
+  if (!found.changed || reads) return found
   if (32 + next.length > room) throw refusal(`${path} has no room for longer paths`)
   // What the longer commands cover has to be empty, and what shorter ones uncover becomes empty.
   const grown = file.text(base + 32 + size, base + 32 + (next.length > size ? next.length : size))

@@ -76,7 +76,7 @@ function all(settings: Settings, packages: Packages, one: Target, kinds: Kinds, 
   }
 }
 
-export struct Shape { tree: bool, direct: bool, installed: bool, missing: bool, union: bool, topological: bool, each: bool, kinds: Kinds, formulae: bool, casks: bool }
+export struct Shape { tree: bool = false, direct: bool = false, installed: bool = false, missing: bool = false, union: bool = false, topological: bool = false, each: bool = false, kinds: Kinds = {}, formulae: bool = false, casks: bool = false }
 
 export function deps(settings: Settings, packages: Packages, names: string[], shape: Shape): Answer throws {
   let answer: Answer = {}

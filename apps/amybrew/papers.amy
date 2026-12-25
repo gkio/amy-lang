@@ -28,7 +28,7 @@ export function receiptOf(settings: Settings, packages: Packages, version: strin
   paper.set("runtime_dependencies", try needsOf(settings, packages, entry))
   const source = Json.object()
   source.set("tap", Json.of(isOwn ? "homebrew/cask" : entry.textAt("tap")))
-  source.set("tap_git_head", Json.of(isOwn ? packages.caskHead() : entry.textAt("tap_git_head")))
+  source.set("tap_git_head", Json.of(isOwn ? packages.tapHead(true) : entry.textAt("tap_git_head")))
   source.set("version", Json.of(version))
   source.set("path", Json.of(isOwn ? packagesPath(settings) : entry.textAt("file")))
   const apps: string[] = []

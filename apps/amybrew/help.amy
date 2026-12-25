@@ -17,13 +17,15 @@ function commands(): Command[] {
     { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY] },
     { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, "-y, --yes, --no-ask|do not ask", "-g, --greedy|also casks that update themselves"] },
     { names: ["update"], after: "", does: "load the newest list of packages" },
-    { names: ["tap"], after: "[USER/REPO [URL]]", does: "take packages from another place, or say from which ones" },
+    { names: ["tap"], after: "[USER/REPO [URL]]", does: "take packages from another place, or say from which ones", flags: ["--custom-remote|let a tap come from another URL", "--repair|link the pages and completions of all taps again"] },
+    { names: ["tap-info"], after: "[USER/REPO ...]", does: "what is in a tap", flags: ["--installed|about all of them", "--json|for programs"] },
+    { names: ["tap-new"], after: "USER/REPO", does: "make a tap of your own", flags: ["--branch=NAME|instead of main", "--no-git|only the folders"] },
     { names: ["untap"], after: "USER/REPO ...", does: "the opposite", flags: ["-f, --force|although something from there is installed"] },
     { names: ["trust"], after: "[USER/REPO or USER/REPO/NAME ...]", does: "let packages of a tap do something on this Mac", flags: ["--tap, --formula, --cask, --command|what the names are", "--json=v1|for programs"] },
     { names: ["untrust"], after: "[USER/REPO or USER/REPO/NAME ...]", does: "the opposite", flags: ["--tap, --formula, --cask, --command|what the names are"] },
     { names: ["outdated"], after: "[NAME ...]", does: "what has a newer version", flags: [KINDS, "-v, --verbose|with versions", "-q, --quiet|only names", "--json|for programs", "-g, --greedy|also casks that update themselves"] },
     { names: ["search", "-S"], after: "TEXT or /EXPRESSION/", does: "find packages", flags: [KINDS, "--desc|look into descriptions"] },
-    { names: ["info", "abv"], after: "[NAME ...]", does: "what is known about a package", flags: [KINDS, "--installed|about everything that is installed"] },
+    { names: ["info", "abv"], after: "[NAME ...]", does: "what is known about a package", flags: [KINDS, "--installed|about everything that is installed", "--json=v2|as JSON, with everything that is known"] },
     { names: ["desc"], after: "NAME ...", does: "one line about each", flags: [KINDS, "-s, --search|find a text in names and descriptions", "-n, --name|only in names", "-d, --description|only in descriptions"] },
     { names: ["home", "homepage"], after: "[NAME ...]", does: "open the page of a package in the browser", flags: [KINDS] },
     { names: ["list", "ls"], after: "[NAME ...]", does: "what is installed, or the files of a package", flags: [KINDS, "--versions|with versions", "--versions --json|for programs", "--pinned|only what is pinned", "-1, -l, -r, -t|as in `ls`"] },
@@ -37,11 +39,32 @@ function commands(): Command[] {
     { names: ["unlink"], after: "NAME ...", does: "the opposite", flags: [DRY] },
     { names: ["pin"], after: "NAME ...", does: "never upgrade it", flags: [KINDS] },
     { names: ["unpin"], after: "NAME ...", does: "upgrade it again", flags: [KINDS] },
+    { names: ["migrate"], after: "NAME ...", does: "give a package the name that it has now", flags: [KINDS, DRY, "-f, --force|the same, for scripts that say so"] },
     { names: ["tab"], after: "NAME ...", does: "note whether you wanted a package yourself", flags: [KINDS, "--installed-on-request|it stays", "--no-installed-on-request|it goes when nothing needs it"] },
     { names: ["postinstall"], after: "NAME ...", does: "do the last steps of an installation again" },
     { names: ["autoremove"], after: "", does: "remove what came for something that is gone", flags: [DRY] },
     { names: ["cleanup"], after: "[NAME ...]", does: "remove old versions and downloads", flags: [DRY, "-s, --scrub|also downloads of what is installed", "--prune=DAYS|all downloads that are older, or `all`"] },
     { names: ["fetch"], after: "NAME ...", does: "load packages without installing them", flags: [KINDS, "--deps|also what they need", "-f, --force|again", "-v, --verbose|say where they are"] },
+    { names: ["which-formula"], after: "PROGRAM ...", does: "which formula has a program", flags: ["--explain|say how to install it"] },
+    { names: ["exec"], after: "[--] PROGRAM [ARGUMENT ...]", does: "run a program of a formula, and install that first if it is missing", flags: ["--formulae=NAME,NAME|let it find what these have", "--sandbox=FOLDER|let it only write there", "--deny-network|with --sandbox: no network"] },
+    { names: ["sandbox-exec"], after: "FOLDER [--] COMMAND ...", does: "run a command that can only write into a folder", flags: ["--deny-network|no network"] },
+    { names: ["alias"], after: "[NAME | NAME=COMMAND]", does: "give a command a name of your own: `up=upgrade --yes`, or `!` before any other program", flags: ["--edit|open it in the editor"] },
+    { names: ["unalias"], after: "NAME ...", does: "the opposite" },
+    { names: ["cat"], after: "NAME ...", does: "what is written about a package", flags: [KINDS] },
+    { names: ["log"], after: "NAME", does: "the last changes of a package", flags: [KINDS, "-1, --max-count=NUMBER|not all of them", "--oneline|one line for each", "-p, --patch, --stat|taps: also what was changed"] },
+    { names: ["formula"], after: "NAME ...", does: "where the file of a package in a tap is", flags: [KINDS] },
+    { names: ["edit"], after: "NAME ...", does: "open it in the editor", flags: [KINDS] },
+    { names: ["linkage"], after: "[NAME ...]", does: "which libraries the programs of a formula load", flags: ["--test|only what is wrong, also as the status", "--strict|with --test: also missing rpaths", "--reverse|each library with the files that load it", "--cached|the same, as it is never slow"] },
+    { names: ["options"], after: "[NAME ...]", does: "the options that a formula has", flags: ["--compact|on one line", "--installed|of what is installed"] },
+    { names: ["source"], after: "[NAME ...]", does: "open the repository of a formula in the browser" },
+    { names: ["docs"], after: "", does: "open the documentation of Homebrew in the browser" },
+    { names: ["command"], after: "COMMAND ...", does: "the file behind a command" },
+    { names: ["command-not-found-init"], after: "", does: "lines for the profile of your shell, so that it says which formula has a missing program" },
+    { names: ["nodenv-sync", "pyenv-sync", "rbenv-sync"], after: "", does: "let nodenv, pyenv or rbenv find the versions that are installed here" },
+    { names: ["analytics", "developer"], after: "[state | on | off]", does: "what brew has noted for itself" },
+    { names: ["completions"], after: "[state | link | unlink]", does: "let the shell complete the commands of taps" },
+    { names: ["update-if-needed"], after: "", does: "load the newest list of packages, if this one is old" },
+    { names: ["update-reset"], after: "[FOLDER ...]", does: "load the list and all taps again, and forget what was changed in them" },
     { names: ["formulae"], after: "", does: "the names of all formulae" },
     { names: ["casks"], after: "", does: "the names of all casks" },
     { names: ["shellenv"], after: "[SHELL]", does: "lines for the profile of your shell" },
@@ -57,13 +80,31 @@ function commands(): Command[] {
 /// Whether AmyBrew has a command with this name.
 export function isCommand(name: string): bool { return commands().some(one => one.names.some(other => other == name)) }
 
-const CHANGES = ["install", "uninstall", "remove", "rm", "zap", "reinstall", "upgrade", "update", "link", "ln", "unlink", "pin", "unpin", "tab", "postinstall", "autoremove", "cleanup", "fetch", "tap", "untap", "trust", "untrust"]
+const CHANGES = ["install", "uninstall", "remove", "rm", "zap", "reinstall", "upgrade", "update", "link", "ln", "unlink", "pin", "unpin", "tab", "postinstall", "autoremove", "cleanup", "fetch", "tap", "untap", "trust", "untrust", "migrate"]
 
 /// Whether a command changes something.
 export function isChange(name: string): bool { return CHANGES.some(other => other == name) }
 
-export function listCommands(): Answer {
-  const names: string[] = []
+// Commands of brew that AmyBrew does not have, and why.
+const ELSEWHERE = [
+  "as-brew-user as-console-user|it runs brew as another user: `sudo -u NAME amybrew ...` does that",
+  "setup-ruby vendor-install install-bundler-gems vendor-gems|it loads the Ruby that brew runs on, and AmyBrew needs none",
+  "update-report|brew calls it itself, and never the user",
+  "gist-logs mcp-server version-install vulns --env sh unpack verify livecheck create extract|AmyBrew cannot do this yet",
+  "audit style test tests readall bottle bump bump-cask-pr bump-formula-pr bump-revision pr-pull pr-upload pr-publish pr-automerge test-bot typecheck rubocop rubydoc irb ruby prof debugger benchmark release contributions unbottled which-update cask-ci|it is for people who work on Homebrew",
+]
+
+/// Why there is no command with this name.
+export function whyNot(name: string): string {
+  for (const line of ELSEWHERE) {
+    const end = line.indexOf("|") ?? 0
+    if (line.slice(0, end).split(" ").some(one => one == name)) return `AmyBrew has no command ${name}: ${line.slice(end + 1, line.length)}`
+  }
+  return `AmyBrew has no command ${name}. All commands: amybrew commands`
+}
+
+export function listCommands(added: string[]): Answer {
+  const names = added.map(name => name)
   for (const one of commands()) for (const name of one.names) names.push(name)
   names.sort()
   return { out: `${names.join("\n")}\n` }

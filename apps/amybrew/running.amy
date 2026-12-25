@@ -1,0 +1,296 @@
+//! Programs that are not part of AmyBrew: those that formulae bring, those that the user or a tap has added as `brew-NAME`, and aliases.
+import { exists, readFile, readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Answer, isPlainName, refusal } from "./answer"
+import { Words, flagsOf, unknownFlag } from "./words"
+import { nameOfFormula } from "./formula"
+import { ask, packagesFor } from "./refresh"
+import { listPlaces } from "./mirrors"
+import { Shape, deps } from "./relations"
+import { taps } from "./taps"
+import { trusted } from "./tapping"
+import { isCommand } from "./help"
+import {
+  Kind, become, environment, folderOf, isExecutable, isFolder, isLink, isWritable, linkTarget, makeFolders, makeLink, nameOf, ownPath, realPath, removeFile, run,
+  sandboxed, setEnvironment, setMode, targetAt, tidy, unixTime,
+} from "./unix"
+
+/// The formulae that bring a program with this name. Homebrew has a list of that, which is asked for again after a day.
+export function providers(settings: Settings, program: string): string[] throws {
+  const path = `${settings.cache}/api/internal/executables.txt`
+  if (!exists(path) || unixTime() - targetAt(path).modified > 86400) {
+    try makeFolders(folderOf(path))
+    let trouble = ""
+    for (const place of listPlaces(settings.tag)) {
+      trouble = try ask(path, `${folderOf(place)}/executables.txt`, false)
+      if (trouble == "") break
+    }
+    if (trouble != "" && !exists(path)) throw refusal(`the list of programs is not here, and ${trouble}`)
+  }
+  // Lines such as `jq(1.8.1):jq` and `imagemagick(7.1):convert magick`.
+  const text = try readFile(path)
+  const found: string[] = []
+  const isEdge = (at: i64) => at >= text.length || text[at] == 32 || text[at] == 10 || text[at] == 58
+  let from = 0
+  while (program != "") {
+    const at = text.indexOf(program, from)
+    if (at == null) break
+    from = at + program.length
+    if (at == 0 || !isEdge(at - 1) || !isEdge(from) || from < text.length && text[from] == 58) continue
+    let start = at
+    while (start > 0 && text[start - 1] != 10) start -= 1
+    const line = text.slice(start, at)
+    const name = line.slice(0, line.indexOf("(") ?? line.indexOf(":") ?? 0)
+    if (name != "" && !found.some(other => other == name)) found.push(name.clone())
+  }
+  return found
+}
+
+export function whichFormula(settings: Settings, words: Words): Answer throws {
+  const explains = (try flagsOf(words, ["--explain"]))[0]
+  if (words.names.length == 0) throw new Error("This command requires the name of a program.", "USAGE")
+  let answer: Answer = {}
+  for (const program of words.names) {
+    let names = try providers(settings, program)
+    if (explains) names = names.filter(name => !isFolder(`${settings.cellar}/${name}`))
+    if (names.length == 0) { answer.status = 1; break }
+    if (!explains) { for (const name of names) answer.out += `${name}\n`; continue }
+    answer.out += names.length == 1 ? `\`${program}\` is not installed. To install it, run:\n  amybrew install ${names[0]}\n`
+      : `\`${program}\` is in these formulae:\n${names.map(name => `  * ${name}\n`).join("")}To install one, run \`amybrew install <formula>\`.\n`
+  }
+  return answer
+}
+
+/// Lines for a shell, so that it says which formula has a program that is not there.
+export function notFoundInit(words: Words): Answer throws {
+  try flagsOf(words, [])
+  if (nameOf(environment("SHELL") ?? "") == "fish") return { out: `function fish_command_not_found
+    set -l found (amybrew which-formula --explain $argv[1] 2>/dev/null)
+    if test -z "$found"
+        __fish_default_command_not_found_handler $argv[1]
+    else
+        string collect $found
+    end
+end
+` }
+  return { out: `amybrew_not_found() {
+  local found=""
+  [ -t 1 ] && found="$(amybrew which-formula --explain "$1" 2>/dev/null)"
+  if [ -n "$found" ]; then echo "$found"; else echo "$1: command not found" >&2; fi
+  return 127
+}
+command_not_found_handle() { amybrew_not_found "$@"; }
+command_not_found_handler() { amybrew_not_found "$@"; }
+` }
+}
+
+/// `exec`: runs a program of formulae, which are installed if they are not there. Ends only with an error.
+export function execute(settings: Settings, words: Words): Answer throws {
+  const wanted: string[] = []
+  let [place, isClosed] = ["", false]
+  for (const flag of words.flags) {
+    if (flag.startsWith("--formulae=")) { for (const name of flag.slice(11, flag.length).split(",")) if (name.trim() != "") wanted.push(name.trim().clone()) }
+    else if (flag.startsWith("--sandbox=")) place = flag.slice(10, flag.length).clone()
+    else if (flag == "--deny-network") isClosed = true
+    else throw unknownFlag(words.command, flag)
+  }
+  if (isClosed && place == "") throw new Error("`--deny-network` requires `--sandbox`.", "USAGE")
+  if (words.names.length == 0) throw new Error("This command requires the name of a program.", "USAGE")
+  const command = words.names.map(word => word)
+  const program = command[0].clone()
+  const looks = wanted.length == 0
+  if (looks) {
+    if (program.includes("/")) throw new Error("Executable name must not contain path separators without `--formulae`.", "USAGE")
+    const names = try providers(settings, program)
+    if (names.length == 0) throw new Error(`No Homebrew formula found for \`${program}\`.`, "MISSING")
+    wanted.push((names.find(name => isHere(settings, name)) ?? names[0]).clone())
+  }
+  const packages = try packagesFor(settings)
+  const all: string[] = []
+  for (const given of wanted) {
+    const name = nameOf(given).clone()
+    if (!isHere(settings, name) && !isHere(settings, try nameOfFormula(packages, given))) {
+      printError(looks ? `==> Installing \`${given}\` because it provides \`${program}\`.` : `==> Installing \`${given}\`.`)
+      if (try run([ownPath(), "install", "--formula", "--no-ask", given], "/dev/stderr") != 0) return { status: 1 }
+    }
+    all.push(try nameOfFormula(packages, given))
+  }
+  const own = all.length
+  for (let i = 0; i < own; i++) for (const name of (try deps(settings, packages, [all[i]], { topological: true, formulae: true } as Shape)).out.split("\n")) if (name != "" && !all.some(other => other == name)) all.push(name.clone())
+  let path = ""
+  let found = ""
+  for (let i = 0; i < all.length; i++) for (const folder of ["bin", "sbin"]) {
+    const at = `${settings.prefix}/opt/${all[i]}/${folder}`
+    if (!isFolder(at)) continue
+    path += `${at}:`
+    if (looks && i < own && found == "" && isExecutable(`${at}/${program}`)) found = `${at}/${program}`
+  }
+  if (looks) {
+    if (found == "") throw new Error(`\`${program}\` was not found in ${all[0]}.`, "MISSING")
+    command[0] = found
+  }
+  setEnvironment("PATH", `${path}${environment("PATH") ?? "/usr/bin:/bin"}`)
+  if (place != "") return try inSandbox(settings, place, isClosed, command)
+  try become(command)
+  return {}
+}
+
+function isHere(settings: Settings, name: string): bool { return isFolder(`${settings.prefix}/opt/${name}`) }
+
+/// `sandbox-exec`: runs a program that can only write into one folder and those for temporary files and downloads.
+export function inSandbox(settings: Settings, place: string, isClosed: bool, command: string[]): Answer throws {
+  const folder = realPath(place) ?? ""
+  if (!isFolder(folder) || !isWritable(folder)) throw new Error(`\`${place}\` is not a writable directory.`, "USAGE")
+  const own = tidy(environment("TMPDIR") ?? "/private/tmp")
+  const writes = [folder, "/private/tmp", "/private/var/tmp", own, `${folderOf(own)}/C`, settings.cache, "/dev/tty", "/dev/ptmx", "/dev/zero", "/dev/random", "/dev/fd"]
+  const words = ["/bin/sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "sandbox", folder]
+  for (const word of command) words.push(word)
+  try become(sandboxed(words, writes, [settings.prefix, settings.repository], isClosed ? [] : ["/System"]))
+  return {}
+}
+
+// ---- Commands that others have added ----
+
+/// Where they are: in the folders of PATH, among the links in the prefix, and in taps.
+function commandFolders(settings: Settings): string[] {
+  const folders = (environment("PATH") ?? "").split(":").filter(folder => folder.startsWith("/"))
+  folders.push(`${settings.prefix}/bin`)
+  for (const tap of taps(settings)) folders.push(`${tap.path}/cmd`)
+  return folders
+}
+
+/// The names of all of them.
+export function addedCommands(settings: Settings): string[] {
+  const names: string[] = []
+  for (const folder of commandFolders(settings)) try {
+    for (const entry of readFolder(folder)) {
+      if (!entry.name.startsWith("brew-") || !isExecutable(`${folder}/${entry.name}`) || entry.name.endsWith(".rb")) continue
+      const name = entry.name.slice(5, entry.name.endsWith(".sh") ? entry.name.length - 3 : entry.name.length)
+      if (!names.some(other => other == name)) names.push(name)
+    }
+  } catch (e) { }
+  names.sort()
+  return names
+}
+
+/// The file of one, or "".
+export function addedCommand(settings: Settings, name: string): string throws {
+  if (!isPlainName(name)) return ""
+  let ruby = ""
+  for (const folder of commandFolders(settings)) for (const file of [`brew-${name}`, `brew-${name}.sh`, `brew-${name}.rb`, `${name}.rb`]) {
+    const path = `${folder}/${file}`
+    const isFromTap = folder.startsWith(`${settings.repository}/Library/Taps/`)
+    if (targetAt(path).kind != Kind.File || !isFromTap && file == `${name}.rb`) continue
+    if (file.endsWith(".rb")) { ruby = path; continue }
+    if (!isExecutable(path)) continue
+    if (isFromTap) {
+      const tap = `${nameOf(folderOf(folderOf(folder)))}/${nameOf(folderOf(folder)).replaceAll("homebrew-", "")}`
+      if (!trusted(settings, "taps").some(other => other == tap) && !trusted(settings, "commands").some(other => other == `${tap}/${name}`)) {
+        throw new Error(`Refusing to run ${name} from the untrusted tap ${tap}.\nRun \`amybrew trust --command ${tap}/${name}\` or \`amybrew trust ${tap}\` to trust it.`, "TRUST")
+      }
+    }
+    return path
+  }
+  if (ruby != "") throw refusal(`${ruby} is made of parts of brew, which AmyBrew does not have`)
+  return ""
+}
+
+/// Runs one of them. When it calls `brew`, that is AmyBrew.
+export function runAdded(settings: Settings, path: string, rest: string[]) throws {
+  for (const pair of [["PREFIX", settings.prefix], ["CELLAR", settings.cellar], ["CASKROOM", settings.caskroom], ["CACHE", settings.cache], ["REPOSITORY", settings.repository],
+    ["LIBRARY", `${settings.repository}/Library`], ["BREW_FILE", ownPath()]]) setEnvironment(`HOMEBREW_${pair[0]}`, pair[1])
+  const words = ["/bin/bash", "-c", "brew() { \"$HOMEBREW_BREW_FILE\" \"$@\"; }; export -f brew; exec \"$0\" \"$@\"", path]
+  for (const word of rest) words.push(word)
+  try become(words)
+}
+
+// ---- Aliases ----
+
+function aliasFolder(): string {
+  const home = environment("HOME") ?? ""
+  return isFolder(`${home}/.config/brew-aliases`) ? `${home}/.config/brew-aliases` : `${home}/.brew-aliases`
+}
+
+function scriptOf(name: string): string {
+  let file = ""
+  for (let i = 0; i < name.length; i++) {
+    const letter = name[i]
+    file += letter >= 48 && letter <= 57 || letter >= 65 && letter <= 90 || letter >= 97 && letter <= 122 ? name.slice(i, i + 1) : "_"
+  }
+  return `${aliasFolder()}/${file}`
+}
+
+/// `alias`: shows aliases, or makes one from `name=command`. They are small scripts that brew runs too.
+export function alias(settings: Settings, words: Words): Answer throws {
+  const edits = (try flagsOf(words, ["--edit"]))[0]
+  if (words.names.length > 1) throw new Error("This command does not take more than 1 argument.", "USAGE")
+  const given = words.names.length == 0 ? "" : words.names[0]
+  const end = given.indexOf("=") ?? given.length
+  const name = given.slice(0, end).trim()
+  try makeFolders(aliasFolder())
+  let answer: Answer = {}
+  if (end < given.length || edits && name != "" && !exists(scriptOf(name))) {
+    if (!isPlainName(name)) throw new Error(`${name} cannot be a name`, "USAGE")
+    if (isCommand(name)) throw new Error(`'${name}' is a command of AmyBrew. Choose another alias.`, "USAGE")
+    const script = scriptOf(name)
+    if (exists(script)) throw new Error(`alias 'brew ${name}' already exists!`, "THERE")
+    const there = try addedCommand(settings, name)
+    if (there != "" && folderOf(realPath(there) ?? there) != (realPath(aliasFolder()) ?? "")) throw new Error(`'brew ${name}' already exists. Choose another alias.`, "THERE")
+    const command = end == given.length ? `echo "Hello I'm 'brew ${name}' and my args are:"` : given[end + 1] == 33 || given[end + 1] == 37 ? given.slice(end + 2, given.length) : `brew ${given.slice(end + 1, given.length)}`
+    try writeFile(script, `#! /bin/bash\n# alias: brew ${name}\n#:  * \`${name}\` [args...]\n#:    \`brew ${name}\` is an alias for \`${command}\`\n${command} $*\n`)
+    try setMode(script, 0o744)
+    try linkAlias(settings, name, script)
+    if (!edits) return answer
+  }
+  if (edits) {
+    const files: string[] = name == "" ? [aliasFolder()] : [scriptOf(name)]
+    try edit(files)
+    return answer
+  }
+  const files: string[] = []
+  for (const entry of try readFolder(aliasFolder())) if (!entry.isFolder && !entry.name.endsWith("~") && !entry.name.startsWith(".")) files.push(entry.name)
+  files.sort()
+  for (const file of files) {
+    const path = `${aliasFolder()}/${file}`
+    const lines = (try readFile(path)).split("\n")
+    const own = lines.length > 1 && lines[1].startsWith("# alias: brew ") ? lines[1].slice(14, lines[1].length).trim() : file
+    if (name != "" && name != own) continue
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].startsWith("#") || lines[i].trim() == "") continue
+      const line = lines[i].endsWith(" $*") ? lines[i].slice(0, lines[i].length - 3) : lines[i]
+      answer.out += `brew alias ${own}='${line.startsWith("brew ") ? line.slice(5, line.length) : `!${line}`}'\n`
+      break
+    }
+    if (isPlainName(own) && !exists(`${settings.prefix}/bin/brew-${own}`)) try linkAlias(settings, own, path)
+  }
+  return answer
+}
+
+function linkAlias(settings: Settings, name: string, script: string) throws {
+  const link = `${settings.prefix}/bin/brew-${name}`
+  if (isLink(link)) try removeFile(link)
+  try makeFolders(folderOf(link))
+  try makeLink(script, link)
+}
+
+export function unalias(settings: Settings, words: Words): Answer throws {
+  try flagsOf(words, [])
+  if (words.names.length == 0) throw new Error("This command requires at least 1 alias argument.", "USAGE")
+  for (const name of words.names) {
+    const link = `${settings.prefix}/bin/brew-${name}`
+    const target = linkTarget(link) == null || !isPlainName(name) ? null : realPath(link)
+    if (target == null || folderOf(target) != (realPath(aliasFolder()) ?? "")) throw new Error(`'brew ${name}' is not aliased to anything.`, "MISSING")
+    try removeFile(target)
+    try removeFile(link)
+  }
+  return {}
+}
+
+/// Opens files in the editor of the user.
+export function edit(files: string[]) throws {
+  const program = environment("HOMEBREW_EDITOR") ?? environment("VISUAL") ?? environment("EDITOR") ?? "/usr/bin/vim"
+  // It can have words behind its name, such as `code --wait`.
+  const words = ["/bin/sh", "-c", `exec ${program} "$@"`, "sh"]
+  for (const file of files) words.push(file)
+  if (try run(words) != 0) throw new Error(`${program} could not open ${files.join(" ")}`, "EDITOR")
+}

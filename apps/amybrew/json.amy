@@ -230,7 +230,7 @@ export function pretty(json: Json): string {
   return out
 }
 
-function write(json: Json, indent: string, mut out: string) {
+export function write(json: Json, indent: string, mut out: string) {
   switch (json.type) {
     case Type.Null: out += "null"
     case Type.Bool: case Type.Number: out += json.text

@@ -1,0 +1,336 @@
+//! Where packages come from: what is in a tap, the files of formulae and casks with their history, and the pages in the web.
+import { exists, readFile, readFolder, writeFile, writeOutput } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, parseJson, pretty } from "./json"
+import { Answer, arrow, refusal } from "./answer"
+import { Words, flagsOf, kindsOf, withKinds } from "./words"
+import { Group, Look, Shade, counted } from "./look"
+import { Tap, Trust, caskNames, fileOf, formulaNames, headOf, isTrusted, notTrusted, remoteOf, taps } from "./taps"
+import { find, git, tapName, trusted } from "./tapping"
+import { Target, targetsOf } from "./relations"
+import { Meant, packagesWith } from "./adopt"
+import { addedCommand, edit } from "./running"
+import { isCommand } from "./help"
+import { browse } from "./about"
+import { curl } from "./mirrors"
+import { sha256OfText } from "./verify"
+import { measure, partsOf } from "./keg"
+import { ask, become, isExecutable, isFolder, makeFolders, nameOf, ownPath, readFirstLine } from "./unix"
+import { capitals, small } from "./spelling"
+
+// ---- Taps ----
+
+/// The files with commands that a tap brings.
+function commandsIn(tap: Tap): string[] {
+  const files: string[] = []
+  try {
+    for (const entry of readFolder(`${tap.path}/cmd`)) {
+      const path = `${tap.path}/cmd/${entry.name}`
+      if (entry.name.endsWith(".rb") || entry.name.startsWith("brew-") && isExecutable(path)) files.push(path)
+    }
+  } catch (e) { }
+  files.sort()
+  return files
+}
+
+/// What git says about a tap, on one line.
+function gitSays(tap: Tap, words: string[]): string {
+  let said = ""
+  const all = ["-C", tap.path]
+  for (const word of words) all.push(word)
+  try { if (ask(git(all), mut said) != 0) return "" } catch (e) { return "" }
+  return said.trim().clone()
+}
+
+function defaultRemote(tap: Tap): string { return `https://github.com/${tap.name.replaceAll("/", "/homebrew-")}` }
+
+/// Whether not everybody can see a tap. GitHub says about a private one that it does not exist.
+function isPrivate(tap: Tap): bool {
+  const remote = remoteOf(tap)
+  if (small(remote.endsWith(".git") ? remote.slice(0, remote.length - 4) : remote) != small(defaultRemote(tap))) return true
+  const words = curl()
+  for (const word of ["--silent", "--head", "--max-time", "10", "--output", "/dev/null", "--write-out", "%{http_code}", defaultRemote(tap)]) words.push(word)
+  let code = ""
+  try { ask(words, mut code) } catch (e) { }
+  return code == "404"
+}
+
+export function tapInfo(settings: Settings, words: Words): Answer throws {
+  const given = try flagsOf(words, ["--installed", "--json", "--json=v1"])
+  const all = taps(settings)
+  const names: string[] = []
+  if (given[0]) for (const tap of all) names.push(tap.name.clone())
+  else for (const name of words.names) names.push(try tapName(name))
+  names.sort()
+  if (given[1] || given[2]) {
+    const list = Json.list()
+    for (const name of names) list.items.push(try tapAsJson(settings, name))
+    return { out: `${pretty(list)}\n` }
+  }
+  let answer: Answer = {}
+  if (names.length == 0) {
+    let [hidden, formulae, commands] = [0, 0, 0]
+    for (const tap of all) {
+      formulae += formulaNames(tap).length
+      commands += commandsIn(tap).length
+      if (isPrivate(tap)) hidden += 1
+    }
+    const root = `${settings.repository}/Library/Taps`
+    return { out: `${counted(all.length, "tap")}, ${hidden} private, ${formulae == 1 ? "1 formula" : `${formulae} formulae`}, ${counted(commands, "command")}${isFolder(root) ? `, ${measure(root, try partsOf(root))}` : ""}\n` }
+  }
+  for (const name of names) {
+    if (answer.out != "") answer.out += "\n"
+    const tap = find(settings, name)
+    if (tap == null) { answer.out += `${name}: Not installed\n`; answer.status = 1; continue }
+    const [formulae, casks, commands] = [formulaNames(tap), caskNames(tap), commandsIn(tap)]
+    const contents = [commands.length == 0 ? "" : counted(commands.length, "command"), casks.length == 0 ? "" : counted(casks.length, "cask"),
+      formulae.length == 0 ? "" : formulae.length == 1 ? "1 formula" : `${formulae.length} formulae`].filter(one => one != "")
+    answer.out += `${name}: Installed\n${Trust.of(settings).taps.some(other => other == name) ? "Trusted" : "Untrusted"}\n${contents.length == 0 ? "No commands/casks/formulae" : contents.join(", ")}\n`
+    if (isPrivate(tap)) answer.out += "Private\n"
+    const [remote, head, commit, branch] = [remoteOf(tap), headOf(tap), gitSays(tap, ["show", "-s", "--format=%cr", "HEAD"]), branchOf(tap)]
+    answer.out += `${tap.path} (${measure(tap.path, try partsOf(tap.path))})\nFrom: ${remote == "" ? "N/A" : remote}\n`
+    if (remote != defaultRemote(tap)) answer.out += `origin: ${remote}\n`
+    answer.out += `HEAD: ${head == "" ? "(none)" : head}\nlast commit: ${commit == "" ? "never" : commit}\n`
+    if (branch != "main" && branch != "master") answer.out += `branch: ${branch}\n`
+    if (commands.length > 0) answer.out += `${arrow("Commands")}${commands.map(path => commandName(path)).join(", ")}\n`
+    answer.out += `${listed(settings, "Formulae", formulae, settings.cellar, remote, mut answer.errors)}${listed(settings, "Casks", casks, settings.caskroom, remote, mut answer.errors)}`
+  }
+  return answer
+}
+
+function branchOf(tap: Tap): string {
+  const head = readFirstLine(`${tap.path}/.git/HEAD`)
+  return head.startsWith("ref: refs/heads/") ? head.slice(16, head.length) : "(none)"
+}
+
+function commandName(path: string): string {
+  const file = nameOf(path)
+  const name = file.slice(0, file.indexOf(".") ?? file.length)
+  return name.startsWith("brew-") ? name.slice(5, name.length) : name
+}
+
+/// The names under a title. Of many, only what is installed.
+function listed(settings: Settings, title: string, given: string[], folder: string, remote: string, mut warnings: string): string {
+  if (given.length == 0) return ""
+  const names = given.map(name => name)
+  names.sort()
+  const isMany = names.length > 30
+  const shown = isMany ? names.filter(name => isFolder(`${folder}/${name}`)) : names.map(name => name)
+  if (settings.terminal) {
+    const group: Group = { title: isMany ? `${title}: ${names.length}, of which these are installed` : title, shade: Shade.Main }
+    for (const name of shown) group.items.push({ name: name.clone(), state: isFolder(`${folder}/${name}`) ? "installed" : "" })
+    return `\n${Look.of(settings).groups([group], true)}`
+  }
+  if (!isMany) return `${arrow(title)}${shown.join("\n")}\n`
+  if (shown.length > 0) { warnings += `Warning: Tap has more than 30 ${small(title)}; showing only installed entries.\n`; return `${arrow(title)}${shown.join("\n")}\n` }
+  warnings += `Warning: Tap has more than 30 ${small(title)} and none are installed.\n`
+  return `${arrow(title)}${remote == "" ? "" : `See: ${remote}\n`}`
+}
+
+function tapAsJson(settings: Settings, name: string): Json throws {
+  const [user, repo] = [name.split("/")[0], name.split("/")[1]]
+  const tap: Tap = { name: name.clone(), path: `${settings.repository}/Library/Taps/${user}/homebrew-${repo}` }
+  const isHere = isFolder(tap.path)
+  const texts = (names: string[]) => { const list = Json.list(); for (const one of names) list.items.push(Json.of(one)); return list }
+  const [formulae, casks] = [formulaNames(tap), caskNames(tap)]
+  // In the order of the files, where `a-b.rb` comes before `a.rb`.
+  formulae.sort((a, b) => `${a}.` < `${b}.` ? -1 : 1)
+  casks.sort((a, b) => `${a}.` < `${b}.` ? -1 : 1)
+  const all = Json.object()
+  for (const pair of [["name", name], ["user", user], ["repo", repo], ["repository", repo], ["path", tap.path]]) all.set(pair[0], Json.of(pair[1]))
+  all.set("installed", Json.bool(isHere))
+  all.set("official", Json.bool(user == "homebrew"))
+  all.set("trusted", Json.bool(Trust.of(settings).taps.some(other => other == name)))
+  all.set("formula_names", texts(formulae.map(one => `${name}/${one}`)))
+  all.set("cask_tokens", texts(casks.map(one => `${name}/${one}`)))
+  if (!isHere) return all
+  all.set("formula_files", texts(formulae.map(one => fileOf(tap, one, false))))
+  all.set("cask_files", texts(casks.map(one => fileOf(tap, one, true))))
+  all.set("command_files", texts(commandsIn(tap)))
+  const [remote, head, commit] = [remoteOf(tap), headOf(tap), gitSays(tap, ["show", "-s", "--format=%cr", "HEAD"])]
+  all.set("remote", remote == "" ? Json.nothing() : Json.of(remote))
+  all.set("custom_remote", Json.bool(small(remote.replaceAll(".git", "")) != small(defaultRemote(tap))))
+  all.set("private", Json.bool(isPrivate(tap)))
+  all.set("HEAD", Json.of(head == "" ? "(none)" : head))
+  all.set("last_commit", Json.of(commit == "" ? "never" : commit))
+  all.set("branch", Json.of(branchOf(tap)))
+  return all
+}
+
+/// `tap-new`: a tap of your own, with a git repository.
+export function newTap(settings: Settings, words: Words): Answer throws {
+  let branch = "main"
+  let hasGit = true
+  for (const flag of words.flags) {
+    if (flag.startsWith("--branch=")) branch = flag.slice(9, flag.length).clone()
+    else if (flag == "--no-git") hasGit = false
+    else throw new Error(`AmyBrew has no flag ${flag} for tap-new. All about this command: amybrew help tap-new`, "USAGE")
+  }
+  if (words.names.length != 1) throw new Error("This command requires exactly 1 tap argument.", "USAGE")
+  const name = try tapName(words.names[0])
+  if (name.startsWith("homebrew/")) throw new Error(`Invalid tap name '${name}'`, "USAGE")
+  const path = `${settings.repository}/Library/Taps/${name.split("/")[0]}/homebrew-${name.split("/")[1]}`
+  if (exists(path)) throw new Error("Tap is already installed!", "THERE")
+  try makeFolders(`${path}/Formula`)
+  try makeFolders(`${path}/Casks`)
+  const own = name.split("/").map(part => part.length == 0 ? "" : `${capitals(part.slice(0, 1))}${part.slice(1, part.length)}`)
+  try writeFile(`${path}/README.md`, `# ${own[0]} ${own[1]}
+
+## How do I install these packages?
+
+\`amybrew install ${name}/<package>\`, or \`brew install ${name}/<package>\`
+
+In a \`Brewfile\`:
+
+\`\`\`ruby
+tap "${name}"
+brew "<formula>"
+cask "<cask>"
+\`\`\`
+`)
+  if (hasGit) for (const words of [["init", "--quiet", `--initial-branch=${branch}`], ["add", "--all"], ["commit", "--quiet", "-m", `Create ${name} tap`]]) {
+    const all = ["-C", path]
+    for (const word of words) all.push(word)
+    let said = ""
+    if (try ask(git(all), mut said, "") != 0) throw new Error(`git could not ${words[0]} in ${path}`, "GIT")
+  }
+  return { out: `${arrow(`Created ${name}`)}${path}\nFormulae go into the folder Formula and casks into Casks. Brew also adds workflows for GitHub, which AmyBrew does not.\n` }
+}
+
+// ---- The files of packages ----
+
+/// The file of a package in a tap here, or "" for one of Homebrew.
+function fileHere(settings: Settings, packages: Packages, one: Target): string throws {
+  const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
+  if (entry == null || !entry.has("tap")) return ""
+  const name = entry.textAt("tap")
+  const tap = find(settings, name)
+  if (tap == null) return ""
+  if (!isTrusted(Trust.of(settings), name, one.name, one.isCask)) throw notTrusted(name, one.name, one.isCask)
+  return fileOf(tap, one.name, one.isCask)
+}
+
+/// Where Homebrew has it, such as `homebrew-core` and `Formula/j/jq.rb`.
+function fileThere(packages: Packages, one: Target): [string, string] throws {
+  const entry = one.isCask ? try packages.cask(one.name) : null
+  if (entry != null) return ["homebrew-cask", entry.textAt("ruby_source_path")]
+  return ["homebrew-core", `Formula/${one.name.startsWith("lib") ? "lib" : one.name.slice(0, 1)}/${one.name}.rb`]
+}
+
+/// `cat`: what is written about a package, as Homebrew or the tap has it.
+export function show(settings: Settings, packages: Packages, targets: Target[]): Answer throws {
+  let answer: Answer = {}
+  for (const one of targets) {
+    const path = try fileHere(settings, packages, one)
+    if (path != "") { answer.out += try readFile(path); continue }
+    const [repository, file] = try fileThere(packages, one)
+    const words = curl()
+    for (const word of ["--silent", "--fail", "--location", "--max-time", "30", "--proto", "=https", "--proto-redir", "=https", `https://raw.githubusercontent.com/Homebrew/${repository}/${packages.tapHead(one.isCask)}/${file}`]) words.push(word)
+    let text = ""
+    if (try ask(words, mut text) != 0) throw new Error(`${file} could not be loaded from GitHub.`, "NET")
+    const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
+    const sum = entry == null ? "" : one.isCask && entry.place("ruby_source_checksum") >= 0 ? entry.items[entry.place("ruby_source_checksum")].textAt(":sha256") : entry.textAt("ruby_source_checksum")
+    if (sum != "" && sha256OfText(text) != sum) throw new Error(`${file} from GitHub is not what Homebrew has signed.`, "SUM")
+    answer.out += text
+  }
+  return answer
+}
+
+/// The paths of the files, for `formula` and `edit`.
+export function filesOf(settings: Settings, packages: Packages, targets: Target[]): string[] throws {
+  const files: string[] = []
+  for (const one of targets) {
+    const path = try fileHere(settings, packages, one)
+    if (path == "") throw refusal(`${one.name} belongs to Homebrew, and its file is not on this Mac. To see it: amybrew cat ${one.name}. To change it, put it into a tap of your own: amybrew tap-new USER/REPO`)
+    files.push(path)
+  }
+  return files
+}
+
+/// `log`: the last changes of a package.
+export function history(settings: Settings, packages: Packages, targets: Target[], words: Words): Answer throws {
+  let [most, isShort] = [0, false]
+  const plain: string[] = []
+  for (const flag of words.flags) {
+    if (flag == "-1") { most = 1; plain.push(flag.clone()) }
+    else if (flag.startsWith("--max-count=")) { most = parseInt(flag.slice(12, flag.length)) ?? 0; plain.push(flag.clone()) }
+    else if (flag == "--oneline") { isShort = true; plain.push(flag.clone()) }
+    else if (flag == "--patch" || flag == "-p" || flag == "-u" || flag == "--stat") plain.push(flag.clone())
+    else if (!["--formula", "--formulae", "--cask", "--casks"].some(kind => kind == flag)) throw new Error(`AmyBrew has no flag ${flag} for log. All about this command: amybrew help log`, "USAGE")
+  }
+  if (targets.length != 1) throw new Error("This command requires 1 formula or cask argument.", "USAGE")
+  const path = try fileHere(settings, packages, targets[0])
+  if (path != "") {
+    const all = ["-C", path.slice(0, path.length - nameOf(path).length - 1), "log"]
+    for (const flag of plain) all.push(flag)
+    for (const word of ["--follow", "--", path]) all.push(word)
+    try become(git(all))
+  }
+  const [repository, file] = try fileThere(packages, targets[0])
+  const page = `https://github.com/Homebrew/${repository}/commits/HEAD/${file}`
+  if (plain.some(flag => flag == "--patch" || flag == "-p" || flag == "-u" || flag == "--stat")) throw refusal(`the changes themselves are only at ${page}`)
+  const asks = curl()
+  for (const word of ["--silent", "--fail", "--max-time", "30", "--proto", "=https", `https://api.github.com/repos/Homebrew/${repository}/commits?path=${file.replaceAll("+", "%2B")}&per_page=${most > 0 && most < 100 ? most : 30}`]) asks.push(word)
+  let text = ""
+  if (try ask(asks, mut text) != 0) throw new Error(`GitHub did not answer. The history is also at ${page}`, "NET")
+  let answer: Answer = {}
+  const all = try parseJson(text)
+  for (const one of all.items) {
+    const commit = one.items[one.place("commit")]
+    const author = commit.items[commit.place("author")]
+    const message = commit.textAt("message")
+    if (isShort) answer.out += `${one.textAt("sha").slice(0, 11)} ${message.split("\n")[0]}\n`
+    else answer.out += `${answer.out == "" ? "" : "\n"}commit ${one.textAt("sha")}\nAuthor: ${author.textAt("name")} <${author.textAt("email")}>\nDate:   ${author.textAt("date")}\n\n${message.trim().split("\n").map(line => line == "" ? "" : `    ${line}`).join("\n")}\n`
+  }
+  return answer
+}
+
+// ---- Pages ----
+
+/// `source`: opens the repository of a package.
+export function openSource(settings: Settings, packages: Packages, targets: Target[]): Answer throws {
+  let answer: Answer = {}
+  const pages: string[] = []
+  for (const one of targets) {
+    const entry = try packages.formula(one.name)
+    if (entry == null) continue
+    let page = ""
+    for (const key of ["head_url_args", "stable_url_args", "homepage"]) if (page == "" && entry.place(key) >= 0) {
+      const at = entry.items[entry.place(key)]
+      page = repositoryOf(key == "homepage" ? at.text : at.items.length > 0 ? at.items[0].text : "")
+    }
+    if (page == "") { answer.errors += `Warning: Could not determine repository URL for ${one.name}\n`; continue }
+    answer.out += `Opening repository for ${one.name}\n`
+    pages.push(page)
+  }
+  try writeOutput(answer.out)
+  if (pages.length > 0) try browse(pages)
+  return { errors: answer.errors }
+}
+
+/// The repository that an address belongs to, or "".
+export function repositoryOf(url: string): string {
+  const parts = url.split("/")
+  if (parts.length < 5 || !parts[0].startsWith("http")) return ""
+  const plain = (name: string) => name.endsWith(".git") ? name.slice(0, name.length - 4) : name
+  const host = parts[2] == "git.sr.ht" ? "sr.ht" : parts[2]
+  if (host == "github.com" || host == "bitbucket.org" || host == "codeberg.org" || host == "sr.ht" && parts[3].startsWith("~")) return `https://${host}/${parts[3]}/${plain(parts[4])}`
+  if (host != "gitlab.com") return ""
+  // Groups can have groups there.
+  const end = url.indexOf("/-/") ?? url.indexOf("/archive/") ?? url.indexOf(".git")
+  return end == null ? "" : url.slice(0, end)
+}
+
+/// `command`: the file behind a command.
+export function commandPaths(settings: Settings, words: Words): Answer throws {
+  try flagsOf(words, [])
+  if (words.names.length == 0) throw new Error("This command requires at least 1 command argument.", "USAGE")
+  let answer: Answer = {}
+  for (const name of words.names) {
+    const path = isCommand(name) ? ownPath() : try addedCommand(settings, name)
+    if (path == "") throw new Error(`Unknown command: brew ${name}`, "MISSING")
+    answer.out += `${path}\n`
+  }
+  return answer
+}

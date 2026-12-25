@@ -92,6 +92,9 @@ CASES = {
     "cask, upgrade everything": (["install --cask jumpcut sprites font-fira-code", "OLDCASK jumpcut 0.8", "OLDCASK sprites 2025-01-01", "OLDCASK font-fira-code 5.0"], ["upgrade --cask --dry-run", "upgrade --cask"]),
     "cask, reinstall": (["install --cask hex-fiend"], ["reinstall --cask hex-fiend"]),
     "cask, zap": (["install --cask sloth"], ["uninstall --cask --zap sloth"]),
+    "renamed": (["install ksh93", "pin ksh93", "RENAMED Cellar ksh93 ksh"], ["migrate --dry-run ksh", "migrate ksh", "migrate ksh", "list --versions", "unpin ksh93", "uninstall ksh93"]),
+    "renamed, upgrade says otherwise": (["install ksh93", "OLD ksh93 1.0", "RENAMED Cellar ksh93 ksh"], ["upgrade"]),
+    "cask, renamed says otherwise": (["install --cask font-rounded-mplus", "RENAMED Caskroom font-rounded-mplus font-rounded-m+"], ["migrate --cask --dry-run font-rounded-m+", "migrate --cask font-rounded-m+", "list --versions", "uninstall --cask font-rounded-mplus"]),
     "bundle, install": ([], ['BREWFILE brew "jq"; cask "sloth"; brew "sqlite", link: true; brew "lua", link: false, pin: true', "bundle --global", "bundle check --global --verbose", "bundle --global", "bundle dump --file=-"]),
     "bundle, install what is old": (["install lua jq", "OLD lua 5.3", "OLD jq 1.6", "unlink jq", "install --cask sloth", "OLDCASK sloth 3.0"], ['BREWFILE brew "lua"; brew "jq"; cask "sloth"; cask "hex-fiend", args: { require_sha: true }', "bundle check --global --verbose", "bundle check --global --verbose --no-upgrade", "bundle install --global"]),
     "bundle, something is not there": ([], ['BREWFILE brew "jq"; brew "nothing-like-this"; cask "nothing-like-this"', "bundle install --global"]),
@@ -101,6 +104,8 @@ CASES = {
     "tap, bundle": ([], ['BREWFILE tap "goreleaser/tap", trusted: { formulae: ["nfpm"] }; cask "goreleaser/tap/chglog"; brew "jq"', "bundle check --global --verbose", "bundle --global", "bundle dump --file=-", "bundle check --global", "bundle cleanup --global"]),
     "tap, trust": ([], ["tap", "tap goreleaser/tap", "tap goreleaser/tap", "tap nobody", "untrust", "trust goreleaser/tap", "trust goreleaser/tap", "trust", "trust --json=v1", "untrust goreleaser/tap", "untrust goreleaser/tap",
         "trust goreleaser/tap/nfpm goreleaser/tap/mcp", "untrust", "trust nfpm", "trust homebrew/core", "untap goreleaser/tap", "untap goreleaser/tap", "untrust"]),
+    "tap, info": (["tap charmbracelet/tap", "tap goreleaser/tap", "trust goreleaser/tap"], ["tap-info", "tap-info charmbracelet/tap", "tap-info goreleaser/tap nothing/there", "tap-info --json charmbracelet/tap", "tap-info --json=v1 --installed", "formula goreleaser/tap/nfpm", "cat goreleaser/tap/nfpm", "log --oneline goreleaser/tap/nfpm"]),
+    "alias": ([], ["alias lv=leaves", "alias hey=!echo", "alias", "alias lv", "hey you", "lv", "unalias hey", "alias", "unalias lv"]),
     "tap, search": (["tap charmbracelet/tap", "tap goreleaser/tap"], ["search chrome", "search gum", "search glow", "search mcp", "search /^gore/", "search --formula freeze", "search --cask freeze", "search charmbracelet/tap/gum", "search charmbracelet/tap/nothing"]),
     "tap, not trusted": (["tap goreleaser/tap"], ["info goreleaser/tap/nfpm", "deps goreleaser/tap/nfpm"]),
     # Only what looks: starting something would reach the services of whoever runs this.
@@ -198,7 +203,26 @@ def make_old_cask(token, version):
     open(path, "w").write(paper.replace(now, version))
 
 
+def make_renamed(folder, name, old):
+    """As if it had been installed before it got its new name."""
+    os.rename(f"{PREFIX}/{folder}/{name}", f"{PREFIX}/{folder}/{old}")
+    for path in [f"{top}/{one}" for top, folders, files in os.walk(PREFIX) for one in folders + files]:
+        if os.path.islink(path) and f"{folder}/{name}/" in os.readlink(path) + "/":
+            target = os.readlink(path)
+            os.unlink(path)
+            os.symlink(target.replace(f"{folder}/{name}", f"{folder}/{old}"), re.sub(rf"/(opt|linked|pinned|pinned_casks)/{re.escape(name)}$", rf"/\1/{old}", path))
+    for top, folders, files in os.walk(f"{PREFIX}/{folder}/{old}/.metadata"):
+        for one in files:
+            if one == name + ".json":
+                text = open(f"{top}/{one}").read()
+                os.unlink(f"{top}/{one}")
+                open(f"{top}/{old}.json", "w").write(text.replace(f'"token":"{name}"', f'"token":"{old}"').replace(f'"token": "{name}"', f'"token": "{old}"'))
+
+
 def run(program, command):
+    if command.startswith("RENAMED "):
+        make_renamed(*command.split()[1:])
+        return 0, "", ""
     if command.startswith("OLDCASK "):
         make_old_cask(*command.split()[1:])
         return 0, "", ""
@@ -368,7 +392,6 @@ def told(text):
     # Git packs a repository a little differently each time.
     text = re.sub(r"(apped [^\n]*files, )[\d.]+KB", r"\1", text)
     text = re.sub(r"built in [^\n]*", "built in a moment", text)
-    text = re.sub(r"\nWarning: The following taps are not trusted:.*?Tap-Trust\n", "", text, flags=re.S)
     # What nobody needs any more in the cache is there only for the first of the two.
     text = re.sub(rf"(Would remove: |Removing: ){CACHE}/[^\n]*\n", "", text).replace("Would `brew cleanup`:\nRun", "Run")
     # Only said by the first of the two, as the second one finds them in the cache.
@@ -376,7 +399,7 @@ def told(text):
     # Brew says this for some of the files that it has already.
     text = re.sub(r"==> Downloading [^\n]*\nAlready downloaded: [^\n]*\n", "", text)
     # Said once in each Homebrew, and with another sign at the end after 7.0.22.
-    text = re.sub(r"Warning: linkage is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
+    text = re.sub(r"Warning: [a-z-]+ is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
     text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
     # Brew explains the whole command before it says what is wrong.
     text = re.sub(r"Usage: (\[sudo\] )?brew .*?\nError: Invalid usage: ", "Error: ", text, flags=re.S)
@@ -430,6 +453,12 @@ def interrupted(command, times):
 if "ALONE" not in os.environ:
     share()
 failed = 0
+if PREFIX.startswith("/private/tmp/"):
+    # A run that somebody stopped can have left something.
+    for path in [f"{PREFIX}/{name}" for name in FOLDERS] + OUTSIDE + [f"{CACHE}/linkage.json"]:
+        remove(path)
+    # Some of it belongs to brew itself.
+    subprocess.run(["/usr/bin/git", "-C", PREFIX, "checkout", "-q", "--", "."], check=True)
 for package in ("jq", "oniguruma"):
     if os.path.isdir(f"{PREFIX}/Cellar/{package}"):
         run(f"{PREFIX}/bin/brew", f"uninstall --force --ignore-dependencies {package}")

@@ -1,0 +1,162 @@
+//! `linkage`: which libraries the programs of a formula load, and whether that is what the formula says.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Answer, arrow } from "./answer"
+import { Words, flagsOf } from "./words"
+import { Json, Type } from "./json"
+import { Use, closureOf, needsOf } from "./formula"
+import { foldersIn, receipt, tapOf } from "./cellar"
+import { thereOf } from "./plan"
+import { partsOf } from "./keg"
+import { isExecutable, isLinked, relink } from "./macho"
+import { Kind, isFolder, isInSystem, nameOf, realPath } from "./unix"
+
+struct Keg { name: string, version: string }
+
+/// What is behind a path that programs load.
+struct Loaded { path: string, files: string[], owner: string = "" }
+
+/// Everything that there is to say about one keg. Each list is without doubles.
+struct Found {
+  loaded: Loaded[] = []
+  system: string[] = []
+  open: string[] = []
+  missing: string[] = []
+  /// Libraries of formulae that are gone, as `library (formula)`.
+  broken: string[] = []
+  lost: string[] = []
+  relative: string[] = []
+  indirect: string[] = []
+  undeclared: string[] = []
+  unneeded: string[] = []
+  unlinked: string[] = []
+  unexpected: string[] = []
+  twice: string[] = []
+}
+
+export function linkage(settings: Settings, packages: Packages, words: Words): Answer throws {
+  const given = try flagsOf(words, ["--test", "--strict", "--reverse", "--cached"])
+  if (given[1] && !given[0]) throw new Error("`--strict` cannot be passed without `--test`.", "USAGE")
+  const names = words.names.length > 0 ? words.names.map(name => nameOf(name)) : foldersIn(settings.cellar).map(name => name)
+  if (words.names.length == 0) names.sort()
+  const kegs: Keg[] = []
+  for (const name of names) {
+    const version = thereOf(settings, name).used
+    if (version != "") kegs.push({ name, version })
+    else if (words.names.length > 0) throw new Error(`No such keg: ${settings.cellar}/${name}`, "UNKNOWN")
+  }
+  let answer: Answer = {}
+  // Nearly all of the time goes into opening files, which several can do next to each other.
+  const all = try kegs.parallelMap(keg => try look(settings, keg.name, keg.version))
+  for (let i = 0; i < kegs.length; i++) {
+    const name = kegs[i].name
+    if (packages.hasFormula(name)) try compare(settings, packages, name, all[i])
+    if (kegs.length > 1) answer.out += arrow(`Checking ${name} linkage`)
+    const text = given[2] ? reverse(all[i], `${settings.cellar}/${name}/${kegs[i].version}/`) : given[0] ? tested(all[i], given[1]) : everything(all[i])
+    answer.out += text
+    if (given[0] && text != "") answer.status = 1
+  }
+  return answer
+}
+
+function add(list: string[], text: string) { if (!list.some(one => one == text)) list.push(text.clone()) }
+
+function part(title: string, list: string[]): string {
+  if (list.length == 0) return ""
+  const all = list.map(one => one)
+  all.sort()
+  return `${title}:\n${all.map(one => `  ${one}\n`).join("")}`
+}
+
+function everything(found: Found): string {
+  const owned: string[] = []
+  for (const one of found.loaded) if (one.owner != "") owned.push(`${one.owner}\t${one.path} (${one.owner})`)
+  owned.sort()
+  const libraries = owned.length == 0 ? "" : `Homebrew libraries:\n${owned.map(line => `  ${line.slice((line.indexOf("\t") ?? 0) + 1, line.length)}\n`).join("")}`
+  return `${part("System libraries", found.system)}${libraries}${part("Indirect dependencies with linkage", found.indirect)}${part("@rpath-referenced libraries", found.open)}${part("Missing libraries", found.missing)}${part("Broken dependencies", found.broken)}${part("Undeclared dependencies with linkage", found.undeclared)}${part("Dependencies with no linkage", found.unneeded)}${part("Homebrew dependencies not requiring linkage", found.unlinked)}${part("Unexpected linkage for no_linkage dependencies", found.unexpected)}${part("Files with missing rpath", found.lost)}${part("@executable_path references in libraries", found.relative)}`
+}
+
+function tested(found: Found, strict: bool): string {
+  const all = `${part("Missing libraries", found.missing)}${part("Broken dependencies", found.broken)}${part("Conflicting libraries", found.twice)}${part("Indirect dependencies with linkage", found.indirect)}${part("Unexpected linkage for no_linkage dependencies", found.unexpected)}${part("Undeclared dependencies with linkage", found.undeclared)}`
+  return strict ? `${all}${part("Files with missing rpath", found.lost)}${part("@executable_path references in libraries", found.relative)}` : all
+}
+
+function reverse(found: Found, keg: string): string {
+  const texts = found.loaded.map(one => `${one.path}\n${one.files.map(file => `  ${file.slice(keg.length, file.length)}\n`).join("")}`)
+  texts.sort()
+  return texts.join("\n")
+}
+
+function look(settings: Settings, name: string, version: string): Found throws {
+  const root = `${settings.cellar}/${name}/${version}`
+  let found: Found = {}
+  for (const one of try partsOf(root)) {
+    const path = `${root}/${one.path}`
+    if (one.entry.kind != Kind.File || !isLinked(path)) continue
+    const own = try relink(path, (text, role) => null, true)
+    if (own.libraries.some(library => library.startsWith("@rpath/")) && own.folders.length == 0 && !mayBreak(name, one.path)) add(found.lost, path)
+    for (const library of own.libraries) {
+      if (own.optional.some(other => other == library)) continue
+      const at = found.loaded.findIndex(other => other.path == library)
+      if (at != null) { add(found.loaded[at].files, path); continue }
+      if (library.startsWith("@rpath")) add(found.open, library)
+      else if (library.startsWith("@executable_path") && !isExecutable(path)) add(found.relative, library)
+      found.loaded.push({ path: library.clone(), files: [path], owner: library.startsWith("@") ? "" : try ownerOf(settings, library, name, one.path, found) })
+    }
+  }
+  return found
+}
+
+/// Brew knows of two formulae that have libraries for others.
+function mayBreak(name: string, path: string): bool { return name == "julia" && path.startsWith("share/julia/compiled/") || name == "cyan" && path.includes("/site-packages/cyan/extras/") }
+
+/// The formula that has a library, or "" and then a note about it.
+function ownerOf(settings: Settings, library: string, name: string, file: string, found: Found): string throws {
+  const real = realPath(library) ?? ""
+  const cellar = `${settings.cellar}/`
+  if (real.startsWith(cellar)) {
+    const parts = real.slice(cellar.length, real.length).split("/")
+    const tap = parts.length < 2 ? "" : tapOf(try receipt(settings, parts[0], parts[1]))
+    return tap == "" || tap == "homebrew/core" ? parts[0].clone() : `${tap}/${parts[0]}`
+  }
+  if (real != "") { add(found.system, library); return "" }
+  if (["/usr/lib/libgcc_s_ppc64.1.dylib", "/opt/local/lib/libgcc/libgcc_s.1.dylib", `${settings.prefix}/opt/llvm/lib/libc++.1.dylib`].some(one => one == library)) return ""
+  for (const start of [`${settings.prefix}/opt/`, `${settings.prefix}/Cellar/`]) {
+    if (library.startsWith(start) && library.slice(start.length, library.length).includes("/")) { add(found.broken, `${library} (${library.slice(start.length, library.length).split("/")[0]})`); return "" }
+  }
+  if (isInSystem(library)) add(found.system, library)
+  else if (!library.startsWith("/System/Library/Frameworks/") && !mayBreak(name, file)) add(found.missing, library)
+  return ""
+}
+
+/// Compares what is loaded with what the formula says that it needs.
+function compare(settings: Settings, packages: Packages, name: string, found: Found) throws {
+  const short = (full: string): string => nameOf(full).clone()
+  const entry = try packages.formula(name)
+  if (entry == null) return
+  const free: string[] = []
+  const at = entry.place("stable_dependencies")
+  if (at >= 0) for (const need of entry.items[at].items) if (need.type == Type.Object && (need.items[0].type == Type.Text ? need.items[0].text == ":no_linkage" : need.items[0].items.some(tag => tag.text == ":no_linkage"))) free.push(need.keys[0].clone())
+  const said: string[] = []
+  for (const need of try needsOf(settings, entry)) if (need.use == Use.Run) said.push(need.name.clone())
+  const all = try closureOf(settings, packages, name)
+  const owners: string[] = []
+  for (const one of found.loaded) if (one.owner != "") add(owners, one.owner)
+  for (const full of owners) {
+    const other = short(full)
+    if (other == name) continue
+    if (free.some(one => one == other)) add(found.unexpected, full)
+    else if (!all.some(one => one == other)) add(found.undeclared, full)
+    else if (!said.some(one => one == other)) add(found.indirect, full)
+  }
+  const gone = found.broken.map(line => line.slice((line.indexOf(" (") ?? 0) + 2, line.length - 1))
+  for (const need of said) {
+    if (isFolder(`${settings.prefix}/opt/${need}/bin`) || owners.some(full => short(full) == need) || free.some(one => one == need) || gone.some(one => one == need)) continue
+    add(found.unneeded, need)
+  }
+  for (const need of free) if (said.some(one => one == need)) add(found.unlinked, need)
+  // Two versions of the same, such as openssl@3 and openssl@4.
+  for (const one of owners) for (const other of owners) {
+    if (one != other && short(one).split("@")[0] == short(other).split("@")[0]) add(found.twice, short(one))
+  }
+}

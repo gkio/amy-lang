@@ -32,8 +32,8 @@ export function refresh(settings: Settings): string throws {
   return trouble
 }
 
-/// Asks one place for a newer list.
-function ask(path: string, place: string): string throws {
+/// Asks one place for a newer list. The one of packages is signed, and what is in it goes into a file beside it.
+export function ask(path: string, place: string, isSigned: bool = true): string throws {
   const next = `${path}.new`
   const code = `${next}.code`
   const words = curl()
@@ -49,11 +49,11 @@ function ask(path: string, place: string): string throws {
   if (status != 0) return `${place.split("/")[2]} cannot be reached`
   if (answer == "304") { try touch(path); return "" }
   if (answer != "200") return `${place.split("/")[2]} answered ${answer}`
-  try takeOut(next)
+  if (isSigned) try takeOut(next)
   // From here on, and until the last line, brew would load the whole list again.
   if (exists(`${path}.etag`)) try removeFile(`${path}.etag`)
   try renamePath(next, path)
-  try renamePath(`${next}.payload`, `${path}.payload`)
+  if (isSigned) try renamePath(`${next}.payload`, `${path}.payload`)
   try writeFile(`${path}.etag.url`, place)
   try renamePath(`${next}.etag`, `${path}.etag`)
   return ""

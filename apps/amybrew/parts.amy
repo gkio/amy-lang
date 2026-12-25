@@ -150,6 +150,30 @@ export function languagesIn(places: Json): string[] {
   return []
 }
 
+/// The cask in the language of the user, if there are several.
+export function inLanguage(entry: Json, languages: string[]): Json {
+  const at = entry.place("language_variations")
+  if (at < 0) return copyOf(entry)
+  let best = -1
+  for (const language of languages) {
+    const parts = language.split("-")
+    // First exactly this one, then `zh` with `CN`, then `zh` alone.
+    for (let round = 0; round < 3 && best < 0; round++) for (let i = 0; i < entry.items[at].items.length; i++) {
+      const names = entry.items[at].items[i].textsAt(":languages")
+      const has = (name: string): bool => names.some(other => other == name)
+      if (best < 0 && (round == 0 ? has(language) : round == 1 ? has(`${parts[0]}-${parts[parts.length - 1]}`) || parts.length > 1 && has(parts[parts.length - 1]) : has(parts[0]))) best = i
+    }
+    if (best >= 0) break
+  }
+  for (let i = 0; i < entry.items[at].items.length; i++) if (best < 0 && entry.items[at].items[i].isTrue(":default")) best = i
+  const own = copyOf(entry)
+  const change = best < 0 ? -1 : entry.items[at].items[best].place(":overrides")
+  if (change < 0) return own
+  const news = entry.items[at].items[best].items[change]
+  for (let i = 0; i < news.keys.length; i++) own.set(news.keys[i], copyOf(news.items[i]))
+  return own
+}
+
 /// Words and keys as they are in receipts: without the colon that they have in the packages, and with real places.
 export function told(json: Json, settings: Settings, apps: string): Json {
   let now: Json = { type: json.type, text: json.type == Type.Text ? realText(withoutColon(json.text), settings, apps) : json.text }
@@ -160,7 +184,7 @@ export function told(json: Json, settings: Settings, apps: string): Json {
 
 export function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
 export function realText(text: string, settings: Settings, apps: string): string {
-  return text.replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix)
+  return text.replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix).replaceAll("/$HOME", environment("HOME") ?? "")
 }
 
 /// The parts of a cask in the order in which brew notes them: `[{"app": ["Some.app"]}, …]`.
