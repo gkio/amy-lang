@@ -132,7 +132,8 @@ const page = await openPage()
 const mark = async () => {
   await until(page, `document.readyState`, 'complete')
   await until(page, `performance.getEntriesByType('resource').some((r) => r.name.includes('/@amybuild/'))`, true)
-  await sleep(200)
+  // A page that connects after an edit loads again. A connection of our own is answered behind that of the page.
+  await page(`new Promise((done) => { const own = new WebSocket('ws://' + location.host + '/@amybuild/socket/none'); own.onmessage = () => { own.close(); done() } })`)
   await page(`document.querySelector('#name').value = 'typed'; window.marker = 1`)
 }
 const kept = async () => assert.equal(await page(state), 'typed,1')
