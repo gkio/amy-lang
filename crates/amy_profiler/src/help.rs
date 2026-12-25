@@ -148,7 +148,7 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("ir_bytes", "bytes", EXACT, "Size of the LLVM IR."),
     ("object_bytes", "bytes", EXACT, "Size of the object file."),
     ("executable_bytes", "bytes", EXACT, "Size of the executable."),
-    ("clang_peak_resident_bytes", "bytes", EXACT, "Most physical memory of clang."),
+    ("clang_peak_resident_bytes", "bytes", EXACT, "Most physical memory of the clang that compiles. That of Amy, `peak_resident_bytes`, is taken before it starts, and neither has the other in it."),
     ("held_bytes", "bytes", EXACT, "By how much the compiler's live memory grew during a phase, with the phases inside. Not a peak."),
     ("bytes", "bytes", EXACT, "Size of what the row is about."),
     ("value", "", DERIVED, "The number of a finding, in the unit of the metric named by `metric`."),
