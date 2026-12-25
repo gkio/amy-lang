@@ -14,6 +14,9 @@ Nothing is taken before the switch at the top is on. macOS then asks once whethe
 Started from a terminal, it is the terminal that gets this permission. If only silence comes for 8 seconds although something
 plays, the equalizer switches itself off and says so.
 
+The volume is that of the Mac: the knob follows the keys of the keyboard, and turns it, also while the equalizer is off. Only what
+`Boost` adds comes from the equalizer. A device without a volume, such as many a screen, gets all of it from there.
+
 Pull a knob up or down, with `⇧` for small steps. A double click brings back the default, and the wheel and the arrow keys work too.
 In the curve, a double click adds a band, and the wheel over a band makes it wider or narrower.
 
@@ -25,11 +28,12 @@ In the curve, a double click adds a band, and the wheel over a band makes it wid
 | `engine.amy` | filters, mixes and limits. This runs on the thread of the sound, so it never allocates, locks or waits |
 | `tap.amy` | takes the sound of other programs, and gives it back changed |
 | `keeper.amy`, `devices.amy` | the thread that owns the tap, and which programs and outputs there are |
+| `loudness.amy` | the volume of the Mac, on a thread of its own |
 | `spectrum.amy` | the Fourier transform behind the curve |
 | `presets.amy`, `state.amy` | what can be set, and the file that keeps it |
 | `controls.amy`, `curve.amy`, `app.amy`, `sheet.amy` | the window |
 
-Only the last line knows that there is a window, and only `tap.amy`, `keeper.amy` and `devices.amy` know that there is a Mac.
+Only the last line knows that there is a window, and only `tap.amy`, `keeper.amy`, `devices.amy` and `loudness.amy` know that there is a Mac.
 
 **The thread of the sound** gets a buffer every 10.67 ms and has to be done before the next one. New settings reach it through four
 numbered slots: the window writes one that nobody reads, and then its number. A test checks that a buffer needs no allocation

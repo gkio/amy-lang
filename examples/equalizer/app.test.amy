@@ -99,7 +99,7 @@ test("presets, shapes and numbers are chosen in menus, and each way to work keep
 test("nothing is taken before somebody switches it on, and only a moved fader gets a tap of its own", t => {
   const engine = newEngine(48000)
   let app = new App(expert(), engine, demoReport())
-  let screen = new Screen(480, 1000)
+  let screen = new Screen(480, 1200)
   show(mut screen, mut app)
   t.ok(!app.on && !app.asks && app.wish().slots.length == 1)
   screen.click("Safari")
@@ -124,4 +124,68 @@ test("nothing is taken before somebody switches it on, and only a moved fader ge
   show(mut screen, mut app)
   t.is(app.wish().output, "demo.speakers")
   freeEngine(engine)
+})
+
+test("the volume is that of the Mac: the knob follows it, turns it, and does not jump back meanwhile", t => {
+  const engine = newEngine(48000)
+  let app = new App(expert(), engine, demoReport())
+  let screen = new Screen(480, 1000)
+  app.hear({ volume: 0.5 })
+  show(mut screen, mut app)
+  // Whatever was saved, starting changes nothing on the Mac.
+  t.is([app.settings.volume, app.turned], [0.5, -1.0])
+  const knob = screen.place("Volume")
+  screen.moveTo(knob.x + 36.0, knob.y + 36.0)
+  screen.press()
+  show(mut screen, mut app)
+  screen.moveTo(knob.x + 36.0, knob.y + 52.0)
+  show(mut screen, mut app)
+  t.is([app.settings.volume, app.turned, app.turns as f64], [0.4, 0.4, 1.0])
+  // What the Mac says while the knob is held, or about an older turn, waits.
+  app.hear({ volume: 0.4375, answered: 0 })
+  t.is(app.settings.volume, 0.4)
+  screen.release()
+  show(mut screen, mut app)
+  t.is(app.settings.volume, 0.4)
+  // This device only knows sixteenths, and the knob shows what it really took.
+  app.hear({ volume: 0.375, answered: 1 })
+  t.is(app.settings.volume, 0.375)
+  // The keys of the keyboard, and nobody turns it back.
+  app.turned = -1
+  app.hear({ volume: 0.25, answered: 1 })
+  show(mut screen, mut app)
+  t.is([app.settings.volume, app.turned], [0.25, -1.0])
+  screen.click("Set everything back")
+  show(mut screen, mut app)
+  t.is([app.settings.volume, app.turned], [0.25, -1.0])
+  app.hear({ volume: 0.25, muted: true, answered: 1 })
+  show(mut screen, mut app)
+  t.ok(app.heard.muted)
+  freeEngine(engine)
+})
+
+test("a menu opens at its button, however wide the window is", t => {
+  for (const wide of [480, 820, 1400]) {
+    const engine = newEngine(48000)
+    let app = new App(expert(), engine, demoReport())
+    app.settings.choose("Flat")
+    let screen = new Screen(wide, 1100)
+    show(mut screen, mut app)
+    const count = app.settings.setup().bands.length
+    for (const number of [1, 2, count]) {
+      const button = screen.place(`Shape of band ${number}`)
+      screen.click(`Shape of band ${number}`)
+      show(mut screen, mut app)
+      show(mut screen, mut app)
+      const first = screen.place("Peak")
+      t.ok(first.y > button.y + button.height && first.y < button.y + button.height + 14.0)
+      // In the middle of its button, or as near as the edge of the window lets it.
+      const [middle, wanted] = [first.x + first.width / 2.0, button.x + button.width / 2.0]
+      t.ok(middle - wanted < 1.0 && wanted - middle < 1.0 || first.x < 32.0 || first.x + first.width > wide as f64 - 32.0)
+      t.ok(first.x < button.x + button.width && first.x + first.width > button.x)
+      screen.type(Key.Escape)
+      show(mut screen, mut app)
+    }
+    freeEngine(engine)
+  }
 })

@@ -46,6 +46,11 @@ test("volume, balance and faders become gains", t => {
   t.is(settings.sides(), [0.75, 1.0])
   settings.boost = true
   t.is(settings.sides(), [1.6875, 2.25])
+  // If the Mac does the volume, only the boost is left for the engine, and nothing is made quieter twice.
+  t.is(settings.sides(true), settings.sides())
+  settings.volume = 0.5
+  t.is(settings.sides(true), [0.75, 1.0])
+  settings.volume = 1.5
   settings.setFader("com.apple.Music", "Music", 0.5)
   t.is(settings.gains(["com.apple.Music", "com.apple.Safari", ""]), [0.25, 1.0, 1.0])
   settings.mixing = false

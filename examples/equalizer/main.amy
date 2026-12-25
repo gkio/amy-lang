@@ -8,6 +8,7 @@ import { App } from "./app"
 import { demoReport, demoSound } from "./demo"
 import { newEngine } from "./engine"
 import { Report, Shared, keep, newShared, numberOf, ring } from "./keeper"
+import { keepLoudness, newLoudness } from "./loudness"
 import { load, store } from "./state"
 
 const demo = args().includes("--demo")
@@ -15,6 +16,8 @@ const engine = newEngine(48000)
 const at = numberOf(engine as Ptr<u8>)
 const shared = new Mutex(newShared())
 const bell = shared.use(s => s.bell)
+const loudness = new Mutex(newLoudness())
+const loudBell = loudness.use(s => s.bell)
 const end = new Atomic(0)
 const group = new Group()
 // 0 as long as it goes on, 1 once it should end, and 2 once it has.
@@ -22,6 +25,12 @@ if (demo) group.thread(() => { demoSound(at, end); end.store(2) })
 else group.thread(() => { keep(shared, at); end.store(2) })
 
 let app = new App(load(), engine, demo ? demoReport() : shared.use(s => s.report.copy()))
+// A demo changes nothing on this Mac.
+if (demo) app.hear({ volume: 0.62 })
+else {
+  loudness.use(s => { s.output = app.settings.output.clone() })
+  group.thread(() => keepLoudness(loudness))
+}
 let known = 0
 let before = now()
 let saved = before
@@ -30,12 +39,21 @@ try window("Amy Equalizer", { width: 480, bar: false }) {
     let news: Report | null = null
     shared.use(s => { if (s.version != known) { known = s.version; news = s.report.copy() } })
     if (news != null) app.learn(news)
+    app.hear(loudness.use(s => s.heard))
   }
   const time = now()
   app.show((time - before) as f64 / 1000000000.0)
   before = time
+  if (app.turned >= 0.0) {
+    const [turned, turns] = [app.turned, app.turns]
+    app.turned = -1
+    loudness.use(s => { s.wish = turned; s.wishes = turns })
+    ring(loudBell)
+  }
   if (app.asks) {
     app.asks = false
+    loudness.use(s => { s.output = app.settings.output.clone() })
+    ring(loudBell)
     const wish = app.wish()
     shared.use(s => { s.wish = { on: wish.on, output: wish.output.clone(), slots: wish.slots.map(each => each.clone()) } })
     ring(bell)
@@ -48,5 +66,7 @@ store(app.settings)
 if (end.load() == 0) end.store(1)
 shared.use(s => { s.wish.quit = true })
 ring(bell)
+loudness.use(s => { s.quit = true })
+ring(loudBell)
 for (let i = 0; i < 300 && end.load() != 2; i++) sleep(10)
 quit(0)

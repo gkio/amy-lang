@@ -14,7 +14,7 @@ extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
 export struct Fader { id: string, name: string, volume: f64 = 1.0 }
 
 export struct Settings {
-  /// From 0 to 1, and to 2 with `boost`.
+  /// From 0 to 1 this is the volume of the Mac, and up to 2 with `boost`, which the engine adds.
   volume: f64 = 1.0
   boost: bool = false
   /// -1 is only the left side, and 1 only the right one.
@@ -106,9 +106,10 @@ export struct Settings {
 
   filters(rate: f64): Biquad[] { return this.equalizing ? this.setup().bands.map(band => biquad(band, rate)) : [] }
 
-  /// What both sides are multiplied by.
-  sides(): [f64, f64] {
-    const all = taper(this.boost ? this.volume : min(this.volume, 1.0)) * (this.equalizing ? gainOf(this.setup().global) : 1.0)
+  /// What both sides are multiplied by. If the device has a volume of its own (`outside`), only the boost is left to do here.
+  sides(outside: bool = false): [f64, f64] {
+    const volume = this.boost ? this.volume : min(this.volume, 1.0)
+    const all = taper(outside ? max(volume, 1.0) : volume) * (this.equalizing ? gainOf(this.setup().global) : 1.0)
     return [all * min(1.0, 1.0 - this.balance), all * min(1.0, 1.0 + this.balance)]
   }
 
