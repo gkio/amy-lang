@@ -1,6 +1,8 @@
 //! The files below one folder: what they import, what a browser gets for them, and what a change of one means.
 
+import { Channel, Sender } from "channels"
 import { FileWatcher, fileInfo, openFile, readFile, readFolder, watchFiles } from "fs"
+import { Group } from "tasks"
 import { client } from "./client"
 import { Graph, Change, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
@@ -44,8 +46,8 @@ export struct Text { id: i64, path: string, text: string }
 struct Answer { id: i64, code: Text[] }
 
 /// What many threads read at once.
-struct Job { path: string, file: string, options: Options }
-struct Loaded { found: bool = false, content: Read = {}, size: i64 = -1, modified: i64 = 0 }
+struct Job { id: i64, path: string, file: string, options: Options, to: Sender<Loaded> }
+struct Loaded { id: i64, found: bool = false, content: Read = {}, size: i64 = -1, modified: i64 = 0 }
 
 /// A few looks after a change, so that it covers the coarsest clock of a file system. Only if it does not tell itself.
 const RECHECKS = 4
@@ -222,36 +224,38 @@ export struct Project {
   /// The file in `buffer` as the browser understands it, or why it cannot.
   mut made(id: i64): Read { return read(this.units[id].path, this.buffer.clone(), this.optionsOf(this.states[id].file), null) }
 
-  /// Reads modules and all that they import, one generation after the other, each with all processors.
+  /// Reads modules and all that they import. Whatever is ready first is looked at first, so that nobody waits for a large
+  /// file but those that need it. The numbers of modules differ from one time to the next.
   mut crawl(own ids: i64[]) {
     let wanted = ids
-    while (wanted.length > 0) {
-      const jobs: Job[] = []
-      for (const id of wanted) {
-        const file = this.states[id].file
-        this.enter(file)
-        jobs.push({ path: this.units[id].path.clone(), file: file.clone(), options: this.optionsOf(file) })
-      }
-      const known = this.known
-      let all = jobs.parallelMap(job => load(job, known))
-      let next: i64[] = []
+    const known = sharedOf(this.known)
+    let done = new Channel<Loaded>(256)
+    const group = new Group()
+    let open = 0
+    while (true) {
       while (wanted.length > 0) {
         const id = wanted.pop() ?? 0
-        let loaded = all.pop()
-        if (loaded == null) break
-        this.unwatched.push(id)
-        this.states[id].size = loaded.size
-        this.states[id].modified = loaded.modified
-        if (loaded.found) {
-          this.states[id].loaded = true
-          let { content } = loaded
-          this.accept(id, content, mut next)
-        } else {
-          this.states[id].gone = true
-          this.units[id].missing = true
-        }
+        const file = this.states[id].file
+        this.enter(file)
+        const job: Job = { id, path: this.units[id].path.clone(), file: file.clone(), options: this.optionsOf(file), to: done.sender() }
+        group.task(own => load(own, known), job)
+        open++
       }
-      wanted = next
+      if (open == 0) return
+      open--
+      let next: Loaded | null = null
+      try { next = try done.receive() } catch {}
+      if (next == null) return
+      const id = next.id
+      this.unwatched.push(id)
+      this.states[id].size = next.size
+      this.states[id].modified = next.modified
+      this.states[id].loaded = next.found
+      this.states[id].gone = !next.found
+      this.units[id].missing = !next.found
+      if (!next.found) continue
+      let { content } = next
+      this.accept(id, content, mut wanted)
     }
   }
 
@@ -831,13 +835,23 @@ export function openProject(folder: string, own known: Known | null = null): Pro
 }
 
 /// Reads and parses one file.
-function load(job: Job, known: Known | null): Loaded {
+function load(own job: Job, known: Known | null) {
+  let loaded: Loaded = { id: job.id }
   const info = fileInfo(job.file)
-  if (info == null) return {}
-  let text = ""
-  // Not with `readInto`: that leaves room for more, which a thousand files would keep.
-  try { text = try readFile(job.file) } catch { return {} }
-  return { found: true, content: read(job.path, text, job.options, known), size: info.size, modified: info.modified }
+  if (info != null) {
+    // Not with `readInto`: that leaves room for more, which a thousand files would keep.
+    try { loaded = { id: job.id, found: true, content: read(job.path, try readFile(job.file), job.options, known), size: info.size, modified: info.modified } } catch {}
+  }
+  // Nobody stops listening before all have come.
+  try { try job.to.send(loaded) } catch {}
+}
+
+/// Of its own, since the project changes while others read.
+function sharedOf(known: Known | null): Known | null {
+  if (known == null) return null
+  const env = new Map<string, string>()
+  for (const [name, value] of known.env) env.set(name.clone(), value.clone())
+  return { env, minify: known.minify, maps: known.maps }
 }
 
 /// `file` as an import in `folder` would say it.
@@ -858,10 +872,7 @@ function isBelow(root: string, path: string): bool {
 }
 
 export function isFolder(path: string): bool {
-  try {
-    readFolder(path)
-    return true
-  } catch { return false }
+  return fileInfo(`${path}/.`) != null
 }
 
 /// Reads a file into memory that is used again and again. False if it cannot be read.

@@ -45,6 +45,8 @@ try {
       print(`${out}/${output.path}  ${(output.text.length as f64 / 1000.0).toString()} kB`)
     }
     print(`${built.modules} modules in ${built.outputs.length} files, ${total / 1000} kB, ${(now() - start) / 1000000} ms`)
+    // The system frees all of it at once.
+    quit(0)
   }
 } catch (e) {
   printError(e)

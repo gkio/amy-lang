@@ -192,6 +192,7 @@ export function build(plan: Plan): Built throws {
   }
   copyPublic(`${root}/public`, "", mut builder)
   let { outputs, project } = builder
+  outputs.sort((a, b) => a.path < b.path ? -1 : 1)
   return { root: root.clone(), outputs, modules: project.units.length }
 }
 

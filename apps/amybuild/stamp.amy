@@ -61,7 +61,15 @@ export function assetOf(path: string, content: string): string {
 /// As long as a mark, so that no column moves.
 function hashOf(text: string): string {
   let hash: u64 = 14695981039346656037
-  for (const byte of text.bytes()) hash = (hash ^ byte as u64) * 1099511628211
+  // Eight bytes at a time.
+  const whole = text.length - text.length % 8
+  for (let i = 0; i < whole; i += 8) {
+    let word: u64 = 0
+    for (let k = 7; k >= 0; k--) word = word << 8 | text[i + k] as u64
+    hash = (hash ^ word) * 1099511628211
+    hash ^= hash >> 32
+  }
+  for (let i = whole; i < text.length; i++) hash = (hash ^ text[i] as u64) * 1099511628211
   // The upper bits of this one are better than the lower ones.
   hash ^= hash >> 29
   const digits = "abcdefghijklmnopqrstuvwxyz012345"

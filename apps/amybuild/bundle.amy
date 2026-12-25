@@ -469,9 +469,14 @@ function keyOf(want: Want): i64 { return want.module << 32 | want.symbol }
 struct Tally {
   at: Map<i64, i64>
   names: Name[] = []
-  mut add(key: i64, text: string, count: i64) {
+  /// False if it is new. Then it needs a name.
+  mut more(key: i64, count: i64): bool {
     const known = this.at.get(key)
-    if (known != null) { this.names[known].count += count; return }
+    if (known != null) this.names[known].count += count
+    return known != null
+  }
+  mut add(key: i64, text: string, count: i64) {
+    if (this.more(key, count)) return
     this.at.set(key, this.names.length)
     this.names.push({ key, text: text.clone(), count })
   }
@@ -556,7 +561,7 @@ struct Writer {
   mut want(units: Unit[], c: i64, want: Want, count: i64) {
     if (want.module < 0) return
     const source = units[want.module].source
-    if (source != null) this.tallies[c].add(keyOf(want), originalName(units[want.module], source, want.symbol), count)
+    if (source != null && !this.tallies[c].more(keyOf(want), count)) this.tallies[c].add(keyOf(want), originalName(units[want.module], source, want.symbol), count)
   }
 
   /// The chunk of a module has to know all that the module offers.
@@ -598,9 +603,10 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
     writer.exports.push(new Map())
   }
   for (const chunk of chunks) for (const id of chunk.modules) writer.count(units, linker, id)
-  for (let id = 0; id < units.length; id++) {
+  // In this order, and not by their numbers: two builds have to give the same names.
+  for (const chunk of chunks) for (const id of chunk.modules) {
     const source = units[id].source
-    if (source != null && writer.chunkOf[id] >= 0 && linker.used[id][source.own + SPACE]) writer.spread(units, linker, id, true)
+    if (source != null && linker.used[id][source.own + SPACE]) writer.spread(units, linker, id, true)
   }
   // `import()` gives a chunk as it is, if nobody else wants anything of it. Otherwise there is an object in it.
   for (const id of linker.lazy) {

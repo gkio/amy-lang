@@ -1,7 +1,7 @@
 //! Which file an import means: by its ending, `paths` of `tsconfig.json`, and packages of npm with their `exports`. Works with
 //! whole paths. Asks for each folder once and remembers what is in it, until somebody calls `forget`.
 
-import { readFile, readFolder } from "fs"
+import { fileInfo, readFile, readFolder } from "fs"
 import { unescaped } from "../jsparse/characters"
 import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
@@ -34,10 +34,15 @@ struct Json {
     const tree = this.tree
     return tree.problem != null || tree.nodes.length < 3 ? 0 : tree.nodes.length - 3
   }
-  /// The value with this name in an object, or 0.
+  /// The value with this name in an object, or 0. If there are two, it is the last one, as in all JSON.
   field(node: i64, name: string): i64 {
-    if (node == 0 || this.tree.kind(node) != Kind.Object) return 0
-    for (const part of this.tree.parts(node)) if (this.tree.kind(part) == Kind.Property && this.name(part) == name) return part - 1
+    const tree = this.tree
+    if (node == 0 || tree.kind(node) != Kind.Object) return 0
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+      if (tree.kind(part) != Kind.Property) continue
+      const key = tree.firstPart(part)
+      if (tree.end(key) - tree.start(key) == name.length + 2 && this.text(key) == name) return part - 1
+    }
     return 0
   }
   name(property: i64): string { return this.text(this.tree.firstPart(property)) }
@@ -65,11 +70,16 @@ export struct Resolver {
   /// The names in each folder, and whether they are folders themselves.
   folders: Map<string, Map<string, bool>>
   packages: Map<string, Json>
+  /// The package that each folder belongs to.
+  homes: Map<string, string>
   configs: Map<string, i64>
   known: Config[] = []
 
   /// Something may be new or gone.
-  mut forget() { this.folders.clear() }
+  mut forget() {
+    this.folders.clear()
+    this.homes.clear()
+  }
 
   /// The file that `spec` means in `file`, without links in its path, or `null`.
   mut find(file: string, spec: string, way: Way): string | null {
@@ -158,15 +168,20 @@ export struct Resolver {
 
   /// The closest folder above with a `package.json`, or nothing.
   mut packageOf(folder: string): string {
+    const known = this.homes.get(folder)
+    if (known != null) return known
     let at = folder.clone()
-    while (at.length > 1) {
-      if (this.isFile(`${at}/package.json`)) {
-        this.open(at)
-        return at
-      }
-      at = folderOf(at).clone()
-    }
-    return ""
+    while (at.length > 1 && !this.isThere(at, "package.json")) at = folderOf(at).clone()
+    if (at.length <= 1) at = ""
+    else this.open(at)
+    this.homes.set(folder.clone(), at.clone())
+    return at
+  }
+
+  /// Whether a folder has this. One of which nobody needs anything else, such as those above the project, is not read.
+  isThere(folder: string, name: string): bool {
+    const names = this.folders.get(folder)
+    return names == null ? fileInfo(`${folder}/${name}`) != null : names.has(name)
   }
 
   /// Whether the package of a file says that it does nothing but offer names.
@@ -205,7 +220,7 @@ export struct Resolver {
     let at = from.clone()
     while (true) {
       const place = `${at == "/" ? "" : at}/node_modules`
-      if (!at.endsWith("/node_modules") && this.at(place) != null && this.at(`${place}/${name}`) != null) {
+      if (!at.endsWith("/node_modules") && this.isThere(at, "node_modules") && this.at(`${place}/${name}`) != null) {
         // Links lead to where the package really is, so that nobody gets it twice.
         const real = realOf(`${place}/${name}`)
         if (real != null) return this.inside(real, rest, way)
@@ -340,7 +355,7 @@ export struct Resolver {
   }
 }
 
-export function newResolver(mode: string = "development"): Resolver { return { mode: mode.clone(), folders: new Map(), packages: new Map(), configs: new Map() } }
+export function newResolver(mode: string = "development"): Resolver { return { mode: mode.clone(), folders: new Map(), packages: new Map(), homes: new Map(), configs: new Map() } }
 
 function mainIn(json: Json, folder: string, way: Way): string {
   const root = json.root()
