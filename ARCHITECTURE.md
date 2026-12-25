@@ -542,6 +542,13 @@ are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy`
 in which they are declared, and only looks further where that is wrong. A value starts as zeros, which already are an
 empty array, text or map, or null. So an error in the middle frees it like any other value.
 
+**JSON is read where it is, except for its end.** No JSON contains a zero, so with zeros behind a text, whatever is looked for
+stops there and nothing has to ask whether the text goes on. But a borrowed text has something else behind it. So the reader
+goes over to a copy for the last 128 bytes, with 32 zeros after them. That is more than what one step reads: some space, the
+name of a field, a number, and 16 bytes at once. So it only looks once for each part of an object or array whether it is time
+to change over, and again in what can be of any length: texts, digits, spaces and comments. Nothing outside of the text is
+ever read. simdjson and sonic-rs copy the whole text, or read behind its end as long as that is in the same page of memory.
+
 **Reading JSON guesses, and checks the guess.** Where the next part starts depends on where the last one ends, so a
 processor would do one after the other. But it goes on with what it expects while a comparison is still running. So the
 reader does not count the spaces in front of a line: it expects as many as its depth calls for, and compares them. The
