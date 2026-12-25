@@ -207,6 +207,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** `/usr/bin/env HOME=...` in front of each program, as brew does it. One more program to start took 1.3 ms for each step, 14 % of a short one. `start` gives the variables to `posix_spawn` instead.
 - **Numbers:** 200 steps, before the home folder and after both: 47,663 → 35,663 allocations, 7.4 → 7.8 MB allocated, a peak of 11.4 → 13.6 KB, and the same time (1.83 and 1.85 s, ordinary builds in turns).
 
+### AmyBuild only checks generated paths when copying public files
+
+- **Why:** The collision check compared each public file with all earlier public files, even though their paths are distinct.
+- **Decision:** Check only the prefix of outputs that were generated before the public directory walk. Generated files still win on matching paths.
+- **Measured:** Full build with 10,000 public files: 397 to 117 ms on Linux x86-64 and 1,112 to 917 ms on Apple Silicon. Eight alternating measured runs after two warm-ups. Four fixtures emitted identical files, including generated files that collide with public files at the root and in a subdirectory.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
