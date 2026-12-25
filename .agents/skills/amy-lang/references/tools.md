@@ -67,6 +67,8 @@ for (const n of [1, 2]) test(`${n} is small`, t => isSmall(t, n))
   if an error leaves it, so `t.is(try parse("5"), 5)` needs no `catch`, or if it checks nothing. A panic ends the whole file, so it cannot be tested for.
 - `name.test.amy` imports what `name.amy` exports. That file cannot have statements at the top level.
 - Status: 0 all passed, 1 something failed, 2 there were no tests.
+- Files that only calculate and print run next to each other. All others (files, network, processes, time, threads, C) run one after
+  another, so they can share a port or a path. Nothing has to be marked.
 - `amy test file.amy` runs one file. A single test cannot be chosen by name.
 
 ## Every state

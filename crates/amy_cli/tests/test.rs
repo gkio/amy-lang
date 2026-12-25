@@ -383,6 +383,40 @@ fn files_do_not_see_each_other() {
     assert_eq!((ran.err.matches("error ").count(), ran.status), (2, Some(1)), "{}", ran.err);
 }
 
+/// If tests take a while, those that only calculate run next to others. Nothing shows it, whatever ends a file or fills the log,
+/// and files that could disturb each other still run one after another, here with a function that they import and keep.
+#[test]
+fn files_that_run_next_to_others_stay_in_order() {
+    let project = Project::new("beside");
+    project.write("store.amy", "import { readFile, writeFile } from \"fs\"
+export struct Store {
+  save: (text: string, wait: () => bool) => bool
+}
+export function open(): Store {
+  return { save: (text, wait) => {
+    try writeFile(\"shared.txt\", text) catch print(\"cannot write\")
+    return wait() && (try readFile(\"shared.txt\") catch \"\") == text
+  } }
+}");
+    let mut wanted = String::new();
+    for i in 0..48 {
+        let (test, last) = match i % 8 {
+            0 | 4 => (format!("const store = open()\ntest(\"alone\", t => t.ok(store.save(\"{i}\", () => work({i}))))"), ""),
+            1 if i > 40 => ("test(\"ends\", t => t.is([1][work(1) ? 1 : 0], 1))".into(), "incomplete"),
+            2 if i > 40 => ("import { quit } from \"process\"\nif (work(1)) quit(0)".into(), "incomplete"),
+            3 if i < 20 => ("test(\"much\", t => { for (let i = 0; i < 20000; i++) print(`${i} is a line of which there are many`); t.ok(true) })".into(), ""),
+            _ => (format!("test(\"calculates\", t => t.ok(work({i})))"), ""),
+        };
+        let import = if i % 4 == 0 { "import { open } from \"./store\"\n" } else { "" };
+        project.tests(&format!("{i:02}.test.amy"), &format!("{import}function work(n: i64): bool {{ let s = n; for (let i = 0; i < 1000000; i++) s = s * 31 + (s >> 7) + i; return s != 0 }}\nprint(\"start {i}\")\n{test}\nprint(\"end {i}\")"));
+        wanted += &format!("start {i}\n{}\n", if last.is_empty() { format!("end {i}") } else { format!("  ✖ {i:02}.test.amy") });
+    }
+    let ran = project.run(&["test"]);
+    let lines = ran.out.lines().filter(|line| ["start", "end", "  ✖ 4"].iter().any(|start| line.starts_with(start)) && !line.contains('›'));
+    assert_eq!(lines.map(|line| line.to_string() + "\n").collect::<String>(), wanted);
+    has(&ran, &["  46 passed   1 failed   2 files incomplete   47 total   TIME\n"]);
+}
+
 /// Several threads compile a big file, each a part of it. Nobody can tell. A block at the end keeps the same file in one piece.
 #[test]
 fn big_files_run_in_order() {

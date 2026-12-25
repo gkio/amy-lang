@@ -316,6 +316,12 @@ pub fn is_running(process: u32) -> bool {
     unsafe { kill(process as c_int, NOTHING) == 0 || Error::last_os_error().kind() == ErrorKind::PermissionDenied }
 }
 
+/// Ends this process at once, whatever its other threads are doing.
+pub fn exit_now(status: i32) -> ! {
+    // SAFETY: nothing comes after it.
+    unsafe { _exit(status) }
+}
+
 /// What a C function was given to read.
 ///
 /// # Safety

@@ -2001,7 +2001,7 @@ headers in answers and no HTTPS yet, so do not put it on the internet without an
 
 `amy test` runs every file that ends in `.test.amy` in the current folder and those inside it, `amy test <folder>` those in
 another one, and `amy test <file>` one file, whatever its name is. Hidden files and folders, `target`, `node_modules` and
-links to folders are skipped. Files run in the order of their paths, tests in the order in which they are written.
+links to folders are skipped. Files are reported in the order of their paths, and tests run in the order in which they are written.
 
 ```ts
 import { test, Test } from "test"
@@ -2088,6 +2088,11 @@ the terminal are written as `\u{1b}`. Of texts over 240 bytes, only the part aro
 Tests are compiled without optimizing. `amy test --sanitize` also checks them for mistakes in `unsafe` code. One process
 runs many files, one after another. Safe code cannot notice, but what C functions change for the whole process, such as
 the current folder, stays changed.
+
+If that takes a while, others help it, one process for each fast processor. They only run files that calculate and print. As soon as
+a file can reach files, the network, other processes, the terminal, sound, a window, the time, threads or a C function that
+the compiler does not know, also through what it imports, it runs after the others of that kind and never next to them. So tests
+can share a port or a file, and nothing has to be marked. What is printed is the same either way.
 
 Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and for files that use a C library or something else that needs
 `clang`, are there executables. They are kept as those of `amy run` are.

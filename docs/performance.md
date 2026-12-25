@@ -296,6 +296,21 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### `amy test` runs files side by side that nothing outside notices
+
+- **Why:** one process ran all files, one after another, whatever they did. The other processors only compiled.
+- **Decision:** `reach.rs` goes through all that a file can reach: calls, functions whose address is taken, kept ones, and what frees a value. If that leads only to C functions that calculate, print or shape letters, the
+  file can run next to others, and nobody has to say so. All others keep their one process and their order: files, network, processes, terminal, sound, windows, the time, threads, and each C function that is not on the list. `processes.rs`
+  starts helpers, up to one process for each fast processor, once everything is compiled and tests still run 5 ms later. Each process takes files in their order, and the report reads them in that order. So it keeps nothing: a process whose log
+  is full waits until it is its turn. Go prints packages in the same way, but keeps the output.
+- **Also:** the first process no longer ends in front of a file that has an executable or that does not compile, nor where a file writes to the pipe instead of the log. Each time, a new one had to wait until everything was compiled.
+- **Not taken:** a flag, as Bun and Deno have it, since nobody would know which files are safe. A process for each test, as cargo-nextest does it: starting them takes longer than most tests. Helpers from the start: a copy of the process takes about
+  0.4 ms, and 1,000 quick tests are done after 24. By what a file imports: `"ui"` imports windows, but most tests of it never open one.
+- **Cost:** 1.3 to 1.7 % more instructions to compile many files, none for a single one. 1 MiB at most for the output of each helper.
+- **Numbers** (M1 Max with 8 fast cores, load 14 to 27, old and new in turns): 96 files that calculate 1.38 → 0.34 s (median of 7; the least 1.33 → 0.22), with 41 → 61 MiB for all processes. `apps`, where most of the time goes to files that need the system: 9.6 → 6.9 s. The tests of
+  `"ui"` 1.24 → 0.98. 1,000 quick tests in 100 files stay at 24 ms, a single file at 14.
+- **Left:** helpers wait until the last file is compiled, also if that is one for `clang`. `amy test --sanitize` still runs one after another.
+
 ### LSP tests reuse their large-stack workers
 
 - **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.
@@ -370,7 +385,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
-| 16 | [Tools with one thread](#16-tools-with-one-thread) | `amy test` 8 times, `amy tla` 4.5 | medium | code |
+| 16 | [`amy tla` with one thread](#16-amy-tla-with-one-thread) | 4.5 times | medium | code |
 | 17 | [Long lists of constants in a function](#17-long-lists-of-constants-in-a-function) | 75 times for 200 numbers | low to medium | run |
 
 ### 1. `parallelMap` in a light task uses one thread
@@ -466,9 +481,8 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 - **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
-### 16. Tools with one thread
+### 16. `amy tla` with one thread
 
-- **`amy test` runs files one after the other** (`run_all`). 96 files that calculate take 3.6 s, and 0.8 with ten processes at a time. Files that use the same port or path would then disturb each other. Bun has a flag for it.
 - **`amy tla` gives TLC one worker**, so that two runs find the same. 1.9 million states take 24 s, and 5.4 with ten. A first pass with all of them, and one worker only after a violation, would keep the promise.
 
 ### 17. Long lists of constants in a function
