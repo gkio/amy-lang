@@ -195,6 +195,7 @@ end by itself: `--timeout 10`.
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | a text or array that grew by `push` and is kept for long: up to half of its room is empty | keep `text.clone()`, which takes only what it needs. In AmyBuild, 6,000 such texts held 8.6 MB for nothing. Not worth it for what is soon gone |
+| `writeFile(path, text)` of everything after each small change, or `readFile` and `writeFile` to add a line: 6 ms for 16 MB | `appendFile(path, line)`: 0.03 ms at any size. Read the lines again at the start, and write everything now and then, as `apps/kanban` does |
 | many files are opened on macOS: 10 to 14 µs each against 1 µs for `fileInfo`, and more threads do not help, they only burn time (`IORWLock` in `--collect kernel`) | open fewer: compare `size`, `modified` and `changed` of `fileInfo` with those of the last run, and keep the texts in one file. AmyBuild: 72 to 30 ms for 6,300 files. Fewer readers, as in Bun, gained nothing |
 | files or folders are made, renamed or deleted while others are opened, or right before: opening takes twice as long for the next 100 ms | write at the end, all at once. In a benchmark, delete nothing between two runs |
 | `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |

@@ -2,40 +2,26 @@
 //!
 //!     kanban <folder> [port] [address]
 //!
-//! The folder has the key in `key`, and the board is kept there in `board.json`.
+//! The folder has the key in `key`, and the board is kept there, see `store.amy`.
 
-import { Board, change, columns, emptyBoard, listing } from "./board"
+import { columns, listing } from "./board"
 import { readFields } from "./form"
-import { embedText, exists, readFile, writeFile } from "fs"
+import { linesOf, openStore, sync } from "./store"
+import { Channel } from "channels"
+import { embedText, readFile } from "fs"
 import { Request, serve } from "http"
 import { args, quit } from "process"
-import { Mutex } from "shared"
-import { systemError } from "system"
+import { Atomic, Mutex } from "shared"
+import { Group, sleep } from "tasks"
 
 const HTML = "text/html; charset=utf-8"
 const JSON_TYPE = "application/json"
 const page = embedText("./page.html")
 const login = embedText("./login.html")
 
-extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
 extern function time(at: Ptr<i64>): i64
 
 function unixTime(): i64 { unsafe { return time(null) } }
-
-function renameFile(from: string, to: string) throws {
-  const a = `${from}\0`
-  const b = `${to}\0`
-  const old = a.bytes()
-  const next = b.bytes()
-  unsafe { if (rename(__address(old[0]), __address(next[0])) != 0) throw systemError("cannot rename", from) }
-}
-
-/// A crash while writing leaves the file from before.
-/// The whole board is written each time, which is a few milliseconds for 2,000 cards.
-function save(board: Board, path: string) throws {
-  try writeFile(`${path}.new`, JSON.stringify(board))
-  try renameFile(`${path}.new`, path)
-}
 
 /// Takes the same time for every wrong key, so that nobody can guess it letter by letter.
 function sameKey(a: string, b: string): bool {
@@ -81,14 +67,31 @@ if (words.length < 1 || words.length > 3) {
   quit(2)
 }
 const key = try readKey(`${words[0]}/key`)
-const file = `${words[0]}/board.json`
 const port = parseInt(words.at(1) ?? "8080")
 if (port == null) {
   printError("the port has to be a number")
   quit(2)
 }
-const start: Board = exists(file) ? try JSON.parse(try readFile(file)) : emptyBoard()
-const shared = new Mutex(start)
+const shared = new Mutex(try openStore(words[0]))
+
+/// When a change is answered, the system has it, so it is not lost if this program stops. A second later the disk has it
+/// too, for when the power fails. Waiting for that before each answer would take longer than all the rest.
+const syncs = new Channel<i64>(1)
+const wanted = syncs.sender()
+const waiting = new Atomic(0)
+const lines = linesOf(words[0])
+const group = new Group()
+try group.thread(changes => {
+  while (true) {
+    if (try changes.receive() == null) return
+    try sleep(1000)
+    waiting.store(0)
+    try { sync(lines) } catch (e) {
+      printError(e)
+      shared.use(store => store.distrustLines())
+    }
+  }
+}, syncs)
 
 const server = try serve(port, words.at(2) ?? "127.0.0.1")
 printError(`The board is on port ${server.port}`)
@@ -100,23 +103,21 @@ try server.answer(request => {
 
   if (action == "" || action == "help") {
     if (action == "" && (request.header("accept") ?? "").includes("text/html")) return { body: page, type: HTML }
-    return { body: help(`http://${request.header("host") ?? "localhost"}/${key}`) + shared.use(board => listing(board)) }
+    return { body: help(`http://${request.header("host") ?? "localhost"}/${key}`) + shared.use(store => listing(store.board)) }
   }
   let fields = new Map<string, string>()
   try {
     readFields(request.query(), mut fields)
     if (action == "cards") {
       const known = parseInt(fields.get("version") ?? "")
-      const all = shared.use(board => board.version == known ? "" : JSON.stringify(board))
+      const all = shared.use(store => store.board.version == known ? "" : JSON.stringify(store.board))
       return { body: all, status: all == "" ? 204 : 200, type: JSON_TYPE }
     }
     if (request.method() != "GET" && request.method() != "POST") return { body: "only GET and POST\n", status: 405 }
     readFields(request.body(), mut fields)
-    return { body: shared.use(board => {
-      const card = try change(mut board, action, fields, unixTime())
-      try save(board, file)
-      return card
-    }), type: JSON_TYPE }
+    const card = shared.use(store => try store.change(action, fields, unixTime()))
+    if (waiting.exchange(1) == 0) wanted.send(1)
+    return { body: card, type: JSON_TYPE }
   } catch (e) {
     if (e.code == "WRONG") return { body: `${e.message}\n`, status: 400 }
     printError(e)

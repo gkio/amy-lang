@@ -290,6 +290,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### A change is added to a file instead of writing all of it ([#169](https://github.com/gkio/amy-lang/issues/169))
+
+- **Why:** `"fs"` could only replace a file, so one more line meant writing everything again, and often reading it too. The kanban board wrote all cards for each change.
+- **Decision:** `appendFile` in `"fs"`. The board gets one line for each change, with its version, and does them again at the start. The first change after a start and each megabyte of lines write the whole board. Lines that are not newer
+  than the board do not count, so a stop between writing the board and emptying the lines repeats nothing. After half a line, the whole board is written, since nothing can follow it.
+- **The trap:** ext4 brings a file that replaces another one to the disk within 5 seconds, but begins with appended data only after 30. So lines alone would lose more when the power fails. A thread calls `fsync` one second after a change,
+  once for all changes until then, and the whole board is on the disk before its lines go.
+- **Not taken:** `fsync` before each answer. All others wait for the disk then.
+- **Cost:** the program is 50 KB larger, and a start with a full megabyte of lines takes 0.2 s more.
+- **Numbers** (M1 Max at load 200, old and new in turns): one line more in a file of 16 MB 6.4 → 0.03 ms, the same for 256 KB. Moving a card over HTTP, median of 5 runs: 20 cards 0.97 → 0.27 ms, 2,000 cards (1 MB) 2.1 → 0.31, and with 40 MB of
+  text 15.4 → 0.38, with 1.7 GB → 166 MB of memory. 20,000 moves in a row with 1 MB, 600 of the old program: the slowest 1 % took over 1.1 instead of 21 ms.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

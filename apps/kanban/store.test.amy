@@ -1,0 +1,49 @@
+import { Store, linesOf, openStore } from "./store"
+import { appendFile, readFile, writeFile } from "fs"
+import { test, Test } from "test"
+
+extern function mkdtemp(path: Ptr<u8>): Ptr<u8>
+
+function newFolder(): string throws {
+  const name = "/tmp/amy-kanban-XXXXXX\0".clone()
+  unsafe { if (mkdtemp(__address(name.bytes()[0])) == null) throw new Error("no folder") }
+  return name.slice(0, name.length - 1)
+}
+
+function add(mut store: Store, title: string) throws {
+  const fields = new Map<string, string>()
+  fields.set("title", title.clone())
+  try store.change("add", fields, 7)
+}
+
+/// What the next start finds in the folder, wherever the program stopped before.
+function started(t: Test, folder: string, titles: string): Store throws {
+  const store = try openStore(folder)
+  t.is(store.board.cards.map(card => card.title.clone()).join(" "), titles)
+  return store
+}
+
+test("a stop at any moment loses and repeats no change", t => {
+  const folder = try newFolder()
+  const lines = linesOf(folder)
+  let first = try started(t, folder, "")
+  for (const title of ["a", "b\n", "c"]) try add(mut first, title)
+  const old = try readFile(lines)
+  t.is(old.split("\n").length, 3)
+
+  // In the middle of a line. The next change does not go behind that half.
+  try appendFile(lines, old.slice(0, 40))
+  let second = try started(t, folder, "a b c")
+  try add(mut second, "d")
+  t.is(try readFile(lines), "")
+  try add(mut second, "e")
+  try started(t, folder, "a b c d e")
+
+  // After the whole board was written, and before its lines were emptied.
+  try writeFile(lines, old)
+  try started(t, folder, "a b c d")
+
+  // Lines that belong to another board are not left out silently.
+  try writeFile(lines, old.replaceAll("\"version\":", "\"version\":9"))
+  try { openStore(folder); t.is("opened", "refused") } catch (e) { t.ok(e.message.includes("goes on with version 93")) }
+})

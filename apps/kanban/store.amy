@@ -1,0 +1,106 @@
+//! Keeps the board in a folder: all of it in `board.json`, and what changed since then in `board.lines`, one line for each
+//! change. So a change writes a hundred bytes, however large the board is.
+
+import { Board, change, emptyBoard } from "./board"
+import { appendFile, exists, readFile, writeFile } from "fs"
+import { systemError } from "system"
+
+/// So many bytes of lines are written before the whole board is again. Doing them again at the start takes 0.2 s then.
+const MOST_LINES = 1000000
+
+extern function open(path: Ptr<u8>, flags: i32, ...): i32
+extern function fsync(file: i32): i32
+extern function close(file: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+
+/// One line: a change as somebody asked for it, which gives the same board when it is done again. What `change` allowed
+/// once, it has to allow later too.
+struct Step {
+  /// Of the board after this change.
+  version: i64
+  now: i64
+  action: string
+  fields: Map<string, string>
+}
+
+export struct Store {
+  board: Board
+  _folder: string
+  /// How many bytes of lines there are.
+  _lines: i64
+  /// Whether the next change has to write the whole board, since `board.lines` may end in the middle of a line.
+  _whole: bool
+
+  /// Changes the board, and keeps that. An error with the code WRONG has changed nothing. After any other the board is
+  /// changed but not kept, and the next change tries to keep both.
+  mut change(action: string, fields: Map<string, string>, now: i64): string throws {
+    const answer = try change(mut this.board, action, fields, now)
+    const line = `{"version":${this.board.version},"now":${now},"action":${JSON.stringify(action)},"fields":${JSON.stringify(fields)}}\n`
+    const whole = this._whole || this._lines + line.length > MOST_LINES
+    this._whole = true
+    if (whole) try this._writeBoard()
+    else try appendFile(linesOf(this._folder), line)
+    this._lines = whole ? 0 : this._lines + line.length
+    this._whole = false
+    return answer
+  }
+
+  /// If this stops anywhere, there is the old board with all lines, or the new one, for which old lines do not count. The
+  /// disk has the new one before the lines go, so that this is also true when the power fails.
+  _writeBoard() throws {
+    const file = `${this._folder}/board.json`
+    const lines = linesOf(this._folder)
+    try writeFile(`${file}.new`, JSON.stringify(this.board))
+    try sync(`${file}.new`)
+    try renameFile(`${file}.new`, file)
+    if (!exists(lines)) try writeFile(lines, "")
+    // Not every file system can do this for a folder.
+    try { sync(this._folder) } catch {}
+    try writeFile(lines, "")
+  }
+
+  /// For when the system could not bring the lines to the disk.
+  mut distrustLines() { this._whole = true }
+}
+
+export function openStore(folder: string): Store throws {
+  const file = `${folder}/board.json`
+  let board: Board = exists(file) ? try JSON.parse(try readFile(file)) : emptyBoard()
+  const path = linesOf(folder)
+  const lines = exists(path) ? try readFile(path) : ""
+  let at = 0
+  while (true) {
+    // Without its end, a line was being written when the program or the computer stopped, and nobody got an answer.
+    const end = lines.indexOf("\n", at)
+    if (end == null) break
+    const step: Step = try JSON.parse(lines.slice(at, end))
+    at = end + 1
+    // The board was written after this change, but the lines were still there.
+    if (step.version <= board.version) continue
+    if (step.version != board.version + 1) {
+      throw new Error(`${path} goes on with version ${step.version}, but the board in ${file} has version ${board.version}`)
+    }
+    try change(mut board, step.action, step.fields, step.now)
+  }
+  return { board, _folder: folder.clone(), _lines: 0, _whole: true }
+}
+
+export function linesOf(folder: string): string { return `${folder}/board.lines` }
+
+function renameFile(from: string, to: string) throws {
+  const a = `${from}\0`
+  const b = `${to}\0`
+  unsafe { if (rename(__address(a.bytes()[0]), __address(b.bytes()[0])) != 0) throw systemError("cannot rename", from) }
+}
+
+/// Waits until the disk has what is in a file or folder. Left alone, Linux begins with what was appended after half a minute.
+export function sync(path: string) throws {
+  const name = `${path}\0`
+  unsafe {
+    // 0 is O_RDONLY.
+    const file = open(__address(name.bytes()[0]), 0)
+    if (file < 0) throw systemError("cannot open", path)
+    if (fsync(file) != 0) { const error = systemError("cannot write", path); close(file); throw error }
+    close(file)
+  }
+}

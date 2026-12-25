@@ -1628,7 +1628,8 @@ call something in it. The linker looks for it where it always does, and in the f
 Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
 `value.toString()`.
 
-`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
+`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `appendFile(path, text) throws` adds to the end of a file
+or creates it, `remove(path) throws`, `exists(path): bool`,
 `fileInfo(path): FileInfo | null` says how long a file is (`size`, in bytes) and when it was last changed (`modified`,
 nanoseconds since 1970) without opening it. Programs can set that date to any other. `changed` is when anything about the file
 was last changed, which none can set: who keeps what is in a file compares all three. `watchFiles(): FileWatcher throws` has the system say when files change.
