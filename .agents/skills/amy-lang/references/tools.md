@@ -1,7 +1,7 @@
 # The command `amy`
 
 [Commands](#commands) · [Tests](#tests) · [Every state](#every-state) · [Profiler](#profiler) · [What costs time and memory](#what-costs-time-and-memory) ·
-[Sanitizers](#sanitizers) · [Settings](#settings) · [Editors](#editors) · [Install](#install)
+[Sanitizers](#sanitizers) · [Mac apps](#mac-apps) · [Settings](#settings) · [Editors](#editors) · [Install](#install)
 
 ## Commands
 
@@ -14,6 +14,7 @@
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
 | `amy build --cpu=native file.amy` | the same, with all that this processor can do. It does not run on older ones; `--cpu=x86-64-v3` is for those since about 2013 |
 | `amy build --library file.amy` | a library for C, see [unsafe.md](unsafe.md#libraries-for-c) |
+| `amy build --app file.amy` | a Mac app, and with `--dmg` a disk image with it, see [below](#mac-apps) |
 | `amy record app.amy [args]` | runs and keeps what happens often; `--more` adds a run. Then `amy build --recorded app.amy -o out` needs up to a quarter fewer cycles, or a tenth more: measure. After any change of the program, record again |
 | `amy profile ...` | what takes time and memory, as JSON |
 | `amy bench app.amy` | which of two functions is faster, from a cycle on: `compare("a", n => ..., "b", n => ...)` of `"bench"` |
@@ -194,9 +195,55 @@ end by itself: `--timeout 10`.
 change in `unsafe`; in safe code, all it can find is recursion that is too deep. `--sanitize=thread` finds races in `unsafe`. The flag comes right after
 the command.
 
+## Mac apps
+
+```sh
+amy build --app counter.amy                            # Counter.app, next to the program or where `-o` says
+amy build --dmg counter.amy                            # Counter.dmg: the app, and a link to drop it on
+amy build --dmg --sign="Developer ID Application" --notarize=mine counter.amy     # for others, see below
+```
+
+Nothing has to be said first. `counter.app.json` next to `counter.amy` can say more. It is what always stays the same, so it belongs
+into git. All of it can be left out:
+
+```json
+{
+  "name": "Counter",
+  "id": "com.example.counter",
+  "version": "1.0.2",
+  "icon": "icon.png",
+  "menuBarOnly": true,
+  "opens": ["csv", "txt"],
+  "resources": ["sounds", "data/words.txt"],
+  "macOS": "14.0",
+  "plist": { "NSMicrophoneUsageDescription": "To record what you say" }
+}
+```
+
+| | Without it |
+| --- | --- |
+| `name` | that of the file: `hello-server.amy` is `Hello Server` |
+| `id` under which macOS keeps what someone allowed the app. Never change it later | `local.counter`; needed with `--sign` |
+| `version`, one to three numbers | `1.0` |
+| `icon`, a square PNG of 1024 pixels, or at least 512, drawn as it should look | the usual one of macOS |
+| `menuBarOnly`: not in the Dock | in the Dock |
+| `opens`: endings of files for which Finder offers the app. It sends an event, so the file is not in `args()` | none |
+| `resources`: files and folders that come along | none |
+| `macOS`, the oldest version it runs on | `14.0`, which `"ui"` needs; later if a library was made for a later one |
+| `plist`: anything else for `Info.plist`. The microphone, camera and so on need a text here that says why | |
+
+- The program finds its `resources` by the same path as after `amy run` in its folder: `readFile("data/words.txt")`. Never write there, since that
+  makes the signature invalid.
+- Libraries that `extern library` needs come along by themselves, from `LIBRARY_PATH` or where they say.
+- Without `--sign`, the app runs on this Mac. Others get a warning, and have to allow it in the settings of macOS.
+- `--sign` takes the name of a certificate from the keychain, `--notarize` the name under which `xcrun notarytool store-credentials` keeps
+  the access to Apple. It sends the app to Apple and waits. Do both only if the user asks for it.
+- It takes the place of the old app only when it is complete. An app is made for the processor of this Mac, not for both kinds.
+- To try it without a click: `Counter.app/Contents/MacOS/Counter`, with `AMY_UI_BACKGROUND=1` if it must not come to the front.
+
 ## Settings
 
-There is no project file. Environment variables: `AMY_DEBUG=1` shows `debug(...)` of `"log"`, `AMY_WORKERS=n` is the number of
+There is no project file, except that `counter.app.json` can describe a [Mac app](#mac-apps). Environment variables: `AMY_DEBUG=1` shows `debug(...)` of `"log"`, `AMY_WORKERS=n` is the number of
 threads, `AMY_CLANG` another `clang`, `LIBRARY_PATH` folders with C libraries, `NO_COLOR` turns colours off. Compiled programs
 and profiles are kept in `~/Library/Caches/amy` on a Mac and `~/.cache/amy` on Linux, or in `$XDG_CACHE_HOME/amy`.
 
