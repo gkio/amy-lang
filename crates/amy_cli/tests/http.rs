@@ -18,6 +18,7 @@ while (running) {
   if (path == "/echo") server.respond(request, request.body());
   else if (path == "/large") server.respond(request, "0123456789".repeat(3000000));
   else if (path == "/none") server.respond(request, "ignored", 204);
+  else if (path == "/status") server.respond(request, "ignored".repeat(20000), parseInt(request.query()) ?? 500);
   else if (path == "/silent") continue;
   else if (path == "/quit") { server.respond(request, "bye"); running = false; }
   else server.respond(request, `${request.method()} ${path} [${request.query()}] ${request.header("x-Test") ?? "-"}`, 201, "text/html");
@@ -42,6 +43,7 @@ function run() throws {
       if (path == "/echo") return { body: request.body().clone() };
       if (path == "/large") return { body: "0123456789".repeat(3000000) };
       if (path == "/none") return { body: "ignored", status: 204 };
+      if (path == "/status") return { body: "ignored".repeat(20000), status: parseInt(request.query()) ?? 500 };
       if (path == "/silent") throw new Error("no answer");
       if (path == "/quit") { try stop.send(true); return { body: "bye" }; }
       if (path == "/busy") { while (!exists(request.query())) {} return { body: "done" }; }
@@ -68,6 +70,7 @@ macro_rules! with_both {
 with_both! {
     answers_requests
     closes_connections_when_asked
+    leaves_out_large_bodies_where_none_belongs
     moves_large_bodies_for_slow_clients
     asks_for_a_body_that_waits
     refuses_what_others_could_understand_differently
@@ -91,7 +94,7 @@ impl Server {
         std::fs::create_dir_all(&folder).unwrap();
         let (source, binary) = (folder.join("main.amy"), folder.join("main"));
         std::fs::write(&source, program).unwrap();
-        let built = Command::new(env!("CARGO_BIN_EXE_amy")).arg("build").args(options).arg(&source).arg("-o").arg(&binary).output().unwrap();
+        let built = Command::new(env!("CARGO_BIN_EXE_amy")).envs(settings.iter().copied()).arg("build").args(options).arg(&source).arg("-o").arg(&binary).output().unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         // With room for few connections, so that a test can use them up. For more than 40, the server has to ask the system.
         let mut limited = Command::new("sh");
@@ -226,8 +229,26 @@ fn closes_connections_when_asked(server: Server) {
     assert!(server.send(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").contains("Connection: keep-alive"));
     let text = server.send(b"HEAD /abc HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(text.contains("Content-Length: 14") && text.ends_with("\r\n\r\n"), "{text}");
-    let text = server.send(b"HEAD /large HTTP/1.1\r\nHost: x\r\n\r\n");
-    assert!(text.contains("Content-Length: 30000000") && text.ends_with("\r\n\r\n"), "{} bytes", text.len());
+    server.stop();
+}
+
+/// Large bodies go another way than small ones, and the last request of several another one than those before it.
+fn leaves_out_large_bodies_where_none_belongs(server: Server) {
+    let asks = ["GET /status?204", "GET /status?304", "HEAD /status?200", "HEAD /status?204"].map(|ask| format!("{ask} HTTP/1.1\r\nHost: x\r\n\r\n"));
+    let mut stream = server.connect();
+    for sent in asks.iter().cloned().chain([asks.concat()]) {
+        stream.write_all(sent.as_bytes()).unwrap();
+        stream.write_all(b"GET /after HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut got = String::new();
+        while !got.ends_with("GET /after [] -") {
+            let mut bytes = [0; 4096];
+            let count = stream.read(&mut bytes).unwrap();
+            got.push_str(std::str::from_utf8(&bytes[..count]).unwrap());
+            assert!(count > 0 && !got.contains("ignored"), "{got}");
+        }
+        assert_eq!(got.matches("HTTP/1.1 ").count(), sent.matches("HTTP/1.1").count() + 1, "{got}");
+        assert_eq!(got.matches("Content-Length: 140000\r\n").count(), sent.matches("?200").count(), "{got}");
+    }
     server.stop();
 }
 
@@ -539,6 +560,48 @@ fn closes_connections_of_silent_clients() {
         // An error if the system threw away what was on its way.
         let _ = stream.read_to_end(&mut got);
         assert!(got.len() < 30_000_000, "{} bytes", got.len());
+    }
+    server.stop();
+}
+
+/// Head and body of a large answer go to the system together, and it may take any part of them. Here it takes one byte more each
+/// time, so that it stops once at each place in the answer before, in the head and in the beginning of the body.
+#[test]
+fn goes_on_wherever_the_system_stopped() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("http-library");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("parts.c"), r#"
+#include <errno.h>
+#include <sys/uio.h>
+#include <unistd.h>
+static size_t calls;
+int parts(void) { return 1; }
+ssize_t writev(int file, const struct iovec *all, int count) {
+    size_t left = calls++, sent = 0;
+    for (int i = 0; i < count && left > 0; i++) {
+        size_t part = left < all[i].iov_len ? left : all[i].iov_len;
+        if (write(file, all[i].iov_base, part) != (ssize_t)part) _exit(3);
+        left -= part;
+        sent += part;
+    }
+    if (sent > 0) return (ssize_t)sent;
+    errno = EAGAIN;
+    return -1;
+}
+"#).unwrap();
+    assert!(Command::new("clang").current_dir(&folder).args(["-O2", "-c", "parts.c"]).status().unwrap().success());
+    assert!(Command::new("ar").current_dir(&folder).args(["rcs", "libparts.a", "parts.o"]).status().unwrap().success());
+    // What the program asks for comes before what the system has.
+    let program = format!("extern library \"parts\"\nextern function parts(): i32\nunsafe {{ if (parts() != 1) panic(\"another library\") }}\n{AT_ONCE}");
+    let server = Server::start_with("parts", &program, &[], &[("LIBRARY_PATH", folder.to_str().unwrap())]);
+
+    let mut stream = BufReader::new(server.connect());
+    let body = "0123456789".repeat(500);
+    for cut in 0..500 {
+        write!(stream.get_mut(), "GET /{cut} HTTP/1.1\r\nHost: x\r\n\r\nPOST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n{body}").unwrap();
+        assert_eq!(read_answer(&mut stream).1, format!("GET /{cut} [] -"));
+        let (head, back) = read_answer(&mut stream);
+        assert!(head.starts_with("HTTP/1.1 200 ") && back == body, "{cut}: {head}{back}");
     }
     server.stop();
 }
