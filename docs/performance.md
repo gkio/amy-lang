@@ -186,6 +186,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **A server raises the limit of open files** when it begins to listen, as Go and Bun do: up to 10,240 on macOS, where more can be refused, and up to what the system allows on Linux. Before, it stopped at about 250 connections on a Mac with its usual limit of 256.
   Cost: programs that are started from it inherit the limit, and old ones that use `select` can only have 1,024 files.
 
+### An edit in an editor looks for lines only in what it changes ([#124](https://github.com/gkio/amy-lang/issues/124))
+
+- **Why:** the language server looked for the lines of the whole file again after each key.
+- **Decision:** whether a line starts somewhere depends only on the bytes before and after that place. So the starts before an edit stay, those behind it move, and only what was inserted is read. That is the same for all
+  edits, also for those over several lines and those that put `\r` and `\n` together, so there is no second way. A test compares it with a new text for all short texts and edits.
+- **Numbers:** the edits of `benchmarks/lsp/document`, least of 120 on an M1 Max in turns: 11.9 → 1.2 ms for the large file and 3.3 → 0.5 for the small one, with characters of other scripts 14.4 → 1.3 and 4.5 → 0.6.
+  That is only the text. Nobody sees it in one key: checking the program takes far longer. The text itself is still copied for each edit.
+
 ### The thread that draws does not write files ([#37](https://github.com/gkio/amy-lang/issues/37))
 
 - **Why:** Amy Edit writes down what is not saved every two seconds. With 10 MB, that was JSON, two files and two `fsync` between two pictures: 35, 6 and 1 of 80 letters came later than 95 ms, depending on the disk.
