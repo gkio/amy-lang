@@ -2,6 +2,7 @@
 use amy_codegen::Mode;
 use amy_common::look;
 use amy_common::target::Target;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -36,10 +37,20 @@ pub fn command_for(mode: Mode, target: Target) -> Command {
         // LLVM's table of calls has addresses in it. Each start would have to adjust them in a program that can be
         // anywhere, for which the system makes its code writable. Linkers other than GNU's refuse that.
         clang.arg("-no-pie");
+        if target != Target::HERE && Target::HERE.linux {
+            clang.args(library_folders());
+        }
     }
     // The module names no target, so clang fills in the host's; that is what the flag accepts.
     clang.arg("-Wno-override-module");
     clang
+}
+
+/// Where `LIBRARY_PATH` says that libraries are. For programs of this computer, clang looks there by itself. For others it does
+/// not, since they could be libraries of this one. If so, the linker says it.
+fn library_folders() -> Vec<OsString> {
+    let paths = std::env::var_os("LIBRARY_PATH").unwrap_or_default();
+    std::env::split_paths(&paths).filter(|folder| !folder.as_os_str().is_empty()).flat_map(|folder| ["-L".into(), folder.into()]).collect()
 }
 
 /// The same for a library at `output` that programs load when they start, or later.
@@ -87,6 +98,7 @@ pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
 pub fn link_with_zig(target: Target, object: &Path, output: &Path, libraries: &[String]) -> Result<(), String> {
     let mut zig = Command::new("zig");
     zig.args(["cc", "-no-pie", "-s", "-target", target.triple()]).arg(object).arg("-o").arg(output);
+    zig.args(library_folders());
     zig.args(libraries.iter().map(|library| format!("-l{library}")));
     let output = zig.output().map_err(|e| look::error(&format!("cannot run `zig`, which links programs for Linux on a Mac: {e}. `brew install zig` has it")))?;
     if !output.status.success() {

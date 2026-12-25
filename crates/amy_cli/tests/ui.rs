@@ -1,6 +1,11 @@
 //! Windows, and what is in them. Most of it needs no screen: see tests/ui and examples/ui.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(target_os = "macos")]
+use std::{
+    fs::File,
+    time::{Duration, Instant},
+};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -12,6 +17,32 @@ fn amy(args: &[&str]) -> (String, Option<i32>) {
     amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).env("AMY_UI_BACKGROUND", "1").current_dir(root()).args(args);
     let output = amy.output().unwrap();
     (String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr), output.status.code())
+}
+
+/// The same, but a program that takes longer is ended, and the test says what it was doing. Windows sometimes hang (#90), and
+/// without this, all that is known is that the whole run was stopped after half an hour.
+#[cfg(target_os = "macos")]
+fn amy_within(limit: Duration, args: &[&str]) -> (String, Option<i32>) {
+    let [out, err] = ["ui.out", "ui.err"].map(|name| Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+    let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+    amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).env("AMY_UI_BACKGROUND", "1").current_dir(root()).args(args);
+    let mut running = amy.stdout(File::create(&out).unwrap()).stderr(File::create(&err).unwrap()).spawn().unwrap();
+    let said = || [&out, &err].map(|file| String::from_utf8_lossy(&std::fs::read(file).unwrap()).into_owned()).concat();
+    let began = Instant::now();
+    loop {
+        if let Some(status) = running.try_wait().unwrap() {
+            return (said(), status.code());
+        }
+        if began.elapsed() > limit {
+            // `amy run` has become the program by now, so this is its number.
+            let stacks = Command::new("sample").args([&running.id().to_string(), "1"]).output().unwrap();
+            running.kill().unwrap();
+            running.wait().unwrap();
+            let stacks = String::from_utf8_lossy(&stacks.stdout);
+            panic!("still running after {limit:?}. It said:\n{}\nand was doing this:\n{}", said(), stacks.split("Binary Images").next().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
@@ -29,7 +60,7 @@ fn people_can_use_the_controls() {
 #[test]
 #[cfg(target_os = "macos")]
 fn windows_open_and_close() {
-    let (said, status) = amy(&["run", "--sanitize", "crates/amy_cli/tests/ui/windows.amy"]);
+    let (said, status) = amy_within(Duration::from_secs(60), &["run", "--sanitize", "crates/amy_cli/tests/ui/windows.amy"]);
     if said.contains("ENODEV") {
         eprintln!("skipped: there is no graphics processor");
         return;
