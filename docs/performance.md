@@ -123,7 +123,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | `[i, i]` | 12,245 | 12.3 | 12.2 |
 | two equal texts | 29,295 | 25.0 | 23.5 |
 
-### Unlucky random numbers for hashes are drawn again
+### Unlucky random numbers for hashes are drawn again ([#200](https://github.com/gkio/amy-lang/pull/200))
 
 - **Why:** a whole number is hashed with one multiplication by a random number, so from one key to the next with the same distance, the place moves by a fixed step. If that is close to 0, a
   half or a third of all places, for example, the keys crowd in a few parts of the map. With keys in a row this was so in 3 to 10 % of the runs, chosen by chance at the start. foldhash and wyhash
