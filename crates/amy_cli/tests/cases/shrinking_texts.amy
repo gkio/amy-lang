@@ -61,6 +61,17 @@ function short(text: string): i64 { let rest = text; let n = 0; rest = rest.slic
 function renew(mut text: string) { text = long("changed"); }
 function renewed(text: string): string { let rest = text; rest = rest.slice(1, rest.length); renew(mut rest); return `${rest}, not ${text}`; }
 function failing(text: string): string throws { let rest = text; while (true) { if (rest == "") throw new Error("nothing left"); rest = rest.slice(1, rest.length); } }
+// Nobody can tell how long a text behind a pointer stays, so this is a copy.
+function raw(): string {
+  const bytes = "a text behind a pointer".bytes();
+  unsafe {
+    const at = __address(bytes[0]);
+    let first = __text(at, bytes.length);
+    if (first.length > 90) first = first.slice(1, first.length);
+    at[0] = 33;
+    return `${first}!`;
+  }
+}
 
 let page: Page = { text: long("a page"), at: 0 };
 print(page.words());
@@ -75,6 +86,7 @@ print(without(`////${long("path")}`, "/"));
 print(shared("some words"));
 print(`${moved()} ${counted(long("ooo"))} ${used()} ${short(long("short"))}`);
 print(renewed(long("lent")));
+print(raw());
 try { print(failing(long("failing"))); } catch (error) { print(error.message); }
 //= [a, page, and, long, enough, to, need, memory, of, its, own]
 //= 38 472 165 cleared, and the old text is gone
@@ -87,4 +99,5 @@ try { print(failing(long("failing"))); } catch (error) { print(error.message); }
 //= [words, words, wor]
 //= 41 9 765 339
 //= changed and long enough to need memory of its own, not lent and long enough to need memory of its own
+//= a text behind a pointer!
 //= nothing left

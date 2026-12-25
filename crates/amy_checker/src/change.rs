@@ -137,6 +137,20 @@ impl<'c, 'a> Look<'c, 'a> {
         }
     }
 
+    /// Somebody gets a place for changing, or its address.
+    fn give(&mut self, place: &E, by: Option<(usize, Way)>) {
+        if let Some(path) = Path::of(place, self.c)
+            && let T::Ref(_) = self.c.types.kind(self.code.locals[path.root].ty)
+        {
+            // Only an address can be of what is borrowed for reading. After `const names = this.names`, that may be a part of
+            // anything the function got.
+            let changing = (0..self.code.locals.len()).filter(|l| matches!(self.c.types.kind(self.code.locals[*l].ty), T::Mut(_)));
+            self.changes.extend(changing.map(|root| Change { path: Path { root, steps: Vec::new() }, by: None }));
+        }
+        self.change(place, by);
+        self.base(place);
+    }
+
     fn value(&mut self, e: &E) {
         match &e.k {
             _ if e.is_place() => {
@@ -152,10 +166,11 @@ impl<'c, 'a> Look<'c, 'a> {
                 self.base(place);
                 self.value(value);
             }
-            K::Drop(place) | K::Free(place) | K::Borrow(place, true) => {
+            K::Drop(place) | K::Free(place) => {
                 self.change(place, None);
                 self.base(place);
             }
+            K::Borrow(place, true) => self.give(place, None),
             K::Borrow(place, false) | K::IsNull(place) | K::IsMember(place, _) => self.base(place),
             K::Call(callee, args) => {
                 for (i, arg) in args.iter().enumerate() {
@@ -174,10 +189,7 @@ impl<'c, 'a> Look<'c, 'a> {
 
     fn passed(&mut self, e: &E, by: Option<(usize, Way)>) {
         match &e.k {
-            K::Borrow(place, true) => {
-                self.change(place, by);
-                self.base(place);
-            }
+            K::Borrow(place, true) => self.give(place, by),
             _ => self.value(e),
         }
     }

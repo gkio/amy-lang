@@ -12,6 +12,7 @@ struct Page { title: string, text: string, hint: string | null, note: Note, name
   mut skip() { this.at += 1; }
   mut reset(): i64 { this.text = long("reset"); return this.at; }
   mut renamed() { this.note.rename(); }
+  mut aliased() { const names = this.names; unsafe { __address(names[1])[0] = long("aliased"); } }
   mut inside() { [1].forEach(x => { this.title = long("inside"); }); }
   mut even(n: i64) { if (n > 0) this.odd(n - 1); }
   mut odd(n: i64) { if (n > 0) this.even(n - 1); else this.text = long("deep"); }
@@ -44,6 +45,7 @@ function run(start: string) {
   print(p.with(p.text));
   print(p.without(p.text));
   print(both(p.text, p.reset()));
+  { const name = p.names[1]; p.aliased(); const other = long("instead!"); print(`${name}; ${other}`); }
 }
 
 // A task that uses a text can need the copy that a function does not.
@@ -78,6 +80,7 @@ print(inTask(mut last));
 //= same, and long enough to need memory of its own 3
 //= same, and long enough to need memory of its own 3
 //= gone, and long enough to need memory of its own 3
+//= replaced, and long enough to need memory of its own; instead!, and long enough to need memory of its own
 //= long, and long enough to need memory of its own
 //= long, and long enough to need memory of its own
 //= deep, and long enough to need memory of its own
@@ -96,4 +99,5 @@ print(inTask(mut last));
 //= same, and long enough to need memory of its own 3
 //= same, and long enough to need memory of its own 3
 //= gone, and long enough to need memory of its own 3
+//= replaced, and long enough to need memory of its own; instead!, and long enough to need memory of its own
 //= 4

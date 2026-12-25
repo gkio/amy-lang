@@ -172,6 +172,26 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** `-Oz` for all of it, which is no smaller than this but makes loops of the program slow; `String(x)` of the browser for fractions, since every engine would need a check that it writes them as Amy does.
 - **Numbers:** 220 to 170 KB. Scrolling through 10,000 tasks takes 2.3 to 2.6 ms of work for each picture before and after, in turns, at 60 pictures a second.
 
+### A name for a text in a struct is no copy while methods leave the text alone ([#95](https://github.com/gkio/amy-lang/pull/95))
+
+- **Why:** after `const text = this.text`, a call of `this.skip()` borrows all of `this` for changing. That counted as a change of `text` too, so it was copied, in a lexer once for each token.
+- **Decision:** the ownership pass notes such a text as spared and goes on. When all functions are checked, `change.rs` looks in the code of the called ones, and of those that they pass it on to, for something that changes it.
+  Only then is it copied, in the next round of checking. What cannot be looked into (C, functions that are kept, interfaces, methods of arrays) counts as a change.
+- **Only for texts.** An array in the same place is an error either way, so what a function does inside never decides whether its callers compile.
+- **Found in review:** a `mut` method that changes a text through `__address` of a `const` that borrows it. Now such an address counts as a change of everything that the function got as `mut`. A function that writes through the
+  address of what it only got for reading breaks a rule of unsafe code (SPEC).
+- **Numbers:** a lexer over 1 MB, bytes copied: 199.9 GB → 1.05 MB, 190,655 → 4 allocations, the same as without the name.
+
+### A `let` text that only gets shorter borrows ([#101](https://github.com/gkio/amy-lang/pull/101))
+
+- **Why:** a `let` owned its text, so `rest = rest.slice(end, rest.length)` copied all that was left in each round.
+- **Decision:** if a `let` text only ever becomes a part of itself or a literal, it borrows as a `const` does. What it borrows at first has all that it will ever be, so the rules for a `const` are enough. A new text, as in `let rest = read()`, stays
+  whole in a hidden variable until `rest` ends, but only if it gets shorter in a loop and nobody gets it to keep.
+- **Not taken:** fields (`this.rest = this.rest.slice(...)`), and a `rest` that is also extended, passed as `mut` or used in an arrow function. They copy as before. So does what is seen through a raw pointer (`__text`), since
+  nobody can tell how long that lasts.
+- **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
+- **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
@@ -209,8 +229,6 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 
 | | What | Gain | What to know |
 | --- | --- | --- | --- |
-| [#95](https://github.com/gkio/amy-lang/pull/95) | `const text = this.text` stays a borrow if the methods called next do not change `text` | a lexer over 1 MB copied 200 GB, then 1 MB | A mistake would be a use of freed memory, so a second review is under way |
-| [#101](https://github.com/gkio/amy-lang/pull/101) | a `let` text that only gets shorter borrows | `rest = rest.slice(...)` over 1 MB: 100 GB → 1 MB copied | The same review. Fields (`this.rest = ...`) still copy |
 | [#92](https://github.com/gkio/amy-lang/pull/92) | `amy run` starts an unchanged program without parsing it | AmyBuild 345 → 13 M cycles | Compares contents, never times. Whoever adds a way to find files has to add it there |
 | [#94](https://github.com/gkio/amy-lang/pull/94) | idle connections let go of buffers over 64 KiB, large answers are sent without a copy | 1,000 clients with 1 MB each: 968 → 12 MiB | Many answers at once took up to 23 % more cycles when last measured. 16 KiB as the limit cost 9 % |
 | [#86](https://github.com/gkio/amy-lang/pull/86) | threads sleep while another one writes the output | 8 threads, 4 s without a reader: 23 → 0.3 s of processor time | One line next to threads that print all the time can take 5 times as long. Must keep working before macOS 14.4 |

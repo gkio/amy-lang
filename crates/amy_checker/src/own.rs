@@ -1208,6 +1208,18 @@ impl Pass<'_, '_> {
         e.is_place() && (!self.is_part(e) || Path::of(e, self.c).is_some_and(borrowed))
     }
 
+    /// Whether something in `e` is seen through a raw pointer, or comes from a function that only got such. Nobody can tell how
+    /// long it lasts.
+    fn is_raw(&self, e: &E) -> bool {
+        let mut raw = match &e.k {
+            K::View(items, _) => !matches!(items.k, K::Borrow(..)),
+            K::Call(_, args) => self.is_borrow(e.ty) && !args.iter().any(|arg| self.is_borrow(arg.ty)),
+            _ => false,
+        };
+        e.each(&mut |child| raw |= self.is_raw(child));
+        raw
+    }
+
     /// Lets a text that borrows be a part of what it was.
     fn shrink(&mut self, l: L, place: &mut E, value: &mut E) -> Res<()> {
         self.steps(place)?;
@@ -1297,7 +1309,7 @@ impl Pass<'_, '_> {
                 outer = self.owned.len();
                 (save, **init) = (Some(whole), name);
             }
-            let borrows = binding == Binding::Const || shrinks.is_some_and(|shrinks| !shrinks.given || self.is_lent(init));
+            let borrows = binding == Binding::Const || shrinks.is_some_and(|shrinks| (!shrinks.given || self.is_lent(init)) && !self.is_raw(init));
             if borrows && self.names_places(init) && self.needs_drop(ty) && !copied {
                 let span = init.span;
                 let place = std::mem::replace(&mut **init, node(K::Void, VOID, span));
