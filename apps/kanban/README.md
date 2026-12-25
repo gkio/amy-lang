@@ -22,7 +22,7 @@ It is one program of 290 KB that needs 3 MB of memory, and the board is one JSON
 | `curl $BOARD/delete -d id=3` | deletes it, and answers with what it was |
 
 The same works as a plain address, `$BOARD/move?id=3&column=doing`, for agents that can only open links. The columns are `todo`,
-`doing`, `review` and `done`.
+`doing`, `review`, `github` for what goes on in an issue, and `done`.
 
 ## Run
 
