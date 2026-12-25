@@ -216,11 +216,14 @@ export struct Reader {
     return number as i64 | 1
   }
 
+  /// Looks again which connection is used, at the next call of `traffic`.
+  mut reconnect() { this._connected = 0 }
+
   /// What came and went since the last call.
   mut traffic(): Traffic {
     const now = moment()
-    // Which connection it is changes seldom, and asking takes longer than everything else here.
-    if (this._connected == 0 || now - this._connected > 5000000000) { this._connect(); this._connected = now }
+    // Asking which connection it is takes longer than everything else here. The system says when it is another one, see `reconnect`.
+    if (this._connected == 0 || now - this._connected > 60000000000) { this._connect(); this._connected = now }
     const seconds = (now - this._asked) as f64 / 1000000000.0
     this._asked = now
     if (this._interface == "") return {}

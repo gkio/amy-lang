@@ -1,26 +1,47 @@
-//! Lets a thread sleep for a time, unless somebody wakes it before. A pipe, which any thread can write into.
+//! Lets a thread sleep for a time, unless somebody wakes it before: another thread through a pipe, or the system when something changed.
 extern struct Waiting { file: i32, wanted: i16, happened: i16 }
 extern function pipe(ends: Ptr<i32>): i32
 extern function poll(files: Ptr<Waiting>, count: u32, milliseconds: i32): i32
 extern function read(file: i32, into: Ptr<u8>, size: i64): i64
 extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function notify_register_file_descriptor(name: Ptr<u8>, file: Ptr<i32>, flags: i32, token: Ptr<i32>): u32
+
+/// What macOS says by itself: the battery or its plug, another connection, and disks that come and go. It says nothing about numbers that
+/// change all the time, such as the load, the memory in use, traffic and the room on a disk. Those have to be asked for.
+export const CHANGES = ["com.apple.system.powersources", "com.apple.system.config.network_change", "com.apple.system.kernel.mount", "com.apple.system.kernel.unmount"]
 
 export struct Bell {
   _hears: i32
   _rings: i32
+  /// All changes arrive here. -1 without any.
+  _changes: i32 = -1
 
-  static new(): Bell {
+  static new(changes: string[]): Bell {
     let ends: i32[] = [0, 0]
     unsafe { if (pipe(__address(ends[0])) != 0) panic("too many files are open") }
-    return { _hears: ends[0], _rings: ends[1] }
+    let bell: Bell = { _hears: ends[0], _rings: ends[1] }
+    for (const each of changes) {
+      const name = `${each}\0`
+      const letters = name.bytes()
+      let token: i32 = 0
+      // 1 is NOTIFY_REUSE: the same file as for those before.
+      unsafe { notify_register_file_descriptor(__address(letters[0]), __address(bell._changes), bell._changes < 0 ? 0 : 1, __address(token)) }
+    }
+    return bell
   }
 
   ring() { let one: u8 = 1; unsafe { write(this._rings, __address(one), 1) } }
 
-  wait(milliseconds: i64) {
-    // 1 is POLLIN.
-    let waiting: Waiting = { file: this._hears, wanted: 1, happened: 0 }
-    let one: u8 = 0
-    unsafe { if (poll(__address(waiting), 1, milliseconds as i32) > 0) read(this._hears, __address(one), 1) }
+  /// Returns whether the system said that something changed.
+  wait(milliseconds: i64): bool {
+    // 1 is POLLIN. `poll` leaves out a file below 0.
+    let waiting: Waiting[] = [{ file: this._hears, wanted: 1, happened: 0 }, { file: this._changes, wanted: 1, happened: 0 }]
+    // Four bytes for each change. Several at once are read together, and are one.
+    let some: u64[] = [0, 0, 0, 0, 0, 0, 0, 0]
+    unsafe {
+      if (poll(__address(waiting[0]), 2, milliseconds as i32) <= 0) return false
+      for (const each of waiting) if (each.happened != 0) read(each.file, __address(some[0]) as Ptr<u8>, 64)
+    }
+    return waiting[1].happened != 0
   }
 }
