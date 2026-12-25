@@ -74,7 +74,8 @@ over it to make it wider or narrower. There can be up to 32, with seven shapes. 
 
 ## Is it safe?
 
-- **Nothing is taken before you change something.** Until then, it only shows the volume and lists which apps play.
+- **Nothing is taken before you change something.** Until then, it only shows the volume and lists which apps play. Once you allowed it, the
+  lamps also move while it is off: the open window then listens along, and changes nothing that you hear.
 - **The sound stays on your Mac.** It goes from the app to your speakers. Nothing is saved, and the program has no code that uses the network.
 - **Your Mac cannot stay silent.** macOS silences an app only while the equalizer really reads it. If that quits or crashes, the sound is
   back as before.

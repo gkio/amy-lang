@@ -81,11 +81,13 @@ export function rail(pen: Pen, made: Materials, label: string, mut value: f64, f
 export function meter(pen: Pen, level: f64) {
   pen.box(0, 0, 26, 26, { color: DEEP, border: 0x000000, thick: 0.5, radius: 5 })
   pen.box(3, 26, 20, 0.5, { color: fade(0xffffff, 0.09) })
-  const lit = round(level * 4.4)
   for (let i = 0; i < 4; i++) {
-    const [y, on] = [19.0 - 5.0 * i as f64, lit > i as f64]
-    if (on) pen.box(4, y - 1.5, 18, 5, { color: fade(LAMP, 0.22), radius: 2.5 })
-    pen.box(6, y, 14, 2, { color: on ? LAMP : DARK_LAMP, radius: 1 })
+    // The highest one is only as bright as is left for it, so that small changes can be seen too.
+    const [y, light] = [19.0 - 5.0 * i as f64, min(level * 4.0 - i as f64, 1.0)]
+    pen.box(6, y, 14, 2, { color: DARK_LAMP, radius: 1 })
+    if (light <= 0.0) continue
+    pen.box(4, y - 1.5, 18, 5, { color: fade(LAMP, 0.22 * light), radius: 2.5 })
+    pen.box(6, y, 14, 2, { color: fade(LAMP, light), radius: 1 })
   }
 }
 

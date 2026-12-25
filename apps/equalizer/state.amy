@@ -34,6 +34,8 @@ export struct Settings {
   mixing: bool = true
   faders: Fader[]
   equalizing: bool = true
+  /// Whether sound came from the system before, so that the permission is there.
+  heard: bool = false
   mode: Mode = Mode.Advanced
   /// One for each mode.
   setups: Setup[]
@@ -217,7 +219,7 @@ struct SavedPreset { mode: i64, setup: SavedSetup }
 struct SavedFader { id: string, name: string, volume: f64 | null, equalizing: bool | null, gains: f64[] | null, trim: f64 | null, preset: string | null, output: string | null }
 // `louder` was `boost` once, which was only yes or no.
 struct Saved {
-  volume: f64 | null, louder: f64 | null, balance: f64 | null, mixing: bool | null, faders: SavedFader[] | null, equalizing: bool | null, mode: i64 | null
+  volume: f64 | null, louder: f64 | null, balance: f64 | null, mixing: bool | null, faders: SavedFader[] | null, equalizing: bool | null, mode: i64 | null, heard: bool | null
   setups: SavedSetup[] | null, own: SavedPreset[] | null
 }
 const SHAPE_OF = [Shape.Peak, Shape.LowShelf, Shape.HighShelf, Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch]
@@ -232,7 +234,7 @@ function get(saved: SavedSetup): Setup {
 
 export function write(settings: Settings): string {
   return JSON.stringify({
-    volume: settings.volume, louder: settings.boost, balance: settings.balance, mixing: settings.mixing, faders: kept(settings.faders), equalizing: settings.equalizing, mode: settings.mode as i64,
+    volume: settings.volume, louder: settings.boost, balance: settings.balance, mixing: settings.mixing, faders: kept(settings.faders), equalizing: settings.equalizing, mode: settings.mode as i64, heard: settings.heard,
     setups: settings.setups.map(each => put(each)), own: settings.own.map(each => { return { mode: each.mode, setup: put(each.setup) } as SavedPreset }),
   } as Saved)
 }
@@ -246,6 +248,7 @@ export function read(text: string): Settings throws {
   settings.balance = max(-1.0, min(saved.balance ?? 0.0, 1.0))
   settings.mixing = saved.mixing ?? true
   settings.equalizing = saved.equalizing ?? true
+  settings.heard = saved.heard ?? false
   settings.mode = MODES[max(0.0, min((saved.mode ?? 1) as f64, 2.0)) as i64]
   const [faders, setups, own] = [saved.faders, saved.setups, saved.own]
   if (faders != null) settings.faders = restored(faders)

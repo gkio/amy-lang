@@ -57,7 +57,7 @@ try window("Settings") {
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, { from: 0, to: 1, step: 0 })` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
 | `input(mut text, hint = "", { lines: 1 }): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
-| `list(count, height, index => { }, look, moving)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass a `Moving`, `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0 |
+| `list(count, height, index => { }, look, moving, name)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass a `Moving`, `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0. With `name`, such as `index => files[index].name`, letters find rows |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
@@ -193,7 +193,9 @@ function track(clip: Clip) {
   chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.
   `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`apps/edit`](../../../../apps/edit) is an editor made so.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
-- `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
+- `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`, or `cursor` in a sheet. With `Auto`, it
+  is a hand over whatever can be pressed or pulled, also over a `part`, `slider` or `dial` of a canvas, a line over an input, and an arrow
+  over the rest and what is disabled. So only say it for something else.
 
 ## What controls do by themselves
 
@@ -204,7 +206,7 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | `button` | Space when it is let go, Enter at once. Leaving it before letting go is no press |
 | `checkbox` | Space. Enter is left to `shortcut("enter")`, as in a form |
 | `radio` | those that change the same variable are one group. Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
-| `option` | the same for those in one block, but it stops at the ends. Options below each other know Up and Down, those beside each other Left and Right; the other two keys are left to `shortcut`. Home and End go to the ends, also in a `list` of a million. With `waits: true`, arrows only go to it, and Space, Enter or a press chooses: for rows that open something |
+| `option` | the same for those in one block, but it stops at the ends. Options below each other know Up and Down, those beside each other Left and Right; the other two keys are left to `shortcut`. Home and End go to the ends, also in a `list` of a million. Letters go to the next one that begins with them, whatever is large or small: within half a second they are one word, and the same letter again goes on. Rows of a `list` need its `name` for that; a `popup` does it with its buttons. With `waits: true`, arrows only go to it, and Space, Enter or a press chooses: for rows that open something |
 | `input` | all keys that text has elsewhere on the computer, as macOS says them (also Control with A, E, K, Y), the menu "Edit" and the one of the right button. Two clicks choose a word, three a line, and pulling goes on so. With several lines, up and down go by the lines that can be seen, it scrolls if a style gives it a `height` and grows if not, and Enter with `main` is left to `shortcut("main+enter")`. With one line, up and down go to its ends unless a `shortcut` took them |
 | `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob or line that is taken beside its middle does not jump; Escape puts it back. An arrow moves the line of a `splitter` to where it points. The last value of a slider is the highest one on its `step` |
 | what scrolls | a press beside the thumb of the bar goes one page there, with Option right to that place, and Escape while pulling puts it back. One movement of the wheel stays with the block where it began. Up, Down, the page keys, Home, End, and Space while nothing has the keyboard, scroll too if no control and no `shortcut` wants them: what is around the keyboard, or else under the pointer, or else the largest part |
@@ -371,7 +373,7 @@ test("counts", t => {
 
 `print(screen)` shows everything in it with its place. `click(label, which = 0)`, `type(key, shift, main, word, text)` where `main` is
 the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
-`resize(width, height)`, `fits(most)` for a window with `fits`, then `height()`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`, `boxes()`. Letters have
+`resize(width, height)`, `fits(most)` for a window with `fits`, then `height()`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `pointer()`, `copied()`, `passes()`, `boxes()`. Letters have
 the same width everywhere. For letters as in a window, and for many photos one after another, call `real()`
 first. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their

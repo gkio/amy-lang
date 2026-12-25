@@ -250,7 +250,7 @@ export function uses(settings: Settings, packages: Packages, names: string[], sh
       if (isCask ? shape.formulae : shape.casks) continue
       for (const name of packages.mentioning(isCask, text)) {
         const one: Target = { name, isCask }
-        if (shape.installed != isHere(settings, one) && (shape.installed || shape.missing)) continue
+        if ((shape.installed || shape.missing) && shape.installed != isHere(settings, one)) continue
         if (try reaches(settings, packages, one, wanted, walk, recursive)) found.push(try fullName(packages, one))
       }
     }

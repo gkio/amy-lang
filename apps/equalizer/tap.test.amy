@@ -1,6 +1,6 @@
 //! The parts around the tap that can be checked without one. No test starts it: that would ask for a permission, and change what is heard.
 import { test } from "test"
-import { freeEngine, newEngine } from "./engine"
+import { freeEngine, loudest, newEngine } from "./engine"
 import { Buffer, Buffers, Live, describe, play } from "./tap"
 import { countOf, numberFor, pool, send } from "./objects"
 
@@ -37,14 +37,21 @@ test("the callback finds the taps behind the device's own inputs, whatever the b
     run()
     t.is(more[511] as f64, 0.0)
     t.within({ allocations: 0, copies: 0 }, run)
+    // Whoever only listens sees how loud it is, and the device gets nothing.
+    in3[0].b.size = 2048
+    all[0].listens = true
+    loudest(engine)
+    run()
+    t.ok(more[511] as f64 == 0.0 && loudest(engine) > 0.3)
   }
   freeEngine(engine)
 })
 
-test("a tap is private, and mutes a program only while somebody listens, so that nothing stays silent after a crash", t => {
+test("a tap is private, and mutes a program only while somebody reads it, or never, so that nothing stays silent after a crash", t => {
   pool(() => {
-    const about = describe([numberFor(1)], true)
+    const about = describe([numberFor(1)], true, true)
     if (about == null) return
+    t.is(countOf(describe([numberFor(1)], true, false), "isMuted\0"), 0)
     t.is([countOf(about, "isPrivate\0") & 1, countOf(about, "isMuted\0"), countOf(about, "isExclusive\0") & 1, countOf(send(about, "processes\0"), "count\0")], [1, 2, 1, 1])
   })
 })

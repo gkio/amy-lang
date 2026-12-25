@@ -692,6 +692,15 @@ export function removeAll(path: string) throws {
 
 export function userId(): i64 { unsafe { return getuid() as i64 } }
 
+/// What comes next from standard input, or "" at its end.
+export function readMore(): string {
+  let part: u8[65536]
+  let size = 0
+  unsafe { size = read(0, __address(part[0]), 65536) }
+  if (size <= 0) return ""
+  unsafe { return __text(__address(part[0]), size).clone() }
+}
+
 /// Runs a program to its end, and gets what it writes to standard output.
 export function ask(words: string[], mut said: string, errors: string = "/dev/null"): i64 throws {
   let ends: i32[2]

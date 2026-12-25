@@ -18,7 +18,7 @@ import { find } from "./tapping"
 import { small } from "./spelling"
 import { encoded } from "./about"
 import { curl } from "./mirrors"
-import { gitHubToken } from "./web"
+import { Page, gitHubToken, pagesAt } from "./web"
 import { Packages, replaceFile } from "./packages"
 import { Fix, LEVELS, commitsOf, fixesOf, hasFix, isAffected, isCommit, levelOf, lists, namesOf } from "./advisory"
 import { environment, makeFolders, nameOf, newFolder, removeAll, run, start, wait } from "./unix"
@@ -361,36 +361,6 @@ function askAll(origins: Origin[], work: string): Hole[][] throws {
 }
 
 function isPlainByte(c: u8): bool { return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" || c == "." || c == "-" || c == "/" }
-
-struct Page { url: string, status: i64, text: string }
-
-/// Asks for all of them at the same time, with one program, so that they share connections.
-function pagesAt(urls: string[], folder: string, more: string[] = []): Page[] throws {
-  const pages: Page[] = []
-  if (urls.length == 0) return pages
-  const words = curl()
-  // The addresses are in a file, as there can be more than fit behind a command.
-  const isGitHub = urls[0].startsWith("https://api.github.com/")
-  for (const word of ["--parallel", "--parallel-max", isGitHub ? "10" : "50", "--silent", "--location", "--compressed", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "15", "--max-time", "60"]) words.push(word)
-  if (isGitHub) for (const word of try gitHubToken()) words.push(word)
-  for (const word of more) words.push(word.clone())
-  let list = ""
-  for (let i = 0; i < urls.length; i++) list += `url = "${urls[i]}"\noutput = "${folder}-${i}"\n`
-  try writeFile(`${folder}-list`, list)
-  for (const word of ["--write-out", "%{http_code} %{filename_effective}\\n", "--config", `${folder}-list`]) words.push(word)
-  // It fails if one of them did, and each says so itself.
-  try run(words, `${folder}-codes`, "/dev/null")
-  const codes = new Map<string, i64>()
-  for (const line of (try readFile(`${folder}-codes`)).split("\n")) {
-    const end = line.indexOf(" ")
-    if (end != null) codes.set(line.slice(end + 1, line.length).clone(), parseInt(line.slice(0, end)) ?? 0)
-  }
-  for (let i = 0; i < urls.length; i++) {
-    const status = codes.get(`${folder}-${i}`) ?? 0
-    pages.push({ url: urls[i].clone(), status, text: status == 200 ? try readFile(`${folder}-${i}`) : "" })
-  }
-  return pages
-}
 
 // ---- What a release already has ----
 

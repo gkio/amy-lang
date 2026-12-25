@@ -10,7 +10,7 @@
 //!
 //! Sound is worked on in blocks of 64 frames, whatever the device asks for, so settings always change equally smoothly.
 //! That and looking ahead for the limiter make it 128 frames late: 2.7 ms.
-import { abs, exp, max, min } from "math"
+import { abs, exp, max, min, sqrt } from "math"
 import { Biquad } from "./filters"
 
 extern function amy_load(number: Ptr<i64>): i64
@@ -77,8 +77,11 @@ export struct Engine {
   /// The same for one program after its own filters: the source with the number `watched`, or none.
   single: Ptr<f32>
   watched: i64
-  /// How loud each program was in the last block, and all of it before the limiter: at 1 there is no more room.
-  peaks: Ptr<f64>
+  /// The energy of each program, and behind them that of all together before the limiter: the sum of this block so far, and the mean of about
+  /// the last 12 ms. A loud record is always at its peak, but its energy still moves with the beat.
+  sums: Ptr<f64>
+  means: Ptr<f64>
+  /// The highest peak of all together before the limiter: at 1 there is no more room.
   peak: f64
   /// How many frames were written there, and how many blocks were not silent. Everybody can read these with `written` and `heard`.
   frames: i64
@@ -103,7 +106,7 @@ export function newEngine(rate: f64): Ptr<Engine> {
       rate, slots: f64s(NUMBERS * SLOTS), sent: 0, taken: 0, wanted: f64s(NUMBERS), now: f64s(NUMBERS), steps: f64s(NUMBERS), moving: false,
       memory: room<Memory>(BANDS), sources: room<Source>(SOURCES), special: room<bool>(SOURCES), owns: room<Memory>(SOURCES * OWN),
       ownLeft: f64s(SOURCES * BLOCK), ownRight: f64s(SOURCES * BLOCK), fill: 0, left: f64s(BLOCK), right: f64s(BLOCK), waitLeft: f64s(BLOCK), waitRight: f64s(BLOCK),
-      playLeft: f64s(BLOCK), playRight: f64s(BLOCK), allowed: 1.0, share: 1.0, before: f32s(RING), after: f32s(RING), single: f32s(RING), watched: -1, peaks: f64s(SOURCES), peak: 0, frames: 0, loud: 0, quiet: 1000,
+      playLeft: f64s(BLOCK), playRight: f64s(BLOCK), allowed: 1.0, share: 1.0, before: f32s(RING), after: f32s(RING), single: f32s(RING), watched: -1, sums: f64s(SOURCES + 1), means: f64s(SOURCES + 1), peak: 0, frames: 0, loud: 0, quiet: 1000,
     })
     const silent: f64[] = []
     set(engine, [], 1, 1, silent)
@@ -119,7 +122,7 @@ export function newEngine(rate: f64): Ptr<Engine> {
 export function freeEngine(engine: Ptr<Engine>) {
   unsafe {
     const own = engine[0]
-    for (const each of [own.slots, own.wanted, own.now, own.steps, own.left, own.right, own.waitLeft, own.waitRight, own.playLeft, own.playRight, own.ownLeft, own.ownRight, own.peaks]) free(each as Ptr<u8>)
+    for (const each of [own.slots, own.wanted, own.now, own.steps, own.left, own.right, own.waitLeft, own.waitRight, own.playLeft, own.playRight, own.ownLeft, own.ownRight, own.sums, own.means]) free(each as Ptr<u8>)
     free(own.memory as Ptr<u8>)
     free(own.sources as Ptr<u8>)
     free(own.before as Ptr<u8>)
@@ -164,13 +167,15 @@ export function watch(engine: Ptr<Engine>, source: i64) { unsafe { amy_store(__a
 export function written(engine: Ptr<Engine>): i64 { unsafe { return amy_load(__address(engine[0].frames)) } }
 export function heard(engine: Ptr<Engine>): i64 { unsafe { return amy_load(__address(engine[0].loud)) } }
 
-/// How loud a source was since somebody last asked, from 0 to 1 or a little more, and all sources together with -1.
-export function loudest(engine: Ptr<Engine>, source: i64): f64 {
+/// How loud a source is just now, or all sources together with -1: a tone as loud as possible has 1.
+export function energy(engine: Ptr<Engine>, source: i64): f64 { unsafe { return sqrt(engine[0].means[source < 0 ? SOURCES : source] * 2.0) } }
+
+/// The highest peak of all sources together since somebody last asked. Above 1, the limiter had to hold it back.
+export function loudest(engine: Ptr<Engine>): f64 {
   unsafe {
-    const at = source < 0 ? __address(engine[0].peak) : __address(engine[0].peaks[source])
-    const loud = at[0]
+    const loud = engine[0].peak
     // If the audio thread writes just now, one block is not seen. The next one is.
-    at[0] = 0.0
+    engine[0].peak = 0.0
     return loud
   }
 }
@@ -212,9 +217,9 @@ function add(engine: Ptr<Engine>, number: i64, from: i64, size: i64) {
     }
     if (special) return
     // Every fourth number is enough to see how loud it is.
-    let peak = own.peaks[number]
-    for (let i = 0; i < size; i += 4) peak = larger(peak, abs(source.left[(from + i) * source.step] as f64) * gain)
-    own.peaks[number] = peak
+    let sum = 0.0
+    for (let i = 0; i < size; i += 4) { const one = source.left[(from + i) * source.step] as f64 * gain; sum += one * one }
+    own.sums[number] += sum * 4.0
   }
 }
 
@@ -252,15 +257,15 @@ function alone(engine: Ptr<Engine>, number: i64) {
     const [left, right, memory] = [__address(own.ownLeft[number * BLOCK]), __address(own.ownRight[number * BLOCK]), __address(own.owns[number * OWN])]
     for (let i = 0; i < OWN; i++) filter(own, OWNS + (number * OWN + i) * 5, __address(memory[i]), left, right)
     if (amy_load(__address(own.watched)) == number) copy(left, right, own.single, own.frames)
-    let peak = 0.0
+    let sum = 0.0
     for (let i = 0; i < BLOCK; i++) {
-      peak = larger(peak, abs(left[i]))
+      sum += left[i] * left[i]
       own.left[i] += left[i]
       own.right[i] += right[i]
       left[i] = 0.0
       right[i] = 0.0
     }
-    own.peaks[number] = larger(own.peaks[number], peak)
+    own.sums[number] = sum
   }
 }
 
@@ -320,9 +325,12 @@ function filter(own: Engine, at: i64, memory: Ptr<Memory>, left: Ptr<f64>, right
 function limit(engine: Ptr<Engine>) {
   unsafe {
     mut own = engine[0]
-    let peak = 0.0
-    for (let i = 0; i < BLOCK; i++) peak = larger(peak, larger(abs(own.left[i]), abs(own.right[i])))
+    let [peak, sum] = [0.0, 0.0]
+    for (let i = 0; i < BLOCK; i++) { peak = larger(peak, larger(abs(own.left[i]), abs(own.right[i]))); sum += own.left[i] * own.left[i] }
     own.peak = larger(own.peak, peak)
+    own.sums[SOURCES] = sum
+    const part = BLOCK as f64 / (own.rate * 0.012)
+    for (let i = 0; i <= SOURCES; i++) { own.means[i] += (own.sums[i] / BLOCK as f64 - own.means[i]) * part; own.sums[i] = 0.0 }
     const allowed = peak > 1.0 ? 1.0 / peak : 1.0
     const from = own.share
     // Back up within about a tenth of a second.

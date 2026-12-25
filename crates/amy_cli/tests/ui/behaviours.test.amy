@@ -1,9 +1,10 @@
 //! Who gets a press, and who keeps the keyboard, as in ui-sdk and on macOS.
 import { test } from "test"
-import { Key, Screen, block, button, css, fold, input, key, option, popup, radio, row, scroll, shortcut, slider, space, splitter, text } from "ui"
+import { Key, Screen, block, button, css, fold, input, key, option, popup, radio, row, scroll, list, shortcut, slider, space, splitter, text } from "ui"
 
 /// One page for each question. `Screen.show` gets a function that changes this, so all of it is one struct.
-enum Page { Row, Covered, Words, Off, Busy, List, Part, Long, Menu }
+function titleOf(i: i64): string { return i % 100 == 77 ? `Zoo ${i}` : i % 100 == 78 ? `zebra ${i}` : `Row ${i}` }
+enum Page { Row, Covered, Words, Off, Busy, List, Part, Long, Menu, Rows }
 struct Shown {
   page: Page, pressed: i64 = 0, off: bool = false, open: bool = true, name: string = "", rows: string[] = [], chosen: string = "b", inner: bool = false
 
@@ -37,6 +38,7 @@ struct Shown {
         }
         space()
         if (button("Delete") || shortcut("d")) this.pressed += 1
+      case Page.Rows: list(500, 20, i => { if (option(titleOf(i), this.chosen == titleOf(i), () => { })) this.chosen = titleOf(i) }, { height: 200 }, null, i => titleOf(i))
       case Page.Long:
         input(mut this.name, "Name")
         scroll({ height: 200 }) { for (let i = 0; i < 40; i++) button(`Row ${i}`, { height: 20 }) }
@@ -290,4 +292,20 @@ test("a press beside a popup closes it and does nothing else, also on the button
   screen.click("Date")                            // in the outer one, so only the inner one closes, and it counts
   shown.show(mut screen)
   t.is([shown.chosen, `${shown.off} ${shown.inner}`], ["Date", "false false"])
+})
+
+test("letters go to the next one that begins with them, also far away, and Space belongs to a word", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Rows }
+  // Returns what is chosen after these letters.
+  const write = (mut screen: Screen, mut shown: Shown, letters: string): string => {
+    for (let i = 0; i < letters.length; i++) { const letter = letters.slice(i, i + 1); screen.type(letter == " " ? Key.Space : Key.Other, false, false, false, letter == " " ? "" : letter); shown.show(mut screen) }
+    screen.wait(0.6)
+    return shown.chosen.clone()
+  }
+  shown.show(mut screen)
+  screen.click("Row 2")
+  shown.show(mut screen)
+  t.is([write(mut screen, mut shown, "z"), write(mut screen, mut shown, "z"), write(mut screen, mut shown, "zo")], ["Zoo 77", "zebra 78", "Zoo 177"])
+  t.is([screen.focused(), write(mut screen, mut shown, "row 12"), write(mut screen, mut shown, "x")], ["Zoo 177", "Row 12", "Row 12"])
 })

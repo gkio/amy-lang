@@ -105,6 +105,13 @@ export struct Ui {
   /// The first (-1) or last (1) option of its list is chosen once that is there.
   leap: i64 = 0
   leapIn: i64 = 0
+  /// The letters that were typed for a row, and when the last one was. The list with this identity looks for them, and its row
+  /// `leapRow` is chosen once it is there, by the identity `leapTo` of what is in it.
+  sought: string = ""
+  soughtAt: i64 = 0
+  seeks: i64 = 0
+  leapRow: i64 = -1
+  leapTo: i64 = 0
   /// Whether a key holds it.
   byKey: bool = false
   /// What was pressed: the next pass tells whoever it is.
@@ -290,10 +297,18 @@ export function settle(ui: Ptr<Ui>) {
       own.texts.prune();
       arrange(own);
       if (own.leap != 0) { endLeap(own); continue; }
+      if (own.leapTo != 0) {
+        // The list goes on to describe the row that has the keyboard.
+        own.slots.items[own.slots.find(own.leapIn)].row = own.leapRow;
+        reach(own, own.nodeOf(own.leapTo));
+        own.leapRow = -1;
+        own.leapTo = 0;
+        continue;
+      }
       if (own.loose) {
         own.loose = false;
         leaveLine(own);
-        if (walk(own) || scrollBy(own)) { own.chord.unused = false; continue; }
+        if (walk(own) || seek(own) || scrollBy(own)) { own.chord.unused = false; continue; }
       }
       const rolled = own.rolled;
       own.rolled = false;
@@ -507,8 +522,16 @@ export function pointerOf(ui: Ui): Pointer {
   const node = ui.nodeOf(ui.held != 0 ? ui.held : ui.over);
   if (node < 0) return Pointer.Arrow;
   const own = ui.trees[1].nodes[node];
-  if (own.pointer == Pointer.Auto) return own.role == Role.Input ? Pointer.Text : Pointer.Arrow;
-  return own.pointer;
+  if (own.pointer != Pointer.Auto) return own.pointer;
+  switch (own.role) {
+    case Role.Input: return Pointer.Text;
+    case Role.Button: case Role.Checkbox: case Role.Radio: case Role.Option: return Pointer.Hand;
+    case Role.Slider:
+      // One on a canvas looks as the canvas says.
+      const around = ui.trees[1].nodes[own.parent];
+      return around.shape == Shape.Canvas && around.pointer != Pointer.Auto ? around.pointer : Pointer.Hand;
+    default: return Pointer.Arrow;
+  }
 }
 
 function takes(role: Role): bool {
@@ -937,7 +960,7 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     ui.touchedAt = ui.time;
     // Nobody else gets the keys that mean something for text, wherever in the body they are asked for.
     if (pressText(ui, node, event)) return true;
-  } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter && role != Role.Checkbox && role != Role.Radio) && acts(ui.trees[1].nodes[node]) && !touches(role)) {
+  } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter && role != Role.Checkbox && role != Role.Radio) && acts(ui.trees[1].nodes[node]) && !touches(role) && !(event.key == Key.Space && role == Role.Option && ui.sought != "" && ui.time - ui.soughtAt < WORD)) {
     ui.showFocus = true;
     ui.stale = true;
     if (event.key == Key.Enter) { ui.hit = ui.focus; return true; }
@@ -961,6 +984,7 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     if ((sideways || event.key == Key.Up || event.key == Key.Down) && (role == Role.Radio || along(ui.trees[1].nodes, node, sideways))) return choose(ui, node, event.key == Key.Up || event.key == Key.Left ? -1 : 1);
     if (role == Role.Option && (event.key == Key.Home || event.key == Key.End)) return leapTo(ui, node, event.key == Key.Home ? -1 : 1);
   }
+  if (event.key == Key.Escape) ui.sought = "";
   if (event.key == Key.Escape && ui.held != 0) {
     const id = ui.held;
     const bar = ui.bar ? ui.nodeOf(id) : -1;
@@ -1265,10 +1289,55 @@ function endLeap(mut ui: Ui) {
   let found = -1;
   for (let i = list + 1; i < nodes[list].end && (by > 0 || found < 0); i++) if (nodes[i].role == Role.Option && canFocus(nodes[i])) found = i;
   if (found < 0) return;
-  const [id, waits] = [nodes[found].id, nodes[found].waits];
-  if (!waits) ui.hit = id;
+  reach(ui, found);
+}
+
+/// Gives the keyboard to an option, and chooses it unless it waits.
+function reach(mut ui: Ui, node: i64) {
+  if (node < 0) return;
+  const id = ui.trees[1].nodes[node].id;
+  if (ui.trees[1].nodes[node].role == Role.Option && !ui.trees[1].nodes[node].waits) ui.hit = id;
   focusOn(ui, id, true);
 }
+
+/// So long after a letter, the next one begins another word.
+const WORD = 500000000;
+
+/// Letters go to the next row or choice that begins with them. The same letter again goes on to the one after it.
+function seek(mut ui: Ui): bool {
+  const from = ui.nodeOf(ui.focus);
+  const letter = ui.press.key == Key.Space ? " " : ui.press.key == Key.Other ? ui.press.text : "";
+  if (from < 0 || letter == "" || !isPlain(ui.press) || ui.popups.length == 0 && ui.trees[1].nodes[from].role != Role.Option) return false;
+  if (ui.time - ui.soughtAt > WORD) ui.sought = "";
+  if (letter == " " && ui.sought == "") return false;
+  ui.soughtAt = ui.time;
+  if (ui.sought != letter) ui.sought = ui.sought + letter;
+  const nodes = ui.trees[1].nodes;
+  const isOption = nodes[from].role == Role.Option;
+  const group = isOption ? groupOf(nodes, from) : ui.nodeOf(ui.popups[ui.popups.length - 1].id);
+  // Only the list knows the names of the rows that cannot be seen.
+  if (nodes[group].role == Role.List) { ui.seeks = nodes[group].id; return true; }
+  const count = nodes[group].end - group;
+  let found = -1;
+  // One letter goes on, and a longer word may be where it is already.
+  for (let i = ui.sought == letter ? 1 : 0; i < count && found < 0; i++) {
+    const at = group + (from - group + i) % count;
+    const own = nodes[at];
+    if (at == group || !canFocus(own) || isOption && !belong(own, nodes[from])) continue;
+    const named = own.nameTo > own.nameFrom;
+    if (begins(ui.trees[1].letters.slice(named ? own.nameFrom : own.from, named ? own.nameTo : own.to), ui.sought)) found = at;
+  }
+  reach(ui, found);
+  return true;
+}
+/// Whether a text begins so, whatever is large or small.
+// ponytail: only for the letters of ASCII; others have to be the same.
+export function begins(text: string, word: string): bool {
+  if (word == "" || text.length < word.length) return false;
+  for (let i = 0; i < word.length; i++) if (small(text[i]) != small(word[i])) return false;
+  return true;
+}
+function small(letter: u8): u8 { return letter >= 65 && letter <= 90 ? letter + 32 : letter; }
 
 /// Goes to the next one of the same list, and presses it. After the last radio button comes the first.
 function choose(mut ui: Ui, from: i64, by: i64): bool {

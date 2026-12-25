@@ -266,3 +266,34 @@ test("a dial goes by how far it is pulled, back with a double click, and by step
   show(mut screen, mut gain)
   t.is([gain, presses as f64], [3.5, 1.0])
 })
+
+struct Hover {
+  screen: Screen, name: string = "", value: f64 = 0.5
+
+  mut show() {
+    this.screen.show(() => {
+      text("Words")
+      input(mut this.name, "Name")
+      button("Go")
+      button("Off", { disabled: true })
+      button("Plain", { pointer: Pointer.Arrow })
+      option("Choice", false, () => text("Choice"))
+      canvas((pen: Pen) => { pen.part("Part", 0, 0, 40, 20); pen.slider("Fader", mut this.value, 0, 1, 0.1, 50, 0, 40, 20) }, { width: 100, height: 20 }, "Drawn")
+      canvas((pen: Pen) => { pen.look(Pointer.UpDown); pen.slider("Band", mut this.value, 0, 1, 0.1, 0, 0, 40, 20) }, { width: 100, height: 20 }, "Own")
+    })
+  }
+  mut over(label: string): Pointer {
+    const at = this.screen.place(label)
+    this.screen.moveTo(at.x + 4.0, at.y + 4.0)
+    this.show()
+    return this.screen.pointer()
+  }
+}
+
+test("the pointer is a hand over whatever can be pressed or pulled, unless the program says something else", t => {
+  let hover: Hover = { screen: new Screen(300, 300) }
+  hover.show()
+  for (const label of ["Go", "Choice", "Part", "Fader"]) t.ok(hover.over(label) == Pointer.Hand)
+  for (const label of ["Words", "Off", "Plain"]) t.ok(hover.over(label) == Pointer.Arrow)
+  t.ok(hover.over("Name") == Pointer.Text && hover.over("Band") == Pointer.UpDown)
+})

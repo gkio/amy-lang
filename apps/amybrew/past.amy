@@ -1,0 +1,263 @@
+//! `extract` and `version-install`: an older version of a formula, out of the history of its tap. brew needs a clone of homebrew/core for
+//! that, which is more than 1 GB. Here GitHub is asked for the history of the one file.
+import { exists, readFile, writeFile, writeOutput } from "fs"
+import { Settings } from "./settings"
+import { Json, parseJson } from "./json"
+import { Answer, arrow } from "./answer"
+import { Words, takeValue, unknownFlag } from "./words"
+import { Meant, packagesWith } from "./adopt"
+import { formulaOf } from "./formula"
+import { foldersIn } from "./cellar"
+import { placeInCore } from "./core"
+import { readRecipe } from "./recipe"
+import { versionIn } from "./urlversion"
+import { versionOf } from "./version"
+import { find, git, tap, tapName } from "./tapping"
+import { withoutBottles } from "./make"
+import { capitals, small } from "./spelling"
+import { pageAt, pagesAt } from "./web"
+import { isCommit } from "./advisory"
+import { ask, become, environment, folderOf, makeFolders, newFolder, ownPath, removeAll, run } from "./unix"
+
+const CORE = "Homebrew/homebrew-core"
+
+/// One state of the file of a formula: the commit that made it so.
+struct Past { commit: string, path: string }
+
+/// The commits that changed a formula, from the newest one on. `folder` is that of the tap, or "" for homebrew/core at GitHub, whose
+/// feed tells 20 at a time and, unlike its API, needs no token for many questions. There the file has had two places.
+struct History {
+  name: string
+  folder: string
+  start: string
+  work: string
+  last: string = ""
+  place: i64 = 0
+
+  /// The next ones, or none if that was all.
+  more(): Past[] throws {
+    const all: Past[] = []
+    if (this.folder != "") {
+      if (this.place > 0) return all
+      this.place = 1
+      let said = ""
+      if (try ask(git(["-C", this.folder, "log", "--format=commit %H", "--name-only", this.start, "--", `${this.name}.rb`, `**/${this.name}.rb`]), mut said) != 0) throw new Error(`Git does not know ${this.start} in ${this.folder}`, "GIT")
+      let commit = ""
+      for (const line of said.split("\n")) {
+        if (line.startsWith("commit ")) commit = line.slice(7, line.length).clone()
+        else if (line != "" && !line.startsWith("Casks/")) all.push({ commit: commit.clone(), path: line.clone() })
+      }
+      return all
+    }
+    const places = [placeInCore(this.name), `Formula/${this.name}.rb`]
+    while (all.length == 0 && this.place < places.length) {
+      const path = places[this.place]
+      const pages = try pagesAt([`https://github.com/${CORE}/commits/${this.last == "" ? this.start : this.last}/${path.replaceAll("+", "%2B")}.atom`], `${this.work}/commits`)
+      const page = pages[0]
+      if (page.status != 200 && page.status != 404) throw new Error(`GitHub did not say how ${this.name} has changed (${page.status})`, "NET")
+      const parts = page.text.split("Grit::Commit/")
+      for (let i = 1; i < parts.length; i++) {
+        const commit = parts[i].split("<")[0]
+        // Each page starts with the last one of the page before.
+        if (commit != this.last && isCommit(commit)) all.push({ commit: commit.clone(), path: path.clone() })
+      }
+      if (all.length > 0) this.last = all[all.length - 1].commit.clone()
+      else { this.place += 1; this.last = "" }
+    }
+    return all
+  }
+
+  /// What was in files at commits. A file that was deleted by its commit is "".
+  texts(all: Past[]): string[] throws {
+    if (this.folder == "") return (try pagesAt(all.map(one => `https://raw.githubusercontent.com/${CORE}/${one.commit}/${one.path.replaceAll("+", "%2B")}`), `${this.work}/file`)).map(page => page.text)
+    const texts: string[] = []
+    for (const one of all) {
+      let text = ""
+      if (try ask(git(["-C", this.folder, "show", `${one.commit}:${one.path}`]), mut text) != 0) text = ""
+      texts.push(text)
+    }
+    return texts
+  }
+}
+
+/// The version that a formula had. Old files can have words that nobody knows any more, and then only the address counts.
+function versionAt(settings: Settings, text: string, name: string, work: string): string throws {
+  const path = `${work}/${name}.rb`
+  try writeFile(path, text)
+  try { return readRecipe(settings, "homebrew/core", path, false).entry.textAt("stable_version").clone() } catch (e) { }
+  let address = ""
+  for (const line of text.split("\n")) {
+    const words = line.trim().split("\"")
+    if (words.length < 3) continue
+    if (words[0] == "version ") return words[1].clone()
+    if (words[0] == "url " && address == "") address = (line.indexOf("tag:") ?? -1) >= 0 && words.length > 3 ? words[3].clone() : words[1].clone()
+  }
+  return address == "" ? "" : try versionIn(address)
+}
+
+/// `1.6` also means 1.6.2, if that is the newest one of them.
+export function isMeant(version: string, wanted: string): bool {
+  if (version == wanted || wanted == "") return true
+  if (!version.startsWith(wanted) || wanted[0] < "0" || wanted[0] > "9") return false
+  const next = version[wanted.length]
+  return next < "0" || next > "9"
+}
+
+/// `1.7rc2` is `1.7.2` in the name of a formula, where only digits and dots may be.
+export function digitsOf(version: string): string {
+  let found = ""
+  for (const part of version.bytes()) {
+    if (part >= "0" && part <= "9") found += `${part - 48}`
+    else if (found != "" && !found.endsWith(".")) found += "."
+  }
+  return found.endsWith(".") ? found.slice(0, found.length - 1) : found
+}
+
+/// The name of the class that Homebrew looks for in the file of a formula: `OpensslAT3` for `openssl@3`.
+export function classOf(name: string): string {
+  let made = ""
+  let isStart = true
+  for (let i = 0; i < name.length; i++) {
+    const one = name.slice(i, i + 1)
+    const next = i + 1 < name.length ? name.slice(i + 1, i + 2) : ""
+    if ((one == "-" || one == "_" || one == ".") && next != "" && next != "-" && next != "_" && next != "." && next != "+" && next != "@") { isStart = true; continue }
+    made += one == "+" ? "x" : one == "@" && i > 0 && next >= "0" && next <= "9" ? "AT" : isStart ? capitals(one) : one
+    isStart = false
+  }
+  return made
+}
+
+/// `extract`: puts an older version of a formula into another tap, as a formula of its own.
+export function extract(settings: Settings, mut words: Words): Answer throws {
+  const wanted = takeValue(mut words.flags, "--version")
+  const revision = takeValue(mut words.flags, "--git-revision")
+  let force = false
+  for (const flag of words.flags) { if (flag == "-f" || flag == "--force") force = true; else throw unknownFlag("extract", flag) }
+  if (words.names.length != 2) throw new Error("This command requires exactly 2 formula or tap arguments.", "USAGE")
+  const parts = words.names[0].split("/")
+  if (parts.length != 1 && parts.length != 3) throw new Error(`Invalid formula reference: ${words.names[0]}`, "USAGE")
+  const source = parts.length == 3 ? try tapName(`${parts[0]}/${parts[1]}`) : "homebrew/core"
+  const name = small(parts[parts.length - 1])
+  if (name == "" || name.startsWith(".") || name.startsWith("-") || revision.startsWith("-")) throw new Error(`Invalid formula reference: ${words.names[0]}`, "USAGE")
+  const target = try tapName(words.names[1])
+  if (target == "homebrew/core" || target == "homebrew/cask") throw new Error(`Cannot extract formula to ${target}.`, "TAP")
+  if (target == source) throw new Error("Cannot extract formula to the same tap.", "TAP")
+  const from = `${settings.repository}/Library/Taps/${source.split("/")[0]}/homebrew-${source.split("/")[1]}`
+  const isHere = exists(`${from}/.git`)
+  if (!isHere && source != "homebrew/core") throw new Error(`No available formula with the name "${source}/${name}". The tap is not there: amybrew tap ${source}`, "UNKNOWN")
+  if (find(settings, target) == null) printError((try tap(settings, target, "")).errors.trim())
+  const home = find(settings, target)
+  if (home == null) throw new Error(`the tap ${target} is not there`, "TAP")
+
+  const work = try newFolder(`${settings.temporary}/extract`)
+  try {
+    const answer = place(settings, { name, folder: isHere ? from : "", start: revision == "" ? "HEAD" : revision, work }, wanted, home.path, target, force)
+    removeAll(work)
+    return answer
+  } catch (e) {
+    try removeAll(work)
+    throw e
+  }
+}
+
+function place(settings: Settings, mut history: History, wanted: string, home: string, target: string, force: bool): Answer throws {
+  const name = history.name.clone()
+  try writeOutput(arrow("Searching repository history"))
+  let one: Past = { commit: "", path: "" }
+  let [text, version] = ["", ""]
+  while (one.commit == "") {
+    const some = try history.more()
+    if (some.length == 0) {
+      if (history.folder != "" && exists(`${history.folder}/.git/shallow`)) throw new Error(`Could not find ${name} but ${history.folder} is a shallow clone.\nTry again after running:\n  git -C "${history.folder}" fetch --unshallow`, "UNKNOWN")
+      throw new Error(`Could not find ${name}. The formula or version may not have existed.`, "UNKNOWN")
+    }
+    const texts = try history.texts(some)
+    for (let i = 0; i < some.length && one.commit == ""; i++) {
+      if (texts[i] == "") continue
+      version = try versionAt(settings, texts[i], name, history.work)
+      if (version == "" || !isMeant(version, wanted)) continue
+      one = { commit: some[i].commit.clone(), path: some[i].path.clone() }
+      text = texts[i].clone()
+    }
+  }
+  if (wanted != "") version = wanted
+  const plain = name.split("@")[0]
+  const called = `${plain}@${digitsOf(version)}`
+  const path = `${home}/Formula/${called}.rb`
+  const again = `To overwrite it and continue anyways, run:\n  amybrew extract --force --version=${version} ${plain} ${target}`
+  if (exists(path) && !force) throw new Error(`Destination formula already exists: ${path}\n${again}`, "THERE")
+  try writeOutput(`${arrow(`Writing formula for ${plain} at ${version} from revision ${one.commit.slice(0, 7)} to:`)}${path}\n`)
+  try makeFolders(folderOf(path))
+  try writeFile(path, withoutBottles(text).replaceAll(`class ${classOf(name)} < Formula`, `class ${classOf(called)} < Formula`))
+  // Its patches can be files of the tap.
+  let isPatch = false
+  for (const line of text.split("\n")) {
+    const words = line.trim().split("\"")
+    if (words[0].startsWith("patch ")) isPatch = true
+    else if (words[0] == "end") isPatch = false
+    else if (isPatch && words[0] == "file " && words.length > 2) {
+      const file = words[1]
+      if (file.startsWith("/") || file.split("/").some(part => part == "..")) throw new Error(`${name} has a patch outside of its tap: ${file}`, "RUBY")
+      const patch = (try history.texts([{ commit: one.commit.clone(), path: file.clone() }]))[0].clone()
+      if (patch == "") throw new Error(`Could not find ${file} at revision ${one.commit.slice(0, 7)}.`, "UNKNOWN")
+      const there = `${home}/${file}`
+      if (exists(there) && (try readFile(there)) == patch) continue
+      if (exists(there) && !force) throw new Error(`Destination patch already exists: ${there}\n${again}`, "THERE")
+      try writeOutput(`${arrow(`Writing ${file} from revision ${one.commit.slice(0, 7)} to:`)}${there}\n`)
+      try makeFolders(folderOf(there))
+      try writeFile(there, patch)
+    }
+  }
+  return {}
+}
+
+/// `version-install`: the same, and installs it. The tap for it is `<user>/versions`.
+export function versionInstall(settings: Settings, words: Words): Answer throws {
+  for (const flag of words.flags) throw unknownFlag("version-install", flag)
+  if (words.names.length == 0) throw new Error("This command requires at least 1 formula or version argument.", "USAGE")
+  if (words.names.length > 2) throw new Error("This command does not take more than 2 formula or version arguments.", "USAGE")
+  const given = words.names[0]
+  const at = given.indexOf("@")
+  if (at == null && words.names.length == 1) throw new Error("Specify a version with <formula> <version> or <formula>@<version>.", "USAGE")
+  const plain = at == null ? given.clone() : given.slice(0, at)
+  const version = at == null ? words.names[1].clone() : given.slice(at + 1, given.length)
+  if (plain == "" || version == "" || version.startsWith("-")) throw new Error(`Invalid formula reference: ${given}`, "USAGE")
+  if (at != null && words.names.length > 1 && words.names[1] != version) throw new Error(`Version mismatch: ${given} != ${words.names[1]}`, "USAGE")
+  const parts = plain.split("/")
+  const called = `${small(parts[parts.length - 1])}@${digitsOf(version)}`
+  if (foldersIn(`${settings.cellar}/${called}`).length > 0) return { out: arrow(`${called} is already installed`) }
+  let target = ""
+  // Homebrew can have this version itself, as a formula of its own or as the newest one.
+  for (const name of [parts.length == 3 ? `${parts[0]}/${parts[1]}/${called}` : called, plain]) {
+    if (target != "") continue
+    try {
+      let names = [name.clone()]
+      const packages = packagesWith(settings, mut names, Meant.Offered)
+      const one = formulaOf(packages, names[0])
+      if (name == plain && versionOf(one.version) != version) continue
+      if (name == plain && foldersIn(`${settings.cellar}/${one.name}`).length > 0) return { out: arrow(`${name} is already installed`) }
+      target = name.clone()
+    } catch (e) { }
+  }
+  if (target == "") {
+    let user = ""
+    if ((environment("HOMEBREW_NO_GITHUB_API") ?? "") == "") try { user = parseJson(pageAt("https://api.github.com/user")).textAt("login").clone() } catch (e) { }
+    if (user == "") user = environment("USER") ?? ""
+    if (user == "") throw new Error("Unable to determine a username for tap creation.", "USAGE")
+    const tap = try tapName(`${user}/versions`)
+    if (find(settings, tap) == null) {
+      try writeOutput(arrow(`Creating ${tap} tap for storing versioned formulae...`))
+      if (try run([ownPath(), "tap-new", "--no-git", tap]) != 0) return { status: 1 }
+    }
+    target = `${tap}/${called}`
+    const home = find(settings, tap)
+    if (home == null || !exists(`${home.path}/Formula/${called}.rb`)) {
+      try writeOutput(arrow(`Extracting ${plain}@${version} into ${tap}...`))
+      if (try run([ownPath(), "extract", plain, tap, `--version=${version}`]) != 0) return { status: 1 }
+    }
+    printError(`Warning: Homebrew does not update or support ${target}.\nYou need to apply bug fixes and security updates to it yourself.`)
+  }
+  try writeOutput(arrow(`Installing ${target}...`))
+  try become([ownPath(), "install", target])
+  return {}
+}

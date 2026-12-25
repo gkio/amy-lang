@@ -1,0 +1,53 @@
+//! `verify`: checks bottles without installing them.
+import { exists } from "fs"
+import { Settings } from "./settings"
+import { Json, copyOf, plain } from "./json"
+import { Answer, arrow } from "./answer"
+import { Words, flagsOf } from "./words"
+import { bottleOf } from "./bottle"
+import { Download, copyOfDownload, fetch } from "./fetch"
+import { Meant, packagesWith } from "./adopt"
+import { Target, direct } from "./needs"
+import { formulaOf } from "./formula"
+import { Claim, NONE, claimOf, prove } from "./proof"
+import { removeAll } from "./unix"
+
+export function verify(settings: Settings, mut words: Words): Answer throws {
+  for (const flag of words.flags) if (["--os=", "--arch=", "--bottle-tag=", "--tap="].some(other => flag.startsWith(other))) throw new Error(`AmyBrew only checks the bottles for this Mac, so ${flag.split("=")[0]} is not possible.`, "USAGE")
+  const given = try flagsOf(words, ["--deps", "--force", "-f", "--json", "-j"])
+  if (words.names.length == 0) throw new Error("This command requires either a <formula> argument or `--tap`.", "USAGE")
+  const packages = try packagesWith(settings, mut words.names, Meant.Offered)
+  const names: string[] = []
+  for (const name of words.names) { const own = (try formulaOf(packages, name)).name.clone(); if (!names.some(other => other == own)) names.push(own) }
+  if (given[0]) for (let i = 0; i < names.length; i++) {
+    const one: Target = { name: names[i].clone(), isCask: false }
+    for (const tie of try direct(settings, packages, one, {})) if (!names.some(other => other == tie.name)) names.push(tie.name.clone())
+  }
+  let answer: Answer = {}
+  const claims: Claim[] = []
+  const files: Download[] = []
+  for (const name of names) {
+    const one = try bottleOf(settings, try formulaOf(packages, name), [], true)
+    const claim = claimOf(settings, one)
+    if (claim == null) {
+      if (one.made) answer.errors += `Warning: Bottle for tag :${settings.tag} is unavailable.\n`
+      else { answer.errors += `Error: Failed to verify ${one.file.name} with tag ${settings.tag} due to error:\n\n${name} is not from Homebrew/core, the only tap with verified bottles.\n`; answer.status = 1 }
+      continue
+    }
+    files.push(copyOfDownload(one.manifest))
+    files.push(copyOfDownload(one.file))
+    claims.push(claim)
+  }
+  if (given[1] || given[2]) for (const file of files) if (exists(file.path(settings))) try removeAll(file.path(settings))
+  try fetch(settings, files)
+  let said: Json[] = []
+  const wrong = try prove(settings, claims, mut said)
+  for (let i = 0; i < claims.length; i++) {
+    const name = claims[i].file.name
+    if (wrong[i] == "") { if (!given[3] && !given[4]) answer.out += arrow(`${name} has a valid attestation`); continue }
+    answer.errors += `Error: Failed to verify ${name} with tag ${settings.tag} due to error:\n\n${wrong[i] == NONE ? `attestation not found: none published with ${name}` : wrong[i]}\n`
+    answer.status = 1
+  }
+  if (given[3] || given[4]) { const list = Json.list(); for (const one of said) list.items.push(copyOf(one)); answer.out = `${plain(list)}\n` }
+  return answer
+}
