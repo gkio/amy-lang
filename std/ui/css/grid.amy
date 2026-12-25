@@ -719,7 +719,7 @@ function intrinsicSizes(mut flow: Flow, grid: Grid, axis: i64) {
   let widest = 0;
   let flexes = false;
   for (let i = grid.cells; i < grid.end; i++) { const cell = flow.cells[i]; if (cell.flexible[axis]) flexes = true; else if (cell.to[axis] - cell.from[axis] > widest) widest = cell.to[axis] - cell.from[axis]; }
-  for (let span = 1; span <= widest + (flexes ? 1 : 0); span++) {
+  for (let span = 1; span <= widest + (flexes ? 1 : 0); span = nextSpan(flow, grid, axis, span, widest)) {
     const flex = span > widest;
     if (span == 1 && !flex) { singles(flow, grid, axis); continue; }
     let any = false;
@@ -763,6 +763,18 @@ function intrinsicSizes(mut flow: Flow, grid: Grid, axis: i64) {
     }
   }
   for (let i = from; i < to; i++) { mut lane = flow.lanes[i]; if (lane.limit == WIDE) lane.limit = lane.base; }
+}
+
+/// The next larger number of tracks that something goes over, or one more than the largest.
+function nextSpan(flow: Flow, grid: Grid, axis: i64, span: i64, widest: i64): i64 {
+  if (span >= widest) return span + 1;
+  let next = widest;
+  for (let i = grid.cells; i < grid.end; i++) {
+    const cell = flow.cells[i];
+    const wide = cell.to[axis] - cell.from[axis];
+    if (wide > span && wide < next && !cell.flexible[axis]) next = wide;
+  }
+  return next;
 }
 
 /// Of what is more than the fixed tracks, only as much as their `fr` together, if that is less than 1.
