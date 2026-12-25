@@ -37,6 +37,8 @@ const USAGE: &str = "usage:
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
   amy tla <model.tla.amy>          check what a model claims in every state it can reach, with TLA+
   amy lsp                          answer an editor on standard input and output
+  amy help [command]               this text, or only what one command takes
+  amy version                      the version, the commit it was built from and the clang that it found
 
   --sanitize, right after the command, makes the program report invalid memory accesses and
   memory it never freed. It runs slower and is meant for testing `unsafe` code.
@@ -65,6 +67,15 @@ fn main() -> ExitCode {
         // Not for people: how `run` and `watch` start what they compiled.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["load", ref program @ ..] if !program.is_empty() => object::run(program).map(|never| match never {}),
+        ["version" | "--version" | "-V"] => {
+            println!("{}", version());
+            return ExitCode::SUCCESS;
+        }
+        ["help" | "--help" | "-h"] => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        ["help", command] => return help(command, false),
         ["-e", text, ref rest @ ..] => run(Input::Eval(text), mode, rest).map(|never| match never {}),
         ["run", file, ref rest @ ..] => run(Input::File(file), mode, rest).map(|never| match never {}),
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
@@ -72,8 +83,11 @@ fn main() -> ExitCode {
         ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
         ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
         ["build", ref options @ ..] => match Build::read(options, mode) {
-            Some(build) => build.run().map(|()| ExitCode::SUCCESS),
-            None => return usage(),
+            Ok(build) => build.run().map(|()| ExitCode::SUCCESS),
+            Err(wrong) => {
+                look::show(&look::error(&wrong));
+                return help("build", true);
+            }
         },
         ["record", "--more", file, ref rest @ ..] => record(file, rest, true),
         ["record", file, ref rest @ ..] if !file.starts_with('-') => record(file, rest, false),
@@ -92,7 +106,8 @@ fn main() -> ExitCode {
                 _ => ExitCode::SUCCESS,
             }
         }),
-        _ => return usage(),
+        [command, ..] => return help(command, true),
+        [] => return usage(),
     };
     result.unwrap_or_else(|report| {
         look::show(&report);
@@ -103,6 +118,56 @@ fn main() -> ExitCode {
 fn usage() -> ExitCode {
     eprint!("{USAGE}");
     ExitCode::from(2)
+}
+
+/// The lines of the usage that are about one command, and the options that it takes. With `wrong`, that is the answer to
+/// a call that this program cannot make sense of.
+fn help(command: &str, wrong: bool) -> ExitCode {
+    let (commands, options) = USAGE.split_once("\n\n").expect("the options come after an empty line");
+    let mut lines = Vec::new();
+    for line in commands.lines().skip(1) {
+        let about = line.strip_prefix("  amy ").is_some_and(|rest| rest.split(' ').next() == Some(command));
+        // What does not fit into a line goes on below it.
+        if about || line.starts_with("     ") && lines.last().is_some_and(|last: &&str| !last.is_empty()) {
+            lines.push(line);
+        } else if lines.last().is_some_and(|last| !last.is_empty()) {
+            lines.push("");
+        }
+    }
+    let lines: Vec<&str> = lines.into_iter().filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() {
+        look::show(&look::error(&format!("amy has no command `{command}`; `amy help` lists them")));
+        return ExitCode::from(2);
+    }
+    // All of them are for `build`, and the first three lines for whatever compiles.
+    let options = match command {
+        "build" => options.to_string(),
+        "run" | "watch" | "test" | "ir" => options.lines().take(3).map(|line| format!("{line}\n")).collect(),
+        _ => String::new(),
+    };
+    let text = format!("usage:\n{}\n{}{options}", lines.join("\n"), if options.is_empty() { "" } else { "\n" });
+    if wrong {
+        eprint!("{text}");
+        return ExitCode::from(2);
+    }
+    print!("{text}");
+    ExitCode::SUCCESS
+}
+
+/// The number of this version, the commit it was built from, and the clang that programs are built with.
+fn version() -> String {
+    let commit = match env!("AMY_COMMIT") {
+        "" => String::new(),
+        commit => format!(" ({commit})"),
+    };
+    let clang = clang::command(Mode::Fast);
+    let program = clang.get_program().to_string_lossy().into_owned();
+    let found = std::process::Command::new(&program).arg("--version").output().ok().filter(|output| output.status.success());
+    let clang = match found {
+        Some(output) => format!("{program}: {}", String::from_utf8_lossy(&output.stdout).lines().next().unwrap_or_default()),
+        None => format!("{program}: not found, and `amy run`, `test` and `build` need it"),
+    };
+    format!("amy {}{commit}\n{clang}", env!("CARGO_PKG_VERSION"))
 }
 
 fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
@@ -132,14 +197,14 @@ enum Kind {
 
 impl<'a> Build<'a> {
     /// Options come first, in any order.
-    fn read(mut args: &[&'a str], mode: Mode) -> Option<Build<'a>> {
+    fn read(mut args: &[&'a str], mode: Mode) -> Result<Build<'a>, String> {
         let mut build = Build { file: "", output: None, mode, cpu: None, recorded: false, kind: Kind::Program, identity: None, profile: None };
         while let [option, rest @ ..] = args
             && option.starts_with("--")
         {
             args = rest;
             let kind = match option.split_once('=') {
-                Some((_, "")) => return None,
+                Some((name, "")) => return Err(format!("`{name}=` needs a value")),
                 Some(("--cpu", name)) => { build.cpu = Some(name); continue }
                 Some(("--sign", name)) => { build.identity = Some(name); continue }
                 Some(("--notarize", name)) => { build.profile = Some(name); continue }
@@ -147,22 +212,27 @@ impl<'a> Build<'a> {
                 None if *option == "--library" => Kind::Library,
                 None if *option == "--app" => Kind::App,
                 None if *option == "--dmg" => Kind::Disk,
-                _ => return None,
+                _ => return Err(format!("`amy build` has no option `{option}`")),
             };
             if build.kind != Kind::Program {
-                return None;
+                return Err("only one of `--library`, `--app` and `--dmg` can be built at once".into());
             }
             build.kind = kind;
         }
         (build.file, build.output) = match *args {
             [file] => (file, None),
             [file, "-o", output] => (file, Some(Path::new(output))),
-            _ => return None,
+            [] => return Err("`amy build` needs a file".into()),
+            [_, unknown, ..] if unknown != "-o" => return Err(format!("`amy build` has no option `{unknown}`; options come before the file, and `-o <out>` after it")),
+            _ => return Err("`-o` needs the name of what to build, and nothing comes after it".into()),
         };
         let app = matches!(build.kind, Kind::App | Kind::Disk);
         // An app runs on its own, without what the sanitizers of this compiler need.
         let fits = if app { mode == Mode::Fast } else { build.identity.is_none() && build.profile.is_none() };
-        fits.then_some(build)
+        if !fits {
+            return Err(if app { "an app cannot be built with `--sanitize`".into() } else { "`--sign` and `--notarize` are for `--app` and `--dmg`".to_string() });
+        }
+        Ok(build)
     }
 
     fn run(&self) -> Result<(), String> {

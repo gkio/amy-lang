@@ -103,11 +103,14 @@ pub fn is_number_type(name: &str) -> bool {
 
 impl Lexer {
     fn new(source: Source) -> Lexer {
+        // Some editors mark a file as UTF-8 this way.
+        let mark = if source.text.starts_with('\u{feff}') { 3 } else { 0 };
+        // A first line like `#!/usr/bin/env -S amy run` tells the system how to run the file, and nothing else.
+        let script = source.text[mark..].starts_with("#!");
         Lexer {
             source,
             bytes: source.text.as_bytes(),
-            // Some editors mark a file as UTF-8 this way.
-            pos: if source.text.starts_with('\u{feff}') { 3 } else { 0 },
+            pos: if script { source.text.find('\n').unwrap_or(source.text.len()) } else { mark },
             // Code averages a token per three or four bytes; guessing low costs one regrowth.
             out: Tokens { list: Vec::with_capacity(source.text.len() / 4 + 1), numbers: Vec::new() },
             holes: Vec::new(),
