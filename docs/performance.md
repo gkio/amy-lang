@@ -176,6 +176,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** `100 Continue` once, if nothing of the body has arrived. Not for HTTP/1.0 and not for a body that is too large, which gets 413 at once.
 - **Numbers:** 1.1 MB 1,006 → 2.3 ms.
 
+### Threads sleep while another one writes the output ([#86](https://github.com/gkio/amy-lang/pull/86))
+
+- **Why:** whoever has the lock of the output can be in the middle of `write`, which lasts until somebody reads. All threads that print, or that write what was printed before they wait, called `sched_yield` in a loop until then.
+- **Decision:** after 100 tries they sleep in the system (`futex`, on macOS `os_sync_wait_on_address`), and whoever lets go wakes one. One that was woken too late is given the output the next time. Otherwise it waited up to 1.9 s next to threads that print all the time.
+- **Before macOS 14.4** they go on trying, since the system has no such function. It is looked up with `dlsym` before the first thread starts. A weak import does not link with an older Xcode.
+- **Not taken:** see "output" in [Tried and dropped](#tried-and-dropped).
+- **Cost:** one line next to threads that print all the time can take 5 times as long in the median, since the thread has to wake up first.
+- **Numbers:** 8 threads and nobody reading for 4 s, Linux: 23 → 0.3 s of processor time, 7.7 million → 8,216 calls of `sched_yield`. 16 M lines from 8 threads that nothing holds up, least of 9 runs on a busy server: 9.7 → 3.8 s.
+
 ### Quiet C functions do not write the output first ([#88](https://github.com/gkio/amy-lang/pull/88))
 
 - **Why:** what is printed is collected, and written before any call of C, since that could print too. One `snprintf` for each line meant one `write` for each line.
@@ -265,7 +274,6 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 | [#101](https://github.com/gkio/amy-lang/pull/101) | a `let` text that only gets shorter borrows | `rest = rest.slice(...)` over 1 MB: 100 GB → 1 MB copied | The same review. Fields (`this.rest = ...`) still copy |
 | [#92](https://github.com/gkio/amy-lang/pull/92) | `amy run` starts an unchanged program without parsing it | AmyBuild 345 → 13 M cycles | Compares contents, never times. Whoever adds a way to find files has to add it there |
 | [#94](https://github.com/gkio/amy-lang/pull/94) | idle connections let go of buffers over 64 KiB, large answers are sent without a copy | 1,000 clients with 1 MB each: 968 → 12 MiB | Many answers at once took up to 23 % more cycles when last measured. 16 KiB as the limit cost 9 % |
-| [#86](https://github.com/gkio/amy-lang/pull/86) | threads sleep while another one writes the output | 8 threads, 4 s without a reader: 23 → 0.3 s of processor time | One line next to threads that print all the time can take 5 times as long. Must keep working before macOS 14.4 |
 | [#98](https://github.com/gkio/amy-lang/pull/98) | an item of a `bool[]` is read as a byte, so loops use SIMD | 10 to 40 times on x86-64 for counting, inverting, comparing and copying | On x86-64 without AVX2, game of life takes 1.6 times as long and `xs.map(x => x > 500)` 1.7 times |
 | [#99](https://github.com/gkio/amy-lang/pull/99) | a cancelled group wakes only what waits in it | next to 16,000 waiting tasks: 1 ms → 0.2 µs | High risk: a mistake is a task that waits for ever |
 

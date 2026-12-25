@@ -6,6 +6,8 @@ extern function amy_waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64)
 /// How many threads there can be, with the one of the page. Only that one, if the server does not allow shared memory.
 extern function amy_processors(): i32;
 
+/// A page may not sleep, so whoever waits for the output goes on trying.
+export function findSleep() {}
 export function waitAtMost(signal: Ptr<u8>, lock: Ptr<u8>, nanoseconds: i64) { unsafe { amy_waitAtMost(signal, lock, nanoseconds); } }
 export function now(): i64 { return nanoseconds(); }
 export function processors(): i64 { unsafe { return amy_processors() as i64; } }

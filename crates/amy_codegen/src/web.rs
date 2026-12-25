@@ -61,6 +61,10 @@ const ANSWERS: &[(&str, &str, &str, &str)] = &[
     ("pthread_join", "i32", "i64, ptr", "0"),
     ("mmap", "ptr", "ptr, i64, i32, i32, i32, i64", "inttoptr (i32 -1 to ptr)"),
     ("munmap", "i32", "ptr, i64", "0"),
+    // Whoever waits for the output goes on trying, since the thread of a page may not sleep.
+    ("amy_canSleep", "i1", "", "false"),
+    ("amy_sleepWhile", "void", "ptr, i64", ""),
+    ("amy_wake", "i1", "ptr", "false"),
     ("amy_waitAt", "void", "ptr, i64, i64", ""),
     ("amy_wakeAt", "void", "ptr", ""),
     ("amy_countStuck", "i64", "i64", "0"),

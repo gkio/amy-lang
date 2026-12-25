@@ -51,6 +51,10 @@ extern function amy_onX86(): bool;
 extern function amy_checks(): i64;
 extern function amy_pointer(number: i64): Ptr<u8>;
 extern function sched_yield(): i32;
+extern function amy_sleeping(): Ptr<i64>;
+extern function amy_canSleep(): bool;
+extern function amy_sleepWhile(number: Ptr<i64>, value: i64): void;
+extern function amy_wake(number: Ptr<i64>): bool;
 
 /// Items stored one after another. A string literal has a length but no room: its bytes are part
 /// of the program, so they are copied before the first change and never freed.
@@ -2072,7 +2076,7 @@ struct Output {
   /// 1 while `text` has something. Only for programs with more threads, which then need no lock to see that there is
   /// nothing to write: `flush` comes before every call of a C function.
   waiting: i64
-  /// The thread that uses all this right now, or 0. Also only for programs with more threads.
+  /// The thread that uses all this right now, or 0, or `GIVEN`. Also only for programs with more threads.
   holder: i64
 }
 
@@ -2083,11 +2087,73 @@ function holdOutput() {
     const holder = __address(amy_output()[0].holder);
     const me = pthread_self();
     // This thread has it already if a panic came in between.
-    if (amy_load(holder) != me) while (amy_replace(holder, 0, me) == 0) sched_yield();
+    if (amy_load(holder) != me && amy_replace(holder, 0, me) == 0) waitForOutput(holder, me);
   }
 }
 
-function releaseOutput() { unsafe { amy_store(__address(amy_output()[0].holder), 0); } }
+/// How often a thread looks again before it sleeps. Most have the output for less time than it takes to wake up.
+const LOOKS = 100;
+/// What `amy_sleeping` says if a thread sleeps, and if one does that was woken before, but too late to get the output.
+const ASLEEP = 1;
+const OVERDUE = 2;
+/// Instead of the thread that has the output: it is for one that has slept.
+const GIVEN = 1;
+
+/// Whoever has the output may be writing, and that lasts until somebody reads. So this has to sleep, and `releaseOutput`
+/// wakes one thread: next to one that prints without a pause, the output is only free for moments, and whoever just looks
+/// from time to time misses them. A panic and a full stack come here as well, in the middle of anything, so this asks the
+/// system directly.
+function waitForOutput(holder: Ptr<i64>, me: i64) {
+  __noInline();
+  unsafe {
+    const sleeping = amy_sleeping();
+    let slept = false;
+    while (true) {
+      for (let i = 0; i < LOOKS; i++) {
+        const other = amy_load(holder);
+        if ((other == 0 || slept && other == GIVEN) && amy_replace(holder, other, me) == 1) {
+          // Others may still sleep. This one wakes the next.
+          if (slept) amy_replace(sleeping, 0, ASLEEP);
+          return;
+        }
+        sched_yield();
+      }
+      // Before macOS 14.4, it goes on like this.
+      if (!amy_canSleep()) continue;
+      if (slept) amy_swap(sleeping, OVERDUE); else amy_replace(sleeping, 0, ASLEEP);
+      let now = amy_load(sleeping);
+      while (amy_load(holder) > GIVEN && now != 0) {
+        amy_sleepWhile(sleeping, now);
+        slept = true;
+        now = amy_load(sleeping);
+      }
+    }
+  }
+}
+
+function releaseOutput() {
+  unsafe {
+    amy_store(__address(amy_output()[0].holder), 0);
+    // This can come too early to see one that is about to sleep, because others may see the line before later. To rule that
+    // out made `print` 30 % slower. So nobody sleeps for more than a tenth of a second at a time.
+    if (amy_load(amy_sleeping()) != 0) wakeNext();
+  }
+}
+
+/// Usually, whoever comes first gets the output, since that is several times faster than taking turns. But one that was
+/// woken in vain is given it.
+function wakeNext() {
+  __noInline();
+  unsafe {
+    const holder = __address(amy_output()[0].holder);
+    const sleeping = amy_sleeping();
+    const given = amy_load(sleeping) == OVERDUE;
+    // If another thread has it already, that one does this when it is done.
+    if (given && amy_replace(holder, 0, GIVEN) == 0) return;
+    amy_store(sleeping, 0);
+    if (!amy_wake(sleeping) && given) amy_replace(holder, GIVEN, 0);
+  }
+}
 
 /// Writes a value and a line break to standard output.
 export function print<T>(value: T) {
