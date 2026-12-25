@@ -685,25 +685,32 @@ function spreadGaps(mut flow: Flow, grid: Grid, axis: i64) {
 
 function onBaseline(flow: Flow, cell: Cell): bool { const own = styleOf(flow.styles, flow.looks, cell.node); return (cell.self[1] & 31) == AT_BASELINE && own.margin[1].by != NO_SIZE && own.margin[3].by != NO_SIZE; }
 
+/// Moves down what is in the same row, so that all baselines are where the lowest is. Meanwhile, `more` of a row is how many
+/// things it has whose baseline nobody knows yet, and `plan` how far down the lowest one is.
 function alignBaselines(mut flow: Flow, grid: Grid) {
+  const rows = grid.at[1] + 1;
+  let any = false;
   for (let i = grid.cells; i < grid.end; i++) {
-    const own = flow.cells[i];
-    if (!onBaseline(flow, own) || own.baseline >= 0.0) continue;
-    let count = 0;
-    for (let k = i; k < grid.end; k++) if (flow.cells[k].from[1] == own.from[1] && onBaseline(flow, flow.cells[k])) count += 1;
-    if (count < 2) continue;
-    let most = 0.0;
-    for (let turn = 0; turn < 2; turn++) for (let k = i; k < grid.end; k++) {
-      const other = flow.cells[k];
-      if (other.from[1] != own.from[1] || !onBaseline(flow, other)) continue;
-      const above = orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, other.node).margin[1], grid.inner[0]));
-      if (turn == 0) {
-        const got = askFor(flow, other.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, joins: [false, false] });
-        flow.cells[k].baseline = baselineOf(got, styleOf(flow.styles, flow.looks, other.node));
-        most = max(most, flow.cells[k].baseline + above);
-      } else flow.cells[k].shim = most - other.baseline - above;
-    }
+    const cell = flow.cells[i];
+    if (has(cell.baseline) || !onBaseline(flow, cell)) continue;
+    flow.lanes[rows + 2 * cell.from[1]].more += 1.0;
+    any = true;
   }
+  if (!any) return;
+  for (let turn = 0; turn < 2; turn++) for (let i = grid.cells; i < grid.end; i++) {
+    const cell = flow.cells[i];
+    const row = rows + 2 * cell.from[1];
+    // One alone is where it would be anyway.
+    if (flow.lanes[row].more < 2.0 || !onBaseline(flow, cell)) continue;
+    const own = styleOf(flow.styles, flow.looks, cell.node);
+    const above = orZero(pointsOf(flow, own.margin[1], grid.inner[0]));
+    if (turn == 0) {
+      const got = askFor(flow, cell.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, joins: [false, false] });
+      flow.cells[i].baseline = baselineOf(got, own);
+      flow.lanes[row].plan = max(flow.lanes[row].plan, flow.cells[i].baseline + above);
+    } else flow.cells[i].shim = flow.lanes[row].plan - cell.baseline - above;
+  }
+  for (let i = rows; i < grid.to[1]; i += 2) { flow.lanes[i].more = 0.0; flow.lanes[i].plan = 0.0; }
 }
 
 /// Makes tracks as large as what is in them wants: first for what is in one track, then for more and more of them.
@@ -874,7 +881,7 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
     const style = styleOf(flow.styles, flow.looks, child);
     if (outOfFlow(style)) continue;
     const mine = styleOf(flow.styles, flow.looks, node);
-    let cell: Cell = { node: child, from: [0, 0], to: [0, 0], set: [false, false], self: [0, 0], flexible: [false, false], intrinsic: [false, false], area: [NO, NO], leastSize: [NO, NO], mostSize: [NO, NO], floor: [NO, NO] };
+    let cell: Cell = { node: child, from: [0, 0], to: [0, 0], set: [false, false], self: [0, 0], flexible: [false, false], intrinsic: [false, false], area: [NO, NO], leastSize: [NO, NO], mostSize: [NO, NO], floor: [NO, NO], baseline: NO };
     for (let i = 0; i < 2; i++) {
       const place = whereOf(flow, grid, child, i);
       cell.from[i] = place.from;

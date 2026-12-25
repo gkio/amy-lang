@@ -205,6 +205,15 @@ test("no line is further away than the 10,000th", t => {
   t.is(placesOf("", ["grid-row: 20000", "grid-row: 9999"]), "0 9999 1x1, 0 9998 1x1")
 })
 
+test("baselines above their boxes are on one line with the others", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } .g { display: grid; grid-template-columns: repeat(3, 50px); align-items: baseline }")
+    block("g") { for (const up of [0, -30, -40]) block { text(`${up}`, { css: `margin-top: ${up}px` }) } }
+  })
+  t.is([0, -30, -40].map(up => screen.place(`${up}`).y), [0.0, 0.0, 0.0])
+})
+
 test("text looks as the sheet says", t => {
   let screen = new Screen(400, 300)
   screen.show(() => {
