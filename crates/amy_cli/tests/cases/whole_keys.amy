@@ -36,6 +36,10 @@ const hosts = new Map<u8[4], string>()
 hosts.set(address, "home")
 print(hosts.get([127, 0, 0, 1]) ?? "none")
 //= home
+const parts = new Map<u8[], i64>()
+for (let i = 0; i < 100; i++) parts.set("ab".repeat(i).bytes(), i)
+print(`${parts.size} ${parts.get("ab".repeat(40).bytes()) ?? 0} ${parts.get([97, 98]) ?? 0} ${parts.has("ba".repeat(40).bytes())}`)
+//= 100 40 1 false
 const grid = new Map<i64 | null, i64>()
 grid.set(null, 9)
 print(grid.get(null) ?? 0)

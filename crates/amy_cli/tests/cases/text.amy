@@ -42,10 +42,12 @@ print(line.includes("two") && !line.includes("2"));
 print("a.b.c".replaceAll(".", "::"));
 print("aaaa".replaceAll("aa", "b"));
 print("ab".replaceAll("ab", ""));
+print(`${"a-b--c".replaceAll("-", "_")} ${"-a".repeat(20).replaceAll("-", "+")} ${"abc".replaceAll("x", "y")}${"".replaceAll("x", "y")}`);
 print("xy".repeat(3) + "|" + "xy".repeat(0));
 //= a::b::c
 //= bb
 //= 
+//= a_b__c +a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a+a abc
 //= xyxyxy|
 
 print(["a", "b", "c"].join("-"));
