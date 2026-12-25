@@ -95,7 +95,6 @@ const REJECTED: &[(&str, &str, &str, &str)] = &[
     ("M20", "enum A { X = 5 }", "1:12", "expected `}`, found `=`"),
     ("M20", "enum A { X, Y, X }", "1:16", "`A` already has a member `X`"),
     ("M26", r#"type A = "a" | "b""#, "1:10", "expected a name, found a string"),
-    ("M27", "type Id = i64", "1:6", "a `type` is one of several types, as in `type Shape = Circle | Square`"),
     ("M33", "const p: i64 | null = null ⏎ print(p!)", "2:8", "expected `)`, found `!`"),
     ("M33", "struct P { x: i64 } ⏎ function f(p: P | null) { print(p?.x) }", "2:35", "expected an expression, found `.`"),
     ("M34", "class A { x: i64 }", "1:7", "expected `;` or a new line, found `A`"),

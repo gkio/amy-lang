@@ -537,13 +537,11 @@ impl Parser<'_> {
             if self.is(Null) {
                 self.mistake(self.span(), format!("`null` cannot be part of a `type`; write `{name} | null` where there may be none"))?;
             }
-            members.push(self.ty_postfix()?);
+            // One type alone is another name for it, which can be that of a function: `type Handler = (x: i64) => i64`.
+            members.push(if members.is_empty() && self.is(LParen) { self.ty()? } else { self.ty_postfix()? });
             if !self.eat(Pipe) {
                 break;
             }
-        }
-        if members.len() == 1 {
-            self.mistake(span, "a `type` is one of several types, as in `type Shape = Circle | Square`")?;
         }
         self.end_statement()?;
         Ok(Union { name, tparams, members, exported, span })

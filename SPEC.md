@@ -770,6 +770,10 @@ not for fields: put `node.next` in a `const` first.
 
 ## One of several types
 
+With one type after it, `type` gives that type another name: `type Id = i64`, or
+`type Handler = (request: Request) => Answer` for a long one. It is the same type under both names. A type of its own
+is a struct, as in `struct UserId { value: i64 }`.
+
 `type` names a value that can be of one type or another. A `switch` or `instanceof` finds out which, and from there on
 the variable is of that type:
 

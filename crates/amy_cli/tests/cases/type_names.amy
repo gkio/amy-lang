@@ -1,0 +1,13 @@
+// `type` with one type is another name for it, also for the type of a function and with type parameters.
+type Id = i64
+struct Request { path: string, user: Id }
+type Handler = (request: Request) => string
+type Pair<T> = [T, T]
+
+function serve(handler: Handler, user: Id): string { return handler({ path: "/", user }) }
+print(serve(request => `${request.path} for ${request.user}`, 7))
+//= / for 7
+const ends: Pair<Id> = [1, 2]
+const sum: i64 = ends[0] + ends[1]
+print(sum)
+//= 3
