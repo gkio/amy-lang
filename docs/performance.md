@@ -290,6 +290,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### What moves looks only at itself, and is painted only if it can be seen
+
+- **Why:** the transform or shadow between two others needs a place in a list of the sheet, and such places are used again. All of them were in one list, which each moving node searched from the start, and which
+  was walked once more for each at the end of a picture. So the work grew with the square of what moves. And what is turned has a clip without edges, so nothing turned was ever left out of a picture: 400 moving
+  cards of which 7 can be seen were painted 400 times.
+- **Decision:** each `Mover` keeps its own places. When it is gone, they go to a list for their kind and length, from which the next one takes them. `drawTree` works out where the corners of a turned box are on the screen, and
+  leaves it out if they are all beyond the same edge.
+- **Came up:** letters that go on where their box ends vanished with the box once that was out of sight, also without any transform. Now the letters and their shadows count too.
+- **Cost:** 8 % more instructions for painting a page of 1,600 nodes where nothing moves, which is 1 % of the picture.
+- **Numbers** for a picture in which all cards move, in instructions: 1,600 cards 48.8 → 24.6 M and 6,400 cards 488 → 98 M. Painting 400 cards 3.2 → 1.0 M, with 29 instead of 801 quads.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

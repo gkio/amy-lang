@@ -5,6 +5,7 @@
 import { Light, colorOf, lightOf, mixIn, Space } from "ui/css/color";
 import { Flow, NO, has, pointsOf, styleOf } from "ui/css/box";
 import { pointsIn, shown, sizeOf } from "ui/css/apply";
+import { lineHeightOf } from "ui/css/flow";
 import { word } from "ui/css/scan";
 import { AUTO, CURRENT, HIDDEN, NONE, NO_OFFSET, NO_SIZE, POINTS, SOLID, Styled, VISIBLE, copyOf } from "ui/css/style";
 import { ImageKind, Picture, Shade, Stop, Value, What } from "ui/css/value";
@@ -12,7 +13,7 @@ import { Look, NOTHING, Painter, box, bytes, colorNow, giveOf, isCut, letters, l
 import { Ui } from "ui/state";
 import { NO_LIMIT, Paragraph } from "ui/text";
 import { Theme } from "ui/theme";
-import { Clip, Node, Role, Shape } from "ui/tree";
+import { Clip, Node, Role, Shape, Turn } from "ui/tree";
 import { ceil, cos, floor, log, max, min, pow, round, sin, sqrt } from "math";
 
 export const FRAME = 6;
@@ -152,7 +153,13 @@ export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
     const clip = ui.trees[1].clips[node.clip];
     const style = styleOf(flow.styles, flow.looks, i);
     const more = reachOf(flow, style, node);
-    if (node.x - more >= clip.right || node.y - more >= clip.bottom || node.x + node.width + more <= clip.left || node.y + node.height + more <= clip.top) continue;
+    const [left, top] = [node.x - more, node.y - more];
+    if (left >= clip.right || top >= clip.bottom) continue;
+    const turned = veils[i].turn != 0;
+    if (turned || node.x + node.width + more <= clip.left || node.y + node.height + more <= clip.top) {
+      const [right, bottom] = endOf(ui, style, node);
+      if (right + more <= clip.left || bottom + more <= clip.top || turned && isOut(ui.turns[ui.turned[i]], left, top, right + more - left, bottom + more - top)) continue;
+    }
     painter.share = veils[i].share;
     painter.mask = veils[i].mask;
     painter.turn = veils[i].turn;
@@ -163,12 +170,30 @@ export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
   painter.turn = 0;
 }
 
+/// Whether nothing of a box can be seen once it is turned. The clip of a turned node has no edges, so only this leaves it out.
+function isOut(turn: Turn, x: f64, y: f64, width: f64, height: f64): bool {
+  const [cornerX, cornerY] = [turn.a * x + turn.c * y + turn.e, turn.b * x + turn.d * y + turn.f];
+  // Where its upper and its left edge go from there.
+  const [topX, topY, sideX, sideY] = [turn.a * width, turn.b * width, turn.c * height, turn.d * height];
+  return cornerX + min(topX, 0.0) + min(sideX, 0.0) >= turn.right || cornerX + max(topX, 0.0) + max(sideX, 0.0) <= turn.left
+    || cornerY + min(topY, 0.0) + min(sideY, 0.0) >= turn.bottom || cornerY + max(topY, 0.0) + max(sideY, 0.0) <= turn.top;
+}
+
+/// Where a node ends on the right and below. Letters go on where their box ends.
+function endOf(ui: Ui, style: Styled, node: Node): f64[2] {
+  const [right, bottom] = [node.x + node.width, node.y + node.height];
+  if (node.shape != Shape.Text || node.role == Role.Input || node.paragraph < 0) return [right, bottom];
+  const paragraph = ui.texts.items[node.paragraph];
+  const high = lineHeightOf(style, style.fontSize, paragraph.lineHeight);
+  return [max(right, node.x + node.left + paragraph.width), max(bottom, node.y + node.top + paragraph.lines.length as f64 * high)];
+}
+
 /// How far out of its box a node can be seen.
 function reachOf(flow: Flow, style: Styled, node: Node): f64 {
   let far = node.shadow * 2.0 + 6.0;
   if (style.outlineStyle != NONE) far = max(far, style.outlineWidth + style.outlineOffset);
-  unsafe {
-    for (let i = style.shadows.from; i < style.shadows.to; i++) {
+  for (const shadows of [style.shadows, style.textShadows]) unsafe {
+    for (let i = shadows.from; i < shadows.to; i++) {
       const [x, y, blur, spread] = shadeOf(flow, flow.css[0].pool.shades[i], style.fontSize);
       far = max(far, max(max(x, -x), max(y, -y)) + blur * 1.5 + spread);
     }
