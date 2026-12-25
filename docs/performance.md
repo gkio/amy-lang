@@ -47,7 +47,8 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 | Times on a busy computer or in a container | Count instead: allocations, bytes, system calls, `sched_yield`, rounds of loops (`--collect counts`). Counts are the same on each run |
 | A busy Mac moves programs to its slow cores, which need more cycles for the same work | Compare in turns, take the least, look at instructions too |
 | The same machine code, 15 to 20 % slower on x86-64, because loops moved in memory | Compare `amy ir` first. `amy profile compare` says `layout` then |
-| The length of the environment moves the stack: 143 to 208 M cycles for one program | Run with several lengths |
+| The length of the environment moves the stack: 143 to 208 M cycles for one program | Run with several lengths. `amy profile compare` gives each round another one |
+| Fewer instructions, and yet slower, or the other way round: one that waits for memory counts as much as any other | `benchmarks/instructions.py` also estimates cycles, with what misses a cache |
 | Two measurements at once | One at a time on a computer, with a lock if several people or agents work there |
 | `--collect waste` said 1 needless copy where 6.2 GB were copied: a slice is not a "whole copy" | Look at `allocated_bytes` and `copied_bytes` in `--collect memory` too |
 | Peak memory looked the same with one thread, and was 25 MB more with ten | Compare with ten threads and a large input before you believe a gain |
@@ -370,6 +371,7 @@ Do not start again without new facts.
 | Hear about disks from the kernel (`com.apple.system.kernel.mount`) | it comes 8 ms before macOS has the disk in its list, so the answer was the old one. AppKit's notice comes in time |
 | Let idle connections go of buffers over 16 KiB | 9 % more instructions for uploads of 20 KB. 64 KiB costs nothing there |
 | Aligning all functions and loops to 64 bytes | hides chance, but `sieve` and `sort` are 5 % slower on Intel |
+| [CodSpeed](https://codspeed.io/docs/instruments/index)'s Valgrind, which weighs each instruction by what it costs on a Zen 4, instead of the misses that every Valgrind counts | For 12 programs that became 5 % faster or slower, the estimate was off by 33 % with instructions alone, 19 % with misses and 17 % with weights too, for 3 to 5 times the work of counting instructions, where misses take twice, and one more thing to install. Reading `twitter` became 10 % faster: misses said 13 %, weights said nothing. Wrong guesses at branches improved nothing either |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
