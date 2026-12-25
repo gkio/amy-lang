@@ -14,7 +14,7 @@ function board(): Board {
   made.full = true
   made.load = { system: 0.1282, user: 0.34 }
   made.history.add(0.4682, 100 * GB)
-  made.volume = { name: "Macintosh HD", total: 512 * GB, free: 1268 * GB / 10 }
+  made.volumes = [{ name: "Macintosh HD", total: 512 * GB, free: 1268 * GB / 10 }, { name: "Backup", total: 4000 * GB, free: 1250 * GB }]
   made.battery = { level: 72, minutes: 312 }
   made.memory = { total: 16 * GIB, used: 8 * GIB, cached: 3 * GIB, swap: 0 }
   made.traffic = { name: "Wi-Fi", up: 1536.0, down: 2500000.0 }
@@ -26,7 +26,7 @@ test("the panel says what is on the board, in the units that people know", t => 
   let [now, panel] = [board(), new Panel("MacBook Pro")]
   let screen = new Screen(420, 640)
   screen.show(() => panel.show(mut now))
-  const wanted = ["126.8", "385.2 GB used", "Macintosh HD 512 GB", "72", "5.2 hours left", "46.82", "12.5%", "System: 13% | User: 34% | Idle: 53%", "Memory Used: 8.00 GB", "1.5 KB/sec", "2.5 MB/sec"]
+  const wanted = ["126.8", "385.2 GB used", "Macintosh HD 512 GB", "72", "5.2 hours left", "46.82", "12.5%", "System: 13% | User: 34% | Idle: 53%", "Memory Used: 8.00 GB", "Memory Free: 8.00 GB", "Backup", "1.25 TB of 4.00 TB free", "1.5 KB/sec", "2.5 MB/sec"]
   t.is(wanted.filter(words => !screen.has(words)).join(", "), "")
   // Without a battery there is no card for one.
   now.battery = null

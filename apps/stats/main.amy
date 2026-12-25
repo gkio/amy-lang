@@ -1,4 +1,4 @@
-//! System Status: `amy build examples/stats/main.amy -o stats`, then `./stats`. It lives in the menu bar.
+//! System Status: `amy build apps/stats/main.amy -o stats`, then `./stats`. It lives in the menu bar.
 import { quit } from "process"
 import { Mutex } from "shared"
 import { Group } from "tasks"

@@ -24,6 +24,10 @@ window { padding: 0; gap: 0; font-size: 12px; --back: #e4e4e4; --card: #f1f1f1; 
 .note { color: var(--quiet); font-size: 10.5px; line-height: 13px; white-space: nowrap }
 .note.fine { font-size: 10px }
 .meter { height: 8px; margin: 18px 0 7px 0 }
+.disk { display: flex; align-items: center; gap: 10px; height: 20px }
+.disk .who { width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.disk .meter { flex: 1; margin: 0 }
+.disk .note { width: 132px; text-align: right }
 .pills { height: 7px; margin: 9px 0 9px 0 }
 .chart { height: 88px; margin: 8px 0 4px 0 }
 .last { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 11px; min-height: 22px }

@@ -542,7 +542,7 @@ a part of its height counts. So nothing in it moves or wraps while it opens.
 **Styles are kept by what they are made of, and only by that.** With a sheet, `css/engine.amy` computes a style once for nodes that
 have the same rules, the same style around them and the same fields. A field that changes with every step makes a new one
 every time. So the place of what is on a canvas is not part of the key: the program says where that is, and its style does
-not depend on it. Before, each step of the cursor in `examples/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
+not depend on it. Before, each step of the cursor in `apps/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
 Sizes that a program animates do belong to a style. For those there is a limit, 256 styles and two for each node, after which all
 are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy` moves something and allows no allocation.
 

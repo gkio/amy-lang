@@ -2,7 +2,7 @@
 import { Image, Pen, Sign, block, button, canvas, css, image, key, shortcut, smooth, text, theme, closeWindow } from "ui"
 import { max, min } from "math"
 import { Board, MOST_ICONS, SHOWS, Shows } from "./board"
-import { Picture, symbol } from "./apple"
+import { Picture, Volume, symbol } from "./apple"
 import { BARS } from "./history"
 import { SHEET } from "./sheet"
 
@@ -43,6 +43,7 @@ export struct Panel {
         this._load(board, grown)
         this._memory(board, grown)
         this._traffic(board)
+        this._disks(board, grown)
       }
       if (button("Show System Settings", "foot")) this.goes = "x-apple.systempreferences:"
       if (this._menu) this._more()
@@ -73,7 +74,8 @@ export struct Panel {
   mut _go(address: string) { this.goes = address.clone(); this._menu = false }
 
   mut _volume(board: Board, grown: f64) {
-    const disk = board.volume
+    const none: Volume = {}
+    const disk = board.volumes.length == 0 ? none : board.volumes[0]
     const used = disk.total - disk.free
     block(board.battery == null ? "card wide" : "card") {
       this._corner("internaldrive.fill", 16.0)
@@ -84,6 +86,23 @@ export struct Panel {
       block("last push") {
         text(`${disk.name} ${(disk.total as f64 / 1000000000.0 + 0.5) as i64} GB`, "note")
         if (button("Manage", "small")) this.goes = "x-apple.systempreferences:com.apple.settings.Storage"
+      }
+    }
+  }
+
+  /// The disks that somebody plugged in.
+  mut _disks(board: Board, grown: f64) {
+    if (board.volumes.length < 2) return
+    block("card wide") {
+      this._corner("externaldrive.fill", 15.0)
+      text("Other Disks", "name")
+      for (let i = 1; i < board.volumes.length; i++) key(i) {
+        const disk = board.volumes[i]
+        block("disk") {
+          text(disk.name, "label who")
+          meter(disk.name, disk.total == 0 ? 0.0 : (disk.total - disk.free) as f64 / disk.total as f64, BLUE, grown)
+          text(`${size(disk.free)} of ${size(disk.total)} free`, "note")
+        }
       }
     }
   }
@@ -126,7 +145,8 @@ export struct Panel {
       const share = smooth(memory.total == 0 ? 0.0 : memory.used as f64 / memory.total as f64) * grown
       const color = memory.pressure >= 4 ? RED : memory.pressure == 2 ? ORANGE : YELLOW
       canvas((pen: Pen) => {
-        const [each, gap] = [pen.width / 8.0, 7.0]
+        const gap = 7.0
+        const each = (pen.width + gap) / 8.0
         for (let i = 0; i < 8; i++) {
           pen.box(i as f64 * each, 0, each - gap, pen.height, { color: track(), radius: pen.height / 2.0 })
           const full = min(share * 8.0 - i as f64, 1.0)
@@ -135,6 +155,7 @@ export struct Panel {
       }, "pills", `Memory, ${(share * 100.0) as i64} % used`)
       text(`Physical Memory: ${(memory.total as f64 / GIB + 0.5) as i64} GB`, "note")
       text(`Memory Used: ${fixed(memory.used as f64 / GIB, 2)} GB`, "note")
+      text(`Memory Free: ${fixed((memory.total - memory.used) as f64 / GIB, 2)} GB`, "note")
       text(`Cached Files: ${fixed(memory.cached as f64 / GIB, 2)} GB`, "note")
       text(`Swap Used: ${fixed(memory.swap as f64 / GIB, 2)} GB`, "note")
       block("last push") {
@@ -254,6 +275,7 @@ export function fixed(x: f64, digits: i64): string {
 }
 function whole(share: f64): i64 { return (share * 100.0 + 0.5) as i64 }
 function gigabytes(bytes: i64): string { return fixed(bytes as f64 / 1000000000.0, 1) }
+function size(bytes: i64): string { return bytes < 1000000000000 ? `${gigabytes(bytes)} GB` : `${fixed(bytes as f64 / 1000000000000.0, 2)} TB` }
 export function speed(bytes: f64): string {
   if (bytes < 1000.0) return `${(bytes + 0.5) as i64} bytes/sec`
   if (bytes < 1000000.0) return `${fixed(bytes / 1000.0, 1)} KB/sec`

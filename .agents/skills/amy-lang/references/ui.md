@@ -190,7 +190,7 @@ function track(clip: Clip) {
 - **To type into a canvas**, `pen.writes(label, line, from, to, x, y, height)` returns a `Writing`. Its `typed` is a `Typed[]`: letters
   and keys in their order, also from the clipboard and from input methods. `line` is the text around the cursor, `from` and `to` what is
   chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.
-  `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`examples/edit`](../../../../examples/edit) is an editor made so.
+  `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`apps/edit`](../../../../apps/edit) is an editor made so.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
 - `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
 
@@ -297,12 +297,12 @@ try tray("Counter", open => {
 ```
 
 The panel is as high as what is in it, also when that changes, unless `height` is given. While it is away, the body only runs after `wake()`,
-and its pictures take no memory. So the thread that finds something out should ask for less then as well: `examples/stats` keeps `open` next
+and its pictures take no memory. So the thread that finds something out should ask for less then as well: `apps/stats` keeps `open` next
 to the numbers in a `Mutex`, and wakes its thread through a pipe when it becomes true. Never hold the `Mutex` while asking the system.
 
 - Whoever asks for `shortcut("escape")` in the body gets it first. So a menu in the panel closes before the panel does.
 - There is no button to end the program unless you make one: `closeWindow()`.
-- `examples/stats/apple.amy` shows how to call AppKit for a symbol, an icon, a setting that stays, and opening an address.
+- `apps/stats/apple.amy` shows how to call AppKit for a symbol, an icon, a setting that stays, and opening an address.
 
 ## What often goes wrong
 

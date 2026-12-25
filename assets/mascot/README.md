@@ -9,6 +9,7 @@ pink of the `y` in the logo.
 | <img alt="Amy wants you to throw the ball" src="bow.webp" height="160"><br>`bow` | <img alt="Amy, round as a mochi" src="mochi.webp" height="160"><br>`mochi` | <img alt="The head of Amy" src="head.webp" height="160"><br>`head`, for icons |
 | <img alt="Amy raises a mug of beer" src="cheers.webp" height="160"><br>`cheers`, for AmyBrew | <img alt="Amy drinks from a mug of beer" src="sip.webp" height="160"><br>`sip`, for AmyBrew | |
 | <img alt="Amy plays the electric guitar, sewn as a patch" src="rocker.webp" height="160"><br>`rocker` | <img alt="Amy in a leather jacket winks, on a round patch of denim" src="rocker-patch.webp" height="160"><br>`rocker-patch` | |
+| <img alt="Amy holds a pencil as tall as she is" src="pencil.webp" height="160"><br>`pencil`, for Amy Edit | <img alt="Amy listens with a stethoscope" src="stethoscope.webp" height="160"><br>`stethoscope`, for System Status | |
 
 ## Reference
 
@@ -54,6 +55,8 @@ What the tools have so far:
 | --- | --- | --- | --- |
 | AmyBrew, `cheers` | a rounded glass mug with a white foam crown | golden yellow `#FFC22E`, only in the mug | standing, raising the mug as for a toast, the other paw on her hip, open happy mouth |
 | AmyBrew, `sip` | the same mug | the same | sitting, both paws around the mug, eyes closed, foam on the tip of her nose |
+| Amy Edit, `pencil` | a pencil as tall as she is | violet `#7C5CFF`, only on the pencil | sitting, both paws around it like a lance, face "determined" with a small smile |
+| System Status, `stethoscope` | a stethoscope | blue `#2E95FF`, only on it | standing, the round piece held out, the other paw on her hip, face "thinking" |
 
 If something is wrong, change one thing at a time: "Change only the comb. Keep everything else the same."
 

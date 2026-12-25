@@ -11,6 +11,8 @@ extern function objc_msgSend as ask(to: Ptr<u8>, what: Ptr<u8>): Ptr<u8>
 extern function objc_msgSend as ask1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): Ptr<u8>
 extern function objc_msgSend as ask2(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8>
 extern function objc_msgSend as askNumber(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): i64
+extern function objc_msgSend as askAt(to: Ptr<u8>, what: Ptr<u8>, at: i64): Ptr<u8>
+extern function objc_msgSend as askAll(to: Ptr<u8>, what: Ptr<u8>, keys: Ptr<u8>, options: i64): Ptr<u8>
 extern function objc_msgSend as setNumber(to: Ptr<u8>, what: Ptr<u8>, value: i64, key: Ptr<u8>): void
 extern function objc_msgSend as askSize(to: Ptr<u8>, what: Ptr<u8>): Size
 extern function objc_msgSend as askWeight(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>
@@ -137,20 +139,33 @@ export struct Volume {
   copy(): Volume { return { name: this.name.clone(), total: this.total, free: this.free } }
 }
 
-/// The disk of the system. What is free is what Finder says: the system empties caches if somebody needs the room.
-export function volume(): Volume {
+/// The disk of the system, and then all others that people see in Finder. What is free is what Finder says: the system empties
+/// caches if somebody needs the room. That answer takes macOS 11 ms for each disk, so nobody should ask often.
+export function volumes(): Volume[] {
   return pooled(() => {
-    const path = textFor("/")
-    const at = send1(classOf("NSURL\0"), "fileURLWithPath:\0", path)
-    letGo(path)
-    const [name, total, free] = [constant("NSURLVolumeLocalizedNameKey\0"), constant("NSURLVolumeTotalCapacityKey\0"), constant("NSURLVolumeAvailableCapacityForImportantUsageKey\0")]
+    const [name, total, free, now, root] = [constant("NSURLVolumeLocalizedNameKey\0"), constant("NSURLVolumeTotalCapacityKey\0"), constant("NSURLVolumeAvailableCapacityForImportantUsageKey\0"), constant("NSURLVolumeAvailableCapacityKey\0"), constant("NSURLVolumeIsRootFileSystemKey\0")]
     const keys = send(classOf("NSMutableArray\0"), "array\0")
-    send1(keys, "addObject:\0", name)
-    send1(keys, "addObject:\0", total)
-    send1(keys, "addObject:\0", free)
-    const values = send2(at, "resourceValuesForKeys:error:\0", keys, null)
-    if (values == null) return {} as Volume
-    return { name: textOf(send1(values, "objectForKey:\0", name)), total: numberOf(send1(values, "objectForKey:\0", total)), free: numberOf(send1(values, "objectForKey:\0", free)) } as Volume
+    for (const key of [name, total, free, now, root]) send1(keys, "addObject:\0", key)
+    let found: Volume[] = []
+    unsafe {
+      const hidden = 2
+      const mounted = askAll(send(classOf("NSFileManager\0"), "defaultManager\0"), sel_registerName(chars("mountedVolumeURLsIncludingResourceValuesForKeys:options:\0")), null, hidden)
+      if (mounted == null) return found
+      const count = askNumber(mounted, sel_registerName(chars("count\0")), null)
+      for (let i = 0; i < count; i++) {
+        const values = send2(askAt(mounted, sel_registerName(chars("objectAtIndex:\0")), i), "resourceValuesForKeys:error:\0", keys, null)
+        if (values == null) continue
+        const number = (key: Ptr<u8>): i64 => { const value = send1(values, "objectForKey:\0", key); return value == null ? 0 : numberOf(value) }
+        // Only disks of Apple's own kind know about caches.
+        const one: Volume = { name: textOf(send1(values, "objectForKey:\0", name)), total: number(total), free: number(free) > 0 ? number(free) : number(now) }
+        const first = number(root) != 0
+        // An image that came with a download is always full, and nobody asks for its room.
+        if (!first && one.free <= 0) continue
+        found.push(one)
+        if (first) found.swap(0, found.length - 1)
+      }
+    }
+    return found
   })
 }
 

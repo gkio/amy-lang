@@ -1,7 +1,7 @@
 //! What is known about the computer, and how often it is worth finding out. The thread that reads writes it down here, and the
 //! panel shows it.
 import { Mutex } from "shared"
-import { Picture, Volume, iconOf, volume } from "./apple"
+import { Picture, Volume, iconOf, volumes } from "./apple"
 import { History } from "./history"
 import { Battery, Load, Memory, Reader, Traffic, battery, moment, nameIn } from "./system"
 
@@ -17,7 +17,8 @@ export struct Board {
   history: History
   memory: Memory = {}
   traffic: Traffic = {}
-  volume: Volume = {}
+  /// The first is the one of the system.
+  volumes: Volume[] = []
   battery: Battery | null = null
   apps: App[] = []
   /// Pictures of these and of some that were there before.
@@ -84,10 +85,10 @@ export struct Sampler {
       this._reader.tops(0)
       this._reader.traffic()
       const [memory, power] = [this._reader.memory(), battery()]
-      const disk = volume()
+      const disks = volumes()
       this._volumeAt = now
       this._batteryAt = now
-      board.use(b => { b.memory = memory; b.battery = power; b.volume = disk.copy(); b.full = true })
+      board.use(b => { b.memory = memory; b.battery = power; b.volumes = disks.map(disk => disk.copy()); b.full = true })
       return 400
     }
     const [memory, traffic] = [this._reader.memory(), this._reader.traffic()]
@@ -103,7 +104,7 @@ export struct Sampler {
     })
     if (now - this._batteryAt > 10 * SECOND) { this._batteryAt = now; const power = battery(); board.use(b => { b.battery = power }) }
     // Asks another program, so it is not free.
-    if (now - this._volumeAt > 60 * SECOND) { this._volumeAt = now; const disk = volume(); board.use(b => { b.volume = disk.copy() }) }
+    if (now - this._volumeAt > 60 * SECOND) { this._volumeAt = now; const disks = volumes(); board.use(b => { b.volumes = disks.map(disk => disk.copy()) }) }
     return 1000
   }
 }

@@ -17,20 +17,12 @@ fn amy(args: &[&str]) -> (String, Option<i32>) {
 #[test]
 fn people_can_use_the_controls() {
     let everywhere = ["crates/amy_cli/tests/ui", "examples/ui", "examples/video", "examples/studio"];
-    // They ask macOS itself: for the sound of other programs, and about files.
-    let here: &[&str] = if cfg!(target_os = "macos") { &["apps/equalizer", "examples/edit"] } else { &[] };
+    // They ask macOS itself: for the sound of other programs, about files, and what the computer does.
+    let here: &[&str] = if cfg!(target_os = "macos") { &["apps/equalizer", "apps/edit", "apps/stats"] } else { &[] };
     for folder in everywhere.iter().chain(here) {
         let (said, status) = amy(&["test", folder]);
         assert_eq!(status, Some(0), "{said}");
     }
-}
-
-/// Its panel reads macOS, so there is nothing to test it with elsewhere.
-#[test]
-#[cfg(target_os = "macos")]
-fn the_menu_bar_shows_the_system() {
-    let (said, status) = amy(&["test", "examples/stats"]);
-    assert_eq!(status, Some(0), "{said}");
 }
 
 /// Opens some windows with a real graphics processor, and checks what they do with memory.
