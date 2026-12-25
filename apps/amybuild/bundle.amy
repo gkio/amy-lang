@@ -742,7 +742,8 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
     if (source == null) return { text: "", legal: "", marks: [] } as Printed
     return print(unit.text, source, unit.form == Form.Common, linker.alive[job.module], job.words, slots[job.chunk], minify, mapped, job.opened, job.open)
   })
-  let at = 0
+  // From the end, so that each can go once it is in its chunk.
+  for (let i = 0; i < printed.length / 2; i++) printed.swap(i, printed.length - 1 - i)
   for (let c = 0; c < chunks.length; c++) {
     let body = ""
     let head = ""
@@ -753,9 +754,9 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
     for (const id of chunks[c].modules) {
       const unit = units[id]
       const source = unit.source
-      const { text, legal: comments, marks } = printed[at]
-      at++
-      if (source == null) continue
+      const one = printed.pop()
+      if (source == null || one == null) continue
+      const { text, legal: comments, marks } = one
       const nameOf = (k: i64): string => writer.tallies[c].textOf(id << 32 | (source.own + k))
       if (comments != "" && !legal.includes(comments)) legal += comments
       if (unit.form == Form.External) {
@@ -824,8 +825,11 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       const outer = field(name)
       given += `${given == "" ? "" : ","}${own == outer ? own : `${own} as ${outer}`}`
     }
-    chunks[c].text = `${head}${body}${given == "" ? "" : `export{${given}};`}\n${legal}`
     for (mut spot of chunks[c].spots) spot.start += head.length
+    // The largest piece comes last, so that the text gets the room it needs and not twice as much.
+    body.push(`${given == "" ? "" : `export{${given}};`}\n${legal}`)
+    head.push(body)
+    chunks[c].text = head
   }
 }
 

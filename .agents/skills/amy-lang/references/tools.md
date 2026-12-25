@@ -186,6 +186,7 @@ end by itself: `--timeout 10`.
 | a text that is stored in a struct or an array and used again afterwards, or that something else keeps: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own, and the last use of a text, also as `out.push(person.name)`, moves it |
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
+| a text or array that grew by `push` and is kept for long: up to half of its room is empty | keep `text.clone()`, which takes only what it needs. In AmyBuild, 6,000 such texts held 8.6 MB for nothing. Not worth it for what is soon gone |
 | `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |
 | `i64 \| null` or `f64 \| null` in millions of items: 16 bytes each | a number that does not occur, such as -1. Texts, arrays, `bool`, enums, functions and structs with one of these need no more room for `null` |
 | a loop that reads one field of millions of large structs: 1.02 ns an item with 64 bytes each | an array for that field alone: 0.10 ns. Not for structs up to 12 bytes, whole items or items in any order: that was as fast or slower |

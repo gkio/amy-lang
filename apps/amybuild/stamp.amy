@@ -11,11 +11,14 @@ export function markOf(chunk: i64, isStyle: bool): string { return `~${isStyle ?
 /// The hashes of all chunks and of their style sheets.
 export struct Hashes { scripts: string[], styles: string[] }
 
+/// All that the name of a chunk needs to know of its text: a hash, and the chunks whose names are in it.
+export struct Print { hash: string, refs: i64[] }
+
+export function printOf(text: string): Print { return { hash: hashOf(text), refs: marksIn(text) } }
+
 /// The hash of a chunk covers its text, and that of all whose names are in it, and in those, and so on.
-export function hashesOf(scripts: string[], styles: string[]): Hashes {
-  const own = scripts.map(text => hashOf(text))
+export function hashesOf(scripts: Print[], styles: string[]): Hashes {
   const sheets = styles.map(text => hashOf(text))
-  const refs = scripts.map(text => marksIn(text))
   const all: string[] = []
   for (let c = 0; c < scripts.length; c++) {
     const path = [c]
@@ -23,8 +26,8 @@ export function hashesOf(scripts: string[], styles: string[]): Hashes {
     seen[c] = true
     let text = ""
     for (let i = 0; i < path.length; i++) {
-      text += `${own[path[i]]}${sheets[path[i]]}`
-      for (const to of refs[path[i]]) if (to < seen.length && !seen[to]) { seen[to] = true; path.push(to) }
+      text += `${scripts[path[i]].hash}${sheets[path[i]]}`
+      for (const to of scripts[path[i]].refs) if (to < seen.length && !seen[to]) { seen[to] = true; path.push(to) }
     }
     all.push(hashOf(text))
   }

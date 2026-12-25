@@ -170,8 +170,11 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
     if (!minify && printer.out.length > 0) printer.keep("\n")
   }
   if (printer.pending) printer.out.push(open ? "," : ";")
-  let { out, legal, marks } = printer
-  return { text: out, legal, marks }
+  const { out } = printer
+  // It grew by doubling. A copy takes only what it needs, and thousands of these wait for their chunk.
+  const text = out.clone()
+  let { legal, marks } = printer
+  return { text, legal, marks }
 }
 
 /// Copies code without spaces and comments.

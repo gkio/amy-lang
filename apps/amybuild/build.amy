@@ -12,7 +12,7 @@ import { readJs } from "./read"
 import { realOf } from "./resolve"
 import { Part, scanPage } from "./scan"
 import { Known } from "./source"
-import { ASSETS, Hashes, assetOf, filled, hashesOf } from "./stamp"
+import { ASSETS, Hashes, assetOf, filled, hashesOf, printOf } from "./stamp"
 import { addressOf, sheetOf } from "./style"
 import { isExternal, joinPath } from "./url"
 
@@ -173,7 +173,7 @@ export function build(plan: Plan): Built throws {
   for (let id = 0; id < texts.length; id++) if (builder.project.units[id].form == Form.Style) builder.project.units[id].text = texts[id].clone()
 
   const styles = chunks.map(chunk => chunk.styles.length == 0 ? "" : builder.sheets(chunk.styles))
-  const hashes = hashesOf(chunks.map(chunk => chunk.text.clone()), styles)
+  const hashes = hashesOf(chunks.map(chunk => printOf(chunk.text)), styles)
   for (const page of pages) {
     const path = builder.project.units[page].path.clone()
     builder.put(path.slice(1, path.length), filled(builder.page(page, chunks), hashes))
@@ -226,10 +226,10 @@ export function store(built: Built, folder: string) throws {
       if (!made.has(place)) makeFolder(place)
       made.set(place.clone(), true)
     }
-    try writeFile(`${folder}/${output.path}`, output.text)
     names += `${output.path}\n`
     made.set(output.path.clone(), true)
   }
+  try built.outputs.parallelMap(output => { try writeFile(`${folder}/${output.path}`, output.text); return true })
   // Only what this program has written itself, and nothing that leads out.
   for (const name of before) if (!made.has(name) && !name.startsWith("/") && !name.includes("..") && exists(`${folder}/${name}`)) try remove(`${folder}/${name}`)
   try writeFile(list, names)

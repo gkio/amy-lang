@@ -10,7 +10,7 @@ import { bundle } from "./bundle"
 import { mapOf } from "./maps"
 import { read } from "./read"
 import { Known } from "./source"
-import { filled, hashesOf, markOf } from "./stamp"
+import { filled, hashesOf, markOf, printOf } from "./stamp"
 import { asksOf, sheetOf } from "./style"
 import { compile } from "./types"
 import { Language } from "../jsparse/scan"
@@ -256,7 +256,7 @@ test("a style sheet has those in it that it imports, and a CSS module the names 
 
 test("the name of a chunk changes with all that it leads to", t => {
   // The first one leads to the second, and both to each other's style sheets.
-  const name = (text: string): string => filled(markOf(0, false), hashesOf([`import "./b-${markOf(1, false)}.js"`, text], ["", "a{}"]))
+  const name = (text: string): string => filled(markOf(0, false), hashesOf([`import "./b-${markOf(1, false)}.js"`, text].map(one => printOf(one)), ["", "a{}"]))
   t.is(name("1").length, markOf(0, false).length)
   t.ok(name("1") != name("2"))
   t.is(name("1"), name("1"))
