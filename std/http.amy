@@ -40,6 +40,8 @@ struct Head {
   end: i64
   /// Whether the connection stays open afterwards.
   keep: bool
+  /// Whether the client waits for `goOn` before it sends the body.
+  asks: bool
 }
 
 export struct Request {
@@ -92,7 +94,7 @@ export struct Answer {
 }
 
 function refuse(status: i64): Head {
-  return { status: status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, end: 0, keep: false };
+  return { status: status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, end: 0, keep: false, asks: false };
 }
 
 /// Reads the head of the request that `text` starts with.
@@ -114,6 +116,7 @@ function readHead(text: string): Head {
   if (!old && version != "HTTP/1.1") return refuse(version.startsWith("HTTP/") ? 505 : 400);
 
   let keep = !old;
+  let asks = false;
   let hosts = 0;
   let size: i64 | null = null;
   let at = lineEnd + 2;
@@ -132,6 +135,8 @@ function readHead(text: string): Head {
       if (number > largestBody()) return refuse(413);
       size = number;
     }
+    // HTTP/1.0 has no such answer: a server in between would take it for the last one.
+    if (sameName(name, "expect")) asks = !old && sameName(value, "100-continue");
     if (sameName(name, "connection")) {
       for (const option of value.split(",")) {
         if (sameName(option.trim(), "close")) keep = false;
@@ -147,8 +152,13 @@ function readHead(text: string): Head {
   return {
     status: last <= text.length ? 200 : 0, methodEnd: methodEnd, targetEnd: targetEnd,
     fields: lineEnd + 2, body: body, end: last, keep: keep,
+    // Whoever has begun with the body does not wait.
+    asks: asks && text.length == body && last > body,
   };
 }
+
+/// Tells a client that its body is welcome. The answer follows once that is there.
+function goOn(): string { return "HTTP/1.1 100 Continue\r\n\r\n"; }
 
 /// Whether `text` can be the name of a header or a method.
 function isName(text: string): bool {
@@ -193,13 +203,15 @@ struct Connection {
   slow: bool
   /// Whether to close it once everything is sent.
   closing: bool
+  /// Whether the client knows that it can send the body of the request that is not complete.
+  told: bool
   /// Whether everything is sent and the client knows. Closing at once would make the system throw
   /// away answers that are still on their way if the client goes on sending.
   finished: bool
 }
 
 function unused(): Connection {
-  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, finished: false };
+  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, told: false, finished: false };
 }
 
 export struct Server {
@@ -234,6 +246,9 @@ export struct Server {
       if (!this._busy) { this._find(); continue; }
       if (this._connections[this._socket()].closing) { this._leave(); continue; }
       const head = readHead(this._received.slice(this._done, this._received.length));
+      // The same head comes here again if the client was too slow for the answers before it.
+      if (head.asks && !this._connections[this._socket()].told) this._answers.push(goOn());
+      this._connections[this._socket()].told = head.asks;
       if (head.status == 0) { this._leave(); continue; }
       this._connections[this._socket()].closing = !head.keep;
       if (head.status != 200) { this._answer(reason(head.status), head.status, "text/plain", false); continue; }
@@ -452,6 +467,7 @@ function receiveRest(mut socket: Socket, mut request: Request, patience: i64): b
   try group.limit(patience);
   let next = request._text.length + leastPart();
   while (request._head.status == 0) {
+    if (request._head.asks) try socket.write(goOn());
     if (try socket.read(mut request._text) == 0) return false;
     request._head = readHead(request._text);
     if (request._text.length < next) continue;
