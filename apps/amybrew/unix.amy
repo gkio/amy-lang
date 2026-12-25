@@ -22,10 +22,12 @@ extern function access(path: Ptr<u8>, mode: i32): i32
 extern function isatty(file: i32): i32
 extern function time(at: Ptr<i64>): i64
 extern function localtime_r(at: Ptr<i64>, to: Ptr<i32>): Ptr<i32>
-extern function execv(path: Ptr<u8>, words: Ptr<Ptr<u8>>): i32
 extern function posix_spawn(to: Ptr<i32>, path: Ptr<u8>, files: Ptr<u8>, options: Ptr<u8>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
 extern function posix_spawn_file_actions_init(files: Ptr<u8>): i32
 extern function posix_spawn_file_actions_addopen(files: Ptr<u8>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32
+extern function posix_spawn_file_actions_adddup2(files: Ptr<u8>, from: i32, to: i32): i32
+extern function posix_spawn_file_actions_addclose(files: Ptr<u8>, file: i32): i32
+extern function pipe(ends: Ptr<i32>): i32
 extern function posix_spawn_file_actions_destroy(files: Ptr<u8>): i32
 extern function waitpid(id: i32, status: Ptr<i32>, options: i32): i32
 extern function sysctlbyname(name: Ptr<u8>, to: Ptr<u8>, size: Ptr<i64>, from: Ptr<u8>, length: i64): i32
@@ -40,6 +42,8 @@ extern function pwrite(file: i32, from: Ptr<u8>, size: i64, at: i64): i64
 extern function munmap(at: Ptr<u8>, size: i64): i32
 extern function kill(id: i32, number: i32): i32
 extern function getpid(): i32
+extern function getppid(): i32
+extern function proc_name(id: i32, to: Ptr<u8>, size: u32): i32
 extern function getuid(): u32
 extern function getpwuid(id: u32): Ptr<Ptr<u8>>
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64
@@ -342,6 +346,15 @@ export function setInterruptible(on: bool) { unsafe { signal(2, on ? 0 : 1) } }
 
 export function processId(): i64 { unsafe { return getpid() as i64 } }
 
+/// The name of the program that started this one, or "".
+export function parentName(): string {
+  let name: u8[64]
+  unsafe {
+    const size = proc_name(getppid(), __address(name[0]), 64)
+    return size <= 0 ? "" : __text(__address(name[0]), size as i64).clone()
+  }
+}
+
 /// Whether a process still runs.
 export function isRunning(id: i64): bool { unsafe { return kill(id as i32, 0) == 0 } }
 
@@ -408,15 +421,6 @@ export function relativePath(folder: string, path: string): string {
 
 // ---- Other programs ----
 
-/// What runs in place of this program from here on, with its files and environment. Only returns if that does not work.
-export function become(path: string, words: string[]) throws {
-  const texts = words.map(word => `${word}\0`)
-  const name = `${path}\0`
-  const starts = addresses(texts)
-  unsafe { execv(__address(name.bytes()[0]), __address(starts[0])) }
-  throw systemError("cannot run", path)
-}
-
 function addresses(texts: string[]): Ptr<u8>[] {
   const starts: Ptr<u8>[] = []
   unsafe {
@@ -427,8 +431,8 @@ function addresses(texts: string[]): Ptr<u8>[] {
 }
 
 /// Starts a program. The first word is its path. What it writes to standard output goes into the file `output`, if that is not
-/// "", and what it says to standard error into `errors`.
-export function start(words: string[], output: string = "", errors: string = ""): i64 throws {
+/// "", and what it says to standard error into `errors`. If `writes` is the end of a pipe, it goes there, and `reads` is the other end.
+export function start(words: string[], output: string = "", errors: string = "", reads: i32 = -1, writes: i32 = -1): i64 throws {
   const texts = words.map(word => `${word}\0`)
   const starts = addresses(texts)
   const out = `${output}\0`
@@ -441,6 +445,11 @@ export function start(words: string[], output: string = "", errors: string = "")
     // O_WRONLY | O_CREAT | O_TRUNC
     if (output != "") posix_spawn_file_actions_addopen(actions, 1, __address(out.bytes()[0]), 0x601, 0o644)
     if (errors != "") posix_spawn_file_actions_addopen(actions, 2, __address(wrong.bytes()[0]), 0x601, 0o644)
+    if (writes >= 0) {
+      posix_spawn_file_actions_adddup2(actions, writes, 1)
+      posix_spawn_file_actions_addclose(actions, writes)
+      posix_spawn_file_actions_addclose(actions, reads)
+    }
     const failed = posix_spawn(__address(id), starts[0], actions, null, __address(starts[0]), _NSGetEnviron()[0])
     posix_spawn_file_actions_destroy(actions)
     if (failed != 0) throw new Error(`cannot run ${words[0]}`, "ENOEXEC")
@@ -509,12 +518,26 @@ export function userId(): i64 { unsafe { return getuid() as i64 } }
 
 /// Runs a program to its end, and gets what it writes to standard output.
 export function ask(words: string[], mut said: string, errors: string = "/dev/null"): i64 throws {
-  // ponytail: a file and not a pipe, as nothing here says so much that it matters.
-  const path = `${environment("TMPDIR") ?? "/tmp"}/amybrew.${processId()}`
-  const status = try run(words, path, errors)
-  said = try readFile(path)
-  try removeFile(path)
-  return status
+  let ends: i32[2]
+  unsafe { if (pipe(__address(ends[0])) != 0) throw systemError("cannot make a pipe for", words[0]) }
+  let id = -1
+  let wrong = ""
+  try { id = start(words, "", errors, ends[0], ends[1]) } catch (e) { wrong = e.message }
+  unsafe { close(ends[1]) }
+  const bytes: u8[] = []
+  let part: u8[4096]
+  while (id >= 0) {
+    let size = 0
+    unsafe { size = read(ends[0], __address(part[0]), 4096) }
+    if (size <= 0) break
+    for (let i = 0; i < size; i++) bytes.push(part[i])
+  }
+  unsafe {
+    close(ends[0])
+    if (id < 0) throw new Error(wrong, "ENOEXEC")
+    said = bytes.length == 0 ? "" : __text(__address(bytes[0]), bytes.length).clone()
+  }
+  return wait(id)
 }
 
 /// Runs a program to its end.

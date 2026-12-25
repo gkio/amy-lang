@@ -8,7 +8,7 @@ import { Formula } from "./formula"
 import { Part, partsOf } from "./keg"
 import { relink, signAgain } from "./macho"
 import { matching } from "./glob"
-import { arrow, leave } from "./answer"
+import { arrow, refusal } from "./answer"
 import { asRoot, rooted } from "./journal"
 import { fromHome } from "./parts"
 import { scriptFor } from "./bootstrap"
@@ -73,7 +73,7 @@ const CASK_STEPS = [
 ]
 
 export function checkCaskSteps(steps: Json, name: string) throws {
-  for (const step of steps.items) if (!CASK_STEPS.some(known => known == step.textAt("type"))) throw leave(`${name} has the step ${step.textAt("type")}`)
+  for (const step of steps.items) if (!CASK_STEPS.some(known => known == step.textAt("type"))) throw refusal(`${name} has the step ${step.textAt("type")}`)
 }
 
 /// Does steps of a cask, whose files are in `folder`. If it only `goesAway`, the links go that were made when it came.
@@ -105,7 +105,7 @@ export function checkSteps(entry: Json, name: string) throws {
   const at = entry.place("post_install_steps")
   if (at >= 0) for (const step of entry.items[at].items) {
     const type = step.textAt("type")
-    if (!STEPS.some(known => known == type) || step.isTrue("sudo")) throw leave(`${name} ends its installation with ${type}`)
+    if (!STEPS.some(known => known == type) || step.isTrue("sudo")) throw refusal(`${name} ends its installation with ${type}`)
   }
 }
 

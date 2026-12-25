@@ -557,6 +557,18 @@ test(\"counts without a list\", t => {
     }
 }
 
+/// A borrowed value that may be missing is passed on as it is, so showing it makes nothing but the text.
+#[test]
+fn showing_what_is_borrowed_and_may_be_missing_allocates_nothing() {
+    let project = Project::new("budget_borrowed");
+    project.tests(
+        "a.test.amy",
+        "test(\"shows\", t => {\n  const lists = [[1, 2], [3]]\n  let out = \"x\".repeat(100)\n  out.clear()\n  t.within({ allocations: 0 }, () => {\n    out.clear()\n    lists.at(0).format(mut out)\n    lists.at(5).format(mut out)\n  })\n  t.is(out, \"[1, 2]null\")\n})\n",
+    );
+    let ran = project.run(&["test"]);
+    assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
+}
+
 #[test]
 fn budgets_count_in_all_threads_until_the_work_ends() {
     let project = Project::new("budget_threads");

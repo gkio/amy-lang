@@ -1,20 +1,18 @@
 //! `search`: the names that contain a text, and those that look like it.
 import { Settings } from "./settings"
 import { Packages } from "./packages"
-import { Answer, leave } from "./answer"
+import { Answer, arrow, refusal } from "./answer"
 import { Group, Look, Row, Shade, Tone, counted } from "./look"
 import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
 import { compareVersions } from "./version"
-import { Spelling, small } from "./spelling"
+import { Spelling, capitals, small } from "./spelling"
 import { caskVersion, isFromCore, isCaskFromCore } from "./cellar"
-import { taps, formulaNames, caskNames, aliasNames, changesNames } from "./taps"
-import { today } from "./unix"
+import { Trust, taps, formulaNames, caskNames, aliasNames, aliasTarget, changesNames } from "./taps"
+import { Pattern } from "./pattern"
+import { nameOf, today } from "./unix"
 
 export function search(settings: Settings, packages: Packages, query: string, withFormulae: bool, withCasks: bool): Answer throws {
-  for (const c of query.bytes()) if (c < 32 || c > 126 || c == "\"" || c == "\\" || c == "#") throw leave("the text has unusual characters")
-  if (query.startsWith("/") && query.endsWith("/") && query.length > 1) throw leave("a regular expression")
-  if (query.split("/").length == 3) throw leave("a name in a tap")
-  if (settings.terminal && hasAdvice(packages, small(query))) throw leave("advice about a missing formula")
+  if (settings.terminal && hasAdvice(packages, small(query))) throw refusal("advice about a missing formula")
   const formulae = withFormulae ? try findFormulae(settings, packages, query) : []
   const casks = withCasks ? try findCasks(settings, packages, query) : []
   if (settings.terminal) return shown(settings, packages, small(query), formulae, casks)
@@ -24,7 +22,7 @@ export function search(settings: Settings, packages: Packages, query: string, wi
   if (formulae.length > 0 && casks.length > 0) answer.out += "\n"
   if (casks.length > 0) answer.out += `${casks.map(hit => hit.name).join("\n")}\n`
   if (formulae.length == 0 && casks.length == 0) {
-    answer.errors = `Error: No formulae or casks found for "${query}".\n`
+    answer.errors = `Error: No formulae or casks found for "${query.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}".\n`
     answer.status = 1
   }
   return answer
@@ -52,7 +50,14 @@ function shown(settings: Settings, packages: Packages, query: string, formulae: 
     const isCask = i >= formulae.length
     const hit = isCask ? casks[i - formulae.length] : formulae[i]
     const about = isCask ? packages.aboutCask(hit.target) : packages.aboutFormula(hit.target)
-    if (about == null) continue
+    if (about == null) {
+      // What a tap says about it is Ruby. Only its name is known.
+      const last = nameOf(hit.target)
+      const here = isCask ? caskVersion(settings, last) : versionHere(settings, last)
+      if (here != "") groups[0].items.push({ name: hit.name, state: `${isCask ? "cask" : "formula"} ${here}`, about: "" })
+      else groups[isCask ? 2 : 1].items.push({ name: hit.name, about: "" })
+      continue
+    }
     const kind = isCask ? "cask" : "formula"
     const trouble = troubleOf(about, day)
     const time = timeOf(about, trouble)
@@ -111,49 +116,68 @@ export function unknown(settings: Settings, packages: Packages, name: string, co
 
 // ---- Finding ----
 
-/// Letters, digits, `@` and `+` in small letters: all that counts.
-function simple(text: string): string { return kept(small(text)) }
-
-function kept(text: string): string {
-  let same = true
-  for (const c of text.bytes()) if (!counts(c)) same = false
-  if (same) return text
-  const bytes = text.bytes().filter(c => counts(c))
-  if (bytes.length == 0) return ""
-  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
-}
-
-function counts(c: u8): bool { return c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "@" || c == "+" }
-
 function findFormulae(settings: Settings, packages: Packages, query: string): Hit[] throws {
-  const text = simple(query)
+  const wanted = try Pattern.of(query)
   let spelling = Spelling.of(query)
   const names: string[] = []
-  packages.eachFormula(name => {
-    if (kept(name).includes(text)) names.push(name.clone())
-    spelling.offer(name)
-  })
-  try refuseTaps(settings, query, text, true)
   const targets: string[] = []
-  packages.eachAlias((name, target) => {
-    if (!simple(name).includes(text)) return
-    names.push(name.clone())
-    targets.push(target.clone())
+  const add = (name: string, target: string) => { names.push(name.clone()); targets.push(target.clone()) }
+  const others = taps(settings)
+  const trust = Trust.of(settings)
+  // The short names of the taps stand between the others.
+  const known: string[] = []
+  packages.eachFormula(name => {
+    if (wanted.fits(name)) add(name, name)
+    if (others.length == 0) spelling.offer(name)
+    else known.push(name.clone())
   })
-  const first = names.length - targets.length
-  const all = names.map((name, i) => i < first ? { name, target: name } as Hit : { name, target: targets[i - first] } as Hit)
+  packages.eachAlias((name, target) => { if (wanted.fits(name)) add(name, target) })
+  const whole: string[] = []
+  for (const tap of others) {
+    for (const name of formulaNames(tap)) {
+      const full = `${tap.name}/${name}`
+      if (wanted.fits(full)) add(full, full)
+      if (trust.covers(tap.name, name, false)) { known.push(name); whole.push(full) }
+    }
+    for (const alias of aliasNames(tap)) if (wanted.fits(`${tap.name}/${alias}`)) add(`${tap.name}/${alias}`, `${tap.name}/${aliasTarget(tap, alias)}`)
+  }
+  known.sort()
+  whole.sort()
+  for (let i = 0; i < known.length; i++) if (i == 0 || known[i] != known[i - 1]) spelling.offer(known[i])
+  for (const name of whole) spelling.offer(name)
+  const all = names.map((name, i) => ({ name, target: targets[i] }) as Hit)
   all.sort((a, b) => compareHits(a.name, b.name))
-  for (const name of spelling.corrections()) if (!all.some(hit => hit.name == name)) all.push({ name, target: name })
+  if (!wanted.isExpression) for (const name of spelling.corrections()) {
+    // A short name that only a tap has stands for the whole one.
+    const full = packages.hasFormula(name) || name.includes("/") ? name : whole.find(other => other.endsWith(`/${name}`)) ?? name
+    if (!all.some(hit => hit.name == full)) all.push({ name: full.clone(), target: full.clone() })
+  }
   const found: Hit[] = []
   for (const hit of all) {
     // The formula itself is in the list too.
     if (hit.name != hit.target && all.some(other => other.name == hit.target)) continue
     const about = packages.aboutFormula(hit.target)
-    if (about == null || about.needsLinux && !isFromCore(settings, hit.target)) continue
+    if (about == null ? !hit.target.includes("/") : about.needsLinux && !isFromCore(settings, hit.target)) continue
     found.push({ name: hit.name, target: hit.target })
   }
   return found
 }
+
+/// The names of all formulae or casks, also those of taps.
+export function namesOf(settings: Settings, packages: Packages, casks: bool): string[] throws {
+  const names: string[] = []
+  const add = (name: string) => { names.push(name.clone()) }
+  if (casks) packages.eachCask(add)
+  else packages.eachFormula(add)
+  for (const tap of taps(settings)) for (const name of casks ? caskNames(tap) : formulaNames(tap)) names.push(`${tap.name}/${name}`)
+  // As `sort -f` does it.
+  const keys = names.map(name => `${capitals(name)}\n${name}`)
+  keys.sort()
+  return keys.map(key => key.slice((key.indexOf("\n") ?? 0) + 1, key.length))
+}
+
+/// Where a text is looked for.
+export enum Field { Name, Description, Either }
 
 /// What fits, and the formula that it stands for.
 struct Hit { name: string, target: string }
@@ -168,31 +192,44 @@ function compareHits(a: string, b: string): i64 {
   return compareVersions(x == a.length ? "0" : a.slice(x + 1, a.length), y == b.length ? "0" : b.slice(y + 1, b.length))
 }
 
-/// Whether something of a tap would be in the answer: whether it is deprecated is only known to brew.
-function refuseTaps(settings: Settings, query: string, text: string, formulae: bool) throws {
-  for (const tap of taps(settings)) {
-    let similar = Spelling.of(query)
-    for (const name of formulae ? formulaNames(tap) : caskNames(tap)) {
-      const whole = `${tap.name}/${name}`
-      if (simple(whole).includes(text)) throw leave(`${whole} fits`)
-      if (formulae) similar.offer(name)
-      similar.offer(whole)
-      if (similar.words.length > 0) throw leave(`${whole} looks similar`)
-    }
-    if (formulae) for (const name of aliasNames(tap)) if (simple(`${tap.name}/${name}`).includes(text)) throw leave(`${tap.name}/${name} fits`)
-  }
-}
-
 function findCasks(settings: Settings, packages: Packages, query: string): Hit[] throws {
-  const text = simple(query)
+  const wanted = try Pattern.of(query)
   let spelling = Spelling.of(query)
   const names: string[] = []
-  packages.eachCask(name => {
-    if (simple(name).includes(text)) names.push(name.clone())
+  const offer = (name: string) => {
+    if (wanted.fits(name)) names.push(name.clone())
     spelling.offer(name)
-  })
-  try refuseTaps(settings, query, text, false)
-  for (const name of spelling.corrections()) if (!names.some(other => other == name)) names.push(name)
+  }
+  packages.eachCask(offer)
+  const trust = Trust.of(settings)
+  for (const tap of taps(settings)) for (const name of caskNames(tap)) if (trust.covers(tap.name, name, true)) offer(`${tap.name}/${name}`)
+  if (!wanted.isExpression) for (const name of spelling.corrections()) if (!names.some(other => other == name)) names.push(name)
   names.sort()
   return names.map(name => ({ name, target: name }) as Hit)
+}
+
+/// Every formula or cask whose name or description fits, with its description, by name.
+export function searchDescriptions(settings: Settings, packages: Packages, query: string, field: Field, formulae: bool, casks: bool, all: bool = false): Answer throws {
+  const wanted = try Pattern.of(query)
+  const fits = (name: string, about: string): bool => field != Field.Description && wanted.fits(name) || field != Field.Name && wanted.fits(about)
+  const found: string[] = []
+  if (formulae) packages.eachFormula(name => {
+    const about = packages.aboutFormula(name)
+    const text = about == null ? "" : packages.describe(about)
+    if (text != "" && fits(name, text)) found.push(`${name}\n${text}`)
+  })
+  const first = found.length
+  if (casks) packages.eachCask(token => {
+    const about = packages.aboutCask(token)
+    const text = about == null ? "" : packages.describe(about)
+    if (text == "" && !all) return
+    const title = about == null ? "" : packages.titles(about)
+    if (fits(token, text) || field != Field.Name && wanted.fits(title)) found.push(`${token}\n${title == "" ? "" : `(${title}) `}${text == "" ? "[no description]" : text}`)
+  })
+  const lines = (isCask: bool): string => {
+    const some = found.filter((line, i) => (i >= first) == isCask)
+    some.sort()
+    return some.map(line => `${line.replaceAll("\n", ": ")}\n`).join("")
+  }
+  return { out: `${formulae ? `${arrow("Formulae")}${lines(false)}` : ""}${formulae && casks ? "\n" : ""}${casks ? `${arrow("Casks")}${lines(true)}` : ""}` }
 }

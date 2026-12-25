@@ -183,7 +183,7 @@ def run(program, command):
         return 0, "", ""
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
-    env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX} AMYBREW_EXPLAIN=1")
+    env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
     done = subprocess.run([f"{LAB}/brew-lab", *command.split()], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
     more = "\n" + system() if PREFIX == "/opt/homebrew" and "--cask" in command else ""
     return done.returncode, done.stdout + more, done.stderr
@@ -346,10 +346,8 @@ for name in WANTED:
         state.restore()
         state.drop()
     wrong = []
-    alone = all("done without brew" in errors for command, (_, _, errors) in zip(commands, ours) if not command.startswith("BREW "))
     for command, a, b in zip(commands, theirs, ours):
-        ours_told = re.sub(r"amybrew: [^\n]*\n", "", told(b[2]))
-        for what, x, y in (("status", a[0], b[0]), ("output", told(a[1]), told(b[1])), ("errors", told(a[2]), ours_told)):
+        for what, x, y in (("status", a[0], b[0]), ("output", told(a[1]), told(b[1])), ("errors", told(a[2]), told(b[2]))):
             if x != y and not (what != "status" and (name in TOLD_APART or "says otherwise" in name)):
                 if what == "status":
                     wrong.append(f"{command}: status\n    brew:    {x}\n    amybrew: {y}")
@@ -360,8 +358,7 @@ for name in WANTED:
         a, b = their_tree.get(path), our_tree.get(path)
         if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED and path != f"{PREFIX}/var/homebrew/sandbox":
             wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
-    left = "" if alone else "  (left to brew: " + "; ".join(re.findall(r"left to brew: ([^\n]*)", "".join(o[2] for o in ours))) + ")"
-    print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}{left}  {len(our_tree)} paths"] + wrong[:12]), flush=True)
+    print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}  {len(our_tree)} paths"] + wrong[:12]), flush=True)
     failed += bool(wrong)
 empty.restore()
 empty.drop()

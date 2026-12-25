@@ -444,6 +444,13 @@ struct Parameters {
     ret: Option<Ty>,
 }
 
+/// How many were wanted and how many came: "takes 1 argument, but 2 were given".
+fn takes(wanted: impl std::fmt::Display, what: &str, given: usize) -> String {
+    let wanted = wanted.to_string();
+    let (more, were) = (if wanted == "1" { "" } else { "s" }, if given == 1 { "was" } else { "were" });
+    format!("takes {wanted} {what}{more}, but {given} {were} given")
+}
+
 /// Whether a type as it is written names `name`.
 fn names(ast: &Ast, t: TyExpr, name: Name) -> bool {
     let any = |types: List<TyExpr>| ast.types[types].iter().any(|t| names(ast, *t, name));
@@ -1172,7 +1179,12 @@ impl<'a> Checker<'a> {
             let ret = self.show(self.f.ret);
             self.mistake(func.span, format!("`{}` must return {ret} on every path", func.name))?;
         }
-        Ok(Function { fails, ..self.finish(Some(decl), params, code)? })
+        let function = self.finish(Some(decl), params, code)?;
+        // A type parameter can stand for a borrow that may be null, so the result can be one without a word about it.
+        if func.ret.is_none() && self.types.borrows(function.ret) {
+            return err(func.span, format!("`{}` returns a borrow, and has to say so: `: {}`", func.name, self.show(function.ret)));
+        }
+        Ok(Function { fails, ..function })
     }
 
     fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {
@@ -1511,7 +1523,7 @@ impl<'a> Checker<'a> {
             _ => return err(t.span, format!("unknown type `{name}`")),
         };
         if args.len() != wanted {
-            return err(t.span, format!("`{name}` takes {wanted} type arguments, but {} were given", args.len()));
+            return err(t.span, format!("`{name}` {}", takes(wanted, "type argument", args.len())));
         }
         if name.text() == "Ptr" {
             return Ok(self.types.add(T::Ptr(args[0])));

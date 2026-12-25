@@ -1,0 +1,23 @@
+// Each of these messages used to name the wrong thing.
+enum Color { Red, Green }
+
+function chain(): i64 { return [1].values().first() }
+//! 4: a chain has no `first`; it goes on with `map`, `filter` or `take`
+function method(): i64 {
+  let a = [1, 2]
+  const g = a.pop
+  return 0
+}
+//! 8: write `() => ....pop()`
+function fixed() {
+  let a: i64[4]
+  a.push(1)
+}
+//! 14: an array of a fixed length has no `push`
+function members() { for (const k in Color) print(k) }
+//! 17: `Color` is an enum, and `for...in` goes through the fields of a struct
+function count() { print(parseInt("ff", 16)) }
+//! 19: `parseInt` takes 1 argument, but 2 were given
+function numbers() { for (const e of [1].entries()) print(e) }
+//! 21: i64[] has no method `entries`
+chain()
