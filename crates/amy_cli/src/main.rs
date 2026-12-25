@@ -248,6 +248,7 @@ impl<'a> Build<'a> {
         if build.target.web() && (mode != Mode::Fast || build.cpu.is_some()) {
             return Err("programs for the web are built without `--sanitize` and `--cpu`".into());
         }
+        build.target.basic &= build.cpu.is_none();
         if build.target.mac() && Target::HERE.linux() {
             return Err("programs for macOS need the libraries of Apple, which only a Mac has".into());
         }

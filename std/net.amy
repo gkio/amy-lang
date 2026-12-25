@@ -15,6 +15,7 @@ extern function connect(file: i32, address: Ptr<u8>, size: i32): i32;
 extern function getpeername(file: i32, address: Ptr<u8>, mut size: i32): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
 extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
+extern function writev(file: i32, parts: Ptr<Two>, count: i32): i64;
 extern function shutdown(file: i32, how: i32): i32;
 /// Defined by the compiler.
 extern function amy_neverWait(file: i32): i32;
@@ -85,6 +86,9 @@ export struct Listener {
 /// Whether an error of `accept` is only about a connection that is gone again: EINTR, and ECONNABORTED of Linux and macOS.
 function passes(number: i32): bool { return number == 4 || number == 103 || number == 53; }
 
+/// Two texts as the system wants them.
+struct Two { first: Ptr<u8>, length: i64, second: Ptr<u8>, secondLength: i64 }
+
 /// One end of a connection. It is closed when its owner goes away.
 export struct Socket {
   _file: File
@@ -102,12 +106,13 @@ export struct Socket {
       const me = usePool();
       takeTurn(me);
       const side = __address(this._source[0].read);
-      text._outside(this._room);
-      mut bytes = text._bytes;
-      const room = bytes._room - bytes.length;
       while (true) {
         const seen = signalsOf(side);
         if (seen != this._empty || isOver(this._source)) {
+          // Only now: whoever waits for long needs no memory for it.
+          text._outside(this._room);
+          mut bytes = text._bytes;
+          const room = bytes._room - bytes.length;
           const count = recv(this._file.number as i32, __address(bytes._items[bytes.length]), room, 0);
           if (count >= 0) {
             if (count < room) this._empty = seen; else if (this._room < 65536) this._room *= 2;
@@ -139,6 +144,16 @@ export struct Socket {
         if (!mustWait(why)) throw systemError("cannot write to", "a connection");
         try waitFor(mut this, side, seen);
       }
+    }
+  }
+
+  /// Sends as much of two texts, one after the other, as goes without waiting. Returns how many bytes that is: 0 also if the
+  /// connection is broken, which `write` then reports.
+  mut _offer(first: string, second: string): i64 {
+    unsafe {
+      const two: Two = { first: first._bytes._items, length: first.length, second: second._bytes._items, secondLength: second.length };
+      const count = writev(this._file.number as i32, __address(two), 2);
+      return count < 0 ? 0 : count;
     }
   }
 
