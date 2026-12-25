@@ -8,7 +8,6 @@ import { Link, Part, scanPage, scanStyle } from "./scan"
 import { Script, Use, problemAt, readScript } from "./script"
 import { decode, isExternal, joinPath, textOf, urlOf } from "./url"
 
-extern function chdir(path: Ptr<u8>): i32
 extern function getpid(): i32
 extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
 extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
@@ -17,8 +16,7 @@ extern function strlen(text: Ptr<u8>): i64
 
 /// What is known of the file of a module.
 struct State {
-  /// The path from the root, where this program is as well: each look at a file then takes the system one step instead of
-  /// one for every folder above. Nothing for a script that stands in a page.
+  /// The path on disk, or nothing for a script that stands in a page.
   file: string
   loaded: bool = false
   /// What `fileInfo` said when the file was read.
@@ -190,7 +188,7 @@ export struct Project {
   mut idOf(path: string): i64 {
     const id = this.graph.id(path, isExternal(path) ? Type.External : typeOf(path))
     if (id == this.states.length) {
-      this.states.push({ file: isExternal(path) ? "" : path.slice(1, path.length).clone() })
+      this.states.push({ file: isExternal(path) ? "" : `${this.root}${path}` })
       this.units.push(newUnit(path))
     }
     return id
@@ -560,7 +558,7 @@ export struct Project {
     if (real == null) {
       // There is no such folder yet. The closest one that exists hears of it.
       let above = folderOf(folder).clone()
-      while (above != "." && fileInfo(above) == null) above = folderOf(above).clone()
+      while (above != this.root && fileInfo(above) == null) above = folderOf(above).clone()
       this.watcher.addFolder(above)
       return true
     }
@@ -740,7 +738,7 @@ export function openPage(root: string, request: string): Page | null {
   const found = find(root, path) ?? find(root, path == "/" ? "/index.html" : `${path}/index.html`)
   if (found == null || typeOf(found) != Type.Page) return null
   let text = ""
-  if (!readInto(found.slice(1, found.length), mut text)) return null
+  if (!readInto(`${root}${found}`, mut text)) return null
   return { body: pageWith(found, text), type: mime(found), path: found }
 }
 
@@ -768,8 +766,8 @@ function pageWith(path: string, text: string): string {
 
 /// `path`, if it is a file that is really below the root.
 function find(root: string, path: string): string | null {
-  const file = path.slice(1, path.length)
-  const real = file == "" ? null : realOf(file)
+  const file = `${root}${path}`
+  const real = realOf(file)
   if (real == null || !isBelow(root, real) || isFolder(file)) return null
   return path.clone()
 }
@@ -778,9 +776,6 @@ function find(root: string, path: string): string | null {
 export function openProject(folder: string): Project throws {
   const root = realOf(folder)
   if (root == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
-  const name = `${root}\0`
-  const bytes = name.bytes()
-  unsafe { if (chdir(__address(bytes[0])) != 0) throw new Error(`cannot enter ${root}`) }
   return {
     root, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
     watches: new Map(), folders: new Map(),
@@ -806,11 +801,10 @@ function load(root: string, job: Job): Loaded {
   return loaded
 }
 
-/// The folder that a path from the root is in, or `.` for the root itself.
 function folderOf(file: string): ref string {
   let slash = file.length - 1
-  while (slash > 0 && file[slash] != "/") slash--
-  return slash > 0 ? file.slice(0, slash) : "."
+  while (file[slash] != "/") slash--
+  return file.slice(0, slash)
 }
 
 function isLink(path: string): bool {
