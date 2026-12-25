@@ -1,0 +1,604 @@
+//! What a settings file such as `vite.config.ts` exports, without running it. It follows constants, functions of the
+//! repository, imports of files next to it, and the few functions of Vite and Node that settings use. Whatever else it meets
+//! is `Unknown`, and so is all that could depend on it: it never guesses.
+
+import { unescaped } from "../jsparse/characters"
+import { operatorOf } from "../jsparse/estree"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { COMPUTED, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_VALUE, Kind, METHOD, SHORTHAND, Tree, TYPE } from "../jsparse/tree"
+import { readFile } from "fs"
+import { Json, Type, copyOf, parseJson, same } from "./json"
+import { between, folderOf, joined, nameOf } from "./path"
+
+// Values that no JSON has are `Unknown` with a word in `text`:
+//   fn:3                     a function of the repository, `functions[3]`
+//   pkg:vite#defineConfig    what a package exports
+//   call:vite-plugin-x#default   what such a function returned
+//   import:./x.ts#name       what another file exports, read when it is needed
+//   meta                     `import.meta`
+// An object with `text` "open" may have more than its keys.
+
+struct Module { path: string, tree: Tree, scope: i64, exports: [string, string][], stars: string[], isReady: bool }
+struct Scope { above: i64, names: string[], values: Json[] }
+struct Function { module: i64, node: i64, scope: i64 }
+
+/// No settings need more steps, and nothing goes on for ever.
+const STEPS = 200000
+const DEPTH = 60
+
+export struct Settings {
+  /// The whole path of the workspace. Nx reads settings with this as the current folder.
+  root: string
+  /// The files that were read, below the root.
+  read: string[] = []
+  _modules: Module[] = []
+  _scopes: Scope[] = []
+  _functions: Function[] = []
+  _steps: i64 = 0
+  _depth: i64 = 0
+
+  static new(root: string): Settings { return { root } }
+
+  /// What the file at `path` exports as its default. If that is a function, what it returns for `argument`.
+  mut exported(path: string, argument: Json): Json {
+    this._steps = 0
+    const module = this._load(path)
+    if (module < 0) return unknown()
+    let value = this._export(module, "default")
+    if (value.text.startsWith("fn:")) {
+      const values: Json[] = [copyOf(argument)]
+      value = this._run(value, values)
+    }
+    return value
+  }
+
+  // ---- Files ----
+
+  /// The number of a file, or -1 if it cannot be read as a program.
+  mut _load(path: string): i64 {
+    for (let i = 0; i < this._modules.length; i++) if (this._modules[i].path == path) return i
+    let text = ""
+    try { text = readFile(`${this.root}/${path}`) } catch { return -1 }
+    this.read.push(path)
+    const tree = parse(text, path.endsWith(".tsx") ? Language.Tsx : path.endsWith("ts") ? Language.TypeScript : Language.Jsx, Goal.Either)
+    if (tree.problem != null) return -1
+    const module = this._modules.length
+    const scope = this._newScope(-1)
+    const root = tree.root()
+    this._modules.push({ path, tree, scope, exports: [], stars: [], isReady: false })
+    this._runAll(module, this._modules[module].tree.parts(root), scope)
+    this._modules[module].isReady = true
+    return module
+  }
+
+  /// The file that `spec` means in the file `from`, or "".
+  _find(from: string, spec: string): string {
+    if (!spec.startsWith(".") && !spec.startsWith("/")) return ""
+    const path = spec.startsWith("/") ? between(this.root, spec) : joined(folderOf(from), spec)
+    if (path.startsWith("..")) return ""
+    let stem = path
+    for (const end of [".js", ".mjs", ".cjs"]) if (path.endsWith(end)) stem = path.slice(0, path.length - end.length).clone()
+    for (const end of ["", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".json", "/index.ts", "/index.js"]) {
+      const file = end == "" ? path : `${stem}${end}`
+      // A folder opens as well, but nothing can be read from it.
+      try { readFile(`${this.root}/${file}`); return file } catch { }
+    }
+    return ""
+  }
+
+  mut _export(module: i64, name: string): Json {
+    let local = ""
+    for (const [out, of] of this._modules[module].exports) if (out == name) local = of
+    if (local != "") return this._resolved(module, this._look(this._modules[module].scope, local))
+    const stars = this._modules[module].stars.map(star => star)
+    for (const star of stars) {
+      const value = this._resolved(module, word(`import:${star}#${name}`))
+      if (value.type != Type.Unknown || value.text != "") return value
+    }
+    return unknown()
+  }
+
+  /// Follows `import:`.
+  mut _resolved(module: i64, own value: Json): Json {
+    if (value.type != Type.Unknown || !value.text.startsWith("import:")) return value
+    const hash = lastHash(value.text)
+    const spec = value.text.slice(7, hash).clone()
+    const name = value.text.slice(hash + 1, value.text.length).clone()
+    if (!spec.startsWith(".") && !spec.startsWith("/")) return word(`pkg:${spec.startsWith("node:") ? spec.slice(5, spec.length) : spec}#${name}`)
+    const path = this._find(this._modules[module].path, spec)
+    if (path == "" || this._depth > DEPTH) return unknown()
+    if (path.endsWith(".json")) {
+      try { const json = parseJson(readFile(`${this.root}/${path}`)); this.read.push(path); return name == "default" ? json : this._field(json, name) } catch { return unknown() }
+    }
+    const other = this._load(path)
+    if (other < 0 || name == "*") return unknown()
+    return this._export(other, name)
+  }
+
+  // ---- Names ----
+
+  mut _newScope(above: i64): i64 {
+    this._scopes.push({ above, names: [], values: [] })
+    return this._scopes.length - 1
+  }
+  mut _set(scope: i64, name: string, own value: Json) {
+    mut at = this._scopes[scope]
+    for (let i = 0; i < at.names.length; i++) if (at.names[i] == name) { at.values[i] = value; return }
+    at.names.push(name)
+    at.values.push(value)
+  }
+  /// The scope that has the name, or -1.
+  _holder(scope: i64, name: string): i64 {
+    let at = scope
+    while (at >= 0) {
+      if (this._scopes[at].names.includes(name)) return at
+      at = this._scopes[at].above
+    }
+    return -1
+  }
+  _look(scope: i64, name: string): Json {
+    const holder = this._holder(scope, name)
+    if (holder >= 0) return copyOf(this._scopes[holder].values[this._scopes[holder].names.indexOf(name) ?? 0])
+    if (name == "undefined") return missing()
+    if (name == "process") return word("pkg:process#default")
+    return unknown()
+  }
+
+  // ---- Statements ----
+
+  /// Runs statements one after another, and returns what they return, or nothing if they do not.
+  mut _runAll(module: i64, statements: i64[], scope: i64): Json | null {
+    for (const node of statements) {
+      const kind = this._kind(module, node)
+      if (kind == Kind.Function || (kind == Kind.ExportNamed || kind == Kind.ExportDefault) && this._kind(module, node - 1) == Kind.Function) {
+        const inner = kind == Kind.Function ? node : node - 1
+        if (this._has(module, inner, HAS_NAME)) this._set(scope, this._text(module, this._first(module, inner)), this._closure(module, inner, scope))
+      }
+    }
+    for (const node of statements) {
+      const result = this._runOne(module, node, scope)
+      if (result != null) return result
+    }
+    return null
+  }
+
+  mut _runOne(module: i64, node: i64, scope: i64): Json | null {
+    switch (this._kind(module, node)) {
+      case Kind.Variables:
+        for (const part of this._parts(module, node)) {
+          const pattern = this._first(module, part)
+          this._bind(module, pattern, this._has(module, part, HAS_VALUE) ? this._value(module, part - 1, scope) : missing(), scope)
+        }
+      case Kind.Return: return this._first(module, node) == 0 ? missing() : this._value(module, node - 1, scope)
+      case Kind.Block: return this._runAll(module, this._parts(module, node), this._newScope(scope))
+      case Kind.If: {
+        const parts = this._parts(module, node)
+        const holds = truth(this._value(module, parts[0], scope))
+        if (holds == null) return this._skip(module, node, scope)
+        if (holds) return this._runOne(module, parts[1], scope)
+        if (parts.length > 2) return this._runOne(module, parts[2], scope)
+      }
+      case Kind.ExpressionStatement: this._effect(module, node - 1, scope)
+      case Kind.Import: this._import(module, node, scope)
+      case Kind.ExportNamed: return this._exportNamed(module, node, scope)
+      case Kind.ExportAll: if (!this._has(module, node, HAS_NAME)) this._modules[module].stars.push(this._string(module, this._stringIn(module, node)))
+      case Kind.ExportDefault: case Kind.ExportAssignment:
+        if (this._kind(module, node - 1) == Kind.Function && this._has(module, node - 1, HAS_NAME)) {
+          this._modules[module].exports.push(["default", this._text(module, this._first(module, node - 1))])
+        } else {
+          this._set(scope, "(default)", this._kind(module, node - 1) == Kind.Function ? this._closure(module, node - 1, scope) : this._value(module, node - 1, scope))
+          this._modules[module].exports.push(["default", "(default)"])
+        }
+      case Kind.Function: case Kind.Empty: case Kind.Interface: case Kind.TypeAlias: case Kind.Class: case Kind.Enum: case Kind.Module: {}
+      default: return this._skip(module, node, scope)
+    }
+    return null
+  }
+
+  /// Something that may or may not run: all it could change is unknown now, and if it could return, so is the result.
+  mut _skip(module: i64, node: i64, scope: i64): Json | null {
+    const first = this._modules[module].tree.nodes[node].first as i64
+    let leaves = false
+    for (let inner = first; inner < node; inner++) {
+      switch (this._kind(module, inner)) {
+        case Kind.Return: case Kind.Throw: leaves = true
+        case Kind.Assign: case Kind.Update: this._forget(module, this._first(module, inner), scope)
+        case Kind.Call: if (this._kind(module, this._first(module, inner)) == Kind.Member) this._forget(module, this._first(module, inner), scope)
+        default: {}
+      }
+    }
+    if (leaves) return unknown()
+    return null
+  }
+
+  /// The variable at the start of `a.b.c` can be anything now.
+  mut _forget(module: i64, node: i64, scope: i64) {
+    let at = node
+    while (this._kind(module, at) == Kind.Member || this._kind(module, at) == Kind.Index) at = this._first(module, at)
+    if (this._kind(module, at) != Kind.Name) return
+    const name = this._text(module, at)
+    const holder = this._holder(scope, name)
+    if (holder >= 0) this._set(holder, name, unknown())
+  }
+
+  mut _effect(module: i64, node: i64, scope: i64) {
+    const kind = this._kind(module, node)
+    if (kind == Kind.Assign) {
+      const target = this._first(module, node)
+      if (this._text(module, target) == "module.exports") {
+        this._set(scope, "(default)", this._value(module, node - 1, scope))
+        this._modules[module].exports.push(["default", "(default)"])
+      } else if (this._kind(module, target) == Kind.Name && operatorOf(this._modules[module].tree.flags(node)) == "=") {
+        const holder = this._holder(scope, this._text(module, target))
+        if (holder >= 0) this._set(holder, this._text(module, target), this._value(module, node - 1, scope))
+      } else this._forget(module, target, scope)
+    } else this._skip(module, node + 1, scope)
+  }
+
+  mut _import(module: i64, node: i64, scope: i64) {
+    if (this._has(module, node, TYPE)) return
+    const spec = this._string(module, this._stringIn(module, node))
+    for (const part of this._parts(module, node)) {
+      switch (this._kind(module, part)) {
+        case Kind.ImportDefault: this._set(scope, this._text(module, part - 1), word(`import:${spec}#default`))
+        case Kind.ImportNamespace: this._set(scope, this._text(module, part - 1), word(`import:${spec}#*`))
+        case Kind.ImportSpecifier: this._set(scope, this._text(module, part - 1), word(`import:${spec}#${this._text(module, this._first(module, part))}`))
+        default: {}
+      }
+    }
+  }
+
+  mut _exportNamed(module: i64, node: i64, scope: i64): Json | null {
+    if (this._has(module, node, HAS_DECLARATION)) {
+      const inner = node - 1
+      const isVariable = this._kind(module, inner) == Kind.Variables
+      if (isVariable) this._runOne(module, inner, scope)
+      for (const part of this._parts(module, inner)) {
+        const name = isVariable ? this._first(module, part) : part
+        const plain = this._kind(module, name) == Kind.Typed ? this._first(module, name) : name
+        if (this._kind(module, plain) == Kind.Name) this._modules[module].exports.push([this._text(module, plain), this._text(module, plain)])
+        if (!isVariable) break
+      }
+      return null
+    }
+    const from = this._stringIn(module, node)
+    for (const part of this._parts(module, node)) {
+      if (this._kind(module, part) != Kind.ExportSpecifier) continue
+      const local = this._text(module, this._first(module, part))
+      const name = this._text(module, part - 1)
+      if (from == 0) { this._modules[module].exports.push([name, local]); continue }
+      this._set(scope, `(from)${name}`, word(`import:${this._string(module, from)}#${local}`))
+      this._modules[module].exports.push([name, `(from)${name}`])
+    }
+    return null
+  }
+
+  // ---- Patterns ----
+
+  /// Gives the names of a pattern their values.
+  mut _bind(module: i64, node: i64, own value: Json, scope: i64) {
+    switch (this._kind(module, node)) {
+      case Kind.Name: this._set(scope, this._text(module, node), value)
+      case Kind.Typed: this._bind(module, this._first(module, node), value, scope)
+      case Kind.Parameter: this._bind(module, node - 1, value, scope)
+      case Kind.Default: this._bind(module, this._first(module, node), isMissing(value) ? this._value(module, node - 1, scope) : value, scope)
+      case Kind.ArrayPattern: {
+        const parts = this._parts(module, node)
+        for (let i = 0; i < parts.length; i++) {
+          if (this._kind(module, parts[i]) == Kind.Hole) continue
+          const isRest = this._kind(module, parts[i]) == Kind.Rest
+          const item = isRest || value.type != Type.List ? unknown() : i < value.items.length ? copyOf(value.items[i]) : missing()
+          this._bind(module, isRest ? parts[i] - 1 : parts[i], item, scope)
+        }
+      }
+      case Kind.ObjectPattern: {
+        const taken: string[] = []
+        for (const part of this._parts(module, node)) {
+          if (this._kind(module, part) == Kind.Rest) { this._bind(module, part - 1, without(value, taken), scope); continue }
+          let name = part - 1
+          while (this._kind(module, name) == Kind.Default || this._kind(module, name) == Kind.Typed) name = this._first(module, name)
+          const isShort = this._has(module, part, SHORTHAND)
+          if (this._has(module, part, COMPUTED)) { this._bind(module, part - 1, unknown(), scope); continue }
+          const key = isShort ? this._text(module, name) : this._key(module, this._first(module, part))
+          taken.push(key)
+          this._bind(module, part - 1, this._field(value, key), scope)
+        }
+      }
+      default: {}
+    }
+  }
+
+  // ---- Expressions ----
+
+  mut _value(module: i64, node: i64, scope: i64): Json {
+    this._steps += 1
+    if (this._steps > STEPS || this._depth > DEPTH) return unknown()
+    this._depth += 1
+    const value = this._evaluated(module, node, scope)
+    this._depth -= 1
+    return value
+  }
+
+  mut _evaluated(module: i64, node: i64, scope: i64): Json {
+    switch (this._kind(module, node)) {
+      case Kind.String: return textual(this._string(module, node))
+      case Kind.Number: return { type: Type.Number, text: this._text(module, node) }
+      case Kind.True: return { type: Type.Bool, text: "true" }
+      case Kind.False: return { type: Type.Bool, text: "false" }
+      case Kind.Null: return { type: Type.Null }
+      case Kind.Name: return this._resolved(module, this._look(scope, this._text(module, node)))
+      case Kind.Paren: case Kind.As: case Kind.Satisfies: case Kind.NonNull: case Kind.Await: case Kind.Chain: case Kind.Instantiation:
+        return this._value(module, this._first(module, node), scope)
+      case Kind.TypeAssertion: return this._value(module, node - 1, scope)
+      case Kind.Arrow: case Kind.FunctionExpression: return this._closure(module, node, scope)
+      case Kind.ImportMeta: return word("meta")
+      case Kind.Template: {
+        let text = ""
+        for (const part of this._parts(module, node)) {
+          if (this._kind(module, part) == Kind.TemplateElement) { text += unescaped(this._text(module, part)); continue }
+          const value = this._value(module, part, scope)
+          if (value.type != Type.Text && value.type != Type.Number && value.type != Type.Bool) return unknown()
+          text += value.text
+        }
+        return textual(text)
+      }
+      case Kind.Array: {
+        const list: Json = { type: Type.List }
+        for (const part of this._parts(module, node)) {
+          if (this._kind(module, part) != Kind.Spread) { list.items.push(this._value(module, part, scope)); continue }
+          const more = this._value(module, part - 1, scope)
+          if (more.type != Type.List) return unknown()
+          for (const item of more.items) list.items.push(copyOf(item))
+        }
+        return list
+      }
+      case Kind.Object: return this._object(module, node, scope)
+      case Kind.Member: {
+        const object = this._value(module, this._first(module, node), scope)
+        const name = this._text(module, node - 1)
+        if (object.text == "meta") {
+          const path = `${this.root}/${this._modules[module].path}`
+          return name == "dirname" ? textual(folderOf(path)) : name == "filename" ? textual(path) : name == "url" ? textual(`file://${path}`) : unknown()
+        }
+        return this._field(object, name)
+      }
+      case Kind.Index: {
+        const object = this._value(module, this._first(module, node), scope)
+        const key = this._value(module, node - 1, scope)
+        return key.type == Type.Text ? this._field(object, key.text) : unknown()
+      }
+      case Kind.Conditional: {
+        const parts = this._parts(module, node)
+        const holds = truth(this._value(module, parts[0], scope))
+        if (holds != null) return this._value(module, parts[holds ? 1 : 2], scope)
+        const a = this._value(module, parts[1], scope)
+        return same(a, this._value(module, parts[2], scope)) ? a : unknown()
+      }
+      case Kind.Logical: return this._logical(module, node, scope)
+      case Kind.Unary: {
+        const value = truth(this._value(module, node - 1, scope))
+        return value == null || operatorOf(this._modules[module].tree.flags(node)) != "!" ? unknown() : { type: Type.Bool, text: value ? "false" : "true" }
+      }
+      case Kind.Binary: {
+        const operator = operatorOf(this._modules[module].tree.flags(node))
+        const a = this._value(module, this._first(module, node), scope)
+        const b = this._value(module, node - 1, scope)
+        if (a.type == Type.Unknown || b.type == Type.Unknown) return unknown()
+        if (operator == "+" && a.type == Type.Text && b.type == Type.Text) return textual(`${a.text}${b.text}`)
+        if (a.type == Type.Object || a.type == Type.List || a.type != b.type) return unknown()
+        if (operator == "===" || operator == "==") return { type: Type.Bool, text: a.text == b.text ? "true" : "false" }
+        if (operator == "!==" || operator == "!=") return { type: Type.Bool, text: a.text == b.text ? "false" : "true" }
+        return unknown()
+      }
+      case Kind.Call: return this._call(module, node, scope)
+      case Kind.New: {
+        const parts = this._parts(module, node)
+        if (parts.length != 3 || this._text(module, parts[0]) != "URL") return unknown()
+        const path = this._value(module, parts[1], scope)
+        const base = this._value(module, parts[2], scope)
+        if (path.type != Type.Text || base.type != Type.Text || !base.text.startsWith("file://")) return unknown()
+        return textual(`file://${joined(folderOf(base.text.slice(7, base.text.length)), path.text)}`)
+      }
+      default: return unknown()
+    }
+  }
+
+  mut _logical(module: i64, node: i64, scope: i64): Json {
+    const operator = operatorOf(this._modules[module].tree.flags(node))
+    const left = this._value(module, this._first(module, node), scope)
+    if (left.type == Type.Unknown && truth(left) == null) return unknown()
+    const holds = operator == "??" ? left.type != Type.Null : truth(left) ?? false
+    const takesLeft = operator == "&&" ? !holds : holds
+    return takesLeft ? left : this._value(module, node - 1, scope)
+  }
+
+  mut _object(module: i64, node: i64, scope: i64): Json {
+    let object: Json = { type: Type.Object }
+    for (const part of this._parts(module, node)) {
+      if (this._kind(module, part) == Kind.Spread) {
+        const more = this._value(module, part - 1, scope)
+        if (more.type == Type.Null || more.type == Type.Bool) continue
+        if (more.type != Type.Object || more.text == "open") {
+          // Whatever stood here before may have another value now.
+          for (mut item of object.items) item = unknown()
+          object.text = "open"
+        }
+        for (let i = 0; i < more.keys.length; i++) object.set(more.keys[i], copyOf(more.items[i]))
+        continue
+      }
+      if (this._has(module, part, COMPUTED)) {
+        const key = this._value(module, this._first(module, part), scope)
+        if (key.type == Type.Text) object.set(key.text, this._value(module, part - 1, scope))
+        else object.text = "open"
+        continue
+      }
+      const key = this._has(module, part, SHORTHAND) ? this._text(module, part - 1) : this._key(module, this._first(module, part))
+      const isValue = (this._modules[module].tree.flags(part) & 3) == 0 || (this._modules[module].tree.flags(part) & 3) == METHOD
+      object.set(key, isValue ? this._value(module, part - 1, scope) : unknown())
+    }
+    return object
+  }
+
+  _field(object: Json, name: string): Json {
+    if (object.type == Type.Object) {
+      const at = object.place(name)
+      if (at >= 0) return copyOf(object.items[at])
+      return object.text == "open" ? unknown() : missing()
+    }
+    if (object.type == Type.Unknown && object.text.startsWith("pkg:")) {
+      const hash = lastHash(object.text)
+      const from = object.text.slice(hash + 1, object.text.length)
+      if (from == "default" || from == "*") return word(`${object.text.slice(0, hash)}#${name}`)
+    }
+    return unknown()
+  }
+
+  // ---- Calls ----
+
+  _closure(module: i64, node: i64, scope: i64): Json {
+    return word(`fn:${module}:${node}:${scope}`)
+  }
+
+  mut _call(module: i64, node: i64, scope: i64): Json {
+    const callee = this._value(module, this._first(module, node), scope)
+    if (callee.type != Type.Unknown || callee.text == "") return unknown()
+    const values: Json[] = []
+    let isFirst = true
+    for (const part of this._parts(module, node)) {
+      const kind = this._kind(module, part)
+      if (!isFirst && kind != Kind.TypeArguments) values.push(kind == Kind.Spread ? unknown() : this._value(module, part, scope))
+      isFirst = false
+    }
+    if (callee.text.startsWith("fn:")) return this._run(callee, values)
+    if (!callee.text.startsWith("pkg:")) return unknown()
+    return this._packageCall(callee.text.slice(4, callee.text.length), values)
+  }
+
+  mut _run(closure: Json, own values: Json[]): Json {
+    const numbers = closure.text.split(":")
+    const module = parseInt(numbers[1]) ?? 0
+    const node = parseInt(numbers[2]) ?? 0
+    const scope = this._newScope(parseInt(numbers[3]) ?? 0)
+    if (this._depth > DEPTH) return unknown()
+    const isArrow = this._kind(module, node) == Kind.Arrow
+    if (!isArrow && !this._has(module, node, HAS_BODY)) return unknown()
+    let at = 0
+    let isFirst = true
+    for (const part of this._parts(module, node)) {
+      if (part == node - 1) break
+      const kind = this._kind(module, part)
+      const isName = isFirst && !isArrow && this._has(module, node, HAS_NAME)
+      isFirst = false
+      if (isName || kind == Kind.TypeParameters || kind == Kind.TypeAnnotation) continue
+      if (kind == Kind.Rest) { this._bind(module, part - 1, unknown(), scope); continue }
+      this._bind(module, part, at < values.length ? copyOf(values[at]) : missing(), scope)
+      at++
+    }
+    if (this._kind(module, node - 1) != Kind.Block) return this._value(module, node - 1, scope)
+    this._depth += 1
+    const result = this._runAll(module, this._parts(module, node - 1), scope)
+    this._depth -= 1
+    return result ?? missing()
+  }
+
+  /// `name` is `vite#defineConfig`.
+  mut _packageCall(name: string, own values: Json[]): Json {
+    const hash = lastHash(name)
+    const from = name.slice(0, hash)
+    const what = name.slice(hash + 1, name.length)
+    if (what == "defineConfig" || what == "defineProject") return values.length == 1 ? copyOf(values[0]) : unknown()
+    if (what == "mergeConfig" && values.length >= 2) return merged(values[0], values[1])
+    if (from == "process" && what == "cwd") return textual(this.root)
+    if (from == "url" && what == "fileURLToPath" && values.length == 1 && values[0].text.startsWith("file://")) return textual(values[0].text.slice(7, values[0].text.length))
+    if (from != "path" && from != "path/posix") return word(`call:${name}`)
+    for (const value of values) if (value.type != Type.Text) return unknown()
+    if (what == "dirname") return textual(folderOf(values[0].text))
+    if (what == "basename" && values.length == 1) return textual(nameOf(values[0].text))
+    if (what == "relative") return textual(between(joined(this.root, values[0].text), joined(this.root, values[1].text)))
+    if (what != "join" && what != "resolve" && what != "normalize") return unknown()
+    let path = what == "resolve" ? this.root.clone() : ""
+    // `join("a", "/b")` is `a/b`, but `resolve("a", "/b")` is `/b`.
+    for (const value of values) path = path == "" ? value.text.clone() : joined(path, what == "resolve" ? value.text : `./${value.text}`)
+    return textual(path == "" ? "." : joined("", path))
+  }
+
+  // ---- The tree ----
+
+  _kind(module: i64, node: i64): Kind { return this._modules[module].tree.kind(node) }
+  _has(module: i64, node: i64, flag: u8): bool { return this._modules[module].tree.has(node, flag) }
+  _first(module: i64, node: i64): i64 { return this._modules[module].tree.firstPart(node) }
+  _parts(module: i64, node: i64): i64[] { return this._modules[module].tree.parts(node) }
+  _text(module: i64, node: i64): string { return this._modules[module].tree.source(node).clone() }
+  _string(module: i64, node: i64): string {
+    const text = this._modules[module].tree.source(node)
+    return text.length < 2 ? "" : unescaped(text.slice(1, text.length - 1))
+  }
+  /// The name of a property, with or without quotes.
+  _key(module: i64, node: i64): string { return this._kind(module, node) == Kind.String ? this._string(module, node) : this._text(module, node) }
+  /// The part that is a text: where an import comes from. 0 if there is none.
+  _stringIn(module: i64, node: i64): i64 {
+    for (const part of this._parts(module, node)) if (this._kind(module, part) == Kind.String) return part
+    return 0
+  }
+}
+
+export function unknown(): Json { return { type: Type.Unknown } }
+function word(text: string): Json { return { type: Type.Unknown, text } }
+export function textual(text: string): Json { return { type: Type.Text, text } }
+/// `undefined`
+export function missing(): Json { return { type: Type.Null, text: "undefined" } }
+function isMissing(value: Json): bool { return value.type == Type.Null && value.text == "undefined" }
+
+function lastHash(text: string): i64 {
+  let at = text.length - 1
+  while (at > 0 && text[at] != "#") at--
+  return at
+}
+
+/// Whether a condition holds. `null` if nobody knows.
+export function truth(value: Json): bool | null {
+  switch (value.type) {
+    case Type.Null: return false
+    case Type.Bool: return value.text == "true"
+    case Type.Number: return parseFloat(value.text) != 0.0
+    case Type.Text: return value.text != ""
+    case Type.List: case Type.Object: return true
+    case Type.Unknown: {
+      // A function and what a package exports are always something.
+      if (value.text.startsWith("fn:") || value.text.startsWith("pkg:") && !value.text.startsWith("pkg:process")) return true
+      return null
+    }
+  }
+}
+
+function without(object: Json, keys: string[]): Json {
+  if (object.type != Type.Object) return unknown()
+  const rest: Json = { type: Type.Object, text: object.text }
+  for (let i = 0; i < object.keys.length; i++) if (!keys.includes(object.keys[i])) rest.set(object.keys[i], copyOf(object.items[i]))
+  return rest
+}
+
+/// As `mergeConfig` of Vite: objects key by key, lists one after the other, and what is not set changes nothing.
+export function merged(a: Json, b: Json): Json {
+  if (a.type != Type.Object || b.type != Type.Object) return unknown()
+  let all = copyOf(a)
+  if (b.text == "open") {
+    for (mut item of all.items) item = unknown()
+    all.text = "open"
+  }
+  for (let i = 0; i < b.keys.length; i++) {
+    const next = b.items[i]
+    if (next.type == Type.Null) continue
+    const at = a.place(b.keys[i])
+    if (at < 0 || a.items[at].type == Type.Null) { all.set(b.keys[i], a.text == "open" && (next.type == Type.Object || next.type == Type.List) ? unknown() : copyOf(next)); continue }
+    const before = a.items[at]
+    if (before.type == Type.Object && next.type == Type.Object) all.set(b.keys[i], merged(before, next))
+    else if (before.type == Type.List && next.type == Type.List) {
+      let list = copyOf(before)
+      for (const item of next.items) list.items.push(copyOf(item))
+      all.set(b.keys[i], list)
+    } else all.set(b.keys[i], next.type == Type.Text || next.type == Type.Number || next.type == Type.Bool ? copyOf(next) : unknown())
+  }
+  return all
+}

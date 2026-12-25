@@ -1,0 +1,432 @@
+//! The targets that the plugins of Nx find by themselves, by the same rules but without running anything: Vite, Vitest,
+//! Storybook and Oxlint, as in Nx 24. Settings written as code are read by `config.amy`. What it cannot tell stays in the
+//! target as an unknown value.
+
+import { Settings, missing, textual, truth, unknown } from "./config"
+import { Files } from "./files"
+import { Globs, readGlob } from "./glob"
+import { Json, Type, copyOf, parseJson, quote } from "./json"
+import { between, folderOf, isIn, joined, nameOf } from "./path"
+import { Level, Problem, Source } from "./problem"
+
+/// A folder with a project.json or package.json.
+export struct Site {
+  root: string
+  name: string
+  /// There is a named input `production` for it.
+  production: bool
+}
+
+/// A plugin as nx.json lists it. `first` is the number that the next source gets.
+export struct Request { plugin: string, options: Json, include: Globs, exclude: Globs, manager: string, first: i64 }
+
+export struct Found { root: string, name: string, config: Json }
+/// Every project below `folder` that is linted needs `spec`, says `file`.
+export struct Link { folder: string, spec: string, file: string }
+
+/// Everything the rules add to.
+export struct Finds { targets: Found[] = [], links: Link[] = [], sources: Source[] = [], problems: Problem[] = [] }
+
+const known = ["@nx/vite/plugin", "@nx/vitest", "@nx/vitest/plugin", "@nx/storybook/plugin", "@nx/oxlint", "@nx/oxlint/plugin"]
+export function isKnownPlugin(name: string): bool { return known.includes(name) }
+
+const scripts = ["js", "ts", "mjs", "mts", "cjs", "cts"]
+const lintable = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro"]
+const lintSettings = [".oxlintrc.json", ".oxlintrc.jsonc", "oxlint.config.ts", "oxlint.config.mts"]
+/// Plugins of Vite that change what is built, and where. What they do is not known.
+const shaping = ["@sveltejs/kit/vite", "@remix-run/dev", "@react-router/dev/vite", "@tanstack/react-start/plugin/vite", "@analogjs/platform", "vinxi", "nitro/vite", "astro"]
+
+/// A target while it is made. `from` is the number of its source.
+struct Rule { from: i64, root: string }
+
+export function inferTargets(request: Request, files: Files, sites: Site[], mut settings: Settings, mut finds: Finds) {
+  switch (request.plugin) {
+    case "@nx/vite/plugin": viteTargets(request, files, sites, mut settings, mut finds)
+    case "@nx/vitest": case "@nx/vitest/plugin": vitestTargets(request, files, sites, mut settings, mut finds)
+    case "@nx/storybook/plugin": storybookTargets(request, files, sites, mut settings, mut finds)
+    case "@nx/oxlint": case "@nx/oxlint/plugin": oxlintTargets(request, files, sites, mut settings, mut finds)
+    default: {}
+  }
+}
+
+/// The files with one of these names that the plugin should look at.
+function configs(request: Request, files: Files, names: string[], endings: string[]): string[] {
+  const list: string[] = []
+  for (const path of files.all) {
+    const name = nameOf(path)
+    if (!names.some(one => name.startsWith(one) && endings.some(end => name.length == one.length + end.length && name.endsWith(end)))) continue
+    if (request.include.yes.length > 0 && !request.include.fits(path) || request.exclude.yes.some(one => one.fits(path))) continue
+    list.push(path)
+  }
+  return list
+}
+
+function siteAt(sites: Site[], root: string): i64 { return sites.findIndex(site => site.root == root) ?? -1 }
+
+function option(request: Request, key: string, otherwise: string): string {
+  const text = request.options.textAt(key)
+  return text == "" ? otherwise.clone() : text
+}
+
+function text(value: string): string {
+  let out = ""
+  quote(value, mut out)
+  return out
+}
+
+/// Adds a target written as JSON.
+function add(mut finds: Finds, rule: Rule, name: string, config: string) {
+  try { finds.targets.push({ root: rule.root, name, config: parseJson(config, rule.from, true) }) }
+  catch (e) { panic(`a rule wrote ${e.message}: ${config}`) }
+}
+/// Gives the target that was added last another value.
+function setLast(mut finds: Finds, rule: Rule, key: string, own value: Json) {
+  let whole = value
+  mark(mut whole, rule.from as i32)
+  finds.targets[finds.targets.length - 1].config.set(key, whole)
+}
+function mark(mut json: Json, from: i32) {
+  json.from = from
+  json.at = -1
+  for (mut item of json.items) mark(mut item, from)
+}
+
+function newRule(request: Request, mut finds: Finds, file: string, root: string): Rule {
+  finds.sources.push({ by: request.plugin, file })
+  return { from: request.first + finds.sources.length - 1, root }
+}
+
+/// For Vite, `mode` is always the one of development here, as Nx asks for it.
+function readVite(mut settings: Settings, path: string): Json {
+  let argument: Json = { type: Type.Object }
+  argument.set("mode", textual("development"))
+  argument.set("command", textual("build"))
+  argument.set("isSsrBuild", { type: Type.Bool, text: "false" })
+  argument.set("isPreview", { type: Type.Bool, text: "false" })
+  const config = settings.exported(path, argument)
+  const plugins = part(config, "plugins")
+  if (plugins.items.some(one => shaping.some(name => one.text.startsWith(`call:${name}#`)))) return unknown()
+  return config
+}
+
+/// What is at a key. If the object could have more keys than are known, that is unknown.
+function part(value: Json, key: string): Json {
+  if (value.type == Type.Unknown) return unknown()
+  if (value.type != Type.Object) return missing()
+  const at = value.place(key)
+  return at >= 0 ? copyOf(value.items[at]) : value.text == "open" ? unknown() : missing()
+}
+
+/// Asks whether something is set. Not knowing it is a problem, and then the answer is yes, since a target too many is seen.
+function isSet(value: Json, what: string, mut finds: Finds, file: string, root: string): bool {
+  const answer = truth(value)
+  if (answer != null) return answer
+  finds.problems.push({ level: Level.Open, code: "UNKNOWN_TARGET", message: `it depends on code whether there is ${what}`, file, project: root })
+  return true
+}
+
+/// Where something is written, with `{workspaceRoot}` or `{projectRoot}` in front.
+function outputs(path: Json, root: string, whole: string, otherwise: string): Json {
+  if (path.type == Type.Unknown) return unknown()
+  const list: Json = { type: Type.List }
+  let place = otherwise.clone()
+  if (path.type == Type.Text && path.text != "") {
+    if (path.text.startsWith("/")) place = `{workspaceRoot}/${between(whole, path.text)}`
+    else if (path.text.startsWith("..")) place = `{workspaceRoot}/${joined(root, path.text)}`
+    else place = `{projectRoot}/${joined("", path.text)}`
+  }
+  list.items.push(textual(place))
+  return list
+}
+
+function inputs(site: Site, more: string): string {
+  const named = site.production ? "\"production\",\"^production\"" : "\"default\",\"^default\""
+  return `"inputs":[${named},${more}]`
+}
+
+function ready(package: string, words: string, file: string): string {
+  return `"readyWhen":{"command":${text(`node -e "require('${package}/ready-check').waitForDevServer(${words})"${file == "" ? "" : ` ${file}`}`)},"interval":1000}`
+}
+
+/// `build-deps` and `watch-deps`, which several plugins add.
+function addDependencyTargets(request: Request, mut finds: Finds, rule: Rule, name: string) {
+  const run = request.manager == "npm" ? "npx" : request.manager == "bun" ? "bunx" : request.manager == "yarn" ? "yarn" : "pnpm exec"
+  const build = option(request, "buildDepsTargetName", "build-deps")
+  add(mut finds, rule, build, "{\"dependsOn\":[\"^build\"]}")
+  add(mut finds, rule, option(request, "watchDepsTargetName", "watch-deps"),
+    `{"continuous":true,"dependsOn":[${text(build)}],"command":${text(`${run} nx watch --projects ${name} --includeDependencies -- ${run} nx ${build} ${name}`)}}`)
+}
+
+// ---- Vite ----
+
+function viteTargets(request: Request, files: Files, sites: Site[], mut settings: Settings, mut finds: Finds) {
+  for (const path of configs(request, files, ["vite.config."], scripts)) {
+    const root = folderOf(path)
+    const at = siteAt(sites, root)
+    if (at < 0) continue
+    const site = sites[at]
+    const rule = newRule(request, mut finds, path, root)
+    const [from, to] = files.range(root)
+    let hasPage = false
+    let hasRouter = false
+    for (let i = from; i < to; i++) {
+      if (folderOf(files.all[i]) != root) continue
+      const name = nameOf(files.all[i])
+      if (name == "index.html") hasPage = true
+      if (name.startsWith("react-router.config.")) hasRouter = true
+    }
+    if (hasRouter) continue
+    const config = readVite(mut settings, path)
+    const build = part(config, "build")
+    const library = part(build, "lib")
+    const isBuilt = hasPage || truth(library) == true || truth(part(part(config, "builder"), "buildApp")) == true ||
+      truth(part(part(build, "rollupOptions"), "input")) == true || isSet(part(part(build, "rolldownOptions"), "input"), "something to build", mut finds, path, root)
+    if (isBuilt) {
+      const target = option(request, "buildTargetName", "build")
+      const cwd = `"options":{"cwd":${text(root)}}`
+      const own = inputs(site, "{\"externalDependencies\":[\"vite\"]}")
+      add(mut finds, rule, target, `{"command":"vite build",${cwd},"cache":true,"dependsOn":[${text(`^${target}`)}],${own}}`)
+      setLast(mut finds, rule, "outputs", outputs(part(build, "outDir"), root, files.root, "{projectRoot}/dist"))
+      if (truth(library) == false || isSet(part(config, "server"), "a server for this library", mut finds, path, root)) {
+        const signals = part(config, "plugins").items.some(one => one.text.endsWith("#nxReadySignal"))
+        const file = nameOf(path)
+        const serve = signals ? "\"readyWhen\":{\"signal\":true}" : ready("@nx/vite", "process.argv[1], 'serve'", file)
+        const preview = signals ? "\"readyWhen\":{\"signal\":true}" : ready("@nx/vite", "process.argv[1], 'preview'", file)
+        for (const name of [option(request, "serveTargetName", "serve"), option(request, "devTargetName", "dev")]) {
+          add(mut finds, rule, name, `{"continuous":true,${own},"command":"vite",${cwd},${serve}}`)
+        }
+        add(mut finds, rule, option(request, "previewTargetName", "preview"), `{"continuous":true,${own},"command":"vite preview","dependsOn":[${text(target)}],${cwd},${preview}}`)
+        add(mut finds, rule, option(request, "serveStaticTargetName", "serve-static"),
+          `{"continuous":true,"dependsOn":[${text(target)}],${own},"executor":"@nx/web:file-server","options":{"buildTarget":${text(target)},"spa":true},"readyWhen":{"signal":true}}`)
+      }
+    }
+    if (part(config, "plugins").items.some(one => one.text.startsWith("call:@vitejs/plugin-vue")) && !request.options.isFalse("typecheckTargetName")) {
+      finds.problems.push({ level: Level.Open, code: "NOT_INFERRED", message: "Nx adds a target that checks the types of Vue files, and AmyRepo does not yet", file: path, project: root })
+    }
+    if (site.name != "") addDependencyTargets(request, mut finds, rule, site.name)
+  }
+}
+
+// ---- Vitest ----
+
+function vitestTargets(request: Request, files: Files, sites: Site[], mut settings: Settings, mut finds: Finds) {
+  for (const path of configs(request, files, ["vite.config.", "vitest.config."], scripts)) {
+    const root = folderOf(path)
+    const at = siteAt(sites, root)
+    if (at < 0) continue
+    const site = sites[at]
+    const config = readVite(mut settings, path)
+    const tests = part(config, "test")
+    if (root == "." && part(tests, "projects").type == Type.List) continue
+    if (!nameOf(path).startsWith("vitest.") && !isSet(tests, "something to test", mut finds, path, root)) continue
+    const rule = newRule(request, mut finds, path, root)
+    let more = ""
+    if (site.production) more += "{\"fileset\":\"{projectRoot}/tsconfig.spec.json\",\"dependencies\":true},{\"fileset\":\"{projectRoot}/tsconfig.storybook.json\",\"dependencies\":true},"
+    for (const file of outsideSettings(files, root)) more += `{"json":${text(`{workspaceRoot}/${file}`)},"fields":["compilerOptions"]},`
+    const types = part(part(tests, "typecheck"), "enabled")
+    const glob = truth(types) == true ? "**/*.{js,d.ts}" : "**/*.js"
+    more += `{"externalDependencies":["vitest"]},{"env":"CI"},{"dependentTasksOutputFiles":${text(glob)},"transitive":true}`
+    for (const file of setupFiles(part(tests, "setupFiles"), part(tests, "globalSetup"), root, files)) more += `,${text(`{workspaceRoot}/${file}`)}`
+    const command = request.options.textAt("testMode") == "run" ? "vitest run" : "vitest"
+    add(mut finds, rule, option(request, "testTargetName", "test"), `{"command":${text(command)},"options":{"cwd":${text(root)}},"cache":true,${inputs(site, more).replaceAll("\"production\",", "\"default\",")}}`)
+    setLast(mut finds, rule, "outputs", outputs(part(part(tests, "coverage"), "reportsDirectory"), root, files.root, root == "." ? "{projectRoot}/coverage" : "{workspaceRoot}/coverage/{projectRoot}"))
+    if (request.options.textAt("ciTargetName") != "") {
+      finds.problems.push({ level: Level.Open, code: "NOT_INFERRED", message: "`ciTargetName` makes a target of each test file, and AmyRepo does not yet", file: path, project: root })
+    }
+  }
+}
+
+/// The files that run before the tests and lie outside of the project.
+function setupFiles(one: Json, other: Json, root: string, files: Files): string[] {
+  const list: string[] = []
+  for (const value of [copyOf(one), copyOf(other)]) {
+    const names = value.type == Type.List ? value.items.map(item => item.type == Type.Text ? item.text : "") : [value.type == Type.Text ? value.text : ""]
+    for (const name of names) {
+      if (!name.startsWith(".") && !name.startsWith("/")) continue
+      const path = name.startsWith("/") ? between(files.root, name) : joined(root, name)
+      if (!path.startsWith("..") && !isIn(root, path) && !list.includes(path)) list.push(path)
+    }
+  }
+  return list
+}
+
+/// The tsconfig files outside of a project that its own one, and those of the folders above, extend. Without the one that
+/// holds the paths of the workspace: what a change of that means is decided elsewhere.
+function outsideSettings(files: Files, root: string): string[] {
+  const outside: string[] = []
+  if (root == ".") return outside
+  const base = files.has("tsconfig.base.json") ? "tsconfig.base.json" : "tsconfig.json"
+  const next: string[] = [joined(root, "tsconfig.json")]
+  for (let folder = folderOf(root); folder != "."; folder = folderOf(folder)) next.push(joined(folder, "tsconfig.json"))
+  next.push("tsconfig.json")
+  const seen: string[] = []
+  for (let i = 0; i < next.length; i++) {
+    const path = next[i].clone()
+    if (seen.includes(path) || !files.has(path)) continue
+    seen.push(path)
+    if (!isIn(root, path) && path != base) outside.push(path)
+    try {
+      for (const other of parseJson(files.read(path)).textsAt("extends")) {
+        if (!other.startsWith(".")) continue
+        const file = joined(folderOf(path), other)
+        next.push(file.endsWith(".json") ? file : `${file}.json`)
+      }
+    } catch { }
+  }
+  return outside
+}
+
+// ---- Storybook ----
+
+function storybookTargets(request: Request, files: Files, sites: Site[], mut settings: Settings, mut finds: Finds) {
+  const stories = "**/*.stories.@(js|jsx|ts|tsx|mdx)"
+  for (const path of configs(request, files, ["main."], scripts)) {
+    if (nameOf(folderOf(path)) != ".storybook") continue
+    const root = folderOf(folderOf(path))
+    const at = siteAt(sites, root)
+    if (at < 0) continue
+    const site = sites[at]
+    const rule = newRule(request, mut finds, path, root)
+    let source = ""
+    try { source = files.read(path) } catch { }
+    if (source.includes("@storybook/angular")) {
+      finds.problems.push({ level: Level.Open, code: "NOT_INFERRED", message: "AmyRepo does not know Storybook for Angular yet", file: path, project: root })
+      continue
+    }
+    const hasRunner = isInstalled(files, root, "@storybook/test-runner")
+    const packages = `{"externalDependencies":["storybook"${hasRunner ? ",\"@storybook/test-runner\"" : ""}]}`
+    const own = site.production
+      ? `"inputs":["production","{workspaceRoot}/{projectRoot}/${stories}","{workspaceRoot}/{projectRoot}/.storybook/**/*","{workspaceRoot}/{projectRoot}/tsconfig.storybook.json","^production","^{projectRoot}/${stories}",${packages}]`
+      : inputs(site, packages)
+    const cwd = `"options":{"cwd":${text(root)}}`
+    const build = option(request, "buildStorybookTargetName", "build-storybook")
+    add(mut finds, rule, build, `{"command":"storybook build",${cwd},"cache":true,"outputs":["{projectRoot}/storybook-static","{projectRoot}/{options.output-dir}","{projectRoot}/{options.outputDir}","{projectRoot}/{options.o}"],${own}}`)
+    add(mut finds, rule, option(request, "serveStorybookTargetName", "storybook"), `{"continuous":true,${own},"command":"storybook dev",${cwd},${ready("@nx/storybook", "", "")}}`)
+    const test = option(request, "testStorybookTargetName", "test-storybook")
+    const main = settings.exported(path, { type: Type.Object })
+    const addons = part(main, "addons")
+    const hasAddon = isInstalled(files, root, "@storybook/addon-vitest") && (addons.type == Type.Unknown || addons.items.some(one => one.text.includes("addon-vitest") || one.textAt("name").includes("addon-vitest") || one.type == Type.Unknown))
+    if (hasAddon) add(mut finds, rule, test, `{"command":"vitest run --project=storybook --passWithNoTests",${cwd},"inputs":[{"externalDependencies":["storybook","@storybook/addon-vitest","vitest"]}]}`)
+    else if (hasRunner) add(mut finds, rule, test, `{"command":"test-storybook",${cwd},"inputs":[{"externalDependencies":["storybook","@storybook/test-runner"]}]}`)
+    add(mut finds, rule, option(request, "staticStorybookTargetName", "static-storybook"),
+      `{"dependsOn":[${text(build)}],"continuous":true,${own},"executor":"@nx/web:file-server","options":{"buildTarget":${text(build)},"staticFilePath":${text(joined(root, "storybook-static"))}},"readyWhen":{"signal":true}}`)
+    if (site.name != "") addDependencyTargets(request, mut finds, rule, site.name)
+  }
+}
+
+/// A package that the package.json of the project or of the workspace asks for.
+function isInstalled(files: Files, root: string, name: string): bool {
+  for (const folder of [root, "."]) {
+    try {
+      const json = parseJson(files.read(joined(folder, "package.json")))
+      for (const key of ["dependencies", "devDependencies"]) { const list = json.get(key); if (list != null && list.has(name)) return true }
+    } catch { }
+  }
+  return false
+}
+
+// ---- Oxlint ----
+
+function oxlintTargets(request: Request, files: Files, sites: Site[], mut settings: Settings, mut finds: Finds) {
+  const paths = configs(request, files, lintSettings, [""])
+  if (paths.length == 0) return
+  const chains: string[][] = []
+  for (const path of paths) chains.push(chainOf(files, path, mut finds))
+  const top = paths.find(path => folderOf(path) == ".")
+  const ignored: Globs[] = []
+  for (const path of paths) ignored.push(ignoredBy(path.endsWith("ts") ? settings.exported(path, { type: Type.Object }) : readJson(files, path), path, mut finds))
+  for (const site of sites) {
+    // The closest one above or in the project counts.
+    let best = -1
+    for (let i = 0; i < paths.length; i++) if (isIn(folderOf(paths[i]), site.root) && (best < 0 || folderOf(paths[i]).length > folderOf(paths[best]).length || folderOf(paths[best]) == ".")) best = i
+    if (best < 0) continue
+    // Projects right inside of this one, which are linted on their own.
+    const nested: string[] = []
+    for (const other of sites) {
+      if (other.root == site.root || !isIn(site.root, other.root)) continue
+      if (!sites.some(middle => middle.root != site.root && middle.root != other.root && isIn(site.root, middle.root) && isIn(middle.root, other.root))) nested.push(other.root)
+    }
+    if (!hasLintable(files, site.root, nested, ignored[best])) continue
+    let standalone = ""
+    if (site.root == ".") {
+      for (const folder of ["src", "lib"]) {
+        const [from, to] = files.range(folder)
+        if (standalone == "" && to > from && !nested.includes(folder)) standalone = folder
+      }
+      if (standalone == "" || !files.has("package.json")) continue
+    }
+    const rule = newRule(request, mut finds, paths[best], site.root)
+    nested.sort()
+    let options = ""
+    if (standalone != "") options += `"lintFilePatterns":[${text(standalone)}]`
+    if (nested.length > 0) options += `${options == "" ? "" : ","}"nestedProjectRoots":[${nested.map(one => text(one)).join(",")}]`
+    const all: string[] = []
+    if (top != null) all.push(`{workspaceRoot}/${top}`)
+    for (const one of chains[best]) if (!all.includes(`{workspaceRoot}/${one}`)) all.push(`{workspaceRoot}/${one}`)
+    for (let folder = site.root == "." ? "." : folderOf(site.root); true; folder = folderOf(folder)) {
+      for (const name of [".eslintignore", ".gitignore"]) all.push(`{workspaceRoot}/${folder == "." ? "" : `${folder}/`}${name}`)
+      if (folder == ".") break
+    }
+    for (const one of outsideSettings(files, site.root)) all.push(`{workspaceRoot}/${one}`)
+    const sources = `{projectRoot}/**/*.{${lintable.map(one => one).join(",")}}`
+    let own = `{"fileset":${text(sources)}},`
+    if (finds.links.some(link => link.spec == "@nx/oxlint/boundaries-plugin" && isIn(link.folder, site.root))) own += `{"fileset":${text(sources)},"dependencies":true},{"fileset":"{projectRoot}/package.json","dependencies":true},`
+    own += `{"fileset":"{projectRoot}/**/{${lintSettings.map(one => one).join(",")},.eslintignore,.gitignore,tsconfig*.json}"},${all.map(one => text(one)).join(",")},{"externalDependencies":["oxlint"]}`
+    add(mut finds, rule, option(request, "targetName", "lint"), `{"executor":"@nx/oxlint:lint",${options == "" ? "" : `"options":{${options}},`}"cache":true,"inputs":[${own}]}`)
+  }
+}
+
+function readJson(files: Files, path: string): Json {
+  try { return parseJson(files.read(path)) } catch { return unknown() }
+}
+
+/// What the settings tell Oxlint to leave out.
+function ignoredBy(config: Json, path: string, mut finds: Finds): Globs {
+  const globs: Globs = {}
+  const list = part(config, "ignorePatterns")
+  if (list.type == Type.Unknown || list.items.some(one => one.type != Type.Text)) finds.problems.push({ level: Level.Note, code: "UNKNOWN_IGNORES", message: "which files are not linted depends on code", file: path })
+  for (const one of list.items) {
+    if (one.type != Type.Text || one.text.startsWith("!")) continue
+    const folder = folderOf(path)
+    const pattern = one.text.startsWith("/") ? one.text.slice(1, one.text.length) : one.text.includes("/") && !one.text.endsWith("/") || one.text.startsWith("**/") ? one.text : `**/${one.text}`
+    globs.yes.push(readGlob(folder == "." ? pattern : `${folder}/${pattern}`))
+    globs.yes.push(readGlob(`${folder == "." ? "" : `${folder}/`}${pattern}${pattern.endsWith("/") ? "" : "/"}**`))
+  }
+  return globs
+}
+
+function hasLintable(files: Files, root: string, nested: string[], ignored: Globs): bool {
+  const [from, to] = files.range(root)
+  for (let i = from; i < to; i++) {
+    const path = files.all[i]
+    const name = nameOf(path)
+    if (!lintable.some(end => name.length > end.length && name.endsWith(end) && name[name.length - end.length - 1] == ".")) continue
+    if (nested.some(one => isIn(one, path)) || ignored.yes.some(one => one.fits(path))) continue
+    return true
+  }
+  return false
+}
+
+/// A settings file and all that it extends. Plugins that it names become links.
+function chainOf(files: Files, path: string, mut finds: Finds): string[] {
+  const chain: string[] = [path.clone()]
+  for (let i = 0; i < chain.length; i++) {
+    if (!chain[i].endsWith(".json") && !chain[i].endsWith(".jsonc")) continue
+    const json = readJson(files, chain[i])
+    const plugins = json.get("jsPlugins")
+    if (plugins != null) {
+      for (const one of plugins.items) {
+        const spec = one.type == Type.Text ? one.text : one.textAt("specifier")
+        if (spec == "") continue
+        finds.links.push({ folder: folderOf(path), spec, file: chain[i] })
+        const file = joined(folderOf(chain[i]), spec)
+        if (spec.startsWith(".") && !file.startsWith("..") && !chain.includes(file)) chain.push(file)
+      }
+    }
+    for (const other of json.textsAt("extends")) {
+      const file = joined(folderOf(chain[i]), other)
+      if (!file.startsWith("..") && !chain.includes(file)) chain.push(file)
+    }
+  }
+  return chain
+}
