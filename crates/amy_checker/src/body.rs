@@ -1967,7 +1967,8 @@ impl Checker<'_> {
         self.require_variable(place)?;
         self.look(place);
         let Some(op) = op else {
-            if let Some(parts) = self.added_parts(place, value) {
+            // A question can be about the place on the right.
+            if self.question.is_none() && let Some(parts) = self.added_parts(place, value) {
                 let text = self.expr(place, None)?;
                 if text.ty == STR && !self.implied.contains(&Implied::Copied(text.span)) {
                     return self.append_to_itself(text, parts, span);
