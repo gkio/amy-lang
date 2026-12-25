@@ -136,7 +136,7 @@ try window("Cards") {
 | --- | --- |
 | Selectors | all combinators and attributes for `id` and `class`; `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:disabled`, `:checked`, `:root`, `:empty`, `:first-child` ... `:nth-last-of-type(2n+1 of .a)`, `:is()`, `:where()`, `:not()`, `:has()`; nesting with `&` |
 | At-rules | `@media`, `@container`, `@supports`, `@layer`, `@keyframes` |
-| Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
+| Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; `position-try-fallbacks: flip-block` for a menu below its button: without room it goes above, and with `overflow: auto` it scrolls if neither side has enough; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
 | Look | gradients of all kinds, several backgrounds, their places and sizes; every border style, also different on each side; round corners with two radii; several shadows, also `inset`; outlines, `opacity`, `transform`, `translate`, `rotate`, `scale`; `overflow: hidden` with round corners; `accent-color`, `caret-color`, `cursor` |
 | Text | `font-family`, `font-size`, `font-weight`, `font-style`, `letter-spacing`, `line-height`, `text-transform`, `text-align`, `white-space`, `text-overflow`, `line-clamp`, `text-shadow`, `text-decoration` with its style, thickness and offset |
 | Motion | `transition` and `animation` with all their parts, `cubic-bezier()`, `steps()`, `linear()`; nothing moves if the system asks for less motion |

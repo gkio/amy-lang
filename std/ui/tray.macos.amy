@@ -298,7 +298,7 @@ function look(mut tray: Tray) {
     }
     // 2 is an image on the left, 1 one alone, and 0 none.
     sendNumber(button, "setImagePosition:\0", sign.bars.length == 0 ? 0 : sign.text == "" ? 1 : 2);
-    send1(button, "setTitle:\0", textFor(sign.text == "" || sign.bars.length == 0 ? sign.text : ` ${sign.text}`));
+    send1(button, "setTitle:\0", textFor(sign.text == "" || sign.bars.length == 0 ? sign.text.clone() : ` ${sign.text}`));
     closePool(pool);
     tray.shown = { text: sign.text.clone(), bars: sign.bars.map(bar => bar) };
   }
