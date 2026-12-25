@@ -1,9 +1,9 @@
 //! Shorter ways to write the same, as edits of the text around the parts of a node. A parent comes before its parts. What it
 //! has written for them already is `QUIET`: such a node is left alone, and so is one of which only a part remains. Pure.
 
-import { ASYNC, COMPUTED, HAS_BODY, HAS_INIT, HAS_TEST, HAS_VALUE, Kind, OPTIONAL, SHORTHAND, Tree, CONST, DIRECTIVE } from "../jsparse/tree"
+import { ASYNC, COMPUTED, HAS_BODY, HAS_INIT, HAS_TEST, HAS_VALUE, Kind, OPTIONAL, SHORTHAND, Tree, CONST, DIRECTIVE, LET } from "../jsparse/tree"
 import { Token } from "../jsparse/token"
-import { LISTED, Places, QUIET } from "./names"
+import { JOINED, LISTED, Places, QUIET } from "./names"
 import { Edit } from "./script"
 
 /// Ends a text that is the end of a statement. It gets a semicolon unless a brace follows.
@@ -20,15 +20,16 @@ const POSTFIX = 16
 const CALLED = 18
 
 export function shrink(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
-  if ((places.meanings[node] & QUIET) != 0) return
   const start = tree.start(node)
+  if (places.steady && tree.kind(node) == Kind.Variables && (tree.flags(node) & 7) == CONST && (places.meanings[node] & JOINED) == 0) {
+    edits.push({ start, end: start + "const".length, text: "let" })
+  }
+  if ((places.meanings[node] & QUIET) != 0) return
   const end = tree.end(node)
   const last = tree.last(node)
   switch (tree.kind(node)) {
     // A semicolon alone. As the body of a loop, it must not go with the brace behind it.
     case Kind.Empty: edits.push({ start, end, text: (places.meanings[node] & LISTED) != 0 ? "" : ";" })
-    // Only a program that is wrong would notice, by changing a constant.
-    case Kind.Variables: if ((tree.flags(node) & 7) == CONST) edits.push({ start, end: start + "const".length, text: "let" })
     case Kind.Block: case Kind.Case: statements(tree, node, mut places, mut edits)
     case Kind.If: choice(tree, node, mut places, mut edits)
     case Kind.While: case Kind.ForIn: case Kind.ForOf: unwrap(tree, last, false, mut places, mut edits)
@@ -347,17 +348,21 @@ function statements(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]
   }
   // `const a = 1; let b = 2` is `let a=1,b=2`.
   for (; part != 0; part = tree.before(node, part)) {
-    if (next != 0 && tree.kind(part) == Kind.Variables && tree.kind(next) == Kind.Variables && isLike(tree.flags(part) & 7, tree.flags(next) & 7)) {
+    if (next != 0 && tree.kind(part) == Kind.Variables && tree.kind(next) == Kind.Variables && joins(tree, part, places.steady) != 0 && joins(tree, part, places.steady) == joins(tree, next, places.steady)) {
       edits.push({ start: tree.end(tree.last(part)), end: tree.start(tree.firstPart(next)), text: "," })
-      places.meanings[next] |= QUIET
+      places.meanings[part] |= QUIET
+      places.meanings[next] |= JOINED
     }
     if (tree.kind(node) == Kind.Case && tree.has(node, HAS_TEST) && tree.before(node, part) == 0) return
     next = part
   }
 }
 
-/// Whether two declarations can share their word: both `var`, or none.
-export function isLike(a: u8, b: u8): bool { return a <= CONST && b <= CONST && (a == 0) == (b == 0) }
+/// Declarations with the same number can share their word. 0 is for none. If nothing changes a constant, it is a `let`.
+export function joins(tree: Tree, node: i64, steady: bool): u8 {
+  const kind = tree.flags(node) & 7
+  return tree.kind(node) != Kind.Variables || kind > CONST ? 0 : steady && kind == CONST ? LET + 1 : kind + 1
+}
 
 /// `{ a() }` as the body of something is `a()`, and `{ a(); b() }` is `a(),b()`.
 function unwrap(tree: Tree, node: i64, hasElse: bool, mut places: Places, mut edits: Edit[]) {

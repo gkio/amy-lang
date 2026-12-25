@@ -25,6 +25,8 @@ note("cycle", fromEven, table.odd(7))
 note("stars", Object.keys(stars).join(), stars.same === undefined, ns.a, again, other)
 note("namespace", Object.prototype.toString.call(names), Object.keys(names).join(), "missing" in names)
 try { names.a = 1 } catch (error) { note("fixed", error.name) }
+const constant = 1
+try { constant = 2 } catch (error) { note("constant", constant, error.name) }
 note("waits", ready)
 note("url", new URL(import.meta.url).pathname, new URL(import.meta.resolve("./x.js")).pathname)
 

@@ -6,9 +6,9 @@ import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
 import { COMPUTED, CONST, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING, DIRECTIVE } from "../jsparse/tree"
 import { Mark } from "./maps"
-import { HEAD, LISTED, NameUse, Names, Places, QUIET, Role, readNames, readPlaces } from "./names"
+import { HEAD, LISTED, NameUse, Names, Places, QUIET, Role, WRITTEN, readNames, readPlaces } from "./names"
 import { Edit, Script, Span, Use, content, describe, problemAt, spanOf } from "./script"
-import { isFollowed, shrink } from "./shrink"
+import { isFollowed, joins, shrink } from "./shrink"
 
 /// A statement of the module itself, with the comments before it. `uses` are places in `names.uses`. A `pure` one does
 /// nothing that anybody could see, and one that is `gone` only linked modules. `joins` says which ones
@@ -67,6 +67,7 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
   let names = readNames(tree, mut places, dead, script.common)
   // It runs through `eval`, away from the names of the chunk.
   if (script.loose) names.sealed = true
+  places.steady = names.steady
   const own = names.symbols.length
   for (const name of ["default", "require", "import", "exports"]) {
     names.names.push(name.clone())
@@ -109,7 +110,8 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
       case Kind.Member:
         const value = valueOf(tree, node, known)
         if (value != null) source.edits.push({ start, end, text: isFollowed(text, end) || value.startsWith("{") ? `(${value})` : value })
-        else if (spaces.length > 0) member(tree, node, spaces, mut source.names.uses)
+        // `ns.a = 1` has to fail, so it stays as it is.
+        else if (spaces.length > 0 && (places.meanings[node] & 7) != WRITTEN) member(tree, node, spaces, mut source.names.uses)
       case Kind.This: source.hasThis = true
       default: {}
     }
@@ -129,7 +131,7 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
     const kind = tree.kind(node)
     const gone = kind == Kind.Import || kind == Kind.ExportAll || kind == Kind.Hashbang || kind == Kind.Empty || kind == Kind.ExportNamed && !tree.has(node, HAS_DECLARATION)
       || kind == Kind.ExpressionStatement && tree.kind(node - 1) == Kind.String && !script.common
-    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: gone || isPure(tree, node, known), gone, joins: joinsOf(tree, node) })
+    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: gone || isPure(tree, node, known), gone, joins: joinsOf(tree, node, places.steady) })
     at = end
   }
   return source
@@ -385,10 +387,7 @@ function isCalm(tree: Tree, node: i64, parts: i64[]): bool {
   return callee == "Object.freeze" && parts.length == 2 && (tree.kind(parts[1]) == Kind.Object || tree.kind(parts[1]) == Kind.Array)
 }
 
-function joinsOf(tree: Tree, node: i64): u8 {
+function joinsOf(tree: Tree, node: i64, steady: bool): u8 {
   const inner = tree.kind(node) == Kind.ExportNamed && tree.has(node, HAS_DECLARATION) ? tree.last(node) : node
-  if (tree.kind(inner) != Kind.Variables) return 0
-  const kind = tree.flags(inner) & 7
-  // A `const` becomes a `let`.
-  return kind == 0 ? 1 : kind <= CONST ? 2 : 0
+  return joins(tree, inner, steady)
 }

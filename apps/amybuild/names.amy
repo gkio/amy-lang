@@ -5,15 +5,16 @@
 //! dozen slots are enough for any program, and the ones used most get the shortest names. esbuild does it like this.
 
 import { unescaped } from "../jsparse/characters"
-import { COMPUTED, ESCAPED, HAS_BODY, HAS_NAME, HAS_PARAMETER, HAS_TEST, Kind, SHORTHAND, Tree, VAR } from "../jsparse/tree"
+import { Token } from "../jsparse/token"
+import { COMPUTED, CONST, ESCAPED, HAS_BODY, HAS_NAME, HAS_PARAMETER, HAS_TEST, Kind, SHORTHAND, Tree, VAR } from "../jsparse/tree"
 
 /// How a use is written when the variable has another name. `Short` is `{ a }`, which becomes `{ a: b }`, and `Called` is
 /// `a()`, where a function must not get what is in front of a dot as `this`. `Member` is `a.b` of an `import * as a`.
 export enum Role { Plain, Short, Called, Declared, Member, MemberCalled }
 
 /// `slot` is -1 for one that all of the module can see. `name` is a place in `names`.
-/// `at` is where it is declared first, and `again` if that is not the only place.
-export struct Symbol { name: i64, slot: i64 = -1, count: i64 = 0, at: i64 = -1, again: bool = false }
+/// `at` is where it is declared first, and `again` if that is not the only place. A `fixed` one is a constant.
+export struct Symbol { name: i64, slot: i64 = -1, count: i64 = 0, at: i64 = -1, again: bool = false, fixed: bool = false }
 
 /// `symbol` is -1 for something that the browser has to know.
 export struct NameUse { from: u32, to: u32, symbol: i32, role: Role }
@@ -31,6 +32,8 @@ export struct Names {
   slots: i64
   /// `eval` can see every name.
   sealed: bool
+  /// Nothing gives a constant another value. If something does, it has to fail.
+  steady: bool = true
 }
 
 /// `node` opens it, and all from `first` to there are in it.
@@ -45,6 +48,10 @@ const NEAR: u8 = 2
 const FAR: u8 = 3
 /// The block of a function.
 const BODY: u8 = 4
+/// An expression that gets another value.
+export const WRITTEN: u8 = 5
+/// Like `NEAR`, for a constant.
+const FIXED: u8 = 6
 const SHORT: u8 = 8
 const CALLED: u8 = 16
 /// The variables in the head of a loop, and a statement that has others beside it.
@@ -52,6 +59,8 @@ export const HEAD: u8 = 32
 export const LISTED: u8 = 64
 /// Whoever stands above has written it already, or only a part of it remains.
 export const QUIET: u8 = 128
+/// Of a declaration: its word is gone, since it goes on with the one before.
+export const JOINED: u8 = 8
 
 export struct Places {
   scopes: Scope[] = []
@@ -62,6 +71,7 @@ export struct Places {
   declared: i64[] = []
   /// Something in it never runs.
   pruned: bool = false
+  steady: bool = true
 
   mut open(node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool = false): i64 {
     this.scopes.push({ node, first, parent, isFunction, isBody })
@@ -138,6 +148,7 @@ export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon:
     const outer = reader.scopes[scope].isBody ? table.inScope.get(reader.scopes[scope].parent << 32 | name) : null
     const symbol = outer ?? table.declare(mut reader.scopes, scope, name)
     symbolAt[node] = symbol as i32
+    if ((reader.meanings[node] & 7) == FIXED) table.all.symbols[symbol].fixed = true
     if (table.all.symbols[symbol].at >= 0) table.all.symbols[symbol].again = true
     else table.all.symbols[symbol].at = tree.start(node)
   }
@@ -193,8 +204,10 @@ export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon:
       const symbol = isDeclared ? symbolAt[node] as i64 : current[name]
       const role = (meaning & SHORT) != 0 ? Role.Short : (meaning & CALLED) != 0 ? Role.Called : isDeclared ? Role.Declared : Role.Plain
       all.uses.push({ from: tree.start(node) as u32, to: tree.end(node) as u32, symbol: symbol as i32, role })
-      if (symbol >= 0) all.symbols[symbol].count += 1
-      else {
+      if (symbol >= 0) {
+        all.symbols[symbol].count += 1
+        if ((meaning & 7) == WRITTEN && all.symbols[symbol].fixed) all.steady = false
+      } else {
         if (!isFree[name]) all.free.push(all.names[name].clone())
         isFree[name] = true
         if ((meaning & CALLED) != 0 && all.names[name] == "eval") all.sealed = true
@@ -214,7 +227,7 @@ function visit(tree: Tree, node: i64, mut reader: Places) {
   const start = tree.nodes[node].first as i64
   const last = tree.last(node)
   switch (tree.kind(node)) {
-    case Kind.Name: if (base == NEAR || base == FAR) reader.declared.push(node)
+    case Kind.Name: if (base == NEAR || base == FAR || base == FIXED) reader.declared.push(node)
     case Kind.Block:
       const inner = reader.open(node, start, scope, base == BODY, base == BODY)
       for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, USE | LISTED)
@@ -243,7 +256,12 @@ function visit(tree: Tree, node: i64, mut reader: Places) {
       }
     case Kind.For: case Kind.ForIn: case Kind.ForOf:
       const inner = reader.open(node, start, scope, false)
-      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, tree.kind(part) == Kind.Variables ? HEAD : USE)
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        const isTarget = tree.kind(node) != Kind.For && tree.nodes[part].first as i64 == start
+        reader.put(part, inner, tree.kind(part) == Kind.Variables ? HEAD : isTarget ? WRITTEN : USE)
+      }
+    case Kind.Assign: case Kind.Update:
+      for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, tree.nodes[part].first as i64 == start ? WRITTEN : USE)
     case Kind.Switch:
       // What it asks for is outside.
       const first = tree.firstPart(node)
@@ -253,7 +271,7 @@ function visit(tree: Tree, node: i64, mut reader: Places) {
       const inner = reader.open(node, start, scope, false)
       for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, inner, part != last && tree.has(node, HAS_PARAMETER) ? NEAR : USE)
     case Kind.Variables:
-      const how = (tree.flags(node) & 7) == VAR ? FAR : NEAR
+      const how = (tree.flags(node) & 7) == VAR ? FAR : (tree.flags(node) & 7) == CONST ? FIXED : NEAR
       for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, how)
     case Kind.Declarator: case Kind.Default:
       for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, tree.nodes[part].first as i64 == start ? meaning : USE)
@@ -277,6 +295,7 @@ function visit(tree: Tree, node: i64, mut reader: Places) {
     case Kind.Call: case Kind.Tagged:
       for (let part = last; part != 0; part = tree.before(node, part)) reader.put(part, scope, tree.nodes[part].first as i64 == start ? CALLED : USE)
     case Kind.Paren: reader.put(last, scope, meaning)
+    case Kind.Unary: reader.put(last, scope, tree.flags(node) == Token.Delete as u8 ? WRITTEN : USE)
     case Kind.Labeled:
       const first = tree.firstPart(node)
       reader.put(last, scope, USE)
