@@ -78,6 +78,24 @@ doctor check_access_directories check_tmpdir check_xcode_up_to_date check_clt_up
 doctor check_nothing
 link --HEAD jq
 trust --command
+outdated --vulnerable
+outdated --severity=high
+outdated --vulnerable --cask
+upgrade --vulnerable --severity=worst
+vulns
+vulns --list-skipped --json jq lua zip
+vulns --no-ignore-patches libssh2 jq
+vulns --fix-type=patch --max-summary=20 libssh2
+vulns --fix-available --no-fix-available
+vulns nothing-of-this-name
+--env
+--env jq lua
+--env --plain sqlite
+--env --shell=fish jq
+--env --shell=tcsh
+sh -c exit
+unpack --git --patch lua
+unpack nothing-of-this-name
 upgrade --ask
 which-formula rg convert
 which-formula nothinglikethisatall
@@ -350,6 +368,11 @@ def check(line):
     # Brew notes this time in UTC, and then reads it as if it were local.
     theirs = (theirs[0], re.sub(r"Please do not file Homebrew issues.*?discussions\n", "", theirs[1], flags=re.S), theirs[2])
     out, said = [re.sub(r'"installed_time": \d+', "", text) for text in (out, theirs[1])]
+    if line.startswith("--env"):
+        # Each has tools of its own, and AmyBrew says which of them it is.
+        out = re.sub(r"(export |set -gx |setenv )?AMYBREW_.*\n", "", out).replace(f"{lab}/cache/amybrew/tools", "TOOLS")
+        shims = f"{prefix}/Library/Homebrew/shims/mac/super"
+        said = re.sub(r"(HOMEBREW_GIT\W+)/.*?/git\b", r"\1/usr/bin/git", said.replace(f"{shims}/bin", "TOOLS").replace(f"{shims}:", ""))
     # In the order in which the disk has them.
     if line.startswith("cleanup"):
         out, said = ["\n".join(sorted(text.split("\n"))) for text in (out, said)]

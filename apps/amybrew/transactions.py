@@ -41,6 +41,9 @@ CASES = {
     "link and unlink": (["install jq"], ["unlink --dry-run jq", "unlink jq", "unlink jq", "link --dry-run jq", "link jq", "link jq"]),
     "link, keg-only": (["install sqlite"], ["link sqlite", "link --force sqlite", "unlink sqlite"]),
     "pin": (["install jq"], ["pin jq lua", "pin jq", "list --pinned --versions", "uninstall jq", "unpin jq", "unpin jq", "uninstall jq"]),
+    "upgrade, only holes": (["install jq tree", "OLD jq 1.6", "OLD tree 2.0"], ["outdated --vulnerable", "outdated --vulnerable --json", "upgrade --vulnerable --severity=critical", "outdated --vulnerable tree", "upgrade --vulnerable --yes", "outdated"]),
+    "unpack": (["install jq"], ["unpack --destdir={PREFIX}/var/here lua tree", "unpack --destdir={PREFIX}/var/here --patch breseq", "unpack --destdir={PREFIX}/var/here jq",
+                               "unpack --destdir={PREFIX}/var/here jq", "unpack --cask --destdir={PREFIX}/var/here sloth"]),
     "cleanup, once a month": (["install lua jq", "OLD lua 5.3"], ["TIDY install --dry-run sqlite", "TIDY install sqlite", "install tree"]),
     "cleanup": (["install lua", "OLD lua 5.3", "upgrade lua"], ["cleanup --dry-run lua", "cleanup lua", "cleanup lua"]),
     "autoremove": (["install jq lua", "tab --no-installed-on-request jq"], ["autoremove --dry-run", "autoremove", "autoremove"]),
@@ -297,6 +300,7 @@ def run(program, command):
         return 0, open(f"{LAB}/home/.Brewfile").read(), ""
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
+    command = command.replace("{PREFIX}", PREFIX)
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
     if command.startswith("TIDY "):
         # With the cleanup that the lab switches off, and as if the last one had been long ago.
@@ -446,6 +450,9 @@ def told(text):
     text = re.sub(r"==> Downloading bottle manifests\n|✔︎ Bottle Manifest [^\n]*\n", "", text)
     # Brew says this for some of the files that it has already.
     text = re.sub(r"==> Downloading [^\n]*\nAlready downloaded: [^\n]*\n", "", text)
+    if "==> Unpacking " in text:
+        text = re.sub(r"==> Downloading [^\n]*\n", "", text)
+    text = re.sub(r"mv [^\n]*/homebrew-unpack-[^\n]*\n", "", text)
     # Said once in each Homebrew, and with another sign at the end after 7.0.22.
     text = re.sub(r"Warning: [a-z-]+ is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
     text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
@@ -545,7 +552,7 @@ for name in WANTED:
                 wrong.append(f"{command}: {what}\n    " + "\n    ".join(line for line in list(lines_of)[:60] if not line.startswith("@@")))
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
-        if a != b and not (path.startswith("libraries ") and b != "wrong") and (name, path.replace(PREFIX, "/prefix")) not in ALLOWED and path != f"{PREFIX}/var/homebrew/sandbox":
+        if a != b and not (path.startswith("libraries ") and b != "wrong") and (name, path.replace(PREFIX, "/prefix")) not in ALLOWED and path != f"{PREFIX}/var/homebrew/sandbox" and "/.brew_home" not in path:
             wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
     print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}  {len(our_tree)} paths"] + wrong[:12]), flush=True)
     failed += bool(wrong)

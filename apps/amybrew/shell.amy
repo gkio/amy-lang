@@ -19,9 +19,14 @@ const KNOWN = ["bash", "csh", "fish", "ksh", "mksh", "pwsh", "rc", "sh", "tcsh",
 
 /// The shell of the user, such as `zsh`, or `sh` if it is one that nobody knows here.
 export function shellOf(): string {
-  const path = nameOf(environment("SHELL") ?? loginShell())
-  const name = path.slice(0, path.indexOf("-") ?? path.length)
-  return KNOWN.some(known => known == name) ? name : "sh"
+  return shellKnown(environment("SHELL") ?? loginShell()) ?? "sh"
+}
+
+/// The name of a shell from its path, or null if nobody knows it here.
+export function shellKnown(path: string): string | null {
+  const file = nameOf(path)
+  const name = file.slice(0, file.indexOf("-") ?? file.length)
+  return KNOWN.some(known => known == name) ? name : null
 }
 
 /// A line that puts a folder first in the PATH, from now on.
@@ -36,8 +41,11 @@ export function putFirst(folder: string): string {
   }
 }
 
-export function setVariable(name: string, value: string): string {
-  switch (shellOf()) {
+export function setVariable(name: string, value: string): string { return setVariableIn(shellOf(), name, value) }
+
+/// The same in a shell that may be another one.
+export function setVariableIn(shell: string, name: string, value: string): string {
+  switch (shell) {
     case "fish": return `set -gx ${name} ${inShell(value)}`
     case "pwsh": return `$env:${name} = ${inQuotes(value)}`
     case "rc": return `${name}=(${inQuotes(value)})`

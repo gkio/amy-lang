@@ -17,7 +17,8 @@ import { doctor } from "./health"
 import { help, isChange, isCommand, listCommands, whyNot } from "./help"
 import { uninstall } from "./uninstall"
 import { install, reinstall } from "./install"
-import { isBelow, outdated, outdatedFormulae, takeHeads, upgrade, upgradeAll } from "./upgrade"
+import { NO_HOLES, isBelow, outdated, outdatedFormulae, takeHeads, upgrade, upgradeAll } from "./upgrade"
+import { levelNamed, onlyVulnerable } from "./holes"
 import { Wishes, thereOf } from "./plan"
 import { takeSource } from "./core"
 import { isHead } from "./version"
@@ -130,13 +131,14 @@ function question(settings: Settings, words: Words): Answer | null throws {
     case "outdated": {
       const kinds = try kindsOf(words)
       const least = try leastOf(mut words.flags, words.names)
+      const [onlyHoles, severity] = try holesFrom(words, kinds.casks)
       if (words.flags.some(flag => flag == "--json=v1")) throw new Error("`brew outdated --json=v1` is no longer supported. Use brew outdated --json=v2 instead.", "USAGE")
-      const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates", "--greedy-latest", "--fetch-HEAD", "--vulnerable"])
-      if (given[11]) throw refusal("it does not know which versions have known holes. That is at https://osv.dev")
+      const given = try withKinds(words, ["--verbose", "-v", "--quiet", "-q", "--json", "--json=v2", "--greedy", "-g", "--greedy-auto-updates", "--greedy-latest", "--fetch-HEAD"])
       let list = try packagesWith(settings, mut words.names, Meant.Installed)
       if (given[10]) try takeHeads(settings, mut list, words.names, true)
+      const holes = onlyHoles ? try vulnerableOnes(settings, list, words.names, severity) : []
       return try outdated(settings, list, words.names, {
-        formulae: !kinds.casks, casks: !kinds.formulae, verbose: (given[0] || given[1] || settings.terminal) && !given[2] && !given[3],
+        onlyHoles, holes, formulae: !kinds.casks, casks: !kinds.formulae && !onlyHoles, verbose: (given[0] || given[1] || settings.terminal) && !given[2] && !given[3],
         json: given[4] || given[5], updating: given[6] || given[7] || given[8], latest: given[6] || given[7] || given[9], least,
       })
     }
@@ -479,6 +481,7 @@ function installFor(settings: Settings, own words: Words): Answer throws {
   let own: How = {}
   let wishes: Wishes = { asks: settings.asks, warning: warningOfTaps(settings) }
   const least = words.command == "upgrade" ? try leastOf(mut words.flags, words.names) : ""
+  const [onlyHoles, severity] = words.command == "upgrade" ? try holesFrom(words, kinds.casks) : [false, ""]
   if (words.command == "reinstall" && words.flags.some(flag => flag == "--zap")) own.zaps = true
   if (own.zaps) words.flags = words.flags.filter(flag => flag != "--zap")
   words.flags = inWhole(words)
@@ -496,6 +499,10 @@ function installFor(settings: Settings, own words: Words): Answer throws {
   if (renamed.errors != "") printError(renamed.errors.trim())
   try writeOutput(renamed.out)
   if (words.command == "upgrade") try takeHeads(settings, mut packages, words.names, wishes.asksHeads)
+  if (onlyHoles) {
+    words.names = try vulnerableOnes(settings, packages, words.names, severity)
+    if (words.names.length == 0) return { out: settings.terminal ? NO_HOLES : "" }
+  }
   if (words.command == "upgrade" && words.names.length == 0) return try upgradeAll(settings, packages, wishes, own, !kinds.casks, !kinds.formulae)
   if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
   const parted = partedOf(words, kinds.formulae, kinds.casks, name => {
@@ -568,6 +575,27 @@ function leastOf(mut flags: string[], names: string[]): string throws {
   const least = one == "" ? other : one
   if (least != "" && names.length != 1) throw new Error("`--minimum-version` requires exactly one formula or cask argument.", "USAGE")
   return least
+}
+
+/// Whether only formulae with known holes are meant, and how bad these have to be.
+function holesFrom(words: Words, casks: bool): [bool, string] throws {
+  const wants = words.flags.some(flag => flag == "--vulnerable")
+  const severity = takeValue(mut words.flags, "--severity")
+  if (wants && casks) throw new Error("Options --vulnerable and --cask are mutually exclusive.", "USAGE")
+  if (!wants && severity != "") throw new Error("`--severity` cannot be passed without `--vulnerable`.", "USAGE")
+  words.flags = words.flags.filter(flag => flag != "--vulnerable")
+  try levelNamed(severity)
+  return [wants, severity]
+}
+
+/// The formulae that have a newer version and a hole: all, or those of the names.
+function vulnerableOnes(settings: Settings, packages: Packages, names: string[], severity: string): string[] throws {
+  let errors = ""
+  const targets = try targetsOf(packages, names, false, false, mut errors)
+  if (targets.some(one => one.isCask)) throw new Error("`--vulnerable` only supports formulae.", "USAGE")
+  let foreign: string[] = []
+  const olds = try outdatedFormulae(settings, packages, mut foreign)
+  return try onlyVulnerable(settings, packages, olds.map(old => old.name).filter(name => names.length == 0 || targets.some(one => one.name == name)), severity)
 }
 
 /// The names of a command, those of formulae and those of casks apart.

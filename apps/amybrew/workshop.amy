@@ -1,0 +1,220 @@
+//! For people who build something themselves: `unpack` gives them the source of a package, and `--env` and `sh` everything with which
+//! AmyBrew builds.
+import { writeFile, writeOutput } from "fs"
+import { Settings } from "./settings"
+import { Json, copyOf } from "./json"
+import { Packages } from "./packages"
+import { Answer, arrow } from "./answer"
+import { Words, exclusive, flagsOf, takeValue, withKinds } from "./words"
+import { Target } from "./needs"
+import { Meant, packagesWith } from "./adopt"
+import { targetsOf } from "./relations"
+import { formulaOf } from "./formula"
+import { bottleOf } from "./bottle"
+import { foldersIn } from "./cellar"
+import { parcelOf } from "./cask"
+import { unpack } from "./crate"
+import { takeSource } from "./core"
+import { Download, copyOfDownload, fetchAll } from "./fetch"
+import { buildFolder, openSources } from "./make"
+import { placeTools, sdkFor, toolVariables } from "./compiler"
+import { inShell, setVariableIn, shellKnown, shellOf } from "./shell"
+import { currentFolder, entryAt, environment, isFolder, isWritable, Kind, loginShell, makeFolders, nameOf, newFolder, parentName, removeAll, run, setMode, systemCount, tidy, userId, wait } from "./unix"
+
+// ---- unpack ----
+
+export function unpackAll(settings: Settings, mut words: Words): Answer throws {
+  for (const pair of [["--git", "--patch"], ["-g", "--patch"], ["--formula", "--cask"], ["--cask", "--patch"], ["--cask", "--git"]]) try exclusive(words, pair[0], pair[1])
+  const goal = takeValue(mut words.flags, "--destdir")
+  const given = try withKinds(words, ["--patch", "--git", "-g", "--force", "-f"])
+  if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
+  const folder = goal == "" ? currentFolder() : tidy(goal.startsWith("/") ? goal : `${currentFolder()}/${goal}`)
+  try makeFolders(folder)
+  if (!isWritable(folder)) throw new Error(`Cannot write to ${folder}`, "UNPACK")
+  let packages = try packagesWith(settings, mut words.names, Meant.Offered)
+  let answer: Answer = {}
+  const targets = try targetsOf(packages, words.names, given[5] || given[6], given[7] || given[8], mut answer.errors)
+  for (const one of targets) {
+    const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
+    const tap = entry == null || !entry.has("tap") ? "" : `${entry.textAt("tap")}/`
+    const version = one.isCask ? (try parcelOf(settings, packages, one.name)).version : (try formulaOf(packages, one.name)).version
+    const to = `${folder}/${one.name}-${one.isCask ? version : version.split("_")[0]}`
+    if (entryAt(to).kind != Kind.None) {
+      if (!given[3] && !given[4]) throw new Error(`Destination ${to} already exists`, "UNPACK")
+      try removeAll(to)
+    }
+    try writeOutput(arrow(`Unpacking ${tap}${one.name} to: ${to}`))
+    const work = try newFolder(`${settings.temporary}/unpack`)
+    try {
+      if (one.isCask) unpackCask(settings, packages, one.name, work, to)
+      else unpackSource(settings, mut packages, one.name, given[0], work, to)
+      removeAll(work)
+    } catch (e) {
+      try removeAll(work)
+      throw e
+    }
+    if (!given[1] && !given[2]) continue
+    try writeOutput(arrow("Setting up Git repository"))
+    // The last one needs a name and an address, and it is for the user to say them.
+    for (const line of ["init -q", "add -A", "commit -q -m brew-unpack"]) {
+      const command = ["/usr/bin/git", "-C", to]
+      for (const word of line.split(" ")) command.push(word)
+      if (try run(command) != 0) break
+    }
+  }
+  return answer
+}
+
+function unpackCask(settings: Settings, packages: Packages, token: string, work: string, to: string) throws {
+  const parcel = try parcelOf(settings, packages, token)
+  try fetchNow(settings, parcel.files)
+  const file = copyOfDownload(parcel.files[0])
+  let closing: i64[] = []
+  try makeFolders(to)
+  try unpack(file.path(settings), file.name, work, to, mut closing, 0)
+  for (const id of closing) if (wait(id) != 0) throw new Error("the disk image could not be put away", "UNPACK")
+}
+
+/// Without what the formula loads besides. `patched` is whether it is changed as the author of the formula says.
+function unpackSource(settings: Settings, mut packages: Packages, name: string, patched: bool, work: string, to: string) throws {
+  try takeSource(settings, mut packages, name, false)
+  const formula = try formulaOf(packages, name)
+  const others = formula.entry.place("resources")
+  if (others >= 0) {
+    const rest = Json.object()
+    const all = copyOf(formula.entry.items[others])
+    for (let i = 0; i < all.keys.length; i++) if (patched && all.items[i].has("patch") && !all.items[i].has("of")) rest.set(all.keys[i].clone(), copyOf(all.items[i]))
+    formula.entry.set("resources", rest)
+  }
+  const bottle = try bottleOf(settings, formula, [], true)
+  const files: Download[] = []
+  if (bottle.file.url != "") files.push(copyOfDownload(bottle.file))
+  for (const file of bottle.others) if (file.url != "") files.push(copyOfDownload(file))
+  try fetchNow(settings, files)
+  try openSources(settings, bottle, work, false)
+  if (try run(["/bin/mv", buildFolder(work, name), to]) != 0) throw new Error(`${to} could not be made`, "UNPACK")
+}
+
+function fetchNow(settings: Settings, files: Download[]) throws {
+  const wrong = (try fetchAll(settings, files)).filter(text => text != "")
+  if (wrong.length > 0) throw new Error(wrong[0], "DOWNLOAD")
+}
+
+// ---- --env and sh ----
+
+// What brew shows of the variables, in its order. The first two are what the tools need to know that they are tools.
+const SHOWN = [
+  "AMYBREW_TOOLS", "AMYBREW_CLANG", "CC", "CXX", "LD", "OBJC", "OBJCXX", "HOMEBREW_CC", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "SDKROOT", "MAKEFLAGS", "CMAKE_PREFIX_PATH", "CMAKE_INCLUDE_PATH", "CMAKE_LIBRARY_PATH",
+  "CMAKE_FRAMEWORK_PATH", "MACOSX_DEPLOYMENT_TARGET", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "HOMEBREW_DEBUG", "HOMEBREW_MAKE_JOBS", "HOMEBREW_VERBOSE", "all_proxy", "ftp_proxy", "http_proxy", "https_proxy", "no_proxy",
+  "HOMEBREW_GIT", "HOMEBREW_SDKROOT", "MAKE", "GIT", "CPP", "ACLOCAL_PATH", "PATH", "CPATH",
+]
+
+/// What stands before the first `=`, and what comes after it.
+function nameAt(line: string): string { return line.slice(0, line.indexOf("=") ?? line.length) }
+function valueAt(line: string): string { return line.slice((line.indexOf("=") ?? line.length - 1) + 1, line.length) }
+
+/// The variables with which something is built that needs the formulae `needs`.
+function variablesFor(settings: Settings, needs: string[]): string[] throws {
+  const tools = `${settings.cache}/amybrew/tools`
+  try placeTools(settings, tools, "")
+  const all = (try toolVariables(settings, tools, needs, [], "", "", "", false, false)).filter(line => !line.endsWith("="))
+  all.push("HOMEBREW_GIT=/usr/bin/git")
+  for (const name of ["all_proxy", "ftp_proxy", "http_proxy", "https_proxy", "no_proxy"]) if (environment(name) != null) all.push(`${name}=${environment(name) ?? ""}`)
+  return all
+}
+
+/// Without the tools: the same as flags that every compiler understands.
+function plainVariables(settings: Settings): string[] {
+  const sdk = sdkFor(settings.system, false)
+  const own = `${settings.prefix}/Frameworks`
+  const has = isFolder(own)
+  const flags = `-Os -w -pipe -mmacosx-version-min=${settings.system} -isysroot${sdk}`
+  const configs = [`${settings.prefix}/lib/pkgconfig`, `${settings.prefix}/share/pkgconfig`, `${settings.repository}/Library/Homebrew/os/mac/pkgconfig/${settings.system}`, "/usr/lib/pkgconfig"]
+  return [
+    "HOMEBREW_ENV=std", "CC=clang", "CXX=clang++", "OBJC=clang", "OBJCXX=clang++", "HOMEBREW_CC=clang", `CFLAGS=${flags}`, `CXXFLAGS=${flags}`, `OBJCFLAGS=${flags}`, `OBJCXXFLAGS=${flags}`,
+    `CPPFLAGS=-isystem${settings.prefix}/include${has ? ` -F${own}` : ""} -isysroot${sdk}`, `LDFLAGS=-L${settings.prefix}/lib${has ? ` -F${own}` : ""} -Wl,-headerpad_max_install_names -isysroot${sdk}`, `SDKROOT=${sdk}`,
+    `MAKEFLAGS=-j${systemCount("hw.ncpu")}`, `CMAKE_PREFIX_PATH=${settings.prefix}:${sdk}/usr`, `CMAKE_FRAMEWORK_PATH=${has ? `${own}:` : ""}${sdk}/System/Library/Frameworks`, `CPATH=${settings.prefix}/include:${sdk}/usr/include`,
+    `PKG_CONFIG_LIBDIR=${configs.filter(folder => isFolder(folder)).join(":")}`, "LC_CTYPE=C", `PATH=${environment("PATH") ?? "/usr/bin:/bin"}`,
+  ]
+}
+
+export function showVariables(settings: Settings, mut words: Words): Answer throws {
+  const asks = words.flags.some(flag => flag.startsWith("--shell"))
+  let shell = takeValue(mut words.flags, "--shell")
+  const isPlain = (try flagsOf(words, ["--plain"]))[0]
+  if (shell == "auto") shell = shellKnown(parentName()) ?? shellOf()
+  else if (shell != "") shell = shellKnown(shell) ?? ""
+  else if (!asks && !settings.terminal) shell = "bash"
+  const names: string[] = []
+  if (words.names.length > 0) {
+    let errors = ""
+    const packages = try packagesWith(settings, mut words.names, Meant.Offered)
+    for (const one of try targetsOf(packages, words.names, true, false, mut errors)) names.push(one.name.clone())
+  }
+  const all = try variablesFor(settings, names)
+  let out = ""
+  for (const name of SHOWN) {
+    const line = all.find(line => nameAt(line) == name)
+    if (line == null) continue
+    if (shell != "" && !isPlain) out += `${setVariableIn(shell, name, valueAt(line))}\n`
+    // Their names say nothing if they are only what the first of them is.
+    else if (!["CC", "CXX", "OBJC", "OBJCXX"].some(one => one == name)) out += `${name}: ${valueAt(line)}\n`
+  }
+  return { out }
+}
+
+/// A shell in which `./configure && make` works as in a formula. Does not return what the user did in it, only whether a command failed.
+export function buildShell(settings: Settings, mut words: Words): Answer throws {
+  const asks = words.flags.some(flag => flag == "-c" || flag.startsWith("--cmd") || flag.startsWith("-c="))
+  const way = takeValue(mut words.flags, "--env")
+  let command = takeValue(mut words.flags, "--cmd")
+  if (command == "") command = takeValue(mut words.flags, "-c")
+  const given = try flagsOf(words, ["--ruby", "-r"])
+  if (given[0] || given[1]) throw new Error(way != "" ? "Options --ruby and --env are mutually exclusive." : "AmyBrew needs no Ruby, so that it has none to give you", "USAGE")
+  if (words.names.length > 1) throw new Error("This command does not take more than 1 file argument.", "USAGE")
+  if (asks && command == "") throw new Error("`--cmd` needs a command.", "USAGE")
+  // As with brew, what is installed but not linked can be found too.
+  const apart = foldersIn(`${settings.prefix}/opt`).filter(name => isFolder(`${settings.cellar}/${name}`) && !isFolder(`${settings.prefix}/var/homebrew/linked/${name}`))
+  const isStandard = way == "std"
+  const lines = isStandard ? plainVariables(settings) : try variablesFor(settings, apart)
+  const start = ["/usr/bin/env", "-i"]
+  for (const name of ["HOME", "SHELL", "TERM", "USER", "LOGNAME", "TMPDIR", "SSH_AUTH_SOCK", "DISPLAY"]) if (environment(name) != null) start.push(`${name}=${environment(name) ?? ""}`)
+  let path = ""
+  for (const line of lines) {
+    if (nameAt(line) != "PATH") { start.push(line.clone()); continue }
+    // The tools come first, and then what is installed.
+    const folders = valueAt(line).split(":").filter(folder => folder != `${settings.prefix}/bin`)
+    path = isStandard ? `${settings.prefix}/bin:${folders.join(":")}` : `${folders[0]}:${settings.prefix}/bin:${folders.slice(1, folders.length).join(":")}`
+    start.push(`PATH=${path}`)
+  }
+  const shell = environment("SHELL") ?? loginShell()
+  if (command != "" || words.names.length == 1) {
+    const last = command != "" ? ["-c", command] : [words.names[0].clone()]
+    start.push(shell)
+    for (const word of last) start.push(word.clone())
+    const status = try run(start)
+    if (status == 0) return {}
+    return { errors: `Error: Failure while executing; \`${shell} ${last.map(word => inShell(word)).join(" ")}\` exited with ${status}.\n`, status: 1 }
+  }
+  if (settings.hints) try writeOutput("This shell uses Homebrew's build environment.\nThe system versions of gem and pip may use their own build settings.\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\nType `exit` to leave.\n")
+  const own = `${settings.temporary}/brew-prompt-${userId()}`
+  try makeFolders(own)
+  try setMode(own, 0o700)
+  // The files of the user can change the PATH, and that is put right after them.
+  const home = environment("HOME") ?? ""
+  const last = `export PATH=${inShell(path)}:"$PATH"\n`
+  if (nameOf(shell) == "zsh") {
+    try writeFile(`${own}/.zshenv`, `[[ -f ${inShell(home)}/.zshenv ]] && source ${inShell(home)}/.zshenv\n`)
+    try writeFile(`${own}/.zshrc`, `HISTFILE=${inShell(home)}/.zsh_history\n[[ -f ${inShell(home)}/.zshrc ]] && source ${inShell(home)}/.zshrc\nPROMPT="%B%F{green}brew%f %F{blue}$%f%b "\nRPROMPT="[%B%F{red}%~%f%b]"\n${last}`)
+    start.push(`ZDOTDIR=${own}`)
+    start.push(shell)
+  } else if (nameOf(shell) == "bash") {
+    try writeFile(`${own}/bashrc`, `[[ -f ${inShell(home)}/.bashrc ]] && source ${inShell(home)}/.bashrc\nPS1="\\[\\033[1;32m\\]brew \\[\\033[1;31m\\]\\w \\[\\033[1;34m\\]$\\[\\033[0m\\] "\n${last}`)
+    for (const word of [shell, "--rcfile", `${own}/bashrc`]) start.push(word)
+  } else {
+    start.push("PS1=brew $ ")
+    start.push(shell)
+  }
+  try run(start)
+  return {}
+}

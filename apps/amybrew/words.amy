@@ -7,7 +7,7 @@ import { caskOptions } from "./parts"
 
 /// The flags that have a value, which can also be the next word.
 const VALUES = ["--os", "--arch", "--bottle-tag", "--file", "--language", "--branch", "--max-count", "--max-wait", "--sudo-service-user", "--days", "--category", "--minimum-version", "--min-version",
-  "--severity", "--cc", "--bottle-arch", "--hide", "--command", "--destdir", "--appdir", "--keyboard-layoutdir", "--colorpickerdir", "--prefpanedir", "--qlplugindir", "--mdimporterdir", "--dictionarydir", "--fontdir", "--servicedir",
+  "--severity", "--cc", "--cmd", "-c", "--fix-type", "--max-summary", "--shell", "--env", "--bottle-arch", "--hide", "--command", "--destdir", "--appdir", "--keyboard-layoutdir", "--colorpickerdir", "--prefpanedir", "--qlplugindir", "--mdimporterdir", "--dictionarydir", "--fontdir", "--servicedir",
   "--input-methoddir", "--internet-plugindir", "--audio-unit-plugindir", "--vst-plugindir", "--vst3-plugindir", "--screen-saverdir"]
 
 /// The words of a command: `flags` in the order given, and `names`.
@@ -22,7 +22,7 @@ export function wordsOf(words: string[]): Words {
     if (starts && found.names.length > 0) { if (words[i] != "--" || found.names.length > 1 || found.command == "exec") found.names.push(words[i]) }
     else if (words[i] == "--") onlyNames = true
     else if (starts && i + 1 < words.length && (words[i] == "--formulae" || words[i] == "--sandbox")) { found.flags.push(`${words[i]}=${words[i + 1]}`); i += 1 }
-    else if (!onlyNames && i + 1 < words.length && (VALUES.some(flag => flag == words[i] && !(flag == "--command" && found.command.endsWith("trust"))) || words[i] == "--prune" && found.command == "cleanup")) { found.flags.push(`${words[i]}=${words[i + 1]}`); i += 1 }
+    else if (!onlyNames && i + 1 < words.length && (VALUES.some(flag => flag == words[i] && !(flag == "--command" && found.command.endsWith("trust"))) || words[i] == "--prune" && found.command == "cleanup" || found.command == "vulns" && (words[i] == "-s" || words[i] == "-m"))) { found.flags.push(`${words[i]}=${words[i + 1]}`); i += 1 }
     else if (words[i].startsWith("-") && !onlyNames) found.flags.push(words[i])
     else found.names.push(words[i])
   }

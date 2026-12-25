@@ -6,7 +6,7 @@ import { args } from "process"
 import { Settings } from "./settings"
 import { Json } from "./json"
 import {
-  ask, become, environment, environmentLines, folderOf, isExecutable, isFolder, makeFolders, makeLink, nameOf, ownPath, realPath, setEnvironment, startedAs, systemCount,
+  Kind, ask, become, entryAt, environment, environmentLines, folderOf, isExecutable, isFolder, linkTarget, makeFolders, makeLink, nameOf, ownPath, realPath, removeFile, setEnvironment, startedAs, systemCount,
 } from "./unix"
 
 const COMPILERS = ["cc", "c++", "c89", "c99", "clang", "clang++", "cpp", "gcc", "g++", "ld", "llvm_clang", "llvm_clang++"]
@@ -34,13 +34,19 @@ export function needsXcode(entry: Json): bool {
   return at >= 0 && entry.items[at].items.some(one => one.has(":xcode"))
 }
 
-/// Puts this program into a folder under the names of the tools.
+/// Puts this program into a folder under the names of the tools. What is there already can be in use, so that it stays.
 export function placeTools(settings: Settings, folder: string, compiler: string) throws {
   try makeFolders(folder)
   const me = ownPath()
-  for (const name of COMPILERS) try makeLink(me, `${folder}/${name}`)
-  for (const name of OTHERS) try makeLink(me, `${folder}/${name}`)
-  if (compiler.startsWith("gcc-")) for (const name of [compiler, compiler.replaceAll("gcc", "g++")]) try makeLink(me, `${folder}/${name}`)
+  const names = COMPILERS.map(name => name)
+  for (const name of OTHERS) names.push(name)
+  if (compiler.startsWith("gcc-")) for (const name of [compiler, compiler.replaceAll("gcc", "g++")]) names.push(name)
+  for (const name of names) {
+    const path = `${folder}/${name}`
+    if (linkTarget(path) == me) continue
+    if (entryAt(path).kind != Kind.None) try removeFile(path)
+    try makeLink(me, path)
+  }
   if (isFolder(systemConfigs(settings))) return
   try makeFolders(`${folder}/pkgconfig`)
   for (const line of LIBRARIES) {
@@ -59,6 +65,7 @@ export function toolVariables(settings: Settings, tools: string, needs: string[]
   const opt = `${settings.prefix}/opt`
   const there = (folders: string[]): string => folders.filter(folder => isFolder(folder)).join(":")
   const all = (names: string[], end: string): string[] => names.map(name => `${opt}/${name}/${end}`)
+  const hasOnlyXcode = !isFolder(CLT)
   const isGnu = compiler.startsWith("gcc-")
   const path = [tools]
   for (const name of needs) path.push(`${opt}/${name}/bin`)
@@ -73,9 +80,13 @@ export function toolVariables(settings: Settings, tools: string, needs: string[]
   libraries.push(`${settings.prefix}/lib`)
   if (compiler == "llvm_clang") { libraries.push(`${sdk}/usr/lib`); libraries.push(`${opt}/llvm/lib`) }
   libraries.push(`${gl}/Libraries`)
+  // Clang finds these by itself only with the Command Line Tools.
+  const apache = hasOnlyXcode ? `${sdk}/usr/include/apache2` : ""
+  const frameworks = all(needs, "Frameworks")
+  if (hasOnlyXcode) frameworks.push(`${sdk}/System/Library/Frameworks`)
   const configs = all(needs, "lib/pkgconfig")
   for (const folder of all(needs, "share/pkgconfig")) configs.push(folder)
-  const parts = all(apart, "")
+  const parts = apart.map(name => `${opt}/${name}`)
   let clang = ""
   if (try ask(["/usr/bin/xcrun", "--find", "clang"], mut clang) != 0) clang = "/usr/bin/clang"
   const jobs = systemCount("hw.ncpu")
@@ -86,9 +97,9 @@ export function toolVariables(settings: Settings, tools: string, needs: string[]
     `HOMEBREW_CXX=${compiler == "llvm_clang" ? "llvm_clang++" : cxx}`, `HOMEBREW_CCCFG=f${symbols ? "D" : ""}`, `HOMEBREW_OPTIMIZATION_LEVEL=${isGnu ? "O2" : "Os"}`, `MAKEFLAGS=-j${jobs}`, `HOMEBREW_MAKE_JOBS=${jobs}`,
     `HOMEBREW_SDKROOT=${sdk}`, `HOMEBREW_MACOSX_DEPLOYMENT_TARGET=${settings.system}`, `HOMEBREW_DEVELOPER_DIR=${sdk.startsWith(CLT) ? CLT : XCODE}`, `HOMEBREW_PREFIX=${settings.prefix}`, `HOMEBREW_CELLAR=${settings.cellar}`,
     `HOMEBREW_OPT=${opt}`, `HOMEBREW_CACHE=${settings.cache}`, `HOMEBREW_TEMP=${settings.temporary}`, `HOMEBREW_FORMULA_PREFIX=${keg}`, `HOMEBREW_FORMULA_BUILDPATH=${build}`, `HOMEBREW_DEPENDENCIES=${needs.join(",")}`,
-    `HOMEBREW_ISYSTEM_PATHS=${there([`${settings.prefix}/include`, `${gl}/Headers`])}`, `HOMEBREW_INCLUDE_PATHS=${there(all(apart, "include"))}`, `HOMEBREW_LIBRARY_PATHS=${there(libraries)}`,
+    `HOMEBREW_ISYSTEM_PATHS=${there([`${settings.prefix}/include`, apache, `${gl}/Headers`])}`, `HOMEBREW_INCLUDE_PATHS=${there(all(apart, "include"))}`, `HOMEBREW_LIBRARY_PATHS=${there(libraries)}`,
     `PKG_CONFIG_PATH=${there(configs)}`, `PKG_CONFIG_LIBDIR=${there(["/usr/lib/pkgconfig", isFolder(systemConfigs(settings)) ? systemConfigs(settings) : `${tools}/pkgconfig`])}`,
-    `CMAKE_PREFIX_PATH=${there(parts)}${there(parts) == "" ? "" : ":"}${settings.prefix}`, `CMAKE_FRAMEWORK_PATH=${there(all(needs, "Frameworks"))}`, `CMAKE_INCLUDE_PATH=${gl}/Headers`, `CMAKE_LIBRARY_PATH=${gl}/Libraries`,
+    `CMAKE_PREFIX_PATH=${there(parts)}${there(parts) == "" ? "" : ":"}${settings.prefix}`, `CMAKE_FRAMEWORK_PATH=${there(frameworks)}`, `CMAKE_INCLUDE_PATH=${there([apache, `${gl}/Headers`])}`, `CMAKE_LIBRARY_PATH=${gl}/Libraries`,
     `ACLOCAL_PATH=${there([all(apart, "share/aclocal").join(":"), `${settings.prefix}/share/aclocal`])}`, needs.some(name => name == "libtool") ? `M4=${opt}/m4/bin/m4` : "M4=",
     `RUSTC_WRAPPER=${tools}/rustc_wrapper`, "HOMEBREW_RUSTFLAGS=-C target-cpu=apple-m1", "am_cv_func_iconv_works=yes", "ZERO_AR_DATE=1", "OPENSSL_NO_VENDOR=1", "GOTOOLCHAIN=local", "MATURIN_NO_INSTALL_RUST=1",
     "HIDAPI_SYSTEM_HIDAPI=1", "PYZMQ_NO_BUNDLE=1", "SODIUM_INSTALL=system", "BUNDLE_FORCE_RUBY_PLATFORM=true", "BUNDLE_VERSION=system", "BUNDLE_WITHOUT=development:test", "OPAMNODEPEXTS=1", "OPAMYES=1",

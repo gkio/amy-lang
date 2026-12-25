@@ -23,6 +23,7 @@ const KEEPS = "--keep-tmp|formulae: keep the folder in which they are made"
 const DEBUGS = "--debug-symbols|formulae: with -s, also what a debugger needs"
 const SHELL = "-i, --interactive|formulae: open a shell in the source, and install what you do there"
 const PLATFORMS = "--os=, --arch=, --bottle-tag=, --all-platforms|for another macOS or processor"
+const HOLES = "--vulnerable, --severity=|only formulae with a hole that osv.dev knows, from low, medium, high or critical"
 const LESS = "--skip-recommended|without what is only recommended"
 
 function commands(): Command[] {
@@ -32,7 +33,7 @@ function commands(): Command[] {
       SOURCE, "--HEAD|formulae: made from the newest source", "--fetch-HEAD|formulae: if that is there already, ask whether there is something newer", SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, "--build-bottle|formulae: make them so that they could become a bottle", "--cc=|formulae: with this compiler, such as gcc-15 or llvm_clang", BOTTLE, TIMES, TELLS] },
     { names: ["uninstall", "remove", "rm", "zap"], after: "NAME ...", does: "remove them, and what only they needed", flags: [KINDS, DRY, "-f, --force|all versions, and casks although something is missing", "--ignore-dependencies|although something else needs it", "--zap|casks: their settings and caches too"] },
     { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY, ASK, "-f, --force|casks: replace what is in the way", "--zap|casks: remove everything that they have made before", SOURCE, SHELL, "-g, --git|formulae: with -i, the source in a Git repository", KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
-    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, ASK, GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, "--no-quit|casks: leave apps open", "--overwrite|formulae: replace files that are in the way", "--fetch-HEAD|formulae: ask whether there is something newer than what was made from the newest source", SOURCE, SHELL, KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
+    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, ASK, GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, HOLES, "--no-quit|casks: leave apps open", "--overwrite|formulae: replace files that are in the way", "--fetch-HEAD|formulae: ask whether there is something newer than what was made from the newest source", SOURCE, SHELL, KEEPS, DEBUGS, BOTTLE, TIMES, TELLS] },
     { names: ["update"], after: "", does: "load the newest list of packages", flags: ["-f, --force, --auto-update|the same: it always looks whether there is something new"] },
     { names: ["tap"], after: "[USER/REPO [URL]]", does: "take packages from another place, or say from which ones", flags: ["--custom-remote|let a tap come from another URL", "--repair|link the pages and completions of all taps again"] },
     { names: ["tap-info"], after: "[USER/REPO ...]", does: "what is in a tap", flags: ["--installed|about all of them", "--json|for programs"] },
@@ -40,7 +41,7 @@ function commands(): Command[] {
     { names: ["untap"], after: "USER/REPO ...", does: "the opposite", flags: ["-f, --force|although something from there is installed"] },
     { names: ["trust"], after: "[USER/REPO or USER/REPO/NAME ...]", does: "let packages of a tap do something on this Mac", flags: ["--tap, --formula, --cask, --command|what the names are", "--json=v1|for programs"] },
     { names: ["untrust"], after: "[USER/REPO or USER/REPO/NAME ...]", does: "the opposite", flags: ["--tap, --formula, --cask, --command|what the names are"] },
-    { names: ["outdated"], after: "[NAME ...]", does: "what has a newer version", flags: [KINDS, "-v, --verbose|with versions", "-q, --quiet|only names", "--json|for programs", GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, "--fetch-HEAD|formulae: ask whether there is a newer source"] },
+    { names: ["outdated"], after: "[NAME ...]", does: "what has a newer version", flags: [KINDS, "-v, --verbose|with versions", "-q, --quiet|only names", "--json|for programs", GREEDY, "--greedy-auto-updates|only the first of them", "--greedy-latest|only the second", LEAST, HOLES, "--fetch-HEAD|formulae: ask whether there is a newer source"] },
     { names: ["search", "-S"], after: "TEXT or /EXPRESSION/", does: "find packages", flags: [KINDS, "--desc|look into descriptions", "--pull-request, --open, --closed|pull requests of Homebrew", "--debian, --fedora, --arch, --repology ...|open the search page of another system"] },
     { names: ["info", "abv"], after: "[NAME ...]", does: "what is known about a package", flags: [KINDS, "--installed|about everything that is installed", "--json=v2|as JSON, with everything that is known", "--analytics, --days=, --category=|how often it is installed", "--sizes|how much space it takes", "--github|open its file on GitHub"] },
     { names: ["desc"], after: "NAME ...", does: "one line about each", flags: [KINDS, "-s, --search|find a text in names and descriptions", "-n, --name|only in names", "-d, --description|only in descriptions"] },
@@ -73,6 +74,10 @@ function commands(): Command[] {
     { names: ["edit"], after: "NAME ...", does: "open it in the editor", flags: [KINDS] },
     { names: ["linkage"], after: "[NAME ...]", does: "which libraries the programs of a formula load", flags: ["--test|only what is wrong, also as the status", "--strict|with --test: also missing rpaths", "--reverse|each library with the files that load it", "--cached|the same, as it is never slow"] },
     { names: ["options"], after: "[NAME ...]", does: "the options that a formula has", flags: ["--compact|on one line", "--installed|of what is installed"] },
+    { names: ["vulns"], after: "[NAME ...]", does: "which formulae have holes that https://osv.dev knows, and in which version they are closed", flags: ["-s, --severity=|only from low, medium, high or critical", "-d, --deps|also what they need", "--brewfile, --brewfile=FILE|what is in a Brewfile", "--fix-available, --no-fix-available|only if a newer version closes them, or none", "--fix-type=|released, patch, any, none or unreleased", "--no-ignore-patches|also those that a patch of the formula closes", "--list-skipped|name those that nobody could check", "-m, --max-summary=|cut the texts after so many characters, 0 for never", "-j, --json|as JSON"] },
+    { names: ["unpack"], after: "NAME ...", does: "put the source of a package into a folder here", flags: ["--destdir=FOLDER|into this folder instead", "--patch|formulae: with the changes that its author makes", "-g, --git|make a Git repository of it", "-f, --force|replace the folder if it is there", KINDS] },
+    { names: ["--env", "environment"], after: "[NAME ...]", does: "the variables with which something is built, as lines for a shell if they go into a pipe", flags: ["--shell=|for this shell, or `auto`", "--plain|only names and values"] },
+    { names: ["sh"], after: "[FILE]", does: "open a shell with these variables, so that `./configure && make` works as in a formula", flags: ["-c, --cmd=|run this in it instead", "--env=std|with the usual PATH and flags instead of AmyBrew's own tools"] },
     { names: ["source"], after: "[NAME ...]", does: "open the repository of a formula in the browser" },
     { names: ["docs"], after: "", does: "open the documentation of Homebrew in the browser" },
     { names: ["command"], after: "COMMAND ...", does: "the file behind a command" },
@@ -107,7 +112,7 @@ const ELSEWHERE = [
   "as-brew-user as-console-user|it runs brew as another user: `sudo -u NAME amybrew ...` does that",
   "setup-ruby vendor-install install-bundler-gems vendor-gems|it loads the Ruby that brew runs on, and AmyBrew needs none",
   "update-report|brew calls it itself, and never the user",
-  "gist-logs mcp-server version-install vulns --env sh unpack verify livecheck create extract|AmyBrew cannot do this yet",
+  "gist-logs mcp-server version-install verify livecheck create extract|AmyBrew cannot do this yet",
   "audit style test tests readall bottle bump bump-cask-pr bump-formula-pr bump-revision pr-pull pr-upload pr-publish pr-automerge test-bot typecheck rubocop rubydoc irb ruby prof debugger benchmark release contributions unbottled which-update cask-ci|it is for people who work on Homebrew",
 ]
 

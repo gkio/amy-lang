@@ -1,0 +1,595 @@
+//! `vulns`: which formulae have holes that others know about. https://osv.dev is asked about the repository and the version that each of
+//! them was made of.
+import { readFile, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Json, copyOf, parseJson, plain, pretty } from "./json"
+import { Answer } from "./answer"
+import { Board, Look, Shade, counted, shownLength } from "./look"
+import { Words, exclusive, takeValue, withKinds } from "./words"
+import { Target, direct } from "./needs"
+import { Meant, packagesWith } from "./adopt"
+import { targetsOf } from "./relations"
+import { formulaOf } from "./formula"
+import { OPT, foldersIn, isKnown, linkedVersion, racks, receipt, tapOf } from "./cellar"
+import { comparePackages, versionOf } from "./version"
+import { versionIn } from "./urlversion"
+import { brewfileFor, entriesAt } from "./bundle"
+import { find } from "./tapping"
+import { small } from "./spelling"
+import { encoded } from "./about"
+import { curl } from "./mirrors"
+import { gitHubToken } from "./web"
+import { Packages, replaceFile } from "./packages"
+import { Fix, LEVELS, commitsOf, fixesOf, hasFix, isAffected, isCommit, levelOf, lists, namesOf } from "./advisory"
+import { environment, makeFolders, nameOf, newFolder, removeAll, run, start, wait } from "./unix"
+
+const OSV = "https://api.osv.dev/v1"
+
+/// What a formula was made of. `tag` is what osv.dev is asked about, and `release` the tag of the repository if its address says it.
+struct Origin {
+  name: string, version: string, repository: string, tag: string, release: string
+  revision: string = "", isArchive: bool = false
+  /// Whether its own list of parts says so, whether it is installed, and whether the formula of today is the one that it was made with.
+  listed: bool = false, installed: bool = false, isCurrent: bool = true
+}
+
+struct Finding { at: i64, open: Json[] = [], patched: Json[] = [] }
+
+struct Scan { origins: Origin[] = [], findings: Finding[] = [], skipped: string[] = [], unsure: string[] = [], warning: string = "" }
+
+/// `least` is a place in `LEVELS`, and `fix` one of the words of `--fix-type`.
+struct Search { least: i64 = 0, fix: string = "", patches: bool = true }
+
+const FIXES = ["released", "patch", "any", "none", "unreleased"]
+
+export function vulns(settings: Settings, mut words: Words): Answer throws {
+  for (const pair of [["--fix-available", "--no-fix-available"], ["--fix-available", "--fix-type"], ["--no-fix-available", "--fix-type"]]) {
+    if (words.flags.some(flag => flag == pair[0]) && words.flags.some(flag => flag == pair[1] || flag.startsWith(`${pair[1]}=`))) throw new Error(`Options ${pair[0]} and ${pair[1]} are mutually exclusive.`, "USAGE")
+  }
+  const hasFile = words.flags.some(flag => flag == "--brewfile" || flag.startsWith("--brewfile="))
+  const file = takeValue(mut words.flags, "--brewfile")
+  let search: Search = { least: try levelNamed(either(takeValue(mut words.flags, "--severity"), takeValue(mut words.flags, "-s"))), fix: small(takeValue(mut words.flags, "--fix-type")) }
+  if (search.fix != "" && !FIXES.some(word => word == search.fix)) throw new Error(`\`--fix-type\` must be one of: ${FIXES.join(", ")}`, "USAGE")
+  const most = either(takeValue(mut words.flags, "--max-summary"), takeValue(mut words.flags, "-m"))
+  const width = most == "" ? 60 : parseInt(most) ?? -1
+  if (width < 0) throw new Error("`--max-summary` must be a non-negative integer", "USAGE")
+  const given = try withKinds(words, ["--deps", "-d", "--no-ignore-patches", "--brewfile", "--fix-available", "--no-fix-available", "--list-skipped", "--json", "-j"])
+  search.patches = !given[2]
+  if (given[4]) search.fix = "released"
+  if (given[5]) search.fix = "unreleased"
+
+  let answer: Answer = {}
+  let names = words.names.map(name => name)
+  if (hasFile) for (const entry of try entriesAt(try brewfileFor(settings, file))) if (entry.kind == "brew") names.push(entry.full.clone())
+  const isAll = names.length == 0 && !hasFile
+  const packages = try packagesWith(settings, mut names, isAll ? Meant.There : Meant.Offered)
+  const targets: Target[] = []
+  const closed: string[] = []
+  const others = Json.object()
+  if (isAll) for (const rack of racks(settings)) {
+    if (packages.hasFormula(rack.name) && isKnown(settings, packages, rack.name)) { targets.push({ name: rack.name.clone(), isCask: false }); continue }
+    const tap = tapFrom(settings, rack.name, rack.versions[0])
+    const isClosed = tap != "" && find(settings, tap) != null
+    if (isClosed) closed.push(`Refusing to load formula ${tap}/${rack.name} from untrusted tap ${tap}.`)
+    others.set(rack.name, Json.of(isClosed ? "untrusted_tap" : "resolution_error"))
+  } else for (const one of try targetsOf(packages, names, true, false, mut answer.errors)) if (!targets.some(other => other.name == one.name)) targets.push({ name: one.name.clone(), isCask: false })
+  // The list grows while it is read, so that this also finds what a dependency needs.
+  if (given[0] || given[1]) for (let i = 0; i < targets.length; i++) {
+    const ties = try direct(settings, packages, targets[i], { build: true, test: true })
+    for (const tie of ties) if (tie.says == "" && !targets.some(other => other.name == tie.name)) targets.push({ name: tie.name.clone(), isCask: false })
+  }
+
+  const scan = try scanAll(settings, packages, targets.map(one => one.name), search)
+  answer.out = given[7] || given[8] ? asJson(scan, others) : asText(settings, scan, width, given[6])
+  answer.errors += scan.warning
+  if (closed.length > 0) answer.errors += `Warning: ${counted(closed.length, "installed keg")} from an untrusted tap not scanned:\n  ${closed.join("\n  ")}\nRun \`brew trust\` on the formula or tap to include it in future scans.\n`
+  if (scan.unsure.length > 0) {
+    scan.unsure.sort()
+    answer.errors += `Warning: The installed source of ${scan.unsure.join(", ")} could not be determined\n(older than the current formula and no SBOM was written at install time). Results above reflect\nthe current formula version, not what is installed. Run \`brew upgrade\` for accurate results.\n`
+  }
+  const isLost = others.items.some(one => one.text == "resolution_error")
+  if (isLost) answer.errors += "Error: Some installed formulae could not be resolved.\nReconcile scan coverage with `brew info --installed`.\n"
+  if (closed.length > 0 || scan.unsure.length > 0 || isLost || scan.findings.some(one => one.open.length > 0)) answer.status = 1
+  return answer
+}
+
+function tapFrom(settings: Settings, name: string, version: string): string { try { return tapOf(receipt(settings, name, version)) } catch (e) { return "" } }
+
+/// Those of the formulae that have an open hole which is at least so bad. Stops if it is not sure about one of them.
+export function onlyVulnerable(settings: Settings, packages: Packages, names: string[], severity: string): string[] throws {
+  const scan = try scanAll(settings, packages, names, { least: try levelNamed(severity) })
+  const missing = scan.skipped.map(name => name)
+  for (const name of scan.unsure) missing.push(name)
+  missing.sort()
+  if (missing.length > 0) throw new Error(`Incomplete vulnerability scan for: ${missing.join(", ")}.\nRun \`brew vulns --list-skipped\` and review installed-source evidence before upgrading.`, "VULNS")
+  if (scan.warning != "") printError(scan.warning.trim())
+  const found: string[] = []
+  for (const one of scan.findings) if (one.open.length > 0) found.push(scan.origins[one.at].name.clone())
+  return names.filter(name => found.some(other => other == name))
+}
+
+export function levelNamed(word: string): i64 throws {
+  if (word == "") return 0
+  const at = LEVELS.indexOf(small(word)) ?? 0
+  if (at == 0) throw new Error("`--severity` must be one of: low, medium, high, critical", "USAGE")
+  return at
+}
+
+function either(one: string, other: string): string { return one != "" ? one : other }
+
+// ---- What a formula was made of ----
+
+const HOSTS = ["github.com", "codeberg.org", "gitlab.com", "gitlab.gnome.org", "gitlab.freedesktop.org", "invent.kde.org"]
+
+/// The repository that the first of the addresses belongs to, or "". Osv.dev only knows names of GitHub in small letters.
+export function repositoryOf(urls: string[]): string {
+  for (const url of urls) {
+    let rest = url.clone()
+    for (const start of ["https://web.archive.org/web/", "http://web.archive.org/web/"]) if (rest.startsWith(start)) rest = rest.slice(rest.indexOf("/", start.length) == null ? 0 : (rest.indexOf("/", start.length) ?? 0) + 1, rest.length)
+    if (!rest.startsWith("https://") && !rest.startsWith("http://")) continue
+    rest = rest.slice((rest.indexOf("://") ?? 0) + 3, rest.length)
+    const host = HOSTS.find(host => rest.startsWith(`${host}/`))
+    if (host == null) continue
+    let path = rest.slice(host.length + 1, rest.length)
+    if (host == "github.com" || host == "codeberg.org") {
+      const parts = path.split("/")
+      if (parts.length < 2 || parts[0] == "" || parts[1] == "") continue
+      path = `${parts[0]}/${parts[1]}`
+    } else {
+      // Groups can be in groups there, so that only what follows says where the name ends.
+      if (path.startsWith("-") || path.startsWith("api/")) continue
+      for (const mark of ["/-/", "/uploads/", "/wikis/"]) path = path.slice(0, path.indexOf(mark) ?? path.length)
+      if (path.endsWith("/")) path = path.slice(0, path.length - 1)
+      if (!path.includes("/") || path.split("/").some(part => part == "")) continue
+    }
+    if (path.endsWith(".git")) path = path.slice(0, path.length - 4)
+    return `https://${host}/${host == "github.com" ? small(path) : path}`
+  }
+  return ""
+}
+
+/// The tag that an archive of a repository was made from, or "" if its address does not say it.
+export function tagIn(url: string): string {
+  for (const start of ["/archive/refs/tags/", "/archive/"]) for (const end of [".tar.gz", ".zip"]) {
+    const at = url.indexOf(start)
+    if (at == null || !url.endsWith(end) || at + start.length >= url.length - end.length) continue
+    const tag = url.slice(at + start.length, url.length - end.length)
+    if (!tag.includes("/")) return tag
+  }
+  const release = url.indexOf("/releases/download/")
+  if (release != null) {
+    const parts = url.slice(release + 19, url.length).split("/")
+    if (parts.length > 1 && parts[0] != "") return parts[0].clone()
+  }
+  const ball = url.indexOf("/tarball/")
+  const last = ball == null ? "" : url.slice(ball + 9, url.length)
+  return last.includes("/") ? "" : last.clone()
+}
+
+const ARCHIVES = [".tar.gz", ".tar.bz2", ".tar.xz", ".tgz", ".zip", ".gem", ".crate", ".tar", ".nupkg"]
+
+/// Whether the name of an archive says the version.
+function hasVersion(url: string, version: string): bool {
+  const name = nameOf(url.slice(0, url.indexOf("?") ?? url.indexOf("#") ?? url.length))
+  if (!ARCHIVES.some(end => small(name).endsWith(end))) return false
+  try { return versionIn(name) == version } catch (e) { return false }
+}
+
+function addressAt(entry: Json, key: string): string {
+  const at = entry.place(key)
+  return at >= 0 && entry.items[at].items.length > 0 ? entry.items[at].items[0].text.clone() : ""
+}
+
+/// Null if nothing leads to a repository.
+function originOf(settings: Settings, packages: Packages, name: string): Origin | null throws {
+  const formula = try formulaOf(packages, name)
+  const entry = formula.entry
+  const full = entry.has("tap") ? `${entry.textAt("tap")}/${name}` : name.clone()
+  const url = addressAt(entry, "stable_url_args")
+  const head = addressAt(entry, "head_url_args")
+  const home = entry.textAt("homepage")
+  let keg = linkedVersion(settings, OPT, name)
+  if (keg == "") for (const version of foldersIn(`${settings.cellar}/${name}`)) if (!version.startsWith(".") && (keg == "" || comparePackages(version, keg) > 0)) keg = version.clone()
+  const installed = keg != ""
+  const isCurrent = !installed || keg == formula.version
+  const version = versionOf(installed ? keg : formula.version)
+  if (installed) {
+    const [address, listed] = sourceIn(`${settings.cellar}/${name}/${keg}/sbom.spdx.json`)
+    if (address != "" || listed != "") {
+      const release = tagIn(address)
+      const repository = either(either(repositoryOf([address, head, home]), release != "" ? address : ""), head)
+      const tag = either(either(release, listed), version)
+      if (repository != "" && tag != "") return { name: full, version, repository, tag, release, isArchive: hasVersion(address, tag), listed: true, installed, isCurrent }
+    }
+  }
+  const at = entry.place("stable_url_args")
+  const more = at >= 0 && entry.items[at].items.length > 1 ? copyOf(entry.items[at].items[1]) : Json.object()
+  const release = either(tagIn(url), more.textAt(":tag"))
+  const repository = either(either(repositoryOf([url, head, home]), tagIn(url) != "" ? url : ""), head)
+  const tag = either(release, versionOf(formula.version))
+  if (repository == "" || tag == "") return null
+  return { name: full, version, repository, tag, release, revision: more.textAt(":revision"), isArchive: hasVersion(url, tag), installed, isCurrent }
+}
+
+/// The address and the version of the source, as the list of parts in a keg says it. Both are "" if there is none.
+function sourceIn(path: string): [string, string] {
+  let list = Json.object()
+  try { list = parseJson(readFile(path)) } catch (e) { return ["", ""] }
+  const at = list.place("packages")
+  if (at >= 0) for (const one of list.items[at].items) {
+    const id = one.textAt("SPDXID")
+    if (!id.startsWith("SPDXRef-Archive-") || !id.endsWith("-src")) continue
+    const known = (key: string): string => one.textAt(key) == "NOASSERTION" ? "" : one.textAt(key).clone()
+    return [known("downloadLocation"), known("versionInfo")]
+  }
+  return ["", ""]
+}
+
+// ---- The search ----
+
+function scanAll(settings: Settings, packages: Packages, names: string[], search: Search): Scan throws {
+  let scan: Scan = {}
+  const plainNames: string[] = []
+  for (const name of names) {
+    const origin = try originOf(settings, packages, name)
+    if (origin == null) { const tap = (try formulaOf(packages, name)).entry.textAt("tap"); scan.skipped.push(tap == "" ? name.clone() : `${tap}/${name}`); continue }
+    if (!origin.listed && !origin.isCurrent) scan.unsure.push(origin.name.clone())
+    scan.origins.push(origin)
+    plainNames.push(name.clone())
+  }
+  if (scan.origins.length == 0) return scan
+  const look = Look.of(settings)
+  let board: Board = { look: Look.of(settings) }
+  board.show(look.grey(`asking osv.dev about ${counted(scan.origins.length, "package")}\n`))
+  const work = try newFolder(`${settings.temporary}/vulns`)
+  try { fill(settings, packages, plainNames, mut scan, search, work); removeAll(work) } catch (e) { board.show(""); try removeAll(work); throw e }
+  board.show("")
+  return scan
+}
+
+/// A hole that a formula may have, and when what is known about it was last changed.
+struct Hole { id: string, changed: string }
+
+function fill(settings: Settings, packages: Packages, names: string[], mut scan: Scan, search: Search, work: string) throws {
+  const found = try askAll(scan.origins, work)
+  // The same hole is often in several formulae, and what is known about it rarely changes. So it stays in the cache, and what is new comes at once.
+  const kept = `${settings.cache}/amybrew/osv`
+  try makeFolders(kept)
+  const places = new Map<string, i64>()
+  const records: Json[] = []
+  const urls: string[] = []
+  const missing: i64[] = []
+  for (const holes of found) for (const hole of holes) if (!places.has(hole.id)) {
+    places.set(hole.id, records.length)
+    let record = Json.object()
+    try { record = parseJson(readFile(`${kept}/${encoded(hole.id)}`)) } catch (e) { }
+    // The record counts in nanoseconds, and the answer only in microseconds, without zeros at the end.
+    const time = hole.changed.endsWith("Z") ? hole.changed.slice(0, hole.changed.length - 1) : ""
+    if (time == "" || !record.textAt("modified").startsWith(time)) { missing.push(records.length); urls.push(`${OSV}/vulns/${encoded(hole.id)}`) }
+    records.push(record)
+  }
+  const pages = try pagesAt(urls, `${work}/records`)
+  for (let i = 0; i < pages.length; i++) {
+    try answered(pages[i])
+    records[missing[i]] = try parseJson(pages[i].text)
+    try replaceFile(`${kept}/${nameOf(pages[i].url)}`, pages[i].text)
+  }
+  const all: i64[][] = []
+  for (let i = 0; i < scan.origins.length; i++) {
+    const one = scan.origins[i]
+    const has = (at: i64, kind: Fix): bool => hasFix(records[at], one.tag, one.repository, kind)
+    const own: i64[] = []
+    for (const hole of found[i]) {
+      const at = places.get(hole.id) ?? 0
+      if (!isAffected(records[at], one.tag) || levelOf(records[at]) < search.least) continue
+      if (search.fix == "" || (search.fix == "released" ? has(at, Fix.Released) : search.fix == "patch" ? has(at, Fix.Patch) : search.fix == "any" ? has(at, Fix.Any) : search.fix == "none" ? !has(at, Fix.Any) : !has(at, Fix.Released))) own.push(at)
+    }
+    all.push(own)
+  }
+  const closed = try closedBefore(mut scan, records, all, work)
+  for (let i = 0; i < scan.origins.length; i++) {
+    const finding: Finding = { at: i }
+    const patches = search.patches && scan.origins[i].isCurrent ? patchedIn((try formulaOf(packages, names[i])).entry) : []
+    for (let k = 0; k < all[i].length; k++) {
+      if (closed[i][k]) continue
+      const record = copyOf(records[all[i][k]])
+      if (namesOf(record).some(name => patches.some(other => other == name.trim() || small(other) == small(name)))) finding.patched.push(record)
+      else finding.open.push(record)
+    }
+    if (finding.open.length + finding.patched.length > 0) scan.findings.push(finding)
+  }
+}
+
+/// The holes that patches of the formula close.
+function patchedIn(entry: Json): string[] {
+  const found: string[] = []
+  const at = entry.place("stable_patches")
+  if (at >= 0) for (const patch of entry.items[at].items) {
+    const list = patch.place("resolves")
+    if (list >= 0) for (const one of patch.items[list].items) if (one.textAt("type") == "security") found.push(one.textAt("id").clone())
+  }
+  return found
+}
+
+function answered(page: Page) throws {
+  if (page.status != 200) throw new Error(`OSV API request to ${page.url} failed (${page.status == 0 ? "no answer" : `status ${page.status}`})`, "NET")
+}
+
+/// The holes that each of them may have.
+function askAll(origins: Origin[], work: string): Hole[][] throws {
+  const found: Hole[][] = []
+  for (const one of origins) found.push([])
+  let waiting: i64[] = []
+  for (let i = 0; i < origins.length; i++) waiting.push(i)
+  const marks = origins.map(one => "")
+  let count = 0
+  while (waiting.length > 0) {
+    count += 1
+    if (count > 100) throw new Error("OSV API returned more than 100 pages for a querybatch; aborting", "NET")
+    const queries = Json.list()
+    const now = waiting.filter((place, i) => i < 1000)
+    for (const i of now) {
+      const thing = Json.object()
+      thing.set("name", Json.of(origins[i].repository))
+      thing.set("ecosystem", Json.of("GIT"))
+      const query = Json.object()
+      query.set("package", thing)
+      query.set("version", Json.of(origins[i].tag))
+      if (marks[i] != "") query.set("page_token", Json.of(marks[i]))
+      queries.items.push(query)
+    }
+    const all = Json.object()
+    all.set("queries", queries)
+    try writeFile(`${work}/question`, plain(all))
+    const pages = try pagesAt([`${OSV}/querybatch`], `${work}/answer-${count}`, ["--json", `@${work}/question`])
+    const page = pages[0]
+    try answered(page)
+    const answer = try parseJson(page.text)
+    const at = answer.place("results")
+    if (at < 0 || answer.items[at].items.length != now.length) throw new Error(`OSV API querybatch: expected ${now.length} results`, "NET")
+    const again = waiting.filter((place, i) => i >= 1000)
+    for (let k = 0; k < now.length; k++) {
+      const one = answer.items[at].items[k]
+      const list = one.place("vulns")
+      if (list >= 0) for (const hole of one.items[list].items) found[now[k]].push({ id: hole.textAt("id").clone(), changed: hole.textAt("modified").clone() })
+      marks[now[k]] = one.textAt("next_page_token").clone()
+      if (marks[now[k]] != "") again.push(now[k])
+    }
+    waiting = again
+  }
+  return found
+}
+
+function isPlainByte(c: u8): bool { return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" || c == "." || c == "-" || c == "/" }
+
+struct Page { url: string, status: i64, text: string }
+
+/// Asks for all of them at the same time, with one program, so that they share connections.
+function pagesAt(urls: string[], folder: string, more: string[] = []): Page[] throws {
+  const pages: Page[] = []
+  if (urls.length == 0) return pages
+  const words = curl()
+  // The addresses are in a file, as there can be more than fit behind a command.
+  const isGitHub = urls[0].startsWith("https://api.github.com/")
+  for (const word of ["--parallel", "--parallel-max", isGitHub ? "10" : "50", "--silent", "--location", "--compressed", "--globoff", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "15", "--max-time", "60"]) words.push(word)
+  if (isGitHub) for (const word of try gitHubToken()) words.push(word)
+  for (const word of more) words.push(word.clone())
+  let list = ""
+  for (let i = 0; i < urls.length; i++) list += `url = "${urls[i]}"\noutput = "${folder}-${i}"\n`
+  try writeFile(`${folder}-list`, list)
+  for (const word of ["--write-out", "%{http_code} %{filename_effective}\\n", "--config", `${folder}-list`]) words.push(word)
+  // It fails if one of them did, and each says so itself.
+  try run(words, `${folder}-codes`, "/dev/null")
+  const codes = new Map<string, i64>()
+  for (const line of (try readFile(`${folder}-codes`)).split("\n")) {
+    const end = line.indexOf(" ")
+    if (end != null) codes.set(line.slice(end + 1, line.length).clone(), parseInt(line.slice(0, end)) ?? 0)
+  }
+  for (let i = 0; i < urls.length; i++) {
+    const status = codes.get(`${folder}-${i}`) ?? 0
+    pages.push({ url: urls[i].clone(), status, text: status == 200 ? try readFile(`${folder}-${i}`) : "" })
+  }
+  return pages
+}
+
+// ---- What a release already has ----
+
+/// One commit that GitHub is asked about: whether `ref` of the repository has it.
+struct Question { repository: string, commit: string, ref: string, head: string = "", has: bool = false }
+
+function placeOf(questions: Question[], repository: string, commit: string, ref: string): i64 { return questions.findIndex(one => one.repository == repository && one.commit == commit && one.ref == ref) ?? -1 }
+
+/// The database often only knows the commit that closes a hole. For each hole of each formula: whether its release has that commit.
+function closedBefore(mut scan: Scan, records: Json[], all: i64[][], work: string): bool[][] throws {
+  const closed: bool[][] = []
+  for (const list of all) closed.push(list.map(at => false))
+  if ((environment("HOMEBREW_NO_GITHUB_API") ?? "") != "") return closed
+  const isAsked = (one: Origin): bool => (one.listed || !one.installed) && one.repository.startsWith("https://github.com/") && one.repository.slice(19, one.repository.length).bytes().every(c => isPlainByte(c)) && (one.revision == "" || isCommit(one.revision))
+  const tags = try releasesOf(scan.origins, (i: i64): bool => isAsked(scan.origins[i]) && all[i].some(at => commitsOf(records[at], scan.origins[i].repository).length > 0), work)
+  const questions: Question[] = []
+  for (let i = 0; i < scan.origins.length; i++) if (tags[i] != "") for (const at of all[i]) {
+    const one = scan.origins[i]
+    if (lists(records[at], [one.version, one.tag, tags[i]])) continue
+    const repository = one.repository.slice(19, one.repository.length)
+    const ref = one.revision != "" ? one.revision : `refs/tags/${tags[i]}`
+    for (const commits of commitsOf(records[at], one.repository)) for (const commit of commits) if (placeOf(questions, repository, commit, ref) < 0) questions.push({ repository: repository.clone(), commit: commit.clone(), ref: ref.clone() })
+  }
+  if (questions.length == 0) return closed
+  // First which commits the releases are, and then whether they come after the others.
+  const urls: string[] = []
+  const urlOf = (one: Question): string => `https://api.github.com/repos/${one.repository}/commits/${encoded(one.ref)}`
+  for (const one of questions) if (!urls.some(url => url == urlOf(one))) urls.push(urlOf(one))
+  const heads = try pagesAt(urls, `${work}/heads`)
+  const compares: string[] = []
+  for (let i = 0; i < questions.length; i++) {
+    const page = heads.find(page => page.url == urlOf(questions[i]))
+    if (page == null || page.status != 200) continue
+    const sha = (try parseJson(page.text)).textAt("sha")
+    if (!isCommit(sha)) continue
+    questions[i].head = sha.clone()
+    const url = `https://api.github.com/repos/${questions[i].repository}/compare/${questions[i].commit}...${sha}?per_page=1`
+    if (!compares.some(other => other == url)) compares.push(url)
+  }
+  const answers = try pagesAt(compares, `${work}/compares`)
+  for (let i = 0; i < questions.length; i++) if (questions[i].head != "") {
+    const page = answers.find(page => page.url == `https://api.github.com/repos/${questions[i].repository}/compare/${questions[i].commit}...${questions[i].head}?per_page=1`)
+    if (page == null || page.status != 200) continue
+    const status = (try parseJson(page.text)).textAt("status")
+    questions[i].has = status == "ahead" || status == "identical"
+  }
+  const isRefused = (page: Page): bool => page.status == 401 || page.status == 403 || page.status == 429
+  if (heads.some(page => isRefused(page)) || answers.some(page => isRefused(page))) scan.warning = "Warning: GitHub commit checks stopped. Findings with unverified fixes remain open.\nGitHub allows no more questions for now. With HOMEBREW_GITHUB_API_TOKEN it allows more.\n"
+  for (let i = 0; i < scan.origins.length; i++) if (tags[i] != "") for (let k = 0; k < all[i].length; k++) {
+    const one = scan.origins[i]
+    const repository = one.repository.slice(19, one.repository.length)
+    const ref = one.revision != "" ? one.revision : `refs/tags/${tags[i]}`
+    const ways = commitsOf(records[all[i][k]], one.repository)
+    if (ways.length == 0) continue
+    closed[i][k] = ways.every(commits => commits.some(commit => { const at = placeOf(questions, repository, commit, ref); return at >= 0 && questions[at].has }))
+  }
+  return closed
+}
+
+/// The tag of each release that is asked about, or "". If only its archive says the version, the repository has to have exactly one tag for it.
+function releasesOf(origins: Origin[], isAsked: (i: i64) => bool, work: string): string[] throws {
+  const tags = origins.map(one => "")
+  const running = origins.map(one => -1)
+  for (let i = 0; i < origins.length; i++) {
+    const one = origins[i]
+    if (!isAsked(i)) continue
+    if (one.release != "" || one.revision != "") { tags[i] = one.release != "" ? one.release.clone() : one.tag.clone(); continue }
+    if (!one.isArchive) continue
+    const words = ["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "/usr/bin/git", "ls-remote", "--refs", "--tags", one.repository]
+    for (const name of candidates(one)) words.push(`refs/tags/${name}`)
+    running[i] = try start(words, `${work}/tags-${i}`, "/dev/null")
+  }
+  for (let i = 0; i < origins.length; i++) if (running[i] >= 0 && wait(running[i]) == 0) {
+    const text = try readFile(`${work}/tags-${i}`)
+    const there = candidates(origins[i]).filter(name => text.includes(`\trefs/tags/${name}\n`))
+    if (there.length == 1) tags[i] = there[0].clone()
+  }
+  return tags
+}
+
+function candidates(one: Origin): string[] { return [one.tag.clone(), `v${one.tag}`, `n${one.tag}`, `${nameOf(one.repository)}-${one.tag}`] }
+
+// ---- What is said ----
+
+function asText(settings: Settings, scan: Scan, width: i64, listsSkipped: bool): string {
+  const look = Look.of(settings)
+  let out = `Checking ${counted(scan.origins.length, "package")} for vulnerabilities...\n`
+  if (scan.skipped.length > 0) {
+    out += `(${counted(scan.skipped.length, "package")} skipped - no supported source URL)`
+    const names = scan.skipped.map(name => name)
+    names.sort()
+    out += listsSkipped ? `:\n${names.map(name => `  ${harmless(name)}\n`).join("")}` : "\n"
+  }
+  out += "\n"
+  let patched = ""
+  let count = 0
+  const lines: string[] = []
+  for (const one of scan.findings) if (one.patched.length > 0) {
+    count += one.patched.length
+    lines.push(`  ${harmless(scan.origins[one.at].name)}: ${one.patched.map(record => harmless(record.textAt("id"))).join(", ")}\n`)
+  }
+  lines.sort()
+  if (count > 0) patched = `\n${count} resolved by formula patches (not counted; pass --no-ignore-patches to include):\n${lines.join("")}`
+  // The worst first.
+  const order: [i64, i64][] = []
+  for (let i = 0; i < scan.findings.length; i++) {
+    let worst = -1
+    for (const record of scan.findings[i].open) if (levelOf(record) > worst) worst = levelOf(record)
+    if (worst >= 0) order.push([worst, i])
+  }
+  if (order.length == 0) return `${out}${count == 0 ? "No vulnerabilities found." : "No open vulnerabilities found."}\n${patched}`
+  order.sort((a, b) => a[0] != b[0] ? b[0] - a[0] : a[1] - b[1])
+  let total = 0
+  for (const place of order) {
+    const one = scan.findings[place[1]]
+    out += `${harmless(scan.origins[one.at].name)} (${harmless(scan.origins[one.at].version)})\n`
+    for (let level = 4; level >= 0; level--) for (const record of one.open) if (levelOf(record) == level) {
+      total += 1
+      const word = level == 0 ? shoutedLevel(0) : look.in(level > 2 ? Shade.Bad : level == 2 ? Shade.Warning : Shade.Good, shoutedLevel(level), level == 4)
+      const summary = harmless(record.textAt("summary"))
+      out += `  ${harmless(record.textAt("id"))} (${word})${record.textAt("summary") == "" ? "" : ` - ${width > 0 && shownLength(summary) > width ? `${firstOf(summary, width)}...` : summary}`}\n`
+      const fixes = fixesOf(record)
+      if (fixes.length > 0) out += `    Fixed in: ${fixes.map(fix => harmless(fix)).join(", ")}\n`
+    }
+    out += "\n"
+  }
+  return `${out}Found ${total} vulnerabilit${total == 1 ? "y" : "ies"} in ${counted(order.length, "package")}\n${patched}`
+}
+
+function shoutedLevel(level: i64): string { return ["UNKNOWN", "LOW", "MEDIUM", "HIGH", "CRITICAL"][level] }
+
+/// The first characters of a text.
+function firstOf(text: string, count: i64): string {
+  let seen = 0
+  for (let i = 0; i < text.length; i++) if ((text[i] & 0xc0) != 0x80) { if (seen == count) return text.slice(0, i); seen += 1 }
+  return text.clone()
+}
+
+/// A text of somebody else, without anything that could change the terminal.
+export function harmless(text: string): string {
+  let out = ""
+  let from = 0
+  let i = 0
+  while (i < text.length) {
+    // The characters from U+0080 to U+009F are two bytes long, and some terminals understand them as commands.
+    const isPair = text[i] == 0xc2 && i + 1 < text.length && text[i + 1] < 0xa0
+    const c = isPair ? text[i + 1] : text[i]
+    if (!isPair && c != 27 && c != 8 && c != 13 && c != 7) { i += 1; continue }
+    out += text.slice(from, i)
+    const next = i + 1 < text.length ? text[i + 1] : 0 as u8
+    i += isPair || c == 27 && (next == "[" || next == "]") ? 2 : 1
+    const isTitle = isPair ? c == 0x9d : c == 27 && next == "]"
+    const isStyle = isPair ? c == 0x9b : c == 27 && next == "["
+    if (isTitle) { while (i < text.length && text[i] != 7 && text[i] != 27) i += 1; if (i < text.length) i += text[i] == 7 ? 1 : i + 1 < text.length ? 2 : 1 }
+    if (isStyle) { while (i < text.length && text[i] < 0x40) i += 1; if (i < text.length) i += 1 }
+    from = i
+  }
+  return `${out}${text.slice(from, text.length)}`
+}
+
+function asJson(scan: Scan, others: Json): string {
+  const findings = Json.list()
+  for (const one of scan.findings) {
+    const origin = scan.origins[one.at]
+    const finding = Json.object()
+    finding.set("formula", Json.of(origin.name))
+    finding.set("version", Json.of(origin.version))
+    finding.set("tag", Json.of(origin.tag))
+    finding.set("repo_url", Json.of(origin.repository))
+    finding.set("vulnerabilities", holesAsJson(one.open))
+    finding.set("patched", holesAsJson(one.patched))
+    findings.items.push(finding)
+  }
+  const all = Json.object()
+  all.set("findings", findings)
+  all.set("skipped_formulae", textsAsJson(scan.skipped))
+  all.set("checked", Json.number(scan.origins.length))
+  all.set("complete", Json.bool(scan.skipped.length == 0 && scan.unsure.length == 0 && others.keys.length == 0))
+  all.set("outdated_without_sbom", textsAsJson(scan.unsure))
+  all.set("unscanned_formulae", copyOf(others))
+  return `${pretty(all)}\n`
+}
+
+function holesAsJson(records: Json[]): Json {
+  const list = Json.list()
+  for (const record of records) {
+    const one = Json.object()
+    one.set("id", Json.of(record.textAt("id")))
+    one.set("severity", Json.of(shoutedLevel(levelOf(record))))
+    one.set("summary", record.has("summary") ? Json.of(record.textAt("summary")) : Json.nothing())
+    one.set("aliases", textsAsJson(record.textsAt("aliases")))
+    one.set("fixed_versions", textsAsJson(fixesOf(record)))
+    list.items.push(one)
+  }
+  return list
+}
+
+function textsAsJson(texts: string[]): Json {
+  const list = Json.list()
+  for (const text of texts) list.items.push(Json.of(text))
+  return list
+}

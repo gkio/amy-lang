@@ -1,0 +1,245 @@
+//! What https://osv.dev knows about one hole: how bad it is, which versions have it, and what closes it. The form of these records is at
+//! https://ossf.github.io/osv-schema/. Everything here is decided as `brew vulns` does.
+import { floor, pow, round } from "math"
+import { Json, copyOf } from "./json"
+import { small } from "./spelling"
+
+/// How bad a hole is, and 0 if nobody says.
+export const LEVELS = ["unknown", "low", "medium", "high", "critical"]
+
+/// `fix` is a version or a commit that closes the hole, or "".
+struct Interval { lower: string, upper: string, inclusive: bool, fix: string }
+
+/// Which fixes the user wants to hear about.
+export enum Fix { Released, Patch, Any }
+
+/// What is behind a key, or a list without anything.
+export function listAt(json: Json, key: string): ref Json[] { return json.items[json.place(key)].items }
+
+/// The version without the `v` that some projects put before it.
+function plain(version: string): string {
+  const has = version.length > 1 && (version[0] == "v" || version[0] == "V") && version[1] != "v" && version[1] != "V"
+  return has || version == "v" || version == "V" ? version.slice(1, version.length) : version
+}
+
+export function namesOf(record: Json): string[] {
+  const names = [record.textAt("id")]
+  for (const other of record.textsAt("aliases")) if (!names.some(name => name == other)) names.push(other.clone())
+  return names
+}
+
+/// Calls `see` with every range of versions of a record.
+function eachRange(record: Json, see: (range: Json) => void) {
+  if (record.has("affected")) for (const one of listAt(record, "affected")) if (one.has("ranges")) for (const range of listAt(one, "ranges")) see(range)
+}
+
+export function fixesOf(record: Json): string[] {
+  const found: string[] = []
+  eachRange(record, range => {
+    if (range.has("events")) for (const event of listAt(range, "events")) if (event.has("fixed") && !found.some(one => one == event.textAt("fixed"))) found.push(event.textAt("fixed"))
+  })
+  return found
+}
+
+// ---- How bad it is ----
+
+export function levelOf(record: Json): i64 {
+  for (const kind of ["CVSS_V4", "CVSS_V3", "CVSS_V2"]) if (record.has("severity")) for (const one of listAt(record, "severity")) if (one.textAt("type") == kind) {
+    const level = levelIn(scoreOf(one.textAt("score")))
+    if (level > 0) return level
+  }
+  const top = wordIn(record, "database_specific")
+  if (top > 0 || !record.has("affected")) return top
+  for (const one of listAt(record, "affected")) for (const place of ["ecosystem_specific", "database_specific"]) if (wordIn(one, place) > 0) return wordIn(one, place)
+  return 0
+}
+
+function wordIn(json: Json, place: string): i64 {
+  if (!json.has(place)) return 0
+  const word = small(json.items[json.place(place)].textAt("severity"))
+  return LEVELS.indexOf(word == "moderate" ? "medium" : word) ?? 0
+}
+
+function levelIn(score: f64): i64 { return score >= 9.0 ? 4 : score >= 7.0 ? 3 : score >= 4.0 ? 2 : score > 0.0 ? 1 : 0 }
+
+/// The base score of a vector of CVSS 3, see https://www.first.org/cvss/v3-1/specification-document, or 0 for any other.
+export function scoreOf(vector: string): f64 {
+  const parts = vector.split("/")
+  if (parts[0] != "CVSS:3.0" && parts[0] != "CVSS:3.1") return 0.0
+  let isWrong = false
+  // `values` has a number for each of the letters that a metric can have.
+  const of = (metric: string, letters: string, values: f64[]): f64 => {
+    const part = parts.find(part => part.startsWith(`${metric}:`))
+    const at = part == null || part.length != metric.length + 2 ? null : letters.indexOf(part.slice(metric.length + 1, part.length))
+    if (at == null) { isWrong = true; return 0.0 }
+    return values[at]
+  }
+  const wide = of("S", "UC", [0.0, 1.0]) == 1.0
+  const reach = of("AV", "NALP", [0.85, 0.62, 0.55, 0.2])
+  const effort = of("AC", "LH", [0.77, 0.44])
+  const rights = of("PR", "NLH", wide ? [0.85, 0.68, 0.5] : [0.85, 0.62, 0.27])
+  const helps = of("UI", "NR", [0.85, 0.62])
+  let kept = 1.0
+  for (const metric of ["C", "I", "A"]) kept *= 1.0 - of(metric, "NLH", [0.0, 0.22, 0.56])
+  if (isWrong) return 0.0
+  const loss = 1.0 - kept
+  const impact = wide ? 7.52 * (loss - 0.029) - 3.25 * pow(loss - 0.02, 15.0) : 6.42 * loss
+  if (impact <= 0.0) return 0.0
+  const raw = (impact + 8.22 * reach * effort * rights * helps) * (wide ? 1.08 : 1.0)
+  // Rounded up to one digit, as its authors do it.
+  const whole = round((raw > 10.0 ? 10.0 : raw) * 100000.0)
+  const tenths = floor(whole / 10000.0)
+  return (tenths * 10000.0 == whole ? tenths : tenths + 1.0) / 10.0
+}
+
+// ---- Versions ----
+
+/// Compares as https://semver.org says. Null if one of them is no such version.
+export function compareSemver(a: string, b: string): i64 | null {
+  const one = partsOf(a)
+  const other = partsOf(b)
+  if (one.length == 0 || other.length == 0) return null
+  for (let i = 0; i < 3; i++) {
+    const order = compareNumbers(one[i], other[i])
+    if (order != 0) return order
+  }
+  if (one.length == 3 || other.length == 3) return one.length == other.length ? 0 : one.length == 3 ? 1 : -1
+  for (let i = 3; i < one.length; i++) {
+    if (i >= other.length) return 1
+    const order = isNumber(one[i]) != isNumber(other[i]) ? (isNumber(one[i]) ? -1 : 1) : isNumber(one[i]) ? compareNumbers(one[i], other[i]) : one[i] == other[i] ? 0 : one[i] < other[i] ? -1 : 1
+    if (order != 0) return order
+  }
+  return one.length == other.length ? 0 : -1
+}
+
+function isNumber(text: string): bool { return text != "" && text.bytes().every(c => c >= "0" && c <= "9") }
+
+/// They can be too long for an integer.
+function compareNumbers(a: string, b: string): i64 { return a.length != b.length ? (a.length < b.length ? -1 : 1) : a == b ? 0 : a < b ? -1 : 1 }
+
+/// The three numbers, and then what follows a `-`. Nothing if it is no such version.
+function partsOf(version: string): string[] {
+  if (version.length > 256) return []
+  const whole = plain(version.trim())
+  const text = whole.slice(0, whole.indexOf("+") ?? whole.length)
+  const isGood = (part: string): bool => part != "" && part.bytes().every(c => c >= "0" && c <= "9" || c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c == "-")
+  if (text.length < whole.length && !whole.slice(text.length + 1, whole.length).split(".").every(part => isGood(part))) return []
+  const end = text.indexOf("-") ?? text.length
+  const parts = text.slice(0, end).split(".").map(part => part)
+  if (parts.length > 3 || !parts.every(part => isNumber(part) && (part == "0" || part[0] != "0"))) return []
+  while (parts.length < 3) parts.push("0")
+  if (end == text.length) return parts
+  for (const part of text.slice(end + 1, text.length).split(".")) {
+    if (!isGood(part) || isNumber(part) && part != "0" && part[0] == "0") return []
+    parts.push(part)
+  }
+  return parts
+}
+
+function intervalsOf(range: Json): Interval[] {
+  const found: Interval[] = []
+  let lower = ""
+  if (range.has("events")) for (const event of listAt(range, "events")) {
+    if (event.has("introduced")) {
+      if (lower != "") found.push({ lower, upper: "", inclusive: false, fix: "" })
+      lower = plain(event.textAt("introduced"))
+      if (lower == "0") lower = ""
+      continue
+    }
+    const key = event.has("fixed") ? "fixed" : event.has("last_affected") ? "last_affected" : "limit"
+    if (!event.has(key)) continue
+    const end = plain(event.textAt(key))
+    found.push({ lower, upper: end == "*" ? "" : end, inclusive: key == "last_affected", fix: key == "fixed" ? end : "" })
+    lower = ""
+  }
+  if (lower != "" || found.length == 0) found.push({ lower, upper: "", inclusive: false, fix: "" })
+  return found
+}
+
+/// Whether a version is between the two, or null if they cannot be compared.
+function isInside(version: string, one: Interval): bool | null {
+  const low = one.lower == "" ? 0 : compareSemver(version, one.lower)
+  const high = one.upper == "" ? -1 : compareSemver(version, one.upper)
+  if (low == null || high == null) return null
+  return low >= 0 && (one.inclusive ? high <= 0 : high < 0)
+}
+
+export function lists(record: Json, versions: string[]): bool {
+  if (!record.has("affected")) return false
+  return listAt(record, "affected").some(one => one.textsAt("versions").some(listed => versions.some(version => plain(version) == plain(listed))))
+}
+
+/// The database has said that this version has the hole. That is only wrong if everything in the record can be compared, and nothing fits.
+export function isAffected(record: Json, version: string): bool {
+  if (!record.has("affected") || listAt(record, "affected").length == 0 || lists(record, [version])) return true
+  let canTell = listAt(record, "affected").some(one => one.textsAt("versions").length > 0)
+  let isIn = false
+  eachRange(record, range => {
+    canTell = true
+    if (range.textAt("type") != "SEMVER") isIn = true
+    else if (range.has("events") && listAt(range, "events").length > 0 && intervalsOf(range).some(one => isInside(plain(version), one) ?? true)) isIn = true
+  })
+  return isIn || !canTell
+}
+
+function repository(url: string): string {
+  let text = small(url)
+  if (text.endsWith("/")) text = text.slice(0, text.length - 1)
+  if (text.endsWith(".git")) text = text.slice(0, text.length - 4)
+  return text.endsWith("/") ? text.slice(0, text.length - 1) : text
+}
+
+/// Whether there is something that closes the hole in this version.
+export function hasFix(record: Json, given: string, url: string, wanted: Fix): bool {
+  if (!record.has("affected")) return false
+  const version = plain(given)
+  for (const one of listAt(record, "affected")) {
+    const ranges = one.has("ranges") ? copyOf(one.items[one.place("ranges")]) : Json.list()
+    const isOwn = ranges.items.some(range => range.textAt("type") == "GIT")
+    const kind = one.has("package") ? one.items[one.place("package")].textAt("ecosystem") : ""
+    if (isOwn ? !ranges.items.some(range => range.textAt("type") == "GIT" && (range.textAt("repo") == "" || repository(range.textAt("repo")) == repository(url))) : kind != "" && kind != "GIT") continue
+    let found = false
+    let isMeant = one.textsAt("versions").some(listed => plain(listed) == version)
+    for (const range of ranges.items) {
+      if (range.textAt("type") != "SEMVER") { isMeant = true; continue }
+      for (const part of intervalsOf(range)) if (isInside(version, part) ?? false) {
+        isMeant = true
+        if (part.fix != "" && wanted != Fix.Patch) found = true
+      }
+    }
+    if (isMeant && (found || ranges.items.some(range => range.textAt("type") != "SEMVER" && isFixedIn(range, version, wanted)))) return true
+  }
+  return false
+}
+
+/// The same for a range of commits, or of versions of another kind.
+function isFixedIn(range: Json, version: string, wanted: Fix): bool {
+  if (!range.has("events") || listAt(range, "events").length == 0) return false
+  const fits = wanted == Fix.Any || wanted == (range.textAt("type") == "GIT" ? Fix.Patch : Fix.Released)
+  let isUnclear = false
+  for (const one of intervalsOf(range)) {
+    const inside = isInside(version, one)
+    if (inside == null) isUnclear = true
+    else if (inside) return one.fix != "" && fits
+  }
+  const events = listAt(range, "events")
+  return isUnclear && events[events.length - 1].textAt("fixed") != "" && fits
+}
+
+/// The commits that close the hole, with a list for each range: each of the list is enough. Empty if the record leaves something open.
+export function commitsOf(record: Json, url: string): string[][] {
+  const all: string[][] = []
+  if (!record.has("affected")) return all
+  let isOpen = false
+  for (const one of listAt(record, "affected")) if (!one.has("ranges") || listAt(one, "ranges").length == 0) isOpen = true
+  eachRange(record, range => {
+    const commits: string[] = []
+    let starts = 0
+    if (range.has("events")) for (const event of listAt(range, "events")) if (event.has("introduced")) starts += 1; else commits.push(event.textAt("fixed"))
+    if (range.textAt("type") != "GIT" || repository(range.textAt("repo")) != repository(url) || starts != 1 || commits.length == 0 || !commits.every(commit => isCommit(commit))) isOpen = true
+    all.push(commits)
+  })
+  return isOpen ? [] : all
+}
+
+export function isCommit(text: string): bool { return text.length == 40 && text.bytes().every(c => c >= "0" && c <= "9" || c >= "a" && c <= "f" || c >= "A" && c <= "F") }

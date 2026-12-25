@@ -1,0 +1,32 @@
+import { test } from "test"
+import { parseJson } from "./json"
+import { Fix, commitsOf, compareSemver, hasFix, isAffected, levelOf, scoreOf } from "./advisory"
+
+test("scores as the examples of CVSS 3.1", t => {
+  t.is(scoreOf("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"), 9.8)
+  t.is(scoreOf("CVSS:3.0/AV:N/AC:L/PR:L/UI:N/S:C/C:L/I:L/A:N"), 6.4)
+  t.is(scoreOf("CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:N/I:N/A:N"), 0.0)
+  t.is(scoreOf("CVSS:4.0/AV:N"), 0.0)
+})
+
+test("compares versions as semver.org says", t => {
+  const order = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "v1.2", "1.10"]
+  for (let i = 1; i < order.length; i++) t.is(compareSemver(order[i - 1], order[i]), -1)
+  t.is(compareSemver("1.0.0+a", "1.0.0+b"), 0)
+  t.is(compareSemver("1.0.0", "1.0.0a"), null)
+})
+
+test("tells which versions have a hole", t => {
+  const record = try parseJson(`{"id":"A","database_specific":{"severity":"MODERATE"},"affected":[{"package":{"ecosystem":"GIT"},"ranges":[{"type":"SEMVER","events":[{"introduced":"1.0.0"},{"fixed":"1.2.0"}]}]}]}`)
+  t.is(isAffected(record, "v1.1.9"), true)
+  t.is(isAffected(record, "1.2.0"), false)
+  t.is(hasFix(record, "1.1.0", "", Fix.Released), true)
+  t.is(hasFix(record, "1.1.0", "", Fix.Patch), false)
+  t.is(levelOf(record), 2)
+  const commit = "0123456789012345678901234567890123456789"
+  const own = try parseJson(`{"id":"B","affected":[{"ranges":[{"type":"GIT","repo":"https://github.com/A/b.git","events":[{"introduced":"0"},{"fixed":"${commit}"}]}]}]}`)
+  t.is(commitsOf(own, "https://github.com/a/b"), [[commit]])
+  t.is(hasFix(own, "3.0", "https://github.com/a/b", Fix.Patch), true)
+  t.is(hasFix(own, "3.0", "https://github.com/a/b", Fix.Released), false)
+  t.is(commitsOf(own, "https://github.com/a/c").length, 0)
+})

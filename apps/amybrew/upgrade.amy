@@ -122,6 +122,7 @@ export function upgradeAll(settings: Settings, packages: Packages, wishes: Wishe
   return { out: `${answer.out}${more.out}`, errors: `${answer.errors}${more.errors}`, status: answer.status > more.status ? answer.status : more.status }
 }
 
+export const NO_HOLES = "Nothing that has a newer version has a hole that osv.dev knows\n"
 const UP_TO_DATE = "Everything is up to date\n"
 
 /// What stays old because the user has pinned it.
@@ -186,7 +187,8 @@ export function isBelow(settings: Settings, packages: Packages, one: Target, lea
 }
 
 /// What `outdated` shows: formulae, casks, or both; with their versions; as JSON. With `least` only what is older than that.
-export struct Show { formulae: bool = true, casks: bool = true, verbose: bool = false, json: bool = false, updating: bool = false, latest: bool = false, least: string = "" }
+/// With `onlyHoles` only the formulae in `holes` are shown.
+export struct Show { formulae: bool = true, casks: bool = true, verbose: bool = false, json: bool = false, updating: bool = false, latest: bool = false, least: string = "", onlyHoles: bool = false, holes: string[] = [] }
 
 export function outdated(settings: Settings, packages: Packages, names: string[], show: Show): Answer throws {
   let answer: Answer = {}
@@ -206,6 +208,7 @@ export function outdated(settings: Settings, packages: Packages, names: string[]
     const list = Json.list()
     for (const old of lists[i]) {
       if (names.length > 0 && !wanted.some(one => one.name == old.name && one.isCask == old.isCask)) continue
+      if (show.onlyHoles && !show.holes.some(name => name == old.name)) continue
       if (names.length > 0) answer.status = 1
       const at = !old.pinned ? "" : old.isCask ? old.versions[0] : thereOf(settings, old.name).used
       if (show.json) {
@@ -225,6 +228,6 @@ export function outdated(settings: Settings, packages: Packages, names: string[]
   }
   if (show.json) answer.out = `${pretty(all)}\n`
   if (rows.length > 0) answer.out = `${Look.of(settings).table(rows)}\n${rows.length == 1 ? "1 package has" : `${rows.length} packages have`} a newer version. To get it: amybrew upgrade\n`
-  else if (settings.terminal && !show.json && answer.out == "") answer.out = "Everything has its newest version\n"
+  else if (settings.terminal && !show.json && answer.out == "") answer.out = show.onlyHoles ? NO_HOLES : "Everything has its newest version\n"
   return answer
 }

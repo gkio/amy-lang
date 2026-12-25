@@ -15,6 +15,8 @@ import { sync, turn } from "./switches"
 import { update } from "./update"
 import { linkage } from "./linkage"
 import { browse } from "./about"
+import { vulns } from "./holes"
+import { buildShell, showVariables, unpackAll } from "./workshop"
 import { removeAll } from "./unix"
 
 /// What the command says, or null if it is another one.
@@ -35,6 +37,10 @@ export function extra(settings: Settings, mut words: Words): Answer | null throw
     case "command": return try commandPaths(settings, words)
     case "analytics": case "developer": case "completions": return try turn(settings, words)
     case "nodenv-sync": case "pyenv-sync": case "rbenv-sync": return try sync(settings, words)
+    case "vulns": return try vulns(settings, mut words)
+    case "unpack": return try unpackAll(settings, mut words)
+    case "--env": case "environment": return try showVariables(settings, mut words)
+    case "sh": return try buildShell(settings, mut words)
     case "linkage": return try linkage(settings, try packagesWith(settings, mut words.names, Meant.There), words)
     case "docs": { try flagsOf(words, []); try browse(["https://docs.brew.sh"]); return {} }
     case "source": {
