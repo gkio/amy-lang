@@ -272,10 +272,13 @@ fn disk(input: &Input, steps: &mut Vec<Step>) {
     steps.push(Step::Write { to: root.join(".DS_Store"), bytes: finder::window(&app) });
     steps.push(Step::Run(vec![tool("/usr/bin/hdiutil", [&"makehybrid", &"-hfs", &"-hfs-volume-name", name, &"-o", raw, root])]));
     steps.push(Step::Clean(raw.clone()));
-    // LZFSE: as small as `UDZO` in a tenth of the time. `ULMO` is a fifth smaller, but takes 30 times as long.
-    steps.push(Step::Run(vec![tool("/usr/bin/hdiutil", [&"convert", &"-format", &"ULFO", &"-o", disk, raw])]));
+    // For 28 MB, this format needs 0.9 s and 5.6 MB, `ULFO` 0.1 s and 7.0 MB, and the old `UDZO` 0.2 s and 7.2 MB. It is written once
+    // and loaded by many. Chrome has it too. `hdiutil convert` does the same, but waits for 0.7 s if there is less than 1 MB.
+    let compress = tool("/usr/sbin/diskutil", [&"image", &"create", &"from", &"--format", &"ULMO", raw, disk]);
+    steps.push(Step::Run(vec![Tool { hint: "this needs macOS 14 or later", ..compress }]));
     if let Some(identity) = input.identity {
         let id = format!("{}.dmg", input.settings.id);
-        steps.push(Step::Run(vec![Tool { hint: IDENTITIES, ..tool("/usr/bin/codesign", [&"--sign", &identity, &"--timestamp", &"--identifier", &id, disk]) }]));
+        let sign = tool("/usr/bin/codesign", [&"--sign", &identity, &"--timestamp", &"--identifier", &id, disk]);
+        steps.push(Step::Run(vec![Tool { hint: IDENTITIES, ..sign }]));
     }
 }

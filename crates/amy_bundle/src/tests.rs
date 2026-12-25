@@ -96,7 +96,7 @@ link root/Applications /Applications
 write root/.DS_Store
 hdiutil makehybrid -hfs -hfs-volume-name Counter -o raw.dmg root
 clean raw.dmg
-hdiutil convert -format ULFO -o disk.dmg raw.dmg
+/usr/sbin/diskutil image create from --format ULMO raw.dmg disk.dmg
 codesign --sign Me --timestamp --identifier com.example.counter.dmg disk.dmg
 notarize disk.dmg as mine
 xcrun stapler staple disk.dmg
