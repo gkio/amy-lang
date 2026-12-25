@@ -71,7 +71,9 @@ function connectThreads(page, write, most = globalThis.navigator?.hardwareConcur
       const allowed = most > 1 && (globalThis.crossOriginIsolated ?? true);
       // Some phones have no room for addresses of 4 GB.
       for (let size = maximum; allowed && size > initial; size = Math.floor(size / 2)) {
-        try { env.memory = page.memory = new WebAssembly.Memory({ initial, maximum: size, shared: true }); } catch { continue; }
+        // All of it at once, which only counts as addresses until something is written there. V8 tells other threads later that memory
+        // grew, and until then an atomic instruction of theirs in what is new ends the program.
+        try { env.memory = page.memory = new WebAssembly.Memory({ initial: size, maximum: size, shared: true }); } catch { continue; }
         // Browsers read no text out of memory that others could change meanwhile.
         copyTexts();
         return module;
