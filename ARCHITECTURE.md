@@ -107,6 +107,7 @@ texts are still the same, so is the program. That leaves no question about which
 
 A damaged note does not fit its own hash, and whatever is wrong with one, the answer is to compile. Pipes and `/dev/stdin` are never
 read for this, since nothing would be left for the compiler. With `--sanitize`, everything is built again each time.
+Another way of finding files, or of reading them while compiling, would have to be in the note too.
 
 **`run` and `watch` need no executable on a Mac.** macOS examines every new executable before its first start, which
 takes about 0.2 s, more than compiling most programs. It does not examine what a process writes into its own memory. So
