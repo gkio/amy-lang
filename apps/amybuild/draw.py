@@ -9,16 +9,16 @@ import pictures
 pictures.images = Path(__file__).resolve().parent / "images"
 TOOLS = ["AmyBuild", "Bun", "esbuild", "Rsbuild", "Vite"]
 # 1,000 React components in TypeScript, medians of runs in turns on an M1 Max with macOS 27: `benchmarks/amybuild/compare.mjs --react`
-# with 3 rounds of 12 edits, and 9 builds of each. esbuild has no server that changes a page in place.
+# with 3 rounds of 12 edits, and 7 builds of each. esbuild has no server that changes a page in place.
 DEV = [
     ("First page", [105, 166, None, 395, 1013], lambda n: f"{n:,} ms"),
     ("Edit to changed page", [1.4, 2.7, None, 74, 65], lambda n: f"{n:g} ms"),
     ("Memory of the server", [26, 115, None, 392, 345], lambda n: f"{n} MiB"),
 ]
 BUILD = [
-    ("Time of a build", [38, 42, 62, 278, 215], lambda n: f"{n} ms"),
-    ("Memory of a build", [27, 73, 131, 243, 196], lambda n: f"{n} MiB"),
-    ("Size of the result", [450, 405, 482, 498, 423], lambda n: f"{n} kB"),
+    ("Time of a build", [38, 42, 62, 273, 211], lambda n: f"{n} ms"),
+    ("Memory of a build", [27, 73, 131, 244, 195], lambda n: f"{n} MiB"),
+    ("Size of the result", [417, 405, 482, 498, 423], lambda n: f"{n} kB"),
 ]
 # What happens, step by step: a title and two lines below it.
 STEPS = [

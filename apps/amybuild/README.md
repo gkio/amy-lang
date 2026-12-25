@@ -111,26 +111,26 @@ if (import.meta.hot) {
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="images/build-dark.svg">
-    <img alt="Bar charts. Time of a build: AmyBuild 38 ms, Bun 42 ms, esbuild 62 ms, Rsbuild 278 ms, Vite 215 ms. Memory of a build: AmyBuild 27 MiB, Bun 73 MiB, esbuild 131 MiB, Rsbuild 243 MiB, Vite 196 MiB. Size of the result: AmyBuild 450 kB, Bun 405 kB, esbuild 482 kB, Rsbuild 498 kB, Vite 423 kB." src="images/build-light.svg">
+    <img alt="Bar charts. Time of a build: AmyBuild 38 ms, Bun 42 ms, esbuild 62 ms, Rsbuild 273 ms, Vite 211 ms. Memory of a build: AmyBuild 27 MiB, Bun 73 MiB, esbuild 131 MiB, Rsbuild 244 MiB, Vite 195 MiB. Size of the result: AmyBuild 417 kB, Bun 405 kB, esbuild 482 kB, Rsbuild 498 kB, Vite 423 kB." src="images/build-light.svg">
   </picture>
 </p>
 
 | Components | | AmyBuild | Bun | esbuild | Vite | Rsbuild |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| **1,000** | time | **38 ms** | 42 ms | 62 ms | 215 ms | 278 ms |
-| | memory | **27 MiB** | 73 MiB | 131 MiB | 196 MiB | 243 MiB |
-| | size | 450 kB | **405 kB** | 482 kB | 423 kB | 498 kB |
-| | size with gzip | 89.9 kB | 86.0 kB | 104.1 kB | **82.6 kB** | 87.0 kB |
-| **10,000** | time | **274 ms** | 297 ms | 505 ms | 729 ms | 2,545 ms |
-| | memory | **172 MiB** | 465 MiB | 974 MiB | 605 MiB | 909 MiB |
-| | size | 2,533 kB | **2,196 kB** | 2,867 kB | 2,305 kB | 3,046 kB |
-| | size with gzip | 270.9 kB | 267.0 kB | 417.2 kB | **214.3 kB** | 247.4 kB |
+| **1,000** | time | **38 ms** | 42 ms | 62 ms | 211 ms | 273 ms |
+| | memory | **27 MiB** | 73 MiB | 131 MiB | 195 MiB | 244 MiB |
+| | size | 417 kB | **405 kB** | 482 kB | 423 kB | 498 kB |
+| | size with gzip | 90.1 kB | 86.0 kB | 104.1 kB | **82.6 kB** | 87.0 kB |
+| **10,000** | time | **285 ms** | 298 ms | 551 ms | 761 ms | 2,613 ms |
+| | memory | **179 MiB** | 466 MiB | 973 MiB | 616 MiB | 913 MiB |
+| | size | 2,208 kB | **2,196 kB** | 2,867 kB | 2,305 kB | 3,046 kB |
+| | size with gzip | 273.5 kB | 267.0 kB | 417.2 kB | **214.3 kB** | 247.4 kB |
 
-The time of a build is close to that of Bun, and the result is **not the smallest**. Most of that is one thing: each element is a call that
-Bun writes as `t(…)` and Vite as `f.jsx(…)`, and AmyBuild still as `(0,s.jsx)(…)`.
+The time of a build is close to that of Bun, and the result is **not the smallest**: that of Bun is up to 3 % smaller, and with gzip that of
+Vite is 8 to 22 % smaller.
 
 All tools took turns on an Apple M1 Max with macOS 27, with some other work going on. Medians: 1 to 3 rounds with 6 to 12 edits while
-writing, and 9 or 5 builds. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10. `node benchmarks/amybuild/compare.mjs amybuild --react` repeats the first table.
+writing, and 7 or 4 builds. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10. `node benchmarks/amybuild/compare.mjs amybuild --react` repeats the first table.
 
 ## What it understands
 
