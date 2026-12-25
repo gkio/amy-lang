@@ -1,0 +1,39 @@
+//! The icon that a program has in the Dock.
+import { Image } from "ui"
+import { chars, classOf, pool, send, sendWith, textFor } from "./objects"
+
+extern framework "AppKit"
+extern struct Rect { x: f64, y: f64, width: f64, height: f64 }
+extern function CGColorSpaceCreateDeviceRGB(): Ptr<u8>
+extern function CGColorSpaceRelease(space: Ptr<u8>): void
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, line: i64, space: Ptr<u8>, info: u32): Ptr<u8>
+extern function CGContextRelease(context: Ptr<u8>): void
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as drawIn(to: Ptr<u8>, what: Ptr<u8>, place: Rect): void
+extern function objc_msgSend as contextFor(to: Ptr<u8>, what: Ptr<u8>, context: Ptr<u8>, flipped: bool): Ptr<u8>
+
+const SIZE = 64
+
+export function pictureOf(path: string): Image {
+  let picture = new Image(SIZE, SIZE)
+  const points: u8[] = Array.withRoom(SIZE * SIZE * 4)
+  for (let i = 0; i < SIZE * SIZE * 4; i++) points.push(0)
+  pool(() => {
+    unsafe {
+      const space = CGColorSpaceCreateDeviceRGB()
+      // Blue first, and the colors multiplied by the opacity.
+      const context = CGBitmapContextCreate(__address(points[0]), SIZE, SIZE, 8, SIZE * 4, space, 8194)
+      CGColorSpaceRelease(space)
+      if (context == null) return
+      const icon = sendWith(send(classOf("NSWorkspace\0"), "sharedWorkspace\0"), "iconForFile:\0", textFor(path))
+      const graphics = classOf("NSGraphicsContext\0")
+      send(graphics, "saveGraphicsState\0")
+      sendWith(graphics, "setCurrentContext:\0", contextFor(graphics, sel_registerName(chars("graphicsContextWithCGContext:flipped:\0")), context, false))
+      drawIn(icon, sel_registerName(chars("drawInRect:\0")), { x: 0, y: 0, width: SIZE as f64, height: SIZE as f64 })
+      send(graphics, "restoreGraphicsState\0")
+      CGContextRelease(context)
+    }
+  })
+  picture.set(points)
+  return picture
+}

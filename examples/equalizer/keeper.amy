@@ -22,7 +22,7 @@ export struct Report {
   status: Status, message: string, programs: Program[], outputs: Output[], usual: string, rate: f64
 
   copy(): Report {
-    const programs = this.programs.map(p => { return { id: p.id.clone(), name: p.name.clone(), pid: p.pid, objects: p.objects.map(x => x), playing: p.playing } as Program })
+    const programs = this.programs.map(p => { return { id: p.id.clone(), name: p.name.clone(), path: p.path.clone(), pid: p.pid, objects: p.objects.map(x => x), playing: p.playing } as Program })
     const outputs = this.outputs.map(o => { return { object: o.object, uid: o.uid.clone(), name: o.name.clone(), headphones: o.headphones } as Output })
     return { status: this.status, message: this.message.clone(), programs, outputs, usual: this.usual.clone(), rate: this.rate }
   }
@@ -137,4 +137,4 @@ export function keep(shared: Mutex<Shared>, engine: i64) {
 /// An address as a number, and back. The compiler lets no address go to another thread, since nobody can see who else uses what is
 /// there. Here it is right: the engine says itself what belongs to whom, and the bell is made for that. Both are there until the program ends.
 export function numberOf(address: Ptr<u8>): i64 { const own = address; unsafe { return (__address(own) as Ptr<i64>)[0] } }
-function pointer(number: i64): Ptr<u8> { const own = number; unsafe { return (__address(own) as Ptr<Ptr<u8>>)[0] } }
+export function pointer(number: i64): Ptr<u8> { const own = number; unsafe { return (__address(own) as Ptr<Ptr<u8>>)[0] } }

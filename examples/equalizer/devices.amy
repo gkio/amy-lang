@@ -75,8 +75,8 @@ export function outputs(): Output[] {
 
 export function usual(): u32 { return number(SYSTEM, "dOut") as u32 }
 
-/// A program with everything of it that can play, such as the helpers of a browser.
-export struct Program { id: string, name: string, pid: i64, objects: i64[], playing: bool }
+/// A program with everything of it that can play, such as the helpers of a browser. `path` is where it is on the disk.
+export struct Program { id: string, name: string, path: string, pid: i64, objects: i64[], playing: bool }
 
 export function programs(): Program[] {
   return pool(() => {
@@ -89,7 +89,7 @@ export function programs(): Program[] {
       // Only those with a window can be in the list.
       if (countOf(app, "activationPolicy\0") != 0) continue
       const id = textOf(send(app, "bundleIdentifier\0"))
-      if (id != "") found.push({ id, name: textOf(send(app, "localizedName\0")), pid: countOf(app, "processIdentifier\0") & 0xffffffff, objects: [], playing: false })
+      if (id != "") found.push({ id, name: textOf(send(app, "localizedName\0")), path: textOf(send(send(app, "bundleURL\0"), "path\0")), pid: countOf(app, "processIdentifier\0") & 0xffffffff, objects: [], playing: false })
     }
     unsafe {
       const own = getpid() as i64

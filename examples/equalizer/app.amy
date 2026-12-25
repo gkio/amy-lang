@@ -1,0 +1,446 @@
+//! The window. It shows and changes `Settings`, tells the engine what they mean, and says what it wants from the tap.
+import { log, max, min, pow, round } from "math"
+import { Image, Pen, animate, block, button, canvas, closeWindow, css, fade, input, key, row, shortcut, text } from "ui"
+import { Icon, INK, PANEL, QUIET, SHAPE_ICONS, centered, choices, decibels, fader, fixed, fold, hertz, icon, iconButton, knob, percent, press, tick, toggle, tool, value } from "./controls"
+import { Graph, HIGH, POINTS, frequencyIn, gainIn } from "./curve"
+import { Program } from "./devices"
+import { Engine, SOURCES, heard, set } from "./engine"
+import { Band, GAIN, NARROWEST, SHAPES, Shape, WIDEST, frequencyAt, hasGain, placeOf } from "./filters"
+import { Report, Status, Wish } from "./keeper"
+import { pictureOf } from "./picture"
+import { COLORS, MODES, MODE_NAMES, Mode } from "./presets"
+import { SHEET } from "./sheet"
+import { Spectrum } from "./spectrum"
+import { Settings } from "./state"
+
+enum Menu { None, Presets, Outputs, Shapes, Edit, Keep }
+const ALL_SHAPES = [Shape.Peak, Shape.LowShelf, Shape.HighShelf, Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch]
+
+struct Icons { id: string, picture: Image }
+
+export struct App {
+  settings: Settings
+  engine: Ptr<Engine>
+  report: Report
+  /// Whether other programs should be taken. Never at the start: it asks for a permission and changes what is heard.
+  on: bool = false
+  /// Which source of the engine each program has. The first one is all that have no fader of their own.
+  slots: string[]
+  /// Whether the tap has to know of something new, and whether the settings are not on the disk yet.
+  asks: bool = false
+  unsaved: bool = false
+  _touched: bool = true
+  _menu: Menu = Menu.None
+  _chosen: i64 = -1
+  /// How far the bands are scrolled.
+  _across: f64 = 0.0
+  _graph: Graph
+  _spectrum: Spectrum
+  _heard: i64 = 0
+  _live: bool = false
+  _icons: Icons[]
+  /// What is written in a menu.
+  _words: string[]
+
+  static new(own settings: Settings, engine: Ptr<Engine>, own report: Report): App {
+    let slots = [""]
+    for (const each of settings.faders) if (each.volume != 1.0 && slots.length < SOURCES) slots.push(each.id.clone())
+    return { settings, engine, report, slots, _graph: new Graph(), _spectrum: new Spectrum(POINTS), _icons: [], _words: ["", "", "", ""] }
+  }
+
+  wish(): Wish { return { on: this.on, output: this.settings.output.clone(), slots: this.slots.map(each => each.clone()) } }
+
+  /// Something new about programs, devices or the tap.
+  mut learn(own report: Report) {
+    if (report.status == Status.Failed) this.on = false
+    if (report.rate != this.report.rate) this._touched = true
+    this.report = report
+  }
+
+  /// `seconds` is how long ago the last picture was.
+  mut show(seconds: f64) {
+    css(SHEET)
+    this._listen(seconds)
+    canvas((pen: Pen) => this._bar(pen), "bar", "Amy Equalizer")
+    block("all") {
+      if (this.report.status == Status.Failed) text(this.report.message, "notice bad")
+      row("top") {
+        canvas((pen: Pen) => this._volume(pen), "panel volume")
+        canvas((pen: Pen) => this._balance(pen), "panel balance")
+      }
+      this._mixer()
+      this._equalizer()
+      this._bottom()
+    }
+    if (this._menu == Menu.None) {
+      if (shortcut("escape")) this._chosen = -1
+      if (this.settings.mode == Mode.Expert && this._chosen >= 0 && (shortcut("backspace") || shortcut("delete"))) this._remove(this._chosen)
+    } else if (shortcut("escape")) this._menu = Menu.None
+    if (this._touched) this._publish()
+  }
+
+  mut _publish() {
+    this._touched = false
+    this.unsaved = true
+    const [left, right] = this.settings.sides()
+    set(this.engine, this.settings.filters(this.report.rate), left, right, this.settings.gains(this.slots))
+  }
+
+  /// Looks at the sound for as long as there is some.
+  mut _listen(seconds: f64) {
+    const loud = heard(this.engine)
+    if (loud == this._heard && !this._live) return
+    this._heard = loud
+    this._live = this._spectrum.look(this.engine, seconds)
+    if (this._live) animate()
+  }
+
+  // ---- parts of the window ----
+
+  mut _bar(pen: Pen) {
+    const words = "Amy Equalizer"
+    centered(pen, words, 0, 11, pen.width, 13, 0xc8c8c8, true)
+    const state = this.on ? this.report.status == Status.On ? "On" : "Starting" : "Off"
+    pen.text(state, pen.width - 80.0 - pen.widthOf(state, { size: 11 }), 12, { size: 11, color: QUIET })
+    if (toggle(pen, "Equalize the sound of this Mac", mut this.on, pen.width - 72.0, 11)) this.asks = true
+  }
+
+  mut _volume(pen: Pen) {
+    mut settings = this.settings
+    const middle = pen.width / 2.0
+    const most = settings.boost ? 2.0 : 1.0
+    let at = min(settings.volume, most)
+    if (pen.dial("Volume", mut at, 0, most, 0.01, 1, middle - 36.0, 16, 72, 72)) { settings.volume = at; this._touched = true }
+    knob(pen, middle - 36.0, 16, 72, at / most, 0)
+    centered(pen, "Volume", 12, 34, 64)
+    value(pen, percent(min(at, 1.0)), 12, 52, 64)
+    if (tick(pen, "Boost", mut settings.boost, pen.width - 76.0, 35)) this._touched = true
+    pen.text("Boost", pen.width - 58.0, 34, { size: 11, color: INK })
+    value(pen, percent(max(at - 1.0, 0.0)), pen.width - 76.0, 52, 64, !settings.boost)
+  }
+
+  mut _balance(pen: Pen) {
+    const middle = pen.width / 2.0
+    if (pen.dial("Balance", mut this.settings.balance, -1, 1, 0.02, 0, middle - 24.0, 28, 48, 48)) {
+      // The middle holds on a little.
+      if (this.settings.balance > -0.02 && this.settings.balance < 0.02) this.settings.balance = 0
+      this._touched = true
+    }
+    const at = this.settings.balance
+    knob(pen, middle - 24.0, 28, 48, (at + 1.0) / 2.0, 0.5)
+    centered(pen, "Balance", 0, 9, pen.width)
+    centered(pen, "Left", 10, 34, 44)
+    value(pen, percent(min(1.0, 1.0 - at)), 10, 52, 44)
+    centered(pen, "Right", pen.width - 54.0, 34, 44)
+    value(pen, percent(min(1.0, 1.0 + at)), pen.width - 54.0, 52, 44)
+  }
+
+  mut _mixer() {
+    const open = this.settings.showMixer
+    canvas((pen: Pen) => {
+      if (fold(pen, "Show the mixer", mut this.settings.showMixer, 13, 9)) this.unsaved = true
+      centered(pen, "Mixer", 0, 6, pen.width, 12, INK, true)
+      if (toggle(pen, "Mix programs", mut this.settings.mixing, pen.width - 70.0, 6)) this._touched = true
+      if (!open) return
+      pen.box(8, 28, pen.width - 16.0, 138, { color: 0x1f1f1f, radius: 8 })
+      // Those that never made a sound have no fader.
+      const shown: i64[] = []
+      for (let i = 0; i < this.report.programs.length; i++) if (this.report.programs[i].objects.length > 0) shown.push(i)
+      if (shown.length == 0) centered(pen, "No program has used the sound yet", 0, 88, pen.width, 11, QUIET)
+      const wide = max(54.0, min((pen.width - 16.0) / max(shown.length as f64, 1.0), 62.0))
+      const from = 8.0 + (pen.width - 16.0 - wide * shown.length as f64) / 2.0
+      for (let i = 0; i < shown.length && from + wide * (i + 1) as f64 <= pen.width - 7.0; i++) key(this.report.programs[shown[i]].id) { this._program(pen, shown[i], from + wide * i as f64, wide, i > 0) }
+    }, { class: "panel", height: open ? 174.0 : 28.0 }, "Mixer")
+  }
+
+  mut _program(pen: Pen, index: i64, x: f64, wide: f64, line: bool) {
+    const [picture, off] = [this._icon(index), !this.settings.mixing]
+    const program = this.report.programs[index]
+    if (line) pen.box(x - 0.5, 28, 1, 138, { color: 0x111111 })
+    const middle = x + wide / 2.0
+    pen.image(this._icons[picture].picture, middle - 12.0, 33, 24, 24, 0, off ? 0.4 : 1.0)
+    if (program.playing) pen.box(middle + 9.0, 50, 6, 6, { color: 0x24d160, border: 0x1f1f1f, radius: 3 })
+    let volume = this.settings.fader(program.id)
+    if (pen.dial(program.name, mut volume, 0, 1, 0.02, 1, middle - 16.0, 60, 32, 82, 56)) {
+      this.settings.setFader(program.id, program.name, volume)
+      if (!this.slots.includes(program.id) && this.slots.length < SOURCES) { this.slots.push(program.id.clone()); this.asks = true }
+      this._touched = true
+    }
+    fader(pen, middle - 25.0, 60, 82, volume, off)
+    value(pen, percent(volume), middle - 21.0, 143, 42, off)
+  }
+
+  /// Where the icon of a program is. Each is asked for only once.
+  mut _icon(index: i64): i64 {
+    const program = this.report.programs[index]
+    for (let i = 0; i < this._icons.length; i++) if (this._icons[i].id == program.id) return i
+    this._icons.push({ id: program.id.clone(), picture: pictureOf(program.path) })
+    return this._icons.length - 1
+  }
+
+  mut _equalizer() {
+    const open = this.settings.showEqualizer
+    block("panel box") {
+      canvas((pen: Pen) => {
+        if (fold(pen, "Show the equalizer", mut this.settings.showEqualizer, 13, 11)) this.unsaved = true
+        pen.text("EQ:", 32, 8, { size: 12, bold: true, color: INK })
+        let mode = this.settings.mode as i64
+        if (choices(pen, MODE_NAMES, mut mode, pen.width / 2.0 - 108.0, 6, 72)) { this.settings.mode = MODES[mode]; this._chosen = -1; this._across = 0; this._touched = true }
+        if (toggle(pen, "Equalize", mut this.settings.equalizing, pen.width - 70.0, 8)) this._touched = true
+      }, { height: 34 }, "Equalizer")
+      if (!open) return
+      this._presets()
+      canvas((pen: Pen) => this._curve(pen), { height: HIGH }, "Curve")
+      canvas((pen: Pen) => this._global(pen), { height: 34 }, "Gain for everything")
+      block("box") {
+        canvas((pen: Pen) => this._bands(pen), { height: this.settings.mode == Mode.Expert ? 268.0 : 162.0 }, "Bands")
+        this._menuOfBand()
+      }
+      if (this.settings.mode == Mode.Expert && button("+  Add band", { class: "add", disabled: this.settings.setup().bands.length >= 32 })) this._choose(this.settings.addBand())
+    }
+  }
+
+  mut _presets() {
+    row("line") {
+      const name = this.settings.setup().preset.clone()
+      if (iconButton("Remove preset", Icon.Minus, !this.settings.isOwn(name))) { this.settings.forget(name); this._touched = true }
+      block("with-icon pick") {
+        if (button(`Preset:  ${name}${this.settings.changed() ? " (changed)" : ""}`)) this._menu = Menu.Presets
+        canvas((pen: Pen) => icon(pen, Icon.Chevrons, 0, 0, 0xb0b0b0), "icon")
+      }
+      if (iconButton("Keep as a preset", Icon.Plus)) { this._menu = Menu.Keep; this._words[0] = "" }
+      if (this._menu == Menu.Presets) {
+        this._veil()
+        block({ class: "menu", css: "left: 42px; right: 42px; top: 24px" }) {
+          let from = 0
+          for (const each of this.settings.presets()) {
+            if (from == 0 && this.settings.isOwn(each.setup.preset)) { block("rule"); from = 1 }
+            if (button(each.setup.preset, { chosen: each.setup.preset == name })) { this.settings.choose(each.setup.preset); this._menu = Menu.None; this._chosen = -1; this._across = 0; this._touched = true }
+          }
+        }
+      }
+      if (this._menu == Menu.Keep) {
+        this._veil()
+        block({ class: "menu", css: "right: 10px; top: 24px; width: 210px; padding: 10px; gap: 8px" }) {
+          input(mut this._words[0], "Name of the preset", { autofocus: true, css: "width: 100%" })
+          if (button("Keep") || shortcut("enter")) if (this.settings.keep(this._words[0].trim())) { this._menu = Menu.None; this._touched = true }
+        }
+      }
+    }
+  }
+
+  mut _curve(pen: Pen) {
+    const free = this.settings.mode == Mode.Expert
+    const at = this.settings.mode as i64
+    const before = this._graph.held
+    const now = this._graph.act(pen, mut this.settings.setups[at].bands, this._chosen, free)
+    if (before >= 0 && pen.moved || pen.wheelY != 0.0 || pen.pressed && pen.clicks == 2) this._touched = true
+    if (pen.pressed && pen.clicks == 2 && now < 0 && free) {
+      const index = this.settings.addBand()
+      if (index >= 0) {
+        mut band = this.settings.setups[at].bands[index]
+        band.frequency = nice(frequencyIn(pen, pen.x))
+        band.gain = round(gainIn(pen.y) * 10.0) / 10.0
+      }
+      this._choose(index)
+    } else if (pen.pressed) this._choose(now)
+    this._graph.fit(this.settings.setup(), this.report.rate)
+    this._graph.draw(pen, this.settings.setup().bands, this._chosen, this._spectrum, this._live, !this.settings.equalizing)
+  }
+
+  mut _global(pen: Pen) {
+    mut setup = this.settings.setups[this.settings.mode as i64]
+    pen.text("Global:", 14, 10, { size: 11, color: INK })
+    const [from, wide, middle] = [62.0, pen.width - 62.0 - 86.0, 17.0]
+    if (pen.slider("Global gain", mut setup.global, -GAIN, GAIN, 0.1, from, middle - 10.0, wide, 20)) this._touched = true
+    if (pen.clicks == 2 && pen.pressed && pen.x > from && pen.x < from + wide) { setup.global = 0; this._touched = true }
+    const at = from + 8.0 + (wide - 16.0) * (setup.global + GAIN) / (GAIN * 2.0)
+    const zero = from + wide / 2.0
+    pen.box(from, middle - 2.0, wide, 4, { color: 0x0c0c0c, radius: 2 })
+    pen.box(min(at, zero), middle - 2.0, max(at, zero) - min(at, zero), 4, { color: this.settings.equalizing ? 0x24d160 : 0x5a5a5a })
+    pen.box(at - 7.0, middle - 6.0, 14, 14, { color: fade(0x000000, 0.4), radius: 7 })
+    pen.box(at - 7.0, middle - 7.0, 14, 14, { color: 0xb4b4b4, border: 0xd8d8d8, radius: 7 })
+    value(pen, decibels(setup.global), pen.width - 74.0, 8, 62)
+  }
+
+  // ---- the bands beside each other ----
+
+  mut _bands(pen: Pen) {
+    const mode = this.settings.mode
+    const count = this.settings.setup().bands.length
+    const wide = mode == Mode.Expert ? 70.0 : min(100.0, (pen.width - 12.0) / count as f64)
+    if (count == 0) { centered(pen, "Add a band, or press the curve twice", 0, pen.height / 2.0 - 8.0, pen.width, 11, QUIET); return }
+    const most = max(0.0, wide * count as f64 - pen.width + 12.0)
+    if (pen.wheelX != 0.0) this._across += pen.wheelX
+    this._across = max(0.0, min(this._across, most))
+    const from = most > 0.0 ? 6.0 - this._across : (pen.width - wide * count as f64) / 2.0
+    for (let i = 0; i < count; i++) {
+      const x = from + wide * i as f64
+      if (x + wide < 0.0 || x > pen.width) continue
+      key(i) {
+        if (mode == Mode.Expert) this._expert(pen, i, x, wide)
+        else this._simple(pen, i, x, wide)
+      }
+    }
+    if (most > 0.0) {
+      const [room, share] = [pen.width - 20.0, (pen.width - 12.0) / (wide * count as f64)]
+      pen.slider("Scroll the bands", mut this._across, 0, most, 0, 10, pen.height - 10.0, room, 10)
+      pen.box(10.0 + (room - room * share) * this._across / most, pen.height - 7.0, room * share, 4, { color: 0x5a5a5a, radius: 2 })
+    }
+  }
+
+  mut _simple(pen: Pen, index: i64, x: f64, wide: f64) {
+    let band = this.settings.setup().bands[index]
+    const middle = x + wide / 2.0
+    const name = this.settings.mode == Mode.Basic ? ["Bass", "Middle", "Treble"][index] : hertz(band.frequency)
+    centered(pen, name, x, 4, wide, 10.5)
+    this._gain(pen, name, mut band, middle, 22, 104)
+    value(pen, decibels(band.gain), middle - min(wide - 3.0, 54.0) / 2.0, 132, min(wide - 3.0, 54.0), !this.settings.equalizing)
+    this._put(index, band)
+  }
+
+  /// A band is only numbers, so it is changed as a copy.
+  mut _put(index: i64, band: Band) { this.settings.setups[this.settings.mode as i64].bands[index] = band }
+
+  mut _gain(pen: Pen, name: string, mut band: Band, middle: f64, y: f64, height: f64) {
+    if (pen.dial(`Gain ${name}`, mut band.gain, -GAIN, GAIN, 0.5, 0, middle - 18.0, y, 36, height, height - 26.0)) {
+      band.gain = round(band.gain * 10.0) / 10.0
+      this._touched = true
+    }
+    fader(pen, middle - 25.0, y, height, (band.gain + GAIN) / (GAIN * 2.0), !band.on || !this.settings.equalizing || !hasGain(band.shape))
+  }
+
+  mut _expert(pen: Pen, index: i64, x: f64, wide: f64) {
+    let band = this.settings.setup().bands[index]
+    const [middle, number] = [x + wide / 2.0, `${index + 1}`]
+    let edits = false
+    if (index == this._chosen) pen.box(x + 1.0, 0, wide - 2.0, pen.height - 12.0, { color: 0x303030, radius: 8 })
+    if (pen.pressed && pen.x >= x && pen.x < x + wide) this._chosen = index
+    if (tick(pen, `Band ${number}`, mut band.on, middle - 17.0, 6)) this._touched = true
+    if (press(pen, `Color of band ${number}`, middle + 5.0, 6, 12, 12)) edits = true
+    pen.box(middle + 5.0, 6, 12, 12, { color: band.color, radius: 3 })
+    if (tool(pen, `Shape of band ${number}`, SHAPE_ICONS[band.shape as i64], middle - 25.0, 24, 50, band.on ? 0x3ddc77 : 0x7a7a7a)) { this._menu = Menu.Shapes; this._chosen = index }
+    // The scales of both are those of the ear: each octave, and each time twice as narrow, is equally far.
+    let place = placeOf(band.frequency)
+    if (pen.dial(`Frequency of band ${number}`, mut place, 0, 1, 0.004, place, middle - 27.0, 46, 54, 18, 400)) { band.frequency = nice(frequencyAt(place)); this._touched = true }
+    value(pen, hertz(band.frequency), middle - 27.0, 46, 54, !band.on)
+    this._gain(pen, `of band ${number}`, mut band, middle, 67, 92)
+    value(pen, hasGain(band.shape) ? decibels(band.gain) : "—", middle - 27.0, 162, 54, !band.on)
+    let narrow = narrowness(band.q)
+    if (pen.dial(`Q of band ${number}`, mut narrow, 0, 1, 0.01, narrowness(1), middle - 15.0, 184, 30, 30)) { band.q = max(WIDEST, round(WIDEST * pow(NARROWEST / WIDEST, narrow) * 100.0) / 100.0); this._touched = true }
+    knob(pen, middle - 15.0, 184, 30, narrow, 0, !band.on)
+    value(pen, fixed(band.q, 2), middle - 27.0, 217, 54, !band.on)
+    this._put(index, band)
+    if (tool(pen, `Edit band ${number}`, Icon.Pencil, middle - 27.0, 238, 25) || edits) this._edit(index)
+    if (tool(pen, `Remove band ${number}`, Icon.Minus, middle + 2.0, 238, 25)) this._remove(index)
+  }
+
+  /// Shows a band wherever it is in the row.
+  mut _choose(index: i64) {
+    this._chosen = index
+    if (index >= 0 && this.settings.mode == Mode.Expert) this._across = max(min(this._across, 70.0 * index as f64), 70.0 * (index - 5) as f64)
+  }
+
+  mut _remove(index: i64) {
+    this.settings.removeBand(index)
+    this._chosen = -1
+    this._graph.held = -1
+    this._touched = true
+  }
+
+  mut _edit(index: i64) {
+    const band = this.settings.setup().bands[index]
+    this._menu = Menu.Edit
+    this._chosen = index
+    this._words = ["", fixed(band.frequency, 0), fixed(band.gain, 1), fixed(band.q, 2)]
+  }
+
+  mut _menuOfBand() {
+    if (this._menu != Menu.Shapes && this._menu != Menu.Edit) return
+    if (this._chosen < 0 || this._chosen >= this.settings.setup().bands.length) { this._menu = Menu.None; return }
+    this._veil()
+    let band = this.settings.setup().bands[this._chosen]
+    // Beside the band, but always inside of the window.
+    const left = max(8.0, min(70.0 * this._chosen as f64 - this._across + 30.0, 290.0))
+    if (this._menu == Menu.Shapes) {
+      block({ class: "menu", css: `left: ${left}px; top: 44px; width: 130px` }) {
+        for (let i = 0; i < SHAPES.length; i++) if (button(SHAPES[i], { chosen: band.shape as i64 == i })) { band.shape = ALL_SHAPES[i]; this._menu = Menu.None; this._touched = true }
+      }
+      this._put(this._chosen, band)
+      return
+    }
+    block({ class: "menu", css: `left: ${left}px; top: 60px; width: 182px; padding: 10px; gap: 7px` }) {
+      const names = ["Frequency", "Gain", "Q"]
+      for (let i = 0; i < 3; i++) block("field") {
+        text(names[i])
+        if (input(mut this._words[i + 1], names[i], { autofocus: i == 0, disabled: i == 1 && !hasGain(band.shape) })) {
+          // Whatever is not a number yet waits until it is one.
+          const typed = parseFloat(this._words[i + 1])
+          if (typed != null && typed == typed) {
+            if (i == 0) band.frequency = max(20.0, min(typed, 20000.0))
+            if (i == 1) band.gain = max(-GAIN, min(typed, GAIN))
+            if (i == 2) band.q = max(WIDEST, min(typed, NARROWEST))
+            this._touched = true
+          }
+        }
+      }
+      row("colors") { for (let i = 0; i < 9; i++) if (button(`Color ${i + 1}`, { class: "color", background: COLORS[i], chosen: band.color == COLORS[i] })) { band.color = COLORS[i]; this._touched = true } }
+      if (shortcut("enter")) this._menu = Menu.None
+    }
+    this._put(this._chosen, band)
+  }
+
+  mut _bottom() {
+    block("panel") {
+      row({ class: "line", css: "padding-top: 8px" }) {
+        if (iconButton("Set everything back", Icon.Reset)) { this._reset() }
+        let name = "No device"
+        let head = false
+        for (const each of this.report.outputs) if (each.uid == (this.settings.output == "" ? this.report.usual : this.settings.output)) { name = each.name.clone(); head = each.headphones }
+        block("with-icon pick") {
+          if (button(name)) this._menu = Menu.Outputs
+          canvas((pen: Pen) => icon(pen, Icon.Chevrons, 0, 0, 0xb0b0b0), "icon")
+          canvas((pen: Pen) => icon(pen, head ? Icon.Headphones : Icon.Speaker, 0, 0, 0xb0b0b0), { class: "icon", css: "left: 8px; right: auto" })
+        }
+        if (this._menu == Menu.Outputs) {
+          this._veil()
+          block({ class: "menu", css: "left: 42px; right: 10px; bottom: 32px" }) {
+            if (button("As the system", { chosen: this.settings.output == "" })) this._play("")
+            block("rule")
+            let picked = ""
+            for (const each of this.report.outputs) if (button(each.name, { chosen: this.settings.output == each.uid })) picked = each.uid.clone()
+            if (picked != "") this._play(picked)
+          }
+        }
+      }
+    }
+  }
+
+  mut _play(output: string) {
+    this.settings.output = output.clone()
+    this._menu = Menu.None
+    this.asks = true
+    this.unsaved = true
+  }
+
+  /// All that is heard, but not the presets that somebody made, the device, or which parts are open.
+  mut _reset() {
+    mut settings = this.settings
+    settings.volume = 1
+    settings.boost = false
+    settings.balance = 0
+    for (let i = 0; i < settings.faders.length; i++) settings.faders[i].volume = 1
+    settings.choose("Flat")
+    this._chosen = -1
+    this._touched = true
+  }
+
+  /// Closes a menu with a press beside it.
+  mut _veil() { canvas((pen: Pen) => { if (pen.pressed) this._menu = Menu.None }, "veil", "Close the menu") }
+}
+
+/// Q from 0.1 to 20, as a place from 0 to 1.
+function narrowness(q: f64): f64 { return log(q / WIDEST) / log(NARROWEST / WIDEST) }
+
+/// A frequency with three digits, as people say it.
+function nice(x: f64): f64 { const step = x < 100.0 ? 1.0 : x < 1000.0 ? 1.0 : 10.0; return round(x / step) * step }
