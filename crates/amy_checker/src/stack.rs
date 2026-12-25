@@ -100,9 +100,7 @@ impl Placer<'_> {
     /// The number of items if `l` starts as `[a, b]`: a new array, and then one `push` after the other. If an item could leave
     /// the function, the array would be dropped there.
     fn filled(&self, l: L, start: &E, code: &[E]) -> Option<usize> {
-        if self.call(start, "Array.withRoom").is_none() {
-            return None;
-        }
+        self.call(start, "Array.withRoom")?;
         let length = code.iter().take_while(|push| self.pushed(l, push).is_some()).count();
         let unseen = |push| {
             let mut uses = Map::default();

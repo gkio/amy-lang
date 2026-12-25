@@ -484,8 +484,8 @@ fn did_you_mean(name: &str, mut names: Vec<String>) -> String {
 fn library_module(name: &str) -> Option<&'static str> {
     let exports = |text: &str| {
         text.lines().filter_map(|line| line.strip_prefix("export ")).any(|declared| {
-            let words = declared.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| !word.is_empty());
-            words.skip_while(|word| ["function", "struct", "ref", "const", "enum", "type", "interface", "extern"].contains(word)).next() == Some(name)
+            let mut words = declared.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| !word.is_empty());
+            words.find(|word| !["function", "struct", "ref", "const", "enum", "type", "interface", "extern"].contains(word)) == Some(name)
         })
     };
     amy_std::MODULES.iter().find(|(module, text)| *module != "core" && !module.contains('/') && exports(text)).map(|(module, _)| *module)
