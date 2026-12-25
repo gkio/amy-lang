@@ -23,6 +23,13 @@ print(words.map(number))
 print(["c", "A", "aa", "a ", "è", "日木", "functio", "functions", "Function", "a text that is much longer than a worf", "a text"].map(number))
 //= [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
+// The same while compiling.
+const made = number("gunction")
+const later = "b" > "abc" && "b" < "ba" && "a" != "é"
+function again(): i64 { return made + number("bb") + (later ? 100 : 0) }
+print(again())
+//= 117
+
 // Without a `default`, with ways out of the loop, and a text that changes on the way.
 let seen = ""
 let word = "one"

@@ -162,7 +162,8 @@ print(square(3))                               // 9
 - The functions are ordinary ones, with loops, recursion, arrays, structs, generators and arrow functions. Numbers behave as in
   the program, down to the last bit: whole numbers wrap around, and an `f32` is rounded to an `f32`.
 - What reaches the outside does not run: printing, files, the clock, and all of C, which includes `sin` and the like. Neither do a
-  `drop` of your own, a type that contains itself, a `Map` and putting texts together. Texts can be read, stored, copied and passed on.
+  `drop` of your own, a type that contains itself, a `Map` and putting texts together. Texts can be read, compared,
+  stored, copied and passed on.
 - What would end the program is a mistake now: an index outside of an array, a division by zero, `panic`, and an error that
   is thrown. `try f() catch 0` works as long as nothing is thrown.
 - They have to end within 10,000,000 steps, which takes about a second, and cannot call one another without end.
@@ -908,7 +909,8 @@ function fizz(i: i64): string {
 - `Name { field }` asks for a type and names a field of it, `{ field: pattern }` looks into the field, `[a, b]` into a tuple. A number,
   a text, `null`, a member of an enum or a constant asks for that value. `_` fits everything.
 - A name that starts with a small letter is new and borrows its part. Names of constants keep their meaning.
-- The cases are tried in order, but nothing is made or tested twice.
+- The cases are tried in order, but nothing is made or tested twice. With more than four texts, the length decides first which of
+  them are compared at all, so 52 keywords take no longer than a few.
 - One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the
   `switch` looks at.
 - `error: this `switch` has no `case` for every `Node { left: Node, right: Node }`` names something that was forgotten, and a `case`

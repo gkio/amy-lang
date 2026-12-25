@@ -110,7 +110,7 @@ enum Code {
 }
 
 /// These work on bytes, or never come back. So do `new` of an error and `clone` of a text.
-const LIBRARY: [&str; 3] = ["grow", "panic", "freeBox"];
+const LIBRARY: [&str; 5] = ["grow", "panic", "freeBox", "sameText", "compareText"];
 
 #[derive(Default)]
 struct Machine {
@@ -308,6 +308,16 @@ impl Checker<'_> {
             ("freeBox", [V::Place(place), ..]) => {
                 m.memory[place.memory] = None;
                 Ok(V::Void)
+            }
+            ("sameText" | "compareText", [a, b]) => {
+                let mut text = |v: &V| match v {
+                    V::Text(text) => Some(*text),
+                    V::Place(place) if let Some(V::Text(text)) = m.at(place) => Some(*text),
+                    _ => None,
+                };
+                let (Some(a), Some(b)) = (text(a), text(b)) else { return later(span, MEMORY) };
+                let order = a.text().as_bytes().cmp(b.text().as_bytes());
+                Ok(V::Number(if name == "sameText" { Number::Bool(order.is_eq()) } else { Number::Int(order as i128) }))
             }
             _ => {
                 let text = match args.first() {
