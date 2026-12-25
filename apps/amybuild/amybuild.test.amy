@@ -1,4 +1,6 @@
 import { test } from "test"
+import { scopeStyle } from "./css"
+import { alternatives, fits } from "./glob"
 import { Change, Graph, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit } from "./link"
 import { scanPage, scanStyle } from "./scan"
@@ -165,4 +167,26 @@ export { type B, x as z }
   t.is(lines[4].trim(), "let y = c;")
   t.is(lines[6], "export {         x as z }")
   t.ok(compile("let a = 1\nlet b: = 2\n", Language.TypeScript, {}).error.startsWith("2:8"))
+})
+
+test("a CSS module renames its own names, and nothing that only looks like one", t => {
+  const made = scopeStyle(`.a, .b:hover > .c :global(.x) { animation: spin 1.5s ease; composes: base from "./b.css"; composes: d }
+:global .y .z { background: url(./a.png) }
+:local(.q) #id { animation-name: spin, other }
+@keyframes spin { 12.5% { width: .5em } }
+@media (min-width: 10.5px) { .m { &:hover .n { content: ".no" } } } /* .no */ [data-x=".no"] .p\\:q { }`, "_1")
+  t.is(made.text, `.a_1, .b_1:hover > .c_1 .x { animation: spin_1 1.5s ease;  }
+.y .z { background: url(./a.png) }
+.q_1 #id_1 { animation-name: spin_1, other }
+@keyframes spin_1 { 12.5% { width: .5em } }
+@media (min-width: 10.5px) { .m_1 { &:hover .n_1 { content: ".no" } } } /* .no */ [data-x=".no"] .p\\:q_1 { }`)
+  t.is(made.locals[0].parts.map(part => `${part.name}<${part.from}`).join(" "), "a_1< base<./b.css d_1<")
+})
+
+test("a glob means the files of its pattern", t => {
+  t.is(alternatives("/a.{ts,j{s,sx}}").join(" "), "/a.ts /a.js /a.jsx")
+  for (const path of ["/p/a.ts", "/p/deep/er/a.ts"]) t.ok(fits("/p/**/*.ts", path))
+  for (const path of ["/p/a.tsx", "/q/a.ts", "/p/a.ts/b"]) t.ok(!fits("/p/**/*.ts", path))
+  t.ok(fits("/[a-c]?[!x]*", "/b12"))
+  t.ok(!fits("/[a-c]?[!x]*", "/b1x"))
 })

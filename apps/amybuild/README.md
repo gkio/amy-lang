@@ -35,11 +35,14 @@ if (import.meta.hot) {
 - **Packages** from every `node_modules` above the file, with `exports`, `imports`, `browser`, `module` and `main`, links of a
   workspace, and code for Node (`require`, `module.exports`). What only Node has, such as `fs`, is an empty object.
 - `import "./a.css"`, `import data from "./a.json"`, and the address of any other file: `import logo from "./logo.svg"`.
+  `?url` gives the address of every file, `?raw` its text.
+- **CSS modules**, `a.module.css`: classes, ids and keyframes get names of their own, with `composes`, `:global` and `:local`.
+- `import.meta.glob("./pages/**/*.{ts,tsx}", { eager, import, query })`, also with files that come later.
 - `import.meta.env` with `VITE_…` from the `.env` files, `import.meta.hot`, `process.env.NODE_ENV`, and files in `public/`.
 
 ## What it does not do yet
 
-CSS modules, Sass, `import.meta.glob`, `?raw` and `?worker`, workers in TypeScript, columns in source maps, and `amybuild build`,
+Sass, `@value` in CSS modules, `?worker`, workers in TypeScript, columns in source maps, and `amybuild build`,
 `preview` and `analyze`. No Vue or Svelte files, no `namespace A.B`, no `emitDecoratorMetadata`. A changed `tsconfig.json` or
 `package.json` needs a new start.
 
@@ -55,7 +58,8 @@ line stays a line.
 | File | |
 | --- | --- |
 | `types.amy` | makes JavaScript of TypeScript and JSX, and finds the components |
-| `resolve.amy` | which file an import means |
+| `resolve.amy`, `glob.amy` | which file an import means, and which files a pattern |
+| `css.amy` | gives the names in a CSS module to that file alone |
 | `script.amy`, `scan.amy` | what a script, a style sheet or a page needs and offers, with [jsparse](../jsparse) for scripts |
 | `link.amy`, `scope.amy` | makes a function of a module, finds circles, and says when an import leads nowhere |
 | `graph.amy` | who imports whom, and what a change means; no files and no connections |

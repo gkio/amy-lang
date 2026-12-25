@@ -1,0 +1,100 @@
+//! `import.meta.glob("./pages/*.tsx")`: which files a pattern means.
+
+import { Resolver, joined } from "./resolve"
+
+/// All files that fit one of the patterns, and none of those with `!` in front, as whole paths in the order of their names.
+export function filesOf(mut resolver: Resolver, folder: string, root: string, patterns: string[]): string[] {
+  let found: string[] = []
+  const wanted: string[] = []
+  const unwanted: string[] = []
+  for (const pattern of patterns) {
+    const not = pattern.startsWith("!")
+    const own = not ? pattern.slice(1, pattern.length) : pattern
+    for (const one of alternatives(own.startsWith("/") ? `${root}${own}` : joined(folder, own))) {
+      if (not) unwanted.push(one.clone())
+      else wanted.push(one.clone())
+    }
+  }
+  for (const pattern of wanted) {
+    const parts = pattern.split("/")
+    // As much of it as is a plain path.
+    let start = 0
+    while (start < parts.length - 1 && !isPattern(parts[start])) start++
+    walk(mut resolver, parts.slice(0, start).join("/"), pattern, unwanted, mut found)
+  }
+  found.sort()
+  return found
+}
+
+function walk(mut resolver: Resolver, folder: string, pattern: string, unwanted: string[], mut found: string[]) {
+  const deep = pattern.includes("**")
+  const depth = pattern.split("/").length
+  for (const entry of resolver.names(folder)) {
+    const isFolder = entry.endsWith("/")
+    const name = isFolder ? entry.slice(0, entry.length - 1) : entry
+    if (name.startsWith(".") || name == "node_modules") continue
+    const path = `${folder}/${name}`
+    if (isFolder) {
+      if (deep || path.split("/").length < depth) walk(mut resolver, path, pattern, unwanted, mut found)
+    } else if (fits(pattern, path) && !unwanted.some(not => fits(not, path)) && !found.includes(path)) found.push(path)
+  }
+}
+
+function isPattern(part: string): bool { return part.includes("*") || part.includes("?") || part.includes("[") }
+
+/// `a.{ts,tsx}` as `a.ts` and `a.tsx`.
+export function alternatives(pattern: string): string[] {
+  const open = pattern.indexOf("{")
+  if (open == null) return [pattern.clone()]
+  let depth = 0
+  let from = open + 1
+  const parts: string[] = []
+  for (let i = open; i < pattern.length; i++) {
+    if (pattern[i] == "{") depth++
+    else if (pattern[i] == "}") {
+      depth--
+      if (depth > 0) continue
+      parts.push(pattern.slice(from, i).clone())
+      const all: string[] = []
+      for (const part of parts) for (const one of alternatives(`${pattern.slice(0, open)}${part}${pattern.slice(i + 1, pattern.length)}`)) all.push(one.clone())
+      return all
+    } else if (pattern[i] == "," && depth == 1) {
+      parts.push(pattern.slice(from, i).clone())
+      from = i + 1
+    }
+  }
+  return [pattern.clone()]
+}
+
+export function fits(pattern: string, path: string): bool { return fitsFrom(pattern.split("/"), 0, path.split("/"), 0) }
+
+function fitsFrom(pattern: string[], p: i64, path: string[], at: i64): bool {
+  if (p == pattern.length) return at == path.length
+  if (pattern[p] == "**") {
+    for (let i = at; i <= path.length; i++) if (fitsFrom(pattern, p + 1, path, i)) return true
+    return false
+  }
+  return at < path.length && fitsName(pattern[p], 0, path[at], 0) && fitsFrom(pattern, p + 1, path, at + 1)
+}
+
+function fitsName(pattern: string, p: i64, name: string, at: i64): bool {
+  if (p == pattern.length) return at == name.length
+  if (pattern[p] == "*") {
+    for (let i = at; i <= name.length; i++) if (fitsName(pattern, p + 1, name, i)) return true
+    return false
+  }
+  if (at == name.length) return false
+  if (pattern[p] == "[") {
+    const end = pattern.indexOf("]", p) ?? pattern.length - 1
+    const not = p + 1 < end && (pattern[p + 1] == "!" || pattern[p + 1] == "^")
+    let holds = false
+    for (let i = p + (not ? 2 : 1); i < end; i++) {
+      if (i + 2 < end && pattern[i + 1] == "-") {
+        if (name[at] >= pattern[i] && name[at] <= pattern[i + 2]) holds = true
+        i += 2
+      } else if (pattern[i] == name[at]) holds = true
+    }
+    return holds != not && fitsName(pattern, end + 1, name, at + 1)
+  }
+  return (pattern[p] == "?" || pattern[p] == name[at]) && fitsName(pattern, p + 1, name, at + 1)
+}

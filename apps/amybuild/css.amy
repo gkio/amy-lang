@@ -1,0 +1,226 @@
+//! CSS modules: gives classes, ids and keyframes a name that only this file has. Pure: text in, text and names out. Follows
+//! nested rules, `:global`, `:local` and `composes`.
+
+import { Edit } from "./script"
+
+/// A class or id, and what a script gets for it: the parts are names, or with `from` those of another file.
+export struct Local { name: string, parts: Part[] }
+export struct Part { name: string, from: string = "" }
+
+export struct Scoped { text: string = "", locals: Local[] = [] }
+
+/// What a `{` has opened.
+enum Block { Rule, Group, Frames, Values }
+
+struct Reader {
+  suffix: string
+  edits: Edit[] = []
+  locals: Local[] = []
+  /// Names of keyframes, and the words that may mean one.
+  frames: string[] = []
+  words: Edit[] = []
+  /// The classes of the rule around, which `composes` adds to.
+  current: string[] = []
+
+  mut local(name: string) {
+    if (!this.locals.some(one => one.name == name)) this.locals.push({ name: name.clone(), parts: [{ name: `${name}${this.suffix}` }] })
+  }
+}
+
+/// `suffix` goes behind each name.
+export function scopeStyle(text: string, suffix: string): Scoped {
+  let reader: Reader = { suffix: suffix.clone() }
+  const blocks: Block[] = []
+  let from = 0
+  let at = 0
+  while (at < text.length) {
+    const byte = text[at]
+    if (byte == "/" && at + 1 < text.length && text[at + 1] == "*") { at = skipped(text, at); continue }
+    if (byte == "\"" || byte == "'" || byte == "(") { at = skipped(text, at); continue }
+    if (byte == "\\") { at += 2; continue }
+    if (byte == "{") {
+      const start = begin(text, from)
+      const around = blocks.length == 0 ? Block.Group : blocks[blocks.length - 1]
+      let block = Block.Rule
+      if (start < at && text[start] == "@") {
+        const name = word(text, start + 1)
+        if (name.endsWith("keyframes")) {
+          block = Block.Frames
+          frames(text, begin(text, start + 1 + name.length), at, mut reader)
+        } else if (name == "font-face" || name == "page" || name == "property" || name == "counter-style") block = Block.Values
+        else block = around == Block.Rule ? Block.Rule : Block.Group
+      } else if (around == Block.Frames) block = Block.Values
+      else selector(text, start, at, mut reader)
+      blocks.push(block)
+      from = at + 1
+    } else if (byte == ";" || byte == "}") {
+      if (blocks.length > 0 && blocks[blocks.length - 1] != Block.Group) declaration(text, begin(text, from), at, byte == ";" ? at + 1 : at, mut reader)
+      if (byte == "}") blocks.pop()
+      from = at + 1
+    }
+    at++
+  }
+  for (const one of reader.words) {
+    if (reader.frames.includes(one.text)) reader.edits.push({ start: one.start, end: one.end, text: `${one.text}${suffix}` })
+  }
+  reader.edits.sort((a, b) => a.start != b.start ? a.start - b.start : a.end - b.end)
+  let out = ""
+  let done = 0
+  for (const edit of reader.edits) {
+    out.push(text.slice(done, edit.start))
+    out.push(edit.text)
+    done = edit.end
+  }
+  out.push(text.slice(done, text.length))
+  let { locals } = reader
+  return { text: out, locals }
+}
+
+function selector(text: string, start: i64, end: i64, mut reader: Reader) {
+  reader.current.clear()
+  let global = false
+  /// Where the parentheses of `:global(` and `:local(` end, and what was before.
+  const closes: i64[] = []
+  const befores: bool[] = []
+  let at = start
+  while (at < end) {
+    const byte = text[at]
+    if (byte == "/" && text[at + 1] == "*" || byte == "\"" || byte == "'") { at = skipped(text, at); continue }
+    if (byte == "[") { while (at < end && text[at] != "]") at = text[at] == "\"" || text[at] == "'" ? skipped(text, at) : at + 1; continue }
+    if (byte == "\\") { at += 2; continue }
+    if (byte == ":" && (text.slice(at, end).startsWith(":global") || text.slice(at, end).startsWith(":local"))) {
+      const isGlobal = text[at + 1] == "g"
+      const after = at + (isGlobal ? 7 : 6)
+      if (after < end && text[after] == "(") {
+        const close = skipped(text, after) - 1
+        reader.edits.push({ start: at, end: after + 1, text: "" })
+        reader.edits.push({ start: close, end: close + 1, text: "" })
+        closes.push(close)
+        befores.push(global)
+        global = isGlobal
+        at = after + 1
+        continue
+      }
+      if (after == end || !isName(text[after])) {
+        // Up to the next comma. The space behind it goes too, as it would mean something else.
+        let next = after
+        while (next < end && text[next] <= " ") next++
+        reader.edits.push({ start: at, end: next, text: "" })
+        global = isGlobal
+        at = next
+        continue
+      }
+    }
+    if (closes.length > 0 && closes[closes.length - 1] == at) {
+      closes.pop()
+      global = befores.pop() ?? false
+    }
+    if (byte == "," && closes.length == 0) global = false
+    if ((byte == "." || byte == "#") && at + 1 < end && isName(text[at + 1])) {
+      const stop = nameEnd(text, at + 1)
+      if (!global) {
+        const name = text.slice(at + 1, stop)
+        reader.local(name)
+        if (byte == ".") reader.current.push(name.clone())
+        reader.edits.push({ start: stop, end: stop, text: reader.suffix.clone() })
+      }
+      at = stop
+      continue
+    }
+    at++
+  }
+}
+
+function frames(text: string, start: i64, end: i64, mut reader: Reader) {
+  let stop = nameEnd(text, start)
+  if (text[start] == ":") {
+    // `:global(name)`
+    const open = text.indexOf("(", start) ?? end
+    const close = text.indexOf(")", start) ?? end
+    if (open < end && close < end) reader.edits.push({ start, end: close + 1, text: text.slice(open + 1, close).trim().clone() })
+    return
+  }
+  if (stop == start) return
+  const name = text.slice(start, stop)
+  reader.frames.push(name.clone())
+  reader.local(name)
+  reader.edits.push({ start: stop, end: stop, text: reader.suffix.clone() })
+}
+
+function declaration(text: string, start: i64, end: i64, after: i64, mut reader: Reader) {
+  const name = word(text, start)
+  const colon = begin(text, start + name.length)
+  if (colon >= end || text[colon] != ":") return
+  if (name == "composes") {
+    const words = text.slice(colon + 1, end).split(" ").filter(part => part.trim() != "")
+    let from = ""
+    let count = words.length
+    if (count > 2 && words[count - 2].trim() == "from") {
+      const last = words[count - 1].trim()
+      from = last == "global" ? "global" : last.length > 2 ? last.slice(1, last.length - 1).clone() : ""
+      count -= 2
+    }
+    for (let i = 0; i < count; i++) {
+      const one = words[i].trim()
+      // One of this file brings what it composes itself.
+      const parts: Part[] = []
+      const own = from == "" ? reader.locals.findIndex(known => known.name == one) : null
+      if (own != null) for (const known of reader.locals[own].parts) parts.push({ name: known.name.clone(), from: known.from.clone() })
+      else parts.push({ name: from == "" ? `${one}${reader.suffix}` : one.clone(), from: from == "global" ? "" : from.clone() })
+      for (mut local of reader.locals) {
+        if (!reader.current.includes(local.name) || local.name == one) continue
+        for (const part of parts) local.parts.push({ name: part.name.clone(), from: part.from.clone() })
+      }
+    }
+    reader.edits.push({ start, end: after, text: "" })
+    return
+  }
+  if (!name.endsWith("animation") && !name.endsWith("animation-name")) return
+  let at = colon + 1
+  while (at < end) {
+    if (text[at] == "(" || text[at] == "\"" || text[at] == "'") { at = skipped(text, at); continue }
+    if (!isName(text[at])) { at++; continue }
+    const stop = nameEnd(text, at)
+    reader.words.push({ start: at, end: stop, text: text.slice(at, stop).clone() })
+    at = stop
+  }
+}
+
+/// Behind a comment, a text in quotes or a pair of parentheses that starts at `at`.
+function skipped(text: string, at: i64): i64 {
+  if (text[at] == "/") return (text.indexOf("*/", at + 2) ?? text.length - 2) + 2
+  if (text[at] != "(") {
+    let i = at + 1
+    while (i < text.length && text[i] != text[at]) i += text[i] == "\\" ? 2 : 1
+    return i < text.length ? i + 1 : text.length
+  }
+  let i = at + 1
+  while (i < text.length && text[i] != ")") {
+    if (text[i] == "\"" || text[i] == "'" || text[i] == "(" || text[i] == "/" && i + 1 < text.length && text[i + 1] == "*") i = skipped(text, i)
+    else i += text[i] == "\\" ? 2 : 1
+  }
+  return i < text.length ? i + 1 : text.length
+}
+
+/// Behind spaces and comments.
+function begin(text: string, at: i64): i64 {
+  let i = at
+  while (i < text.length) {
+    if (text[i] <= " ") i++
+    else if (text[i] == "/" && i + 1 < text.length && text[i + 1] == "*") i = skipped(text, i)
+    else break
+  }
+  return i
+}
+
+function isName(byte: u8): bool {
+  return (byte | 32) >= "a" && (byte | 32) <= "z" || byte == "_" || byte == "-" || byte == "\\" || byte > 127
+}
+
+function nameEnd(text: string, at: i64): i64 {
+  let i = at
+  while (i < text.length && (isName(text[i]) || i > at && text[i] >= "0" && text[i] <= "9")) i += text[i] == "\\" ? 2 : 1
+  return i < text.length ? i : text.length
+}
+
+function word(text: string, at: i64): ref string { return text.slice(at, nameEnd(text, at)) }

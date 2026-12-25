@@ -7,6 +7,12 @@ export function isExternal(spec: string): bool {
   return colon != null && colon < (spec.indexOf("/") ?? spec.length)
 }
 
+/// A path without `?raw` and the like.
+export function plain(path: string): string {
+  for (const query of ["?raw", "?url", "?inline"]) if (path.endsWith(query)) return path.slice(0, path.length - query.length).clone()
+  return path.clone()
+}
+
 /// The path from the root, starting with `/`, that `spec` means in the file `from`. `null` if it leaves the root.
 export function joinPath(from: string, spec: string): string | null {
   const end = spec.indexOf("?") ?? spec.indexOf("#") ?? spec.length

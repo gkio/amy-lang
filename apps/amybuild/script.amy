@@ -8,11 +8,14 @@ import { Goal, Language } from "../jsparse/scan"
 import { AWAIT, AWAIT_USING, CONST, HAS_DECLARATION, HAS_NAME, Kind, Tree } from "../jsparse/tree"
 
 /// `Static` is an `import` or `export ... from`, `Dynamic` is `import("...")`, `Accept` is what `hot.accept` names, and
-/// `Require` is `require("...")`.
-export enum Use { Static, Dynamic, Accept, Require }
+/// `Require` is `require("...")`. `Whole` is a static one that may want everything.
+export enum Use { Static, Dynamic, Accept, Require, Whole }
 
 /// Another module, by the text between the quotes.
 export struct Request { start: i64, end: i64, spec: string, use: Use }
+
+/// `import.meta.glob(patterns, { eager, import, query })`.
+export struct Glob { start: i64, end: i64, patterns: string[], eager: bool = false, name: string = "", query: string = "" }
 
 /// A place in the text of a module.
 export struct Span {
@@ -39,6 +42,7 @@ export struct Script {
   /// The requests of `export * from`.
   stars: i64[] = []
   edits: Edit[] = []
+  globs: Glob[] = []
   /// `import.meta` is used, or an `import()` that only the browser can resolve.
   meta: bool = false
   /// `await` outside of functions.
@@ -108,6 +112,7 @@ export function readScript(text: string): Script {
         script.edits.push({ start: tree.start(node), end: tree.end(node), text: "__m" })
       case Kind.Call:
         readAccept(tree, node, mut script)
+        if (tree.source(tree.firstPart(node)) == "import.meta.glob") readGlob(tree, node, mut script)
         if (tree.source(tree.firstPart(node)) == "require" && tree.kind(node - 1) == Kind.String) requires.push(node - 1)
       case Kind.Member:
         if (tree.end(node) - tree.start(node) == MODE.length && tree.source(node) == MODE) script.edits.push({ start: tree.start(node), end: tree.end(node), text: DEVELOPMENT })
@@ -211,7 +216,7 @@ function constant(tree: Tree, node: i64): bool | null {
       const other = left == MODE ? parts[1] : parts[0]
       const sign = tree.text.slice(tree.end(parts[0]), tree.start(parts[1]))
       if (tree.kind(other) != Kind.String || !sign.includes("==") && !sign.includes("!=")) return null
-      const same = unescaped(tree.text.slice(tree.start(other) + 1, tree.end(other) - 1)) == "development"
+      const same = content(tree, other) == "development"
       return sign.includes("!=") ? !same : same
     default: return null
   }
@@ -362,6 +367,50 @@ function readAccept(tree: Tree, node: i64, mut script: Script) {
     for (const item of tree.parts(first)) if (tree.kind(item) == Kind.String) accept(tree, item, mut script)
   } else script.accepts = true
 }
+
+function readGlob(tree: Tree, node: i64, mut script: Script) {
+  const parts = tree.parts(node)
+  if (parts.length < 2) return
+  let glob: Glob = { start: tree.start(node), end: tree.end(node), patterns: [] }
+  const all = tree.kind(parts[1]) == Kind.Array ? tree.parts(parts[1]) : [parts[1]]
+  for (const one of all) if (tree.kind(one) == Kind.String) glob.patterns.push(content(tree, one))
+  if (parts.length > 2 && tree.kind(parts[2]) == Kind.Object) {
+    for (const part of tree.parts(parts[2])) {
+      if (tree.kind(part) != Kind.Property) continue
+      const key = tree.source(tree.firstPart(part))
+      const value = part - 1
+      const text = tree.kind(value) == Kind.String ? content(tree, value) : ""
+      if (key == "eager") glob.eager = tree.kind(value) == Kind.True
+      if (key == "import") glob.name = text
+      if (key == "query") glob.query = text.startsWith("?") ? text : `?${text}`
+      if (key == "as") { glob.query = `?${text}`; glob.name = "default" }
+    }
+  }
+  // `import.meta` was there first.
+  while (script.edits.length > 0 && script.edits[script.edits.length - 1].start >= glob.start) script.edits.pop()
+  script.globs.push(glob)
+}
+
+/// Puts an object with all that a glob has found in its place. `files` are as the script would import them.
+export function expand(mut script: Script, at: i64, files: string[]) {
+  const { start, end, eager } = script.globs[at]
+  const name = script.globs[at].name.clone()
+  const query = script.globs[at].query.clone()
+  const field = name == "" || name == "*" ? "" : `[${JSON.stringify(name)}]`
+  script.edits.push({ start, end, text: "({" })
+  for (const file of files) {
+    script.requests.push({ start, end: start, spec: `${file}${query}`, use: eager ? Use.Whole : Use.Dynamic })
+    const to = script.requests.length - 1
+    script.edits.push({ start: end, end, text: `${JSON.stringify(file)}:${eager ? "__e.ns(" : "()=>__e.load("}` })
+    script.edits.push({ start: end, end, text: "", request: to })
+    script.edits.push({ start: end, end, text: eager ? `)${field},` : field == "" ? ")," : `).then(m=>m${field}),` })
+  }
+  script.edits.push({ start: end, end, text: "})" })
+  script.edits.sort((a, b) => a.start - b.start)
+}
+
+/// What a text in quotes says.
+function content(tree: Tree, node: i64): string { return unescaped(tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)) }
 
 function accept(tree: Tree, node: i64, mut script: Script) {
   const to = request(tree, node, Use.Accept, mut script)

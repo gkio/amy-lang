@@ -47,6 +47,8 @@ function start(command, args, expected) {
   })
 }
 
+// So that whoever stops the test also stops the browser and the server.
+process.on('SIGTERM', () => process.exit(1))
 process.on('uncaughtException', (error) => {
   console.error(error, `\nThe server said:\n${server?.child.log().slice(-1500)}`)
   process.exit(1)
@@ -57,6 +59,8 @@ server = await serve(0)
 const port = Number(server.found[1])
 
 const browser = await start(chrome, ['--headless=new', '--remote-debugging-port=0', '--no-first-run', '--no-sandbox',
+  // Otherwise a page behind another gets hardly any time while the computer is busy.
+  '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows', '--disable-background-timer-throttling',
   `--user-data-dir=${path.join(temporary, 'profile')}`, 'about:blank'], /DevTools listening on (ws:\S+)/)
 const debugPort = new URL(browser.found[1]).port
 
@@ -75,7 +79,8 @@ async function openPage(site = `http://localhost:${port}`) {
     const id = ++next
     const answer = new Promise((resolve) => waiting.set(id, resolve))
     socket.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, returnByValue: true, awaitPromise: true } }))
-    const { result } = await answer
+    // A page that loads again while it still waits for something may never answer.
+    const { result } = await Promise.race([answer, sleep(8000).then(() => ({}))])
     if (result?.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description)
     return result?.result.value
   }
@@ -84,11 +89,13 @@ async function openPage(site = `http://localhost:${port}`) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 async function until(page, expression, expected) {
   let actual
-  for (const end = Date.now() + 5000; Date.now() < end; await sleep(10)) {
+  // Long, since other work on the computer can slow everything down. Only what never comes takes that long.
+  for (const end = Date.now() + 30000; Date.now() < end; await sleep(10)) {
     // A page that is just being loaded again has no answer.
     actual = await page(expression).catch(String)
     if (actual === expected) return
   }
+  console.error(`The page: ${await page(`location.href + ' ' + document.readyState + ' ' + document.body?.innerHTML.slice(0, 600)`).catch(String)}`)
   assert.equal(actual, expected, expression)
 }
 
@@ -221,7 +228,18 @@ assert.deepEqual(JSON.parse(await typed(`JSON.stringify(window.log)`)), [
   { 0: 'Small', 5: 'Large', 6: 'Huge', 7: 'Both', 9: 'More', Small: 0, Large: 5, Huge: 6, Name: 'name', Both: 7, More: 9 },
   'Huge', 2, ['one', 'two'], 'round', 3, { a: 1 }, 'function', 1,
   'default of old', '1,for browsers,undefined,common,8,true', 'MODULE_NOT_FOUND', ['code', 'default', 'early', 'said'], 'module inner', 'inner',
-  'development', 'open', 'hidden'])
+  'development', 'open', 'hidden', '{ "name": "typed" }\n', '/typed/shape.ts'])
+
+// Names of a CSS module are only its own, and a glob finds what is there, also later.
+const names = JSON.parse(await typed(`JSON.stringify(window.styles)`))
+const own = (name) => names[name].split(' ')[0]
+assert.deepEqual(Object.keys(names), ['box', 'in', 'out', 'late', 'turn'])
+assert.match(names.box, /^box(_\w{5}) base_\w{5} wide$/)
+assert.equal(await typed(`document.querySelector('style[data-amybuild="/typed/box.module.css"]').textContent`),
+  `.${own('box')}:hover > .${own('in')}:not(.${own('out')}), .${own('box')} {   animation: 1s ${own('turn')} }\n`
+  + `@media print { .${own('late')} { color: red } }\n@keyframes ${own('turn')} { 12.5% { left: 0.5em } }\n.wide .${own('in')} { content: ".text" }\n`)
+const pages = `window.pages().then((all) => JSON.stringify(all))`
+assert.equal(await typed(pages), '[{"./pages/note.txt":"a note\\n"},["./pages/deep/two.js","two"],["./pages/one.ts","one"]]')
 assert.equal(await typed(`document.querySelector('main').innerHTML`), '<h1 id="title">typed typed</h1><i id="a">a</i><i id="b">b</i>'
   + '<p id="text">two   words &amp; "more" in lines</p><b>many</b>')
 assert.equal(await typed(`getComputedStyle(document.querySelector('#title')).color`), 'rgb(1, 2, 3)')
@@ -250,6 +268,18 @@ await until(typed, `(${overlay}).includes('cannot resolve "late"')`, true)
 fs.mkdirSync(file('node_modules/late'))
 write('node_modules/late/index.js', 'export const late = "late"\n')
 await until(typed, `document.querySelector('#a').textContent + (${overlay})`, 'late')
+
+// A new file for a glob, and a new name in a CSS module, which whoever imports it has to hear of.
+await typed(`window.marker = 1`)
+write('typed/pages/three.ts', `export const page = 'three' as string\n`)
+await until(typed, `window.marker ?? 0`, 0)
+await until(typed, `${pages}.then((all) => all.includes('three'))`, true)
+await mark()
+change('typed/box.module.css', '.late', '.later')
+await until(typed, `Object.keys(window.styles).join()`, 'box,in,out,later,turn')
+// That loads all pages again, and one without its script could not wait for the next server.
+await until(page, `window.marker ?? 0`, 0)
+await mark()
 
 // The server goes and comes back with other files.
 server.child.kill()
