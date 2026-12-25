@@ -121,7 +121,7 @@ CASES = {
     "alias, led to an older one": (["KEG icu4c@78 78.3", "LINK opt/icu4c ../Cellar/icu4c@78/78.3"], ["install icu4c@79", "uninstall icu4c@79"]),
     "alias, led somewhere else": (["LINK opt/icu4c /usr/share"], ["install icu4c@79"]),
     "cask, its old name is a link": (["install --cask sloth", "LINK Caskroom/sloth-old sloth"], ["list", "list --cask", "list --versions", "doctor check_cask_corrupt_dirs"]),
-    "tap, whole names": (["tap charmbracelet/tap", "trust charmbracelet/tap", "KEG charmbracelet/tap/freeze 0.0.1"], ["leaves", "outdated", "outdated --verbose", "outdated --json=v2"]),
+    "tap, whole names": (["tap charmbracelet/tap", "trust charmbracelet/tap", "KEG lua 5.5.1", "KEG charmbracelet/tap/freeze 0.0.1 lua"], ["leaves", "uses --installed lua", "outdated", "outdated --verbose", "outdated --json=v2"]),
     "bundle, other package managers": (["SHOPS"], ['BREWFILE mas "Xcode", id: 497799835; mas "New", id: 123; mas "Never Bought", id: 1; vscode "golang.go"; vscode "new.one"; npm "prettier"; npm "old-tool"; npm "new-tool"; go "golang.org/x/tools/gopls"; go "example.com/old/cmd/thing"; go "example.com/new"; cargo "ripgrep"; cargo "old-crate"; cargo "from-git", source: "https://github.com/some/tool?rev=1a2b3c4d"; uv "black"; uv "ruff"; uv "mkdocs", with: ["rich>=13, <14", "mkdocs-material"]; krew "ctx"; krew "ns"; krew "new"',
         "bundle check --global", "bundle check --global --verbose", "bundle check --global --verbose --no-upgrade", "bundle --global", "bundle check --global --verbose", "bundle list --global --npm --go", "bundle dump --file=-", "bundle dump --file=- --no-vscode --no-mas"]),
     "bundle, programs": (["install jq"], ['BREWFILE brew "jq"; brew "lua"', "bundle env --global", "bundle exec --global -- printenv PATH", "bundle exec --global nothing-like-this", "bundle exec --global --check -- jq --version", "bundle exec --global --sandbox /private/tmp --deny-network -- true", "bundle sh --global", "bundle edit --global"]),
@@ -234,11 +234,11 @@ def make_old(name, version):
     json.dump(paper, open(path, "w"), indent=2)
 
 
-def make_keg(name, version):
+def make_keg(name, version, *needs):
     """An installed formula without files: for one that brew does not install any more, or cannot build here."""
     tap, name = name.rsplit("/", 1) if "/" in name else ("homebrew/core", name)
     os.makedirs(f"{PREFIX}/Cellar/{name}/{version}")
-    json.dump({"installed_on_request": True, "source": {"spec": "stable", "tap": tap, "versions": {"stable": version, "version_scheme": 0}}}, open(f"{PREFIX}/Cellar/{name}/{version}/INSTALL_RECEIPT.json", "w"))
+    json.dump({"homebrew_version": "7.0.22", "installed_on_request": True, "runtime_dependencies": [{"full_name": need, "version": "1.0", "declared_directly": True} for need in needs], "source": {"spec": "stable", "tap": tap, "versions": {"stable": version, "version_scheme": 0}}}, open(f"{PREFIX}/Cellar/{name}/{version}/INSTALL_RECEIPT.json", "w"))
     os.makedirs(f"{PREFIX}/opt", exist_ok=True)
     os.symlink(f"../Cellar/{name}/{version}", f"{PREFIX}/opt/{name}")
 
