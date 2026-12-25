@@ -13,6 +13,7 @@ import { targetAt, Kind, Entry, Mapped, renamePath, makeFolders, folderOf, unixT
 const FORMULAE = "formulae"
 const CASKS = "casks"
 const PAIRS = ["formula_aliases", "formula_renames", "cask_renames", "formula_tap_migrations", "cask_tap_migrations"]
+const PARTS = ["formulae", "casks", "formula_aliases", "formula_renames", "cask_renames", "formula_tap_migrations", "cask_tap_migrations"]
 
 /// What the small file says about a package. `deprecated` and `disabled` are the dates from which it is, or "".
 export struct Package { name: string, from: i64, to: i64, incompatible: bool, needsLinux: bool, deprecated: string, disabled: string }
@@ -23,7 +24,10 @@ export struct Adopted { name: string, isCask: bool, entry: Json }
 export struct Packages {
   /// Below a line `#<part>` for each part there is one line for each package: name, first byte, last byte, and flags with two
   /// dates if there is something to say. For aliases and other names there are only the two names. Tabs stand in between.
+  /// Formulae and casks are in the order of their files, see `isBefore`.
   names: string
+  /// Where the lines of each of `PARTS` start and end.
+  places: i64[]
   /// A line about the signature, and then the packages.
   payload: Mapped
   /// The first byte of the packages.
@@ -101,7 +105,7 @@ export struct Packages {
 
   /// The commit of homebrew/cask or homebrew/core that the packages are from. It stands behind all of them.
   tapHead(isCask: bool): string {
-    const end = this.names.indexOf("\n#", this.names.indexOf(`#${CASKS}\n`) ?? 0) ?? this.names.length
+    const end = this.places[3] - 1
     let line = end
     while (line > 0 && this.names[line - 1] != "\n") line -= 1
     const words = this.names.slice(line, end).split("\t")
@@ -113,10 +117,9 @@ export struct Packages {
   }
 
   each(part: string, visit: (name: string, rest: string) => void) {
-    const start = this.names.indexOf(`#${part}\n`)
-    if (start == null) return
-    let at = start + part.length + 2
-    while (at < this.names.length && this.names[at] != "#") {
+    const own = PARTS.indexOf(part) ?? 0
+    let at = this.places[2 * own]
+    while (at < this.places[2 * own + 1]) {
       const tab = this.names.indexOf("\t", at) ?? at
       const end = this.names.indexOf("\n", tab) ?? this.names.length
       visit(this.names.slice(at, tab), this.names.slice(tab + 1, end))
@@ -126,11 +129,23 @@ export struct Packages {
 
   /// Where the line about a package starts.
   lineOf(part: string, name: string): i64 | null {
-    const from = this.names.indexOf(`#${part}\n`)
-    if (from == null || name == "") return null
-    const at = this.names.indexOf(`\n${name}\t`, from)
-    // The same name can be in a later part.
-    return at == null || at > (this.names.indexOf("\n#", from + 1) ?? this.names.length) ? null : at + 1
+    const own = PARTS.indexOf(part) ?? 0
+    let low = this.places[2 * own]
+    let high = this.places[2 * own + 1]
+    if (low == high || name == "") return null
+    if (own > 1) {
+      const at = this.names.indexOf(`\n${name}\t`, low - 1)
+      return at == null || at >= high ? null : at + 1
+    }
+    while (low < high) {
+      let at = (low + high) / 2
+      while (at > low && this.names[at - 1] != "\n") at -= 1
+      const other = this.names.slice(at, this.names.indexOf("\t", at) ?? at)
+      if (other == name) return at
+      if (isBefore(other, name)) low = (this.names.indexOf("\n", at) ?? high) + 1
+      else high = at
+    }
+    return null
   }
 
   about(part: string, name: string): Package | null {
@@ -172,6 +187,13 @@ export function packagesAge(settings: Settings): i64 {
 }
 
 /// The packages in the cache, if Homebrew signed them.
+/// The order of `a.rb` and `b.rb`, which is the one that Homebrew has.
+function isBefore(a: string, b: string): bool {
+  const at = (name: string, i: i64): u8 => i < name.length ? name[i] : i < name.length + 3 ? ".rb"[i - name.length] : 0
+  for (let i = 0; i < a.length + 3 && i < b.length + 3; i++) if (at(a, i) != at(b, i)) return at(a, i) < at(b, i)
+  return a.length < b.length
+}
+
 export function loadPackages(settings: Settings): Packages throws {
   const path = packagesPath(settings)
   const source = targetAt(path)
@@ -180,16 +202,29 @@ export function loadPackages(settings: Settings): Packages throws {
   try {
     const names = readFile(small)
     const words = names.slice(0, names.indexOf("\n") ?? 0).split(" ")
-    if (words.length == 3 && words[0] == stampOf(source, targetAt(`${path}.payload`)) && words[2] == "end") {
-      return { names, payload: Mapped.open(`${path}.payload`), start: parseInt(words[1]) ?? 0 }
+    if (words.length == 2 * PARTS.length + 3 && words[0] == stampOf(source, targetAt(`${path}.payload`)) && words[words.length - 1] == "end") {
+      const head = names.indexOf("\n") ?? 0
+      return { names, places: words.slice(2, words.length - 1).map(word => head + (parseInt(word) ?? 0)), payload: Mapped.open(`${path}.payload`), start: parseInt(words[1]) ?? 0 }
     }
   } catch (e) { }
   return try renew(path, source, small)
 }
 
+/// Where the lines of each of `PARTS` start and end in such a list.
+export function placesIn(list: string): i64[] {
+  const places: i64[] = []
+  for (const part of PARTS) {
+    const at = list.startsWith(`#${part}\n`) ? -1 : list.indexOf(`\n#${part}\n`)
+    const from = at == null ? 0 : at + part.length + 3
+    places.push(from)
+    places.push(at == null ? 0 : (list.indexOf("\n#", from - 1) ?? list.length - 1) + 1)
+  }
+  return places
+}
+
 /// What tells two files apart from all others that were at their places before.
 function stampOf(source: Entry, payload: Entry): string {
-  return `1:${source.size}:${source.modified}:${source.inode}:${payload.size}:${payload.changed}:${payload.inode}`
+  return `3:${source.size}:${source.modified}:${source.inode}:${payload.size}:${payload.changed}:${payload.inode}`
 }
 
 /// Checks the signature, and writes the small file for the next time.
@@ -202,13 +237,18 @@ function renew(path: string, source: Entry, small: string): Packages throws {
   }
   if (payload == null) throw notSigned()
   const start = lineEnd(payload)
-  const names = `${stampOf(source, targetAt(`${path}.payload`))} ${start} end\n${try listed(payload, start)}`
+  const list = try listed(payload, start)
+  // In the first line they are seen from its end.
+  const places = placesIn(list).map(place => place + 1)
+  const first = `${stampOf(source, targetAt(`${path}.payload`))} ${start} ${places.join(" ")} end`
+  const names = `${first}\n${list}`
+  for (let i = 0; i < places.length; i++) places[i] += first.length
   // Without this file everything only takes longer.
   try {
     makeFolders(folderOf(small))
     replaceFile(small, names)
   } catch (e) { }
-  return { names, payload, start }
+  return { names, places, payload, start }
 }
 
 function lineEnd(payload: Mapped): i64 {
@@ -302,21 +342,26 @@ function list(text: string): string throws {
 /// The lines about one part, which starts at `from`. Returns where it ends.
 function listPart(text: string, from: i64, mut out: string): i64 throws {
   let at = from + 1
+  const lines: string[] = []
   while (text[at] == "\"") {
     const close = try plainEnd(text, at + 1)
     const end = try skip(text, close + 2)
-    out += `${text.slice(at + 1, close)}\t${close + 2}\t${end}`
+    let line = `${text.slice(at + 1, close)}\t${close + 2}\t${end}`
     const entry = text.slice(close + 2, end)
     const incompatible = entry.includes("\"incompatible\":true")
     // Within a text the quotes would have a backslash.
     if (incompatible || entry.includes("\"deprecate_args\":") || entry.includes("\"disable_args\":")) {
       const json = try parseJson(entry)
       const linux = incompatible && entry.includes("\":linux\"")
-      out += `\t${incompatible ? "i" : ""}${linux ? "l" : ""}\t${dateAt(json, "deprecate_args")}\t${dateAt(json, "disable_args")}`
+      line += `\t${incompatible ? "i" : ""}${linux ? "l" : ""}\t${dateAt(json, "deprecate_args")}\t${dateAt(json, "disable_args")}`
     }
-    out += "\n"
+    lines.push(line)
     at = text[end] == "," ? end + 1 : end
   }
+  // They come in this order. If that ever changes, they are still found.
+  const nameIn = (line: string): string => line.slice(0, line.indexOf("\t") ?? 0)
+  lines.sort((a, b) => isBefore(nameIn(a), nameIn(b)) ? -1 : isBefore(nameIn(b), nameIn(a)) ? 1 : 0)
+  for (const line of lines) out += `${line}\n`
   return at + 1
 }
 

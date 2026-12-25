@@ -1,7 +1,7 @@
 import { test } from "test"
 import { writeFile } from "fs"
 import { readSettings } from "./settings"
-import { Packages } from "./packages"
+import { Packages, placesIn } from "./packages"
 import { doctor } from "./health"
 import { Mapped, makeFolders, removeAll, setEnvironment } from "./unix"
 
@@ -21,7 +21,8 @@ test("does not advise to untap what an installed cask comes from", t => {
   setEnvironment("AMYBREW_PREFIX", prefix)
   const settings = readSettings()
   // Homebrew has a cask `firefox`. Nothing here reads more of it than that.
-  const packages: Packages = { names: "#casks\nfirefox\t0\t0\n", payload: try Mapped.open(`${about}/INSTALL_RECEIPT.json`), start: 0 }
+  const names = "#casks\nfirefox\t0\t0\n"
+  const packages: Packages = { names, places: placesIn(names), payload: try Mapped.open(`${about}/INSTALL_RECEIPT.json`), start: 0 }
   const said = (try doctor(settings, packages, ["check_for_duplicate_casks"], {})).errors
   try removeAll(prefix)
   t.ok(said.includes("acme/tools/firefox"))
