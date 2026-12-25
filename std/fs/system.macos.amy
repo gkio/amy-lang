@@ -15,16 +15,21 @@ extern function close(file: i32): i32;
 extern function getrlimit(kind: i32, limit: Ptr<i64>): i32;
 extern function setrlimit(kind: i32, limit: Ptr<i64>): i32;
 
-export function newQueue(): i32 {
-  // Every watched file is an open one, and only 256 are allowed to start with. 8 is RLIMIT_NOFILE.
+/// Lets the program open as many files as the system allows without asking anybody. Programs may open 256 to start with, and
+/// every connection and every watched file is one. 8 is RLIMIT_NOFILE. More than 10,240 can be refused.
+export function openMoreFiles() {
   let limit: i64[2];
   unsafe {
     if (getrlimit(8, __address(limit[0])) == 0 && limit[0] < 10240) {
       limit[0] = limit[1] < 10240 ? limit[1] : 10240;
       setrlimit(8, __address(limit[0]));
     }
-    return kqueue();
   }
+}
+
+export function newQueue(): i32 {
+  openMoreFiles();
+  unsafe { return kqueue(); }
 }
 
 /// Watches the file or folder that has this name now. Returns what to close when that is over, or -1.

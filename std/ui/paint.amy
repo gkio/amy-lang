@@ -342,6 +342,8 @@ export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f
   const high = apart < 0.0 ? paragraph.lineHeight : apart;
   // In quarters of a point. More than 200 points cannot be told from nothing.
   const soft = (min(blur * scale, 200.0) * 4.0 + 0.5) as i64;
+  // Letters can reach out of their place, but not further than this.
+  const around = paragraph.lineHeight + blur * 3.0;
   for (let number = 0; number < paragraph.lines.length && number < until; number++) {
     const top = y + number as f64 * high;
     if (top - paragraph.lineHeight >= clip.bottom) break;
@@ -352,6 +354,7 @@ export function letters(mut painter: Painter, paragraph: Paragraph, x: f64, y: f
     for (let i = row.first; i < row.last; i++) {
       const glyph = paragraph.glyphs[i];
       if (stop > 0.0 && glyph.x + glyph.width > stop && isCut(paragraph, number, until, width)) break;
+      if (from + glyph.x - around >= clip.right || from + glyph.x + glyph.width + around <= clip.left) continue;
       const at = (from + glyph.x) * scale;
       // Letters can begin at every quarter of a point across, which keeps their distances even.
       let whole = floor(at);
@@ -534,11 +537,15 @@ export function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: 
   const from = x - ui.editors[at].shift;
   const end = ui.editors[at].end();
   if (!hint && focused && composing == 0 && end > start) {
-    for (let number = paragraph.lineOf(start); number <= paragraph.lineOf(end); number++) {
+    const last = paragraph.lineOf(end);
+    for (let number = paragraph.lineOf(start); number <= last; number++) {
+      const top = y + number as f64 * high;
+      if (top >= clip.bottom) break;
+      if (top + high <= clip.top) continue;
       const row = paragraph.lines[number];
       const left = start <= row.from ? 0.0 : paragraph.xOf(start);
       const right = end >= row.to ? row.width : paragraph.xOf(end);
-      box(painter, from + left, y + number as f64 * high, max(right - left, 3.0), high, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
+      box(painter, from + left, top, max(right - left, 3.0), high, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
     }
   }
   letters(painter, paragraph, from, y, width, 0.0, node.color, clip, high);
