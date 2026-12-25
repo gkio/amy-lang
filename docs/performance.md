@@ -176,6 +176,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 12 boxes in each other: 95,052 → 115 boxes laid out for one resize. Flat windows do a third less.
 - [ARCHITECTURE.md](../ARCHITECTURE.md#decisions) has the details.
 
+### Answers of the layout stay with their box ([#180](https://github.com/gkio/amy-lang/pull/180))
+
+- **Why:** answers are kept from pass to pass, for the number that a node has in the window. One new node in front, such as a menu or a message, gave all behind it other numbers, so all of them were laid out again.
+- **Decision:** if there are more or fewer nodes than before, compare them from the end as well, and move what is known to the new numbers. A box that is still the same at the same number keeps all that is in it: a new
+  card at the end of a list ends with the same texts as the card before it, and would otherwise take the places of those.
+- **Not taken:** looking up each node by its key in a map. That also finds several places that changed, but costs a map for each such pass. With two places, what is between them is still laid out again.
+- **Numbers:** a menu that opens or closes in front of 1,605 nodes 17.7 → 4.2 million instructions and 6,409 → 10 boxes laid out, with 6,405 nodes 70.4 → 16.5 million.
+
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 
 - **Why:** `curl` asks before a body over 1 MiB (`Expect: 100-continue`), older versions from 1 KiB, and waits up to a second for the answer. Amy gave none.

@@ -1053,7 +1053,6 @@ function prepare(mut flow: Flow, count: i64) {
 }
 
 /// Forgets the answers of every node that is not as it was in the last pass, or that has something in it that is not.
-/// ponytail: nodes are compared by their number, so what comes after a new one is asked again.
 function findKeys(mut flow: Flow, count: i64, fresh: Work) {
   flow.keys.clear();
   unsafe {
@@ -1069,6 +1068,7 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
     }
     // Whatever is in a node comes after it.
     for (let i = count - 1; i > 0; i--) { const parent = nodeOf(flow, i).parent; flow.keys[parent] = join(flow.keys[parent], flow.keys[i]); }
+    if (count != flow.last) follow(flow, count);
     for (let i = 0; i < count; i++) {
       const another = i > 0 && flow.work[nodeOf(flow, i).parent].fresh;
       mut work = flow.work[i];
@@ -1096,6 +1096,22 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
       if (i > 0 && flow.work[parent].fresh) flow.work[parent].needs |= needsAbove(flow, i, parent);
     }
   }
+}
+
+/// Moves what is known about the nodes behind a new one, or behind one that is gone, to the numbers that they have now.
+/// ponytail: finds one place where nodes came or went. With two of them, what is in between is asked again.
+function follow(mut flow: Flow, count: i64) {
+  const last = flow.last;
+  flow.last = count;
+  const [most, by] = [count < last ? count : last, count - last];
+  let same = 0;
+  while (same < most && flow.work[last - 1 - same].key == flow.keys[count - 1 - same]) same += 1;
+  // A node that is the same at the same number stays, and then all that is in it has to, since nobody will place that again.
+  if (same > 0) for (let i = nodeOf(flow, most - same).parent; i > 0; i = nodeOf(flow, i).parent) if (flow.work[i].key == flow.keys[i]) same = most - nodeOf(flow, i).end;
+  if (by > 0) for (let i = count - 1; i >= count - same; i--) flow.work.swap(i, i - by);
+  else for (let i = count - same; i < count; i++) flow.work.swap(i, i - by);
+  // Nobody says any more that the texts of these are in use, so their numbers can soon stand for others.
+  for (let i = count; i < last; i++) flow.work[i].key = 0;
 }
 
 /// Which of `BY_HEIGHT` and the others are true for a node by its own style.

@@ -137,6 +137,37 @@ test("a window that changed looks like a new one", t => {
   t.ok(true)
 })
 
+/// Each bit of `on` is something that comes, goes or moves: a card at the end, a menu in front, one card in the middle, two
+/// others, and a text behind all of them.
+function cards(step: i64, on: i64) {
+  css(".card { display: flex }")
+  text(`Step ${step}`)
+  if ((on & 2) != 0) block("card") { text("Copy"); text("Paste") }
+  for (let i = 0; i < 30 + (on & 1); i++) {
+    if ((on & 4) != 0 && i == 15) continue
+    const card = (on & 8) != 0 && (i == 7 || i == 8) ? 15 - i : i
+    block("card") { text(`Card ${card}`); text("is about something"); button("Open") }
+  }
+  if ((on & 16) != 0) text("the end")
+}
+
+test("what comes or goes leaves everything else as it was", t => {
+  let old = new Screen(300, 300)
+  let most = 0
+  for (let step = 0; step < 32; step++) {
+    // One bit after the other.
+    const on = step ^ step >> 1
+    const before = old.boxes()
+    old.show(() => cards(step, on))
+    if (step > 0 && old.boxes() - before > most) most = old.boxes() - before
+    let fresh = new Screen(300, 300)
+    fresh.show(() => cards(step, on))
+    if (`${old}` != `${fresh}`) { t.is(`${step}\n${old}`, `${step}\n${fresh}`); return }
+  }
+  // It was over 400, which is all of them.
+  t.ok(most < 40)
+})
+
 function turned(mut state: State) {
   css("button { position: absolute; left: 100px; top: 100px; width: 100px; height: 20px; transform: rotate(90deg) }")
   if (button("b")) state.count += 1
