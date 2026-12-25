@@ -325,8 +325,8 @@ not to a thread, since a panic on any thread has to give the terminal back, also
 
 **Only programs with more threads have locks.** `__threaded()` is known when a program is compiled, and what is under it
 is left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That
-one is held for a few instructions at a time, and never while something can wait or panic. Boxes come from `malloc` in such
-programs, since the pages for them have no lock.
+one is held for a few instructions at a time, and never while something can wait or panic. Boxes need no lock, since
+each thread has pages of its own.
 
 **Tasks belong to a block.** A task that could outlive its caller could not borrow anything, which is why Go needs a garbage
 collector there and `tokio::spawn` asks for `'static`. Here the block that made a group cannot end before the group does.
