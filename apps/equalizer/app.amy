@@ -154,7 +154,7 @@ export struct App {
       image(this._icons[this._icon(sound, index)].picture, "", "sign app")
       text(name, "name")
       let volume = sound.settings.fader(id)
-      canvas((pen: Pen) => { if (rail(pen, made, name, mut volume, 0, 1, 0.01, 1, 0)) { sound.settings.setFader(id, name, volume); this._changed(mut sound) } }, "rail")
+      canvas((pen: Pen) => { if (rail(pen, made, `Volume of ${name}`, mut volume, 0, 1, 0.01, 1, 0)) { sound.settings.setFader(id, name, volume); this._changed(mut sound) } }, "rail")
       text(percent(volume), "share")
       // One without anything of its own is not known alone, but whether it plays is.
       const level = max(sound.level(id), sound.report.programs[index].playing ? 0.2 : 0.0)

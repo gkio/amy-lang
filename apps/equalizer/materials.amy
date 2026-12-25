@@ -175,7 +175,7 @@ function ring(): Image {
   })
 }
 
-/// The lever as it points down, turned around the place 4 points below its upper end, which is in the middle of the picture.
+/// The lever as it points down, as it is before it turns around (8, 5), 4 points below its upper end.
 function lever(): Image {
   return painted(LEVER_WIDE, LEVER_HIGH, (x, y) => {
     const metal = along((x - 4.0) / 8.0, [0.0, 0.4, 1.0], [0x8a6529, 0xf8e6b4, 0xa97f3a])

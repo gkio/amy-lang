@@ -17,14 +17,18 @@ group.thread(() => play(links, at))
 group.thread(() => follow(links))
 
 let sound = openSound(links, engine)
-const made = new Materials()
+// They take 25 ms and more, so the menu bar comes first.
+const made: Materials[] = []
+let started = false
 let app = new App()
 let before = now()
 try tray("Amy Equalizer", open => {
   const time = now()
   const moves = sound.look(links, (time - before) as f64 / 1000000000.0)
   before = time
-  if (open) { app.show(mut sound, made); if (moves) animate() }
+  if (made.length == 0 && (open || started)) made.push(new Materials())
+  started = true
+  if (open) { app.show(mut sound, made[0]); if (moves) animate() }
   else sound.watch("-")
   sound.send(links)
   // Three bands, and flat while it is off.
