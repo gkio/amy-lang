@@ -1,0 +1,50 @@
+import { exists, readFile, writeFile } from "fs"
+import { test } from "test"
+import { makeFolder, processNumber, Program, publish, reason, removeFolder, run } from "./host"
+
+function folder(name: string): string throws {
+  const path = `/tmp/amyshrink-host-${name}-${processNumber()}`
+  removeFolder(path)
+  try makeFolder(path)
+  return path
+}
+
+test("words reach a program as they are", t => {
+  t.is(try run(["printf", "%s|", "a b", "$(id)", "'\"; rm"]), "a b|$(id)|'\"; rm|")
+})
+
+test("a program that fails says why", t => {
+  try { run(["ls", "/no/such/folder"]); t.ok(false) } catch (e) { t.is(e.code, "FAILED"); t.ok(e.message.includes("/no/such/folder")) }
+  try { run(["no-such-program-here"]); t.ok(false) } catch (e) { t.is(e.code, "NO_PROGRAM") }
+  t.is(reason("\n[mov @ 0x7f12] moov atom not found\nmore"), "moov atom not found")
+})
+
+test("reads line by line, and longer output than a pipe holds", t => {
+  let program = try Program.start(["seq", "1", "100000"])
+  let sum = 0
+  while (true) {
+    const end = try program.line()
+    if (end < 0) break
+    sum += parseInt(program.output.slice(program.at, end)) ?? 0
+    program.at = end + 1
+  }
+  t.is(sum, 5000050000)
+  t.is(try program.finish(), 0)
+})
+
+test("a time limit ends a program", t => {
+  try { run(["sleep", "30"], 1); t.ok(false) } catch (e) { t.is(e.code, "BUDGET") }
+})
+
+test("publishing never replaces a file", t => {
+  const at = try folder("publish")
+  try writeFile(`${at}/new`, "new")
+  try writeFile(`${at}/old`, "old")
+  try { publish(`${at}/new`, `${at}/old`); t.ok(false) } catch (e) { t.is(e.code, "EEXIST") }
+  t.is(try readFile(`${at}/old`), "old")
+  try publish(`${at}/new`, `${at}/fresh`)
+  t.is(try readFile(`${at}/fresh`), "new")
+  t.ok(!exists(`${at}/new`))
+  removeFolder(at)
+  t.ok(!exists(at))
+})

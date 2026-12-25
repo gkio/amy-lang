@@ -1,0 +1,221 @@
+//! What a file contains, as `ffprobe` tells it: every property it knows, so that two files can be compared in all of them.
+import { fileInfo } from "fs"
+import { run } from "./host"
+
+export struct Stream {
+  /// Its number in the file.
+  index: i64
+  fields: Map<string, string>
+
+  /// A property, or "" if it has none.
+  get(name: string): string { return this.fields.get(name) ?? "" }
+  kind(): string { return this.get("codec_type") }
+  number(name: string): i64 { return parseInt(this.get(name)) ?? 0 }
+  /// Seconds for each tick of its times, as a fraction.
+  base(): [i64, i64] { return fraction(this.get("time_base")) }
+}
+
+export struct Media {
+  path: string
+  size: i64
+  modified: i64
+  format: Map<string, string>
+  streams: Stream[]
+  /// Begin, end and title of each.
+  chapters: string[]
+
+  get(name: string): string { return this.format.get(name) ?? "" }
+  /// When it begins, in millionths of a second.
+  start(): i64 { return micros(this.get("start_time")) }
+  seconds(): f64 { return parseFloat(this.get("duration")) ?? 0.0 }
+  /// The first real video track, or -1: pictures of a cover do not count.
+  video(): i64 { return this.streams.findIndex(stream => stream.kind() == "video" && stream.get("disposition.attached_pic") != "1") ?? -1 }
+}
+
+export function probe(path: string, until: i64 = 0): Media throws {
+  const info = fileInfo(path)
+  if (info == null) throw new Error(`there is no file ${path}`, "ENOENT")
+  const text = try run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-show_chapters", "-show_data_hash", "murmur3", "-of", "flat", `file:${path}`], until)
+  let media = parse(text)
+  media.path = path.clone()
+  media.size = info.size
+  media.modified = info.modified
+  return media
+}
+
+/// Reads lines such as `streams.stream.0.tags.language="eng"`.
+export function parse(text: string): Media {
+  let media: Media = { path: "", size: 0, modified: 0, format: new Map(), streams: [], chapters: [] }
+  let chapter = -1
+  for (const line of text.split("\n")) {
+    const equal = line.indexOf("=")
+    if (equal == null) continue
+    const key = line.slice(0, equal)
+    let value = line.slice(equal + 1, line.length)
+    if (value.length >= 2 && value[0] == "\"") value = value.slice(1, value.length - 1)
+    if (key.startsWith("format.")) media.format.set(key.slice(7, key.length), value)
+    else if (key.startsWith("streams.stream.")) {
+      const dot = key.indexOf(".", 15) ?? key.length
+      const at = parseInt(key.slice(15, dot)) ?? 0
+      while (media.streams.length <= at) media.streams.push({ index: media.streams.length, fields: new Map() })
+      if (dot < key.length) media.streams[at].fields.set(key.slice(dot + 1, key.length), value)
+    } else if (key.startsWith("chapters.chapter.")) {
+      const dot = key.indexOf(".", 17) ?? key.length
+      const at = parseInt(key.slice(17, dot)) ?? 0
+      const name = key.slice(dot, key.length)
+      if (at != chapter) { media.chapters.push(""); chapter = at }
+      if (name == ".start_time" || name == ".end_time" || name == ".tags.title") media.chapters[media.chapters.length - 1] += ` ${value}`
+    }
+  }
+  return media
+}
+
+/// `"1/600"` as `[1, 600]`, and `[0, 1]` if it is none.
+export function fraction(text: string): [i64, i64] {
+  const slash = text.indexOf("/")
+  if (slash == null) return [0, 1]
+  const under = parseInt(text.slice(slash + 1, text.length)) ?? 0
+  return under <= 0 ? [0, 1] : [parseInt(text.slice(0, slash)) ?? 0, under]
+}
+
+/// `"1.445333"` as 1445333.
+export function micros(text: string): i64 {
+  const seconds = parseFloat(text) ?? 0.0
+  return (seconds * 1000000.0 + (seconds < 0.0 ? -0.5 : 0.5)) as i64
+}
+
+/// What becomes of a track.
+export enum Fate {
+  /// In the result, unchanged or packed in another way.
+  Kept,
+  /// Written anew by FFmpeg from something else it has kept: chapters and the time code.
+  Remade,
+  /// MP4 cannot hold it.
+  Extra,
+}
+
+export function fateOf(media: Media, stream: Stream): Fate {
+  const kind = stream.kind()
+  if (kind == "video" || kind == "audio" || kind == "subtitle") return Fate.Kept
+  if (kind == "data" && stream.get("codec_tag_string") == "text" && media.chapters.length > 0) return Fate.Remade
+  if (stream.get("codec_tag_string") == "tmcd" && stream.get("tags.timecode") != "") return Fate.Remade
+  return Fate.Extra
+}
+
+/// The tracks that are in the result, in their order.
+export function kept(media: Media): i64[] {
+  const all: i64[] = []
+  for (const stream of media.streams) if (fateOf(media, stream) == Fate.Kept) all.push(stream.index)
+  return all
+}
+
+/// Why nothing can be done with a file, or `null`.
+export function refusal(media: Media, drop: bool): string | null {
+  const at = media.video()
+  const name = media.get("format_name")
+  if (at < 0) return "there is no video in it"
+  if (name.endsWith("_pipe") || name == "image2" || name == "tty") return "it is a picture or a text, not a video"
+  if (media.seconds() <= 0.0) return "it does not say how long it is, as a picture does"
+  for (const stream of media.streams) {
+    const codec = stream.get("codec_name")
+    const fate = fateOf(media, stream)
+    if (fate == Fate.Kept && (codec == "" || codec == "unknown" || codec == "none")) {
+      return `FFmpeg does not know the ${stream.kind()} track ${stream.index} (${stream.get("codec_tag_string")})`
+    }
+    if (fate == Fate.Extra && !drop) {
+      return `track ${stream.index} is ${extraName(stream)}, which MP4 cannot hold; --drop-extras leaves it out`
+    }
+  }
+  return null
+}
+
+export function extraName(stream: Stream): string {
+  const tag = stream.get("codec_tag_string")
+  const name = stream.get("tags.handler_name")
+  return `${stream.kind() == "" ? "unknown" : stream.kind()} data${tag == "" || tag.startsWith("[0]") ? "" : ` (${tag})`}${name == "" ? "" : ` "${name}"`}`
+}
+
+// ---- Comparing ----
+
+/// Properties that say how a file is built, not what is seen or heard, or that are checked otherwise: the times by comparing those
+/// of every frame, the parameters of the codec by comparing what it decodes to.
+const built = [
+  "index", "id", "codec_name", "codec_long_name", "codec_tag", "codec_tag_string", "mime_codec_string", "profile", "level", "refs", "has_b_frames",
+  "is_avc", "nal_length_size", "extradata_size", "extradata_hash", "time_base", "start_pts", "start_time", "duration", "duration_ts", "bit_rate", "max_bit_rate",
+  "nb_frames", "nb_read_frames", "nb_read_packets", "r_frame_rate", "avg_frame_rate", "initial_padding", "bits_per_sample", "coded_width",
+  "coded_height", "ts_id", "ts_packetsize", "view_ids_available", "view_pos_available", "closed_captions", "film_grain", "disposition.default",
+  "disposition.multilayer", "quarter_sample", "divx_packed",
+]
+const builtTags = [
+  "encoder", "handler_name", "vendor_id", "duration", "major_brand", "minor_version", "compatible_brands", "bps", "number_of_frames",
+  "number_of_bytes", "_statistics_writing_app", "_statistics_writing_date_utc", "_statistics_tags", "variant_bitrate", "software",
+]
+
+function lower(text: string): string {
+  let out = ""
+  const small = "abcdefghijklmnopqrstuvwxyz"
+  for (let i = 0; i < text.length; i++) {
+    const at = text[i] as i64 - 65
+    out += at >= 0 && at < 26 ? small.slice(at, at + 1) : text.slice(i, i + 1)
+  }
+  return out
+}
+
+/// Whether a value says nothing, so that it cannot be lost.
+function empty(name: string, value: string): bool {
+  return value == "" || value == "unknown" || value == "N/A" || value == "0:1" || value == "0" || value == "und" || value == "unspecified" ||
+    (name == "sample_aspect_ratio" && value == "1:1") || (name == "field_order" && value == "progressive") || (name == "color_range" && value == "tv")
+}
+
+/// The same value in another spelling: a full range is part of the name of old pixel formats, and samples can be stored by channel.
+function same(name: string, a: string, b: string): bool {
+  if (a == b) return true
+  if (name == "pix_fmt") return a.replaceAll("yuvj", "yuv") == b.replaceAll("yuvj", "yuv")
+  if (name == "sample_fmt") return a == `${b}p` || b == `${a}p`
+  return false
+}
+
+function lostTags(from: Map<string, string>, to: Map<string, string>, prefix: string, where: string, lost: string[]) {
+  for (const [name, value] of from) {
+    if (!name.startsWith(prefix) || value == "" || value == "und") continue
+    const short = lower(name.slice(prefix.length, name.length))
+    if (short.startsWith("bps-") || builtTags.some(tag => short == tag || short.startsWith(`${tag}-`))) continue
+    let found = false
+    for (const [other, there] of to) if (there == value && lower(other) == `${prefix}${short}`) found = true
+    if (!found) lost.push(`${where}${short}=${value}`)
+  }
+}
+
+/// What differs between a file and what was made of it. `extras` are tags that MP4 has no place for.
+export struct Differences { wrong: string[], extras: string[] }
+
+export function compare(source: Media, result: Media): Differences {
+  const wrong: string[] = []
+  const extras: string[] = []
+  const from = kept(source)
+  const to = kept(result)
+  if (from.length != to.length) wrong.push(`${from.length} tracks became ${to.length}`)
+  for (let i = 0; i < from.length && i < to.length; i++) {
+    const a = source.streams[from[i]]
+    const b = result.streams[to[i]]
+    if (a.kind() != b.kind()) { wrong.push(`track ${a.index}: ${a.kind()} became ${b.kind()}`); continue }
+    for (const [name, value] of a.fields) {
+      if (name.startsWith("tags.") || empty(name, value) || built.includes(name)) continue
+      // Audio in some containers says how many bits it had before it was compressed.
+      if (name == "bits_per_raw_sample" && b.get(name) == "N/A") continue
+      // Where the colours of a pixel sit only matters if several pixels share them.
+      if (name == "chroma_location" && a.get("pix_fmt").includes("444")) continue
+      const there = b.get(name)
+      if (!same(name, value, there)) wrong.push(`track ${a.index}: ${name} ${value} became ${there == "" ? "nothing" : there}`)
+    }
+    lostTags(a.fields, b.fields, "tags.", `track ${a.index} `, extras)
+  }
+  if (source.chapters.join("\n") != result.chapters.join("\n")) wrong.push("the chapters differ")
+  for (const stream of source.streams) {
+    if (stream.get("codec_tag_string") != "tmcd" || fateOf(source, stream) != Fate.Remade) continue
+    const code = stream.get("tags.timecode")
+    if (!result.streams.some(other => other.get("codec_tag_string") == "tmcd" && other.get("tags.timecode") == code)) wrong.push(`the time code ${code} is gone`)
+  }
+  lostTags(source.format, result.format, "tags.", "", extras)
+  return { wrong, extras }
+}
