@@ -513,6 +513,12 @@ test(\"a text behind another\", t => {
   t.within({ allocations: 0, copies: 0 }, () => {
     text += `number ${text.length} of ${\"a list\"}`
     text = text + \", and \" + 2 + \" others\"
+    text = `${text} of ${text.length}, `
+  })
+  let texts = [text]
+  t.within({ allocations: 0, copies: 0 }, () => {
+    texts[0] = texts[0] + \"and one\"
+    texts[texts.length - 1] = `${texts[texts.length - 1]}${1.5} of ${texts.length}`
   })
 })
 

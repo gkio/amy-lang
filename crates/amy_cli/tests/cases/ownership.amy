@@ -161,6 +161,16 @@ show(both(false) ? 1 : 0);
 //= -71
 //= -72
 
+// A name can be a statement. Nobody takes its value then, whoever it belongs to.
+{
+  const list = ["a text with memory of its own"];
+  const text = list[0];
+  text;
+  list[0];
+  print(text);
+}
+//= a text with memory of its own
+
 struct Pair<T> { a: T, b: T, mut swapIn(own a: T) { this.a = a; } }
 {
   let pair: Pair<Noisy> = { a: noisy(90), b: noisy(91) };

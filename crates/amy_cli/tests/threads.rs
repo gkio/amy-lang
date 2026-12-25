@@ -193,6 +193,33 @@ fn prints_whole_lines() {
     }
 }
 
+/// A map asks for the random numbers of the hashes whenever it grows. It does not wait for a thread that prints, not even if
+/// nobody reads what that one says.
+#[test]
+fn maps_do_not_wait_for_the_output() {
+    let program = build("waiting_output", &[]);
+    let file = std::env::temp_dir().join(format!("amy-maps-{}", std::process::id()));
+    let child = Command::new(program).arg(&file).stdout(Stdio::piped()).spawn().unwrap();
+    let start = Instant::now();
+    while !file.exists() && start.elapsed() < TIME_LIMIT {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let made = std::fs::remove_file(&file).is_ok();
+    let output = child.wait_with_output().unwrap();
+    assert!(made && output.status.success() && output.stdout.ends_with(b"\ndone\n"), "made: {made}, {}", output.status);
+}
+
+/// Of several threads that make the first map, one finds the random numbers, and all others see both of them.
+#[test]
+fn first_maps_of_several_threads() {
+    let program = build("first_maps", &["--sanitize=thread"]);
+    for schedule in 1..=20 {
+        let output = run(&program, &[], 8, schedule).unwrap();
+        assert_eq!(output.stdout, b"800\n", "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
 /// A failure in a task names the line where it was, and an error also the one where it left the group.
 #[test]
 fn failures_say_where_they_were() {

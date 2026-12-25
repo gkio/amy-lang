@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Times brew and AmyBrew with the same work, in turns, in a prefix that is only for tests.
 
-bench.py LAB OUT.json [--amybrew PATH] [--rounds N] [--only search,install]
+bench.py LAB OUT.json [--amybrew PATH] [--rounds N] [--only search,queries,update,install,many,cask,source]
 
 LAB has `prefix` and `cache`, and `prefix-update` and `cache-update` for `update`, which changes the version of Homebrew.
 Never give it a prefix that somebody uses: it installs and uninstalls.
@@ -61,8 +61,19 @@ for turn in range(options.rounds + 1):
         found = []
         if "search" in only:
             found.append(run(tool, ["search", "wget"]))
+        if "queries" in only:
+            for words in ("list", "outdated", "info jq", "deps wget", "uses jq", "search --desc json", "upgrade --dry-run"):
+                found.append(run(tool, words.split()))
         if "update" in only:
             found.append(run(tool, ["update"], "-update"))
+        if "many" in only:
+            # With four that it needs.
+            found.append(run(tool, ["install", "cava"]))
+            found.append(run(tool, ["uninstall", "cava"]))
+        if "source" in only:
+            # Homebrew builds nothing in a prefix below /private/tmp.
+            found.append(run(tool, ["install", "--build-from-source", "tree"]))
+            run(tool, ["uninstall", "tree"])
         if "install" in only:
             found.append(run(tool, ["install", "jq"]))
             found.append(run(tool, ["uninstall", "jq"]))

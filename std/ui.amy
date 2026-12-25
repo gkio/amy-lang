@@ -22,13 +22,13 @@ import { Ui, add, amy_ui, arrange, asks, begins, close, current, edit, focusOn, 
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
-import { runWindow, wakeAll } from "ui/system";
+import { listen, runWindow, wakeAll } from "ui/system";
 import { runTray } from "ui/tray";
 import { NO_LIMIT, shapePlain } from "ui/text";
 import { Mark, MarkKind, Node, Turn, join } from "ui/tree";
 import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
-export { Key, Sign, WindowOptions } from "ui/events";
+export { Change, Key, Sign, WindowOptions } from "ui/events";
 export { Image } from "ui/image";
 export { areKeys } from "ui/keys";
 export { Spring, chase } from "ui/motion";
@@ -124,6 +124,22 @@ export function closeWindow() { unsafe { current("closeWindow")[0].closed = true
 
 /// Runs the body again for the next picture, as often as the screen shows one. Say it as long as something moves.
 export function animate() { unsafe { current("animate")[0].lively = true; } }
+
+/// Whether the system said that this changed, and true at first: `if (changed(Change.Power)) battery = read()`. The body runs again by itself
+/// then, also that of a panel that is away, so that nobody has to ask in a loop.
+export function changed(what: Change): bool {
+  unsafe {
+    mut ui = current("changed")[0];
+    const bit = 1 << what as i64;
+    if ((ui.listens & bit) == 0) {
+      ui.listens = ui.listens | bit;
+      ui.fresh = ui.fresh | bit;
+      // Before the body reads it, so that nothing is missed in between. A `Screen` has no system to listen to.
+      if (ui.gpu != "") listen(what);
+    }
+    return (ui.fresh & bit) != 0;
+  }
+}
 
 /// A number on its way to `goal`: `width: smooth(open ? 240 : 0)`. It starts at the first goal, changes a little with each
 /// picture, and turns around without a jump if the goal changes meanwhile. `pace` is how quick it is: 20 takes about a
@@ -1356,6 +1372,9 @@ export struct Screen {
   height(): f64 { return this._ui.height; }
   mut resize(width: i64, height: i64) { this._ui.events.push({ what: What.Resize, x: width as f64, y: height as f64 }); }
 
+  /// What the system would say, see `changed`.
+  mut change(what: Change) { this._ui.news = this._ui.news | this._ui.listens & 1 << what as i64; this._ui.events.push({ what: What.Wake }); }
+
   /// Whether something has this label, name or text.
   has(label: string): bool {
     for (let i = 0; i < this._ui.trees[1].nodes.length; i++) if (this._label(i) == label) return true;
@@ -1388,6 +1407,9 @@ export struct Screen {
 
   /// How often the body ran.
   passes(): i64 { return this._ui.counts.passes; }
+
+  /// How many boxes were laid out with a style sheet. One counts again whenever it is tried with another size.
+  boxes(): i64 { return this._ui.counts.boxes; }
 
   /// Everything in the window as a screen reader gets it, and where it is: one line for each, with those inside of a
   /// block further to the right.

@@ -1,3 +1,5 @@
+import { settings } from "./env"
+import { FileInfo, remove, writeFile } from "fs"
 import { test } from "test"
 import { scopeStyle } from "./css"
 import { alternatives, fits } from "./glob"
@@ -8,6 +10,7 @@ import { Edit, Use, problemAt, readScript } from "./script"
 import { replaceUses } from "./scope"
 import { bundle } from "./bundle"
 import { mapOf } from "./maps"
+import { newPacker, openPack } from "./pack"
 import { read } from "./read"
 import { Known } from "./source"
 import { filled, hashesOf, markOf, printOf } from "./stamp"
@@ -260,6 +263,44 @@ test("the name of a chunk changes with all that it leads to", t => {
   t.is(name("1").length, markOf(0, false).length)
   t.ok(name("1") != name("2"))
   t.is(name("1"), name("1"))
+})
+
+test("settings are read as Vite reads them", t => {
+  const outside = new Map<string, string>()
+  outside.set("MY_HOST", "outside")
+  const files = [
+    "# no\nexport MY_A = one two # no\nMY_B=\"a#b\\nc\nd\"\nSECRET=x\nMY_HOST=file\nMY_ESCAPED=\\$MY_A",
+    "MY_C=${MY_A}/$MY_HOST/${NOBODY:-other}\r\nMY_A='later'",
+  ]
+  t.is(JSON.stringify(settings(files, outside, ["MY_"])), `{"MY_A":"later","MY_B":"a#b\\nc\\nd","MY_HOST":"outside","MY_ESCAPED":"$MY_A","MY_C":"later/outside/other"}`)
+})
+
+test("a file with nothing in it is a module", t => {
+  const known: Known = { env: new Map(), minify: true, maps: false }
+  t.is(read("/empty.js", "", {}, known).script.error, "")
+})
+
+test("a pack gives back only what is still the same", t => {
+  const path = "/tmp/amybuild-pack-test"
+  const was: FileInfo = { size: 3, modified: 5, changed: 7 }
+  const young: FileInfo = { size: 3, modified: 5, changed: 9000000000000000000 }
+  let packer = newPacker()
+  packer.add("/a b.js", was, "one")
+  packer.add("/empty.js", { size: 0, modified: 5, changed: 7 }, "")
+  packer.add("/young.js", young, "two")
+  packer.add("/grown.js", was, "longer than it was")
+  packer.store(path)
+  const pack = openPack(path)
+  t.is(pack.textOf("/a b.js", was) ?? "none", "one")
+  t.is(pack.textOf("/empty.js", { size: 0, modified: 5, changed: 7 }) ?? "none", "")
+  // npm gives a file of the next version the same date, and it can be as long as before.
+  t.is(pack.textOf("/a b.js", { size: 3, modified: 5, changed: 8 }) ?? "none", "none")
+  for (const name of ["/young.js", "/grown.js", "/b.js"]) t.is(pack.textOf(name, name == "/young.js" ? young : was) ?? "none", "none")
+  for (const broken of ["", "amybuild pack 1\n", "amybuild pack 1\none1000000000018", "amybuild pack 1\n99 3 5 7 /a\n1000000000016", "something else"]) {
+    try writeFile(path, broken)
+    t.is(openPack(path).textOf("/a", was) ?? "none", "none")
+  }
+  try remove(path)
 })
 
 test("a source map leads back through types that are gone, with the old names", t => {

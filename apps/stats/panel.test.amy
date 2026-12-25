@@ -34,6 +34,28 @@ test("the panel says what is on the board, in the units that people know", t => 
   t.ok(!screen.has("Remaining Battery"))
 })
 
+test("a plug changes what the icon of the battery shows, and moves nothing", t => {
+  let [now, panel] = [board(), new Panel("MacBook Pro")]
+  let screen = new Screen(420, 640)
+  // The middle and the right edge of each picture, and where the button of the battery is.
+  const places = (screen: Screen): string => {
+    const found: string[] = []
+    for (const line of `${screen}`.split("\n")) {
+      if (!line.trim().startsWith("image")) continue
+      const words = line.split(" ")
+      const size = words[words.length - 1].split("x").map(each => parseFloat(each) ?? 0.0)
+      const [x, y] = [parseFloat(words[words.length - 3]) ?? 0.0, parseFloat(words[words.length - 2]) ?? 0.0]
+      found.push(`${x + size[0]} ${y + size[1] / 2.0}`)
+    }
+    return `${found.join(", ")}, ${screen.place("Battery Settings").y}`
+  }
+  screen.show(() => panel.show(mut now))
+  const before = places(screen)
+  now.battery = { level: 72, plugged: true, charging: true, minutes: 40 }
+  screen.show(() => panel.show(mut now))
+  t.is(places(screen), before)
+})
+
 test("a button only says where to go, and what the menu bar shows can be chosen", t => {
   let [now, panel] = [board(), new Panel("MacBook Pro")]
   let screen = new Screen(420, 640)
@@ -47,6 +69,9 @@ test("a button only says where to go, and what the menu bar shows can be chosen"
   screen.click("Network")
   screen.show(() => panel.show(mut now))
   t.is([signOf(now).text, `${signOf(now).bars.length}`], ["↓ 2.5 MB/sec", "8"])
+  screen.click("Storage")
+  screen.show(() => panel.show(mut now))
+  t.is(signOf(now).text, "127 GB free")
 })
 
 test("Escape closes the menu before the panel, and a panel that is opened again has none", t => {

@@ -1,14 +1,14 @@
 //! When taps are opened and closed, on a made-up Mac: nothing on this one is touched.
 import { test } from "test"
 import { OUTPUT, Output, Program, ownerOf } from "./devices"
-import { newEngine } from "./engine"
-import { Part, Status, Watch, Wish, numberOf } from "./keeper"
+import { Engine, newEngine } from "./engine"
+import { Part, Status, Watch, Wish, numberOf, pointer } from "./keeper"
 
 /// Writes down what it was asked to do.
 struct Fake {
-  uses: string = "a", did: string[], refuses: string = ""
+  uses: string = "a", did: string[], refuses: string = "", plays: bool = true
 
-  mut programs(): Program[] { return [{ id: "music", name: "Music", path: "", pid: 1, objects: [7], playing: true }] }
+  mut programs(): Program[] { return [{ id: "music", name: "Music", path: "", pid: 1, objects: [7], playing: this.plays }] }
   mut devices(scope: u32): Output[] { return scope != OUTPUT ? [] : [{ object: 1, uid: "a", name: "A", headphones: false }, { object: 2, uid: "b", name: "B", headphones: false }] }
   usual(scope: u32): string { return this.uses.clone() }
   mut open(key: string, part: Part): void throws { if (part.output == this.refuses) throw new Error("no device", "ENODEV"); this.did.push(`${part.listens ? "listen" : "open"} ${part.output}`) }
@@ -45,6 +45,30 @@ test("why it stopped can be read until the next try", t => {
   watch.mac.refuses = ""
   const last = watch.round(wish, 12 * SECOND)
   t.ok(last.status == Status.On && last.message == "")
+})
+
+test("silence only counts while something plays, and nobody looks again before it was long enough", t => {
+  let watch = watching()
+  watch.mac.plays = false
+  const wish: Wish = { on: true, slots: [""], places: [""], routes: [] }
+  watch.round(wish, 0)
+  t.is(watch.rest(0), -1)
+  // A minute later somebody presses play, and the first sound is still on its way.
+  watch.mac.plays = true
+  t.ok(watch.round(wish, 60 * SECOND).status == Status.On)
+  t.is(watch.rest(61 * SECOND), 7 * SECOND)
+  t.ok(watch.round(wish, 68 * SECOND).status == Status.Failed)
+  t.is(watch.rest(68 * SECOND), -1)
+})
+
+test("sound that came before another device was chosen counts", t => {
+  let watch = watching()
+  const wish: Wish = { on: true, slots: [""], places: [""], routes: [] }
+  watch.round(wish, 0)
+  unsafe { (pointer(watch.engine) as Ptr<Engine>)[0].loud += 1 }
+  watch.mac.uses = "b"
+  watch.round(wish, 7 * SECOND)
+  t.ok(watch.round(wish, 9 * SECOND).status == Status.On)
 })
 
 test("a device that does not want to leaves the others alone", t => {

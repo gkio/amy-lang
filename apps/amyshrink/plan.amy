@@ -42,6 +42,22 @@ function keysApart(stream: Stream): string {
   return ((most < 250.0 ? 250.0 : most) as i64).toString()
 }
 
+/// Compares so many frames of two videos one by one. They are counted, not timed: that every frame is shown when it was is compared
+/// by its own.
+export function noise(a: string, b: string, frames: i64): string {
+  const same = `trim=end_frame=${frames},settb=1/1000,setpts=N`
+  return `[${a}]${same}[a];[${b}]${same}[b];[a][b]psnr=stats_file=-:shortest=1:repeatlast=0[noise]`
+}
+
+/// What makes such a command also decode what it encodes, and compare each frame with the one it was made from. The source is
+/// decoded only once for both. The noise of each frame comes out as text. FFmpeg can do that from version 7 on.
+export function compared(frames: i64): string[] {
+  return [
+    "-threads", "2", "-dec", "0:0", "-filter_complex", noise("0:v:0", "dec:0", frames),
+    "-map", "[noise]", "-fps_mode", "passthrough", "-enc_time_base", "1/1000", "-f", "null", "-",
+  ]
+}
+
 /// The beginning of a command that encodes some frames of a file, from a key frame on.
 export function part(from: string, micros: i64, frames: i64, threads: i64, encoding: string[]): string[] {
   // A little later than the key frame, so that rounding does not lead to the one before.

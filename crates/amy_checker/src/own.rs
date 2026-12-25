@@ -410,7 +410,7 @@ impl Pass<'_, '_> {
                 }
                 self.value(result)?;
             }
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) | K::Constant(_) => {}
             K::Struct(_) | K::Items(_) => {
                 let mut fields: Vec<&mut E> = match &mut e.k {
                     K::Struct(fields) => fields.iter_mut().map(|(_, field)| field).collect(),
@@ -1070,7 +1070,7 @@ impl Pass<'_, '_> {
             // It has values of its own.
             K::Keep(..) => {}
             // What is in the program itself is never freed.
-            K::Str(_) | K::Bytes(_) | K::Table(_) | K::Items(_) => {}
+            K::Str(_) | K::Bytes(_) | K::Table(_) | K::Constant(_) | K::Items(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
             | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
@@ -1197,7 +1197,14 @@ impl Pass<'_, '_> {
         }
         if e.is_place() {
             self.place(e)?;
-            return self.close(e, outer);
+            self.close(e, outer)?;
+            // Nobody takes the value, and a borrowed text is only an address and a length.
+            if e.is_place() && self.needs_drop(e.ty) {
+                let (ty, span) = (self.c.types.add(T::Ref(e.ty)), e.span);
+                let place = std::mem::replace(e, node(K::Void, VOID, span));
+                *e = node(K::Borrow(place.into(), false), ty, span);
+            }
+            return Ok(());
         }
         self.value(e)?;
         if self.needs_drop(e.ty) {

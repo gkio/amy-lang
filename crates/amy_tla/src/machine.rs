@@ -287,6 +287,7 @@ impl<'a> Machine<'a> {
             }
             K::Items(items) => Value::Array(self.values(items)?),
             K::Table(i) => self.value(&self.program.tables[*i])?,
+            K::Constant(_) => unreachable!("the checker replaces it"),
             K::Assign(place, value) | K::Replace(place, value) => {
                 let place = self.place(place)?;
                 let value = self.value(value)?;

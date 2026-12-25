@@ -1,14 +1,14 @@
 //! Everything about the sound that a window needs, and nothing about windows: what is so, what somebody wants, and the threads that do it.
 //! `look` takes in the news before a picture, and `send` passes on afterwards what was changed.
 import { max, min } from "math"
-import { now, sleep } from "clock"
+import { now } from "clock"
 import { quit } from "process"
 import { Atomic, Mutex } from "shared"
 import { Group } from "tasks"
 import { demoReport, demoSound } from "./demo"
 import { Output, Program } from "./devices"
 import { Engine, SOURCES, energy, heard, loudest, newEngine, set, watch } from "./engine"
-import { Report, Route, Shared, Status, Wish, keep, newShared, numberOf, pointer, ring } from "./keeper"
+import { Report, Route, Shared, Status, Wish, keep, newBell, newShared, numberOf, pointer, ring, sleepUntilRung } from "./keeper"
 import { ThisMac } from "./mac"
 import { decibelsOf } from "./filters"
 import { Hand, Heard, Loudness, keepLoudness, newLoudness } from "./loudness"
@@ -18,9 +18,9 @@ import { SILENT, Spectrum } from "./spectrum"
 /// How many points the curve of the sound has.
 export const POINTS = 210
 
-/// What the threads and the window share. `end` is 0 as long as it goes on, 1 once it should end, and 2 once it has.
-struct Links { shared: Mutex<Shared>, loudness: Mutex<Loudness>, end: Atomic<i64>, demo: bool }
-function newLinks(demo: bool): Links { return { shared: new Mutex(newShared()), loudness: new Mutex(newLoudness()), end: new Atomic(0), demo } }
+/// What the threads and the window share. `end` is 0 as long as it goes on, 1 once it should end, and 2 once it has, which `ended` rings for.
+struct Links { shared: Mutex<Shared>, loudness: Mutex<Loudness>, end: Atomic<i64>, ended: i64, demo: bool }
+function newLinks(demo: bool): Links { return { shared: new Mutex(newShared()), loudness: new Mutex(newLoudness()), end: new Atomic(0), ended: newBell(), demo } }
 
 /// A volume that belongs to the Mac. It follows only what is new: a device that knows only some steps would otherwise put it back after each
 /// small turn, which would never get it to the next step. `volume` is below 0 if there is none.
@@ -342,7 +342,7 @@ export struct Sound {
       ring(links.shared.use(s => s.bell))
       links.loudness.use(s => { s.quit = true })
       ring(links.loudness.use(s => s.bell))
-      for (let i = 0; i < 300 && links.end.load() != 2; i++) sleep(10)
+      if (links.end.load() != 2) sleepUntilRung(links.ended, 3000000000)
       if (links.end.load() != 2) quit(0)
     }
   }
@@ -410,6 +410,7 @@ function play(links: Links, engine: i64) {
   if (links.demo) demoSound(engine, links.end)
   else unsafe { keep(links.shared, engine, new ThisMac(pointer(links.shared.use(s => s.bell)))) }
   links.end.store(2)
+  ring(links.ended)
 }
 
 /// With made-up programs and without threads, for tests and pictures.

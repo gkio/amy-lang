@@ -187,6 +187,9 @@ impl Checker<'static> {
         self.enums.truncate(mark.enums);
         self.unions.truncate(mark.unions);
         self.constants.truncate(mark.constants);
+        // Their types can be newer than the mark.
+        self.uses.clear();
+        self.values.clear();
         self.tables.truncate(mark.tables);
         self.extends.truncate(mark.extends);
         self.externs.truncate(mark.externs);

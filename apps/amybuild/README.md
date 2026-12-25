@@ -64,6 +64,9 @@ amybuild build my-app --out site   # another folder, another place
 | `--base /shop/` | where it will stand on its server |
 | `--page index.html` | once for each page, if there is more than one |
 | `--sourcemap` | a map beside each script, so that errors show your own lines and names |
+| `--mode staging` | reads `.env.staging` too, also for `dev` |
+| `--env-dir ../..` | where the `.env` files are, if not beside the page, also for `dev` |
+| `--env-prefix APP_` | which names the page may see instead of `VITE_…`; can be there many times, also for `dev` |
 | `--no-minify` | to read what was made |
 
 The files can go to any server. All but the pages have a hash of their content in the name, so browsers may keep them for ever.
@@ -143,7 +146,7 @@ writing, and 7 or 4 builds. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10. `node benchma
 | CSS modules, `a.module.css`, with `composes`, `:global` and `:local` | ✓ | ✓ |
 | `import logo from "./logo.svg"`, `import data from "./a.json"`, `?url`, `?raw` | ✓ | ✓ |
 | `import.meta.glob("./pages/**/*.{ts,tsx}", { eager, import, query })` | ✓ | ✓ |
-| `import.meta.env` with `VITE_…` from the `.env` files, and `process.env.NODE_ENV` | ✓ | ✓ |
+| `import.meta.env` with `VITE_…` from the `.env` files and the environment, with `${NAME:-other}`, and `process.env.NODE_ENV` | ✓ | ✓ |
 | Files in `public/` | ✓ | ✓ |
 | React Refresh and `import.meta.hot` | ✓ | gone |
 | `import("./page")` | at once | a file of its own |
@@ -183,6 +186,11 @@ which each module is a function, and after an edit only the modules that changed
 generation waited for its largest file, while nine processors had nothing to do. Now each file goes on as soon as it is here. That took the
 build of 1,000 components from 44 to 33 ms.
 
+**A file is opened only if it changed.** macOS needs ten times as long to open a file as to say when it was changed, and threads wait for
+each other while they do it: 6,300 files take 55 ms, with any number of threads and in any language. So a build leaves the texts of all files
+in one, `node_modules/.amybuild`, and the next one only asks for the dates. Size and date are not enough for that, since npm gives all files the
+same date, so it also compares the change time, which no program can set. You can delete the folder at any time.
+
 **Types turn into spaces.** So every line stays where you wrote it, and nothing after that has to know what a type is.
 
 **A build sees one file.** All modules of a chunk share one scope, as if somebody had written them into one file. Only then is it known
@@ -193,7 +201,9 @@ which statements nobody needs, and the most used names get the shortest letters.
 | `types.amy` | makes JavaScript of TypeScript and JSX, and finds the components |
 | `script.amy`, `scan.amy` | what a script, a style sheet or a page needs and offers, with [jsparse](../jsparse) for scripts |
 | `style.amy`, `css.amy` | style sheets, and the names in CSS modules |
+| `pack.amy` | the texts of the last run in one file |
 | `resolve.amy`, `glob.amy` | which file an import means, and which files a pattern |
+| `env.amy` | the settings for `import.meta.env`: which files, which one wins, and what a page may see |
 | `project.amy`, `read.amy` | the files: reads them all at once, and knows what has changed |
 | **`dev`** | |
 | `page.amy`, `link.amy`, `scope.amy` | the one script of a page: makes a function of each module, and finds circles |

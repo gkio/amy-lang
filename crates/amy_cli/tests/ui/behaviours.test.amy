@@ -1,6 +1,6 @@
 //! Who gets a press, and who keeps the keyboard, as in ui-sdk and on macOS.
 import { test } from "test"
-import { Key, Screen, block, button, css, fold, input, key, option, popup, radio, row, scroll, list, shortcut, slider, space, splitter, text } from "ui"
+import { Change, Key, Screen, block, button, changed, css, fold, input, key, list, option, popup, radio, row, scroll, shortcut, slider, space, splitter, text } from "ui"
 
 /// One page for each question. `Screen.show` gets a function that changes this, so all of it is one struct.
 function titleOf(i: i64): string { return i % 100 == 77 ? `Zoo ${i}` : i % 100 == 78 ? `zebra ${i}` : `Row ${i}` }
@@ -308,4 +308,23 @@ test("letters go to the next one that begins with them, also far away, and Space
   shown.show(mut screen)
   t.is([write(mut screen, mut shown, "z"), write(mut screen, mut shown, "z"), write(mut screen, mut shown, "zo")], ["Zoo 77", "zebra 78", "Zoo 177"])
   t.is([screen.focused(), write(mut screen, mut shown, "row 12"), write(mut screen, mut shown, "x")], ["Zoo 177", "Row 12", "Row 12"])
+})
+
+test("what the system says is read once at first and once for each change, and what stands above it is right as well", t => {
+  let screen = new Screen(300, 300)
+  let [reads, others] = [0, 0]
+  const show = (mut screen: Screen, mut reads: i64, mut others: i64) => screen.show(() => {
+    text(`read ${reads}`)
+    if (changed(Change.Power)) reads += 1
+    if (changed(Change.Disks)) others += 1
+  })
+  show(mut screen, mut reads, mut others)
+  show(mut screen, mut reads, mut others)
+  t.is([reads, others], [1, 1])
+  screen.change(Change.Power)
+  // Nobody asks for this one.
+  screen.change(Change.Network)
+  show(mut screen, mut reads, mut others)
+  t.is([reads, others], [2, 1])
+  t.ok(screen.has("read 2"))
 })

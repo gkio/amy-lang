@@ -28,11 +28,13 @@ export struct Ask {
   known: f64[2]
   parent: f64[2]
   room: f64[2]
-  own: bool = false
   /// Which size matters: 0, 1, or 2 for both.
   axis: i64 = 2
+  own: bool = false
   /// Whether it is time to place what is in it.
   place: bool = false
+  /// With `place`: only its baseline is wanted, and its children get their places later. So any answer that is kept will do.
+  base: bool = false
   /// The known height came out of the content, so that no percentage can be of it.
   loose: bool = false
   /// Whether what scrolls without CSS says only how high it has to be at least.
@@ -46,9 +48,18 @@ export struct Got { size: f64[2], baseline: f64 = NO, above: Joint, below: Joint
 
 export function sized(width: f64, height: f64): Got { return { size: [width, height], above: {}, below: {} }; }
 
-export struct Memo { ask: Ask, got: Got, node: i64 = -1 }
-/// So many answers of a box are kept.
+/// An answer that is kept, the last pass that needed it, or -1 if it holds no longer, and the next one of the same box.
+export struct Memo { ask: Ask, got: Got, pass: i64, next: i64 = -1 }
+/// So many answers of a box are kept from pass to pass, and so many at most if one pass needs all of them.
 export const MEMOS = 6;
+export const MOST_MEMOS = 100;
+
+/// What matters for the size of few boxes only. How wide it is depends on how high it is.
+export const BY_HEIGHT = 1;
+/// How high it is depends on the room that is there for its height.
+export const BY_ROOM = 2;
+/// Something in it scrolls without CSS, see `low`.
+export const BY_LOW = 4;
 
 /// What the layout knows about a node. Its place counts from the corner of its parent.
 export struct Work {
@@ -60,16 +71,19 @@ export struct Work {
   next: i64 = -1
   /// Whose child it is, without those that are `contents`, or -1 if it is not there at all.
   up: i64 = -1
-  sorted: bool = true
   /// Of what is `absolute`: the part of its parent where it would be, and how it is aligned there.
   area: f64[4]
   align: i64[2]
   /// Whether it is in a part of a grid, and which.
   caged: bool = false
   cage: f64[4]
-  /// The number of its text in one line, or -1, and where the next answer goes.
+  /// The number of its text in one line, or -1.
   whole: i64 = -1
-  memo: i64 = 0
+  /// The first of its answers in `flow.memos`, the one that its children were placed for, and which of `BY_HEIGHT` and the
+  /// others are true for it.
+  memos: i64 = -1
+  placed: i64 = -1
+  needs: i64 = 0
   /// Everything that its answers depend on besides the question: how it looks, its text, and all that is in it. Answers are
   /// kept from pass to pass as long as this is the same.
   key: i64 = 0
@@ -104,7 +118,8 @@ export struct Flow {
   cells: Cell[] = []
   names: NamedLine[] = []
   keys: i64[] = []
-  /// For measuring: how often boxes were asked, and how often the answer was known.
+  pass: i64 = 0
+  /// How often boxes were asked in this pass, and how often the answer was known.
   asked: i64 = 0
   known: i64 = 0
   /// Goes up when the numbers of styles stand for others.
@@ -215,8 +230,9 @@ export function selfOf(at: i64, own: Styled, parent: Styled, across: bool): i64 
 // ---- asking ----
 
 export function same(a: f64, b: f64): bool { return a == b || a != a && b != b; }
-export function sameAsk(a: Ask, b: Ask): bool {
-  return a.place == b.place && a.axis == b.axis && a.own == b.own && a.loose == b.loose && a.low == b.low && a.joins[0] == b.joins[0] && a.joins[1] == b.joins[1]
+/// Whether the answer to one question is one to another too. Whoever was placed knows its size as well.
+export function answers(a: Ask, b: Ask): bool {
+  return (a.place || !b.place && a.axis == b.axis) && a.own == b.own && a.loose == b.loose && a.low == b.low && a.joins[0] == b.joins[0] && a.joins[1] == b.joins[1]
     && same(a.known[0], b.known[0]) && same(a.known[1], b.known[1]) && same(a.room[0], b.room[0]) && same(a.room[1], b.room[1])
     && same(a.parent[0], b.parent[0]) && same(a.parent[1], b.parent[1]);
 }

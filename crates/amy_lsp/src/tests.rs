@@ -253,6 +253,7 @@ fn hover_shows_types() {
     hover("const all = [1].map(x => x$0 * 2)", "x: i64");
     hover("function f(x: i64 | null) { if (x != null) { const y$0 = x } }", "y: i64");
     hover("try { throw new Error(\"a\") } catch (problem) { print(prob$0lem.message) }", "problem: Error");
+    hover("let text = \"\"; text = $[te$0xt$] + 1", "text: string");
 }
 
 #[test]

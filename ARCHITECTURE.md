@@ -83,6 +83,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 
 ## Decisions
 
+What was decided for speed and memory after the search of December 2026, with what was rejected and what is still open, is in [docs/performance.md](docs/performance.md).
+
 **LLVM through `clang`.** The goal is code as fast as Rust's, and LLVM is how Rust gets there.
 Writing text means no bindings, no matching LLVM version to install and output that can be read.
 The price is build time: of the 61 ms it takes to build a program that prints one word, 58 are spent in
@@ -584,6 +586,15 @@ every time. So the place of what is on a canvas is not part of the key: the prog
 not depend on it. Before, each step of the cursor in `apps/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
 Sizes that a program animates do belong to a style. For those there is a limit, 256 styles and two for each node, after which all
 are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy` moves something and allows no allocation.
+
+**A box is asked few different questions, and an answer that a pass needs is kept.** To find out how large a box is,
+`css/flow.amy` asks all that is in it: how narrow it can be, how wide it would like to be, and how high it is then. If only one
+answer is forgotten and asked for again, each level costs a multiple of the one inside of it. There were 18 different questions
+for a box in rows and columns, and room for 6 answers. So `plain` first takes out of a question what does not matter for this
+box, as [Taffy](https://github.com/DioxusLabs/taffy/blob/main/src/tree/cache.rs) does: the room where the size is given, and the
+height if only the width is asked for, unless something inside has an `aspect-ratio` or wraps downwards. That leaves 2 to 6, and
+10 in grids with baselines. The answers of all boxes are in one list, so a text that needs two has room for two, and a box can have
+up to 100. `screen.boxes()` counts how many boxes were laid out.
 
 **JSON goes straight into values.** `JSON.parse` is written in Amy, in `std/json.amy`, once for each kind of type.
 `for...in` repeats its body for every field, so every struct gets a reader of its own. It expects the fields in the order

@@ -71,7 +71,7 @@ of these, such as `Map<[i64, i64], string>`; no floats. They keep their order. A
 | `m.set(k, v)`, `m.delete(k): bool` | |
 | `for (const [k, v] of m)`, `m.forEach((v, k) => ...)` | the map cannot change meanwhile. There is no `keys`, `values` or `entries` |
 
-Counting: `m.getOrInsert(k, 0) += 1`. Grouping: `m.getOrInsert(k, []).push(x)` for a `Map<string, i64[]>`.
+Counting: `m.getOrInsert(k, 0) += 1`. Adding to a text: `m.getOrInsert(k, "") += part`. Grouping: `m.getOrInsert(k, []).push(x)` for a `Map<string, i64[]>`.
 
 ## JSON
 
@@ -101,7 +101,7 @@ print(numbers.length)
 | `embedText(path): string`, `embedBytes(path): u8[]` | a file that becomes a part of the program while compiling: `const page = embedText("./page.html")`. The path is written out, begins with `./` or `../`, and stays inside of the project (the folder with `.git`). Bytes are borrowed: `.clone()` to keep or change them |
 | `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file: for data that matters, write another one and [rename](#not-there) it |
 | `exists(path): bool`, `remove(path) throws` | |
-| `fileInfo(path): FileInfo \| null` | `info.size` in bytes and `info.modified`, nanoseconds since 1970, without opening the file; `null` if there is none |
+| `fileInfo(path): FileInfo \| null` | `info.size` in bytes and `info.modified`, nanoseconds since 1970, without opening the file; `null` if there is none. `info.changed` is a date that no program can set: a cache of what is in files compares all three, since npm gives all files the same `modified` |
 | `watchFiles(): FileWatcher throws` | `watcher.add(path): i64` for a file and `addFolder(path)` for a folder give a number, or -1; `const signal = watcher.signal()` gives a `ChangeSignal`, then `signal.wait(ms, mut changed: i64[]): bool` waits for a change and puts those numbers into `changed`; `add` again after a change |
 | `readFolder(path): FolderEntry[] throws` | `entry.name` without the folder, `entry.isFolder`; sort them yourself |
 

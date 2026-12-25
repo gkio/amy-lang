@@ -1,10 +1,11 @@
 import { args, quit } from "process"
 import { now } from "clock"
 import { build, store } from "./build"
+import { EnvPlan } from "./env"
 import { openProject } from "./project"
 import { serve } from "./server"
 
-const USAGE = "usage: amybuild dev [folder] [--port N]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap]"
+const USAGE = "usage: amybuild dev [folder] [--port N] [env]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap] [env]\n  env: [--mode name] [--env-dir folder] [--env-prefix VITE_]..."
 
 const words = args()
 let folder = "."
@@ -14,6 +15,7 @@ let base = "/"
 const pages: string[] = []
 let minify = true
 let maps = false
+let env: EnvPlan = {}
 let named = false
 let wrong = words.length == 0 || words[0] != "dev" && words[0] != "build"
 for (let i = 1; i < words.length; i++) {
@@ -23,6 +25,10 @@ for (let i = 1; i < words.length; i++) {
   else if (word == "--out" && hasMore) { i++; out = words[i].clone() }
   else if (word == "--base" && hasMore) { i++; base = words[i].clone() }
   else if (word == "--page" && hasMore) { i++; pages.push(words[i].clone()) }
+  else if (word == "--mode" && hasMore) { i++; env.mode = words[i].clone() }
+  else if (word == "--env-dir" && hasMore) { i++; env.folder = words[i].clone() }
+  // An empty one would put all secrets of this computer into the page.
+  else if (word == "--env-prefix" && hasMore && words[i + 1] != "") { i++; env.prefixes.push(words[i].clone()) }
   else if (word == "--no-minify") minify = false
   else if (word == "--sourcemap") maps = true
   else if (!word.startsWith("-") && !named) { folder = word.clone(); named = true }
@@ -33,11 +39,11 @@ if (wrong || port < 0 || port > 65535) {
   quit(2)
 }
 try {
-  if (words[0] == "dev") serve(openProject(folder), port)
+  if (words[0] == "dev") serve(openProject(folder, env), port)
   else {
     const start = now()
     if (pages.length == 0) pages.push("index.html")
-    const built = build({ folder, pages, base, minify, maps })
+    const built = build({ folder, pages, base, minify, maps, env })
     store(built, out.startsWith("/") ? out : `${built.root}/${out}`)
     let total = 0
     for (const output of built.outputs) {

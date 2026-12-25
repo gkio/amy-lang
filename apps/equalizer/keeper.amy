@@ -36,15 +36,18 @@ export struct Report {
 }
 export struct Shared { wish: Wish, report: Report, version: i64, bell: i64 }
 
-/// After so many seconds without any sound, although something plays, the permission is probably missing.
-const PATIENCE = 8
+/// After so many nanoseconds without any sound, although something plays, the permission is probably missing.
+const PATIENCE = 8000000000
 
 export function newShared(): Shared {
-  unsafe { return { wish: { on: false, slots: [""], places: [""], routes: [] }, report: { status: Status.Off, message: "", programs: [], outputs: [], inputs: [], usual: "", usualInput: "", rate: 48000 }, version: 0, bell: numberOf(dispatch_semaphore_create(0)) } }
+  return { wish: { on: false, slots: [""], places: [""], routes: [] }, report: { status: Status.Off, message: "", programs: [], outputs: [], inputs: [], usual: "", usualInput: "", rate: 48000 }, version: 0, bell: newBell() }
 }
 
 /// Wakes the thread up.
 export function ring(bell: i64) { unsafe { dispatch_semaphore_signal(pointer(bell)) } }
+export function newBell(): i64 { unsafe { return numberOf(dispatch_semaphore_create(0)) } }
+/// Sleeps until somebody rings, or for so many nanoseconds at most if that is not below 0.
+export function sleepUntilRung(bell: i64, most: i64 = -1) { unsafe { dispatch_semaphore_wait(pointer(bell), most < 0 ? 0xffffffffffffffff : dispatch_time(0, most)) } }
 
 /// What plays on one device, or is only looked at if it `listens`. `others` has all processes that are not its business, or is `null` if it takes only those in `groups`.
 export struct Part { output: string, engine: i64, rate: f64, groups: Group[], others: i64[] | null, listens: bool = false
@@ -104,28 +107,37 @@ export struct Watch<M extends Mac> {
   _message: string = ""
   _tries: i64 = 0
   _heardAt: i64 = 0
-  _startedAt: i64 = 0
+  /// Since when something plays and nothing was heard of it, or -1.
+  _silentAt: i64 = -1
   /// Whether any sound ever came, so that the permission is there.
   _proven: bool = false
 
   static new(engine: i64, own mac: M): Watch<M> { return { engine, mac } }
 
-  /// Whether nobody knows yet that there will be sound, so that it is better to look again soon.
-  waits(): bool { return this._running.length > 0 && !this._proven }
+  /// After how many nanoseconds to look again although nobody rang, or -1 for never.
+  rest(time: i64): i64 {
+    if (this._silentAt < 0) return -1
+    const left = this._silentAt + PATIENCE - time
+    return left < 0 ? 0 : left
+  }
 
   /// Looks at what there is, and makes the taps fit to what is wanted.
   mut round(wish: Wish, time: i64): Report {
     let [found, places, recorders] = [this.mac.programs(), this.mac.devices(OUTPUT), this.mac.devices(INPUT)]
     const own = this.mac.usual(OUTPUT)
     if (wish.tries != this._tries) { this._tries = wish.tries; this._message = "" }
-    if (wish.on) this._fit(split(wish, found, places, own, this.engine), time)
-    // Whoever only listens does not say why that is not possible, and does not wipe out why it stopped.
-    else if (wish.listens && this._message == "") { this._fit(split(wish, found, places, own, this.engine), time); this._message = "" }
-    else this._closeAll()
+    // Before other taps begin to count anew.
     if (this._running.length > 0 && this._heard() != this._heardAt) this._proven = true
-    if (wish.on && this.waits() && found.some(each => each.playing) && time - this._startedAt > PATIENCE * 1000000000) {
+    if (wish.on) this._fit(split(wish, found, places, own, this.engine))
+    // Whoever only listens does not say why that is not possible, and does not wipe out why it stopped.
+    else if (wish.listens && this._message == "") { this._fit(split(wish, found, places, own, this.engine)); this._message = "" }
+    else this._closeAll()
+    if (!wish.on || this._proven || this._running.length == 0 || !found.some(each => each.playing)) this._silentAt = -1
+    else if (this._silentAt < 0) this._silentAt = time
+    else if (time - this._silentAt >= PATIENCE) {
       // Without the permission, the system hands over silence. Nobody hears anything then, so it is better to stop.
       this._closeAll()
+      this._silentAt = -1
       this._message = "Only silence arrives. Allow it in System Settings › Privacy & Security › Screen & System Audio Recording, and switch it on again."
     }
     const status = wish.on && this._running.length > 0 ? Status.On : this._message != "" ? Status.Failed : Status.Off
@@ -135,7 +147,7 @@ export struct Watch<M extends Mac> {
   }
 
   /// Closes what is not wanted any more before it opens anything: a program can only be in one tap.
-  mut _fit(parts: Part[], time: i64) {
+  mut _fit(parts: Part[]) {
     const keys = parts.map(each => each.key())
     for (let i = this._running.length - 1; i >= 0; i--) {
       if (keys.includes(this._running[i].key)) continue
@@ -143,7 +155,6 @@ export struct Watch<M extends Mac> {
       this._running.swap(i, this._running.length - 1)
       this._running.pop()
     }
-    if (this._running.length == 0) this._startedAt = time
     if (this._running.length == keys.length) return
     this._message = ""
     for (let i = 0; i < parts.length; i++) {
@@ -181,7 +192,7 @@ export function keep<M extends Mac>(shared: Mutex<Shared>, engine: i64, own mac:
       })
     })
     wake()
-    unsafe { dispatch_semaphore_wait(pointer(bell), watch.waits() ? dispatch_time(0, 1000000000) : 0xffffffffffffffff) }
+    sleepUntilRung(bell, watch.rest(now()))
   }
 }
 

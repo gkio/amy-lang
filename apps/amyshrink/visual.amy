@@ -1,4 +1,4 @@
-//! Encodes a video so that nobody should see a difference, and measures every frame of the result to make sure.
+//! Encodes a video so that nobody should see a difference, and measures every frame to make sure.
 //!
 //! The pieces between key frames are encoded side by side, which is a little faster than one encoder with all processors. The
 //! first ones also show how small the video gets, so usually nothing is encoded only to find that out.
@@ -6,10 +6,11 @@ import { now } from "clock"
 import { mapped } from "./copy"
 import { processors, Program, reason, run } from "./host"
 import { gopsOf, movable, Movie, openMovie, Part, splice, Track } from "./mp4"
-import { better, encoderFor, Encoder, lookalike, nameOf, obstacle, part, pieces, Range, rangeOf, rateFor, sizeAt, spread } from "./plan"
+import { better, compared, encoderFor, Encoder, lookalike, nameOf, noise, obstacle, part, pieces, Range, rangeOf, rateFor, sizeAt, spread } from "./plan"
 import { Media, probe, Stream } from "./probe"
 import { bytes, Candidate, Options, Quality, Report, seconds, sizeOf } from "./report"
 import { inTurns, team, THREADS } from "./turns"
+import { hex } from "./verify"
 
 /// Every frame has to come this close to the original, in dB of PSNR over all of its pixels. From 40 dB on, studies call video
 /// visually lossless.
@@ -21,20 +22,40 @@ const ROUNDS = 3
 struct Piece { first: i64, frames: i64, at: i64, now: i64 }
 
 /// What stays the same for all pieces.
-struct Shop { from: string, folder: string, encoder: Encoder, range: Range, threads: i64, video: Stream, until: i64 }
+struct Shop { from: string, folder: string, encoder: Encoder, range: Range, threads: i64, video: Stream, until: i64, once: bool }
 
 function fileOf(shop: Shop, i: i64): string { return `${shop.folder}/piece-${i}.mp4` }
 
-/// Encodes one piece and returns how many bytes its frames have.
-function encode(shop: Shop, piece: Piece, i: i64, rate: i64): i64 throws {
+/// What came of a piece. If it was compared while it was encoded, `quality` says how close it is.
+struct Made { bytes: i64, quality: Quality | null }
+
+/// Encodes one piece, and compares it in the same go if FFmpeg can.
+function encode(shop: Shop, piece: Piece, i: i64, rate: i64): Made throws {
   const words = part(shop.from, piece.at, piece.frames, shop.threads, lookalike(shop.encoder, shop.range, rate, shop.video, shop.threads))
   for (const word of ["-f", "mp4", `file:${fileOf(shop, i)}`]) words.push(word)
-  try run(words, shop.until)
+  let quality: Quality | null = null
+  if (shop.once) {
+    // With the times of the source: a first frame a moment before 0 would be left out.
+    const all = ["ffmpeg", "-copyts"]
+    for (const word of words.slice(1, words.length)) all.push(word)
+    for (const word of compared(piece.frames)) all.push(word)
+    quality = try noiseOf(all, piece.frames, shop.until)
+  } else try run(words, shop.until)
   const made = try openMovie(fileOf(shop, i))
   let sum = 0
   for (const size of made.tracks[0].sizes) sum += size as i64
   if (made.tracks[0].sizes.length != piece.frames) throw new Error(`${piece.frames} frames became ${made.tracks[0].sizes.length}`, "FAILED")
-  return sum
+  return { bytes: sum, quality }
+}
+
+/// Whether this FFmpeg can decode what it is just encoding: from version 7 on. The help does not name the option, but only older
+/// ones do not know it.
+function decodesItsOwn(until: i64): bool throws {
+  try { run(["ffmpeg", "-v", "error", "-dec"], until) } catch (e) {
+    if (e.code != "FAILED") throw e
+    return e.message.includes("Missing argument")
+  }
+  return false
 }
 
 /// `from` is an MP4 or MOV with the packets of the source. The result is measured, but its times, sound and tags are not yet compared.
@@ -51,17 +72,17 @@ export function visual(media: Media, video: Stream, from: string, folder: string
   const workers = team()
   const range = rangeOf(encoder, options.max)
   const each = processors() / works.length
-  const shop: Shop = { from: from.clone(), folder: folder.clone(), encoder, range: rangeOf(encoder, options.max), threads: each > THREADS ? each : THREADS, video: copyOf(video), until }
+  const shop: Shop = { from: from.clone(), folder: folder.clone(), encoder, range: rangeOf(encoder, options.max), threads: each > THREADS ? each : THREADS, video: copyOf(video), until, once: try decodesItsOwn(until) }
   let total = 0
   for (const work of works) total += work.now
 
   // Some pieces from all over the video come first, and tell what the others will need.
   const some = spread(works.length, workers)
-  const sizes = works.map(work => 0)
+  const made = works.map(work => ({ bytes: 0, quality: null }) as Made)
   const looks = try inTurns(some.length, workers, k => try encode(shop, works[some[k]], some[k], range.best))
   let before = 0
   let after = 0
-  for (let k = 0; k < some.length; k++) { sizes[some[k]] = looks[k]; before += works[some[k]].now; after += looks[k] }
+  for (let k = 0; k < some.length; k++) { made[some[k]] = looks[k]; before += works[some[k]].now; after += looks[k].bytes }
   const about = (after as f64 / (before < 1 ? 1 : before) as f64 * total as f64) as i64
   const rate = rateFor(about, total / 5, range)
   const hoped = sizeAt(about, rate - range.best)
@@ -77,7 +98,7 @@ export function visual(media: Media, video: Stream, from: string, folder: string
   for (let i = 0; i < works.length; i++) if (rate != range.best || !some.includes(i)) rest.push(i)
   rest.sort((a, b) => works[b].now - works[a].now)
   const others = try inTurns(rest.length, workers, k => try encode(shop, works[rest[k]], rest[k], rate))
-  for (let k = 0; k < rest.length; k++) sizes[rest[k]] = others[k]
+  for (let k = 0; k < rest.length; k++) made[rest[k]] = others[k]
 
   // Pieces that did not get smaller stay as they are, if the codec is the same.
   const mixed = video.get("codec_name") == (encoder == Encoder.X264 ? "h264" : "hevc")
@@ -86,27 +107,49 @@ export function visual(media: Media, video: Stream, from: string, folder: string
   const rates = works.map(work => rate)
   const best = works.map(work => { const none: Quality = { least: 0.0, sum: 0.0, frames: 0 }; return none })
   for (let round = 0; round <= ROUNDS; round++) {
-    const parts: Part[] = []
-    for (let i = 0; i < works.length; i++) {
-      if (mixed && sizes[i] >= works[i].now) continue
-      parts.push({ from: works[i].first, count: works[i].frames, movie: try openMovie(fileOf(shop, i)) })
+    if (!shop.once) {
+      const some = try join(shop, movie, works, made, mixed, path)
+      if (!some) { report.tried.push(`${label}: no, no piece gets smaller`); return }
+      const start = now()
+      const found = try inTurns(check.length, workers, k => try measure(from, path, works[check[k]], until))
+      report.proving += (now() - start) / 1000000
+      for (let k = 0; k < check.length; k++) best[check[k]] = found[k]
     }
-    if (parts.length == 0) { report.tried.push(`${label}: no, no piece gets smaller`); return }
-    try splice(movie, parts, path)
-    const start = now()
-    const found = try inTurns(check.length, workers, k => try measure(from, path, works[check[k]], until))
-    report.proving += (now() - start) / 1000000
     const bad: i64[] = []
-    for (let k = 0; k < check.length; k++) {
-      best[check[k]] = found[k]
-      if (found[k].least < FLOOR) bad.push(check[k])
+    for (const i of check) {
+      const quality = made[i].quality
+      if (quality != null) { if (stays(mixed, made[i], works[i])) continue; best[i] = quality }
+      if (best[i].least < FLOOR) bad.push(i)
     }
     if (bad.length == 0) break
     if (round == ROUNDS) { report.tried.push(`${label}: no, some frames stay below ${FLOOR} dB`); return }
     for (const i of bad) rates[i] = better(rates[i], FLOOR - best[i].least)
     const again = try inTurns(bad.length, workers, k => try encode(shop, works[bad[k]], bad[k], rates[bad[k]]))
-    for (let k = 0; k < bad.length; k++) sizes[bad[k]] = again[k]
+    for (let k = 0; k < bad.length; k++) made[bad[k]] = again[k]
     check = bad
+  }
+  if (shop.once) {
+    const some = try join(shop, movie, works, made, mixed, path)
+    if (!some) { report.tried.push(`${label}: no, no piece gets smaller`); return }
+    const start = now()
+    // The pieces are measured, so what is left is whether they arrived: the same packets, and a first frame that decodes to the
+    // same picture where one follows the other. Pieces of the source are compared whole.
+    const counts = works.map(work => work.frames)
+    const joined = try packetsOf(path, movie.video(), counts, until)
+    const apart = try inTurns(works.length, team(), k => {
+      if (stays(mixed, made[k], works[k])) return joined[k]
+      return (try packetsOf(fileOf(shop, k), 0, [works[k].frames], until))[0]
+    })
+    for (let i = 0; i < works.length; i++) if (apart[i] != joined[i]) throw new Error("a piece changed while it was joined", "FAILED")
+    const seams = try inTurns(works.length, team(), k => {
+      const whole = stays(mixed, made[k], works[k])
+      return try measure(from, path, { first: works[k].first, frames: whole ? works[k].frames : 1, at: works[k].at, now: 0 }, until)
+    })
+    for (let i = 0; i < works.length; i++) {
+      if (seams[i].least < FLOOR) throw new Error("a piece looks different after it was joined", "FAILED")
+      if (stays(mixed, made[i], works[i])) best[i] = seams[i]
+    }
+    report.proving += (now() - start) / 1000000
   }
 
   let quality: Quality = { least: 1000.0, sum: 0.0, frames: 0 }
@@ -143,17 +186,53 @@ function piecesOf(movie: Movie, track: Track, begin: i64, length: f64): Piece[] 
   })
 }
 
+/// Whether a piece of the source is used as it is, since encoding did not make it smaller and the codec is the same.
+function stays(mixed: bool, made: Made, piece: Piece): bool { return mixed && made.bytes >= piece.now }
+
+/// Joins the pieces. Returns `false` if none got smaller.
+function join(shop: Shop, movie: Movie, works: Piece[], made: Made[], mixed: bool, path: string): bool throws {
+  const parts: Part[] = []
+  for (let i = 0; i < works.length; i++) {
+    if (!stays(mixed, made[i], works[i])) parts.push({ from: works[i].first, count: works[i].frames, movie: try openMovie(fileOf(shop, i)) })
+  }
+  if (parts.length > 0) try splice(movie, parts, path)
+  return parts.length > 0
+}
+
+/// One number for so many packets each, made from what is in them and their order.
+function packetsOf(path: string, track: i64, counts: i64[], until: i64): u64[] throws {
+  let program = try Program.start(["ffprobe", "-v", "error", "-select_streams", track.toString(), "-show_packets", "-show_data_hash", "murmur3", "-show_entries", "packet=data_hash", "-of", "csv=p=0", `file:${path}`], until)
+  const all: u64[] = []
+  let left = 0
+  while (true) {
+    const end = try program.line()
+    if (end < 0) break
+    const at = program.output.indexOf("murmur3:", program.at) ?? end
+    while (left == 0 && all.length < counts.length) { left = counts[all.length]; all.push(0) }
+    if (left == 0 || at + 40 > end) throw new Error("there are more packets than frames", "FAILED")
+    const high = try hex(program.output, at + 8)
+    const low = try hex(program.output, at + 24)
+    const sum = all[all.length - 1] ^ high ^ low >> 1
+    all[all.length - 1] = (sum << 7 | sum >> 57) ^ left as u64
+    left--
+    program.at = end + 1
+  }
+  if (try program.finish() != 0 || left != 0 || all.length != counts.length) throw new Error("there are fewer packets than frames", "FAILED")
+  return all
+}
+
 /// Decodes a piece of both files and compares each frame with the one it was made from.
 function measure(source: string, result: string, piece: Piece, until: i64): Quality throws {
   const words = ["ffmpeg", "-v", "error", "-nostdin"]
   for (const path of [result, source]) {
     for (const word of ["-noautorotate", "-noaccurate_seek", "-ss", seconds(piece.at + 200), "-threads", "2", "-i", `file:${path}`]) words.push(word)
   }
-  // Counted, not timed: that every frame is shown when it was is compared by its own.
-  const same = `trim=end_frame=${piece.frames},settb=1/1000,setpts=N`
-  words.push("-filter_complex")
-  words.push(`[0:v:0]${same}[a];[1:v:0]${same}[b];[a][b]psnr=stats_file=-:shortest=1:repeatlast=0`)
-  for (const word of ["-fps_mode", "passthrough", "-enc_time_base", "1/1000", "-f", "null", "-"]) words.push(word)
+  for (const word of ["-filter_complex", noise("0:v:0", "1:v:0", piece.frames), "-map", "[noise]", "-fps_mode", "passthrough", "-enc_time_base", "1/1000", "-f", "null", "-"]) words.push(word)
+  return try noiseOf(words, piece.frames, until)
+}
+
+/// Runs FFmpeg and reads how far each frame is from the original.
+function noiseOf(words: string[], frames: i64, until: i64): Quality throws {
   let program = try Program.start(words, until)
   let quality: Quality = { least: 1000.0, sum: 0.0, frames: 0 }
   while (true) {
@@ -171,6 +250,6 @@ function measure(source: string, result: string, piece: Piece, until: i64): Qual
     quality.frames++
   }
   if (try program.finish() != 0 || program.errors.trim() != "") throw new Error(reason(program.errors), "DAMAGED")
-  if (quality.frames != piece.frames) throw new Error(`only ${quality.frames} of ${piece.frames} frames could be compared`, "FAILED")
+  if (quality.frames != frames) throw new Error(`only ${quality.frames} of ${frames} frames could be compared`, "FAILED")
   return quality
 }

@@ -1,0 +1,25 @@
+import { test } from "test"
+import { writeFile } from "fs"
+import { Packages, placesIn } from "./packages"
+import { Mapped, removeAll } from "./unix"
+
+// In the order of `a.rb` and `b.rb`: a longer name with `-` or `@3.0` comes before the shorter one.
+const NAMES = "#formulae\nage-plugin\t0\t0\nage\t0\t0\nopenssl@3.0\t0\t0\nopenssl@3\t0\t0\nzx\t0\t0\n#casks\nfirefox\t0\t0\n#formula_aliases\n#cask_renames\nzoom\tfirefox\nage\tfirefox\n"
+
+test("a package is found in its own part, wherever it stands", t => {
+  const file = "/private/tmp/amybrew-packages-test"
+  try writeFile(file, "x")
+  const packages: Packages = { names: NAMES, places: placesIn(NAMES), payload: try Mapped.open(file), start: 0 }
+  try removeAll(file)
+  const all: string[] = []
+  packages.eachFormula(name => { all.push(name.clone()) })
+  t.is(all, ["age-plugin", "age", "openssl@3.0", "openssl@3", "zx"])
+  t.ok(all.every(name => packages.hasFormula(name)))
+  t.ok(packages.hasCask("firefox"))
+  t.ok(["", "a", "ag", "age-", "openssl", "openssl@3.0.1", "zxy", "firefox"].every(name => !packages.hasFormula(name)))
+  t.ok(!packages.hasCask("zoom") && !packages.hasCask("age"))
+  t.is(packages.target("cask_renames", "zoom"), "firefox")
+  t.is(packages.target("cask_renames", "age"), "firefox")
+  t.is(packages.target("formula_aliases", "zoom"), "")
+  t.is(packages.target("formula_renames", "zoom"), "")
+})

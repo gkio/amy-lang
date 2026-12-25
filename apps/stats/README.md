@@ -45,7 +45,7 @@ It asks for no permission, and sends nothing anywhere.
 
 | | |
 | --- | --- |
-| The gear | chooses which number stands in the menu bar: load, memory, network or none |
+| The gear | chooses which number stands in the menu bar: load, memory, network, free storage or none |
 | `⋮` | opens Activity Monitor or "About This Mac", and quits |
 | The buttons | open the page of System Settings that can do something about it |
 
@@ -57,7 +57,8 @@ On an M1 Max that was busy with other work, with 804 processes of this user:
 | --- | --- |
 | one look at everything, once per second while the panel is open | 1.6 ms of processor time |
 | the open panel with its motion | 0.62 s in 20 s, 3 % of one processor. `top -s 1` took 6.4 s in 26 s |
-| the closed panel | one question every two seconds: less than 10 ms in 40 s. Each change of the sign adds 2 ms |
+| the closed panel | one question every two seconds: less than 10 ms in 40 s. Each change of the sign adds 2 ms, and free storage there 11 ms per minute and disk |
+| battery, plug, connection and disks | nothing until macOS says that one of them changed |
 | memory | 40 MB open, 32 MB closed, nearly all of it from AppKit and Metal. Its own values are 0.2 MB |
 | 1,000 and 4,000 looks | 203,723 and 205,135 bytes at most, and every allocation was freed |
 | 1,000 and 4,000 painted pictures | 2,446,356 and 2,446,412 bytes at most |
@@ -92,7 +93,7 @@ Compared once with the tools of macOS: the load with `top` (78.0 and 22.0 % agai
 | `history.amy` | the last five minutes in 29 bars. It never grows, and a night of sleep leaves a gap |
 | `board.amy` | what is known, and how often it is worth asking. A thread writes, the panel reads |
 | `panel.amy`, `sheet.amy` | shows the board. A button only says where to go, so tests need no window |
-| `apple.amy`, `bell.amy` | symbols, icons and settings of macOS; a pipe that wakes the thread when the panel opens |
+| `apple.amy`, `bell.amy` | symbols, icons and settings of macOS; a pipe that wakes the thread when the panel opens, or when `changed` of `"ui"` says that a battery, a connection or a disk did |
 | `main.amy` | puts them together |
 
 Only `main.amy` knows that there is a menu bar.

@@ -12,11 +12,12 @@ amy build apps/amyshrink/main.amy -o amyshrink      # needs ffmpeg and ffprobe w
 ```
 
 ```
-code.mov -> ./code.mp4
-  2.1 MB -> 323.1 KB, 84.4 % smaller, in 14.4 s (6.1 s of it checking)
-  video 0: 50 frames measured, 41.8 dB on average and 41.4 dB at worst, at the same times
-  tried video copied: 2.1 MB
-  tried video as x264 at top quality: 323.1 KB
+holiday.mov -> holiday.mp4
+  22.1 MB -> 3.2 MB, 85.3 % smaller, in 30.6 s (1.9 s of it checking)
+  video 0: 120 frames measured, 44.7 dB on average and 44.0 dB at worst, at the same times
+  audio 1: 47 blocks decode to the same samples, at the same times
+  tried copy: Could not find tag for codec prores in stream #0, codec not currently supported in container
+  tried video as x265 at top quality: 3.2 MB
 ```
 
 ## Two promises
@@ -53,9 +54,11 @@ The last packet of Opus sound can last some milliseconds longer in an MP4, which
    encoders as keep all processors busy. That takes about a tenth less time than one x264 with all threads.
 2. A few pieces from all over the video come first. They tell which quality reaches the goal, and in most cases they are already
    part of the result. If the video would not get smaller, this is where it ends.
-3. The pieces are joined by writing the tables of the MP4 anew, with the times of the original. Nothing is rounded.
-4. Each piece of the finished file is decoded next to the original and every frame is compared. If one is too far off, its piece is
-   encoded again, better.
+3. While a piece is encoded, FFmpeg also decodes what comes out and compares every frame with the one it was made from. So the
+   original is decoded once, not twice. If a frame is too far off, its piece is encoded again, better. FFmpeg can do that from
+   version 7 on; with an older one, the finished file is decoded and compared instead.
+4. The pieces are joined by writing the tables of the MP4 anew, with the times of the original. Nothing is rounded. Then the file has
+   to hold the same packets as the pieces, and the first frame of each piece has to look like the original there too.
 5. Only then the file gets its name, in one step. If you press Ctrl-C, nothing is left behind.
 
 The parts that decide are in `plan.amy` and start no program, so they are easy to test. `visual.amy` is the default and `exact.amy`
@@ -98,12 +101,12 @@ larger, so compare sizes only where the quality is alike.
 
 FFmpeg 8.1.4 with x264 and x265 on Linux x86-64. The times are not here, because that computer was busy with other work.
 
-A real recording, 3456x2234, 64 seconds, 231.3 MB, on an M1 Max with FFmpeg 8.1. The time of AmyShrink includes 14 seconds in which it
-compares every frame; the others do not check anything.
+A real recording, 3456x2234, 64 seconds, 231.3 MB, on an M1 Max with FFmpeg 8.1. AmyShrink compares every frame in
+this time; the others do not check anything.
 
 | | Size | Time | Processor time | PSNR, average / worst | VMAF, average / worst |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **AmyShrink** | 35.5 MB | 35.5 s | 242 s | 53.7 / 51.5 dB | 100.0 / 100.0 |
+| **AmyShrink** | 35.5 MB | 32.3 s | 223 s | 53.7 / 51.5 dB | 100.0 / 100.0 |
 | x264 with the same settings | 35.0 MB | 25.8 s | 168 s | 54.3 / 51.9 dB | 100.0 / 100.0 |
 | Apple's video chip, HEVC, quality 80 | 39.2 MB | 34.0 s | 41 s | 52.2 / 51.0 dB | 100.0 / 99.9 |
 | Apple's video chip, HEVC, quality 65 | 15.2 MB | 34.0 s | 41 s | 47.1 / 46.0 dB | 97.8 / 96.9 |
@@ -111,7 +114,23 @@ compares every frame; the others do not check anything.
 | x265, as FFmpeg sets it | 7.7 MB | 150.4 s | 826 s | 45.7 / 43.3 dB | 97.4 / 96.3 |
 | FFmpeg, copied | 231.3 MB | 0.1 s | 0 s | the same | the same |
 
-One run each. PSNR of every sixth frame and VMAF of every thirtieth.
+One run each, and AmyShrink on a busier computer than the others. PSNR of every sixth frame and VMAF of every thirtieth.
 
-What Amy's own code needs, from `amy profile run --collect memory`: 0.48 MB of memory and 1,182 allocations for a video of 12
-seconds, and 9.1 MB for one of an hour with 108,000 frames. Nearly all processor time is spent in FFmpeg.
+**Why not much faster?** Decoding this video alone takes 11.1 s with all processors, and Amy's own code 0.09 s. So even an encoder
+that takes no time would make it three times as fast, not a hundred times. Only copying takes milliseconds, and that saves nothing.
+
+A calmer recording, 3456x2234, 31 seconds, 63.9 MB, on the same computer while it was busy. The first three ran twice in turns:
+
+| | Size | Time | Processor time | PSNR, average / worst | VMAF, average / worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **AmyShrink** | 9.1 MB | 23.8 and 21.8 s | 103 s | 53.6 / 50.3 dB | 99.9 / 99.2 |
+| x264 with the same settings | 6.7 MB | 20.3 and 22.4 s | 76 s | 54.9 / 50.3 dB | 99.9 / 99.2 |
+| Apple's video chip, HEVC, quality 80, speed first | 8.2 MB | 9.2 and 9.3 s | 21 s | 48.8 / 48.0 dB | 99.4 / 99.0 |
+| x264, as FFmpeg sets it | 5.2 MB | 25.5 s | 129 s | 49.5 / 45.4 dB | 99.5 / 97.1 |
+| x265, as FFmpeg sets it | 2.8 MB | 111.1 s | 397 s | 44.9 / 41.4 dB | 97.4 / 94.5 |
+| avconvert, HEVC, highest quality | 60.8 MB | 18.1 s | | 58.9 / 47.4 dB | 99.9 / 96.9 |
+
+Here the pieces cost more than they bring: 4.2 of the 9.1 MB are the seven frames with which they begin, where one x264 needs three.
+
+What Amy's own code needs, from `amy profile run --collect memory`: 13.0 MB of memory for an hour of video with 108,000 frames.
+Nearly all processor time is spent in FFmpeg.

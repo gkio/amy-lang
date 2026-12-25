@@ -180,8 +180,7 @@ impl<'a> Checker<'a> {
     pub(super) fn use_constant(&mut self, id: usize, span: Span) -> Res<E> {
         let Constant { name, kind, span: declared, .. } = self.constants[id];
         if kind != Kind::Table {
-            let value = self.constant(id)?;
-            return Ok(node(value.k, value.ty, span));
+            return self.use_number(id, span);
         }
         if self.making.contains(&id) {
             return err(span, format!("`{name}` would need itself"));
@@ -205,11 +204,44 @@ impl<'a> Checker<'a> {
         Ok(node(K::Deref(node(K::Table(table), borrow, span).into()), ty, span))
     }
 
+    /// The same for a number or a text. If it is made of others, a function gets the calculation, but another constant only the
+    /// name: written out, one that uses two others would have twice their size, and so on.
+    fn use_number(&mut self, id: usize, span: Span) -> Res<E> {
+        if !self.f.named {
+            let value = self.constant(id)?;
+            return Ok(node(value.k, value.ty, span));
+        }
+        if let Some((k, ty)) = self.uses.get(&id).cloned() {
+            // Only a whole number takes the type that is wanted where it is used.
+            let ty = ty.unwrap_or_else(|| self.types.var(true));
+            return Ok(node(k, ty, span));
+        }
+        let value = self.constant(id)?;
+        let k = if let K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) = value.k { value.k } else { K::Constant(id) };
+        let settled = (!self.types.has_vars(value.ty)).then(|| self.types.head(value.ty));
+        self.uses.insert(id, (k.clone(), settled));
+        Ok(node(k, value.ty, span))
+    }
+
+    /// What `K::Constant` stands for, once it is known that its type is `ty`.
+    pub(super) fn constant_as(&mut self, id: usize, ty: Ty) -> Res<K> {
+        if let Some(value) = self.values.get(&(id, ty)) {
+            return Ok(value.clone());
+        }
+        let mut value = self.constant(id)?;
+        self.types.unify(value.ty, ty);
+        self.resolve(&mut value)?;
+        // What cannot be worked out stays a calculation: a program that divides by zero says where.
+        let _ = self.compute(&mut value);
+        self.values.insert((id, ty), value.k.clone());
+        Ok(value.k)
+    }
+
     /// The value of a constant, which has the same types as if it stood there itself.
     pub(super) fn constant(&mut self, id: usize) -> Res<E> {
         let Constant { module, ty, value, kind, .. } = self.constants[id];
         self.apart(module, |c| {
-            c.f.constant = kind == Kind::Table;
+            (c.f.constant, c.f.named) = (kind == Kind::Table, true);
             let ty = ty.map(|ty| c.ty(c.ast().types[ty])).transpose()?;
             match ty {
                 Some(ty) => c.value(value, ty),
@@ -355,12 +387,13 @@ impl<'a> Checker<'a> {
             }
         });
         result?;
-        let number = |e: &E| Number::of(&e.k).expect("the checker computes with numbers only");
+        // What compares values of a `type` is none.
+        let number = |e: &E| Number::of(&e.k).ok_or_else(|| Diag::new(e.span, "a constant can only be calculated from numbers; let a function work this out"));
         e.k = match &e.k {
             K::Float(n) if self.is_single(e.ty) => K::Float(*n as f32 as f64),
-            K::Un(op, a) => self.invert(*op, number(a), e.ty).into(),
-            K::Bin(op, a, b) => self.combine(*op, number(a), number(b), e.ty, e.span)?.into(),
-            K::Cast(a) => self.convert(number(a), e.ty).into(),
+            K::Un(op, a) => self.invert(*op, number(a)?, e.ty).into(),
+            K::Bin(op, a, b) => self.combine(*op, number(a)?, number(b)?, e.ty, e.span)?.into(),
+            K::Cast(a) => self.convert(number(a)?, e.ty).into(),
             _ => return Ok(()),
         };
         Ok(())
