@@ -12,6 +12,7 @@ extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
 extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
 extern function symlink(target: Ptr<u8>, path: Ptr<u8>): i32
 extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function renamex_np(from: Ptr<u8>, to: Ptr<u8>, how: u32): i32
 extern function unlink(path: Ptr<u8>): i32
 extern function mkdir(path: Ptr<u8>, mode: i32): i32
 extern function rmdir(path: Ptr<u8>): i32
@@ -99,6 +100,17 @@ export function systemValue(name: string): string {
   unsafe {
     if (sysctlbyname(__address(key.bytes()[0]), __address(room[0]), __address(size), null, 0) != 0) return ""
     return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+/// A number that the system knows by a name, or 0.
+export function systemCount(name: string): i64 {
+  const key = `${name}\0`
+  let value: u64[1]
+  let size = 8
+  unsafe {
+    value[0] = 0
+    return sysctlbyname(__address(key.bytes()[0]), __address(value[0]) as Ptr<u8>, __address(size), null, 0) == 0 ? value[0] as i64 : 0
   }
 }
 
@@ -233,6 +245,14 @@ export function renamePath(from: string, to: string) throws {
   const old = `${from}\0`
   const next = `${to}\0`
   unsafe { if (rename(__address(old.bytes()[0]), __address(next.bytes()[0])) != 0) throw systemError("cannot rename", from) }
+}
+
+/// The same, but it fails if there is already something.
+export function moveTo(from: string, to: string) throws {
+  const start = `${from}\0`
+  const end = `${to}\0`
+  // 4 is RENAME_EXCL.
+  unsafe { if (renamex_np(__address(start.bytes()[0]), __address(end.bytes()[0]), 4) != 0) throw systemError("cannot move something to", to) }
 }
 
 export function removeFile(path: string) throws {

@@ -49,6 +49,19 @@ export struct Packages {
     if (!isSigned(head.textAt("protected"), head.textAt("signature"), this.payload, this.start)) throw notSigned()
   }
 
+  /// The commit of homebrew/cask that the packages are from. It stands behind all of them.
+  caskHead(): string {
+    const end = this.names.indexOf("\n#", this.names.indexOf(`#${CASKS}\n`) ?? 0) ?? this.names.length
+    let line = end
+    while (line > 0 && this.names[line - 1] != "\n") line -= 1
+    const words = this.names.slice(line, end).split("\t")
+    const from = this.start + (words.length > 2 ? parseInt(words[2]) ?? 0 : 0)
+    const rest = this.payload.text(from, this.payload.size)
+    const key = "\"cask_tap_git_head\":\""
+    const at = rest.indexOf(key)
+    return at == null ? "" : rest.slice(at + key.length, rest.indexOf("\"", at + key.length) ?? rest.length)
+  }
+
   each(part: string, visit: (name: string, rest: string) => void) {
     const start = this.names.indexOf(`#${part}\n`)
     if (start == null) return

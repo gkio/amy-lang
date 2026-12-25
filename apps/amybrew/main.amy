@@ -10,6 +10,7 @@ import { place, versions, versionsAsJson } from "./list"
 import { search } from "./search"
 import { uninstall } from "./uninstall"
 import { install } from "./install"
+import { installCask, uninstallCasks } from "./cask"
 
 /// Seconds after which brew loads the packages again before any command: 7 days.
 const OLD = 604800
@@ -69,12 +70,23 @@ function answer(settings: Settings, words: Words): Answer throws {
     }
   }
   if (words.command == "uninstall" || words.command == "remove" || words.command == "rm") {
-    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae"])
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--cask", "--casks"])
+    const areCasks = words.names.length > 0 && !words.names.some(name => entryAt(`${settings.cellar}/${name}`).kind != Kind.None)
+    if (given[4] || given[5] || areCasks && !given[2] && !given[3]) {
+      if (given[2] || given[3] || words.names.length == 0) throw leave("these flags together")
+      return try uninstallCasks(settings, try packagesFor(settings), words.names, given[0] || given[1])
+    }
     return try uninstall(settings, try packagesFor(settings), words.names, given[0] || given[1])
   }
   if (words.command == "install") {
-    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask"])
-    return try install(settings, try packagesFor(settings), words.names, { dry: given[0] || given[1], formula: given[2] || given[3], asks: !given[4] })
+    const given = try flagsOf(words, ["--dry-run", "-n", "--formula", "--formulae", "--no-ask", "--cask", "--casks"])
+    const packages = try packagesFor(settings)
+    const isCask = words.names.length == 1 && !packages.hasFormula(words.names[0]) && packages.hasCask(words.names[0])
+    if (given[5] || given[6] || isCask && !given[2] && !given[3]) {
+      if (given[2] || given[3] || words.names.length != 1) throw leave("only one cask at a time is done here")
+      return try installCask(settings, packages, words.names[0], given[0] || given[1])
+    }
+    return try install(settings, packages, words.names, { dry: given[0] || given[1], formula: given[2] || given[3], asks: !given[4] })
   }
   throw leave("AmyBrew has no such command")
 }

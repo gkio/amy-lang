@@ -17,6 +17,7 @@ export struct Download {
 /// Loads what is not there yet, everything at the same time. Nothing gets its name before its sum is right.
 export function fetch(settings: Settings, downloads: Download[]) throws {
   try makeFolders(`${settings.cache}/downloads`)
+  if (downloads.some(one => one.link.startsWith("Cask/"))) try makeFolders(`${settings.cache}/Cask`)
   const missing: Download[] = []
   for (const one of downloads) {
     const path = one.path(settings)
@@ -60,12 +61,15 @@ function isRight(settings: Settings, one: Download): bool {
 }
 
 function load(settings: Settings, downloads: Download[]): i64 throws {
-  // One process for all, so that they share connections. The word after `Bearer` is what GitHub gives to everybody.
+  // One process for all, so that they share connections.
   const words = [
     "/usr/bin/curl", "--disable", "--fail", "--location", "--proto", "=https", "--silent", "--show-error", "--retry", "3",
     "--connect-timeout", "15", "--parallel", "--parallel-max", "16", "--continue-at", "-",
-    "--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ==",
   ]
+  if (downloads.some(one => one.url.startsWith("https://ghcr.io/"))) {
+    // What GitHub gives to everybody. Nobody else gets to see it.
+    for (const word of ["--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ=="]) words.push(word)
+  }
   for (const one of downloads) {
     words.push("--output")
     words.push(partOf(one.path(settings)))
@@ -77,7 +81,7 @@ function load(settings: Settings, downloads: Download[]): i64 throws {
 /// The short name in the cache. Without it brew takes the file for something that nobody uses, and deletes it.
 function shorten(settings: Settings, one: Download) throws {
   const link = `${settings.cache}/${one.link}`
-  const target = `downloads/${sha256OfText(one.url)}--${one.name}`
+  const target = `${one.link.startsWith("Cask/") ? "../" : ""}downloads/${sha256OfText(one.url)}--${one.name}`
   if (linkTarget(link) == target) return
   if (entryAt(link).kind != Kind.None) try removeFile(link)
   try makeLink(target, link)

@@ -58,11 +58,11 @@ export function isSigned(head: string, signature: string, payload: Mapped, from:
 }
 
 /// A variable of a framework. The name ends with a zero byte.
-function address(name: string): Ptr<Ptr<u8>> {
+export function address(name: string): Ptr<Ptr<u8>> {
   // This program with all that is linked to it. 2 is RTLD_NOW.
   unsafe { return dlsym(dlopen(null, 2), __address(name.bytes()[0])) }
 }
-function constant(name: string): Ptr<u8> { unsafe { return address(name)[0] } }
+export function constant(name: string): Ptr<u8> { unsafe { return address(name)[0] } }
 
 /// The bytes of Base64, also of the kind for URLs. Empty if it is none.
 export function decoded(text: string): u8[] {

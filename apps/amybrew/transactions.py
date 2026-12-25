@@ -4,15 +4,16 @@ say and every file that they leave.
 
     transactions.py LAB AMYBREW [start of a name ...]
 
-It works in copies of LAB, LAB-1 and LAB-2, at the same time. LAB has `prefix`, `cache`, and `brew-lab`, which runs its first argument's program with an environment of its own. Never a real
+It works in copies of LAB, LAB-1 to LAB-3, at the same time. LAB has `prefix`, `cache`, and `brew-lab`, which runs its first argument's program with an environment of its own. Never a real
 Homebrew: everything that is installed there is replaced."""
-import hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
+import difflib, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
 
-AT_ONCE = 2
+AT_ONCE = 3
 LAB, AMYBREW, WANTED = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3:]
 PREFIX, CACHE = f"{LAB}/prefix", f"{LAB}/cache"
 FOLDERS = ["Cellar", "Caskroom", "Frameworks", "bin", "etc", "include", "lib", "opt", "sbin", "share", "var"]
-APPS = f"{LAB}/home/Applications"
+# Where casks put things outside of the prefix. `brew-lab` has to say so with HOMEBREW_CASK_OPTS.
+OUTSIDE = [f"{LAB}/apps", f"{LAB}/home/Library/Fonts"]
 assert LAB.startswith(("/private/tmp/", "/private/var/")), "this is no disposable Homebrew"
 
 # name: what brew does before, and then what both do
@@ -27,6 +28,13 @@ CASES = {
     "install, dependency is there": (["install oniguruma"], ["install jq"]),
     "install, already there": (["install jq"], ["install jq"]),
     "install and uninstall": ([], ["install jq", "uninstall jq"]),
+    "cask, app in a zip": ([], ["install --cask sloth"]),
+    "cask, app and program in an image": ([], ["install --cask hex-fiend"]),
+    "cask, fonts": ([], ["install font-fira-code"]),
+    "cask, already there": (["install --cask sloth"], ["install --cask sloth"]),
+    "cask, uninstall": (["install --cask hex-fiend"], ["uninstall --cask hex-fiend"]),
+    "cask, uninstall fonts": (["install --cask font-fira-code"], ["uninstall font-fira-code"]),
+    "cask, installed here and removed by brew": ([], ["install --cask hex-fiend", "BREW uninstall --cask hex-fiend"]),
 }
 
 
@@ -47,6 +55,8 @@ def share():
 
 
 def run(program, command):
+    if command.startswith("BREW "):
+        program, command = f"{PREFIX}/bin/brew", command[5:]
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX} AMYBREW_EXPLAIN=1")
     done = subprocess.run([f"{LAB}/brew-lab", *command.split()], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
     return done.returncode, done.stdout, done.stderr
@@ -64,6 +74,9 @@ class State:
         for name in FOLDERS:
             if os.path.lexists(f"{PREFIX}/{name}"):
                 clone(f"{PREFIX}/{name}", f"{self.folder}/{name}")
+        for i, path in enumerate(OUTSIDE):
+            if os.path.lexists(path):
+                clone(path, f"{self.folder}/outside-{i}")
         for name in ("linkage.json",):
             if os.path.exists(f"{CACHE}/{name}"):
                 shutil.copy2(f"{CACHE}/{name}", f"{self.folder}/{name}")
@@ -73,6 +86,10 @@ class State:
             remove(f"{PREFIX}/{name}")
             if os.path.lexists(f"{self.folder}/{name}"):
                 clone(f"{self.folder}/{name}", f"{PREFIX}/{name}")
+        for i, path in enumerate(OUTSIDE):
+            remove(path)
+            if os.path.lexists(f"{self.folder}/outside-{i}"):
+                clone(f"{self.folder}/outside-{i}", path)
         remove(f"{CACHE}/linkage.json")
         if os.path.exists(f"{self.folder}/linkage.json"):
             shutil.copy2(f"{self.folder}/linkage.json", f"{CACHE}/linkage.json")
@@ -105,22 +122,40 @@ def content(path):
     return hashlib.sha256(data).hexdigest()
 
 
+def lines(text, other):
+    """What only the first has, if there is more than one line."""
+    if text is None or other is None or "\n" not in text:
+        return str(text)[:400]
+    return "\n             ".join(line[2:] for line in difflib.ndiff(other.split("\n"), text.split("\n")) if line[0] == "+")[:1500]
+
+
+def marks(path):
+    """The attributes of a file, without the ones that macOS gives each file, and without what is new each time."""
+    lines = subprocess.run(["/usr/bin/xattr", "-lsx", path], capture_output=True, text=True).stdout.split("\n")
+    names = sorted(line[:-1] for line in lines if line.endswith(":") and "provenance" not in line)
+    flags = subprocess.run(["/usr/bin/xattr", "-ps", "com.apple.quarantine", path], capture_output=True, text=True).stdout.split(";")[0]
+    return ",".join(names) + " " + flags
+
+
 def tree():
     found = {}
-    for root in [f"{PREFIX}/{name}" for name in FOLDERS] + [APPS]:
+    for root in [f"{PREFIX}/{name}" for name in FOLDERS] + OUTSIDE:
         for folder, folders, files in os.walk(root):
             for name in [""] + folders + files:
                 path = os.path.join(folder, name).rstrip("/")
-                info = os.lstat(path)
+                info, real = os.lstat(path), path
                 # Lock files stay, and which ones there are says nothing. `tmp` is only for the work itself.
                 if "/var/homebrew/locks" in path or "/var/homebrew/tmp" in path or name == ".DS_Store":
                     continue
+                path = re.sub(r"(/\.metadata/[^/]+)/\d{14}\.\d{3}", r"\1/TIME", path) if "/.metadata/" in path else path
                 if stat.S_ISLNK(info.st_mode):
                     found[path] = "link " + os.readlink(path)
                 elif stat.S_ISDIR(info.st_mode):
                     found[path] = "folder %o" % stat.S_IMODE(info.st_mode)
                 else:
-                    found[path] = "file %o %s" % (stat.S_IMODE(info.st_mode), content(path))
+                    found[path] = "file %o %s" % (stat.S_IMODE(info.st_mode), content(real))
+                if root in OUTSIDE or "/Caskroom" in path:
+                    found[path] += " " + marks(real) + (f" group {info.st_gid}" if root == OUTSIDE[0] and path != root else "")
     if os.path.exists(f"{CACHE}/linkage.json"):
         for keg, libraries in json.load(open(f"{CACHE}/linkage.json")).items():
             # AmyBrew leaves this to brew, which adds what is missing. Nothing may be there for a keg that is gone.
@@ -140,14 +175,19 @@ def told(text):
 if "ALONE" not in os.environ:
     share()
 failed = 0
+for package in ("jq", "oniguruma"):
+    if os.path.isdir(f"{PREFIX}/Cellar/{package}"):
+        run(f"{PREFIX}/bin/brew", f"uninstall --force --ignore-dependencies {package}")
+empty = State()
 for name in WANTED:
     before, commands = CASES[name]
-    for package in ("jq", "oniguruma"):
-        run(f"{PREFIX}/bin/brew", f"uninstall --force --ignore-dependencies {package}")
+    empty.restore()
     for command in before:
         status, _, errors = run(f"{PREFIX}/bin/brew", command)
         assert status == 0, errors
     state = State()
+    # So that both start from a copy.
+    state.restore()
     try:
         theirs = [run(f"{PREFIX}/bin/brew", command) for command in commands]
         their_tree = tree()
@@ -167,8 +207,10 @@ for name in WANTED:
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
         if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)):
-            wrong.append(f"{path.replace(LAB, '')}\n    brew:    {str(a)[:1500]}\n    amybrew: {str(b)[:1500]}")
+            wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
     left = "" if alone else "  (left to brew: " + "; ".join(re.findall(r"left to brew: ([^\n]*)", "".join(o[2] for o in ours))) + ")"
     print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}{left}  {len(our_tree)} paths"] + wrong[:12]), flush=True)
     failed += bool(wrong)
+empty.restore()
+empty.drop()
 sys.exit(failed > 0)

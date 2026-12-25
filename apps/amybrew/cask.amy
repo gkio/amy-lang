@@ -1,0 +1,620 @@
+//! Casks: programs and fonts as their makers publish them. Done here are those that consist of apps, fonts and links to
+//! programs; anything that needs an installer, a script or a password is for brew.
+//!
+//! Brew unpacks a cask, goes through all files once for each right and mark, and to take an app away copies it back first. Here
+//! everything is made ready in a folder of its own, all files are visited once, and apps only ever change their place.
+import { readFile, readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Packages, Package, packagesAge, packagesPath, replaceFile } from "./packages"
+import { Json, Type, parseJson, plain, pretty, copyOf } from "./json"
+import { Answer, Look, leave, isPlainName } from "./answer"
+import { Download, fetch } from "./fetch"
+import { isDeprecated, isDisabled } from "./search"
+import { caskVersion, foldersIn, isCaskFromCore, caskReceipt } from "./cellar"
+import { survey, neededByCasks, unneeded } from "./installed"
+import { makeFixedFolders, partsOf, workFolder, cleanWork } from "./keg"
+import { timeText } from "./bottle"
+import { brewVersion, cleanupIsDue } from "./install"
+import { systemNumber } from "./settings"
+import { QUARANTINE, attribute, giveToAdmins, languages, propertiesOf, quarantine, setAttribute } from "./mac"
+import {
+  Kind, Mapped, entryAt, targetAt, environment, folderOf, isFolder, isLink, isWritable, lockFile, linkTarget, makeFolders, makeLink, moveTo, nameOf,
+  removeFile, removeTree, renamePath, run, sandboxed, setInterruptible, setMode, start, systemCount, tidy, today, unixTime, wait,
+} from "./unix"
+
+/// Where each kind of thing goes, in the order in which brew notes it.
+const PLACES = [
+  "appdir", "appimagedir", "keyboard_layoutdir", "colorpickerdir", "prefpanedir", "qlplugindir", "mdimporterdir", "dictionarydir",
+  "fontdir", "servicedir", "input_methoddir", "internet_plugindir", "audio_unit_plugindir", "vst_plugindir", "vst3_plugindir",
+  "screen_saverdir",
+]
+const USUAL = [
+  "/Applications", "~/Applications", "/Library/Keyboard Layouts", "~/Library/ColorPickers", "~/Library/PreferencePanes",
+  "~/Library/QuickLook", "~/Library/Spotlight", "~/Library/Dictionaries", "~/Library/Fonts", "~/Library/Services",
+  "~/Library/Input Methods", "~/Library/Internet Plug-Ins", "~/Library/Audio/Plug-Ins/Components", "~/Library/Audio/Plug-Ins/VST",
+  "~/Library/Audio/Plug-Ins/VST3", "~/Library/Screen Savers",
+]
+
+enum Sort { App, Font, Binary }
+
+/// Something that gets a place outside of the Caskroom. `source` is where the Caskroom has it, or a link to it.
+struct Thing { sort: Sort, source: string, target: string }
+
+/// The word that brew has for it.
+function wordOf(sort: Sort): string { return sort == Sort.App ? "App" : sort == Sort.Font ? "Font" : "Binary" }
+
+/// The folders of the user: what brew writes into `config.json`.
+function placesOf(settings: Settings): Json throws {
+  const usual = Json.object()
+  const list = Json.list()
+  for (const language of languages()) list.items.push(Json.of(language))
+  usual.set("languages", list)
+  for (let i = 0; i < PLACES.length; i++) usual.set(PLACES[i], Json.of(fromHome(USUAL[i])))
+  const own = Json.object()
+  const words = environment("HOMEBREW_CASK_OPTS") ?? ""
+  if (words.includes("\"") || words.includes("'") || words.includes("\\")) throw leave("HOMEBREW_CASK_OPTS has quotes")
+  for (const word of words.split(" ")) {
+    if (word == "") continue
+    const at = word.indexOf("=") ?? 0
+    const key = at > 2 ? word.slice(2, at) : ""
+    if (!PLACES.some(place => place == key)) throw leave(`HOMEBREW_CASK_OPTS has ${word}`)
+    own.set(key, Json.of(tidy(fromHome(word.slice(at + 1, word.length)))))
+  }
+  const all = Json.object()
+  all.set("default", usual)
+  all.set("env", own)
+  all.set("explicit", Json.object())
+  return all
+}
+
+function fromHome(path: string): string { return path.startsWith("~/") ? `${environment("HOME") ?? ""}${path.slice(1, path.length)}` : path }
+
+function placeIn(places: Json, key: string): string {
+  for (const part of ["explicit", "env", "default"]) {
+    const at = places.place(part)
+    if (at >= 0 && places.items[at].textAt(key) != "") return places.items[at].textAt(key)
+  }
+  return ""
+}
+
+/// Words and keys as they are in receipts: without the colon that they have in the packages, and with real places.
+function told(json: Json, settings: Settings, apps: string): Json {
+  let now: Json = { type: json.type, text: json.type == Type.Text ? realText(withoutColon(json.text), settings, apps) : json.text }
+  for (const key of json.keys) now.keys.push(withoutColon(key))
+  for (const item of json.items) now.items.push(told(item, settings, apps))
+  return now
+}
+
+function withoutColon(text: string): string { return text.startsWith(":") ? text.slice(1, text.length) : text }
+function realText(text: string, settings: Settings, apps: string): string {
+  return text.replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix)
+}
+
+/// The parts of a cask in the order in which brew notes them: `[{"app": ["Some.app"]}, …]`.
+function noted(settings: Settings, entry: Json, apps: string): Json throws {
+  const at = entry.place("raw_artifacts")
+  if (at < 0) throw leave("the cask has no parts")
+  const list = Json.list()
+  for (const kinds of [[":uninstall"], [":app", ":font"], [":binary"], [":zap"]]) {
+    for (const raw of entry.items[at].items) {
+      const kind = raw.items[0].text
+      if (!kinds.some(one => one == kind)) continue
+      const words = Json.list()
+      for (let i = 1; i < raw.items.length; i++) {
+        const part = told(raw.items[i], settings, apps)
+        // Names come as a list, and what belongs to them as an object.
+        if (part.type == Type.List) for (const item of part.items) words.items.push(copyOf(item))
+        else if (part.type == Type.Object && part.keys.length == 0) continue
+        else words.items.push(copyOf(part))
+      }
+      const one = Json.object()
+      one.set(withoutColon(kind), words)
+      list.items.push(one)
+    }
+  }
+  if (list.items.length != entry.items[at].items.length) throw leave("the cask has parts that only brew can install")
+  if (plain(list).includes("$")) throw leave("the cask has a place that only brew knows")
+  return list
+}
+
+/// The things in a noted list, with where they belong.
+function thingsOf(settings: Settings, list: Json, places: Json, folder: string): Thing[] throws {
+  const things: Thing[] = []
+  for (const one of list.items) {
+    const kind = one.keys[0]
+    if (kind == "zap" || kind == "uninstall") continue
+    const words = one.items[0].items
+    if (words.length == 0 || words.length > 2 || words[0].type != Type.Text) throw leave("a part of the cask is unusual")
+    const name = words[0].text
+    const wish = words.length == 2 ? words[1].textAt("target") : ""
+    if (words.length == 2 && (wish == "" || words[1].keys.length != 1)) throw leave("a part of the cask is unusual")
+    if (tidy(`/${name}`) != (name.startsWith("/") ? name : `/${name}`)) throw leave(`${name} is an unusual place`)
+    const source = name.startsWith("/") ? name : `${folder}/${name}`
+    if (kind == "app" || kind == "font") {
+      if (wish != "" || name.startsWith("/")) throw leave(`${name} gets another name`)
+      const target = `${placeIn(places, kind == "app" ? "appdir" : "fontdir")}/${nameOf(name)}`
+      things.push({ sort: kind == "app" ? Sort.App : Sort.Font, source, target })
+    } else if (kind == "binary") {
+      const place = fromHome(wish == "" ? nameOf(name) : wish)
+      things.push({ sort: Sort.Binary, source, target: place.startsWith("/") ? place : `${settings.prefix}/bin/${place}` })
+    } else throw leave(`brew has to take care of ${kind}`)
+  }
+  return things
+}
+
+// ---- Installing ----
+
+/// The kinds of files that casks come in and that need nothing but what macOS has.
+const ENDINGS = [".tar.gz", ".tar.xz", ".tar.bz2", ".tgz", ".zip", ".dmg", ".ttf", ".otf"]
+
+export function installCask(settings: Settings, packages: Packages, token: string, dry: bool): Answer throws {
+  if (!isPlainName(token)) throw leave(`the name ${token}`)
+  if (settings.updateAfter >= 0 && packagesAge(settings) > settings.updateAfter) throw leave("brew updates itself first")
+  if (entryAt(`${settings.caskroom}/${token}`).kind != Kind.None) return try alreadyThere(settings, packages, token)
+  if (cleanupIsDue(settings)) throw leave("brew cleans up after this")
+  const about = packages.aboutCask(token)
+  const entry = try packages.cask(token)
+  if (about == null || entry == null) throw leave(`there is no cask ${token}`)
+  try canInstall(settings, token, about, entry)
+  const version = entry.textAt("version")
+  const url = entry.textsAt("url_args")[0]
+  const places = try placesOf(settings)
+  const list = try noted(settings, entry, placeIn(places, "appdir"))
+  const folder = `${settings.caskroom}/${token}/${version}`
+  const things = try thingsOf(settings, list, places, folder)
+  if (things.length == 0) throw leave(`${token} has nothing to install`)
+  for (const thing of things) if (entryAt(thing.target).kind != Kind.None) throw leave(`there is already something at ${thing.target}`)
+  if (!isWritable(settings.prefix)) throw leave(`${settings.prefix} belongs to somebody else`)
+  const look = Look.of(settings)
+  if (dry) return { out: `${look.headline("Would install 1 cask:")}\n${token} ${version}\n` }
+
+  try makeFolders(`${settings.prefix}/var/homebrew/locks`)
+  if (!(try lockFile(`${settings.prefix}/var/homebrew/locks/${token}.cask.lock`))) throw new Error(`Another process is already at work on ${token}.`, "BUSY")
+  try packages.check()
+  const file = try downloadOf(settings, token, version, url, entry.textAt("sha256"))
+  printError(look.headline(`Fetching downloads for: ${token}`))
+  try fetch(settings, [copyOfDownload(file)])
+  const path = file.path(settings)
+  if (!quarantine(path, url, entry.textAt("homepage"))) throw leave("the download could not be marked as one from the internet")
+  printError(`${look.green("✔︎")} Cask ${token} (${version})`)
+
+  const work = try workFolder(settings)
+  const ready = `${work}/${token}`
+  let detaching = -1
+  try {
+    makeFolders(ready)
+    detaching = unpack(settings, path, file.name, work, ready)
+    markAll(ready, attribute(path, QUARANTINE), things, folder)
+    if (detaching >= 0 && wait(detaching) != 0) throw leave("the disk image could not be put away")
+    detaching = -1
+    for (const thing of things) {
+      if (thing.source.startsWith(`${folder}/`) && entryAt(`${ready}${thing.source.slice(folder.length, thing.source.length)}`).kind == Kind.None) throw leave(`${thing.source} is not in the download`)
+    }
+  } catch (e) {
+    if (detaching >= 0) wait(detaching)
+    cleanWork(work)
+    throw e
+  }
+  setInterruptible(false)
+  let out = `${look.title(`Installing Cask ${token}`)}\n`
+  try {
+    makeFixedFolders(settings)
+    out += putInPlace(settings, packages, token, version, entry, list, places, things, ready, look)
+  } catch (e) {
+    try takeBack(settings, token, things)
+    cleanWork(work)
+    throw leave(`it could not be put in place, and was taken away again: ${e.message}`)
+  }
+  cleanWork(work)
+  return { out: `${out}${settings.emoji ? `${environment("HOMEBREW_INSTALL_BADGE") ?? "🍺"}  ` : ""}${token} was successfully installed.\n` }
+}
+
+function alreadyThere(settings: Settings, packages: Packages, token: string): Answer throws {
+  const entry = try packages.cask(token)
+  const version = caskVersion(settings, token)
+  if (entry == null || version == "" || version != entry.textAt("version") || !isCaskFromCore(settings, token)) throw leave(`another ${token} is installed`)
+  if (entry.isTrue("auto_updates")) throw leave(`${token} may have updated itself`)
+  if (!caskReceipt(settings, token).isTrue("installed_on_request")) throw leave(`${token} came for something else, and is asked for now`)
+  return { errors: `Warning: Not upgrading ${token}, the latest version is already installed\n` }
+}
+
+/// Leaves everything to brew that needs more than to be unpacked and put in its place.
+function canInstall(settings: Settings, token: string, about: Package, entry: Json) throws {
+  if (about.incompatible || isDeprecated(about, today()) || isDisabled(about, today())) throw leave(`${token} is deprecated, disabled or not for this Mac`)
+  for (const key of ["raw_caveats", "caveats_rosetta", "container_args", "renames", "languages", "language_variations"]) {
+    if (entry.has(key)) throw leave(`${token} has ${key}`)
+  }
+  if (entry.textAt("sha256").length != 64) throw leave(`${token} does not say which SHA-256 it has`)
+  if (entry.textAt("tap_string") != "homebrew/cask") throw leave(`${token} is from another tap`)
+  const extra = entry.place("url_kwargs")
+  if (extra >= 0 && entry.items[extra].keys.some(key => key != ":verified")) throw leave(`the address of ${token} needs more than a request`)
+  const urls = entry.textsAt("url_args")
+  if (urls.length != 1 || !urls[0].startsWith("https://") || urls[0].includes("\"")) throw leave(`${token} has an unusual address`)
+  const needs = entry.place("depends_on_args")
+  if (needs >= 0) for (let i = 0; i < entry.items[needs].keys.length; i++) {
+    const key = entry.items[needs].keys[i]
+    const value = entry.items[needs].items[i].text
+    const system = systemNumber(withoutColon(value))
+    if (key == ":macos" && (value == ":any" || system > 0 && system <= settings.system) || key == ":arch" && value == ":arm64") continue
+    throw leave(`${token} needs ${key} ${value}`)
+  }
+  const others = entry.place("conflicts_with_args")
+  if (others >= 0) for (const list of entry.items[others].items) {
+    const names = list.type == Type.Text ? [list.text] : list.items.map(item => item.text)
+    for (const name of names) if (entryAt(`${settings.caskroom}/${nameOf(name)}`).kind != Kind.None) throw leave(`${token} conflicts with ${name}`)
+  }
+}
+
+function downloadOf(settings: Settings, token: string, version: string, url: string, sum: string): Download throws {
+  const end = url.indexOf("?") ?? url.length
+  const name = nameOf(url.slice(0, end))
+  const ending = ENDINGS.find(ending => name.endsWith(ending))
+  if (ending == null || name.includes("%")) throw leave(`${name} is an unusual file`)
+  const file: Download = { url, sum, name, link: `Cask/${token}--${version}${ending}` }
+  // Brew may know the file by the name that the server gave it.
+  const start = nameOf(file.path(settings)).slice(0, 66)
+  try {
+    for (const entry of readFolder(`${settings.cache}/downloads`)) {
+      if (entry.name.startsWith(start) && entry.name.endsWith(ending)) file.name = entry.name.slice(66, entry.name.length)
+    }
+  } catch (e) { }
+  return file
+}
+
+function copyOfDownload(one: Download): Download { return { url: one.url, sum: one.sum, name: one.name, link: one.link } }
+
+/// Unpacks a download into a folder, without network and without rights elsewhere. Returns the program that still puts a disk
+/// image away, or -1.
+function unpack(settings: Settings, path: string, name: string, work: string, ready: string): i64 throws {
+  if (name.endsWith(".dmg")) return try unpackImage(path, work, ready)
+  let words = ["/usr/bin/tar", "--extract", "--no-same-owner", "--file", path, "--directory", ready]
+  if (name.endsWith(".zip")) {
+    const names = try listOf(path)
+    // Only `ditto` puts what macOS notes about files back to them.
+    words = names.includes("__MACOSX") || names.includes("._") ? ["/usr/bin/ditto", "-x", "-k", path, ready]
+      : ["/usr/bin/unzip", "-qq", "-o", path, "-d", ready]
+  } else if (name.endsWith(".ttf") || name.endsWith(".otf")) words = ["/bin/cp", "-p", path, `${ready}/${name}`]
+  const all = ["/usr/bin/env", "TZ=UTC"]
+  for (const word of words) all.push(word)
+  if (try run(sandboxed(all, ready, [path]), "", "/dev/null") != 0) throw leave("the download could not be unpacked")
+  if (isFolder(`${ready}/__MACOSX`)) try removeTree(`${ready}/__MACOSX`)
+  const inside = try readFolder(ready)
+  if (inside.length == 1 && ENDINGS.some(ending => inside[0].name.endsWith(ending)) && !name.endsWith(inside[0].name)) throw leave("there is another archive in the download")
+  return -1
+}
+
+/// The part of a zip file that has the names of all files in it.
+function listOf(path: string): string throws {
+  const file = try Mapped.open(path)
+  const from = file.size > 65557 ? file.size - 65557 : 0
+  const end = file.text(from, file.size)
+  const bytes = end.bytes()
+  for (let i = bytes.length - 22; i >= 0; i--) {
+    if (bytes[i] != 0x50 || bytes[i + 1] != 0x4b || bytes[i + 2] != 5 || bytes[i + 3] != 6) continue
+    const size = numberAt(bytes, i + 12)
+    const at = numberAt(bytes, i + 16)
+    if (at + size > file.size) break
+    return file.text(at, at + size)
+  }
+  throw leave("the zip file has an unusual end")
+}
+
+function numberAt(bytes: u8[], at: i64): i64 {
+  return bytes[at] as i64 | (bytes[at + 1] as i64) << 8 | (bytes[at + 2] as i64) << 16 | (bytes[at + 3] as i64) << 24
+}
+
+/// What disk images have only for the window in which they are shown.
+const DECORATION = [
+  ".background", ".com.apple.timemachine.donotpresent", ".com.apple.timemachine.supported", ".DocumentRevisions-V100", ".DS_Store",
+  ".fseventsd", ".MobileBackups", ".Spotlight-V100", ".TemporaryItems", ".Trashes", ".VolumeIcon.icns",
+  ".HFS+ Private Directory Data\r", ".HFS+ Private Data\r", "Desktop DB", "Desktop DF",
+]
+
+function unpackImage(path: string, work: string, ready: string): i64 throws {
+  const file = try Mapped.open(path)
+  const end = file.text(file.size - 512, file.size)
+  if (!end.startsWith("koly")) throw leave("the disk image has an unusual format")
+  const at = bigAt(end.bytes(), 216)
+  if (file.text(at, at + bigAt(end.bytes(), 224)).includes("<key>LPic</key>")) throw leave("the disk image asks for an agreement")
+  const mounts = `${work}/mounts`
+  try makeFolders(mounts)
+  // Its own sums say nothing new: the SHA-256 of the whole file was right.
+  const attach = ["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-noverify", "-mountrandom", mounts, path]
+  if (try run(attach, "/dev/null", "/dev/null") != 0) throw leave("the disk image could not be opened")
+  const volumes = foldersIn(mounts)
+  let fits = volumes.length == 1
+  try {
+    if (fits) {
+      const volume = `${mounts}/${volumes[0]}`
+      const words = ["/bin/cp", "-pR"]
+      for (const entry of readFolder(volume)) {
+        if (DECORATION.some(name => name == entry.name)) continue
+        const target = linkTarget(`${volume}/${entry.name}`)
+        if (target == "/Applications" || target == "/Applications/") continue
+        if (target != null && target.startsWith("/")) fits = false
+        words.push(`${volume}/${entry.name}`)
+      }
+      words.push(`${ready}/`)
+      fits = fits && words.length > 3 && run(sandboxed(words, ready, [volume]), "", "/dev/null") == 0
+    }
+  } catch (e) { fits = false }
+  if (fits) return try start(["/bin/sh", "-c", DETACH, "sh", `${mounts}/${volumes[0]}`], "/dev/null", "/dev/null")
+  for (const volume of volumes) try run(["/bin/sh", "-c", DETACH, "sh", `${mounts}/${volume}`], "/dev/null", "/dev/null")
+  throw leave("the disk image has something unusual in it")
+}
+
+/// Something may still look at the volume, such as Spotlight, so that it can take more than one try.
+const DETACH = "hdiutil detach -quiet \"$1\" || { sleep 1; hdiutil detach -quiet \"$1\"; } || { sleep 1; hdiutil detach -quiet -force \"$1\"; }"
+
+function bigAt(bytes: u8[], at: i64): i64 {
+  let value = 0
+  for (let i = 0; i < 8; i++) value = value << 8 | bytes[at + i] as i64
+  return value
+}
+
+/// Goes through everything once: it can be changed by the user, and is marked as from the internet. Apps also cannot be changed by
+/// others, and belong to those who may install programs.
+function markAll(ready: string, mark: string, things: Thing[], folder: string) throws {
+  const at = mark.indexOf(";")
+  if (at == null) throw leave("the download has an unusual mark")
+  // 0x100: it is where it belongs, so macOS need not run it from a copy elsewhere.
+  const flags = hexValue(mark.slice(0, at)) | 0x100
+  const now = `${hex4(flags)}${mark.slice(at, mark.length)}`
+  if (!setAttribute(ready, QUARANTINE, now)) throw leave("nothing can be marked here")
+  const apps: string[] = []
+  let shared = false
+  for (const thing of things) {
+    if (thing.sort != Sort.App) continue
+    apps.push(thing.source.slice(folder.length + 1, thing.source.length))
+    // Everybody who uses this Mac can start what is in the common folder.
+    if (["/Applications/", "/Library/", "/private/", "/tmp/"].some(start => thing.target.startsWith(start))) shared = true
+  }
+  for (const part of try partsOf(ready)) {
+    const path = `${ready}/${part.path}`
+    const inApp = apps.some(app => part.path == app || part.path.startsWith(`${app}/`))
+    if (part.entry.kind != Kind.Link) {
+      let mode = part.entry.mode | 0o200
+      if ((mode & 0o6000) != 0) throw leave(`${part.path} runs as somebody else`)
+      if (mode != part.entry.mode) try setMode(path, mode)
+      if (!setAttribute(path, QUARANTINE, now)) throw leave(`${part.path} cannot be marked`)
+      if (inApp) {
+        if (shared) mode |= part.entry.kind == Kind.Folder || (mode & 0o111) != 0 ? 0o555 : 0o444
+        if ((mode & ~0o022) != (part.entry.mode | 0o200)) try setMode(path, mode & ~0o022)
+      }
+    }
+    if (inApp) giveToAdmins(path)
+  }
+}
+
+function hexValue(text: string): i64 {
+  let value = 0
+  for (const c of text.bytes()) value = value * 16 + (c <= "9" ? c - "0" : (c | 32) - "a" + 10) as i64
+  return value
+}
+
+const DIGITS = "0123456789abcdef"
+function hex4(value: i64): string {
+  let text = ""
+  for (let shift = 12; shift >= 0; shift -= 4) { const digit = value >> shift & 15; text += DIGITS.slice(digit, digit + 1) }
+  return text
+}
+
+/// From here on others can see it. What brew needs to know comes first, so that it can take away also what is only half there.
+function putInPlace(settings: Settings, packages: Packages, token: string, version: string, entry: Json, list: Json, places: Json, things: Thing[], ready: string, look: Look): string throws {
+  const root = `${settings.caskroom}/${token}`
+  const time = unixTime()
+  if (!isFolder(settings.caskroom)) {
+    try makeFolders(settings.caskroom)
+    try setMode(settings.caskroom, 0o775)
+    giveToAdmins(settings.caskroom)
+  }
+  const notes = `${root}/.metadata/${version}/${timeText(time).replaceAll("-", "").replaceAll(":", "").replaceAll("T", "").replaceAll("Z", "")}.000/Casks`
+  try makeFolders(notes)
+  try writeFile(`${notes}/${token}.json`, "{}")
+  try writeFile(`${root}/.metadata/config.json`, plain(places))
+  const folder = `${root}/${version}`
+  try renamePath(ready, folder)
+  let out = ""
+  for (const thing of things) {
+    try makeFolders(folderOf(thing.target))
+    if (thing.sort == Sort.Binary) {
+      const entry = targetAt(thing.source)
+      if (entry.kind == Kind.None) throw new Error(`${thing.source} is not there`, "SOURCE")
+      out += `${look.headline(`Linking Binary '${nameOf(thing.source)}' to '${thing.target}'`)}\n`
+      try makeLink(thing.source, thing.target)
+      if (nameOf(thing.source) != nameOf(thing.target)) {
+        if (attribute(thing.source, OTHER_NAMES) != "") throw new Error(`${thing.source} has other names already`, "NAMES")
+        setAttribute(thing.source, OTHER_NAMES, `("${nameOf(thing.target)}")`)
+      }
+      if ((entry.mode & 0o111) == 0) try setMode(thing.source, entry.mode | 0o111)
+      continue
+    }
+    out += `${look.headline(`Moving ${wordOf(thing.sort)} '${nameOf(thing.source)}' to '${thing.target}'`)}\n`
+    try moveTo(thing.source, thing.target)
+    try { makeLink(thing.target, thing.source) } catch (e) {
+      try moveTo(thing.target, thing.source)
+      throw e
+    }
+  }
+  try replaceFile(`${root}/.metadata/INSTALL_RECEIPT.json`, pretty(try receiptOf(settings, packages, version, entry, list, things, time)))
+  return out
+}
+
+const OTHER_NAMES = "com.apple.metadata:kMDItemAlternateNames"
+
+function receiptOf(settings: Settings, packages: Packages, version: string, entry: Json, list: Json, things: Thing[], time: i64): Json throws {
+  const paper = Json.object()
+  paper.set("homebrew_version", Json.of(try brewVersion(settings)))
+  paper.set("loaded_from_api", Json.bool(true))
+  paper.set("loaded_from_internal_api", Json.bool(true))
+  paper.set("uninstall_flight_blocks", Json.bool(false))
+  paper.set("installed_on_request", Json.bool(true))
+  paper.set("time", Json.number(time))
+  paper.set("runtime_dependencies", Json.object())
+  const source = Json.object()
+  source.set("tap", Json.of("homebrew/cask"))
+  source.set("tap_git_head", Json.of(packages.caskHead()))
+  source.set("version", Json.of(version))
+  source.set("path", Json.of(packagesPath(settings)))
+  const apps: string[] = []
+  for (const thing of things) if (thing.sort == Sort.App) apps.push(thing.target)
+  if (entry.isTrue("auto_updates") && apps.length == 1 && version != "latest") {
+    const found = propertiesOf(`${apps[0]}/Contents/Info.plist`, ["CFBundleShortVersionString", "CFBundleVersion"])
+    let short = found[0]
+    if (short.endsWith(` (${found[1]})`)) short = short.slice(0, short.length - found[1].length - 3).trim()
+    if (short != "") source.set("bundle_short_version", Json.of(short))
+    if (found[1] != "") source.set("bundle_version", Json.of(found[1]))
+  }
+  paper.set("source", source)
+  paper.set("arch", Json.of("arm64"))
+  paper.set("uninstall_artifacts", copyOf(list))
+  paper.set("built_on", try thisMac(settings))
+  return paper
+}
+
+const TOOLS = "/Library/Developer/CommandLineTools"
+
+/// What brew notes about the Mac.
+function thisMac(settings: Settings): Json throws {
+  const families = [0x1b588bb3, 0x573b5eec, 0xda33d83d, 0xfa33415e, 0x5f4dea93, 0x72015832, 0x6f5129ac, 0x17d5b93a, 0x1d5a87e8, 0xf76c5b1a]
+  const names = [
+    "firestorm_icestorm", "firestorm_icestorm", "blizzard_avalanche", "ibiza", "lobos", "palma", "donan", "brava", "hidra", "sotra",
+  ]
+  const family = families.indexOf(systemCount("hw.cpufamily"))
+  const mac = Json.object()
+  mac.set("os", Json.of("Macintosh"))
+  mac.set("os_version", Json.of(`macOS ${settings.system}`))
+  mac.set("cpu_family", Json.of(family == null ? "dunno" : `arm_${names[family]}`))
+  let developer = linkTarget("/var/db/xcode_select_link") ?? ""
+  if (developer == "" || developer == TOOLS || !isFolder(developer)) developer = "/Applications/Xcode.app/Contents/Developer"
+  const xcode = propertiesOf(`${folderOf(developer)}/version.plist`, ["CFBundleShortVersionString"])[0]
+  mac.set("xcode", xcode == "" ? Json.nothing() : Json.of(xcode))
+  const tools = entryAt(`${TOOLS}/usr/bin/clang`).kind == Kind.None ? ""
+    : propertiesOf("/var/db/receipts/com.apple.pkg.CLTools_Executables.plist", ["PackageVersion"])[0]
+  mac.set("clt", tools == "" ? Json.nothing() : Json.of(tools))
+  mac.set("preferred_perl", Json.of(settings.system >= 14 ? "5.34" : "5.30"))
+  return mac
+}
+
+/// Undoes an installation that did not come to its end. Only what it made is touched.
+function takeBack(settings: Settings, token: string, things: Thing[]) throws {
+  for (const thing of things) {
+    if (thing.sort == Sort.Binary) { if (linkTarget(thing.target) == thing.source) try removeFile(thing.target); continue }
+    if (entryAt(thing.target).kind != Kind.None && linkTarget(thing.source) == thing.target) try removeTree(thing.target)
+  }
+  try removeTree(`${settings.caskroom}/${token}`)
+}
+
+// ---- Taking away ----
+
+export function uninstallCasks(settings: Settings, packages: Packages, tokens: string[], dry: bool): Answer throws {
+  const look = Look.of(settings)
+  let answer: Answer = {}
+  const versions: string[] = []
+  const all: Thing[][] = []
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (!isPlainName(token) || tokens.indexOf(token) != i) throw leave(`the name ${token}`)
+    const version = caskVersion(settings, token)
+    if (version == "" || !isCaskFromCore(settings, token)) throw leave(`${token} is not installed, or from another tap`)
+    if (dry) { answer.out += `Would uninstall Cask ${token}\n`; continue }
+    all.push(try removable(settings, token, version))
+    versions.push(version)
+  }
+  for (const other of foldersIn(settings.caskroom)) {
+    if (isLink(`${settings.caskroom}/${other}`)) throw leave("casks have old names")
+    if (tokens.some(token => token == other)) continue
+    const entry = try packages.cask(other)
+    if (entry == null) throw leave(`${other} is from another tap and may need it`)
+    const needs = entry.place("depends_on_args")
+    if (needs >= 0 && entry.items[needs].has(":cask")) throw leave(`${other} needs another cask`)
+  }
+  if (settings.autoremove && (try unneeded(try survey(settings, packages), try neededByCasks(settings, packages), [])).length > 0) throw leave("there are formulae that nobody needs")
+  if (dry) return answer
+
+  for (const token of tokens) {
+    try makeFolders(`${settings.prefix}/var/homebrew/locks`)
+    if (!(try lockFile(`${settings.prefix}/var/homebrew/locks/${token}.cask.lock`))) throw new Error(`Another process is already at work on ${token}.`, "BUSY")
+  }
+  const work = try workFolder(settings)
+  setInterruptible(false)
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]
+    const gone = `${work}/${token}`
+    answer.out += `${look.title(`Uninstalling Cask ${token}`)}\n`
+    try makeFolders(gone)
+    try moveAway(settings, all[i], gone, tokens.length > 1)
+    for (const thing of all[i]) {
+      const kind = wordOf(thing.sort)
+      if (thing.sort == Sort.Binary) { answer.out += `${look.headline(`Unlinking Binary '${thing.target}'`)}\n`; continue }
+      answer.out += `${look.headline(`Backing up ${kind} '${nameOf(thing.target)}' to '${thing.source}'`)}\n${look.headline(`Removing ${kind} '${thing.target}'`)}\n`
+    }
+    try renamePath(`${settings.caskroom}/${token}`, `${gone}/caskroom`)
+    answer.out += `${look.headline(`Purging files for version ${versions[i]} of Cask ${token}`)}\n`
+  }
+  cleanWork(work)
+  return answer
+}
+
+/// What belongs to an installed cask, if all of it is as it was after the installation.
+function removable(settings: Settings, token: string, version: string): Thing[] throws {
+  const root = `${settings.caskroom}/${token}`
+  if (isLink(root) || isLink(`${settings.prefix}/var/homebrew/pinned_casks/${token}`)) throw leave(`${token} is pinned, or has another name`)
+  for (const folder of foldersIn(root)) if (folder != version && folder != ".metadata") throw leave(`${token} has another version`)
+  const paper = caskReceipt(settings, token)
+  const at = paper.place("uninstall_artifacts")
+  if (at < 0 || paper.isTrue("uninstall_flight_blocks")) throw leave(`the receipt of ${token} does not say what to remove`)
+  for (const one of paper.items[at].items) if (one.keys[0] == "uninstall") try nothingRuns(one.items[0])
+  const places = try parseJson(try readFile(`${root}/.metadata/config.json`))
+  const things = try thingsOf(settings, paper.items[at], places, `${root}/${version}`)
+  for (const thing of things) {
+    const place = entryAt(thing.target)
+    if (thing.sort == Sort.Binary) {
+      if (place.kind != Kind.Link || linkTarget(thing.target) != thing.source) throw leave(`${thing.target} is no link to ${token}`)
+      continue
+    }
+    if (linkTarget(thing.source) != thing.target) throw leave(`${thing.source} does not lead to ${thing.target}`)
+    if (place.kind == Kind.None || place.kind == Kind.Link || !isWritable(folderOf(thing.target)) || !isWritable(thing.target)) throw leave(`${thing.target} is not there, or belongs to somebody else`)
+  }
+  return things
+}
+
+/// Apps that are open have to be told to end, which brew does.
+function nothingRuns(list: Json) throws {
+  for (const rules of list.items) {
+    if (rules.type != Type.Object) throw leave("the cask has to be removed in an unusual way")
+    for (let i = 0; i < rules.keys.length; i++) {
+      if (rules.keys[i] != "quit") throw leave(`the cask has to be removed with ${rules.keys[i]}`)
+      const value = rules.items[i]
+      const names = value.type == Type.Text ? [value.text] : value.items.map(item => item.text)
+      for (const name of names) {
+        if (name.includes("*")) throw leave("the cask can belong to several apps")
+        if (try runs(name)) throw leave(`${name} is open`)
+      }
+    }
+  }
+}
+
+function runs(app: string): bool throws {
+  const path = `${environment("TMPDIR") ?? "/tmp"}/amybrew.${app}.${unixTime()}`
+  const status = try run(["/usr/bin/lsappinfo", "find", `bundleid=${app}`], path, "/dev/null")
+  const found = (try readFile(path)).trim()
+  try removeFile(path)
+  return status != 0 || found != ""
+}
+
+/// Takes everything out of its place. If macOS does not allow it, all is put back, and brew explains what is missing.
+function moveAway(settings: Settings, things: Thing[], gone: string, others: bool) throws {
+  let count = 0
+  try {
+    for (const thing of things) {
+      if (thing.sort != Sort.Binary) moveTo(thing.target, `${gone}/${count}`)
+      count += 1
+    }
+  } catch (e) {
+    for (let i = 0; i < count; i++) if (things[i].sort != Sort.Binary) try moveTo(`${gone}/${i}`, things[i].target)
+    if (others) throw e
+    throw leave(e.message)
+  }
+  for (const thing of things) if (thing.sort == Sort.Binary) try removeFile(thing.target)
+}

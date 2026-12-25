@@ -108,7 +108,7 @@ function isMissing(settings: Settings, packages: Packages, name: string): bool t
 }
 
 /// A cleanup that brew does once a month after an installation.
-function cleanupIsDue(settings: Settings): bool {
+export function cleanupIsDue(settings: Settings): bool {
   if (!settings.cleanup) return false
   const mark = entryAt(`${settings.cache}/.cleaned`)
   if (mark.kind == Kind.None) { try { writeFile(`${settings.cache}/.cleaned`, "") } catch (e) { } return false }
@@ -184,7 +184,7 @@ function makeReady(settings: Settings, packages: Packages, bottles: Bottle[], wo
 }
 
 /// Such as 7.0.22-30-g56fb96c, from where brew keeps it.
-function brewVersion(settings: Settings): string throws {
+export function brewVersion(settings: Settings): string throws {
   const git = `${settings.repository}/.git`
   const head = readFirstLine(`${git}/HEAD`)
   const commit = head.startsWith("ref: ") ? readFirstLine(`${git}/${head.slice(5, head.length)}`) : head

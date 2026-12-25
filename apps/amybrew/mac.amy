@@ -1,0 +1,136 @@
+//! What only macOS itself knows: its property lists, the languages of the user, and that a file comes from the internet.
+import { readFile } from "fs"
+import { address, constant } from "./verify"
+
+extern function CFStringCreateWithCString(allocator: Ptr<u8>, text: Ptr<u8>, encoding: u32): Ptr<u8>
+extern function CFStringGetCString(text: Ptr<u8>, to: Ptr<u8>, size: i64, encoding: u32): bool
+extern function CFStringGetTypeID(): u64
+extern function CFDictionaryGetTypeID(): u64
+extern function CFArrayGetTypeID(): u64
+extern function CFGetTypeID(object: Ptr<u8>): u64
+extern function CFDictionaryGetValue(dictionary: Ptr<u8>, key: Ptr<u8>): Ptr<u8>
+extern function CFDictionaryCreateMutable(allocator: Ptr<u8>, most: i64, forKeys: Ptr<u8>, forValues: Ptr<u8>): Ptr<u8>
+extern function CFDictionarySetValue(dictionary: Ptr<u8>, key: Ptr<u8>, value: Ptr<u8>)
+extern function CFArrayGetCount(array: Ptr<u8>): i64
+extern function CFArrayGetValueAtIndex(array: Ptr<u8>, at: i64): Ptr<u8>
+extern function CFPropertyListCreateWithData(allocator: Ptr<u8>, data: Ptr<u8>, options: u64, format: Ptr<u8>, error: Ptr<u8>): Ptr<u8>
+extern function CFPreferencesCopyValue(key: Ptr<u8>, program: Ptr<u8>, user: Ptr<u8>, host: Ptr<u8>): Ptr<u8>
+extern function CFURLCreateFromFileSystemRepresentation(allocator: Ptr<u8>, path: Ptr<u8>, size: i64, folder: bool): Ptr<u8>
+extern function CFURLSetResourcePropertyForKey(url: Ptr<u8>, key: Ptr<u8>, value: Ptr<u8>, error: Ptr<u8>): bool
+extern function CFDataCreate(allocator: Ptr<u8>, bytes: Ptr<u8>, size: i64): Ptr<u8>
+extern function CFRelease(object: Ptr<u8>): void
+extern function getxattr(path: Ptr<u8>, name: Ptr<u8>, to: Ptr<u8>, size: i64, at: u32, options: i32): i64
+extern function setxattr(path: Ptr<u8>, name: Ptr<u8>, from: Ptr<u8>, size: i64, at: u32, options: i32): i32
+extern function lchown(path: Ptr<u8>, user: u32, group: u32): i32
+extern function getegid(): u32
+
+const UTF8: u32 = 0x08000100
+const ADMIN: u32 = 80
+export const QUARANTINE = "com.apple.quarantine"
+
+function made(text: string): Ptr<u8> {
+  const name = `${text}\0`
+  unsafe { return CFStringCreateWithCString(null, __address(name.bytes()[0]), UTF8) }
+}
+
+/// The text of an object, or "" if it is none.
+function read(object: Ptr<u8>): string {
+  let room: u64[512]
+  unsafe {
+    if (object == null || CFGetTypeID(object) != CFStringGetTypeID()) return ""
+    const to = __address(room[0]) as Ptr<u8>
+    if (!CFStringGetCString(object, to, 4096, UTF8)) return ""
+    let size = 0
+    while (to[size] != 0) size += 1
+    return size == 0 ? "" : __text(to, size).clone()
+  }
+}
+
+/// Some texts of a property list of either format, each "" if it is not there.
+export function propertiesOf(path: string, keys: string[]): string[] {
+  let text = ""
+  try { text = readFile(path) } catch (e) { }
+  if (text == "") return keys.map(key => "")
+  unsafe {
+    const data = CFDataCreate(null, __address(text.bytes()[0]), text.length)
+    const list = CFPropertyListCreateWithData(null, data, 0, null, null)
+    CFRelease(data)
+    if (list == null) return keys.map(key => "")
+    const values: string[] = []
+    const fits = CFGetTypeID(list) == CFDictionaryGetTypeID()
+    for (const key of keys) {
+      const name = made(key)
+      values.push(fits ? read(CFDictionaryGetValue(list, name)) : "")
+      CFRelease(name)
+    }
+    CFRelease(list)
+    return values
+  }
+}
+
+/// The languages of the user, the first one first, such as `en-US`.
+export function languages(): string[] {
+  const found: string[] = []
+  unsafe {
+    const key = made("AppleLanguages")
+    const list = CFPreferencesCopyValue(key, constant("kCFPreferencesAnyApplication\0"), constant("kCFPreferencesCurrentUser\0"), constant("kCFPreferencesAnyHost\0"))
+    CFRelease(key)
+    if (list == null) return found
+    if (CFGetTypeID(list) == CFArrayGetTypeID()) for (let i = 0; i < CFArrayGetCount(list); i++) found.push(read(CFArrayGetValueAtIndex(list, i)))
+    CFRelease(list)
+  }
+  return found
+}
+
+/// An attribute of a file, or "".
+export function attribute(path: string, name: string): string {
+  const file = `${path}\0`
+  const key = `${name}\0`
+  let room: u64[128]
+  unsafe {
+    const to = __address(room[0]) as Ptr<u8>
+    const size = getxattr(__address(file.bytes()[0]), __address(key.bytes()[0]), to, 1024, 0, 0)
+    return size <= 0 ? "" : __text(to, size).clone()
+  }
+}
+
+export function setAttribute(path: string, name: string, value: string): bool {
+  const file = `${path}\0`
+  const key = `${name}\0`
+  // 1 is XATTR_NOFOLLOW.
+  unsafe { return setxattr(__address(file.bytes()[0]), __address(key.bytes()[0]), __address(value.bytes()[0]), value.length, 0, 1) == 0 }
+}
+
+/// Tells macOS that a file comes from the internet, so that Gatekeeper looks at what is in it. `false` if that did not work.
+export function quarantine(path: string, url: string, page: string): bool {
+  if (attribute(path, QUARANTINE) != "") return true
+  const name = `${path}\0`
+  const pairs = [
+    "LSQuarantineAgentName", "Homebrew Cask", "LSQuarantineType", "LSQuarantineTypeWebDownload", "LSQuarantineDataURL", url,
+    "LSQuarantineOriginURL", page,
+  ]
+  unsafe {
+    const facts = CFDictionaryCreateMutable(null, 0, address("kCFTypeDictionaryKeyCallBacks\0") as Ptr<u8>, address("kCFTypeDictionaryValueCallBacks\0") as Ptr<u8>)
+    for (let i = 0; i < pairs.length; i += 2) {
+      const key = made(pairs[i])
+      const value = made(pairs[i + 1])
+      CFDictionarySetValue(facts, key, value)
+      CFRelease(key)
+      CFRelease(value)
+    }
+    const file = CFURLCreateFromFileSystemRepresentation(null, __address(name.bytes()[0]), path.length, false)
+    const done = CFURLSetResourcePropertyForKey(file, constant("kCFURLQuarantinePropertiesKey\0"), facts, null)
+    CFRelease(file)
+    CFRelease(facts)
+    return done && attribute(path, QUARANTINE) != ""
+  }
+}
+
+/// Gives a file, folder or link the group of those who may install programs.
+export function giveToAdmins(path: string): bool {
+  const name = `${path}\0`
+  unsafe {
+    const file = __address(name.bytes()[0])
+    return lchown(file, 0xffffffff, ADMIN) == 0 || lchown(file, 0xffffffff, getegid()) == 0
+  }
+}
