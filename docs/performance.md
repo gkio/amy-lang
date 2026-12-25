@@ -110,6 +110,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Keep the ordered file list and index exact paths by file ID. Resolution and evaluation order are unchanged.
 - **Measured:** For a full 4,000-import CLI run, Linux x86-64 took 38.8 to 20.2 ms and Apple Silicon took 198 to 169 ms. Ten alternating samples after two warm-ups. Small controls were noisy; CSS and error output were identical.
 
+### `calls` reads a value in brackets once, also if it could have been an arrow function
+
+- **Why:** `(a = b` can start parameters or a value. The parser tried parameters first and then read the same again as a value, also inside of that try, so each level of brackets doubled the work: 22 of them, in 90 bytes, took 12 billion instructions.
+- **Decision:** names with and without `= value` are read once and noted as both. What follows the `)` decides which of the two is taken back, as in acorn and esbuild. All other tries (types, patterns, `async`, `a ? (b) : c => d`) remember
+  where there was no arrow function, as TypeScript does. Types in templates are passed by without looking at what they are, since a look ahead doubled there too.
+- **Not taken:** only remembering. It is a few lines, but still reads each level once for each level around it: 789 M instructions for 1,000 levels and 12,716 M for 4,000.
+- **Cost:** a small map for each file that has such brackets, 1 % more allocated bytes. Ordinary code takes the same time.
+- **Numbers**, instructions of the whole program, of which about 12 M are its start: 18 levels 755 → 13 M, 22 levels 11,892 → 12 M, 1,000 levels 14 M, 4,000 levels 21 M.
+
 ### Equal parts of a key do not cancel each other out ([#81](https://github.com/gkio/amy-lang/pull/81))
 
 - **Why:** the hash of a key `[i, i]` was `mix(hash ^ next, ...)`, a product with 0 for equal parts. All such keys had one place in the map. Who can choose the keys of a server could use

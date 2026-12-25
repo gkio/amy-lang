@@ -26,6 +26,9 @@ function noLabel(): Label { return { name: none, start: 0, to: none } }
 
 const none = -1
 
+/// What `_arrow` has read.
+enum Found { Nothing, Arrow, Value }
+
 export struct Parser {
   facts: Facts
   /// Where the parser met something it does not understand, or -1.
@@ -48,17 +51,21 @@ export struct Parser {
   _open: i32[]
   /// For each name, one more than the place of its binding while a scope is closed.
   _places: i32[]
+  /// Where no arrow function starts although it looked like one, by `start * 2`, and 1 more in a choice.
+  _noArrows: Map<i64, bool>
 
   static new(): Parser {
     return {
       facts: new Facts(), failedAt: none, _scan: new Scanner(""), _hasTags: false, _ambient: false, _file: none,
-      _from: none, _self: none, _firstExport: 0, _scopes: [], _bindings: [], _hoisted: [], _open: [], _places: []
+      _from: none, _self: none, _firstExport: 0, _scopes: [], _bindings: [], _hoisted: [], _open: [], _places: [],
+      _noArrows: new Map()
     }
   }
 
   /// Reads a file. If it does not understand something, it returns that line, and leaves out the rest of the file.
   mut file(path: string, own text: string): i64 | null {
     this._scan = new Scanner(text)
+    this._noArrows = new Map()
     this.failedAt = none
     this._hasTags = !path.endsWith(".ts") && !path.endsWith(".mts") && !path.endsWith(".cts")
     this._ambient = path.endsWith(".d.ts") || path.endsWith(".d.mts") || path.endsWith(".d.cts")
@@ -531,6 +538,11 @@ export struct Parser {
 
   mut _parameters() {
     this._expect(Token.OpenParen)
+    this._parameterList()
+    this._expect(Token.CloseParen)
+  }
+
+  mut _parameterList() {
     while (!this._is(Token.CloseParen) && !this._is(Token.End)) {
       if (this._is(Token.At)) this._decorators()
       // `private name` and the like.
@@ -543,7 +555,6 @@ export struct Parser {
       this._default()
       if (!this._is(Token.CloseParen)) this._expect(Token.Comma)
     }
-    this._expect(Token.CloseParen)
   }
 
   mut _decorators() {
@@ -852,8 +863,9 @@ export struct Parser {
   /// The same, where it matters what is around it: in the head of a `for`, `in` is not an operator, and between the `?`
   /// and the `:` of a choice, a colon can end the expression.
   mut _assignment(inFor: bool, inChoice: bool, label: Label) {
-    if (this._arrow(inChoice, label)) return
-    this._operand(label)
+    const found = this._arrow(inChoice, label)
+    if (found == Found.Arrow) return
+    if (found == Found.Nothing) this._operand(label)
     while (true) {
       const token = this._scan.now.token
       if (token == Token.Greater) { this._scan.greater(); continue }
@@ -997,38 +1009,86 @@ export struct Parser {
     return label.name == none ? none : this._define(kind, label.name, label.start)
   }
 
-  /// Reads `a => b`, `(a, b) => c` or `<T>(a): U => b`, with or without `async`, if that is what comes.
-  mut _arrow(inChoice: bool, label: Label): bool {
-    if (!this._couldBeArrow()) return false
-    const before = this._mark()
-    if (this._isWord(Word.Async) && this._peek().token != Token.Arrow) this._next()
+  /// Reads `a => b`, `(a, b) => c` or `<T>(a): U => b`, with or without `async`, if that is what comes. If it turns out
+  /// to be a value in brackets, it goes on with that: starting again would take twice as long for each level of them.
+  mut _arrow(inChoice: bool, label: Label): Found {
+    if (!this._couldBeArrow()) return Found.Nothing
+    const start = this._mark()
+    const place = start.place.start * 2 + (inChoice ? 1 : 0)
+    if (this._noArrows.has(place)) return Found.Nothing
+    // A function that gets a definition of its own needs it before those in its parameters.
+    const canBeValue = this._is(Token.OpenParen) && (label.name == none || label.to != none)
     const from = this._from
+    this._openScope(true)
+    let goesOn = true
+    if (canBeValue) {
+      this._next()
+      goesOn = this._parametersOrValues()
+      if (this.failedAt != none) { this._scopes.pop(); this._bindings.cut(start.bindings); return Found.Value }
+    }
+    const before = this._mark()
+    if (!canBeValue && this._isWord(Word.Async) && this._peek().token != Token.Arrow) this._next()
     const to = this._give(label, Kind.Function)
     if (to != none) this._from = to
-    this._openScope(true)
     let typed = false
-    if (this._isName()) {
+    if (!canBeValue && this._isName()) {
       this._pattern(false)
     } else {
-      this._typeParameters()
-      this._parameters()
+      if (!canBeValue) { this._typeParameters(); this._expect(Token.OpenParen) }
+      if (goesOn) this._parameterList()
+      this._expect(Token.CloseParen)
       typed = this._eat(Token.Colon)
       if (typed) this._type()
     }
-    let found = this._is(Token.Arrow) && !this._scan.now.newLine
-    if (found) {
+    if (this._is(Token.Arrow) && !this._scan.now.newLine) {
       this._next()
+      this._areParameters(start.bindings, before.bindings)
       if (this._is(Token.OpenBrace)) this._statements()
       else this._assignment(false, inChoice, noLabel())
       this._closeScope()
+      this._from = from
       // In `a ? (b) : c => d`, the colon belongs to the choice.
-      found = !(typed && inChoice && !this._is(Token.Colon))
-    } else {
-      this._scopes.pop()
+      if (!typed || !inChoice || this._is(Token.Colon)) return Found.Arrow
+      this._goBack(start)
+      this._noArrows.set(place, true)
+      return Found.Nothing
     }
+    this._scopes.pop()
     this._from = from
-    if (!found) this._goBack(before)
-    return found
+    this._noArrows.set(place, true)
+    if (!canBeValue) { this._goBack(start); return Found.Nothing }
+    this._goBack(before)
+    this._bindings.cut(start.bindings)
+    if (goesOn) this._sequence(false)
+    this._expect(Token.CloseParen)
+    this._follow(none, true)
+    return Found.Value
+  }
+
+  /// Reads the start of `(a, b = c)`, which looks the same for parameters and for values. So each name is noted as both,
+  /// with the reference in the binding. Returns whether something else comes, and not `)`.
+  mut _parametersOrValues(): bool {
+    while (this._isName() && !this._isWord(Word.Await) && !this._isWord(Word.Yield)) {
+      const next = this._peek().token
+      if (next != Token.Comma && next != Token.CloseParen && next != Token.Assign) return true
+      const now = this._scan.now
+      this._next()
+      this._bind(now.name, Meaning.Variable, this._refer(now.name, now.start))
+      this._default()
+      if (!this._eat(Token.Comma)) return false
+    }
+    return true
+  }
+
+  /// Takes back that these bindings, which are parameters after all, are also used.
+  mut _areParameters(start: i64, end: i64) {
+    for (let i = end - 1; i >= start; i--) {
+      const at = this._bindings[i].to
+      this._bindings[i].to = none
+      if (at == this.facts.references.length - 1) { this.facts.references.pop(); this._open.pop() }
+      // Others know the later ones by their place, so it stays, as a word that nobody can declare.
+      else this.facts.references[at].name = Word.Break
+    }
   }
 
   /// Whether the next two tokens allow an arrow function. Most expressions are ruled out here.
@@ -1401,6 +1461,12 @@ export struct Parser {
 
   /// Passes by everything from a bracket to the one that closes it. There are only types in between.
   mut _skip() {
+    this._skipInside()
+    this._next()
+  }
+
+  /// The same up to the one that closes it.
+  mut _skipInside() {
     this._next()
     while (!this._is(Token.CloseParen) && !this._is(Token.CloseBracket) && !this._is(Token.CloseBrace)) {
       if (this._is(Token.End)) { this._fail(); return }
@@ -1408,13 +1474,11 @@ export struct Parser {
       else if (this._is(Token.TemplateHead)) this._skipTemplate()
       else this._next()
     }
-    this._next()
   }
 
   mut _skipTemplate() {
     while (this._is(Token.TemplateHead)) {
-      this._next()
-      this._type()
+      this._skipInside()
       if (!this._is(Token.CloseBrace)) { this._fail(); return }
       this._scan.template()
     }
