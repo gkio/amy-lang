@@ -1,0 +1,7 @@
+function grow(own p: string[]): string[] {
+  p.push("x")
+  return p
+}
+let out: string[][] = []
+for (let p = ["a"]; p.length < 3; p = grow(p)) out.push(p)
+//! 6: `p` no longer has a value here

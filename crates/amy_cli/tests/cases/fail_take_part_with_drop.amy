@@ -1,0 +1,9 @@
+struct N { v: i64, tags: string[], mut drop() { print("gone") } }
+function f(own n: N | null) {
+  if (n != null) {
+    let t = n.tags
+    print(n.v)
+  }
+}
+f({ v: 1, tags: ["a"] })
+//! 4: this value is part of a larger one and cannot be moved out of it

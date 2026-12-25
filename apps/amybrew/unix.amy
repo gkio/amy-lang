@@ -40,6 +40,8 @@ extern function pwrite(file: i32, from: Ptr<u8>, size: i64, at: i64): i64
 extern function munmap(at: Ptr<u8>, size: i64): i32
 extern function kill(id: i32, number: i32): i32
 extern function getpid(): i32
+extern function getuid(): u32
+extern function getpwuid(id: u32): Ptr<Ptr<u8>>
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64
 extern function tcgetattr(file: i32, to: Ptr<u8>): i32
 extern function tcsetattr(file: i32, when: i32, from: Ptr<u8>): i32
@@ -62,6 +64,15 @@ export function setEnvironment(name: string, value: string) {
 }
 
 /// Every `NAME=value`.
+/// The shell that the user gets with a new terminal, from the list of users.
+export function loginShell(): string {
+  unsafe {
+    const user = getpwuid(getuid())
+    // It is the eighth field of a `passwd` on a Mac.
+    return user == null || user[7] == null ? "" : __text(user[7], strlen(user[7])).clone()
+  }
+}
+
 export function environmentLines(): string[] {
   const lines: string[] = []
   unsafe {
@@ -437,19 +448,29 @@ export function start(words: string[], output: string = "", errors: string = "")
   return id as i64
 }
 
-/// The same program, but it can only write to one folder, has no network, and cannot read the files of the user apart from `reads`.
-/// Brew does this too with everything that touches a download.
-export function sandboxed(words: string[], writes: string, reads: string[]): string[] {
-  const allowed = reads.map(path => `(subpath ${quoted(path)})`).join(" ")
+/// The same program, but it can only write to these folders, has no network, and cannot read the files of the user apart from them
+/// and `reads`. Brew does this too with everything that touches a download. If there are `closed` folders, it is for a last step of
+/// a formula: that can use the network and ask the system more, but not write to these.
+export function sandboxed(words: string[], writes: string[], reads: string[], closed: string[]): string[] {
+  const list = (paths: string[]) => paths.map(path => `(subpath ${quoted(path)})`).join(" ")
+  const isOpen = closed.length > 0
+  const services = isOpen ? OPEN_SERVICES : ""
   const home = environment("HOME") ?? "/Users"
-  const rules = `(version 1)(allow default)(deny network*)(deny lsopen)(deny appleevent-send)(deny mach-lookup)
-(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership"))
-(deny file-read-data (subpath ${quoted(home)}))(allow file-read-data (subpath ${quoted(writes)}) ${allowed})
-(deny file-write*)(allow file-write* (literal "/dev/null") (subpath ${quoted(writes)}))(deny file-write-setugid)`
+  const rules = `(version 1)(allow default)${isOpen ? "" : "(deny network*)"}(deny lsopen)(deny appleevent-send)(deny mach-lookup)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership") ${services})
+(deny file-read-data (subpath ${quoted(home)}))(allow file-read-data ${list(writes)} ${list(reads)})
+(deny file-write*)(allow file-write* (literal "/dev/null") ${list(writes)})(deny file-write-setugid)${isOpen ? `(deny file-write* ${list(closed)})` : ""}`
   const all = ["/usr/bin/sandbox-exec", "-p", rules]
   for (const word of words) all.push(word)
   return all
 }
+
+// What brew lets the last steps of a formula ask, such as whether a certificate is trusted.
+const OPEN_SERVICES = `(global-name "com.apple.SecurityServer") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent")
+(global-name "com.apple.TrustEvaluationAgent") (global-name "com.apple.ocspd") (global-name "com.apple.networkd") (global-name "com.apple.sysmond")
+(global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration")
+(global-name "com.apple.bsd.dirhelper") (global-name "com.apple.lsd.mapdb") (global-name "com.apple.mobileassetd.v2")
+(global-name "com.apple.PowerManagement.control") (xpc-service-name "com.apple.MTLCompilerService")`
 
 /// The rules see where a path really is, and not the links to it.
 function quoted(path: string): string {
@@ -475,6 +496,16 @@ export function ended(id: i64): i64 | null {
   // WNOHANG
   unsafe { if (waitpid(id as i32, __address(status), 1) == 0) return null }
   return outcome(status)
+}
+
+/// Runs a program to its end, and gets what it writes to standard output.
+export function ask(words: string[], mut said: string): i64 throws {
+  // ponytail: a file and not a pipe, as nothing here says so much that it matters.
+  const path = `${environment("TMPDIR") ?? "/tmp"}/amybrew.${processId()}`
+  const status = try run(words, path)
+  said = try readFile(path)
+  try removeFile(path)
+  return status
 }
 
 /// Runs a program to its end.

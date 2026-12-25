@@ -1,0 +1,145 @@
+//! Commands that change how an installed formula is used, and not whether it is there: `link`, `unlink`, `pin`, `unpin`, and
+//! `postinstall`.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Answer, arrow } from "./answer"
+import { Target } from "./relations"
+import { formulaOf } from "./formula"
+import { thereOf } from "./plan"
+import { comparePackages } from "./version"
+import { caskVersion, foldersIn, LINKED, PINNED } from "./cellar"
+import { putFirst } from "./shell"
+import { finish, placeSettings } from "./steps"
+import { Action, FOLDERS, link, linksTo, lockFormulae, makeFixedFolders, partsOf, planLinks, setLink, unlinkFiles } from "./keg"
+import { isFolder, isLink, removeEmptyFolder, removeFile } from "./unix"
+
+/// The newest version that is installed, or "".
+function newestOf(settings: Settings, name: string): string {
+  let newest = ""
+  const versions = foldersIn(`${settings.cellar}/${name}`)
+  for (const version of versions) if (newest == "" || comparePackages(version, newest) > 0) newest = version
+  return newest
+}
+
+function notHere(name: string): Error { return new Error(`No such keg: ${name} is not installed`, "MISSING") }
+
+export struct Force { dry: bool = false, force: bool = false, overwrite: bool = false }
+
+export function linkAll(settings: Settings, packages: Packages, names: string[], how: Force): Answer throws {
+  let answer: Answer = {}
+  for (const name of names) {
+    const version = newestOf(settings, name)
+    if (version == "") throw notHere(name)
+    const keg = `${settings.cellar}/${name}/${version}`
+    const formula = packages.hasFormula(name) ? try formulaOf(packages, name) : null
+    const reasons = formula == null ? [] : formula.entry.textsAt("keg_only_args")
+    const versioned = reasons.some(reason => reason == ":versioned_formula")
+    const kegOnly = reasons.length > 0 && !versioned
+    if (thereOf(settings, name).linked != "") {
+      answer.errors += `Warning: Already linked: ${keg}\n`
+      answer.out += `To relink, run:\n  brew unlink ${name} && brew link ${kegOnly ? "--force " : ""}${name}\n`
+      continue
+    }
+    const parts = try partsOf(keg)
+    if (kegOnly && settings.prefix == "/opt/homebrew" && reasons.some(reason => reason == ":provided_by_macos" || reason == ":shadowed_by_macos")) {
+      answer.errors += `Warning: Homebrew did not link ${name} because it could override software supplied by macOS.\n${pathAdvice(settings, name, keg)}`
+      continue
+    }
+    if (kegOnly && !how.force && !how.dry) {
+      answer.errors += `Warning: ${name} is keg-only and must be linked with \`--force\`.\n`
+      answer.out += pathAdvice(settings, name, keg)
+      continue
+    }
+    const replaces = how.overwrite ? FOLDERS.map(folder => folder) : formula == null ? [] : formula.entry.textsAt("link_overwrite_paths")
+    const steps = try planLinks(settings, keg, keg, parts, "", replaces)
+    if (how.dry) {
+      answer.out += "Would link:\n"
+      // In the order in which brew goes through the folders.
+      for (const folder of ["etc", "bin", "sbin", "include", "share", "lib", "Frameworks"]) {
+        for (const step of steps) if (step.path.startsWith(`${settings.prefix}/${folder}/`) && step.action == Action.Link) answer.out += `${step.path}\n`
+      }
+      if (kegOnly) answer.out += pathAdvice(settings, name, keg)
+      continue
+    }
+    try lockFormulae(settings, [name], `brew link ${name}`)
+    try makeFixedFolders(settings)
+    try link(settings, steps)
+    try setLink(`${settings.prefix}/${LINKED}/${name}`, keg)
+    try setLink(`${settings.prefix}/opt/${name}`, keg)
+    let folders: string[] = []
+    answer.out += `Linking ${keg}... ${linksTo(settings, keg, parts, mut folders).length} symlinks created.\n`
+    if (kegOnly) answer.out += pathAdvice(settings, name, keg)
+  }
+  return answer
+}
+
+function pathAdvice(settings: Settings, name: string, keg: string): string {
+  let text = ""
+  for (const folder of ["bin", "sbin"]) if (isFolder(`${keg}/${folder}`)) text += `  ${putFirst(`${settings.prefix}/opt/${name}/${folder}`)}\n`
+  return text == "" ? "" : `\nTo put ${name} first in your PATH, run:\n${text}`
+}
+
+export function unlinkAll(settings: Settings, names: string[], dry: bool): Answer throws {
+  let answer: Answer = {}
+  for (const name of names) {
+    const there = thereOf(settings, name)
+    const version = there.linked != "" ? there.linked : newestOf(settings, name)
+    if (version == "") throw notHere(name)
+    const keg = `${settings.cellar}/${name}/${version}`
+    const parts = try partsOf(keg)
+    let folders: string[] = []
+    const links = linksTo(settings, keg, parts, mut folders)
+    if (dry) {
+      answer.out += `Would remove:\n${links.join("\n")}${links.length == 0 ? "" : "\n"}`
+      continue
+    }
+    try lockFormulae(settings, [name], `brew unlink ${name}`)
+    try unlinkFiles(settings, keg, parts)
+    if (isLink(`${settings.prefix}/${LINKED}/${name}`)) try removeFile(`${settings.prefix}/${LINKED}/${name}`)
+    removeEmptyFolder(`${settings.prefix}/${LINKED}`)
+    answer.out += `Unlinking ${keg}... ${links.length} symlinks removed.\n`
+  }
+  return answer
+}
+
+function pinOf(settings: Settings, one: Target): string { return `${settings.prefix}/${one.isCask ? "var/homebrew/pinned_casks" : PINNED}/${one.name}` }
+
+export function pin(settings: Settings, targets: Target[]): Answer throws {
+  let answer: Answer = {}
+  for (const one of targets) {
+    const version = one.isCask ? caskVersion(settings, one.name) : newestOf(settings, one.name)
+    if (isLink(pinOf(settings, one))) answer.errors += `Warning: ${one.name} already pinned\n`
+    else if (version == "") { answer.errors += `Error: ${one.name} not installed\n`; answer.status = 1 }
+    else try setLink(pinOf(settings, one), `${one.isCask ? settings.caskroom : settings.cellar}/${one.name}/${version}`)
+  }
+  return answer
+}
+
+export function unpin(settings: Settings, targets: Target[]): Answer throws {
+  let answer: Answer = {}
+  for (const one of targets) {
+    const path = pinOf(settings, one)
+    if (isLink(path)) {
+      try removeFile(path)
+      removeEmptyFolder(path.slice(0, path.length - one.name.length - 1))
+    } else if ((one.isCask ? caskVersion(settings, one.name) : newestOf(settings, one.name)) == "") { answer.errors += `Error: ${one.name} not installed\n`; answer.status = 1 }
+    else answer.errors += `Warning: ${one.name} not pinned\n`
+  }
+  return answer
+}
+
+/// Does the last steps of an installation once more.
+export function postinstall(settings: Settings, packages: Packages, names: string[]): Answer throws {
+  let answer: Answer = {}
+  for (const name of names) {
+    const version = thereOf(settings, name).used
+    if (version == "") throw notHere(name)
+    const keg = `${settings.cellar}/${name}/${version}`
+    const now = try formulaOf(packages, name)
+    answer.out += arrow(`Postinstalling ${name}`)
+    try placeSettings(settings, keg)
+    if (!now.entry.has("post_install_steps")) { answer.errors += `Warning: ${name}: no \`post_install\` method was defined in the formula.\n`; continue }
+    answer.errors += try finish(settings, { name: name.clone(), version, entry: now.entry }, keg)
+  }
+  return answer
+}

@@ -1,0 +1,23 @@
+// What `get(key: K): ref V | null` returns is no part of the key: a `K` holds no `V`. So a key that was just made
+// can go right after the call, also if both types are the same.
+let n = 1
+let m = new Map<string, string>()
+m.set("a1", "one")
+print(m.get(`a${n}`) ?? "none")
+//= one
+const v = m.get(`a${n}`)
+print(v ?? "none")
+//= one
+
+let lists = new Map<string, i64[]>()
+lists.set("a1", [1, 2])
+const list = lists.get(`a${n}`)
+if (list != null) print(list.length)
+//= 2
+
+// A function of the program gets the same.
+function second<K, V>(a: K, b: V[]): ref V { return b[0] }
+const names = ["two"]
+const name = second(`a${n}`, names)
+print(name)
+//= two

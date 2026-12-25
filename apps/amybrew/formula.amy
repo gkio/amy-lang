@@ -2,17 +2,29 @@
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
-import { leave } from "./answer"
+import { leave, isPlainName } from "./answer"
 
 /// A formula in the version that Homebrew offers. `version` has the revision, such as `1.25.0_2`.
 export struct Formula { name: string, version: string, entry: Json }
 
 export function formulaOf(packages: Packages, name: string): Formula throws {
   const entry = try packages.formula(name)
-  if (entry == null) throw leave(`there is no formula ${name}`)
+  if (entry == null) throw new Error(`No available formula with the name "${name}".`, "UNKNOWN")
   const revision = entry.numberAt("revision")
   const version = entry.textAt("stable_version")
   return { name: name.clone(), version: revision > 0 ? `${version}_${revision}` : version, entry }
+}
+
+/// The name that Homebrew has for what the user has typed: an alias, an old name, or `homebrew/core/jq`.
+export function nameOfFormula(packages: Packages, given: string): string throws {
+  const plain = given.startsWith("homebrew/core/") ? given.slice(14, given.length) : given
+  if (packages.hasFormula(plain)) return plain.clone()
+  for (const list of ["formula_aliases", "formula_renames"]) {
+    const other = packages.target(list, plain)
+    if (other != "" && packages.hasFormula(other)) return other.clone()
+  }
+  if (!isPlainName(plain)) throw leave(plain.includes("/") ? `${given} is from another tap, which AmyBrew cannot install` : `${given} is no name of a formula`)
+  throw new Error(`No available formula with the name "${given}".`, "UNKNOWN")
 }
 
 export enum Use { Run, Build, Test }

@@ -1,0 +1,5 @@
+struct Holder { value: string[] }
+function pick<K, V>(a: K, b: V): ref V { return a.value }
+const h: Holder = { value: ["x"] }
+print(pick(h, ["y"]))
+//! 2: this is a part of `a`, whose type names no type parameter of the result

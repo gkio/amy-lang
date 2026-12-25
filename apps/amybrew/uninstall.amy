@@ -2,79 +2,132 @@
 import { readFolder } from "fs"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
-import { Answer, arrow, leave, isPlainName } from "./answer"
+import { Answer, arrow, isPlainName, sentence } from "./answer"
 import { Look, Row, Tone, counted, sized, timed } from "./look"
 import { now } from "clock"
-import { Installed, survey, neededByCasks, unneeded } from "./installed"
-import { caskVersion, linkedVersion, LINKED, OPT, PINNED, receipt } from "./cellar"
-import { isHead } from "./version"
+import { formulaOf, nameOfFormula } from "./formula"
+import { Installed, survey, neededByCask, neededByCasks, unneeded } from "./installed"
+import { foldersIn, LINKED, OPT, PINNED } from "./cellar"
+import { thereOf } from "./plan"
 import {
-  partsOf, measure, weigh, linksTo, unlinkFiles, hasListedManuals, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
+  partsOf, measure, weigh, linksTo, unlinkFiles, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
 } from "./keg"
 import { Kind, entryAt, targetAt, isWritable, isLink, removeFile, removeEmptyFolder, renamePath, setInterruptible, folderOf } from "./unix"
 
-/// What the user can do again after Ctrl-C is not in question here: from the first change on, everything is finished.
-export function uninstall(settings: Settings, packages: Packages, names: string[], dry: bool): Answer throws {
-  if (names.length == 0) throw leave("no formula is named")
-  for (let i = 0; i < names.length; i++) {
-    if (!isPlainName(names[i]) || names.indexOf(names[i]) != i) throw leave(`the name ${names[i]}`)
-    if (entryAt(`${settings.cellar}/${names[i]}`).kind != Kind.Folder) throw leave(`there is no formula ${names[i]} here`)
-    if (caskVersion(settings, names[i]) != "") throw leave(`there is a cask ${names[i]} too`)
+/// What is asked for: only what has no doubts, or all versions, or although something needs it.
+export struct Means { dry: bool = false, force: bool = false, needed: bool = false }
+
+/// One version that goes.
+struct Gone { name: string, version: string }
+
+/// From the first change on, everything is finished, also after Ctrl-C.
+export function uninstall(settings: Settings, packages: Packages, given: string[], means: Means): Answer throws {
+  if (given.length == 0) throw new Error("This command requires at least 1 installed formula or cask argument.", "USAGE")
+  let answer: Answer = {}
+  let last = ""
+  const names: string[] = []
+  for (const word of given) {
+    let name = word.clone()
+    if (foldersIn(`${settings.cellar}/${name}`).length == 0 || !isPlainName(name)) {
+      try { name = nameOfFormula(packages, word) } catch (e) { last += `Error: ${e.message}\n`; continue }
+      if (foldersIn(`${settings.cellar}/${name}`).length == 0) { last += `Error: No such keg: ${settings.cellar}/${name}\n`; continue }
+    }
+    if (!names.some(other => other == name)) names.push(name)
   }
-  if (!dry) try lockFormulae(settings, names, `brew uninstall ${names.join(" ")}`)
+  // Who takes away all versions does not mind if there are none.
+  if (means.force) last = ""
+  if (last != "") answer.status = 1
+  if (!means.dry) try lockFormulae(settings, names, `brew uninstall ${names.join(" ")}`)
   const all = try survey(settings, packages)
   const byCasks = try neededByCasks(settings, packages)
-  for (const one of all) {
-    if (names.some(name => name == one.name)) continue
-    for (const name of names) {
-      if (one.needs.some(need => need == name)) throw leave(`${one.name} needs ${name}`)
-      if (one.builds.some(need => need == name)) throw leave(`${one.name} may need ${name} to be built`)
+  const going: Gone[] = []
+  const leaving: string[] = []
+  if (!means.needed) try refuseNeeded(settings, packages, all, names, given)
+  for (const name of names) {
+    if (isLink(`${settings.prefix}/${PINNED}/${name}`) && !means.force) {
+      answer.errors += `Error: ${name} is pinned. You must unpin it to uninstall.\n`
+      continue
     }
+    const versions = means.force ? foldersIn(`${settings.cellar}/${name}`) : [try chosenVersion(settings, packages, name)]
+    for (const version of versions) {
+      if (!isWritable(settings.cellar) || !isWritable(`${settings.cellar}/${name}/${version}`)) throw new Error(`${settings.cellar}/${name}/${version} belongs to somebody else. Nothing was changed.`, "FOREIGN")
+      going.push({ name: name.clone(), version: version.clone() })
+    }
+    if (versions.length == foldersIn(`${settings.cellar}/${name}`).length) leaving.push(name.clone())
   }
-  if (byCasks.some(need => names.some(name => name == need))) throw leave("a cask needs it")
-  try noStaleNeeds(all)
-  const more = settings.autoremove ? try unneeded(all, byCasks, names) : []
-  for (const name of names) try canRemove(settings, all, name)
-  for (const name of more) try canRemove(settings, all, name)
+  const more = settings.autoremove ? try unneeded(all, byCasks, leaving) : []
 
-  let answer: Answer = {}
   if (settings.terminal) {
     const rows: Row[] = []
     let links = 0
-    for (let i = 0; i < names.length + more.length; i++) {
-      const name = i < names.length ? names[i] : more[i - names.length]
-      const version = versionOf(all, name)
+    let size = 0
+    for (let i = 0; i < going.length + more.length; i++) {
+      const asked = i < going.length
+      const name = asked ? going[i].name : more[i - going.length]
+      const version = asked ? going[i].version : versionOf(all, name)
       const keg = `${settings.cellar}/${name}/${version}`
       const parts = try partsOf(keg)
-      const [_, size] = weigh(keg, parts)
+      const [_, bytes] = weigh(keg, parts)
       let folders: string[] = []
-      if (dry) links += linksTo(settings, keg, parts, mut folders).length
-      rows.push({ name, beside: version, size, got: size, asked: i < names.length, tone: Tone.Quiet })
+      if (means.dry) links += linksTo(settings, keg, parts, mut folders).length
+      size += bytes
+      rows.push({ name, beside: version, size: bytes, got: bytes, asked, tone: Tone.Quiet })
     }
-    let size = 0
-    for (const row of rows) size += row.size
-    if (dry) {
-      answer.out = `${tableOf(settings, rows)}\nWould remove ${rows.length} with ${counted(links, "link")}, ${sized(size)}\n`
-      return answer
-    }
-    try removeAll(settings, packages, all, names, more, mut answer)
-    answer.out = `${tableOf(settings, rows)}\n${rows.length} removed in ${timed(now() - settings.began)}, ${sized(size)} free again\n`
+    if (!means.dry) try removeAll(settings, packages, all, going, more, means.force, mut answer)
+    const end = means.dry ? `Would remove ${rows.length} with ${counted(links, "link")}, ${sized(size)}` : `${rows.length} removed in ${timed(now() - settings.began)}, ${sized(size)} free again`
+    answer.out = rows.length == 0 ? "" : `${tableOf(settings, rows)}\n${end}\n`
+    answer.errors += last
     return answer
   }
-  const kind = more.length == 1 ? "formula" : "formulae"
-  if (dry) {
-    for (const name of names) {
-      const keg = `${settings.cellar}/${name}/${versionOf(all, name)}`
-      answer.out += `Would uninstall ${name} ${versionOf(all, name)}\n`
+  if (means.dry) {
+    for (const one of going) {
+      const keg = `${settings.cellar}/${one.name}/${one.version}`
+      answer.out += `Would uninstall ${one.name} ${one.version}\n`
       let folders: string[] = []
       const parts = try partsOf(keg)
       for (const link of linksTo(settings, keg, parts, mut folders)) answer.out += `${link}\n`
     }
-    if (more.length > 0) answer.out += `${arrow(`Would autoremove ${more.length} unneeded ${kind}:`)}${more.join("\n")}\n`
-    return answer
-  }
-  try removeAll(settings, packages, all, names, more, mut answer)
+    if (more.length > 0) answer.out += `${arrow(`Would autoremove ${more.length} unneeded ${more.length == 1 ? "formula" : "formulae"}:`)}${more.join("\n")}\n`
+  } else try removeAll(settings, packages, all, going, more, means.force, mut answer)
+  answer.errors += last
   return answer
+}
+
+/// The version that is in use, or the only one, or the newest that there is of the formula.
+function chosenVersion(settings: Settings, packages: Packages, name: string): string throws {
+  const there = thereOf(settings, name)
+  if (there.linked != "") return there.linked.clone()
+  if (there.used != "") return there.used.clone()
+  if (there.versions.length == 1) return there.versions[0].clone()
+  if (packages.hasFormula(name)) {
+    const newest = (try formulaOf(packages, name)).version.clone()
+    if (there.versions.some(version => version == newest)) return newest
+  }
+  throw new Error(`${name} has multiple installed versions: ${there.versions.join(", ")}\nRun \`brew uninstall --force ${name}\` to remove all versions.`, "SEVERAL")
+}
+
+/// Says who needs any of the formulae, if anybody does.
+function refuseNeeded(settings: Settings, packages: Packages, all: Installed[], names: string[], given: string[]) throws {
+  for (const toBuild of [false, true]) {
+    const required: string[] = []
+    const users: string[] = []
+    const add = (user: string, needs: string[]) => {
+      const some = needs.filter(need => names.some(name => name == need))
+      for (const need of some) {
+        const keg = `${settings.cellar}/${need}/${versionOf(all, need)}`
+        if (!required.some(other => other == keg)) required.push(keg)
+      }
+      if (some.length > 0) users.push(user)
+    }
+    for (const one of all) if (!names.some(name => name == one.name)) {
+      if (!toBuild) add(one.name.clone(), one.needs)
+      else if (!one.poured) add(one.name.clone(), one.builds)
+    }
+    if (!toBuild) for (const token of foldersIn(settings.caskroom)) add(token.clone(), try neededByCask(settings, packages, token))
+    if (users.length == 0) continue
+    users.sort()
+    throw new Error(`Refusing to uninstall ${sentence(required)}\nbecause ${required.length == 1 ? "it is" : "they are"} required ${toBuild ? "to build" : "by"} ${sentence(users)}, which ${users.length == 1 ? "is" : "are"} currently installed.\nYou can override this and force removal with:\n  brew uninstall --ignore-dependencies ${given.join(" ")}`, "NEEDED")
+  }
 }
 
 function tableOf(settings: Settings, rows: Row[]): string {
@@ -82,18 +135,29 @@ function tableOf(settings: Settings, rows: Row[]): string {
   return look.table(look.fitting(rows, "nothing else needs"))
 }
 
-function removeAll(settings: Settings, packages: Packages, all: Installed[], names: string[], more: string[], mut answer: Answer) throws {
-  try lockFormulae(settings, more, `brew uninstall ${names.join(" ")}`)
+function removeAll(settings: Settings, packages: Packages, all: Installed[], going: Gone[], more: string[], force: bool, mut answer: Answer) throws {
+  try lockFormulae(settings, more, `brew uninstall ${going.map(one => one.name).join(" ")}`)
   const work = try workFolder(settings)
   setInterruptible(false)
-  for (const name of names) try remove(settings, packages, name, versionOf(all, name), work, mut answer)
+  for (let i = 0; i < going.length; i++) {
+    const name = going[i].name
+    const rack = `${settings.cellar}/${name}`
+    if (force && (i == 0 || going[i - 1].name != name)) answer.out += `Uninstalling ${name}... (${measure(rack, try partsOf(rack))})\n`
+    try removeKeg(settings, packages, name, going[i].version, work, !force, mut answer)
+    if (force && isLink(`${settings.prefix}/${PINNED}/${name}`)) try removeFile(`${settings.prefix}/${PINNED}/${name}`)
+  }
   if (more.length > 0) {
     answer.out += `${arrow(`Autoremoving ${more.length} unneeded ${more.length == 1 ? "formula" : "formulae"}:`)}${more.join("\n")}\n`
-    for (const name of more) try remove(settings, packages, name, versionOf(all, name), work, mut answer)
+    for (const name of more) try removeKeg(settings, packages, name, versionOf(all, name), work, true, mut answer)
     if (settings.hints) {
       answer.out += "Software built outside Homebrew may have used these formulae.\nTo restore one, run `brew install <formula>`.\n"
       answer.out += "Hide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\n"
     }
+  }
+  // What an old name of a formula leaves behind.
+  for (const entry of try readFolder(settings.cellar)) {
+    const path = `${settings.cellar}/${entry.name}`
+    if (isLink(path) && targetAt(path).kind == Kind.None) try removeFile(path)
   }
   cleanWork(work)
 }
@@ -103,42 +167,11 @@ function versionOf(all: Installed[], name: string): string {
   return ""
 }
 
-/// Brew corrects receipts with needs that nobody has any more before it goes on.
-function noStaleNeeds(all: Installed[]) throws {
-  const direct = new Map<string, bool>()
-  for (const one of all) for (const need of one.direct) direct.set(need, true)
-  for (const one of all) for (const need of one.needs) {
-    if (!direct.has(need) && all.some(other => other.name == need)) throw leave(`${one.name} says that it needs ${need}, which nothing asks for`)
-  }
-}
-
-/// Leaves to brew what is not as brew and AmyBrew leave it after an installation.
-function canRemove(settings: Settings, all: Installed[], name: string) throws {
-  for (const one of all) {
-    if (one.name != name) continue
-    const keg = `${settings.cellar}/${name}/${one.version}`
-    if (!one.core) throw leave(`${name} is from another tap`)
-    if (one.versions.length != 1 || isHead(one.version)) throw leave(`${name} has several versions, or is built from the newest source`)
-    if (isLink(`${settings.prefix}/${PINNED}/${name}`)) throw leave(`${name} is pinned`)
-    if (linkedVersion(settings, OPT, name) != one.version) throw leave(`opt/${name} does not lead to it`)
-    const linked = `${settings.prefix}/${LINKED}/${name}`
-    if (isLink(linked) && linkedVersion(settings, LINKED, name) != one.version) throw leave(`${linked} leads elsewhere`)
-    const aliases = (try receipt(settings, name, one.version)).textsAt("aliases")
-    for (const other of namesFor(`${settings.prefix}/opt`, keg)) {
-      if (other != name && !other.startsWith(`${name}@`) && !aliases.some(alias => alias == other)) throw leave(`${other} is an old name of ${name}`)
-    }
-    if (!isWritable(settings.cellar) || !isWritable(`${settings.cellar}/${name}`) || !isWritable(keg)) throw leave(`${keg} belongs to somebody else`)
-    if (hasListedManuals(settings, try partsOf(keg))) throw leave("install-info has to remove a manual")
-    return
-  }
-  throw leave(`${name} is not as it should be`)
-}
-
-/// Takes one formula away. Its keg disappears at once, so that nobody ever finds half of it.
-function remove(settings: Settings, packages: Packages, name: string, version: string, work: string, mut answer: Answer) throws {
+/// Takes one version away. Its keg disappears at once, so that nobody ever finds half of it.
+export function removeKeg(settings: Settings, packages: Packages, name: string, version: string, work: string, speaks: bool, mut answer: Answer) throws {
   const keg = `${settings.cellar}/${name}/${version}`
   const parts = try partsOf(keg)
-  answer.out += `Uninstalling ${keg}... (${measure(keg, parts)})\n`
+  if (speaks) answer.out += `Uninstalling ${keg}... (${measure(keg, parts)})\n`
   try unlinkFiles(settings, keg, parts)
   for (const folder of [OPT, LINKED]) {
     for (const other of namesFor(`${settings.prefix}/${folder}`, keg)) try removeFile(`${settings.prefix}/${folder}/${other}`)
@@ -147,6 +180,9 @@ function remove(settings: Settings, packages: Packages, name: string, version: s
   try renamePath(keg, `${work}/${name}-${version}`)
   removeEmptyFolder(folderOf(keg))
   forgetLibraries(settings, keg)
+  if (!speaks) return
+  const rest = foldersIn(`${settings.cellar}/${name}`)
+  if (rest.length > 0) answer.out += `${name} ${sentence(rest)} ${rest.length == 1 ? "is" : "are"} still installed.\nTo remove all versions, run:\n  brew uninstall --force ${name}\n`
   tellOfSettings(settings, packages, name, mut answer)
 }
 

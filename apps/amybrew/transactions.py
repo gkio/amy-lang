@@ -25,10 +25,32 @@ CASES = {
     "uninstall, still needed": (["install jq"], ["uninstall oniguruma"]),
     "uninstall both": (["install jq"], ["uninstall jq oniguruma"]),
     "uninstall, nothing there": ([], ["uninstall jq"]),
+    "uninstall, although needed": (["install jq"], ["uninstall --ignore-dependencies oniguruma", "missing", "install jq", "install oniguruma"]),
+    "uninstall, several versions": (["install lua", "OLD lua 5.3", "upgrade lua"], ["uninstall lua", "uninstall --force lua"]),
+    "uninstall, all versions": (["install lua", "OLD lua 5.3", "upgrade lua"], ["uninstall --force lua nothing-like-this"]),
+    "link and unlink": (["install jq"], ["unlink --dry-run jq", "unlink jq", "unlink jq", "link --dry-run jq", "link jq", "link jq"]),
+    "link, keg-only": (["install sqlite"], ["link sqlite", "link --force sqlite", "unlink sqlite"]),
+    "pin": (["install jq"], ["pin jq lua", "pin jq", "list --pinned --versions", "uninstall jq", "unpin jq", "unpin jq", "uninstall jq"]),
+    "cleanup": (["install lua", "OLD lua 5.3", "upgrade lua"], ["cleanup --dry-run lua", "cleanup lua", "cleanup lua"]),
+    "autoremove": (["install jq lua", "tab --no-installed-on-request jq"], ["autoremove --dry-run", "autoremove", "autoremove"]),
+    "last steps again": (["install ca-certificates jq"], ["postinstall ca-certificates", "postinstall jq"]),
     "install": ([], ["install jq"]),
     "install, dependency is there": (["install oniguruma"], ["install jq"]),
     "install, already there": (["install jq"], ["install jq"]),
     "install and uninstall": ([], ["install jq", "uninstall jq"]),
+    "install, several": ([], ["install jq lua"]),
+    "install, keg-only": ([], ["install sqlite"]),
+    "install, with last steps": ([], ["install ca-certificates"]),
+    "install, there in an older version": (["install jq", "OLD jq 1.6"], ["install jq"]),
+    "reinstall": (["install jq"], ["reinstall jq"]),
+    "upgrade": (["install jq", "OLD jq 1.6"], ["upgrade jq"]),
+    "upgrade, dry": (["install jq", "OLD jq 1.6"], ["upgrade --dry-run jq"]),
+    "upgrade, everything": (["install jq lua", "OLD jq 1.6", "OLD lua 5.3"], ["outdated", "upgrade"]),
+    "upgrade, dependency is too old": (["install jq", "OLD jq 1.6", "OLD oniguruma 6.8"], ["upgrade jq"]),
+    # Brew loads jq too, says that it would upgrade it, and then finds out that there is no need to.
+    "upgrade, something needs it (says otherwise)": (["install jq", "OLD jq 1.6", "OLD oniguruma 6.8"], ["upgrade oniguruma"]),
+    "upgrade, nothing to do": (["install jq"], ["upgrade", "upgrade jq", "upgrade lua"]),
+    "upgrade, pinned": (["install lua", "OLD lua 5.3", "pin lua"], ["upgrade lua", "upgrade"]),
     "cask, app in a zip": ([], ["install --cask sloth"]),
     "cask, app and program in an image": ([], ["install --cask hex-fiend"]),
     "cask, fonts": ([], ["install font-fira-code"]),
@@ -42,10 +64,18 @@ if PREFIX == "/opt/homebrew":
     CASES |= {
         "many, install": ([], ["install neovim"]),
         "many, uninstall": (["install neovim"], ["uninstall neovim"]),
+        "many, upgrade": (["install neovim", "OLD neovim 0.9", "OLD libuv 1.1", "OLD gettext 0.20"], ["upgrade --dry-run", "upgrade"]),
+        "service and settings": ([], ["install redis"]),
+        "database": ([], ["install postgresql@18"]),
+        "last steps, loaders and caches": ([], ["install gdk-pixbuf python@3.14"]),
+        "last steps, php": ([], ["install php"]),
         "many, installed here and removed by brew": ([], ["install neovim", "BREW uninstall neovim"]),
         "many, checked by brew": ([], ["install neovim", "BREW linkage --test neovim", "BREW missing", "BREW list --versions"]),
     }
 
+
+# What brew leaves differently for no reason that anybody could miss: an empty folder, and a second name that it forgets.
+ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3")}
 
 WANTED = [name for name in CASES if not WANTED or name in WANTED or "ALONE" not in os.environ and any(name.startswith(part) for part in WANTED)]
 
@@ -63,7 +93,28 @@ def share():
     sys.exit(max(child.wait() for child in running))
 
 
+def make_old(name, version):
+    """Lets what is installed look like an older version."""
+    rack = f"{PREFIX}/Cellar/{name}"
+    [now] = os.listdir(rack)
+    os.rename(f"{rack}/{now}", f"{rack}/{version}")
+    for root in FOLDERS:
+        for folder, folders, files in os.walk(f"{PREFIX}/{root}"):
+            for link in [f"{folder}/{one}" for one in folders + files if os.path.islink(f"{folder}/{one}")]:
+                target = os.readlink(link)
+                if f"/{name}/{now}" in target:
+                    os.unlink(link)
+                    os.symlink(target.replace(f"/{name}/{now}", f"/{name}/{version}"), link)
+    path = f"{rack}/{version}/INSTALL_RECEIPT.json"
+    paper = json.load(open(path))
+    paper["source"]["versions"]["stable"] = version
+    json.dump(paper, open(path, "w"), indent=2)
+
+
 def run(program, command):
+    if command.startswith("OLD "):
+        make_old(*command.split()[1:])
+        return 0, "", ""
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX} AMYBREW_EXPLAIN=1")
@@ -123,6 +174,8 @@ def content(path):
             copy.flush()
             subprocess.run(["/usr/bin/codesign", "--remove-signature", copy.name], capture_output=True)
             return hashlib.sha256(open(copy.name, "rb").read()).hexdigest() + (" signed" if check.returncode == 0 else check.stderr)
+    if "/var/postgresql@" in path:
+        return "own"
     text = data.decode("utf-8", "replace")
     if path.endswith("INSTALL_RECEIPT.json"):
         return re.sub(r'"(time|uninstall_time)": \d+', r'"\1": 0', text)
@@ -179,6 +232,8 @@ def told(text):
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
     # Only said by the first of the two, as the second one finds them in the cache.
     text = re.sub(r"==> Downloading bottle manifests\n|✔︎ Bottle Manifest [^\n]*\n", "", text)
+    # Brew says this for some of the files that it has already.
+    text = re.sub(r"==> Downloading [^\n]*\nAlready downloaded: [^\n]*\n", "", text)
     # Said once in each Homebrew, and with another sign at the end after 7.0.22.
     text = re.sub(r"Warning: linkage is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
     text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
@@ -216,11 +271,15 @@ for name in WANTED:
     for command, a, b in zip(commands, theirs, ours):
         ours_told = re.sub(r"amybrew: [^\n]*\n", "", told(b[2]))
         for what, x, y in (("status", a[0], b[0]), ("output", told(a[1]), told(b[1])), ("errors", told(a[2]), ours_told)):
-            if x != y:
-                wrong.append(f"{command}: {what}\n    brew:    {x!r}\n    amybrew: {y!r}")
+            if x != y and not (what != "status" and "says otherwise" in name):
+                if what == "status":
+                    wrong.append(f"{command}: status\n    brew:    {x}\n    amybrew: {y}")
+                    continue
+                lines_of = difflib.unified_diff(x.splitlines(), y.splitlines(), "brew", "amybrew", lineterm="", n=0)
+                wrong.append(f"{command}: {what}\n    " + "\n    ".join(line for line in list(lines_of)[:60] if not line.startswith("@@")))
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
-        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)):
+        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED:
             wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
     left = "" if alone else "  (left to brew: " + "; ".join(re.findall(r"left to brew: ([^\n]*)", "".join(o[2] for o in ours))) + ")"
     print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}{left}  {len(our_tree)} paths"] + wrong[:12]), flush=True)

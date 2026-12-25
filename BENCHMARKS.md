@@ -725,7 +725,7 @@ computer in use.
 | macOS, x86-64 | the same | yes | only by hand with an earlier version, under emulation |
 
 In all of them, functions that call themselves or each other can run as a loop, and the report says that calls may be
-missing. A full stack ends the program without a report.
+missing. A full stack ends the program with a report of its own, which names the size of the stack and the calls.
 
 ### What other tools do, and what Amy took from them
 

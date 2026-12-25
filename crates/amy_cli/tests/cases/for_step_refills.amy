@@ -1,0 +1,32 @@
+// The step of a `for` gives a moved variable its next value, as an assignment at the end of a `while` does.
+let ps: string[][] = [["a"], ["b"], [], ["c", "d"]]
+let out: string[][] = []
+for (let p = ps.pop(); p != null; p = ps.pop()) out.push(p)
+print(out.length)
+//= 4
+
+// A `continue` goes on with the step as well: on that way, the old value is freed.
+let qs: string[][] = [["a"], [], ["b", "c"], []]
+let full: string[][] = []
+for (let q = qs.pop(); q != null; q = qs.pop()) {
+  if (q.length == 0) continue
+  full.push(q)
+}
+print(full.length)
+//= 2
+print(full[0].length)
+//= 2
+
+// A variable from outside of the loop, moved on one way only.
+let names = ["x", "yy", "zzz"]
+let kept: string[][] = []
+let row = ["start"]
+for (let i = 0; i < 3; row = [names[i - 1]]) {
+  i += 1
+  if (i == 2) continue
+  kept.push(row)
+}
+print(kept.length)
+//= 2
+print(row[0])
+//= zzz

@@ -1,0 +1,184 @@
+//! What is seen of an installation or an upgrade: a table that fills with colour in a terminal, and brew's words anywhere else.
+import { now } from "clock"
+import { Settings } from "./settings"
+import { arrow } from "./answer"
+import { Board, Look, Row, Shade, Tone, loading, sized, timed } from "./look"
+import { Order } from "./order"
+import { Job } from "./plan"
+import { sizesIn } from "./bottle"
+import { arrived, loaded } from "./fetch"
+import { readableSize } from "./keg"
+import { readKey } from "./unix"
+
+export struct View {
+  look: Look
+  board: Board
+  rows: Row[]
+  /// How many bytes everything takes when it is unpacked, or -1 if a bottle does not say so.
+  disk: i64 = 0
+  began: i64
+
+  static of(settings: Settings, order: Order): View {
+    const rows = order.jobs.map(job => ({
+      name: job.bottle.formula.name, beside: job.old == "" || job.old == job.bottle.formula.version ? job.bottle.formula.version : `${job.old} → ${job.bottle.formula.version}`,
+      asked: job.owner == job.bottle.formula.name, tone: Tone.Filling,
+    }) as Row)
+    return { look: Look.of(settings), board: { look: Look.of(settings) }, rows, began: settings.began }
+  }
+
+  /// The formulae that the user named, or all that are upgraded for themselves.
+  wanted(order: Order): string[] {
+    const names: string[] = []
+    for (const job of order.jobs) if (job.owner == job.bottle.formula.name) names.push(job.owner)
+    return names
+  }
+
+  /// Looks how much is here. How large something will be is known when its manifest is here.
+  mut refresh(settings: Settings, order: Order) {
+    for (let i = 0; i < this.rows.length; i++) {
+      const bottle = order.jobs[i].bottle
+      if (this.rows[i].size == 0) {
+        const path = arrived(settings, bottle.manifest)
+        if (path == "") continue
+        try {
+          const sizes = sizesIn(path)
+          this.rows[i].size = sizes.file
+          this.disk = sizes.disk == 0 || this.disk < 0 ? -1 : this.disk + sizes.disk
+        } catch (e) { }
+      }
+      this.rows[i].got = loaded(settings, bottle.file)
+    }
+  }
+
+  mut showLoading() { this.board.show(loading(this.look, this.rows)) }
+
+  mut table(tone: Tone): string {
+    for (let i = 0; i < this.rows.length; i++) this.rows[i].tone = tone == Tone.Plain && this.rows[i].asked ? Tone.Main : tone
+    const text = this.look.table(this.look.fitting(this.rows, "they need"))
+    for (let i = 0; i < this.rows.length; i++) this.rows[i].tone = Tone.Filling
+    return text
+  }
+
+  amounts(): string {
+    let size = 0
+    for (const row of this.rows) size += row.size
+    return `${sized(size)} to download${this.onDisk()}`
+  }
+
+  onDisk(): string { return this.disk > 0 ? `, ${sized(this.disk)} on disk` : "" }
+
+  /// `Would install 3`, `Would upgrade 2 and install 1`.
+  mut plan(order: Order): string {
+    const [fresh, newer] = counts(order)
+    const what = newer == 0 ? `install ${fresh}` : fresh == 0 ? `upgrade ${newer}` : `upgrade ${newer} and install ${fresh}`
+    return `${this.table(Tone.Quiet)}\nWould ${order.verb == "reinstall" ? `reinstall ${this.rows.length}` : what}: ${this.amounts()}\n`
+  }
+
+  /// Whether the user presses y.
+  mut asked(order: Order): bool {
+    const table = this.table(Tone.Quiet)
+    const [fresh, newer] = counts(order)
+    const question = `${newer > 0 && fresh == 0 ? "Upgrade" : "Install"} ${this.rows.length == 1 ? "this" : `these ${this.rows.length}`}?`
+    const fits = question.length + this.amounts().length + 8 < this.look.width
+    this.board.last(`${table}\n${question} ${fits ? `${this.look.grey(this.amounts())} ` : ""}[y/n] `)
+    while (true) {
+      const key = readKey()
+      if (key == "y" || key == "Y") break
+      if (key == "n" || key == "N" || key == 27 || key < 5) {
+        this.board.last(this.look.live ? `${table}\nNothing was changed\n` : "\nNothing was changed\n")
+        return false
+      }
+    }
+    if (!this.look.live) this.board.last("\n")
+    this.began = now()
+    return true
+  }
+
+  mut unpacking() { this.board.show(`${this.table(Tone.Plain)}\n${this.look.grey("unpacking")}\n`) }
+
+  mut done(order: Order, freed: i64, advice: string, warnings: string) {
+    const [fresh, newer] = counts(order)
+    const what = order.verb == "reinstall" ? `${this.rows.length} reinstalled` : newer == 0 ? `${fresh} installed` : fresh == 0 ? `${newer} upgraded` : `${newer} upgraded, ${fresh} installed`
+    let text = `${this.table(Tone.Plain)}\n${what} in ${timed(now() - this.began)}${this.onDisk()}${freed > 0 ? `, ${sized(freed)} of old versions gone` : ""}\n`
+    for (const note of order.notes) text += `${this.look.grey(note)}\n`
+    if (warnings != "") text += `\n${this.look.in(Shade.Warning, warnings.slice(0, warnings.length - 1))}\n`
+    if (advice != "") text += `\n${this.look.grey(advice.slice(0, advice.length - 1))}\n`
+    this.board.last(text)
+  }
+
+  // ---- What brew says ----
+
+  /// What will be done, or would be: in brew's words, as it stands there before anything happens.
+  asText(order: Order): string {
+    const main: i64[] = []
+    for (let i = 0; i < order.jobs.length; i++) if (order.jobs[i].owner == order.jobs[i].bottle.formula.name) main.push(i)
+    let text = ""
+    if (order.verb == "upgrade") {
+      for (const fresh of [true, false]) {
+        const rows: string[][] = []
+        for (const job of order.jobs) if (job.owner != job.bottle.formula.name && (job.old == "") == fresh) rows.push(wordsOf(job, 0))
+        if (rows.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${rows.length} ${rows.length == 1 ? "dependency" : "dependencies"}:`)}${inColumns(rows)}`
+      }
+      const named = main.filter(i => order.names.length == 0 || order.names.some(name => name == order.jobs[i].bottle.formula.name))
+      text += `${arrow(`Would upgrade ${named.length} ${order.names.length == 0 ? "" : "requested "}outdated ${named.length == 1 ? "package" : "packages"}`)}`
+      return `${text}${inColumns(named.map(i => wordsOf(order.jobs[i], this.rows[i].size)))}`
+    }
+    for (const fresh of [true, false]) {
+      const some = main.filter(i => (order.jobs[i].old == "") == fresh)
+      if (some.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${some.length} ${some.length == 1 ? "formula" : "formulae"}:`)}${inColumns(some.map(i => wordsOf(order.jobs[i], this.rows[i].size)))}`
+    }
+    for (const i of main) {
+      const owner = order.jobs[i].bottle.formula.name
+      for (const fresh of [true, false]) {
+        const rows: string[][] = []
+        for (const job of order.jobs) if (job.owner == owner && job.bottle.formula.name != owner && (job.old == "") == fresh) rows.push(wordsOf(job, 0))
+        if (rows.length > 0) text += `${arrow(`Would ${fresh ? "install" : "upgrade"} ${rows.length} ${rows.length == 1 ? "dependency" : "dependencies"} for ${owner}:`)}${inColumns(rows)}`
+      }
+    }
+    return text
+  }
+
+  summary(order: Order): string {
+    const rows: string[][] = []
+    for (const job of order.jobs) if (job.owner == job.bottle.formula.name) rows.push(wordsOf(job, 0))
+    return `${arrow(`Upgraded ${rows.length} ${order.names.length == 0 ? "" : "requested "}outdated ${rows.length == 1 ? "package" : "packages"}`)}${inColumns(rows)}`
+  }
+}
+
+/// How many are new, and how many are there in an older version.
+function counts(order: Order): [i64, i64] {
+  let fresh = 0
+  for (const job of order.jobs) if (job.old == "") fresh += 1
+  return [fresh, order.jobs.length - fresh]
+}
+
+/// `jq`, `1.6 -> 1.8.2` and `(439.8KB)`.
+function wordsOf(job: Job, size: i64): string[] {
+  const version = job.old == "" || job.old == job.bottle.formula.version ? job.bottle.formula.version : `${job.old} -> ${job.bottle.formula.version}`
+  return size == 0 ? [job.bottle.formula.name.clone(), version] : [job.bottle.formula.name.clone(), version, `(${readableSize(size)})`]
+}
+
+/// Several lines get columns with two spaces between them, and one line has only one.
+export function inColumns(rows: string[][]): string {
+  // Old versions get as much room as the widest version, so that the arrows are below each other.
+  let old = 0
+  for (const row of rows) {
+    const size = row.length > 1 ? row[1].indexOf(" -> ") ?? row[1].length : 0
+    if (size > old) old = size
+  }
+  const all = rows.map(row => row.map((word, i) => {
+    const at = i == 1 ? word.indexOf(" -> ") : null
+    return at == null ? word : `${word.slice(0, at)}${" ".repeat(old - at)}${word.slice(at, word.length)}`
+  }))
+  const widths = [0, 0, 0, 0]
+  for (const row of all) for (let i = 0; i < row.length; i++) if (row[i].length > widths[i]) widths[i] = row[i].length
+  let text = ""
+  for (const row of all) {
+    for (let i = 0; i < row.length; i++) {
+      const last = i + 1 == row.length
+      text += last ? row[i] : all.length == 1 ? `${row[i]} ` : `${row[i]}${" ".repeat(widths[i] - row[i].length + 2)}`
+    }
+    text += "\n"
+  }
+  return text
+}

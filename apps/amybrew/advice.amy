@@ -1,0 +1,172 @@
+//! What the user should know after an installation: what the formula says, how to use it if it is not linked, how to run it in the
+//! background, and where completions for the shell are.
+import { readFolder } from "fs"
+import { Settings } from "./settings"
+import { Json } from "./json"
+import { arrow } from "./answer"
+import { Formula } from "./formula"
+import { Service, placed } from "./service"
+import { putFirst, setVariable, shellOf } from "./shell"
+import { Kind, entryAt, environment, isFolder, resolved, run, targetAt } from "./unix"
+
+/// `text` is about this formula only. Several formulae can have the same `completions`, which are said once.
+export struct Advice { name: string, text: string, completions: string[] }
+
+/// The advice about a formula that is ready at `root`, and will be in the Cellar.
+export function adviceOf(settings: Settings, formula: Formula, service: Service | null, root: string, linked: bool): Advice {
+  const name = formula.name
+  const kegOnly = formula.entry.has("keg_only_args")
+  const parts: string[] = []
+  const said = placed(settings, formula.entry.textAt("caveats"))
+  if (said != "") parts.push(said.endsWith("\n") ? said : `${said}\n`)
+  if (kegOnly && !linked) parts.push(notLinked(settings, formula, root))
+  const hidden = hiddenPrograms(settings, name, root, kegOnly && !linked)
+  if (hidden != "") parts.push(hidden)
+  if (service != null && service.runs) parts.push(aboutService(name, service))
+  return { name: name.clone(), text: parts.join("\n"), completions: completionsOf(settings, name, root, kegOnly) }
+}
+
+/// All advice as brew prints it, or "".
+export function adviceText(all: Advice[]): string {
+  let text = ""
+  const said: string[] = []
+  for (const one of all) for (const completions of one.completions) if (!said.some(other => other == completions)) said.push(completions)
+  for (const completions of said) text += completions
+  for (const one of all) if (one.text != "") text += `${arrow(one.name)}${one.text}`
+  return text
+}
+
+/// Which programs of a formula the shell does not find, because others with the same names come first.
+function hiddenPrograms(settings: Settings, name: string, root: string, onlyFamily: bool): string {
+  if (isSet("HOMEBREW_NO_PATH_SHADOW_CHECK")) return ""
+  const path = (environment("PATH") ?? "").split(":")
+  const lines: string[] = []
+  for (const folder of ["bin", "sbin"]) for (const program of filesIn(`${root}/${folder}`)) {
+    if (!isProgram(`${root}/${folder}/${program}`)) continue
+    for (const place of path) {
+      if (!isProgram(`${place}/${program}`)) continue
+      const real = resolved(`${place}/${program}`)
+      if (real.startsWith(`${settings.cellar}/${name}/`)) break
+      const other = real.startsWith(`${settings.cellar}/`) ? real.slice(settings.cellar.length + 1, real.length).split("/")[0] : ""
+      const isFamily = other != "" && other.split("@")[0] == name.split("@")[0]
+      if (isFamily || !onlyFamily) lines.push(`${isFamily ? other : ""}\t${place}\t${program}`)
+      break
+    }
+  }
+  if (lines.length == 0) return ""
+  lines.sort()
+  let text = ""
+  let last = ""
+  let family = false
+  for (const line of lines) {
+    const parts = line.split("\t")
+    const other = parts[0]
+    const place = parts[1]
+    if (`${other} ${place}` != last) text += `Your shell uses these ${other == "" ? "" : `linked ${other} `}commands from ${place} instead of ${name}'s:\n`
+    last = `${other} ${place}`
+    text += `${parts[2]}\n`
+    if (other != "") family = true
+  }
+  if (family) text += `Run \`brew link ${name}\` to switch to this version.\n`
+  if (!isSet("HOMEBREW_NO_ENV_HINTS")) text += "To skip this PATH check, set `HOMEBREW_NO_PATH_SHADOW_CHECK=1`.\nHide these hints with `HOMEBREW_NO_ENV_HINTS=1` (see `man brew`).\n"
+  return text
+}
+
+function isSet(name: string): bool { return (environment(name) ?? "") != "" }
+
+export function reasonOf(entry: Json): string {
+  const why = entry.textsAt("keg_only_args")
+  if (why.length > 1 && why[1] != "") return why[1].endsWith("\n") ? why[1].slice(0, why[1].length - 1) : why[1]
+  switch (why.length == 0 ? "" : why[0]) {
+    case ":versioned_formula": return "it is an alternate version of another formula"
+    case ":provided_by_macos": return "macOS already provides this software"
+    case ":shadowed_by_macos": return "macOS provides similar software"
+    default: return why.length == 0 ? "" : why[0]
+  }
+}
+
+function notLinked(settings: Settings, formula: Formula, root: string): string {
+  const name = formula.name
+  const opt = `${settings.prefix}/opt/${name}`
+  const has = (folder: string) => isFolder(`${root}/${folder}`)
+  let text = `${name} is keg-only because ${reasonOf(formula.entry)}.\nHomebrew does not link it into ${settings.prefix} by default.\n`
+  if (has("bin") || has("sbin")) text += `\nTo put ${name} first in your PATH, run:\n`
+  for (const folder of ["bin", "sbin"]) if (has(folder)) text += `  ${putFirst(`${opt}/${folder}`)}\n`
+  if (!has("lib") && !has("include")) return text
+  text += `\nIf compilers cannot find ${name}, set:\n`
+  if (has("lib")) text += `  ${setVariable("LDFLAGS", `-L${opt}/lib`)}\n`
+  if (has("include")) text += `  ${setVariable("CPPFLAGS", `-I${opt}/include`)}\n`
+  if ((has("lib/pkgconfig") || has("share/pkgconfig")) && isInPath("pkgconf")) {
+    text += `\nIf pkgconf cannot find ${name}, set:\n`
+    for (const folder of ["lib", "share"]) if (has(`${folder}/pkgconfig`)) text += `  ${setVariable("PKG_CONFIG_PATH", `${opt}/${folder}/pkgconfig`)}\n`
+  }
+  if ((has("lib/cmake") || has("share/cmake")) && isInPath("cmake")) text += `\nIf CMake cannot find ${name}, set:\n  ${setVariable("CMAKE_PREFIX_PATH", opt)}\n`
+  return text
+}
+
+function aboutService(name: string, service: Service): string {
+  let text = ""
+  if (isRunning(service.label)) text = `To restart ${name} after an upgrade:\n  ${service.root ? "sudo " : ""}brew services restart ${name}\n`
+  else if (service.root) text = `To start ${name} now and restart at startup:\n  sudo brew services start ${name}\n`
+  else text = `To start ${name} now and restart at login:\n  brew services start ${name}\n`
+  return `${text}To start ${name} without a background service, run:\n  ${service.manual}\n`
+}
+
+function isRunning(label: string): bool {
+  try { return run(["/bin/launchctl", "list", label], "/dev/null", "/dev/null") == 0 } catch (e) { return false }
+}
+
+function isInPath(program: string): bool {
+  return (environment("PATH") ?? "").split(":").some(place => isProgram(`${place}/${program}`))
+}
+
+function completionsOf(settings: Settings, name: string, root: string, kegOnly: bool): string[] {
+  const all: string[] = []
+  const known = ["bash", "zsh", "fish", "pwsh"]
+  const base = kegOnly ? `${settings.prefix}/opt/${name}` : settings.prefix
+  if (known.some(shell => completionsFor(base, root, shell) != "")) {
+    const own = shellOf()
+    for (const shell of known.some(other => other == own) ? [own] : known) {
+      const text = completionsFor(base, root, shell)
+      if (text != "" && isInPath(shell)) all.push(text)
+    }
+  }
+  const lisp = `share/emacs/site-lisp/${name}`
+  if (!kegOnly && filesIn(`${root}/${lisp}`).some(file => file.endsWith(".el") || file.endsWith(".elc"))) {
+    all.push(`Emacs Lisp files have been installed to:\n  ${settings.prefix}/share/emacs/site-lisp/${name}\n`)
+  }
+  return all
+}
+
+function completionsFor(base: string, root: string, shell: string): string {
+  const has = (folder: string) => filesIn(`${root}/${folder}`).length > 0
+  switch (shell) {
+    case "bash": return has("etc/bash_completion.d") ? `Bash completion has been installed to:\n  ${base}/etc/bash_completion.d\n` : ""
+    case "pwsh": return has("share/pwsh/completions") ? `PowerShell completion has been installed to:\n  ${base}/share/pwsh/completions\n` : ""
+    case "zsh": {
+      const files = filesIn(`${root}/share/zsh/site-functions`)
+      const what: string[] = []
+      if (files.some(file => file.startsWith("_"))) what.push("completions")
+      if (files.some(file => !file.startsWith("_"))) what.push("functions")
+      return what.length == 0 ? "" : `zsh ${what.join(" and ")} have been installed to:\n  ${base}/share/zsh/site-functions\n`
+    }
+    default: {
+      const completions = has("share/fish/vendor_completions.d")
+      const functions = has("share/fish/vendor_functions.d")
+      if (!completions && !functions) return ""
+      let text = `fish ${completions ? "completions" : ""}${completions && functions ? " and " : ""}${functions ? "functions" : ""} have been installed to:\n`
+      if (completions) text += `  ${base}/share/fish/vendor_completions.d\n`
+      if (functions) text += `  ${base}/share/fish/vendor_functions.d\n`
+      return text
+    }
+  }
+}
+
+function filesIn(folder: string): string[] {
+  try { return readFolder(folder).map(entry => entry.name) } catch (e) { return [] }
+}
+
+function isProgram(path: string): bool {
+  const entry = targetAt(path)
+  return entry.kind == Kind.File && (entry.mode & 0o111) != 0
+}

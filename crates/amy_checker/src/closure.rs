@@ -485,7 +485,7 @@ impl Checker<'_> {
         self.shapes.fields.insert(ty, fields.into());
         self.shapes.settle(ty, &self.types);
         let outer = std::mem::replace(&mut self.f, frame);
-        let function = self.finish(params, code);
+        let function = self.finish(None, params, code);
         self.f = outer;
         let function = Function { fails: self.closures[id].fails, ..function? };
         // Each captured variable was declared in this order.

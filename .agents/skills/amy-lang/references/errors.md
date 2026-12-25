@@ -12,6 +12,7 @@ first message, run again. `...` stands for a name or a type here.
 | Message | Do |
 | --- | --- |
 | `` `x` no longer has a value here`` | it was moved by `let b = x`, `push(x)`, a field, `return` or an `own` parameter. Use it before that, borrow with `const b = x`, or give away a copy |
+| `` `n` is no longer whole here, without `n.tags` `` | `let t = n.tags` took a field out. Use `n` as a whole before that, or give the field a new value first: `n.tags = []` |
 | `` `x` only borrows its value; declare the parameter `own` to take it over`` | you store or return a parameter. Write `own x`, or return a copy; to only lend it on, use the result type `ref T` |
 | `` `x` only borrows its value; declare it with `let` to take it over`` | `x` stands for an item of something else: store a copy, or take the item out with `pop()` |
 | `this value is part of a larger one and cannot be moved out of it` | `let x = xs[0]`, `filter` on structs, `return this.items`. Use `const x = xs[0]`, or copy the fields into a new struct |
@@ -24,6 +25,7 @@ first message, run again. `...` stands for a name or a type here.
 | `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
 | `... ends with this function, so a borrow of it cannot be returned` | return the value itself: remove `ref` |
 | `this value would be freed before it is used; store it in a variable first` | give the temporary text or array a name with `const` |
+| ``this is a part of `a`, whose type names no type parameter of the result`` | in `f<K, V>(a: K, b: V): ref V`, callers take it that the result is no part of `a`. Return a part of `b`, or give `a` a type that names `V` |
 | `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct` cannot go into an array, a map or another struct. Store an index, or a copy of the text |
 | `` cannot change `x`: it is a constant that functions share `` | pass it as a parameter, or copy what is in it into a variable |
 
@@ -39,11 +41,12 @@ first message, run again. `...` stands for a name or a type here.
 | `expected i32, found i64; convert it with as` | `x as i32` keeps the low bits |
 | `expected bool, found ...` | compare: `n != 0`, `text != ""`, `x != null` |
 | `cannot tell which struct this is` | `const p: P = { ... }` or `{ ... } as P` |
-| `cannot infer T`, `x needs a type` | `const xs: i64[] = []`, `let x: string \| null = null` |
+| `cannot infer T`, `x needs a type` | nothing says what is in it: `const xs: i64[] = []` or a first `xs.push(1)`, `let x: string \| null = null` |
 | `P has no method format` | `print` of a struct or a function: add `format(mut out: string)`, or print `inspect(p)` from `"log"` |
 | `this operator does not apply to ...` | no `<` for `bool`, arrays and structs; no `==` for functions and types of the library such as `Map`: compare parts |
 | `nothing in ... has exactly these fields` | the object fits no member of the `type`: check the names, or add `as Member` |
 | `this switch has no case for ...` | add it, or a `default` |
+| `` `|` puts the bits of these numbers together, so this is one number `` | `case 1 \| 2:` would mean `case 3:`. Write `case 1: case 2:` |
 | `... contains itself, so it would have infinite size` | put `T \| null` or an array in between |
 | `` `...` is an interface, and no type of its own `` | `function show<T extends Named>(x: T)`. For a list of several types, `type Any = Cat \| Dog` |
 

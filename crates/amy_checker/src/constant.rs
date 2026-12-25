@@ -131,7 +131,7 @@ impl<'a> Checker<'a> {
             }
             let checked = if kind != Kind::Table {
                 self.f = Frame::new(VOID);
-                self.constant(id).and_then(|value| self.finish(Vec::new(), value)).err()
+                self.constant(id).and_then(|value| self.finish(None, Vec::new(), value)).err()
             } else if !variables.contains(&module) || self.modules[module].module.exported.contains(&name) || self.implied.contains(&Implied::Table(span)) {
                 self.table(id).err()
             } else {
@@ -248,7 +248,7 @@ impl<'a> Checker<'a> {
             };
             c.f.ret = value.ty;
             let at = value.span;
-            c.finish(Vec::new(), node(K::Return(Some(value.into())), NEVER, at))
+            c.finish(None, Vec::new(), node(K::Return(Some(value.into())), NEVER, at))
         })?;
         // Even if there is no value, what uses it can be checked.
         let ty = function.ret;

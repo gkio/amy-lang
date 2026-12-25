@@ -1,5 +1,5 @@
 //! `--prefix`, `--cellar` and `list --versions`.
-import { readFile } from "fs"
+import { readFile, readFolder } from "fs"
 import { Settings } from "./settings"
 import { Json, plain } from "./json"
 import { Answer, isPlainName, leave } from "./answer"
@@ -9,7 +9,8 @@ import { endOf } from "./search"
 import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
 import { Rack, racks, foldersIn, isCaskFromCore, isFromCore, linkedVersion, caskVersion, OPT, LINKED, PINNED } from "./cellar"
 import { taps } from "./taps"
-import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, today } from "./unix"
+import { Target } from "./relations"
+import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, run, today } from "./unix"
 
 /// Where a formula is or would be, or the folder of all.
 export function place(settings: Settings, cellar: bool, names: string[]): Answer throws {
@@ -160,4 +161,45 @@ function target(settings: Settings, folder: string, name: string): Json {
   const path = `${settings.prefix}/${folder}/${name}`
   if (!isLink(path) || !isFolder(path)) return Json.nothing()
   return Json.of(nameOf(realPath(path) ?? ""))
+}
+
+/// The names of everything, one per line. In brew's words this is what `ls` says about the folders, in the order that it is asked for.
+export function names(settings: Settings, formulae: bool, casks: bool, how: string): Answer throws {
+  const hasCasks = casks && foldersIn(settings.caskroom).length > 0
+  const words = ["/bin/ls"]
+  if (how != "") words.push(how)
+  if (how != "") {
+    for (const folder of [formulae ? settings.cellar : "", hasCasks ? settings.caskroom : ""]) if (folder != "" && isFolder(folder)) try run([words[0], words[1], folder])
+    return {}
+  }
+  let out = ""
+  if (formulae) for (const rack of racks(settings)) out += `${rack.name}\n`
+  if (hasCasks) for (const token of try caskTokens(settings)) out += `${token}\n`
+  return { out }
+}
+
+/// Every file of some packages, in the order of the folders.
+export function files(settings: Settings, targets: Target[]): Answer throws {
+  const words = ["/usr/bin/find"]
+  for (const one of targets) {
+    const version = one.isCask ? caskVersion(settings, one.name) : versionHere(settings, one.name)
+    if (version == "") throw new Error(one.isCask ? `Cask '${one.name}' is not installed.` : `No such keg: ${settings.cellar}/${one.name}`, "MISSING")
+    words.push(one.isCask ? `${settings.caskroom}/${one.name}` : `${settings.cellar}/${one.name}/${version}`)
+  }
+  for (const word of ["-not", "-type", "d", "-not", "-name", ".DS_Store", "-print"]) words.push(word)
+  try run(words)
+  return {}
+}
+
+/// What stays in its version, with the version if it is asked for.
+export function pinned(settings: Settings, formulae: bool, casks: bool, versions: bool): Answer {
+  const lines: string[] = []
+  for (const folder of [formulae ? PINNED : "", casks ? "var/homebrew/pinned_casks" : ""]) {
+    if (folder == "") continue
+    try {
+      for (const entry of readFolder(`${settings.prefix}/${folder}`)) lines.push(`${entry.name}${versions ? ` ${nameOf(linkTarget(`${settings.prefix}/${folder}/${entry.name}`) ?? "")}` : ""}\n`)
+    } catch (e) { }
+  }
+  lines.sort()
+  return { out: lines.join("") }
 }
