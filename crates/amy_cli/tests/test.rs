@@ -595,6 +595,13 @@ test(\"the last use of a text moves it\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { names.clear(); const person: Person = { name: word(0), age: 1 }; names.push(person.name) })
   t.is(names.length, 1)
 })
+function behind(text: string, start: string): string { let rest = text; while (rest.startsWith(start)) rest = rest.slice(start.length, rest.length); return rest }
+test(\"a text that gets shorter is not copied\", t => {
+  const text = word(0)
+  t.within({ allocations: 0, copies: 0 }, () => { let n = 0; let rest = text; while (rest.length > 0) { rest = rest.slice(1, rest.length); n += 1 } t.is(n, 35) })
+  t.within({ allocations: 1, copies: 1 }, () => { let rest = word(0); while (rest.length > 30) rest = rest.slice(1, rest.length); t.is(rest.length, 30) })
+  t.within({ allocations: 1, copies: 1 }, () => { t.is(behind(text, \"a \").length, 33) })
+})
 ",
     );
     let ran = project.run(&["test"]);

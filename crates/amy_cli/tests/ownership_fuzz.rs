@@ -4,7 +4,8 @@
 //!
 //! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops. A third one gives away texts
 //! that are parts of structs, which the compiler moves if it can and copies otherwise. A fourth one names texts in a struct while its
-//! methods change that or leave it alone, and has to do the same as with a copy of each.
+//! methods change that or leave it alone, and a fifth takes parts from texts until little is left. Both have to do the same as with a
+//! copy of each.
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +17,8 @@ const LOOPS: usize = 100;
 /// Methods, and functions that call them, in each program of the fourth kind.
 const METHODS: usize = 24;
 const READERS: usize = 120;
+/// Functions that make texts shorter in each program of the kind that does that.
+const SHORTER: usize = 150;
 
 struct Rng(u64);
 
@@ -1540,6 +1543,93 @@ fn texts_that_stay_in_a_struct_are_the_same_as_copies() {
     std::thread::scope(|s| {
         for seed in first..first + PROGRAMS {
             s.spawn(move || check_pages(seed));
+        }
+    });
+}
+
+/// Something that happens to the text `rest`, or around it. A `§` is where the other program has a copy.
+fn on_rest(rest: &str, rng: &mut Rng, depth: usize) -> String {
+    let step = 1 + rng.below(9);
+    match rng.below(if depth > 2 { 22 } else { 29 }) {
+        0..6 => format!("{rest} = {rest}.slice(n % {step} < {rest}.length ? n % {step} : {rest}.length, {rest}.length)§;"),
+        6 => format!("{rest} = {rest}.slice(0, {rest}.length / 2)§;"),
+        7 => format!("{rest} = {rest}.trimStart()§;"),
+        8 => format!("{rest} = without({rest}, {step})§;"),
+        9 => format!("{rest} = ({rest}.length > {step} ? {rest}.slice({step}, {rest}.length) : \"\")§;"),
+        10 => format!("{rest} = longer({rest}.slice({rest}.length / 2, {rest}.length), without({rest}, {step}))§;"),
+        11..14 => {
+            let after = on_rest(rest, rng, depth + 1);
+            format!("{{ const part = {rest}.slice(0, {rest}.length / 2)§; {after} n += sum(part); }}")
+        }
+        14 => format!("n += sum({rest});"),
+        15 => format!("n += both({rest}, {});", ["change(mut p, n)", "around(mut p, n)", "sum(given[0])"][rng.below(3)]),
+        16 => format!("for (let i = 0; i < {rest}.length; i++) if ({rest}[i] == \" \") n += i;"),
+        // What it can be a part of changes, or ends.
+        17 => ["p.text = fresh(n);", "p = { text: fresh(n), words: [] };", "p.text += \" and more\";", "p.words.push(p.text);", "n += change(mut p, n);", "n += around(mut p, n);"][rng.below(6)].into(),
+        18 => ["given.push(fresh(n));", "given = [fresh(n)];", "given[0] = fresh(n + 1);"][rng.below(3)].into(),
+        // It becomes something else, or somebody else gets it.
+        19 if rng.below(3) == 0 => [
+            "{ const other = fresh(n); REST = longer(REST, other)§; }", "REST = p.text§;", "REST = fresh(n);", "REST += \" x\";", "given.push(REST);", "given = [REST, REST];",
+            "each([1, 2], x => { n += x + REST.length; });", "p.text = REST;", "changed(mut REST);",
+        ][rng.below(9)].replace("REST", rest),
+        19 | 20 => "n += 1;".into(),
+        21 => ["if (n % 7 == 3) break;", "if (n % 5 == 3) continue;", "if (n % 11 == 3) return n;"][rng.below(3)].into(),
+        22 | 23 => format!("if (n % 3 == 0) {{ {} }} else {{ {} }}", on_rest(rest, rng, depth + 1), on_rest(rest, rng, depth + 1)),
+        24 | 25 => format!("for (let i{depth} = 0; i{depth} < 3; i{depth}++) {{ n += 1; {} {} }}", on_rest(rest, rng, depth + 1), on_rest(rest, rng, depth + 1)),
+        26 => format!("try {{ {} fails(n); {} }} catch {{ {} }}", on_rest(rest, rng, 3), on_rest(rest, rng, 3), on_rest(rest, rng, 3)),
+        _ => {
+            let name = ["a", "b", "c"][depth];
+            format!("{{ let {name} = {rest}§; let more{depth} = 12; while (more{depth} > 0 && {name}.length > 9) {{ more{depth} -= 1; n += 1; {} {name} = {name}.slice({name}.length > 0 ? 1 : 0, {name}.length)§; }} n += sum({name}); }}", on_rest(name, rng, depth + 1))
+        }
+    }
+}
+
+const AROUND_TEXTS: &str = r#"struct Page { text: string, words: string[] }
+function fresh(n: i64): string { return n % 2 == 0 ? ` in ${n % 10} ` : `  a text with number ${n} that is too long to be stored in place `; }
+function without(text: string, n: i64): ref string { return text.slice(n < text.length ? n : text.length, text.length); }
+function longer(a: string, b: string): ref string { return a.length > b.length ? a : b; }
+function changed(mut text: string) { text = "changed"; }
+function change(mut p: Page, n: i64): i64 { p.text = fresh(n); return n % 7; }
+function around(mut p: Page, n: i64): i64 { p.words.push(fresh(n)); return n % 5; }
+function both(text: string, n: i64): i64 { return sum(text) + n; }
+function each(xs: i64[], visit: (x: i64) => void) { for (const x of xs) visit(x); }
+function fails(n: i64) throws { if (n % 4 == 1) throw new Error("no"); }
+function sum(text: string): i64 { let sum = text.length; for (let i = 0; i < text.length; i++) sum = (sum * 31 + (text[i] as i64)) % 1000003; return sum; }
+"#;
+
+fn check_shorter_texts(seed: u64) {
+    let mut rng = Rng(seed);
+    let mut source = AROUND_TEXTS.to_string();
+    for id in 0..SHORTER {
+        let starts = ["text§", "text§", "p.text§", "given[0]§", "fresh(n)", "(n % 2 == 0 ? text : p.text)§", "text.slice(1, text.length)§", "`${text} and ${n}`"];
+        let start = starts[rng.below(starts.len())];
+        let body: Vec<_> = (0..1 + rng.below(3)).map(|_| on_rest("rest", &mut rng, 0)).collect();
+        let body = body.join("\n    ");
+        writeln!(source, "function f{id}(mut p: Page, text: string, start: i64): i64 {{\n  let n = start;\n  let given = [fresh(n), fresh(n + 1)];").unwrap();
+        writeln!(source, "  let rest = {start};\n  for (let round = 0; round < 6; round++) {{\n    n = (n * 31 + rest.length) % 1009;\n    {body}\n  }}").unwrap();
+        writeln!(source, "  return (n + sum(rest) + given.length) % 1000003;\n}}").unwrap();
+    }
+    for id in 0..SHORTER {
+        let call = "f{id}(mut p, fresh(i + 1), i)".replace("{id}", &id.to_string());
+        writeln!(source, "for (let i = 0; i < 4; i++) {{ let p: Page = {{ text: fresh(i), words: [] }}; print(`f{id} ${{{call}}} ${{sum(p.text)}}`); }}").unwrap();
+    }
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let [file, twin] = ["shorter", "shorter-copies"].map(|kind| dir.join(format!("{kind}-{seed}.amy")));
+    std::fs::write(&file, source.replace('§', "")).unwrap();
+    std::fs::write(&twin, source.replace('§', ".clone()")).unwrap();
+    compare(seed, &file, true);
+    let [(ok, borrowed, errors), (_, copied, _)] = [&file, &twin].map(|file| amy(&["run"], file));
+    assert!(ok && borrowed.lines().count() == SHORTER * 4, "seed {seed}, program {}:\n{errors}", file.display());
+    let differs = borrowed.lines().zip(copied.lines()).find(|(a, b)| a != b);
+    assert!(borrowed == copied, "seed {seed}, program {}: a copy each time changes {differs:?}", file.display());
+}
+
+#[test]
+fn texts_that_get_shorter_are_the_same_as_copies() {
+    let first = std::env::var("AMY_FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
+    std::thread::scope(|s| {
+        for seed in first..first + PROGRAMS {
+            s.spawn(move || check_shorter_texts(seed));
         }
     });
 }
