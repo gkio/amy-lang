@@ -3,8 +3,10 @@ import { Channel } from "channels"
 import { Mutex } from "shared"
 import { Key, Screen } from "ui"
 import { writeFile } from "fs"
-import { App, Shared } from "./app"
+import { App, Shared, titleOf } from "./app"
 import { Document } from "./document"
+import { LIGHT } from "./view"
+import { abs, max } from "math"
 
 test("typing, going to a file, searching, and closing without losing anything", t => {
   let app = new App("")
@@ -53,10 +55,82 @@ test("typing, going to a file, searching, and closing without losing anything", 
   t.ok(later.files[0].d.isDirty())
 
   press(mut screen, mut app, "w")
-  t.ok(screen.has("Save what you changed in Untitled?"))
+  t.ok(screen.has("Save what you changed in let two = 1?"))
   screen.click("Do not save")
   show(mut screen, mut app)
   t.is(app.files[0].d.whole(), "")
+})
+
+test("a file without a name is called like its first line, and its tab stays as wide", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  screen.show(() => app.show(shared, ask))
+  const before = screen.place("Untitled")
+  // The end of what is read is in the middle of a letter.
+  screen.write(`\n  Größe ${"ü".repeat(200)}`)
+  screen.show(() => app.show(shared, ask))
+  const title = titleOf(mut app.files[0])
+  t.ok(title.startsWith("Größe üü") && title.length < 200)
+  const now = screen.place(title)
+  t.is([now.x, now.width], [before.x, before.width])
+  app.files[0].d.path = "/tmp/notes.md"
+  t.is(titleOf(mut app.files[0]), "notes.md")
+})
+
+test("the cursor is there at once, the letters are in the middle of what is chosen, and the last line stays at the lower edge", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(500, 300)
+  // With the letters of this computer, so that they are drawn where they were measured. Without a graphics processor there is no photo.
+  let sees = true
+  try { screen.real() } catch (error) { sees = false; t.is(error.code, "ENODEV") }
+  screen.show(() => app.show(shared, ask))
+  screen.write("hello")
+  screen.show(() => app.show(shared, ask))
+  app.files[0].d.choose(2, 5)
+  screen.show(() => app.show(shared, ask))
+  if (sees) {
+    const photo = try screen.photo(2.0)
+    // The first and last column and row of the points that a color is near to.
+    const reach = (color: i64): i64[] => {
+      let [left, right, top, bottom] = [photo.width, -1, photo.height, -1]
+      for (let y = 80; y < 200; y++) for (let x = 100; x < 400; x++) {
+        const at = (y * photo.width + x) * 4
+        let far = 0.0
+        for (let i = 0; i < 3; i++) far = max(far, abs((photo.points[at + i] as i64 - (color >> i * 8 & 255)) as f64))
+        if (far > 3.0) continue
+        if (x < left) left = x
+        if (x > right) right = x
+        if (y < top) top = y
+        if (y > bottom) bottom = y
+      }
+      return [left, right, top, bottom]
+    }
+    const [chosen, cursor, letters] = [reach(LIGHT.chosen), reach(LIGHT.accent), reach(LIGHT.text)]
+    t.ok(abs((cursor[0] - 1 - chosen[1]) as f64) <= 1.0)
+    t.ok(abs((letters[2] + letters[3] - chosen[2] - chosen[3]) as f64) <= 3.0)
+  }
+
+  // The room that is left for a number of lines of 21 points, with 6 points above and below them.
+  const end = (lines: f64) => max(lines * 21.0 + 12.0 - (300.0 - 38.0 - 25.0), 0.0)
+  for (const lines of [1, 101]) {
+    if (lines > 1) { screen.type(Key.Down); screen.write("\nline".repeat(lines - 1)); screen.show(() => app.show(shared, ask)) }
+    screen.moveTo(200, 150)
+    screen.turnWheel(100000)
+    screen.show(() => app.show(shared, ask))
+    t.is(app.files[0].view.y.at, end(lines as f64))
+  }
+  // One line more at the end, and the text goes up by one line in the same picture.
+  screen.type(Key.Enter)
+  screen.show(() => app.show(shared, ask))
+  t.is(app.files[0].view.y.at, end(102.0))
 })
 
 test("main+w closes the file that is shown, and main with a digit goes to one", t => {

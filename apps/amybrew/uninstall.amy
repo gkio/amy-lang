@@ -182,8 +182,9 @@ export function removeKeg(settings: Settings, packages: Packages, name: string, 
   forgetLibraries(settings, keg)
   try unlinkFiles(settings, keg, parts)
   for (const folder of [OPT, LINKED]) {
-    for (const other of namesFor(`${settings.prefix}/${folder}`, keg)) try removeFile(`${settings.prefix}/${folder}/${other}`)
-    removeEmptyFolder(`${settings.prefix}/${folder}`)
+    const others = namesFor(`${settings.prefix}/${folder}`, keg)
+    for (const other of others) try removeFile(`${settings.prefix}/${folder}/${other}`)
+    if (others.length > 0) removeEmptyFolder(`${settings.prefix}/${folder}`)
   }
   try renamePath(keg, `${own}/before`)
   removeEmptyFolder(folderOf(keg))

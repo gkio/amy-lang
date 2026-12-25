@@ -283,10 +283,12 @@ function spread(from: string, to: string) throws {
 }
 
 /// Replaces a link such as `opt/jq`, so that there is one at any time.
-export function setLink(path: string, keg: string) throws {
+export function setLink(path: string, keg: string) throws { try setTarget(path, relativePath(folderOf(path), keg)) }
+
+function setTarget(path: string, target: string) throws {
   try makeFolders(folderOf(path))
   if (isLink(`${path}.amybrew`)) try removeFile(`${path}.amybrew`)
-  try makeLink(relativePath(folderOf(path), keg), `${path}.amybrew`)
+  try makeLink(target, `${path}.amybrew`)
   try renamePath(`${path}.amybrew`, path)
 }
 
@@ -371,7 +373,20 @@ export function lockCasks(settings: Settings, tokens: string[]) throws {
 }
 
 /// How a formula was before a keg takes its place: the keg that was linked, the older one that others use, and its names in `opt`.
-export struct Before { name: string, keg: string, linked: string, older: string, names: string[], again: bool }
+/// `taken` are names in `opt` that led to something else, such as `icu4c` to `icu4c@78` until `icu4c@79` came, and `targets` where to.
+export struct Before { name: string, keg: string, linked: string, older: string, names: string[], again: bool, taken: string[] = [], targets: string[] = [] }
+
+/// Notes where the names that a formula gets in `opt` lead to now, if that is not its older keg.
+export function noteTaken(settings: Settings, mut was: Before, aliases: string[]) {
+  const names = aliases.map(alias => alias)
+  names.push(was.name.clone())
+  for (const name of names) {
+    const target = linkTarget(`${settings.prefix}/opt/${name}`)
+    if (target == null || was.names.some(other => other == name)) continue
+    was.taken.push(name)
+    was.targets.push(target)
+  }
+}
 
 /// Everything as before, however much of it was done. `own` has the old keg if the new one is of the same version.
 export function putBack(settings: Settings, was: Before, own: string) throws {
@@ -388,6 +403,7 @@ export function putBack(settings: Settings, was: Before, own: string) throws {
     try renamePath(aside, was.keg)
   }
   for (const other of was.names) try setLink(`${opt}/${other}`, was.older)
+  for (let i = 0; i < was.taken.length; i++) try setTarget(`${opt}/${was.taken[i]}`, was.targets[i])
   if (was.linked != "") {
     const parts = try partsOf(was.linked)
     // Some of its links may still be there.
