@@ -209,6 +209,8 @@ struct Loop {
     lent: Vec<Lent>,
     /// What functions made in a round keep.
     kept: Moved,
+    /// If the loop has a step: how things are at each `continue` so far, which goes on with the step.
+    continues: Option<Vec<Flow>>,
 }
 
 /// Code whose errors are handled right after it.
@@ -1497,20 +1499,24 @@ impl Pass<'_, '_> {
         let unreachable = std::mem::take(&mut self.flow.dead);
         let endless = matches!(cond.k, K::Bool(true));
         let entry = self.flow.clone();
-        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new(), kept: Vec::new() });
+        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new(), kept: Vec::new(), continues: None });
         let changed = self.changed.len();
+        let stepped = !matches!(step.k, K::Void);
+        self.loops.last_mut().unwrap().continues = stepped.then(Vec::new);
 
         self.scope(cond, Self::value)?;
         let tested = self.flow.clone();
         self.scope(body, Self::value)?;
-        let again = self.again()?;
-        self.then(body, again);
+        if stepped {
+            self.arrive(body, entry)?;
+        } else {
+            let again = self.again()?;
+            self.then(body, again);
+        }
         // As in JavaScript, each round has variables of its own if the loop declares them, and the step changes the next.
-        let outside = if let K::Void = step.k { self.owned.len() } else { self.block };
+        let outside = if stepped { self.block } else { self.owned.len() };
         let own = self.owned[outside..].to_vec();
-        self.loops.last_mut().unwrap().kept.retain(|(l, _)| !own.contains(l));
-        let innermost = self.loops.last().unwrap();
-        self.flow = Flow { lent: innermost.lent.clone(), kept: innermost.kept.clone(), ..entry };
+        self.flow.kept.retain(|(l, _)| !own.contains(l));
         self.scope(step, Self::statement)?;
         let again = self.again()?;
         self.then(step, again);
@@ -1543,6 +1549,28 @@ impl Pass<'_, '_> {
         self.flow.keep(&kept);
         self.busy.truncate(busy);
         Ok(lent)
+    }
+
+    /// The end of `body` and each `continue` in it arrive at the step of the innermost loop, which may give a new value
+    /// to what a round moved. So the step starts with what is gone on any of these ways, and the others drop it.
+    fn arrive(&mut self, body: &mut E, entry: Flow) -> Res<()> {
+        let end = std::mem::take(&mut self.flow);
+        let continues = self.loops.last_mut().unwrap().continues.take().expect("the loop has a step");
+        let ways = || continues.iter().chain([&end]).filter(|flow| !flow.dead);
+        let Some(first) = ways().next() else {
+            self.flow = Flow { lent: Vec::new(), kept: Vec::new(), ..entry };
+            return Ok(());
+        };
+        let all = ways().skip(1).fold(first.clone(), |all, flow| all.union(flow));
+        let missing = |pass: &Self, flow: &Flow| if flow.dead { Ok(Vec::new()) } else { pass.missing(&all, flow) };
+        let drops: Vec<_> = continues.iter().map(|flow| missing(self, flow)).collect::<Res<_>>()?;
+        if drops.iter().any(|drops| !drops.is_empty()) {
+            before_continues(body, &mut drops.into_iter());
+        }
+        let drops = missing(self, &end)?;
+        self.then(body, drops);
+        self.flow = all;
+        Ok(())
     }
 
     /// Checks a jump back to the start of the innermost loop, where everything must be as it was
@@ -1585,7 +1613,11 @@ impl Pass<'_, '_> {
         let mut code = self.drops(outer);
         self.flow = Flow { dead: self.flow.dead, ..self.outside(outer) };
         if let K::Continue = e.k {
-            code.extend(self.again()?);
+            let flow = self.flow.clone();
+            match &mut self.loops.last_mut().unwrap().continues {
+                Some(continues) => continues.push(flow),
+                None => code.extend(self.again()?),
+            }
         } else {
             let flow = self.flow.clone();
             self.loops.last_mut().unwrap().breaks.push(flow);
@@ -1705,6 +1737,15 @@ fn before_breaks(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
         K::Break => before(e, drops.next().expect("one per break")),
         K::Loop { .. } => {}
         _ => e.each_mut(&mut |child| before_breaks(child, drops)),
+    }
+}
+
+/// Puts the next of `drops` before each `continue` that goes on with the step of the loop `e` is the body of.
+fn before_continues(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
+    match e.k {
+        K::Continue => before(e, drops.next().expect("one per continue")),
+        K::Loop { .. } => {}
+        _ => e.each_mut(&mut |child| before_continues(child, drops)),
     }
 }
 
