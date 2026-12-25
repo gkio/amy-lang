@@ -1,0 +1,13 @@
+// Two files export the same name: one of them gets another name here. A type can have one as well.
+import { double as twice } from "./lib/math"
+import { doubled, Square as Tile } from "./lib/shapes"
+
+function double(text: string): string { return text + text }
+
+print(twice(21))
+//= 42
+print(double("ab"))
+//= abab
+const tile: Tile = new Tile(3)
+print(doubled(tile).side)
+//= 6

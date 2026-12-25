@@ -18,7 +18,8 @@ print(`${text.length} bytes`)
 ```
 
 `export` makes a function, struct, enum or constant available to other files. `export { area } from "./shapes"` passes on what
-another file has. Files cannot import each other in a
+another file has. `import { parse as parseDate } from "./date"` gives what is imported another name here, so that two
+files with the same name in them can be used together. Files cannot import each other in a
 circle. Only the entry file's top-level statements run. A file that is imported can only declare things.
 
 ## Types

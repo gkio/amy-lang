@@ -45,7 +45,10 @@ pub struct Library {
 }
 
 pub struct Import {
+    /// What each name is called here, and where that is written.
     pub names: Vec<(Name, Span)>,
+    /// What each is called in the file that it comes from: another name after `import { parse as parseDate }`.
+    pub sources: Vec<Name>,
     pub path: Name,
     /// Whether those who import this file can have the names too: `export { a } from "./b"`.
     pub exported: bool,

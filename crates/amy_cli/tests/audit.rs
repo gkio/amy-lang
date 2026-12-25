@@ -109,7 +109,6 @@ const REJECTED: &[(&str, &str, &str, &str)] = &[
     ("R8", "export default 1", "1:8", "expected `function`, `struct`, `interface`, `enum`, `type` or `const` after `export`, found `default`"),
     ("R8", r#"import x from "math""#, "1:8", "expected `{`, found `x`"),
     ("R8", r#"import * as x from "math""#, "1:8", "expected `{`, found `*`"),
-    ("R8", r#"import { floor as f } from "math""#, "1:16", "expected `}`, found `as`"),
     ("R8", r#"const x = require("fs")"#, "1:11", "`require` is not a function"),
     ("R3", r#"import { nope } from "math""#, "1:10", r#""math" has no `nope`"#),
     ("R3", r#"import { nope } from "nope""#, "1:1", r#"there is no standard module "nope""#),

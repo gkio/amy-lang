@@ -869,12 +869,12 @@ impl<'a> Checker<'a> {
             }
             // A file comes after those it imports.
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
-                for (name, span) in &import.names {
-                    match self.scopes[*from].get(name) {
+                for ((name, span), source) in import.names.iter().zip(&import.sources) {
+                    match self.scopes[*from].get(source) {
                         Some(Named { item, exported: true }) => self.define(*name, *item, import.exported, *span),
                         found => {
                             let problem = if found.is_some() { "does not export" } else { "has no" };
-                            let msg = format!("\"{}\" {problem} `{name}`", import.path);
+                            let msg = format!("\"{}\" {problem} `{source}`", import.path);
                             self.errors.push(Diag::new(*span, msg));
                         }
                     }

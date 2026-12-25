@@ -10,7 +10,7 @@ A line with `// error:` shows what the compiler refuses, and its message.
 ## Files
 
 - A program is one file and what it imports. Its top-level statements run from top to bottom. There is no `main`.
-- `import { a, B } from "./shapes"` reads `./shapes.amy`, relative to this file. A name without `./` is a module of the
+- `import { a, B } from "./shapes"` reads `./shapes.amy`, relative to this file. `import { a as other }` gives it another name here. A name without `./` is a module of the
   [library](library.md). There is no other form of import.
 - `export` goes before a `function`, `struct`, `enum`, `type` or `const`. An imported file can only declare things, and
   its constants have to be known when compiling. Files cannot import each other in a circle.

@@ -429,7 +429,13 @@ impl Parser<'_> {
         let lo = self.span();
         self.bump();
         self.expect(LBrace)?;
-        let names = self.list(RBrace, Self::placed)?;
+        // `parse as parseDate`: what it is called there, and what here.
+        let mut sources = Vec::new();
+        let names = self.list(RBrace, |parser| {
+            let (source, span) = parser.placed()?;
+            sources.push(source);
+            if parser.eat(As) { parser.placed() } else { Ok((source, span)) }
+        })?;
         if !self.eat_word("from") {
             self.unexpected("`from`")?;
         }
@@ -440,7 +446,7 @@ impl Parser<'_> {
             Name::new("")
         };
         self.bump();
-        Ok(amy_ast::Import { names, path, exported, span: self.since(lo) })
+        Ok(amy_ast::Import { names, sources, path, exported, span: self.since(lo) })
     }
 
     fn structure(&mut self, exported: bool, borrows: bool, for_c: bool) -> Res<amy_ast::Struct> {
