@@ -1,7 +1,7 @@
 //! Turns a tree into what a graphics processor draws: a list of quads, in the order from back to front. All of them look
 //! the same to it, whether they are a box with round corners, a letter or a line, so one call can draw the whole window.
-import { floor, max, min, round, sqrt } from "math";
-import { Job, Ui, barPlace, barSize, scrolls, serve } from "ui/state";
+import { abs, exp, floor, max, min, round, sqrt } from "math";
+import { Job, Ui, barPlace, barSize, rowHeight, scrolls, serve } from "ui/state";
 import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
 import { Theme, fade, mix } from "ui/theme";
 import { Pixels } from "ui/image";
@@ -62,6 +62,8 @@ export struct Painter {
   numbersBefore: f32[] = []
   /// For all quads from now on: how much of them can be seen, the round corners around them, and how they are turned.
   share: f64 = 1.0
+  /// The same for what comes in just now.
+  comes: f64 = 1.0
   mask: i64 = 0
   turn: i64 = 0
   spots: Map<i64, Spot>
@@ -88,6 +90,7 @@ export function newPainter(): Painter {
 /// Paints the last tree. Returns whether anything looks different than before.
 export function paint(mut ui: Ui, mut painter: Painter): bool {
   ui.counts.paints += 1;
+  const shifts = ui.glides.items.length > 0 && ui.glides.shift(ui.trees[1].nodes, ui.slots, ui.elapsed() / 1000.0);
   if (painter.scale != ui.scale) { painter.scale = ui.scale; restart(painter); }
   for (let i = 0; i < 4; i++) {
     painter.quads.clear();
@@ -99,12 +102,14 @@ export function paint(mut ui: Ui, mut painter: Painter): bool {
       if (ui.engine.state != null) serve(ui.engine, __address(ui), { job: Job.Paint, painter: __address(painter) as Ptr<u8> });
       else paintTree(ui, painter);
     }
+    painter.comes = 1.0;
     paintBars(ui, painter);
     if (!painter.full) break;
     // Letters of this very picture did not fit, so it starts again with more room.
     for (let j = 0; j < 2; j++) if (painter.shelves[j].size < 4096) painter.shelves[j].size *= 2;
     restart(painter);
   }
+  if (shifts) { ui.glides.restore(ui.trees[1].nodes); ui.moving = true; }
   ui.stale = false;
   return changed(painter);
 }
@@ -178,6 +183,7 @@ export function colorNow(mut ui: Ui, node: Node, theme: Theme): i64 {
 
 function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
   const theme = ui.themes[node.theme];
+  painter.comes = node.seenShare;
   if (node.shadow > 0.0) shadow(painter, node, clip, theme.dark);
   const color = colorNow(ui, node, theme);
   const focused = ui.focus == node.id && node.id != 0;
@@ -185,21 +191,31 @@ function paintNode(mut ui: Ui, mut painter: Painter, node: Node, clip: Clip) {
     // An input shows by its border that it has the keyboard, also after a click.
     const writing = focused && node.role == Role.Input;
     const border = writing ? theme.focus : node.border;
-    box(painter, node.x, node.y, node.width, node.height, { color: color, border: border, thick: writing ? 2.0 : border < 0 ? 0.0 : node.borderWidth, radius: node.radius }, clip);
+    const give = giveOf(ui, node);
+    box(painter, node.x + give, node.y + give, node.width - give * 2.0, node.height - give * 2.0, { color: color, border: border, thick: writing ? 2.0 : border < 0 ? 0.0 : node.borderWidth, radius: node.radius }, clip);
   }
-  if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(painter, node, theme, clip);
-  else if (node.role == Role.Slider && !node.handle) paintSlider(painter, node, theme, clip);
+  if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(ui, painter, node, theme, clip);
+  else if (node.role == Role.Slider && !node.handle) paintSlider(ui, painter, node, theme, clip);
   if (node.shape == Shape.Text) {
     if (node.role == Role.Input) paintInput(ui, painter, node, theme, clip, focused);
     else letters(painter, ui.texts.items[node.paragraph], node.x + node.left, node.y + node.top, node.width - node.left - node.right, node.lean, node.color, clip);
   } else if (node.shape == Shape.Canvas && node.marksTo > node.marksFrom) paintMarks(ui, painter, node, clip);
-  if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(painter, node, theme, clip);
+  if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(ui, painter, node, theme, clip);
 }
 
-/// Around what has the keyboard.
-export function ring(mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
-  box(painter, node.x - 3.0, node.y - 3.0, node.width + 6.0, node.height + 6.0, { border: theme.focus, thick: 2.0, radius: node.radius + 3.0 }, grown(clip, 3.0));
+/// How far the edges of a button give way while it is pressed.
+export function giveOf(ui: Ui, node: Node): f64 { return node.role == Role.Button ? ui.slots.items[node.slot].press : 0.0; }
+
+/// Around what has the keyboard. It closes in when that comes.
+export function ring(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
+  const share = ui.still || theme.fades <= 0.0 ? 1.0 : min((ui.time - ui.focusedAt) as f64 / 1000000.0 / (theme.fades * 1.5), 1.0);
+  if (share < 1.0) ui.moving = true;
+  const away = 3.0 + 3.0 * (1.0 - eased(share));
+  box(painter, node.x - away, node.y - away, node.width + away * 2.0, node.height + away * 2.0, { border: fade(theme.focus, eased(share)), thick: 2.0, radius: node.radius + away }, grown(clip, away));
 }
+
+/// Quick at first, and slower towards the end.
+function eased(share: f64): f64 { const left = 1.0 - share; return 1.0 - left * left * left; }
 
 function grown(clip: Clip, by: f64): Clip { return { left: clip.left - by, top: clip.top - by, right: clip.right + by, bottom: clip.bottom + by }; }
 
@@ -225,7 +241,8 @@ export function push(mut painter: Painter, quad: Quad, picture: i64) {
   let own = quad;
   own.b = painter.mask as i32;
   own.c = painter.turn as i32;
-  if (painter.share < 1.0) { own.color = weaker(own.color, painter.share); own.border = weaker(own.border, painter.share); }
+  const share = painter.share * painter.comes;
+  if (share < 1.0) { own.color = weaker(own.color, share); own.border = weaker(own.border, share); }
   painter.quads.push(own);
 }
 
@@ -397,7 +414,7 @@ function room(mut painter: Painter, picture: Picture): Spot {
 
 // ---- controls ----
 
-export function paintTick(mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
+export function paintTick(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
   const size = round(node.size * 1.1);
   const x = node.x + 1.0;
   const y = node.y + round((node.size * 1.45 + node.top + node.bottom - size) / 2.0);
@@ -405,21 +422,38 @@ export function paintTick(mut painter: Painter, node: Node, theme: Theme, clip: 
   const color = node.disabled ? fade(theme.accent, 0.4) : theme.accent;
   const edge = node.disabled ? fade(theme.border, 0.5) : mix(theme.border, theme.text, 0.25);
   const radius = round ? size / 2.0 : min(theme.radius, 4.0);
-  box(painter, x, y, size, size, { color: node.checked ? color : theme.field, border: node.checked ? color : edge, thick: theme.borderWidth, radius: radius }, clip);
-  if (!node.checked) return;
+  const goal = node.checked ? 1.0 : 0.0;
+  const before = ui.slots.items[node.slot].on;
+  const on = before < 0.0 ? goal : approach(ui, before, goal, theme.fades * 1.6);
+  ui.slots.items[node.slot].on = on;
+  const share = eased(on);
+  box(painter, x, y, size, size, { color: mix(theme.field, color, share), border: mix(edge, color, share), thick: theme.borderWidth, radius: radius }, clip);
+  if (on <= 0.0) return;
   if (round) {
-    const dot = size * 0.4;
+    const dot = size * 0.4 * share;
     box(painter, x + (size - dot) / 2.0, y + (size - dot) / 2.0, dot, dot, { color: theme.onAccent, radius: dot / 2.0 }, clip);
     return;
   }
   const thick = size * 0.13;
-  line(painter, x + size * 0.25, y + size * 0.52, x + size * 0.43, y + size * 0.7, thick, theme.onAccent, clip);
-  line(painter, x + size * 0.43, y + size * 0.7, x + size * 0.76, y + size * 0.31, thick, theme.onAccent, clip);
+  // It is drawn as with a pen: a third of the way down, and the rest up.
+  const down = min(share * 3.0, 1.0);
+  const up = max(share * 1.5 - 0.5, 0.0);
+  line(painter, x + size * 0.25, y + size * 0.52, x + size * (0.25 + 0.18 * down), y + size * (0.52 + 0.18 * down), thick, theme.onAccent, clip);
+  if (up > 0.0) line(painter, x + size * 0.43, y + size * 0.7, x + size * (0.43 + 0.33 * up), y + size * (0.7 - 0.39 * up), thick, theme.onAccent, clip);
 }
 
-export function paintSlider(mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
+export function paintSlider(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, clip: Clip) {
   const upright = node.height > node.width;
-  const share = max(0.0, min(1.0, node.value));
+  const goal = max(0.0, min(1.0, node.value));
+  const [on, before] = [ui.slots.items[node.slot].on, ui.slots.items[node.slot].hover];
+  // While it is pulled it is where the pointer is. A key or a press moves it there.
+  const jumps = on < 0.0 || ui.held == node.id || ui.still || theme.fades <= 0.0 || abs(goal - on) < 0.002;
+  const share = jumps ? goal : goal + (on - goal) * exp(-ui.elapsed() * 3.0 / theme.fades);
+  ui.slots.items[node.slot].on = share;
+  if (share != goal) ui.moving = true;
+  const hover = approach(ui, before, !node.disabled && (ui.held == node.id || ui.held == 0 && ui.over == node.id) ? 1.0 : 0.0, theme.fades);
+  ui.slots.items[node.slot].hover = hover;
+  const wide = 8.0 + hover;
   const [x, y] = [node.x + node.width / 2.0, node.y + node.height / 2.0];
   // How far the middle of the knob is from the left end, or from the lower one.
   const at = 8.0 + ((upright ? node.height : node.width) - 16.0) * share;
@@ -435,24 +469,27 @@ export function paintSlider(mut painter: Painter, node: Node, theme: Theme, clip
     box(painter, node.x, y - 2.0, at, 4.0, { color: color, radius: 2.0 }, clip);
   }
   const knob = theme.dark ? node.disabled ? mix(theme.surface, theme.text, 0.4) : theme.text : theme.surface;
-  box(painter, left - 8.0, top - 8.0, 16.0, 16.0, { color: knob, border: mix(theme.border, theme.text, node.disabled ? 0.0 : 0.3), thick: 1.0, radius: 8.0 }, clip);
+  box(painter, left - wide, top - wide, wide * 2.0, wide * 2.0, { color: knob, border: mix(theme.border, theme.text, node.disabled ? 0.0 : 0.3), thick: 1.0, radius: wide }, clip);
 }
 
 export function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: Theme, outer: Clip, focused: bool) {
   const at = ui.slots.items[node.slot].editor;
   const x = node.x + node.left;
-  const y = node.y + node.top;
+  const y = node.y + node.top - ui.slots.items[node.slot].scroll;
   const width = node.width - node.left - node.right;
   const clip: Clip = {
     left: max(outer.left, x - 2.0), top: max(outer.top, node.y), right: min(outer.right, x + width + 2.0), bottom: min(outer.bottom, node.y + node.height),
   };
   const paragraph = ui.texts.items[node.paragraph];
+  const high = rowHeight(ui.texts, node);
   const hint = node.checked;
   const start = ui.editors[at].start();
   const composing = ui.editors[at].composing.length;
   // What an input method shows is part of the text here.
   const cursor = hint ? 0 : composing > 0 ? start + ui.editors[at].composingAt : ui.editors[at].cursor;
-  const cursorX = paragraph.xOf(cursor);
+  const early = ui.editors[at].early && !hint && composing == 0;
+  // Spaces at the end of a line that goes on need no room.
+  const cursorX = node.wrap ? min(paragraph.xOf(cursor, early), width) : paragraph.xOf(cursor);
   if (!node.wrap) {
     // The cursor can always be seen, and no room is wasted at the end.
     let shift = ui.editors[at].shift;
@@ -467,18 +504,18 @@ export function paintInput(mut ui: Ui, mut painter: Painter, node: Node, theme: 
       const row = paragraph.lines[number];
       const left = start <= row.from ? 0.0 : paragraph.xOf(start);
       const right = end >= row.to ? row.width : paragraph.xOf(end);
-      box(painter, from + left, y + number as f64 * paragraph.lineHeight, max(right - left, 3.0), paragraph.lineHeight, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
+      box(painter, from + left, y + number as f64 * high, max(right - left, 3.0), high, { color: fade(theme.accent, ui.active ? 0.35 : 0.18), radius: 2.0 }, clip);
     }
   }
-  letters(painter, paragraph, from, y, width, 0.0, node.color, clip);
+  letters(painter, paragraph, from, y, width, 0.0, node.color, clip, high);
   if (!focused || !ui.active) return;
-  const top = y + paragraph.lineOf(cursor) as f64 * paragraph.lineHeight;
+  const top = y + paragraph.lineOf(cursor, early) as f64 * high;
   if (composing > 0) {
     const left = paragraph.xOf(start);
     const right = paragraph.xOf(start + composing);
-    box(painter, from + left, top + paragraph.lineHeight - 2.0, max(right - left, 1.0), 1.0, { color: theme.text }, clip);
+    box(painter, from + left, top + high - 2.0, max(right - left, 1.0), 1.0, { color: theme.text }, clip);
   }
-  if (ui.cursorShows()) box(painter, from + cursorX - 0.5, top + 1.0, 1.5, paragraph.lineHeight - 2.0, { color: theme.accent }, clip);
+  if (ui.cursorShows()) box(painter, from + cursorX - 0.5, top + (high - paragraph.lineHeight) / 2.0 + 1.0, 1.5, paragraph.lineHeight - 2.0, { color: theme.accent }, clip);
 }
 
 // ---- what was drawn on a canvas ----

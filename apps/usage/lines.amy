@@ -8,6 +8,7 @@ extern function close(file: i32): i32
 extern function malloc(size: i64): Ptr<u8>
 extern function realloc(memory: Ptr<u8>, size: i64): Ptr<u8>
 extern function free(memory: Ptr<u8>): void
+extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32
 extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
 /// Which of the 64 bytes at `text` are this one, as a bit for each.
 extern function amy_same(text: Ptr<u8>, byte: u8): u64
@@ -23,6 +24,10 @@ extern function ZSTD_isError(code: i64): u32
 /// Small enough to stay in the second cache of a processor.
 const ROOM = 1048576
 const PACKED = 262144
+/// To see whether two files are alike: how many places are compared, how large each is, and where they begin.
+const SAMPLES = 8
+const SAMPLE = 32768
+const START = 900000
 
 export struct Lines {
   buffer: Ptr<u8>
@@ -85,6 +90,41 @@ export struct Lines {
         if (to[2] == to[1]) return to[2]
       }
       return 0
+    }
+  }
+
+  /// Whether two files are the same on the disk behind their first `START` bytes, as far as `SAMPLES` places say.
+  mut isAlike(a: string, sizeOfA: i64, b: string, sizeOfB: i64): bool throws {
+    if (sizeOfA < START + SAMPLE || sizeOfB < START + SAMPLE) return false
+    try this._sample(a, sizeOfA, sizeOfA, 0)
+    try this._sample(b, sizeOfB, sizeOfA, SAMPLES * SAMPLE)
+    unsafe { return memcmp(this.buffer, __address(this.buffer[SAMPLES * SAMPLE]), SAMPLES * SAMPLE) == 0 }
+  }
+  /// Places are counted from the end, since only the starts can have another length. `like` is the size that says where they are.
+  mut _sample(path: string, size: i64, like: i64, to: i64) throws {
+    try this.open(path, 0)
+    unsafe {
+      for (let i = 0; i < SAMPLES; i++) {
+        lseek(this.file, size - SAMPLE - i * (like - START - SAMPLE) / (SAMPLES - 1), 0)
+        if (read(this.file, __address(this.buffer[to + i * SAMPLE]), SAMPLE) != SAMPLE) {
+          close(this.file)
+          throw systemError("cannot read", path)
+        }
+      }
+      close(this.file)
+    }
+  }
+
+  /// Calls `visit` with the first line, if the file has a complete one near its start.
+  mut first(path: string, visit: (line: string) => void) throws {
+    try this.open(path, 0)
+    unsafe {
+      const held = this.more(0)
+      close(this.file)
+      if (held <= 0) return
+      const text = __text(this.buffer, held)
+      const stop = text.indexOf("\n")
+      if (stop != null) visit(text.slice(0, stop))
     }
   }
 

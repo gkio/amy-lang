@@ -1,0 +1,5 @@
+export * from "./names.js"
+export * from "./other.js"
+export * as ns from "./names.js"
+export { a as again, default as fallback } from "./names.js"
+export const b = "own"

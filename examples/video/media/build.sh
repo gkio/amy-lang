@@ -5,4 +5,4 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 to=${1:-$here}
 clang -O2 -fobjc-arc -Wall -Wextra -shared -o "$to/libamymedia.dylib" -Wl,-install_name,"$to/libamymedia.dylib" "$here/media.m" \
-  -framework AVFoundation -framework AppKit -framework Accelerate -framework CoreImage -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework QuartzCore
+  -framework AVFoundation -framework AppKit -framework Accelerate -framework AudioToolbox -framework CoreImage -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework QuartzCore -framework ImageIO -framework UniformTypeIdentifiers

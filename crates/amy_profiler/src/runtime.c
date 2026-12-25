@@ -1294,13 +1294,19 @@ static inline u64 copied(u64 what, void *frame, u64 size) {
   return stack;
 }
 
+/// A shorter copy takes less time than this call, and in an ordinary build LLVM makes a load and a store of it. The budgets of
+/// tests leave out the same ones: `LONGEST_FREE_COPY` in `std/test.amy`.
+#define LONGEST_FREE_COPY 16
+
 void *OWN(memcpy)(void *to, const void *from, size_t size) {
+  if (size <= LONGEST_FREE_COPY) return REAL(memcpy)(to, from, size);
   u64 stack = copied(MEMCPY, __builtin_frame_address(0), size);
   if (file) note_copy((u64)to, (u64)from, size, stack);
   return REAL(memcpy)(to, from, size);
 }
 
 void *OWN(memmove)(void *to, const void *from, size_t size) {
+  if (size <= LONGEST_FREE_COPY) return REAL(memmove)(to, from, size);
   u64 stack = copied(MEMMOVE, __builtin_frame_address(0), size);
   if (file) note_copy((u64)to, (u64)from, size, stack);
   return REAL(memmove)(to, from, size);

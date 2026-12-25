@@ -8,7 +8,7 @@ import { pointsIn, shown, sizeOf } from "ui/css/apply";
 import { word } from "ui/css/scan";
 import { AUTO, CURRENT, HIDDEN, NONE, NO_OFFSET, NO_SIZE, POINTS, SOLID, Styled, VISIBLE, copyOf } from "ui/css/style";
 import { ImageKind, Picture, Shade, Stop, Value, What } from "ui/css/value";
-import { Look, NOTHING, Painter, box, bytes, colorNow, isCut, letters, line, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
+import { Look, NOTHING, Painter, box, bytes, colorNow, giveOf, isCut, letters, line, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
 import { Ui } from "ui/state";
 import { NO_LIMIT, Paragraph } from "ui/text";
 import { Theme } from "ui/theme";
@@ -183,7 +183,9 @@ function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: 
   const theme = ui.themes[node.theme];
   const focused = ui.focus == node.id && node.id != 0;
   const writing = focused && node.role == Role.Input && style.outlineStyle == AUTO;
+  painter.comes = node.seenShare;
   const color = colorNow(ui, node, theme);
+  const give = giveOf(ui, node);
   const line = style.border;
   const shell = shellOf(flow, node, style, painter.scale);
   if (style.shadows.to > style.shadows.from) drawShadows(flow, painter, style, theme, shell, clip, false);
@@ -195,7 +197,7 @@ function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: 
   const edge = writing ? theme.focus : style.borders[1];
   if (plain && (even || !lined || writing)) {
     // One quad, as without a sheet.
-    if (color >= 0 || (lined || writing) && edge >= 0) box(painter, node.x, node.y, node.width, node.height, { color, border: (lined || writing) && edge != color ? edge : -1, thick: writing ? 2.0 : line[0], radius: shell.across[0] / painter.scale }, clip);
+    if (color >= 0 || (lined || writing) && edge >= 0) box(painter, node.x + give, node.y + give, node.width - give * 2.0, node.height - give * 2.0, { color, border: (lined || writing) && edge != color ? edge : -1, thick: writing ? 2.0 : line[0], radius: shell.across[0] / painter.scale }, clip);
   } else {
     if (color >= 0) drawFrame(painter, shell, clip, color, style, false);
     drawImages(flow, painter, node, style, theme, shell, clip);
@@ -203,8 +205,8 @@ function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: 
   }
   if (style.shadows.to > style.shadows.from) drawShadows(flow, painter, style, theme, grown(shell, -line[0] * painter.scale, -line[1] * painter.scale, -line[2] * painter.scale, -line[3] * painter.scale), clip, true);
 
-  if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(painter, node, tinted(theme, style), clip);
-  else if (node.role == Role.Slider && !node.handle) paintSlider(painter, node, tinted(theme, style), clip);
+  if (node.role == Role.Checkbox || node.role == Role.Radio) paintTick(ui, painter, node, tinted(theme, style), clip);
+  else if (node.role == Role.Slider && !node.handle) paintSlider(ui, painter, node, tinted(theme, style), clip);
   if (node.shape == Shape.Text) {
     if (node.role == Role.Input) paintInput(ui, painter, node, style.caret >= 0 ? careted(theme, style) : theme, clip, focused);
     else drawText(flow, ui, painter, node, style, theme, clip);
@@ -215,7 +217,7 @@ function drawNode(flow: Flow, mut ui: Ui, mut painter: Painter, node: Node, at: 
     painter.mask = before;
   }
 
-  if (style.outlineStyle == AUTO) { if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(painter, node, theme, clip); }
+  if (style.outlineStyle == AUTO) { if (focused && ui.showFocus && ui.active && node.role != Role.Input) ring(ui, painter, node, theme, clip); }
   else if (style.outlineStyle != NONE && style.outlineStyle != HIDDEN && style.outlineWidth > 0.0 && style.outline >= 0) {
     const [wide, away] = [max(round(style.outlineWidth * painter.scale), 1.0), style.outlineOffset * painter.scale];
     let own = copyOf(style);

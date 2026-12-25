@@ -934,6 +934,10 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
     node.right = work.edges[2];
     node.bottom = work.edges[3];
     node.paragraph = work.paragraph;
+    if (node.role == Role.Input && node.paragraph >= 0) {
+      const style = styleOf(flow.styles, flow.looks, i);
+      node.apart = lineHeightOf(style, style.fontSize, flow.texts[0].items[node.paragraph].lineHeight);
+    }
   }
   return got.size[1];
 }

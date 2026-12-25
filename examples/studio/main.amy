@@ -79,13 +79,9 @@ if (paths.length == 0) {
 }
 let reel: Reel = { files: new Files({ number: 24, of: 1 }, 1280, 720) }
 try {
-  let files: File[] = []
+  const files = reel.files.open(paths)
   let sources: Source[] = []
-  for (const path of paths) {
-    const file = reel.files.open(path)
-    sources.push({ name: file.name.slice(0, file.name.indexOf(".") ?? file.name.length), frames: file.frames, kind: path.endsWith(".mp4") || path.endsWith(".mov") ? Kind.Video : Kind.Sound })
-    files.push(file)
-  }
+  for (const file of files) sources.push({ name: file.name.slice(0, file.name.indexOf(".") ?? file.name.length), frames: file.frames, kind: file.name.endsWith(".mp4") || file.name.endsWith(".mov") ? Kind.Video : Kind.Sound })
   let lanes: Lane[] = [{ name: "Titles", kind: Kind.Title }, { name: "B-Roll", kind: Kind.Video }, { name: "A-Roll", kind: Kind.Video }, { name: "Voice", kind: Kind.Sound }, { name: "Effects", kind: Kind.Sound }, { name: "Score", kind: Kind.Sound, loud: -6.0 }]
   let scene = new Scene(lanes, sources)
   begin(scene)

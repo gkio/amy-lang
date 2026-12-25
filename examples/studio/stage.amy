@@ -1,8 +1,8 @@
 //! The stage: all lanes on top of each other as the video shows them, and a frame around the chosen clip to move, scale and
 //! turn it.
-import { Pen, Pointer, canvas, fade } from "ui"
+import { Pen, Pointer, canvas, chase, fade } from "ui"
 import { PI, abs, atan2, cos, hypot, max, min, round, sin, tan } from "math"
-import { Look, chase, mixed } from "./motion"
+import { Look, mixed } from "./motion"
 import { Clip, Kind, Prop } from "./scene"
 import { Hold, Media, Studio, TITLES, timecode } from "./state"
 import { ACCENT, diamond } from "./timeline"

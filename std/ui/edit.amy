@@ -1,10 +1,17 @@
 //! Changing a text with the keyboard: where the cursor is, what is chosen, and how to get back what was there before.
 //! The text itself belongs to the program. This only keeps what the program does not need to know.
+import { Paragraph } from "ui/text";
 
 export struct Editor {
   /// Between which bytes the cursor is, and where what is chosen begins or ends.
   cursor: i64 = 0
   anchor: i64 = 0
+  /// Whether the cursor is at the end of a line that goes on, and not at the start of the next. Both are the same byte.
+  early: bool = false
+  /// What a click chose, and how much the pointer takes at once from there.
+  first: i64 = 0
+  last: i64 = 0
+  by: Move = Move.Letter
   /// What an input method shows but has not written yet, and where the cursor is in it.
   composing: string = ""
   composingAt: i64 = 0
@@ -21,10 +28,11 @@ export struct Editor {
 /// What was at `at` before, and what is there now.
 struct Change { at: i64, before: string, after: string }
 
+/// Which part of a text: `Line` is one that can be seen, and `Part` goes from one line break to the next.
+export enum Move { Letter, Word, Line, Part, All }
+
 /// The most changes that can be taken back.
 const REMEMBERED = 200;
-
-export enum Move { Letter, Word, Line, All }
 
 extend Editor {
   start(): i64 { return this.cursor < this.anchor ? this.cursor : this.anchor; }
@@ -36,6 +44,7 @@ extend Editor {
     if (!keep) this.anchor = at;
     this.joins = false;
     this.wish = -1.0;
+    this.early = false;
   }
 
   /// The program can change the text at any time.
@@ -47,10 +56,10 @@ extend Editor {
   }
 
   /// Puts `added` in place of what is chosen.
-  mut write(mut text: string, added: string) {
+  mut write(mut text: string, added: string): bool {
     const from = this.start();
     const to = this.end();
-    if (from == to && added == "") return;
+    if (from == to && added == "") return false;
     const single = from == to && added.length > 0 && added != " " && added != "\n";
     const last = this.done.length - 1;
     let joined = false;
@@ -72,48 +81,90 @@ extend Editor {
     replace(mut text, from, to, added);
     this.place(from + added.length, false);
     this.joins = single;
+    return true;
   }
 
   mut undo(mut text: string): bool {
     const change = this.done.pop();
-    if (change == null) return false;
+    if (change == null || !this.fitsIn(text, change.at, change.after)) return false;
     replace(mut text, change.at, change.at + change.after.length, change.before);
     this.place(change.at + change.before.length, false);
     this.undone.push(change);
     return true;
   }
 
+  /// Whether the text still has at `at` what a change left there. If the program wrote something else, nothing can be
+  /// taken back any more.
+  mut fitsIn(text: string, at: i64, what: string): bool {
+    if (at + what.length <= text.length && text.slice(at, at + what.length) == what) return true;
+    this.done.clear();
+    this.undone.clear();
+    return false;
+  }
+
   mut redo(mut text: string): bool {
     const change = this.undone.pop();
-    if (change == null) return false;
+    if (change == null || !this.fitsIn(text, change.at, change.before)) return false;
     replace(mut text, change.at, change.at + change.before.length, change.after);
     this.place(change.at + change.after.length, false);
     this.done.push(change);
     return true;
   }
 
-  /// Moves the cursor back or on. Without `keep`, what is chosen is left at its end first.
-  mut move(text: string, how: Move, on: bool, keep: bool) {
-    if (!keep && this.cursor != this.anchor && how == Move.Letter) { this.place(on ? this.end() : this.start(), false); return; }
-    this.place(target(text, this.cursor, how, on), keep);
+  /// Moves the cursor back or on. Without `keep`, it goes from the end of what is chosen that is in this direction.
+  mut move(text: string, lines: Paragraph, how: Move, on: bool, keep: bool) {
+    const from = keep ? this.cursor : on ? this.end() : this.start();
+    if (how == Move.Letter && !keep && this.cursor != this.anchor) { this.place(from, false); return; }
+    if (how != Move.Line) { this.place(target(text, from, how, on), keep); return; }
+    const number = lines.lineOf(from, this.early);
+    this.place(on ? lines.lines[number].to : lines.lines[number].from, keep);
+    this.early = on && lines.goesOn(number);
   }
 
-  /// Deletes what is chosen, or what a move would go over.
-  mut delete(mut text: string, how: Move, on: bool) {
-    if (this.cursor == this.anchor) this.anchor = target(text, this.cursor, how, on);
-    this.write(mut text, "");
+  /// Moves the cursor so many lines down, or up below 0. It stays as far to the right as it was at first.
+  mut climb(text: string, lines: Paragraph, by: i64, keep: bool) {
+    const from = keep ? this.cursor : by > 0 ? this.end() : this.start();
+    const x = this.wish >= 0.0 ? this.wish : lines.xOf(from, this.early);
+    const number = lines.lineOf(from, this.early) + by;
+    if (number < 0 || number >= lines.lines.length) this.place(number < 0 ? 0 : text.length, keep);
+    else this.point(lines, x, (number as f64 + 0.5) * lines.lineHeight, keep);
+    this.wish = x;
   }
 
-  /// Chooses the word around a place.
-  mut chooseWord(text: string, at: i64) {
-    let from = at;
-    let to = at;
-    const word = at < text.length && isWord(text, at) || at == text.length && at > 0 && isWord(text, before(text, at));
-    while (from > 0 && isWord(text, before(text, from)) == word) from = before(text, from);
-    while (to < text.length && isWord(text, to) == word) to = after(text, to);
-    this.place(to, false);
-    this.anchor = from;
+  /// Puts the cursor to the letter at a point.
+  mut point(lines: Paragraph, x: f64, y: f64, keep: bool) {
+    const at = lines.at(x, y);
+    const number = lines.rowAt(y);
+    this.place(at, keep);
+    this.early = lines.goesOn(number) && at == lines.lines[number].to;
   }
+
+  /// Chooses the word or the line around a place, and goes on in words or lines while the pointer moves.
+  mut hold(text: string, at: i64, by: Move) {
+    const [from, to] = around(text, at, by);
+    this.first = from;
+    this.last = to;
+    this.by = by;
+    this.place(from, false);
+    this.place(to, true);
+  }
+
+  /// Chooses everything between what `hold` chose and a place.
+  mut stretch(text: string, at: i64) {
+    const [from, to] = around(text, at, this.by);
+    this.place(from < this.first ? this.last : this.first, false);
+    this.place(from < this.first ? from : to > this.last ? to : this.last, true);
+  }
+}
+
+function around(text: string, at: i64, by: Move): i64[2] {
+  if (by != Move.Word) return [target(text, at, by, false), target(text, at, by, true)];
+  let from = at;
+  let to = at;
+  const word = at < text.length && isWord(text, at) || at == text.length && at > 0 && isWord(text, before(text, at));
+  while (from > 0 && text[before(text, from)] != "\n" && isWord(text, before(text, from)) == word) from = before(text, from);
+  while (to < text.length && text[to] != "\n" && isWord(text, to) == word) to = after(text, to);
+  return [from, to];
 }
 
 function replace(mut text: string, from: i64, to: i64, added: string) {
@@ -138,7 +189,7 @@ function target(text: string, at: i64, how: Move, on: bool): i64 {
       }
       return to;
     }
-    case Move.Line: {
+    case Move.Line: case Move.Part: {
       let to = at;
       if (on) while (to < text.length && text[to] != "\n") to++;
       else while (to > 0 && text[to - 1] != "\n") to--;

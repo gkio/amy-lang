@@ -92,6 +92,20 @@ export function readCodex(mut lines: Lines, path: string): Found throws {
   return found
 }
 
+/// What a log says that is a copy of `original` under another id.
+export function readCopy(mut lines: Lines, path: string, original: Found): Found throws {
+  let state: State = { found: {}, before: {}, pending: [], compacted: [] }
+  try lines.first(path, text => { readMeta(mut state, text, path) })
+  let found = state.found
+  if (found.id == 0) throw new Error(`no session at the start of ${path}`)
+  found.entries = original.entries.map(e => e)
+  found.models = original.models.map(m => m)
+  found.end = original.end
+  found.ownFrom = original.ownFrom
+  found.foreignFrom = original.foreignFrom
+  return found
+}
+
 function readMeta(mut state: State, text: string, path: string) {
   state.first = false
   let parent = ""

@@ -1,0 +1,141 @@
+//! Text is changed as everywhere on the computer. Each letter is 7 wide here, and each line 21 high.
+import { Key, Screen, css, input, scroll, shortcut, text } from "ui"
+import { test } from "test"
+
+struct Note { words: string, changes: i64 = 0, sent: i64 = 0, up: i64 = 0 }
+
+/// Six letters fit into a line, so "one two three" has three.
+function area(mut screen: Screen, note: Note, height: f64 = 0.0) {
+  screen.show(() => {
+    if (input(mut note.words, "Note", { lines: 3, width: 58.0, height: height > 0.0 ? height : null })) note.changes += 1
+    if (shortcut("main+enter")) note.sent += 1
+  })
+}
+
+function line(mut screen: Screen, note: Note, takes: bool = false) {
+  screen.show(() => {
+    if (input(mut note.words, "Line")) note.changes += 1
+    if (takes && shortcut("up")) note.up += 1
+  })
+}
+
+test("up, down and the ends of a line go by the lines that can be seen", t => {
+  let screen = new Screen(400, 300)
+  let note: Note = { words: "one two three\nx\nfour" }
+  area(screen, note)
+  screen.type(Key.Tab)
+  area(screen, note)
+  screen.type(Key.Up, false, true)                // the very start
+  screen.type(Key.Down)
+  screen.type(Key.Right, false, true)             // the end of "two ", and not the start of "three"
+  screen.write("|")
+  area(screen, note)
+  t.is(note.words, "one two |three\nx\nfour")
+  // Over a short line, the cursor comes back to where it was in the one before.
+  for (const key of [Key.Down, Key.End, Key.Down, Key.Down]) screen.type(key)
+  screen.write("|")
+  screen.type(Key.PageUp)                         // as far to the right as before
+  screen.write("|")
+  area(screen, note)
+  t.is(note.words, "one |two |three\nx\nfour|")
+  screen.type(Key.Down, false, true)
+  screen.type(Key.Left, true, true)
+  screen.type(Key.Backspace)
+  screen.type(Key.Backspace, false, true)         // at the start of a line, the line break goes
+  area(screen, note)
+  t.is(note.words, "one |two |three\nx")
+})
+
+/// What the clipboard has after the keys for it.
+function copied(mut screen: Screen, note: Note): string {
+  screen.type(Key.Other, false, true, false, "c")
+  screen.show(() => { if (input(mut note.words, "Note", { lines: 3 })) note.changes += 1 })
+  return screen.copied()
+}
+
+test("a click, two and three choose a letter, a word and a line, and pulling goes on so", t => {
+  let screen = new Screen(400, 300)
+  let note: Note = { words: "one two\nthree four" }
+  screen.show(() => input(mut note.words, "Note", { lines: 3 }))
+  const at = screen.place("Note")
+  screen.moveTo(at.x + 8.0 + 30.0, at.y + 16.0)   // in "two"
+  screen.press()
+  screen.release()
+  screen.press(2)
+  t.is(copied(mut screen, note), "two")
+  screen.moveTo(at.x + 8.0 + 3.0, at.y + 16.0)    // back to "one"
+  t.is(copied(mut screen, note), "one two")
+  screen.release()
+  screen.press(3)
+  screen.release()
+  t.is(copied(mut screen, note), "one two")
+  screen.type(Key.Other, false, true, false, "a")
+  t.is(copied(mut screen, note), "one two\nthree four")
+  // None of this is a change.
+  t.is(note.changes, 0)
+})
+
+test("what is written stays in sight, and the wheel looks elsewhere", t => {
+  let screen = new Screen(400, 120)
+  let note: Note = { words: "a\nb\nc\nd\ne\nf\ng\nh" }
+  area(screen, note, 60.0)
+  screen.type(Key.Tab)
+  screen.type(Key.Down, false, true)
+  area(screen, note, 60.0)
+  const at = screen.place("Note")
+  // The last line is right above the lower edge now, so a click there goes to its end.
+  screen.moveTo(at.x + 30.0, at.y + 50.0)
+  screen.press()
+  screen.release()
+  screen.write("!")
+  screen.turnWheel(-1000.0)
+  screen.moveTo(at.x + 30.0, at.y + 12.0)
+  screen.press()
+  screen.release()
+  screen.write("?")
+  area(screen, note, 60.0)
+  t.is(note.words, "a?\nb\nc\nd\ne\nf\ng\nh!")
+  // Without a height it grows, and what is around it scrolls.
+  area(screen, note)
+  screen.type(Key.Down, false, true)
+  area(screen, note)
+  const all = screen.place("Note")
+  t.ok(all.y < 0.0 && all.y + all.height <= 120.0)
+})
+
+test("only what changes the text is a change, and the program can change it too", t => {
+  let screen = new Screen(400, 200)
+  let note: Note = { words: "" }
+  line(screen, note)
+  screen.click("Line")
+  screen.write("buy milk")
+  line(screen, note)
+  t.is(note.changes, 1)
+  note.words = ""
+  line(screen, note)
+  screen.type(Key.Other, false, true, false, "z")
+  line(screen, note)
+  t.is(note.words, "")
+  t.is(note.changes, 1)
+  // Up goes to the start, but not if there is something else that it is for.
+  screen.write("ab")
+  screen.type(Key.Up)
+  screen.write("|")
+  line(screen, note, true)
+  t.is(note.words, "ab|")
+  screen.type(Key.Up)
+  line(screen, note)
+  screen.write("|")
+  line(screen, note)
+  t.is(note.words, "|ab|")
+  t.is(note.up, 1)
+  // Enter begins a line, and with the main key it sends.
+  area(screen, note)
+  screen.click("Note")
+  screen.type(Key.Down, false, true)
+  screen.type(Key.Enter)
+  screen.type(Key.Enter, false, true)
+  area(screen, note)
+  t.is(note.words, "|ab|\n")
+  t.is(note.sent, 1)
+})

@@ -1,0 +1,295 @@
+//! What a JavaScript module needs and offers, and which places of its text have to change so that it can be a function.
+//! Pure: text in, record out, so that many threads can do it at once.
+
+import { unescaped } from "../jsparse/characters"
+import { check } from "../jsparse/check"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { AWAIT, AWAIT_USING, CONST, HAS_DECLARATION, HAS_NAME, Kind, Tree } from "../jsparse/tree"
+
+/// `Static` is an `import` or `export ... from`, `Dynamic` is `import("...")`, `Accept` is what `hot.accept` names.
+export enum Use { Static, Dynamic, Accept }
+
+/// Another module, by the text between the quotes.
+export struct Request { start: i64, end: i64, spec: string, use: Use }
+
+/// A place in the text of a module.
+export struct Span {
+  from: u32
+  to: u32
+  of(text: string): ref string { return text.slice(this.from as i64, this.to as i64) }
+  isEmpty(): bool { return this.to == 0 }
+}
+
+/// `import { name as local }`. No name is the default one, unless it is `whole`: `import * as local`.
+export struct Import { request: i64, name: Span, local: Span, whole: bool }
+
+/// `export { local as name }`. No name is the default one. With a request, `local` is a name there, or `whole` all of it.
+/// Without one, no local name is `__default`.
+export struct Export { request: i64, name: Span, local: Span, whole: bool, live: bool }
+
+/// Other text for a place. With a request, that is the number of the module.
+export struct Edit { start: i64, end: i64, text: string, request: i64 = -1 }
+
+export struct Script {
+  requests: Request[] = []
+  imports: Import[] = []
+  exports: Export[] = []
+  /// The requests of `export * from`.
+  stars: i64[] = []
+  edits: Edit[] = []
+  /// `import.meta` is used, or an `import()` that only the browser can resolve.
+  meta: bool = false
+  /// `await` outside of functions.
+  waits: bool = false
+  /// `import.meta.hot.accept()` without the name of another module.
+  accepts: bool = false
+  /// It has only functions and constants, so nobody can tell whether it ran once or twice.
+  plain: bool = false
+  /// Empty if there is nothing wrong.
+  error: string = ""
+}
+
+/// `text`, with `line:column` in front of the reason and the line below it.
+export function problemAt(text: string, at: i64, message: string): string {
+  let line = 1
+  let start = 0
+  for (let i = 0; i < at && i < text.length; i++) {
+    if (text[i] == "\n") { line++; start = i + 1 }
+  }
+  const column = at - start + 1
+  let end = text.indexOf("\n", start) ?? text.length
+  // Of a very long line, only what is around, and no half characters.
+  if (at - start > 100) start = at - 100
+  if (end - start > 200) end = start + 200
+  while (start < at && (text[start] & 0xc0) == 0x80) start++
+  while (end < text.length && (text[end] & 0xc0) == 0x80) end--
+  return `${line}:${column}: ${message}\n\n${text.slice(start, end)}\n${" ".repeat(at - start)}^`
+}
+
+export function readScript(text: string): Script {
+  let script: Script = {}
+  const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  const problem = check(tree, Language.JavaScript)
+  if (problem != null) {
+    script.error = problemAt(text, problem.at, problem.message)
+    return script
+  }
+  // Names that get another value somewhere, in whatever scope. One too many only makes an export slower.
+  let assigned: Span[] = []
+  let mayWait = false
+  for (let node = 1; node < tree.nodes.length; node++) {
+    switch (tree.kind(node)) {
+      case Kind.Import: readImport(tree, node, mut script)
+      case Kind.ExportNamed: readExport(tree, node, mut script)
+      case Kind.ExportAll: readExportAll(tree, node, mut script)
+      case Kind.ExportDefault: readDefault(tree, node, mut script)
+      case Kind.ImportCall: readImportCall(tree, node, mut script)
+      case Kind.ImportMeta:
+        script.meta = true
+        script.edits.push({ start: tree.start(node), end: tree.end(node), text: "__m" })
+      case Kind.Call: readAccept(tree, node, mut script)
+      case Kind.Assign: case Kind.Update: bound(tree, tree.firstPart(node), mut assigned)
+      case Kind.ForIn: bound(tree, tree.firstPart(node), mut assigned)
+      case Kind.ForOf:
+        bound(tree, tree.firstPart(node), mut assigned)
+        if (tree.has(node, AWAIT)) mayWait = true
+      case Kind.Await: mayWait = true
+      case Kind.Variables: if ((tree.flags(node) & 7) == AWAIT_USING) mayWait = true
+      default: {}
+    }
+  }
+  if (mayWait) script.waits = waitsOutside(tree)
+  script.plain = tree.parts(tree.nodes.length - 1).every(part => isPlain(tree, part))
+  script.edits.sort((a, b) => a.start - b.start)
+  for (mut one of script.exports) {
+    if (one.request >= 0) continue
+    // What is imported and exported again belongs to the other module, as the specification sees it.
+    for (const other of script.imports) {
+      if (one.local.isEmpty() || other.local.of(text) != one.local.of(text)) continue
+      one.request = other.request
+      one.local = other.name
+      one.whole = other.whole
+      break
+    }
+    if (one.request < 0 && !one.local.isEmpty()) one.live = assigned.some(name => name.of(text) == one.local.of(text))
+  }
+  return script
+}
+
+/// Whether a statement only names functions and values that cannot change.
+function isPlain(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Import: case Kind.ExportAll: case Kind.Function: return true
+    case Kind.ExportNamed: return !tree.has(node, HAS_DECLARATION) || isPlain(tree, tree.last(node))
+    case Kind.ExportDefault: return isFixed(tree, tree.last(node))
+    case Kind.Variables:
+      return (tree.flags(node) & 7) == CONST && tree.parts(node).every(one => {
+        const value = tree.last(one)
+        return tree.kind(tree.firstPart(one)) == Kind.Name && isFixed(tree, value)
+      })
+    default: return false
+  }
+}
+
+function isFixed(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: case Kind.Number: case Kind.String: case Kind.True:
+    case Kind.False: case Kind.Null: return true
+    default: return false
+  }
+}
+
+const NOTHING: Span = { from: 0, to: 0 }
+
+function spanOf(tree: Tree, node: i64): Span { return { from: tree.start(node) as u32, to: tree.end(node) as u32 } }
+
+/// The name of an import or export, where `default` is nothing. One in quotes is without them.
+function nameOf(tree: Tree, node: i64): Span {
+  if (tree.source(node) == "default") return NOTHING
+  if (tree.kind(node) != Kind.String) return spanOf(tree, node)
+  return { from: (tree.start(node) + 1) as u32, to: (tree.end(node) - 1) as u32 }
+}
+
+/// Removes a statement, but no line, so that all that follows stays where it was.
+function blank(tree: Tree, start: i64, end: i64, mut script: Script) {
+  let lines = 0
+  for (const byte of tree.text.slice(start, end).bytes()) if (byte == "\n") lines++
+  script.edits.push({ start, end, text: "\n".repeat(lines) })
+}
+
+function request(tree: Tree, node: i64, use: Use, mut script: Script): i64 {
+  const start = tree.start(node) + 1
+  const end = tree.end(node) - 1
+  script.requests.push({ start, end, spec: unescaped(tree.text.slice(start, end)), use })
+  return script.requests.length - 1
+}
+
+/// The text with the name of the other module, or 0. It comes after the names and before the attributes.
+function sourceOf(tree: Tree, node: i64): i64 {
+  for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (tree.kind(part) == Kind.String) return part
+  return 0
+}
+
+function readImport(tree: Tree, node: i64, mut script: Script) {
+  const source = sourceOf(tree, node)
+  const from = request(tree, source, Use.Static, mut script)
+  for (const part of tree.parts(node)) {
+    const kind = tree.kind(part)
+    const local = tree.last(part)
+    if (kind == Kind.ImportDefault) script.imports.push({ request: from, name: NOTHING, local: spanOf(tree, local), whole: false })
+    else if (kind == Kind.ImportNamespace) script.imports.push({ request: from, name: NOTHING, local: spanOf(tree, local), whole: true })
+    else if (kind == Kind.ImportSpecifier) script.imports.push({ request: from, name: nameOf(tree, tree.firstPart(part)), local: spanOf(tree, local), whole: false })
+  }
+  blank(tree, tree.start(node), tree.end(node), mut script)
+}
+
+function readExportAll(tree: Tree, node: i64, mut script: Script) {
+  const from = request(tree, sourceOf(tree, node), Use.Static, mut script)
+  if (tree.has(node, HAS_NAME)) script.exports.push({ request: from, name: nameOf(tree, tree.firstPart(node)), local: NOTHING, whole: true, live: false })
+  else script.stars.push(from)
+  blank(tree, tree.start(node), tree.end(node), mut script)
+}
+
+function readExport(tree: Tree, node: i64, mut script: Script) {
+  if (tree.has(node, HAS_DECLARATION)) {
+    const declared = tree.last(node)
+    script.edits.push({ start: tree.start(node), end: tree.start(declared), text: "" })
+    let names: Span[] = []
+    if (tree.kind(declared) == Kind.Variables) {
+      for (const one of tree.parts(declared)) bound(tree, tree.firstPart(one), mut names)
+    } else names.push(spanOf(tree, tree.firstPart(declared)))
+    for (const name of names) script.exports.push({ request: -1, name, local: name, whole: false, live: false })
+    return
+  }
+  const source = sourceOf(tree, node)
+  const from = source == 0 ? -1 : request(tree, source, Use.Static, mut script)
+  for (const part of tree.parts(node)) {
+    if (tree.kind(part) != Kind.ExportSpecifier) continue
+    const local = tree.firstPart(part)
+    script.exports.push({ request: from, name: nameOf(tree, tree.last(part)), local: from < 0 ? spanOf(tree, local) : nameOf(tree, local), whole: false, live: false })
+  }
+  blank(tree, tree.start(node), tree.end(node), mut script)
+}
+
+function readDefault(tree: Tree, node: i64, mut script: Script) {
+  const inner = tree.last(node)
+  const kind = tree.kind(inner)
+  const start = tree.start(node)
+  const at = tree.start(inner)
+  let local = NOTHING
+  if ((kind == Kind.Function || kind == Kind.Class) && tree.has(inner, HAS_NAME)) {
+    local = spanOf(tree, tree.firstPart(inner))
+    script.edits.push({ start, end: at, text: "" })
+  } else if (kind == Kind.Function) {
+    script.edits.push({ start, end: at, text: "" })
+    // Behind `function`, or behind the star. It stays a declaration, which can be called before it runs.
+    let place = (tree.text.indexOf("function", at) ?? at) + 8
+    let star = place
+    while (tree.text[star] <= " ") star++
+    if (tree.text[star] == "*") place = star + 1
+    script.edits.push({ start: place, end: place, text: " __default" })
+  } else if (kind == Kind.Class || kind == Kind.Arrow || kind == Kind.ClassExpression || kind == Kind.FunctionExpression) {
+    // This is how JavaScript gives it the name `default`.
+    script.edits.push({ start, end: at, text: "const __default={default:" })
+    script.edits.push({ start: tree.end(inner), end: tree.end(inner), text: "}.default;" })
+  } else script.edits.push({ start, end: at, text: "const __default=" })
+  script.exports.push({ request: -1, name: NOTHING, local, whole: false, live: false })
+}
+
+function readImportCall(tree: Tree, node: i64, mut script: Script) {
+  const start = tree.start(node)
+  const source = tree.firstPart(node)
+  if (tree.kind(source) != Kind.String) {
+    script.meta = true
+    script.edits.push({ start, end: start + 6, text: "__m.load" })
+    return
+  }
+  const to = request(tree, source, Use.Dynamic, mut script)
+  script.edits.push({ start, end: start + 6, text: "__e.load" })
+  script.edits.push({ start: tree.start(source), end: tree.end(source), text: "", request: to })
+}
+
+function readAccept(tree: Tree, node: i64, mut script: Script) {
+  const callee = tree.firstPart(node)
+  const name = tree.source(callee)
+  if (name != "import.meta.hot.accept" && name != "import.meta.hot?.accept") return
+  const parts = tree.parts(node)
+  const first = parts.length > 1 ? parts[1] : 0
+  const kind = tree.kind(first)
+  if (kind == Kind.String) accept(tree, first, mut script)
+  else if (kind == Kind.Array) {
+    for (const item of tree.parts(first)) if (tree.kind(item) == Kind.String) accept(tree, item, mut script)
+  } else script.accepts = true
+}
+
+function accept(tree: Tree, node: i64, mut script: Script) {
+  const to = request(tree, node, Use.Accept, mut script)
+  script.edits.push({ start: tree.start(node), end: tree.end(node), text: "", request: to })
+}
+
+/// The names that a pattern gives values to.
+export function bound(tree: Tree, node: i64, mut names: Span[]) {
+  switch (tree.kind(node)) {
+    case Kind.Name: names.push(spanOf(tree, node))
+    case Kind.ObjectPattern: case Kind.ArrayPattern: for (const part of tree.parts(node)) bound(tree, part, mut names)
+    case Kind.Property: case Kind.Rest: bound(tree, tree.last(node), mut names)
+    case Kind.Default: case Kind.Typed: bound(tree, tree.firstPart(node), mut names)
+    default: {}
+  }
+}
+
+function waitsOutside(tree: Tree): bool {
+  let node = tree.nodes.length - 2
+  while (node > 0) {
+    const kind = tree.kind(node)
+    if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow) {
+      node = tree.nodes[node].first as i64 - 1
+      continue
+    }
+    if (kind == Kind.Await || kind == Kind.ForOf && tree.has(node, AWAIT)) return true
+    if (kind == Kind.Variables && (tree.flags(node) & 7) == AWAIT_USING) return true
+    node--
+  }
+  return false
+}

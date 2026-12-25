@@ -67,6 +67,8 @@ pub const MODULES: &[(&str, &str)] = &[
     ("ui/css/style", include_str!("ui/css/style.amy")),
     ("ui/css/value", include_str!("ui/css/value.amy")),
     ("ui/edit", include_str!("ui/edit.amy")),
+    ("ui/glide", include_str!("ui/glide.amy")),
+    ("ui/motion", include_str!("ui/motion.amy")),
     ("ui/events", include_str!("ui/events.amy")),
     #[cfg(target_os = "linux")]
     ("ui/fonts", include_str!("ui/fonts.linux.amy")),

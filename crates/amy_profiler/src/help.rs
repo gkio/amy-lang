@@ -87,7 +87,7 @@ pub const METRICS: &[(&str, &str, &str, &str)] = &[
     ("peak_live_bytes", "bytes", EXACT, "The most that was asked for and not yet free at one time. Retention. An estimate unless `--collect memory`. Per place: its part of that, from a moment when at most 1 % (or 16 KiB) less was held."),
     ("live_at_exit_bytes", "bytes", EXACT, "Asked for and never freed. An estimate unless `--collect memory`."),
     ("peak_resident_bytes", "bytes", EXACT, "Most physical memory of the process. Footprint: with code, stacks, the profiler and what malloc keeps back."),
-    ("copies", "count", EXACT, "Calls of memcpy and memmove: texts and arrays of plain data. Moving a value from one variable to another is not counted."),
+    ("copies", "count", EXACT, "Calls of memcpy and memmove for more than 16 bytes: texts and arrays of plain data. Moving a value from one variable to another is not counted."),
     ("copied_bytes", "bytes", EXACT, "Bytes of those."),
     ("unused_bytes", "bytes", EXACT, "With `--collect waste`: at the peak, or when at most 3 % less was held, the free room of arrays and texts that did not use half of theirs since shortly before. Doubling explains the rest, and a buffer that is filled again needs its room."),
     ("untouched_bytes", "bytes", EXACT, "With `--collect waste`: whole pages in peak_live_bytes that nobody touched by then. They have addresses, but no memory."),

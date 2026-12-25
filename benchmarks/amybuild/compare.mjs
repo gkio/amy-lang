@@ -130,6 +130,11 @@ async function edit(page, file, text, seen) {
   return [change, performance.now() - from]
 }
 
+/** Servers of the first round, which go on to show what they do without work: all at once, since it hardly differs between
+ * rounds and `ps` counts in steps of 10 ms. */
+const idle = []
+const end = (server) => { server.kill('SIGKILL'); running.delete(server) }
+
 async function measure(tool, size, round) {
   const folder = path.join(temporary, `${tool}-${size}-${round}`)
   makeApp(folder, size, tool)
@@ -151,7 +156,7 @@ async function measure(tool, size, round) {
     await page.go(site)
     await until(() => page.run(`document.querySelector('#out')?.textContent === ${expected}`), `${tool} shows the page`)
     const first = performance.now() - started
-    await sleep(1500)
+    await sleep(500)
 
     const scripts = [], styles = [], frames = []
     for (let i = 0; i < edits; i++) {
@@ -166,15 +171,14 @@ async function measure(tool, size, round) {
         `getComputedStyle(document.querySelector('#out')).color === '${color}'`)
       styles.push(change)
     }
-    const before = usage(server.pid)
-    await sleep(10000)
-    const after = usage(server.pid)
-    return { ready: [ready], first: [first], scripts, frames, styles, memory: [after.memory], idle: [(after.time - before.time) * 10] }
+    const now = usage(server.pid)
+    const times = { ready: [ready], first: [first], scripts, frames, styles, memory: [now.memory] }
+    if (round === 0) idle.push({ tool, server })
+    return times
   } catch (error) {
     return { failed: `${error.message} ${errors.slice(-400)}` }
   } finally {
-    server.kill('SIGKILL')
-    running.delete(server)
+    if (!idle.some((one) => one.server === server)) end(server)
     await page.close()
   }
 }
@@ -190,6 +194,11 @@ for (const size of sizes) {
       for (const [name, values] of Object.entries(one)) all[name] = [...(all[name] ?? []), ...[values].flat()]
       console.error(`${size} modules, round ${round + 1}, ${tool}: ${one.failed ?? `page ${show(one.first[0])} ms, edit ${show(at(one.scripts, 0.5))} ms`} (load ${os.loadavg()[0].toFixed(1)})`)
     }
+    if (round > 0) continue
+    const before = idle.map(({ server }) => usage(server.pid).time)
+    await sleep(10000)
+    idle.forEach(({ tool, server }, i) => { results[`${tool} ${size}`].idle = [(usage(server.pid).time - before[i]) * 10] })
+    for (const { server } of idle.splice(0)) end(server)
   }
   console.log(`\n${size} modules\n\n| | ${Object.keys(tools).join(' | ')} |\n|---|${'---:|'.repeat(Object.keys(tools).length)}`)
   for (const [title, name, p] of [['server listens, ms', 'ready', 0.5], ['first page, ms', 'first', 0.5], ['JS edit p50, ms', 'scripts', 0.5],

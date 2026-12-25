@@ -46,9 +46,9 @@ export function icon(pen: Pen, kind: Icon, x: f64, y: f64, color: i64) {
 /// A button that shows an icon. Its label is for screen readers and tests.
 export function tool(label: string, kind: Icon, on: bool = false, off: bool = false, look: string = ""): bool {
   let pressed = false
-  block(() => {
-    if (button(label, { class: `tool ${look} ${on ? "on" : ""}`, disabled: off })) pressed = true
-    canvas((pen: Pen) => icon(pen, kind, 0.0, 0.0, off ? 0x4c4c50 : on ? 0xffffff : 0xb9b9be), { class: "icon" })
-  }, { class: "with-icon" })
+  block("with-icon") {
+    if (button(label, { class: `tool ${look}`, chosen: on, disabled: off })) pressed = true
+    canvas((pen: Pen) => icon(pen, kind, 0.0, 0.0, off ? 0x4c4c50 : on ? 0xffffff : 0xb9b9be), "icon")
+  }
   return pressed
 }

@@ -12,7 +12,8 @@ extern struct Piece { media: Ptr<u8>, from: i64, length: i64 }
 /// A piece on one of several lanes, which are seen and heard at the same time.
 extern struct Part { media: Ptr<u8>, lane: i64, at: i64, from: i64, length: i64 }
 extern struct Letters { points: Ptr<u8>, width: i64, height: i64, from: i64, length: i64, x: f64, y: f64 }
-extern function media_open(path: Ptr<u8>, timeline: MediaRate, info: Ptr<MediaInfo>, error: Ptr<u8>, room: i64): Ptr<u8>
+extern function media_open(path: Ptr<u8>, timeline: MediaRate): Ptr<u8>
+extern function media_about(media: Ptr<u8>, info: Ptr<MediaInfo>, error: Ptr<u8>, room: i64): i32
 extern function media_close(media: Ptr<u8>): void
 extern function media_thumbnail(media: Ptr<u8>, frame: i64): Ptr<u8>
 extern function media_waveform(media: Ptr<u8>, into: Ptr<f32>, count: i64): i32
@@ -74,22 +75,25 @@ export struct Files {
     return { _rate: rate, _size: [width, height], _places: new Map(), _picture: new Image(width, height), _title: new Image(1, 1) }
   }
 
-  /// Reads what a file is, for `Project.files`.
-  mut open(path: string): File throws {
-    let info: MediaInfo = { frames: 0, rate: { number: 0, of: 1 }, width: 0, height: 0, sound: 0 }
-    unsafe {
+  /// Reads what the files are, all at the same time, for `Project.files`.
+  mut open(paths: string[]): File[] throws {
+    const first = this._open.length
+    for (const path of paths) {
       const ending = `${path}\0`
-      const name = ending.bytes()
-      const why = zeros(300)
-      const media = media_open(__address(name[0]), { number: this._rate.number, of: this._rate.of }, __address(info), __address(why[0]), why.length)
-      if (media == null) throw new Error(`${path}: ${endingAt0(why)}`, "EMEDIA")
-      this._open.push(media)
+      unsafe { this._open.push(media_open(__address(ending.bytes()[0]), { number: this._rate.number, of: this._rate.of })) }
+      this._waves.push([])
+      this._heard.push(false)
     }
-    this._waves.push([])
-    this._heard.push(false)
-    const parts = path.split("/")
     const colors = [0x4f7cc4, 0xc4704f, 0x5aa36b, 0x9a6bc4, 0xc4a94f]
-    return { name: parts[parts.length - 1].clone(), path: path.clone(), frames: info.frames, sound: info.sound != 0, color: colors[this._open.length % colors.length] }
+    let files: File[] = []
+    for (let i = 0; i < paths.length; i++) {
+      let info: MediaInfo = { frames: 0, rate: { number: 0, of: 1 }, width: 0, height: 0, sound: 0 }
+      const why = zeros(300)
+      unsafe { if (media_about(this._open[first + i], __address(info), __address(why[0]), why.length) != 0) throw new Error(`${paths[i]}: ${endingAt0(why)}`, "EMEDIA") }
+      const parts = paths[i].split("/")
+      files.push({ name: parts[parts.length - 1].clone(), path: paths[i].clone(), frames: info.frames, sound: info.sound != 0, color: colors[(first + i + 1) % colors.length] })
+    }
+    return files
   }
 
   /// Tells the decoder what changed since the last time: other clips, another frame, playing or not. Then gets the newest
@@ -167,7 +171,13 @@ export struct Files {
     if (at < 0) {
       unsafe {
         const picture = media_thumbnail(this._open[file], wanted)
-        if (picture == null) return
+        if (picture == null) {
+          // Until it is there, the nearest one of the same file is better than nothing.
+          let near = -1
+          for (let i = 0; i < this._thumbnails.length; i++) if (this._thumbnails[i].file == file && (near < 0 || apart(this._thumbnails[i].frame, wanted) < apart(this._thumbnails[near].frame, wanted))) near = i
+          if (near >= 0) pen.image(this._thumbnails[near].image, x, y, width, height)
+          return
+        }
         let image = new Image(192, 108)
         image.take(picture, __codeHere(letGo(null, null)))
         at = this._thumbnails.length
@@ -263,6 +273,7 @@ export struct Files {
 /// Called once nobody shows a picture any more.
 function letGo(picture: Ptr<u8>, unused: Ptr<u8>) { unsafe { media_release(picture) } }
 
+function apart(a: i64, b: i64): i64 { return a > b ? a - b : b - a }
 function zeros(count: i64): u8[] {
   let bytes: u8[] = []
   for (let i = 0; i < count; i++) bytes.push(0)

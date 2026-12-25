@@ -15,7 +15,7 @@ if (paths.length == 0) {
 let state = new Editor({ number: 60, of: 1 })
 let files = new Files(state.rate, 1920, 1080)
 try {
-  for (const path of paths) state.project.files.push(files.open(path))
+  state.project.files = files.open(paths)
   const group = new Group()
   // Whenever something was decoded, the window looks at it.
   group.thread(() => { while (decoded()) wake() })

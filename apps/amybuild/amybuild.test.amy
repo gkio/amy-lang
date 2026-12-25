@@ -1,6 +1,9 @@
 import { test } from "test"
 import { Change, Graph, Type } from "./graph"
-import { Found, problemAt, scanPage, scanScript, scanStyle } from "./scan"
+import { Form, Unit, findCircles, link, newUnit } from "./link"
+import { scanPage, scanStyle } from "./scan"
+import { Edit, problemAt, readScript } from "./script"
+import { replaceUses } from "./scope"
 import { joinPath, urlOf } from "./url"
 import { acceptKey, textFrame } from "./websocket"
 
@@ -51,26 +54,61 @@ test("a cycle loads the page again, and what nothing imports any more does nothi
 })
 
 test("finds what files import and accept", t => {
-  let script: Found = {}
-  scanScript(`import a from "./a.js"\nexport * from "./b.js"\nif (import.meta.hot) import.meta.hot.accept(["./a.js"], () => import("./c.js"))\n`, 0, mut script)
-  t.is(script.refs.map(x => x.spec).join(), "./a.js,./b.js,./c.js,./a.js")
-  t.is(script.accepts.join(), "./a.js")
-  t.ok(!script.self)
+  const script = readScript(`import a from "./a.js"\nexport * from "./b.js"\nif (import.meta.hot) import.meta.hot.accept(["./a.js"], () => import("./c.js"))\n`)
+  t.is(script.requests.map(x => `${x.spec} ${x.use as i64}`).join(), "./a.js 0,./b.js 0,./c.js 1,./a.js 2")
+  t.ok(!script.accepts)
 
-  let style: Found = {}
-  scanStyle(`/* @import "no.css"; */ @import "a.css"; @import url( b.css ); p::after { content: "@import 'no'" }`, mut style)
-  t.is(style.refs.map(x => x.spec).join(), "a.css,b.css")
+  const style = scanStyle(`/* @import "no.css"; */ @import "a.css"; @import url( b.css ) print; p::after { content: "@import 'no'"; background: url("c.png") }`)
+  t.is(style.map(x => `${x.spec} ${x.link as i64}`).join(), "a.css 0,b.css 1,c.png 2")
 
-  let page: Found = {}
-  scanPage(`<!-- <script type=module src=no.js></script> --><link rel="stylesheet" href="a.css"><script type="module">import "./b.js"</script><script type=module src=c.js></script>`, mut page)
-  t.is(page.refs.map(x => x.spec).join(), "a.css,./b.js,c.js")
+  const page = scanPage(`<!-- <script type=module src=no.js></script> --><link rel="stylesheet" href="a.css"><script type="module">import "./b.js"</script><script type=module src=c.js></script><script>no()</script>`)
+  t.is(page.map(x => `${x.spec} ${x.part as i64}`).join(), "a.css 2, 1,c.js 0")
 })
 
 test("says where a file is broken", t => {
-  let found: Found = {}
-  scanScript("let a = 1\nlet = )\n", 0, mut found)
-  t.ok(found.error.startsWith("2:"))
+  t.ok(readScript("let a = 1\nlet = )\n").error.startsWith("2:"))
   t.is(problemAt("ab\ncd", 4, "no"), "2:2: no\n\ncd\n ^")
+})
+
+test("replaces an import only where its name means the import", t => {
+  const text = `n()\nx.n = { n, m: n, n: 1 }\nfunction f(n) { return n }\n{ let n = 1; n }\nclass K { n = n; n() { n } }\nfor (const n of o) n\n{ var k = n }\n`
+  let edits: Edit[] = []
+  replaceUses(text, ["n"], ["N"], mut edits)
+  let out = ""
+  let done = 0
+  for (const edit of edits) {
+    out += text.slice(done, edit.start) + edit.text
+    done = edit.end
+  }
+  out.push(text.slice(done, text.length))
+  t.is(out, `;(0,N)()\nx.n = { n:N, m: N, n: 1 }\nfunction f(n) { return n }\n{ let n = 1; n }\nclass K { n = N; n() { N } }\nfor (const n of o) n\n{ var k = N }\n`)
+})
+
+/// Modules by their texts, and for each what its requests lead to.
+function linked(texts: string[], targets: i64[][]): Unit[] {
+  let units: Unit[] = []
+  for (let i = 0; i < texts.length; i++) {
+    let unit = newUnit(`/m${i}.js`)
+    unit.form = Form.Script
+    unit.script = readScript(texts[i])
+    unit.text = texts[i].clone()
+    unit.targets = targets[i].map(x => x)
+    unit.deps = targets[i].map(x => x)
+    units.push(unit)
+  }
+  findCircles(mut units)
+  return units
+}
+
+test("a module becomes a function that offers what others import", t => {
+  let units = linked(["import { a, n } from './b'\na(n)\n", "export const a = () => 1, b = 2\nexport let n = 0\nn++\n"], [[1], []])
+  units[1].used.push("a")
+  units[1].used.push("n")
+  // `n` changes, so it is looked up at each use, and `b` waits until somebody wants it.
+  t.is(link(units, 0).text, "__d[0]=[[1],(function(__e,__m){const{a}=__e[1];const __1=__e[1];\na(__1.n)\n\nreturn{}}),0];\n")
+  t.is(link(units, 1).text, "__d[1]=[[],(function(__e,__m){const a = () => 1, b = 2\nlet n = 0\nn++\n\nreturn{a,get n(){return n},\" \":()=>({b})}}),0];\n")
+  const wrong = linked(["import { z } from './b'\n", "export const a = 1\n"], [[1], []])
+  t.ok(link(wrong, 0).problem.startsWith("1:10: /m1.js has no export `z`"))
 })
 
 test("paths stay below the root", t => {

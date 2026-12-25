@@ -2784,11 +2784,12 @@ done:
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
             K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
             K::Intrinsic(Intrinsic::Threaded, ..) => self.threaded().to_string(),
-            K::Code(id, _) => {
+            // Whoever takes the address of a function that has a name for C wants C to call it.
+            K::Code(id, _) if !self.p.for_c.iter().any(|(_, known)| known == id) => {
                 self.want(Wanted::Function(*id));
                 self.symbol(*id)
             }
-            K::ForC(id, _) => {
+            K::Code(id, _) | K::ForC(id, _) => {
                 self.want(Wanted::ForC(*id));
                 format!("@forC.{id}")
             }

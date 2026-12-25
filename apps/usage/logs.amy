@@ -3,7 +3,7 @@ import { readFolder } from "fs"
 import { Atomic } from "shared"
 import { Group } from "tasks"
 import { isBetter, readClaude } from "./claude"
-import { readCodex } from "./codex"
+import { readCodex, readCopy } from "./codex"
 import { Entry, Found, numberOf } from "./entry"
 import { Lines } from "./lines"
 import { Notes, State, Writer, openNotes, stateOf } from "./notes"
@@ -88,12 +88,33 @@ function sessionOf(path: string, program: Program): string {
   return parts[parts.length - 2].clone()
 }
 
+/// Which log each one is a copy of, or -1. Programs that move sessions to another account write them again under a new id, the
+/// largest ones too. The two started in the same second, are equally long up to the length of a name, and the same on the disk
+/// where the id is not in reach any more. Small copies are read as a whole.
+/// ponytail: compares samples. Logs that differ only between them would count as one; comparing all of both would tell.
+function originals(logs: Log[], states: State[], notes: Notes): i64[] {
+  const places: i64[] = []
+  for (let i = 0; i < logs.length; i++) places.push(i)
+  return places.parallelMap(i => {
+    if (i == 0 || logs[i].program != Program.Codex || !logs[i].path.endsWith(".zst")) return -1
+    const a = logs[i - 1]
+    const b = logs[i]
+    const more = states[i].size - states[i - 1].size
+    // `rollout-2026-01-29T11-30-56-`
+    if (more < -100 || more > 100 || a.session.length < 28 || !b.session.startsWith(a.session.slice(0, 28))) return -1
+    if (!a.path.endsWith(".zst") || notes.places.has(a.path) || notes.places.has(b.path)) return -1
+    let lines = new Lines()
+    try { return lines.isAlike(a.path, states[i - 1].size, b.path, states[i].size) ? i - 1 : -1 } catch { return -1 }
+  })
+}
+
 function readAll(logs: Log[], states: State[], notes: Notes): Part[] {
   const next = new Atomic(0)
+  const copyOf = originals(logs, states, notes)
   const all: Part[] = []
   const group = new Group()
-  let tasks = [group.run(() => work(logs, states, notes, next))]
-  for (let i = 1; i < WORKERS; i++) tasks.push(group.run(() => work(logs, states, notes, next)))
+  let tasks = [group.run(() => work(logs, states, copyOf, notes, next))]
+  for (let i = 1; i < WORKERS; i++) tasks.push(group.run(() => work(logs, states, copyOf, notes, next)))
   while (true) {
     const task = tasks.pop()
     if (task == null) break
@@ -109,19 +130,27 @@ function readAll(logs: Log[], states: State[], notes: Notes): Part[] {
 }
 
 /// The next log goes to whoever is done first, since one can be as large as a thousand others.
-function work(logs: Log[], states: State[], notes: Notes, next: Atomic<i64>): Part[] {
+function work(logs: Log[], states: State[], copyOf: i64[], notes: Notes, next: Atomic<i64>): Part[] {
   const done: Part[] = []
   let lines = new Lines()
   while (true) {
     const i = next.add(1)
     if (i >= logs.length) return done
     const log = logs[i]
+    if (copyOf[i] >= 0) continue
     let [found, isDone] = notes.find(log.path, states[i], log.program == Program.Claude)
     const before = found.end
     if (!isDone) {
       try {
         found = log.program == Program.Claude ? readClaude(mut lines, log.path, log.session, found) : readCodex(mut lines, log.path)
       } catch (e) { printError(e); continue }
+    }
+    // There can be a copy of a copy.
+    for (let k = i + 1; k < logs.length && copyOf[k] == k - 1; k++) {
+      try {
+        const copied = readCopy(mut lines, logs[k].path, found)
+        done.push({ log: k, fresh: copied.end, found: copied })
+      } catch (e) { printError(e) }
     }
     done.push({ log: i, fresh: found.end - before, found })
   }
