@@ -52,6 +52,8 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 | `--collect waste` said 1 needless copy where 6.2 GB were copied: a slice is not a "whole copy" | Look at `allocated_bytes` and `copied_bytes` in `--collect memory` too |
 | Peak memory looked the same with one thread, and was 25 MB more with ten | Compare with ten threads and a large input before you believe a gain |
 | All tests were green and the first version was wrong or slower for constant and very short texts | Try worst cases by hand after each gain, before you push |
+| Three editors "scrolled" with 60 of 60 answers, and none had moved: a cursor that blinks makes new pictures too | Look at the last picture of each program. Count only pictures whose text changed |
+| The median of typing was the same, 20 ms, while 35 of 80 letters came too late | Count the answers that are late or missing, not only the middle |
 | A fix that is fast on ARM and 30 to 55 % slower on x86-64 | Check both. No branch is not always better than a branch |
 
 ## The causes behind the findings
@@ -183,6 +185,20 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   The pictures are the same to the point.
 - **A server raises the limit of open files** when it begins to listen, as Go and Bun do: up to 10,240 on macOS, where more can be refused, and up to what the system allows on Linux. Before, it stopped at about 250 connections on a Mac with its usual limit of 256.
   Cost: programs that are started from it inherit the limit, and old ones that use `select` can only have 1,024 files.
+
+### The thread that draws does not write files ([#37](https://github.com/gkio/amy-lang/issues/37))
+
+- **Why:** Amy Edit writes down what is not saved every two seconds. With 10 MB, that was JSON, two files and two `fsync` between two pictures: 35, 6 and 1 of 80 letters came later than 95 ms, depending on the disk.
+  The processor worked 2.9 ms for a letter, so a profile of processor time shows nothing. A `sample` of the waiting thread did.
+- **Decision:** the window sends what is open through a `Channel` to a thread that writes it. At its end, the program waits for that thread before it writes the same file itself.
+- **Numbers:** 80 of 80 letters in time in three runs, the slowest 5 % after 26 to 34 ms. Cost: up to three more copies of that text in memory while the disk is busy.
+
+### A picture is unpacked when it is drawn ([#37](https://github.com/gkio/amy-lang/issues/37))
+
+- **Why:** the editor has 491 icons, and a window shows about 30. All of them in one image cost 40 M instructions and 8 MB at each start.
+- **Decision:** the image begins with room for 32 and doubles when it is full. The start costs the same as without icons, 876 and 872 M instructions.
+- **Floor:** the smallest window of macOS takes 724 M, with Metal 748 M, and one with a word in Amy 816 M. So a start has little left to gain. Of its memory, 46 MB are the three pictures that `CAMetalLayer` takes turns with.
+  Two would save 15 MB. Not done: nobody has checked whether a screen with 120 pictures a second would miss some then.
 
 ### Other work of the same days
 
