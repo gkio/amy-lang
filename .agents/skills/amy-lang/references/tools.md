@@ -177,6 +177,8 @@ end by itself: `--timeout 10`.
 | Looks harmless | Instead |
 | --- | --- |
 | `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
+| `m.set(k, (m.get(k) ?? "") + x)`, `out = (out ?? "") + x`: the same | `m.getOrInsert(k, "") += x`, `if (out == null) out = x; else out += x` |
+| `xs.reduce((out, x) => out + x, "")`: the same | `xs.join("")`, or a loop with `out += x` |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
 | a large text made of another large one, as in `` `<${big}>` `` or `push(x.repeat(n))`: both exist at once, 202 MB for a text of 100 MB | `push` small parts to one text: 104 MB |

@@ -71,7 +71,7 @@ of these, such as `Map<[i64, i64], string>`; no floats. They keep their order. A
 | `m.set(k, v)`, `m.delete(k): bool` | |
 | `for (const [k, v] of m)`, `m.forEach((v, k) => ...)` | the map cannot change meanwhile. There is no `keys`, `values` or `entries` |
 
-Counting: `m.getOrInsert(k, 0) += 1`. Grouping: `m.getOrInsert(k, []).push(x)` for a `Map<string, i64[]>`.
+Counting: `m.getOrInsert(k, 0) += 1`. Adding to a text: `m.getOrInsert(k, "") += part`. Grouping: `m.getOrInsert(k, []).push(x)` for a `Map<string, i64[]>`.
 
 ## JSON
 
