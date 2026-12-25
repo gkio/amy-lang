@@ -112,12 +112,29 @@ export struct Sound {
 
   // ---- what somebody does ----
 
-  mut power(on: bool) { if (on != this.on) { this.on = on; this._tries += 1; this._asks = true } }
+  /// What plays just then can be seen one by one from the start. For the others, that would interrupt the sound later on.
+  mut power(on: bool) {
+    if (on == this.on) return
+    this.on = on
+    this._tries += 1
+    this._asks = true
+    if (on) for (let i = 0; i < this.report.programs.length; i++) if (this.report.programs[i].playing) { const id = this.report.programs[i].id.clone(); this._slot(id) }
+    this._show()
+  }
+
+  /// Gives a program a source of its own.
+  mut _slot(id: string) {
+    if (this._slots.includes(id) || this._slots.length >= SOURCES) return
+    this._slots.push(id.clone())
+    this._asks = true
+    this._touched = true
+  }
 
   /// Say it after `settings` were changed.
   mut changed() {
-    for (const each of this.settings.faders) if (!each.isUntouched() && !this._slots.includes(each.id) && this._slots.length < SOURCES) { this._slots.push(each.id.clone()); this._asks = true }
+    for (let i = 0; i < this.settings.faders.length; i++) if (!this.settings.faders[i].isUntouched()) { const id = this.settings.faders[i].id.clone(); this._slot(id) }
     if (this._route()) this._asks = true
+    this._show()
     this._touched = true
     this._unsaved = true
   }
@@ -135,7 +152,12 @@ export struct Sound {
   mut watch(id: string) {
     if (id == this._watched) return
     this._watched = id.clone()
-    const at = this._slots.indexOf(id) ?? -1
+    if (id != "" && id != "-") this._slot(id)
+    this._show()
+  }
+
+  mut _show() {
+    const at = this._slots.indexOf(this._watched) ?? -1
     for (let i = 0; i <= this._routes.length; i++) watch(this._engineAt(i), at > 0 ? at : -1)
     this._touched = true
   }
@@ -223,7 +245,7 @@ export struct Sound {
   /// Passes on what was changed. Settings are kept every two seconds.
   mut send(links: Links) {
     if (this._touched) this.publish()
-    if (links.demo) { this._unsaved = false; return }
+    if (links.demo) { this._unsaved = false; this.report.status = this.on ? Status.On : Status.Off; return }
     const hands = links.loudness.use(s => {
       const [output, input] = [this.output.give(mut s.output), this.input.give(mut s.input)]
       return output || input

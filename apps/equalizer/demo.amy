@@ -36,14 +36,15 @@ export function demoSound(engine: i64, end: Atomic<i64>) {
       const beat = 1.0 - (frame % 24000) as f64 / 24000.0
       const tone = sin(2.0 * PI * 55.0 * time) * beat * beat * 0.16 + sin(2.0 * PI * 440.0 * time) * 0.02 + sin(2.0 * PI * 1320.0 * time) * 0.01
       const all = (tone + slower * 0.5 * beat + slow * 0.5 + noise * 0.012) as f32
-      sound[i * 2] = all
-      sound[i * 2 + 1] = all
+      sound[i * 2] = all * 0.4
+      sound[i * 2 + 1] = all * 0.4
       frame += 1
     }
     unsafe {
       const own = pointer(engine) as Ptr<Engine>
-      own[0].sources[0] = { left: __address(sound[0]), right: __address(sound[1]), step: 2 }
-      render(own, 1, __address(out[0]), __address(out[1]), 2, 512)
+      // The first programs play as well, all the same.
+      for (let i = 0; i < 4; i++) own[0].sources[i] = { left: __address(sound[0]), right: __address(sound[1]), step: 2 }
+      render(own, 4, __address(out[0]), __address(out[1]), 2, 512)
     }
     if (frame == 512 * 10) wake()
     sleep(10)

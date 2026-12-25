@@ -1,6 +1,7 @@
 //! The sound without a window, without threads and without a device: nothing on this Mac is touched.
 import { test } from "test"
-import { newEngine } from "./engine"
+import { sin } from "math"
+import { newEngine, render } from "./engine"
 import { Program } from "./devices"
 import { demoReport } from "./demo"
 import { Status, split } from "./keeper"
@@ -56,6 +57,23 @@ test("a program gets a tap once it has something of its own, and only one on eac
   t.is(gone.map(each => each.groups.length), [3])
   t.is(split(wish, report.programs, report.outputs, "demo.speakers", 1).map(each => each.groups.length), [3])
   t.is(split(wish, report.programs, report.outputs, "nothing", 1).length, 0)
+})
+
+test("the lamps of a program show it, also if its row was open before it had anything of its own", t => {
+  const engine = newEngine(48000)
+  let sound = demo(engine)
+  sound.watch("demo.Music")
+  sound.settings.setGain("demo.Music", "Music", 3, 2)
+  sound.changed()
+  sound.publish()
+  const wave: f32[] = []
+  for (let i = 0; i < 4096; i++) wave.push((sin(i as f64 * 6.283185307179586 * 1000.0 / 48000.0) * 0.5) as f32)
+  let out: f32[] = wave.map(x => x)
+  unsafe {
+    engine[0].sources[1] = { left: __address(wave[0]), right: __address(wave[0]), step: 1 }
+    for (let i = 0; i < 4; i++) { render(engine, 2, __address(out[0]), __address(out[0]), 1, 4096); sound.listen(0.1) }
+  }
+  t.ok(sound.level("demo.Music") > 0.5 && sound.band(1000) > 0.5 && sound.band(16000) < 0.2)
 })
 
 test("a failure switches it off, but not one of an older try", t => {

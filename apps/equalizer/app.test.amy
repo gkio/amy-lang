@@ -37,7 +37,7 @@ struct Desk {
   }
 }
 
-test("nothing is taken before something is turned, and then only what was turned gets a tap", t => {
+test("nothing is taken before something is turned, and then only what plays or was turned gets a tap", t => {
   let desk = new Desk("-", Mode.Advanced)
   // The volume is that of the Mac: for that, no sound has to be taken.
   const volume = desk.screen.place("Volume of the output")
@@ -48,7 +48,8 @@ test("nothing is taken before something is turned, and then only what was turned
   desk.show()
   t.ok(desk.sound.on)
   t.is(desk.sound.settings.fader("demo.Safari"), 0.49)
-  t.is(desk.sound.wish().slots, ["", "demo.Safari"])
+  const wish = desk.sound.wish()
+  t.ok(wish.slots.length == 3 && wish.slots.includes("demo.Safari") && wish.slots.includes("demo.Music"))
   // Whatever goes wrong switches it off and says why.
   desk.sound.report.status = Status.Failed
   desk.sound.report.message = "no permission"
