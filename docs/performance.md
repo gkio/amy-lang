@@ -238,6 +238,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
+### Every task wakes a thread, not every second one
+
+- **Why:** after a thread took the last task of another one, `top` is one ahead of `end`. `put` corrected it for the next task, but still compared the old value with how many threads look for work. So for that task nobody was
+  woken: two tasks of 10 ms ran one after the other each second time, while all other threads slept.
+- **On the web it was worse:** there, a task that nobody takes runs on top of the one that waits. If the two talk to each other, both wait for ever. It looked like a test that fails by chance on a busy computer.
+- **How it was found:** a loop of 40 rounds failed always in its second one. What fails now and then in one round can be certain in the next, so repeat it in one program before you blame the computer.
+- **Numbers** (M1 Max, two tasks of 10 ms after a pause, eight times): 11, 20, 11, 19, 11, 19, 10, 20 → 10 to 14 ms each. A million tasks that do nothing cost the same instructions as before.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
