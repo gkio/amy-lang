@@ -57,7 +57,7 @@ try window("Settings") {
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, { from: 0, to: 1, step: 0 })` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
 | `input(mut text, hint = "", { lines: 1 }): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
-| `list(count, height, index => { }, look, moving)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0 |
+| `list(count, height, index => { }, look, moving)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass a `Moving`, `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0 |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
