@@ -18,7 +18,7 @@
 import { Event, What } from "ui/events";
 import { hold } from "ui/image";
 import { eventOf, labelOf, namesOf } from "ui/keys";
-import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
+import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, pointerOf, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -921,12 +921,14 @@ export struct Pen {
   }
 
   /// Makes a part of the canvas known to the keyboard and to screen readers: Tab goes to it. Returns true if it was
-  /// pressed by one of them. What the pointer does there is up to the program.
+  /// pressed by one of them. What the pointer does there is up to the program, but it looks like a hand, unless `look` says something else.
   part(label: string, x: f64, y: f64, width: f64, height: f64, chosen: bool = false, place: string = __caller): bool {
     unsafe {
       mut ui = current("part")[0];
       const node = onCanvas(ui, Role.Button, label, x, y, width, height, place);
       ui.trees[0].nodes[node].checked = chosen;
+      mut canvas = ui.trees[0].nodes[top(ui).node];
+      if (this.over && canvas.pointer == Pointer.Auto && this.x >= x && this.y >= y && this.x < x + width && this.y < y + height) canvas.pointer = Pointer.Hand;
       return takeHit(ui, node);
     }
   }
@@ -1366,6 +1368,9 @@ export struct Screen {
     const editor = this._ui.editors[this._ui.slots.items[own.slot].editor];
     return this._ui.texts.items[own.paragraph].xOf(editor.cursor, editor.early);
   }
+
+  /// What the pointer looks like where it is.
+  pointer(): Pointer { return pointerOf(this._ui); }
 
   /// What was put into the clipboard last.
   copied(): string { return this._ui.copied.clone(); }

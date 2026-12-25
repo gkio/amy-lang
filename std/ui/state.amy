@@ -507,8 +507,16 @@ export function pointerOf(ui: Ui): Pointer {
   const node = ui.nodeOf(ui.held != 0 ? ui.held : ui.over);
   if (node < 0) return Pointer.Arrow;
   const own = ui.trees[1].nodes[node];
-  if (own.pointer == Pointer.Auto) return own.role == Role.Input ? Pointer.Text : Pointer.Arrow;
-  return own.pointer;
+  if (own.pointer != Pointer.Auto) return own.pointer;
+  switch (own.role) {
+    case Role.Input: return Pointer.Text;
+    case Role.Button: case Role.Checkbox: case Role.Radio: case Role.Option: return Pointer.Hand;
+    case Role.Slider:
+      // One on a canvas looks as the canvas says.
+      const around = ui.trees[1].nodes[own.parent];
+      return around.shape == Shape.Canvas && around.pointer != Pointer.Auto ? around.pointer : Pointer.Hand;
+    default: return Pointer.Arrow;
+  }
 }
 
 function takes(role: Role): bool {

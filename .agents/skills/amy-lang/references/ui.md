@@ -193,7 +193,9 @@ function track(clip: Clip) {
   chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.
   `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`apps/edit`](../../../../apps/edit) is an editor made so.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
-- `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
+- `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`, or `cursor` in a sheet. With `Auto`, it
+  is a hand over whatever can be pressed or pulled, also over a `part`, `slider` or `dial` of a canvas, a line over an input, and an arrow
+  over the rest and what is disabled. So only say it for something else.
 
 ## What controls do by themselves
 
@@ -371,7 +373,7 @@ test("counts", t => {
 
 `print(screen)` shows everything in it with its place. `click(label, which = 0)`, `type(key, shift, main, word, text)` where `main` is
 the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
-`resize(width, height)`, `fits(most)` for a window with `fits`, then `height()`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
+`resize(width, height)`, `fits(most)` for a window with `fits`, then `height()`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `pointer()`, `copied()`, `passes()`. Letters have
 the same width everywhere. For letters as in a window, and for many photos one after another, call `real()`
 first. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their
