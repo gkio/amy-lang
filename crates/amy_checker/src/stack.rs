@@ -9,7 +9,7 @@
 //! needs it: `amy tla` is about the arrays that are written.
 use crate::{layout, node, Program};
 use amy_ast::intern::{Map, Name};
-use amy_hir::types::{Ty, ARRAY, I64, STR, T};
+use amy_hir::types::{Ty, Types, ARRAY, I64, STR, T};
 use amy_hir::{Callee, Function, E, K, L};
 use std::sync::Arc;
 
@@ -30,12 +30,14 @@ struct Uses {
 
 pub fn place(program: &mut Program) -> usize {
     let mut placed = 0;
+    let changing = changing(program);
     for main in [false, true] {
         for i in 0..if main { program.mains.len() } else { program.functions.len() } {
             let functions = if main { &mut program.mains } else { &mut program.functions };
             let empty = Function { params: Vec::new(), ret: I64, locals: Vec::new(), code: node(K::Void, I64, Default::default()), fails: false };
             let mut function = std::mem::replace(&mut functions[i], empty);
-            placed += Placer { program, found: Map::default(), tables: Map::default(), left: MOST }.function(&mut function);
+            let uses = uses(&program.types, &function, &changing);
+            placed += Placer { program, found: Map::default(), tables: Map::default(), left: MOST }.function(&mut function, &uses);
             if main { program.mains[i] = function } else { program.functions[i] = function }
         }
     }
@@ -52,10 +54,8 @@ struct Placer<'p> {
 }
 
 impl Placer<'_> {
-    fn function(mut self, function: &mut Function) -> usize {
-        let mut uses = Map::default();
-        count(&function.code, &mut uses);
-        self.find(&function.code, &uses);
+    fn function(mut self, function: &mut Function, uses: &Map<L, Uses>) -> usize {
+        self.find(&function.code, uses);
         if !self.found.is_empty() || !self.tables.is_empty() {
             for (l, (ty, _)) in &self.found {
                 function.locals[*l].ty = *ty;
@@ -147,7 +147,7 @@ impl Placer<'_> {
         let length = code.iter().take_while(|push| self.pushed(l, push).is_some()).count();
         let unseen = |push| {
             let mut uses = Map::default();
-            count(self.pushed(l, push).expect("counted above"), &mut uses);
+            count(self.pushed(l, push).expect("counted above"), &[], &mut uses);
             !uses.contains_key(&l)
         };
         (length > 0 && code[..length].iter().all(unseen)).then_some(length)
@@ -228,12 +228,70 @@ fn item(push: E) -> E {
     args.pop().expect("an array and an item")
 }
 
-fn count(e: &E, uses: &mut Map<L, Uses>) {
+/// The arrow functions that change something around them, other than what they have as `mut`: only an address allows that.
+fn changing(program: &Program) -> Vec<Ty> {
+    let mut found = Vec::new();
+    loop {
+        let before = found.len();
+        for function in &program.functions {
+            // The last parameter is what the function uses from around it.
+            let Some(own) = function.params.last().map(|l| function.locals[*l].ty) else { continue };
+            if let T::Ref(own) = program.types.kind(own)
+                && matches!(program.types.kind(*own), T::Closure(..))
+                && !found.contains(own)
+                && names(&program.types, function).iter().any(|(l, from)| {
+                    matches!(&from.k, K::Field(of, _) if of.ty == *own) && uses(&program.types, function, &found).get(l).is_some_and(|uses| uses.changes > 0)
+                })
+            {
+                found.push(*own);
+            }
+        }
+        // One of these can be in another one.
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
+fn uses(types: &Types, function: &Function, changing: &[Ty]) -> Map<L, Uses> {
+    let mut uses = Map::default();
+    count(&function.code, changing, &mut uses);
+    let names = names(types, function);
+    // What changes through a borrow or an address changes for the variable that it comes from too.
+    let mut again = true;
+    while again {
+        again = false;
+        for (l, from) in &names {
+            if uses.get(l).is_some_and(|uses| uses.changes > 0) {
+                again |= change_all(from, &mut uses);
+            }
+        }
+    }
+    uses
+}
+
+/// The variables that are another name for something, and what they come from.
+fn names<'f>(types: &Types, function: &'f Function) -> Vec<(L, &'f E)> {
+    fn collect<'f>(e: &'f E, is_name: &dyn Fn(L) -> bool, names: &mut Vec<(L, &'f E)>) {
+        match &e.k {
+            K::Let(l, Some(from)) if is_name(*l) => names.push((*l, from)),
+            K::Assign(place, from) if let K::Local(l) = place.k && is_name(l) => names.push((l, from)),
+            _ => {}
+        }
+        e.each(&mut |part| collect(part, is_name, names));
+    }
+    let mut names = Vec::new();
+    collect(&function.code, &|l| types.borrows(function.locals[l].ty) || matches!(types.kind(function.locals[l].ty), T::Ptr(_)), &mut names);
+    names
+}
+
+fn count(e: &E, changing: &[Ty], uses: &mut Map<L, Uses>) {
     if let K::Local(l) = e.k {
         uses.entry(l).or_default().others += 1;
     }
-    e.each(&mut |part| count(part, uses));
+    e.each(&mut |part| count(part, changing, uses));
     match &e.k {
+        K::Closure(parts) if changing.contains(&e.ty) => parts.iter().for_each(|part| _ = change_all(part, uses)),
         K::Assign(place, _) | K::Replace(place, _) | K::OpAssign(_, place, _) | K::Borrow(place, true) | K::Drop(place) | K::Free(place) => change(place, uses),
         // Whoever has an address can write there.
         K::Intrinsic(_, _, places) => places.iter().for_each(|place| change(place, uses)),
@@ -262,6 +320,22 @@ fn change(place: &E, uses: &mut Map<L, Uses>) {
             uses.entry(l).or_default().changes += 1;
         }
     }
+    // Something that a function found in what it was given.
+    if let K::Call(_, given) = &whole.k {
+        given.iter().for_each(|part| _ = change_all(part, uses));
+    }
+}
+
+/// The same for all variables in `e`. Returns whether that was unknown for one.
+fn change_all(e: &E, uses: &mut Map<L, Uses>) -> bool {
+    let mut new = false;
+    if let K::Local(l) = e.k {
+        let changes = &mut uses.entry(l).or_default().changes;
+        new = *changes == 0;
+        *changes += 1;
+    }
+    e.each(&mut |part| new |= change_all(part, uses));
+    new
 }
 
 /// `e` without the statements in front of it.

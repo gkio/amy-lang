@@ -124,16 +124,30 @@ function inside(): string {
 }
 function address(): i64 { const xs = [1, 2, 3]; unsafe { __address(xs[0])[0] = 50 } return xs[0] }
 function captured(): i64 { const xs = [1, 2]; const more = () => { xs[0] += 1 }; more(); more(); return xs[0] }
+// The same through another name for the list or a part of it.
+function named(): i64[] {
+  const rows = [[1], [2], [3], [4], [5]]
+  const first = rows[0]
+  const more = () => { const inner = () => { unsafe { __address(rows[1][0])[0] += 10 } }; inner() }
+  unsafe { __address(first[0])[0] += 10 }
+  more()
+  return rows.map(row => row[0])
+}
+function each(): i64[] { const rows = [[1], [2]]; for (const row of rows) unsafe { __address(row[0])[0] += 10 } return rows.map(row => row[0]) }
+function firstOf(xs: i64[]): Ptr<i64> { unsafe { return __address(xs[0]) } }
+function found(): i64 { const xs = [1, 2]; unsafe { firstOf(xs)[0] += 10 } return xs[0] }
 function loud(): i64 { const all: Loud[] = [{ n: 1 }, { n: 2 }]; return all[1].n }
-for (let i = 0; i < 2; i++) { print([item(), lent(), looped(), row(), address(), captured(), loud()]); print([part(), inside()]) }
+for (let i = 0; i < 2; i++) { print([item(), lent(), looped(), row(), address(), captured(), found(), loud()]); print([part(), inside()]); print([named(), each()]) }
 //= 1 goes
 //= 2 goes
-//= [112, 103, 60, 33, 50, 3, 2]
+//= [112, 103, 60, 33, 50, 3, 11, 2]
 //= [ab[1, 2], bc]
+//= [[11, 12, 3, 4, 5], [11, 12]]
 //= 1 goes
 //= 2 goes
-//= [112, 103, 60, 33, 50, 3, 2]
+//= [112, 103, 60, 33, 50, 3, 11, 2]
 //= [ab[1, 2], bc]
+//= [[11, 12, 3, 4, 5], [11, 12]]
 function constants(at: i64): string {
   const all: Item[] = [{ name: "a name that is too long to be in place", sizes: [], next: null }, { name: "b", sizes: [3, -4], next: null, note: "n" }]
   const bytes: u8[] = [1, 255]

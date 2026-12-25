@@ -142,7 +142,9 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 
 - **Why:** `const xs = [...]` in a function was filled at each call. Up to 1,024 bytes of such lists lay on the stack, a longer one or one with lists in it was allocated.
 - **Decision:** `stack.rs` already knows which arrays are only read. If all items are constants too, the array becomes a table in the program, as a `const` outside of functions is, whatever its size.
-- **Not taken:** keeping track of `unsafe` code that writes through the address of what it only got for reading. That is not allowed, and for a constant outside of functions it never worked: `amy test` crashes, and an ordinary build leaves the write out.
+- **What changes a list** can have another name for it: `const row = rows[0]`, `for (const row of rows)`, or an arrow function that has the list from around it and writes to an address. The first version did not follow
+  these, and such a write was lost. All tests of the language passed. Only the one of the race detector did not, which writes like that on purpose.
+- **Not taken:** keeping track of functions that write through the address of what they only got for reading. That is not allowed, and for a constant outside of functions it never worked: `amy test` crashes, and an ordinary build leaves the write out.
 - **Cost:** none found. A list that changes in any way, or whose items have a `drop`, is made at each call as before.
 - **Numbers** (M1 Max in use, the least of 10 rounds in turns, ns for a call):
 

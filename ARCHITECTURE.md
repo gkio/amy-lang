@@ -218,7 +218,8 @@ prove that. Here the ownership check has already said who takes a value over, le
 array as it is. One function gives at most 1 KiB of its frame to them. `amy tla` gets the program without this step.
 
 If all items are constants and nothing changes one, the same step makes the array a table, like that of a constant outside of functions,
-however long it is. What changes an item is an assignment, a `mut` borrow or an address of a part of it. A struct with a `drop` of its own
+however long it is. What changes an item is an assignment, a `mut` borrow or an address of a part of it, also through
+a borrow of the list or in an arrow function that uses it. A struct with a `drop` of its own
 is no constant, since a table never goes away.
 
 **A large frame touches each of its pages.** The page that guards a stack only helps if it is hit, and an array of 64 KiB
