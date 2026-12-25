@@ -7,7 +7,7 @@ import { nanoseconds } from "clock/system";
 import { Sign } from "ui/events";
 import { Rect, chars, classOf, closePool, constant, finishClass, getRect, make, method, newClass, openPool, release, retain, selector, send, send1, send4, sendFloat, sendNumber, sendSize, textFor } from "ui/objc";
 import { settle, wantedHeight } from "ui/state";
-import { Window, addItem, addMenu, close, inBackground, makeWindow, open, show, wait } from "ui/system";
+import { Window, addItem, addMenu, close, inBackground, makeWindow, open, rest, show, wait } from "ui/system";
 import { ceil, max, min } from "math";
 
 extern framework "AppKit";
@@ -172,6 +172,7 @@ function onGone(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
     mut own = tray[0].window[0];
     own.hidden = true;
     send1(me, "orderOut:\0", null);
+    rest(own);
     // Now the program knows that nobody looks any more.
     own.ui.away = true;
     settle(__address(own.ui));
@@ -207,7 +208,6 @@ function comeDown(mut tray: Tray) {
     own.ui.stale = true;
     if (!again) sendFloat(tray.panel, "setAlphaValue:\0", still ? 1.0 : 0.0);
     setFrame(tray.panel, selector("setFrame:display:\0"), { x, y: again || still ? y : y + DROP, width: tray.width, height: high }, 0);
-    sendSize(own.layer, "setDrawableSize:\0", own.ui.width * own.ui.scale, own.ui.height * own.ui.scale);
     settle(__address(own.ui));
     if (own.ui.error != null || own.ui.closed) return;
     show(tray.window);

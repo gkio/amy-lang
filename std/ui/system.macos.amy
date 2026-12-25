@@ -24,6 +24,8 @@ extern function objc_msgSend as nextEvent(to: Ptr<u8>, what: Ptr<u8>, kinds: i64
 extern function objc_msgSend as trackPointer(to: Ptr<u8>, what: Ptr<u8>, rect: Rect, options: i64, owner: Ptr<u8>, more: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSend as onMainThread(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, waits: bool): void;
 extern function objc_msgSend as sendLater(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, seconds: f64): void;
+extern function objc_msgSend as makeEvent(to: Ptr<u8>, what: Ptr<u8>, kind: i64, x: f64, y: f64, keys: i64, time: f64, window: i64, context: Ptr<u8>, subtype: i64, a: i64, b: i64): Ptr<u8>;
+extern function objc_msgSend as postEvent(to: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>, first: i64): void;
 extern function objc_msgSend as setFrame(to: Ptr<u8>, what: Ptr<u8>, frame: Rect, shows: i64): void;
 extern function NSStringFromSelector(what: Ptr<u8>): Ptr<u8>;
 extern function objc_msgSendSuper as sizeAbove(to: Ptr<Super>, what: Ptr<u8>, size: Size): void;
@@ -365,14 +367,19 @@ function tick(me: Ptr<u8>, what: Ptr<u8>, link: Ptr<u8>) {
     const frames = window[0].ui.counts.frames;
     const pool = openPool();
     step(window);
+    if (window[0].ui.closed || window[0].ui.error != null) stir();
     closePool(pool);
     mut own = window[0];
     if (frames != own.ui.counts.frames || own.ui.moving || own.ui.lively) own.quiet = 0; else own.quiet += 1;
     // What was moving when a panel was put away goes on once it is back.
-    if (own.quiet < PATIENCE && !own.hidden) return;
-    own.runs = false;
-    sendNumber(own.link, "setPaused:\0", 1);
+    if (own.quiet >= PATIENCE || own.hidden) rest(own);
   }
+}
+
+/// Without pictures. Then `wait` does what `tick` did, so say it too when nobody sees the window: the system does not call `tick` any more.
+export function rest(mut window: Window) {
+  window.runs = false;
+  sendNumber(window.link, "setPaused:\0", 1);
 }
 
 /// Paints the window, and gives the picture to the screen if it differs from the last one.
@@ -388,9 +395,11 @@ export function show(window: Ptr<Window>) {
       own.together = own.resizing;
       sendNumber(own.layer, "setPresentsWithTransaction:\0", own.together ? 1 : 0);
     }
+    // Only here, so that it always is as large as the picture: the layer would squeeze that into any other size.
+    const scale = own.ui.scale;
+    sendSize(own.layer, "setDrawableSize:\0", max(own.ui.width * scale, 1.0), max(own.ui.height * scale, 1.0));
     const drawable = send(own.layer, "nextDrawable\0");
     if (drawable == null) { own.ui.stale = true; own.painter.before.clear(); return; }
-    const scale = own.ui.scale;
     const work = drawInto(own.gpu, own.painter, send(drawable, "texture\0"), own.ui.width * scale, own.ui.height * scale, own.ui.themes[0].background);
     if (own.resizing) {
       // The picture is shown in the same moment as the new frame.
@@ -470,7 +479,6 @@ function fit(mut window: Window) {
   const scale = getFloat(window.window, "backingScaleFactor\0");
   window.ui.scale = scale;
   sendFloat(window.layer, "setContentsScale:\0", scale);
-  sendSize(window.layer, "setDrawableSize:\0", max(window.ui.width * scale, 1.0), max(window.ui.height * scale, 1.0));
 }
 
 // ---- what AppKit calls ----
@@ -630,6 +638,7 @@ function onWake(app: Ptr<u8>, what: Ptr<u8>) {
       if (window == null) continue;
       window[0].ui.events.push({ what: What.Wake });
       if (!window[0].runs) step(window);
+      if (window[0].ui.closed || window[0].ui.error != null) stir();
     }
   }
 }
@@ -900,8 +909,6 @@ function onSize(me: Ptr<u8>, what: Ptr<u8>, width: f64, height: f64) {
     if (own.ui.width == width && own.ui.height == height) return;
     note(me, { what: What.Resize, x: width, y: height });
     if (own.ui.busy) return;
-    const scale = own.ui.scale;
-    sendSize(own.layer, "setDrawableSize:\0", max(width * scale, 1.0), max(height * scale, 1.0));
     // Also if nobody pulls: the program, the green button or another program can change the size.
     const pulled = own.resizing;
     own.resizing = true;
@@ -944,13 +951,23 @@ function onAppearance(me: Ptr<u8>, what: Ptr<u8>) {
   }
 }
 
+/// Ends the sleep of `wait`, which only sees events of people. That the system, another program or a picture closes the window is none.
+function stir() {
+  unsafe {
+    const event = makeEvent(classOf("NSEvent\0"), selector("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:\0"), 15, 0.0, 0.0, 0, 0.0, 0, null, 0, 0, 0);
+    postEvent(send(classOf("NSApplication\0"), "sharedApplication\0"), selector("postEvent:atStart:\0"), event, 0);
+  }
+}
+
 function onClose(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>): bool {
   note(me, { what: What.Close });
+  stir();
   return false;
 }
 /// The program goes on after its window. So it is closed, and nothing else is ended.
 function onQuit(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>): i64 {
   note(me, { what: What.Close });
+  stir();
   return 0;
 }
 function onActive(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) { note(me, { what: What.Activate }); }
@@ -962,6 +979,7 @@ function onVisible(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
     window[0].ui.stale = true;
     // The picture from before may be gone.
     window[0].painter.before.clear();
+    if ((getNumber(window[0].window, "occlusionState\0") & 2) == 0) rest(window[0]);
     if (!window[0].runs) step(window);
   }
 }

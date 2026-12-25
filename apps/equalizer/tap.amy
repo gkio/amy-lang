@@ -38,6 +38,8 @@ export struct Live {
   buffers: i64
   /// The right side, for a device that has only one.
   spare: Ptr<f32>
+  /// Whether the device gets nothing, because the programs are still heard as they are.
+  listens: bool = false
 }
 const SPARE = 8192
 
@@ -52,19 +54,20 @@ export struct Tap {
   _running: bool = false
 
   /// Starts. From then on, what these programs play goes through the engine to the device with this name. With `others`, so does everything
-  /// else, but not the processes in that list.
-  static open(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null): Tap throws {
+  /// else, but not the processes in that list. If it only `listens`, nothing changes that can be heard.
+  static open(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null, listens: bool): Tap throws {
     let tap: Tap = {}
     // Whatever was made until something fails is taken back by `drop`.
-    try tap._start(engine, output, groups, others)
+    try tap._start(engine, output, groups, others, listens)
     return tap
   }
 
-  mut _start(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null) throws {
+  mut _start(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null, listens: bool) throws {
     unsafe {
       this._live = calloc(1, __size<Live>()) as Ptr<Live>
       mut live = this._live[0]
       live.engine = engine
+      live.listens = listens
       live.slots = calloc(SOURCES, 8) as Ptr<i64>
       live.spare = calloc(SPARE, 4) as Ptr<f32>
       for (let i = 0; i < SOURCES; i++) engine[0].sources[i] = { left: null, right: null, step: 0 }
@@ -75,7 +78,7 @@ export struct Tap {
       for (let i = 0; i < groups.length + (others != null ? 1 : 0); i++) {
         const last = i == groups.length
         const mine: Ptr<u8>[] = last ? [] : groups[i].objects.map(each => numberFor(each))
-        const about = describe(last ? apart : mine, last)
+        const about = describe(last ? apart : mine, last, !listens)
         if (about == null) throw new Error("this needs macOS 14.2 or later", "ENOSYS")
         let id = 0 as u32
         const status = AudioHardwareCreateProcessTap(about, __address(id))
@@ -116,14 +119,14 @@ export struct Tap {
   }
 }
 
-/// A CATapDescription of these processes, or of all but these: private, and `CATapMutedWhenTapped`.
-export function describe(objects: Ptr<u8>[], others: bool): Ptr<u8> {
+/// A CATapDescription of these processes, or of all but these: private, and `CATapMutedWhenTapped` or `CATapUnmuted`.
+export function describe(objects: Ptr<u8>[], others: bool, mutes: bool): Ptr<u8> {
   const kind = classOf("CATapDescription\0")
   if (kind == null) return null
   const about = sendWith(send(kind, "alloc\0"), others ? "initStereoGlobalTapButExcludeProcesses:\0" : "initStereoMixdownOfProcesses:\0", listFor(objects))
   sendWith(about, "setName:\0", textFor("Amy Equalizer"))
   sendNumber(about, "setPrivate:\0", 1)
-  sendNumber(about, "setMuteBehavior:\0", 2)
+  sendNumber(about, "setMuteBehavior:\0", mutes ? 2 : 0)
   return about
 }
 
@@ -178,7 +181,8 @@ export function play(device: u32, now: Ptr<u8>, input: Ptr<Buffers>, inputTime: 
       }
       at += channels == 1 && live.buffers > live.taps ? 2 : 1
     }
-    if (step > 1) render(live.engine, SOURCES, outputs[0].data, __address(outputs[0].data[1]), step, frames)
+    if (live.listens) { if (frames <= SPARE) render(live.engine, SOURCES, live.spare, live.spare, 1, frames) }
+    else if (step > 1) render(live.engine, SOURCES, outputs[0].data, __address(outputs[0].data[1]), step, frames)
     else if (count > 1 && outputs[1].data != null) render(live.engine, SOURCES, outputs[0].data, outputs[1].data, 1, frames)
     else if (frames <= SPARE) {
       render(live.engine, SOURCES, outputs[0].data, live.spare, 1, frames)

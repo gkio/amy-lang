@@ -14,7 +14,7 @@ export enum Align { Auto, Start, Center, End, Stretch }
 /// Where things are along it, if there is room left.
 export enum Justify { Start, Center, End, Between }
 
-/// What the pointer looks like. With `Auto`, it is a line over an input, and an arrow otherwise.
+/// What the pointer looks like. With `Auto`, it is a hand over whatever can be pressed or pulled, a line over an input, and an arrow otherwise.
 export enum Pointer { Auto, Arrow, Hand, Text, Cross, Sideways, UpDown }
 
 export struct Node {

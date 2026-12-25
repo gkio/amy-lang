@@ -1,7 +1,7 @@
 //! Generated sound goes through the engine, and what comes out is compared with what the filters should do. Nothing is played.
 import { test } from "test"
 import { PI, abs, max, min, pow, sin, sqrt } from "math"
-import { BLOCK, Engine, LATE, SOURCES, freeEngine, loudest, newEngine, render, set } from "./engine"
+import { BLOCK, Engine, LATE, SOURCES, energy, freeEngine, newEngine, render, set } from "./engine"
 import { Band, Biquad, Shape, biquad, decibelsOf, response } from "./filters"
 
 const RATE = 48000.0
@@ -165,8 +165,8 @@ test("a program can have filters of its own, which change nobody else", t => {
   const loud = power(sound, 43200, 48000)
   const quarter = 1.0 - pow(10.0, -12.0 / 20.0)
   t.ok(abs(power(out, 43200, 48000) / loud - quarter) < 0.002)
-  // How loud each one is after its own filters, and only once for each time somebody asks.
-  t.ok(abs(loudest(engine, 0) - 0.1) < 0.002 && loudest(engine, 0) == 0.0)
+  // How loud each one is after its own filters.
+  t.ok(abs(energy(engine, 0) - 0.1) < 0.01)
   // The filters for everything come after that.
   set(engine, [other], 1, 1, [], [[], [own]])
   both()

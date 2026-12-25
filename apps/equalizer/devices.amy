@@ -6,6 +6,7 @@ extern framework "AppKit"
 extern function AudioObjectGetPropertyDataSize(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: Ptr<u32>): i32
 extern function AudioObjectGetPropertyData(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: Ptr<u32>, data: Ptr<u8>): i32
 extern function getpid(): i32
+extern function proc_pidinfo(pid: i32, kind: i32, more: u64, to: Ptr<u32>, size: i32): i32
 
 /// AudioObjectPropertyAddress
 export extern struct What { name: u32, scope: u32, element: u32 }
@@ -103,7 +104,7 @@ export function programs(): Program[] {
       for (const object of all) {
         const pid = number(object, "ppid")
         if (pid == own) continue
-        const at = ownerOf(found, words(object, "pbid"), pid)
+        const at = ownerOf(found, words(object, "pbid"), pid, parentOf)
         if (at < 0) continue
         found[at].objects.push(object as i64)
         if (number(object, "piro") != 0) found[at].playing = true
@@ -113,12 +114,45 @@ export function programs(): Program[] {
   })
 }
 
-/// The index of the program that a process belongs to: itself, or the one whose name its own begins with.
-function ownerOf(programs: Program[], id: string, pid: i64): i64 {
+/// The process that started another one, or 0.
+function parentOf(pid: i64): i64 {
+  // proc_bsdshortinfo has 16 numbers, and the second one is the parent.
+  const about: u32[] = []
+  for (let i = 0; i < 16; i++) about.push(0)
+  unsafe { return proc_pidinfo(pid as i32, 13, 0, __address(about[0]), 64) == 64 ? about[1] as i64 : 0 }
+}
+
+/// The index of the program that a process belongs to: itself, the one that started it, or the one whose name its own begins with. Helpers
+/// can have any name: those of Dia are called `company.thebrowser.browser.helper`.
+export function ownerOf(programs: Program[], id: string, pid: i64, parent: (pid: i64) => i64): i64 {
   for (let i = 0; i < programs.length; i++) if (programs[i].pid == pid || programs[i].id == id) return i
   // Safari lets a process of the system play.
   if (id.startsWith("com.apple.WebKit")) return programs.findIndex(each => each.id == "com.apple.Safari") ?? -1
+  let above = parent(pid)
+  for (let i = 0; i < 8 && above > 1; i++) {
+    const at = programs.findIndex(each => each.pid == above)
+    if (at != null) return at
+    above = parent(above)
+  }
   return programs.findIndex(each => id.startsWith(`${each.id}.`)) ?? -1
+}
+
+/// Asks every other copy of this program to quit. Two of them take the sound of each other and mute it, and then nothing is heard at all.
+/// The one that was opened last stays, as after an update.
+// ponytail: only copies that are an app. One from `amy run` has no name that the system knows.
+export function closeOthers() {
+  pool(() => {
+    const id = send(send(classOf("NSBundle\0"), "mainBundle\0"), "bundleIdentifier\0")
+    if (id == null) return
+    const all = sendWith(classOf("NSRunningApplication\0"), "runningApplicationsWithBundleIdentifier:\0", id)
+    unsafe {
+      const own = getpid() as i64
+      for (let i = 0; i < countOf(all, "count\0"); i++) {
+        const app = sendNumber(all, "objectAtIndex:\0", i)
+        if ((countOf(app, "processIdentifier\0") & 0xffffffff) != own) send(app, "terminate\0")
+      }
+    }
+  })
 }
 
 /// This process, for the list of those that are left alone.

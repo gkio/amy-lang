@@ -5,6 +5,7 @@ import { Json } from "./json"
 import { Kind, entryAt, folderOf, isFolder, linkTarget, systemCount, systemValue } from "./unix"
 import { address, constant } from "./verify"
 
+extern framework "CoreFoundation"
 extern function CFStringCreateWithCString(allocator: Ptr<u8>, text: Ptr<u8>, encoding: u32): Ptr<u8>
 extern function CFStringGetCString(text: Ptr<u8>, to: Ptr<u8>, size: i64, encoding: u32): bool
 extern function CFStringGetTypeID(): u64
