@@ -772,8 +772,9 @@ export function put(me: Ptr<Worker>, child: Ptr<Child>): bool {
     amy_pause();
     amy_publish(__address(me[0].places[at & me[0].mask]), child as i64);
     amy_set(__address(me[0].bottom), at + 1);
-    const top = amy_peek(__address(me[0].top));
-    if (top > at) amy_set(__address(me[0].top), at);
+    // Whoever took the last one left it behind that, and then this task is the only one here.
+    let top = amy_peek(__address(me[0].top));
+    if (top > at) { top = at; amy_set(__address(me[0].top), at); }
     const pool = me[0].pool;
     // One more thread for every task that waits, until all have come.
     if (amy_peek(__address(pool[0].free)) == 0) return false;
