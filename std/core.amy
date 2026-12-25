@@ -531,14 +531,18 @@ struct Entry<K, V> { key: K, value: V }
 /// send keys that all have the same place, and looking for one would take as long as reading them all.
 function findSecrets() {
   unsafe {
+    const secrets = amy_secrets();
+    // Every map asks when it grows, so threads must not wait for each other here. This one is written last.
+    const last = __address(secrets[1]) as Ptr<i64>;
+    if (amy_load(last) != 0) return;
     // Two threads must not find different ones.
     if (__threaded()) holdOutput();
-    const secrets = amy_secrets();
-    if (secrets[0] == 0) {
-      if (getentropy(secrets as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
+    if (amy_load(last) == 0) {
+      let found: u64[2];
+      if (getentropy(__address(found[0]) as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
       // Neither can be 0, and an odd factor keeps every bit.
-      secrets[0] |= 1;
-      secrets[1] |= 1;
+      secrets[0] = found[0] | 1;
+      amy_store(last, (found[1] | 1) as i64);
     }
     if (__threaded()) releaseOutput();
   }
