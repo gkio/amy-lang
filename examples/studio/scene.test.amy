@@ -1,6 +1,7 @@
 import { test } from "test"
 import { abs } from "math"
-import { CURVES, ENTRIES, Spring, along, chase, entry } from "./motion"
+import { CURVES, ENTRIES, along, entry } from "./motion"
+import { Spring, chase } from "ui"
 import { Clip, Kind, Prop, Scene } from "./scene"
 
 function scene(): Scene {

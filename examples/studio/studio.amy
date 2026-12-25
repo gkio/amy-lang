@@ -16,17 +16,17 @@ export function studio<M extends Media>(mut state: Studio, mut media: M) {
   keys(mut state)
   const open = state.open.at
   bar(mut state)
-  row(() => {
+  row("middle") {
     // What is in a panel keeps its width while the panel closes over it.
-    block(() => block(() => { if (open > 0.0) library(mut state, mut media) }, { class: "in", width: LEFT }), { class: "side left", width: LEFT * open })
-    block(() => { stage(mut state, mut media); tools(mut state) }, { class: "stage" })
-    block(() => block(() => { if (open > 0.0) details(mut state) }, { class: "in", width: RIGHT }), { class: "side right", width: RIGHT * open })
-  }, { class: "middle" })
-  if (open > 0.0) row(() => {
-    block(() => heads(mut state), { class: "side left", width: LEFT })
+    block({ class: "side left", width: LEFT * open }) { block({ class: "in", width: LEFT }) { if (open > 0.0) library(mut state, mut media) } }
+    block("stage") { stage(mut state, mut media); tools(mut state) }
+    block({ class: "side right", width: RIGHT * open }) { block({ class: "in", width: RIGHT }) { if (open > 0.0) details(mut state) } }
+  }
+  if (open > 0.0) row({ class: "lower", height: LOWER * open }) {
+    block({ class: "side left", width: LEFT }) { heads(mut state) }
     timeline(mut state, mut media)
-    block(() => mixer(mut state, media), { class: "side right", width: RIGHT })
-  }, { class: "lower", height: LOWER * open })
+    block({ class: "side right", width: RIGHT }) { mixer(mut state, media) }
+  }
 }
 
 /// What works wherever the keyboard is, unless somebody writes.

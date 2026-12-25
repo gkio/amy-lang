@@ -22,8 +22,8 @@ window { display: flex; flex-direction: column; padding: 0; gap: 0; color: var(-
 .tool:hover { background: #ffffff14 }
 .tool:active { background: #ffffff24 }
 .tool:active ~ .icon { transform: scale(.86) }
-.tool.on { background: var(--blue) }
-.tool.soft.on { background: #ffffff24 }
+.tool:checked { background: var(--blue) }
+.tool.soft:checked { background: #ffffff24 }
 .tool.big { width: 34px; height: 34px; min-height: 34px; border-radius: 9px }
 .tool.half { width: 41px; background: var(--field); border-radius: 6px }
 .tool.half:hover { background: #ffffff20 }
@@ -34,12 +34,12 @@ window { display: flex; flex-direction: column; padding: 0; gap: 0; color: var(-
 /* Tabs and choices */
 .tabs { flex: none; position: relative; display: flex; align-items: center; height: 46px; padding: 0 8px; border-bottom: 1px solid var(--line) }
 .tab { padding: 0 9px; min-height: 30px; border: 0; background: transparent; color: var(--quiet); font-size: 13px; font-weight: 500; transition: color .16s var(--ease) }
-.tab:hover, .tab.on { color: var(--ink) }
+.tab:hover, .tab:checked { color: var(--ink) }
 .under { position: absolute; bottom: -1px; height: 2px; border-radius: 2px; background: var(--ink); transition: left .28s var(--ease), width .28s var(--ease) }
 .parts { flex: none; position: relative; display: flex; margin: 12px 16px 0; padding: 2px; border-radius: 8px; background: #ffffff0f }
 .parts .thumb { position: absolute; top: 2px; bottom: 2px; width: calc((100% - 4px) / 3); border-radius: 6px; background: #ffffff20; transition: left .28s var(--ease) }
 .part { position: relative; flex: 1 1 0; min-height: 24px; padding: 0; border: 0; background: transparent; color: var(--quiet); font-size: 12px; font-weight: 500; transition: color .16s var(--ease) }
-.part.on, .part:hover { color: var(--ink) }
+.part:checked, .part:hover { color: var(--ink) }
 
 /* Assets */
 .find { flex: none; position: relative; margin: 14px 16px 0 }
@@ -75,7 +75,7 @@ window { display: flex; flex-direction: column; padding: 0; gap: 0; color: var(-
 .chips { display: flex; gap: 4px }
 .chip { flex: 1 1 auto; min-height: 24px; padding: 0 6px; border: 0; border-radius: 6px; background: var(--field); color: var(--quiet); font-size: 11px; transition: color .16s var(--ease), background-color .16s var(--ease) }
 .chip:hover { color: var(--ink); background: #ffffff20 }
-.chip.on { color: white; background: var(--blue) }
+.chip:checked { color: white; background: var(--blue) }
 
 /* Lower left and right */
 .play { flex: none; height: 37px; display: flex; align-items: center; gap: 1px; padding: 0 14px 0 8px }

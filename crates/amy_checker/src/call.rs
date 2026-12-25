@@ -647,12 +647,20 @@ impl Checker<'_> {
         }
         let takes = |p: &Param| matches!(p.ty, Some(TyExpr { kind: TyKind::Fn(..), .. }));
         match func.params[before..].iter().position(takes) {
-            Some(at) if at < args.len() => {
+            Some(at) => {
                 let block = args.pop().expect("it was the last");
+                let ahead = &func.params[before..before + at];
+                // What was left out before the block has its default.
+                for (i, param) in ahead.iter().enumerate().skip(args.len()) {
+                    let Some(value) = param.default else {
+                        let needed = i + ahead[i..].iter().filter(|p| p.default.is_none()).count();
+                        return err(span, format!("`{}` needs {needed} argument{} before this block", func.name, if needed == 1 { "" } else { "s" }));
+                    };
+                    args.push(Arg::Default(value));
+                }
                 args.insert(at, block);
                 Ok(())
             }
-            Some(at) => err(span, format!("`{}` needs {at} argument{} before this block", func.name, if at == 1 { "" } else { "s" })),
             None => err(span, format!("`{}` takes no function, so no block can follow it", func.name)),
         }
     }

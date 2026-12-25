@@ -1,7 +1,6 @@
 //! The timeline: a ruler, the lanes with their clips, and the playhead. It draws only what can be seen.
-import { Pen, Pointer, canvas, fade } from "ui"
+import { Pen, Pointer, canvas, chase, fade } from "ui"
 import { abs, floor, max, min, pow, round } from "math"
-import { chase } from "./motion"
 import { Clip, Kind, Scene } from "./scene"
 import { Hold, Media, RULER, Seen, Studio, laneHeight, laneTop, timecode } from "./state"
 

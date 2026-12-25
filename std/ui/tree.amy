@@ -98,6 +98,11 @@ export struct Node {
   /// The line of its row.
   line: i64 = 0
   settled: bool = false
+  /// Whether it is directly in a `key`, and whether it was not there before.
+  keyed: bool = false
+  fresh: bool = false
+  /// How much of it can be seen while it comes in.
+  seenShare: f64 = 1.0
   /// Of what is in it, for one that scrolls.
   content: f64 = 0.0
   paragraph: i64 = -1
@@ -205,6 +210,15 @@ export struct Slot {
   editor: i64 = -1
   /// Of a list, the number of the row that has the keyboard, or -1. It is described even if it cannot be seen.
   row: i64 = -1
+  /// When it last had a place, as `Glides` counts, and which that was in what is around it. For `smooth`: when it was last
+  /// asked, the value, and its speed.
+  shown: i64 = -1
+  placeX: f64 = 0.0
+  placeY: f64 = 0.0
+  /// The number of its `Glide`, if it moves.
+  glide: i64 = -1
+  /// How far a control is on its way to be on, or a slider to its value. Below 0 it was not painted yet.
+  on: f64 = -1.0
   /// How it was for the rules of a sheet: whether the pointer is over it, and so on.
   state: i64 = 0
   /// The number of its computed style and the pass of that, and of what moves it, or -1.
@@ -219,6 +233,8 @@ export struct Open {
   /// What identities in here begin with, and those of a `key`, which are the same in all rows of a list.
   seed: i64
   keys: i64
+  /// Whether what comes now is directly in a `key`.
+  keyed: bool = false
   size: f64
   bold: bool
   mono: bool

@@ -288,7 +288,8 @@ print(count)                     // 2
 - It works for a call that is a statement of its own, or one after `try`. The block has to begin in the same line. If there
   is nothing in the parentheses, they can be left out: `row { ... }`.
 - It becomes the first parameter that is a function, wherever that is. So with `function row(body: () => void, gap: i64 = 8)`,
-  `row(4) { ... }` means `row(() => { ... }, 4)`.
+  `row(4) { ... }` means `row(() => { ... }, 4)`. What is left out before it has its default: with
+  `function row(gap: i64 = 8, body: () => void = () => {})`, `row { ... }` means `row(8, () => { ... })`.
 - It is an arrow function: `return` leaves the block, and `break` cannot leave it.
 
 The function that is called is compiled again for every arrow function, so that LLVM can build the one into the
@@ -1770,14 +1771,15 @@ what the body throws. The body is only borrowed until then.
 | | |
 | --- | --- |
 | `window(title, options) { }` | opens it; fails with `ENODEV` without a graphics processor, and with `ENOSYS` on Linux, for now |
-| `block(style) { }`, `row(style) { }` | put things below or beside each other. Both are as wide as there is room, and as high as what is in them; a row goes on below if it is full |
-| `scroll(style) { }` | a block that takes the height that is left, and scrolls |
+| `block(look) { }`, `row(look) { }` | put things below or beside each other. Both are as wide as there is room, and as high as what is in them; a row goes on below if it is full |
+| `scroll(look) { }` | a block that takes the height that is left, and scrolls |
 | `text`, `heading`, `separator`, `space` | show something |
 | `button(label)` | returns `true` once for each press, with the pointer or with Space or Enter |
-| `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, from, to, step)`, `input(mut text, hint, lines)` | change a variable, and return whether they did just now |
-| `key(value) { }` | says to which item of a list something belongs |
+| `checkbox(label, mut on)`, `radio(label, mut value, choice)`, `slider(label, mut value, { from, to, step })`, `input(mut text, hint, { lines })` | change a variable, and return whether they did just now |
+| `key(value) { }` | says to which item of a list something belongs. It comes in softly, and glides when its place changes |
 | `look(theme)`, `themed(theme) { }`, `theme()` | change and read colors and sizes. Without them, a window looks as the system does: light, dark, or with high contrast |
 | `css(sheet)` | rules in CSS for what is in the window, see below |
+| `smooth(goal, pace)` | a number that goes to its goal over several pictures, and turns around without a jump |
 | `animate()`, `closeWindow()`, `graphics()` | runs the body again for the next picture; closes the window; names what draws |
 | `new Screen(width, height)` | shows a body without a window, for tests |
 
@@ -1785,6 +1787,9 @@ what the body throws. The body is only borrowed until then.
 place is used several times. That is how the keyboard, the position of something that scrolls and the cursor of an input
 survive that the body runs again. In a list whose items change places, `key(item.id) { }` makes the identity of the item
 count instead of its number. If what has the keyboard is gone, Tab goes on from there.
+
+**A look** comes after what a control says and changes, and before the `{ }`: a `Style`, or a text, which is its class. So `block("card") { }` is
+`block({ class: "card" }) { }`, and `block("line")` has nothing in it. `chosen` marks the picked one of several buttons.
 
 **Sizes** are in points, which are as large on every screen, and edges are where the points of the screen begin. A `Style`
 changes a block or control: `{ padding: 16, gap: 8, background: 0x202020 }`. Its text fields `color`, `size`, `bold` and `mono` also

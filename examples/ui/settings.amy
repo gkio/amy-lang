@@ -35,7 +35,7 @@ export function settings(mut state: Settings) {
   if (state.look == 2) look(dark())
   heading("Settings")
   group("Profile") {
-    setting("Name", "How others see you") { input(mut state.name, "Your name", 1, { width: 200 }) }
+    setting("Name", "How others see you") { input(mut state.name, "Your name", { width: 200 }) }
   }
   group("Look and sound") {
     setting("Theme", "") {
@@ -45,7 +45,7 @@ export function settings(mut state: Settings) {
         radio("Dark", mut state.look, 2)
       }
     }
-    setting("Volume", `${(state.volume * 100.0 + 0.5) as i64} %`) { slider("Volume", mut state.volume, 0.0, 1.0, 0.01, { width: 200, disabled: !state.sound }) }
+    setting("Volume", `${(state.volume * 100.0 + 0.5) as i64} %`) { slider("Volume", mut state.volume, { step: 0.01, width: 200, disabled: !state.sound }) }
     checkbox("Play sounds", mut state.sound)
     separator()
     group("Updates") {

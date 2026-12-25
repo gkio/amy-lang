@@ -62,3 +62,13 @@ print(refused<Order>(`{"id":1,"x":${"[".repeat(127)}${"]".repeat(127)},"items":[
 //= false
 print(refused<Order>(`{"id":1,"x":${"[".repeat(100000)}`))
 //= true
+
+// The same goes for what nobody asked for.
+read(`{"id":1,"x":"a\\x"}`)
+//= line 1, column 15: expected one of \" \\ \/ \b \f \n \r \t \u, found `\`
+read(`{"id":1,"x":{"\\u12g4":1}}`)
+//= line 1, column 15: expected four hexadecimal digits after \u, found `\`
+read(`{"id":1,"x":["a`)
+//= line 1, column 16: expected `"` at the end of a text, found the end
+read(`{"id":1,"x":{"a"}}`)
+//= line 1, column 17: expected `:`, found `}`

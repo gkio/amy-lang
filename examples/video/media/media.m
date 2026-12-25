@@ -2,8 +2,12 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
 #import <Accelerate/Accelerate.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <CoreImage/CoreImage.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <stdatomic.h>
 #include "media.h"
 
@@ -66,7 +70,7 @@ static NSMutableDictionary *surface_of(int32_t width, int32_t height) {
 
 // ---- files ----
 
-enum { THUMBNAILS = 512, WAVES = 200, LANES = 32 };
+enum { THUMBNAILS = 512, AT_ONCE = 32, WAVES = 200, LANES = 32 };
 
 @interface Thumbnail : NSObject
 @property(nonatomic) CVPixelBufferRef picture;
@@ -77,17 +81,16 @@ enum { THUMBNAILS = 512, WAVES = 200, LANES = 32 };
 @end
 
 struct Media {
-    CFTypeRef asset, video, sound, generator;
+    CFTypeRef asset, video, sound, folder, generator;
     MediaRate timeline;
-    MediaInfo info;
     // What was made, by number of the frame, and what is being made.
     pthread_mutex_t lock;
-    CFTypeRef thumbnails, wanted, queue;
+    CFTypeRef thumbnails, wanted, queue, loading;
     int64_t clock;
     // The loudest sound of each hundredth of a second.
     float *waves;
     int64_t wave_count;
-    bool waves_asked, waves_ready;
+    bool waves_ready;
     atomic_bool closed;
     atomic_int users;
 };
@@ -100,58 +103,10 @@ static void let_go(Media *media) {
     CFRelease(media->thumbnails);
     CFRelease(media->wanted);
     CFRelease(media->queue);
+    CFRelease(media->loading);
     pthread_mutex_destroy(&media->lock);
     free(media->waves);
     free(media);
-}
-
-Media *media_open(const char *path, MediaRate timeline, MediaInfo *info, char *error, int64_t room) {
-    @autoreleasepool {
-        NSURL *url = [NSURL fileURLWithPath:@(path)];
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:@{ AVURLAssetPreferPreciseDurationAndTimingKey : @YES }];
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        [asset loadValuesAsynchronouslyForKeys:@[ @"tracks", @"duration" ] completionHandler:^{ dispatch_semaphore_signal(done); }];
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-        NSError *why = nil;
-        if ([asset statusOfValueForKey:@"tracks" error:&why] != AVKeyValueStatusLoaded) {
-            fail(error, room, @"cannot read the video", why);
-            return NULL;
-        }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
-        AVAssetTrack *sound = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
-#pragma clang diagnostic pop
-        if (!video && !sound) {
-            fail(error, room, @"there is no video and no sound in it", nil);
-            return NULL;
-        }
-        Media *media = calloc(1, sizeof(Media));
-        pthread_mutex_init(&media->lock, NULL);
-        atomic_init(&media->users, 1);
-        media->timeline = timeline;
-        media->asset = CFBridgingRetain(asset);
-        media->video = video ? CFBridgingRetain(video) : NULL;
-        media->sound = sound ? CFBridgingRetain(sound) : NULL;
-        media->thumbnails = CFBridgingRetain([NSMutableDictionary new]);
-        media->wanted = CFBridgingRetain([NSMutableOrderedSet new]);
-        media->queue = CFBridgingRetain(dispatch_queue_create("thumbnails", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_UTILITY, 0)));
-        AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-        generator.appliesPreferredTrackTransform = YES;
-        generator.maximumSize = CGSizeMake(192, 108);
-        // A thumbnail can be a few frames off. That is what makes it quick.
-        generator.requestedTimeToleranceBefore = CMTimeMake(1, 4);
-        generator.requestedTimeToleranceAfter = CMTimeMake(1, 4);
-        media->generator = CFBridgingRetain(generator);
-        CMTime each = video ? video.minFrameDuration : kCMTimeInvalid;
-        media->info = (MediaInfo){
-            .frames = frame_at((video ?: sound).timeRange.duration, timeline),
-            .rate = CMTIME_IS_NUMERIC(each) && each.value > 0 ? (MediaRate){ each.timescale, each.value } : (MediaRate){ 0, 1 },
-            .width = (int32_t)video.naturalSize.width, .height = (int32_t)video.naturalSize.height, .sound = sound != nil,
-        };
-        *info = media->info;
-        return media;
-    }
 }
 
 void media_close(Media *media) {
@@ -176,38 +131,115 @@ static CVPixelBufferRef buffer_of(CGImageRef image) {
     return buffer;
 }
 
-// Makes the thumbnails that were asked for, the newest wish first.
-static void make_thumbnails(Media *media) {
+// ---- what is kept between two starts ----
+
+// ponytail: nothing takes old folders away. A thumbnail has about 5 KB; clean up by age if that ever matters.
+static NSURL *folder_for(const char *path, MediaRate timeline) {
+    struct stat about;
+    if (stat(path, &about) != 0) return nil;
+    // Another file under the same name has a folder of its own.
+    NSData *name = [[NSString stringWithFormat:@"%@|%lld|%ld.%ld|%lld/%lld", @(path), about.st_size, about.st_mtimespec.tv_sec, about.st_mtimespec.tv_nsec,
+                                               timeline.number, timeline.of] dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(name.bytes, (CC_LONG)name.length, hash);
+    NSURL *caches = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
+    NSURL *folder = [caches URLByAppendingPathComponent:[NSString stringWithFormat:@"amy-video/%016llx%016llx", *(uint64_t *)hash, *(uint64_t *)(hash + 8)]];
+    // Without it, everything works, only slower.
+    return [NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil] ? folder : nil;
+}
+
+static NSURL *place_of(Media *media, NSNumber *frame) {
+    return [(__bridge NSURL *)media->folder URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.jpg", frame]];
+}
+
+static CVPixelBufferRef kept(Media *media, NSNumber *frame) {
+    if (!media->folder) return NULL;
+    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)place_of(media, frame), NULL);
+    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+    CVPixelBufferRef picture = image ? buffer_of(image) : NULL;
+    if (image) CGImageRelease(image);
+    if (source) CFRelease(source);
+    return picture;
+}
+
+static void keep(Media *media, NSNumber *frame, CGImageRef image) {
+    if (!media->folder) return;
+    NSMutableData *bytes = [NSMutableData new];
+    CGImageDestinationRef into = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)bytes, (__bridge CFStringRef)UTTypeJPEG.identifier, 1, NULL);
+    if (!into) return;
+    CGImageDestinationAddImage(into, image, (__bridge CFDictionaryRef) @{ (id)kCGImageDestinationLossyCompressionQuality : @0.85 });
+    if (CGImageDestinationFinalize(into)) [bytes writeToURL:place_of(media, frame) atomically:YES];
+    CFRelease(into);
+}
+
+// Takes over the picture, which is NULL if there is none at this moment.
+static void put_thumbnail(Media *media, NSNumber *frame, CVPixelBufferRef picture) {
     NSMutableDictionary<NSNumber *, Thumbnail *> *made = (__bridge id)media->thumbnails;
+    Thumbnail *thumbnail = [Thumbnail new];
+    thumbnail.picture = picture;
+    pthread_mutex_lock(&media->lock);
+    [(__bridge NSMutableOrderedSet *)media->wanted removeObject:frame];
+    thumbnail.used = ++media->clock;
+    made[frame] = thumbnail;
+    if (made.count > THUMBNAILS) {
+        // The quarter that nobody asked for longest goes.
+        NSArray *old = [made keysSortedByValueUsingComparator:^(Thumbnail *a, Thumbnail *b) { return a.used < b.used ? NSOrderedAscending : NSOrderedDescending; }];
+        [made removeObjectsForKeys:[old subarrayWithRange:NSMakeRange(0, THUMBNAILS / 4)]];
+    }
+    pthread_mutex_unlock(&media->lock);
+    tell();
+}
+
+// Shows those of the frames that are kept, and returns the others.
+static NSArray<NSNumber *> *show_kept(Media *media, NSArray<NSNumber *> *frames) {
+    NSMutableArray<NSNumber *> *missing = [frames mutableCopy];
+    dispatch_apply(frames.count, DISPATCH_APPLY_AUTO, ^(size_t i) {
+        CVPixelBufferRef picture = atomic_load(&media->closed) ? NULL : kept(media, frames[i]);
+        if (!picture) return;
+        put_thumbnail(media, frames[i], picture);
+        @synchronized(missing) { [missing removeObject:frames[i]]; }
+    });
+    return missing;
+}
+
+// Makes the thumbnails that were asked for, the newest wishes first. Many at once are several times faster than one after
+// the other: each frame builds on those before it, and so they are decoded only once.
+static void make_thumbnails(Media *media) {
     NSMutableOrderedSet<NSNumber *> *wanted = (__bridge id)media->wanted;
+    AVAssetImageGenerator *generator = (__bridge id)media->generator;
     while (!atomic_load(&media->closed)) {
         @autoreleasepool {
             pthread_mutex_lock(&media->lock);
-            NSNumber *frame = wanted.lastObject;
+            NSUInteger count = MIN(wanted.count, (NSUInteger)AT_ONCE);
+            NSArray<NSNumber *> *newest = [wanted.array subarrayWithRange:NSMakeRange(wanted.count - count, count)];
             pthread_mutex_unlock(&media->lock);
-            if (!frame) break;
-            NSError *why = nil;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            CGImageRef image = [(__bridge AVAssetImageGenerator *)media->generator copyCGImageAtTime:at(frame.longLongValue, media->timeline) actualTime:NULL error:&why];
-#pragma clang diagnostic pop
-            Thumbnail *thumbnail = [Thumbnail new];
-            if (image) {
-                thumbnail.picture = buffer_of(image);
-                CGImageRelease(image);
-            }
-            pthread_mutex_lock(&media->lock);
-            [wanted removeObject:frame];
-            thumbnail.used = ++media->clock;
-            made[frame] = thumbnail;
-            if (made.count > THUMBNAILS) {
-                // The quarter that nobody asked for longest goes.
-                NSArray *old = [made keysSortedByValueUsingComparator:^(Thumbnail *a, Thumbnail *b) { return a.used < b.used ? NSOrderedAscending : NSOrderedDescending; }];
-                [made removeObjectsForKeys:[old subarrayWithRange:NSMakeRange(0, THUMBNAILS / 4)]];
-            }
-            pthread_mutex_unlock(&media->lock);
-            tell();
+            if (count == 0) break;
+            NSMutableArray<NSValue *> *moments = [NSMutableArray new];
+            for (NSNumber *frame in [show_kept(media, newest) sortedArrayUsingSelector:@selector(compare:)])
+                [moments addObject:[NSValue valueWithCMTime:at(frame.longLongValue, media->timeline)]];
+            if (moments.count == 0) continue;
+            dispatch_group_t all = dispatch_group_create();
+            for (NSUInteger i = 0; i < moments.count; i++) dispatch_group_enter(all);
+            [generator generateCGImagesAsynchronouslyForTimes:moments
+                                            completionHandler:^(CMTime asked, CGImageRef image, CMTime actual, AVAssetImageGeneratorResult result, NSError *why) {
+                (void)actual, (void)result, (void)why;
+                NSNumber *frame = @(frame_at(asked, media->timeline));
+                put_thumbnail(media, frame, image ? buffer_of(image) : NULL);
+                if (image) keep(media, frame, image);
+                dispatch_group_leave(all);
+            }];
+            dispatch_group_wait(all, DISPATCH_TIME_FOREVER);
         }
+    }
+}
+
+// Whatever was seen the last time is there before the window asks.
+static void show_all_kept(Media *media) {
+    @autoreleasepool {
+        NSMutableArray<NSNumber *> *frames = [NSMutableArray new];
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:((__bridge NSURL *)media->folder).path error:nil])
+            if ([name hasSuffix:@".jpg"] && frames.count < THUMBNAILS / 4) [frames addObject:@(name.longLongValue)];
+        show_kept(media, frames);
     }
 }
 
@@ -245,39 +277,82 @@ static NSDictionary *plain_sound(void) {
               AVLinearPCMIsFloatKey : @YES, AVLinearPCMIsBigEndianKey : @NO, AVLinearPCMIsNonInterleaved : @NO };
 }
 
+typedef struct { float *all; int64_t count, sample, rate; } Waves;
+
+// The loudest of each hundredth of a second, whatever the channel.
+static void measure(Waves *waves, const float *samples, int64_t left, int64_t channels) {
+    while (left > 0) {
+        int64_t wave = waves->sample * WAVES / waves->rate;
+        if (wave >= waves->count) return;
+        int64_t length = MIN(left, ((wave + 1) * waves->rate + WAVES - 1) / WAVES - waves->sample);
+        float most = 0;
+        vDSP_maxmgv(samples, 1, &most, (vDSP_Length)(length * channels));
+        waves->all[wave] = MAX(waves->all[wave], MIN(most, 1.0f));
+        samples += length * channels;
+        waves->sample += length;
+        left -= length;
+    }
+}
+
+// About eight times faster than an AVAssetReader, but not for every kind of file.
+static bool read_file(Media *media, Waves *waves) {
+    ExtAudioFileRef file = NULL;
+    if (ExtAudioFileOpenURL((__bridge CFURLRef)asset_of(media).URL, &file) != noErr) return false;
+    AudioStreamBasicDescription own = { 0 };
+    UInt32 size = sizeof(own);
+    ExtAudioFileGetProperty(file, kExtAudioFileProperty_FileDataFormat, &size, &own);
+    UInt32 channels = own.mChannelsPerFrame, each = channels * (UInt32)sizeof(float), room = 1 << 16;
+    AudioStreamBasicDescription plain = { own.mSampleRate, kAudioFormatLinearPCM, kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, each, 1, each, channels, 32, 0 };
+    bool good = own.mSampleRate >= WAVES && channels > 0 && ExtAudioFileSetProperty(file, kExtAudioFileProperty_ClientDataFormat, sizeof(plain), &plain) == noErr;
+    float *samples = good ? malloc((size_t)room * each) : NULL;
+    waves->rate = (int64_t)own.mSampleRate;
+    while (good && !atomic_load(&media->closed)) {
+        UInt32 count = room;
+        AudioBufferList into = { 1, { { channels, room * each, samples } } };
+        good = ExtAudioFileRead(file, &count, &into) == noErr;
+        if (count == 0) break;
+        measure(waves, samples, count, channels);
+    }
+    free(samples);
+    ExtAudioFileDispose(file);
+    return good;
+}
+
+static bool read_track(Media *media, Waves *waves) {
+    AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset_of(media) error:nil];
+    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:(__bridge AVAssetTrack *)media->sound outputSettings:plain_sound()];
+    if (!reader || ![reader canAddOutput:output]) return false;
+    waves->rate = 48000;
+    [reader addOutput:output];
+    [reader startReading];
+    CMSampleBufferRef part;
+    while (!atomic_load(&media->closed) && (part = [output copyNextSampleBuffer])) {
+        CMBlockBufferRef block = CMSampleBufferGetDataBuffer(part);
+        size_t length = 0;
+        char *bytes = NULL;
+        if (block && CMBlockBufferGetDataPointer(block, 0, NULL, &length, &bytes) == noErr) measure(waves, (const float *)bytes, (int64_t)(length / sizeof(float)), 1);
+        CFRelease(part);
+    }
+    return reader.status == AVAssetReaderStatusCompleted;
+}
+
 static void read_waves(Media *media) {
     @autoreleasepool {
-        AVAssetReader *reader = [AVAssetReader assetReaderWithAsset:asset_of(media) error:nil];
-        AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:(__bridge AVAssetTrack *)media->sound outputSettings:plain_sound()];
-        const int64_t each = 48000 / WAVES;
-        int64_t count = (int64_t)(CMTimeGetSeconds(asset_of(media).duration) * WAVES) + 1, sample = 0;
-        float *waves = calloc((size_t)count, sizeof(float));
-        if (reader && [reader canAddOutput:output]) {
-            [reader addOutput:output];
-            [reader startReading];
-            CMSampleBufferRef part;
-            while (!atomic_load(&media->closed) && (part = [output copyNextSampleBuffer])) {
-                CMBlockBufferRef block = CMSampleBufferGetDataBuffer(part);
-                size_t length = 0;
-                char *bytes = NULL;
-                if (block && CMBlockBufferGetDataPointer(block, 0, NULL, &length, &bytes) == noErr) {
-                    const float *samples = (const float *)bytes;
-                    int64_t left = (int64_t)(length / sizeof(float));
-                    while (left > 0 && sample / each < count) {
-                        int64_t part_length = MIN(left, each - sample % each);
-                        float most = 0;
-                        vDSP_maxmgv(samples, 1, &most, (vDSP_Length)part_length);
-                        waves[sample / each] = MAX(waves[sample / each], MIN(most, 1.0f));
-                        samples += part_length;
-                        sample += part_length;
-                        left -= part_length;
-                    }
-                }
-                CFRelease(part);
-            }
+        int64_t count = (int64_t)(CMTimeGetSeconds(asset_of(media).duration) * WAVES) + 1;
+        Waves waves = { calloc((size_t)count, sizeof(float)), count, 0, 0 };
+        bool whole = read_file(media, &waves);
+        if (!whole) {
+            waves.sample = 0;
+            memset(waves.all, 0, (size_t)count * sizeof(float));
+            whole = read_track(media, &waves);
+        }
+        if (atomic_load(&media->closed)) { free(waves.all); return; }
+        if (whole && media->folder) {
+            NSURL *place = [(__bridge NSURL *)media->folder URLByAppendingPathComponent:@"waves"];
+            [[NSData dataWithBytes:waves.all length:(NSUInteger)count * sizeof(float)] writeToURL:place atomically:YES];
         }
         pthread_mutex_lock(&media->lock);
-        media->waves = waves;
+        media->waves = waves.all;
         media->wave_count = count;
         media->waves_ready = true;
         pthread_mutex_unlock(&media->lock);
@@ -289,8 +364,7 @@ int32_t media_waveform(Media *media, float *into, int64_t count) {
     memset(into, 0, (size_t)count * sizeof(float));
     if (!media->sound) return 1;
     pthread_mutex_lock(&media->lock);
-    bool ready = media->waves_ready, start = !media->waves_asked;
-    media->waves_asked = true;
+    bool ready = media->waves_ready;
     if (ready) {
         for (int64_t i = 0; i < count; i++) {
             int64_t from = i * media->wave_count / count, to = MAX((i + 1) * media->wave_count / count, from + 1);
@@ -298,11 +372,75 @@ int32_t media_waveform(Media *media, float *into, int64_t count) {
         }
     }
     pthread_mutex_unlock(&media->lock);
-    if (start) {
-        atomic_fetch_add(&media->users, 1);
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ read_waves(media); let_go(media); });
-    }
     return ready;
+}
+
+// ---- opening ----
+
+Media *media_open(const char *path, MediaRate timeline) {
+    @autoreleasepool {
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:@(path)] options:@{ AVURLAssetPreferPreciseDurationAndTimingKey : @YES }];
+        Media *media = calloc(1, sizeof(Media));
+        pthread_mutex_init(&media->lock, NULL);
+        atomic_init(&media->users, 1);
+        media->timeline = timeline;
+        media->asset = CFBridgingRetain(asset);
+        media->folder = CFBridgingRetain(folder_for(path, timeline));
+        media->thumbnails = CFBridgingRetain([NSMutableDictionary new]);
+        media->wanted = CFBridgingRetain([NSMutableOrderedSet new]);
+        media->queue = CFBridgingRetain(dispatch_queue_create("thumbnails", dispatch_queue_attr_make_with_qos_class(NULL, QOS_CLASS_USER_INITIATED, 0)));
+        dispatch_group_t loading = dispatch_group_create();
+        media->loading = CFBridgingRetain(loading);
+        dispatch_group_enter(loading);
+        [asset loadValuesAsynchronouslyForKeys:@[ @"tracks", @"duration" ] completionHandler:^{ dispatch_group_leave(loading); }];
+        if (media->folder) {
+            NSData *waves = [NSData dataWithContentsOfURL:[(__bridge NSURL *)media->folder URLByAppendingPathComponent:@"waves"]];
+            if (waves.length >= sizeof(float)) {
+                media->wave_count = (int64_t)(waves.length / sizeof(float));
+                media->waves = malloc(waves.length);
+                memcpy(media->waves, waves.bytes, waves.length);
+                media->waves_ready = true;
+            }
+            atomic_fetch_add(&media->users, 1);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ show_all_kept(media); let_go(media); });
+        }
+        return media;
+    }
+}
+
+int32_t media_about(Media *media, MediaInfo *info, char *error, int64_t room) {
+    @autoreleasepool {
+        dispatch_group_wait((__bridge dispatch_group_t)media->loading, DISPATCH_TIME_FOREVER);
+        AVURLAsset *asset = asset_of(media);
+        NSError *why = nil;
+        if ([asset statusOfValueForKey:@"tracks" error:&why] != AVKeyValueStatusLoaded) return fail(error, room, @"cannot read the video", why);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        AVAssetTrack *video = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+        AVAssetTrack *sound = [asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+#pragma clang diagnostic pop
+        if (!video && !sound) return fail(error, room, @"there is no video and no sound in it", nil);
+        media->video = video ? CFBridgingRetain(video) : NULL;
+        media->sound = sound ? CFBridgingRetain(sound) : NULL;
+        AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+        generator.appliesPreferredTrackTransform = YES;
+        generator.maximumSize = CGSizeMake(192, 108);
+        // A thumbnail can be a few frames off. That is what makes it quick.
+        generator.requestedTimeToleranceBefore = CMTimeMake(1, 4);
+        generator.requestedTimeToleranceAfter = CMTimeMake(1, 4);
+        media->generator = CFBridgingRetain(generator);
+        CMTime each = video ? video.minFrameDuration : kCMTimeInvalid;
+        *info = (MediaInfo){
+            .frames = frame_at((video ?: sound).timeRange.duration, media->timeline),
+            .rate = CMTIME_IS_NUMERIC(each) && each.value > 0 ? (MediaRate){ each.timescale, each.value } : (MediaRate){ 0, 1 },
+            .width = (int32_t)video.naturalSize.width, .height = (int32_t)video.naturalSize.height, .sound = sound != nil,
+        };
+        if (sound && !media->waves_ready) {
+            atomic_fetch_add(&media->users, 1);
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ read_waves(media); let_go(media); });
+        }
+        return 0;
+    }
 }
 
 // ---- one video out of many pieces ----

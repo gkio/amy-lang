@@ -1,33 +1,6 @@
 //! What moves: springs for the window, curves between keyframes, and animations for clips. Knows neither windows nor files.
 import { E, PI, abs, cos, exp, max, min, pow, sin } from "math"
 
-// ---- springs ----
-
-/// Something on its way to somewhere. It keeps its speed if it is sent to another place meanwhile, so nothing ever jumps.
-export struct Spring { at: f64 = 0.0, speed: f64 = 0.0 }
-
-/// Goes on for so many seconds, and returns whether it still moves. `pace` is how quick it is: 20 takes about a third of a
-/// second. With a `calm` below 1 it goes too far at first, and comes back. It is exact, so it looks the same at 60 and at
-/// 120 pictures a second.
-export function chase(mut spring: Spring, goal: f64, seconds: f64, pace: f64 = 20.0, calm: f64 = 1.0, near: f64 = 0.01): bool {
-  const away = spring.at - goal
-  if (abs(away) < near && abs(spring.speed) < near * 10.0) { spring.at = goal; spring.speed = 0.0; return false }
-  if (calm >= 1.0) {
-    const less = exp(-pace * seconds)
-    const push = (spring.speed + pace * away) * seconds
-    spring.at = goal + (away + push) * less
-    spring.speed = (spring.speed - pace * push) * less
-    return true
-  }
-  const turns = pace * pow(1.0 - calm * calm, 0.5)
-  const less = exp(-calm * pace * seconds)
-  const side = (spring.speed + calm * pace * away) / turns
-  const [sine, cosine] = [sin(turns * seconds), cos(turns * seconds)]
-  spring.at = goal + less * (away * cosine + side * sine)
-  spring.speed = less * (side * turns * cosine - away * turns * sine) - calm * pace * less * (away * cosine + side * sine)
-  return true
-}
-
 // ---- curves ----
 
 /// How something goes from one keyframe to the next, as `cubic-bezier()` of CSS.

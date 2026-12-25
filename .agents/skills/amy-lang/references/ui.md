@@ -19,27 +19,46 @@ outside of it, change them where a control returns `true`, and never store contr
 
 ## What there is
 
-`style` is the last parameter of each, and can be left out. Values that a control changes are passed with `mut`.
+**What it says and what it changes come first, everything else goes by name into a look, and what is inside follows in `{ }`.** Look and
+`{ }` can be left out. A look is a `Style`, or a text, which is its class: `text("Saved", "quiet")`. There is only this way to write it:
+
+```ts
+import { block, button, css, input, row, slider, text, window } from "ui"
+
+struct State { name: string = "", tab: i64 = 0, volume: f64 = 0.5 }
+const state: State = {}
+const TABS = ["Sound", "Name"]
+try window("Settings") {
+  css(".tab:checked { color: var(--accent) } .line { height: 1px; background: var(--border) }")
+  row("tabs") {
+    for (let i = 0; i < TABS.length; i++) if (button(TABS[i], { class: "tab", chosen: i == state.tab })) state.tab = i
+  }
+  block("line")
+  if (state.tab == 0) slider("Volume", mut state.volume, { step: 0.05, width: 200 })
+  else input(mut state.name, "Your name", { width: 200 })
+}
+```
 
 | | |
 | --- | --- |
 | `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true }`; 0 is as high as its content. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
+| `smooth(goal, pace = 20.0): f64` | a number on its way to `goal`, see [below](#what-moves) |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
 | `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
-| `block(style) { }`, `row(style) { }` | things below each other, or beside each other; a row that is full goes on below |
-| `scroll(style) { }` | a block that takes the height that is left and scrolls. The window itself does so as well |
-| `key(value) { }` | what is in it belongs to `value`: use it for each item of a list that can change |
+| `block(look) { }`, `row(look) { }` | things below each other, or beside each other; a row that is full goes on below |
+| `scroll(look) { }` | a block that takes the height that is left and scrolls. The window itself does so as well |
+| `key(value) { }` | what is in it belongs to `value`: use it for each item of a list that can change. It then also glides to its new place |
 | `text(content)`, `heading(content)`, `separator()`, `space()` | `space` takes the room that is left |
-| `button(label): bool` | `true` once for each press |
+| `button(label): bool` | `true` once for each press. With `chosen: true` in its look, it is the picked one of several |
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
-| `slider(label, mut value, from = 0.0, to = 1.0, step = 0.0)` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
-| `input(mut text, hint = "", lines = 1): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
+| `slider(label, mut value, { from: 0, to: 1, step: 0 })` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
+| `input(mut text, hint = "", { lines: 1 }): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
 | `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
-| `canvas(pen => { }, style, label)` | a place to draw on, see [below](#drawing) |
+| `canvas(pen => { }, look, label)` | a place to draw on, see [below](#drawing) |
 | `shortcut("main+shift+z"): bool` | `true` once if no control had a use for the key. `main` is the command key of macOS; `space`, `left`, `delete`, `home` ... |
 | `look(theme)`, `themed(theme) { }`, `theme()` | the look of the whole window or of a part, and the one that is valid here |
 | `light()`, `dark()`, `highContrast(isDark)` | each returns a `Theme`: change its fields. Without `look`, a window looks as the system does |
@@ -58,7 +77,7 @@ function card(title: string, body: () => void) {
 
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
 `Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
-`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `pointer`. The ones about text also hold
+`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`. The ones about text also hold
 for everything inside. Sizes are in points, which are as large on every screen.
 
 ```ts
@@ -92,9 +111,9 @@ try window("Cards") {
     .card > button { margin-left: auto }
     @media (max-width: 400px) { .card { padding: 8px } }
   `)
-  block(() => {
-    for (let i = 0; i < 6; i++) block(() => { text(`Card ${i}`); button("Open") }, { class: "card" })
-  }, { class: "cards" })
+  block("cards") {
+    for (let i = 0; i < 6; i++) block("card") { text(`Card ${i}`); button("Open") }
+  }
 }
 ```
 
@@ -173,6 +192,31 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
 
 `disabled` in a style takes all of it away.
+
+## What moves
+
+Most of it moves by itself, a little and quickly. Do not build this again:
+
+- What is in a `key` comes in softly, and glides to its new place when others come, go or are sorted. The pointer and `print(screen)`
+  know at once where it ends up. What is there when the window opens does not come in, and neither do rows that are scrolled to.
+- Buttons give way, ticks are drawn, dots grow, the knob of a slider glides after a key, and the ring of the keyboard closes in.
+
+For everything else there is one function. It keeps the number between two pictures, runs the body again until it is there, and turns
+around without a jump:
+
+```ts
+import { block, checkbox, smooth, text, window } from "ui"
+
+let open = false
+try window("Panel") {
+  checkbox("More", mut open)
+  block({ height: smooth(open ? 80 : 0), css: "overflow: hidden" }) { text("It opens, and turns around in the middle if asked to.") }
+}
+```
+
+With a sheet, `transition` and `@keyframes` work as in a browser; an item with one of its own only glides. `Spring` and
+`chase(mut spring, goal, seconds, pace, calm)` are for drawing on a canvas, with `animate()`; a `calm` below 1 goes too far at first.
+**Nothing moves if the system is set to reduced motion, or with `fades: 0` in the theme.** A `Screen` stands still until `wait(seconds)`.
 
 ## What often goes wrong
 

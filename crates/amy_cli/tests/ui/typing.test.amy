@@ -7,7 +7,7 @@ struct Note { words: string, changes: i64 = 0, sent: i64 = 0, up: i64 = 0 }
 /// Six letters fit into a line, so "one two three" has three.
 function area(mut screen: Screen, note: Note, height: f64 = 0.0) {
   screen.show(() => {
-    if (input(mut note.words, "Note", 3, { width: 58.0, height: height > 0.0 ? height : null })) note.changes += 1
+    if (input(mut note.words, "Note", { lines: 3, width: 58.0, height: height > 0.0 ? height : null })) note.changes += 1
     if (shortcut("main+enter")) note.sent += 1
   })
 }
@@ -49,14 +49,14 @@ test("up, down and the ends of a line go by the lines that can be seen", t => {
 /// What the clipboard has after the keys for it.
 function copied(mut screen: Screen, note: Note): string {
   screen.type(Key.Other, false, true, false, "c")
-  screen.show(() => { if (input(mut note.words, "Note", 3)) note.changes += 1 })
+  screen.show(() => { if (input(mut note.words, "Note", { lines: 3 })) note.changes += 1 })
   return screen.copied()
 }
 
 test("a click, two and three choose a letter, a word and a line, and pulling goes on so", t => {
   let screen = new Screen(400, 300)
   let note: Note = { words: "one two\nthree four" }
-  screen.show(() => input(mut note.words, "Note", 3))
+  screen.show(() => input(mut note.words, "Note", { lines: 3 }))
   const at = screen.place("Note")
   screen.moveTo(at.x + 8.0 + 30.0, at.y + 16.0)   // in "two"
   screen.press()

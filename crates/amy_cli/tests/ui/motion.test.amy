@@ -1,0 +1,67 @@
+//! What moves by itself, and what an app can let move. The pointer and the layout always know where things end up.
+import { test } from "test"
+import { Photo, Screen, block, key, light, list, look, scroll, smooth } from "ui"
+
+/// Where the first point of a color is from above, along a line down the window.
+function topOf(photo: Photo, color: i64): i64 {
+  for (let y = 0; y < photo.height; y++) {
+    const at = (y * photo.width + 50) * 4
+    if ((photo.points[at + 2] as i64 << 16 | photo.points[at + 1] as i64 << 8 | photo.points[at] as i64) == color) return y
+  }
+  return -1
+}
+
+function rows(mut screen: Screen, colors: i64[]) {
+  screen.show(() => {
+    look(light())
+    for (const color of colors) key(color) { block({ background: color, height: 20 }) {} }
+  })
+}
+
+test("a key glides to its new place, and a new one comes in softly", t => {
+  const [red, green, blue] = [0xff0000, 0x00ff00, 0x0000ff]
+  let screen = new Screen(100, 200)
+  try {
+    screen.wait(0.0)
+    rows(mut screen, [red, blue])
+    // All of it is there at once when the window opens.
+    t.is(topOf(try screen.photo(), red), 16)
+    t.is(topOf(try screen.photo(), blue), 44)
+    screen.wait(0.02)
+    rows(mut screen, [green, red, blue])
+    const first = try screen.photo()
+    t.ok(topOf(first, red) > 16 && topOf(first, red) < 44 && topOf(first, blue) == topOf(first, red) + 28)
+    t.is(topOf(first, green), -1)
+    // A click already finds it at the end of its way.
+    t.ok(`${screen}`.includes("16 44 68x20"))
+    for (let i = 0; i < 60; i++) try screen.photo()
+    const last = try screen.photo()
+    t.is([topOf(last, green), topOf(last, red), topOf(last, blue)], [16, 44, 72])
+    // Another size of the window is no reason to move.
+    screen.resize(100, 300)
+    rows(mut screen, [green, red, blue])
+    t.is(topOf(try screen.photo(), blue), 72)
+  } catch (error) { t.ok(error.code == "ENODEV" || error.code == "ENOSYS") }
+})
+
+test("a smooth number goes to its goal without a jump, or at once if nothing should move", t => {
+  let width = 0.0
+  const open = (mut screen: Screen, mut width: f64, goal: f64) => screen.show(() => { width = smooth(goal) })
+  let screen = new Screen(100, 100)
+  open(mut screen, mut width, 10.0)
+  open(mut screen, mut width, 50.0)
+  t.is(width, 50.0)
+  screen.wait(0.01)
+  open(mut screen, mut width, 0.0)
+  let [before, falls] = [50.0, true]
+  for (let i = 0; i < 100; i++) {
+    screen.wait(0.01)
+    // Turned around on the way, it goes on for a moment, and then comes back.
+    open(mut screen, mut width, i < 5 ? 0.0 : 80.0)
+    if (i < 5) falls = falls && width < before
+    if (width - before > 12.0 || before - width > 12.0) falls = false
+    before = width
+  }
+  t.ok(falls)
+  t.is(width, 80.0)
+})

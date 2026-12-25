@@ -120,7 +120,7 @@ test("values change in place", t => {
     if (checkbox("Sound", mut on)) changes++
     if (radio("Small", mut size, 1)) changes++
     if (radio("Large", mut size, 2)) changes++
-    if (slider("Volume", mut volume, 0.0, 10.0)) changes++
+    if (slider("Volume", mut volume, { to: 10.0 })) changes++
   }
   screen.show(() => body())
   screen.click("Sound")
@@ -240,14 +240,14 @@ test("letters change an input, and only Enter sends it", t => {
 struct Mix { volume: f64 = 50.0, bass: f64 = 0.0, wide: f64 = 100.0, screen: Screen
   mut show() {
     this.screen.show(() => {
-      row(() => {
-        block(() => {
-          slider("Volume", mut this.volume, 0.0, 100.0, 5.0, { width: 216 })
+      row({ wrap: false }) {
+        block({ width: this.wide + 200.0 }) {
+          slider("Volume", mut this.volume, { to: 100.0, step: 5.0, width: 216 })
           canvas((pen) => pen.slider("Bass", mut this.bass, -10.0, 10.0, 0.1, 0.0, 0.0, 20.0, 200.0), { height: 200 })
-        }, { width: this.wide + 200.0 })
+        }
         splitter("Width", mut this.wide, 50.0, 500.0)
-        block(() => {}, { grow: 1 })
-      }, { wrap: false })
+        block({ grow: 1 })
+      }
     })
   }
   mut press(key: Key, shift: bool = false) { this.screen.type(key, shift); this.show() }
@@ -313,7 +313,7 @@ struct Trip { name: string = "", seat: i64 = 2, meal: bool = false, sent: i64 = 
       input(mut this.name, "Name")
       for (let i = 1; i <= 3; i++) radio(`Seat ${i}`, mut this.seat, i)
       checkbox("Meal", mut this.meal)
-      block(() => list(100, 20.0, (i) => { if (option(`City ${i}`, this.city == i, () => text(`City ${i}`))) this.city = i }), { height: 100 })
+      block({ height: 100 }) { list(100, 20.0, (i) => { if (option(`City ${i}`, this.city == i, () => text(`City ${i}`))) this.city = i }) }
       button("Book")
       if (shortcut("enter")) this.sent += 1
     })
