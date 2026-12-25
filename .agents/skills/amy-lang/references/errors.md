@@ -41,7 +41,7 @@ first message, run again. `...` stands for a name or a type here.
 | `expected i32, found i64; convert it with as` | `x as i32` keeps the low bits |
 | `expected bool, found ...` | compare: `n != 0`, `text != ""`, `x != null` |
 | `cannot tell which struct this is` | `const p: P = { ... }` or `{ ... } as P` |
-| `cannot infer T`, `x needs a type` | `const xs: i64[] = []`, `let x: string \| null = null` |
+| `cannot infer T`, `x needs a type` | nothing says what is in it: `const xs: i64[] = []` or a first `xs.push(1)`, `let x: string \| null = null` |
 | `P has no method format` | `print` of a struct or a function: add `format(mut out: string)`, or print `inspect(p)` from `"log"` |
 | `this operator does not apply to ...` | no `<` for `bool`, arrays and structs; no `==` for functions and types of the library such as `Map`: compare parts |
 | `nothing in ... has exactly these fields` | the object fits no member of the `type`: check the names, or add `as Member` |

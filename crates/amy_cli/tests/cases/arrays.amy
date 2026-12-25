@@ -56,3 +56,9 @@ function firstLong(words: string[]): i64 {
 }
 print(firstLong(["abc"]));
 //= 7
+
+// An empty array needs no type if the first `push` says what is in it.
+const saidLater = []
+saidLater.push(1)
+print(saidLater)
+//= [1]
