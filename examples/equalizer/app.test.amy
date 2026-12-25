@@ -1,0 +1,127 @@
+//! The window without a window, and with made-up programs: no test takes the sound of this Mac.
+import { test } from "test"
+import { Key, Screen } from "ui"
+import { App } from "./app"
+import { demoReport } from "./demo"
+import { freeEngine, newEngine } from "./engine"
+import { placeOf } from "./filters"
+import { Status } from "./keeper"
+import { Mode } from "./presets"
+import { Settings } from "./state"
+
+function expert(): Settings { let settings = new Settings(); settings.mode = Mode.Expert; return settings }
+function show(mut screen: Screen, mut app: App) { screen.show(() => app.show(0.016)) }
+
+test("bands are made, moved and removed in the curve", t => {
+  const engine = newEngine(48000)
+  let app = new App(expert(), engine, demoReport())
+  app.settings.setups[2].bands.clear()
+  let screen = new Screen(480, 1000)
+  show(mut screen, mut app)
+  const curve = screen.place("Curve")
+  // 36 points on the left are for the numbers, and 34 on the right.
+  const across = (frequency: f64) => curve.x + 36.0 + (curve.width - 70.0) * placeOf(frequency)
+  const down = (gain: f64) => curve.y + 10.0 + (20.0 - gain) / 40.0 * 156.0
+  screen.moveTo(across(1000), down(5))
+  screen.press(2)
+  screen.release()
+  show(mut screen, mut app)
+  t.is(app.settings.setup().bands.map(band => [band.frequency, band.gain]), [[1000.0, 5.0]])
+  screen.press()
+  show(mut screen, mut app)
+  screen.moveTo(across(4000), down(-10))
+  screen.release()
+  show(mut screen, mut app)
+  const band = app.settings.setup().bands[0]
+  t.ok(band.frequency > 3950.0 && band.frequency < 4050.0 && band.gain > -10.1 && band.gain < -9.9)
+  // The wheel over it makes it narrower.
+  screen.turnWheel(-20)
+  show(mut screen, mut app)
+  t.ok(app.settings.setup().bands[0].q > 1.2)
+  screen.click("+  Add band")
+  show(mut screen, mut app)
+  t.is(app.settings.setup().bands.length, 2)
+  screen.type(Key.Backspace)
+  show(mut screen, mut app)
+  t.is(app.settings.setup().bands.length, 1)
+  screen.click("Remove band 1")
+  show(mut screen, mut app)
+  t.is(app.settings.setup().bands.length, 0)
+  freeEngine(engine)
+})
+
+test("presets, shapes and numbers are chosen in menus, and each way to work keeps its own", t => {
+  const engine = newEngine(48000)
+  let app = new App(expert(), engine, demoReport())
+  let screen = new Screen(480, 1000)
+  show(mut screen, mut app)
+  const press = (mut screen: Screen, mut app: App, label: string) => { screen.click(label); show(mut screen, mut app) }
+  press(mut screen, mut app, "Preset:  Flat")
+  press(mut screen, mut app, "Smile")
+  t.is([app.settings.setup().bands.length as f64, app.settings.setup().global], [3.0, -6.0])
+  press(mut screen, mut app, "Shape of band 2")
+  press(mut screen, mut app, "Notch")
+  t.is(app.settings.setup().bands[1].shape as i64, 6)
+  t.ok(screen.has("Preset:  Smile (changed)"))
+  press(mut screen, mut app, "Edit band 1")
+  screen.type(Key.Other, false, true, false, "a")
+  screen.write("85.5")
+  show(mut screen, mut app)
+  t.is(app.settings.setup().bands[0].frequency, 85.5)
+  screen.type(Key.Enter)
+  show(mut screen, mut app)
+  press(mut screen, mut app, "Keep as a preset")
+  screen.write("Mine")
+  screen.type(Key.Enter)
+  show(mut screen, mut app)
+  t.ok(screen.has("Preset:  Mine"))
+  press(mut screen, mut app, "Advanced")
+  t.ok(app.settings.mode == Mode.Advanced && screen.has("Preset:  Flat"))
+  screen.moveTo(screen.place("Gain 64Hz").x + 10.0, screen.place("Gain 64Hz").y + 10.0)
+  screen.press()
+  show(mut screen, mut app)
+  screen.moveTo(screen.place("Gain 64Hz").x + 10.0, -500)
+  screen.release()
+  show(mut screen, mut app)
+  t.is(app.settings.setup().bands[1].gain, 20.0)
+  // A press beside a menu only closes it.
+  press(mut screen, mut app, "Preset:  Flat (changed)")
+  screen.moveTo(240, 5)
+  screen.press()
+  screen.release()
+  show(mut screen, mut app)
+  t.ok(!screen.has("Rock"))
+  press(mut screen, mut app, "Expert")
+  t.ok(screen.has("Preset:  Mine"))
+  freeEngine(engine)
+})
+
+test("nothing is taken before somebody switches it on, and only a moved fader gets a tap of its own", t => {
+  const engine = newEngine(48000)
+  let app = new App(expert(), engine, demoReport())
+  let screen = new Screen(480, 1000)
+  show(mut screen, mut app)
+  t.ok(!app.on && !app.asks && app.wish().slots.length == 1)
+  screen.click("Safari")
+  screen.type(Key.Down)
+  show(mut screen, mut app)
+  t.ok(app.asks && !app.on)
+  t.is(app.wish().slots, ["", "demo.Safari"])
+  t.is(app.settings.fader("demo.Safari"), 0.98)
+  screen.click("Equalize the sound of this Mac")
+  show(mut screen, mut app)
+  t.ok(app.on)
+  // Whatever goes wrong switches it off and says why.
+  let failed = demoReport()
+  failed.status = Status.Failed
+  failed.message = "no permission"
+  app.learn(failed)
+  show(mut screen, mut app)
+  t.ok(!app.on && screen.has("no permission"))
+  screen.click("AirPods Max")
+  show(mut screen, mut app)
+  screen.click("MacBook Pro Speakers")
+  show(mut screen, mut app)
+  t.is(app.wish().output, "demo.speakers")
+  freeEngine(engine)
+})

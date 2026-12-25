@@ -65,7 +65,10 @@ export function presets(mode: Mode): Preset[] {
       add("Small speakers", octaves([-8, 4, 5, 4, 2, 0, -1, -2, 0, 2]))
     }
     case Mode.Expert: {
-      add("Flat", [])
+      // At 0 dB they do nothing and cost nothing, but there is something to pull.
+      const flat: Band[] = [{ shape: Shape.LowShelf, frequency: 60, q: 0.7 }, { frequency: 180 }, { frequency: 600 }, { frequency: 2000 }, { frequency: 5500 }, { shape: Shape.HighShelf, frequency: 12000, q: 0.7 }]
+      for (let i = 0; i < flat.length; i++) flat[i].color = [COLORS[0], COLORS[1], COLORS[2], COLORS[3], COLORS[5], COLORS[8]][i]
+      add("Flat", flat)
       add("Warm", [{ shape: Shape.LowShelf, frequency: 120, gain: 3.5, q: 0.7, color: COLORS[0] }, { shape: Shape.HighShelf, frequency: 7000, gain: -3, q: 0.7, color: COLORS[6] }])
       add("Speech", [{ shape: Shape.HighPass, frequency: 90, q: 0.7, color: COLORS[0] }, { frequency: 300, gain: -3, q: 1.2, color: COLORS[2] }, { frequency: 3000, gain: 4, q: 1, color: COLORS[5] }])
       add("Smile", [{ frequency: 60, gain: 6, q: 0.8, color: COLORS[0] }, { frequency: 700, gain: -3, q: 0.6, color: COLORS[3] }, { shape: Shape.HighShelf, frequency: 8000, gain: 4, q: 0.7, color: COLORS[6] }])

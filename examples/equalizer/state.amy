@@ -22,7 +22,7 @@ export struct Settings {
   mixing: bool = true
   faders: Fader[]
   equalizing: bool = true
-  mode: Mode = Mode.Expert
+  mode: Mode = Mode.Advanced
   /// One for each mode.
   setups: Setup[]
   /// Those that somebody made.
@@ -171,7 +171,7 @@ export function read(text: string): Settings throws {
   settings.equalizing = saved.equalizing ?? true
   settings.showMixer = saved.showMixer ?? true
   settings.showEqualizer = saved.showEqualizer ?? true
-  settings.mode = MODES[max(0.0, min((saved.mode ?? 2) as f64, 2.0)) as i64]
+  settings.mode = MODES[max(0.0, min((saved.mode ?? 1) as f64, 2.0)) as i64]
   const [faders, setups, own] = [saved.faders, saved.setups, saved.own]
   settings.output = saved.output ?? ""
   if (faders != null) settings.faders = copyOfAll(faders)

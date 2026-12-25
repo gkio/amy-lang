@@ -6,6 +6,8 @@ import { frequencyAt } from "./filters"
 
 /// 85 ms at 48,000 frames a second, which tells 12 Hz apart.
 const SIZE = 4096
+/// After so many new frames it looks again.
+const NEW = 1024
 export const SILENT = -120.0
 
 export struct Spectrum {
@@ -13,6 +15,11 @@ export struct Spectrum {
   before: f64[]
   after: f64[]
   _seen: i64 = 0
+  /// For how many seconds nothing new came.
+  _still: f64 = 0.0
+  _goalBefore: f64[]
+  _goalAfter: f64[]
+  _order: i64[]
   _real: f64[]
   _imaginary: f64[]
   _window: f64[]
@@ -21,9 +28,9 @@ export struct Spectrum {
 
   static new(points: i64): Spectrum {
     const zeros = (count: i64, value: f64) => { const all: f64[] = Array.withRoom(count); for (let i = 0; i < count; i++) all.push(value); return all }
-    let made: Spectrum = { before: zeros(points, SILENT), after: zeros(points, SILENT), _real: zeros(SIZE, 0), _imaginary: zeros(SIZE, 0), _window: [], _cosine: [], _sine: [] }
+    let made: Spectrum = { before: zeros(points, SILENT), after: zeros(points, SILENT), _goalBefore: zeros(points, SILENT), _goalAfter: zeros(points, SILENT), _order: [], _real: zeros(SIZE, 0), _imaginary: zeros(SIZE, 0), _window: [], _cosine: [], _sine: [] }
     // Hann. Its mean is a half, so a tone keeps its size with twice of it.
-    for (let i = 0; i < SIZE; i++) made._window.push(1.0 - cos(2.0 * PI * i as f64 / SIZE as f64))
+    for (let i = 0; i < SIZE; i++) { made._window.push(1.0 - cos(2.0 * PI * i as f64 / SIZE as f64)); made._order.push(turned(i)) }
     for (let i = 0; i < SIZE / 2; i++) { made._cosine.push(cos(2.0 * PI * i as f64 / SIZE as f64)); made._sine.push(0.0 - sin(2.0 * PI * i as f64 / SIZE as f64)) }
     return made
   }
@@ -31,33 +38,41 @@ export struct Spectrum {
   /// Looks at the last sound, and returns whether anything can still be seen. It rises at once and falls slowly, `seconds` after the last look.
   mut look(engine: Ptr<Engine>, seconds: f64): bool {
     const until = written(engine)
-    // Between two pictures there may be no new sound, and nothing is there before the first.
     if (until < SIZE) return false
-    const fresh = until != this._seen
-    this._seen = until
-    if (fresh) unsafe {
-      // Both sounds at once: one is the real part, and the other the imaginary one.
-      const [before, after] = [engine[0].before, engine[0].after]
-      for (let i = 0; i < SIZE; i++) {
-        const [at, to] = [(until - SIZE + i) % RING, turned(i)]
-        this._real[to] = before[at] as f64 * this._window[i]
-        this._imaginary[to] = after[at] as f64 * this._window[i]
-      }
-      this._turn()
-    }
-    const count = this.before.length
-    const fall = 1.0 - pow2(seconds * 6.0)
+    // Every 21 ms is often enough: what was looked at 85 ms long hardly changes sooner, and in between it only moves on.
+    if (until - this._seen >= NEW) { this._seen = until; this._measure(engine); this._still = 0 }
+    else this._still += seconds
+    const fall = 1.0 - 1.0 / (1.0 + seconds * 6.0 + seconds * seconds * 18.0)
+    // If nothing new comes for a while, there is no sound any more.
+    const over = this._still > 0.1
     let seen = false
-    let from = this._bin(0, engine)
-    for (let i = 0; i < count; i++) {
-      const to = this._bin(i + 1, engine)
-      const [one, two] = fresh ? this._loudest(from, to) : [0.0, 0.0]
-      from = to
-      this.before[i] = next(this.before[i], one, fall)
-      this.after[i] = next(this.after[i], two, fall)
+    for (let i = 0; i < this.before.length; i++) {
+      this.before[i] = next(this.before[i], over ? SILENT : this._goalBefore[i], fall)
+      this.after[i] = next(this.after[i], over ? SILENT : this._goalAfter[i], fall)
       if (this.before[i] > SILENT + 20.0) seen = true
     }
     return seen
+  }
+
+  mut _measure(engine: Ptr<Engine>) {
+    unsafe {
+      // Both sounds at once: one is the real part, and the other the imaginary one.
+      const [before, after, until] = [engine[0].before, engine[0].after, this._seen]
+      for (let i = 0; i < SIZE; i++) {
+        const [at, to] = [(until - SIZE + i) % RING, this._order[i]]
+        this._real[to] = before[at] as f64 * this._window[i]
+        this._imaginary[to] = after[at] as f64 * this._window[i]
+      }
+    }
+    turn(mut this._real, mut this._imaginary, this._cosine, this._sine)
+    let from = this._bin(0, engine)
+    for (let i = 0; i < this.before.length; i++) {
+      const to = this._bin(i + 1, engine)
+      const [one, two] = this._loudest(from, to)
+      from = to
+      this._goalBefore[i] = level(one)
+      this._goalAfter[i] = level(two)
+    }
   }
 
   /// Which bin a point begins at.
@@ -84,20 +99,21 @@ export struct Spectrum {
     const scale = 1.0 / (SIZE as f64 * SIZE as f64)
     return [((a + c) * (a + c) + (b - d) * (b - d)) * scale, ((b + d) * (b + d) + (c - a) * (c - a)) * scale]
   }
+}
 
-  /// The Fourier transform of Cooley and Tukey, in place. The items are already in the order that it needs.
-  mut _turn() {
-    for (let half = 1; half < SIZE; half *= 2) {
-      const step = SIZE / 2 / half
-      for (let from = 0; from < SIZE; from += half * 2) {
-        for (let i = 0; i < half; i++) {
-          const [c, s, a, b] = [this._cosine[i * step], this._sine[i * step], from + i, from + i + half]
-          const [real, imaginary] = [this._real[b] * c - this._imaginary[b] * s, this._real[b] * s + this._imaginary[b] * c]
-          this._real[b] = this._real[a] - real
-          this._imaginary[b] = this._imaginary[a] - imaginary
-          this._real[a] += real
-          this._imaginary[a] += imaginary
-        }
+/// The Fourier transform of Cooley and Tukey, in place. The items are already in the order that it needs.
+function turn(mut real: f64[], mut imaginary: f64[], cosine: f64[], sine: f64[]) {
+  for (let half = 1; half < SIZE; half *= 2) {
+    const step = SIZE / 2 / half
+    for (let from = 0; from < SIZE; from += half * 2) {
+      for (let i = 0; i < half; i++) {
+        const [c, s, a, b] = [cosine[i * step], sine[i * step], from + i, from + i + half]
+        const [x, y] = [real[b] * c - imaginary[b] * s, real[b] * s + imaginary[b] * c]
+        const [p, q] = [real[a], imaginary[a]]
+        real[b] = p - x
+        imaginary[b] = q - y
+        real[a] = p + x
+        imaginary[a] = q + y
       }
     }
   }
@@ -110,9 +126,7 @@ function turned(number: i64): i64 {
   return to
 }
 
-function pow2(x: f64): f64 { return 1.0 / (1.0 + x + x * x / 2.0) }
+function level(power: f64): f64 { return max(SILENT, 10.0 / log(10.0) * log(max(power, 1.0e-12))) }
 
-function next(now: f64, power: f64, fall: f64): f64 {
-  const decibels = max(SILENT, 10.0 / log(10.0) * log(max(power, 1.0e-12)))
-  return decibels > now ? now + (decibels - now) * 0.7 : now + (decibels - now) * fall
-}
+/// Up at once, and down slowly.
+function next(now: f64, goal: f64, fall: f64): f64 { return now + (goal - now) * (goal > now ? 0.7 : fall) }

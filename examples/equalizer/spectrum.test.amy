@@ -17,7 +17,7 @@ test("a tone is where it belongs, as loud as it is, and quieter after a filter",
   let spectrum = new Spectrum(200)
   t.ok(spectrum.look(engine, 0.1))
   for (let i = 0; i < 10; i++) {
-    unsafe { render(engine, 1, __address(out[0]), __address(out[0]), 1, 480) }
+    unsafe { render(engine, 1, __address(out[0]), __address(out[0]), 1, 4800) }
     spectrum.look(engine, 0.1)
   }
   let best = 0

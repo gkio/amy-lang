@@ -7,6 +7,7 @@ import { Settings, read, write } from "./state"
 
 test("presets are chosen, changed, kept and forgotten, each mode for itself", t => {
   let settings = new Settings()
+  settings.mode = Mode.Expert
   settings.choose("Smile")
   t.is([settings.setup().bands.length, settings.setup().bands[0].frequency as i64], [3, 60])
   t.ok(!settings.changed())
@@ -16,7 +17,7 @@ test("presets are chosen, changed, kept and forgotten, each mode for itself", t 
   t.ok(!settings.keep("Smile"))
   t.ok(settings.keep("Mine") && settings.isOwn("Mine") && !settings.changed())
   settings.choose("Flat")
-  t.is(settings.setup().bands.length, 0)
+  t.is(settings.setup().bands.length, 6)
   settings.mode = Mode.Advanced
   t.ok(!settings.isOwn("Mine") && settings.setup().bands.length == 10)
   settings.mode = Mode.Expert
@@ -28,6 +29,8 @@ test("presets are chosen, changed, kept and forgotten, each mode for itself", t 
 
 test("a new band goes where there is the most room, up to 32", t => {
   let settings = new Settings()
+  settings.mode = Mode.Expert
+  settings.setups[2].bands.clear()
   t.is([settings.addBand(), settings.addBand()], [0, 1])
   t.is(settings.setup().bands.map(band => band.frequency as i64), [632, 3555])
   while (settings.addBand() >= 0) {}
@@ -48,7 +51,7 @@ test("volume, balance and faders become gains", t => {
   settings.mixing = false
   t.is(settings.gains(["com.apple.Music"]), [1.0])
   // The gain for everything belongs to the equalizer, and goes with it.
-  settings.setups[2].global = -20
+  settings.setups[1].global = -20
   t.ok(abs(settings.sides()[1] - 0.225) < 0.000001)
   settings.equalizing = false
   t.is(settings.sides()[1], 2.25)
@@ -56,6 +59,7 @@ test("volume, balance and faders become gains", t => {
 
 test("settings are the same after they were saved, and an older or broken file is no harm", t => {
   let settings = new Settings()
+  settings.mode = Mode.Expert
   settings.choose("Without mains hum")
   settings.keep("Own")
   settings.volume = 0.41

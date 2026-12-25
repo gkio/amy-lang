@@ -134,8 +134,9 @@ export struct Graph {
       if (hasGain(band.shape)) band.gain = max(-GAIN, min(this._y, GAIN))
     }
     if (pen.released || !pen.held) this.held = -1
-    if (free && pen.wheelY != 0.0 && (near >= 0 || chosen >= 0 && chosen < bands.length)) {
-      mut band = bands[near >= 0 ? near : chosen]
+    if (near < 0 || !free) pen.passWheel()
+    else if (pen.wheelY != 0.0) {
+      mut band = bands[near]
       band.q = max(WIDEST, min(band.q * pow(1.01, 0.0 - pen.wheelY), NARROWEST))
     }
     this._lastX = pen.x

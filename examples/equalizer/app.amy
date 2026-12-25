@@ -117,6 +117,7 @@ export struct App {
     if (tick(pen, "Boost", mut settings.boost, pen.width - 76.0, 35)) this._touched = true
     pen.text("Boost", pen.width - 58.0, 34, { size: 11, color: INK })
     value(pen, percent(max(at - 1.0, 0.0)), pen.width - 76.0, 52, 64, !settings.boost)
+    pen.passWheel()
   }
 
   mut _balance(pen: Pen) {
@@ -133,6 +134,7 @@ export struct App {
     value(pen, percent(min(1.0, 1.0 - at)), 10, 52, 44)
     centered(pen, "Right", pen.width - 54.0, 34, 44)
     value(pen, percent(min(1.0, 1.0 + at)), pen.width - 54.0, 52, 44)
+    pen.passWheel()
   }
 
   mut _mixer() {
@@ -141,7 +143,7 @@ export struct App {
       if (fold(pen, "Show the mixer", mut this.settings.showMixer, 13, 9)) this.unsaved = true
       centered(pen, "Mixer", 0, 6, pen.width, 12, INK, true)
       if (toggle(pen, "Mix programs", mut this.settings.mixing, pen.width - 70.0, 6)) this._touched = true
-      if (!open) return
+      if (!open) { pen.passWheel(); return }
       pen.box(8, 28, pen.width - 16.0, 138, { color: 0x1f1f1f, radius: 8 })
       // Those that never made a sound have no fader.
       const shown: i64[] = []
@@ -150,6 +152,7 @@ export struct App {
       const wide = max(54.0, min((pen.width - 16.0) / max(shown.length as f64, 1.0), 62.0))
       const from = 8.0 + (pen.width - 16.0 - wide * shown.length as f64) / 2.0
       for (let i = 0; i < shown.length && from + wide * (i + 1) as f64 <= pen.width - 7.0; i++) key(this.report.programs[shown[i]].id) { this._program(pen, shown[i], from + wide * i as f64, wide, i > 0) }
+      pen.passWheel()
     }, { class: "panel", height: open ? 174.0 : 28.0 }, "Mixer")
   }
 
@@ -187,6 +190,7 @@ export struct App {
         let mode = this.settings.mode as i64
         if (choices(pen, MODE_NAMES, mut mode, pen.width / 2.0 - 108.0, 6, 72)) { this.settings.mode = MODES[mode]; this._chosen = -1; this._across = 0; this._touched = true }
         if (toggle(pen, "Equalize", mut this.settings.equalizing, pen.width - 70.0, 8)) this._touched = true
+        pen.passWheel()
       }, { height: 34 }, "Equalizer")
       if (!open) return
       this._presets()
@@ -261,6 +265,7 @@ export struct App {
     pen.box(at - 7.0, middle - 6.0, 14, 14, { color: fade(0x000000, 0.4), radius: 7 })
     pen.box(at - 7.0, middle - 7.0, 14, 14, { color: 0xb4b4b4, border: 0xd8d8d8, radius: 7 })
     value(pen, decibels(setup.global), pen.width - 74.0, 8, 62)
+    pen.passWheel()
   }
 
   // ---- the bands beside each other ----
@@ -269,7 +274,7 @@ export struct App {
     const mode = this.settings.mode
     const count = this.settings.setup().bands.length
     const wide = mode == Mode.Expert ? 70.0 : min(100.0, (pen.width - 12.0) / count as f64)
-    if (count == 0) { centered(pen, "Add a band, or press the curve twice", 0, pen.height / 2.0 - 8.0, pen.width, 11, QUIET); return }
+    if (count == 0) { centered(pen, "Add a band, or press the curve twice", 0, pen.height / 2.0 - 8.0, pen.width, 11, QUIET); pen.passWheel(); return }
     const most = max(0.0, wide * count as f64 - pen.width + 12.0)
     if (pen.wheelX != 0.0) this._across += pen.wheelX
     this._across = max(0.0, min(this._across, most))
@@ -282,6 +287,7 @@ export struct App {
         else this._simple(pen, i, x, wide)
       }
     }
+    pen.passWheel()
     if (most > 0.0) {
       const [room, share] = [pen.width - 20.0, (pen.width - 12.0) / (wide * count as f64)]
       pen.slider("Scroll the bands", mut this._across, 0, most, 0, 10, pen.height - 10.0, room, 10)
