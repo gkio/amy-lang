@@ -1,0 +1,104 @@
+//! `bundle exec`, `env` and `sh`: programs that find what a Brewfile names before anything else, also what is not linked, and that build with it.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Answer } from "./answer"
+import { formulaOf } from "./formula"
+import { placeTools, toolVariables } from "./compiler"
+import { inShell } from "./shell"
+import { fenced } from "./running"
+import { shellWithSign } from "./workshop"
+import { small } from "./spelling"
+import { become, clearEnvironment, environment, environmentLines, folderOf, isExecutable, isFolder, isWritable, loginShell, run, setEnvironment } from "./unix"
+
+/// How to run it. `place` is the only folder that it can write to, if that is not "".
+export struct Way { hidesSecrets: bool = false, place: string = "", isClosed: bool = false }
+
+// What brew sets for the program, and what is only for its own tools is left out.
+const OURS = ["CC", "CXX", "OBJC", "OBJCXX", "MAKEFLAGS", "CMAKE_PREFIX_PATH", "CMAKE_FRAMEWORK_PATH", "CMAKE_INCLUDE_PATH", "CMAKE_LIBRARY_PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "ACLOCAL_PATH", "M4"]
+
+function nameAt(line: string): string { return line.slice(0, line.indexOf("=") ?? line.length) }
+
+/// Without folders that are there twice, or not at all as they have no name.
+function once(folders: string[]): string {
+  const all: string[] = []
+  for (const folder of folders) if (folder != "" && !all.some(other => other == folder)) all.push(folder.clone())
+  return all.join(":")
+}
+
+function find(name: string, path: string): string {
+  for (const folder of path.split(":")) if (folder != "" && isExecutable(`${folder}/${name}`) && !isFolder(`${folder}/${name}`)) return folder.clone()
+  return ""
+}
+
+/// Changes the environment of this program, which those have that it starts, for the formulae `names`. `program` is what will run, or "".
+function enter(settings: Settings, packages: Packages, names: string[], program: string, way: Way) throws {
+  const before = environment("PATH") ?? "/usr/bin:/bin"
+  if (way.hidesSecrets) for (const line of environmentLines()) {
+    const name = nameAt(line)
+    if (["cookie", "key", "token", "password", "passphrase", "auth"].some(word => small(name).includes(word))) clearEnvironment(name)
+  }
+  const all = (environment("HOMEBREW_BUNDLE_EXEC_ALL_KEG_ONLY_DEPS") ?? "") != ""
+  const apart = names.filter(name => { if (all || !packages.hasFormula(name)) return all; try { return formulaOf(packages, name).entry.has("keg_only_args") } catch (e) { return false } })
+  const tools = `${settings.cache}/amybrew/tools`
+  try placeTools(settings, tools, "")
+  let path = ""
+  for (const line of try toolVariables(settings, tools, names, apart, "", "", "", false, false)) {
+    const name = nameAt(line)
+    const value = line.slice(name.length + 1, line.length)
+    if (name == "PATH") path = value.split(":").filter(folder => folder != tools).join(":")
+    else if (!name.startsWith("HOMEBREW_") && !OURS.some(other => other == name)) continue
+    else if (value == "") clearEnvironment(name)
+    else setEnvironment(name, value)
+  }
+  clearEnvironment("HOMEBREW_BUNDLE_EXEC_ALL_KEG_ONLY_DEPS")
+  setEnvironment("HOMEBREW_INSIDE_BUNDLE", "1")
+  // These three look for the right version of a program themselves.
+  for (const name of ["nodenv", "pyenv", "rbenv"]) if (names.some(other => other == name)) {
+    const root = environment(`${name == "nodenv" ? "NODENV" : name == "pyenv" ? "PYENV" : "RBENV"}_ROOT`) ?? ""
+    path = `${root == "" ? `${environment("HOME") ?? ""}/.${name}` : root}/shims:${path}`
+  }
+  // What is linked comes before what macOS has, but only for the program itself.
+  if (program != "" && !program.includes("/") && !["/usr/bin", "/bin", "/usr/sbin", "/sbin"].some(folder => folder == find(program, path))) path = `${find(program, path)}:${path}`
+  path = once(`${path}:${before}`.split(":"))
+  if (program != "" && !program.includes("/") && find(program, path) == "") throw new Error(`command was not found in your PATH: ${program}`, "MISSING")
+  setEnvironment("PATH", path)
+  if (!isWritable(environment("TMPDIR") ?? "/private/tmp")) clearEnvironment("TMPDIR")
+}
+
+/// What a shell has to run for the same environment: only what is not as it was.
+export function variables(settings: Settings, packages: Packages, names: string[], way: Way): Answer throws {
+  const before = environmentLines()
+  try enter(settings, packages, names, "", way)
+  const lines: string[] = []
+  for (const line of environmentLines()) {
+    const name = nameAt(line)
+    const value = line.slice(name.length + 1, line.length)
+    if (value == "" || name.startsWith("HOMEBREW_") || before.some(other => other == line)) continue
+    const isPath = name.includes("PATH") && (value.indexOf(":") ?? 0) > 0
+    const old = (before.find(other => nameAt(other) == name) ?? `${name}=`).slice(name.length + 1, (before.find(other => nameAt(other) == name) ?? `${name}=`).length).split(":")
+    const more = value.split(":").filter(folder => !old.some(other => other == folder)).join(":")
+    if (isPath && more == "") continue
+    lines.push(`export ${name}="${inShell(isPath ? more : value)}${isPath ? `:\${${name}:-}` : ""}"\n`)
+  }
+  lines.sort()
+  return { out: lines.join("") }
+}
+
+/// Runs a program there. If it does not matter what comes after it, this one becomes it.
+export function runInside(settings: Settings, packages: Packages, names: string[], command: string[], way: Way, returns: bool): i64 throws {
+  try enter(settings, packages, names, command[0], way)
+  // The program itself is looked for in the new PATH.
+  const words = command[0].includes("/") ? command.map(word => word) : [`${find(command[0], environment("PATH") ?? "")}/${command[0]}`]
+  if (!command[0].includes("/")) for (let i = 1; i < command.length; i++) words.push(command[i])
+  const all = way.place == "" ? words : try fenced(settings, way.place, way.isClosed, words)
+  if (!returns) try become(all)
+  return try run(all)
+}
+
+/// The shell of the user there.
+export function shellInside(settings: Settings, packages: Packages, names: string[], way: Way): i64 throws {
+  try enter(settings, packages, names, "", way)
+  const shell = environment("SHELL") ?? loginShell()
+  let start = ["/usr/bin/env"]
+  return try shellWithSign(settings, mut start, shell == "" ? "/bin/bash" : shell, environment("PATH") ?? "", "brew bundle", "This shell uses the build environment from your `Brewfile`.")
+}

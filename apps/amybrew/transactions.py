@@ -10,6 +10,7 @@ there is replaced. On a computer that is thrown away, `ALONE=1 LAB_PREFIX=/opt/h
 `KILL=40` does not compare with brew: it kills AmyBrew 40 times in the first of the commands, each time a little later, and what the
 next AmyBrew leaves has to be as before or as after it."""
 import concurrent.futures, difflib, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time
+import pretend
 
 AT_ONCE = 3
 LAB, AMYBREW, WANTED = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3:]
@@ -17,7 +18,7 @@ PREFIX, CACHE = os.environ.get("LAB_PREFIX", f"{LAB}/prefix"), f"{LAB}/cache"
 FOLDERS = ["Cellar", "Caskroom", "Frameworks", "bin", "etc", "include", "lib", "opt", "sbin", "share", "var"]
 # Where casks put things outside of the prefix. `brew-lab` has to say so with HOMEBREW_CASK_OPTS.
 TAPS = [f"{PREFIX}/Library/Taps", f"{LAB}/home/.homebrew"]
-OUTSIDE = [f"{LAB}/apps"] + [f"{LAB}/home/Library/{name}" for name in ["Fonts", "Dictionaries", "Input Methods", "PreferencePanes", "QuickLook", "Screen Savers", "Services"]] + TAPS
+OUTSIDE = [f"{LAB}/apps"] + [f"{LAB}/home/Library/{name}" for name in ["Fonts", "Dictionaries", "Input Methods", "PreferencePanes", "QuickLook", "Screen Savers", "Services"]] + [f"{LAB}/home/Shops", f"{LAB}/home/.krew"] + TAPS
 # Brew makes nothing from its source below /private/tmp, so that needs a LAB in `reports`, which Git leaves alone.
 assert LAB.startswith(("/private/tmp/", "/private/var/")) or "/reports/lab" in LAB
 assert PREFIX.startswith(LAB + "/") or os.environ.get("GITHUB_ACTIONS") == "true", "this is no disposable Homebrew"
@@ -121,6 +122,11 @@ CASES = {
     "alias, led somewhere else": (["LINK opt/icu4c /usr/share"], ["install icu4c@79"]),
     "cask, its old name is a link": (["install --cask sloth", "LINK Caskroom/sloth-old sloth"], ["list", "list --cask", "list --versions", "doctor check_cask_corrupt_dirs"]),
     "tap, whole names": (["tap charmbracelet/tap", "trust charmbracelet/tap", "KEG charmbracelet/tap/freeze 0.0.1"], ["leaves", "outdated", "outdated --verbose", "outdated --json=v2"]),
+    "bundle, other package managers": (["SHOPS"], ['BREWFILE mas "Xcode", id: 497799835; mas "New", id: 123; mas "Never Bought", id: 1; vscode "golang.go"; vscode "new.one"; npm "prettier"; npm "old-tool"; npm "new-tool"; go "golang.org/x/tools/gopls"; go "example.com/old/cmd/thing"; go "example.com/new"; cargo "ripgrep"; cargo "old-crate"; cargo "from-git", source: "https://github.com/some/tool?rev=1a2b3c4d"; uv "black"; uv "ruff"; uv "mkdocs", with: ["rich>=13, <14", "mkdocs-material"]; krew "ctx"; krew "ns"; krew "new"',
+        "bundle check --global", "bundle check --global --verbose", "bundle check --global --verbose --no-upgrade", "bundle --global", "bundle check --global --verbose", "bundle list --global --npm --go", "bundle dump --file=-", "bundle dump --file=- --no-vscode --no-mas"]),
+    "bundle, programs": (["install jq"], ['BREWFILE brew "jq"; brew "lua"', "bundle env --global", "bundle exec --global -- printenv PATH", "bundle exec --global nothing-like-this", "bundle exec --global --check -- jq --version", "bundle exec --global --sandbox /private/tmp --deny-network -- true", "bundle sh --global", "bundle edit --global"]),
+    "bundle, other package managers, one does not work": (["SHOPS"], ['BREWFILE npm "prettier"; npm "broken"; npm "new"; vscode "broken.one"; vscode "new.one"; go "broken"; uv "broken"; flatpak "org.some.app"', "bundle --global --no-upgrade"]),
+    "bundle, other package managers, cleanup": (["SHOPS"], ['BREWFILE mas "Xcode", id: 497799835; vscode "golang.go"; npm "prettier"; go "golang.org/x/tools/gopls"; cargo "ripgrep"; uv "black"', "bundle cleanup --global", "bundle cleanup --global --npm", "bundle cleanup --global --force", "bundle cleanup --global"]),
     "tap, cask": ([], ["install --cask goreleaser/tap/chglog", "list --versions", "info --cask goreleaser/tap/chglog", "reinstall --cask chglog", "uninstall --cask chglog", "untap goreleaser/tap"]),
     "tap, bundle": ([], ['BREWFILE tap "goreleaser/tap", trusted: { formulae: ["nfpm"] }; cask "goreleaser/tap/chglog"; brew "jq"', "bundle check --global --verbose", "bundle --global", "bundle dump --file=-", "bundle check --global", "bundle cleanup --global"]),
     "tap, trust": ([], ["tap", "tap goreleaser/tap", "tap goreleaser/tap", "tap nobody", "untrust", "trust goreleaser/tap", "trust goreleaser/tap", "trust", "trust --json=v1", "untrust goreleaser/tap", "untrust goreleaser/tap",
@@ -186,7 +192,7 @@ if PREFIX == "/opt/homebrew":
 
 
 # What brew leaves differently for no reason that anybody could miss: an empty folder, and a second name that it forgets.
-ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3"),
+ALLOWED = {("bundle, other package managers, cleanup", "/prefix/var"), ("bundle, other package managers, cleanup", "/prefix/var/homebrew"), ("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3"),
     # These say when they were made, or are different every time.
     ("source, by swift", "/prefix/Cellar/macos-trash/3.1.0/bin/trash"),
     ("source, for a debugger", "/prefix/Cellar/tree/2.3.2/bin/tree"), ("source, for a debugger", "/prefix/Cellar/tree/2.3.2/bin/tree.dSYM/Contents/Resources/DWARF/tree")}
@@ -327,12 +333,17 @@ def run(program, command):
             one.result(), other.result()
         # Whether one had to give up as the other was at work is by chance. What is there in the end is not.
         return 0, "", ""
+    if command == "SHOPS":
+        pretend.set_up(f"{LAB}/home/Shops")
+        return 0, "", ""
     if command == "SHOW":
         return 0, open(f"{LAB}/home/.Brewfile").read(), ""
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     command = command.replace("{PREFIX}", PREFIX)
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
+    if os.path.isdir(f"{LAB}/home/Shops"):
+        env["LAB_ENV"] += f" PATH={LAB}/home/Shops/bin:{PREFIX}/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     if command.startswith("TIDY "):
         # With the cleanup that the lab switches off, and as if the last one had been long ago.
         command = command[5:]

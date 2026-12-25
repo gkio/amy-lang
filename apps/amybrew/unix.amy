@@ -4,6 +4,7 @@ import { readFile, readFolder } from "fs"
 
 extern function getenv(name: Ptr<u8>): Ptr<u8>
 extern function setenv(name: Ptr<u8>, value: Ptr<u8>, replace: i32): i32
+extern function unsetenv(name: Ptr<u8>): i32
 extern function strlen(text: Ptr<u8>): i64
 extern function _NSGetEnviron(): Ptr<Ptr<Ptr<u8>>>
 extern function lstat(path: Ptr<u8>, to: Ptr<u8>): i32
@@ -81,7 +82,11 @@ export function setEnvironment(name: string, value: string) {
   unsafe { setenv(__address(key.bytes()[0]), __address(text.bytes()[0]), 1) }
 }
 
-/// Every `NAME=value`.
+export function clearEnvironment(name: string) {
+  const key = `${name}\0`
+  unsafe { unsetenv(__address(key.bytes()[0])) }
+}
+
 /// The shell that the user gets with a new terminal, from the list of users.
 export function loginShell(): string {
   unsafe {
@@ -91,6 +96,7 @@ export function loginShell(): string {
   }
 }
 
+/// Every `NAME=value`.
 export function environmentLines(): string[] {
   const lines: string[] = []
   unsafe {
