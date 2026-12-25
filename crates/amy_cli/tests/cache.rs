@@ -82,13 +82,14 @@ fn files_become_a_part_of_the_program() {
     fs::write(project.join("logo.png"), [0u8, 200, 255, 34, 92, 10]).unwrap();
     let source = project.join("code/program.amy");
     let run = |code: &str| {
-        fs::write(&source, format!("import {{ embedText, embedBytes }} from \"fs\"\n{code}\n")).unwrap();
+        fs::write(&source, format!("import {{ embedText, embedBytes, embedText as text }} from \"fs\"\n{code}\n")).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_amy")).env("XDG_CACHE_HOME", &folder).arg("run").arg(&source).output().unwrap();
         String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap()
     };
     let page = "const page = embedText(\"../page.html\")\nprint(page)";
     let missing = run(page);
     assert!(missing.contains("cannot read ") && missing.contains("program.amy:2:24"), "{missing}");
+    assert_eq!(run("print(text(\"./program.amy\").length > 0)"), "true\n");
     for text in ["one", "two \"é\"", ""] {
         fs::write(project.join("page.html"), text).unwrap();
         assert_eq!(run(page), format!("{text}\n"));

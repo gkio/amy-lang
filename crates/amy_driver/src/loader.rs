@@ -383,8 +383,9 @@ impl Loader {
 
     /// Puts the contents of files in place of `embedText("./page.html")` and `embedBytes("./logo.png")` in a file of `folder`.
     fn embed(&mut self, module: &mut Module, folder: &Path) -> Result<(), Diag> {
-        let named = |name: &str| module.imports.iter().any(|import| import.path.text() == "fs" && import.names.iter().any(|(n, _)| n.text() == name));
-        let functions: Vec<_> = ["embedText", "embedBytes"].into_iter().filter(|name| named(name)).collect();
+        // What they are called here, and in the library.
+        let names = module.imports.iter().filter(|import| import.path.text() == "fs").flat_map(|import| import.names.iter().zip(&import.sources));
+        let functions: Vec<_> = names.map(|((name, _), source)| (*name, source.text())).filter(|(_, source)| ["embedText", "embedBytes"].contains(source)).collect();
         if functions.is_empty() {
             return Ok(());
         }
@@ -392,7 +393,8 @@ impl Loader {
         for id in ast.exprs.ids() {
             let ExprKind::Call(callee, args) = ast.exprs[id].kind else { continue };
             let ExprKind::Ident(name) = ast.exprs[callee].kind else { continue };
-            let Some(function) = functions.iter().find(|function| **function == name.text()) else { continue };
+            // ponytail: also if a parameter has the same name. Ask the checker if anybody ever calls one like that.
+            let Some((_, function)) = functions.iter().find(|(here, _)| *here == name) else { continue };
             let mut args = args.ids();
             let (Some(arg), None) = (args.next(), args.next()) else { continue };
             let span = ast.exprs[arg].span;

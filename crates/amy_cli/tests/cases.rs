@@ -178,6 +178,11 @@ fn skill_names_the_library() {
 fn documentation() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("documentation");
+    std::fs::create_dir_all(&folder).unwrap();
+    // For the example of `embedText`.
+    for name in ["page.html", "logo.png"] {
+        std::fs::write(folder.join(name), "").unwrap();
+    }
     let mut failures = Vec::new();
     let skill = skill_files().into_iter().map(|path| path.strip_prefix(&root).unwrap().to_string_lossy().into_owned());
     for document in ["README.md", "SPEC.md"].map(String::from).into_iter().chain(skill) {

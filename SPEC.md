@@ -1583,7 +1583,7 @@ break and without copying it first, and fails at once if that does not work. `pr
 import { embedText, embedBytes } from "fs"
 
 const page = embedText("./page.html")
-const logo = embedBytes("../assets/logo.png")
+const logo = embedBytes("./logo.png")
 ```
 
 The compiler reads the file, so the path is written out. It begins with `./` or `../` and starts from the file that says it,
