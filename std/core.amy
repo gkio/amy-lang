@@ -2020,9 +2020,18 @@ export function parseFloat(text: string): f64 | null {
   if (!found) return null;
   if (at < text.length) {
     if (text[at] != "e" && text[at] != "E") return null;
-    const exponent = parseInt(text.slice(at + 1, text.length));
-    if (exponent == null) return null;
-    power += exponent;
+    at++;
+    const down = at < text.length && text[at] == "-";
+    if (down || at < text.length && text[at] == "+") at++;
+    if (at == text.length) return null;
+    let exponent = 0;
+    for (; at < text.length; at++) {
+      const digit = text[at] - 48;
+      if (digit > 9) return null;
+      // More digits would wrap around to an exponent that looks harmless.
+      if (exponent < 1 << 32) exponent = exponent * 10 + digit;
+    }
+    power += down ? -exponent : exponent;
   }
   if (count <= 19 && power >= -290 && power <= 288) {
     const size = float(digits, power);

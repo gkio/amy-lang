@@ -163,6 +163,8 @@ fn text_reads_like_rust() {
         texts.extend([format!("{}", 2 * n + 1), format!("{}.0000000000000000000001", 2 * n + 1), format!("{}e-30", 2 * n + 1)]);
     }
     texts.extend(["0", "-0", "+5", ".5", "5.", "00012.50", "1E5", "1e+5", "1e400", "1e-400", "0.000000000000000000000000000000001"].map(String::from));
+    // Exponents that no `i64` holds.
+    texts.extend(["1e99999999999999999999", "-1e99999999999999999999", "1e-99999999999999999999", "0e99999999999999999999"].map(String::from));
     compare(&texts, &run("read-f64", READ, texts.join("\n").as_bytes()), |text| text.parse::<f64>().unwrap().to_bits().to_string());
 
     let not_numbers = ["", ".", "-", "e5", "1e", "1e+", "1.2.3", "0x10", "inf", "nan", " 1", "1 ", "1,5", "--1", "1e5.5"];
