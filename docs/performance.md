@@ -56,7 +56,7 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 
 ## The causes behind the findings
 
-Nine causes explain nearly all findings. Look for them first.
+Ten causes explain nearly all findings. Look for them first.
 
 | Cause | Where it was | How to notice it | What helps |
 | --- | --- | --- | --- |
@@ -67,6 +67,7 @@ Nine causes explain nearly all findings. Look for them first.
 | **A value is worked out at each use** | constants made of constants | twice the time for one line more | work it out once for each type |
 | **One lock for different things, or a lock that spins** | maps took the lock of the output, which spun while somebody wrote | processor time with nothing to do, 8 threads as slow as 1 | look before you lock, sleep after some tries |
 | **The other side waits for an answer** | `curl` waited a second for `100 Continue` | a round number of milliseconds, whatever the size | read what the protocol asks for |
+| **Asking again although nothing changed** | the equalizer listed all programs once per second until the first sound came | work at a steady pace while nothing happens, and changes that are seen late | `changed` of `"ui"`, or the event of the system, and sleep until one moment if there is a limit |
 | **A buffer stays as large as it ever was** | idle connections, empty files | memory for each item far above its size | let go above a limit, ask for the exact size |
 | **LLVM cannot see that something is allowed** | one bit in memory for a `bool`, a read behind a condition | the same loop with `u8` is ten times faster | write it in the form that Clang and rustc use |
 
@@ -364,6 +365,7 @@ Do not start again without new facts.
 | An exact wake-up for the lock of the output | each `print` in a program with threads was 30 % slower. Nobody sleeps longer than 0.1 s instead |
 | `pthread_mutex_t` for the output | a full stack needs that lock in the handler of a signal, where it must not be used |
 | Sleep a little longer each time, without being woken | misses the moments in which the output is free |
+| Hear about disks from the kernel (`com.apple.system.kernel.mount`) | it comes 8 ms before macOS has the disk in its list, so the answer was the old one. AppKit's notice comes in time |
 | Let idle connections go of buffers over 16 KiB | 9 % more instructions for uploads of 20 KB. 64 KiB costs nothing there |
 | Aligning all functions and loops to 64 bytes | hides chance, but `sieve` and `sort` are 5 % slower on Intel |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
