@@ -7,6 +7,7 @@ import { scanPage, scanStyle } from "./scan"
 import { Edit, Use, problemAt, readScript } from "./script"
 import { replaceUses } from "./scope"
 import { bundle } from "./bundle"
+import { mapOf } from "./maps"
 import { read } from "./read"
 import { Known } from "./source"
 import { filled, hashesOf, markOf } from "./stamp"
@@ -259,4 +260,11 @@ test("the name of a chunk changes with all that it leads to", t => {
   t.is(name("1").length, markOf(0, false).length)
   t.ok(name("1") != name("2"))
   t.is(name("1"), name("1"))
+})
+
+test("a source map leads back through types that are gone, with the old names", t => {
+  // `foo<T>(1)` was read as `foo(1)` and printed as `x(1)`.
+  const map = mapOf("x(1);\ny", [{ module: 7, start: 0, marks: [{ to: 0, from: 0, isName: true }, { to: 2, from: 4, isName: false }, { to: 6, from: 8, isName: true }] }],
+    _ => ({ path: "/a.ts", text: "foo<T>(1)\n\nbar", moves: [{ to: 3, from: 3, isName: false }, { to: 3, from: 6, isName: false }] }))
+  t.is(map, `{"version":3,"sources":["a.ts"],"sourcesContent":["foo<T>(1)\\n\\nbar"],"names":["foo","bar"],"mappings":"AAAAA,EAAO;AAEPC"}`)
 })

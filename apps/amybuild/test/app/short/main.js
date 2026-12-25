@@ -62,6 +62,8 @@ const { 'a': da, 'b-c': db } = o; log(da, db)
 log(typeof nope === 'undefined', typeof nope !== 'undefined', 'undefined' == typeof nope, 'undefined' != typeof nope, typeof i === 'number', typeof i !== 'number', 'number' === typeof i, typeof log == 'undefined', typeof null === 'undefined', typeof '' === 'undefined', typeof true === 'undefined', typeof 1n === 'undefined', typeof Symbol() === 'undefined')
 // new
 log(new Array().length, new Array(3).length, new Map().size, new (Map)().size, new Date().constructor === Date, (new Array)[0] === undefined, new (o.a ? Map : Set)().size, typeof new Map()['size'], new K()?.y)
+// commas
+log([1, 2, ], [1, , ].length, [, ].length, [, , ].length, [[1, ], ], ((a, b, ) => a + b)(1, 2, ), { a: 1, }, `x, ${[1, 2, ]}, y, `, 'a, ]', /, ]/.source, (({ a, }) => a)({ a: 5, }), [...[1, ], ])
 // loops
 for (var q = ('a' in o); q; q = false) log('q', q)
 for (let z = 0, w = ([1].includes(1)); z < 1; z++) { log(z, w) }

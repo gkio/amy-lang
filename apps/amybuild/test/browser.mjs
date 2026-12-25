@@ -369,5 +369,9 @@ if (process.argv.includes('--times')) {
 
 console.log('ok')
 stop()
-fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+// The other processes of Chrome write on for a moment.
+for (let i = 0; i < 20 && fs.existsSync(temporary); i++) {
+  await sleep(100)
+  try { fs.rmSync(temporary, { recursive: true, force: true }) } catch {}
+}
 process.exit(0)

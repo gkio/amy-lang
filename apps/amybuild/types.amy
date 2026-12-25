@@ -10,6 +10,7 @@ import {
   ABSTRACT, ABSTRACT_MEMBER, COMPUTED, CONST, CONSTRUCTOR, DECLARE, DECLARED, DEFINITE, GLOBAL, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_PARENT,
   HAS_VALUE, Kind, OPTIONAL, SHORTHAND, STATIC, Tree, TYPE
 } from "../jsparse/tree"
+import { Mark } from "./maps"
 import { Edit, Span, bound, problemAt } from "./script"
 
 /// What `tsconfig.json` can say about it.
@@ -25,7 +26,7 @@ export struct Options {
 }
 
 /// Either the text or the reason why there is none.
-export struct Compiled { text: string = "", error: string = "" }
+export struct Compiled { text: string = "", error: string = "", moves: Mark[] = [] }
 
 struct Work {
   define: bool
@@ -67,7 +68,8 @@ function blank(text: string, start: i64, end: i64, less: i64): string {
   return `${"\n".repeat(lines)}${" ".repeat(from < end ? end - from : 0)}`
 }
 
-export function compile(text: string, language: Language, options: Options): Compiled {
+/// `moves` lead from the text that is made to this one, if they are wanted.
+export function compile(text: string, language: Language, options: Options, marked: bool = false): Compiled {
   const tree = parse(text.clone(), language, Goal.Module)
   const problem = check(tree, language)
   if (problem != null) return { error: problemAt(text, problem.at, problem.message) }
@@ -86,25 +88,29 @@ export function compile(text: string, language: Language, options: Options): Com
   if (typed) links(tree, mut work)
   const end = options.refresh && options.source == "react" ? components(tree, mut work) : ""
   if (work.at >= 0) return { error: problemAt(text, work.at, work.message) }
-  let head = ""
-  if (work.jsx) head += options.production ? `import{jsx as __jsx,jsxs as __jsxs,Fragment as __Fragment}from"${options.source}/jsx-runtime";`
-    : `import{jsxDEV as __jsx,Fragment as __Fragment}from"${options.source}/jsx-dev-runtime";`
-  if (work.decorators) head.push(HELPERS)
-  // ponytail: `#!` in a module that has JSX or decorators ends up in the middle of the line.
-  if (head != "") work.insert(0, head)
-  return { text: applied(text, 0, text.length, mut work.edits) + end }
+  // Imports run first wherever they are, and at the end this one moves nothing.
+  let tail = ""
+  if (work.jsx) tail = options.production ? `\nimport{jsx as __jsx,jsxs as __jsxs,Fragment as __Fragment}from"${options.source}/jsx-runtime";`
+    : `\nimport{jsxDEV as __jsx,Fragment as __Fragment}from"${options.source}/jsx-dev-runtime";`
+  // ponytail: `#!` in a module that has decorators ends up in the middle of the line.
+  if (work.decorators) work.insert(0, HELPERS)
+  let moves: Mark[] = []
+  const made = applied(text, 0, text.length, mut work.edits, mut moves, marked) + end + tail
+  return { text: made, moves }
 }
 
 /// The text between two places, with all that has to change in it.
-function applied(text: string, from: i64, to: i64, mut edits: Edit[]): string {
+function applied(text: string, from: i64, to: i64, mut edits: Edit[], mut moves: Mark[], marked: bool): string {
   for (let i = 0; i < edits.length / 2; i++) edits.swap(i, edits.length - 1 - i)
   edits.sort((a, b) => a.start != b.start ? a.start - b.start : a.end - b.end)
   let out = ""
   let at = from
   for (const edit of edits) {
     if (edit.start > at) out.push(text.slice(at, edit.start))
+    if (marked) moves.push({ to: out.length as u32, from: edit.start as u32, isName: false })
     out.push(edit.text)
     if (edit.end > at) at = edit.end
+    if (marked) moves.push({ to: out.length as u32, from: at as u32, isName: false })
   }
   out.push(text.slice(at, to))
   return out
@@ -142,7 +148,8 @@ function moved(tree: Tree, node: i64, mut work: Work): string {
   // Those for the same place have to stay in their order.
   for (let i = 0; i < own.length / 2; i++) own.swap(i, own.length - 1 - i)
   work.done.push(node)
-  return applied(tree.text, tree.start(node), tree.end(node), mut own)
+  let moves: Mark[] = []
+  return applied(tree.text, tree.start(node), tree.end(node), mut own, mut moves, false)
 }
 
 /// Whether a node has no meaning when the program runs.

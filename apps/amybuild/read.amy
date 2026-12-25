@@ -15,11 +15,12 @@ export function read(path: string, own text: string, options: Options, known: Kn
   if (typeOf(path) != Type.Script) return { text }
   const language = languageOf(path)
   if (language == null) return readJs(text, known)
-  const made = compile(text, language, options)
-  if (made.error != "") return { text, script: { error: made.error } }
-  let done = readJs(made.text, known)
-  done.script.typed = language != Language.Jsx
-  return done
+  let { text: made, error, moves } = compile(text, language, options, known != null && known.maps)
+  if (error != "") return { text, script: { error } }
+  let { text: own, script, source } = readJs(made, known)
+  script.typed = language != Language.Jsx
+  if (source != null) source.moves = moves
+  return { text: own, script, source }
 }
 
 export function readJs(own text: string, known: Known | null): Read {

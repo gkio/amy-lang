@@ -1,0 +1,117 @@
+//! Source maps: which place in a text that was made comes from which place in a file. Pure.
+
+/// A place in the made text and the one that it comes from, in bytes. Behind it, both go on alike up to the next mark. A name
+/// can be another one now.
+export struct Mark { to: u32, from: u32, isName: bool }
+
+/// Where a module starts in the made text, and the marks from there on.
+export struct Spot { module: i64, start: i64, marks: Mark[] }
+
+/// A file as it was. `moves` lead to it from the text that was read, if that one was made from it.
+export struct Origin { path: string, text: string, moves: Mark[] }
+
+const DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Goes through a text once and knows the line and the column, which counts as JavaScript does.
+struct Cursor {
+  at: i64 = 0
+  line: i64 = 0
+  column: i64 = 0
+
+  mut go(text: string, to: i64) {
+    while (this.at < to && this.at < text.length) {
+      const byte = text[this.at]
+      this.at++
+      if (byte == "\n") {
+        this.line++
+        this.column = 0
+      } else if (byte < 128 || byte >= 192) this.column += byte >= 240 ? 2 : 1
+    }
+  }
+}
+
+/// `spots` are in the order of the text, and `originOf` gives the file of a module.
+export function mapOf(made: string, spots: Spot[], originOf: (id: i64) => Origin): string {
+  let to: Cursor = {}
+  let sources = ""
+  let contents = ""
+  let mappings = ""
+  let names: string[] = []
+  let known = new Map<string, i64>()
+  // Each number is written as the difference to the one before.
+  let line = 0
+  let column = 0
+  let lastLine = 0
+  let lastColumn = 0
+  let lastSource = 0
+  let lastName = 0
+  let hasOne = false
+  for (let i = 0; i < spots.length; i++) {
+    const { start, marks, module } = spots[i]
+    const { path, text, moves } = originOf(module)
+    sources += `${i == 0 ? "" : ","}${JSON.stringify(path.startsWith("/") ? path.slice(1, path.length) : path)}`
+    contents += `${i == 0 ? "" : ","}${JSON.stringify(text)}`
+    let from: Cursor = {}
+    let move = 0
+    let isNew = true
+    for (const mark of marks) {
+      let place = mark.from as i64
+      while (move + 1 < moves.length && moves[move + 1].to <= mark.from) move++
+      if (moves.length > 0 && moves[move].to <= mark.from) {
+        place = moves[move].from as i64 + place - moves[move].to as i64
+        // In a text that was put there.
+        if (move + 1 < moves.length && place > moves[move + 1].from as i64) place = moves[move + 1].from as i64
+      }
+      if (place < from.at) continue
+      from.go(text, place)
+      to.go(made, start + mark.to as i64)
+      if (!isNew && !mark.isName && to.line == line && from.line == lastLine && from.column == lastColumn) continue
+      while (line < to.line) {
+        mappings.push(";")
+        line++
+        column = 0
+        hasOne = false
+      }
+      if (hasOne) mappings.push(",")
+      number(mut mappings, to.column - column)
+      number(mut mappings, i - lastSource)
+      number(mut mappings, from.line - lastLine)
+      number(mut mappings, from.column - lastColumn)
+      const name = mark.isName ? wordAt(text, place) : ""
+      if (name != "" && name != wordAt(made, to.at)) {
+        let index = known.get(name) ?? -1
+        if (index < 0) {
+          index = names.length
+          known.set(name.clone(), index)
+          names.push(name.clone())
+        }
+        number(mut mappings, index - lastName)
+        lastName = index
+      }
+      column = to.column
+      lastSource = i
+      lastLine = from.line
+      lastColumn = from.column
+      hasOne = true
+      isNew = false
+    }
+  }
+  return `{"version":3,"sources":[${sources}],"sourcesContent":[${contents}],"names":${JSON.stringify(names)},"mappings":"${mappings}"}`
+}
+
+/// Five bits a digit, the sign first.
+function number(mut out: string, value: i64) {
+  let rest = value < 0 ? -value * 2 + 1 : value * 2
+  while (rest > 31) {
+    const digit = rest % 32 + 32
+    out.push(DIGITS.slice(digit, digit + 1))
+    rest = rest / 32
+  }
+  out.push(DIGITS.slice(rest, rest + 1))
+}
+
+function wordAt(text: string, at: i64): string {
+  let end = at
+  while (end < text.length && ((text[end] | 32) >= "a" && (text[end] | 32) <= "z" || text[end] >= "0" && text[end] <= "9" || text[end] == "_" || text[end] == "$" || text[end] > 127)) end++
+  return text.slice(at, end).clone()
+}

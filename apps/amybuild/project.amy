@@ -730,13 +730,13 @@ export struct Project {
   sourceMap(id: i64): string {
     let lines = 0
     for (const byte of client.bytes()) if (byte == "\n") lines++
-    const units = this.units
-    const states = this.states
-    return mapOf(units, id, lines, one => {
-      let text = ""
-      if (languageOf(units[one].path) == null || !readInto(states[one].file, mut text)) text = units[one].text.clone()
-      return text
-    })
+    return mapOf(this.units, id, lines, one => this.original(one))
+  }
+  /// The file of a module, with its types.
+  original(id: i64): string {
+    let text = ""
+    if (languageOf(this.units[id].path) == null || !readInto(this.states[id].file, mut text)) text = this.units[id].text.clone()
+    return text
   }
 
   /// A style sheet of a page.

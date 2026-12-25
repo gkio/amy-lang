@@ -1,6 +1,7 @@
 //! Writes one module as a part of a chunk: without statements that nobody needs, with other names, and if wanted without
 //! spaces and comments. It goes through the text once, along lists that are in the order of the text. Pure.
 
+import { Mark } from "./maps"
 import { Role } from "./names"
 import { isFollowed } from "./shrink"
 import { Source } from "./source"
@@ -9,19 +10,21 @@ import { Source } from "./source"
 /// `import * as a`.
 export struct Words { symbols: Map<i64, string>, requests: string[], members: Map<i64, string> }
 
-/// A place in the text of the module that goes to a place in the printed one.
-export struct Mark { to: u32, from: u32 }
-
 struct Printer {
   out: string = ""
   /// A semicolon that is only written if something other than `}` follows.
   pending: bool = false
+  /// A comma that nobody needs before the end of a list.
+  comma: bool = false
   /// What follows belongs to a template.
   glued: bool = false
   torn: bool = false
   legal: string = ""
   marks: Mark[] = []
   marked: bool
+  /// Where what is written next comes from.
+  from: i64 = -1
+  isName: bool = false
   /// The next word is the `const`, `let` or `var` of the statement before, so a comma does.
   joined: bool = false
 
@@ -31,27 +34,46 @@ struct Printer {
       this.joined = false
       this.pending = false
       if (this.out.length > 0) this.out.push(",")
+      this.place()
       this.out.push(text.slice(text[0] == "c" ? 5 : 3, text.length))
       return
     }
+    if (this.comma && !this.isIdle(text[0])) this.out.push(",")
+    this.comma = false
     if (this.pending && text[0] != "}") this.out.push(";")
     this.pending = false
     if (this.out.length > 0 && !this.glued && isApart(this.out[this.out.length - 1], text[0])) this.out.push(" ")
+    // In a template, it is text.
+    this.comma = !this.glued && text[text.length - 1] == ","
     this.glued = false
-    this.out.push(text)
+    this.place()
+    this.out.push(this.comma ? text.slice(0, text.length - 1) : text)
+  }
+  /// Whether a comma before this byte says nothing. `[a,,]` has a hole.
+  isIdle(next: u8): bool {
+    const last = this.out.length == 0 ? " " : this.out.slice(this.out.length - 1, this.out.length)
+    return next == "}" || next == ")" || next == "]" && last != "," && last != "["
   }
   /// With all spaces as they were. Only where something was replaced, two words can meet.
   mut keep(text: string) {
     if (text == "") return
     if (this.torn && this.out.length > 0 && isApart(this.out[this.out.length - 1], text[0])) this.out.push(" ")
     this.torn = false
+    this.place()
     this.out.push(text)
   }
   mut word(text: string, minify: bool) {
     if (minify) this.put(text)
     else this.keep(text)
   }
-  mut mark(from: i64) { if (this.marked) this.marks.push({ to: this.out.length as u32, from: from as u32 }) }
+  mut mark(from: i64, isName: bool) {
+    this.from = from
+    this.isName = isName
+  }
+  mut place() {
+    if (this.marked && this.from >= 0) this.marks.push({ to: this.out.length as u32, from: this.from as u32, isName: this.isName })
+    this.from = -1
+  }
 }
 
 export struct Printed { text: string, legal: string, marks: Mark[] }
@@ -88,7 +110,7 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
       if (next > at) {
         if (minify) squeeze(text, at, next, mut printer)
         else {
-          printer.mark(at)
+          printer.mark(at, false)
           printer.keep(text.slice(at, next))
         }
         at = next
@@ -102,7 +124,7 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
       if (at >= end) break
       if (edit < source.edits.length && source.edits[edit].start == at) {
         const one = source.edits[edit]
-        printer.mark(at)
+        printer.mark(at, false)
         const own = one.request >= 0 ? words.requests[one.request] : one.symbol >= 0 ? words.symbols.get(one.symbol) ?? "" : one.text
         printer.torn = true
         // The end of a statement, see `shrink`.
@@ -118,6 +140,7 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
         const to = source.raws[raw].to as i64
         const isTemplate = text[to] == "`" || text[to] == "$" && text[to + 1] == "{"
         if (isTemplate) printer.glued = true
+        printer.mark(at, false)
         printer.put(text.slice(at, to))
         printer.glued = isTemplate
         at = to
@@ -126,7 +149,7 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
       }
       const one = uses[use]
       at = one.to as i64
-      printer.mark(one.from as i64)
+      printer.mark(one.from as i64, true)
       const written = text.slice(one.from as i64, at)
       const symbol = one.symbol as i64
       let name = written
@@ -190,7 +213,7 @@ function squeeze(text: string, from: i64, to: i64, mut printer: Printer) {
       end++
     }
     if (end > to) end = to
-    printer.mark(at)
+    printer.mark(at, false)
     printer.put(text.slice(at, end))
     at = end
   }

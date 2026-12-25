@@ -5,6 +5,7 @@ import { check } from "../jsparse/check"
 import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
 import { COMPUTED, CONST, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING, DIRECTIVE } from "../jsparse/tree"
+import { Mark } from "./maps"
 import { HEAD, LISTED, NameUse, Names, Places, QUIET, Role, readNames, readPlaces } from "./names"
 import { Edit, Script, Span, Use, content, describe, problemAt, spanOf } from "./script"
 import { isFollowed, shrink } from "./shrink"
@@ -32,6 +33,8 @@ export struct Source {
   /// Where a statement ends without a semicolon.
   stops: i64[]
   parts: Part[]
+  /// Where in the file each place is, if types or JSX were taken out of it.
+  moves: Mark[] = []
   /// `this` is somewhere in it.
   hasThis: bool
 }
@@ -41,6 +44,7 @@ export struct Known {
   /// `import.meta.env`, with JavaScript as values.
   env: Map<string, string>
   minify: bool
+  maps: bool = false
 }
 
 export function readSource(text: string, known: Known, mut script: Script): Source | null {
@@ -228,18 +232,20 @@ function decided(tree: Tree, node: i64, known: Known): bool | null {
       const inner = tree.text[tree.start(node)] == "!" ? decided(tree, node - 1, known) : null
       return inner == null ? null : !inner
     case Kind.Logical:
-      const parts = tree.parts(node)
-      const left = decided(tree, parts[0], known)
+      const second = tree.last(node)
+      const first = tree.before(node, second)
+      const left = decided(tree, first, known)
       if (left == null) return null
-      const sign = signOf(tree, parts[0], parts[1])
-      if (sign == "&&") return left ? decided(tree, parts[1], known) : false
-      return sign == "||" ? (left ? true : decided(tree, parts[1], known)) : null
+      const sign = signOf(tree, first, second)
+      if (sign == "&&") return left ? decided(tree, second, known) : false
+      return sign == "||" ? (left ? true : decided(tree, second, known)) : null
     case Kind.Binary:
-      const parts = tree.parts(node)
-      const sign = signOf(tree, parts[0], parts[1])
+      const second = tree.last(node)
+      const first = tree.before(node, second)
+      const sign = signOf(tree, first, second)
       if (sign != "===" && sign != "==" && sign != "!==" && sign != "!=") return null
-      const left = valueOf(tree, parts[0], known)
-      const right = left == null ? null : valueOf(tree, parts[1], known)
+      const left = valueOf(tree, first, known)
+      const right = left == null ? null : valueOf(tree, second, known)
       return left == null || right == null ? null : (left == right) == sign.startsWith("=")
     default:
       const value = tree.kind(node) == Kind.String ? null : valueOf(tree, node, known)
@@ -311,17 +317,17 @@ function isPure(tree: Tree, node: i64, known: Known): bool {
     case Kind.TemplateElement: case Kind.Hole: case Kind.ImportMeta: return true
     case Kind.ExpressionStatement: case Kind.Paren: case Kind.ExportNamed: case Kind.ExportDefault: return isPure(tree, node - 1, known)
     case Kind.Template: case Kind.Array: case Kind.Object: case Kind.Logical: case Kind.Conditional: case Kind.Sequence: case Kind.ClassBody:
-      return tree.parts(node).every(part => isPure(tree, part, known))
+      return areParts(tree, node, known)
     case Kind.Property:
       const value = tree.last(node)
       const key = tree.before(node, value)
       return isPure(tree, value, known) && (key == 0 || !tree.has(node, COMPUTED) || isPure(tree, key, known))
     case Kind.Unary: return !tree.source(node).startsWith("delete") && isPure(tree, node - 1, known)
     case Kind.Binary:
-      const parts = tree.parts(node)
-      const between = tree.text.slice(tree.end(parts[0]), tree.start(parts[1]))
-      return !between.includes("in") && parts.every(part => isPure(tree, part, known))
-    case Kind.Variables: return (tree.flags(node) & 7) < USING && tree.parts(node).every(part => isPure(tree, part, known))
+      const right = tree.last(node)
+      const left = tree.before(node, right)
+      return !tree.text.slice(tree.end(left), tree.start(right)).includes("in") && isPure(tree, left, known) && isPure(tree, right, known)
+    case Kind.Variables: return (tree.flags(node) & 7) < USING && areParts(tree, node, known)
     case Kind.Declarator:
       return tree.kind(tree.firstPart(node)) == Kind.Name && (!tree.has(node, HAS_VALUE) || isPure(tree, node - 1, known))
     case Kind.Class: case Kind.ClassExpression:
@@ -346,6 +352,12 @@ function isPure(tree: Tree, node: i64, known: Known): bool {
       return true
     default: return false
   }
+}
+
+/// Whether all parts of a node are pure. It is asked for each value of a module, so it makes no list.
+function areParts(tree: Tree, node: i64, known: Known): bool {
+  for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (!isPure(tree, part, known)) return false
+  return true
 }
 
 /// `/* @__PURE__ */` stands before it.

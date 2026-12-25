@@ -7,7 +7,8 @@
 
 import { Form, Unit } from "./link"
 import { Role } from "./names"
-import { Mark, Printed, Words, print } from "./print"
+import { Spot } from "./maps"
+import { Printed, Words, print } from "./print"
 import { Use, problemAt } from "./script"
 import { DEFAULT, INTEROP, SPACE, WRAPPER, Source } from "./source"
 import { markOf } from "./stamp"
@@ -23,10 +24,8 @@ export struct Chunk {
   /// The chunks that have to run before.
   imports: i64[] = []
   text: string = ""
-  /// The size of each module in it.
-  sizes: i64[] = []
-  marks: Mark[][] = []
-  starts: i64[] = []
+  /// Where its modules are, if there will be a source map.
+  spots: Spot[] = []
 }
 
 /// A name in another module: `member` is one of an object that is only known when it runs. No module, no such name.
@@ -238,7 +237,9 @@ function partAt(source: Source, at: i64): i64 {
 function namesOf(units: Unit[], id: i64): string[] {
   let seen: i64[] = []
   let names: string[] = []
-  offered(units, id, mut seen, mut names)
+  // A package of icons offers thousands.
+  let taken = new Map<string, bool>()
+  offered(units, id, mut seen, mut names, mut taken)
   return names
 }
 
@@ -324,7 +325,7 @@ function lookup(units: Unit[], tables: Map<string, i64>[], id: i64, name: string
 }
 
 /// All names that a module offers, with `default`.
-function offered(units: Unit[], id: i64, mut seen: i64[], mut names: string[]) {
+function offered(units: Unit[], id: i64, mut seen: i64[], mut names: string[], mut taken: Map<string, bool>) {
   if (seen.includes(id)) return
   const isFirst = seen.length == 0
   seen.push(id)
@@ -332,9 +333,11 @@ function offered(units: Unit[], id: i64, mut seen: i64[], mut names: string[]) {
   if (unit.form != Form.Script) return
   for (const one of unit.script.exports) {
     const name = one.name.of(unit.text)
-    if ((name != "" || isFirst) && !names.includes(name)) names.push(name.clone())
+    if (name == "" && !isFirst || taken.has(name)) continue
+    taken.set(name.clone(), true)
+    names.push(name.clone())
   }
-  for (const star of unit.script.stars) offered(units, unit.targets[star], mut seen, mut names)
+  for (const star of unit.script.stars) offered(units, unit.targets[star], mut seen, mut names, mut taken)
 }
 
 // ---- which module goes where ----
@@ -728,7 +731,6 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       const { text, legal: comments, marks } = printed[at]
       at++
       if (source == null) continue
-      const size = body.length
       const nameOf = (k: i64): string => writer.tallies[c].textOf(id << 32 | (source.own + k))
       if (comments != "" && !legal.includes(comments)) legal += comments
       if (unit.form == Form.External) {
@@ -760,14 +762,13 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
         } else {
           body += before + top
           start = body.length
-          body += `${text.endsWith(";") ? text.slice(0, text.length - 1) : text}});${line}`
+          body += text.endsWith(";") ? text.slice(0, text.length - 1) : text
+          body += `});${line}`
         }
         if (linker.used[id][source.own + INTEROP]) body += `var ${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}());${line}`
         else if (linker.runs[id]) body += `${nameOf(WRAPPER)}();${line}`
       } else if (!writer.spaces[id] || unit.form == Form.Script) body += text
-      chunks[c].sizes.push(body.length - size)
-      chunks[c].starts.push(start)
-      chunks[c].marks.push(marks.map(x => x))
+      if (mapped && (unit.form == Form.Script || unit.form == Form.Common && !unit.script.loose)) chunks[c].spots.push({ module: id, start, marks: marks.map(x => x) })
     }
     // What others have made.
     for (const from of chunks[c].imports) {
@@ -795,7 +796,7 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       given += `${given == "" ? "" : ","}${own == outer ? own : `${own} as ${outer}`}`
     }
     chunks[c].text = `${head}${body}${given == "" ? "" : `export{${given}};`}\n${legal}`
-    for (mut start of chunks[c].starts) start += head.length
+    for (mut spot of chunks[c].spots) spot.start += head.length
   }
 }
 
