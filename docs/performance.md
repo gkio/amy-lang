@@ -200,6 +200,25 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Floor:** the smallest window of macOS takes 724 M, with Metal 748 M, and one with a word in Amy 816 M. So a start has little left to gain. Of its memory, 46 MB are the three pictures that `CAMetalLayer` takes turns with.
   Two would save 15 MB. Not done: nobody has checked whether a screen with 120 pictures a second would miss some then.
 
+### A large program is compiled in units ([#6](https://github.com/gkio/amy-lang/issues/6))
+
+- **Why:** one `clang` uses one processor. `amy run` of AmyBuild took 17 s after an edit on a busy M1 Max, nearly all of it there.
+- **Decision:** `units.rs` cuts the IR into up to eight modules, and as many `clang` compile them. Small functions are in each unit that calls them, a function with one caller is in
+  the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run` and programs of 16,000 lines of IR or more.
+- **Not taken:** `llvm-split`, which copies nothing: `jsonfmt` needed 2.8 times the cycles. Without our copies it was 1.4 times. The same number of functions for each unit, the largest first, instead of the
+  order of calls: 3 % more. Sixteen units: no sooner, since one function of AmyBuild has 7,400 lines. Units for `amy build`: its programs run often.
+- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. The same processor time, but all at once, and up to eight processes of 40 to 120 MB instead of one of 60 to 260.
+- **Numbers** (empty cache, M1 Max at load 45, the best of 2 in turns): AmyBuild 17.2 → 6.2 s, `usage` 5.3 → 1.2, `amyshrink` 5.7 → 2.4, `calls` 1.8 → 0.8, `jsonfmt` 1.0 → 0.4. `jsonfmt` then needs 0.98 times the cycles, with `--width 80` 1.04 times
+  (41 and 45 runs in turns).
+
+### A long top level calls its functions ([#64](https://github.com/gkio/amy-lang/issues/64))
+
+- **Why:** LLVM builds a function that is called once into its caller, whatever its size. For a program with 1,600 calls at the top level, `main` became one huge function, and the time for that grew faster than its length.
+- **Decision:** from the 65th call on, calls at the top level that are in no loop are marked `noinline`. The top level runs once, so a call costs nothing there. A call with an arrow function is left alone, since that is only fast as a part of its caller.
+- **Cost:** none found. The IR of 86 programs here is the same.
+- **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
+- **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -248,7 +267,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 10 | [JSON texts with many escapes](#10-jsonstringify-of-texts-with-many-escapes) | 7 to 17 times slower than Bun | low to medium | run |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
-| 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | 35 to 40 times slower than `amy test` starts | high | known, #6 |
+| 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [Tools with one thread](#16-tools-with-one-thread) | `amy test` 8 times, `amy tla` 4.5 | medium | code |
@@ -329,9 +348,10 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 
 ### 13. `amy run` after an edit
 
-- **Size:** 1.4 s for `jsonfmt`, 1.8 for `calls`, 4.2 for AmyBuild, nearly all of it one `clang -O3` on one thread. `amy test` compiles the same programs with Amy's own code generator in 0.04 to 0.1 s. This is [#6](https://github.com/gkio/amy-lang/issues/6) and
+- **Size:** 0.4 s for `jsonfmt` and 0.8 for `calls`, since they are [compiled in units](#a-large-program-is-compiled-in-units-6), but still nearly all of it in `clang -O3`. `amy test` compiles the same programs with Amy's own code generator in 0.04 to 0.1 s. This is [#6](https://github.com/gkio/amy-lang/issues/6) and
   [#40](https://github.com/gkio/amy-lang/issues/40).
 - **Idea:** start with Amy's own code at once and build with `-O3` in the background for the next run. That code can be up to 55 times slower, so a long calculation would suffer the first time.
+- **Next idea:** keep the object file of each unit, so that an edit compiles one of them. For that, names and numbers in the IR may not move when something else changes: today `format:448` and the numbers of calls and texts do.
 - **Tried, not enough:** `clang -O1` (3.8 instead of 7.6 s), and ten parts with `llvm-split` (1.1 s, but then `jsonfmt` needed 2.8 times the cycles).
 
 ### 14. One key in a long text shapes all of it
@@ -378,7 +398,7 @@ Do not start again without new facts.
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
-| `clang -O1`, or the program in ten parts, for a faster `amy run` | see [13](#13-amy-run-after-an-edit) |
+| `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
 | Each `bool` in a struct as a byte | `if (man.active) sum += man.pay` took ten times as long, since LLVM then read the other fields only behind a check |
 | An exact wake-up for the lock of the output | each `print` in a program with threads was 30 % slower. Nobody sleeps longer than 0.1 s instead |
 | `pthread_mutex_t` for the output | a full stack needs that lock in the handler of a signal, where it must not be used |

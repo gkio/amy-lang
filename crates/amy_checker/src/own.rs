@@ -411,6 +411,7 @@ impl Pass<'_, '_> {
             K::Return(..) => self.return_(e)?,
             K::Break | K::Continue => self.jump(e)?,
             K::Throw(_) => self.throw(e)?,
+            K::Again => unreachable!("`again.rs` comes later"),
             K::Catch(..) => self.catch(e)?,
             K::Check(call, _, failed) => {
                 self.value(call)?;
@@ -1102,7 +1103,7 @@ impl Pass<'_, '_> {
             K::Str(_) | K::Bytes(_) | K::Table(_) | K::Constant(_) | K::Items(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
-            | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
+            | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Again | K::Throw(_) => {}
         }
     }
 

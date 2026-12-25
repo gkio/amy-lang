@@ -96,6 +96,14 @@ impl Works {
         self.known[&id]
     }
 
+    /// What happens when a value of this type goes away.
+    pub(super) fn of_drop(&mut self, program: &Program, sources: &Sources, ty: Ty) -> Facts {
+        let mut look = Look { program, node: Node { facts: 0, calls: Vec::new(), written: false, open: false }, trusted: false, inside: Vec::new() };
+        look.drop(ty);
+        // What such a function changes is the value that goes away.
+        look.node.calls.iter().fold(look.node.facts, |facts, (id, _)| facts | self.of(program, sources, *id) & !CHANGES)
+    }
+
     fn visit(&self, program: &Program, sources: &Sources, id: usize, nodes: &mut Map<usize, Node>, order: &mut Vec<usize>) {
         let node = Look::at(program, sources, id);
         let calls: Vec<usize> = node.calls.iter().map(|(called, _)| *called).collect();
@@ -181,6 +189,7 @@ impl<'p> Look<'p> {
                 self.drop(place.ty);
             }
             K::Drop(place) => self.drop(place.ty),
+            K::Again if self.node.written => self.note(ENDLESS),
             K::Keep(..) => self.note(ALLOCATES),
             K::Choice(i, _) if self.program.shapes.is_boxed(e.ty, *i) => self.note(ALLOCATES),
             // Such as what is called when a thread ends.

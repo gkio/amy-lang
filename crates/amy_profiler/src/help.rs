@@ -414,6 +414,8 @@ pub const PHASES: &[Step] = &[
     },
     step("own", "check a function", "find where values are moved, copied and freed"),
     step("join", "check", "make one loop of array calls that follow each other"),
+    step("again", "", "make a loop of each function that calls itself last"),
+    step("stack", "", "find short arrays that need no memory of their own"),
     step("generate", "", "make LLVM IR"),
     step("generate a function", "generate", "make the LLVM IR of one function, for one set of types"),
     step("look up", "", "find out whether `amy run` has this program already"),

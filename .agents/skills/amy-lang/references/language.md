@@ -93,6 +93,7 @@ print(`${greet("Ann")} ${largest(2.5, 1.5)} ${n} ${keep(words)}`)   // Hello Ann
 ```
 
 - Parameters need types. The result type can be left out, except if the function calls itself.
+- `return f(...)` in `f` is a loop in every build and needs no stack, also with `try` or a text to free. It stays a call if an argument borrows a variable of the function, or if one of them has a `drop` that does more than free memory.
 - Defaults are literals or arrow functions, not named constants, which only fields of structs can have. There are no optional (`x?`), named or rest parameters.
 - **Exported functions, methods of exported structs and methods in `extend`** have to say what others need to know: `mut`
   for a parameter that they change (`export function add(mut list: string[], ...)`), `mut` before a method that changes

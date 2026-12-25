@@ -68,7 +68,7 @@ const ANSWERS: &[(&str, &str, &str, &str)] = &[
     ("amy_relax", "void", "", ""),
     // Nobody can walk through the stack, so a report only has the message.
     ("amy_frame", "ptr", "", "null"),
-    ("amy_calls", "ptr", "", "@amy.noCalls"),
+    ("amy_calls", "ptr", "i64", "@amy.noCalls"),
 ];
 
 /// Functions of the page, and what the program calls them with.

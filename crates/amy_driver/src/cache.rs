@@ -1,5 +1,5 @@
 //! Keeps the programs `amy run` has built, so that running one again does not build it again.
-use amy_codegen::{Mode, Generated};
+use amy_codegen::{Generated, Mode, units};
 use amy_common::look;
 use crate::clang;
 use crate::loader::Stamp;
@@ -77,6 +77,21 @@ impl Programs {
         self.folder.join(format!("{:016x}", hash(&what)))
     }
 
+    /// Compiles into `unfinished`. A large program is cut into units, which is several times faster but costs it a few
+    /// percent of its speed. So `amy build` and `amy profile` do without.
+    fn compile(&mut self, ir: &str) -> Result<(), String> {
+        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if let Some(units) = (self.mode == Mode::Fast).then(|| units::split(ir, processors)).flatten() {
+            self.close();
+            let mut linker = if self.in_memory() { clang::merge() } else { self.clang() };
+            return clang::finish_units(self.mode, &units, &mut linker, &self.unfinished, &self.libraries);
+        }
+        // Someone may have stopped the one that waited.
+        let waiting = self.waiting.take().and_then(|mut clang| matches!(clang.try_wait(), Ok(None)).then_some(clang));
+        let clang = waiting.map_or_else(|| clang::start(&mut self.clang(), &self.unfinished, &self.libraries), Ok)?;
+        clang::finish(clang, ir)
+    }
+
     /// Returns the command that runs a program, compiling it only if that was not done yet.
     pub fn program(&mut self, generated: &Generated) -> Result<Command, String> {
         let Generated { ir, libraries, .. } = generated;
@@ -90,10 +105,7 @@ impl Programs {
         if self.mode.checks() || !mark_used(&program) {
             fs::create_dir_all(&self.folder).map_err(|e| look::error(&format!("cannot create {}: {e}", self.folder.display())))?;
             delete_unused(&self.folder);
-            // Someone may have stopped the one that waited.
-            let waiting = self.waiting.take().and_then(|mut clang| matches!(clang.try_wait(), Ok(None)).then_some(clang));
-            let clang = waiting.map_or_else(|| clang::start(&mut self.clang(), &self.unfinished, libraries), Ok)?;
-            clang::finish(clang, ir)?;
+            self.compile(ir)?;
             fs::rename(&self.unfinished, &program).map_err(|e| look::error(&format!("cannot write {}: {e}", program.display())))?;
         }
         if !self.in_memory() {

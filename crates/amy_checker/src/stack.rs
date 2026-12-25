@@ -28,7 +28,7 @@ pub fn place(program: &mut Program) -> usize {
     for main in [false, true] {
         for i in 0..if main { program.mains.len() } else { program.functions.len() } {
             let functions = if main { &mut program.mains } else { &mut program.functions };
-            let empty = Function { params: Vec::new(), ret: I64, locals: Vec::new(), code: node(K::Void, I64, Default::default()), fails: false };
+            let empty = Function { params: Vec::new(), ret: I64, locals: Vec::new(), code: node(K::Void, I64, Default::default()), fails: false, repeats: false };
             let mut function = std::mem::replace(&mut functions[i], empty);
             placed += Placer { program, found: Map::default(), left: MOST }.function(&mut function);
             if main { program.mains[i] = function } else { program.functions[i] = function }

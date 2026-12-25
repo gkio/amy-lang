@@ -53,6 +53,7 @@ impl Files<'_> {
     pub fn check(&self) -> Result<Program, String> {
         let mut program = self.check_as_written()?;
         program.target = self.target;
+        timed("again", |found: &usize| format!("{found} functions"), || amy_checker::again::repeat(&mut program, self.sources));
         timed("stack", |placed: &usize| format!("{placed} arrays"), || amy_checker::stack::place(&mut program));
         Ok(program)
     }

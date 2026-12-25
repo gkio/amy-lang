@@ -336,6 +336,7 @@ impl<'a> Machine<'a> {
                 return Err(Stop::Return(value).into());
             }
             K::Break => return Err(Stop::Break.into()),
+            K::Again => unreachable!("`amy tla` gets the program without this"),
             K::Continue => return Err(Stop::Continue.into()),
             K::Call(Callee::Fn(id), args) => self.function(*id, args, e.span)?,
             K::Call(Callee::Extern(id), _) => {

@@ -60,6 +60,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `again.rs` | a loop for each function that calls itself last |
+| `stack.rs` | short arrays that need no memory of their own |
 | `facts.rs` | what a function can do besides returning a value |
 | `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
@@ -77,6 +79,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `abi.rs` | how C passes structs on each processor |
 | `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
+| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
@@ -102,8 +105,18 @@ time, which takes a few milliseconds and leaves no question about which files a 
 takes about 0.2 s, more than compiling most programs. It does not examine what a process writes into its own memory. So
 there, `clang` only makes an object file, and a new `amy` process puts it into memory, fills in the addresses and calls
 its `main`, as `tcc -run` and LLVM's JITLink do. It knows the few kinds of sections and relocations that Amy programs
-have. If there is anything else, it links an executable after all. Programs are as fast as from an executable, since the
+have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
+
+**`run` compiles a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
+change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
+are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
+to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
+their code. A function with one caller is in the unit of that caller, and variables that only one unit uses stay unknown to the others. That is
+how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
+table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
+about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
+module, since its programs are compiled once and run often.
 
 **`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
 `crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
@@ -316,13 +329,19 @@ grow. To say where, the calls in a circle of functions have numbers as well, als
 that lead to the circle do not, because that made programs up to 45 % larger. A program in which no function leads to
 itself, and that has no light tasks, has none of this.
 
-A call in the last step of a function is where this and speed collide: LLVM does not turn a call with a number into a
-jump. If a function calls itself and surely gives away no address of its own variables, the compiler says so to LLVM,
-which then still makes a loop of it. In a circle of several functions, the last calls have no number. In both cases the
+**A function that calls itself last is a loop before any code is generated** (`again.rs`). LLVM would only do it when it optimizes,
+not for a call with a number, and not if a text has to be freed after it. So a program that ran could fill the stack in `amy test`. Now
+the typed tree says it: the arguments go into new variables, what the function has is freed, the parameters get their new values, and
+`K::Again` goes back to the start. Every code generator gets the same tree, and one jump is all that they have to know. The order of
+frees changes, which nobody may notice: `facts.rs` says whether freeing something does more than that, and an argument may borrow only
+what the caller lent. As in Scheme and OCaml this is a promise and not an optimization, but only for a function and itself.
+
+Other calls in the last step of a function are where numbers and speed collide: LLVM does not turn a call with a number into a
+jump. In a circle of several functions, the last calls therefore have none. In both cases the
 report says that calls may be missing. LLVM also moves rare code out of functions. Its return addresses are in the
 table, but those of the functions it came from are not, and nothing is missing if they are skipped.
 
-`return { value: n, next: count(n + 1) }` counts as well: the address of a new box is stored before the box is filled, so the call
+`return { value: n, next: count(n + 1) }` is left to LLVM, and so a loop only in optimized builds: the address of a new box is stored before the box is filled, so the call
 that fills its last field is the last thing that happens. OCaml calls this tail modulo constructor. A list is then made as fast as by
 a loop (5.4 instead of 11.3 ns an item) and can have any length. Not yet if the rest of another list is given away in that call, as
 that lies in the frame of the function (#63).

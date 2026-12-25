@@ -4,6 +4,7 @@ pub mod debug;
 mod mode;
 pub mod places;
 mod powers;
+pub mod units;
 mod web;
 
 pub use mode::Mode;
@@ -388,6 +389,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_settings", "@amy.settings = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_settings() alwaysinline ATTRIBUTES { ret ptr @amy.settings }\n"),
     ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
     ("amy_calls", CALLS),
+    ("amy_units", "define internal i64 @amy_units() alwaysinline ATTRIBUTES { ret i64 1 }\n"),
     ("amy_window", WINDOW),
     // The assembly is empty, but LLVM does not look into it.
     ("amy_hide", "define internal i64 @amy_hide(i64 %n) alwaysinline ATTRIBUTES {\n  %hidden = call i64 asm sideeffect \"\", \"=r,0\"(i64 %n)\n  ret i64 %hidden\n}\n"),
@@ -709,11 +711,12 @@ const NO_PAUSE: &str = "define internal void @amy_pause() alwaysinline nounwind 
 
 /// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
 /// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
-/// names all functions that the source has there. The intrinsic makes sure that there is a table.
+/// names all functions that the source has there. The intrinsic makes sure that there is a table. There is one of them
+/// for each unit, see `units.rs`, and `amy_units` says how many.
 const CALLS: &str = "
 @\"\\01__LLVM_StackMaps\" = external hidden global i8
 declare void @llvm.experimental.stackmap(i64, i32, ...)
-define internal ptr @amy_calls() noinline ATTRIBUTES {
+define internal ptr @amy_calls(i64 %unit) noinline ATTRIBUTES {
   call void (i64, i32, ...) @llvm.experimental.stackmap(i64 0, i32 0)
   ret ptr @\"\\01__LLVM_StackMaps\"
 }
@@ -1144,6 +1147,8 @@ struct Code {
     block: String,
     /// Targets of `break` and `continue` for each enclosing loop.
     loops: Vec<(String, String)>,
+    /// How many calls were outside of loops so far, if this is the top level.
+    single: usize,
     /// Where an error goes, for each enclosing `catch`.
     handlers: Vec<String>,
     /// While the bounds of a whole loop are checked: where to go instead of ending the program.
@@ -1208,6 +1213,9 @@ const TAGS: &str = r#"
 "#;
 /// The number after the last one in `TAGS`.
 const FIRST_LOOP: usize = 8;
+
+/// How many calls of the top level LLVM may build into it. See `stays_apart`.
+const BUILT_IN: usize = 64;
 
 /// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
 const TAKEN: u64 = 16;
@@ -2239,8 +2247,6 @@ done:
         // The statements of the program itself are not written as a function.
         let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
         let described = self.describe(|g| id.map_or_else(|| "(top level)".into(), |id| g.shown(id)), symbol, place);
-        let counter = self.counter("calls", place);
-        self.count(counter);
         for (l, local) in f.locals.iter().enumerate() {
             self.slot(&numbered("%s", l), local.ty);
         }
@@ -2275,6 +2281,15 @@ done:
                 self.store(ty, &format!("%p{l}"), &slot, "");
             }
         }
+        if f.repeats {
+            emit!(self, "br label %again");
+            self.label("again".into());
+            if id.is_some_and(|id| self.stops.contains(&Wanted::Function(id))) {
+                self.places.repeats(id.map_or("", |id| &self.p.names[id]));
+            }
+        }
+        let counter = self.counter("calls", place);
+        self.count(counter);
         self.value(&f.code);
         if f.code.ty == NEVER {
             emit!(self, "unreachable");
@@ -3079,6 +3094,10 @@ done:
                 self.unreachable()
             }
             K::Catch(body, handler) => self.catch(body, handler, e.ty, None),
+            K::Again => {
+                self.terminate(format_args!("br label %again"));
+                String::new()
+            }
             K::Break | K::Continue => {
                 let (end, next) = self.code.loops.last().unwrap().clone();
                 let target = if matches!(e.k, K::Break) { end } else { next };
@@ -3253,6 +3272,7 @@ done:
     /// One round of a loop, after which it goes on with what is generated next, or `again` from the start.
     fn round(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
         let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
+        self.code.loops.push((end.to_string(), next.clone()));
         emit!(self, "br label %{test}");
         self.label(test.clone());
         let more = match (&self.code.stop, &cond.k) {
@@ -3266,12 +3286,11 @@ done:
         emit!(self, "br i1 {more}, label %{run}, label %{end}");
         self.label(run);
         self.count(counter);
-        self.code.loops.push((end.to_string(), next.clone()));
         self.value(body);
-        self.code.loops.pop();
         emit!(self, "br label %{next}");
         self.label(next);
         self.value(step);
+        self.code.loops.pop();
         if again {
             let hint = if has_uneven_steps([cond, body, step]) { self.one_at_a_time() } else { String::new() };
             emit!(self, "br label %{test}{hint}");
@@ -3870,13 +3889,14 @@ done:
         let K::Call(callee, args) = &call.k else { unreachable!("only for calls") };
         let ret = call.ty;
         let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
-        let (mut tail, mut place, mut convention) = ("", String::new(), "");
+        let (mut tail, mut place, mut convention, mut apart) = ("", String::new(), "", "");
         let (mut ways, mut result) = (Vec::new(), None);
         let (symbol, external, fails) = match callee {
             Callee::Fn(id) => {
                 convention = self.convention(*id);
                 self.want(Wanted::Function(*id));
                 (tail, place) = self.traced(call, *id, args, into);
+                apart = if self.stays_apart(*id, args) { " noinline" } else { "" };
                 (self.symbol(*id), false, self.p.functions[*id].fails)
             }
             Callee::Extern(id) => {
@@ -3943,13 +3963,29 @@ done:
         }
         let returned = self.returned(ret, fails);
         if returned == "void" {
-            self.line(&[tail, "call", convention, " void ", &symbol, "(", &list, ")", &place]);
+            self.line(&[tail, "call", convention, " void ", &symbol, "(", &list, ")", apart, &place]);
             if ret == NEVER {
                 self.terminate(format_args!("unreachable"));
             }
             return String::new();
         }
-        self.made(&[tail, "call", convention, extension, " ", &returned, " ", &symbol, "(", &list, ")", &place])
+        self.made(&[tail, "call", convention, extension, " ", &returned, " ", &symbol, "(", &list, ")", apart, &place])
+    }
+
+    /// Whether a call stays one although LLVM would build the function in, as it does with whatever is called once. The top
+    /// level runs once, so outside of its loops that saves nothing, and LLVM takes over ten times as long for a function that is
+    /// four times as long (#64). An arrow function has to be built in, or the variables that it uses stay in memory.
+    fn stays_apart(&mut self, id: usize, args: &[E]) -> bool {
+        let once = self.mode.is_fast() && self.code.id.is_none() && self.code.loops.is_empty();
+        let is_arrow = |arg: &E| match self.p.types.kind(arg.ty) {
+            T::Ref(of) | T::Mut(of) => self.is_around(*of),
+            _ => self.is_around(arg.ty),
+        };
+        if !once || self.wish(id) == Some(Intrinsic::Inline) || args.iter().any(is_arrow) {
+            return false;
+        }
+        self.code.single += 1;
+        self.code.single > BUILT_IN
     }
 
     fn value_or_write(&mut self, e: &E, into: Option<&str>) -> String {

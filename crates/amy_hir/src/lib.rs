@@ -85,6 +85,8 @@ pub enum K {
     Return(Option<B>),
     Break,
     Continue,
+    /// Runs the function from its start, once its parameters have new values. See `again.rs` in `amy_checker`.
+    Again,
     /// Leaves with the error in the local.
     Throw(L),
     /// The value of a call that can fail. If it did, the error is in the local, and the last part runs, which
@@ -175,13 +177,15 @@ pub struct Function {
     pub code: E,
     /// Whether it returns an error, or null, next to its value.
     pub fails: bool,
+    /// Whether an `Again` is in it.
+    pub repeats: bool,
 }
 
 macro_rules! children {
     ($e:expr, $f:expr, $iter:ident) => {
         match $e {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Local(_) | K::Code(..) | K::Table(_) | K::Constant(_)
-            | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Throw(_) => {}
+            | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Again | K::Throw(_) => {}
             K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::IsMember(a, _) | K::Choice(_, a) | K::Keep(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
             K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)
