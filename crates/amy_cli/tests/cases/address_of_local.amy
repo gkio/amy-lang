@@ -1,0 +1,16 @@
+// A call that comes last still needs the variables of its caller if their addresses were given away before.
+function sum(n: i64, places: Ptr<i64>[]): i64 {
+  __noInline();
+  let mine = n * 1000;
+  if (n == 0) {
+    let all = 0;
+    for (const place of places) unsafe { all += place[0]; }
+    return all;
+  }
+  unsafe { places.push(__address(mine)); }
+  mine += 1;
+  return sum(n - 1, places) + 1;
+}
+const places: Ptr<i64>[] = [];
+print(sum(5, places));
+//= 15010
