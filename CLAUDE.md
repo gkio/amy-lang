@@ -114,16 +114,16 @@ what is swapped room of a fixed size and one middle, and let a test compare the 
 **React, do not ask in a loop.** Listen with `changed` or to an event of the system, and `wake()` the window. A timer is only for what the
 system counts and never announces, such as the load or traffic. Try each event for real: some never come, and some come too early.
 
-## Testing
+Mandatory: ## Testing discipline
 
-Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
+- Write the minimum number of tests necessary to catch meaningful regressions.
+- Prefer existing tests over creating new ones.
+- Never add redundant, trivial, or implementation-mirroring tests.
+- Bug fixes need a focused regression test only when existing coverage is insufficient.
+- Refactoring does not require new tests when behavior remains unchanged.
+- Run only affected tests during development. Leave full-suite verification to CI.
+- Never rerun passing tests unless relevant code changes.
+- Benchmark only changes that can materially affect performance.
+- Once sufficient evidence of correctness exists, stop. Do not over-verify.
 
-- Prefer small, meaningful tests over exhaustive coverage.
-- Do not add redundant, trivial, or speculative tests.
-- Run relevant tests once after the change and the full suite once before finishing.
-- Do not rerun passing tests unless relevant code has changed.
-- For complex bugs or risky changes, test as thoroughly as necessary.
-- If the real thing exists, compare with it, such as the same modules in AmyBuild and directly in Chrome.
-- Run a test that depends on timing four times at once. It shows quickly whether a failure is chance or a bug.
-
-Stop when correctness is established. More tests do not necessarily mean better code. Required profiling and performance checks still apply.
+Optimize for confidence per test, not test count. Spend tokens solving problems, not repeatedly proving that they are solved.
