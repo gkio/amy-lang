@@ -43,6 +43,10 @@ const LOOK = 10000000;
 const STUCK = 100;
 const FAR = 1000000;
 
+/// What `resume` takes from the reason that `claim` left. Until then, the one that ended the wait still hands a value over, or
+/// takes it from the stack of the one that waits.
+const RESUMED = 1000;
+
 struct GroupLimit { limit: Limit, group: Ptr<State>, until: i64, next: Ptr<GroupLimit> }
 
 function useLights(me: Ptr<Worker>): Ptr<Lights> {
@@ -89,7 +93,13 @@ export function claim(worker: Ptr<Worker>, wait: i64, reason: i64): bool {
 }
 
 /// Lets it go on whose wait `claim` has ended. If its thread runs something else on top of it, that comes first.
-export function resume(worker: Ptr<Worker>) { unsafe { amy_wakeAt(__address(worker[0].waiting)); } }
+export function resume(worker: Ptr<Worker>) {
+  unsafe {
+    const waiting = __address(worker[0].waiting);
+    amy_store(waiting, amy_load(waiting) - RESUMED);
+    amy_wakeAt(waiting);
+  }
+}
 
 /// Waits until somebody ends the wait, and returns the reason.
 export function finishWait(me: Ptr<Worker>, wait: i64): i64 {
@@ -101,7 +111,7 @@ export function finishWait(me: Ptr<Worker>, wait: i64): i64 {
     let looks = 0;
     let stuck = 0;
     while (amy_load(waiting) == wait) {
-      if (hasToStop(me) && claim(me, wait, CANCELLED)) break;
+      if (hasToStop(me) && claim(me, wait, CANCELLED)) return CANCELLED;
       if (!alone && !othersRun(me, looks) && runOther(me)) { looks = 0; stuck = 0; continue; }
       const until = nextLimit(me);
       flush();
@@ -118,7 +128,8 @@ export function finishWait(me: Ptr<Worker>, wait: i64): i64 {
       }
       looks += 1;
     }
-    return -amy_load(waiting);
+    for (let i = 0; amy_load(waiting) > -RESUMED; i++) waitShortly(i);
+    return -amy_load(waiting) - RESUMED;
   }
 }
 
