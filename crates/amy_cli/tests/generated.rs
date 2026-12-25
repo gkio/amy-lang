@@ -98,6 +98,22 @@ fn memory_is_used_again() {
     assert!(often * 4 < once * 5, "{often} instead of {once}");
 }
 
+/// A function that calls itself last takes no more stack for it, also if the result is a struct, or the rest of what is made.
+#[test]
+fn last_calls_that_make_a_struct_are_loops() {
+    let code = "struct Item { value: i64, next: Item | null }
+struct Sum { of: i64, count: i64 }
+function count(from: i64, to: i64): Item | null { return from == to ? null : { value: from, next: count(from + 1, to) } }
+function add(n: i64, sum: i64, count: i64): Sum { return n == 0 ? { of: sum, count } : add(n - 1, sum + n, count + 1) }
+let sum = 0
+for (let at = count(0, 1000000); at != null; at = at.next) sum = sum * 3 + at.value & 0xffff
+const all = add(10000000, 0, 0)
+print(`${sum} ${all.of} ${all.count}`)
+";
+    let output = Command::new(build("last_calls", code)).output().unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "51232 50000005000000 10000000\n", "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// What goes through a text byte by byte expects a long one, since only that takes time.
 #[test]
 fn long_texts_are_expected_where_bytes_are_read() {

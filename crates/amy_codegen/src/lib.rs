@@ -1150,6 +1150,8 @@ struct Code {
     scanned: Vec<Path>,
     /// The addresses of local variables that are not in a slot of their own.
     homes: Map<usize, String>,
+    /// Addresses of boxes that were just taken, and of places in them.
+    boxes: Set<String>,
     /// What every instruction ends with, which says where it comes from. Empty unless someone asked for that.
     at: String,
     /// What to show of the function, if someone observes it.
@@ -2392,7 +2394,7 @@ done:
         if self.mode.is_fast() {
             let last = self.code.last.contains(&(call as *const E));
             // Such a call can still become a loop, unless it is a jump to another function, which cannot have a number.
-            let marked = again && !(last && self.code.id != Some(id)) && !self.code.takes_address && into.is_none() && args.iter().all(|arg| self.outlives_call(arg));
+            let marked = again && !(last && self.code.id != Some(id)) && !self.code.takes_address && into.is_none_or(|into| into == "%ret" || self.code.boxes.contains(into)) && args.iter().all(|arg| self.outlives_call(arg));
             if marked || last && self.leads_back(function) {
                 self.places.repeats(&self.p.names[id]);
                 if !marked {
@@ -3597,7 +3599,13 @@ done:
         let new = self.take_box(self.size(value.ty), value.span);
         match ready {
             Some(ready) => self.store(value.ty, &ready, &new, ""),
-            None => self.write(value, &new),
+            None => {
+                // The address goes first. If the value ends with a call of this function, that is then the last thing it does,
+                // and LLVM makes a loop of it: a list of any length can be made like this.
+                emit!(self, "store ptr {new}, ptr {to}");
+                self.code.boxes.insert(new.clone());
+                return self.write(value, &new);
+            }
         };
         emit!(self, "store ptr {new}, ptr {to}");
         String::new()
@@ -3611,6 +3619,9 @@ done:
         self.code.body.extend(["getelementptr inbounds i8, ptr ", base, ", i64 "]);
         push_number(&mut self.code.body, bytes);
         self.code.end();
+        if self.code.boxes.contains(base) {
+            self.code.boxes.insert(name.clone());
+        }
         name
     }
 

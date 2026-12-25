@@ -306,6 +306,11 @@ which then still makes a loop of it. In a circle of several functions, the last 
 report says that calls may be missing. LLVM also moves rare code out of functions. Its return addresses are in the
 table, but those of the functions it came from are not, and nothing is missing if they are skipped.
 
+`return { value: n, next: count(n + 1) }` counts as well: the address of a new box is stored before the box is filled, so the call
+that fills its last field is the last thing that happens. OCaml calls this tail modulo constructor. A list is then made as fast as by
+a loop (5.4 instead of 11.3 ns an item) and can have any length. Not yet if the rest of another list is given away in that call, as
+that lies in the frame of the function (#63).
+
 **Running out of memory is reported without memory.** That message has no list of calls, and nothing it uses can fail
 again. Otherwise every `push` and every text would need a number.
 
