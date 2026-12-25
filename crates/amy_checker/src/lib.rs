@@ -290,6 +290,8 @@ struct Checker<'a> {
     tables: Vec<E>,
     /// Where the defaults are written that are being filled in, to notice one that needs itself.
     filling: Vec<Span>,
+    /// The other names for types that are being looked up, to notice one that needs itself.
+    naming: Vec<usize>,
     prepare: Option<usize>,
     for_c: Vec<(Name, usize)>,
     spend: Option<usize>,
@@ -613,6 +615,7 @@ impl<'a> Checker<'a> {
             depth: 0,
             tables: Vec::new(),
             filling: Vec::new(),
+            naming: Vec::new(),
             prepare: None,
             for_c: Vec::new(),
             spend: None,
@@ -869,12 +872,12 @@ impl<'a> Checker<'a> {
             }
             // A file comes after those it imports.
             for (import, from) in loaded.module.imports.iter().zip(&loaded.imports) {
-                for (name, span) in &import.names {
-                    match self.scopes[*from].get(name) {
+                for ((name, span), source) in import.names.iter().zip(&import.sources) {
+                    match self.scopes[*from].get(source) {
                         Some(Named { item, exported: true }) => self.define(*name, *item, import.exported, *span),
                         found => {
                             let problem = if found.is_some() { "does not export" } else { "has no" };
-                            let msg = format!("\"{}\" {problem} `{name}`", import.path);
+                            let msg = format!("\"{}\" {problem} `{source}`", import.path);
                             self.errors.push(Diag::new(*span, msg));
                         }
                     }
@@ -898,10 +901,14 @@ impl<'a> Checker<'a> {
             }
         }
         for id in unions..self.unions.len() {
-            let union = self.unions[id].0;
+            let (union, module) = self.unions[id];
             if union.tparams.is_empty() {
-                let ty = self.types.add(T::Union(id, Vec::new()));
-                let result = self.complete(ty, union.span);
+                // With one member, it is another name for that type.
+                let ty = match union.members[..] {
+                    [only] => self.within(module, Vec::new(), |c| c.ty(only)),
+                    _ => Ok(self.types.add(T::Union(id, Vec::new()))),
+                };
+                let result = ty.and_then(|ty| self.complete(ty, union.span));
                 self.errors.extend(result.err());
             }
         }
@@ -1589,6 +1596,17 @@ impl<'a> Checker<'a> {
                     return err(t.span, format!("`{name}` is an interface, and no type of its own; use it for a type parameter, as in `<T extends {name}>`, or list the types, as in `type Either = A | B`"));
                 }
                 Ok(self.types.add(T::Struct(id, args)))
+            }
+            // `type Id = i64` is another name for a type, and no type of its own.
+            (None, Some(Item::Union(id))) if let (Union { members: only, tparams, .. }, module) = self.unions[id] && only.len() == 1 => {
+                if self.naming.contains(&id) {
+                    return err(t.span, format!("`{name}` is another name for a type that needs `{name}` itself; use a struct for a type that contains itself"));
+                }
+                self.naming.push(id);
+                let env = tparams.iter().map(|p| p.name).zip(args).collect();
+                let ty = self.within(module, env, |c| c.ty(only[0]));
+                self.naming.pop();
+                ty
             }
             (None, Some(Item::Union(id))) => Ok(self.types.add(T::Union(id, args))),
             (None, Some(Item::Enum(id))) => Ok(self.types.add(T::Enum(id))),

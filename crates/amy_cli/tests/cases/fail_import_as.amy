@@ -1,0 +1,4 @@
+import { double as twice } from "./lib/math"
+import { nothing as something } from "./lib/math"
+print(double(1))
+//! 2: "./lib/math" has no `nothing`

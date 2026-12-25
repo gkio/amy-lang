@@ -18,7 +18,8 @@ print(`${text.length} bytes`)
 ```
 
 `export` makes a function, struct, enum or constant available to other files. `export { area } from "./shapes"` passes on what
-another file has. Files cannot import each other in a
+another file has. `import { parse as parseDate } from "./date"` gives what is imported another name here, so that two
+files with the same name in them can be used together. Files cannot import each other in a
 circle. Only the entry file's top-level statements run. A file that is imported can only declare things.
 
 ## Types
@@ -768,6 +769,10 @@ variable usable as well; assigning `null`, or passing it as `mut`, ends that. It
 not for fields: put `node.next` in a `const` first.
 
 ## One of several types
+
+With one type after it, `type` gives that type another name: `type Id = i64`, or
+`type Handler = (request: Request) => Answer` for a long one. It is the same type under both names. A type of its own
+is a struct, as in `struct UserId { value: i64 }`.
 
 `type` names a value that can be of one type or another. A `switch` or `instanceof` finds out which, and from there on
 the variable is of that type:
