@@ -2,7 +2,7 @@
 import { ABSOLUTE, AT_AROUND, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_EVENLY, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, CLIP, FILL, FIT, FIXED, LEAST, LIMITS, Limit, MOST, POINTS, RELATIVE, SAFE, Size, Styled, VISIBLE } from "ui/css/style";
 import { Css } from "ui/css/sheet";
 import { Texts } from "ui/text";
-import { Node, Tree } from "ui/tree";
+import { Node, Slot, Tree } from "ui/tree";
 import { max, min } from "math";
 
 /// A size that is not known. It is no number, so that every comparison with it says no, and `lower` and `raise` leave
@@ -83,7 +83,10 @@ export struct Work {
 }
 
 export struct Flow {
+  /// Whether the window is as high as all that is in it.
+  whole: bool = false
   nodes: Ptr<Node>
+  slots: Ptr<Slot>
   /// Which of the styles each node has.
   looks: Ptr<i64>
   styles: Ptr<Styled>

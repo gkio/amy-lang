@@ -1,4 +1,4 @@
-//! Amy Edit: a text editor. `amy build examples/edit/main.amy -o edit`, then `./edit folder` or `./edit file ...`.
+//! Amy Edit: a text editor. `amy build apps/edit/main.amy -o edit`, then `./edit folder` or `./edit file ...`.
 import { Channel } from "channels"
 import { args, quit } from "process"
 import { fileInfo, readFolder } from "fs"

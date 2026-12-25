@@ -3,7 +3,7 @@ import { readFile, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Packages, packagesPath } from "./packages"
 import { Json, Type, parseJson, pretty, copyOf } from "./json"
-import { leave } from "./answer"
+import { refusal } from "./answer"
 import { Formula, formulaOf, needsOf, Use } from "./formula"
 import { Download } from "./fetch"
 import { isLinked, relink, signAgain, Linkage } from "./macho"
@@ -27,6 +27,9 @@ export struct Bottle {
   warning: string = ""
 }
 
+/// Whether the bottle of a formula works in the cellar that is used here.
+export function fitsHere(settings: Settings, entry: Json): bool { return ["", ":any", ":any_skip_relocation", settings.cellar].some(cellar => cellar == entry.textAt("bottle_cellar")) }
+
 export function bottleOf(settings: Settings, own formula: Formula, own needs: string[], asked: bool): Bottle throws {
   const entry = formula.entry
   const rebuild = entry.numberAt("bottle_rebuild")
@@ -35,7 +38,7 @@ export function bottleOf(settings: Settings, own formula: Formula, own needs: st
   const place = `https://ghcr.io/v2/homebrew/core/${name.replaceAll("@", "/").replaceAll("+", "x")}`
   const sum = entry.textAt("bottle_checksum")
   const manifestSum = entry.textAt("bottle_manifest_checksum")
-  if (sum.length != 64 || manifestSum.length != 64) throw leave(`there is no bottle of ${name}`)
+  if (sum.length != 64 || manifestSum.length != 64) throw refusal(`there is no bottle of ${name}`)
   const version = rebuild > 0 ? `${formula.version}-${rebuild}` : formula.version
   const file: Download = {
     url: `${place}/blobs/sha256:${sum}`, sum, name: `${name}--${formula.version}.${tag}.bottle${rebuild > 0 ? `.${rebuild}` : ""}.tar.gz`,
@@ -58,7 +61,7 @@ function notesOf(settings: Settings, bottle: Bottle): Notes throws {
   const manifest = try parseJson(try readFile(bottle.manifest.path(settings)))
   const at = manifest.place("annotations")
   const tab = at < 0 ? "" : manifest.items[at].textAt("sh.brew.tab")
-  if (tab == "") throw leave(`the bottle of ${bottle.formula.name} does not say how it was built`)
+  if (tab == "") throw refusal(`the bottle of ${bottle.formula.name} does not say how it was built`)
   const more = manifest.items[at].textAt("sh.brew.sbom.supplement")
   let supplement = more == "" ? Json.object() : try parseJson(more)
   // A bottle for all systems has one for each of them.
@@ -106,10 +109,10 @@ export function unpack(settings: Settings, bottle: Bottle, folder: string): i64 
 export function prepare(settings: Settings, packages: Packages, bottle: Bottle, root: string, time: i64, brew: string): Part[] throws {
   const name = bottle.formula.name
   const home = `${settings.cellar}/${name}/${bottle.formula.version}`
-  if (entryAt(root).kind != Kind.Folder) throw leave(`the bottle of ${name} has another version in it`)
+  if (entryAt(root).kind != Kind.Folder) throw refusal(`the bottle of ${name} has another version in it`)
   const notes = try notesOf(settings, bottle)
-  for (const key of ["built_prefix", "padded_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw leave(`the bottle of ${name} has its own ${key}`)
-  if (!notes.tab.has("changed_files")) throw leave(`the bottle of ${name} does not say which files have paths in them`)
+  for (const key of ["built_prefix", "padded_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw refusal(`the bottle of ${name} has its own ${key}`)
+  if (!notes.tab.has("changed_files")) throw refusal(`the bottle of ${name} does not say which files have paths in them`)
   const parts = try partsOf(root)
   for (const part of parts) {
     if (part.entry.kind == Kind.Link) try turn(settings, root, home, part.path)
@@ -134,7 +137,7 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
 /// A link to a place in the Homebrew where the bottle was built, or in this one, becomes one that starts at its own folder.
 function turn(settings: Settings, root: string, home: string, path: string) throws {
   const target = linkTarget(`${root}/${path}`) ?? ""
-  if (target.includes("@@HOMEBREW")) throw leave(`${path} leads to an unusual place`)
+  if (target.includes("@@HOMEBREW")) throw refusal(`${path} leads to an unusual place`)
   if (!target.startsWith("/")) return
   const end = target.startsWith(`${BUILT_IN}/Cellar/`) ? `${settings.cellar}/${target.slice(BUILT_IN.length + 8, target.length)}`
     : target.startsWith(`${BUILT_IN}/`) ? `${settings.prefix}/${target.slice(BUILT_IN.length + 1, target.length)}`
@@ -146,12 +149,12 @@ function turn(settings: Settings, root: string, home: string, path: string) thro
 
 function replaceText(settings: Settings, path: string, perl: string, java: string) throws {
   const entry = entryAt(path)
-  if (entry.kind != Kind.File) throw leave(`${path} is no file`)
+  if (entry.kind != Kind.File) throw refusal(`${path} is no file`)
   const old = try readFile(path)
   if (!old.includes("@@HOMEBREW_")) return
   let text = filled(settings, old).replaceAll("@@HOMEBREW_PERL@@", perl)
   if (java != "") text = text.replaceAll("@@HOMEBREW_JAVA@@", `${settings.prefix}/opt/${java}/libexec/openjdk.jdk/Contents/Home`)
-  if (text.includes("@@HOMEBREW_")) throw leave(`${path} needs a path that only brew knows`)
+  if (text.includes("@@HOMEBREW_")) throw refusal(`${path} needs a path that only brew knows`)
   try setMode(path, entry.mode | 0o200)
   try writeFile(path, text)
   try setMode(path, entry.mode)
@@ -166,26 +169,26 @@ function filled(settings: Settings, text: string): string {
 function connect(settings: Settings, bottle: Bottle, root: string, home: string, path: string) throws {
   const file = `${root}/${path}`
   const entry = entryAt(file)
-  if (entry.kind != Kind.File || entry.links > 1) throw leave(`${path} is no file of its own`)
+  if (entry.kind != Kind.File || entry.links > 1) throw refusal(`${path} is no file of its own`)
   try setMode(file, entry.mode | 0o200)
   const linkage = try relink(file, name => name.startsWith("@@HOMEBREW_") ? filled(settings, name) : null)
   if (linkage.unsigned) try signAgain(file)
   try setMode(file, entry.mode)
   const name = bottle.formula.name
   if (linkage.id != "" && !linkage.id.startsWith("/usr/lib/swift/libswift") && linkage.id != `${settings.prefix}/opt/${name}/${folderOf(path)}/${nameOf(linkage.id)}`) {
-    throw leave(`${path} has the name ${linkage.id}`)
+    throw refusal(`${path} has the name ${linkage.id}`)
   }
   for (const library of linkage.libraries) {
     if (library.startsWith("@")) continue
-    if (!library.startsWith("/")) throw leave(`${path} loads ${library}`)
+    if (!library.startsWith("/")) throw refusal(`${path} loads ${library}`)
     const owner = ownerOf(settings, library)
-    if (owner != "" && owner != name && !bottle.needs.some(need => need == owner)) throw leave(`${path} loads ${library}, which ${name} does not ask for`)
+    if (owner != "" && owner != name && !bottle.needs.some(need => need == owner)) throw refusal(`${path} loads ${library}, which ${name} does not ask for`)
   }
   for (let i = 0; i < linkage.folders.length; i++) {
     const folder = linkage.folders[i]
-    if (linkage.folders.indexOf(folder) != i) throw leave(`${path} looks into ${folder} twice`)
+    if (linkage.folders.indexOf(folder) != i) throw refusal(`${path} looks into ${folder} twice`)
     if (folder.startsWith(`${settings.cellar}/`) && !folder.startsWith(`${home}/`) || folder.startsWith("/tmp") || folder.startsWith("/private/tmp") && !folder.startsWith(settings.prefix)) {
-      throw leave(`${path} looks into ${folder}`)
+      throw refusal(`${path} looks into ${folder}`)
     }
   }
 }
@@ -271,18 +274,22 @@ function needsAsJson(settings: Settings, packages: Packages, bottle: Bottle): Js
   const direct = (try needsOf(settings, bottle.formula.entry)).map(need => need.name)
   const list = Json.list()
   for (const name of bottle.needs) {
-    const formula = try formulaOf(packages, name)
-    const item = Json.object()
-    item.set("full_name", Json.of(name))
-    item.set("version", Json.of(versionOf(formula.version)))
-    item.set("revision", Json.number(formula.entry.numberAt("revision")))
-    if (formula.entry.has("bottle_checksum")) item.set("bottle_rebuild", Json.number(formula.entry.numberAt("bottle_rebuild")))
-    item.set("pkg_version", Json.of(formula.version))
-    item.set("declared_directly", Json.bool(direct.some(other => other == name)))
-    if (formula.entry.has("compatibility_version")) item.set("compatibility_version", Json.number(formula.entry.numberAt("compatibility_version")))
-    list.items.push(item)
+    list.items.push(needAsJson(try formulaOf(packages, name), direct.some(other => other == name)))
   }
   return list
+}
+
+/// How a receipt speaks of a formula that something needs, `direct` or because of another one.
+export function needAsJson(formula: Formula, direct: bool): Json {
+  const item = Json.object()
+  item.set("full_name", Json.of(formula.name))
+  item.set("version", Json.of(versionOf(formula.version)))
+  item.set("revision", Json.number(formula.entry.numberAt("revision")))
+  if (formula.entry.has("bottle_checksum")) item.set("bottle_rebuild", Json.number(formula.entry.numberAt("bottle_rebuild")))
+  item.set("pkg_version", Json.of(formula.version))
+  item.set("declared_directly", Json.bool(direct))
+  if (formula.entry.has("compatibility_version")) item.set("compatibility_version", Json.number(formula.entry.numberAt("compatibility_version")))
+  return item
 }
 
 /// Such as 2026-12-25T09:30:00Z.

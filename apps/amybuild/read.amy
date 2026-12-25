@@ -1,0 +1,47 @@
+//! From the text of one file to all that others have to know about it. Pure: no files, no other modules.
+
+import { Language } from "../jsparse/scan"
+import { Type } from "./graph"
+import { Script, readScript } from "./script"
+import { Known, Source, readSource } from "./source"
+import { Options, compile } from "./types"
+
+/// `text` is JavaScript, if it was a script. Of `script` and `source`, a page that is developed needs the first, and a build
+/// both. If there is a mistake in the file, `script.error` says where.
+export struct Read { text: string = "", script: Script = {}, source: Source | null = null }
+
+/// `known` is for a build.
+export function read(path: string, own text: string, options: Options, known: Known | null): Read {
+  if (typeOf(path) != Type.Script) return { text }
+  const language = languageOf(path)
+  if (language == null) return readJs(text, known)
+  let { text: made, error, moves } = compile(text, language, options, known != null && known.maps)
+  if (error != "") return { text, script: { error } }
+  let { text: own, script, source } = readJs(made, known)
+  script.typed = language != Language.Jsx
+  if (source != null) source.moves = moves
+  return { text: own, script, source }
+}
+
+export function readJs(own text: string, known: Known | null): Read {
+  if (known == null) {
+    const script = readScript(text)
+    return { text, script }
+  }
+  let script: Script = {}
+  const source = readSource(text, known, mut script)
+  return { text, script, source }
+}
+
+/// What has to become JavaScript first.
+export function languageOf(path: string): Language | null {
+  if (path.endsWith(".ts") || path.endsWith(".mts") || path.endsWith(".cts")) return Language.TypeScript
+  return path.endsWith(".tsx") ? Language.Tsx : path.endsWith(".jsx") ? Language.Jsx : null
+}
+
+export function typeOf(path: string): Type {
+  if (path.endsWith(".js") || path.endsWith(".mjs") || path.endsWith(".cjs") || languageOf(path) != null) return Type.Script
+  if (path.endsWith(".css")) return Type.Style
+  if (path.endsWith(".html")) return Type.Page
+  return Type.Other
+}

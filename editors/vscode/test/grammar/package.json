@@ -1,0 +1,12 @@
+{
+  "private": true,
+  "description": "Tests of the grammar, with the packages that VS Code reads grammars with. They are apart, since the extension needs neither.",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test grammar.test.js"
+  },
+  "devDependencies": {
+    "vscode-oniguruma": "1.7.0",
+    "vscode-textmate": "9.3.2"
+  }
+}

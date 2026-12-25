@@ -119,9 +119,26 @@ There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
-[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyBuild](apps/amybuild/README.md)
-serves a web app and shows edits in the browser without loading the page again. [AmyShrink](apps/amyshrink/README.md)
+[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyShrink](apps/amyshrink/README.md)
 makes videos smaller at top quality and measures every frame of the result.
+
+### AmyBuild
+
+<img align="right" alt="Amy with a blue helmet holds a thumb up" src="assets/mascot/build.webp" width="97" height="150">
+
+[AmyBuild](apps/amybuild/README.md) serves a web app while you write it, shows each edit in the browser without loading the page
+again, and builds the app when it is done. It reads JavaScript, TypeScript, JSX, CSS and packages of npm:
+
+```sh
+amy build apps/amybuild/amybuild.amy -o amybuild
+./amybuild dev my-app
+./amybuild build my-app
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="apps/amybuild/images/dev-dark.svg">
+  <img alt="Bar charts for 1,000 React components. First page: AmyBuild 105 ms, Bun 166 ms, Rsbuild 395 ms, Vite 1,013 ms. From an edit to the changed page: AmyBuild 1.4 ms, Bun 2.7 ms, Rsbuild 74 ms, Vite 65 ms. Memory of the server: AmyBuild 26 MiB, Bun 115 MiB, Rsbuild 392 MiB, Vite 345 MiB." src="apps/amybuild/images/dev-light.svg">
+</picture>
 
 ### AmyBrew
 
@@ -139,6 +156,34 @@ amybrew install ripgrep
   <source media="(prefers-color-scheme: dark)" srcset="apps/amybrew/images/speed-dark.svg">
   <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
 </picture>
+
+### Amy Equalizer
+
+<img align="right" alt="Amy plays an electric guitar" src="assets/mascot/rocker.webp" width="135" height="150">
+
+[Amy Equalizer](apps/equalizer/README.md) gives every app on a Mac its own volume, ten bands and an output, from the menu bar. The
+window, its leather and brass, and the filters that work on the sound are all written in Amy:
+
+```sh
+amy build --dmg apps/equalizer/main.amy -o AmyEqualizer.dmg
+```
+
+<img alt="The equalizer: rows for Output, Boost and Input, and one for each app with a brass slider, red lamps and an output. The ten bands of Music are open." src="apps/equalizer/images/music.webp" width="520">
+
+### Amy Edit and System Status
+
+<img align="right" alt="The panel of System Status: storage, battery, processors, memory, network and other disks" src="apps/stats/images/panel.webp" width="190">
+
+[Amy Edit](apps/edit/README.md) is a text editor with many cursors that opens 100 MB in 19 ms.
+[System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. Both are
+apps of about 0.5 MB to download:
+
+```sh
+amy build --dmg apps/edit/main.amy -o AmyEdit.dmg
+amy build --dmg apps/stats/main.amy -o SystemStatus.dmg
+```
+
+<img alt="Amy Edit: the files of a project, three tabs, colored text with chosen lines, and a small picture of the file" src="apps/edit/images/window.webp" width="520">
 
 ## A tour
 
@@ -350,8 +395,9 @@ error Could not save scores
 **A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
 keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
 [`examples/studio`](examples/studio/main.amy) is a video editor with keyframes, animations and a mixer:
-`examples/studio/footage.sh` gets clips from an open film and starts it. [`examples/edit`](examples/edit) is a text editor for
-files of any size. Only on macOS so far:
+`examples/studio/footage.sh` gets clips from an open film and starts it. [`apps/edit`](apps/edit) is a text editor for
+files of any size, [`apps/equalizer`](apps/equalizer) changes the sound of all other programs, and
+[`apps/stats`](apps/stats) shows in the menu bar what the computer does. Only on macOS so far:
 
 ```ts
 import { button, row, text, window } from "ui"

@@ -70,7 +70,7 @@ def look(lab, program, words, size, keys="", color=False, term="xterm-256color")
     """The screen at the end, and the status."""
     controller, terminal = pty.openpty()
     fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", size[1], size[0], 0, 0))
-    more = f"TERM={term} AMYBREW_PREFIX={PREFIX or lab + "/prefix"} AMYBREW_EXPLAIN=1 " + ("COLORTERM=truecolor" if color else "HOMEBREW_NO_COLOR=1")
+    more = f"TERM={term} AMYBREW_PREFIX={PREFIX or lab + "/prefix"} " + ("COLORTERM=truecolor" if color else "HOMEBREW_NO_COLOR=1")
     child = subprocess.Popen([f"{lab}/brew-lab", *words], stdin=terminal, stdout=terminal, stderr=subprocess.PIPE, env=dict(os.environ, LAB_BIN=program, LAB_ENV=more))
     screen, rest, until = Screen(*size), b"", time.time() + 60
     # The terminal stays open here until all is read: macOS throws away what is left when the last program closes it.
@@ -110,12 +110,10 @@ if __name__ == "__main__":
         if given.frames:
             few = screen.frames[:: max(1, len(screen.frames) // 4)]
             print("\n".join(f"$ amybrew {command}   (picture {i + 1} of {len(few)}, from {len(screen.frames)})\n{frame}\n" for i, frame in enumerate(few)))
-        print(f"$ amybrew {command}\n{screen.text()}\n[status {status}{'' if 'done without brew' in errors else ', ' + errors.strip()}]\n", flush=True)
-        # What brew draws is not for this program to judge.
-        if "done without brew" in errors:
-            for wrong in sorted(set(screen.wrong)):
-                print(f"WRONG: {wrong}")
-            bad += bool(screen.wrong)
+        print(f"$ amybrew {command}\n{screen.text()}\n[status {status}{', ' + errors.strip() if errors.strip() else ''}]\n", flush=True)
+        for wrong in sorted(set(screen.wrong)):
+            print(f"WRONG: {wrong}")
+        bad += bool(screen.wrong)
     if given.save:
         json.dump(saved, open(given.save, "w"), ensure_ascii=False)
     sys.exit(bad > 0)

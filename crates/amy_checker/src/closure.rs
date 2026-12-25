@@ -360,7 +360,7 @@ impl Checker<'_> {
     fn arrow_body(&mut self, arrow: &Arrow, signature: &FnType, span: Span) -> Res<(Vec<L>, E)> {
         let (given, taken) = (signature.params.len(), arrow.params.len());
         if taken > given {
-            return err(span, format!("this function takes {taken} arguments, but is called with {given}"));
+            return err(span, format!("this function takes {taken} argument{}, but is called with {given}", if taken == 1 { "" } else { "s" }));
         }
         if let Some(t) = arrow.ret {
             self.same_type(t, signature.ret)?;
@@ -542,7 +542,7 @@ impl Checker<'_> {
         };
         let given = args.len();
         if given != params.len() {
-            return err(span, format!("{shown} takes {} arguments, but {given} were given", params.len()));
+            return err(span, format!("{shown} {}", super::takes(params.len(), "argument", given)));
         }
         let mut function = Some(self.pass(callee, Mode::Borrow)?);
         // Nothing can change a kept function during its call, so it goes first, as written. Any other goes last: then in

@@ -1,7 +1,8 @@
-// Drives headless Chrome over its DevTools protocol against `amybuild dev`, on a copy of test/app. No packages.
+// Drives headless Chrome over its DevTools protocol against `amybuild dev` and what `amybuild build` makes, on a copy of
+// test/app. No packages.
 //
 //   node browser.mjs <amybuild program> [--times]
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -53,6 +54,27 @@ process.on('uncaughtException', (error) => {
   console.error(error, `\nThe server said:\n${server?.child.log().slice(-1500)}`)
   process.exit(1)
 })
+
+// Before anything is edited.
+const kinds = { html: 'text/html', js: 'text/javascript', css: 'text/css' }
+const builds = [['--no-minify'], []].map((flags, i) => {
+  const out = path.join(temporary, `dist${i}`)
+  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', '--page', 'short/index.html', ...flags])
+  const short = fs.readFileSync(path.join(out, 'short/index.html'), 'utf8').match(/src="\/?(.*?)"/)[1]
+  const run = (from) => execFileSync(process.execPath, ['--input-type=module', '-'], { input: fs.readFileSync(from), encoding: 'utf8' })
+  assert.equal(run(path.join(out, short)), run(file('short/main.js')))
+  return http.createServer((request, response) => {
+    const name = path.join(out, request.url.endsWith('/') ? `${request.url}index.html` : request.url)
+    if (!fs.existsSync(name)) return response.writeHead(404).end()
+    response.writeHead(200, { 'content-type': kinds[name.split('.').pop()] ?? 'text/plain' }).end(fs.readFileSync(name))
+  }).listen(0, 'localhost')
+})
+
+// A page that names a script which is not there cannot be built.
+write('lost.html', '<script type="module" src="./nowhere.js"></script>')
+assert.throws(() => execFileSync(program, ['build', root, '--out', path.join(temporary, 'none'), '--page', 'lost.html'], { stdio: 'pipe' }), /nowhere\.js/)
+fs.rmSync(file('lost.html'))
+
 const serve = (port) => start(program, ['dev', root, '--port', String(port)], /localhost:(\d+)/)
 let server
 server = await serve(0)
@@ -110,7 +132,8 @@ const page = await openPage()
 const mark = async () => {
   await until(page, `document.readyState`, 'complete')
   await until(page, `performance.getEntriesByType('resource').some((r) => r.name.includes('/@amybuild/'))`, true)
-  await sleep(200)
+  // A page that connects after an edit loads again. A connection of our own is answered behind that of the page.
+  await page(`new Promise((done) => { const own = new WebSocket('ws://' + location.host + '/@amybuild/socket/none'); own.onmessage = () => { own.close(); done() } })`)
   await page(`document.querySelector('#name').value = 'typed'; window.marker = 1`)
 }
 const kept = async () => assert.equal(await page(state), 'typed,1')
@@ -217,18 +240,20 @@ const bundled = JSON.parse(await forms(`JSON.stringify(window.log)`))
 assert.ok(bundled.length > 20)
 await forms(`window.log = []; import('/forms/main.js').then(() => 0)`)
 await until(forms, `window.finished`, 2)
-assert.deepEqual(bundled, JSON.parse(await forms(`JSON.stringify(window.log)`)))
+const native = JSON.parse(await forms(`JSON.stringify(window.log)`))
+assert.deepEqual(bundled, native)
 
 // TypeScript, JSX, packages of npm and code for Node. The first six are what esbuild makes of `types.ts`.
 const typed = await openPage(`http://localhost:${port}/typed/`)
 await until(typed, `(${overlay}) + document.querySelector('#title')?.textContent`, 'typed typed')
-assert.deepEqual(JSON.parse(await typed(`JSON.stringify(window.log)`)), [
+const said = [
   15, 'square 4', true, 'square', ['extra', 'name', 'size', 'swapped', 'text'],
   ['field 3 undefined', 'method 3 object', 'parameter 3 number', 'class 1 undefined'],
   { 0: 'Small', 5: 'Large', 6: 'Huge', 7: 'Both', 9: 'More', Small: 0, Large: 5, Huge: 6, Name: 'name', Both: 7, More: 9 },
   'Huge', 2, ['one', 'two'], 'round', 3, { a: 1 }, 'function', 1,
   'default of old', '1,for browsers,undefined,common,8,true', 'MODULE_NOT_FOUND', ['code', 'default', 'early', 'said'], 'module inner', 'inner',
-  'development', 'open', 'hidden', '{ "name": "typed" }\n', '/typed/shape.ts'])
+  'development', 'open', 'hidden', '{ "name": "typed" }\n', '/typed/shape.ts']
+assert.deepEqual(JSON.parse(await typed(`JSON.stringify(window.log)`)), said)
 
 // Names of a CSS module are only its own, and a glob finds what is there, also later.
 const names = JSON.parse(await typed(`JSON.stringify(window.styles)`))
@@ -240,9 +265,30 @@ assert.equal(await typed(`document.querySelector('style[data-amybuild="/typed/bo
   + `@media print { .${own('late')} { color: red } }\n@keyframes ${own('turn')} { 12.5% { left: 0.5em } }\n.wide .${own('in')} { content: ".text" }\n`)
 const pages = `window.pages().then((all) => JSON.stringify(all))`
 assert.equal(await typed(pages), '[{"./pages/note.txt":"a note\\n"},["./pages/deep/two.js","two"],["./pages/one.ts","one"]]')
-assert.equal(await typed(`document.querySelector('main').innerHTML`), '<h1 id="title">typed typed</h1><i id="a">a</i><i id="b">b</i>'
-  + '<p id="text">two   words &amp; "more" in lines</p><b>many</b>')
+const drawn = '<h1 id="title">typed typed</h1><i id="a">a</i><i id="b">b</i><p id="text">two   words &amp; "more" in lines</p><b>many</b>'
+assert.equal(await typed(`document.querySelector('main').innerHTML`), drawn)
 assert.equal(await typed(`getComputedStyle(document.querySelector('#title')).color`), 'rgb(1, 2, 3)')
+
+// What was built does the same, with all in few files that say in their names what is in them.
+for (const built of builds) {
+  const site = `http://localhost:${built.address().port}`
+  const [plain, all, app] = await Promise.all(['/', '/forms/', '/typed/'].map((name) => openPage(site + name)))
+  await until(plain, `[${text('out')}, ${text('self')}, ${text('cycle')}].join('|')`, 'hello world|self 1|a1b1')
+  assert.equal(await plain(color), 'rgb(0, 0, 255)')
+  await until(all, `window.finished ?? 0`, 1)
+  // As in other bundles, what has no name gets one, files are elsewhere, a path that only the browser knows leads nowhere, and
+  // nothing goes on while one module waits.
+  const same = (log) => log.filter((one) => !/^(names|url|computed|waits ends)/.test(one))
+  assert.deepEqual(same(JSON.parse(await all(`JSON.stringify(window.log)`))), same(native))
+  await until(app, `document.querySelector('main')?.innerHTML`, drawn)
+  const log = JSON.parse(await app(`JSON.stringify(window.log)`))
+  assert.match(log.pop(), /^\/assets\/shape-\w{9}\.ts$/)
+  assert.deepEqual(log, said.slice(0, -1).map((one) => one === 'development' ? 'production' : one))
+  assert.equal(await app(`getComputedStyle(document.querySelector('#title')).color`), 'rgb(1, 2, 3)')
+  assert.equal(await app(`window.pages().then((all) => JSON.stringify(all))`), '[{"./pages/note.txt":"a note\\n"},["./pages/deep/two.js","two"],["./pages/one.ts","one"]]')
+  assert.deepEqual(JSON.parse(await app(`JSON.stringify(Object.keys(window.styles))`)), ['box', 'in', 'out', 'late', 'turn'])
+  built.close()
+}
 
 // Components, hooks and style sheets are replaced while the page goes on. Other hooks mean that the state cannot be kept.
 await typed(`window.marker = 1`)
@@ -324,5 +370,9 @@ if (process.argv.includes('--times')) {
 
 console.log('ok')
 stop()
-fs.rmSync(temporary, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+// The other processes of Chrome write on for a moment.
+for (let i = 0; i < 20 && fs.existsSync(temporary); i++) {
+  await sleep(100)
+  try { fs.rmSync(temporary, { recursive: true, force: true }) } catch {}
+}
 process.exit(0)

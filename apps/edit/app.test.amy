@@ -2,6 +2,7 @@ import { test } from "test"
 import { Channel } from "channels"
 import { Mutex } from "shared"
 import { Key, Screen } from "ui"
+import { writeFile } from "fs"
 import { App, Shared } from "./app"
 import { Document } from "./document"
 
@@ -95,4 +96,59 @@ test("typing over everything that is chosen, and erasing it, leaves a file that 
     show(mut screen, mut app)
     t.is(app.files[0].d.whole(), typed)
   }
+})
+
+test("tabs get narrower, and the one that is shown is always there", t => {
+  let app = new App("")
+  for (let i = 0; i < 30; i++) { app.create(); app.files[i].d.path = `/none/a long name of a file ${i}.amy` }
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  for (const at of [0, 29, 12]) {
+    app.shown = at
+    for (let i = 0; i < 3; i++) screen.show(() => app.show(shared, ask))
+    const tab = screen.place(`a long name of a file ${at}.amy`)
+    t.ok(tab.width >= 72.0 && tab.x >= 0.0 && tab.x + tab.width <= 860.0)
+  }
+  t.ok(screen.has("+20"))
+})
+
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+/// ponytail: `fs` cannot make a folder yet. Whether it was there before does not matter.
+function makeFolder(path: string) { const text = `${path}\0`; unsafe { mkdir(__address(text.bytes()[0]), 0o700) } }
+
+test("a folder opens and closes on its way, with the rows below it, and arrows only go to a row", t => {
+  const root = "/tmp/amyedit-test"
+  makeFolder(root)
+  makeFolder(`${root}/first`)
+  for (const name of ["first/one", "first/two", "last"]) try writeFile(`${root}/${name}`, name)
+  let app = new App(root)
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const show = (mut screen: Screen, mut app: App) => { screen.wait(0.02); screen.show(() => app.show(shared, ask)) }
+  show(mut screen, mut app)
+  const closed = screen.place("last").y
+  screen.click("first")
+  let [before, steps] = [closed, 0]
+  for (let i = 0; i < 60; i++) {
+    show(mut screen, mut app)
+    const y = screen.place("last").y
+    t.ok(y >= before && y <= closed + 52.0)
+    if (y > before) steps += 1
+    before = y
+  }
+  t.is(before, closed + 52.0)
+  t.ok(steps > 5)
+
+  screen.type(Key.Down)
+  show(mut screen, mut app)
+  t.is([screen.focused(), `${app.files.length}`], ["one", "1"])
+  screen.type(Key.Up)
+  screen.type(Key.Left)
+  for (let i = 0; i < 60; i++) show(mut screen, mut app)
+  t.is(screen.place("last").y, closed)
+  t.ok(!screen.has("one"))
 })

@@ -1,0 +1,149 @@
+//! Style sheets as a browser gets them: with those that they import in their places, the addresses of what they show, and
+//! for CSS modules the names that scripts ask for. The same for a page that is developed and for one that is built. Pure:
+//! modules in, texts out.
+//!
+//! `targets` of a style sheet has the module that each of `asksOf` leads to, or -1.
+
+import { scopeStyle } from "./css"
+import { Unit } from "./link"
+import { Link, scanStyle } from "./scan"
+import { isExternal, joinPath, urlOf } from "./url"
+
+/// Something that a style sheet asks for.
+export struct Ask { spec: string, link: Link }
+
+/// First each URL in the order of the text, then each file that it `composes` from.
+export function asksOf(path: string, text: string): Ask[] {
+  const asks = scanStyle(text).map(ref => ({ spec: ref.spec.clone(), link: ref.link } as Ask))
+  if (!isScoped(path)) return asks
+  const made = scopeStyle(text, "")
+  for (const local of made.locals) for (const part of local.parts) {
+    if (part.from != "" && !asks.some(ask => ask.link == Link.Names && ask.spec == part.from)) asks.push({ spec: part.from.clone(), link: Link.Names })
+  }
+  return asks
+}
+
+/// A CSS module: its classes are only its own.
+export function isScoped(path: string): bool { return path.endsWith(".module.css") }
+
+export struct Sheet {
+  text: string
+  /// What a script gets, by name. Nothing if it is no CSS module.
+  names: Map<string, string>
+}
+
+/// `base` is where the page stands on its server, and `address` says what the browser calls a file.
+export function sheetOf(units: Unit[], id: i64, base: string, address: (id: i64) => string): Sheet {
+  let outside = ""
+  const rules = whole(units, id, [], base, address, mut outside)
+  return { text: `${outside}${isScoped(units[id].path) ? scopeStyle(rules, suffixOf(units[id].path)).text : rules}`, names: namesOf(units, id, 0) }
+}
+
+/// The rules of a style sheet, with those that it imports in their places. `outside` gets what other servers have, since that
+/// has to be in front of everything.
+function whole(units: Unit[], id: i64, above: i64[], base: string, address: (id: i64) => string, mut outside: string): string {
+  const unit = units[id]
+  let out = ""
+  let done = 0
+  const refs = scanStyle(unit.text)
+  for (let i = 0; i < refs.length; i++) {
+    const ref = refs[i]
+    const to = unit.targets[i]
+    if (ref.link == Link.Address) {
+      out.push(unit.text.slice(done, ref.start))
+      out.push(addressOf(unit.path, ref.spec, to < 0 ? "" : address(to), base))
+      done = ref.end
+      continue
+    }
+    out.push(unit.text.slice(done, ref.from))
+    done = ref.to
+    if (isExternal(ref.spec)) outside += `${unit.text.slice(ref.from, ref.to).trim()}\n`
+    // In a circle, each would be in the other.
+    if (to < 0 || to == id || above.includes(to)) continue
+    const all = above.map(x => x)
+    all.push(id)
+    const rules = whole(units, to, all, base, address, mut outside)
+    out.push(ref.link == Link.Import ? rules : wrapped(rules, unit.text.slice(ref.end, ref.to)))
+  }
+  out.push(unit.text.slice(done, unit.text.length))
+  return out
+}
+
+/// What a page or a style sheet says instead of `spec`. `found` is what the file is called now, if it is one of the project.
+export function addressOf(from: string, spec: string, found: string, base: string): string {
+  if (spec == "" || isExternal(spec)) return spec.clone()
+  const rest = spec.slice(spec.indexOf("?") ?? spec.indexOf("#") ?? spec.length, spec.length)
+  if (found != "") return `${found}${rest}`
+  // Maybe it is in `public`. All else is the business of the server.
+  const path = joinPath(from, spec)
+  return path == null ? spec.clone() : `${base}${urlOf(path, 0).slice(1, urlOf(path, 0).length)}${rest}`
+}
+
+/// The rules of `@import "a.css" layer(b) supports(c) screen` inside of these conditions.
+function wrapped(rules: string, own conditions: string): string {
+  let rest = conditions
+  while (rest.length > 0 && (rest[0] <= " " || rest[0] == "\"" || rest[0] == "'" || rest[0] == ")")) rest = rest.slice(1, rest.length)
+  if (rest.endsWith(";")) rest = rest.slice(0, rest.length - 1)
+  rest = rest.trim()
+  let layer: string | null = null
+  let supports = ""
+  if (rest.startsWith("layer(")) {
+    const end = rest.indexOf(")") ?? rest.length - 1
+    layer = rest.slice(6, end).clone()
+    rest = rest.slice(end + 1, rest.length).trim()
+  } else if (rest == "layer" || rest.startsWith("layer ")) {
+    layer = ""
+    rest = rest.slice(5, rest.length).trim()
+  }
+  if (rest.startsWith("supports(")) {
+    let depth = 0
+    let end = 8
+    while (end < rest.length) {
+      if (rest[end] == "(") depth++
+      if (rest[end] == ")") depth--
+      end++
+      if (depth == 0) break
+    }
+    supports = rest.slice(8, end).clone()
+    rest = rest.slice(end, rest.length).trim()
+  }
+  let out = rest == "" ? rules.clone() : `@media ${rest}{${rules}}`
+  if (supports != "") out = `@supports ${supports}{${out}}`
+  return layer == null ? out : `@layer ${layer}{${out}}`
+}
+
+/// What each class of a CSS module is called now, with all that it composes.
+// ponytail: `composes … from` inside of a style sheet that a CSS module imports is not followed.
+function namesOf(units: Unit[], id: i64, depth: i64): Map<string, string> {
+  const names = new Map<string, string>()
+  const unit = units[id]
+  // Files that compose from each other in a circle mean nothing.
+  if (depth > 16 || !isScoped(unit.path)) return names
+  let outside = ""
+  const made = scopeStyle(whole(units, id, [], "", _ => "", mut outside), suffixOf(unit.path))
+  const asks = asksOf(unit.path, unit.text)
+  for (const local of made.locals) {
+    let value = ""
+    for (const part of local.parts) {
+      const ask = part.from == "" ? null : asks.findIndex(one => one.link == Link.Names && one.spec == part.from)
+      const to = ask == null ? -1 : unit.targets[ask]
+      const theirs = to < 0 ? new Map<string, string>() : namesOf(units, to, depth + 1)
+      value += `${value == "" ? "" : " "}${theirs.get(part.name) ?? part.name}`
+    }
+    names.set(local.name.clone(), value)
+  }
+  return names
+}
+
+/// Makes the names of a file different from those of others, in the same way on every computer.
+function suffixOf(path: string): string {
+  let hash: u32 = 2166136261
+  for (const byte of path.slice(path.indexOf("/node_modules/") ?? 0, path.length).bytes()) hash = (hash ^ byte as u32) * 16777619
+  const digits = "abcdefghijklmnopqrstuvwxyz0123456789"
+  let out = "_"
+  for (let i = 0; i < 5; i++) {
+    out.push(digits.slice((hash % 36) as i64, (hash % 36) as i64 + 1))
+    hash /= 36
+  }
+  return out
+}

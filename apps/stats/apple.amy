@@ -1,0 +1,232 @@
+//! What needs the frameworks of macOS: pictures of apps and symbols, settings of the system, and texts out of its dictionaries.
+extern framework "AppKit"
+extern framework "CoreGraphics"
+extern framework "CoreFoundation"
+extern library "objc"
+extern struct Rect { x: f64, y: f64, width: f64, height: f64 }
+extern struct Size { width: f64, height: f64 }
+extern function objc_getClass(name: Ptr<u8>): Ptr<u8>
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask(to: Ptr<u8>, what: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask2(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as askNumber(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): i64
+extern function objc_msgSend as askAt(to: Ptr<u8>, what: Ptr<u8>, at: i64): Ptr<u8>
+extern function objc_msgSend as askAll(to: Ptr<u8>, what: Ptr<u8>, keys: Ptr<u8>, options: i64): Ptr<u8>
+extern function objc_msgSend as setNumber(to: Ptr<u8>, what: Ptr<u8>, value: i64, key: Ptr<u8>): void
+extern function objc_msgSend as askSize(to: Ptr<u8>, what: Ptr<u8>): Size
+extern function objc_msgSend as askWeight(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>
+extern function objc_msgSend as askContext(to: Ptr<u8>, what: Ptr<u8>, context: Ptr<u8>, flipped: i64): Ptr<u8>
+extern function objc_msgSend as drawIn(to: Ptr<u8>, what: Ptr<u8>, rect: Rect): void
+extern function objc_autoreleasePoolPush(): Ptr<u8>
+extern function objc_autoreleasePoolPop(pool: Ptr<u8>): void
+extern function dlsym(library: i64, name: Ptr<u8>): Ptr<Ptr<u8>>
+extern function strlen(text: Ptr<u8>): i64
+extern function CFRelease(thing: Ptr<u8>): void
+extern function CFStringCreateWithBytes(allocator: Ptr<u8>, bytes: Ptr<u8>, length: i64, encoding: u32, external: bool): Ptr<u8>
+extern function CFStringGetCString(text: Ptr<u8>, into: Ptr<u8>, size: i64, encoding: u32): bool
+extern function CFDictionaryGetValue(all: Ptr<u8>, key: Ptr<u8>): Ptr<u8>
+extern function CFNumberGetValue(number: Ptr<u8>, kind: i64, into: Ptr<i64>): bool
+extern function CFBooleanGetValue(value: Ptr<u8>): bool
+extern function CGColorSpaceCreateDeviceRGB(): Ptr<u8>
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, row: i64, colors: Ptr<u8>, kind: u32): Ptr<u8>
+extern function CGContextSetBlendMode(context: Ptr<u8>, mode: i32): void
+extern function CGContextSetRGBFillColor(context: Ptr<u8>, red: f64, green: f64, blue: f64, opacity: f64): void
+extern function CGContextFillRect(context: Ptr<u8>, rect: Rect): void
+
+const UTF8: u32 = 0x08000100
+
+/// Runs something, and frees whatever the system made for it on the way. Needed on threads of our own.
+export function pooled<R>(work: () => R): R {
+  unsafe {
+    const pool = objc_autoreleasePoolPush()
+    const made = work()
+    objc_autoreleasePoolPop(pool)
+    return made
+  }
+}
+
+function chars(name: string): Ptr<u8> {
+  const bytes = name.bytes()
+  if (bytes.length == 0 || bytes[bytes.length - 1] != 0) panic("a name has to end with \\0")
+  unsafe { return __address(bytes[0]) }
+}
+function classOf(name: string): Ptr<u8> { unsafe { return objc_getClass(chars(name)) } }
+function send(to: Ptr<u8>, what: string): Ptr<u8> { unsafe { return ask(to, sel_registerName(chars(what))) } }
+function send1(to: Ptr<u8>, what: string, a: Ptr<u8>): Ptr<u8> { unsafe { return ask1(to, sel_registerName(chars(what)), a) } }
+function send2(to: Ptr<u8>, what: string, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8> { unsafe { return ask2(to, sel_registerName(chars(what)), a, b) } }
+function constant(name: string): Ptr<u8> { unsafe { const at = dlsym(-2, chars(name)); return at == null ? null : at[0] } }
+
+/// Room for C to write into.
+export function zeros(count: i64): u8[] {
+  let bytes: u8[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) bytes.push(0)
+  return bytes
+}
+
+/// A text of the system. Whoever makes one gives it back with `letGo`.
+export function textFor(text: string): Ptr<u8> {
+  const bytes = text.bytes()
+  unsafe { return CFStringCreateWithBytes(null, bytes.length == 0 ? null : __address(bytes[0]), bytes.length, UTF8, false) }
+}
+export function letGo(thing: Ptr<u8>) { unsafe { if (thing != null) CFRelease(thing) } }
+
+export function textOf(text: Ptr<u8>): string {
+  if (text == null) return ""
+  let room = zeros(256)
+  unsafe {
+    if (!CFStringGetCString(text, __address(room[0]), 256, UTF8)) return ""
+    return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+function valueIn(all: Ptr<u8>, key: string): Ptr<u8> {
+  const name = textFor(key)
+  unsafe {
+    const value = CFDictionaryGetValue(all, name)
+    letGo(name)
+    return value
+  }
+}
+export function textIn(all: Ptr<u8>, key: string): string { return textOf(valueIn(all, key)) }
+export function flagIn(all: Ptr<u8>, key: string): bool { const value = valueIn(all, key); unsafe { return value != null && CFBooleanGetValue(value) } }
+/// -1 if it is not there.
+export function numberIn(all: Ptr<u8>, key: string): i64 { return numberOf(valueIn(all, key)) }
+function numberOf(value: Ptr<u8>): i64 {
+  let number = -1
+  // 4 is a number of 64 bits.
+  unsafe { if (value != null) CFNumberGetValue(value, 4, __address(number)) }
+  return number
+}
+
+/// Opens an address, a program, or a page of the system settings.
+export function show(address: string) {
+  pooled(() => {
+    const text = textFor(address)
+    send1(send(classOf("NSWorkspace\0"), "sharedWorkspace\0"), "openURL:\0", send1(classOf("NSURL\0"), "URLWithString:\0", text))
+    letGo(text)
+    return true
+  })
+}
+
+/// Small numbers that are there again after a restart.
+export function remembered(key: string): i64 {
+  return pooled(() => {
+    const name = textFor(key)
+    unsafe {
+      const number = askNumber(send(classOf("NSUserDefaults\0"), "standardUserDefaults\0"), sel_registerName(chars("integerForKey:\0")), name)
+      letGo(name)
+      return number
+    }
+  })
+}
+export function remember(key: string, value: i64) {
+  pooled(() => {
+    const name = textFor(key)
+    unsafe { setNumber(send(classOf("NSUserDefaults\0"), "standardUserDefaults\0"), sel_registerName(chars("setInteger:forKey:\0")), value, name) }
+    letGo(name)
+    return true
+  })
+}
+
+// ---- the disk ----
+
+export struct Volume {
+  name: string = ""
+  total: i64 = 0
+  free: i64 = 0
+
+  copy(): Volume { return { name: this.name.clone(), total: this.total, free: this.free } }
+}
+
+/// The disk of the system, and then all others that people see in Finder. What is free is what Finder says: the system empties
+/// caches if somebody needs the room. That answer takes macOS 11 ms for each disk, so nobody should ask often.
+export function volumes(): Volume[] {
+  return pooled(() => {
+    const [name, total, free, now, root] = [constant("NSURLVolumeLocalizedNameKey\0"), constant("NSURLVolumeTotalCapacityKey\0"), constant("NSURLVolumeAvailableCapacityForImportantUsageKey\0"), constant("NSURLVolumeAvailableCapacityKey\0"), constant("NSURLVolumeIsRootFileSystemKey\0")]
+    const keys = send(classOf("NSMutableArray\0"), "array\0")
+    for (const key of [name, total, free, now, root]) send1(keys, "addObject:\0", key)
+    let found: Volume[] = []
+    unsafe {
+      const hidden = 2
+      const mounted = askAll(send(classOf("NSFileManager\0"), "defaultManager\0"), sel_registerName(chars("mountedVolumeURLsIncludingResourceValuesForKeys:options:\0")), null, hidden)
+      if (mounted == null) return found
+      const count = askNumber(mounted, sel_registerName(chars("count\0")), null)
+      for (let i = 0; i < count; i++) {
+        const values = send2(askAt(mounted, sel_registerName(chars("objectAtIndex:\0")), i), "resourceValuesForKeys:error:\0", keys, null)
+        if (values == null) continue
+        const number = (key: Ptr<u8>): i64 => { const value = send1(values, "objectForKey:\0", key); return value == null ? 0 : numberOf(value) }
+        // Only disks of Apple's own kind know about caches.
+        const one: Volume = { name: textOf(send1(values, "objectForKey:\0", name)), total: number(total), free: number(free) > 0 ? number(free) : number(now) }
+        const first = number(root) != 0
+        // An image that came with a download is always full, and nobody asks for its room.
+        if (!first && one.free <= 0) continue
+        found.push(one)
+        if (first) found.swap(0, found.length - 1)
+      }
+    }
+    return found
+  })
+}
+
+// ---- pictures ----
+
+/// Points for `Image`: blue, green, red and opacity.
+export struct Picture {
+  width: i64 = 0
+  height: i64 = 0
+  points: u8[] = []
+
+  copy(): Picture { return { width: this.width, height: this.height, points: this.points.map(x => x) } }
+}
+
+/// The icon of an app or a program, `size` points of the screen wide and high.
+export function iconOf(path: string, size: i64): Picture {
+  return pooled(() => {
+    const name = textFor(path)
+    const image = send1(send(classOf("NSWorkspace\0"), "sharedWorkspace\0"), "iconForFile:\0", name)
+    letGo(name)
+    return drawn(image, size, size, -1)
+  })
+}
+
+/// One of the symbols that macOS has for its own programs, in a color, two points of the screen for each point.
+export function symbol(name: string, size: f64, color: i64): Picture {
+  return pooled(() => {
+    const title = textFor(name)
+    const plain = send2(classOf("NSImage\0"), "imageWithSystemSymbolName:accessibilityDescription:\0", title, null)
+    letGo(title)
+    if (plain == null) return {} as Picture
+    unsafe {
+      const look = askWeight(classOf("NSImageSymbolConfiguration\0"), sel_registerName(chars("configurationWithPointSize:weight:\0")), size, 0.0)
+      const image = send1(plain, "imageWithSymbolConfiguration:\0", look)
+      const own = askSize(image, sel_registerName(chars("size\0")))
+      return drawn(image, (own.width * 2.0) as i64, (own.height * 2.0) as i64, color)
+    }
+  })
+}
+
+function drawn(image: Ptr<u8>, width: i64, height: i64, color: i64): Picture {
+  let points = zeros(width * height * 4)
+  unsafe {
+    const colors = CGColorSpaceCreateDeviceRGB()
+    // Blue first, multiplied by the opacity, which comes last.
+    const context = CGBitmapContextCreate(__address(points[0]), width, height, 8, width * 4, colors, 8194)
+    letGo(colors)
+    if (context == null) return {}
+    const all: Rect = { x: 0.0, y: 0.0, width: width as f64, height: height as f64 }
+    const graphics = classOf("NSGraphicsContext\0")
+    send(graphics, "saveGraphicsState\0")
+    send1(graphics, "setCurrentContext:\0", askContext(graphics, sel_registerName(chars("graphicsContextWithCGContext:flipped:\0")), context, 0))
+    drawIn(image, sel_registerName(chars("drawInRect:\0")), all)
+    send(graphics, "restoreGraphicsState\0")
+    if (color >= 0) {
+      // Only where something is: kCGBlendModeSourceIn.
+      CGContextSetBlendMode(context, 18)
+      CGContextSetRGBFillColor(context, (color >> 16 & 255) as f64 / 255.0, (color >> 8 & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, 1.0)
+      CGContextFillRect(context, all)
+    }
+    letGo(context)
+  }
+  return { width, height, points }
+}

@@ -68,7 +68,12 @@ export struct Node {
   // What can be done with it.
   focusable: bool = false
   disabled: bool = false
-  /// For what can be on or off, and for sliders, from 0 to 1.
+  /// Whether it opens and closes by itself: a `fold`, or a `list` with rows on their way. Then what is in it does not glide too, and
+  /// the keyboard goes back to what is before it when it is gone.
+  folds: bool = false
+  /// Whether the arrow keys only go to it, and do not choose it.
+  waits: bool = false
+  /// For what can be on or off, and for sliders, from 0 to 1. Of a radio button, `value` says where the value is that it changes.
   checked: bool = false
   value: f64 = 0.0
   theme: i64 = 0
@@ -103,6 +108,8 @@ export struct Node {
   fresh: bool = false
   /// How much of it can be seen while it comes in.
   seenShare: f64 = 1.0
+  /// How far it is open, from 0 to 1: it is as high as this part of what is in it. See `fold`.
+  opened: f64 = 1.0
   /// Of what is in it, for one that scrolls.
   content: f64 = 0.0
   paragraph: i64 = -1
@@ -148,7 +155,10 @@ export struct Mark {
   turn: i64 = -1
 }
 
-export enum MarkKind { Box, Line, Text, Picture }
+/// A `Curve` has its heights in the points of the tree, from `from` to `to`, and those of its other edge right behind them if
+/// `picture` is 1. `height` is the color of the line, `color` and `border` those of the area above and below the base, `u` the
+/// base, `v` how much of the area is left there, and `uWidth` how wide the ends fade.
+export enum MarkKind { Box, Line, Text, Picture, Curve }
 
 /// What only the rules of a sheet ask for: names, as parts of the text of the tree, and which row of a list it is.
 export struct Named {
@@ -163,23 +173,31 @@ export struct Named {
   after: i64 = 0
 }
 
+/// What 0 and 1 stand for in the `value` of a slider.
+export struct Limits { id: i64, from: f64, to: f64 }
+
 export struct Tree {
   nodes: Node[] = []
   letters: string = ""
   marks: Mark[] = []
+  /// The heights of its curves.
+  points: f32[] = []
   /// How parts of canvases are turned, counted from the corner of their canvas.
   turns: Turn[] = []
   clips: Clip[] = []
   /// The pictures that its marks show. The tree holds them, since the program may drop them right after.
   pictures: Ptr<Pixels>[] = []
   named: Named[] = []
+  limits: Limits[] = []
 
   mut clear() {
     this.nodes.clear();
     this.letters.clear();
     this.marks.clear();
+    this.points.clear();
     this.turns.clear();
     this.named.clear();
+    this.limits.clear();
     for (const picture of this.pictures) letGo(picture);
     this.pictures.clear();
   }

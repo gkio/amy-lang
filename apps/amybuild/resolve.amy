@@ -1,11 +1,12 @@
 //! Which file an import means: by its ending, `paths` of `tsconfig.json`, and packages of npm with their `exports`. Works with
 //! whole paths. Asks for each folder once and remembers what is in it, until somebody calls `forget`.
 
-import { readFile, readFolder } from "fs"
+import { fileInfo, readFile, readFolder } from "fs"
 import { unescaped } from "../jsparse/characters"
 import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
 import { COMPUTED, Kind, Tree } from "../jsparse/tree"
+import { alternatives, fits, isPattern } from "./glob"
 import { Options } from "./types"
 
 extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
@@ -33,10 +34,15 @@ struct Json {
     const tree = this.tree
     return tree.problem != null || tree.nodes.length < 3 ? 0 : tree.nodes.length - 3
   }
-  /// The value with this name in an object, or 0.
+  /// The value with this name in an object, or 0. If there are two, it is the last one, as in all JSON.
   field(node: i64, name: string): i64 {
-    if (node == 0 || this.tree.kind(node) != Kind.Object) return 0
-    for (const part of this.tree.parts(node)) if (this.tree.kind(part) == Kind.Property && this.name(part) == name) return part - 1
+    const tree = this.tree
+    if (node == 0 || tree.kind(node) != Kind.Object) return 0
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+      if (tree.kind(part) != Kind.Property) continue
+      const key = tree.firstPart(part)
+      if (tree.end(key) - tree.start(key) == name.length + 2 && this.text(key) == name) return part - 1
+    }
     return 0
   }
   name(property: i64): string { return this.text(this.tree.firstPart(property)) }
@@ -59,14 +65,21 @@ struct Config {
 }
 
 export struct Resolver {
+  /// `development` or `production`, which packages can ask for.
+  mode: string
   /// The names in each folder, and whether they are folders themselves.
   folders: Map<string, Map<string, bool>>
   packages: Map<string, Json>
+  /// The package that each folder belongs to.
+  homes: Map<string, string>
   configs: Map<string, i64>
   known: Config[] = []
 
   /// Something may be new or gone.
-  mut forget() { this.folders.clear() }
+  mut forget() {
+    this.folders.clear()
+    this.homes.clear()
+  }
 
   /// The file that `spec` means in `file`, without links in its path, or `null`.
   mut find(file: string, spec: string, way: Way): string | null {
@@ -155,15 +168,39 @@ export struct Resolver {
 
   /// The closest folder above with a `package.json`, or nothing.
   mut packageOf(folder: string): string {
+    const known = this.homes.get(folder)
+    if (known != null) return known
     let at = folder.clone()
-    while (at.length > 1) {
-      if (this.isFile(`${at}/package.json`)) {
-        this.open(at)
-        return at
-      }
-      at = folderOf(at).clone()
+    while (at.length > 1 && !this.isThere(at, "package.json")) at = folderOf(at).clone()
+    if (at.length <= 1) at = ""
+    else this.open(at)
+    this.homes.set(folder.clone(), at.clone())
+    return at
+  }
+
+  /// Whether a folder has this. One of which nobody needs anything else, such as those above the project, is not read.
+  isThere(folder: string, name: string): bool {
+    const names = this.folders.get(folder)
+    return names == null ? fileInfo(`${folder}/${name}`) != null : names.has(name)
+  }
+
+  /// Whether the package of a file says that it does nothing but offer names.
+  mut isCalm(file: string): bool {
+    const own = this.packageOf(folderOf(file))
+    const json = this.packages.get(own)
+    if (json == null) return false
+    const field = json.field(json.root(), "sideEffects")
+    if (field == 0) return false
+    if (json.tree.kind(field) == Kind.False) return true
+    if (json.tree.kind(field) != Kind.Array && json.tree.kind(field) != Kind.String) return false
+    const loud = json.tree.kind(field) == Kind.Array ? json.tree.parts(field) : [field]
+    const path = file.slice(own.length + 1, file.length)
+    for (const one of loud) {
+      const text = json.text(one)
+      const pattern = text.startsWith("./") ? text.slice(2, text.length) : text
+      for (const own of alternatives(pattern.includes("/") ? pattern : `**/${pattern}`)) if (fits(own, path)) return false
     }
-    return ""
+    return true
   }
 
   mut open(folder: string) {
@@ -183,7 +220,7 @@ export struct Resolver {
     let at = from.clone()
     while (true) {
       const place = `${at == "/" ? "" : at}/node_modules`
-      if (!at.endsWith("/node_modules") && this.at(place) != null && this.at(`${place}/${name}`) != null) {
+      if (!at.endsWith("/node_modules") && this.isThere(at, "node_modules") && this.at(`${place}/${name}`) != null) {
         // Links lead to where the package really is, so that nobody gets it twice.
         const real = realOf(`${place}/${name}`)
         if (real != null) return this.inside(real, rest, way)
@@ -226,9 +263,9 @@ export struct Resolver {
     if (json == null || map == 0) return ""
     const tree = json.tree
     const isMap = tree.kind(map) == Kind.Object && tree.parts(map).some(part => tree.kind(part) == Kind.Property && (json.name(part).startsWith(".") || json.name(part).startsWith("#")))
-    if (!isMap) return name == "." ? target(json, map, "", way) : ""
+    if (!isMap) return name == "." ? target(json, map, "", way, this.mode) : ""
     const exact = json.field(map, name)
-    if (exact != 0) return target(json, exact, "", way)
+    if (exact != 0) return target(json, exact, "", way, this.mode)
     // The longest one with a star that fits.
     let best = 0
     let length = -1
@@ -243,7 +280,7 @@ export struct Resolver {
       length = at
       star = name.slice(at, name.length - after.length).clone()
     }
-    return best == 0 ? "" : target(json, best, star, way)
+    return best == 0 ? "" : target(json, best, star, way, this.mode)
   }
 
   /// What the field `browser` of a package puts in the place of a name: a path, `EMPTY`, or nothing.
@@ -298,9 +335,9 @@ export struct Resolver {
     let places: string[] = []
     let best = -1
     for (const alias of this.known[at].aliases) {
-      const fits = alias.star ? spec.length >= alias.before.length + alias.after.length && spec.startsWith(alias.before) && spec.endsWith(alias.after) : spec == alias.before
+      const isMeant = alias.star ? spec.length >= alias.before.length + alias.after.length && spec.startsWith(alias.before) && spec.endsWith(alias.after) : spec == alias.before
       const length = alias.star ? alias.before.length : spec.length + 1
-      if (!fits || length <= best) continue
+      if (!isMeant || length <= best) continue
       best = length
       const middle = alias.star ? spec.slice(alias.before.length, spec.length - alias.after.length) : ""
       places = alias.targets.map(to => {
@@ -318,7 +355,7 @@ export struct Resolver {
   }
 }
 
-export function newResolver(): Resolver { return { folders: new Map(), packages: new Map(), configs: new Map() } }
+export function newResolver(mode: string = "development"): Resolver { return { mode: mode.clone(), folders: new Map(), packages: new Map(), homes: new Map(), configs: new Map() } }
 
 function mainIn(json: Json, folder: string, way: Way): string {
   const root = json.root()
@@ -331,7 +368,7 @@ function mainIn(json: Json, folder: string, way: Way): string {
 }
 
 /// What a value in `exports` leads to: a text, the first condition that holds, or the first of a list.
-function target(json: Json, node: i64, star: string, way: Way): string {
+function target(json: Json, node: i64, star: string, way: Way, mode: string): string {
   const tree = json.tree
   switch (tree.kind(node)) {
     case Kind.String:
@@ -341,14 +378,14 @@ function target(json: Json, node: i64, star: string, way: Way): string {
       return full.startsWith(".") ? joined(json.folder, full) : full
     case Kind.Object:
       for (const part of tree.parts(node)) {
-        if (tree.kind(part) != Kind.Property || !holds(json.name(part), way)) continue
-        const found = target(json, part - 1, star, way)
+        if (tree.kind(part) != Kind.Property || !holds(json.name(part), way, mode)) continue
+        const found = target(json, part - 1, star, way, mode)
         if (found != "") return found
       }
       return ""
     case Kind.Array:
       for (const part of tree.parts(node)) {
-        const found = target(json, part, star, way)
+        const found = target(json, part, star, way, mode)
         if (found != "") return found
       }
       return ""
@@ -356,9 +393,10 @@ function target(json: Json, node: i64, star: string, way: Way): string {
   }
 }
 
-function holds(condition: string, way: Way): bool {
+function holds(condition: string, way: Way, mode: string): bool {
   switch (condition) {
-    case "browser": case "module": case "development": case "default": return true
+    case "browser": case "module": case "default": return true
+    case "development": case "production": return mode == condition
     case "import": return way == Way.Import
     case "require": return way == Way.Require
     case "style": return way == Way.Style
@@ -459,5 +497,45 @@ export function realOf(path: string): string | null {
     const text = __text(real, strlen(real)).clone()
     free(real)
     return text
+  }
+}
+
+// ---- files for a pattern ----
+
+/// All files that fit one of the patterns, and none of those with `!` in front, as whole paths in the order of their names.
+export function filesOf(mut resolver: Resolver, folder: string, root: string, patterns: string[]): string[] {
+  let found: string[] = []
+  const wanted: string[] = []
+  const unwanted: string[] = []
+  for (const pattern of patterns) {
+    const not = pattern.startsWith("!")
+    const own = not ? pattern.slice(1, pattern.length) : pattern
+    for (const one of alternatives(own.startsWith("/") ? `${root}${own}` : joined(folder, own))) {
+      if (not) unwanted.push(one.clone())
+      else wanted.push(one.clone())
+    }
+  }
+  for (const pattern of wanted) {
+    const parts = pattern.split("/")
+    // As much of it as is a plain path.
+    let start = 0
+    while (start < parts.length - 1 && !isPattern(parts[start])) start++
+    walk(mut resolver, parts.slice(0, start).join("/"), pattern, unwanted, mut found)
+  }
+  found.sort()
+  return found
+}
+
+function walk(mut resolver: Resolver, folder: string, pattern: string, unwanted: string[], mut found: string[]) {
+  const deep = pattern.includes("**")
+  const depth = pattern.split("/").length
+  for (const entry of resolver.names(folder)) {
+    const isFolder = entry.endsWith("/")
+    const name = isFolder ? entry.slice(0, entry.length - 1) : entry
+    if (name.startsWith(".") || name == "node_modules") continue
+    const path = `${folder}/${name}`
+    if (isFolder) {
+      if (deep || path.split("/").length < depth) walk(mut resolver, path, pattern, unwanted, mut found)
+    } else if (fits(pattern, path) && !unwanted.some(not => fits(not, path)) && !found.includes(path)) found.push(path)
   }
 }

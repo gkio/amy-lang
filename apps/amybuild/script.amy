@@ -33,7 +33,8 @@ export struct Import { request: i64, name: Span, local: Span, whole: bool }
 export struct Export { request: i64, name: Span, local: Span, whole: bool, live: bool }
 
 /// Other text for a place. With a request, that is the number of the module.
-export struct Edit { start: i64, end: i64, text: string, request: i64 = -1 }
+/// With a symbol, its name.
+export struct Edit { start: i64, end: i64, text: string, request: i64 = -1, symbol: i64 = -1 }
 
 export struct Script {
   requests: Request[] = []
@@ -92,6 +93,13 @@ export function readScript(text: string): Script {
     script.loose = true
   }
   const dead = text.includes(MODE) ? deadParts(tree, mut script) : []
+  describe(tree, dead, mut script)
+  return script
+}
+
+/// Finds all that a module needs and offers. What is inside of `dead` is no part of it.
+export function describe(tree: Tree, dead: Span[], mut script: Script) {
+  const text = tree.text
   let requires: i64[] = []
   // Names that get another value somewhere, in whatever scope. One too many only makes an export slower.
   let assigned: Span[] = []
@@ -148,12 +156,11 @@ export function readScript(text: string): Script {
     }
     if (one.request < 0 && !one.local.isEmpty()) one.live = assigned.some(name => name.of(text) == one.local.of(text))
   }
-  return script
 }
 
 // ---- code for Node ----
 
-const MODE = "process.env.NODE_ENV"
+export const MODE = "process.env.NODE_ENV"
 const DEVELOPMENT = "\"development\""
 
 function isCommon(tree: Tree): bool {
@@ -247,7 +254,7 @@ function isFixed(tree: Tree, node: i64): bool {
 
 const NOTHING: Span = { from: 0, to: 0 }
 
-function spanOf(tree: Tree, node: i64): Span { return { from: tree.start(node) as u32, to: tree.end(node) as u32 } }
+export function spanOf(tree: Tree, node: i64): Span { return { from: tree.start(node) as u32, to: tree.end(node) as u32 } }
 
 /// The name of an import or export, where `default` is nothing. One in quotes is without them.
 function nameOf(tree: Tree, node: i64): Span {
@@ -410,7 +417,7 @@ export function expand(mut script: Script, at: i64, files: string[]) {
 }
 
 /// What a text in quotes says.
-function content(tree: Tree, node: i64): string { return unescaped(tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)) }
+export function content(tree: Tree, node: i64): string { return unescaped(tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)) }
 
 function accept(tree: Tree, node: i64, mut script: Script) {
   const to = request(tree, node, Use.Accept, mut script)

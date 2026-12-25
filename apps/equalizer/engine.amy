@@ -1,0 +1,389 @@
+//! What happens to the sound: programs are added up, go through the filters, get their volume, and are kept from clipping.
+//!
+//! **The part for the audio thread** is `render` and what it calls. That thread has a deadline every few milliseconds, and
+//! everybody hears if it misses one, so it must never wait:
+//! - All memory is there before the sound starts. `newEngine` gets it, and `freeEngine` gives it back after the sound ended.
+//! - It takes no lock. Settings come through four slots with a number: the program fills the next slot and then counts up,
+//!   and the audio thread takes a copy of the last one. If the program was so fast that the slot could have changed meanwhile,
+//!   the copy is thrown away, and the next block tries again.
+//! - It calls nothing but arithmetic. The tests check that it needs no memory at all, and `amy profile` says the same.
+//!
+//! Sound is worked on in blocks of 64 frames, whatever the device asks for, so settings always change equally smoothly.
+//! That and looking ahead for the limiter make it 128 frames late: 2.7 ms.
+import { abs, exp, max, min } from "math"
+import { Biquad } from "./filters"
+
+extern function amy_load(number: Ptr<i64>): i64
+extern function amy_store(number: Ptr<i64>, value: i64): void
+extern function calloc(count: i64, size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+
+export const BANDS = 32
+/// Programs with a fader of their own, and one for all the others.
+export const SOURCES = 32
+export const BLOCK = 64
+export const LATE = 128
+/// How much of the sound can be looked at. The audio thread writes on while somebody reads the last half of it.
+export const RING = 16384
+const SLOTS = 4
+/// The filters that each program can have for itself.
+export const OWN = 10
+/// Of each slot: the filters, the volume of both sides, that of each program, and the filters of each program.
+const SIDES = BANDS * 5
+const GAINS = SIDES + 2
+const OWNS = GAINS + SOURCES
+const NUMBERS = OWNS + SOURCES * OWN * 5
+
+/// Where the sound of a program is. The next frame is `step` numbers further. With `left` null there is none.
+export struct Source { left: Ptr<f32>, right: Ptr<f32>, step: i64 }
+
+/// What a filter remembers of both sides.
+struct Memory { left1: f64, left2: f64, right1: f64, right2: f64 }
+
+export struct Engine {
+  rate: f64
+  /// What the program wants: `sent` is the number of the last slot that is complete.
+  slots: Ptr<f64>
+  sent: i64
+  /// All below belongs to the audio thread. What it took, where each number is just now, and how far it goes with each frame.
+  taken: i64
+  wanted: Ptr<f64>
+  now: Ptr<f64>
+  steps: Ptr<f64>
+  /// Whether the numbers are still on their way.
+  moving: bool
+  memory: Ptr<Memory>
+  sources: Ptr<Source>
+  /// For the programs with filters of their own: whether they have any in this block, what the filters remember, and the block of each side.
+  special: Ptr<bool>
+  owns: Ptr<Memory>
+  ownLeft: Ptr<f64>
+  ownRight: Ptr<f64>
+  /// The block that is filled just now, the one that waits for the limiter, and the one that is played.
+  fill: i64
+  left: Ptr<f64>
+  right: Ptr<f64>
+  waitLeft: Ptr<f64>
+  waitRight: Ptr<f64>
+  playLeft: Ptr<f64>
+  playRight: Ptr<f64>
+  /// How loud the block that waits may be, and the share at the end of the last block.
+  allowed: f64
+  share: f64
+  /// The sum of both sides before and after the filters, for whoever looks at it.
+  before: Ptr<f32>
+  after: Ptr<f32>
+  /// The same for one program after its own filters: the source with the number `watched`, or none.
+  single: Ptr<f32>
+  watched: i64
+  /// How loud each program was in the last block, and all of it before the limiter: at 1 there is no more room.
+  peaks: Ptr<f64>
+  peak: f64
+  /// How many frames were written there, and how many blocks were not silent. Everybody can read these with `written` and `heard`.
+  frames: i64
+  loud: i64
+  /// For how many blocks nothing came in.
+  quiet: i64
+}
+
+function room<T>(count: i64): Ptr<T> {
+  unsafe {
+    const items = calloc(count, __size<T>()) as Ptr<T>
+    if (items == null) panic("out of memory")
+    return items
+  }
+}
+
+export function newEngine(rate: f64): Ptr<Engine> {
+  unsafe {
+    const engine = room<Engine>(1)
+    const [f64s, f32s] = [(count: i64) => room<f64>(count), (count: i64) => room<f32>(count)]
+    __write(engine[0], {
+      rate, slots: f64s(NUMBERS * SLOTS), sent: 0, taken: 0, wanted: f64s(NUMBERS), now: f64s(NUMBERS), steps: f64s(NUMBERS), moving: false,
+      memory: room<Memory>(BANDS), sources: room<Source>(SOURCES), special: room<bool>(SOURCES), owns: room<Memory>(SOURCES * OWN),
+      ownLeft: f64s(SOURCES * BLOCK), ownRight: f64s(SOURCES * BLOCK), fill: 0, left: f64s(BLOCK), right: f64s(BLOCK), waitLeft: f64s(BLOCK), waitRight: f64s(BLOCK),
+      playLeft: f64s(BLOCK), playRight: f64s(BLOCK), allowed: 1.0, share: 1.0, before: f32s(RING), after: f32s(RING), single: f32s(RING), watched: -1, peaks: f64s(SOURCES), peak: 0, frames: 0, loud: 0, quiet: 1000,
+    })
+    const silent: f64[] = []
+    set(engine, [], 1, 1, silent)
+    // Nothing plays yet, so nothing has to change slowly.
+    take(engine)
+    memcpy(engine[0].now as Ptr<u8>, engine[0].wanted as Ptr<u8>, NUMBERS * 8)
+    engine[0].moving = false
+    return engine
+  }
+}
+
+/// Only after the sound has ended.
+export function freeEngine(engine: Ptr<Engine>) {
+  unsafe {
+    const own = engine[0]
+    for (const each of [own.slots, own.wanted, own.now, own.steps, own.left, own.right, own.waitLeft, own.waitRight, own.playLeft, own.playRight, own.ownLeft, own.ownRight, own.peaks]) free(each as Ptr<u8>)
+    free(own.memory as Ptr<u8>)
+    free(own.sources as Ptr<u8>)
+    free(own.before as Ptr<u8>)
+    free(own.after as Ptr<u8>)
+    free(own.single as Ptr<u8>)
+    free(own.special as Ptr<u8>)
+    free(own.owns as Ptr<u8>)
+    free(engine as Ptr<u8>)
+  }
+}
+
+// ---- for the program ----
+
+/// Says how it should sound from now on. `gains` are those of the sources, and 1 for each that is missing; `owns` are the filters that
+/// a source has for itself. Only one thread may call it.
+export function set(engine: Ptr<Engine>, filters: Biquad[], left: f64, right: f64, gains: f64[], owns: Biquad[][] | null = null) {
+  unsafe {
+    const next = engine[0].sent + 1
+    const slot = __address(engine[0].slots[next % SLOTS * NUMBERS])
+    for (let i = 0; i < BANDS; i++) put(__address(slot[i * 5]), i < filters.length ? filters[i] : {})
+    for (let i = 0; i < SOURCES; i++) for (let k = 0; k < OWN; k++) put(__address(slot[OWNS + (i * OWN + k) * 5]), owns != null && i < owns.length && k < owns[i].length ? owns[i][k] : {})
+    slot[SIDES] = left
+    slot[SIDES + 1] = right
+    for (let i = 0; i < SOURCES; i++) slot[GAINS + i] = i < gains.length ? gains[i] : 1.0
+    amy_store(__address(engine[0].sent), next)
+  }
+}
+
+function put(to: Ptr<f64>, filter: Biquad) {
+  unsafe {
+    to[0] = filter.b0
+    to[1] = filter.b1
+    to[2] = filter.b2
+    to[3] = filter.a1
+    to[4] = filter.a2
+  }
+}
+
+/// Which source is written down for itself, or -1 for none.
+export function watch(engine: Ptr<Engine>, source: i64) { unsafe { amy_store(__address(engine[0].watched), source) } }
+
+export function written(engine: Ptr<Engine>): i64 { unsafe { return amy_load(__address(engine[0].frames)) } }
+export function heard(engine: Ptr<Engine>): i64 { unsafe { return amy_load(__address(engine[0].loud)) } }
+
+/// How loud a source was since somebody last asked, from 0 to 1 or a little more, and all sources together with -1.
+export function loudest(engine: Ptr<Engine>, source: i64): f64 {
+  unsafe {
+    const at = source < 0 ? __address(engine[0].peak) : __address(engine[0].peaks[source])
+    const loud = at[0]
+    // If the audio thread writes just now, one block is not seen. The next one is.
+    at[0] = 0.0
+    return loud
+  }
+}
+
+// ---- for the audio thread ----
+
+/// Takes `frames` of the first `count` sources, and gives as many to the device.
+export function render(engine: Ptr<Engine>, count: i64, left: Ptr<f32>, right: Ptr<f32>, step: i64, frames: i64) {
+  unsafe {
+    mut own = engine[0]
+    for (let done = 0; done < frames;) {
+      const size = frames - done < BLOCK - own.fill ? frames - done : BLOCK - own.fill
+      for (let i = 0; i < count; i++) if (own.sources[i].left != null) add(engine, i, done, size)
+      for (let i = 0; i < size; i++) {
+        left[(done + i) * step] = own.playLeft[own.fill + i] as f32
+        right[(done + i) * step] = own.playRight[own.fill + i] as f32
+      }
+      own.fill += size
+      done += size
+      if (own.fill == BLOCK) work(engine)
+    }
+  }
+}
+
+function add(engine: Ptr<Engine>, number: i64, from: i64, size: i64) {
+  unsafe {
+    mut own = engine[0]
+    const source = own.sources[number]
+    // Those with filters of their own are not added up before they went through them.
+    const special = own.special[number]
+    const left = special ? __address(own.ownLeft[number * BLOCK + own.fill]) : __address(own.left[own.fill])
+    const right = special ? __address(own.ownRight[number * BLOCK + own.fill]) : __address(own.right[own.fill])
+    const rise = own.steps[GAINS + number]
+    const gain = own.now[GAINS + number] + rise * own.fill as f64
+    for (let i = 0; i < size; i++) {
+      const at = (from + i) * source.step
+      left[i] += source.left[at] as f64 * (gain + rise * i as f64)
+      right[i] += source.right[at] as f64 * (gain + rise * i as f64)
+    }
+    if (special) return
+    // Every fourth number is enough to see how loud it is.
+    let peak = own.peaks[number]
+    for (let i = 0; i < size; i += 4) peak = larger(peak, abs(source.left[(from + i) * source.step] as f64) * gain)
+    own.peaks[number] = peak
+  }
+}
+
+/// One block is full: it goes through everything, and the one before it is played.
+function work(engine: Ptr<Engine>) {
+  unsafe {
+    mut own = engine[0]
+    const [left, right] = [own.left, own.right]
+    for (let i = 0; i < SOURCES; i++) if (own.special[i]) alone(engine, i)
+    let peak = 0.0
+    for (let i = 0; i < BLOCK; i++) peak = larger(peak, larger(abs(left[i]), abs(right[i])))
+    if (peak > 0.0) { own.quiet = 0; amy_store(__address(own.loud), own.loud + 1) } else own.quiet += 1
+    copy(left, right, own.before, own.frames)
+    // Two seconds after the last sound, nothing is left in the filters that anybody could hear.
+    const asleep = own.quiet as f64 * BLOCK as f64 > own.rate * 2.0
+    if (!asleep) for (let i = 0; i < BANDS; i++) filter(own, i * 5, __address(own.memory[i]), left, right)
+    else if (own.quiet as f64 * BLOCK as f64 <= own.rate * 2.0 + BLOCK as f64) for (let i = 0; i < BANDS; i++) own.memory[i] = { left1: 0.0, left2: 0.0, right1: 0.0, right2: 0.0 }
+    copy(left, right, own.after, own.frames)
+    amy_store(__address(own.frames), own.frames + BLOCK)
+    const [atLeft, atRight, upLeft, upRight] = [own.now[SIDES], own.now[SIDES + 1], own.steps[SIDES], own.steps[SIDES + 1]]
+    for (let i = 0; i < BLOCK; i++) {
+      left[i] *= atLeft + upLeft * i as f64
+      right[i] *= atRight + upRight * i as f64
+    }
+    limit(engine)
+    advance(engine)
+    own.fill = 0
+  }
+}
+
+/// One program goes through its own filters, and then to all others.
+function alone(engine: Ptr<Engine>, number: i64) {
+  unsafe {
+    mut own = engine[0]
+    const [left, right, memory] = [__address(own.ownLeft[number * BLOCK]), __address(own.ownRight[number * BLOCK]), __address(own.owns[number * OWN])]
+    for (let i = 0; i < OWN; i++) filter(own, OWNS + (number * OWN + i) * 5, __address(memory[i]), left, right)
+    if (amy_load(__address(own.watched)) == number) copy(left, right, own.single, own.frames)
+    let peak = 0.0
+    for (let i = 0; i < BLOCK; i++) {
+      peak = larger(peak, abs(left[i]))
+      own.left[i] += left[i]
+      own.right[i] += right[i]
+      left[i] = 0.0
+      right[i] = 0.0
+    }
+    own.peaks[number] = larger(own.peaks[number], peak)
+  }
+}
+
+function larger(a: f64, b: f64): f64 { return a > b ? a : b }
+
+function copy(left: Ptr<f64>, right: Ptr<f64>, ring: Ptr<f32>, at: i64) {
+  unsafe {
+    const to = __address(ring[at % RING])
+    for (let i = 0; i < BLOCK; i++) to[i] = ((left[i] + right[i]) * 0.5) as f32
+  }
+}
+
+/// One filter over both sides. While it changes, its numbers go to the new ones in a straight line. All filters on the way
+/// between two stable ones are stable too: the numbers of the stable ones are a triangle, which has no dents.
+function filter(own: Engine, at: i64, memory: Ptr<Memory>, left: Ptr<f64>, right: Ptr<f64>) {
+  unsafe {
+    const [now, steps] = [__address(own.now[at]), __address(own.steps[at])]
+    let [b0, b1, b2, a1, a2] = [now[0], now[1], now[2], now[3], now[4]]
+    let [left1, left2, right1, right2] = [memory[0].left1, memory[0].left2, memory[0].right1, memory[0].right2]
+    if (own.moving && (steps[0] != 0.0 || steps[1] != 0.0 || steps[2] != 0.0 || steps[3] != 0.0 || steps[4] != 0.0)) {
+      for (let i = 0; i < BLOCK; i++) {
+        const [x, y] = [left[i], right[i]]
+        const [toLeft, toRight] = [b0 * x + left1, b0 * y + right1]
+        left1 = b1 * x + left2 - a1 * toLeft
+        right1 = b1 * y + right2 - a1 * toRight
+        left2 = b2 * x - a2 * toLeft
+        right2 = b2 * y - a2 * toRight
+        left[i] = toLeft
+        right[i] = toRight
+        b0 += steps[0]
+        b1 += steps[1]
+        b2 += steps[2]
+        a1 += steps[3]
+        a2 += steps[4]
+      }
+    } else {
+      if (b0 == 1.0 && b1 == 0.0 && b2 == 0.0 && a1 == 0.0 && a2 == 0.0) return
+      // The same filter, but what goes round does not wait for the result: 7 cycles for each frame and not 10.
+      const [c1, c2] = [b1 - a1 * b0, b2 - a2 * b0]
+      for (let i = 0; i < BLOCK; i++) {
+        const [x, y] = [left[i], right[i]]
+        left[i] = b0 * x + left1
+        right[i] = b0 * y + right1
+        const [nextLeft, nextRight] = [c1 * x + left2 - a1 * left1, c1 * y + right2 - a1 * right1]
+        left2 = c2 * x - a2 * left1
+        right2 = c2 * y - a2 * right1
+        left1 = nextLeft
+        right1 = nextRight
+      }
+    }
+    memory[0] = { left1, left2, right1, right2 }
+  }
+}
+
+/// Keeps every peak at 1 or below, without a click. The share at the edge between two blocks is what the louder one of both
+/// needs, and it goes from edge to edge in a straight line. So it is never too high, and that needs only one block of patience.
+function limit(engine: Ptr<Engine>) {
+  unsafe {
+    mut own = engine[0]
+    let peak = 0.0
+    for (let i = 0; i < BLOCK; i++) peak = larger(peak, larger(abs(own.left[i]), abs(own.right[i])))
+    own.peak = larger(own.peak, peak)
+    const allowed = peak > 1.0 ? 1.0 / peak : 1.0
+    const from = own.share
+    // Back up within about a tenth of a second.
+    const to = min(min(own.allowed, allowed), from >= 0.9999 ? 1.0 : from + (1.0 - from) * BLOCK as f64 / (own.rate * 0.1))
+    const rise = (to - from) / BLOCK as f64
+    for (let i = 0; i < BLOCK; i++) {
+      const share = from + rise * i as f64
+      own.playLeft[i] = own.waitLeft[i] * share
+      own.playRight[i] = own.waitRight[i] * share
+      own.waitLeft[i] = own.left[i]
+      own.waitRight[i] = own.right[i]
+      own.left[i] = 0.0
+      own.right[i] = 0.0
+    }
+    own.share = to
+    own.allowed = allowed
+  }
+}
+
+/// Copies the last settings, if there are new ones.
+function take(engine: Ptr<Engine>) {
+  unsafe {
+    mut own = engine[0]
+    const sent = amy_load(__address(own.sent))
+    if (sent == own.taken) return
+    memcpy(own.wanted as Ptr<u8>, __address(own.slots[sent % SLOTS * NUMBERS]) as Ptr<u8>, NUMBERS * 8)
+    if (amy_load(__address(own.sent)) - sent >= SLOTS - 1) return
+    own.taken = sent
+    own.moving = true
+  }
+}
+
+/// Whether a program has filters of its own, or still has them until they have faded out. Once it has, it keeps the way through them until
+/// the next change. Nobody hears the difference, since what does nothing is left out there too.
+function isSpecial(own: Engine, number: i64): bool {
+  unsafe {
+    if (amy_load(__address(own.watched)) == number) return true
+    for (let i = OWNS + number * OWN * 5; i < OWNS + (number + 1) * OWN * 5; i++) {
+      const nothing = (i - OWNS) % 5 == 0 ? 1.0 : 0.0
+      if (own.wanted[i] != nothing || own.now[i] != nothing) return true
+    }
+    return false
+  }
+}
+
+/// Where the numbers go in the next block: each time a part of the way that is left, about 95 % in 20 ms.
+function advance(engine: Ptr<Engine>) {
+  unsafe {
+    mut own = engine[0]
+    if (own.moving) for (let i = 0; i < NUMBERS; i++) own.now[i] += own.steps[i] * BLOCK as f64
+    const before = own.taken
+    take(engine)
+    if (own.taken != before) for (let i = 0; i < SOURCES; i++) own.special[i] = isSpecial(own, i)
+    if (!own.moving) return
+    const part = 1.0 - exp(0.0 - BLOCK as f64 / (own.rate * 0.007))
+    let far = 0.0
+    for (let i = 0; i < NUMBERS; i++) far = larger(far, abs(own.wanted[i] - own.now[i]))
+    own.moving = far > 1.0e-7
+    for (let i = 0; i < NUMBERS; i++) {
+      own.steps[i] = own.moving ? (own.wanted[i] - own.now[i]) * part / BLOCK as f64 : 0.0
+      if (!own.moving) own.now[i] = own.wanted[i]
+    }
+  }
+}

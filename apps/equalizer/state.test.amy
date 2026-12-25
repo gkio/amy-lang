@@ -1,0 +1,94 @@
+//! What can be set, without a window and without sound.
+import { test } from "test"
+import { abs } from "math"
+import { Shape, gainOf } from "./filters"
+import { Mode } from "./presets"
+import { Settings, read, write } from "./state"
+
+test("presets are chosen, changed, kept and forgotten, each mode for itself", t => {
+  let settings = new Settings()
+  settings.mode = Mode.Expert
+  settings.choose("Smile")
+  t.is([settings.setup().bands.length, settings.setup().bands[0].frequency as i64], [3, 60])
+  t.ok(!settings.changed())
+  settings.setups[2].bands[0].gain = 2
+  t.ok(settings.changed())
+  // Those that come with the program cannot be replaced.
+  t.ok(!settings.keep("Smile"))
+  t.ok(settings.keep("Mine") && settings.isOwn("Mine") && !settings.changed())
+  settings.choose("Flat")
+  t.is(settings.setup().bands.length, 6)
+  settings.mode = Mode.Advanced
+  t.ok(!settings.isOwn("Mine") && settings.setup().bands.length == 10)
+  settings.mode = Mode.Expert
+  settings.choose("Mine")
+  t.is(settings.setup().bands[0].gain, 2.0)
+  settings.forget("Mine")
+  t.is([settings.setup().preset, `${settings.presets().length}`], ["Flat", "5"])
+})
+
+test("a new band goes where there is the most room, up to 32", t => {
+  let settings = new Settings()
+  settings.mode = Mode.Expert
+  settings.setups[2].bands.clear()
+  t.is([settings.addBand(), settings.addBand()], [0, 1])
+  t.is(settings.setup().bands.map(band => band.frequency as i64), [632, 3555])
+  while (settings.addBand() >= 0) {}
+  t.is(settings.setup().bands.length, 32)
+  settings.removeBand(0)
+  t.is([settings.setup().bands.length, settings.setup().bands[0].frequency as i64], [31, 3555])
+})
+
+test("volume, boost, balance and faders become gains", t => {
+  let settings = new Settings()
+  settings.volume = 0.5
+  settings.balance = 0.25
+  t.is(settings.sides(), [0.1875, 0.25])
+  // If the Mac does the volume, nothing is made quieter twice.
+  t.is(settings.sides(true), [0.75, 1.0])
+  settings.boost = 0.5
+  t.is(settings.sides(true), [1.6875, 2.25])
+  settings.setFader("com.apple.Music", "Music", 0.5)
+  t.is(settings.gains(["com.apple.Music", "com.apple.Safari", ""]), [0.25, 1.0, 1.0])
+  settings.mixing = false
+  t.is(settings.gains(["com.apple.Music"]), [1.0])
+  // The gain for everything belongs to the equalizer, and goes with it.
+  settings.setups[1].global = -20
+  t.ok(abs(settings.sides(true)[1] - 0.225) < 0.000001)
+  settings.equalizing = false
+  t.is(settings.sides(true)[1], 2.25)
+})
+
+test("each program has bands of its own", t => {
+  let settings = new Settings()
+  settings.choosePreset("tv", "TV", "Rock")
+  t.ok(settings.presetOf("tv") == "Rock" && !settings.isChanged("tv") && settings.gainOf("tv", 0) == 5.0)
+  // What a preset makes louder it takes back, so that the limiter has nothing to do.
+  t.ok(abs(settings.gains(["tv"])[0] - gainOf(-5)) < 0.000001)
+  settings.setGain("tv", "TV", 0, 99)
+  t.ok(settings.isChanged("tv") && settings.gainOf("tv", 0) == 20.0)
+  t.is(settings.owns(["", "tv", "other"], 48000).map(each => each.length), [0, 10, 0])
+  settings.setEqualizing("tv", "TV", false)
+  t.is(settings.owns(["tv"], 48000)[0].length, 0)
+})
+
+test("settings are the same after they were saved, and an older or broken file is no harm", t => {
+  let settings = new Settings()
+  settings.mode = Mode.Expert
+  settings.choose("Without mains hum")
+  settings.keep("Own")
+  settings.volume = 0.41
+  settings.boost = 0.3
+  settings.setFader("a", "A", 0.68)
+  settings.setOutput("a", "A", "AirPods")
+  settings.setGain("a", "A", 9, -4)
+  settings.setFader("b", "B", 1)
+  const back = try read(write(settings))
+  t.is(write(back), write(settings))
+  t.ok(back.setup().bands[1].shape == Shape.Notch && back.boost == 0.3 && back.outputOf("a") == "AirPods" && back.gainOf("a", 9) == -4.0)
+  // The second one has nothing of its own, so it is not kept.
+  t.is(back.faders.length, 1)
+  const old = try read(`{ "volume": 9, "boost": true, "mode": 7, "later": true, "faders": [{ "id": "a", "name": "A", "volume": 0.5 }] }`)
+  t.is([old.volume, old.boost, old.fader("a"), old.setups.length as f64], [1.0, 0.0, 0.5, 3.0])
+  t.ok(old.mode == Mode.Expert)
+})

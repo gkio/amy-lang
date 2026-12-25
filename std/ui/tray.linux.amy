@@ -1,0 +1,6 @@
+//! Signs in the bar of the desktop on Linux. `tray.macos.amy` has the same function for macOS.
+// ponytail: only says that they are missing.
+
+export function runTray(title: string, code: Ptr<u8>, body: Ptr<u8>, width: f64, height: f64): Ptr<Error> throws {
+  throw new Error("Amy cannot put anything into the menu bar on Linux yet", "ENOSYS");
+}

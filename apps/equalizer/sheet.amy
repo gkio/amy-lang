@@ -1,0 +1,80 @@
+//! What is not drawn on a canvas: the frame, the panels, buttons and menus. Each line of a panel stands in the same columns, so
+//! that everything below each other is aligned.
+export const SHEET = `
+window { --accent: #d3ab62; --focus: #f0d696; --soft: #a29c91; --button: linear-gradient(#34312d, #262421); padding: 0; gap: 0; display: block; background: #0f0e0e; color: #efe8d6; font-size: 13.5px }
+.frame { position: absolute; inset: 0; height: auto; pointer-events: none }
+.light { position: absolute; inset: 0; pointer-events: none; background: linear-gradient(180deg, #ffffff1a, transparent 14px calc(100% - 20px), #0000008c), linear-gradient(90deg, #ffffff0f, transparent 14px calc(100% - 14px), #00000066) }
+.dim { position: absolute; inset: 25px; pointer-events: none; background: linear-gradient(180deg, #0a0a0a80, #060606a8) }
+.strip { position: absolute; left: 25px; right: 25px; bottom: 25px; height: 8px; pointer-events: none; background: linear-gradient(#050505 0 3px, #e9cd8f 3px, #c39a50 5px, #8f6a2c) }
+.line-of-gold { position: absolute; inset: 24px; pointer-events: none; border: 1.5px solid #d3ab62; border-top-color: #f6e2ae; border-radius: 10px; box-shadow: 0 0 0 4px #0a0a0a, inset 0 5px 12px #000000b3 }
+
+/* What scrolls if the screen is too low for all of it, inside of the line of gold. */
+.inside { position: relative; box-sizing: border-box; margin: 26px 26px 34px; height: calc(100% - 60px); padding: 12px 26px 23px; overflow: hidden auto; display: flex; flex-direction: column; gap: 0 }
+.head { flex: none; display: flex; align-items: center; gap: 8px; height: 84px; margin-bottom: 14px }
+.patch { width: 75px; height: 84px }
+.gap { flex: 1 1 0 }
+.solid { position: relative; flex: none; height: 28px; min-height: 28px; padding: 0 13px; border: 0; border-radius: 7px; color: #efe8d6; font-size: 13px;
+  background: linear-gradient(#24221f, #181715); box-shadow: inset 0 1px 0 #ffffff21, inset 0 0 0 1px #ffffff0a, 0 0 0 1px #040404, 0 4px 7px #000000cc, 0 14px 24px #000000bf }
+.solid:hover { background: linear-gradient(#36332e, #262421) }
+.few { width: 36px; font-size: 0 }
+
+.panel { flex: none; display: flex; flex-direction: column; gap: 0; border-radius: 10px;
+  background: linear-gradient(#24221f, #181715); box-shadow: inset 0 1px 0 #ffffff21, inset 0 0 0 1px #ffffff0a, 0 0 0 1px #040404, 0 4px 7px #000000cc, 0 14px 24px #000000bf }
+.programs { margin-top: 16px }
+.none { padding: 0 13px 16px; color: var(--soft) }
+.bad { padding: 0 13px 12px; color: #ff9d8c; line-height: 1.4 }
+
+.line { position: relative; display: grid; grid-template-columns: 19px 111px minmax(120px, 1fr) 74px 26px 12px minmax(120px, 1fr) 42px; align-items: center; height: 46px; padding: 0 7px 0 13px }
+.row { border-top: 1px solid #ffffff13; box-shadow: 0 -1px 0 #0000008c }
+.title { height: 39px }
+.title > .name { grid-column: 1 / 4; padding: 0; font-weight: 600 }
+.title > .state { grid-column: 4 / 8; padding-right: 12px; color: var(--soft); font-size: 13px; text-align: right }
+.sign { grid-column: 1; width: 19px; height: 19px }
+.lever { grid-column: 1; width: 24px; height: 34px; margin-left: -2.5px }
+.main { grid-column: 8; width: 24px; height: 34px; justify-self: end; margin-right: 3px }
+.name { grid-column: 2; padding: 0 12px 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.rail { grid-column: 3; height: 24px }
+.share { grid-column: 4; padding-left: 12px; color: var(--soft); font-size: 12.5px }
+.meter { grid-column: 5; width: 26px; height: 27px }
+.long { grid-column: 2 / 4 }
+.about { grid-column: 4 / 6; justify-self: end; color: var(--soft); font-size: 13px }
+.more { position: relative; grid-column: 8; justify-self: end; width: 30px; height: 30px }
+.more > button { position: absolute; inset: 0; min-height: 0; padding: 0; border: 0; border-radius: 6px; background: transparent; font-size: 0 }
+.more > button:hover { background: #ffffff14 }
+.over { position: absolute; inset: 0; height: auto; pointer-events: none }
+
+.pick { position: relative; grid-column: 7; height: 26px }
+.pick > button { width: 100%; height: 26px; min-height: 26px; padding: 0 28px 0 9px; border: 0; border-radius: 6px; background: var(--button); box-shadow: 0 1px 2px #00000099, inset 0 1px 0 #ffffff17;
+  color: #efe8d6; font-size: 13.5px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.pick > .icon { padding-left: 32px }
+.pick > button:hover { background: linear-gradient(#403c36, #302d29) }
+
+.under { gap: 0; padding-bottom: 14px }
+.under > .line { height: 34px }
+.under > .first { margin: 5px 0 13px }
+.glass { margin: 0 13px 14px; width: auto; border-radius: 6px; background: #0a0908; box-shadow: inset 0 1px 4px #000, 0 1px 0 #ffffff14 }
+.strips { position: relative; gap: 0 }
+.anchor { position: absolute; pointer-events: none }
+.anchor > .menu { pointer-events: auto }
+.add { display: block; width: calc(100% - 26px); height: 28px; min-height: 28px; margin: 6px 13px 8px; padding: 0; border: 0; border-radius: 6px; background: var(--button); box-shadow: 0 1px 2px #00000099, inset 0 1px 0 #ffffff17; color: #efe8d6; font-size: 13px }
+.add:hover { background: linear-gradient(#403c36, #302d29) }
+.add:disabled { color: #6d6558 }
+
+.menu { position: absolute; z-index: 6; top: calc(100% + 4px); left: 0; right: 0; position-try-fallbacks: flip-block; overflow: hidden auto; display: flex; flex-direction: column; gap: 1px; padding: 5px; border-radius: 8px;
+  background: #2a2723; box-shadow: 0 0 0 1px #000, inset 0 1px 0 #ffffff1c, 0 12px 30px #000000d0; animation: appear 120ms ease-out }
+.wide { left: auto; width: 210px }
+.menu > button { flex: none; height: 26px; min-height: 26px; padding: 0 10px; border: 0; border-radius: 5px; background: transparent; color: #efe8d6; font-size: 13px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.menu > button:checked { color: #e9c27c; font-weight: 600 }
+.menu > button:hover, .menu > button:focus-visible { background: #d3ab62; color: #17130a }
+.rule { flex: none; height: 1px; margin: 4px 10px; background: #ffffff1a }
+.form { padding: 10px; gap: 8px }
+.field { display: flex; align-items: center; gap: 8px }
+.field > text { flex: 1 1 0; color: var(--soft); font-size: 13px }
+.menu input { width: 92px; height: 26px; min-height: 26px; padding: 0 8px; border: 1px solid #3b3833; border-radius: 5px; background: #0a0908; font-size: 13px }
+.menu .all { width: 100% }
+.menu input:focus { border-color: #d3ab62 }
+.colors { display: flex; justify-content: space-between; padding: 3px 0 1px }
+.color { width: 16px; height: 16px; min-height: 16px; padding: 0; border: 1px solid #00000060; border-radius: 4px; font-size: 0 }
+.color:checked { border: 2px solid #efe8d6 }
+@keyframes appear { from { opacity: 0 } }
+`

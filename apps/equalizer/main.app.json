@@ -1,0 +1,9 @@
+{
+  "name": "Amy Equalizer",
+  "id": "io.github.gkio.amy-equalizer",
+  "version": "0.1.0",
+  "icon": "icon.png",
+  "menuBarOnly": true,
+  "macOS": "14.2",
+  "plist": { "NSAudioCaptureUsageDescription": "To make the sound of other apps louder, softer or different. It is never recorded, and never leaves this Mac." }
+}

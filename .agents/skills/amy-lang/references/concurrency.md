@@ -14,6 +14,10 @@ end before the tasks it started.
 | different calculations next to each other | `group.run(f)` |
 | something that keeps a thread waiting: files, C functions | `group.thread(f)` |
 | many things that wait for connections, channels, other tasks or `sleep` | `group.task(f)`: light, thousands at once |
+| work that finds more work, such as files that import others | a `group.task(f)` for each, which sends its result into a `Channel`; one loop receives them and starts the next |
+
+Do not take the last one level by level with `parallelMap`: each level then waits for its slowest item. AmyBuild reads the modules of a
+program, and went from 44 to 33 ms for 1,000 files when it stopped to do so.
 
 `AMY_WORKERS=4` sets how many threads there are; otherwise it is one for each processor.
 

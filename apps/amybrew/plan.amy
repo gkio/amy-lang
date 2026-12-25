@@ -2,10 +2,10 @@
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
-import { leave, sentence } from "./answer"
+import { refusal, sentence } from "./answer"
 import { formulaOf, closureOf } from "./formula"
-import { Bottle, bottleOf, minimumsOf } from "./bottle"
-import { copyOf, fetch } from "./fetch"
+import { Bottle, bottleOf, fitsHere, minimumsOf } from "./bottle"
+import { copyOfDownload, fetch } from "./fetch"
 import { Service, serviceOf } from "./service"
 import { checkSteps } from "./steps"
 import { isDisabled, isDeprecated, whyNot } from "./state"
@@ -45,13 +45,13 @@ export function add(settings: Settings, packages: Packages, name: string, asked:
     if (jobs.some(job => job.bottle.formula.name == need)) continue
     const there = thereOf(settings, need)
     if (there.versions.length > 0) {
-      if (!isFromCore(settings, need)) throw leave(`${name} needs ${need}, and the one that is installed is from another tap`)
+      if (!isFromCore(settings, need)) throw refusal(`${name} needs ${need}, and the one that is installed is from another tap`)
       const newest = (try formulaOf(packages, need)).version
       if (there.used != "" && there.versions.some(version => version == newest)) continue
       if (there.used != "") {
         // An older one is good enough if it is not older than what the bottle was built with.
         if (minimums == null) {
-          try fetch(settings, [copyOf(bottle.manifest)])
+          try fetch(settings, [copyOfDownload(bottle.manifest)])
           minimums = try minimumsOf(settings, bottle)
         }
         const least = minimums.textAt(need)
@@ -107,16 +107,15 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
   const formula = try formulaOf(packages, name)
   const entry = formula.entry
   const about = packages.aboutFormula(name)
-  if (about == null) throw leave(`there is no formula ${name}`)
-  if (about.incompatible) throw leave(`${name} does not work on this Mac`)
+  if (about == null) throw refusal(`there is no formula ${name}`)
+  if (about.incompatible) throw refusal(`${name} does not work on this Mac`)
   if (isDisabled(about, today())) throw new Error(`${name} has been ${whyNot(entry, true)}`, "DISABLED")
   try checkSteps(entry, name)
   const only = entry.place("pour_bottle_args")
   const condition = only < 0 ? "" : entry.items[only].textAt(":only_if")
-  if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw leave(`${name} needs the Command Line Tools: xcode-select --install`)
-  if (condition == ":default_prefix" && settings.prefix != "/opt/homebrew") throw leave(`the bottle of ${name} only works in /opt/homebrew`)
-  const cellar = entry.textAt("bottle_cellar")
-  if (cellar != "" && cellar != ":any" && cellar != ":any_skip_relocation" && cellar != settings.cellar) throw leave(`the bottle of ${name} only works in ${cellar}`)
+  if (condition == ":clt_installed" && !isFolder("/Library/Developer/CommandLineTools/usr/bin")) throw refusal(`${name} needs the Command Line Tools: xcode-select --install`)
+  if (condition == ":default_prefix" && settings.prefix != "/opt/homebrew") throw refusal(`the bottle of ${name} only works in /opt/homebrew`)
+  if (!fitsHere(settings, entry)) throw refusal(`the bottle of ${name} only works in ${entry.textAt("bottle_cellar")}`)
   try checkRequirements(settings, name, entry)
   const conflicts = entry.place("conflicts")
   if (conflicts >= 0) for (const one of entry.items[conflicts].items) {
@@ -124,13 +123,13 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
     if (isLink(`${settings.prefix}/${LINKED}/${other}`)) throw new Error(`${name} and ${other} cannot be linked at the same time. \`amybrew unlink ${other}\` makes room for ${name}.`, "CONFLICT")
   }
   for (const other of entry.textsAt("oldnames")) {
-    if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw leave(`${name} is installed under its old name ${other}`)
+    if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw refusal(`${name} is installed under its old name ${other}`)
   }
   for (const other of entry.textsAt("aliases")) {
     const path = `${settings.prefix}/opt/${other}`
-    if (targetAt(path).kind != Kind.None && !resolved(path).startsWith(`${settings.cellar}/${name}/`)) throw leave(`opt/${other} is taken`)
+    if (targetAt(path).kind != Kind.None && !resolved(path).startsWith(`${settings.cellar}/${name}/`)) throw refusal(`opt/${other} is taken`)
   }
-  if (!isWritable(settings.cellar) && entryAt(settings.cellar).kind != Kind.None || !isWritable(settings.prefix)) throw leave(`${settings.prefix} belongs to somebody else`)
+  if (!isWritable(settings.cellar) && entryAt(settings.cellar).kind != Kind.None || !isWritable(settings.prefix)) throw refusal(`${settings.prefix} belongs to somebody else`)
   const warning = isDeprecated(about, today()) ? `${name} has been ${whyNot(entry, false)}` : ""
   let bottle = try bottleOf(settings, formula, try closureOf(settings, packages, name), asked)
   bottle.warning = warning
@@ -144,13 +143,13 @@ function checkRequirements(settings: Settings, name: string, entry: Json) throws
   for (const item of entry.items[at].items) {
     const what = item.type == Type.Text ? item.text : item.keys[0]
     if (!what.startsWith(":") || what == ":macos" && item.type == Type.Text) continue
-    if (item.type == Type.Text) throw leave(`${name} needs ${what}`)
+    if (item.type == Type.Text) throw refusal(`${name} needs ${what}`)
     const words = item.items[0].type == Type.Text ? [item.items[0].text] : item.items[0].items.map(word => word.text)
     if (words.some(word => word == ":build")) continue
     const system = systemNumber(words[0].slice(1, words[0].length))
     const fits = what == ":macos" && system > 0 && settings.system >= system || what == ":maximum_macos" && system >= settings.system
       || what == ":arch" && words.some(word => word == ":arm64")
-    if (!fits) throw leave(`${name} needs ${what} ${words.join(" ")}`)
+    if (!fits) throw refusal(`${name} needs ${what} ${words.join(" ")}`)
   }
 }
 

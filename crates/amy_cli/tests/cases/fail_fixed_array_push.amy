@@ -1,4 +1,4 @@
 let cells: i64[3]
 cells.push(1)
-//! 2: cannot change a borrowed value
+//! 2: an array of a fixed length has no `push`
 //? one report

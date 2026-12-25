@@ -1,0 +1,6 @@
+// A function that keeps what it gets cannot take a borrow.
+function put<T>(mut all: T[], own value: T) { all.push(value) }
+const xs = [[1], [2]]
+let all: i64[][] = []
+put(mut all, xs.at(0))
+//! 5: expected i64[], found ref i64[] | null

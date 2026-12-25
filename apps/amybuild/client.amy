@@ -251,19 +251,12 @@ function sheet(path, text) {
 }
 
 const styles = new WeakMap()
-function restyle({ path, url, text }) {
-  if (sheets.has(path) && text !== null) sheet(path, text)
+function restyle({ path, text }) {
+  if (sheets.has(path)) sheet(path, text)
   for (const link of document.querySelectorAll('link[rel=stylesheet]')) {
     const old = new URL(link.href)
     if (old.origin !== location.origin || old.pathname !== path) continue
     let style = styles.get(link)
-    if (text === null) {
-      const next = link.cloneNode()
-      next.href = url
-      next.onload = () => { link.remove(); style?.remove() }
-      link.after(next)
-      continue
-    }
     if (!style) {
       style = document.createElement('style')
       style.media = link.media

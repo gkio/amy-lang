@@ -1,0 +1,64 @@
+//! What the user has written behind the name of a command.
+import { How } from "./cask"
+import { caskOptions } from "./parts"
+
+/// The words of a command: `flags` in the order given, and `names`.
+export struct Words { command: string, flags: string[], names: string[] }
+
+export function wordsOf(words: string[]): Words {
+  const found: Words = { command: words.length == 0 ? "help" : words[0], flags: [], names: [] }
+  let onlyNames = false
+  for (let i = 1; i < words.length; i++) {
+    if (words[i] == "--") onlyNames = true
+    else if (words[i].startsWith("-") && !onlyNames) found.flags.push(words[i])
+    else found.names.push(words[i])
+  }
+  return found
+}
+
+/// Which of the flags are given. Any other flag is an error, so that none is ever ignored.
+export function flagsOf(words: Words, known: string[]): bool[] throws {
+  for (const flag of words.flags) if (!known.some(other => other == flag)) throw unknownFlag(words.command, flag)
+  return known.map(flag => words.flags.some(other => other == flag))
+}
+
+export function unknownFlag(command: string, flag: string): Error { return new Error(`AmyBrew has no flag ${flag} for ${command}. All about this command: amybrew help ${command}`, "USAGE") }
+
+/// Whether only formulae or only casks are meant.
+export struct Only { formulae: bool, casks: bool }
+
+const KINDS = ["--formula", "--formulae", "--cask", "--casks"]
+
+export function kindsOf(words: Words): Only throws {
+  const given = KINDS.map(flag => words.flags.some(other => other == flag))
+  const [formulae, casks] = [given[0] || given[1], given[2] || given[3]]
+  if (formulae && casks) throw new Error("--formula and --cask are mutually exclusive.", "USAGE")
+  return { formulae, casks }
+}
+
+/// The same flags with those that say which kind is meant.
+export function withKinds(words: Words, known: string[]): bool[] throws {
+  const all = known.map(flag => flag)
+  for (const flag of KINDS) all.push(flag)
+  return try flagsOf(words, all)
+}
+
+/// Takes the wishes that only casks have out of the words, those in HOMEBREW_CASK_OPTS first.
+export function placesFrom(words: Words, mut own: How): Words throws {
+  const rest: Words = { command: words.command, flags: [], names: words.names.map(name => name) }
+  const given = caskOptions()
+  for (const flag of words.flags) given.push(flag)
+  for (const flag of given) {
+    switch (flag) {
+      case "--force": case "-f": own.force = true
+      case "--adopt": own.adopts = true
+      case "--skip-cask-deps": own.alone = true
+      case "--require-sha": own.needsSum = true
+      case "--binaries": own.binaries = true
+      case "--no-binaries": own.binaries = false
+      default: if (flag.includes("dir=") || flag.startsWith("--language=")) { if (words.flags.some(other => other == flag)) own.places.push(flag.clone()) }
+        else rest.flags.push(flag.clone())
+    }
+  }
+  return rest
+}

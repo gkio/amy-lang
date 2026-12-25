@@ -152,6 +152,7 @@ The line is known, but not why it is slow? Go by what you see:
 | it has threads or tasks, and `parallelism` is low | `path` | what the end waited for, by line: `path_ms`; `beside` is what nobody waited for | make that line faster or divide it; more threads if `path_ready_ms` is large |
 | memory rises as long as it runs | `waste` | the container that only gets more entries, and the bytes for each: `only-grows` | a limit, or `delete` what is over |
 | `useful` is large | `counts` | how often each loop runs | only less work |
+| `cthread_yield` or `pthread_mutex_lock` is high up in `--focus functions --sort self_ms` | `time` | threads stand in line for one lock; the stack of that finding says which | ask before you lock, or give each thread its own |
 | `system_cpu_ms` is large | `kernel` | what the system does inside of a call such as `open` | only fewer calls |
 
 `amy profile help this_system` lists under `collect` what this version on this computer can do. `counters`, `branches`,

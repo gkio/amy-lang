@@ -1,0 +1,115 @@
+//! The one script that a page gets while it is developed: each module as a function, behind all that it needs. Pure: modules
+//! in, texts out.
+
+import { Form, Unit } from "./link"
+import { urlOf } from "./url"
+
+/// Modules in the order of the bundle, and those that the page starts one after the other. A circle depends on where it is
+/// entered, so all that is first reached inside of one is left to the module that leads there.
+struct Order { ids: i64[] = [], starts: i64[] = [] }
+
+export struct Bundle {
+  text: string
+  /// The modules in it.
+  ids: i64[]
+}
+
+/// `head` is what stands in front, and `map` the address of the source map.
+export function bundleOf(units: Unit[], page: i64, own head: string, map: string): Bundle {
+  const orders = ordersOf(units, page)
+  const ids: i64[] = []
+  let text = head
+  for (const order of orders) for (const id of order.ids) {
+    text.push(units[id].code.text)
+    ids.push(id)
+  }
+  text.push("__go([")
+  for (let i = 0; i + 1 < orders.length; i++) text += `[${orders[i].starts.join()}],`
+  text += `])\n//# sourceMappingURL=${map}\n`
+  return { text, ids }
+}
+
+/// A module that a page asks for while it runs, and all that it leads to.
+export function allFrom(units: Unit[], id: i64): i64[] {
+  let seen = units.map(_ => false)
+  let order: Order = {}
+  walk(units, id, mut seen, mut order)
+  for (let i = 0; i < order.ids.length; i++) if (hasRequests(units[order.ids[i]])) {
+    for (const target of units[order.ids[i]].targets) walk(units, target, mut seen, mut order)
+  }
+  return order.ids.map(x => x)
+}
+
+/// Where each line of the bundle comes from. `lines` is how many are in front, and `original` gives the text of the file.
+// ponytail: whole lines. For columns, `Code` has to keep its edits.
+export function mapOf(units: Unit[], page: i64, lines: i64, original: (id: i64) => string): string {
+  let line = lines
+  let sections = ""
+  for (const order of ordersOf(units, page)) for (const id of order.ids) {
+    const unit = units[id]
+    if ((unit.form == Form.Script || unit.form == Form.Common) && unit.code.start > 0) {
+      let mappings = "AAAA"
+      for (const byte of unit.text.bytes()) if (byte == "\n") mappings.push(";AACA")
+      sections += `${sections == "" ? "" : ","}{"offset":{"line":${line},"column":${unit.code.start}},"map":{"version":3,"names":[],"sources":[${JSON.stringify(unit.path)}],"sourcesContent":[${JSON.stringify(original(id))}],"mappings":"${mappings}"}}`
+    }
+    for (const byte of unit.code.text.bytes()) if (byte == "\n") line++
+  }
+  return `{"version":3,"sections":[${sections}]}`
+}
+
+/// The modules of each script of a page, so that each stands behind all that it needs. Then those for `import()`.
+function ordersOf(units: Unit[], page: i64): Order[] {
+  let seen = units.map(_ => false)
+  const orders: Order[] = []
+  const all: i64[] = []
+  for (const entry of units[page].deps) {
+    let order: Order = {}
+    walk(units, entry, mut seen, mut order)
+    // Also if another script has it already, since that one may have failed before.
+    if (order.starts.length == 0) order.starts.push(entry)
+    for (const one of order.ids) all.push(one)
+    orders.push(order)
+  }
+  let later: Order = {}
+  for (let i = 0; i < all.length; i++) {
+    if (!hasRequests(units[all[i]])) continue
+    const count = later.ids.length
+    for (const target of units[all[i]].targets) walk(units, target, mut seen, mut later)
+    for (let j = count; j < later.ids.length; j++) all.push(later.ids[j])
+  }
+  later.starts.clear()
+  orders.push(later)
+  return orders
+}
+
+/// The targets of a script are modules. Those of a style sheet are in its text already.
+function hasRequests(unit: Unit): bool { return unit.script.requests.length > 0 }
+
+/// `id` behind all that it needs. Without calling itself, because a chain can be as long as the project.
+function walk(units: Unit[], id: i64, mut seen: bool[], mut order: Order) {
+  if (seen[id]) return
+  const path = [id]
+  const next = [0]
+  seen[id] = true
+  // Where in `path` the first module stands that is in a circle.
+  let circle = units[id].cyclic ? 0 : -1
+  while (path.length > 0) {
+    const top = path.length - 1
+    const deps = units[path[top]].deps
+    if (next[top] == deps.length) {
+      order.ids.push(path[top])
+      if (circle < 0 || circle == top) order.starts.push(path[top])
+      if (circle == top) circle = -1
+      path.pop()
+      next.pop()
+      continue
+    }
+    const to = deps[next[top]]
+    next[top]++
+    if (seen[to]) continue
+    seen[to] = true
+    if (circle < 0 && units[to].cyclic) circle = path.length
+    path.push(to)
+    next.push(0)
+  }
+}

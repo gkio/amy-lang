@@ -48,6 +48,14 @@ export struct Packages {
     try { return unescaped(text.slice(from, plainEnd(text, from))) } catch (e) { return "" }
   }
 
+  /// The names that people read of a cask, with commas in between.
+  titles(about: Package): string {
+    const text = this.payload.text(about.from, about.to)
+    const from = text.indexOf("\"names\":[")
+    if (from == null) return ""
+    try { return parseJson(text.slice(from + 8, (text.indexOf("]", from) ?? from) + 1)).items.map(item => item.text).join(", ") } catch (e) { return "" }
+  }
+
   eachFormula(visit: (name: string) => void) { this.each(FORMULAE, (name, rest) => visit(name)) }
   eachCask(visit: (name: string) => void) { this.each(CASKS, (name, rest) => visit(name)) }
   eachAlias(visit: (name: string, target: string) => void) { this.each(PAIRS[0], visit) }

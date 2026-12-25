@@ -2,21 +2,22 @@
 //! beside the list and the same lock. Its own update takes longer, as it asks the repository of every tap with git.
 import { exists, writeFile } from "fs"
 import { Settings } from "./settings"
-import { packagesPath, takeOut } from "./packages"
-import { leave } from "./answer"
+import { Packages, loadPackages, packagesAge, packagesPath, takeOut } from "./packages"
+import { Board, Look } from "./look"
+import { refusal } from "./answer"
 import { folderOf, lockFile, makeFolders, readFirstLine, removeFile, renamePath, run, touch } from "./unix"
 
 export function addressOf(settings: Settings): string { return `https://formulae.brew.sh/api/internal/packages.${settings.tag}.jws.json` }
 
 /// Returns "" if the list is the newest one now, or else why not. Then the old list is still there.
 export function refresh(settings: Settings): string throws {
-  if (settings.tag == "") throw leave("this Mac has no Apple silicon")
+  if (settings.tag == "") throw refusal("this Mac has no Apple silicon")
   const path = packagesPath(settings)
   const address = addressOf(settings)
   const locks = `${settings.prefix}/var/homebrew/locks`
   try makeFolders(locks)
   try makeFolders(folderOf(path))
-  if (!(try lockFile(`${locks}/packages.${settings.tag}.jws.json.download.lock`))) throw leave("another update is running")
+  if (!(try lockFile(`${locks}/packages.${settings.tag}.jws.json.download.lock`))) throw refusal("another update is running")
   const next = `${path}.new`
   const code = `${next}.code`
   const words = [
@@ -46,4 +47,18 @@ export function refresh(settings: Settings): string throws {
   } catch (e) { trouble = e.message }
   for (const end of ["", ".etag", ".code", ".payload"]) if (exists(`${next}${end}`)) try removeFile(`${next}${end}`)
   return trouble
+}
+
+/// The packages, not older than `limit` seconds unless there is no way to Homebrew. Before any command, brew asks after 7 days.
+export function packagesFor(settings: Settings, limit: i64 = 604800): Packages throws {
+  const age = packagesAge(settings)
+  if (age < 0 || age > limit && settings.updateAfter >= 0) {
+    let board: Board = { look: Look.of(settings) }
+    if (settings.terminal) board.show(board.look.grey("asking Homebrew for new packages\n"))
+    const trouble = try refresh(settings)
+    if (settings.terminal) board.show("")
+    if (trouble != "" && age < 0) throw refusal(trouble)
+    if (trouble != "") printError(`Warning: ${trouble}, so this is the list of packages from ${age / 86400} ${age / 86400 == 1 ? "day" : "days"} ago.`)
+  }
+  return try loadPackages(settings)
 }

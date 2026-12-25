@@ -1,0 +1,281 @@
+//! Everything that can be set, and what it means for the sound. Knows nothing about windows and devices.
+import { readFile, writeFile } from "fs"
+import { max, min, round, sqrt } from "math"
+import { BANDS, OWN, SOURCES } from "./engine"
+import { Band, Biquad, GAIN, LOWEST, HIGHEST, Shape, biquad, gainOf } from "./filters"
+import { COLORS, MODES, Mode, OCTAVES, Preset, Setup, copyOf, presets } from "./presets"
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+
+/// What one program has for itself. It is known by the name that the system has for it. `gains` are those of the bands of
+/// `Mode.Advanced`, and `trim` is what a preset takes back so that the limiter has nothing to do, all in dB. `output` is the name that the
+/// system has for the device, or "" for the one that the Mac uses.
+export struct Fader {
+  id: string, name: string, volume: f64 = 1.0, equalizing: bool = true, gains: f64[], trim: f64 = 0.0, preset: string = "Flat", output: string = ""
+
+  copy(): Fader {
+    return { id: this.id.clone(), name: this.name.clone(), volume: this.volume, equalizing: this.equalizing, gains: this.gains.map(x => x), trim: this.trim, preset: this.preset.clone(), output: this.output.clone() }
+  }
+  /// Whether it is as if nobody had ever touched it, so that it needs no tap of its own.
+  isUntouched(): bool { return this.volume == 1.0 && this.output == "" && (!this.equalizing || this.trim == 0.0 && this.gains.every(x => x == 0.0)) }
+}
+function newFader(id: string, name: string): Fader { const gains: f64[] = []; for (let i = 0; i < OWN; i++) gains.push(0); return { id: id.clone(), name: name.clone(), gains } }
+
+export struct Settings {
+  /// From 0 to 1, only for a device that has no volume of its own.
+  volume: f64 = 1.0
+  /// How much louder than the Mac can do: 0 is nothing, and 1 twice as loud as that.
+  boost: f64 = 0.0
+  /// -1 is only the left side, and 1 only the right one.
+  balance: f64 = 0.0
+  mixing: bool = true
+  faders: Fader[]
+  equalizing: bool = true
+  mode: Mode = Mode.Advanced
+  /// One for each mode.
+  setups: Setup[]
+  /// Those that somebody made.
+  own: Preset[]
+
+  static new(): Settings { return { setups: MODES.map(mode => first(mode)), own: [], faders: [] } }
+
+  /// What is chosen just now.
+  setup(): ref Setup { return this.setups[this.mode as i64] }
+
+  /// All that can be chosen in this mode, those that somebody made last.
+  presets(): Preset[] { return this._presetsOf(this.mode) }
+
+  _presetsOf(mode: Mode): Preset[] {
+    const all = presets(mode)
+    for (const each of this.own) if (each.mode == mode as i64) all.push({ mode: each.mode, setup: copyOf(each.setup) })
+    return all
+  }
+
+  mut choose(name: string) { for (const each of this.presets()) if (each.setup.preset == name) this.setups[this.mode as i64] = copyOf(each.setup) }
+
+  /// Whether the bands are not those of the preset any more.
+  changed(): bool {
+    const now = this.setup()
+    for (const each of this.presets()) if (each.setup.preset == now.preset) return !same(now, each.setup)
+    return true
+  }
+
+  /// Keeps the bands under a name. One of the same name that somebody made is replaced; those that come with the program are not.
+  mut keep(name: string): bool {
+    if (name == "" || presets(this.mode).some(each => each.setup.preset == name)) return false
+    this._drop(name)
+    this.setups[this.mode as i64].preset = name.clone()
+    const kept = copyOf(this.setup())
+    this.own.push({ mode: this.mode as i64, setup: kept })
+    return true
+  }
+
+  isOwn(name: string): bool { return this.own.some(each => each.mode == this.mode as i64 && each.setup.preset == name) }
+
+  mut forget(name: string) { this._drop(name); this.setups[this.mode as i64] = first(this.mode) }
+
+  mut _drop(name: string) {
+    const left: Preset[] = []
+    for (const each of this.own) if (each.mode != this.mode as i64 || each.setup.preset != name) left.push({ mode: each.mode, setup: copyOf(each.setup) })
+    this.own = left
+  }
+
+  /// A new band where the widest gap is, as the ear hears it.
+  mut addBand(): i64 {
+    mut bands = this.setups[Mode.Expert as i64].bands
+    if (bands.length >= BANDS) return -1
+    let places: f64[] = [LOWEST, HIGHEST]
+    for (const band of bands) places.push(band.frequency)
+    places.sort((a, b) => a - b)
+    let [best, widest] = [630.0, 0.0]
+    for (let i = 1; i < places.length; i++) {
+      const wide = places[i] / places[i - 1]
+      if (wide > widest * 1.0001) { widest = wide; best = round(sqrt(places[i - 1] * places[i])) }
+    }
+    bands.push({ frequency: best, color: COLORS[bands.length % COLORS.length] })
+    return bands.length - 1
+  }
+
+  mut removeBand(index: i64) {
+    mut bands = this.setups[Mode.Expert as i64].bands
+    for (let i = index; i + 1 < bands.length; i++) bands[i] = bands[i + 1]
+    bands.pop()
+  }
+
+  // ---- what each program has for itself ----
+
+  _at(id: string): i64 { return this.faders.findIndex(each => each.id == id) ?? -1 }
+  /// Only what is changed is written down.
+  mut _own(id: string, name: string): i64 {
+    const at = this._at(id)
+    if (at >= 0) return at
+    this.faders.push(newFader(id, name))
+    return this.faders.length - 1
+  }
+
+  fader(id: string): f64 { const at = this._at(id); return at < 0 ? 1.0 : this.faders[at].volume }
+  mut setFader(id: string, name: string, volume: f64) { const at = this._own(id, name); this.faders[at].volume = volume }
+  outputOf(id: string): string { const at = this._at(id); return at < 0 ? "" : this.faders[at].output.clone() }
+  mut setOutput(id: string, name: string, output: string) { const at = this._own(id, name); this.faders[at].output = output.clone() }
+  isEqualizing(id: string): bool { const at = this._at(id); return at < 0 || this.faders[at].equalizing }
+  mut setEqualizing(id: string, name: string, on: bool) { const at = this._own(id, name); this.faders[at].equalizing = on }
+  gainOf(id: string, band: i64): f64 { const at = this._at(id); return at < 0 ? 0.0 : this.faders[at].gains[band] }
+  mut setGain(id: string, name: string, band: i64, gain: f64) { const at = this._own(id, name); this.faders[at].gains[band] = max(-GAIN, min(gain, GAIN)) }
+  presetOf(id: string): string { const at = this._at(id); return at < 0 ? "Flat" : this.faders[at].preset.clone() }
+  /// Whether the bands of a program are not those of its preset any more.
+  isChanged(id: string): bool {
+    const at = this._at(id)
+    if (at < 0) return false
+    for (const each of this.programPresets()) if (each.setup.preset == this.faders[at].preset) return each.setup.bands.some((band, i) => band.gain != this.faders[at].gains[i])
+    return true
+  }
+  mut choosePreset(id: string, name: string, preset: string) {
+    for (const each of this.programPresets()) if (each.setup.preset == preset) {
+      const at = this._own(id, name)
+      this.faders[at].gains = each.setup.bands.map(band => band.gain)
+      this.faders[at].trim = each.setup.global
+      this.faders[at].preset = preset.clone()
+    }
+  }
+  /// What a program can choose from: that of `Mode.Advanced`, whatever the window shows.
+  programPresets(): Preset[] { return this._presetsOf(Mode.Advanced) }
+
+  // ---- what it means for the engine ----
+
+  filters(rate: f64): Biquad[] { return this.equalizing ? this.setup().bands.map(band => biquad(band, rate)) : [] }
+
+  /// What both sides are multiplied by. If the device has a volume of its own (`outside`), the Mac does that part.
+  sides(outside: bool = false): [f64, f64] {
+    const all = taper(1.0 + this.boost) * (outside ? 1.0 : taper(this.volume)) * (this.equalizing ? gainOf(this.setup().global) : 1.0)
+    return [all * min(1.0, 1.0 - this.balance), all * min(1.0, 1.0 + this.balance)]
+  }
+
+  /// The gains of some programs, in their order, and 1 for all others.
+  gains(ids: string[]): f64[] {
+    return ids.map(id => {
+      const at = this._at(id)
+      return !this.mixing || at < 0 ? 1.0 : taper(this.faders[at].volume) * (this.faders[at].equalizing ? gainOf(this.faders[at].trim) : 1.0)
+    })
+  }
+
+  /// The filters of the same programs, and none for those that have none.
+  owns(ids: string[], rate: f64): Biquad[][] {
+    const all: Biquad[][] = []
+    for (const id of ids) {
+      const at = this._at(id)
+      if (!this.mixing || at < 0 || !this.faders[at].equalizing || this.faders[at].gains.every(x => x == 0.0)) { all.push([]); continue }
+      all.push(OCTAVES.map((frequency, i) => biquad({ frequency, gain: this.faders[at].gains[i], q: 1.41 }, rate)))
+    }
+    return all
+  }
+}
+
+/// Half way up is a quarter of the voltage, 12 dB less, which sounds about half as loud.
+export function taper(volume: f64): f64 { return volume * volume }
+
+function first(mode: Mode): Setup { const all = presets(mode); return copyOf(all[0].setup) }
+
+function same(a: Setup, b: Setup): bool {
+  if (a.bands.length != b.bands.length || a.global != b.global) return false
+  for (let i = 0; i < a.bands.length; i++) {
+    const [one, two] = [a.bands[i], b.bands[i]]
+    if (one.shape != two.shape || one.on != two.on || one.frequency != two.frequency || one.gain != two.gain || one.q != two.q || one.color != two.color) return false
+  }
+  return true
+}
+
+/// What was never touched, or is again as if it had not been, need not be kept.
+function kept(faders: Fader[]): SavedFader[] {
+  const all: SavedFader[] = []
+  for (const each of faders) if (!each.isUntouched() || !each.equalizing) { const own = each.copy(); all.push({ id: own.id.clone(), name: own.name.clone(), volume: own.volume, equalizing: own.equalizing, gains: own.gains.map(x => x), trim: own.trim, preset: own.preset.clone(), output: own.output.clone() }) }
+  return all
+}
+
+function restored(all: SavedFader[]): Fader[] {
+  return all.map(each => {
+    let own = newFader(each.id, each.name)
+    own.volume = max(0.0, min(each.volume ?? 1.0, 1.0))
+    own.equalizing = each.equalizing ?? true
+    own.trim = max(-GAIN, min(each.trim ?? 0.0, 0.0))
+    own.preset = each.preset ?? "Flat"
+    own.output = each.output ?? ""
+    const gains = each.gains
+    if (gains != null) for (let i = 0; i < OWN && i < gains.length; i++) own.gains[i] = max(-GAIN, min(gains[i], GAIN))
+    return own
+  })
+}
+
+// ---- the file ----
+
+// Enums can be written as JSON, but not read, and a missing field is only allowed if it can be `null`: so an older file still works.
+struct SavedBand { shape: i64, on: bool, frequency: f64, gain: f64, q: f64, color: i64 }
+struct SavedSetup { bands: SavedBand[], global: f64, preset: string }
+struct SavedPreset { mode: i64, setup: SavedSetup }
+struct SavedFader { id: string, name: string, volume: f64 | null, equalizing: bool | null, gains: f64[] | null, trim: f64 | null, preset: string | null, output: string | null }
+// `louder` was `boost` once, which was only yes or no.
+struct Saved {
+  volume: f64 | null, louder: f64 | null, balance: f64 | null, mixing: bool | null, faders: SavedFader[] | null, equalizing: bool | null, mode: i64 | null
+  setups: SavedSetup[] | null, own: SavedPreset[] | null
+}
+const SHAPE_OF = [Shape.Peak, Shape.LowShelf, Shape.HighShelf, Shape.LowPass, Shape.HighPass, Shape.BandPass, Shape.Notch]
+
+function put(setup: Setup): SavedSetup {
+  return { bands: setup.bands.map(band => { return { shape: band.shape as i64, on: band.on, frequency: band.frequency, gain: band.gain, q: band.q, color: band.color } as SavedBand }), global: setup.global, preset: setup.preset.clone() }
+}
+
+function get(saved: SavedSetup): Setup {
+  return { bands: saved.bands.slice(0, min(saved.bands.length as f64, BANDS as f64) as i64).map(band => { return { shape: SHAPE_OF[band.shape < 0 || band.shape > 6 ? 0 : band.shape], on: band.on, frequency: max(LOWEST, min(band.frequency, HIGHEST)), gain: band.gain, q: band.q, color: band.color & 0xffffff } as Band }), global: saved.global, preset: saved.preset.clone() }
+}
+
+export function write(settings: Settings): string {
+  return JSON.stringify({
+    volume: settings.volume, louder: settings.boost, balance: settings.balance, mixing: settings.mixing, faders: kept(settings.faders), equalizing: settings.equalizing, mode: settings.mode as i64,
+    setups: settings.setups.map(each => put(each)), own: settings.own.map(each => { return { mode: each.mode, setup: put(each.setup) } as SavedPreset }),
+  } as Saved)
+}
+
+/// What a file says, and what it does not say as it is at first.
+export function read(text: string): Settings throws {
+  const saved: Saved = try JSON.parse(text)
+  let settings = new Settings()
+  settings.volume = max(0.0, min(saved.volume ?? 1.0, 1.0))
+  settings.boost = max(0.0, min(saved.louder ?? 0.0, 1.0))
+  settings.balance = max(-1.0, min(saved.balance ?? 0.0, 1.0))
+  settings.mixing = saved.mixing ?? true
+  settings.equalizing = saved.equalizing ?? true
+  settings.mode = MODES[max(0.0, min((saved.mode ?? 1) as f64, 2.0)) as i64]
+  const [faders, setups, own] = [saved.faders, saved.setups, saved.own]
+  if (faders != null) settings.faders = restored(faders)
+  if (setups != null && setups.length == 3) settings.setups = setups.map(each => get(each))
+  if (own != null) settings.own = own.map(each => { return { mode: each.mode, setup: get(each.setup) } as Preset })
+  return settings
+}
+
+/// The folder for the settings. The variable `AMY_EQUALIZER_DATA` names another one, for tests.
+function folder(): string {
+  const own = environment("AMY_EQUALIZER_DATA")
+  return own != "" ? own : `${environment("HOME")}/Library/Application Support/Amy Equalizer`
+}
+
+function environment(name: string): string {
+  const key = `${name}\0`
+  unsafe { const value = getenv(chars(key)); return value == null ? "" : __text(value, strlen(value)).clone() }
+}
+
+export function load(): Settings { try { return try read(readFile(`${folder()}/settings.json`)) } catch { return new Settings() } }
+
+/// A text for C ends with a 0.
+function chars(text: string): Ptr<u8> { const bytes = text.bytes(); unsafe { return __address(bytes[0]) } }
+
+/// The old file stays until the new one is complete.
+export function store(settings: Settings) {
+  const [place, part, file] = [`${folder()}\0`, `${folder()}/settings.json.part\0`, `${folder()}/settings.json\0`]
+  unsafe { mkdir(chars(place), 0x1c0) }
+  try {
+    try writeFile(part.slice(0, part.length - 1), write(settings))
+    unsafe { rename(chars(part), chars(file)) }
+  } catch (e) { printError(e) }
+}

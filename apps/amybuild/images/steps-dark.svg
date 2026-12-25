@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="830" height="228" viewBox="0 0 830 228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<text x="0" y="12" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">From saving a file to the page</text>
+<rect x="0.5" y="24.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="14" y="48" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">The system tells</text>
+<text x="14" y="67" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">which file has changed,</text>
+<text x="14" y="84" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">nobody looks for it</text>
+<rect x="214.5" y="24.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="228" y="48" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">Only that file</text>
+<text x="228" y="67" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">is read again, and its</text>
+<text x="228" y="84" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">types are taken out</text>
+<path d="M194 62h13m-4 -4l4 4l-4 4" fill="none" stroke="#9198a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="428.5" y="24.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="442" y="48" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">One message</text>
+<text x="442" y="67" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">takes the module to the</text>
+<text x="442" y="84" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">page, over a WebSocket</text>
+<path d="M408 62h13m-4 -4l4 4l-4 4" fill="none" stroke="#9198a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="642.5" y="24.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="656" y="48" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">React draws it again</text>
+<text x="656" y="67" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">and the state of the</text>
+<text x="656" y="84" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">component stays</text>
+<path d="M622 62h13m-4 -4l4 4l-4 4" fill="none" stroke="#9198a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="0" y="140" fill="#f0f6fc" font-size="13" font-weight="600" text-anchor="start">From a folder to files for a server</text>
+<rect x="0.5" y="152.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="14" y="176" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">Many files at once</text>
+<text x="14" y="195" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">are read, each as soon</text>
+<text x="14" y="212" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">as somebody imports it</text>
+<rect x="214.5" y="152.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="228" y="176" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">Only what is used</text>
+<text x="228" y="195" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">stays, the rest of its</text>
+<text x="228" y="212" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">module goes away</text>
+<path d="M194 190h13m-4 -4l4 4l-4 4" fill="none" stroke="#9198a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="428.5" y="152.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="442" y="176" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">Short names</text>
+<text x="442" y="195" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">and shorter ways to</text>
+<text x="442" y="212" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">write the same</text>
+<path d="M408 190h13m-4 -4l4 4l-4 4" fill="none" stroke="#9198a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="642.5" y="152.5" width="187" height="75" rx="8" fill="#151b23" stroke="#3d444d"/>
+<text x="656" y="176" fill="#f0679e" font-size="13" font-weight="600" text-anchor="start">Few files</text>
+<text x="656" y="195" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">with a hash in the name,</text>
+<text x="656" y="212" fill="#9198a1" font-size="12" font-weight="400" text-anchor="start">to be kept for ever</text>
+<path d="M622 190h13m-4 -4l4 4l-4 4" fill="none" stroke="#9198a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
