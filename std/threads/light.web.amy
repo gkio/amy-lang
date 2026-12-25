@@ -42,6 +42,8 @@ const LOOK = 10000000;
 /// So many looks after another at which all threads wait mean that none goes on. Only the first one that sees it says so.
 const STUCK = 100;
 const FAR = 1000000;
+/// So many looks a task is left to threads that have nothing to do. On a busy computer they can take a while to come. Less than `STUCK`.
+const PATIENCE = 50;
 
 struct GroupLimit { limit: Limit, group: Ptr<State>, until: i64, next: Ptr<GroupLimit> }
 
@@ -154,7 +156,7 @@ function othersRun(me: Ptr<Worker>, looks: i64): bool {
     const pool = me[0].pool;
     if (pool[0].most == 0) return false;
     const others = amy_peek(__address(pool[0].free)) + amy_peek(__address(pool[0].searching));
-    return looks == 0 && others > 0 || looks < 5 && me[0].gap6.a > 0;
+    return looks < PATIENCE && others > 0 || looks < 5 && me[0].gap6.a > 0;
   }
 }
 

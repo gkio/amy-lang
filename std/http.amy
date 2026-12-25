@@ -5,7 +5,8 @@
 //! has one for reading and one for writing, and a connection only keeps what was cut off: the start of a request, or the
 //! rest of an answer.
 //!
-//! With `answer`, each connection has a light task, and the program answers many requests at the same time.
+//! With `answer`, each connection has a light task, and the program answers many requests at the same time. A connection
+//! has buffers of its own, and lets go of large ones when it has nothing to do.
 
 import { Watcher, watcher } from "http/system";
 import { Listener, Socket, watched } from "net";
@@ -26,6 +27,11 @@ function largestHead(): i64 { return 1 << 16; }
 function largestBody(): i64 { return 1 << 24; }
 /// How many bytes a client has to send or take in the time that it gets, if the request or the answer is longer than that.
 function leastPart(): i64 { return 1 << 16; }
+/// Up to this size, the body of an answer is copied behind its head. Larger ones are sent from where they are, unless more requests
+/// have arrived already: then answers up to `leastPart` are sent together.
+function largestCopy(): i64 { return 1 << 12; }
+/// So many milliseconds a connection keeps the memory of a large request for the next one. Whoever sends many of them goes on by then.
+function soon(): i64 { return 100; }
 
 // ---- requests ----
 
@@ -247,13 +253,15 @@ export struct Server {
     if (this._waiting) this._answer("", 500, "text/plain", false);
     while (true) {
       if (!this._busy) { this._find(); continue; }
-      if (this._connections[this._socket()].closing) { this._leave(); continue; }
+      if (this._connections[this._socket()].closing) { this._leave(this._send()); continue; }
+      // A few requests can ask for a lot. While the client does not take it, the next ones have to wait.
+      if (this._answers.length > leastPart() && !this._send()) { this._leave(false); continue; }
       const head = readHead(this._received.slice(this._done, this._received.length));
       // The same head comes here again if the client was too slow for the answers before it.
       if (head.asks && !this._connections[this._socket()].told) this._answers.push(goOn());
       this._connections[this._socket()].whole = head.status == 0 ? head.end : 0;
       this._connections[this._socket()].told = head.asks;
-      if (head.status == 0) { this._leave(); continue; }
+      if (head.status == 0) { this._leave(this._send()); continue; }
       this._connections[this._socket()].closing = !head.keep;
       if (head.status != 200) { this._answer(reason(head.status), head.status, "text/plain", false); continue; }
 
@@ -349,9 +357,13 @@ export struct Server {
       exchange(mut this._answers, mut this._connections[at].unsent);
       this._sent = this._connections[at].sent;
       // Requests may be waiting in `_received` that were not looked at while the client was slow.
-      if (this._send()) return;
+      if (this._send()) {
+        // The buffer that was here before. One is enough for all connections.
+        this._connections[at].unsent = "";
+        return;
+      }
       // If the client is gone, the system reports that again and again.
-      if (broken) this._close(); else this._leave();
+      if (broken) this._close(); else this._leave(false);
       return;
     }
     const arrived = this._receive();
@@ -359,7 +371,7 @@ export struct Server {
     // With only a piece of a body, there is nothing to do yet, and the head before it would be read again for each.
     const count = this._received.length < this._connections[at].whole ? -1 : arrived;
     if (this._connections[at].finished) this._done = this._received.length;
-    if (count < 0 || this._connections[at].finished) this._leave();
+    if (count < 0 || this._connections[at].finished) this._leave(true);
   }
 
   /// Receives what fits into the buffer. Returns 0 at the end, and less if there is nothing yet.
@@ -374,10 +386,10 @@ export struct Server {
     }
   }
 
-  /// Finishes with a connection for now: sends the answers and keeps what is incomplete.
-  mut _leave() {
+  /// Finishes with a connection for now, and keeps what is incomplete. `sent` says whether the client took all answers. If not, this
+  /// must not try again: requests that were not looked at would then wait for a client that has nothing more to say.
+  mut _leave(sent: bool) {
     const at = this._socket();
-    const sent = this._send();
     if (sent && this._connections[at].closing && !this._connections[at].finished) {
       this._connections[at].finished = true;
       this._done = this._received.length;
@@ -467,6 +479,15 @@ function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throw
   try { try answerAll(mut socket, handler, patience); } catch (gone) {}
 }
 
+/// Receives the beginning of the next request if it comes soon.
+function comesSoon(mut socket: Socket, mut text: string): bool {
+  try {
+    const group = new Group();
+    try group.limit(soon());
+    return try socket.read(mut text) > 0;
+  } catch (late) { return false; }
+}
+
 /// Receives the rest of a request. Returns false if the client sends no more.
 function receiveRest(mut socket: Socket, mut request: Request, patience: i64): bool throws {
   const group = new Group();
@@ -501,6 +522,7 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
   let answers = "";
   let second = 0;
   let date = "";
+  let large = false;
   while (true) {
     request._head = readHead(request._text.slice(request._start, request._text.length));
     // The client may wait for these before it sends the rest.
@@ -509,7 +531,13 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
       answers._clear();
     }
     if (request._head.status == 0) {
-      dropStart(mut request._text, request._start);
+      // Idle, unless the next request has begun: many at once arrive in pieces, and then the buffer is needed again at once.
+      if (request._start == request._text.length) {
+        empty(mut answers);
+        if (large) request._text._clear();
+        if (large && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
+      }
+      else if (request._start > 0) request._text = request._text.slice(request._start, request._text.length).clone();
       request._start = 0;
       const complete = try receiveRest(mut socket, mut request, patience);
       if (!complete) return;
@@ -523,18 +551,31 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
     }
     // Whoever stops the server lets the requests that it has begun with get their answers.
     const keep = request._head.keep && !shouldStop();
-    writeAnswer(mut answers, date, answer.body, answer.status, answer.type, status == 200 && request.method() == "HEAD", !keep);
+    const headOnly = status == 200 && request.method() == "HEAD" || !hasBody(answer.status);
+    const last = request._start + request._head.end == request._text.length;
+    const apart = !headOnly && answer.body.length > (last ? largestCopy() : leastPart());
+    writeAnswer(mut answers, date, answer.body, answer.status, answer.type, headOnly || apart, !keep);
+    if (apart) {
+      // The body as it is. A copy would need as much memory again, and stay with a connection that is idle from now on.
+      const sent = socket._offer(answers, answer.body);
+      const rest = sent < answers.length ? 0 : sent - answers.length;
+      if (rest == 0) try sendAll(mut socket, answers.slice(sent, answers.length), patience);
+      answers._clear();
+      try sendAll(mut socket, answer.body.slice(rest, answer.body.length), patience);
+    }
     request._start += request._head.end;
+    large = request._head.end > leastPart();
     if (!keep) break;
   }
 
   try sendAll(mut socket, answers, patience);
+  empty(mut answers);
   // Closing at once would make the system throw away answers that are still on their way if the client goes on sending.
   socket.finish();
   const group = new Group();
   try group.limit(patience);
   while (true) {
-    request._text._clear();
+    empty(mut request._text);
     if (try socket.read(mut request._text) == 0) return;
   }
 }
@@ -550,10 +591,10 @@ function answerOf<E>(request: Request, handler: (request: Request) => Answer thr
   }
 }
 
-/// Removes the first bytes of a text, and keeps its memory for what comes next.
-function dropStart(mut text: string, count: i64) {
-  if (count == 0) return;
-  if (count == text.length) text._clear(); else text = text.slice(count, text.length).clone();
+/// Leaves nothing of a text. Its memory stays for what comes next, unless it is a lot: most connections then say nothing for
+/// long, and there can be thousands of them.
+function empty(mut text: string) {
+  unsafe { if ((__address(text) as Ptr<u8[]>)[0]._room > leastPart()) text = ""; else text._clear(); }
 }
 
 // ---- answers ----
@@ -563,6 +604,9 @@ function requireValid(status: i64, type: string) {
   if (!isText(type)) panic("a content type cannot contain line breaks");
 }
 
+/// These two never have a body, and saying otherwise confuses clients.
+function hasBody(status: i64): bool { return status != 204 && status != 304; }
+
 /// `headOnly` leaves out the body, but not its length. `closing` says that this is the last answer.
 function writeAnswer(mut out: string, date: string, body: string, status: i64, type: string, headOnly: bool, closing: bool) {
   out.push("HTTP/1.1 ");
@@ -571,16 +615,14 @@ function writeAnswer(mut out: string, date: string, body: string, status: i64, t
   out.push(reason(status));
   out.push("\r\nDate: ");
   out.push(date);
-  // These two never have a body, and saying otherwise confuses clients.
-  const empty = status == 204 || status == 304;
-  if (!empty) {
+  if (hasBody(status)) {
     out.push("\r\nContent-Type: ");
     out.push(type);
     out.push("\r\nContent-Length: ");
     body.length.format(mut out);
   }
   out.push(closing ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
-  if (!empty && !headOnly) out.push(body);
+  if (hasBody(status) && !headOnly) out.push(body);
 }
 
 /// A time in seconds since 1970 as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
