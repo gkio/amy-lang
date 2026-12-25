@@ -25,6 +25,9 @@ pub fn command_for(mode: Mode, target: Target) -> Command {
     });
     if target != Target::HERE {
         clang.arg(format!("--target={}", target.triple()));
+        // For another computer, clang does not look there itself.
+        let paths = std::env::var_os("LIBRARY_PATH").unwrap_or_default();
+        clang.args(std::env::split_paths(&paths).filter(|path| !path.as_os_str().is_empty()).map(|path| format!("-L{}", path.display())));
     }
     if target.mac() {
         // Of its own, the table of calls would take at least 16 KB.
