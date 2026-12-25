@@ -1865,7 +1865,8 @@ There are two ways to answer, and a program uses one of them:
   the next call of `next` is answered with status 500.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. If
-there are too many open files, new connections wait until others end. The server refuses malformed requests, bodies
+there are too many open files, new connections wait until others end. A client that asks before it sends a large body, with
+`Expect: 100-continue` as `curl` does, is told at once to go on. The server refuses malformed requests, bodies
 over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. `next` has no time limits. There are no other
 headers in answers and no HTTPS yet, so do not put it on the internet without another server in front.
 
