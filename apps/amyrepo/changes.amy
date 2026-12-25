@@ -31,10 +31,25 @@ function program(): string {
   return "git"
 }
 
-function git(root: string, words: string[]): string throws {
+/// What Git answers.
+export function git(root: string, words: string[]): string throws {
   const all = [program(), "--no-optional-locks", "-C", root]
   for (const word of words) all.push(word)
   return try run(all)
+}
+
+/// The answer of `git diff --name-status -z`.
+export function listOf(text: string): Change[] {
+  const list: Change[] = []
+  let kind = Kind.Changed
+  let isPath = false
+  for (const part of text.split("\0")) {
+    if (part == "") continue
+    if (isPath) list.push({ path: part.clone(), kind })
+    else kind = part == "A" ? Kind.Added : part == "D" ? Kind.Deleted : Kind.Changed
+    isPath = !isPath
+  }
+  return list
 }
 
 /// Compares `base` with `head`, or with the files as they are now, staged or not and also new ones, if `head` is "".
@@ -59,19 +74,13 @@ export function changesOf(root: string, base: string, head: string): Changes thr
     try { return [git(root, one), ""] } catch (e) { return ["", e.message] }
   })
   for (const one of texts) if (one[1] != "") throw new Error(`cannot compare with Git: ${one[1]}`, "NO_GIT")
-  const list: Change[] = []
-  let kind = Kind.Changed
-  let isPath = false
-  for (const part of texts[0][0].split("\0")) {
-    if (part == "") continue
-    if (isPath) list.push({ path: part.clone(), kind })
-    else kind = part == "A" ? Kind.Added : part == "D" ? Kind.Deleted : Kind.Changed
-    isPath = !isPath
-  }
+  let list = listOf(texts[0][0])
   if (texts.length > 1) for (const path of texts[1][0].split("\0")) if (path != "") list.push({ path: path.clone(), kind: Kind.Added })
-  list.sort((a, b) => a.path < b.path ? -1 : 1)
+  inOrder(mut list)
   return { root: root.clone(), base: from, head: head.clone(), list }
 }
+
+export function inOrder(mut list: Change[]) { list.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.kind as i64 - b.kind as i64) }
 
 function textAt(root: string, commit: string, path: string): string {
   try { return git(root, ["show", "--end-of-options", `${commit}:./${path}`]) } catch { return "" }

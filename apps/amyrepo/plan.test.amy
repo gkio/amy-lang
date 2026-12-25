@@ -2,14 +2,16 @@
 
 import { embedText, readFile, remove, writeFile } from "fs"
 import { test } from "test"
-import { makeFolders } from "../amybrew/unix"
+import { makeFolders, unixTime } from "../amybrew/unix"
 import { run } from "../amyshrink/host"
 import { affectedProjects, affectedTasks, toRun } from "./affected"
-import { changesOf } from "./changes"
-import { connect } from "./graph"
+import { changesOf, inOrder as sorted } from "./changes"
+import { openPicture } from "./open"
 import { folderOf } from "./path"
+import { Picture } from "./picture"
+import { projectsJson } from "./report"
 import { Tasks, circleIn, idOf, inOrder, tasksFor } from "./tasks"
-import { Workspace, openWorkspace } from "./workspace"
+import { trackedChanges } from "./tracked"
 
 extern function getpid(): i32
 
@@ -67,13 +69,12 @@ function save(root: string) throws { try git(root, ["add", "-A"]); try git(root,
 
 /// What `build` and `test` mean after the changes, one after the other.
 function planOf(root: string, base: string, head: string): string throws {
-  let ws = try openWorkspace(root)
-  const graph = connect(mut ws)
-  const tasks = tasksFor(ws, graph, ws.projects.map((_, i) => i), ["build", "test"])
-  const runs = toRun(tasks, affectedTasks(ws, graph, tasks, try changesOf(root, base, head)).whys)
+  const { picture: ws } = try openPicture(root, "")
+  const tasks = tasksFor(ws, [0, 1, 2, 3, 4].filter(at => at < ws.projects()), ["build", "test"])
+  const runs = toRun(tasks, affectedTasks(ws, tasks, try changesOf(root, base, head)).whys)
   return names(ws, tasks, inOrder(tasks).filter(at => runs[at]))
 }
-function names(ws: Workspace, tasks: Tasks, list: i64[]): string { return list.map(at => idOf(ws, tasks.list[at]).replaceAll("@example/", "")).join(" ") }
+function names(ws: Picture, tasks: Tasks, list: i64[]): string { return list.map(at => idOf(ws, tasks.list[at]).replaceAll("@example/", "")).join(" ") }
 
 const ALL = "api:generate api:build api:test ui:build ui:test admin:build admin:test shop:dev e2e:test shop:build shop:test"
 
@@ -113,10 +114,9 @@ test("a change means the tasks that read it, and what has to come before them", 
 test("a project is reached through what it needs, and an unknown plugin leaves nothing out", t => {
   const root = try makeExample("projects")
   try writeFile(`${root}/libs/ui/src/button.test.ts`, "// nothing")
-  let ws = try openWorkspace(root)
-  const graph = connect(mut ws)
-  const whys = affectedProjects(ws, graph, try changesOf(root, "main", ""))
-  t.is(ws.projects.map((one, i) => `${one.name} ${whys[i].cause as i64}`).join(", "), "@example/api 0, @example/ui 1, admin 7, e2e 7, shop 7")
+  const { picture: ws } = try openPicture(root, "")
+  const whys = affectedProjects(ws, try changesOf(root, "main", ""))
+  t.is(whys.map((why, i) => `${ws.name(i)} ${why.cause as i64}`).join(", "), "@example/api 0, @example/ui 1, admin 7, e2e 7, shop 7")
   try writeFile(`${root}/nx.json`, original("nx.json").replaceAll("\"analytics\"", "\"plugins\": [\"./tools/own-plugin\"], \"analytics\""))
   try save(root)
   try writeFile(`${root}/libs/ui/README.md`, "")
@@ -127,9 +127,84 @@ test("a project is reached through what it needs, and an unknown plugin leaves n
 test("tasks that wait for each other are found with their way", t => {
   const root = try makeExample("circle")
   try writeFile(`${root}/libs/ui/package.json`, "{\"name\":\"@example/ui\",\"scripts\":{\"build\":\"\"},\"nx\":{\"targets\":{\"build\":{\"dependsOn\":[\"shop:build\"]}}}}")
-  let ws = try openWorkspace(root)
-  const graph = connect(mut ws)
-  const tasks = tasksFor(ws, graph, [ws.project("admin")], ["build"])
+  const { picture: ws } = try openPicture(root, "")
+  const tasks = tasksFor(ws, [ws.project("admin")], ["build"])
   t.is(names(ws, tasks, circleIn(tasks)), "ui:build shop:build ui:build")
   try run(["rm", "-rf", root])
+})
+
+test("what was kept is worth as much as looking at everything again", t => {
+  const root = try makeExample("kept")
+  const cache = `${root}-cache`
+  const sources = ["apps/shop/src/main.ts", "apps/admin/src/main.ts", "libs/ui/src/index.ts", "libs/ui/src/new.ts", "e2e/src/open.js"]
+  const texts = ["import \"@example/api\"", "import \"@example/ui\"\n", "\nimport \"@example/ui\"", "import {", "export {}", "-"]
+  let seed = 7
+  let read = 0
+  let made = 0
+  for (let turn = 0; turn < 120; turn++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    const kind = seed / 65536 % 10
+    // Mostly source files, and now and then settings, ignored files and folders.
+    const [path, text] = kind < 7 ? [sources[seed / 1024 % sources.length], texts[seed / 256 % texts.length]] as [string, string]
+      : kind == 7 ? ["libs/more/package.json", seed / 256 % 2 == 0 ? "-" : `{"name":"more${seed % 3}","dependencies":{"@example/ui":"*"}}`] as [string, string]
+      : kind == 8 ? turn % 2 == 0 ? [".gitignore", seed / 256 % 2 == 0 ? "dist\nnew.ts\n" : "dist\n"] as [string, string]
+        : ["libs/ui/.gitignore", seed / 256 % 3 == 0 ? "-" : seed / 256 % 3 == 1 ? "!new.ts\n" : "src\n"] as [string, string]
+      : ["tsconfig.base.json", seed / 256 % 2 == 0 ? "{}" : original("tsconfig.base.json")] as [string, string]
+    if (text == "-") { try { remove(`${root}/${path}`) } catch { } }
+    else { try makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+    // As if some time went by, so that the dates of the files can be trusted.
+    const later = (unixTime() + 100) * 1000000000
+    const kept = try openPicture(root, cache, later)
+    kept.save()
+    if (turn > 0) read += kept.read
+    if ((try openPicture(root, cache, later)).isNew) made++
+    const [found, right] = [projectsJson(kept.picture, true), projectsJson((try openPicture(root, "")).picture, true)]
+    // One difference is enough: those after it say nothing new.
+    if (found != right) { t.is(`${turn} ${path}: ${found}`, `${turn} ${path}: ${right}`); break }
+  }
+  t.is(made, 0)
+  // The one that changed or came back, and those that nobody could read.
+  t.ok(read > 30 && read < 120)
+  try run(["rm", "-rf", root, cache])
+})
+
+test("the index of Git gives the same changes as asking Git", t => {
+  const root = try makeExample("index")
+  const files = ["libs/ui/src/button.ts", "libs/ui/src/index.ts", "apps/shop/src/main.ts", "libs/ui/new file.ts", "libs/ui/src/hidden.ts", "package-lock.json"]
+  try writeFile(`${root}/.git/info/exclude`, "hidden.ts\n")
+  let seed = 11
+  let asked = 0
+  for (let turn = 0; turn < 60; turn++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    const path = files[seed / 1024 % files.length]
+    let text = ""
+    try { text = readFile(`${root}/${path}`) } catch { }
+    try {
+      switch (seed / 65536 % 9) {
+        // As long as before, or longer, or as it was at first.
+        case 0: case 1: writeFile(`${root}/${path}`, text.replaceAll("t", "T"))
+        case 2: writeFile(`${root}/${path}`, `${text}// ${turn}\n`)
+        case 3: git(root, ["checkout", "main~0", "--", path])
+        case 4: git(root, ["add", "-A"])
+        case 5: remove(`${root}/${path}`)
+        case 6: git(root, ["rm", "-q", "--cached", path])
+        case 7: run(["chmod", seed / 256 % 2 == 0 ? "755" : "644", `${root}/${path}`])
+        default: if (turn % 3 == 0) { git(root, ["checkout", "-q", "-B", `b${turn}`]); save(root) }
+      }
+    } catch { }
+    // The whole workspace, and one that is only a part of the repository.
+    for (const place of [root.clone(), `${root}/libs`]) {
+      const opened = try openPicture(place, `${root}-cache`)
+      const known = try trackedChanges(opened.picture, opened.look, "main", "", opened.changesPath())
+      const right = try changesOf(place, "main", "")
+      if (known == null) continue
+      asked++
+      let list = known.list
+      sorted(mut list)
+      const [found, wanted] = [list.map(one => `${one.kind as i64} ${one.path}`).join("\n"), right.list.map(one => `${one.kind as i64} ${one.path}`).join("\n")]
+      if (found != wanted || known.base != right.base) { t.is(`${turn} ${seed / 65536 % 9} ${place} ${known.base}\n${found}`, `${turn} ${seed / 65536 % 9} ${place} ${right.base}\n${wanted}`); return }
+    }
+  }
+  t.is(asked, 120)
+  try run(["rm", "-rf", root, `${root}-cache`])
 })

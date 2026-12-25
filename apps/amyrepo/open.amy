@@ -1,0 +1,428 @@
+//! Opens a workspace with as little work as possible. What an earlier run found out is in the cache folder of the user, never in
+//! the repository. One look at the dates of all files, on several threads, says what is still true:
+//!
+//! - Nothing changed: the picture is used as it was read from disk.
+//! - Only source files changed: these are read again, and the graph is put together again if they import something else.
+//! - A folder has another date and still the same names, as when a program puts a new file in the place of an old one: so do these.
+//! - A file is new or gone, or settings changed: the projects are made again. What is in other folders and settings is known, and
+//!   what other source files import as well.
+//!
+//! Nothing here asks a daemon, or trusts one.
+
+import { Channel } from "channels"
+import { FileInfo, embedText, fileInfo, readFile, readFolder } from "fs"
+import { Atomic } from "shared"
+import { Group } from "tasks"
+import { unixTime } from "../amybrew/unix"
+import { Tree } from "../jsparse/tree"
+import { keepFile } from "./cache"
+import { Before, Files, ignoreFiles, listFiles, namesOf } from "./files"
+import { IMPORT, OPEN, Texts, aliasesOf, connected, fixedEdges } from "./graph"
+import { Imports, importsOf, isSource } from "./imports"
+import { Said, Stamped, packed, putSaid } from "./pack"
+import { folderOf, nameOf } from "./path"
+import { Part, Picture, Use, Writer, isWhole } from "./picture"
+import { ABSENT, YOUNG, mixed, stampOf } from "./stamp"
+import { Workspace, readWorkspace } from "./workspace"
+
+/// A picture is only good for the rules that made it. So a change of one of these files makes all older ones worthless, and
+/// nobody has to think of a number.
+const RULES = hashOf([
+  embedText("./config.amy"), embedText("./files.amy"), embedText("./glob.amy"), embedText("./graph.amy"), embedText("./imports.amy"), embedText("./infer.amy"),
+  embedText("./json.amy"), embedText("./merge.amy"), embedText("./open.amy"), embedText("./pack.amy"), embedText("./path.amy"), embedText("./picture.amy"), embedText("./stamp.amy"),
+  embedText("./workspace.amy"), embedText("../jsparse/parse.amy"), embedText("../jsparse/scan.amy"), embedText("../jsparse/tree.amy"), embedText("../amybrew/json.amy")
+])
+function hashOf(texts: string[]): u64 {
+  let hash: u64 = 14695981039346656037
+  for (const text of texts) for (let i = 0; i < text.length; i++) hash = (hash ^ text[i] as u64) * 1099511628211
+  return hash
+}
+
+/// The picture, the dates of its files as they are now, and what to do once the answer is out.
+export struct Opened {
+  picture: Picture
+  look: Look
+  /// It is not on disk like this.
+  isNew: bool
+  /// So many source files were read.
+  read: i64
+  _path: string
+
+  /// Keeps the picture for the next run.
+  save() { if (this.isNew) keepFile(this._path, this.picture.bytes) }
+  /// Where to keep what Git said about it, or "".
+  changesPath(): string { return this._path == "" ? "" : `${this._path}.changes` }
+}
+
+/// Fails only if there is no workspace at `root`, or if one of its own files cannot be read as JSON. `now` is the time in
+/// nanoseconds since 1970, or 0 to ask the system.
+export function openPicture(root: string, cache: string, now: i64 = 0): Opened throws {
+  const since = now > 0 ? now : unixTime() * 1000000000
+  const path = cache == "" ? "" : `${cache}/${hashOf([root])}`
+  let bytes = ""
+  if (path != "") { try { bytes = readFile(path) } catch { } }
+  if (isWhole(bytes, RULES)) {
+    const old = Picture.of(bytes)
+    if (old.root == root) {
+      const look = lookAt(old)
+      const changed = changedIn(old, look)
+      if (!changed.isOther) {
+        if (changed.sources.length == 0 && changed.folders.length == 0) return { picture: old, look, isNew: false, read: 0, _path: path }
+        return { picture: refreshed(old, look, changed, since), look, isNew: true, read: changed.sources.length, _path: path }
+      }
+      return try made(root, since, old, look, path)
+    }
+  }
+  return try made(root, since, null, { _numbers: [] }, path)
+}
+
+// ---- The dates of all files ----
+
+/// Size and dates of files, then of folders, then of what was looked for elsewhere. The size is -1 if there is nothing.
+export struct Look {
+  _numbers: i64[]
+
+  info(at: i64): FileInfo | null {
+    const from = at * 3
+    if (this._numbers[from] < 0) return null
+    return { size: this._numbers[from], modified: this._numbers[from + 1], changed: this._numbers[from + 2] }
+  }
+  _same(at: i64, stamp: i64): bool {
+    const info = this.info(at)
+    return stamp != YOUNG && stamp == (info == null ? ABSENT : mixed(info))
+  }
+}
+
+/// Whoever has a list of files, folders and other places, in this order. Files and folders are below its root.
+interface Named {
+  places(): i64
+  named(at: i64): ref string
+}
+extend Picture {
+  places(): i64 { return this.count(Part.Paths) + this.count(Part.Folders) + this.count(Part.Probes) }
+  named(at: i64): ref string {
+    const files = this.count(Part.Paths)
+    const folders = this.count(Part.Folders)
+    if (at < files) return this.text(Part.Paths, at)
+    if (at < files + folders) return this.text(Part.Folders, at - files)
+    return this.text(Part.Probes, at - files - folders)
+  }
+}
+/// Only its files.
+struct Listed { files: string[]
+  places(): i64 { return this.files.length }
+  named(at: i64): ref string { return this.files[at] }
+}
+
+/// How many threads ask for dates. The system lets only a few in at a time, and more of them get in the way of each other.
+const LOOKERS = 4
+/// So many places that one takes at a time.
+const BATCH = 128
+
+/// The numbers of a batch.
+struct Seen { from: i64, numbers: i64[] }
+
+function lookAll<T extends Named>(root: string, names: T): Look {
+  const count = names.places()
+  const next = new Atomic(0)
+  const lookers: i64[] = []
+  for (let i = 0; i < LOOKERS && i * BATCH < count; i++) lookers.push(i)
+  const seen = lookers.parallelMap(_ => {
+    const mine: Seen[] = []
+    let path = ""
+    while (true) {
+      const from = next.add(BATCH)
+      if (from >= count) break
+      let numbers: i64[] = Array.withRoom(BATCH * 3)
+      for (let i = from; i < from + BATCH && i < count; i++) {
+        const name = names.named(i)
+        path.clear()
+        if (!name.startsWith("/")) { path += root; if (name != "") path += "/" }
+        path += name
+        const info = fileInfo(path)
+        numbers.push(info == null ? -1 : info.size)
+        numbers.push(info == null ? 0 : info.modified)
+        numbers.push(info == null ? 0 : info.changed)
+      }
+      mine.push({ from, numbers })
+    }
+    return mine
+  })
+  let places: [i64, i64][] = []
+  for (let i = 0; i < count; i += BATCH) places.push([0, 0])
+  for (let i = 0; i < seen.length; i++) for (let k = 0; k < seen[i].length; k++) places[seen[i][k].from / BATCH] = [i, k]
+  let look: Look = { _numbers: Array.withRoom(count * 3) }
+  for (const [i, k] of places) for (const number of seen[i][k].numbers) look._numbers.push(number)
+  return look
+}
+
+/// The same with the dates that are known already, for files that were in the old list as well.
+function lookAgain(root: string, listed: Listed, old: Picture, seen: Look): Look {
+  let look: Look = { _numbers: Array.withRoom(listed.files.length * 3) }
+  let place = 0
+  for (const file of listed.files) {
+    while (place < old.count(Part.Paths) && old.text(Part.Paths, place) < file) place++
+    const info = place < old.count(Part.Paths) && old.text(Part.Paths, place) == file ? seen.info(place) : fileInfo(`${root}/${file}`)
+    look._numbers.push(info == null ? -1 : info.size)
+    look._numbers.push(info == null ? 0 : info.modified)
+    look._numbers.push(info == null ? 0 : info.changed)
+  }
+  return look
+}
+
+function lookAt(picture: Picture): Look { return lookAll(picture.root, picture) }
+
+/// What is not the same any more: source files, and folders that have other dates and still the same names. `isOther` if there
+/// is more than that.
+struct Changed { sources: i64[], folders: i64[], isOther: bool }
+
+function changedIn(picture: Picture, look: Look): Changed {
+  let changed: Changed = { sources: [], folders: [], isOther: true }
+  const files = picture.count(Part.Paths)
+  const folders = picture.count(Part.Folders)
+  for (let i = 0; i < picture.count(Part.Probes); i++) if (!look._same(files + folders + i, picture.long(Part.ProbeStamps, i))) return changed
+  for (let i = 0; i < files; i++) {
+    const use = picture.int(Part.Uses, i)
+    if (use == Use.None as i64 || look._same(i, picture.long(Part.Stamps, i))) continue
+    if (use == Use.Setting as i64) return changed
+    changed.sources.push(i)
+  }
+  for (let i = 0; i < folders; i++) if (!look._same(files + i, picture.long(Part.FolderStamps, i))) changed.folders.push(i)
+  changed.isOther = changed.folders.parallelMap(at => {
+    try { return namesOf(readFolder(`${picture.root}/${picture.text(Part.Folders, at)}`)) != picture.long(Part.FolderNames, at) } catch { return true }
+  }).includes(true)
+  return changed
+}
+
+function stampsOf(look: Look, from: i64, to: i64, since: i64): i64[] {
+  const stamps: i64[] = Array.withRoom(to - from)
+  for (let i = from; i < to; i++) stamps.push(stampOf(look.info(i), since))
+  return stamps
+}
+
+// ---- Imports ----
+
+/// So many files that one thread reads at a time.
+const CHUNK = 32
+/// How many threads open files at once. The system does not get faster with more.
+const OPENERS = 4
+
+function scan(root: string, paths: string[]): Imports[] {
+  const all: Imports[] = []
+  let tree: Tree = { text: "", nodes: [], long: [], comments: [], problem: null }
+  for (const path of paths) {
+    let text = ""
+    let error = ""
+    try { text = readFile(`${root}/${path}`) } catch (e) { error = e.message }
+    if (error != "") all.push({ error })
+    else all.push(importsOf(path, text, mut tree))
+  }
+  return all
+}
+
+/// The picture after some source files changed, and no name.
+function refreshed(old: Picture, look: Look, changed: Changed, since: i64): Picture {
+  const { sources, folders } = changed
+  const paths = sources.map(at => old.text(Part.Paths, at).clone())
+  const chunks: i64[] = []
+  for (let i = 0; i < paths.length; i += CHUNK) chunks.push(i)
+  // One list for each chunk.
+  const found = chunks.parallelMap(at => scan(old.root, paths.slice(at, at + CHUNK < paths.length ? at + CHUNK : paths.length)))
+  let isSame = true
+  for (let i = 0; i < sources.length && isSame; i++) isSame = saysTheSame(old, sources[i], found[i / CHUNK][i % CHUNK])
+  let stamps: i64[] = Array.withRoom(old.count(Part.Stamps))
+  for (let i = 0; i < old.count(Part.Stamps); i++) stamps.push(old.long(Part.Stamps, i))
+  for (const at of sources) stamps[at] = stampOf(look.info(at), since)
+  let folderStamps: i64[] = Array.withRoom(old.count(Part.FolderStamps))
+  for (let i = 0; i < old.count(Part.FolderStamps); i++) folderStamps.push(old.long(Part.FolderStamps, i))
+  for (const at of folders) folderStamps[at] = stampOf(look.info(old.count(Part.Paths) + at), since)
+  let writer = new Writer()
+  writer.same(old, Part.Stamps)
+  writer.longs(Part.Stamps, stamps)
+  writer.same(old, Part.FolderStamps)
+  writer.longs(Part.FolderStamps, folderStamps)
+  if (isSame) { writer.rest(old); return Picture.of(writer.done(RULES)) }
+
+  let specs = Texts.empty()
+  for (let i = 0; i < old.count(Part.Specs); i++) specs.id(old.text(Part.Specs, i))
+  let said: Said = { of: [] }
+  let next = 0
+  for (let i = 0; i < old.count(Part.Paths); i++) {
+    said.of.push(-1)
+    if (next < sources.length && sources[next] == i) { said.add(i, paths[next], found[next / CHUNK][next % CHUNK], mut specs); next++; continue }
+    const from = old.int(Part.ImportsOf, i)
+    if (from < 0) continue
+    said.of[i] = said.list.length as i32
+    for (let k = from; k <= from + old.int(Part.Imports, from) * IMPORT; k++) said.list.push(old.int(Part.Imports, k) as i32)
+  }
+  for (let i = 0; i + 2 < old.count(Part.Unreadable); i += 3) {
+    if (paths.includes(old.text(Part.Unreadable, i))) continue
+    for (let k = 0; k < 3; k++) said.unreadable.push(old.text(Part.Unreadable, i + k))
+  }
+  writer.same(old, Part.ImportsOf)
+  putSaid(mut writer, said, specs)
+  return Picture.of(connected(Picture.of(writer.done(RULES)), RULES))
+}
+
+function saysTheSame(old: Picture, file: i64, found: Imports): bool {
+  const from = old.int(Part.ImportsOf, file)
+  if (from < 0 || found.error != "" || old.int(Part.Imports, from) != found.list.length) return false
+  for (let i = 0; i + 2 < old.count(Part.Unreadable); i += 3) if (old.text(Part.Unreadable, i) == old.text(Part.Paths, file)) return false
+  for (let i = 0; i < found.list.length; i++) {
+    const at = from + 1 + i * IMPORT
+    const { spec, line, dynamic } = found.list[i]
+    if (old.int(Part.Imports, at) != line * 2 + (dynamic ? 1 : 0) || old.text(Part.Specs, old.int(Part.Imports, at + 1)) != spec) return false
+  }
+  return true
+}
+
+// ---- Making one ----
+
+/// Takes over what an older picture knows of source files.
+struct Kept {
+  /// For each spec of the old picture its number in the new one, or -1.
+  ids: i64[]
+
+  /// Whether the file is the same as before, so that nobody has to read it.
+  mut take(old: Picture, place: i64, look: Look, file: i64, mut said: Said, mut specs: Texts): bool {
+    const from = old.int(Part.ImportsOf, place)
+    if (from < 0 || !look._same(file, old.long(Part.Stamps, place))) return false
+    for (let i = 0; i + 2 < old.count(Part.Unreadable); i += 3) if (old.text(Part.Unreadable, i) == old.text(Part.Paths, place)) return false
+    said.of[file] = said.list.length as i32
+    const count = old.int(Part.Imports, from)
+    said.list.push(count as i32)
+    for (let i = 0; i < count; i++) {
+      const at = from + 1 + i * IMPORT
+      const spec = old.int(Part.Imports, at + 1)
+      if (this.ids[spec] < 0) this.ids[spec] = specs.id(old.text(Part.Specs, spec))
+      said.list.push(old.int(Part.Imports, at) as i32)
+      said.list.push(this.ids[spec] as i32)
+      said.list.push(OPEN as i32)
+    }
+    return true
+  }
+}
+
+struct Piece { files: i64[], paths: string[] }
+struct Read { at: i64, found: Imports[] }
+
+/// The folders of a picture that are the same as then. None if an ignore file changed, since that can bring back anything.
+function beforeOf(old: Picture, seen: Look, since: i64): Before {
+  let before = Before.empty()
+  const files = old.count(Part.Paths)
+  const folders = old.count(Part.Folders)
+  for (let i = 0; i < old.count(Part.Probes); i++) if (!seen._same(files + folders + i, old.long(Part.ProbeStamps, i))) return before
+  for (let i = 0; i < files; i++) if (ignoreFiles.includes(nameOf(old.text(Part.Paths, i))) && !seen._same(i, old.long(Part.Stamps, i))) return before
+  for (let i = 0; i < folders; i++) {
+    // Without names it is empty, or nobody could read it.
+    if (!seen._same(files + i, old.long(Part.FolderStamps, i)) || old.long(Part.FolderNames, i) == 0) continue
+    before.add({ path: old.text(Part.Folders, i).clone(), rules: -1, stamp: stampOf(seen.info(files + i), since), names: old.long(Part.FolderNames, i), files: [], folders: [], ignores: [], error: "" })
+  }
+  const put = (path: string, isFolder: bool) => {
+    const folder = folderOf(path)
+    const place = before.place(folder == "." ? "" : folder)
+    if (place < 0) return
+    if (isFolder) before.list[place].folders.push(nameOf(path))
+    else before.list[place].files.push(nameOf(path))
+  }
+  for (let i = 0; i < files; i++) put(old.text(Part.Paths, i), false)
+  for (let i = 0; i < folders; i++) if (old.text(Part.Folders, i) != "") put(old.text(Part.Folders, i), true)
+  return before
+}
+
+/// Whether the same folders have ignore files as before.
+function hasSameRules(old: Picture, files: Files): bool {
+  const then: string[] = []
+  const now: string[] = []
+  for (let i = 0; i < old.count(Part.Paths); i++) if (ignoreFiles.includes(nameOf(old.text(Part.Paths, i)))) then.push(old.text(Part.Paths, i))
+  for (const path of files.all) if (ignoreFiles.includes(nameOf(path))) now.push(path)
+  // Those that are ignored themselves.
+  for (let i = 0; i < old.count(Part.Probes); i++) if (ignoreFiles.includes(nameOf(old.text(Part.Probes, i)))) then.push(old.text(Part.Probes, i))
+  for (const path of files.others()) if (ignoreFiles.includes(nameOf(path))) now.push(path)
+  return then.join("\n") == now.join("\n")
+}
+
+/// Makes the picture. What files that did not change say is taken from the old one, if there is any. `seen` are its dates.
+function made(root: string, since: i64, old: Picture | null, seen: Look, path: string): Opened throws {
+  let unread: string[] = []
+  let files = try listFiles(root, since, old == null ? Before.empty() : beforeOf(old, seen, since), mut unread)
+  if (old != null && !hasSameRules(old, files)) { unread = []; files = try listFiles(root, since, Before.empty(), mut unread) }
+  // Before anything is read: whoever changes a file from now on is noticed the next time.
+  const listed: Listed = { files: files.all.map(one => one) }
+  const look = old == null ? lookAll(root, listed) : lookAgain(root, listed, old, seen)
+  if (old != null) {
+    for (let i = 0; i < old.count(Part.KeptOf); i++) {
+      const place = old.int(Part.KeptOf, i)
+      const file = old.text(Part.Paths, place)
+      if (files.has(file) && seen._same(place, old.long(Part.Stamps, place))) files.keep(file, old.text(Part.Kept, i))
+    }
+  }
+  let specs = Texts.empty()
+  let said: Said = { of: files.all.map(_ => -1 as i32) }
+  const pieces: Piece[] = []
+  let read = 0
+  let place = 0
+  let kept: Kept = { ids: [] }
+  if (old != null) for (let i = 0; i < old.count(Part.Specs); i++) kept.ids.push(-1)
+  for (let i = 0; i < files.all.length; i++) {
+    const file = files.all[i]
+    if (!isSource(file)) continue
+    if (old != null) {
+      while (place < old.count(Part.Paths) && old.text(Part.Paths, place) < file) place++
+      if (place < old.count(Part.Paths) && old.text(Part.Paths, place) == file && kept.take(old, place, look, i, mut said, mut specs)) continue
+    }
+    if (pieces.length == 0 || pieces[pieces.length - 1].files.length == CHUNK) pieces.push({ files: [], paths: [] })
+    read++
+    pieces[pieces.length - 1].files.push(i)
+    pieces[pieces.length - 1].paths.push(file)
+  }
+  // Settings first, all at once, since the projects are made from them one after the other.
+  const settings = files.all.filter(file => (file.endsWith("package.json") || file.endsWith("project.json")) && files.kept(file) == null)
+  const parts: i64[] = []
+  for (let i = 0; i < settings.length; i += CHUNK) parts.push(i)
+  const readers: i64[] = []
+  for (let i = 0; i < OPENERS && i < parts.length; i++) readers.push(i)
+  const next = new Atomic(0)
+  for (const texts of readers.parallelMap(_ => {
+    const mine: [string, string][] = []
+    while (true) {
+      const from = next.add(CHUNK)
+      if (from >= settings.length) break
+      for (let i = from; i < from + CHUNK && i < settings.length; i++) try { mine.push([settings[i], readFile(`${root}/${settings[i]}`)]) } catch { }
+    }
+    return mine
+  })) for (const [file, text] of texts) files.keep(file, text)
+  let results = new Channel<Read>(1024)
+  const count = pieces.length
+  // Source files are read by the other threads while this one makes the projects.
+  const taken = new Atomic(0)
+  const group = new Group()
+  for (let i = 0; i < OPENERS && i < count; i++) {
+    group.task(to => {
+      while (true) {
+        const at = taken.add(1)
+        if (at >= count) break
+        // It can only fail when nobody waits any more.
+        try { to.send({ at, found: scan(root, pieces[at].paths) }) } catch { break }
+      }
+    }, results.sender())
+  }
+  let ws = try readWorkspace(files, unread)
+  for (let i = 0; i < count; i++) {
+    const one = try results.receive()
+    if (one == null) break
+    const { files: numbers, paths } = pieces[one.at]
+    for (let k = 0; k < numbers.length; k++) said.add(numbers[k], paths[k], one.found[k], mut specs)
+  }
+  const aliases = aliasesOf(mut ws)
+  const edges = fixedEdges(mut ws, aliases)
+  const bytes = packed(ws, aliases, edges, stampsOf(look, 0, ws.files.all.length, since), others(ws, since), said, specs).done(RULES)
+  return { picture: Picture.of(connected(Picture.of(bytes), RULES)), look, isNew: true, read, _path: path.clone() }
+}
+
+/// What was looked for outside of the list, as it is now.
+// ponytail: this comes after it was read, so a change in between is missed until the next one. Look before if that ever happens.
+function others(ws: Workspace, since: i64): Stamped {
+  const paths = ws.files.others()
+  return { stamps: paths.map(path => stampOf(fileInfo(path), since)), paths }
+}

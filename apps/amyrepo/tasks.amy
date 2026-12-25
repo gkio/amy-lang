@@ -1,10 +1,9 @@
 //! Which tasks a request means and which have to come before them. A target of a project becomes at most one task in a run, since
 //! the configuration that was asked for decides which one it has. So a task has a number, and nothing is looked up by its name.
 
-import { Graph } from "./graph"
 import { isPattern, readGlob } from "./glob"
-import { Json, Type } from "./json"
-import { Workspace, fitsProject } from "./workspace"
+import { Type } from "./json"
+import { Part, Picture } from "./picture"
 
 /// Why a task has to wait for another. `service`: that one never ends, so it only has to run, or to say that it is `ready`.
 /// `reads`: what the other one writes or serves is an input, and not only its end counts.
@@ -16,7 +15,7 @@ struct Entry { ready: bool, outputs: bool, serves: bool }
 
 export struct Task {
   project: i64
-  /// Its position in the targets of the project.
+  /// Its number among the targets of all projects.
   target: i64
   configuration: string
   outputs: string[]
@@ -34,84 +33,80 @@ export struct Clash { path: string, tasks: i64[] }
 
 export struct Tasks {
   list: Task[] = []
-  /// For each project the number of its first target, and for each target its task or -1.
-  first: i64[] = []
+  /// For each target its task, or -1.
   places: i64[] = []
   /// What a `dependsOn` names and nothing fits.
   lost: [i64, string][] = []
-
-  at(project: i64, target: i64): i64 { return this.places[this.first[project] + target] }
 }
 
 /// The tasks for `targets` in `projects` that have them, and all they need. Only what is reached is looked at.
-export function tasksFor(ws: Workspace, graph: Graph, projects: i64[], targets: string[], configuration: string = ""): Tasks {
+export function tasksFor(ws: Picture, projects: i64[], targets: string[], configuration: string = ""): Tasks {
   let tasks: Tasks = {}
-  let count = 0
-  for (const project of ws.projects) { tasks.first.push(count); count += project.targets.length }
+  const count = ws.count(Part.TargetNames)
   tasks.places = Array.withRoom(count)
   for (let i = 0; i < count; i++) tasks.places.push(-1)
   for (const project of projects) {
-    for (const target of targets) {
-      const at = ws.projects[project].target(target)
-      if (at >= 0) take(ws, mut tasks, project, at, configuration, true)
+    for (const name of targets) {
+      const target = ws.target(project, name)
+      if (target >= 0) take(ws, mut tasks, project, target, configuration, true)
     }
   }
-  let seen: i64[] = Array.withRoom(ws.projects.length)
-  for (const _ of ws.projects) seen.push(-1)
+  let seen: i64[] = Array.withRoom(ws.projects())
+  for (let i = 0; i < ws.projects(); i++) seen.push(-1)
   // It grows while it is gone through.
-  for (let i = 0; i < tasks.list.length; i++) expand(ws, graph, mut tasks, i, configuration, mut seen)
+  for (let i = 0; i < tasks.list.length; i++) expand(ws, mut tasks, i, configuration, mut seen)
   return tasks
 }
 
-export function idOf(ws: Workspace, task: Task): string {
-  const { name, targets } = ws.projects[task.project]
-  return task.configuration == "" ? `${name}:${targets[task.target].name}` : `${name}:${targets[task.target].name}:${task.configuration}`
+export function idOf(ws: Picture, task: Task): string {
+  const id = `${ws.name(task.project)}:${ws.targetName(task.target)}`
+  return task.configuration == "" ? id : `${id}:${task.configuration}`
 }
 
 /// The number of a task, which is made if it is new.
-function take(ws: Workspace, mut tasks: Tasks, project: i64, target: i64, asked: string, wanted: bool): i64 {
-  const slot = tasks.first[project] + target
-  if (tasks.places[slot] >= 0) return tasks.places[slot]
-  const config = ws.projects[project].targets[target].config
-  const all = config.get("configurations")
-  const configuration = asked != "" && all != null && all.has(asked) ? asked : config.textAt("defaultConfiguration")
-  tasks.places[slot] = tasks.list.length
+function take(ws: Picture, mut tasks: Tasks, project: i64, target: i64, asked: string, wanted: bool): i64 {
+  if (tasks.places[target] >= 0) return tasks.places[target]
+  const config = ws.config(target)
+  const configuration = asked != "" && ws.get(ws.get(config, "configurations"), asked) >= 0 ? asked.clone() : ws.textAt(config, "defaultConfiguration").clone()
+  tasks.places[target] = tasks.list.length
   tasks.list.push({
-    project, target, configuration, outputs: outputsOf(ws, project, target, configuration), cache: config.isTrue("cache"),
-    parallel: !config.isFalse("parallelism"), continuous: config.isTrue("continuous"), wanted
+    project, target, configuration, outputs: outputsOf(ws, project, target, configuration), cache: ws.isTrue(config, "cache"),
+    parallel: !ws.isFalse(config, "parallelism"), continuous: ws.isTrue(config, "continuous"), wanted
   })
   return tasks.list.length - 1
 }
 
-function expand(ws: Workspace, graph: Graph, mut tasks: Tasks, at: i64, configuration: string, mut seen: i64[]) {
+function expand(ws: Picture, mut tasks: Tasks, at: i64, configuration: string, mut seen: i64[]) {
   const project = tasks.list[at].project
-  const config = ws.projects[project].targets[tasks.list[at].target].config
-  const list = config.get("dependsOn")
-  if (list == null) return
-  const reads = readsOutputs(config)
+  const config = ws.config(tasks.list[at].target)
+  const list = ws.get(config, "dependsOn")
+  if (list < 0) return
+  const reads = readsOutputs(ws, config)
   // `^name` entries, which go down the graph together.
   const below: Entry[] = []
   const names: string[] = []
-  for (const entry of list.items) {
-    let target = entry.type == Type.Text ? entry.text : entry.textAt("target")
-    const kind: Entry = { ready: entry.textAt("waitFor") == "ready", outputs: reads, serves: !entry.isFalse("inputs") }
-    const patterns = entry.textsAt("projects")
+  for (let entry = ws.first(list); entry >= 0; entry = ws.next(list, entry)) {
+    const isText = ws.type(entry) == Type.Text
+    const written = (isText ? ws.value(entry) : ws.textAt(entry, "target")).clone()
+    let target = written.clone()
+    const kind: Entry = { ready: ws.textAt(entry, "waitFor") == "ready", outputs: reads, serves: !ws.isFalse(entry, "inputs") }
+    const patterns = ws.textsAt(entry, "projects")
     let others: i64[] = []
     let named = patterns.length > 0
-    if (entry.type == Type.Text && target.startsWith("^") || !named && entry.isTrue("dependencies")) {
-      if (target.startsWith("^")) target = target.slice(1, target.length)
+    if (isText && target.startsWith("^") || !named && ws.isTrue(entry, "dependencies")) {
+      if (target.startsWith("^")) target = target.slice(1, target.length).clone()
       for (const name of namesOf(ws, target)) { names.push(name.clone()); below.push({ ready: kind.ready, outputs: kind.outputs, serves: kind.serves }) }
       continue
     }
-    if (named) for (let i = 0; i < ws.projects.length; i++) { if (fitsProject(patterns, ws.projects[i].name, ws.projects[i].root, ws.projects[i].tags)) others.push(i) }
-    else if (entry.type == Type.Text && ws.projects[project].target(target) < 0) {
+    if (named) for (let i = 0; i < ws.projects(); i++) { if (ws.fits(i, patterns)) others.push(i) }
+    else if (isText && ws.target(project, target) < 0) {
       // `project:target`. A name can have a colon as well.
       for (let i = 0; i < target.length; i++) {
         if (target[i] != ":") continue
         const other = ws.project(target.slice(0, i))
         if (other < 0) continue
         others.push(other)
-        target = target.slice(i + 1, target.length)
+        target = target.slice(i + 1, target.length).clone()
         named = true
         break
       }
@@ -119,7 +114,7 @@ function expand(ws: Workspace, graph: Graph, mut tasks: Tasks, at: i64, configur
     if (!named) others.push(project)
     let found = 0
     for (const name of namesOf(ws, target)) for (const other of others) if (need(ws, mut tasks, at, other, name, configuration, kind)) found++
-    if (found == 0 && (named || target.includes(":"))) tasks.lost.push([at, entry.type == Type.Text ? entry.text : target.clone()])
+    if (found == 0 && (named || target.includes(":"))) tasks.lost.push([at, written])
   }
   if (names.length == 0) return
   // What the projects below have under these names. A project that lacks one of them is looked through, for all of them, as Nx
@@ -128,17 +123,19 @@ function expand(ws: Workspace, graph: Graph, mut tasks: Tasks, at: i64, configur
   const queue = [project]
   seen[project] = at
   for (let i = 0; i < queue.length; i++) {
-    for (const edge of graph.needs[queue[i]]) {
+    const [first, last] = ws.edges(queue[i])
+    for (let edge = first; edge < last; edge++) {
+      const to = ws.to(edge)
       let lacks = false
-      for (let k = 0; k < names.length; k++) if (!need(ws, mut tasks, at, edge.to, names[k], configuration, below[k])) lacks = true
-      if (lacks && seen[edge.to] != at) { seen[edge.to] = at; queue.push(edge.to) }
+      for (let k = 0; k < names.length; k++) if (!need(ws, mut tasks, at, to, names[k], configuration, below[k])) lacks = true
+      if (lacks && seen[to] != at) { seen[to] = at; queue.push(to) }
     }
   }
 }
 
 /// `at` waits for a target of a project. Returns whether the project has it.
-function need(ws: Workspace, mut tasks: Tasks, at: i64, project: i64, name: string, configuration: string, kind: Entry): bool {
-  const target = ws.projects[project].target(name)
+function need(ws: Picture, mut tasks: Tasks, at: i64, project: i64, name: string, configuration: string, kind: Entry): bool {
+  const target = ws.target(project, name)
   if (target < 0) return false
   const to = take(ws, mut tasks, project, target, configuration, false)
   if (to == at) return true
@@ -150,57 +147,60 @@ function need(ws: Workspace, mut tasks: Tasks, at: i64, project: i64, name: stri
 }
 
 /// The names that a target in `dependsOn` stands for.
-function namesOf(ws: Workspace, target: string): string[] {
+function namesOf(ws: Picture, target: string): string[] {
   if (!isPattern(target)) return [target.clone()]
   const glob = readGlob(target)
   const names: string[] = []
-  for (const project of ws.projects) for (const one of project.targets) if (!names.includes(one.name) && glob.fits(one.name)) names.push(one.name)
+  for (let i = 0; i < ws.count(Part.TargetNames); i++) if (!names.includes(ws.targetName(i)) && glob.fits(ws.targetName(i))) names.push(ws.targetName(i))
   return names
 }
 
-function readsOutputs(config: Json): bool {
-  const inputs = config.get("inputs")
-  return inputs != null && inputs.items.some(one => one.has("dependentTasksOutputFiles"))
+function readsOutputs(ws: Picture, config: i64): bool {
+  const inputs = ws.get(config, "inputs")
+  for (let one = ws.first(inputs); one >= 0; one = ws.next(inputs, one)) if (ws.get(one, "dependentTasksOutputFiles") >= 0) return true
+  return false
 }
 
 // ---- What a task writes ----
 
-export function outputsOf(ws: Workspace, project: i64, target: i64, configuration: string): string[] {
-  const { root, name, targets } = ws.projects[project]
-  const config = targets[target].config
+export function outputsOf(ws: Picture, project: i64, target: i64, configuration: string): string[] {
+  const config = ws.config(target)
   const outputs: string[] = []
-  const list = config.get("outputs")
-  if (list != null) {
-    for (const one of list.items) {
-      const not = one.text.startsWith("!")
-      const path = filledIn(not ? one.text.slice(1, one.text.length) : one.text, root, name, config, configuration)
+  const list = ws.get(config, "outputs")
+  if (list >= 0) {
+    for (let one = ws.first(list); one >= 0; one = ws.next(list, one)) {
+      const text = ws.value(one)
+      const not = text.startsWith("!")
+      const path = filledIn(ws, not ? text.slice(1, text.length) : text, project, config, configuration)
       if (path == null) continue
       const whole = not ? `!${path}` : path
       if (!outputs.includes(whole)) outputs.push(whole)
     }
     return outputs
   }
-  const path = option(config, configuration, "outputPath")
-  if (path != null) return path.type == Type.List ? path.items.map(one => one.text) : [path.text]
+  const path = option(ws, config, configuration, "outputPath")
+  if (path >= 0) {
+    if (ws.type(path) != Type.List) return [ws.value(path).clone()]
+    for (let one = ws.first(path); one >= 0; one = ws.next(path, one)) outputs.push(ws.value(one))
+    return outputs
+  }
   // What Nx takes to be the output of a build that does not say it.
-  if (targets[target].name == "build" || targets[target].name == "prepare") return [`dist/${root}`, `${root}/dist`, `${root}/build`, `${root}/public`]
+  const root = ws.folder(project)
+  if (ws.targetName(target) == "build" || ws.targetName(target) == "prepare") return [`dist/${root}`, `${root}/dist`, `${root}/build`, `${root}/public`]
   return outputs
 }
 
-/// An option of a target, from its configuration first.
-function option(config: Json, configuration: string, key: string): ref Json | null {
+/// An option of a target, from its configuration first, or -1.
+function option(ws: Picture, config: i64, configuration: string, key: string): i64 {
   if (configuration != "") {
-    const all = config.get("configurations")
-    const own = all == null ? null : all.get(configuration)
-    const value = own == null ? null : own.get(key)
-    if (value != null) return value
+    const value = ws.get(ws.get(ws.get(config, "configurations"), configuration), key)
+    if (value >= 0) return value
   }
-  const options = config.get("options")
-  return options == null ? null : options.get(key)
+  return ws.get(ws.get(config, "options"), key)
 }
 
 /// A path without its `{…}`, or nothing if one of them has no value: then the task does not write there.
-function filledIn(text: string, root: string, name: string, config: Json, configuration: string): string | null {
+function filledIn(ws: Picture, text: string, project: i64, config: i64, configuration: string): string | null {
   let out = ""
   let at = 0
   while (at < text.length) {
@@ -225,14 +225,13 @@ function filledIn(text: string, root: string, name: string, config: Json, config
     at = end + 1
     let value: string | null = null
     if (token == "workspaceRoot") { if (at < text.length && text[at] == "/") at++; continue }
-    if (token == "projectRoot") value = root.clone()
-    else if (token == "projectName" || token == "project.name") value = name.clone()
-    else if (token == "project.root") value = root.clone()
+    if (token == "projectRoot" || token == "project.root") value = ws.folder(project).clone()
+    else if (token == "projectName" || token == "project.name") value = ws.name(project).clone()
     else if (token.startsWith("options.")) {
-      const found = option(config, configuration, token.slice(8, token.length))
-      if (found != null && found.items.length == 0 && found.text != "") value = found.text.clone()
+      const found = option(ws, config, configuration, token.slice(8, token.length))
+      if (ws.value(found) != "") value = ws.value(found).clone()
     }
-    if (value == null && other != null) value = filledIn(inner.slice(other + 2, inner.length).trim(), root, name, config, configuration)
+    if (value == null && other != null) value = filledIn(ws, inner.slice(other + 2, inner.length).trim(), project, config, configuration)
     if (value == null) return null
     out += value
   }

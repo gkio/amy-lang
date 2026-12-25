@@ -48,11 +48,14 @@ const nameOf = (i) => `p${String(i).padStart(5, '0')}`
 const isApp = (i) => i % 20 === 19
 const folderOf = (i) => `${isApp(i) ? 'apps' : 'packages'}/${nameOf(i)}`
 
+/** Where some projects are that a benchmark edits: one that nearly everybody needs, and one in the middle. */
+export const placesIn = (size) => ({ shared: folderOf(0), middle: folderOf(Math.floor(size / 2)) })
+
 export function makeWorkspace(root, size, files = 8) {
   const needs = needsOf(size)
   const write = (file, text) => { const place = path.join(root, file); fs.mkdirSync(path.dirname(place), { recursive: true }); fs.writeFileSync(place, text) }
   const json = (file, value) => write(file, JSON.stringify(value, null, 2) + '\n')
-  json('package.json', { name: 'fixture', private: true, packageManager: 'pnpm@12.18.0', workspaces: ['apps/*', 'packages/*'] })
+  json('package.json', { name: 'fixture', private: true, packageManager: 'pnpm@12.30.1', workspaces: ['apps/*', 'packages/*'] })
   write('pnpm-workspace.yaml', 'packages:\n  - apps/*\n  - packages/*\n')
   write('.gitignore', 'node_modules\ndist\n.turbo\n.nx\n.moon/cache\n')
   json('nx.json', {
@@ -90,6 +93,8 @@ export function makeWorkspace(root, size, files = 8) {
       scripts: { build: 'sh build.sh', test: 'sh -c true', lint: 'sh -c true', ...(isApp(i) ? { dev: 'sleep 1000' } : {}) },
       dependencies: Object.fromEntries(needs[i].map((to) => [`@fixture/${nameOf(to)}`, 'workspace:*'])),
     })
+    // moon only sees what a package.json needs with a plugin that it loads from the internet.
+    write(`${at}/moon.yml`, needs[i].length ? `dependsOn: [${needs[i].map((to) => `'${nameOf(to)}'`).join(', ')}]\n` : 'dependsOn: []\n')
     json(`${at}/tsconfig.json`, { extends: '../../tsconfig.base.json', include: ['src'] })
     write(`${at}/build.sh`, `${makes ? 'mkdir -p src/made && echo "export const made = 1" > src/made/number.ts\n' : ''}mkdir -p dist && cat src/*.ts > dist/index.js\n`)
     const sources = Math.max(2, files - 4)

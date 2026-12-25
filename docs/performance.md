@@ -438,6 +438,22 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   Russian texts take 2.2 times as long: the check takes 0.9 cycles for a byte there, as much as writing it.
 - **Still open:** moving bytes by a table, as simdjson does, needs fewer instructions. ARM always can, x86-64 only from SSSE3 on.
 
+### AmyRepo opens a workspace by its dates ([#118](https://github.com/gkio/amy-lang/issues/118))
+
+- **Why:** every run read all settings and source files again and made the same graph. 97 % of a run was the system: opening a file costs macOS ten times as much as telling its date, and with more than
+  three or four threads they only wait for each other. No change of the code around it could have helped.
+- **Decision:** all that is known is one block of bytes, with numbers and texts where commands read them, so there is nothing to unpack. The next run asks for the dates of all files and folders once, on four
+  threads. Then it reads only source files that changed, and puts the graph together again only if they import something else. If names or settings changed, the projects are made again from texts that are in the block.
+- **Git is asked last.** Its index has the dates as well, so both are compared here. Three processes that took 80 ms became none, or one for the files that a date cannot decide. What is
+  unusual, such as submodules or another version of the index, goes the old way.
+- **Not taken:** a daemon, since a run without one is near the floor. One call for all dates in a folder (`getattrlistbulk`) took two to three times as long as one `lstat` for each file, since each folder has to be opened. A table with one bit
+  for each pair of projects instead of lists of edges: 12 MB and 3 ms to make for 10,000 projects, and lists answer in 3 µs (`benchmarks/amyrepo/closure.amy`).
+- **What misled us:** a folder gets another date when a program puts a new file in the place of an old one, as Git and many editors do. So it also counts whether the names are the same. And a test of what is kept proves
+  nothing if all files are younger than the moment in which a date can be trusted: it has to set the clock.
+- **Cost:** 190 bytes on disk for each file, and the first run is as slow as before.
+- **Numbers:** 1,000 projects with 9,034 files, medians in turns: `projects` 136 → 15 ms, `affected` 207 → 17 ms, with a new file 49 ms, and 22 → 7 MB. 10,000 projects with 90,259 files: 1,374 → 113 ms and 2,172 → 113 ms. The dates alone
+  take 7 and 95 ms in C.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -562,6 +578,7 @@ Do not start again without new facts.
 | Idea | Why not |
 | --- | --- |
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
+| Opening files by a short path, `openat` or `chdir`, or with ten threads instead of four | 5,000 files take 46 to 51 ms either way |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |

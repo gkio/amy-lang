@@ -1,9 +1,9 @@
 import { remove, writeFile } from "fs"
 import { test } from "test"
 import { isPattern, readGlob, readGlobs } from "./glob"
-import { connect, reasons } from "./graph"
+import { reasons } from "./graph"
 import { parseJson, plain } from "./json"
-import { openWorkspace } from "./workspace"
+import { openPicture } from "./open"
 
 extern function mkdir(path: Ptr<u8>, mode: i32): i32
 extern function getpid(): i32
@@ -49,11 +49,11 @@ test("a project needs another for the first reason that is found", t => {
     ["libs/button/package.json", "{\"name\":\"button\"}"], ["libs/theme/package.json", "{\"name\":\"theme\"}"]
   ]
   for (const [path, text] of files) try writeFile(`${root}/${path}`, text)
-  let ws = try openWorkspace(root)
-  const graph = connect(mut ws)
+  const { picture: ws } = try openPicture(root, "")
   let found: string[] = []
-  for (let i = 0; i < ws.projects.length; i++) {
-    for (const edge of graph.needs[i]) found.push(`${ws.projects[i].name} ${ws.projects[edge.to].name}: ${reasons[edge.reason as i64]} ${edge.file}:${edge.line}`)
+  for (let i = 0; i < ws.projects(); i++) {
+    const [first, last] = ws.edges(i)
+    for (let at = first; at < last; at++) { const edge = ws.edge(at); found.push(`${ws.name(i)} ${ws.name(edge.to)}: ${reasons[edge.reason]} ${ws.edgeFile(edge)}:${edge.line}`) }
   }
   found.sort()
   t.is(found.join("\n"), "shop button: import apps/shop/index.ts:2\nshop theme: package.json apps/shop/package.json:2")
