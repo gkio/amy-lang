@@ -188,7 +188,57 @@ impl Shapes {
 }
 
 /// The functions of C that work on memory and do nothing that anybody else could notice.
-const QUIET: [&str; 10] = ["calloc", "free", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset", "realloc", "strlen"];
+const MEMORY: [&str; 10] = ["calloc", "free", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset", "realloc", "strlen"];
+
+/// More functions of the C library, in front of which nothing has to be written: they do not print, wait, end the program or
+/// call a function that they were given, and nothing they return depends on what was printed. They are known by their names,
+/// which C and POSIX keep for them. One that is missing only costs time, so in doubt it is missing: everything about files,
+/// what can wait for another computer, and what programs only call once.
+const QUIET: &[&[&str]] = &[
+    // Memory.
+    &[
+        "aligned_alloc", "bcmp", "bcopy", "bzero", "explicit_bzero", "memccpy", "memmem", "mempcpy", "memrchr", "posix_memalign", "reallocarray",
+        "reallocf", "strdup", "strndup",
+    ],
+    // Texts in memory.
+    &[
+        "stpcpy", "stpncpy", "strcasecmp", "strcasestr", "strcat", "strchr", "strchrnul", "strcmp", "strcoll", "strcpy", "strcspn", "strlcat",
+        "strlcpy", "strncasecmp", "strncat", "strncmp", "strncpy", "strnlen", "strnstr", "strpbrk", "strrchr", "strsep", "strspn", "strstr",
+        "strtok", "strtok_r", "strxfrm",
+    ],
+    // Patterns, which are for texts in memory as well.
+    &["fnmatch", "regcomp", "regerror", "regexec", "regfree"],
+    // Single characters, and texts of wide ones.
+    &[
+        "isalnum", "isalpha", "isascii", "isblank", "iscntrl", "isdigit", "isgraph", "islower", "isprint", "ispunct", "isspace", "isupper",
+        "iswalnum", "iswalpha", "iswdigit", "iswlower", "iswprint", "iswpunct", "iswspace", "iswupper", "isxdigit", "mblen", "mbrlen", "mbrtowc",
+        "mbstowcs", "mbtowc", "tolower", "toupper", "towlower", "towupper", "wcrtomb", "wcslen", "wcstombs", "wcswidth", "wctomb", "wcwidth",
+    ],
+    // Numbers, also from and to texts in memory. What only takes and returns fractions needs no list.
+    &[
+        "abs", "asprintf", "atof", "atoi", "atol", "atoll", "div", "ffs", "ffsl", "ffsll", "frexp", "frexpf", "ilogb", "ilogbf", "imaxabs", "imaxdiv",
+        "jn", "labs", "ldexp", "ldexpf", "ldiv", "lgamma_r", "llabs", "lldiv", "llrint", "llrintf", "llround", "llroundf", "lrint", "lrintf",
+        "lround", "lroundf", "modf", "modff", "nan", "nanf", "remquo", "remquof", "scalbln", "scalblnf", "scalbn", "scalbnf", "sincos", "sincosf",
+        "snprintf", "sprintf", "sscanf", "strtod", "strtof", "strtoimax", "strtol", "strtoll", "strtoul", "strtoull", "strtoumax", "yn",
+    ],
+    // Clocks and dates, but not what waits for a time.
+    &[
+        "asctime", "asctime_r", "clock", "clock_getres", "clock_gettime", "clock_gettime_nsec_np", "ctime", "ctime_r", "difftime", "gettimeofday",
+        "gmtime", "gmtime_r", "localtime", "localtime_r", "mach_absolute_time", "mktime", "strftime", "strptime", "time", "timegm",
+    ],
+    // Random numbers. `getentropy` and `getrandom` are not here: right after the computer has started, they can wait.
+    &[
+        "arc4random", "arc4random_buf", "arc4random_uniform", "erand48", "jrand48", "lrand48", "mrand48", "nrand48", "rand", "rand_r", "random",
+        "seed48", "srand", "srand48", "srandom",
+    ],
+    // What the system says about the program: its environment, its numbers and its limits.
+    &[
+        "getegid", "getenv", "geteuid", "getgid", "getpagesize", "getpid", "getppid", "getrlimit", "getrusage", "gettid", "getuid", "pthread_equal",
+        "pthread_self", "putenv", "sched_getcpu", "secure_getenv", "setenv", "sysconf", "times", "unsetenv",
+    ],
+    // The last error. Writing something before asking for it could even change it.
+    &["__errno_location", "__error", "strerror", "strerror_r"],
+];
 
 pub struct Extern {
     pub name: Name,
@@ -1389,12 +1439,14 @@ impl<'a> Checker<'a> {
         // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
         let standard = self.modules[self.decls[decl].module].standard;
         let mathematics = by_value.chain([ret]).all(|t| self.types.is_float(t));
+        let name = func.symbol.text();
+        let quiet = MEMORY.contains(&name) || SPECIAL_NAMES.contains(&name) || QUIET.iter().any(|group| group.contains(&name));
         self.externs.push(Extern {
             name: func.symbol,
             params,
             ret,
             variadic: func.variadic,
-            noticeable: !standard && !mathematics && !QUIET.contains(&func.symbol.text()) && !SPECIAL_NAMES.contains(&func.symbol.text()),
+            noticeable: !standard && !mathematics && !quiet,
             pure: standard && mathematics,
             module: self.decls[decl].module,
         });

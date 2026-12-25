@@ -633,8 +633,10 @@ error. An enum takes one byte, so it can have up to 256 members.
 
 A terminal shows every printed line at once. A file or another program gets them together: when there are 64 KiB, when
 the program waits for input or a request, when one of its threads has nothing to do, as in a `sleep`, `receive` or
-`join`, and when it ends, however it does. The same happens before every call of a C
-function, except for those that only take and return `f32` and `f64`, and some that nobody can notice, such as `memcpy`.
+`join`, and when it ends, however it does. The same happens before every call of a C function, because it could print or
+wait too. Two kinds need no such care: those that only take and return `f32` and `f64`, and those of the C library that surely
+do neither, such as `memcpy`, `snprintf`, `strtol`, `getenv` and `time`. These are known by their names, which C keeps for them.
+If a library of your own has a `time` that prints, its line can come before some that the program printed earlier.
 
 If the system does not take the text, for example because the disk is full, the program says so at its end and exits with
 code 101.
