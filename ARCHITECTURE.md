@@ -184,6 +184,13 @@ start. The other side of it: a function that is not inlined knows the address of
 memory, in the caller too. Where such a call is rare and the same variable usually gets its value in another way, as with
 the digits of a float, the call gets a variable of its own.
 
+**A text that only gets shorter borrows.** A `let` owns its value, so `rest = rest.slice(end, rest.length)` would copy all that is
+left in each round, and a loop over the words of a long text would take the square of its length. If a `let` text
+only ever becomes a part of itself, `own.rs` lets it borrow as a `const` does (`Shrinking`). What it borrows at first has all
+that it will ever be, so nothing new has to be checked. Whoever gets it to keep gets a copy of what is left. A new text, as in
+`let rest = read()`, stays whole in a variable of its own until `rest` ends, but only if `rest` gets shorter in a loop and nobody
+gets it to keep: otherwise one copy is cheaper. Where the borrow is in the way of anything, the variable owns its text as before.
+
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.
@@ -644,7 +651,8 @@ The ownership rules carry the promise of memory safety, so most of the testing i
 - **Random programs.** `crates/amy_cli/tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
   values at random, and call others that fail at times. Whatever the compiler accepts has to run without an invalid access or a leak, and
   has to print the same when optimised. This matters because the rules are also passed to LLVM as
-  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
+  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs. Another kind of program makes texts shorter
+  in loops, once as written and once with a `.clone()` at each step: both have to print the same.
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
   each of them. Four more were planted when closures were added and six with errors, and each was noticed. Of nine
