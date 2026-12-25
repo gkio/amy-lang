@@ -47,10 +47,10 @@ print((try readFile(path)) == text);
 // What the system knows without opening it.
 {
   const info = fileInfo(path);
-  if (info != null) print(`${info.size} ${info.modified > 1700000000000000000}`);
+  if (info != null) print(`${info.size} ${info.modified > 1700000000000000000} ${info.changed >= info.modified}`);
   print(fileInfo("/tmp/amy-fs-case\0.txt") == null);
 }
-//= 262144 true
+//= 262144 true true
 //= true
 
 // The system says that a watched file changed, and nothing while it does not.

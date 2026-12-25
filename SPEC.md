@@ -1590,7 +1590,8 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
 `fileInfo(path): FileInfo | null` says how long a file is (`size`, in bytes) and when it was last changed (`modified`,
-nanoseconds since 1970) without opening it. `watchFiles(): FileWatcher throws` has the system say when files change.
+nanoseconds since 1970) without opening it. Programs can set that date to any other. `changed` is when anything about the file
+was last changed, which none can set: who keeps what is in a file compares all three. `watchFiles(): FileWatcher throws` has the system say when files change.
 `watcher.add(path)` watches a file, and `addFolder(path)` what is added to, removed from or renamed in a folder; both give
 a number, or -1 if the system refuses. `watcher.signal().wait(ms, mut changed)` waits at most that long, puts the numbers of
 what changed into `changed` and is `true` if anything did. `add` has to be called again for a file that another one has

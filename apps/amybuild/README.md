@@ -183,6 +183,11 @@ which each module is a function, and after an edit only the modules that changed
 generation waited for its largest file, while nine processors had nothing to do. Now each file goes on as soon as it is here. That took the
 build of 1,000 components from 44 to 33 ms.
 
+**A file is opened only if it changed.** macOS needs ten times as long to open a file as to say when it was changed, and threads wait for
+each other while they do it: 6,300 files take 55 ms, with any number of threads and in any language. So a build leaves the texts of all files
+in one, `node_modules/.amybuild`, and the next one only asks for the dates. Size and date are not enough for that, since npm gives all files the
+same date, so it also compares the change time, which no program can set. You can delete the folder at any time.
+
 **Types turn into spaces.** So every line stays where you wrote it, and nothing after that has to know what a type is.
 
 **A build sees one file.** All modules of a chunk share one scope, as if somebody had written them into one file. Only then is it known
@@ -193,6 +198,7 @@ which statements nobody needs, and the most used names get the shortest letters.
 | `types.amy` | makes JavaScript of TypeScript and JSX, and finds the components |
 | `script.amy`, `scan.amy` | what a script, a style sheet or a page needs and offers, with [jsparse](../jsparse) for scripts |
 | `style.amy`, `css.amy` | style sheets, and the names in CSS modules |
+| `pack.amy` | the texts of the last run in one file |
 | `resolve.amy`, `glob.amy` | which file an import means, and which files a pattern |
 | `project.amy`, `read.amy` | the files: reads them all at once, and knows what has changed |
 | **`dev`** | |
