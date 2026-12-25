@@ -164,6 +164,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** if such a function crashes because of a wrong pointer, up to 64 KiB of collected output are lost.
 - **Numbers:** 400,000 lines with `labs` 400,000 → 71 calls of `write`.
 
+### Four small ones: bytes at once, lines in sight, and open files
+
+- **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
+  second byte: 0.072 → 0.002 s for 20 times. Longer parts are as before, there Amy is ahead of Go and Bun already.
+- **`u8[]` as the key of a map** added the hash of each byte. Now texts and `u8[]` share one function, which takes 16 bytes at a time. Keys of 16 bytes 3.5 times faster, of 1,024 bytes 16 times. Texts as keys cost the same as before. Not
+  done: the other types of numbers, where the gain is about 2 for `i64`. Fractions and structs with gaps must not be hashed like this, since equal values can have other bytes.
+- **Drawing a selection** asked for the last line in each round, with a search from the first one, and drew a box also for lines out of sight. Now it asks once and leaves those out. `letters` leaves out what is left or right
+  of what can be seen, as it did above and below. A picture of 10,000 selected lines 81 → 22 ms, of which nearly all is [14](#14-one-key-in-a-long-text-shapes-all-of-it), and of one line with 100,000 letters 17 → 9 ms.
+  The pictures are the same to the point.
+- **A server raises the limit of open files** when it begins to listen, as Go and Bun do: up to 10,240 on macOS, where more can be refused, and up to what the system allows on Linux. Before, it stopped at about 250 connections on a Mac with its usual limit of 256.
+  Cost: programs that are started from it inherit the limit, and old ones that use `select` can only have 1,024 files.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -200,15 +212,11 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 ## Open
 
 Found and not fixed. "Checked" says whether it is still there on `main` at b9c0462: **run** means that a small program showed it again, **code** that the cause is still in the source.
-Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the best ratio of gain to risk comes first. The numbers are names, so new ones go to the end.
+Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the best ratio of gain to risk comes first. The numbers are names: new ones go to the end, and those that are missing are done.
 
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
 | 1 | [`parallelMap` in a light task uses one thread](#1-parallelmap-in-a-light-task-uses-one-thread) | 4.6 to 6.6 times | low, together with 9 | run |
-| 2 | [`replaceAll` of one byte](#2-replaceall-of-one-byte-by-one-byte) | 12 to 200 times | low | run |
-| 3 | [Selecting all of a long text](#3-selecting-all-of-a-long-text) | 53 → 0.04 ms for 10,000 lines | low | code |
-| 4 | [Servers stop at 250 connections](#4-a-server-stops-at-about-250-connections-on-macos) | macOS with its usual limit | low | code |
-| 5 | [Byte arrays as keys](#5-byte-arrays-as-keys-of-a-map) | 9 to 16 times | low | run |
 | 6 | [`sort` of what is nearly in order](#6-sort-does-not-use-parts-that-are-in-order) | 6 to 34 times | medium | run |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
@@ -237,30 +245,6 @@ group.task(() => { print(xs.parallelMap(x => work(x)).length) })   // as slow as
 - **Checked:** 0.24 s in a task and 0.06 s outside of one, with the same processor time (Linux, 16 processors, one run).
 - **Cause:** a light task has only one place for work, which is marked as "none" (`none: 1` in `std/threads/pool.amy`). So nobody asks it for work. After one `group.run`, the same task is as fast as the main thread.
 - **Fix that was tried:** `none: 0` and `top: -1`, so that the first offer makes real places. Skynet and Fibonacci stayed the same, the test suite was not run. Fix 9 first, since each such task would join that list.
-
-### 2. `replaceAll` of one byte by one byte
-
-- **Case:** `"a-".repeat(200000).replaceAll("-", "_")` takes 8 times as long as `text.bytes().map(b => b == 45 ? 95 as u8 : b)` with the start of the program included. By itself it was 5.3 against 0.025 ns for each byte.
-- **Cause:** one `indexOf` and two `push` for each match.
-- **Fix:** if both texts have one byte, copy in one loop, which LLVM vectorizes. About five lines. For longer parts Amy is ahead of Go and Bun already, so leave those.
-
-### 3. Selecting all of a long text
-
-- **Cause:** `std/ui/paint.amy` draws a box for each selected line and calls `lineOf`, a linear search, in each round of `for (let number = paragraph.lineOf(start); number <= paragraph.lineOf(end); number++)`. Lines out of sight get a box too.
-- **Fix:** ask for both lines once before the loop, and go only over the lines that can be seen. Three lines of code.
-- **Next to it:** `letters` leaves out lines above and below, but nothing left or right. One line of 100,000 characters draws 90,002 letters instead of 128.
-
-### 4. A server stops at about 250 connections on macOS
-
-- **Case:** `ulimit -Sn 256`, then 300 connections that stay open. `next` answers 251 of them, `answer` 248 until somebody leaves. Go and Bun answer all, since they raise the limit.
-- **Fix:** the call of `setrlimit` that `std/fs/system.macos.amy` already makes for watched files, when a server starts. Programs that Amy starts would inherit the higher limit.
-
-### 5. Byte arrays as keys of a map
-
-- **Case:** `Map<u8[], i64>` with keys of 1,024 bytes: 200,000 lookups take 0.78 s, with texts of that length 0.06.
-- **Cause:** `_hash` of an array adds the hash of each item, with two multiplications for each byte. `==` was the same and is fixed (fdbe263).
-- **Fix:** hash the bytes as a text does, where equal values always have equal bytes: integers, `bool` and enums, not floats and not structs with gaps.
-- **Until then:** use a text as the key.
 
 ### 6. `sort` does not use parts that are in order
 
