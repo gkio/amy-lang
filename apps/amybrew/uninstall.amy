@@ -10,9 +10,10 @@ import { Installed, survey, neededByCask, neededByCasks, unneeded } from "./inst
 import { foldersIn, LINKED, OPT, PINNED } from "./cellar"
 import { thereOf } from "./plan"
 import {
-  partsOf, measure, weigh, linksTo, unlinkFiles, namesFor, forgetLibraries, lockFormulae, workFolder, cleanWork,
+  partsOf, measure, weigh, linksTo, unlinkFiles, namesFor, forgetLibraries, lockFormulae,
 } from "./keg"
-import { Kind, entryAt, targetAt, isWritable, isLink, removeFile, removeEmptyFolder, renamePath, setInterruptible, folderOf } from "./unix"
+import { cleanWork, forget, remember, workFolder } from "./work"
+import { Kind, entryAt, targetAt, isFolder, isWritable, isLink, makeFolders, removeFile, removeEmptyFolder, renamePath, setInterruptible, folderOf } from "./unix"
 
 /// What is asked for: only what has no doubts, or all versions, or although something needs it.
 export struct Means { dry: bool = false, force: bool = false, needed: bool = false }
@@ -155,7 +156,7 @@ function removeAll(settings: Settings, packages: Packages, all: Installed[], goi
     }
   }
   // What an old name of a formula leaves behind.
-  for (const entry of try readFolder(settings.cellar)) {
+  if (isFolder(settings.cellar)) for (const entry of try readFolder(settings.cellar)) {
     const path = `${settings.cellar}/${entry.name}`
     if (isLink(path) && targetAt(path).kind == Kind.None) try removeFile(path)
   }
@@ -172,14 +173,21 @@ export function removeKeg(settings: Settings, packages: Packages, name: string, 
   const keg = `${settings.cellar}/${name}/${version}`
   const parts = try partsOf(keg)
   if (speaks) answer.out += `Uninstalling ${keg}... (${measure(keg, parts)})\n`
+  // If this program is stopped on the way, the next one links it again.
+  const own = `${work}/${name}`
+  const names = namesFor(`${settings.prefix}/${OPT}`, keg)
+  try makeFolders(own)
+  try remember(own, { name, keg, linked: thereOf(settings, name).linked == version ? keg : "", older: keg, names, again: true })
+  forgetLibraries(settings, keg)
   try unlinkFiles(settings, keg, parts)
   for (const folder of [OPT, LINKED]) {
     for (const other of namesFor(`${settings.prefix}/${folder}`, keg)) try removeFile(`${settings.prefix}/${folder}/${other}`)
     removeEmptyFolder(`${settings.prefix}/${folder}`)
   }
-  try renamePath(keg, `${work}/${name}-${version}`)
+  try renamePath(keg, `${own}/before`)
   removeEmptyFolder(folderOf(keg))
-  forgetLibraries(settings, keg)
+  try forget(own)
+  try renamePath(`${own}/before`, `${work}/${name}-${version}`)
   if (!speaks) return
   const rest = foldersIn(`${settings.cellar}/${name}`)
   if (rest.length > 0) answer.out += `${name} ${sentence(rest)} ${rest.length == 1 ? "is" : "are"} still installed.\nTo remove all versions, run:\n  brew uninstall --force ${name}\n`

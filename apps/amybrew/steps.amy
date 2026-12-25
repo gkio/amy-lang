@@ -6,7 +6,7 @@ import { Settings } from "./settings"
 import { Json, Type } from "./json"
 import { Formula } from "./formula"
 import { Part, partsOf } from "./keg"
-import { relink, signAgain } from "./macho"
+import { Role, relink, signAgain } from "./macho"
 import { matching } from "./glob"
 import { arrow, refusal } from "./answer"
 import { asRoot, rooted } from "./journal"
@@ -307,10 +307,10 @@ function doStep(settings: Settings, place: Place, step: Json): string throws {
     case "change_dylib_id": {
       const file = step.isTrue("resolve_source") ? realPath(at("source")) ?? at("source") : at("source")
       const now = filled(settings, place, step.textAt("id"))
-      const old = (try relink(file, name => null)).id
+      const old = (try relink(file, (name, role) => null)).id
       const mode = entryAt(file).mode
       try setMode(file, mode | 0o200)
-      if (old != "" && old != now && (try relink(file, name => name == old ? now : null)).unsigned) try signAgain(file)
+      if (old != "" && old != now && (try relink(file, (name, role) => role == Role.Own ? now : null)).unsigned) try signAgain(file)
       try setMode(file, mode)
     }
     case "init_data_dir": try makeData(settings, place, step.textAt("using"), at("path"), step.textAt("locale"))

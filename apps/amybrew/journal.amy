@@ -1,48 +1,98 @@
-//! What was changed on the way, so that all of it can be undone if something fails: files that were moved, links that were made or
-//! taken away. Where the user has no rights, macOS asks for the password.
-import { Kind, entryAt, folderOf, isWritable, environment, isTerminal, linkTarget, makeFolders, makeLink, moveTo, removeFile, run } from "./unix"
+//! What was changed on the way, so that all of it can be undone if something fails: files that were moved, folders and links that
+//! were made, links that were taken away. It is written down before it happens, so that the next AmyBrew can undo what this one could
+//! not finish. Where the user has no rights, macOS asks for the password.
+import { readFile, readFolder, writeFile } from "fs"
+import {
+  Kind, entryAt, folderOf, isWritable, environment, isTerminal, linkTarget, makeFolders, makeLink, moveTo, overwrite, removeAll,
+  removeEmptyFolder, removeFile, run, userId,
+} from "./unix"
 
-enum Did { Moved, Linked, Unlinked }
+enum Did { Moved, Linked, Unlinked, Made, Written }
 struct Change { did: Did, from: string, to: string }
 
 export struct Journal {
   changes: Change[]
+  /// Where it is written down, or "", and how long that is.
+  file: string
+  size: i64
 
-  static start(): Journal { return { changes: [] } }
+  static start(folder: string): Journal { return { changes: [], file: folder == "" ? "" : `${folder}/journal`, size: 0 } }
+
+  /// What was written down in a folder by a program that is gone.
+  static left(folder: string): Journal throws {
+    let journal = Journal.start(folder)
+    const words = (try readFile(journal.file)).split("\0")
+    // The last one can be cut off.
+    for (let i = 0; i + 3 < words.length; i += 3) {
+      journal.changes.push({ did: words[i] == "moved" ? Did.Moved : words[i] == "linked" ? Did.Linked : words[i] == "made" ? Did.Made : words[i] == "written" ? Did.Written : Did.Unlinked, from: words[i + 1].clone(), to: words[i + 2].clone() })
+    }
+    journal.size = 1
+    return journal
+  }
+
+  /// ponytail: no fsync, so a loss of power can take the last lines with it; add it if that is ever seen
+  mut note(did: Did, from: string, to: string) throws {
+    if (this.file != "") {
+      if (this.size == 0) {
+        try makeFolders(folderOf(this.file))
+        try writeFile(this.file, "")
+      }
+      const line = `${did == Did.Moved ? "moved" : did == Did.Linked ? "linked" : did == Did.Made ? "made" : did == Did.Written ? "written" : "unlinked"}\0${from}\0${to}\0`
+      try overwrite(this.file, this.size, line.bytes().map(c => c))
+      this.size += line.length
+    }
+    this.changes.push({ did, from, to })
+  }
+
+  /// From here on it stays as it is.
+  mut finish() {
+    this.changes = []
+    if (this.size > 0) try { removeFile(this.file) } catch (e) { }
+    this.size = 0
+  }
 
   /// Moves a file or folder to a free place.
   mut move(from: string, to: string) throws {
     try this.folder(folderOf(to))
+    try this.note(Did.Moved, from, to)
     if (mayMove(from, to)) try moveTo(from, to)
     else try asRoot(["/bin/mv", "-n", from, to])
     if (entryAt(from).kind != Kind.None) throw new Error(`${from} could not be moved to ${to}`, "MOVE")
-    this.changes.push({ did: Did.Moved, from, to })
   }
 
   /// Makes a link at a free place.
   mut link(target: string, path: string) throws {
     try this.folder(folderOf(path))
+    try this.note(Did.Linked, target, path)
     if (isWritable(folderOf(path))) try makeLink(target, path)
     else try asRoot(["/bin/ln", "-s", target, path])
-    this.changes.push({ did: Did.Linked, from: target, to: path })
   }
 
   mut unlink(path: string) throws {
     const target = linkTarget(path) ?? ""
+    try this.note(Did.Unlinked, target, path)
     if (isWritable(folderOf(path))) try removeFile(path)
     else try asRoot(["/bin/rm", path])
-    this.changes.push({ did: Did.Unlinked, from: target, to: path })
+  }
+
+  /// Writes a file. One that is there goes to a free place first.
+  mut write(path: string, text: string, free: string) throws {
+    if (entryAt(path).kind != Kind.None) try this.move(path, free)
+    try this.note(Did.Written, "", path)
+    try writeFile(path, text)
   }
 
   mut folder(path: string) throws {
     if (entryAt(path).kind != Kind.None) return
     let above = folderOf(path)
     while (entryAt(above).kind == Kind.None) above = folderOf(above)
+    try this.note(Did.Made, above, path)
     if (isWritable(above)) try makeFolders(path)
     else try asRoot(["/bin/mkdir", "-p", path])
   }
 
-  /// Everything as it was, the last change first. Goes on if something does not work, and returns what that was.
+  /// Everything as it was, the last change first, without those that were noted and never happened. Goes on if something does not
+  /// work, and returns what that was.
   mut undo(): string {
     let wrong = ""
     while (this.changes.length > 0) {
@@ -50,7 +100,7 @@ export struct Journal {
       if (last == null) break
       try {
         switch (last.did) {
-          case Did.Moved: {
+          case Did.Moved: if (entryAt(last.to).kind != Kind.None || entryAt(last.from).kind == Kind.None) {
             if (mayMove(last.to, last.from)) moveTo(last.to, last.from)
             else asRoot(["/bin/mv", "-n", last.to, last.from])
           }
@@ -58,14 +108,18 @@ export struct Journal {
             if (isWritable(folderOf(last.to))) removeFile(last.to)
             else asRoot(["/bin/rm", last.to])
           }
-          case Did.Unlinked: {
+          case Did.Unlinked: if (entryAt(last.to).kind == Kind.None) {
             if (isWritable(folderOf(last.to))) makeLink(last.from, last.to)
             else asRoot(["/bin/ln", "-s", last.from, last.to])
           }
+          case Did.Written: if (entryAt(last.to).kind != Kind.None) removeFile(last.to)
+          // As far as nobody has put something into it.
+          case Did.Made: for (let path = last.to.clone(); path != last.from; path = folderOf(path)) if (!removeEmptyFolder(path)) break
 
         }
       } catch (e) { wrong += `${e.message}\n` }
     }
+    this.finish()
     return wrong
   }
 }
@@ -73,6 +127,21 @@ export struct Journal {
 /// A folder also has to be writable itself, as its `..` changes.
 function mayMove(from: string, to: string): bool {
   return isWritable(folderOf(from)) && isWritable(folderOf(to)) && (entryAt(from).kind != Kind.Folder || isWritable(from))
+}
+
+/// Deletes what was taken away. The administrator is only asked for if some of it belongs to somebody else.
+export function empty(folder: string) throws {
+  try { removeAll(folder) } catch (e) {
+    if (!hasForeign(folder)) throw e
+    try asRoot(["/bin/rm", "-rf", "--", folder])
+  }
+}
+
+function hasForeign(path: string): bool {
+  const entry = entryAt(path)
+  if (entry.kind != Kind.None && entry.owner != userId()) return true
+  if (entry.kind == Kind.Folder) try { for (const inside of readFolder(path)) if (hasForeign(`${path}/${inside.name}`)) return true } catch (e) { }
+  return false
 }
 
 /// Runs something with the rights of the administrator.

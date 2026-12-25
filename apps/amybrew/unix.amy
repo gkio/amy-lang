@@ -34,6 +34,10 @@ extern function sysctlbyname(name: Ptr<u8>, to: Ptr<u8>, size: Ptr<i64>, from: P
 extern function ioctl(file: i32, what: u64, ...): i32
 extern function open(path: Ptr<u8>, flags: i32, ...): i32
 extern function close(file: i32): i32
+extern function mkstemp(path: Ptr<u8>): i32
+extern function dup(file: i32): i32
+extern function dup2(from: i32, to: i32): i32
+extern function lseek(file: i32, at: i64, from: i32): i64
 extern function flock(file: i32, how: i32): i32
 extern function fstat(file: i32, to: Ptr<u8>): i32
 extern function signal(number: i32, handler: i64): i64
@@ -42,6 +46,9 @@ extern function pwrite(file: i32, from: Ptr<u8>, size: i64, at: i64): i64
 extern function munmap(at: Ptr<u8>, size: i64): i32
 extern function kill(id: i32, number: i32): i32
 extern function getpid(): i32
+extern function getrlimit(what: i32, to: Ptr<u64>): i32
+extern function setrlimit(what: i32, from: Ptr<u64>): i32
+extern function getcwd(into: Ptr<u8>, size: u64): Ptr<u8>
 extern function getppid(): i32
 extern function proc_name(id: i32, to: Ptr<u8>, size: u32): i32
 extern function getuid(): u32
@@ -322,6 +329,58 @@ export function removeTree(path: string) throws {
   if (!removeEmptyFolder(path)) throw systemError("cannot delete", path)
 }
 
+/// Whether this program has the same file open a second time. One command can do several things with a formula that it has locked.
+function isMine(file: i32): bool {
+  let found: u64[18]
+  let other: u64[18]
+  unsafe {
+    fstat(file, __address(found[0]) as Ptr<u8>)
+    for (let i: i32 = 3; i < 10240; i++) if (i != file && fstat(i, __address(other[0]) as Ptr<u8>) == 0 && other[0] == found[0] && other[1] == found[1]) return true
+  }
+  return false
+}
+
+/// Keeps what this program says from here on to itself, until `heard`.
+export struct Hush {
+  file: i32
+  out: i32
+  errors: i32
+
+  static start(): Hush throws {
+    const path = `${environment("TMPDIR") ?? "/tmp"}/amybrew.XXXXXX\0`
+    unsafe {
+      const file = mkstemp(__address(path.bytes()[0]))
+      if (file < 0) throw systemError("cannot make a file in", environment("TMPDIR") ?? "/tmp")
+      unlink(__address(path.bytes()[0]))
+      const hush: Hush = { file, out: dup(1), errors: dup(2) }
+      dup2(file, 1)
+      dup2(file, 2)
+      return hush
+    }
+  }
+
+  /// Lets it speak again, and returns what it has said.
+  heard(): string {
+    const bytes: u8[] = []
+    let part: u8[4096]
+    unsafe {
+      dup2(this.out, 1)
+      dup2(this.errors, 2)
+      close(this.out)
+      close(this.errors)
+      lseek(this.file, 0, 0)
+      while (true) {
+        const size = read(this.file, __address(part[0]), 4096)
+        if (size <= 0) break
+        for (let i = 0; i < size; i++) bytes.push(part[i])
+      }
+      close(this.file)
+      return bytes.length == 0 ? "" : __text(__address(bytes[0]), bytes.length).clone()
+    }
+  }
+}
+
+
 /// Locks a file as brew does, until this program ends. `false` if another program has it.
 export function lockFile(path: string): bool throws {
   const name = `${path}\0`
@@ -331,7 +390,11 @@ export function lockFile(path: string): bool throws {
       const file = open(__address(name.bytes()[0]), 0x1000302, 0o666)
       if (file < 0) throw systemError("cannot open", path)
       // LOCK_EX | LOCK_NB
-      if (flock(file, 6) != 0) { close(file); return false }
+      if (flock(file, 6) != 0) {
+        const mine = isMine(file)
+        close(file)
+        return mine
+      }
       let found: u64[18]
       fstat(file, __address(found[0]) as Ptr<u8>)
       // Somebody can have deleted the file in between, and then the lock is on something that nobody else sees.
@@ -341,8 +404,19 @@ export function lockFile(path: string): bool throws {
   }
 }
 
-/// Whether Ctrl-C ends this program and those it starts. It does not while something is changed that has to be finished.
-export function setInterruptible(on: bool) { unsafe { signal(2, on ? 0 : 1) } }
+/// Whether Ctrl-C, closing the window or `kill` ends this program and those it starts. It does not while something is changed that has to be finished.
+export function setInterruptible(on: bool) { unsafe { for (const number of [1, 2, 15] as i32[]) signal(number, on ? 0 : 1) } }
+
+/// Lets this program and those it starts have more than 256 files open: each package that is locked is one.
+export function openMore() {
+  let limits: u64[2]
+  // 8 is RLIMIT_NOFILE. 10240 is the most that every macOS takes.
+  unsafe {
+    if (getrlimit(8, __address(limits[0])) != 0 || limits[0] >= 10240 as u64) return
+    limits[0] = limits[1] < 10240 as u64 ? limits[1] : 10240 as u64
+    setrlimit(8, __address(limits[0]))
+  }
+}
 
 export function processId(): i64 { unsafe { return getpid() as i64 } }
 
@@ -372,6 +446,17 @@ export function readKey(): u8 {
     if (changes) tcsetattr(0, 0, __address(before[0]) as Ptr<u8>)
   }
   return key
+}
+
+/// The folder in which the user is.
+export function currentFolder(): string {
+  let path: u8[4096]
+  unsafe {
+    if (getcwd(__address(path[0]), 4096) == null) return "."
+    let length = 0
+    while (path[length] != 0) length++
+    return __text(__address(path[0]), length).clone()
+  }
 }
 
 /// `/a/b` for `/a/b/c`, and "" if there is no `/`.

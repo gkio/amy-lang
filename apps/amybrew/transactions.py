@@ -5,8 +5,11 @@ say and every file that they leave.
     transactions.py LAB AMYBREW [start of a name ...]
 
 It works in copies of LAB, LAB-1 to LAB-3, at the same time. `lab.sh` makes LAB. Never a real Homebrew: everything that is installed
-there is replaced. On a computer that is thrown away, `ALONE=1 LAB_PREFIX=/opt/homebrew` takes that one."""
-import difflib, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile
+there is replaced. On a computer that is thrown away, `ALONE=1 LAB_PREFIX=/opt/homebrew` takes that one.
+
+`KILL=40` does not compare with brew: it kills AmyBrew 40 times in the first of the commands, each time a little later, and what the
+next AmyBrew leaves has to be as before or as after it."""
+import concurrent.futures, difflib, hashlib, json, os, re, shutil, stat, subprocess, sys, tempfile, time
 
 AT_ONCE = 3
 LAB, AMYBREW, WANTED = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2]), sys.argv[3:]
@@ -21,6 +24,10 @@ assert PREFIX.startswith(("/private/tmp/", "/private/var/")) or os.environ.get("
 PLUGINS = "cursorcerer quickjson clocksaver symboliclinker ia-markdown-dictionary openvanilla"
 CASES = {
     "uninstall": (["install jq"], ["uninstall jq"]),
+    "two at the same time": ([], ["BOTH install jq | install lua", "BOTH uninstall jq | install sqlite"]),
+    "two at the same time, one is brew": ([], ["MIXED install jq | install lua", "MIXED install --cask sloth | install sqlite", "MIXED uninstall lua | uninstall jq"]),
+    "damaged downloads": ([], ["DAMAGE jq", "install jq", "DAMAGE sloth", "install --cask sloth"]),
+    "half a download": ([], ["CUT jq", "install jq", "CUT sloth", "install --cask sloth"]),
     "uninstall, dry": (["install jq"], ["uninstall --dry-run jq"]),
     "uninstall, dependency was asked for": (["install oniguruma", "install jq"], ["uninstall jq"]),
     "uninstall, still needed": (["install jq"], ["uninstall oniguruma"]),
@@ -41,6 +48,8 @@ CASES = {
     "install and uninstall": ([], ["install jq", "uninstall jq"]),
     "install, several": ([], ["install jq lua"]),
     "install, keg-only": ([], ["install sqlite"]),
+    # Bottles that say more about themselves, with programs for two processors, and without their own names for libraries.
+    "install, unusual bottles": ([], ["install aom", "install --dry-run jq aom xz"]),
     "install, with last steps": ([], ["install ca-certificates"]),
     "install, there in an older version": (["install jq", "OLD jq 1.6"], ["install jq"]),
     "reinstall": (["install jq"], ["reinstall jq"]),
@@ -81,6 +90,11 @@ CASES = {
     "cask, upgrade everything": (["install --cask jumpcut sprites font-fira-code", "OLDCASK jumpcut 0.8", "OLDCASK sprites 2025-01-01", "OLDCASK font-fira-code 5.0"], ["upgrade --cask --dry-run", "upgrade --cask"]),
     "cask, reinstall": (["install --cask hex-fiend"], ["reinstall --cask hex-fiend"]),
     "cask, zap": (["install --cask sloth"], ["uninstall --cask --zap sloth"]),
+    "bundle, install": ([], ['BREWFILE brew "jq"; cask "sloth"; brew "sqlite", link: true; brew "lua", link: false, pin: true', "bundle --global", "bundle check --global --verbose", "bundle --global", "bundle dump --file=-"]),
+    "bundle, install what is old": (["install lua jq", "OLD lua 5.3", "OLD jq 1.6", "unlink jq", "install --cask sloth", "OLDCASK sloth 3.0"], ['BREWFILE brew "lua"; brew "jq"; cask "sloth"; cask "hex-fiend", args: { require_sha: true }', "bundle check --global --verbose", "bundle check --global --verbose --no-upgrade", "bundle install --global"]),
+    "bundle, something is not there": ([], ['BREWFILE brew "jq"; brew "nothing-like-this"; cask "nothing-like-this"', "bundle install --global"]),
+    "bundle, cleanup": (["install jq lua", "install --cask sloth hex-fiend"], ['BREWFILE brew "jq"; cask "hex-fiend"', "bundle cleanup --global", "bundle cleanup --global --cask", "bundle cleanup --global --force", "bundle cleanup --global"]),
+    "bundle, change the list": ([], ['BREWFILE # The most important; brew "jq"; brew "lua" # for scripts; cask "sloth"', "bundle add --global wget", "bundle add --global --cask hex-fiend --no-describe", "bundle remove --global lua sloth", "bundle remove --global --formula wget", "SHOW"]),
     # Only what looks: starting something would reach the services of whoever runs this.
     "services, files and list": ([], ["install beanstalkd asimov automysqlbackup", "services", "services list --json", "services info --all --json", "services info beanstalkd asimov --verbose", "services info jq"]),
 }
@@ -89,7 +103,7 @@ if PREFIX == "/opt/homebrew":
     CASES |= {
         "services, start and stop": (["install beanstalkd"], ["services start beanstalkd", "services start beanstalkd", "services list", "services info beanstalkd", "services restart beanstalkd", "services kill beanstalkd", "services stop beanstalkd", "services stop beanstalkd"]),
         "services, run once": (["install beanstalkd"], ["services run beanstalkd", "services list --json", "services stop --all", "services cleanup"]),
-        "services, uninstalled": (["install beanstalkd", "services start beanstalkd"], ["uninstall beanstalkd", "services cleanup", "BREW services stop beanstalkd"]),
+        "services, uninstalled": (["install beanstalkd"], ["services start beanstalkd", "uninstall beanstalkd", "services cleanup", "BREW services stop beanstalkd"]),
         "services, of the computer": (["install beanstalkd"], ["services start --file=/nothing beanstalkd", "services stop beanstalkd"]),
         # They change the system itself, and take it all away again.
         "system, package": ([], ["install --cask low-profile", "reinstall --cask low-profile", "uninstall --cask low-profile"]),
@@ -117,7 +131,7 @@ if PREFIX == "/opt/homebrew":
 ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3")}
 
 # Formulae and casks are told apart here, each with its own headings.
-TOLD_APART = {"upgrade formulae and casks"}
+TOLD_APART = {"upgrade formulae and casks", "bundle, something is not there"}
 
 WANTED = [name for name in CASES if not WANTED or name in WANTED or "EXACT" not in os.environ and any(name.startswith(part) for part in WANTED)]
 
@@ -181,6 +195,33 @@ def run(program, command):
     if command.startswith("OLD "):
         make_old(*command.split()[1:])
         return 0, "", ""
+    if command.startswith("BREWFILE "):
+        open(f"{LAB}/home/.Brewfile", "w").write(command[9:].replace("; ", "\n") + "\n")
+        return 0, "", ""
+    if command.startswith(("DAMAGE ", "CUT ")):
+        # A file in the cache that is not what it should be, or one of which only the first half has come.
+        for name in os.listdir(f"{CACHE}/downloads"):
+            if f"--{command.split()[1]}" in name and not name.endswith((".json", ".incomplete")):
+                path = f"{CACHE}/downloads/{name}"
+                data = open(path, "rb").read()
+                if command.startswith("CUT "):
+                    os.remove(path)
+                    path, data = path + ".incomplete", data[:len(data) // 2]
+                else:
+                    data = data[:-9] + b"something"
+                open(path, "wb").write(data)
+        return 0, "", ""
+    if command.startswith(("BOTH ", "MIXED ")):
+        # Two at the same time. With MIXED, the first one is always brew.
+        first, second = command.split(" ", 1)[1].split(" | ")
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            one = pool.submit(run, f"{PREFIX}/bin/brew" if command.startswith("MIXED ") else program, first)
+            other = pool.submit(run, program, second)
+            one.result(), other.result()
+        # Whether one had to give up as the other was at work is by chance. What is there in the end is not.
+        return 0, "", ""
+    if command == "SHOW":
+        return 0, open(f"{LAB}/home/.Brewfile").read(), ""
     if command.startswith("BREW "):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
@@ -308,6 +349,8 @@ def told(text):
     text = re.sub(r"Warning: Your Homebrew's prefix is not /opt/homebrew\..*?default prefix\.\n\n?", "", text, flags=re.S)
     text = re.sub(r"\nThis is a Tier 3 configuration:.*?discussions\n", "", text, flags=re.S)
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    # What nobody needs any more in the cache is there only for the first of the two.
+    text = re.sub(rf"(Would remove: |Removing: ){CACHE}/[^\n]*\n", "", text).replace("Would `brew cleanup`:\nRun", "Run")
     # Only said by the first of the two, as the second one finds them in the cache.
     text = re.sub(r"==> Downloading bottle manifests\n|✔︎ Bottle Manifest [^\n]*\n", "", text)
     # Brew says this for some of the files that it has already.
@@ -315,9 +358,53 @@ def told(text):
     # Said once in each Homebrew, and with another sign at the end after 7.0.22.
     text = re.sub(r"Warning: linkage is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
     text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
+    # Brew explains the whole command before it says what is wrong.
+    text = re.sub(r"Usage: brew .*?\nError: Invalid usage: ", "Error: ", text, flags=re.S)
+    # Brew lets `codesign` write a new signature with other pages, and what a database says comes at any time.
+    text = re.sub(r"(/lpeg/[^\n]*files, )[\d.]+KB", r"\1", text)
+    text = re.sub(r"initdb: (warning|hint): [^\n]*\n", "", text)
     text = re.sub(r'(PID: |"pid": )\d+', r"\g<1>1", text)
     # In the order in which the downloads end, or in which the disk names the folders, so it is by chance.
-    return re.sub(r"(✔︎ [^\n]*\n)+|(Uninstalling [^\n]*\n)+", lambda lines: "".join(sorted(lines[0].splitlines(True))), text)
+    return re.sub(r"(✔︎ [^\n]*\n)+|(Uninstalling [^\n]*\n)+", lambda lines: "".join(sorted(set(lines[0].splitlines(True)))), text)
+
+
+def interrupted(command, times):
+    """How often each of the two states came out, and what was different if it was neither."""
+    remove(f"{CACHE}/linkage.json")
+    state = State()
+    state.restore()
+    before = tree()
+    start = time.time()
+    status, _, errors = run(AMYBREW, command)
+    took, after = time.time() - start, tree()
+    assert status == 0, errors
+    fixed = [f"{PREFIX}/{name}" for name in ["opt", "var", "var/homebrew", "var/homebrew/linked", "bin", "etc", "include", "lib", "sbin", "share", "Frameworks", "Caskroom"]]
+    after = {path: what for path, what in after.items() if path in before or path not in fixed}
+    counts, wrong = {"as before": 0, "as after": 0, "put back": 0}, []
+    env = dict(os.environ, LAB_BIN=AMYBREW, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
+    for i in range(times):
+        state.restore()
+        program = subprocess.Popen([f"{LAB}/brew-lab", *command.split()], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Every second one near the end, where the changes are.
+        wait = took * (i / times if i % 2 else 0.75 + 0.45 * i / times)
+        time.sleep(wait)
+        program.kill()
+        program.wait()
+        said = run(AMYBREW, "unlink nothing-like-this")[2]
+        counts["put back"] += "It is as it was before" in said
+        now = tree()
+        # Brew notes again which libraries are used if that is not there.
+        now = {path: what for path, what in now.items() if not path.startswith("libraries ") or what == "wrong"}
+        # Folders that every Homebrew has are made first, and stay.
+        now = {path: what for path, what in now.items() if path in before or path not in fixed}
+        if now in (before, after):
+            counts["as before" if now == before else "as after"] += 1
+            continue
+        wanted = min(before, after, key=lambda other: sum(now.get(path) != other.get(path) for path in now | other))
+        wrong += [f"after {wait:.3f} s: {said}"] + [f"{path}  has to be {wanted.get(path)}, is {now.get(path)}" for path in sorted(now | wanted) if now.get(path) != wanted.get(path)][:4]
+    state.restore()
+    state.drop()
+    return counts, wrong
 
 
 if "ALONE" not in os.environ:
@@ -333,6 +420,11 @@ for name in WANTED:
     for command in before:
         status, _, errors = run(f"{PREFIX}/bin/brew", command)
         assert status == 0, errors
+    if "KILL" in os.environ:
+        counts, wrong = interrupted(commands[0], int(os.environ["KILL"]))
+        print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}  {counts}"] + wrong[:12]), flush=True)
+        failed += bool(wrong)
+        continue
     state = State()
     # So that both start from a copy.
     state.restore()
@@ -356,7 +448,7 @@ for name in WANTED:
                 wrong.append(f"{command}: {what}\n    " + "\n    ".join(line for line in list(lines_of)[:60] if not line.startswith("@@")))
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
-        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED and path != f"{PREFIX}/var/homebrew/sandbox":
+        if a != b and not (path.startswith("libraries ") and b != "wrong") and (name, path.replace(PREFIX, "/prefix")) not in ALLOWED and path != f"{PREFIX}/var/homebrew/sandbox":
             wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
     print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}  {len(our_tree)} paths"] + wrong[:12]), flush=True)
     failed += bool(wrong)
