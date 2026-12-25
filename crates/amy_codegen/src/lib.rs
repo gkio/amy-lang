@@ -409,6 +409,12 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
     ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
     ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
+    // Whether a thread may sleep because it waits for the output.
+    ("amy_sleeping", "@amy.sleeping = internal global i64 0\ndefine internal ptr @amy_sleeping() alwaysinline ATTRIBUTES { ret ptr @amy.sleeping }\n"),
+    ("amy_canSleep", "define internal i1 @amy_canSleep() alwaysinline ATTRIBUTES {\n  ret i1 true\n}\n"),
+    ("amy_howToSleep", "define internal ptr @amy_howToSleep() alwaysinline ATTRIBUTES { ret ptr @amy.howToSleep }\n"),
+    ("amy_sleepWhile", SLEEP_WHILE_ON_LINUX),
+    ("amy_wake", WAKE_ON_LINUX),
     // The rest is for threads and light tasks.
     ("amy_runtime", "@amy.runtime = internal global ptr null\ndefine internal ptr @amy_runtime() alwaysinline ATTRIBUTES { ret ptr @amy.runtime }\n"),
     ("amy_add", "define internal i64 @amy_add(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw add ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
@@ -724,6 +730,58 @@ define internal i32 @amy_window(i32 %file, ptr %size) ATTRIBUTES {
 }
 ";
 
+/// Sleeps until another thread calls `amy_wake` for this number, for a tenth of a second at most, and not at all if it is
+/// another one already. Both are calls of the system and nothing else, so they are fine in a handler of a signal.
+///
+/// On macOS, `findSleep` in `threads/system` has put `os_sync_wait_on_address_with_timeout` and `os_sync_wake_by_address_any`
+/// into `amy.howToSleep`, if there are any. 32 is OS_CLOCK_MACH_ABSOLUTE_TIME.
+const SLEEP_WHILE_ON_MAC: &str = "
+define internal void @amy_sleepWhile(ptr %p, i64 %n) ATTRIBUTES {
+  %sleep = load ptr, ptr @amy.howToSleep
+  %result = call i32 %sleep(ptr %p, i64 %n, i64 8, i32 0, i32 32, i64 100000000)
+  ret void
+}
+";
+const CAN_SLEEP_ON_MAC: &str = "
+define internal i1 @amy_canSleep() alwaysinline ATTRIBUTES {
+  %sleep = load ptr, ptr @amy.howToSleep
+  %can = icmp ne ptr %sleep, null
+  ret i1 %can
+}
+";
+/// 128 is FUTEX_WAIT_PRIVATE, which looks at 32 bits: the lower ones.
+const SLEEP_WHILE_ON_LINUX: &str = "
+@amy.nap = private unnamed_addr constant [2 x i64] [i64 0, i64 100000000]
+define internal void @amy_sleepWhile(ptr %p, i64 %n) ATTRIBUTES {
+  %low = trunc i64 %n to i32
+  %result = call i64 (i64, ...) @syscall(i64 FUTEX, ptr %p, i32 128, i32 %low, ptr @amy.nap)
+  ret void
+}
+";
+
+/// Wakes one thread that sleeps because of this number, and says whether there was one. On macOS it is an error if not, but
+/// whoever calls this may still want to know what the last error was.
+const WAKE_ON_MAC: &str = "
+define internal i1 @amy_wake(ptr %p) ATTRIBUTES {
+  %error = call ptr @__error()
+  %last = load i32, ptr %error
+  %place = getelementptr i8, ptr @amy.howToSleep, i64 8
+  %wake = load ptr, ptr %place
+  %result = call i32 %wake(ptr %p, i64 8, i32 0)
+  store i32 %last, ptr %error
+  %woken = icmp eq i32 %result, 0
+  ret i1 %woken
+}
+";
+/// 129 is FUTEX_WAKE_PRIVATE.
+const WAKE_ON_LINUX: &str = "
+define internal i1 @amy_wake(ptr %p) ATTRIBUTES {
+  %result = call i64 (i64, ...) @syscall(i64 FUTEX, ptr %p, i32 129, i32 1)
+  %woken = icmp sgt i64 %result, 0
+  ret i1 %woken
+}
+";
+
 /// The function returning the table that `powers_of_ten` makes. Few programs need it.
 const POWERS: &str = "amy_powersOfTen";
 
@@ -971,11 +1029,17 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     }
     // What a terminal is asked for its size with.
     let request = if program.target.linux { "21523" } else { "1074295912" };
+    let futex = if program.target.arm { "98" } else { "202" };
+    if program.target.mac() && (g.called.contains("amy_canSleep") || g.called.contains("amy_howToSleep")) {
+        g.module.push_str("@amy.howToSleep = internal global [2 x ptr] zeroinitializer\n");
+    }
     for (name, definition) in optional {
         if g.called.contains(name) {
             match *name {
                 "amy_window" => g.declare("ioctl", "i32 @ioctl(i32, i64, ...)"),
                 "amy_setMine" => g.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)"),
+                "amy_sleepWhile" | "amy_wake" if program.target.linux => g.declare("syscall", "i64 @syscall(i64, ...)"),
+                "amy_wake" => g.declare("__error", "ptr @__error()"),
                 _ => {}
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
@@ -985,6 +1049,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let direct = program.target.mac() && program.target.arm && mode != Mode::Quick && !mode.checks();
             let definition = match *name {
                 "amy_relax" if program.target.arm => RELAX_ON_ARM,
+                "amy_canSleep" if program.target.mac() => CAN_SLEEP_ON_MAC,
+                "amy_sleepWhile" if program.target.mac() => SLEEP_WHILE_ON_MAC,
+                "amy_wake" if program.target.mac() => WAKE_ON_MAC,
                 "amy_mine" if own => OWN_MINE,
                 "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
@@ -995,7 +1062,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let definition = if moves { definition.replace("alwaysinline", "noinline") } else { definition.to_string() };
             let checks = if mode.checks() { "1" } else { "0" };
             let mac = program.target.mac().to_string();
-            g.module.push_str(&definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", &mac));
+            let definition = definition.replace("ATTRIBUTES", attributes).replace("REQUEST", request).replace("CHECKS", checks).replace("MAC", &mac);
+            g.module.push_str(&definition.replace("FUTEX", futex));
         }
     }
     let main = match kind {

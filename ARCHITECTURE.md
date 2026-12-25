@@ -325,10 +325,15 @@ is dropped. So functions have no tables for unwinding and calls no second exit, 
 single instruction for it. The price is that only what is in the list gets put back. The list belongs to the program and
 not to a thread, since a panic on any thread has to give the terminal back, also on one of a C library. The memory of a node is never freed while an action may still use it, since a panic frees nothing.
 
-**Only programs with more threads have locks.** `__threaded()` is known when a program is compiled, and what is under it
-is left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That
-one is held for a few instructions at a time, and never while something can wait or panic. Boxes need no lock, since
-each thread has pages of its own.
+**Only programs with more threads have locks.** `__threaded()` is known when a program is compiled, and what is under it is
+left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That one
+is held for a few instructions at a time, and never while something can wait or panic. Whoever has the first one may be
+writing, which lasts until somebody reads. So the others sleep after some tries, and the one that is done wakes one of them.
+They ask the system for that directly (`amy_sleepWhile`, a futex, which macOS has since 14.4; before that, they go on
+trying), because a panic and a full stack come here as well, in the middle of anything, where a `pthread_mutex_t` must not
+be used. To sleep a little and ask again would not do: next to a thread that prints without a pause, the output is only free
+for moments, and a sleeper misses them. For the same reason, one that was woken in vain is given the output the next time.
+Boxes need no lock, since each thread has pages of its own.
 
 **Tasks belong to a block.** A task that could outlive its caller could not borrow anything, which is why Go needs a garbage
 collector there and `tokio::spawn` asks for `'static`. Here the block that made a group cannot end before the group does.
