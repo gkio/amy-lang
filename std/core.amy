@@ -330,8 +330,11 @@ function expectMore(mut text: string, count: i64) {
 export struct Map<K, V> {
   size: i64
   _entries: Ptr<Entry<K, V>>
-  /// How many entries there are, with the deleted ones.
-  _used: i64
+  /// How many entries there are, with the deleted ones. Never more than half of the places, so 32 bits are enough.
+  _used: u32
+  /// How many of the first ones were deleted before one that is left. Whoever takes out the oldest entry again and again,
+  /// as a cache does, would otherwise pass all of these each time.
+  _gone: u32
   _places: Ptr<u32>
   /// The number of places, which is a power of two, less one. 0 if there is no memory yet.
   _mask: i64
@@ -339,7 +342,7 @@ export struct Map<K, V> {
   _deleted: bool[]
 
   static new(): Map<K, V> {
-    return { size: 0, _entries: null, _used: 0, _places: null, _mask: 0, _deleted: [] };
+    return { size: 0, _entries: null, _used: 0, _gone: 0, _places: null, _mask: 0, _deleted: [] };
   }
 
   /// The value for `key`, or `null` if there is none.
@@ -353,7 +356,7 @@ export struct Map<K, V> {
 
   /// Adds a value, or replaces the one that `key` had.
   mut set(key: K, own value: V) {
-    if (this._used * 2 >= this._mask) this._rebuild();
+    if (this._used as i64 * 2 >= this._mask) this._rebuild();
     const hash = key._hash();
     unsafe {
       let at = this._first(hash);
@@ -367,7 +370,7 @@ export struct Map<K, V> {
 
   /// The value for `key`. If there is none, adds `value` first. Looks for the key only once.
   mut getOrInsert(key: K, own value: V): ref V {
-    if (this._used * 2 >= this._mask) this._rebuild();
+    if (this._used as i64 * 2 >= this._mask) this._rebuild();
     const hash = key._hash();
     unsafe {
       let at = this._first(hash);
@@ -400,6 +403,7 @@ export struct Map<K, V> {
       this._places[at] = (~this._mask) as u32;
       while (this._deleted.length < this._used) this._deleted.push(false);
       this._deleted[position] = true;
+      if (position == this._gone) this._gone = this._next(position + 1) as u32;
     }
     this.size -= 1;
     // Otherwise a loop over few entries would have to pass many deleted ones.
@@ -411,6 +415,7 @@ export struct Map<K, V> {
     this._dropEntries();
     this.size = 0;
     this._used = 0;
+    this._gone = 0;
     this._deleted.clear();
     if (this._mask > 0) this._rebuild();
   }
@@ -468,7 +473,10 @@ export struct Map<K, V> {
   /// The first entry from `i` on that was not deleted.
   _next(i: i64): i64 {
     let at = i;
-    while (at < this._deleted.length && this._deleted[at]) at++;
+    while (at < this._deleted.length && this._deleted[at]) {
+      if (at < this._gone) return this._gone;
+      at++;
+    }
     return at;
   }
 
@@ -486,7 +494,8 @@ export struct Map<K, V> {
           if (i != kept) __write(this._entries[kept], __read(this._entries[i]));
           kept++;
         }
-        this._used = kept;
+        this._used = kept as u32;
+        this._gone = 0;
         this._deleted = [];
       }
       const memory = enlarge(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
