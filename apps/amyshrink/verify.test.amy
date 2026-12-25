@@ -1,0 +1,54 @@
+import { test } from "test"
+import { difference, Frame, Frames, longerBy, timesOf } from "./verify"
+
+function frames(count: i64): Frames {
+  const list: Frame[] = []
+  for (let i = 0; i < count; i++) list.push({ at: i * 512, span: 512, high: i as u64, low: 7, flags: 0 })
+  return { list, looks: [{ from: 0, text: "fmt:yuv420p" }], base: [1, 15360] }
+}
+
+function compared(own source: Frames, own result: Frames): string {
+  let shift: i64 | null = null
+  return difference(source, result, 15360, mut shift, false) ?? "the same"
+}
+
+test("the same frames are the same", t => t.is(compared(frames(9), frames(9)), "the same"))
+
+test("one other pixel, one frame less and one later frame are found", t => {
+  const pixel = frames(9)
+  pixel.list[4].low = 8
+  t.is(compared(frames(9), pixel), "the content of frame 4 differs")
+  t.is(compared(frames(9), frames(8)), "9 frames became 8")
+  const late = frames(9)
+  late.list[5].at += 15
+  t.is(compared(frames(9), late), "frame 5 is shown 0.977 ms too late")
+  const look = frames(9)
+  look.looks[0].text = "fmt:yuv422p"
+  t.is(compared(frames(9), look), "from frame 0 on, \"fmt:yuv420p\" became \"fmt:yuv422p\"")
+})
+
+test("a shift has to be the same for all tracks", t => {
+  let shift: i64 | null = null
+  const later = frames(3)
+  for (const frame of later.list) frame.at += 100
+  t.is(difference(later, frames(3), 15360, mut shift, false), null)
+  t.is(difference(frames(3), frames(3), 15360, mut shift, false) != null, true)
+})
+
+test("for video that was encoded anew, only the times count, in the order in which it is shown", t => {
+  const other = frames(4)
+  other.list.swap(1, 2)
+  other.list[3].high = 99
+  t.is(compared(timesOf(frames(4)), timesOf(other)), "the same")
+  other.list[3].at += 1
+  t.is(compared(timesOf(frames(4)), timesOf(other)) != "the same", true)
+})
+
+test("only the filling at the end of sound may differ", t => {
+  const longer = frames(4)
+  longer.list[3].span = 700
+  longer.list[3].low = 1
+  t.is(longerBy(frames(4), longer), 188)
+  longer.list[1].low = 1
+  t.is(longerBy(frames(4), longer), 0)
+})

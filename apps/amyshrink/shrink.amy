@@ -1,0 +1,257 @@
+//! Makes one file smaller: tries what can work, proves that the smallest result shows and sounds as it should, and only then
+//! gives it its name.
+import { atEnd } from "cleanup"
+import { now } from "clock"
+import { exists, fileInfo } from "fs"
+import { Group } from "tasks"
+import { copyBoth, copyOnly, alac, mapped, remux } from "./copy"
+import { mix, whole } from "./exact"
+import { makeFolder, processNumber, publish, removeFolder, run } from "./host"
+import { Encoder, nameOf } from "./plan"
+import { compare, extraName, Fate, fateOf, kept, Media, micros, probe, refusal, Stream } from "./probe"
+import { bytes, Candidate, Options, Outcome, Report, seconds, sizeOf, tenths } from "./report"
+import { inTurns } from "./turns"
+import { coarseTick, Cut, decode, difference, Frames, longerBy, packets, scaleOf, timesOf } from "./verify"
+import { visual } from "./visual"
+
+/// `number` is another one for each file of this program.
+export function shrink(source: string, target: string, options: Options, number: i64): Report throws {
+  const start = now()
+  let report: Report = { source: source.clone(), target: target.clone() }
+  const until = options.budget == 0 ? 0 : start + options.budget * 1000000000
+  try { work(mut report, options, number, until) } catch (e) {
+    if (e.code == "CANCELLED" || e.code == "NO_PROGRAM") throw e
+    report.outcome = e.code == "REFUSED" || e.code == "DAMAGED" ? Outcome.Refused : Outcome.Failed
+    report.why = e.code == "DAMAGED" ? `it is damaged, or FFmpeg cannot read it: ${e.message}` : e.message.clone()
+  }
+  report.took = (now() - start) / 1000000
+  return report
+}
+
+function refuse(why: string): Error { return new Error(why, "REFUSED") }
+
+function work(mut report: Report, options: Options, number: i64, until: i64) throws {
+  const media = try probe(report.source, until)
+  report.before = media.size
+  const no = refusal(media, options.drop)
+  if (no != null) throw refuse(no)
+  if (!options.dry && exists(report.target)) throw refuse(`${report.target} exists already`)
+  for (const stream of media.streams) if (fateOf(media, stream) == Fate.Extra) report.notes.push(`left out: track ${stream.index}, ${extraName(stream)}`)
+
+  // Beside the result, because a file can only be renamed on the same disk.
+  const slash = lastSlash(report.target)
+  const folder = `${slash == null ? "." : report.target.slice(0, slash == 0 ? 1 : slash)}/.amyshrink-${processNumber()}-${number}`
+  const cleanup = atEnd(folder.clone(), folder => removeFolder(folder))
+  try makeFolder(folder)
+
+  const candidates = try make(media, folder, mut report, options, until)
+  // The smallest one first. One that is not the same is no result, whatever its size.
+  candidates.sort((a, b) => a.size - b.size)
+  // Another file is only worth it if it is smaller by a hundredth, unless not a pixel may change anyway.
+  const limit = options.exact ? media.size : media.size / 100 * 99
+  const notes = report.notes.map(note => note.clone())
+  for (const candidate of candidates) {
+    if (candidate.size >= limit && !options.larger) break
+    const start = now()
+    const wrong = try prove(media, candidate, options, mut report, until)
+    report.proving += (now() - start) / 1000000
+    if (wrong != null) {
+      report.tried.push(`${candidate.name}: thrown away, ${wrong}`)
+      report.proof.clear()
+      report.notes = notes.map(note => note.clone())
+      continue
+    }
+    const info = fileInfo(media.path)
+    if (info == null || info.size != media.size || info.modified != media.modified) throw new Error("the original changed meanwhile", "CHANGED")
+    report.after = candidate.size
+    report.why = candidate.name.clone()
+    report.outcome = options.dry ? Outcome.Possible : Outcome.Written
+    if (!options.dry) try publish(candidate.path, report.target)
+    return
+  }
+  report.outcome = candidates.length == 0 ? Outcome.Failed : Outcome.NotSmaller
+  let least = 0
+  for (const candidate of candidates) if (least == 0 || candidate.size < least) least = candidate.size
+  report.after = least
+  report.why = candidates.length == 0 ? "nothing worked" : least >= limit ? "it is as small as it gets without losing something" : "no result was good enough"
+}
+
+function lastSlash(path: string): i64 | null {
+  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") return i
+  return null
+}
+
+
+// ---- Making ----
+
+function make(media: Media, folder: string, mut report: Report, options: Options, until: i64): Candidate[] throws {
+  let candidates: Candidate[] = []
+  const video = media.streams[media.video()]
+  const codec = video.get("codec_name")
+  const base = `${folder}/copy.mp4`
+  let copied = false
+  try {
+    const filler = codec == "h264" || codec == "hevc" ? try copyBoth(media, video, base, until) : try copyOnly(media, base, until)
+    const sound = alac(media).length > 0 ? ", sound as ALAC" : ""
+    if (filler > 0) {
+      const thin = `${folder}/thin.mp4`
+      try run(remux(media, thin, codec == "h264" ? "filter_units=remove_types=9|12" : "filter_units=remove_types=35|38"), until)
+      candidates.push({ path: thin, size: sizeOf(thin), name: `video copied without ${bytes(filler)} of filler${sound}`, encoded: false, decoded: null, quality: null })
+    } else candidates.push({ path: base.clone(), size: sizeOf(base), name: `video copied${sound}`, encoded: false, decoded: null, quality: null })
+    copied = true
+  } catch (e) {
+    if (e.code != "FAILED") throw e
+    report.tried.push(`copy: ${e.message}`)
+  }
+  for (const candidate of candidates) report.tried.push(`${candidate.name}: ${bytes(candidate.size)}`)
+
+  if (!options.exact) {
+    try { looksLike(media, video, copied ? candidates[0].path.clone() : "", folder, mut candidates, mut report, options, until) } catch (e) {
+      if (e.code == "CANCELLED") throw e
+      report.tried.push(`top quality: ${e.message}`)
+    }
+    return candidates
+  }
+
+  const home = codec == "hevc" ? Encoder.X265 : Encoder.X264
+  if (copied && (codec == "h264" || codec == "hevc")) {
+    const from = candidates[0].path.clone()
+    try { mix(media, video, from, home, folder, mut candidates, mut report, options, until) } catch (e) {
+      if (e.code == "CANCELLED") throw e
+      report.tried.push(`lossless ${nameOf(home)} for parts: ${e.message}`)
+    }
+  }
+  // Another codec cannot be mixed in, so it has to do better on all of the video. That needs --max, or a video that MP4 cannot hold.
+  if (options.max || !copied || !(codec == "h264" || codec == "hevc")) {
+    let least = options.larger && candidates.length == 0 ? 0 : media.size
+    for (const candidate of candidates) if (candidate.size < least) least = candidate.size
+    for (const encoder of [Encoder.X264, Encoder.X265]) {
+      if (copied && encoder == home && (codec == "h264" || codec == "hevc")) continue
+      try {
+        const one = try whole(media, video, encoder, folder, least, mut report, options, until)
+        if (one != null) { if (least == 0 || one.size < least) least = one.size; candidates.push(one) }
+      } catch (e) {
+        if (e.code == "CANCELLED") throw e
+        report.tried.push(`lossless ${nameOf(encoder)}: ${e.message}`)
+      }
+    }
+  }
+  return candidates
+}
+
+/// Encodes the video at top quality. If MP4 cannot hold the video of the source, all of it goes into a MOV until it is encoded.
+function looksLike(media: Media, video: Stream, copy: string, folder: string, mut candidates: Candidate[], mut report: Report, options: Options, until: i64) throws {
+  let from = copy.clone()
+  if (from == "") {
+    from = `${folder}/copy.mov`
+    const words = mapped(media)
+    words[words.length - 1] = "mov"
+    words.push(`file:${from}`)
+    try run(words, until)
+  }
+  try visual(media, video, from, folder, mut candidates, mut report, options, until)
+}
+
+// ---- Proving ----
+
+/// A track of the source and the one it became. Without `source`, that one was decoded before.
+struct Pair { source: Frames | null, result: Frames, exact: bool, sound: bool, quality: string = "" }
+
+/// Why a candidate is not the same as the source, or `null` if everything is.
+function prove(media: Media, candidate: Candidate, options: Options, mut report: Report, until: i64): string | null throws {
+  const result = try probe(candidate.path, until)
+  const differences = compare(media, result)
+  if (differences.wrong.length > 0) return differences.wrong.join("; ")
+  if (differences.extras.length > 0) {
+    if (!options.drop) throw refuse(`MP4 has no place for ${differences.extras.join(", ")}; --drop-extras leaves that out`)
+    report.notes.push(`left out: ${differences.extras.join(", ")}`)
+  }
+  const from = kept(media)
+  const to = kept(result)
+  const main = media.video()
+  const pairs = try inTurns(from.length, 4, i => try pairOf(media, from[i], result, to[i], from[i] == main, candidate, options, until))
+
+  const bases: [i64, i64][] = []
+  for (const pair of pairs) {
+    const source = pair.source
+    if (source != null) bases.push(source.base)
+    bases.push(pair.result.base)
+  }
+  const before = candidate.decoded
+  if (before != null) bases.push(before.base)
+  const scale = try scaleOf(bases)
+  let shift: i64 | null = null
+  // The video first: its times are never rounded.
+  for (const videos of [true, false]) {
+    for (let i = 0; i < from.length; i++) {
+      if ((from[i] == main) != videos) continue
+      const pair = pairs[i]
+      const stream = media.streams[from[i]]
+      const source = pair.source
+      let wrong: string | null = "the original was not decoded"
+      if (source != null && pair.sound && !options.exact) {
+        const more = longerBy(source, pair.result)
+        if (more > 0) {
+          report.notes.push(`audio ${stream.index} ends ${tenths(more as f64 * 1000.0 * source.base[0] as f64 / source.base[1] as f64)} ms later, because MP4 cannot say how much of the last packet is filling`)
+          source.list.pop()
+          pair.result.list.pop()
+        }
+      }
+      if (source != null) wrong = difference(source, pair.result, scale, mut shift, pair.sound, coarseTick(stream, scale))
+      else if (before != null) wrong = difference(before, pair.result, scale, mut shift, pair.sound, coarseTick(stream, scale))
+      if (wrong != null) return `${stream.kind()} track ${stream.index}: ${wrong}`
+      const count = pair.result.list.length
+      const what = pair.quality != "" ? pair.quality.clone() : pair.exact ? `${count} packets are the same, bit for bit` : pair.sound ? `${count} blocks decode to the same samples` : `${count} frames decode to the same pixels`
+      report.proof.push(`${stream.kind()} ${stream.index}: ${what}, at the same times`)
+    }
+  }
+  const end = media.streams[main].get("duration")
+  const ends = result.streams[to[from.indexOf(main) ?? 0]].get("duration")
+  // When each frame begins has been compared exactly. This is about how long the last one stays: until the sound ends does not
+  // matter, and many files round it to a thousandth of a second.
+  if (end != "" && end != "N/A") {
+    const later = micros(ends) - micros(end)
+    const all = (media.seconds() * 1000000.0) as i64
+    const most = all > micros(end) ? all : micros(end)
+    const over = micros(ends) - most
+    if (later < -1000 || over > (options.exact ? 1000 : 250000)) return `the video lasts ${ends} s instead of ${end}`
+    if (over > 1000) report.notes.push(`the last frame stays ${tenths(over as f64 / 1000.0)} ms longer`)
+  }
+  if ((shift ?? 0) != 0) report.notes.push(`all tracks begin ${seconds(((shift ?? 0) as f64 * 1000000.0 / scale as f64) as i64)} s earlier, as they were in step`)
+  return null
+}
+
+function pairOf(media: Media, a: i64, result: Media, b: i64, main: bool, candidate: Candidate, options: Options, until: i64): Pair throws {
+  const stream = media.streams[a]
+  const group = new Group()
+  const quality = candidate.quality
+  if (main && quality != null) {
+    // Its frames were compared while it was made. What is left is when they are shown.
+    const source = try group.thread(() => try packets(media, a, until))
+    const other = try packets(result, b, until)
+    const text = `${quality.frames} frames measured, ${tenths(quality.sum / quality.frames as f64)} dB on average and ${tenths(quality.least)} dB at worst`
+    return { source: timesOf(try source.join()), result: timesOf(other), exact: false, sound: false, quality: text }
+  }
+  if (stream.kind() == "audio") {
+    const cut = stream.get("codec_name").startsWith("pcm_") ? Cut.Anew : Cut.AsIs
+    const source = try group.thread(() => try decode(media, a, cut, until))
+    const other = try decode(result, b, cut, until)
+    return { source: try source.join(), result: other, exact: false, sound: true }
+  }
+  // The same packets with the same parameters decode to the same pictures.
+  if (!(main && (candidate.encoded || options.decode))) {
+    const source = try group.thread(() => try packets(media, a, until))
+    const other = try packets(result, b, until)
+    const mine = try source.join()
+    let shift: i64 | null = null
+    const same = stream.get("extradata_hash") == result.streams[b].get("extradata_hash")
+    if (!main || (same && difference(mine, other, try scaleOf([mine.base, other.base]), mut shift, false) == null)) {
+      return { source: mine, result: other, exact: true, sound: false }
+    }
+  }
+  if (candidate.decoded != null) return { source: null, result: try decode(result, b, Cut.AsIs, until), exact: false, sound: false }
+  const source = try group.thread(() => try decode(media, a, Cut.AsIs, until))
+  const other = try decode(result, b, Cut.AsIs, until)
+  return { source: try source.join(), result: other, exact: false, sound: false }
+}
+

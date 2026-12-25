@@ -1,0 +1,79 @@
+//! What is asked for, and what comes out of it.
+import { fileInfo } from "fs"
+import { Frames } from "./verify"
+
+export struct Options {
+  /// Changes no pixel. Otherwise the video is encoded so that nobody should see a difference.
+  exact: bool = false
+  /// Takes more time: the encoder that needs less, or with `exact` everything on all of the video.
+  max: bool = false
+  /// Finds out what could be done, and leaves no file.
+  dry: bool = false
+  /// Also keeps a result that is not smaller.
+  larger: bool = false
+  /// Leaves out tracks and tags that MP4 cannot hold.
+  drop: bool = false
+  /// Decodes video also if every packet of it is the same.
+  decode: bool = false
+  /// Seconds for each file.
+  budget: i64 = 0
+}
+
+export enum Outcome { Written, Possible, NotSmaller, Refused, Failed }
+
+export struct Report {
+  source: string
+  target: string
+  outcome: Outcome = Outcome.Failed
+  before: i64 = 0
+  after: i64 = 0
+  /// Why there is no result, or how there is one.
+  why: string = ""
+  tried: string[] = []
+  proof: string[] = []
+  notes: string[] = []
+  /// Milliseconds: all of it, and the part for proving.
+  took: i64 = 0
+  proving: i64 = 0
+  /// With `dry`: the size that encoding would lead to, or 0.
+  about: i64 = 0
+}
+
+/// A result that could be the one.
+export struct Candidate {
+  path: string
+  size: i64
+  name: string
+  /// Whether the video was encoded anew, all of it or parts.
+  encoded: bool
+  /// The source as it was decoded meanwhile, or `null`.
+  decoded: Frames | null
+  /// How close the video comes to the source, or `null` if it has to be the same.
+  quality: Quality | null
+}
+
+/// How close frames are to those they were made from, in dB: the worst one, and the sum of all.
+export struct Quality { least: f64, sum: f64, frames: i64 }
+
+// ---- Text ----
+
+export function bytes(size: i64): string {
+  if (size >= 1000000000) return `${tenths(size as f64 / 1000000000.0)} GB`
+  if (size >= 1000000) return `${tenths(size as f64 / 1000000.0)} MB`
+  if (size >= 10000) return `${tenths(size as f64 / 1000.0)} KB`
+  return `${size} bytes`
+}
+
+export function tenths(x: f64): string {
+  const n = (x * 10.0 + 0.5) as i64
+  return `${n / 10}.${n % 10}`
+}
+
+/// 1500000 as "1.500000".
+export function seconds(micros: i64): string {
+  const size = micros < 0 ? -micros : micros
+  const rest = (size % 1000000 + 1000000).toString()
+  return `${micros < 0 ? "-" : ""}${size / 1000000}.${rest.slice(1, 7)}`
+}
+
+export function sizeOf(path: string): i64 { const info = fileInfo(path); return info == null ? 0 : info.size }

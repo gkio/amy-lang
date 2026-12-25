@@ -1,0 +1,80 @@
+//! Makes small videos with FFmpeg and shrinks them.
+import { exists, readFile, readFolder, writeFile } from "fs"
+import { test } from "test"
+import { makeFolder, processNumber, removeFolder, run } from "./host"
+import { probe } from "./probe"
+import { Outcome } from "./report"
+import { shrink } from "./shrink"
+
+const PICTURES = "testsrc2=s=320x180:r=30,noise=alls=4:allf=t"
+
+function make(path: string, words: string[]) throws {
+  const all = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-threads", "2", "-f", "lavfi", "-i", PICTURES, "-f", "lavfi", "-i", "sine=440:r=48000"]
+  for (const word of words) all.push(word)
+  all.push(path)
+  try run(all)
+}
+
+function folderFor(name: string): string throws {
+  const folder = `/tmp/amyshrink-test-${processNumber()}-${name}`
+  try makeFolder(folder)
+  return folder
+}
+
+function split(text: string): string[] { return text.split(" ").map(word => word.clone()) }
+
+test("video gets much smaller, sound stays, and the times of uneven frames too", t => {
+  const folder = try folderFor("plain")
+  const source = `${folder}/a b'c.mov`
+  try make(source, split("-t 3 -vf select=not(mod(n\\,5)*mod(n\\,3)) -fps_mode vfr -c:v libx264 -preset veryfast -b:v 9M -g 20 -pix_fmt yuv420p -c:a pcm_s16le"))
+  const before = try readFile(source)
+  const report = try shrink(source, `${folder}/out.mp4`, {}, 0)
+  t.is(report.outcome, Outcome.Written)
+  t.is(report.after * 2 < report.before, true)
+  t.is(report.proof.length, 2)
+  const made = try probe(`${folder}/out.mp4`, 0)
+  t.is(made.streams.map(stream => stream.get("codec_name")).join(), "h264,alac")
+  const later = try readFile(source)
+  t.is(later == before, true)
+  // Nothing is replaced, and nothing is left behind.
+  const r1 = try shrink(source, `${folder}/out.mp4`, {}, 1)
+  t.is(r1.outcome, Outcome.Refused)
+  const left = try readFolder(folder)
+  t.is(left.length, 2)
+  removeFolder(folder)
+})
+
+test("HDR stays HDR, and ProRes goes into an MP4", t => {
+  const folder = try folderFor("deep")
+  const colours = "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+  try make(`${folder}/hdr.mov`, split(`-t 1 -an -vf ${colours} -c:v libx265 -preset ultrafast -x265-params log-level=error:bitrate=9000:max-cll=1000,400 -pix_fmt yuv420p10le -tag:v hvc1`))
+  try make(`${folder}/prores.mov`, split("-t 1 -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le -c:a pcm_s24le"))
+  const r2 = try shrink(`${folder}/hdr.mov`, `${folder}/hdr.mp4`, {}, 0)
+  t.is(r2.outcome, Outcome.Written)
+  const hdr = try probe(`${folder}/hdr.mp4`, 0)
+  t.is(`${hdr.streams[0].get("pix_fmt")} ${hdr.streams[0].get("color_transfer")}`, "yuv420p10le smpte2084")
+  const r3 = try shrink(`${folder}/prores.mov`, `${folder}/prores.mp4`, {}, 1)
+  t.is(r3.outcome, Outcome.Written)
+  removeFolder(folder)
+})
+
+test("exact changes no pixel, and removes what only fills", t => {
+  const folder = try folderFor("exact")
+  try make(`${folder}/full.mp4`, split("-t 1 -an -c:v libx264 -preset veryfast -b:v 20M -minrate 20M -maxrate 20M -bufsize 2M -x264-params nal-hrd=cbr -vf boxblur=20 -pix_fmt yuv420p"))
+  const report = try shrink(`${folder}/full.mp4`, `${folder}/out.mp4`, { exact: true }, 0)
+  t.is(report.outcome, Outcome.Written)
+  t.is(report.proof[0].includes("the same pixels"), true)
+  removeFolder(folder)
+})
+
+test("what is small stays, and what is damaged is refused", t => {
+  const folder = try folderFor("bad")
+  try run(["ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc=s=320x180:r=30", "-t", "4", "-crf", "30", "-pix_fmt", "yuv420p", `${folder}/small.mp4`])
+  const r4 = try shrink(`${folder}/small.mp4`, `${folder}/out.mp4`, {}, 0)
+  t.is(r4.outcome, Outcome.NotSmaller)
+  try writeFile(`${folder}/text.mov`, "no video")
+  const r5 = try shrink(`${folder}/text.mov`, `${folder}/out.mp4`, {}, 1)
+  t.is(r5.outcome != Outcome.Written, true)
+  t.is(exists(`${folder}/out.mp4`), false)
+  removeFolder(folder)
+})

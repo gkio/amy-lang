@@ -1,0 +1,41 @@
+//! Does many things at once, but not more than the computer has room for.
+import { Atomic } from "shared"
+import { Group } from "tasks"
+import { processors } from "./host"
+
+/// Threads for each encoder. Four small ones need half the time of one with all processors.
+export const THREADS = 3
+
+export function team(): i64 { const all = processors(); return all < THREADS * 2 ? 1 : (all + 2) / THREADS }
+
+/// Runs `work` for each number below `count`, with so many at once, and returns the results in order.
+export function inTurns<R, E>(count: i64, workers: i64, work: (i: i64) => R throws E): R[] throws E {
+  const next = new Atomic(0)
+  const results: Turn<R>[] = []
+  {
+    const group = new Group()
+    const tasks = []
+    for (let w = 0; w < workers && w < count; w++) {
+      tasks.push(try group.thread(() => {
+        const mine: Turn<R>[] = []
+        while (true) {
+          const i = next.add(1)
+          if (i >= count) return mine
+          mine.push({ i, result: try work(i) })
+        }
+      }))
+    }
+    while (true) {
+      const task = tasks.pop()
+      if (task == null) break
+      let mine = try task.join()
+      while (true) { const one = mine.pop(); if (one == null) break; results.push(one) }
+    }
+  }
+  results.sort((a, b) => b.i - a.i)
+  const all: R[] = Array.withRoom(count)
+  while (true) { const one = results.pop(); if (one == null) return all; all.push(takeResult(one)) }
+}
+
+struct Turn<R> { i: i64, result: R }
+function takeResult<R>(own turn: Turn<R>): R { return turn.result }

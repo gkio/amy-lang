@@ -1,0 +1,368 @@
+//! What the system offers and Amy's library does not have: other programs without a shell, reading files at a place,
+//! publishing without replacing, and stopping when somebody presses Ctrl-C.
+import { now } from "clock"
+import { exists, readFolder, remove } from "fs"
+import { systemError } from "system"
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function getpid(): i32
+extern function pipe(ends: Ptr<i32>): i32
+extern function fcntl(file: i32, what: i32, ...): i32
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function open(path: Ptr<u8>, flags: i32, ...): i32
+extern function creat(path: Ptr<u8>, mode: i32): i32
+extern function close(file: i32): i32
+extern function poll(files: Ptr<u64>, count: i64, milliseconds: i32): i32
+extern function kill(id: i32, signal: i32): i32
+extern function waitpid(id: i32, status: Ptr<i32>, options: i32): i32
+extern function link(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rmdir(path: Ptr<u8>): i32
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+extern function sysconf(name: i32): i64
+extern function sigemptyset(set: Ptr<u64>): i32
+extern function sigaddset(set: Ptr<u64>, signal: i32): i32
+extern function sigismember(set: Ptr<u64>, signal: i32): i32
+extern function sigpending(set: Ptr<u64>): i32
+extern function pthread_sigmask(how: i32, set: Ptr<u64>, old: Ptr<u64>): i32
+extern function posix_spawnp(to: Ptr<i32>, name: Ptr<u8>, files: Ptr<u64>, options: Ptr<u64>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function posix_spawn_file_actions_init(files: Ptr<u64>): i32
+extern function posix_spawn_file_actions_addopen(files: Ptr<u64>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32
+extern function posix_spawn_file_actions_adddup2(files: Ptr<u64>, from: i32, to: i32): i32
+extern function posix_spawn_file_actions_destroy(files: Ptr<u64>): i32
+extern function posix_spawnattr_init(options: Ptr<u64>): i32
+extern function posix_spawnattr_setflags(options: Ptr<u64>, flags: i16): i32
+extern function posix_spawnattr_setsigmask(options: Ptr<u64>, set: Ptr<u64>): i32
+extern function posix_spawnattr_setsigdefault(options: Ptr<u64>, set: Ptr<u64>): i32
+extern function posix_spawnattr_destroy(options: Ptr<u64>): i32
+
+// ---- Stopping ----
+
+/// SIGHUP, SIGINT and SIGTERM.
+const stops: i32[] = [1, 2, 15]
+
+/// From now on Ctrl-C does not end this program at once. It waits until `cancelled` is asked, so that nothing half done stays
+/// behind. Has to be called before any thread starts.
+export function holdSignals() {
+  let set: u64[16]
+  unsafe {
+    const at = __address(set[0])
+    sigemptyset(at)
+    for (const signal of stops) sigaddset(at, signal)
+    // SIG_BLOCK is 0 on Linux and 1 on macOS, which knows no 0.
+    if (pthread_sigmask(0, at, null) != 0) pthread_sigmask(1, at, null)
+  }
+}
+
+export function cancelled(): bool {
+  let set: u64[16]
+  unsafe {
+    const at = __address(set[0])
+    if (sigpending(at) != 0) return false
+    return stops.some(signal => { unsafe { return sigismember(at, signal) == 1 } })
+  }
+}
+
+// ---- Programs ----
+
+/// Another program while it runs. What it writes arrives in `output` and `errors`. Dropping it ends it.
+export struct Program {
+  output: string = ""
+  errors: string = ""
+  /// Where the part of `output` begins that nobody has taken yet.
+  at: i64 = 0
+  _name: string
+  _id: i32
+  /// The ends of its output and errors that can be read, or -1.
+  _ends: i32[2]
+  /// When it has to be done, as `now` counts, or 0.
+  _until: i64
+  _room: u8[]
+
+  /// Starts `words[0]`, looked up in PATH, with the other words as they are: no shell sees them.
+  static start(words: string[], until: i64 = 0): Program throws {
+    let ends: i32[2]
+    let id: i32 = 0
+    unsafe {
+      let output: i32[2]
+      let errors: i32[2]
+      if (pipe(__address(output[0])) != 0) throw systemError("cannot start", words[0])
+      if (pipe(__address(errors[0])) != 0) { const e = systemError("cannot start", words[0]); close(output[0]); close(output[1]); throw e }
+      // Closed in programs that start later, 2 and 1 are F_SETFD and FD_CLOEXEC. One that another thread starts right now
+      // may still get them, and then this one's output ends only when that one does.
+      for (const end of [output[0], output[1], errors[0], errors[1]]) fcntl(end, 2, 1 as i32)
+
+      const texts = words.map(word => `${word}\0`)
+      // Only what programs need to be found and started, so that the result does not depend on anything else.
+      const settings: string[] = []
+      for (const name of ["PATH", "HOME", "TMPDIR", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]) {
+        const value = environment(name)
+        if (value != null) settings.push(`${name}=${value}\0`)
+      }
+      const arguments: Ptr<u8>[] = texts.map(text => address(text))
+      arguments.push(null)
+      const environs: Ptr<u8>[] = settings.map(text => address(text))
+      environs.push(null)
+
+      // Larger than these types are anywhere.
+      let files: u64[64]
+      let options: u64[64]
+      let none: u64[16]
+      let all: u64[16]
+      const nothing = "/dev/null\0"
+      posix_spawn_file_actions_init(__address(files[0]))
+      posix_spawn_file_actions_addopen(__address(files[0]), 0, address(nothing), 0, 0)
+      posix_spawn_file_actions_adddup2(__address(files[0]), output[1], 1)
+      posix_spawn_file_actions_adddup2(__address(files[0]), errors[1], 2)
+      posix_spawnattr_init(__address(options[0]))
+      sigemptyset(__address(none[0]))
+      sigemptyset(__address(all[0]))
+      for (const signal of stops) sigaddset(__address(all[0]), signal)
+      posix_spawnattr_setsigmask(__address(options[0]), __address(none[0]))
+      posix_spawnattr_setsigdefault(__address(options[0]), __address(all[0]))
+      // POSIX_SPAWN_SETSIGDEF and SETSIGMASK.
+      posix_spawnattr_setflags(__address(options[0]), 12)
+      const failed = posix_spawnp(__address(id), arguments[0], __address(files[0]), __address(options[0]), __address(arguments[0]), __address(environs[0]))
+      posix_spawn_file_actions_destroy(__address(files[0]))
+      posix_spawnattr_destroy(__address(options[0]))
+      close(output[1])
+      close(errors[1])
+      ends[0] = output[0]
+      ends[1] = errors[0]
+      if (failed != 0) {
+        close(ends[0])
+        close(ends[1])
+        // 2 is ENOENT.
+        throw new Error(failed == 2 ? `${words[0]} is not installed, or not in PATH` : `cannot start ${words[0]}: error ${failed}`, failed == 2 ? "NO_PROGRAM" : "ESPAWN")
+      }
+    }
+    const room: u8[] = Array.withRoom(65536)
+    for (let i = 0; i < 65536; i++) room.push(0)
+    return { _name: words[0], _id: id, _ends: ends, _until: until, _room: room }
+  }
+
+  /// Waits until more has arrived. Returns `false` once there is nothing more to come. Fails with `CANCELLED` or `BUDGET`,
+  /// if it is time to stop.
+  mut more(): bool throws {
+    if (this.at == this.output.length) this.output.clear()
+    else if (this.at > 0) this.output = this.output.slice(this.at, this.output.length).clone()
+    this.at = 0
+    while (this._ends[0] >= 0 || this._ends[1] >= 0) {
+      if (cancelled()) throw new Error("cancelled", "CANCELLED")
+      if (this._until != 0 && now() > this._until) throw new Error("the time was up", "BUDGET")
+      let waiting: u64[2]
+      // struct pollfd: the file, POLLIN, and what is there. A negative file is not looked at.
+      for (let i = 0; i < 2; i++) waiting[i] = this._ends[i] as u32 as u64 | 1 << 32
+      unsafe { if (poll(__address(waiting[0]), 2, 200) <= 0) continue }
+      let came = false
+      for (let i = 0; i < 2; i++) {
+        if (waiting[i] >> 48 == 0) continue
+        unsafe {
+          const size = read(this._ends[i], __address(this._room[0]), this._room.length)
+          if (size <= 0) { close(this._ends[i]); this._ends[i] = -1; continue }
+          const text = __text(__address(this._room[0]), size)
+          if (i == 0) this.output += text
+          else if (this.errors.length < 1 << 20) this.errors += text
+          came = true
+        }
+      }
+      if (came) return true
+    }
+    return false
+  }
+
+  /// Where the next whole line of `output` ends, which begins at `at`, or -1 after the last one.
+  mut line(): i64 throws {
+    let from = this.at
+    while (true) {
+      const end = this.output.indexOf("\n", from)
+      if (end != null) return end
+      const more = try this.more()
+      if (!more) return -1
+      from = this.at
+    }
+  }
+
+  /// Waits for its end and returns the status: 0 if it did what it should.
+  mut finish(): i64 throws {
+    while (try this.more()) { this.at = 0 }
+    return this._wait()
+  }
+
+  mut _wait(): i64 {
+    let status: i32 = 0
+    unsafe { while (this._id > 0 && waitpid(this._id, __address(status), 0) < 0 && !gone(this._id)) { } }
+    this._id = 0
+    const signal = (status & 127) as i64
+    return signal != 0 ? 128 + signal : (status >> 8 & 255) as i64
+  }
+
+  mut drop() {
+    // SIGKILL: what it was writing is thrown away anyway.
+    unsafe { for (let i = 0; i < 2; i++) if (this._ends[i] >= 0) close(this._ends[i]) }
+    if (this._id > 0) { unsafe { kill(this._id, 9) }; this._wait() }
+  }
+}
+
+function gone(id: i32): bool { unsafe { return kill(id, 0) != 0 } }
+
+/// Runs a program to its end and returns what it wrote. Fails with its own words if it fails.
+export function run(words: string[], until: i64 = 0): string throws {
+  let program = try Program.start(words, until)
+  let output = ""
+  while (try program.more()) { output += program.output; program.at = program.output.length }
+  const status = try program.finish()
+  if (status != 0) throw new Error(reason(program.errors), "FAILED")
+  return output
+}
+
+/// The first line that a program complained with, without the part of FFmpeg that says where in memory something is.
+export function reason(errors: string): string {
+  for (const line of errors.split("\n")) {
+    let text = line.trim()
+    if (text == "") continue
+    const at = text.indexOf(" @ 0x")
+    const end = at == null ? null : text.indexOf("] ", at)
+    if (end != null) text = text.slice(end + 2, text.length)
+    return text.clone()
+  }
+  return "it failed without a reason"
+}
+
+// ---- Files ----
+
+/// A file that is read at places.
+export struct Reader {
+  path: string
+  _file: i32
+
+  static open(path: string): Reader throws {
+    const name = `${path}\0`
+    unsafe {
+      const file = open(address(name), 0)
+      if (file < 0) throw systemError("cannot open", path)
+      return { path: path.clone(), _file: file }
+    }
+  }
+
+  /// Fills `bytes[from .. from + size]`.
+  read(mut bytes: u8[], from: i64, size: i64, at: i64) throws {
+    if (from < 0 || size < 0 || from + size > bytes.length) panic("a read outside of the buffer")
+    let done = 0
+    while (done < size) {
+      unsafe {
+        const count = pread(this._file, __address(bytes[from + done]), size - done, at + done)
+        if (count < 0) throw systemError("cannot read", this.path)
+        if (count == 0) throw new Error(`${this.path} ends too early`, "BAD_MP4")
+        done += count
+      }
+    }
+  }
+
+  mut drop() { unsafe { close(this._file) } }
+}
+
+/// A new file that is written from start to end.
+export struct Writer {
+  path: string
+  _file: i32
+
+  static create(path: string): Writer throws {
+    const name = `${path}\0`
+    unsafe {
+      const file = creat(address(name), 0o666)
+      if (file < 0) throw systemError("cannot create", path)
+      return { path: path.clone(), _file: file }
+    }
+  }
+
+  write(bytes: u8[], size: i64) throws {
+    if (size > bytes.length) panic("a write outside of the buffer")
+    let done = 0
+    while (done < size) {
+      unsafe {
+        const count = write(this._file, __address(bytes[done]), size - done)
+        if (count < 0) throw systemError("cannot write", this.path)
+        done += count
+      }
+    }
+  }
+
+  /// A full disk may only show here.
+  mut finish() throws {
+    const file = this._file
+    this._file = -1
+    unsafe { if (close(file) != 0) throw systemError("cannot write", this.path) }
+  }
+
+  mut drop() { unsafe { if (this._file >= 0) close(this._file) } }
+}
+
+/// Gives a finished file its name, at once and only if nothing has that name. Fails with `EEXIST` otherwise.
+export function publish(from: string, to: string) throws {
+  const old = `${from}\0`
+  const next = `${to}\0`
+  unsafe {
+    if (link(address(old), address(next)) == 0) { try { remove(from) } catch { }; return }
+    if (exists(to)) throw new Error(`${to} exists already`, "EEXIST")
+    // Disks of cameras know no links. Then an empty file takes the name first, which only one can do, and is replaced.
+    // O_WRONLY | O_CREAT | O_EXCL.
+    const taken = open(address(next), onLinux() ? 0xc1 : 0xa01, 0o666 as i32)
+    if (taken < 0) throw systemError("cannot create", to)
+    close(taken)
+    if (rename(address(old), address(next)) != 0) throw systemError("cannot create", to)
+  }
+}
+
+export function makeFolder(path: string) throws {
+  const name = `${path}\0`
+  unsafe { if (mkdir(address(name), 0o777) != 0) throw systemError("cannot create", path) }
+}
+
+/// Removes a folder of ours with the files in it, and says nothing if that does not work.
+export function removeFolder(path: string) {
+  try {
+    for (const entry of readFolder(path)) remove(`${path}/${entry.name}`)
+  } catch { }
+  const name = `${path}\0`
+  unsafe { rmdir(address(name)) }
+}
+
+/// The path without links and `..`, or `null` if there is nothing.
+export function realPath(path: string): string | null {
+  const name = `${path}\0`
+  // PATH_MAX is 1024 on macOS and 4096 on Linux.
+  let room: u8[4097]
+  unsafe {
+    if (realpath(address(name), __address(room[0])) == null) return null
+    return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+export function environment(name: string): string | null {
+  const key = `${name}\0`
+  unsafe {
+    const value = getenv(address(key))
+    return value == null ? null : __text(value, strlen(value)).clone()
+  }
+}
+
+export function processNumber(): i64 { unsafe { return getpid() as i64 } }
+
+export function processors(): i64 {
+  unsafe {
+    // _SC_NPROCESSORS_ONLN.
+    const here = sysconf(onLinux() ? 84 : 58)
+    return here < 1 ? 1 : here
+  }
+}
+
+/// Some numbers of C differ.
+function onLinux(): bool { return exists("/proc/self") }
+
+/// Of a text that ends with `\0` and that somebody keeps.
+function address(text: string): Ptr<u8> { unsafe { return __address(text.bytes()[0]) } }
