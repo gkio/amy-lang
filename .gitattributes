@@ -1,2 +1,5 @@
+# Temporary GitHub highlighting until Linguist supports Amy natively: docs/github-highlighting.md
+*.amy linguist-language=JavaScript
+
 # Its lines end as on Windows, which is what it is there to test.
 crates/amy_cli/tests/failures/src/scores.amy -text
