@@ -1,0 +1,58 @@
+// A `switch` over many texts looks at the length first. It has to find the same as comparing one after the other.
+function number(word: string): i64 {
+  switch (word) {
+    case "": return 1
+    case "a": return 2
+    case "b": return 3
+    case "é": return 4
+    case "ab": return 5
+    case "ba": case "bb": return 6
+    case "a\0": return 7
+    case "日本": return 8
+    case "function": return 9
+    case "functiom": return 10
+    case "gunction": return 11
+    case "a text that is much longer than a word": return 12
+    case "a text that is much longer than a wore": return 13
+    default: return 0
+  }
+}
+const words = ["", "a", "b", "é", "ab", "ba", "bb", "a\0", "日本", "function", "functiom", "gunction", "a text that is much longer than a word", "a text that is much longer than a wore"]
+print(words.map(number))
+//= [1, 2, 3, 4, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13]
+print(["c", "A", "aa", "a ", "è", "日木", "functio", "functions", "Function", "a text that is much longer than a worf", "a text"].map(number))
+//= [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// Without a `default`, with ways out of the loop, and a text that changes on the way.
+let seen = ""
+let word = "one"
+for (let i = 0; i < 20; i++) {
+  switch (word) {
+    case "one": word = "two"; continue
+    case "two": word = "three"; break
+    case "three": word = "four"; break
+    case "four": { const long = word + "!"; word = long + long; break }
+    case "four!four!": word = "nothing"; break
+    case "nothing": word = "none"; continue
+    case "end": seen += "never"
+  }
+  seen += `${word} `
+  if (word == "none") break
+}
+print(seen.trimEnd())
+//= three four four!four! nothing none
+
+// One that can be null.
+function maybe(word: string | null): i64 {
+  switch (word) {
+    case null: return -1
+    case "1": return 1
+    case "2": return 2
+    case "3": return 3
+    case "4": return 4
+    case "55": return 5
+    default: return 0
+  }
+}
+print([maybe(null), maybe("4"), maybe("5"), maybe("55")])
+//= [-1, 4, 0, 5]
