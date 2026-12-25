@@ -1,0 +1,45 @@
+//! The last minutes of a number, in a fixed amount of memory: a mean and a highest value for every ten seconds.
+
+export const BARS = 29
+/// So many nanoseconds are one bar. Six of them are a minute.
+const EACH = 10000000000
+
+struct Bar { sum: f64 = 0.0, count: i64 = 0, high: f64 = 0.0 }
+
+export struct History {
+  /// The number of the newest bar since the computer started. It is at `newest % BARS`.
+  newest: i64 = -1
+  _bars: Bar[] = []
+
+  static new(): History {
+    let bars: Bar[] = []
+    for (let i = 0; i < BARS; i++) bars.push({})
+    return { _bars: bars }
+  }
+
+  /// Notes a value at a time in nanoseconds. Times in between without any, such as while the computer slept, stay empty.
+  mut add(value: f64, time: i64) {
+    const now = time / EACH
+    if (this.newest < 0 || now - this.newest > BARS) this.newest = now - BARS
+    while (this.newest < now) {
+      this.newest += 1
+      this._bars[placeOf(this.newest)] = {}
+    }
+    mut bar = this._bars[placeOf(now)]
+    bar.sum += value
+    bar.count += 1
+    if (value > bar.high) bar.high = value
+  }
+
+  /// How it was some bars ago: 0 is now. -1 if nobody knows.
+  mean(ago: i64): f64 { const bar = this._ago(ago); return bar.count == 0 ? -1.0 : bar.sum / bar.count as f64 }
+  high(ago: i64): f64 { const bar = this._ago(ago); return bar.count == 0 ? -1.0 : bar.high }
+
+  _ago(ago: i64): Bar {
+    if (this.newest < 0 || ago < 0 || ago >= BARS) return {}
+    return this._bars[placeOf(this.newest - ago)]
+  }
+}
+
+/// Also for bars from before the computer started.
+function placeOf(bar: i64): i64 { return (bar % BARS + BARS) % BARS }

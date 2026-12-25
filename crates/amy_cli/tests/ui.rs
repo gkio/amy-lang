@@ -25,6 +25,14 @@ fn people_can_use_the_controls() {
     }
 }
 
+/// Its panel reads macOS, so there is nothing to test it with elsewhere.
+#[test]
+#[cfg(target_os = "macos")]
+fn the_menu_bar_shows_the_system() {
+    let (said, status) = amy(&["test", "examples/stats"]);
+    assert_eq!(status, Some(0), "{said}");
+}
+
 /// Opens some windows with a real graphics processor, and checks what they do with memory.
 #[test]
 #[cfg(target_os = "macos")]

@@ -1,0 +1,277 @@
+//! The panel. It only shows what is on the board, and says in `goes` which address somebody wants to see.
+import { Image, Pen, Sign, block, button, canvas, css, image, key, shortcut, smooth, text, theme, closeWindow } from "ui"
+import { max, min } from "math"
+import { Board, MOST_ICONS, SHOWS, Shows } from "./board"
+import { Picture, symbol } from "./apple"
+import { BARS } from "./history"
+import { SHEET } from "./sheet"
+
+const ACTIVITY = "file:///System/Applications/Utilities/Activity%20Monitor.app"
+const BLUE = 0x2e95ff
+const GREEN = 0x68db7c
+const RED = 0xdc505f
+const YELLOW = 0xffcb14
+const ORANGE = 0xff8a1f
+
+const CHOICES = ["Processor", "Memory", "Network", "Nothing"]
+
+struct Drawn { name: string, color: i64, image: Image, width: f64, height: f64 }
+
+export struct Panel {
+  model: string
+  goes: string = ""
+  _seen: i64 = 0
+  _menu: bool = false
+  _settings: bool = false
+  _symbols: Drawn[] = []
+  _icons: Drawn[] = []
+
+  static new(model: string): Panel { return { model: model.clone() } }
+
+  mut show(mut board: Board) {
+    css(SHEET)
+    if (this._seen != board.opened) { this._menu = false; this._settings = false }
+    key(board.opened) {
+      // From 0 to 1 each time it comes down.
+      const grown = smooth(this._seen == board.opened ? 1.0 : 0.0, 7.0)
+      this._seen = board.opened
+      this._head(mut board)
+      block("cards") {
+        this._volume(board, grown)
+        const power = board.battery
+        if (power != null) this._battery(power.level, power.plugged, power.charging, power.minutes, grown)
+        this._load(board, grown)
+        this._memory(board, grown)
+        this._traffic(board)
+      }
+      if (button("Show System Settings", "foot")) this.goes = "x-apple.systempreferences:"
+      if (this._menu) this._more()
+    }
+  }
+
+  mut _head(mut board: Board) {
+    block("head") {
+      if (this._round("Settings", "gearshape.fill", 17.0, this._settings)) this._settings = !this._settings
+      block("names") { text("System Status", "title"); text(this.model, "model") }
+      if (this._round("More", "ellipsis", 15.0, this._menu, 90.0)) this._menu = !this._menu
+    }
+    const high = smooth(this._settings ? 36.0 : 0.0)
+    if (high > 0.0) block({ class: "settings", height: high }) {
+      text("In the menu bar", "note")
+      for (let i = 0; i < CHOICES.length; i++) if (button(CHOICES[i], { class: "choice", chosen: board.shows as i64 == i })) board.shows = SHOWS[i]
+    }
+  }
+
+  mut _more() {
+    if (button("Close the menu", "veil") || shortcut("escape")) this._menu = false
+    block("menu") {
+      if (button("Activity Monitor", "item")) this._go(ACTIVITY)
+      if (button("About This Mac", "item")) this._go("x-apple.systempreferences:com.apple.SystemProfiler.AboutExtension")
+      if (button("Quit System Status", "item")) closeWindow()
+    }
+  }
+  mut _go(address: string) { this.goes = address.clone(); this._menu = false }
+
+  mut _volume(board: Board, grown: f64) {
+    const disk = board.volume
+    const used = disk.total - disk.free
+    block(board.battery == null ? "card wide" : "card") {
+      this._corner("internaldrive.fill", 16.0)
+      number(gigabytes(disk.free), "GB")
+      text("Available Storage", "label")
+      meter("Storage", disk.total == 0 ? 0.0 : used as f64 / disk.total as f64, BLUE, grown)
+      text(`${gigabytes(used)} GB used`, "note")
+      block("last push") {
+        text(`${disk.name} ${(disk.total as f64 / 1000000000.0 + 0.5) as i64} GB`, "note")
+        if (button("Manage", "small")) this.goes = "x-apple.systempreferences:com.apple.settings.Storage"
+      }
+    }
+  }
+
+  mut _battery(level: i64, plugged: bool, charging: bool, minutes: i64, grown: f64) {
+    block("card") {
+      this._corner(charging || plugged ? "battery.100percent.bolt" : level > 60 ? "battery.75percent" : level > 25 ? "battery.50percent" : "battery.25percent", 15.0)
+      number(`${level}`, "%")
+      text("Remaining Battery", "label")
+      meter("Battery", level as f64 / 100.0, level <= 20 && !plugged ? RED : GREEN, grown)
+      text(minutes > 0 ? `${fixed(minutes as f64 / 60.0, 1)} hours ${charging ? "until it is full" : "left"}` : plugged ? (charging ? "Charging" : "Connected to power") : "Finding out how long it lasts", "note")
+      block("last push") { if (button("Battery Settings", "small")) this.goes = "x-apple.systempreferences:com.apple.Battery-Settings.extension" }
+    }
+  }
+
+  mut _load(board: Board, grown: f64) {
+    const load = board.load
+    block("card wide") {
+      this._corner("cpu.fill", 17.0)
+      // As a share, so that it is at rest once nobody sees a difference.
+      number(fixed(smooth(load.user + load.system) * 100.0, 2), "%")
+      text("CPU Load", "label")
+      chart(board, grown)
+      block("last") {
+        block("apps") {
+          for (const app of board.apps) key(app.path) {
+            block("app") { const at = this._picture(board, app.path); image(this._icons[at].image, app.name, "picture"); text(`${fixed(app.share * 100.0, 1)}%`) }
+          }
+        }
+        text(`System: ${whole(load.system)}% | User: ${whole(load.user)}% | Idle: ${100 - whole(load.system) - whole(load.user)}%`, "note fine")
+      }
+    }
+  }
+
+  mut _memory(board: Board, grown: f64) {
+    const memory = board.memory
+    block("card") {
+      this._corner("memorychip.fill", 16.0)
+      text("Memory", "name")
+      const share = smooth(memory.total == 0 ? 0.0 : memory.used as f64 / memory.total as f64) * grown
+      const color = memory.pressure >= 4 ? RED : memory.pressure == 2 ? ORANGE : YELLOW
+      canvas((pen: Pen) => {
+        const [each, gap] = [pen.width / 8.0, 7.0]
+        for (let i = 0; i < 8; i++) {
+          pen.box(i as f64 * each, 0, each - gap, pen.height, { color: track(), radius: pen.height / 2.0 })
+          const full = min(share * 8.0 - i as f64, 1.0)
+          if (full > 0.0) pen.box(i as f64 * each, 0, (each - gap) * full, pen.height, { color, radius: pen.height / 2.0 })
+        }
+      }, "pills", `Memory, ${(share * 100.0) as i64} % used`)
+      text(`Physical Memory: ${(memory.total as f64 / GIB + 0.5) as i64} GB`, "note")
+      text(`Memory Used: ${fixed(memory.used as f64 / GIB, 2)} GB`, "note")
+      text(`Cached Files: ${fixed(memory.cached as f64 / GIB, 2)} GB`, "note")
+      text(`Swap Used: ${fixed(memory.swap as f64 / GIB, 2)} GB`, "note")
+      block("last push") {
+        text(memory.pressure >= 4 ? "Critical" : memory.pressure == 2 ? "Tight" : "Enough room", "note")
+        if (button("Show Resources", "small")) this.goes = ACTIVITY
+      }
+    }
+  }
+
+  mut _traffic(board: Board) {
+    const traffic = board.traffic
+    block("card") {
+      this._corner(traffic.name == "Wi-Fi" ? "wifi" : "cable.connector", 15.0)
+      text(traffic.name != "" ? traffic.name : board.full ? "Not connected" : "Network", "name")
+      block("way") { this._symbol("arrow.up", 12.0, theme().text, "arrow"); text(speed(traffic.up), "label") }
+      block("way") { this._symbol("arrow.down", 12.0, theme().text, "arrow"); text(speed(traffic.down), "label") }
+      block("last push") { if (button("Network Settings", "small")) this.goes = "x-apple.systempreferences:com.apple.Network-Settings.extension" }
+    }
+  }
+
+  // ---- pictures ----
+
+  mut _round(label: string, name: string, size: f64, chosen: bool, turned: f64 = 0.0): bool {
+    let pressed = false
+    block("with-icon") {
+      if (button(label, { class: "round", chosen })) pressed = true
+      const at = this._drawn(name, size, theme().dark ? 0xb4b4b8 : 0x6d6d6d)
+      const [width, height] = [this._symbols[at].width, this._symbols[at].height]
+      image(this._symbols[at].image, "", { class: "icon", width, height, css: `left: calc(50% - ${width / 2.0}px); top: calc(50% - ${height / 2.0}px)${turned != 0.0 ? "; rotate: 90deg" : ""}` })
+    }
+    return pressed
+  }
+  mut _corner(name: string, size: f64) { block("corner") { this._symbol(name, size, theme().dark ? 0x5c5c61 : 0xd5d5d6, "") } }
+  mut _symbol(name: string, size: f64, color: i64, look: string) {
+    const at = this._drawn(name, size, color)
+    image(this._symbols[at].image, "", { class: look, width: this._symbols[at].width, height: this._symbols[at].height })
+  }
+  /// Each symbol is drawn once for each color, of which there are as many as looks: two.
+  mut _drawn(name: string, size: f64, color: i64): i64 {
+    for (let i = 0; i < this._symbols.length; i++) if (this._symbols[i].name == name && this._symbols[i].color == color) return i
+    this._symbols.push(made(name, color, symbol(name, size, color)))
+    return this._symbols.length - 1
+  }
+
+  mut _picture(board: Board, path: string): i64 {
+    for (let i = 0; i < this._icons.length; i++) if (this._icons[i].name == path) return i
+    if (this._icons.length == MOST_ICONS) { this._icons.swap(0, MOST_ICONS - 1); this._icons.pop() }
+    let at = board.icons.length - 1
+    while (at >= 0 && board.icons[at].path != path) at -= 1
+    this._icons.push(at < 0 ? made(path, 0, {}) : made(path, 0, board.icons[at].picture))
+    return this._icons.length - 1
+  }
+}
+
+const GIB = 1073741824.0
+
+function made(name: string, color: i64, picture: Picture): Drawn {
+  if (picture.width == 0) return { name: name.clone(), color, image: new Image(1, 1), width: 0.0, height: 0.0 }
+  let drawn = new Image(picture.width, picture.height)
+  drawn.set(picture.points)
+  return { name: name.clone(), color, image: drawn, width: picture.width as f64 / 2.0, height: picture.height as f64 / 2.0 }
+}
+
+function track(): i64 { return theme().dark ? 0x434347 : 0xe6e6e7 }
+
+function number(value: string, unit: string) { block("number") { text(value, "big"); text(unit, "unit") } }
+
+function meter(label: string, share: f64, color: i64, grown: f64) {
+  const full = smooth(share) * grown
+  canvas((pen: Pen) => {
+    pen.box(0, 0, pen.width, pen.height, { color: track(), radius: pen.height / 2.0 })
+    if (full > 0.0) pen.box(0, 0, pen.width * full, pen.height, { color, radius: pen.height / 2.0 })
+  }, "meter", `${label}, ${(share * 100.0 + 0.5) as i64} %`)
+}
+
+/// The last minutes, with now on the left. When a new bar begins, the others move on.
+function chart(board: Board, grown: f64) {
+  const history = board.history
+  const at = smooth(history.newest as f64, 6.0)
+  const newest = smooth(max(history.mean(0), 0.0))
+  canvas((pen: Pen) => {
+    const [wide, high] = [6.0, pen.height - 16.0]
+    const step = (pen.width - wide) / (BARS - 1) as f64
+    const marks = theme().dark ? 0x46465e : 0xdadaf4
+    for (let i = 0; i < 5; i++) {
+      const x = i as f64 * 6.0 * step + wide / 2.0
+      pen.line(x, 0, x, high + 6.0, { color: marks, thick: 1.2 })
+      pen.text(["now", "1m", "2m", "3m", "4m"][i], x - 1.0, high + 5.0, { color: theme().dark ? 0x7c7ca6 : 0xb4b4e4, size: 8.5 })
+    }
+    const behind = history.newest as f64 - at
+    for (let i = 0; i < BARS; i++) {
+      const mean = history.mean(i)
+      if (mean < 0.0) continue
+      const x = (i as f64 - behind) * step
+      if (x < -wide) continue
+      // One after the other, from the left.
+      const share = min(grown * 1.8 - i as f64 / BARS as f64 * 0.8, 1.0)
+      if (share <= 0.0) continue
+      const [top, own] = [bar(history.high(i) * share, high), bar((i == 0 ? newest : mean) * share, high)]
+      pen.box(x, high - top, wide, top, { color: track(), radius: wide / 2.0 })
+      pen.box(x, high - own, wide, own, { color: RED, radius: wide / 2.0 })
+    }
+  }, "chart", "CPU Load of the last minutes")
+}
+/// Even nothing is a dot.
+function bar(share: f64, high: f64): f64 { return 6.0 + share * (high - 6.0) }
+
+// ---- words ----
+
+/// `toFixed`, for at least one digit.
+export function fixed(x: f64, digits: i64): string {
+  let scale = 1
+  for (let i = 0; i < digits; i++) scale *= 10
+  const n = (x * scale as f64 + 0.5) as i64
+  const rest = (n % scale + scale).toString()
+  return `${n / scale}.${rest.slice(1, rest.length)}`
+}
+function whole(share: f64): i64 { return (share * 100.0 + 0.5) as i64 }
+function gigabytes(bytes: i64): string { return fixed(bytes as f64 / 1000000000.0, 1) }
+export function speed(bytes: f64): string {
+  if (bytes < 1000.0) return `${(bytes + 0.5) as i64} bytes/sec`
+  if (bytes < 1000000.0) return `${fixed(bytes / 1000.0, 1)} KB/sec`
+  return `${fixed(bytes / 1000000.0, 1)} MB/sec`
+}
+
+/// What stands in the menu bar: the last bars of the load, and one number.
+export function signOf(board: Board): Sign {
+  let bars: f64[] = []
+  for (let i = 7; i >= 0; i--) { const mean = board.history.mean(i); bars.push(mean < 0.0 ? 0.0 : mean) }
+  const memory = board.memory
+  let words = ""
+  switch (board.shows) {
+    // As wide with one digit as with two, so that nothing next to it moves.
+    case Shows.Load: { const load = ((board.load.user + board.load.system) * 100.0 + 0.5) as i64; words = `${load < 10 ? "\u{2007}" : ""}${load} %` }
+    case Shows.Memory: words = memory.total == 0 ? "" : `${(memory.used * 100 / memory.total)} %`
+    case Shows.Traffic: words = `↓ ${speed(board.traffic.down)}`
+    case Shows.Nothing: {}
+  }
+  return { text: words, bars }
+}

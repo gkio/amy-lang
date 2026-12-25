@@ -1,0 +1,25 @@
+import { test } from "test"
+import { BARS, History } from "./history"
+
+const SECOND = 1000000000
+
+test("ten seconds are one bar with a mean and a highest value, and a new one moves the others on", t => {
+  let history = new History()
+  t.is(history.mean(0), -1.0)
+  history.add(0.25, 100 * SECOND)
+  history.add(0.75, 109 * SECOND)
+  t.is([history.mean(0), history.high(0)], [0.5, 0.75])
+  history.add(1.0, 110 * SECOND)
+  t.is([history.mean(0), history.high(1), history.mean(2)], [1.0, 0.75, -1.0])
+})
+
+test("while the computer sleeps nothing is known, and hours take no more memory than minutes", t => {
+  let history = new History()
+  history.add(0.5, 100 * SECOND)
+  history.add(0.7, 135 * SECOND)
+  t.is([history.mean(0), history.mean(1), history.mean(2), history.mean(3)], [0.7, -1.0, -1.0, 0.5])
+  // After a night, nothing of the evening is left.
+  history.add(0.1, 40000 * SECOND)
+  t.is([history.mean(0), history.mean(1), history.mean(BARS - 1)], [0.1, -1.0, -1.0])
+  t.within({ allocations: 0, copies: 0 }, () => { for (let i = 0; i < 10000; i++) history.add(0.3, (40000 + i) * SECOND) })
+})
