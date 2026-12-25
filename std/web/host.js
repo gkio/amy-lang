@@ -73,8 +73,7 @@ export async function start(source, { args = [], write = toConsole(), isTerminal
   try {
     try { return await main(args.length + 1, writeArguments(page, args)); } catch (error) {
       if (!(error instanceof Waits)) throw error;
-      await page.closed;
-      return 0;
+      return await page.closed;
     }
   } catch (error) {
     if (error instanceof Ended) return error.status;

@@ -24,7 +24,7 @@ function connectWindow(page) {
     try { return page.call(own[name], own.window, ...values); } catch (error) {
       // Before the program waits, it is on the stack itself.
       if (!page.fail) throw error;
-      shut(error);
+      shut(1, error);
       return 0;
     }
   };
@@ -51,11 +51,12 @@ function connectWindow(page) {
     if (!active) tell("told", DEACTIVATE, 0);
   };
 
-  /// Ends the wait of the program. Without a way to put it aside, it has ended already, and this is all that `start` waits for.
-  const shut = error => {
-    if (!own) return;
+  /// Ends the wait of the program, and returns whether there is one. Without a way to put it aside, this is all that `start` waits for.
+  const shut = (failed, error) => {
+    if (!own) return 1;
     own.listening.abort();
     cancelAnimationFrame(frame);
+    cancelAnimationFrame(gliding);
     clearTimeout(timer);
     clearTimeout(speaking);
     frame = 0;
@@ -63,8 +64,9 @@ function connectWindow(page) {
     layer.remove();
     parts.clear();
     layer.replaceChildren(area);
-    if (error) page.fail(error); else page.go?.();
+    if (error) page.fail(error); else page.go?.(failed);
     page.fail = page.go = null;
+    return canPark ? 1 : 0;
   };
 
   // ---- when to draw ----
@@ -190,8 +192,10 @@ function connectWindow(page) {
 
   /// A finger moves what is below it as a wheel would, and only clicks if it stays where it is. What people drag, such as a
   /// slider, gets it as a mouse.
+  let gliding = 0;
   const touch = event => {
     event.preventDefault();
+    cancelAnimationFrame(gliding);
     const [startX, startY] = [event.offsetX, event.offsetY];
     const drags = tell("pointer", MOVE, startX, startY, 0, 0, 0, 1, 32, event.timeStamp);
     const own = new AbortController();
@@ -199,16 +203,31 @@ function connectWindow(page) {
     canvas.setPointerCapture(event.pointerId);
     let last = event;
     let moves = false;
+    /// In points for each millisecond.
+    let speed = [0, 0];
+    const scroll = (x, y, time) => tell("pointer", WHEEL, startX, startY, x, y, 0, 1, 0, time);
+    /// Goes on after the finger let go, slower and slower, as phones do it.
+    const glide = before => now => {
+      const left = 0.998 ** (now - before);
+      scroll(...speed.map(each => each * (1 - left) / 0.002), now);
+      speed = speed.map(each => each * left);
+      if (Math.hypot(...speed) > 0.02) gliding = requestAnimationFrame(glide(now)); else point(LEAVE, event);
+    };
     if (drags) point(DOWN, event);
     on("pointermove", more => {
       if (drags) { point(MOVE, more); return; }
       moves ||= Math.hypot(more.offsetX - startX, more.offsetY - startY) > 8;
       if (!moves) return;
-      tell("pointer", WHEEL, startX, startY, last.offsetX - more.offsetX, last.offsetY - more.offsetY, 0, 1, 0, more.timeStamp);
+      const way = [last.offsetX - more.offsetX, last.offsetY - more.offsetY];
+      const time = Math.max(more.timeStamp - last.timeStamp, 1);
+      speed = speed.map((each, i) => each * 0.2 + way[i] / time * 0.8);
+      scroll(...way, more.timeStamp);
       last = more;
     });
     on("pointerup pointercancel", more => {
       own.abort();
+      // A finger that rested before it let go wants to stay there.
+      if (moves && more.timeStamp - last.timeStamp < 60) { gliding = requestAnimationFrame(glide(performance.now())); return; }
       if (!drags && !moves && more.type === "pointerup") {
         if (!isOurs(document.activeElement)) canvas.focus({ preventScroll: true });
         point(DOWN, event);
@@ -419,7 +438,7 @@ function connectWindow(page) {
   return {
     ui_open(...functions) { open(...functions); },
     ui_mayOpen: () => !canvas ? 0 : own || page.inside > 0 ? 1 : 2,
-    ui_close() { shut(null); },
+    ui_close: failed => shut(failed, null),
     ui_wait: page.park(page.wait),
     ui_next: next,
     ui_title(at, size) { const title = page.text(at, size); page.title?.(title); canvas.setAttribute("aria-label", title); },
@@ -800,6 +819,8 @@ function connectGraphics(page, lost) {
     // Ours, and what was there as far as it can be seen through ours.
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    // Those of a context that was lost are gone with it.
+    own.words = own.letters = own.emoji = null;
     own.pictures = new Map();
     own.rows = 0;
   };

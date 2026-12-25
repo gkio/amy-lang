@@ -18,7 +18,9 @@ extern function ui_mayOpen(): i32;
 extern function ui_open(window: Ptr<Window>, tick: Ptr<u8>, pointer: Ptr<u8>, key: Ptr<u8>, text: Ptr<u8>, choose: Ptr<u8>, size: Ptr<u8>, told: Ptr<u8>, part: Ptr<u8>, parts: Ptr<u8>, lost: Ptr<u8>): void;
 /// Puts the program aside until `ui_close`.
 extern function ui_wait(): void;
-extern function ui_close(): void;
+/// Lets go of the page, which shows the window no longer. Returns whether the program goes on by itself: a browser that cannot put it aside has
+/// left `main` long ago, and only hears here whether all went well.
+extern function ui_close(failed: i32): i32;
 extern function ui_title(title: Ptr<u8>, length: i32): void;
 extern function ui_least(width: f64, height: f64): void;
 /// When to call `tick`: at the next picture, after so many milliseconds, or below 0 only if something happens.
@@ -90,11 +92,11 @@ export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, options: 
     own.ui.before = own.ui.time;
     own.opened = true;
     settle(__address(own.ui));
-    if (own.ui.error == null && !own.ui.closed) { show(own); after(own); }
+    if (own.ui.error == null && !own.ui.closed) { show(own); after(own); flush(); }
     while (own.ui.error == null && !own.ui.closed) ui_wait();
     const error = own.ui.error;
     own.ui.error = null;
-    ui_close();
+    ui_close(0);
     closeGpu(own.gpu);
     closeFonts(own.fonts);
     __drop(window[0]);
@@ -120,7 +122,15 @@ function step(mut window: Window, picture: bool) {
     }
     update(ui);
     exchange(window);
-    if (ui[0].closed || ui[0].error != null) ui_close(); else after(window);
+    if (ui[0].closed || ui[0].error != null) stop(ui); else after(window);
+    // What was printed meanwhile. Elsewhere, any call of the system does that.
+    flush();
+  }
+}
+
+function stop(ui: Ptr<Ui>) {
+  unsafe {
+    if (ui_close(ui[0].error != null ? 1 : 0) == 0 && ui[0].error != null) reportError(ui[0].error);
   }
 }
 
