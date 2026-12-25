@@ -1,0 +1,39 @@
+//! System Status: `amy build apps/stats/main.amy -o stats`, then `./stats`. It lives in the menu bar.
+import { quit } from "process"
+import { Mutex } from "shared"
+import { Group } from "tasks"
+import { tray, wake } from "ui"
+import { pooled, remember, remembered, show } from "./apple"
+import { Bell } from "./bell"
+import { Board, SHOWS, Sampler } from "./board"
+import { Panel, signOf } from "./panel"
+import { model } from "./system"
+
+let shows = SHOWS[remembered("shows")]
+const board = new Mutex(new Board(shows))
+const bell = new Bell()
+const group = new Group()
+group.thread(() => {
+  let sampler = new Sampler()
+  while (true) {
+    const rest = pooled(() => sampler.take(board))
+    wake()
+    bell.wait(rest)
+  }
+})
+
+let panel = new Panel(model())
+try tray("System Status", open => {
+  const sign = board.use(b => {
+    // It reads less while nobody looks, and at once when somebody does.
+    if (b.look(open)) bell.ring()
+    if (open) panel.show(mut b)
+    return signOf(b)
+  })
+  if (panel.goes != "") { show(panel.goes); panel.goes = "" }
+  const now = board.use(b => b.shows)
+  if (now != shows) { shows = now; remember("shows", shows as i64) }
+  return sign
+}, { width: 420 })
+// Not after the thread, which may be asleep.
+quit(0)

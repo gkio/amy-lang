@@ -72,7 +72,7 @@ export function css(text: string) {
       const box = takeBox(__size<Dresser>()) as Ptr<Dresser>;
       __write(box[0], {
         css: newCss(false), initial: plain(), made: new Map(), themed: new Map(),
-        flow: { nodes: null, looks: null, styles: null, texts: null, letters: null, limits: null, css: null },
+        flow: { nodes: null, slots: null, looks: null, styles: null, texts: null, letters: null, limits: null, css: null },
       });
       ui.engine.state = box as Ptr<u8>;
       ui.engine.code = __codeHere(work(null, null));
@@ -106,6 +106,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
     if (task[0].job == Job.Paint) { drawTree(own.flow, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
+    own.flow.whole = ui[0].most > 0.0;
     if (task[0].job == Job.Height) { task[0].height = arrange(own, ui[0], task[0].width, NO); return; }
     arrange(own, ui[0], ui[0].width, ui[0].height);
     findPlaces(own, ui[0]);
@@ -172,7 +173,7 @@ function know(mut own: Dresser, ui: Ui) {
     let one: Known = {
       type: i == 0 ? WINDOW : part || isFiller(nodes, i) ? 0 : typeOf(node), container: NORMAL, classFrom: own.names.length, end: node.end, color: node.color, size: node.size, bold: node.bold, mono: node.mono,
       lastWidth: ui.slots.items[node.slot].width, lastHeight: ui.slots.items[node.slot].height,
-      state: ui.slots.items[node.slot].state | (node.disabled ? DISABLED : 0) | (node.checked ? (node.role == Role.Input ? PLACEHOLDER : CHECKED) : 0) | (node.end == i + 1 ? EMPTY : 0),
+      state: ui.slots.items[node.slot].state | (node.disabled && (node.focusable || !nodes[node.parent].disabled) ? DISABLED : 0) | (node.checked ? (node.role == Role.Input ? PLACEHOLDER : CHECKED) : 0) | (node.end == i + 1 ? EMPTY : 0),
     };
     let span = -1;
     while (next < ui.trees[1].named.length && ui.trees[1].named[next].node <= i) {
@@ -598,6 +599,7 @@ function wear(own: Dresser, mut ui: Ui, i: i64) {
 function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
   unsafe {
     own.flow.nodes = ui.trees[1].nodes._items;
+    own.flow.slots = ui.slots.items._items;
     own.flow.looks = own.looks._items;
     own.flow.styles = own.styles._items;
     own.flow.texts = __address(ui.texts);

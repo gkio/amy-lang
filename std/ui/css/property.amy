@@ -18,7 +18,7 @@ export enum Prop {
   Filter, Backdrop, Cursor, Events, Accent, Caret, FontSize, FontWeight, FontStyle, Family, LineHeight, Spacing, TextAlign, TextTransform, Lines, LineColor, LineStyle, LineThick, LineOffset, TextShadow,
   TextOverflow, WhiteSpace, Clamp, ReadingDirection, Transition, TransitionProperty, TransitionDuration, TransitionDelay, TransitionEase, Animation, AnimationName, AnimationTime,
   AnimationDelay, AnimationEase, AnimationCount, AnimationWay, AnimationFill, AnimationState,
-  ContainerType, ContainerName, Ignored,
+  ContainerType, ContainerName, Flips, Ignored,
 }
 
 /// What a property takes, besides some words.
@@ -34,6 +34,7 @@ const KNOWN: Known[] = [
   { name: "display", prop: Prop.Display, takes: Takes.Own }, { name: "position", prop: Prop.Position, takes: Takes.Word, words: "static relative absolute fixed sticky" },
   { name: "top", prop: Prop.Top, takes: Takes.Size, words: "auto" }, { name: "right", prop: Prop.Right, takes: Takes.Size, words: "auto" },
   { name: "bottom", prop: Prop.Bottom, takes: Takes.Size, words: "auto" }, { name: "left", prop: Prop.Left, takes: Takes.Size, words: "auto" },
+  { name: "position-try-fallbacks", prop: Prop.Flips, takes: Takes.Word, words: "none flip-block" },
   { name: "z-index", prop: Prop.ZIndex, takes: Takes.Number, words: "auto" }, { name: "order", prop: Prop.Order, takes: Takes.Number },
   { name: "overflow-x", prop: Prop.OverflowX, takes: Takes.Word, words: FLOWS }, { name: "overflow-y", prop: Prop.OverflowY, takes: Takes.Word, words: FLOWS },
   { name: "visibility", prop: Prop.Visibility, takes: Takes.Word, words: "visible hidden collapse" }, { name: "box-sizing", prop: Prop.BoxSizing, takes: Takes.Word, words: "border-box content-box" },

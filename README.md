@@ -156,6 +156,34 @@ amybrew install ripgrep
   <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
 </picture>
 
+### Amy Equalizer
+
+<img align="right" alt="Amy plays an electric guitar" src="assets/mascot/rocker.webp" width="135" height="150">
+
+[Amy Equalizer](apps/equalizer/README.md) gives every app on a Mac its own volume, ten bands and an output, from the menu bar. The
+window, its leather and brass, and the filters that work on the sound are all written in Amy:
+
+```sh
+amy build --dmg apps/equalizer/main.amy -o AmyEqualizer.dmg
+```
+
+<img alt="The equalizer: rows for Output, Boost and Input, and one for each app with a brass slider, red lamps and an output. The ten bands of Music are open." src="apps/equalizer/images/music.webp" width="520">
+
+### Amy Edit and System Status
+
+<img align="right" alt="The panel of System Status: storage, battery, processors, memory, network and other disks" src="apps/stats/images/panel.webp" width="190">
+
+[Amy Edit](apps/edit/README.md) is a text editor with many cursors that opens 100 MB in 19 ms.
+[System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. Both are
+apps of about 0.5 MB to download:
+
+```sh
+amy build --dmg apps/edit/main.amy -o AmyEdit.dmg
+amy build --dmg apps/stats/main.amy -o SystemStatus.dmg
+```
+
+<img alt="Amy Edit: the files of a project, three tabs, colored text with chosen lines, and a small picture of the file" src="apps/edit/images/window.webp" width="520">
+
 ## A tour
 
 **A value can be one of several types**, and `switch` has to handle all of them. Add a `Triangle` to `Shape`, and the
@@ -366,8 +394,9 @@ error Could not save scores
 **A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
 keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
 [`examples/studio`](examples/studio/main.amy) is a video editor with keyframes, animations and a mixer:
-`examples/studio/footage.sh` gets clips from an open film and starts it. [`examples/edit`](examples/edit) is a text editor for
-files of any size. Only on macOS so far:
+`examples/studio/footage.sh` gets clips from an open film and starts it. [`apps/edit`](apps/edit) is a text editor for
+files of any size, [`apps/equalizer`](apps/equalizer) changes the sound of all other programs, and
+[`apps/stats`](apps/stats) shows in the menu bar what the computer does. Only on macOS so far:
 
 ```ts
 import { button, row, text, window } from "ui"

@@ -1,0 +1,38 @@
+//! macOS asks once before it opens an app from the internet. If the user has agreed, and the next version is signed by the same people,
+//! the answer holds for it too. Only then: an app that somebody else has signed is asked about again.
+import { QUARANTINE, attribute, setAttribute } from "./mac"
+import { flagsOf, withFlags } from "./crate"
+import { partsOf } from "./keg"
+import { Kind, ask, entryAt, run } from "./unix"
+
+const AGREED = 0x40
+
+/// What was known about an app before its upgrade. `signer` is the rule that all its versions keep, or "".
+export struct Known { path: string, agreed: bool, signer: string }
+
+export function knownOf(path: string): Known throws {
+  const mark = attribute(path, QUARANTINE)
+  let said = ""
+  const agreed = entryAt(path).kind == Kind.Folder && (mark == "" || (flagsOf(mark) & AGREED) != 0)
+  if (agreed) try ask(["/usr/bin/codesign", "-d", "-r-", path], mut said)
+  const at = said.indexOf("designated => ")
+  return { path, agreed, signer: at == null ? "" : said.slice(at + 14, said.length).trim() }
+}
+
+/// Lets the new versions of the apps open like the old ones. Returns a warning if macOS will ask again.
+export function agree(token: string, before: Known[], apps: string[]): string throws {
+  if (before.length == 0 || before.length != apps.length || before.some(one => !one.agreed)) return ""
+  for (let i = 0; i < apps.length; i++) {
+    const status = before[i].signer == "" ? 1 : try run(["/usr/bin/codesign", "--verify", "--ignore-resources", `-R=${before[i].signer}`, apps[i]], "/dev/null", "/dev/null")
+    if (status == 3) return `Warning: ${token}'s signer changed so macOS may prompt at next launch.\n`
+    if (status != 0) return `Warning: Homebrew couldn't verify ${token}'s signer so macOS may prompt at next launch.\n`
+  }
+  for (const app of apps) {
+    const mark = attribute(app, QUARANTINE)
+    if (mark == "") continue
+    const now = withFlags(mark, flagsOf(mark) | AGREED)
+    setAttribute(app, QUARANTINE, now)
+    for (const part of try partsOf(app)) if (part.entry.kind != Kind.Link) setAttribute(`${app}/${part.path}`, QUARANTINE, now)
+  }
+  return ""
+}

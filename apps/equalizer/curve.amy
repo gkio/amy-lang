@@ -1,0 +1,165 @@
+//! The graph: a curve in its color for each band, a white one for all of them, and the sound itself behind them.
+//! The bands can be taken in it: sideways for the frequency, up and down for the gain, and the wheel for the width.
+import { max, min, pow } from "math"
+import { Pen, Pointer, fade } from "ui"
+import { BRASS, EDGE, INK, LAMP, decibels, hertz } from "./controls"
+import { Band, GAIN, HIGHEST, LOWEST, NARROWEST, WIDEST, biquad, frequencyAt, hasGain, placeOf, response } from "./filters"
+import { Setup } from "./presets"
+import { Spectrum } from "./spectrum"
+
+/// One for about every second point of the window, which looks as good as one for each.
+export const POINTS = 210
+export const HIGH = 186.0
+const TOP = 10.0
+const BOTTOM = HIGH - 20.0
+const LEFT = 36.0
+const RIGHT = 34.0
+
+/// The heights of a band, as long as neither it nor the rate changes.
+struct Drawn { band: Band, rate: f64, decibels: f64[], heights: f64[] }
+
+export struct Graph {
+  drawn: Drawn[] = []
+  /// All bands together with the gain for everything, and what they were made of.
+  total: f64[] = []
+  _global: f64 = 1000.0
+  _before: f64[] = []
+  _after: f64[] = []
+  /// Which band is held, and where it would be if the pointer could go there exactly.
+  held: i64 = -1
+  _x: f64 = 0.0
+  _y: f64 = 0.0
+  _lastX: f64 = 0.0
+  _lastY: f64 = 0.0
+
+  static new(): Graph { return {} }
+
+  /// Makes only those curves anew that changed.
+  mut fit(setup: Setup, rate: f64) {
+    const bands = setup.bands
+    let changed = this.total.length != POINTS || this.drawn.length != bands.length
+    while (this.drawn.length > bands.length) this.drawn.pop()
+    for (let i = 0; i < bands.length; i++) {
+      if (i < this.drawn.length && same(this.drawn[i].band, bands[i]) && this.drawn[i].rate == rate) continue
+      const filter = biquad(bands[i], rate)
+      const all: f64[] = Array.withRoom(POINTS)
+      for (let k = 0; k < POINTS; k++) all.push(response(filter, frequencyAt(k as f64 / (POINTS - 1) as f64), rate))
+      const one: Drawn = { band: bands[i], rate, heights: all.map(x => placeOfGain(x)), decibels: all }
+      if (i < this.drawn.length) this.drawn[i] = one
+      else this.drawn.push(one)
+      changed = true
+    }
+    if (!changed && setup.global == this._global) return
+    this._global = setup.global
+    this.total.clear()
+    for (let k = 0; k < POINTS; k++) {
+      let sum = setup.global
+      for (const each of this.drawn) sum += each.decibels[k]
+      this.total.push(placeOfGain(sum))
+    }
+  }
+
+  /// Draws all of it. `live` is the sound, if there is any.
+  mut draw(pen: Pen, bands: Band[], chosen: i64, spectrum: Spectrum, live: bool, off: bool) {
+    const wide = pen.width - LEFT - RIGHT
+    for (let i = 0; i <= 4; i++) {
+      const y = placeOfGain(20.0 - 10.0 * i as f64)
+      pen.box(LEFT, y - 0.25, wide, i == 2 ? 1.0 : 0.5, { color: i == 2 ? 0x6b5b3c : 0x37322a })
+      const words = `${20 - 10 * i}`
+      pen.text(words, pen.width - 14.0 - pen.widthOf(words, { size: 9 }), y - 6.0, { size: 9, color: 0xa79c8a })
+      pen.text(`${20 - 29 * i}`, 13, y - 6.0, { size: 9, color: 0x7d7466 })
+    }
+    const names = ["32", "64", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+    for (let i = 0; i < 10; i++) {
+      const x = LEFT + wide * placeOf(31.25 * (1 << i) as f64)
+      pen.box(x - 0.25, TOP, 0.5, BOTTOM - TOP, { color: 0x37322a })
+      pen.text(names[i], x - pen.widthOf(names[i], { size: 9 }) / 2.0, BOTTOM + 3.0, { size: 9, color: 0xa79c8a })
+    }
+    pen.clip(LEFT, TOP - 4.0, wide, BOTTOM - TOP + 8.0, pen => {
+      if (live) {
+        this._before.clear()
+        this._after.clear()
+        for (let i = 0; i < POINTS; i++) { this._before.push(placeOfLevel(spectrum.before[i])); this._after.push(placeOfLevel(spectrum.after[i])) }
+        // What is taken away is red, and what is added is brass.
+        pen.between(this._after, this._before, LEFT, wide, { fill: fade(BRASS, 0.5), below: fade(LAMP, 0.45), ends: 26 })
+        pen.curve(this._before, LEFT, wide, { color: fade(0xffffff, 0.16), thick: 1, fill: fade(0xffffff, 0.07), base: BOTTOM, left: 0, ends: 26 })
+        pen.curve(this._after, LEFT, wide, { color: fade(0xffffff, 0.34), thick: 1, ends: 26 })
+      }
+      for (let i = 0; i < this.drawn.length && i < bands.length; i++) {
+        if (!bands[i].on || hasGain(bands[i].shape) && bands[i].gain == 0.0) continue
+        const color = off ? 0x808080 : bands[i].color
+        const strong = i == chosen || i == this.held
+        pen.curve(this.drawn[i].heights, LEFT, wide, { color: fade(color, strong ? 1.0 : 0.75), thick: strong ? 1.6 : 1.0, fill: fade(color, strong ? 0.5 : 0.32), base: placeOfGain(0), left: 0.12, ends: 30 })
+      }
+      pen.curve(this.total, LEFT, wide, { color: off ? 0x7d7466 : INK, thick: 2, ends: 30 })
+    })
+    for (let i = 0; i < bands.length; i++) {
+      const [x, y] = [LEFT + wide * placeOf(bands[i].frequency), placeOfGain(heightOf(bands[i]))]
+      const large = i == chosen || i == this.held ? 6.0 : 4.5
+      if (large > 5.0) pen.box(x - 9.0, y - 9.0, 18, 18, { color: fade(bands[i].color, 0.3), radius: 9 })
+      pen.box(x - large, y - large, large * 2.0, large * 2.0, { color: bands[i].on && !off ? bands[i].color : 0x6a6a6a, border: large > 5.0 ? 0xffffff : 0x141414, thick: 1.5, radius: large })
+    }
+    if (this.held >= 0 && this.held < bands.length) {
+      const band = bands[this.held]
+      const words = hasGain(band.shape) ? `${hertz(band.frequency)}  ${decibels(band.gain)}` : hertz(band.frequency)
+      const [size, x, y] = [pen.widthOf(words, { size: 10.5 }) + 14.0, LEFT + wide * placeOf(band.frequency), placeOfGain(heightOf(band))]
+      const left = max(LEFT, min(x - size / 2.0, pen.width - RIGHT - size))
+      const top = y < 44.0 ? y + 14.0 : y - 32.0
+      pen.box(left, top, size, 19, { color: 0x0d0c0b, border: EDGE, radius: 3 })
+      pen.text(words, left + 7.0, top + 3.0, { size: 10.5, color: INK })
+    }
+  }
+
+  /// What the pointer does with the bands. Returns the one that is chosen then. With `free`, bands go sideways too.
+  mut act(pen: Pen, mut bands: Band[], chosen: i64, free: bool): i64 {
+    const wide = pen.width - LEFT - RIGHT
+    const near = this._near(pen, bands)
+    if (near >= 0 || this.held >= 0) pen.look(free ? Pointer.Hand : Pointer.UpDown)
+    let now = chosen
+    if (pen.pressed) {
+      now = near
+      this.held = near
+      if (near >= 0) {
+        if (pen.clicks == 2) { bands[near].gain = 0; this.held = -1 }
+        this._x = placeOf(bands[near].frequency)
+        this._y = heightOf(bands[near])
+      }
+    } else if (this.held >= 0 && this.held < bands.length && pen.held && pen.moved) {
+      const share = pen.shift ? 0.1 : 1.0
+      this._x = max(0.0, min(this._x + (pen.x - this._lastX) / wide * share, 1.0))
+      this._y -= (pen.y - this._lastY) / (BOTTOM - TOP) * GAIN * 2.0 * share
+      mut band = bands[this.held]
+      if (free) band.frequency = max(LOWEST, min(frequencyAt(this._x), HIGHEST))
+      if (hasGain(band.shape)) band.gain = max(-GAIN, min(this._y, GAIN))
+    }
+    if (pen.released || !pen.held) this.held = -1
+    if (near < 0 || !free) pen.passWheel()
+    else if (pen.wheelY != 0.0) {
+      mut band = bands[near]
+      band.q = max(WIDEST, min(band.q * pow(1.01, 0.0 - pen.wheelY), NARROWEST))
+    }
+    this._lastX = pen.x
+    this._lastY = pen.y
+    return now
+  }
+
+  _near(pen: Pen, bands: Band[]): i64 {
+    let [best, least] = [-1, 11.0 * 11.0]
+    for (let i = 0; i < bands.length; i++) {
+      const [x, y] = [pen.x - LEFT - (pen.width - LEFT - RIGHT) * placeOf(bands[i].frequency), pen.y - placeOfGain(heightOf(bands[i]))]
+      if (x * x + y * y < least) { least = x * x + y * y; best = i }
+    }
+    return pen.over ? best : -1
+  }
+}
+
+/// Which frequency and gain are at a place of the graph.
+export function frequencyIn(pen: Pen, x: f64): f64 { return frequencyAt(max(0.0, min((x - LEFT) / (pen.width - LEFT - RIGHT), 1.0))) }
+export function gainIn(y: f64): f64 { return max(-GAIN, min(GAIN - (y - TOP) / (BOTTOM - TOP) * GAIN * 2.0, GAIN)) }
+
+function placeOfGain(x: f64): f64 { return TOP + (GAIN - x) / (GAIN * 2.0) * (BOTTOM - TOP) }
+/// The sound goes from 20 dB down to -96.
+function placeOfLevel(x: f64): f64 { return TOP + (20.0 - x) / 116.0 * (BOTTOM - TOP) }
+/// Those that have no gain are held on the middle line.
+function heightOf(band: Band): f64 { return hasGain(band.shape) ? band.gain : 0.0 }
+function same(a: Band, b: Band): bool { return a.shape == b.shape && a.on == b.on && a.frequency == b.frequency && a.gain == b.gain && a.q == b.q }

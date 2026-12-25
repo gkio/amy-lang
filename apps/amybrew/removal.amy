@@ -1,0 +1,345 @@
+//! What a cask asks the system to do before and after its files go away: ending its app, taking away services, packages of the
+//! installer of macOS, and files that it has made. The rules come as data, and are done in the order that brew has.
+import { exists, readFolder, writeFile } from "fs"
+import { now, sleep } from "clock"
+import { Settings } from "./settings"
+import { Json, Type } from "./json"
+import { Answer, arrow } from "./answer"
+import { asRoot, rooted } from "./journal"
+import { fromHome } from "./parts"
+import { isGuarded } from "./guarded"
+import { matching } from "./glob"
+import { small } from "./spelling"
+import {
+  Kind, ask, entryAt, environment, folderOf, isFolder, isWritable, moveTo, nameOf, processId, removeAll, removeEmptyFolder, removeFile, run,
+  setMode, targetAt, tidy, unixTime, userId,
+} from "./unix"
+
+/// About which cask it is. `folder` is the one in the Caskroom, `apps` are the places of its apps. With an `upgrade` or a
+/// `reinstall` it comes back at once.
+export struct Means { token: string, folder: string, apps: string[], force: bool = false, comesBack: bool = false, upgrade: bool = false }
+
+const ORDER = ["early_script", "launchctl", "quit", "signal", "login_item", "kext", "script", "pkgutil", "delete", "trash", "rmdir"]
+
+/// Follows the rules of `uninstall`, and those of `zap` if everything has to go. What is `late` waits until the parts of the cask are
+/// gone. `ended` gets the apps that were open.
+export function follow(settings: Settings, rules: Json[], zaps: Json[], late: bool, means: Means, mut answer: Answer, mut ended: string[]) throws {
+  for (const word of ORDER) {
+    if (word == "rmdir" == late) for (const rule of rules) try obey(settings, rule, word, means, mut answer, mut ended)
+    if (["pkgutil", "delete", "trash", "rmdir"].some(other => other == word) == late) for (const rule of zaps) try obey(settings, rule, word, means, mut answer, mut ended)
+  }
+}
+
+/// A word can stand for itself, or there are several.
+function each(value: Json): string[] { return value.type == Type.Text ? [value.text] : value.items.map(item => item.type == Type.Text ? item.text : item.textAt("path")) }
+
+function obey(settings: Settings, rule: Json, word: string, means: Means, mut answer: Answer, mut ended: string[]) throws {
+  const at = rule.place(word)
+  if (at < 0) return
+  const value = rule.items[at]
+  switch (word) {
+    case "early_script": case "script": try runScript(settings, value, means, `uninstall script`, mut answer)
+    case "launchctl": for (const service of each(value)) try stopService(service, mut answer)
+    case "quit": for (const app of each(value)) for (const id of try openApps(app)) try endApp(id, means, mut answer, mut ended)
+    case "signal": {
+      if (means.comesBack && !(rule.has("on_upgrade") && each(rule.items[rule.place("on_upgrade")]).some(other => other == "signal"))) return
+      const words: string[] = []
+      for (const item of value.items) for (const one of each(item)) words.push(one.clone())
+      for (let i = 0; i + 1 < words.length; i += 2) try sendSignal(words[i], words[i + 1], mut answer)
+    }
+    case "login_item": {
+      if (means.comesBack) return
+      for (const app of means.apps) try forgetLogin("path", app, mut answer)
+      for (const name of each(value)) try forgetLogin(name.startsWith("/") ? "path" : "name", name, mut answer)
+    }
+    case "kext": for (const kext of each(value)) try unloadExtension(kext, mut answer)
+    case "pkgutil": {
+      answer.out += arrow("Uninstalling packages with `sudo` (which may request your password)...")
+      for (const pattern of each(value)) {
+        let found = ""
+        try ask(["/usr/sbin/pkgutil", `--pkgs=${pattern}`], mut found)
+        for (const id of found.split("\n")) if (id != "") try removePackage(id, mut answer)
+      }
+    }
+    case "delete": case "trash": try removePaths(each(value), word == "trash", mut answer)
+    default: {
+      answer.out += arrow("Removing directories if empty:")
+      for (const path of each(value)) for (const folder of try allowed(path, "rmdir", mut answer)) if (isFolder(folder)) try removeIfEmpty(folder, mut answer.out)
+    }
+  }
+}
+
+// ---- Programs ----
+
+/// Runs a program that came with a cask, or one of macOS: `{"executable": …, "args": […], "sudo": true}`.
+export function runScript(settings: Settings, spec: Json, means: Means, what: string, mut answer: Answer) throws {
+  const name = spec.type == Type.Text ? spec.text : spec.textAt("executable")
+  answer.out += arrow(what == "installer" ? `Running installer script '${name}'` : `Running ${what} ${name}`)
+  const own = name.startsWith("~") || name.startsWith("/") ? fromHome(name) : `${means.folder}/${name}`
+  const isOwn = targetAt(own).kind == Kind.File
+  if (!isOwn && (name.startsWith("/") || name.startsWith("~") || name.includes("/"))) {
+    if (!means.force) throw new Error(`${what} ${name} does not exist.`, "SCRIPT")
+    answer.errors += `Warning: ${what} ${name} does not exist; skipping.\n`
+    return
+  }
+  if (isOwn && (targetAt(own).mode & 0o111) == 0) try setMode(own, targetAt(own).mode | 0o111)
+  let words = ["/usr/bin/env", `PATH=${settings.prefix}/bin:${settings.prefix}/sbin:${environment("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"}`, isOwn ? own : name]
+  for (const word of spec.textsAt("args")) words.push(word)
+  if (spec.isTrue("sudo")) words = try rooted(words)
+  if (spec.has("input")) {
+    const given = ["/bin/sh", "-c", "printf '%s\\n' \"$1\" | { shift; exec \"$@\"; }", "sh", each(spec.items[spec.place("input")]).join("\n")]
+    for (const word of words) given.push(word)
+    words = given
+  }
+  let said = ""
+  const status = try ask(words, mut said, spec.has("print_stderr") && !spec.isTrue("print_stderr") ? "/dev/null" : "")
+  answer.out += said
+  const must = !spec.has("must_succeed") || spec.isTrue("must_succeed")
+  if (status != 0 && must) throw new Error(`${name} ended with ${status}${said == "" ? "" : `: ${said.trim()}`}`, "SCRIPT")
+}
+
+/// The open apps with this name, which can have a `*` in it.
+function openApps(name: string): string[] throws {
+  let said = ""
+  if (!name.includes("*")) return try isOpen(name) ? [name.clone()] : []
+  try ask(["/usr/bin/lsappinfo", "list"], mut said)
+  const found: string[] = []
+  for (const part of said.split("bundleID=\"")) {
+    const id = part.slice(0, part.indexOf("\"") ?? 0)
+    if (id != "" && fits(small(name), small(id)) && !found.some(other => other == id)) found.push(id.clone())
+  }
+  return found
+}
+
+export function isOpen(id: string): bool throws {
+  let said = ""
+  const status = try ask(["/usr/bin/lsappinfo", "find", `bundleid=${id}`], mut said)
+  return status == 0 && said.trim() != ""
+}
+
+/// Whether a name fits a pattern, in which `*` stands for anything.
+export function fits(pattern: string, name: string): bool {
+  const parts = pattern.split("*")
+  if (parts.length == 1) return pattern == name
+  if (!name.startsWith(parts[0]) || name.length < parts[0].length + parts[parts.length - 1].length || !name.endsWith(parts[parts.length - 1])) return false
+  let at = parts[0].length
+  for (let i = 1; i + 1 < parts.length; i++) {
+    const next = name.indexOf(parts[i], at)
+    if (next == null) return false
+    at = next + parts[i].length
+  }
+  return at <= name.length - parts[parts.length - 1].length
+}
+
+// As if the user had chosen Quit in its menu. macOS allows this without a question, unlike the events that scripts send.
+const QUIT = "ObjC.import('AppKit'); function run(a) { const l = $.NSRunningApplication.runningApplicationsWithBundleIdentifier(a[0]); for (let i = 0; i < l.count; i++) l.objectAtIndex(i).terminate }"
+
+function endApp(id: string, means: Means, mut answer: Answer, mut ended: string[]) throws {
+  // macOS says in which app a command runs.
+  if (small(environment("__CFBundleIdentifier") ?? "") == small(id)) {
+    answer.errors += `Warning: Skipping quitting application '${id}' as \`brew\` is running inside it.\n`
+    return
+  }
+  answer.out += arrow(`Quitting application '${id}'...`)
+  try run(["/usr/bin/osascript", "-l", "JavaScript", "-e", QUIT, id], "/dev/null", "/dev/null")
+  const start = now()
+  while (try isOpen(id)) {
+    if (now() - start > 10000) {
+      answer.errors += `Warning: Application '${id}' did not quit. It may have something that is not saved.\n`
+      return
+    }
+    sleep(100)
+  }
+  answer.out += `Application '${id}' quit successfully.\n`
+  if (means.upgrade) ended.push(id.clone())
+}
+
+/// Opens apps again that were ended for an upgrade.
+export function openAgain(ids: string[], mut answer: Answer) throws {
+  if (ids.length == 0) return
+  answer.out += arrow(`Reopening ${ids.length} application${ids.length == 1 ? "" : "s"} closed during upgrade:`)
+  for (const id of ids) {
+    answer.out += `${id}\n`
+    try run(["/usr/bin/open", "-b", id], "/dev/null", "/dev/null")
+  }
+}
+
+/// The processes of an app that `launchctl` knows: its label can have numbers behind the name.
+function processesOf(id: string): string[] throws {
+  let said = ""
+  try ask(["/bin/launchctl", "list"], mut said)
+  const found: string[] = []
+  for (const line of said.split("\n")) {
+    const parts = line.split("\t")
+    if (parts.length < 3 || (parseInt(parts[0]) ?? 0) == 0) continue
+    const label = parts[2].startsWith("application.") ? parts[2].slice(12, parts[2].length) : parts[2]
+    if (label != id && !label.startsWith(`${id}.`)) continue
+    const rest = label.slice(id.length, label.length).split(".")
+    if (rest.length <= 3 && rest.every(part => part == "" || parseInt(part) != null)) found.push(parts[0].clone())
+  }
+  return found
+}
+
+function sendSignal(signal: string, id: string, mut answer: Answer) throws {
+  const processes = try processesOf(id)
+  if (processes.length == 0 || small(environment("__CFBundleIdentifier") ?? "") == small(id)) return
+  answer.out += arrow(`Signalling '${signal}' to application ID '${id}'`)
+  const words = ["/bin/kill", `-${signal}`]
+  for (const process of processes) words.push(process)
+  if (try run(words, "/dev/null", "/dev/null") != 0) answer.errors += `Warning: Failed to kill ${id} PIDs ${processes.join(", ")} with signal ${signal}\n`
+  for (let i = 0; i < 30; i++) {
+    if ((try processesOf(id)).length == 0) return
+    sleep(100)
+  }
+}
+
+/// Takes away a service that starts by itself, of the user and of the whole Mac.
+function stopService(name: string, mut answer: Answer) throws {
+  const services: string[] = []
+  if (name.includes("*")) {
+    let said = ""
+    try ask(["/bin/launchctl", "list"], mut said)
+    for (const line of said.split("\n")) {
+      const parts = line.split("\t")
+      if (parts.length >= 3 && (parseInt(parts[0]) ?? 0) != 0 && fits(name, parts[2])) services.push(parts[2].clone())
+    }
+  } else services.push(name.clone())
+  for (const service of services) {
+    answer.out += arrow(`Removing launchctl service ${service}`)
+    if (try run(["/bin/launchctl", "print", `gui/${userId()}/${service}`], "/dev/null", "/dev/null") == 0) try run(["/bin/launchctl", "remove", service], "/dev/null", "/dev/null")
+    for (const folder of ["LaunchAgents", "LaunchDaemons"]) {
+      const file = fromHome(`~/Library/${folder}/${service}.plist`)
+      if (exists(file)) try removeFile(file)
+    }
+    const isLoaded = try run(["/bin/launchctl", "print", `system/${service}`], "/dev/null", "/dev/null") == 0
+    if (isLoaded) try run(try rooted(["/bin/launchctl", "remove", service]), "/dev/null", "/dev/null")
+    for (const folder of ["LaunchAgents", "LaunchDaemons"]) {
+      const file = `/Library/${folder}/${service}.plist`
+      if (exists(file)) try asRoot(["/bin/rm", "-f", "--", file])
+    }
+  }
+}
+
+function forgetLogin(kind: string, name: string, mut answer: Answer) throws {
+  answer.out += arrow(`Removing login item ${name}`)
+  const text = name.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")
+  if (try run(["/usr/bin/osascript", "-e", `tell application "System Events" to delete every login item whose ${kind} is "${text}"`], "/dev/null", "/dev/null") != 0) {
+    answer.errors += `Warning: Removal of login item ${name} failed. Your terminal needs Automation access to System Events:\n  System Settings → Privacy & Security → Automation\n`
+  }
+}
+
+function unloadExtension(name: string, mut answer: Answer) throws {
+  answer.out += arrow(`Unloading kernel extension ${name}`)
+  let said = ""
+  try ask(try rooted(["/usr/sbin/kextstat", "-l", "-b", name]), mut said)
+  if (said.length > 1) try asRoot(["/sbin/kextunload", "-b", name])
+  try ask(try rooted(["/usr/sbin/kextfind", "-b", name]), mut said)
+  for (const path of said.split("\n")) if (path.endsWith(".kext") && !isGuarded(path)) {
+    answer.out += arrow(`Removing kernel extension ${path}`)
+    try asRoot(["/bin/rm", "-rf", "--", path])
+  }
+}
+
+// ---- Files ----
+
+/// What a path of a cask stands for here, without what nothing may take away.
+function allowed(path: string, word: string, mut answer: Answer): string[] throws {
+  const whole = fromHome(path)
+  if (!whole.startsWith("/")) { answer.errors += `Warning: Skipping ${word} for relative path '${path}'.\n`; return [] }
+  if (whole.split("/").some(part => part == "." || part == "..")) { answer.errors += `Warning: Skipping ${word} for path with relative segments '${path}'.\n`; return [] }
+  const good: string[] = []
+  for (const one of matching(whole)) {
+    if (entryAt(one).kind == Kind.None) continue
+    if (isGuarded(one)) answer.errors += `Warning: Skipping ${word} for undeletable path '${one}'.\n`
+    else good.push(one.clone())
+  }
+  return good
+}
+
+function removePaths(paths: string[], toTrash: bool, mut answer: Answer) throws {
+  let lines = ""
+  const all: string[] = []
+  for (const path of paths) {
+    const found = try allowed(path, toTrash ? "trash" : "delete", mut answer)
+    if (found.length > 0 || toTrash) lines += `${path}\n`
+    for (const one of found) all.push(one.clone())
+  }
+  if (lines == "") return
+  answer.out += `${arrow(toTrash ? "Trashing files:" : "Removing files:")}${lines}`
+  for (const path of all) {
+    if (toTrash) { if (!(try trash(path))) answer.errors += `Warning: The following files could not be trashed, please do so manually:\n${path}\n`; continue }
+    let gone = false
+    try {
+      if (isWritable(folderOf(path))) removeAll(path)
+      gone = entryAt(path).kind == Kind.None
+    } catch (e) { }
+    if (!gone) try asRoot(["/bin/rm", "-rf", "--", path])
+  }
+}
+
+/// Newer macOS has a program for it. Otherwise it is a folder, where each name can be there only once.
+function trash(path: string): bool throws {
+  if (exists("/usr/bin/trash")) return try run(["/usr/bin/trash", path], "/dev/null", "/dev/null") == 0
+  const folder = fromHome("~/.Trash")
+  const target = entryAt(`${folder}/${nameOf(path)}`).kind == Kind.None ? `${folder}/${nameOf(path)}` : `${folder}/${nameOf(path)} ${unixTime()}`
+  try { moveTo(path, target) } catch (e) { return false }
+  return true
+}
+
+/// Removes a folder that has nothing in it but other empty ones. `false` if there was something.
+function removeIfEmpty(path: string, mut out: string): bool throws {
+  const home = environment("HOME") ?? "/"
+  out += `${path.startsWith(`${home}/`) ? `~${path.slice(home.length, path.length)}` : path}\n`
+  if (entryAt(path).kind != Kind.Folder) return false
+  const inside: string[] = []
+  try { for (const entry of readFolder(path)) inside.push(entry.name.clone()) } catch (e) { return false }
+  if (inside.some(name => name != ".DS_Store" && entryAt(`${path}/${name}`).kind != Kind.Folder)) return false
+  for (const name of inside) if (name != ".DS_Store" && !(try removeIfEmpty(`${path}/${name}`, mut out))) return false
+  if (isWritable(path) && exists(`${path}/.DS_Store`)) try removeFile(`${path}/.DS_Store`)
+  if (isWritable(folderOf(path))) removeEmptyFolder(path)
+  else try asRoot(["/bin/sh", "-c", "rm -f \"$1/.DS_Store\"; rmdir \"$1\"", "sh", path])
+  return entryAt(path).kind == Kind.None
+}
+
+/// Takes away what the installer of macOS has put somewhere for a package, folders only if nothing else is in them.
+function removePackage(id: string, mut answer: Answer) throws {
+  answer.out += `${id}\n`
+  let about = ""
+  let list = ""
+  try ask(["/usr/sbin/pkgutil", "--pkg-info", id], mut about)
+  try ask(["/usr/sbin/pkgutil", "--files", id], mut list)
+  let root = "/"
+  for (const line of about.split("\n")) {
+    if (line.startsWith("volume: ")) root = line.slice(8, line.length)
+    if (line.startsWith("location: ")) root = tidy(`${root}/${line.slice(10, line.length)}`)
+  }
+  let files = ""
+  const folders: string[] = []
+  for (const line of list.split("\n")) {
+    const path = tidy(`${root}/${line}`)
+    if (line == "" || isGuarded(path)) continue
+    const kind = entryAt(path).kind
+    if (kind == Kind.Folder) folders.push(path)
+    else if (kind != Kind.None) files += `${path}\0`
+  }
+  // The deepest ones first.
+  folders.sort((a, b) => b.split("/").length - a.split("/").length)
+  if (!isGuarded(root)) folders.push(root)
+  let inOrder = ""
+  for (const folder of folders) inOrder += `${folder}\0`
+  const lists = `${environment("TMPDIR") ?? "/tmp"}/amybrew.${processId()}`
+  try writeFile(`${lists}.files`, files)
+  try writeFile(`${lists}.folders`, inOrder)
+  try asRoot(["/bin/bash", "-c", REMOVE, "bash", `${lists}.files`, `${lists}.folders`, id])
+  for (const end of ["files", "folders"]) try removeFile(`${lists}.${end}`)
+}
+
+const REMOVE = `xargs -0 rm -f -- < "$1"
+while IFS= read -r -d "" path; do
+  if [ -L "$path" ]; then rm -- "$path"; continue; fi
+  [ -d "$path" ] || continue
+  rm -f -- "$path/.DS_Store"
+  find "$path" -mindepth 1 -maxdepth 1 -type l ! -exec test -e {} \\; -delete
+  rmdir -- "$path" 2>/dev/null
+done < "$2"
+pkgutil --forget "$3" >/dev/null`

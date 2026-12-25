@@ -1,0 +1,153 @@
+//! The window without a window, and with made-up programs: no test takes the sound of this Mac.
+import { test } from "test"
+import { Key, Screen } from "ui"
+import { App } from "./app"
+import { newEngine } from "./engine"
+import { placeOf } from "./filters"
+import { Status } from "./keeper"
+import { Materials } from "./materials"
+import { Mode } from "./presets"
+import { Sound, demo } from "./sound"
+
+struct Desk {
+  sound: Sound
+  app: App
+  made: Materials
+  screen: Screen
+
+  static new(open: string, mode: Mode): Desk {
+    let desk: Desk = { sound: demo(newEngine(48000)), app: new App(), made: new Materials(), screen: new Screen(784, 1600) }
+    desk.app.open = open.clone()
+    desk.sound.settings.mode = mode
+    // What was open from the beginning does not move, but needs a second picture to know its room.
+    desk.show()
+    desk.show()
+    return desk
+  }
+  mut show() { this.screen.show(() => this.app.show(mut this.sound, this.made)) }
+  mut click(label: string) { this.screen.click(label); this.show(); this.show() }
+  mut drag(x: f64, y: f64, toX: f64, toY: f64) {
+    this.screen.moveTo(x, y)
+    this.screen.press()
+    this.show()
+    this.screen.moveTo(toX, toY)
+    this.show()
+    this.screen.release()
+    this.show()
+  }
+}
+
+test("nothing is taken before something is turned, and then only what plays or was turned gets a tap", t => {
+  let desk = new Desk("-", Mode.Advanced)
+  // The volume is that of the Mac: for that, no sound has to be taken.
+  const volume = desk.screen.place("Volume of the output")
+  desk.drag(volume.x + 100.0, volume.y + 10.0, volume.x + 10000.0, volume.y + 10.0)
+  t.ok(desk.sound.volume() == 1.0 && !desk.sound.on)
+  desk.screen.click("Volume of Safari")
+  desk.screen.type(Key.Left)
+  desk.show()
+  t.ok(desk.sound.on)
+  t.is(desk.sound.settings.fader("demo.Safari"), 0.49)
+  const wish = desk.sound.wish()
+  t.ok(wish.slots.length == 3 && wish.slots.includes("demo.Safari") && wish.slots.includes("demo.Music"))
+  // Whatever goes wrong switches it off and says why.
+  desk.sound.report.status = Status.Failed
+  desk.sound.report.message = "no permission"
+  desk.show()
+  t.ok(desk.screen.has("no permission"))
+})
+
+test("each row opens its own equalizer, one at a time, and every menu picks for its row", t => {
+  let desk = new Desk("-", Mode.Advanced)
+  desk.click("Equalizer of Music")
+  desk.click("Equalizer of Safari")
+  t.ok(desk.app.open == "demo.Safari" && desk.screen.has("Equalizer of Music") && !desk.screen.has("Equalizer of Safari"))
+  desk.click("Flat")
+  desk.click("Loudness")
+  t.is([desk.sound.settings.presetOf("demo.Safari"), desk.sound.settings.presetOf("demo.Music")], ["Loudness", "Flat"])
+  // The first one is that of the output, the next that of the programs.
+  desk.click("AirPods Max")
+  desk.click("MacBook Pro Speakers")
+  t.ok(desk.sound.settings.outputOf("demo.Music") == "" && !desk.screen.has("As the system"))
+  // A press beside a menu only closes it.
+  desk.click("Loudness")
+  desk.screen.moveTo(400, 60)
+  desk.screen.press()
+  desk.screen.release()
+  desk.show()
+  t.ok(!desk.screen.has("Rock") && desk.app.open == "demo.Safari")
+})
+
+test("bands are made, moved and removed in the curve", t => {
+  let desk = new Desk("", Mode.Expert)
+  desk.sound.settings.setups[Mode.Expert as i64].bands.clear()
+  desk.show()
+  const curve = desk.screen.place("Curve")
+  // 36 points on the left are for the numbers, and 34 on the right.
+  const across = (frequency: f64) => curve.x + 36.0 + (curve.width - 70.0) * placeOf(frequency)
+  const down = (gain: f64) => curve.y + 10.0 + (20.0 - gain) / 40.0 * 156.0
+  desk.screen.moveTo(across(1000), down(5))
+  desk.screen.press(2)
+  desk.screen.release()
+  desk.show()
+  t.is(desk.sound.settings.setup().bands.map(band => [band.frequency, band.gain]), [[1000.0, 5.0]])
+  desk.drag(across(1000), down(5), across(4000), down(-10))
+  const band = desk.sound.settings.setup().bands[0]
+  t.ok(band.frequency > 3950.0 && band.frequency < 4050.0 && band.gain > -10.1 && band.gain < -9.9)
+  // The wheel over it makes it narrower.
+  desk.screen.turnWheel(-20)
+  desk.show()
+  t.ok(desk.sound.settings.setup().bands[0].q > 1.2)
+  desk.click("Add a band")
+  t.is(desk.sound.settings.setup().bands.length, 2)
+  desk.screen.type(Key.Backspace)
+  desk.show()
+  t.is(desk.sound.settings.setup().bands.length, 1)
+  desk.click("Remove band 1")
+  t.ok(desk.sound.settings.setup().bands.length == 0 && desk.sound.on)
+})
+
+test("shapes, numbers and own presets are chosen in menus, and each way to work keeps its own", t => {
+  let desk = new Desk("", Mode.Expert)
+  desk.click("Flat")
+  desk.click("Smile")
+  desk.click("Shape of band 2")
+  desk.click("Notch")
+  t.is(desk.sound.settings.setup().bands[1].shape as i64, 6)
+  desk.click("Edit band 1")
+  desk.screen.type(Key.Other, false, true, false, "a")
+  desk.screen.write("85.5")
+  desk.show()
+  t.is(desk.sound.settings.setup().bands[0].frequency, 85.5)
+  desk.screen.type(Key.Enter)
+  desk.show()
+  desk.click("Smile (changed)")
+  desk.click("Keep as a preset")
+  desk.screen.write("Mine")
+  desk.screen.type(Key.Enter)
+  desk.show()
+  t.ok(desk.screen.has("Mine"))
+  desk.click("Advanced")
+  t.ok(desk.sound.settings.mode == Mode.Advanced && !desk.screen.has("Mine"))
+  desk.click("Expert")
+  desk.click("Mine")
+  desk.click("Remove Mine")
+  t.ok(!desk.screen.has("Mine"))
+})
+
+test("every row has its parts at the same places, and a low screen shows all of it by scrolling", t => {
+  let desk = new Desk("demo.Music", Mode.Advanced)
+  const output = desk.screen.place("Volume of the output")
+  for (const name of ["Volume of the input", "Volume of Safari"]) t.is([desk.screen.place(name).x, desk.screen.place(name).width], [output.x, output.width])
+  t.is(desk.screen.place("Equalizer of Safari").x, desk.screen.place("Equalizer of the output").x)
+  let low = new Screen(784, 400)
+  low.fits(600)
+  low.show(() => desk.app.show(mut desk.sound, desk.made))
+  low.show(() => desk.app.show(mut desk.sound, desk.made))
+  const before = low.place("Equalizer of Maps").y
+  low.moveTo(780.0 / 2.0, 90)
+  low.turnWheel(2000)
+  low.show(() => desk.app.show(mut desk.sound, desk.made))
+  const after = low.place("Equalizer of Maps")
+  t.ok(before > 600.0 && after.y + after.height < 600.0)
+})

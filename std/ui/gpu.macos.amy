@@ -150,6 +150,33 @@ static float4 gradient(float2 place, const device float *n, float unit) {
   return seen * cover;
 }
 
+/// A line through heights that are evenly apart, and the area between it and a base or a second line.
+static float4 curve(float2 place, const device Quad &q, const device float *n, float unit) {
+  int count = int(n[0]);
+  const device float *ys = n + 7;
+  float along = (place.x - q.u) / q.v, end = q.u + q.v * (count - 1);
+  int i = clamp(int(floor(along)), 0, count - 2);
+  float t = saturate(along - i), slope = (ys[i + 1] - ys[i]) / q.v, high = mix(ys[i], ys[i + 1], t), low = q.uWidth, lean = 0.0;
+  if (n[1] > 0.0) { const device float *bases = ys + count; low = mix(bases[i], bases[i + 1], t); lean = (bases[i + 1] - bases[i]) / q.v; }
+  // How far below both lines this is, at a right angle to them.
+  float a = (place.y - high) / sqrt(1.0 + slope * slope) / unit, b = (place.y - low) / sqrt(1.0 + lean * lean) / unit;
+  float left = mix(q.vHeight, 1.0, saturate(abs(place.y - low) / n[2]));
+  float ends = min(place.x - q.u, end - place.x), inside = saturate(0.5 + ends / unit);
+  float4 seen = over(color(q.color), saturate(0.5 + a) * saturate(0.5 - b) * left * inside) + over(float4(n[3], n[4], n[5], n[6]), saturate(0.5 - a) * saturate(0.5 + b) * left * inside);
+  if (q.thick > 0.0) {
+    // The nearest part of the line can be that of a neighbor.
+    int reach = min(int(ceil((q.thick / 2.0 + 1.0) / q.v)), 8);
+    float away = 1e9;
+    for (int j = max(i - reach, 0); j <= min(i + reach, count - 2); j++) {
+      float2 from = float2(q.u + q.v * j, ys[j]), way = float2(q.v, ys[j + 1] - ys[j]), d = place - from;
+      away = min(away, length(d - way * saturate(dot(d, way) / dot(way, way))));
+    }
+    float4 line = over(color(q.border), saturate(0.5 - (away - q.thick / 2.0) / unit));
+    seen = line + seen * (1.0 - line.a);
+  }
+  return q.radius > 0.0 ? seen * saturate(ends / q.radius) : seen;
+}
+
 static float4 paint(Point in, const device Quad &q, const device float *numbers, float unit, texture2d<float> letters, texture2d<float> emoji, texture2d<float> picture, texture2d<float> tint) {
   constexpr sampler points(coord::pixel, filter::linear, address::clamp_to_edge);
   if (q.kind == 1) return over(color(q.color), q.c != 0 ? letters.sample(points, in.uv).r : letters.read(uint2(in.uv)).r);
@@ -188,6 +215,7 @@ static float4 paint(Point in, const device Quad &q, const device float *numbers,
     float own = saturate(0.5 - outside(in.place, shell(n + 12)) / unit);
     return over(color(q.color), n[25] > 0.0 ? (1.0 - share) * own : share * (1.0 - own));
   }
+  if (q.kind == 10) return curve(in.place, q, numbers + q.a, unit);
   constexpr sampler smooth(filter::linear, address::clamp_to_edge);
   float cover = q.radius > 0.0 ? saturate(0.5 - outside(p, middle, q.radius)) : 1.0;
   float4 seen = picture.sample(smooth, in.uv);

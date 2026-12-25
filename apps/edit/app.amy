@@ -1,10 +1,10 @@
 //! The window: tabs, files, the bar to search, and what `main+p` opens. All of it is described anew for each picture.
-import { block, button, canvas, css, hints, input, key, keyLabel, list, option, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
+import { animate, block, button, canvas, css, hints, input, key, keyLabel, list, Moving, option, popup, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
 import { fileInfo } from "fs"
 import { Sender } from "channels"
 import { Mutex } from "shared"
 import { now } from "clock"
-import { max, min } from "math"
+import { floor, max, min } from "math"
 import { Document, Move } from "./document"
 import { Syntax, lastOf } from "./syntax"
 import { DARK, LIGHT, Marks, View } from "./view"
@@ -30,6 +30,15 @@ export struct App {
   size: f64 = 13.0
   _entries: Entry[] = []
   _opened: string[] = []
+  /// The folder that opens or closes now, and which rows come or go with it.
+  _turning: string = ""
+  _from: i64 = 0
+  _to: i64 = 0
+  _turns: i64 = 0
+  _fresh: bool = false
+  /// The first tab that is shown, if there is no room for all, and how much there was.
+  _first: i64 = 0
+  _room: f64 = 0.0
 
   ask: Ask
   _typed: string = ""
@@ -203,13 +212,21 @@ export struct App {
       canvas((pen: Pen) => { if (dark) file.view.show(pen, mut file.d, mut file.syntax, DARK, marks, seconds, label); else file.view.show(pen, mut file.d, mut file.syntax, LIGHT, marks, seconds, label) }, "page", "Text")
     }
     this.size = file.view.size
+    if (file.view.wide > 0.0) this._room = file.view.wide
   }
 
   mut _tabs(bare: bool) {
     let close = -1
     const numbered = hints()
-    row(bare && this.folder == "" || bare ? "tabs bare" : "tabs") {
-      for (let i = 0; i < this.files.length; i++) {
+    // They get narrower, and when that does not help, only those around the shown one are there.
+    const count = this.files.length
+    const room = this._room - (bare ? 90.0 : 16.0)
+    const most = room <= 0.0 || count as f64 * 74.0 <= room ? count : max(floor((room - 48.0) / 74.0), 1.0) as i64
+    if (this.shown < this._first) this._first = this.shown
+    if (this.shown >= this._first + most) this._first = this.shown - most + 1
+    if (this._first + most > count) this._first = count - most
+    row(bare ? "tabs bare" : "tabs") {
+      for (let i = this._first; i < this._first + most; i++) {
         const file = this.files[i]
         key(file.id) {
           if (option(nameOf(file.d.path), i == this.shown, () => {
@@ -220,6 +237,7 @@ export struct App {
           }, "tab")) this.shown = i
         }
       }
+      if (most < count && button(`+${count - most}`, "close more")) this.begin(Ask.Go, "")
     }
     if (close >= 0) this.close(close)
   }
@@ -228,6 +246,7 @@ export struct App {
     block("head") { text(nameOf(this.folder), "project") }
     let pressed = -1
     const path = this.files[this.shown].d.path
+    const moving = this._moving()
     list(this._entries.length, 26, i => {
       const entry = this._entries[i]
       key(entry.path) {
@@ -236,18 +255,46 @@ export struct App {
           block({ width: entry.depth as f64 * 14.0 })
           text(entry.isFolder ? "›" : "", open ? "arrow open" : "arrow")
           text(entry.name, entry.isFolder ? "folder" : "file")
-        }, "entry")) pressed = i
+        }, { class: "entry", waits: true, keys: !entry.isFolder ? "" : open ? "left" : "right" })) pressed = i
       }
-    }, "tree")
+    }, "tree", moving)
     if (pressed < 0) return
     const chosen = this._entries[pressed].path.clone()
-    if (!this._entries[pressed].isFolder) { this.open(chosen); return }
-    if (this._opened.includes(chosen)) this._opened = this._opened.filter(path => path != chosen)
-    else this._opened.push(chosen)
-    this._refresh()
+    if (this._entries[pressed].isFolder) this._turn(chosen); else this.open(chosen)
+  }
+
+  /// Opens or closes a folder. The rows in it stay until it is closed.
+  mut _turn(folder: string) {
+    const opens = !this._opened.includes(folder)
+    const again = this._turning == folder
+    if (!again && this._turning != "") this._refresh()
+    if (opens) this._opened.push(folder.clone())
+    else this._opened = this._opened.filter(path => path != folder)
+    // Whoever changes their mind on the way goes back from there.
+    if (again) return
+    if (opens) this._refresh()
+    const at = this._entries.findIndex(entry => entry.path == folder) ?? 0
+    this._turning = folder.clone()
+    this._turns += 1
+    this._fresh = true
+    this._from = at + 1
+    this._to = at + 1
+    while (this._to < this._entries.length && this._entries[this._to].depth > this._entries[at].depth) this._to += 1
+  }
+
+  /// The rows that come or go in this picture.
+  mut _moving(): Moving | null {
+    if (this._turning == "") return null
+    const goal = this._opened.includes(this._turning) ? 1.0 : 0.0
+    let share = goal
+    key(this._turns) { share = smooth(this._fresh ? 1.0 - goal : goal, 24.0) }
+    if (this._fresh) { this._fresh = false; animate() }
+    else if (share == goal) { this._refresh(); return null }
+    return { from: this._from, to: this._to, share }
   }
 
   mut _refresh() {
+    this._turning = ""
     let all: Entry[] = []
     list_(this.folder, 0, this._opened, all)
     this._entries = all
@@ -325,13 +372,19 @@ export struct App {
 
   // ---- going anywhere ----
 
+  mut _starts() {
+    if (shortcut("main+p")) this.begin(Ask.Go, "")
+    if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
+  }
   mut begin(ask: Ask, typed: string) { this.ask = ask; this._typed = typed; this._picked = 0; this._itemsFor = "-" }
 
   mut _palette(shared: Mutex<Shared>, ask: Sender<bool>) {
     const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save
     if (!asks) return
     block("veil") {
-      block({ class: "palette" }) {
+      if (popup("palette", () => {
+        // The page hears nothing while this is open.
+        this._starts()
         const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : "File name, :line, @function, >command"
         if (input(mut this._typed, hint, { class: "ask", autofocus: true })) this._picked = 0
         this._fill(shared, ask)
@@ -348,9 +401,8 @@ export struct App {
         }
         if (this.ask == Ask.Save && taken >= 0) { this.save(this._typed); this.ask = Ask.None }
         else if (taken >= 0 && taken < count) this._take(taken)
-      }
+      })) this.ask = Ask.None
     }
-    if (shortcut("escape")) this.ask = Ask.None
   }
 
   /// What fits what was typed, best first.
@@ -473,8 +525,7 @@ export struct App {
       if (COMMANDS[i] == "Close file" && this.files.length == 1 && this.files[0].d.path == "" && this.files[0].d.text.length == 0) continue
       if (shortcut(SHORTCUTS[i], COMMANDS[i] != "Show or hide the files")) this.run(i)
     }
-    if (shortcut("main+p")) this.begin(Ask.Go, "")
-    if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
+    this._starts()
     if (shortcut("main+=")) this._resize(1.0)
     const at = this.shown
     if (shortcut("main+d")) { this.files[at].d.chooseNext(); this.files[at].view.jump = true }
@@ -491,19 +542,19 @@ export struct App {
   mut _leave() {
     const at = this.files.findIndex(f => f.id == this._leaving) ?? 0
     block("veil") {
-      block("palette ask-first") {
+      if (popup("palette ask-first", () => {
         text(`Save what you changed in ${nameOf(this.files[at].d.path)}?`, "question")
         row("line") {
           if (button("Do not save", "small")) { this.ask = Ask.None; this._drop(at) }
           space()
-          if (button("Cancel", "small") || shortcut("escape")) this.ask = Ask.None
+          if (button("Cancel", "small")) this.ask = Ask.None
           if (button("Save", { class: "small strong", autofocus: true })) {
             this.ask = Ask.None
             if (this.files[at].d.path == "") this.begin(Ask.Save, `${this.folder}/`)
             else { this.save(""); if (!this.files[at].d.isDirty()) this._drop(at) }
           }
         }
-      }
+      })) this.ask = Ask.None
     }
   }
 }
@@ -543,22 +594,23 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .head { height: 38px; flex: none; padding: 11px 0 0 84px }
 .project { color: var(--quiet); font-size: 12px; font-weight: 600; white-space: nowrap }
 .tree { flex: 1; min-height: 0; padding: 4px 6px }
-.entry { display: flex; height: 26px; align-items: center; gap: 4px; padding: 0 8px; border-radius: 6px; background: transparent; white-space: nowrap; overflow: hidden }
+.entry { display: flex; flex: 1; min-width: 0; height: 26px; align-items: center; gap: 4px; padding: 0 8px; border-radius: 6px; background: transparent; white-space: nowrap; overflow: hidden }
 .entry:hover { background: var(--raised) }
 .entry:checked { background: var(--raised) }
 .entry:checked .file { color: var(--rose) }
-.arrow { width: 10px; color: var(--quiet); transition: transform 140ms ease-out }
+.arrow { width: 10px; text-align: center; transform-origin: 50% 59%; color: var(--quiet); transition: transform 140ms ease-out }
 .arrow.open { transform: rotate(90deg) }
 .file { color: var(--quiet) }
 .main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 0 }
 .tabs { display: flex; height: 38px; flex: none; gap: 2px; padding: 6px 8px 0 8px; background: var(--side); overflow: hidden }
 .tabs.bare { padding-left: 82px }
-.tab { display: flex; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
+.tab { display: flex; flex: 0 1 auto; min-width: 72px; max-width: 220px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
 .tab:hover { background: var(--raised) }
 .tab:checked { background: var(--back); color: var(--text) }
-.name { white-space: nowrap }
-.close { width: 18px; height: 18px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 13px; line-height: 18px; text-align: center }
+.name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.close { flex: none; width: 18px; height: 18px; padding: 0; border: none; border-radius: 5px; background: transparent; color: var(--quiet); font-size: 13px; line-height: 18px; text-align: center }
 .close:hover { background: var(--border); color: var(--text) }
+.more { width: 40px; height: 24px; margin: auto 0; line-height: 24px; font-size: 12px }
 .dirty { color: var(--rose); font-size: 9px }
 .number { background: var(--border); color: var(--text); font-size: 11px }
 .page { flex: 1; min-height: 0; background: var(--back) }

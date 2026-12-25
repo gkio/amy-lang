@@ -271,18 +271,22 @@ function needsAsJson(settings: Settings, packages: Packages, bottle: Bottle): Js
   const direct = (try needsOf(settings, bottle.formula.entry)).map(need => need.name)
   const list = Json.list()
   for (const name of bottle.needs) {
-    const formula = try formulaOf(packages, name)
-    const item = Json.object()
-    item.set("full_name", Json.of(name))
-    item.set("version", Json.of(versionOf(formula.version)))
-    item.set("revision", Json.number(formula.entry.numberAt("revision")))
-    if (formula.entry.has("bottle_checksum")) item.set("bottle_rebuild", Json.number(formula.entry.numberAt("bottle_rebuild")))
-    item.set("pkg_version", Json.of(formula.version))
-    item.set("declared_directly", Json.bool(direct.some(other => other == name)))
-    if (formula.entry.has("compatibility_version")) item.set("compatibility_version", Json.number(formula.entry.numberAt("compatibility_version")))
-    list.items.push(item)
+    list.items.push(needAsJson(try formulaOf(packages, name), direct.some(other => other == name)))
   }
   return list
+}
+
+/// How a receipt speaks of a formula that something needs, `direct` or because of another one.
+export function needAsJson(formula: Formula, direct: bool): Json {
+  const item = Json.object()
+  item.set("full_name", Json.of(formula.name))
+  item.set("version", Json.of(versionOf(formula.version)))
+  item.set("revision", Json.number(formula.entry.numberAt("revision")))
+  if (formula.entry.has("bottle_checksum")) item.set("bottle_rebuild", Json.number(formula.entry.numberAt("bottle_rebuild")))
+  item.set("pkg_version", Json.of(formula.version))
+  item.set("declared_directly", Json.bool(direct))
+  if (formula.entry.has("compatibility_version")) item.set("compatibility_version", Json.number(formula.entry.numberAt("compatibility_version")))
+  return item
 }
 
 /// Such as 2026-12-25T09:30:00Z.

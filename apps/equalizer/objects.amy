@@ -1,0 +1,65 @@
+//! The few calls into Objective-C and Core Foundation that the sound of macOS needs. Texts for the system end with `\0`.
+extern library "objc"
+extern framework "Foundation"
+extern function objc_getClass(name: Ptr<u8>): Ptr<u8>
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask(to: Ptr<u8>, what: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as askWith(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as askWithTwo(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as askNumber(to: Ptr<u8>, what: Ptr<u8>, a: i64): Ptr<u8>
+extern function objc_msgSend as askCount(to: Ptr<u8>, what: Ptr<u8>): i64
+extern function objc_autoreleasePoolPush(): Ptr<u8>
+extern function objc_autoreleasePoolPop(pool: Ptr<u8>): void
+extern function CFRelease(thing: Ptr<u8>): void
+extern function strlen(text: Ptr<u8>): i64
+
+export function chars(text: string): Ptr<u8> {
+  if (!text.endsWith("\0")) panic(`\`${text}\` has to end with \\0`)
+  const bytes = text.bytes()
+  unsafe { return __address(bytes[0]) }
+}
+
+export function classOf(name: string): Ptr<u8> { unsafe { return objc_getClass(chars(name)) } }
+export function send(to: Ptr<u8>, what: string): Ptr<u8> { unsafe { return ask(to, sel_registerName(chars(what))) } }
+export function sendWith(to: Ptr<u8>, what: string, a: Ptr<u8>): Ptr<u8> { unsafe { return askWith(to, sel_registerName(chars(what)), a) } }
+export function sendWithTwo(to: Ptr<u8>, what: string, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8> { unsafe { return askWithTwo(to, sel_registerName(chars(what)), a, b) } }
+export function sendNumber(to: Ptr<u8>, what: string, a: i64): Ptr<u8> { unsafe { return askNumber(to, sel_registerName(chars(what)), a) } }
+export function countOf(from: Ptr<u8>, what: string): i64 { unsafe { return askCount(from, sel_registerName(chars(what))) } }
+export function release(thing: Ptr<u8>) { unsafe { if (thing != null) CFRelease(thing) } }
+
+struct Pool { it: Ptr<u8>, mut drop() { unsafe { objc_autoreleasePoolPop(this.it) } } }
+
+/// Whatever the system makes in the body and gives to nobody is freed at its end.
+export function pool<T>(body: () => T): T {
+  unsafe {
+    const own: Pool = { it: objc_autoreleasePoolPush() }
+    return body()
+  }
+}
+
+export function textFor(text: string): Ptr<u8> { const own = `${text}\0`; return sendWith(classOf("NSString\0"), "stringWithUTF8String:\0", chars(own)) }
+
+export function textOf(text: Ptr<u8>): string {
+  if (text == null) return ""
+  unsafe {
+    const bytes = send(text, "UTF8String\0")
+    return bytes == null ? "" : __text(bytes, strlen(bytes)).clone()
+  }
+}
+
+/// NSNumber
+export function numberFor(value: i64): Ptr<u8> { return sendNumber(classOf("NSNumber\0"), "numberWithLongLong:\0", value) }
+
+/// NSMutableArray
+export function listFor(items: Ptr<u8>[]): Ptr<u8> {
+  const list = send(classOf("NSMutableArray\0"), "array\0")
+  for (const each of items) sendWith(list, "addObject:\0", each)
+  return list
+}
+
+/// NSMutableDictionary: a key, its value, the next key, ...
+export function tableFor(items: Ptr<u8>[]): Ptr<u8> {
+  const table = send(classOf("NSMutableDictionary\0"), "dictionary\0")
+  for (let i = 0; i + 1 < items.length; i += 2) sendWithTwo(table, "setObject:forKey:\0", items[i + 1], items[i])
+  return table
+}

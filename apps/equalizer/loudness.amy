@@ -1,0 +1,123 @@
+//! The volume of the Mac: the knob follows it, and turns it. This has a thread of its own, since the one of the tap is busy for some
+//! tenths of a second whenever it starts something, and a knob has to be heard at once.
+import { Mutex } from "shared"
+import { wake } from "ui"
+import { ALL, INPUT, OUTPUT, SYSTEM, What, code, numbers, usual, words } from "./devices"
+import { numberOf, pointer } from "./keeper"
+import { pool } from "./objects"
+
+// `vmvc`, the volume that the keyboard changes, belongs to this one.
+extern framework "AudioToolbox"
+extern function AudioObjectAddPropertyListener(object: u32, what: Ptr<What>, code: (object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>) => i32, bell: Ptr<u8>): i32
+extern function AudioObjectRemovePropertyListener(object: u32, what: Ptr<What>, code: (object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>) => i32, bell: Ptr<u8>): i32
+extern function AudioObjectGetPropertyData(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: Ptr<u32>, data: Ptr<u8>): i32
+extern function AudioObjectSetPropertyData(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: u32, data: Ptr<u8>): i32
+extern function AudioObjectIsPropertySettable(object: u32, what: Ptr<What>, can: Ptr<u8>): i32
+extern function dispatch_semaphore_create(count: i64): Ptr<u8>
+extern function dispatch_semaphore_signal(bell: Ptr<u8>): i64
+extern function dispatch_semaphore_wait(bell: Ptr<u8>, until: u64): i64
+
+/// What is so. `volume` goes from 0 to 1, and is below 0 for a device without one, such as many a screen. `answered` is the
+/// number of the last wish that this already knows of.
+export struct Heard { volume: f64 = -1.0, muted: bool = false, answered: i64 = 0 }
+
+/// What somebody did: the volume, or below 0 for none, how often it was turned so far, and the device that the Mac should use, or "".
+export struct Hand { volume: f64 = -1.0, turns: i64 = 0, pick: string = "" }
+
+/// What the window and the thread share, for what plays and for what records.
+export struct Loudness { output: Hand, input: Hand, heardOutput: Heard, heardInput: Heard, quit: bool = false, bell: i64 }
+
+export function newLoudness(): Loudness { unsafe { return { output: {}, input: {}, heardOutput: {}, heardInput: {}, bell: numberOf(dispatch_semaphore_create(0)) } } }
+
+function told(object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>): i32 { unsafe { dispatch_semaphore_signal(bell) }; return 0 }
+
+function follow(object: u32, name: string, scope: u32, bell: Ptr<u8>, on: bool) {
+  const what: What = { name: code(name), scope, element: 0 }
+  unsafe {
+    if (on) AudioObjectAddPropertyListener(object, __address(what), told, bell)
+    else AudioObjectRemovePropertyListener(object, __address(what), told, bell)
+  }
+}
+
+/// The volume of a device, or -1 if it has none that a program can change. `scope` is `OUTPUT` or `INPUT`.
+export function volumeOf(device: u32, scope: u32): f64 {
+  const what: What = { name: code("vmvc"), scope, element: 0 }
+  let [size, volume, can] = [4 as u32, 0.0 as f32, 0 as u8]
+  unsafe {
+    if (AudioObjectIsPropertySettable(device, __address(what), __address(can)) != 0 || can == 0) return -1.0
+    return AudioObjectGetPropertyData(device, __address(what), 0, null, __address(size), __address(volume) as Ptr<u8>) == 0 ? volume as f64 : -1.0
+  }
+}
+
+export function setVolume(device: u32, scope: u32, to: f64) {
+  const what: What = { name: code("vmvc"), scope, element: 0 }
+  const volume = to as f32
+  unsafe { AudioObjectSetPropertyData(device, __address(what), 0, null, 4, __address(volume) as Ptr<u8>) }
+}
+
+function isMuted(device: u32, scope: u32): bool { const all = numbers(device, "mute", scope); return all.length > 0 && all[0] != 0 }
+
+function setNumber(object: u32, name: string, scope: u32, to: u32) {
+  const what: What = { name: code(name), scope, element: 0 }
+  const value = to
+  unsafe { AudioObjectSetPropertyData(object, __address(what), 0, null, 4, __address(value) as Ptr<u8>) }
+}
+
+/// One of both: the device that the Mac uses, and whether the system tells about it.
+struct Side {
+  scope: u32
+  device: u32 = 0
+
+  /// Does what somebody wants, and returns what is so afterwards.
+  mut serve(hand: Hand, bell: Ptr<u8>): Heard {
+    if (hand.pick != "") for (const each of numbers(SYSTEM, "dev#")) if (words(each, "uid ") == hand.pick) setNumber(SYSTEM, this.scope == INPUT ? "dIn " : "dOut", ALL, each)
+    const device = usual(this.scope)
+    if (device != this.device) {
+      for (const name of ["vmvc", "mute"]) { if (this.device != 0) follow(this.device, name, this.scope, bell, false); if (device != 0) follow(device, name, this.scope, bell, true) }
+      this.device = device
+    }
+    if (device == 0) return { answered: hand.turns }
+    if (hand.volume >= 0.0) {
+      // Whoever turns it up wants to hear something.
+      if (hand.volume > 0.0 && isMuted(device, this.scope)) setNumber(device, "mute", this.scope, 0)
+      setVolume(device, this.scope, hand.volume)
+    }
+    return { volume: volumeOf(device, this.scope), muted: isMuted(device, this.scope), answered: hand.turns }
+  }
+}
+
+/// Runs until `quit` is wished. It changes something on the Mac only if somebody did so in the window.
+export function keepLoudness(shared: Mutex<Loudness>) {
+  unsafe {
+    const bell = pointer(shared.use(s => s.bell))
+    for (const name of ["dOut", "dIn ", "dev#"]) follow(SYSTEM, name, ALL, bell, true)
+    let [output, input] = [{ scope: OUTPUT } as Side, { scope: INPUT } as Side]
+    while (true) {
+      const quit = shared.use(s => s.quit)
+      if (quit) return
+      pool(() => {
+        // Each wish is done once.
+        const first = shared.use(s => taken(mut s.output))
+        const second = shared.use(s => taken(mut s.input))
+        const [one, two] = [output.serve(first, bell), input.serve(second, bell)]
+        const news = shared.use(s => {
+          const other = differs(s.heardOutput, one) || differs(s.heardInput, two)
+          s.heardOutput = one
+          s.heardInput = two
+          return other
+        })
+        if (news) wake()
+      })
+      dispatch_semaphore_wait(bell, 0xffffffffffffffff)
+    }
+  }
+}
+
+function taken(mut hand: Hand): Hand {
+  const now: Hand = { volume: hand.volume, turns: hand.turns, pick: hand.pick.clone() }
+  hand.volume = -1
+  hand.pick = ""
+  return now
+}
+
+function differs(a: Heard, b: Heard): bool { return a.volume != b.volume || a.muted != b.muted || a.answered != b.answered }

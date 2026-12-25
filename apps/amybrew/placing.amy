@@ -1,0 +1,312 @@
+//! How the parts of a cask get to their places, and away from them again. Every change is in the journal, so that all of it can be
+//! undone. What has to go is moved to a folder for it, and is only deleted once everything has worked.
+import { readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Json, Type, copyOf, plain } from "./json"
+import { Answer, arrow } from "./answer"
+import { Journal, asRoot } from "./journal"
+import { Thing, Way, completionPlace, shellsOf } from "./parts"
+import { Means, runScript } from "./removal"
+import { isGuarded } from "./guarded"
+import { checkCaskSteps, doCaskSteps } from "./steps"
+import { QUARANTINE, attribute, propertiesOf, setAttribute } from "./mac"
+import {
+  Kind, entryAt, environment, folderOf, isFolder, isWritable, linkTarget, makeFolders, nameOf, processId, realPath, removeFile, run, sandboxed, setMode, targetAt,
+} from "./unix"
+
+/// About one cask while its parts are on their way. `apps` is the folder for apps, and `away` the one for what has to go. `kept` are
+/// folders that stay for the next version, without what was in them: so the Dock still knows an app, and macOS its rights.
+export struct Site {
+  token: string
+  version: string
+  folder: string
+  apps: string
+  away: string
+  force: bool = false
+  adopts: bool = false
+  updatesItself: bool = false
+  comesBack: bool = false
+  kept: string[] = []
+  gone: i64 = 0
+
+  /// A new place for something that has to go.
+  mut free(): string { this.gone += 1; return `${this.away}/${this.gone}` }
+}
+
+function occupied(thing: Thing): string { return `It seems there is already ${"AEIOU".includes(thing.name.slice(0, 1)) ? "an" : "a"} ${thing.name} at '${thing.target}'` }
+
+/// Puts one part in its place, or does what it says.
+export function putIn(settings: Settings, thing: Thing, mut site: Site, mut journal: Journal, mut answer: Answer) throws {
+  if (thing.way == Way.Move) return try moveIn(thing, mut site, mut journal, mut answer)
+  if (thing.way == Way.Link) {
+    if (thing.word == "command_wrapper") try writeWrapper(thing)
+    return try linkIn(settings, thing, mut site, mut journal, mut answer)
+  }
+  const means: Means = { token: site.token, folder: site.folder, apps: [], force: site.force }
+  switch (thing.word) {
+    case "preflight_steps": case "postflight_steps": answer.out += try doCaskSteps(settings, stepsOf(thing), site.token, site.version, site.folder, site.apps, false)
+    case "generated_script": {
+      const path = `${site.folder}/${thing.source}`
+      try makeFolders(folderOf(path))
+      if (entryAt(path).kind == Kind.Link) throw new Error(`${path} is a link`, "PLACE")
+      try writeFile(path, thing.args.items[1].textAt("content"))
+      try setMode(path, 0o755)
+    }
+    case "pkg": try installPackage(thing, site, mut answer)
+    case "installer": {
+      const rules = thing.args.items[0]
+      if (rules.has("manual")) answer.out += `Cask ${site.token} only provides a manual installer. To run it and complete the installation:\n  open ${shellWord(`${site.folder}/${rules.textAt("manual")}`)}\n`
+      else try runScript(settings, rules.items[rules.place("script")], means, "installer", mut answer)
+    }
+    case "generate_completions_from_executable": try generate(settings, thing, site, mut journal, mut answer)
+  }
+}
+
+/// Takes one part away. What an installer of macOS has done is not here, but in the rules of the cask.
+export function takeOut(settings: Settings, thing: Thing, mut site: Site, successors: Thing[], mut journal: Journal, mut answer: Answer) throws {
+  if (thing.way == Way.Move) {
+    const isLinked = linkTarget(thing.source) == thing.target
+    if (entryAt(thing.target).kind == Kind.None) {
+      if (site.comesBack && !site.force) throw new Error(`It seems the ${thing.name} source '${thing.target}' is not there.`, "PLACE")
+      return
+    }
+    if (!isLinked && entryAt(thing.source).kind != Kind.None && !site.force) throw new Error(`${occupied({ word: thing.word, name: thing.name, way: thing.way, source: "", target: thing.source, args: Json.nothing() })}.`, "PLACE")
+    answer.out += `${arrow(`Backing up ${thing.name} '${nameOf(thing.target)}' to '${thing.source}'`)}${arrow(`Removing ${thing.name} '${thing.target}'`)}`
+    if (isGuarded(thing.target)) throw new Error(`Cannot remove ${thing.target}: it is protected.`, "PLACE")
+    const next = successors.find(other => other.target == thing.target && other.word == thing.word)
+    if (next != null && entryAt(thing.target).kind == Kind.Folder) {
+      const to = site.free()
+      try makeFolders(to)
+      for (const child of try readFolder(thing.target)) try journal.move(`${thing.target}/${child.name}`, `${to}/${child.name}`)
+      site.kept.push(thing.target.clone())
+    } else try journal.move(thing.target, site.free())
+    return try tellSystem(thing, false)
+  }
+  if (thing.way == Way.Link) {
+    const leads = linkTarget(thing.target) ?? ""
+    // A link that somebody else has made since stays.
+    if (leads != thing.source && !leads.startsWith(`${folderOf(site.folder)}/`)) return
+    answer.out += arrow(`Unlinking ${thing.name} '${thing.target}'`)
+    return try journal.unlink(thing.target)
+  }
+  switch (thing.word) {
+    case "preflight_steps": case "postflight_steps": answer.out += try doCaskSteps(settings, stepsOf(thing), site.token, site.version, site.folder, site.apps, true)
+    case "uninstall_preflight_steps": case "uninstall_postflight_steps": {
+      const all = stepsOf(thing)
+      const steps = Json.list()
+      // A certificate is still needed if the cask comes back.
+      for (const step of all.items) if (!site.comesBack || step.textAt("type") != "delete_keychain_certificate") steps.items.push(copyOf(step))
+      answer.out += try doCaskSteps(settings, steps, site.token, site.version, site.folder, site.apps, false)
+    }
+    case "generate_completions_from_executable": for (const shell of shellsOf(thing.args.items[thing.args.items.length - 1])) {
+      const path = `${settings.prefix}/${completionPlace(`${shell}_completion`, completionName(thing, site.token))}`
+      if (entryAt(path).kind != Kind.None) try journal.move(path, site.free())
+    }
+  }
+}
+
+/// An error if there is something in this part that is not known here. It is asked before anything is changed.
+export function checkThing(thing: Thing, token: string) throws {
+  if (thing.word.endsWith("_steps")) return try checkCaskSteps(stepsOf(thing), token)
+  const at = thing.args.items.length - 1
+  const known = thing.word == "pkg" ? ["choices"] : thing.word == "installer" ? ["manual", "script"] : thing.word == "generated_script" ? ["content"]
+    : thing.word == "command_wrapper" ? ["content", "executable", "args", "env"]
+    : thing.word == "generate_completions_from_executable" ? ["base_name", "shell_parameter_format", "shells"] : ["target"]
+  if (thing.args.items[at].type == Type.Object) for (const key of thing.args.items[at].keys) if (!known.some(other => other == key)) throw new Error(`${thing.word} has ${key}, which AmyBrew does not know`, "PART")
+}
+
+function stepsOf(thing: Thing): Json { return thing.args.items[0].items.length == 1 && thing.args.items[0].has("steps") ? copyOf(thing.args.items[0].items[0]) : copyOf(thing.args.items[0]) }
+
+// ---- Things that are moved ----
+
+function moveIn(thing: Thing, mut site: Site, mut journal: Journal, mut answer: Answer) throws {
+  const what = targetAt(thing.source).kind
+  if (what == Kind.None) throw new Error(`It seems the ${thing.name} source '${thing.source}' is not there.`, "PLACE")
+  let stays = site.kept.some(path => path == thing.target) && isFolder(thing.target)
+  if (stays && what != Kind.Folder) { stays = false; try journal.move(thing.target, site.free()) }
+  if (!stays && entryAt(thing.target).kind != Kind.None) {
+    if (site.adopts) {
+      answer.out += arrow(`Adopting existing ${thing.name} at '${thing.target}'`)
+      if (!site.updatesItself) try isSame(thing, mut answer)
+      if (thing.word == "app" && isWritable(thing.target)) {
+        // From here on it has the rights that it would have got from us.
+        try run(["/bin/chmod", "-R", ["/Applications/", "/Library/"].some(start => thing.target.startsWith(start)) ? "a+rX,go-w" : "go-w", thing.target], "/dev/null", "/dev/null")
+        try run(["/usr/bin/chgrp", "-hR", "admin", thing.target], "/dev/null", "/dev/null")
+      }
+      try journal.move(thing.source, site.free())
+      try journal.link(thing.target, thing.source)
+      return
+    }
+    if (!site.force) throw new Error(`${occupied(thing)}.`, "PLACE")
+    answer.errors += `Warning: ${occupied(thing)}; overwriting.\n`
+    answer.out += arrow(`Removing ${thing.name} '${thing.target}'`)
+    if (isGuarded(thing.target)) throw new Error(`Cannot remove ${thing.target}: it is protected.`, "PLACE")
+    try journal.move(thing.target, site.free())
+  }
+  answer.out += arrow(`Moving ${thing.name} '${nameOf(thing.source)}' to '${thing.target}'`)
+  if (stays) {
+    for (const child of try readFolder(thing.source)) try journal.move(`${thing.source}/${child.name}`, `${thing.target}/${child.name}`)
+    const mark = attribute(thing.source, QUARANTINE)
+    if (mark != "") setAttribute(thing.target, QUARANTINE, mark)
+    try journal.move(thing.source, site.free())
+  } else try journal.move(thing.source, thing.target)
+  try journal.link(thing.target, thing.source)
+  addName(thing.target, nameOf(thing.source))
+  try tellSystem(thing, true)
+}
+
+/// Whether something that the user has already is what the cask would bring.
+function isSame(thing: Thing, mut answer: Answer) throws {
+  const keys = ["CFBundleShortVersionString", "CFBundleVersion"]
+  const ours = propertiesOf(`${thing.source}/Contents/Info.plist`, keys)
+  const theirs = propertiesOf(`${thing.target}/Contents/Info.plist`, keys)
+  let same = ours[1] != "" && theirs[1] != ""
+  if (same) {
+    for (let i = 0; i < 2; i++) if (ours[i] != theirs[i]) {
+      answer.errors += `Error: The bundle ${i == 0 ? "short version" : "version"} of ${thing.source} is ${ours[i]} but is ${theirs[i]} for ${thing.target}.\n`
+      same = false
+    }
+  } else same = try run(["/usr/bin/diff", "--recursive", "--brief", thing.source, thing.target], "/dev/null", "/dev/null") == 0
+  if (!same) throw new Error(`It seems the existing ${thing.name} is different from the one being installed.`, "PLACE")
+}
+
+/// Some parts of macOS keep lists of what is there.
+function tellSystem(thing: Thing, comes: bool) throws {
+  if (thing.word == "qlplugin") try run(["/usr/bin/qlmanage", "-r"], "/dev/null", "/dev/null")
+  if (thing.word == "mdimporter" && comes) try run(["/usr/bin/mdimport", "-r", thing.target], "/dev/null", "/dev/null")
+  if (thing.word == "keyboard_layout") try asRoot(["/bin/sh", "-c", "rm -f -- /System/Library/Caches/com.apple.IntlDataCache.le*"])
+}
+
+const OTHER_NAMES = "com.apple.metadata:kMDItemAlternateNames"
+
+/// Lets Spotlight find something under the name too that it has elsewhere.
+function addName(path: string, name: string) {
+  if (nameOf(path) == name) return
+  const old = attribute(path, OTHER_NAMES)
+  if (old.includes(`"${name}"`)) return
+  const others = old.startsWith("(") && old.endsWith(")") ? old.slice(1, old.length - 1) : ""
+  setAttribute(path, OTHER_NAMES, `(${others}${others == "" ? "" : ", "}"${name}")`)
+}
+
+// ---- Links ----
+
+function linkIn(settings: Settings, thing: Thing, mut site: Site, mut journal: Journal, mut answer: Answer) throws {
+  const file = targetAt(thing.source)
+  if (file.kind == Kind.None) throw new Error(`It seems the symlink source '${thing.source}' is not there.`, "PLACE")
+  if ((thing.word == "binary" || thing.word == "command_wrapper") && (file.mode & 0o111) == 0) try setMode(thing.source, file.mode | 0o111)
+  const there = entryAt(thing.target).kind
+  if (there != Kind.None) {
+    const real = realPath(thing.target) ?? ""
+    const leads = linkTarget(thing.target) ?? ""
+    if (real == "") try journal.unlink(thing.target)
+    else if (there == Kind.Link && (site.force || site.adopts) && (leads == thing.source || real.startsWith(`${folderOf(site.folder)}/`))) {
+      answer.errors += `Warning: ${occupied(thing)}; overwriting.\n`
+      try journal.unlink(thing.target)
+    } else if (leads == thing.source) {
+      answer.out += arrow(`${thing.name} '${nameOf(thing.source)}' is already linked to '${thing.target}'`)
+      return
+    } else if (there == Kind.Link && real.startsWith(`${settings.cellar}/`)) {
+      answer.errors += `Warning: ${occupied(thing)} from formula ${real.slice(settings.cellar.length + 1, real.length).split("/")[0]}; skipping link.\n`
+      return
+    } else throw new Error(`${occupied(thing)}.`, "PLACE")
+  }
+  answer.out += arrow(`Linking ${thing.name} '${nameOf(thing.source)}' to '${thing.target}'`)
+  try journal.link(thing.source, thing.target)
+  addName(thing.source, nameOf(thing.target))
+}
+
+/// A small program that starts one of the cask with some words or variables.
+function writeWrapper(thing: Thing) throws {
+  const rules = thing.args.items[1]
+  try makeFolders(folderOf(thing.source))
+  if (entryAt(thing.source).kind != Kind.None) try removeFile(thing.source)
+  if (rules.textAt("content") != "") return try writeFile(thing.source, rules.textAt("content"))
+  let variables = ""
+  const at = rules.place("env")
+  if (at >= 0) for (let i = 0; i < rules.items[at].keys.length; i++) variables += `${rules.items[at].keys[i]}="${rules.items[at].items[i].text}" `
+  const words = rules.has("args") && rules.items[rules.place("args")].type == Type.Text ? [rules.textAt("args")] : rules.textsAt("args")
+  try writeFile(thing.source, `#!/bin/bash\n${variables}exec "${rules.textAt("executable")}" ${words.map(word => shellWord(word)).join(" ")} "$@"\n`)
+  try setMode(thing.source, 0o555)
+}
+
+/// A word as it has to be written for a shell.
+export function shellWord(word: string): string {
+  if (word == "") return "''"
+  let out = ""
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i]
+    const isPlain = c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || "_-.,:+/@".bytes().some(other => other == c) || c >= 128
+    out += `${isPlain ? "" : "\\"}${word.slice(i, i + 1)}`
+  }
+  return out
+}
+
+// ---- Things that act ----
+
+/// Lets the installer of macOS do its work.
+function installPackage(thing: Thing, site: Site, mut answer: Answer) throws {
+  const path = `${site.folder}/${thing.source}`
+  answer.out += arrow(`Running installer for ${site.token} with \`sudo\` (which may request your password)...`)
+  if (targetAt(path).kind == Kind.None) throw new Error(`pkg source file not found: '${path}'`, "PKG")
+  const user = environment("USER") ?? ""
+  const words = ["/usr/bin/env", `LOGNAME=${user}`, `USER=${user}`, `USERNAME=${user}`, "/usr/sbin/installer", "-pkg", path, "-target", "/"]
+  let choices = ""
+  if (thing.args.items.length > 1 && thing.args.items[1].has("choices")) {
+    choices = `${site.away}/choices.xml`
+    try makeFolders(site.away)
+    try writeFile(`${choices}.json`, plain(thing.args.items[1].items[thing.args.items[1].place("choices")]))
+    if (try run(["/usr/bin/plutil", "-convert", "xml1", "-o", choices, `${choices}.json`]) != 0) throw new Error(`the choices for ${thing.source} could not be written`, "PKG")
+    for (const word of ["-applyChoiceChangesXML", choices]) words.push(word)
+  }
+  try asRoot(words)
+}
+
+function completionName(thing: Thing, token: string): string {
+  const rules = thing.args.items[thing.args.items.length - 1]
+  const name = rules.textAt("base_name") == "" ? nameOf(thing.args.items[0].text) : rules.textAt("base_name")
+  return name == "" ? token : name
+}
+
+/// Asks a program for the completions that shells should offer for it. It runs in a sandbox, and if it cannot, that is only told.
+function generate(settings: Settings, thing: Thing, site: Site, mut journal: Journal, mut answer: Answer) throws {
+  const first = thing.args.items[0].text
+  const program = first.startsWith("/") ? first : `${site.folder}/${first}`
+  if (targetAt(program).kind == Kind.File && (targetAt(program).mode & 0o111) == 0) try setMode(program, targetAt(program).mode | 0o111)
+  const way = thing.args.items[thing.args.items.length - 1].textAt("shell_parameter_format")
+  for (const shell of shellsOf(thing.args.items[thing.args.items.length - 1])) {
+    const called = shell == "pwsh" ? "powershell" : shell
+    const words = ["/usr/bin/env", `SHELL=${shell}`]
+    if (way == "clap") words.push(`COMPLETE=${called}`)
+    if (way == "click") words.push(`_${upper(nameOf(program))}_COMPLETE=${called}_source`)
+    if (way == "typer") words.push("_TYPER_COMPLETE_TEST_DISABLE_SHELL_DETECTION=1")
+    words.push(program)
+    for (let i = 1; i < thing.args.items.length; i++) if (thing.args.items[i].type == Type.Text) words.push(thing.args.items[i].text)
+    switch (way) {
+      case "": words.push(called)
+      case "arg": words.push(`--shell=${called}`)
+      case "cobra": { words.push("completion"); words.push(called) }
+      case "flag": words.push(`--${called}`)
+      case "typer": { words.push("--show-completion"); words.push(called) }
+      case "clap": case "click": case "none": { }
+      default: words.push(`${way}${shell}`)
+    }
+    const path = `${settings.prefix}/${completionPlace(`${shell}_completion`, completionName(thing, site.token))}`
+    const fresh = `${environment("TMPDIR") ?? "/tmp"}/amybrew-${processId()}.${shell}`
+    if (try run(sandboxed(words, ["/private/tmp", environment("TMPDIR") ?? "/private/tmp"], [folderOf(site.folder), folderOf(program)], []), fresh, "/dev/null") != 0) {
+      answer.errors += `Warning: Failed to generate ${shell} completions from ${program}\n`
+      try removeFile(fresh)
+      continue
+    }
+    if (entryAt(path).kind != Kind.None) try journal.move(path, `${site.away}/old-${shell}`)
+    try journal.move(fresh, path)
+  }
+}
+
+function upper(name: string): string {
+  let out = ""
+  for (let i = 0; i < name.length; i++) {
+    const at = "abcdefghijklmnopqrstuvwxyz-".indexOf(name.slice(i, i + 1))
+    out += at == null ? name.slice(i, i + 1) : "ABCDEFGHIJKLMNOPQRSTUVWXYZ_".slice(at, at + 1)
+  }
+  return out
+}

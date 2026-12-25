@@ -120,8 +120,8 @@ test("a line between two parts is pulled, and stops at its limits", t => {
   screen.press()
   screen.moveTo(line.x + 27.0, line.y + 5.0)
   showBoard(mut screen, mut state)
-  t.is(state.wide, 127.0)
-  t.is(screen.place("Rest").x, line.x + 28.0)
+  t.is(state.wide, 130.0)
+  t.is(screen.place("Rest").x, line.x + 31.0)
   screen.moveTo(1000, line.y)
   screen.release()
   showBoard(mut screen, mut state)
@@ -198,4 +198,71 @@ test("a canvas takes what is typed, and gives the keyboard away only as long as 
   screen.write("y")
   show(mut screen, mut state)
   t.is(state.find, "y")
+})
+
+test("a canvas can give the wheel to what is around it, and no dial takes it on the way", t => {
+  let gain = 0.0
+  let screen = new Screen(200, 100)
+  const show = (mut screen: Screen, mut gain: f64) => screen.show(() => {
+    for (let i = 0; i < 5; i++) canvas((pen: Pen) => {
+      if (i == 1) pen.dial("Gain", mut gain, -20, 20, 0.5, 3, 0, 0, 200, 60)
+      pen.passWheel()
+    }, { height: 60 }, `Canvas ${i}`)
+  })
+  screen.wait(0)
+  show(mut screen, mut gain)
+  const before = screen.place("Gain").y
+  screen.moveTo(100, 30)
+  for (let i = 0; i < 4; i++) { screen.turnWheel(16); show(mut screen, mut gain); screen.wait(0.05) }
+  t.is([before - screen.place("Gain").y, gain], [64.0, 0.0])
+  // It is under the pointer now. Later on, the wheel is for the dial again.
+  screen.wait(1)
+  screen.turnWheel(-16)
+  show(mut screen, mut gain)
+  t.is([before - screen.place("Gain").y, gain], [64.0, 1.0])
+})
+
+test("a dial goes by how far it is pulled, back with a double click, and by steps with wheel and keys", t => {
+  let gain = 0.0
+  let screen = new Screen(200, 200)
+  let presses = 0
+  // A part of a canvas hears of everything too.
+  const show = (mut screen: Screen, mut gain: f64) => screen.show(() => canvas((pen: Pen) => {
+    pen.clip(0, 0, 100, 100, inner => {
+      pen.turned({}, inner => { if (inner.pressed) presses += 1 })
+      inner.dial("Gain", mut gain, -20, 20, 0.5, 3, 20, 20, 40, 40, 80)
+    })
+  }, { height: 100 }))
+  show(mut screen, mut gain)
+  // Taking it anywhere changes nothing.
+  screen.moveTo(50, 60)
+  screen.press()
+  show(mut screen, mut gain)
+  t.is(gain, 0.0)
+  screen.moveTo(50, 40)
+  show(mut screen, mut gain)
+  t.is(gain, 10.0)
+  screen.moveTo(50, -500)
+  screen.release()
+  show(mut screen, mut gain)
+  t.is(gain, 20.0)
+  screen.moveTo(50, 60)
+  screen.press(2)
+  screen.release()
+  show(mut screen, mut gain)
+  t.is(gain, 3.0)
+  screen.type(Key.Up)
+  screen.type(Key.Up)
+  show(mut screen, mut gain)
+  t.is(gain, 4.0)
+  screen.turnWheel(8)
+  show(mut screen, mut gain)
+  t.is(gain, 3.5)
+  // The wheel of another place is not for it, and neither is a press.
+  screen.moveTo(150, 60)
+  screen.press()
+  screen.release()
+  screen.turnWheel(8)
+  show(mut screen, mut gain)
+  t.is([gain, presses as f64], [3.5, 1.0])
 })

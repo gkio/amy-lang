@@ -16,7 +16,10 @@ fn amy(args: &[&str]) -> (String, Option<i32>) {
 
 #[test]
 fn people_can_use_the_controls() {
-    for folder in ["crates/amy_cli/tests/ui", "examples/ui", "examples/video", "examples/studio"] {
+    let everywhere = ["crates/amy_cli/tests/ui", "examples/ui", "examples/video", "examples/studio"];
+    // They ask macOS itself: for the sound of other programs, about files, and what the computer does.
+    let here: &[&str] = if cfg!(target_os = "macos") { &["apps/equalizer", "apps/edit", "apps/stats"] } else { &[] };
+    for folder in everywhere.iter().chain(here) {
         let (said, status) = amy(&["test", folder]);
         assert_eq!(status, Some(0), "{said}");
     }

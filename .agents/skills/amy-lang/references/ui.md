@@ -41,20 +41,23 @@ try window("Settings") {
 
 | | |
 | --- | --- |
-| `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true }`; 0 is as high as its content. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
+| `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true, fits: false, minWidth: 200, minHeight: 100 }`; height 0 is as high as its content when it opens, and with `fits` it stays so: it grows and shrinks with it, up to the height of the screen, where a `scroll()` or `overflow: auto` in it begins to scroll. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
+| `tray(title, open => sign, options)` | a program in the menu bar instead, see [below](#in-the-menu-bar) |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
 | `smooth(goal, pace = 20.0): f64` | a number on its way to `goal`, see [below](#what-moves) |
+| `fold(open, look) { }` | a part that opens and closes, as high as what is in it, see [below](#what-moves) |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
 | `wake()` | runs it again too, and is the only one that any thread can call: when a task has something new to show |
 | `block(look) { }`, `row(look) { }` | things below each other, or beside each other; a row that is full goes on below |
 | `scroll(look) { }` | a block that takes the height that is left and scrolls. The window itself does so as well |
+| `popup(look, () => { })` | a menu, a question or whatever else lies over the window for a while. It is there while the body describes it, and returns true when it wants to close: `if (open && popup(null, () => { if (button("Quit")) closeWindow() })) open = false`. With `null`, it is a menu below the `block` around it and its button |
 | `key(value) { }` | what is in it belongs to `value`: use it for each item of a list that can change. It then also glides to its new place |
 | `text(content)`, `heading(content)`, `separator()`, `space()` | `space` takes the room that is left |
 | `button(label): bool` | `true` once for each press. With `chosen: true` in its look, it is the picked one of several |
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, { from: 0, to: 1, step: 0 })` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
 | `input(mut text, hint = "", { lines: 1 }): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
-| `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
+| `list(count, height, index => { }, look, moving)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass a `Moving`, `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0 |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
@@ -79,7 +82,7 @@ function card(title: string, body: () => void) {
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
 `Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
 `pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`, `autofocus`, which gives
-something the keyboard when it appears, and `keys`, which do the same as a click. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
+something the keyboard when it appears, `waits`, and `keys`, which do the same as a click. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
 
 ```ts
 import { input, key, list, option, text } from "ui"
@@ -134,7 +137,7 @@ try window("Cards") {
 | --- | --- |
 | Selectors | all combinators and attributes for `id` and `class`; `:hover`, `:active`, `:focus`, `:focus-visible`, `:focus-within`, `:disabled`, `:checked`, `:root`, `:empty`, `:first-child` ... `:nth-last-of-type(2n+1 of .a)`, `:is()`, `:where()`, `:not()`, `:has()`; nesting with `&` |
 | At-rules | `@media`, `@container`, `@supports`, `@layer`, `@keyframes` |
-| Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
+| Layout | `block`, `flex`, `grid`, `contents`, `none`; `position` with `sticky` and `fixed`; `position-try-fallbacks: flip-block` for a menu below its button: without room it goes above, and with `overflow: auto` it scrolls if neither side has enough; margins that collapse, `aspect-ratio`, `min-content` ..., `calc()`, `min()`, `max()`, `clamp()`, `order`, `z-index`, `overflow` |
 | Look | gradients of all kinds, several backgrounds, their places and sizes; every border style, also different on each side; round corners with two radii; several shadows, also `inset`; outlines, `opacity`, `transform`, `translate`, `rotate`, `scale`; `overflow: hidden` with round corners; `accent-color`, `caret-color`, `cursor` |
 | Text | `font-family`, `font-size`, `font-weight`, `font-style`, `letter-spacing`, `line-height`, `text-transform`, `text-align`, `white-space`, `text-overflow`, `line-clamp`, `text-shadow`, `text-decoration` with its style, thickness and offset |
 | Motion | `transition` and `animation` with all their parts, `cubic-bezier()`, `steps()`, `linear()`; nothing moves if the system asks for less motion |
@@ -168,18 +171,27 @@ function track(clip: Clip) {
 - **What happened** is only `true` in one pass: `pressed`, `moved`, `released`. `held` stays `true` from the press until the
   release, also outside of the canvas. `x`, `y`, `over`, `button`, `clicks`, `shift`, `alt`, `main`, `wheelX`, `wheelY`, and `zoom`
   for two fingers. `width` and `height` are its size.
-- **To draw**: `box`, `line`, `text`, `image(picture, x, y, width, height, radius, opacity, part)` where `part` is
+- **To draw**: `box`, `line`, `curve`, `text`, `image(picture, x, y, width, height, radius, opacity, part)` where `part` is
   a `Place` from 0 to 1, `turned(pose, pen => { })` for things that are turned or scaled, where a `Pose` is
   `{ x, y, scaleX, scaleY, angle, skewX, skewY, aboutX, aboutY }` and the pointer inside is turned back, `clip(x, y, width, height, pen => { })` for
   a part of it, `widthOf(text, paint)`. A `Paint` has `color`, `border`, `thick`, `radius`, `size`, `bold`, `mono`.
+- **A graph is one `curve`**, not a line for each piece: `pen.curve(heights, x, width, look)` takes the places of the line, counted
+  from the top and evenly apart. A `Curve` has the `color` and `thick` of the line, the `fill` between it and `base`, another one `below`
+  the base, `left` for how much of the fill is still there at the base (0 to 1), and `ends` for how wide both ends fade.
+  `pen.between(heights, bases, x, width, look)` fills what is between two lines. All of it is one box for the graphics processor and
+  4 bytes for each height; one for every second point of the width looks as good as one for each.
 - **Name its parts** with `part(label, x, y, width, height, chosen)`: Tab goes to them, and screen readers and tests find them.
   What the pointer does there is still up to you.
 - **A slider with a look of its own**: `pen.slider(label, mut value, from, to, step, x, y, width, height)` does everything that `slider`
   does, also for the pointer, and draws nothing. Do not write the dragging yourself.
+- **Knobs and faders as in sound programs**: `pen.dial(label, mut value, from, to, step, normal, x, y, width, height, reach)` goes up and
+  down with the pointer from wherever it was, `reach` points for all of it, a tenth as fast with the Shift key. A double click
+  brings back `normal`, and the wheel and the arrow keys go by `step`. It draws nothing either.
+- **A canvas takes the wheel** from the block that scrolls around it. If it has no use for it, say `pen.passWheel()` at its end.
 - **To type into a canvas**, `pen.writes(label, line, from, to, x, y, height)` returns a `Writing`. Its `typed` is a `Typed[]`: letters
   and keys in their order, also from the clipboard and from input methods. `line` is the text around the cursor, `from` and `to` what is
   chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.
-  `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`examples/edit`](../../../../examples/edit) is an editor made so.
+  `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`apps/edit`](../../../../apps/edit) is an editor made so.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
 - `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
 
@@ -191,12 +203,20 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | --- | --- |
 | `button` | Space when it is let go, Enter at once. Leaving it before letting go is no press |
 | `checkbox` | Space. Enter is left to `shortcut("enter")`, as in a form |
-| `radio` | Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
-| `option` | the same, but it stops at the ends; Home and End go to those, also in a `list` of a million |
+| `radio` | those that change the same variable are one group. Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
+| `option` | the same for those in one block, but it stops at the ends. Options below each other know Up and Down, those beside each other Left and Right; the other two keys are left to `shortcut`. Home and End go to the ends, also in a `list` of a million. With `waits: true`, arrows only go to it, and Space, Enter or a press chooses: for rows that open something |
 | `input` | all keys that text has elsewhere on the computer, as macOS says them (also Control with A, E, K, Y), the menu "Edit" and the one of the right button. Two clicks choose a word, three a line, and pulling goes on so. With several lines, up and down go by the lines that can be seen, it scrolls if a style gives it a `height` and grows if not, and Enter with `main` is left to `shortcut("main+enter")`. With one line, up and down go to its ends unless a `shortcut` took them |
-| `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob that is taken beside its middle does not jump; Escape puts it back |
+| `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob or line that is taken beside its middle does not jump; Escape puts it back. An arrow moves the line of a `splitter` to where it points. The last value of a slider is the highest one on its `step` |
+| what scrolls | a press beside the thumb of the bar goes one page there, with Option right to that place, and Escape while pulling puts it back. One movement of the wheel stays with the block where it began. Up, Down, the page keys, Home, End, and Space while nothing has the keyboard, scroll too if no control and no `shortcut` wants them: what is around the keyboard, or else under the pointer, or else the largest part |
+| `popup` | a press beside it closes it and does nothing else, also on the button that opened it; Escape closes only the one on top. Opened with a key, the first control in it gets the keyboard, or the one that is `chosen`; up, down and Tab go round, Home and End to the ends. All shortcuts of the page wait, so ask for those that should still work in it. Closed, the keyboard is back where it was. **Do not build this with a block over the window and `shortcut("escape")`**: three apps did, and in none could the keyboard get into the menu |
 
-`disabled` in a style takes all of it away.
+`disabled` in a style takes all of it away, and for a block that of all controls in it. Only the keyboard stays with a button that is disabled
+after it was pressed, so that a "Save" that is busy has it again when it is done.
+
+- **What is on top takes the press**, also if it does nothing with it: a panel over a button, or a disabled button in a row. What only decorates
+  needs `pointer-events: none`.
+- **The keyboard is not lost with what had it**: a list gives it to the row that takes the place, and a `fold` that closes to the control before it,
+  which is mostly the button that closed it.
 
 ## Shortcuts
 
@@ -238,25 +258,59 @@ Most of it moves by itself, a little and quickly. Do not build this again:
   know at once where it ends up. What is there when the window opens does not come in, and neither do rows that are scrolled to.
 - Buttons give way, ticks are drawn, dots grow, the knob of a slider glides after a key, and the ring of the keyboard closes in.
 
-For everything else there is one function. It keeps the number between two pictures, runs the body again until it is there, and turns
-around without a jump:
+What opens and closes goes into a `fold`. It finds out by itself how high its content is, so never write a height for it. The gap next to
+it comes along, and while it is closed its body does not run. With `fits`, the window grows with it:
 
 ```ts
-import { block, checkbox, smooth, text, window } from "ui"
+import { checkbox, fold, text, window } from "ui"
 
 let open = false
-try window("Panel") {
+try window("Panel", { fits: true }) {
   checkbox("More", mut open)
-  block({ height: smooth(open ? 80 : 0), css: "overflow: hidden" }) { text("It opens, and turns around in the middle if asked to.") }
+  fold(open) { text("It opens, and turns around in the middle if asked to.") }
 }
 ```
+
+For everything else there is `smooth(goal)`. It keeps the number between two pictures, runs the body again until it is there, and turns
+around without a jump: `block({ width: smooth(open ? 240 : 0), css: "overflow: hidden" }) { }`.
 
 With a sheet, `transition` and `@keyframes` work as in a browser; an item with one of its own only glides. `Spring` and
 `chase(mut spring, goal, seconds, pace, calm)` are for drawing on a canvas, with `animate()`; a `calm` below 1 goes too far at first.
 **Nothing moves if the system is set to reduced motion, or with `fades: 0` in the theme.** A `Screen` stands still until `wait(seconds)`.
 
+## In the menu bar
+
+`tray` puts a program into the menu bar of macOS, without a place in the Dock. The body returns the `Sign` that stands there: a text, small
+bars from 0 to 1, or both. A click on it brings a panel down, and the next one elsewhere, or Escape, puts it away. `open` says whether to
+describe what is in the panel.
+
+```ts
+import { Sign, button, closeWindow, text, tray } from "ui"
+
+let count = 0
+try tray("Counter", open => {
+  if (open) {
+    text(`Count: ${count}`)
+    if (button("Add one")) count++
+    if (button("Quit")) closeWindow()
+  }
+  return { text: `${count}`, bars: [0.2, 0.9] } as Sign
+}, { width: 260 })
+```
+
+The panel is as high as what is in it, also when that changes, unless `height` is given. While it is away, the body only runs after `wake()`,
+and its pictures take no memory. So the thread that finds something out should ask for less then as well: `apps/stats` keeps `open` next
+to the numbers in a `Mutex`, and wakes its thread through a pipe when it becomes true. Never hold the `Mutex` while asking the system.
+
+- Whoever asks for `shortcut("escape")` in the body gets it first. So a menu in the panel closes before the panel does.
+- There is no button to end the program unless you make one: `closeWindow()`.
+- `apps/stats/apple.amy` shows how to call AppKit for a symbol, an icon, a setting that stays, and opening an address.
+
 ## What often goes wrong
 
+- **A window has no fixed size.** Somebody pulls it, so nothing may count on a width: let parts share what there is (`grow`, `flex: 1 1 0`,
+  `min-width: 0`), give the one that can get long `overflow: auto`, and say with `minWidth` where it stops making sense. Check with
+  `screen.resize` at the smallest size and at a large one. The background of `window { }` is seen wherever nothing else is.
 - **A control is known by its place in the source**, the blocks around it, and its number if the place is used several
   times. Two calls on different lines are two controls. In a list that can change its order, wrap items in `key(item.id) { }`.
 - After `button` returned `true`, the body runs once more at once, so text above the button is right as well.
@@ -317,10 +371,11 @@ test("counts", t => {
 
 `print(screen)` shows everything in it with its place. `click(label, which = 0)`, `type(key, shift, main, word, text)` where `main` is
 the command key of macOS, `write(text)`, `compose(text, at)`, `moveTo(x, y)`, `press(clicks)`, `release()`, `turnWheel(by)`, `pinch(by)`,
-`resize(width, height)`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
+`resize(width, height)`, `fits(most)` for a window with `fits`, then `height()`; `has(label)`, `place(label)` returns a `Place`, `focused()`, `cursor()`, `copied()`, `passes()`. Letters have
 the same width everywhere. For letters as in a window, and for many photos one after another, call `real()`
 first. `photo(scale)` draws with the fonts and the graphics processor of the computer and returns a
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their
 end at once. After a first `wait(0.0)`, time goes on only with `wait(seconds)`, and the next `show` is that much later.
 
-With `AMY_UI_BACKGROUND=1`, windows do not take the keyboard, for scripts that open them.
+With `AMY_UI_BACKGROUND=1`, windows do not take the keyboard, for scripts that open them, and the panel of a `tray` opens by itself.
+Its sign is drawn by another process, so only the accessibility interface can press it: `AXExtrasMenuBar`, then `AXPress`.

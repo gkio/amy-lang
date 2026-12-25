@@ -13,11 +13,12 @@ LAB, AMYBREW, WANTED = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[
 PREFIX, CACHE = os.environ.get("LAB_PREFIX", f"{LAB}/prefix"), f"{LAB}/cache"
 FOLDERS = ["Cellar", "Caskroom", "Frameworks", "bin", "etc", "include", "lib", "opt", "sbin", "share", "var"]
 # Where casks put things outside of the prefix. `brew-lab` has to say so with HOMEBREW_CASK_OPTS.
-OUTSIDE = [f"{LAB}/apps", f"{LAB}/home/Library/Fonts"]
+OUTSIDE = [f"{LAB}/apps"] + [f"{LAB}/home/Library/{name}" for name in ["Fonts", "Dictionaries", "Input Methods", "PreferencePanes", "QuickLook", "Screen Savers", "Services"]]
 assert LAB.startswith(("/private/tmp/", "/private/var/"))
 assert PREFIX.startswith(("/private/tmp/", "/private/var/")) or os.environ.get("GITHUB_ACTIONS") == "true", "this is no disposable Homebrew"
 
 # name: what brew does before, and then what both do
+PLUGINS = "cursorcerer quickjson clocksaver symboliclinker ia-markdown-dictionary openvanilla"
 CASES = {
     "uninstall": (["install jq"], ["uninstall jq"]),
     "uninstall, dry": (["install jq"], ["uninstall --dry-run jq"]),
@@ -58,10 +59,48 @@ CASES = {
     "cask, uninstall": (["install --cask hex-fiend"], ["uninstall --cask hex-fiend"]),
     "cask, uninstall fonts": (["install --cask font-fira-code"], ["uninstall font-fira-code"]),
     "cask, installed here and removed by brew": ([], ["install --cask hex-fiend", "BREW uninstall --cask hex-fiend"]),
+    "cask, plug-ins of six kinds": ([], [f"install --cask {PLUGINS}"]),
+    "cask, uninstall plug-ins": ([f"install --cask {PLUGINS}"], [f"uninstall --cask {PLUGINS}"]),
+    "cask, archives in archives, renamed, and no archive": ([], ["install --cask zoom-m3-edit-and-play gearboy simpledemviewer p4"]),
+    "cask, completions and steps": ([], ["install --cask sprites ngrok foks"]),
+    "cask, uninstall completions": (["install --cask sprites"], ["uninstall --cask sprites"]),
+    "cask, folders and steps for apps": ([], ["install --cask digital litecoin libcblite", "uninstall --cask digital litecoin libcblite"]),
+    "cask, fonts of a repository": ([], ["install --cask font-bentham font-edu-sa-beginner"]),
+    "cask, manual pages": ([], ["install --cask mkvtoolnix-app"]),
+    "cask, needs a formula": ([], ["install --cask --dry-run restic-browser", "install --cask restic-browser"]),
+    "cask, needs a cask": ([], ["install --cask --dry-run vimy", "install --cask vimy", "uninstall --cask viable"]),
+    "cask, deprecated and with advice": ([], ["install --cask aws-vault-binary subgit"]),
+    "cask, conflict": (["install --cask libcblite"], ["install --cask libcblite-community"]),
+    "cask, something is there": (["APP Sloth"], ["install --cask sloth", "install --cask --force sloth"]),
+    "cask, adopt something else": (["APP Sloth"], ["install --cask --adopt sloth"]),
+    "cask, updates itself, and has another name": ([], ["install --cask oka-unarchiver"]),
+    "cask, upgrade one": (["install --cask gearboy", "OLDCASK gearboy 3.0"], ["upgrade --cask gearboy"]),
+    "cask, has updated itself": (["install --cask sloth hex-fiend", "OLDCASK sloth 3.0", "OLDCASK hex-fiend 2.0"], ["upgrade --cask sloth", "upgrade --cask"]),
+    "cask, upgrade two": (["install --cask jumpcut p4", "OLDCASK jumpcut 0.8", "OLDCASK p4 2020.1,1"], ["upgrade --cask jumpcut p4"]),
+    "upgrade formulae and casks": (["install lua", "install --cask jumpcut", "OLD lua 5.3", "OLDCASK jumpcut 0.8"], ["upgrade --dry-run", "upgrade"]),
+    "cask, upgrade everything": (["install --cask jumpcut sprites font-fira-code", "OLDCASK jumpcut 0.8", "OLDCASK sprites 2025-01-01", "OLDCASK font-fira-code 5.0"], ["upgrade --cask --dry-run", "upgrade --cask"]),
+    "cask, reinstall": (["install --cask hex-fiend"], ["reinstall --cask hex-fiend"]),
+    "cask, zap": (["install --cask sloth"], ["uninstall --cask --zap sloth"]),
+    # Only what looks: starting something would reach the services of whoever runs this.
+    "services, files and list": ([], ["install beanstalkd asimov automysqlbackup", "services", "services list --json", "services info --all --json", "services info beanstalkd asimov --verbose", "services info jq"]),
 }
 if PREFIX == "/opt/homebrew":
     # Eleven packages, and some of them only work there.
     CASES |= {
+        "services, start and stop": (["install beanstalkd"], ["services start beanstalkd", "services start beanstalkd", "services list", "services info beanstalkd", "services restart beanstalkd", "services kill beanstalkd", "services stop beanstalkd", "services stop beanstalkd"]),
+        "services, run once": (["install beanstalkd"], ["services run beanstalkd", "services list --json", "services stop --all", "services cleanup"]),
+        "services, uninstalled": (["install beanstalkd", "services start beanstalkd"], ["uninstall beanstalkd", "services cleanup", "BREW services stop beanstalkd"]),
+        "services, of the computer": (["install beanstalkd"], ["services start --file=/nothing beanstalkd", "services stop beanstalkd"]),
+        # They change the system itself, and take it all away again.
+        "system, package": ([], ["install --cask low-profile", "reinstall --cask low-profile", "uninstall --cask low-profile"]),
+        "system, upgrade a package": (["install --cask low-profile", "OLDCASK low-profile 1.0"], ["upgrade --cask low-profile", "uninstall --cask low-profile"]),
+        "system, package with a driver": ([], ["install --cask background-music", "uninstall --cask background-music"]),
+        "system, steps and rights": ([], ["install --cask proxy-audio-device", "uninstall --cask proxy-audio-device"]),
+        "system, keyboards": ([], ["install --cask programmer-dvorak qwerty-fr", "uninstall --cask programmer-dvorak qwerty-fr"]),
+        "system, installer script": ([], ["install --cask do-not-disturb", "uninstall --cask do-not-disturb"]),
+        "system, services and scripts": ([], ["install --cask setshot dnsmonitor", "uninstall --cask --zap setshot dnsmonitor"]),
+        "system, kernel extensions": ([], ["install --cask prolific-pl2303 radio-silence", "uninstall --cask prolific-pl2303 radio-silence"]),
+        "system, packages by name": ([], ["install --cask jgrasp trezor-bridge-app", "uninstall --cask jgrasp trezor-bridge-app"]),
         "many, install": ([], ["install neovim"]),
         "many, uninstall": (["install neovim"], ["uninstall neovim"]),
         "many, upgrade": (["install neovim", "OLD neovim 0.9", "OLD libuv 1.1", "OLD gettext 0.20"], ["upgrade --dry-run", "upgrade"]),
@@ -77,7 +116,10 @@ if PREFIX == "/opt/homebrew":
 # What brew leaves differently for no reason that anybody could miss: an empty folder, and a second name that it forgets.
 ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3")}
 
-WANTED = [name for name in CASES if not WANTED or name in WANTED or "ALONE" not in os.environ and any(name.startswith(part) for part in WANTED)]
+# Formulae and casks are told apart here, each with its own headings.
+TOLD_APART = {"upgrade formulae and casks"}
+
+WANTED = [name for name in CASES if not WANTED or name in WANTED or "EXACT" not in os.environ and any(name.startswith(part) for part in WANTED)]
 
 
 def share():
@@ -89,7 +131,7 @@ def share():
             subprocess.run(["/bin/cp", "-cRp", LAB, copy], check=True)
             script = open(f"{copy}/brew-lab").read().replace(f"L={LAB}\n", f"L={copy}\n")
             open(f"{copy}/brew-lab", "w").write(script)
-        running.append(subprocess.Popen([sys.executable, __file__, copy, AMYBREW, *WANTED[i::AT_ONCE]], env=dict(os.environ, ALONE="1")))
+        running.append(subprocess.Popen([sys.executable, __file__, copy, AMYBREW, *WANTED[i::AT_ONCE]], env=dict(os.environ, ALONE="1", EXACT="1")))
     sys.exit(max(child.wait() for child in running))
 
 
@@ -111,7 +153,31 @@ def make_old(name, version):
     json.dump(paper, open(path, "w"), indent=2)
 
 
+def make_old_cask(token, version):
+    """The same for a cask."""
+    root = f"{PREFIX}/Caskroom/{token}"
+    [now] = [name for name in os.listdir(root) if name != ".metadata"]
+    for folder in [PREFIX + "/bin", root + "/" + now]:
+        for link in [f"{folder}/{one}" for one in os.listdir(folder)]:
+            if os.path.islink(link) and f"/{token}/{now}" in os.readlink(link):
+                target = os.readlink(link)
+                os.unlink(link)
+                os.symlink(target.replace(f"/{token}/{now}", f"/{token}/{version}"), link)
+    os.rename(f"{root}/{now}", f"{root}/{version}")
+    os.rename(f"{root}/.metadata/{now}", f"{root}/.metadata/{version}")
+    path = f"{root}/.metadata/INSTALL_RECEIPT.json"
+    paper = open(path).read()
+    open(path, "w").write(paper.replace(now, version))
+
+
 def run(program, command):
+    if command.startswith("OLDCASK "):
+        make_old_cask(*command.split()[1:])
+        return 0, "", ""
+    if command.startswith("APP "):
+        os.makedirs(f"{LAB}/apps/{command[4:]}.app/Contents")
+        open(f"{LAB}/apps/{command[4:]}.app/Contents/mine", "w").write("Something of the user\n")
+        return 0, "", ""
     if command.startswith("OLD "):
         make_old(*command.split()[1:])
         return 0, "", ""
@@ -119,7 +185,19 @@ def run(program, command):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX} AMYBREW_EXPLAIN=1")
     done = subprocess.run([f"{LAB}/brew-lab", *command.split()], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=300)
-    return done.returncode, done.stdout, done.stderr
+    more = "\n" + system() if PREFIX == "/opt/homebrew" and "--cask" in command else ""
+    return done.returncode, done.stdout + more, done.stderr
+
+
+def system():
+    """What casks can leave in the system: packages, and what is in the folders that all users share."""
+    packages = subprocess.run(["/usr/sbin/pkgutil", "--pkgs"], capture_output=True, text=True).stdout.split()
+    found = ["package " + name for name in packages if not name.startswith("com.apple.")]
+    for folder in ["/Applications", "/Library/LaunchDaemons", "/Library/LaunchAgents", "/Library/Keyboard Layouts", "/Library/Audio/Plug-Ins/HAL", "/Library/Extensions",
+                   "/Library/PrivilegedHelperTools", "/Library/Application Support", "/Library/PreferencePanes", "/usr/local/bin", f"{LAB}/home/Library/LaunchAgents"]:
+        if os.path.isdir(folder):
+            found += [f"{folder}/{name} {os.lstat(f'{folder}/{name}').st_uid}" for name in os.listdir(folder)]
+    return "\n".join(sorted(found))
 
 
 def clone(source, target):
@@ -237,6 +315,7 @@ def told(text):
     # Said once in each Homebrew, and with another sign at the end after 7.0.22.
     text = re.sub(r"Warning: linkage is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
     text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
+    text = re.sub(r'(PID: |"pid": )\d+', r"\g<1>1", text)
     # In the order in which the downloads end, or in which the disk names the folders, so it is by chance.
     return re.sub(r"(✔︎ [^\n]*\n)+|(Uninstalling [^\n]*\n)+", lambda lines: "".join(sorted(lines[0].splitlines(True))), text)
 
@@ -271,7 +350,7 @@ for name in WANTED:
     for command, a, b in zip(commands, theirs, ours):
         ours_told = re.sub(r"amybrew: [^\n]*\n", "", told(b[2]))
         for what, x, y in (("status", a[0], b[0]), ("output", told(a[1]), told(b[1])), ("errors", told(a[2]), ours_told)):
-            if x != y and not (what != "status" and "says otherwise" in name):
+            if x != y and not (what != "status" and (name in TOLD_APART or "says otherwise" in name)):
                 if what == "status":
                     wrong.append(f"{command}: status\n    brew:    {x}\n    amybrew: {y}")
                     continue
@@ -279,7 +358,7 @@ for name in WANTED:
                 wrong.append(f"{command}: {what}\n    " + "\n    ".join(line for line in list(lines_of)[:60] if not line.startswith("@@")))
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
-        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED:
+        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED and path != f"{PREFIX}/var/homebrew/sandbox":
             wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
     left = "" if alone else "  (left to brew: " + "; ".join(re.findall(r"left to brew: ([^\n]*)", "".join(o[2] for o in ours))) + ")"
     print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}{left}  {len(our_tree)} paths"] + wrong[:12]), flush=True)

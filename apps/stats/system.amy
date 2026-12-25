@@ -1,0 +1,362 @@
+//! Reads what macOS counts. Most of it are counters that only grow, so a `Reader` keeps the last ones, and the difference is
+//! what happened since. Everything here is asked for without any rights, and without starting another program.
+import { flagIn, letGo, numberIn, textFor, textIn, textOf, zeros } from "./apple"
+
+extern framework "IOKit"
+extern framework "SystemConfiguration"
+extern framework "CoreFoundation"
+/// host_cpu_load_info: the time of all processors together, in hundredths of a second.
+extern struct Ticks { user: u32, system: u32, idle: u32, nice: u32 }
+/// vm_statistics64 up to where its first version ended.
+extern struct Pages {
+  free: u32, active: u32, inactive: u32, wired: u32, zeroFilled: u64, reactivations: u64, pageIns: u64, pageOuts: u64, faults: u64, copies: u64,
+  lookups: u64, hits: u64, purges: u64, purgeable: u32, speculative: u32, decompressions: u64, compressions: u64, swapIns: u64, swapOuts: u64,
+  compressed: u32, throttled: u32, files: u32, programs: u32, uncompressed: u64
+}
+/// xsw_usage
+extern struct Swap { total: u64, available: u64, used: u64, page: u32, encrypted: i32 }
+/// proc_taskinfo, whose times are in the units of the clock of the processor
+extern struct Task {
+  virtual: u64, resident: u64, user: u64, system: u64, threadsUser: u64, threadsSystem: u64, policy: i32, faults: i32, pageIns: i32, copies: i32, sent: i32,
+  received: i32, mach: i32, unix: i32, switches: i32, threads: i32, running: i32, priority: i32
+}
+extern struct Timebase { number: u32, of: u32 }
+
+extern function mach_host_self(): u32
+extern function host_statistics(host: u32, kind: i32, into: Ptr<Ticks>, count: Ptr<u32>): i32
+extern function host_statistics64(host: u32, kind: i32, into: Ptr<Pages>, count: Ptr<u32>): i32
+extern function mach_timebase_info(into: Ptr<Timebase>): i32
+extern function clock_gettime_nsec_np(clock: i32): u64
+extern function sysctlbyname(name: Ptr<u8>, into: Ptr<u8>, size: Ptr<i64>, value: Ptr<u8>, length: i64): i32
+extern function sysctl(name: Ptr<i32>, parts: u32, into: Ptr<u8>, size: Ptr<i64>, value: Ptr<u8>, length: i64): i32
+extern function proc_listpids(kind: u32, argument: u32, into: Ptr<i32>, size: i32): i32
+extern function getuid(): u32
+extern function proc_pidinfo(pid: i32, kind: i32, argument: u64, into: Ptr<Task>, size: i32): i32
+extern function proc_pidpath(pid: i32, into: Ptr<u8>, size: u32): i32
+extern function strlen(text: Ptr<u8>): i64
+extern function IOPSCopyPowerSourcesInfo(): Ptr<u8>
+extern function IOPSCopyPowerSourcesList(all: Ptr<u8>): Ptr<u8>
+extern function IOPSGetPowerSourceDescription(all: Ptr<u8>, source: Ptr<u8>): Ptr<u8>
+extern function IORegistryEntryFromPath(port: u32, path: Ptr<u8>): u32
+extern function IORegistryEntryCreateCFProperty(entry: u32, key: Ptr<u8>, allocator: Ptr<u8>, options: u32): Ptr<u8>
+extern function IOObjectRelease(thing: u32): i32
+extern function CFArrayGetCount(all: Ptr<u8>): i64
+extern function CFArrayGetValueAtIndex(all: Ptr<u8>, at: i64): Ptr<u8>
+extern function CFDataGetBytePtr(data: Ptr<u8>): Ptr<u8>
+extern function CFDataGetLength(data: Ptr<u8>): i64
+extern function SCDynamicStoreCreate(allocator: Ptr<u8>, name: Ptr<u8>, changed: Ptr<u8>, context: Ptr<u8>): Ptr<u8>
+extern function SCDynamicStoreCopyValue(store: Ptr<u8>, key: Ptr<u8>): Ptr<u8>
+extern function SCNetworkInterfaceCopyAll(): Ptr<u8>
+extern function SCNetworkInterfaceGetBSDName(one: Ptr<u8>): Ptr<u8>
+extern function SCNetworkInterfaceGetLocalizedDisplayName(one: Ptr<u8>): Ptr<u8>
+
+/// Shares of all processors, from 0 to 1.
+export struct Load { system: f64 = 0.0, user: f64 = 0.0 }
+/// In bytes. `cached` are files that the system gives up as soon as somebody needs the room. `pressure` is 1, 2 if it is tight, and 4 if it is critical.
+export struct Memory { total: i64 = 0, used: i64 = 0, cached: i64 = 0, swap: i64 = 0, pressure: i64 = 1 }
+/// Bytes in a second through the connection that this computer uses for everything.
+export struct Traffic {
+  name: string = ""
+  up: f64 = 0.0
+  down: f64 = 0.0
+
+  copy(): Traffic { return { name: this.name.clone(), up: this.up, down: this.down } }
+}
+/// `minutes` until it is empty, or full while it is charged, and -1 as long as the system does not know.
+export struct Battery { level: i64 = 0, plugged: bool = false, charging: bool = false, minutes: i64 = -1 }
+/// An app with all its processes, or a program: its share of all processors, and one of its processes.
+export struct Top { path: string, share: f64 }
+
+/// What a process had used at the last look. `app` is a number for the app that it belongs to, 0 until it is needed.
+struct Process { pid: i32, time: i64, app: i64 }
+struct Part { app: i64, pid: i32, time: i64 }
+
+/// The time since the computer started, also while it slept, in nanoseconds.
+// 4 is CLOCK_MONOTONIC_RAW.
+export function moment(): i64 { unsafe { return clock_gettime_nsec_np(4) as i64 } }
+
+export struct Reader {
+  _host: u32
+  _ticks: Ticks
+  _processors: i64
+  _page: i64
+  _total: i64
+  /// Nanoseconds in one unit of the clock of the processor.
+  _unit: f64
+  /// Those of now and those of the look before, each sorted by their numbers.
+  _processes: Process[][]
+  _parts: Part[] = []
+  _pids: i32[] = []
+  _path: u8[]
+  _seen: i64 = 0
+  _messages: u8[] = []
+  _interface: string = ""
+  _connection: string = ""
+  _received: i64 = 0
+  _sent: i64 = 0
+  _asked: i64 = 0
+  _connected: i64 = 0
+
+  static new(): Reader {
+    let base: Timebase = { number: 1, of: 1 }
+    unsafe {
+      mach_timebase_info(__address(base))
+      const host = mach_host_self()
+      return { _host: host, _ticks: ticksOf(host), _processors: numberOf("hw.logicalcpu\0"), _page: numberOf("hw.pagesize\0"), _total: numberOf("hw.memsize\0"), _unit: base.number as f64 / base.of as f64, _processes: [[], []], _path: zeros(4096) }
+    }
+  }
+
+  /// What the processors did since the last call.
+  mut load(): Load {
+    const now = ticksOf(this._host)
+    const old = this._ticks
+    // They start at 0 again after 497 days with one processor, and sooner with more.
+    const [user, system, idle] = [since(old.user, now.user) + since(old.nice, now.nice), since(old.system, now.system), since(old.idle, now.idle)]
+    const all = (user + system + idle) as f64
+    if (all <= 0.0) return {}
+    this._ticks = now
+    return { system: system as f64 / all, user: user as f64 / all }
+  }
+
+  memory(): Memory {
+    let pages: Pages = {
+      free: 0, active: 0, inactive: 0, wired: 0, zeroFilled: 0, reactivations: 0, pageIns: 0, pageOuts: 0, faults: 0, copies: 0, lookups: 0, hits: 0, purges: 0,
+      purgeable: 0, speculative: 0, decompressions: 0, compressions: 0, swapIns: 0, swapOuts: 0, compressed: 0, throttled: 0, files: 0, programs: 0, uncompressed: 0,
+    }
+    let count: u32 = 38
+    let swap: Swap = { total: 0, available: 0, used: 0, page: 0, encrypted: 0 }
+    let size = 32
+    unsafe {
+      // 4 is HOST_VM_INFO64.
+      if (host_statistics64(this._host, 4, __address(pages), __address(count)) != 0) return {}
+      const name = "vm.swapusage\0".bytes()
+      sysctlbyname(__address(name[0]), __address(swap) as Ptr<u8>, __address(size), null, 0)
+    }
+    const page = this._page
+    return {
+      total: this._total,
+      // As "Memory Used" in Activity Monitor: what programs have, what cannot be moved, and what was compressed.
+      used: (pages.programs as i64 - pages.purgeable as i64 + pages.wired as i64 + pages.compressed as i64) * page,
+      cached: (pages.files as i64 + pages.purgeable as i64) * page,
+      swap: swap.used as i64, pressure: numberOf("kern.memorystatus_vm_pressure_level\0"),
+    }
+  }
+
+  /// The apps that used the processors most since the last call, the first one first. Processes of other users, such as those of the
+  /// system, do not tell.
+  mut tops(most: i64): Top[] {
+    const now = moment()
+    const passed = (now - this._seen) as f64 * this._processors as f64
+    const first = this._seen == 0
+    this._seen = now
+    this._look()
+    this._parts.clear()
+    let old = 0
+    for (let i = 0; i < this._processes[0].length; i++) {
+      const [pid, time] = [this._processes[0][i].pid, this._processes[0][i].time]
+      while (old < this._processes[1].length && this._processes[1][old].pid < pid) old += 1
+      const known = old < this._processes[1].length && this._processes[1][old].pid == pid && this._processes[1][old].time <= time
+      let app = known ? this._processes[1][old].app : 0
+      const used = time - (known ? this._processes[1][old].time : first ? time : 0)
+      if (used > 0) {
+        if (app == 0) app = this._appOf(pid)
+        this._add({ app, pid, time: used })
+      }
+      this._processes[0][i].app = app
+    }
+    this._parts.sort((a, b) => a.time != b.time ? (a.time > b.time ? -1 : 1) : a.pid - b.pid)
+    let found: Top[] = []
+    for (let i = 0; i < this._parts.length && found.length < most; i++) {
+      const [pid, share] = [this._parts[i].pid, this._parts[i].time as f64 * this._unit / passed]
+      const path = this._pathOf(pid)
+      if (path != "") found.push({ path: appIn(path).clone(), share })
+    }
+    return found
+  }
+
+  mut _add(part: Part) {
+    for (let i = 0; i < this._parts.length; i++) if (this._parts[i].app == part.app) { this._parts[i].time += part.time; return }
+    this._parts.push(part)
+  }
+
+  /// Notes all processes and their times.
+  mut _look() {
+    this._processes.swap(0, 1)
+    this._processes[0].clear()
+    unsafe {
+      // There can be more by the time they are written down.
+      // 4 is PROC_UID_ONLY. The others would only say that they may not be asked.
+      const room = proc_listpids(4, getuid(), null, 0) as i64 / 4 + 64
+      while (this._pids.length < room) this._pids.push(0)
+      const count = proc_listpids(4, getuid(), __address(this._pids[0]), (this._pids.length * 4) as i32) as i64 / 4
+      for (let i = 0; i < count; i++) {
+        let task: Task = {
+          virtual: 0, resident: 0, user: 0, system: 0, threadsUser: 0, threadsSystem: 0, policy: 0, faults: 0, pageIns: 0, copies: 0, sent: 0, received: 0,
+          mach: 0, unix: 0, switches: 0, threads: 0, running: 0, priority: 0,
+        }
+        // 4 is PROC_PIDTASKINFO.
+        if (proc_pidinfo(this._pids[i], 4, 0, __address(task), 96) == 96) this._processes[0].push({ pid: this._pids[i], time: (task.user + task.system) as i64, app: 0 })
+      }
+    }
+    this._processes[0].sort((a, b) => (a.pid - b.pid) as i64)
+  }
+
+  /// Borrows it: the next call writes over it.
+  mut _pathOf(pid: i32): string {
+    unsafe {
+      const length = proc_pidpath(pid, __address(this._path[0]), this._path.length as u32)
+      return length <= 0 ? "" : __text(__address(this._path[0]), length as i64)
+    }
+  }
+  mut _appOf(pid: i32): i64 {
+    // FNV-1a, never 0
+    let number: u64 = 0xcbf29ce484222325
+    const app = appIn(this._pathOf(pid))
+    for (const byte of app.bytes()) number = (number ^ byte as u64) * 0x100000001b3
+    return number as i64 | 1
+  }
+
+  /// What came and went since the last call.
+  mut traffic(): Traffic {
+    const now = moment()
+    // Which connection it is changes seldom, and asking takes longer than everything else here.
+    if (this._connected == 0 || now - this._connected > 5000000000) { this._connect(); this._connected = now }
+    const seconds = (now - this._asked) as f64 / 1000000000.0
+    this._asked = now
+    if (this._interface == "") return {}
+    const [received, sent] = this._bytes()
+    // Nothing is known at the first look at a connection. The counters start again if it was gone.
+    const known = this._received + this._sent > 0 && received >= this._received && sent >= this._sent && seconds > 0.0
+    const made: Traffic = { name: this._connection.clone(), up: known ? (sent - this._sent) as f64 / seconds : 0.0, down: known ? (received - this._received) as f64 / seconds : 0.0 }
+    this._received = received
+    this._sent = sent
+    return made
+  }
+
+  /// Finds out which connection is used, and what people call it.
+  mut _connect() {
+    unsafe {
+      const [title, key] = [textFor("Amy"), textFor("State:/Network/Global/IPv4")]
+      const store = SCDynamicStoreCreate(null, title, null, null)
+      const now = store == null ? null : SCDynamicStoreCopyValue(store, key)
+      const found = now == null ? "" : textIn(now, "PrimaryInterface")
+      letGo(now)
+      letGo(store)
+      letGo(title)
+      letGo(key)
+      if (found == this._interface) return
+      this._interface = found
+      this._connection = found.clone()
+      this._received = 0
+      this._sent = 0
+      const all = SCNetworkInterfaceCopyAll()
+      if (all == null) return
+      for (let i = 0; i < CFArrayGetCount(all); i++) {
+        const one = CFArrayGetValueAtIndex(all, i)
+        if (textOf(SCNetworkInterfaceGetBSDName(one)) == found) this._connection = textOf(SCNetworkInterfaceGetLocalizedDisplayName(one))
+      }
+      letGo(all)
+    }
+  }
+
+  /// What went through the connection since the computer started: received and sent.
+  mut _bytes(): [i64, i64] {
+    // CTL_NET, PF_ROUTE, 0, all kinds of addresses, NET_RT_IFLIST2, all connections
+    let wanted: i32[] = [4, 17, 0, 0, 6, 0]
+    unsafe {
+      let size = this._messages.length
+      if (size == 0 || sysctl(__address(wanted[0]), 6, __address(this._messages[0]), __address(size), null, 0) != 0) {
+        if (sysctl(__address(wanted[0]), 6, null, __address(size), null, 0) != 0) return [0, 0]
+        this._messages = zeros(size + 4096)
+        size = this._messages.length
+        if (sysctl(__address(wanted[0]), 6, __address(this._messages[0]), __address(size), null, 0) != 0) return [0, 0]
+      }
+      let at = 0
+      while (at + 4 <= size) {
+        const length = this._messages[at] as i64 | this._messages[at + 1] as i64 << 8
+        if (length < 4 || at + length > size) break
+        // RTM_IFINFO2: an if_msghdr2 of 160 bytes, and then the name in a sockaddr_dl.
+        if (this._messages[at + 3] == 18 && length >= 168) {
+          const letters = this._messages[at + 165] as i64
+          if (168 + letters <= length && __text(__address(this._messages[at + 168]), letters) == this._interface) return [this._long(at + 96), this._long(at + 104)]
+        }
+        at += length
+      }
+    }
+    return [0, 0]
+  }
+  _long(at: i64): i64 {
+    let number = 0
+    for (let i = 7; i >= 0; i--) number = number << 8 | this._messages[at + i] as i64
+    return number
+  }
+}
+
+function ticksOf(host: u32): Ticks {
+  let ticks: Ticks = { user: 0, system: 0, idle: 0, nice: 0 }
+  let count: u32 = 4
+  // 3 is HOST_CPU_LOAD_INFO.
+  unsafe { host_statistics(host, 3, __address(ticks), __address(count)) }
+  return ticks
+}
+function since(old: u32, now: u32): i64 { return (now as i64 - old as i64) & 0xffffffff }
+
+/// A number that the kernel knows by a name, which ends with `\0`.
+function numberOf(name: string): i64 {
+  const bytes = name.bytes()
+  let number = 0
+  let size = 8
+  unsafe { sysctlbyname(__address(bytes[0]), __address(number) as Ptr<u8>, __address(size), null, 0) }
+  return number
+}
+
+/// The app that a program belongs to: `/Applications/Safari.app` for all that is somewhere in it.
+export function appIn(path: string): string {
+  const end = path.indexOf(".app/")
+  return end == null ? path : path.slice(0, end + 4)
+}
+/// What people call it: the last part of the path, without the ending.
+export function nameIn(path: string): string {
+  let from = path.length
+  while (from > 0 && path[from - 1] != "/") from -= 1
+  const name = path.slice(from, path.length)
+  return name.endsWith(".app") ? name.slice(0, name.length - 4) : name
+}
+
+/// Null for a computer that has none.
+export function battery(): Battery | null {
+  unsafe {
+    const all = IOPSCopyPowerSourcesInfo()
+    if (all == null) return null
+    const list = IOPSCopyPowerSourcesList(all)
+    let found: Battery | null = null
+    for (let i = 0; list != null && i < CFArrayGetCount(list); i++) {
+      const one = IOPSGetPowerSourceDescription(all, CFArrayGetValueAtIndex(list, i))
+      if (one == null || textIn(one, "Type") != "InternalBattery") continue
+      const charging = flagIn(one, "Is Charging")
+      const minutes = numberIn(one, charging ? "Time to Full Charge" : "Time to Empty")
+      found = { level: numberIn(one, "Current Capacity"), plugged: textIn(one, "Power Source State") == "AC Power", charging, minutes: minutes > 0 ? minutes : -1 }
+    }
+    letGo(list)
+    letGo(all)
+    return found
+  }
+}
+
+/// "MacBook Pro (16-inch, 2021)"
+export function model(): string {
+  unsafe {
+    const path = "IODeviceTree:/product\0".bytes()
+    const entry = IORegistryEntryFromPath(0, __address(path[0]))
+    if (entry == 0) return "Mac"
+    const key = textFor("product-name")
+    const data = IORegistryEntryCreateCFProperty(entry, key, null, 0)
+    letGo(key)
+    IOObjectRelease(entry)
+    if (data == null) return "Mac"
+    // It ends with a 0.
+    const name = CFDataGetLength(data) < 2 ? "Mac" : __text(CFDataGetBytePtr(data), CFDataGetLength(data) - 1).clone()
+    letGo(data)
+    return name
+  }
+}

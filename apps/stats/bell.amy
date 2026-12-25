@@ -1,0 +1,26 @@
+//! Lets a thread sleep for a time, unless somebody wakes it before. A pipe, which any thread can write into.
+extern struct Waiting { file: i32, wanted: i16, happened: i16 }
+extern function pipe(ends: Ptr<i32>): i32
+extern function poll(files: Ptr<Waiting>, count: u32, milliseconds: i32): i32
+extern function read(file: i32, into: Ptr<u8>, size: i64): i64
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+
+export struct Bell {
+  _hears: i32
+  _rings: i32
+
+  static new(): Bell {
+    let ends: i32[] = [0, 0]
+    unsafe { if (pipe(__address(ends[0])) != 0) panic("too many files are open") }
+    return { _hears: ends[0], _rings: ends[1] }
+  }
+
+  ring() { let one: u8 = 1; unsafe { write(this._rings, __address(one), 1) } }
+
+  wait(milliseconds: i64) {
+    // 1 is POLLIN.
+    let waiting: Waiting = { file: this._hears, wanted: 1, happened: 0 }
+    let one: u8 = 0
+    unsafe { if (poll(__address(waiting), 1, milliseconds as i32) > 0) read(this._hears, __address(one), 1) }
+  }
+}
