@@ -3,6 +3,8 @@ extern function amy_same(text: Ptr<u8>, byte: u8): u64
 extern function amy_marks(text: Ptr<u8>, bits: u8, a: u8, b: u8, c: u8, d: u8): u64
 extern function amy_words(text: Ptr<u8>): u64
 extern function amy_between(text: Ptr<u8>, first: u8, last: u8): u64
+// The same for 16.
+extern function amy_escapes(text: Ptr<u8>): u64
 
 let bytes: u8[] = []
 for (let i = 0; i < 256 + 64; i++) bytes.push((i * 7) as u8)
@@ -23,6 +25,9 @@ for (let start = 0; start < 256; start++) {
     masks.push(amy_between(text, 128, 31))
     masks.push(amy_between(text, 128, 255))
     masks.push(amy_words(text))
+    let escapes: u64 = 0
+    for (let part = 0; part < 4; part++) escapes |= amy_escapes(__address(bytes[start + part * 16])) << (part * 16) as u64
+    masks.push(escapes)
   }
   for (let i = 0; i < 64; i++) {
     const byte = bytes[start + i]
@@ -38,6 +43,7 @@ for (let start = 0; start < 256; start++) {
       byte >= 128 || byte <= 31,
       byte >= 128,
       set >= "a" && set <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$",
+      byte < 32 || byte == "\"" || byte == "\\",
     ]
     for (let k = 0; k < answers.length; k++) {
       const bit = (masks[k] >> (i as u64) & 1) == 1
@@ -48,6 +54,6 @@ for (let start = 0; start < 256; start++) {
 }
 print(wrong)
 //= 0
-// 64 times one for each byte that is meant: 1, 1, 1, 8, 4, 3, 10, 160, 128 and 64.
-print(found == 64 * (1 + 1 + 1 + 8 + 4 + 3 + 10 + 160 + 128 + 64))
+// 64 times one for each byte that is meant: 1, 1, 1, 8, 4, 3, 10, 160, 128, 64 and 34.
+print(found == 64 * (1 + 1 + 1 + 8 + 4 + 3 + 10 + 160 + 128 + 64 + 34))
 //= true

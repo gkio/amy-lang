@@ -1,0 +1,86 @@
+// `JSON.stringify` looks at 16 bytes of a text at once. Here a simple version, which takes one byte after the other, says what has to
+// come out: for every byte at every place of such 16, and for random texts of 0 to 100 bytes with few and with many escapes.
+extern function malloc(size: i64): Ptr<u8>
+extern function free(at: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+
+function simple(text: u8[]): u8[] {
+  const digits = "0123456789abcdef"
+  let out: u8[] = ["\""]
+  for (const byte of text) {
+    if (byte == "\"" || byte == "\\") { out.push("\\"); out.push(byte) }
+    else if (byte >= 32) out.push(byte)
+    else {
+      out.push("\\")
+      if (byte == 8) out.push("b")
+      else if (byte == 9) out.push("t")
+      else if (byte == 10) out.push("n")
+      else if (byte == 12) out.push("f")
+      else if (byte == 13) out.push("r")
+      else { out.push("u"); out.push("0"); out.push("0"); out.push(digits[byte >> 4]); out.push(digits[byte & 15]) }
+    }
+  }
+  out.push("\"")
+  return out
+}
+
+// The text is in memory that ends where it ends, which the sanitizer watches.
+function differs(text: u8[]): i64 {
+  const wanted = simple(text)
+  unsafe {
+    const exact = malloc(text.length)
+    if (text.length > 0) memcpy(exact, __address(text[0]), text.length)
+    const out = JSON.stringify(__text(exact, text.length))
+    free(exact)
+    if (out.length != wanted.length) return -1
+    for (let i = 0; i < out.length; i++) if (out[i] != wanted[i]) return -1
+    return out.length
+  }
+}
+let texts = 0
+let wrong = 0
+let written = 0
+const count = (length: i64) => {
+  texts++
+  if (length < 0) wrong++
+  else written += length
+}
+
+for (let byte = 0; byte < 256; byte++) {
+  for (let place = 0; place < 16; place++) {
+    let text: u8[] = []
+    // Longer and longer, so that the place is in every part of a text: the first 16, those in the middle, and the last.
+    for (let i = 0; i < 17 + (byte * 7 + place * 5) % 48; i++) text.push(i % 16 == place ? byte as u8 : (97 + i % 26) as u8)
+    count(differs(text))
+  }
+}
+
+let state: u64 = 88172645463325252
+const random = (below: i64): i64 => {
+  state = state ^ state << 13
+  state = state ^ state >> 7
+  state = state ^ state << 17
+  return (state >> 11) as i64 % below
+}
+const special: u8[] = ["\"", "\\", "\n", "\t", "\r", 8, 12, 0, 1, 31, 127, 128, 195, 255]
+for (let length = 0; length <= 100; length++) {
+  for (let every = 1; every <= 100; every = every * 3) {
+    let text: u8[] = []
+    for (let i = 0; i < length; i++) text.push(random(every) == 0 ? special[random(special.length)] : (32 + random(224)) as u8)
+    count(differs(text))
+  }
+}
+
+// Longer ones, for which the memory has to grow more than once.
+for (const byte of [10, 1, 32]) {
+  let text: u8[] = []
+  for (let i = 0; i < 100000; i++) text.push(byte as u8)
+  count(differs(text))
+}
+// Keys, and what comes behind a text.
+const ages: Map<string, string[]> = new Map()
+ages.set("a \"key\" with\nmore than 16 bytes \\", ["\n", "", "one\ttwo", "C:\\Users\\ann\\AppData\\Local\\tool.exe"])
+print(JSON.stringify(ages))
+//= {"a \"key\" with\nmore than 16 bytes \\":["\n","","one\ttwo","C:\\Users\\ann\\AppData\\Local\\tool.exe"]}
+print(`${texts} texts, ${wrong} wrong, ${written} bytes`)
+//= 4604 texts, 0 wrong, 1118129 bytes
