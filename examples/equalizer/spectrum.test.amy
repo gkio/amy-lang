@@ -1,0 +1,31 @@
+import { test } from "test"
+import { PI, abs, sin } from "math"
+import { freeEngine, newEngine, render, set } from "./engine"
+import { biquad, placeOf } from "./filters"
+import { Spectrum } from "./spectrum"
+
+test("a tone is where it belongs, as loud as it is, and quieter after a filter", t => {
+  const engine = newEngine(48000)
+  set(engine, [biquad({ frequency: 1000, gain: -12, q: 1 }, 48000)], 1, 1, [])
+  const sound: f32[] = []
+  const out: f32[] = []
+  for (let i = 0; i < 48000; i++) { sound.push((0.1 * sin(2.0 * PI * 1000.0 * i as f64 / 48000.0)) as f32); out.push(0.0 as f32) }
+  unsafe {
+    engine[0].sources[0] = { left: __address(sound[0]), right: __address(sound[0]), step: 1 }
+    render(engine, 1, __address(out[0]), __address(out[0]), 1, 48000)
+  }
+  let spectrum = new Spectrum(200)
+  t.ok(spectrum.look(engine, 0.1))
+  for (let i = 0; i < 10; i++) {
+    unsafe { render(engine, 1, __address(out[0]), __address(out[0]), 1, 480) }
+    spectrum.look(engine, 0.1)
+  }
+  let best = 0
+  for (let i = 0; i < 200; i++) if (spectrum.before[i] > spectrum.before[best]) best = i
+  t.ok(abs(best as f64 - placeOf(1000) * 199.0) <= 1.0)
+  // A tenth is -20 dB, and between two bins up to 1.4 dB get lost.
+  t.ok(abs(spectrum.before[best] + 20.0) < 1.5 && abs(spectrum.after[best] + 32.0) < 1.5)
+  t.ok(spectrum.before[20] < -80.0)
+  t.within({ allocations: 0 }, () => { spectrum.look(engine, 0.01) })
+  freeEngine(engine)
+})

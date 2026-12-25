@@ -1,0 +1,140 @@
+//! The thread that owns the tap, so that the window never waits for the system: starting takes some tenths of a second. It sleeps
+//! until the window wants something, or until the system says that a program plays, or that another device is there.
+import { Mutex } from "shared"
+import { now } from "clock"
+import { wake } from "ui"
+import { ALL, Output, Program, SYSTEM, What, code, numbers, outputs, programs, rateOf, usual } from "./devices"
+import { Engine, heard } from "./engine"
+import { pool } from "./objects"
+import { Group, Tap } from "./tap"
+
+extern function AudioObjectAddPropertyListener(object: u32, what: Ptr<What>, code: (object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>) => i32, bell: Ptr<u8>): i32
+extern function dispatch_semaphore_create(count: i64): Ptr<u8>
+extern function dispatch_semaphore_signal(bell: Ptr<u8>): i64
+extern function dispatch_semaphore_wait(bell: Ptr<u8>, until: u64): i64
+extern function dispatch_time(from: u64, nanoseconds: i64): u64
+
+/// What the window wants. `slots` says which source of the engine each program has; the first one, without a name, is all others.
+export struct Wish { on: bool, output: string, slots: string[], quit: bool = false }
+export enum Status { Off, On, Failed }
+/// What is so. `rate` is that of the device that plays, or would.
+export struct Report {
+  status: Status, message: string, programs: Program[], outputs: Output[], usual: string, rate: f64
+
+  copy(): Report {
+    const programs = this.programs.map(p => { return { id: p.id.clone(), name: p.name.clone(), pid: p.pid, objects: p.objects.map(x => x), playing: p.playing } as Program })
+    const outputs = this.outputs.map(o => { return { object: o.object, uid: o.uid.clone(), name: o.name.clone(), headphones: o.headphones } as Output })
+    return { status: this.status, message: this.message.clone(), programs, outputs, usual: this.usual.clone(), rate: this.rate }
+  }
+}
+export struct Shared { wish: Wish, report: Report, version: i64, bell: i64 }
+
+/// After so many seconds without any sound, although something plays, the permission is probably missing.
+const PATIENCE = 8
+
+export function newShared(): Shared {
+  unsafe { return { wish: { on: false, output: "", slots: [""] }, report: { status: Status.Off, message: "", programs: [], outputs: [], usual: "", rate: 48000 }, version: 0, bell: numberOf(dispatch_semaphore_create(0)) } }
+}
+
+/// Wakes the thread up.
+export function ring(bell: i64) { unsafe { dispatch_semaphore_signal(pointer(bell)) } }
+
+function told(object: u32, count: u32, what: Ptr<What>, bell: Ptr<u8>): i32 { unsafe { dispatch_semaphore_signal(bell) }; return 0 }
+
+function copyOf(wish: Wish): Wish { return { on: wish.on, output: wish.output.clone(), slots: wish.slots.map(each => each.clone()), quit: wish.quit } }
+
+struct Watch {
+  engine: Ptr<Engine>
+  bell: Ptr<u8>
+  /// What the system already tells about.
+  asked: string[] = []
+  tap: Tap | null = null
+  /// What is open just now, as a text that differs if anything does.
+  open: string = ""
+  /// Why it does not play, until the next try.
+  message: string = ""
+  heardAt: i64 = 0
+  startedAt: i64 = 0
+  /// Whether any sound ever came, so that the permission is there.
+  proven: bool = false
+
+  /// Hears of it from now on when this changes.
+  mut follow(object: u32, name: string) {
+    const key = `${object} ${name}`
+    if (this.asked.includes(key)) return
+    this.asked.push(key)
+    const what: What = { name: code(name), scope: ALL, element: 0 }
+    unsafe { AudioObjectAddPropertyListener(object, __address(what), told, this.bell) }
+  }
+
+  /// Looks at what there is, and makes the tap fit to what is wanted.
+  mut round(wish: Wish): Report {
+    let found = programs()
+    let places = outputs()
+    const own = usual()
+    for (const each of numbers(SYSTEM, "prs#")) this.follow(each, "piro")
+    for (const each of places) this.follow(each.object, "nsrt")
+    const normal = places.findIndex(each => each.object == own) ?? -1
+    // A device that is gone is replaced by the one that the system uses.
+    const at = places.findIndex(each => each.uid == wish.output) ?? normal
+    const rate = at < 0 ? 48000.0 : rateOf(places[at].object)
+    const groups: Group[] = []
+    for (let i = 1; i < wish.slots.length; i++) for (const each of found) {
+      if (each.id == wish.slots[i] && each.objects.length > 0) groups.push({ slot: i, objects: each.objects.map(x => x) })
+    }
+    if (wish.on && at >= 0) this._open(places[at].uid, rate, groups)
+    else this._close()
+    if (this.tap != null) {
+      if (heard(this.engine) != this.heardAt) this.proven = true
+      if (!this.proven && found.some(each => each.playing) && now() - this.startedAt > PATIENCE * 1000000000) {
+        // Without the permission, the system hands over silence. Nobody hears anything then, so it is better to stop.
+        this._close()
+        this.message = "Only silence arrives. Allow it in System Settings › Privacy & Security › Screen & System Audio Recording, and switch it on again."
+      }
+    }
+    const status = this.tap != null ? Status.On : this.message != "" ? Status.Failed : Status.Off
+    const name = normal < 0 ? "" : places[normal].uid.clone()
+    return { status, message: this.message.clone(), programs: found, outputs: places, usual: name, rate }
+  }
+
+  mut _open(output: string, rate: f64, groups: Group[]) {
+    const wanted = `${output} ${rate} ${groups.map(each => `${each.slot}:${each.objects}`)}`
+    if (wanted == this.open) return
+    this._close()
+    this.message = ""
+    this.heardAt = heard(this.engine)
+    this.startedAt = now()
+    try { this.tap = Tap.open(this.engine, output, groups); this.open = wanted } catch (error) { this.message = error.message.clone() }
+  }
+
+  mut _close() { this.tap = null; this.open = "" }
+}
+
+/// Runs until `quit` is wished. Then the tap is gone.
+export function keep(shared: Mutex<Shared>, engine: i64) {
+  unsafe {
+    const bell = pointer(shared.use(s => s.bell))
+    let watch: Watch = { engine: pointer(engine) as Ptr<Engine>, bell }
+    for (const name of ["prs#", "dev#", "dOut"]) watch.follow(SYSTEM, name)
+    while (true) {
+      const wish = shared.use(s => copyOf(s.wish))
+      if (wish.quit) return
+      pool(() => {
+        const report = watch.round(wish)
+        shared.use(s => {
+          if (report.status == Status.Failed) s.wish.on = false
+          s.report = report.copy()
+          s.version += 1
+        })
+      })
+      wake()
+      // While it is not sure yet that there is sound, it looks every second.
+      dispatch_semaphore_wait(bell, watch.tap != null && !watch.proven ? dispatch_time(0, 1000000000) : 0xffffffffffffffff)
+    }
+  }
+}
+
+/// An address as a number, and back. The compiler lets no address go to another thread, since nobody can see who else uses what is
+/// there. Here it is right: the engine says itself what belongs to whom, and the bell is made for that. Both are there until the program ends.
+export function numberOf(address: Ptr<u8>): i64 { const own = address; unsafe { return (__address(own) as Ptr<i64>)[0] } }
+function pointer(number: i64): Ptr<u8> { const own = number; unsafe { return (__address(own) as Ptr<Ptr<u8>>)[0] } }

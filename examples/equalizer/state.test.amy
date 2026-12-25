@@ -1,0 +1,70 @@
+//! What can be set, without a window and without sound.
+import { test } from "test"
+import { abs } from "math"
+import { Shape } from "./filters"
+import { Mode } from "./presets"
+import { Settings, read, write } from "./state"
+
+test("presets are chosen, changed, kept and forgotten, each mode for itself", t => {
+  let settings = new Settings()
+  settings.choose("Smile")
+  t.is([settings.setup().bands.length, settings.setup().bands[0].frequency as i64], [3, 60])
+  t.ok(!settings.changed())
+  settings.setups[2].bands[0].gain = 2
+  t.ok(settings.changed())
+  // Those that come with the program cannot be replaced.
+  t.ok(!settings.keep("Smile"))
+  t.ok(settings.keep("Mine") && settings.isOwn("Mine") && !settings.changed())
+  settings.choose("Flat")
+  t.is(settings.setup().bands.length, 0)
+  settings.mode = Mode.Advanced
+  t.ok(!settings.isOwn("Mine") && settings.setup().bands.length == 10)
+  settings.mode = Mode.Expert
+  settings.choose("Mine")
+  t.is(settings.setup().bands[0].gain, 2.0)
+  settings.forget("Mine")
+  t.is([settings.setup().preset, `${settings.presets().length}`], ["Flat", "5"])
+})
+
+test("a new band goes where there is the most room, up to 32", t => {
+  let settings = new Settings()
+  t.is([settings.addBand(), settings.addBand()], [0, 1])
+  t.is(settings.setup().bands.map(band => band.frequency as i64), [632, 3555])
+  while (settings.addBand() >= 0) {}
+  t.is(settings.setup().bands.length, 32)
+  settings.removeBand(0)
+  t.is([settings.setup().bands.length, settings.setup().bands[0].frequency as i64], [31, 3555])
+})
+
+test("volume, balance and faders become gains", t => {
+  let settings = new Settings()
+  settings.volume = 1.5
+  settings.balance = 0.25
+  t.is(settings.sides(), [0.75, 1.0])
+  settings.boost = true
+  t.is(settings.sides(), [1.6875, 2.25])
+  settings.setFader("com.apple.Music", "Music", 0.5)
+  t.is(settings.gains(["com.apple.Music", "com.apple.Safari", ""]), [0.25, 1.0, 1.0])
+  settings.mixing = false
+  t.is(settings.gains(["com.apple.Music"]), [1.0])
+  // The gain for everything belongs to the equalizer, and goes with it.
+  settings.setups[2].global = -20
+  t.ok(abs(settings.sides()[1] - 0.225) < 0.000001)
+  settings.equalizing = false
+  t.is(settings.sides()[1], 2.25)
+})
+
+test("settings are the same after they were saved, and an older or broken file is no harm", t => {
+  let settings = new Settings()
+  settings.choose("Without mains hum")
+  settings.keep("Own")
+  settings.volume = 0.41
+  settings.output = "AirPods"
+  settings.setFader("a", "A", 0.68)
+  const back = try read(write(settings))
+  t.is(write(back), write(settings))
+  t.ok(back.setup().bands[1].shape == Shape.Notch)
+  const old = try read(`{ "volume": 9, "mode": 7, "later": true }`)
+  t.is([old.volume, old.setups.length as f64], [2.0, 3.0])
+  t.ok(old.mode == Mode.Expert)
+})

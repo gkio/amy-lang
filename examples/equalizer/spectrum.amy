@@ -1,0 +1,118 @@
+//! How loud each frequency is just now, before and after the filters. Belongs to the window: the audio thread only writes down
+//! what it had, and this looks at it for each picture.
+import { PI, cos, floor, log, max, min, sin } from "math"
+import { Engine, RING, written } from "./engine"
+import { frequencyAt } from "./filters"
+
+/// 85 ms at 48,000 frames a second, which tells 12 Hz apart.
+const SIZE = 4096
+export const SILENT = -120.0
+
+export struct Spectrum {
+  /// In dB, where a tone as loud as possible has 0, evenly apart from 20 Hz to 20 kHz.
+  before: f64[]
+  after: f64[]
+  _seen: i64 = 0
+  _real: f64[]
+  _imaginary: f64[]
+  _window: f64[]
+  _cosine: f64[]
+  _sine: f64[]
+
+  static new(points: i64): Spectrum {
+    const zeros = (count: i64, value: f64) => { const all: f64[] = Array.withRoom(count); for (let i = 0; i < count; i++) all.push(value); return all }
+    let made: Spectrum = { before: zeros(points, SILENT), after: zeros(points, SILENT), _real: zeros(SIZE, 0), _imaginary: zeros(SIZE, 0), _window: [], _cosine: [], _sine: [] }
+    // Hann. Its mean is a half, so a tone keeps its size with twice of it.
+    for (let i = 0; i < SIZE; i++) made._window.push(1.0 - cos(2.0 * PI * i as f64 / SIZE as f64))
+    for (let i = 0; i < SIZE / 2; i++) { made._cosine.push(cos(2.0 * PI * i as f64 / SIZE as f64)); made._sine.push(0.0 - sin(2.0 * PI * i as f64 / SIZE as f64)) }
+    return made
+  }
+
+  /// Looks at the last sound, and returns whether anything can still be seen. It rises at once and falls slowly, `seconds` after the last look.
+  mut look(engine: Ptr<Engine>, seconds: f64): bool {
+    const until = written(engine)
+    // Between two pictures there may be no new sound, and nothing is there before the first.
+    if (until < SIZE) return false
+    const fresh = until != this._seen
+    this._seen = until
+    if (fresh) unsafe {
+      // Both sounds at once: one is the real part, and the other the imaginary one.
+      const [before, after] = [engine[0].before, engine[0].after]
+      for (let i = 0; i < SIZE; i++) {
+        const [at, to] = [(until - SIZE + i) % RING, turned(i)]
+        this._real[to] = before[at] as f64 * this._window[i]
+        this._imaginary[to] = after[at] as f64 * this._window[i]
+      }
+      this._turn()
+    }
+    const count = this.before.length
+    const fall = 1.0 - pow2(seconds * 6.0)
+    let seen = false
+    let from = this._bin(0, engine)
+    for (let i = 0; i < count; i++) {
+      const to = this._bin(i + 1, engine)
+      const [one, two] = fresh ? this._loudest(from, to) : [0.0, 0.0]
+      from = to
+      this.before[i] = next(this.before[i], one, fall)
+      this.after[i] = next(this.after[i], two, fall)
+      if (this.before[i] > SILENT + 20.0) seen = true
+    }
+    return seen
+  }
+
+  /// Which bin a point begins at.
+  _bin(point: i64, engine: Ptr<Engine>): f64 { unsafe { return min(frequencyAt((point as f64 - 0.5) / (this.before.length - 1) as f64) * SIZE as f64 / engine[0].rate, SIZE as f64 / 2.0 - 2.0) } }
+
+  /// The most power between two bins, or what is in the middle if both are closer than one bin.
+  _loudest(from: f64, to: f64): [f64, f64] {
+    if (to - from < 1.0) {
+      const at = (from + to) / 2.0
+      const low = floor(at) as i64
+      const [a, b] = [this._power(low), this._power(low + 1)]
+      const share = at - low as f64
+      return [a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share]
+    }
+    let [one, two] = [0.0, 0.0]
+    for (let i = floor(from) as i64; i < to as i64 + 1; i++) { const each = this._power(i); one = max(one, each[0]); two = max(two, each[1]) }
+    return [one, two]
+  }
+
+  /// The power of both sounds in one bin: they are the even and the odd part of the result.
+  _power(bin: i64): [f64, f64] {
+    const other = (SIZE - bin) % SIZE
+    const [a, b, c, d] = [this._real[bin], this._imaginary[bin], this._real[other], this._imaginary[other]]
+    const scale = 1.0 / (SIZE as f64 * SIZE as f64)
+    return [((a + c) * (a + c) + (b - d) * (b - d)) * scale, ((b + d) * (b + d) + (c - a) * (c - a)) * scale]
+  }
+
+  /// The Fourier transform of Cooley and Tukey, in place. The items are already in the order that it needs.
+  mut _turn() {
+    for (let half = 1; half < SIZE; half *= 2) {
+      const step = SIZE / 2 / half
+      for (let from = 0; from < SIZE; from += half * 2) {
+        for (let i = 0; i < half; i++) {
+          const [c, s, a, b] = [this._cosine[i * step], this._sine[i * step], from + i, from + i + half]
+          const [real, imaginary] = [this._real[b] * c - this._imaginary[b] * s, this._real[b] * s + this._imaginary[b] * c]
+          this._real[b] = this._real[a] - real
+          this._imaginary[b] = this._imaginary[a] - imaginary
+          this._real[a] += real
+          this._imaginary[a] += imaginary
+        }
+      }
+    }
+  }
+}
+
+/// The twelve bits of a number from the last to the first.
+function turned(number: i64): i64 {
+  let [from, to] = [number, 0]
+  for (let bit = 1; bit < SIZE; bit *= 2) { to = to * 2 + (from & 1); from = from >> 1 }
+  return to
+}
+
+function pow2(x: f64): f64 { return 1.0 / (1.0 + x + x * x / 2.0) }
+
+function next(now: f64, power: f64, fall: f64): f64 {
+  const decibels = max(SILENT, 10.0 / log(10.0) * log(max(power, 1.0e-12)))
+  return decibels > now ? now + (decibels - now) * 0.7 : now + (decibels - now) * fall
+}
