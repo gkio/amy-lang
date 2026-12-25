@@ -563,13 +563,46 @@ function findSecrets() {
     if (__threaded()) holdOutput();
     if (amy_load(last) == 0) {
       let found: u64[2];
-      if (getentropy(__address(found[0]) as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
-      // Neither can be 0, and an odd factor keeps every bit.
+      // Neither can be 0, and an odd factor keeps every bit. About one of four spreads keys well enough.
+      while (!spreads(found[1] as i64)) {
+        if (getentropy(__address(found[0]) as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
+        found[1] |= 1;
+      }
       secrets[0] = found[0] | 1;
-      amy_store(last, (found[1] | 1) as i64);
+      amy_store(last, found[1] as i64);
     }
     if (__threaded()) releaseOutput();
   }
+}
+
+/// Whether whole numbers with a usual distance, such as 1, 2, 3 or 10, 20, 30, get places far from each other in a map if `mix`
+/// multiplies them by this. The place then moves by the same step from each key to the next. If that is about half of all
+/// places, for example, the keys crowd in two parts, and a map can look at hundreds of places for each. So this calculates how
+/// many keys it takes to come back to less than two places from the first, with Euclid's algorithm. Few are bad. Two, since a
+/// key that is deleted and set again needs a second place.
+function spreads(factor: i64): bool {
+  const distances: i64[8] = [1, 2, 4, 8, 10, 16, 100, 1000];
+  for (const distance of distances) {
+    // For maps with 128 to 4 million places, which are the bits from 32 on, see `Map._first`.
+    for (let bits = 7; bits <= 22; bits++) {
+      // How far the keys are from the first one, in parts of a place: the nearest so far, and the one before it.
+      let before = 1 << (32 + bits);
+      let nearest = factor * distance & (before - 1);
+      let keysBefore = 0;
+      let keys = 1;
+      while (nearest >> 33 != 0) {
+        const times = before / nearest;
+        const rest = before - times * nearest;
+        const more = keysBefore + times * keys;
+        before = nearest;
+        nearest = rest;
+        keysBefore = keys;
+        keys = more;
+      }
+      if (keys * 64 < 1 << bits) return false;
+    }
+  }
+  return true;
 }
 
 /// Multiplies two numbers and mixes the halves of the result, so that every bit depends on every other. From wyhash

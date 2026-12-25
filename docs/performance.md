@@ -123,6 +123,20 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | `[i, i]` | 12,245 | 12.3 | 12.2 |
 | two equal texts | 29,295 | 25.0 | 23.5 |
 
+### Unlucky random numbers for hashes are drawn again
+
+- **Why:** a whole number is hashed with one multiplication by a random number, so from one key to the next with the same distance, the place moves by a fixed step. If that is close to 0, a
+  half or a third of all places, for example, the keys crowd in a few parts of the map. With keys in a row this was so in 3 to 10 % of the runs, chosen by chance at the start. foldhash and wyhash
+  multiply in the same way. foldhash forces three bits, wyhash takes primes of which each byte has four bits. Neither looks at this step.
+- **Decision:** `spreads` calculates with Euclid's algorithm after how many keys a place comes back to less than two from the first, for 8 usual distances (1, 2, 4, 8, 10, 16, 100, 1000) and maps
+  with 128 to 4 million places. If these are too few, `findSecrets` draws again. The web version does the same.
+- **Not taken:** the lowest or highest bits as the place, which are unlucky as often. Going on somewhere else after 8 or 16 places that are taken: that cures all distances, but usual lookups took 5
+  to 20 % more cycles, and maps with a million keys in a row up to 57 %. Stricter limits: they keep 2 to 3 % of the numbers and take 50 µs.
+- **Cost:** about 10 µs, once in each program that has a map. Lookups are the same code. 3 of 4 numbers are thrown away, so 61 of the 63 random bits of this one are left, and the other number keeps all.
+- **Still open:** other distances, such as 24 or 3,600. Calculated for 17 of them and 2,040 keys: more than 3 places for each key with 2.2 instead of 3.2 % of the numbers, more than 20 with 0.1 instead of 0.3 %, but the worst are still hundreds.
+- **Numbers:** 400 runs each, those that needed more than 1.3 times the usual instructions, and the worst: lookups 10 % and 49.5 times → 0.2 % and 1.3 times, a cache 4 % and 3.2 → 0 and 1.3, a queue
+  3.5 % and 3.3 → 0 and 1.2.
+
 ### A map remembers how many of its first entries are gone ([#97](https://github.com/gkio/amy-lang/pull/97))
 
 - **Why:** a `Map` keeps its order, so a cache drops its oldest entry with `for (const [k, _] of m) { oldest = k; break }` and `m.delete(oldest)`. Each such loop passed all entries that were deleted before.
