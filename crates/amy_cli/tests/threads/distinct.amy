@@ -27,3 +27,16 @@ const apart = new Map<i64, bool>();
   }
 }
 print(apart.size);
+
+// Another thread takes a task each time, also if all of them sleep by then.
+let helped = 0;
+for (let i = 0; i < 4; i++) {
+  unsafe { usleep(20000); }
+  const group = new Group();
+  const task = group.run(() => { unsafe { return pthread_self(); } });
+  unsafe {
+    usleep(20000);
+    if (task.join() != pthread_self()) helped += 1;
+  }
+}
+print(helped);

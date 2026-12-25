@@ -191,6 +191,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** one line next to threads that print all the time can take 5 times as long in the median, since the thread has to wake up first.
 - **Numbers:** 8 threads and nobody reading for 4 s, Linux: 23 → 0.3 s of processor time, 7.7 million → 8,216 calls of `sched_yield`. 16 M lines from 8 threads that nothing holds up, least of 9 runs on a busy server: 9.7 → 3.8 s.
 
+### Every task wakes a thread, not every second one
+
+- **Why:** after a thread took the last task of another one, `top` is one ahead of `end`. `put` corrected it for the next task, but still compared the old value with how many threads look for work. So for that task nobody was
+  woken: two tasks of 10 ms ran one after the other each second time, while all other threads slept.
+- **On the web it was worse:** there, a task that nobody takes runs on top of the one that waits. If the two talk to each other, both wait for ever. It looked like a test that fails by chance on a busy computer.
+- **How it was found:** a loop of 40 rounds failed always in its second one. What fails now and then in one round can be certain in the next, so repeat it in one program before you blame the computer.
+- **Numbers** (M1 Max, two tasks of 10 ms after a pause, eight times): 11, 20, 11, 19, 11, 19, 10, 20 → 10 to 14 ms each. A million tasks that do nothing cost the same instructions as before.
+
 ### Quiet C functions do not write the output first ([#88](https://github.com/gkio/amy-lang/pull/88))
 
 - **Why:** what is printed is collected, and written before any call of C, since that could print too. One `snprintf` for each line meant one `write` for each line.

@@ -434,7 +434,6 @@ function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) {
     if (lights[0].watcher != 0) {
       wakePoller(lights[0].events, lights[0].poller);
       pthread_join(lights[0].watcher, null);
-      closePoller(lights[0].poller, lights[0].events);
       freeStack(lights[0].stack, STACK);
     }
     for (let light = lastLight(lights); light != null; light = light[0].next) rouse(light, false);
@@ -445,6 +444,8 @@ function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) {
       freeLight(light);
       light = next;
     }
+    // Only now, since a thread that just woke up can still call the watcher.
+    if (lights[0].watcher != 0) closePoller(lights[0].poller, lights[0].events);
     closePoller(lights[0].sockets, lights[0].bell);
     while (lights[0].sources != null) {
       const source = lights[0].sources;
