@@ -77,8 +77,8 @@ function card(title: string, body: () => void) {
 
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
 `Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
-`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`. The ones about text also hold
-for everything inside. Sizes are in points, which are as large on every screen.
+`pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`, and `autofocus`, which gives
+something the keyboard when it appears. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
 
 ```ts
 import { input, key, list, option, text } from "ui"
@@ -175,6 +175,10 @@ function track(clip: Clip) {
   What the pointer does there is still up to you.
 - **A slider with a look of its own**: `pen.slider(label, mut value, from, to, step, x, y, width, height)` does everything that `slider`
   does, also for the pointer, and draws nothing. Do not write the dragging yourself.
+- **To type into a canvas**, `pen.writes(label, line, from, to, x, y, height)` returns a `Writing`. Its `typed` is a `Typed[]`: letters
+  and keys in their order, also from the clipboard and from input methods. `line` is the text around the cursor, `from` and `to` what is
+  chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.
+  `composing` is not written yet, and is only drawn. `copy(text)` is for the clipboard. [`examples/edit`](../../../../examples/edit) is an editor made so.
 - Draw only what can be seen: compare with `pen.width` before you draw a thousand things.
 - `Pointer`: `Auto`, `Arrow`, `Hand`, `Text`, `Cross`, `Sideways`, `UpDown`; for controls, it is in a `Style`.
 
@@ -225,6 +229,37 @@ With a sheet, `transition` and `@keyframes` work as in a browser; an item with o
 - After `button` returned `true`, the body runs once more at once, so text above the button is right as well.
 - A function that shows a part of the window is a plain function. It takes state as a parameter and changes its fields.
 - `text`, `button` and the others stop the program outside of a window.
+
+## Fast, and without memory that only grows
+
+The body runs for every key and every picture, so whatever it does happens 120 times a second. A picture has 8 ms, and a body that takes
+0.1 ms is a good one. An editor made these mistakes, and each of them froze it or made it grow:
+
+| Looks harmless | What happens | Instead |
+| --- | --- | --- |
+| going through all of a file, a list or the cursors in the body | with 100 MB, each picture takes seconds | read only what can be seen: `list`, or in a canvas the lines from `scroll / height` on. Find the first one by halving, not by looking at each |
+| computing something again that is still the same, such as a small picture of the whole text | three quarters of all work | keep it with a number that counts the changes, and compute it when that is another one |
+| a place or a length that was read before a key changed the text | an index behind the end, or a loop that waits for text that is not there: the window freezes | after a change, `return` from the canvas. The body runs again before anybody sees it |
+| asking for "line 5,000" or "the line of byte 70,000" for each line or cursor | grows with the square: 37 s for what takes 0.3 s | keep the last place and go on from there |
+| `while (at < end)` around something that may not get any further | the window freezes | make sure that each round goes on, and cut `end` to what there is |
+| doing slow work in the body: files, searching a folder | the window stands still meanwhile | `group.thread`, a `Mutex` for the result, then `wake()` |
+| keeping what is not saved until the window closes | a crash loses it | write it to a file every few seconds |
+
+**Before you call a program done**, look for both with a `Screen`, without a window. For memory, do the same thing 1,000 and 4,000 times:
+
+```sh
+amy profile run --collect memory steps.amy -- move 1000        # then the same with 4000
+amy profile diff steps-1 steps-2                               # `peak_live_bytes` has to stay the same
+amy profile show latest --focus F4                             # the finding `retention` says which line keeps it
+```
+
+Try each kind of step on its own: typing, moving, scrolling, opening and closing. In the editor only one of six kept memory, and it was the
+library that did. For time, take the largest input that somebody could open, such as 100 MB, and one line of 10 MB, do each thing once and print
+those that take longer than 8 ms. Then write a test for what you found: `t.within({ allocations: 0, copies: 0 }, () => step())` stays true
+forever, a measured time does not.
+
+If a window is frozen right now, do not close it: `sample PID` on macOS says in which function it hangs. If its memory stands still
+and one processor is busy, it is a loop and no leak.
 
 ## Tests need no screen
 

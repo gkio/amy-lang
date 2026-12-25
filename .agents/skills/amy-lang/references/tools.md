@@ -183,6 +183,9 @@ end by itself: `--timeout 10`.
 | a new text or array in each round | one before the loop, and `clear()` |
 | `xs.map(f)` with `f` from a field or an array | an arrow function written there is built into the loop |
 | one processor for work on many items | `parallelMap` |
+| counting from the start for each item: the line of a byte, the byte of a line | keep the last place and its number, and go on from there |
+| looking for one of two bytes with two `indexOf`, if one of them never comes: each search reads up to the end | search in parts of 1 KB |
+| a cache with a key that contains a place, a size or a time: each step adds an entry | leave out of the key what the result does not depend on, and tie the limit to how much is in use |
 
 ## Sanitizers
 

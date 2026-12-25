@@ -28,6 +28,8 @@ export struct Event {
   alt: bool = false
   command: bool = false
   repeated: bool = false
+  /// Whether a text comes from the clipboard.
+  pasted: bool = false
   /// What was typed, or the letter of a key.
   text: string = ""
   /// Where the cursor is in what an input method shows.

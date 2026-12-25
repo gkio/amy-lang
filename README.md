@@ -348,7 +348,8 @@ error Could not save scores
 **A window**, drawn by the graphics processor. The body runs again whenever something happened, so there is no state to
 keep in step. [`settings.amy`](examples/ui/settings.amy) shows groups, inputs and a slider; tests need no screen.
 [`examples/studio`](examples/studio/main.amy) is a video editor with keyframes, animations and a mixer:
-`examples/studio/footage.sh` gets clips from an open film and starts it. Only on macOS so far:
+`examples/studio/footage.sh` gets clips from an open film and starts it. [`examples/edit`](examples/edit) is a text editor for
+files of any size. Only on macOS so far:
 
 ```ts
 import { button, row, text, window } from "ui"

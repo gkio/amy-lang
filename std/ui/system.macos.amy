@@ -9,7 +9,7 @@ import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, find, newUi, pointerOf, rowHeight, settle, update, wantedHeight } from "ui/state";
+import { Ui, find, newUi, pointerOf, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
 import { Pointer, Role } from "ui/tree";
 import { max, min } from "math";
@@ -250,7 +250,11 @@ function wait(window: Ptr<Window>, app: Ptr<u8>) {
     const dates = classOf("NSDate\0");
     const blinks = own.runs ? -1 : own.ui.blinksIn(nanoseconds());
     const until = blinks < 0 ? send(dates, "distantFuture\0") : sendFloat(dates, "dateWithTimeIntervalSinceNow:\0", blinks as f64 / 1000000000.0);
-    if (!pull(app, until)) own.ui.stale = true;
+    if (!pull(app, until)) {
+      own.ui.stale = true;
+      // What an app draws itself, it also has to draw again itself.
+      own.ui.again = own.ui.trees[1].nodes[own.ui.nodeOf(own.ui.focus)].role == Role.Writer;
+    }
     // Everything that has happened by now belongs to the same picture.
     while (own.ui.events.length > 0 && pull(app, send(dates, "distantPast\0"))) {}
     if (!own.runs) step(window);
@@ -379,7 +383,7 @@ function exchange(mut window: Window) {
     window.ui.wantsPaste = false;
     const text = textOf(send1(board, "stringForType:\0", kind));
     if (text == "") return;
-    window.ui.events.push({ what: What.Text, text: text });
+    window.ui.events.push({ what: What.Text, text: text, pasted: true });
     unsafe { update(__address(window.ui)); }
   }
 }
@@ -597,7 +601,7 @@ const letters = "abcdefghijklmnopqrstuvwxyz";
 
 function isWriting(ui: Ui): bool {
   const node = ui.nodeOf(ui.focus);
-  return node >= 0 && ui.trees[1].nodes[node].role == Role.Input;
+  return node >= 0 && writes(ui.trees[1].nodes[node].role);
 }
 
 function onKey(me: Ptr<u8>, what: Ptr<u8>, event: Ptr<u8>) {
@@ -774,8 +778,9 @@ extern function ui_firstRect(me: Ptr<u8>, what: Ptr<u8>, from: i64, length: i64,
     const ui = window[0].ui;
     const own = ui.trees[1].nodes[node];
     const editor = ui.editors[ui.slots.items[own.slot].editor];
-    const paragraph = ui.texts.items[own.paragraph];
     const frame = getRect(window[0].window, "frame\0");
+    if (own.role == Role.Writer) return { x: frame.x + own.x, y: frame.y + ui.height - own.y - own.height, width: 1.0, height: own.height };
+    const paragraph = ui.texts.items[own.paragraph];
     const start = own.checked ? 0 : editor.start();
     return {
       x: frame.x + own.x + own.left + paragraph.xOf(start) - editor.shift, width: 1.0, height: rowHeight(ui.texts, own),
@@ -872,6 +877,7 @@ function partName(role: Role): string {
     case Role.List: return "AXList";
     case Role.Option: return "AXButton";
     case Role.Area: return "AXGroup";
+    case Role.Writer: return "AXTextArea";
     default: return "AXStaticText";
   }
 }
@@ -921,7 +927,7 @@ function partFor(window: Ptr<Window>, at: i64): Ptr<u8> {
       send1(part, "setAccessibilityValue:\0", sendFloat(numbers, "numberWithDouble:\0", node.value));
       send1(part, "setAccessibilityMinValue:\0", sendFloat(numbers, "numberWithDouble:\0", 0.0));
       send1(part, "setAccessibilityMaxValue:\0", sendFloat(numbers, "numberWithDouble:\0", 1.0));
-    } else if (node.role == Role.Input) send1(part, "setAccessibilityValue:\0", node.checked ? textFor("") : text);
+    } else if (writes(node.role)) send1(part, "setAccessibilityValue:\0", node.checked ? textFor("") : text);
     else if (node.role == Role.Text || node.role == Role.Heading) send1(part, "setAccessibilityValue:\0", text);
     const frame = getRect(own.window, "frame\0");
     sendRect(part, "setAccessibilityFrame:\0", frame.x + node.x, frame.y + own.ui.height - node.y - node.height, node.width, node.height);

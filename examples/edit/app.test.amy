@@ -1,0 +1,78 @@
+import { test } from "test"
+import { Channel } from "channels"
+import { Mutex } from "shared"
+import { Key, Screen } from "ui"
+import { App, Shared } from "./app"
+import { Document } from "./document"
+
+test("typing, going to a file, searching, and closing without losing anything", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: ["src/other.amy", "src/main.amy"], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const show = (mut screen: Screen, mut app: App) => { for (let i = 0; i < 2; i++) screen.show(() => app.show(shared, ask)) }
+  const press = (mut screen: Screen, mut app: App, keys: string) => { screen.type(Key.Other, false, true, false, keys); show(mut screen, mut app) }
+  show(mut screen, mut app)
+  screen.write("let one = 1")
+  screen.type(Key.Enter)
+  screen.write("one")
+  show(mut screen, mut app)
+  t.is(app.files[0].d.whole(), "let one = 1\none")
+  t.ok(screen.has("Line 2, column 4"))
+
+  // The keyboard goes to the palette and comes back.
+  press(mut screen, mut app, "p")
+  screen.write("main")
+  show(mut screen, mut app)
+  t.ok(screen.has("src/main.amy"))
+  t.ok(!screen.has("src/other.amy"))
+  screen.type(Key.Escape)
+  show(mut screen, mut app)
+  screen.write("!")
+  show(mut screen, mut app)
+  t.is(app.files[0].d.whole(), "let one = 1\none!")
+
+  press(mut screen, mut app, "f")
+  screen.write("one")
+  show(mut screen, mut app)
+  t.ok(screen.has("2 found"))
+  screen.click("All")
+  show(mut screen, mut app)
+  screen.write("two")
+  show(mut screen, mut app)
+  t.is(app.files[0].d.whole(), "let two = 1\ntwo!")
+
+  // What was not saved is there again the next time.
+  const session = app.session()
+  let later = new App("")
+  later.restore(session)
+  t.is(later.files[0].d.whole(), "let two = 1\ntwo!")
+  t.ok(later.files[0].d.isDirty())
+
+  press(mut screen, mut app, "w")
+  t.ok(screen.has("Save what you changed in Untitled?"))
+  screen.click("Do not save")
+  show(mut screen, mut app)
+  t.is(app.files[0].d.whole(), "")
+})
+
+test("typing over everything that is chosen, and erasing it, leaves a file that works", t => {
+  let app = new App("")
+  app.create()
+  const shared = new Mutex({ files: [], found: [] } as Shared)
+  const asked = new Channel<bool>(4)
+  const ask = asked.sender()
+  let screen = new Screen(900, 600)
+  const show = (mut screen: Screen, mut app: App) => screen.show(() => app.show(shared, ask))
+  show(mut screen, mut app)
+  for (const typed of ["one two", "x", ""]) {
+    screen.type(Key.Other, false, true, false, "a")
+    show(mut screen, mut app)
+    if (typed == "") screen.type(Key.Backspace)
+    else screen.write(typed)
+    show(mut screen, mut app)
+    t.is(app.files[0].d.whole(), typed)
+  }
+})

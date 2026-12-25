@@ -1,0 +1,259 @@
+//! Colors for code. A language is a table, and one function reads them all: line by line, with one number that says what a
+//! line begins in, such as a comment. So only the lines that can be seen are looked at.
+import { Buffer } from "./buffer"
+import { LONGEST, isSpace, isWord } from "./letters"
+
+export enum Tone { Plain, Comment, Text, Number, Keyword, Type, Call, Constant, Mark, Name, Heading }
+export struct Run { from: i64, to: i64, tone: Tone }
+
+struct Table {
+  name: string
+  endings: string
+  line: string = ""
+  open: string = ""
+  close: string = ""
+  /// Quotes of texts in one line, and of those that can go over several.
+  quotes: string = "\"'"
+  long: string[] = []
+  keywords: string = ""
+  constants: string = "true false null"
+  /// Whether a word in front of `:` or `=` is a name for what follows.
+  names: bool = false
+  /// More letters that belong to words.
+  letters: string = ""
+}
+
+const JS = "async await break case catch class const continue debugger default delete do else enum export extends finally for from function get if implements import in instanceof interface let new of private protected public readonly return set static super switch this throw try type typeof var void while with yield as satisfies declare namespace keyof infer"
+const C = "alignas alignof auto break case catch class const constexpr consteval continue default delete do else enum explicit export extern final for friend goto if inline mutable namespace new noexcept operator override private protected public register return sizeof static static_assert struct switch template this throw try typedef typename union using virtual volatile while #include #define #ifdef #ifndef #endif #if #else #elif #pragma #undef #import @interface @implementation @end @property @selector @autoreleasepool @protocol"
+
+const TABLES: Table[] = [
+  { name: "Plain text", endings: "txt log csv", quotes: "", constants: "" },
+  { name: "Amy", endings: "amy", line: "//", open: "/*", close: "*/", long: ["`"], keywords: "break case catch const continue default else enum export extend extends extern for function if import from in instanceof interface let mut new of own ref return static struct switch this throw throws try type unsafe while yield as" },
+  { name: "TypeScript", endings: "ts tsx mts cts", line: "//", open: "/*", close: "*/", long: ["`"], keywords: JS, constants: "true false null undefined NaN Infinity" },
+  { name: "JavaScript", endings: "js jsx mjs cjs", line: "//", open: "/*", close: "*/", long: ["`"], keywords: JS, constants: "true false null undefined NaN Infinity" },
+  { name: "JSON", endings: "json jsonc lock webmanifest", line: "//", open: "/*", close: "*/", quotes: "\"", names: true },
+  { name: "Rust", endings: "rs", line: "//", open: "/*", close: "*/", long: ["\""], quotes: "'", keywords: "as async await break const continue crate dyn else enum extern fn for if impl in let loop match mod move mut pub ref return self static struct super trait type unsafe use where while macro_rules! union", constants: "true false None Some Ok Err Self" },
+  { name: "Python", endings: "py pyi", line: "#", long: ["\"\"\"", "'''"], keywords: "and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield", constants: "True False None self cls" },
+  { name: "Go", endings: "go", line: "//", open: "/*", close: "*/", long: ["`"], keywords: "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var", constants: "true false nil iota" },
+  { name: "C", endings: "c h cc cpp cxx hpp hh m mm metal", line: "//", open: "/*", close: "*/", keywords: C, constants: "true false NULL nullptr nil YES NO self", letters: "#@" },
+  { name: "Swift", endings: "swift", line: "//", open: "/*", close: "*/", quotes: "\"", long: ["\"\"\""], keywords: "actor as associatedtype async await break case catch class continue default defer deinit do else enum extension fallthrough fileprivate final for func guard if import in init inout internal is lazy let mutating open operator override private protocol public repeat rethrows return some static struct subscript super switch throw throws try typealias var weak where while @State @Published @main @MainActor", constants: "true false nil self Self", letters: "@#" },
+  { name: "Java", endings: "java kt kts cs scala dart", line: "//", open: "/*", close: "*/", long: ["\"\"\""], keywords: "abstract as assert break case catch class const continue data default do else enum extends final finally for fun goto if implements import in instanceof interface internal is namespace native new object open operator out override package private protected public readonly record ref return sealed static super switch synchronized this throw throws try typealias using val var virtual void volatile when where while yield" },
+  { name: "Shell", endings: "sh bash zsh fish env", line: "#", keywords: "if then else elif fi for in do done while until case esac function return export local source alias unset set shift exit readonly", constants: "true false", letters: "$-" },
+  { name: "Ruby", endings: "rb gemspec", line: "#", keywords: "alias and begin break case class def do else elsif end ensure for if in module next not or redo rescue retry return self super then undef unless until when while yield require", constants: "true false nil", letters: ":@" },
+  { name: "Lua", endings: "lua", line: "--", keywords: "and break do else elseif end for function goto if in local not or repeat return then until while", constants: "true false nil" },
+  { name: "SQL", endings: "sql", line: "--", open: "/*", close: "*/", keywords: "select from where insert into values update set delete create table index view drop alter add primary key foreign references not and or in is join left right inner outer on group by order having limit offset union all as distinct case when then else end with SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE TABLE INDEX VIEW DROP ALTER ADD PRIMARY KEY FOREIGN REFERENCES NOT AND OR IN IS JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER HAVING LIMIT OFFSET UNION ALL AS DISTINCT CASE WHEN THEN ELSE END WITH", constants: "null true false NULL TRUE FALSE" },
+  { name: "CSS", endings: "css scss less", open: "/*", close: "*/", keywords: "@media @import @keyframes @layer @supports @container @font-face @property !important", constants: "", names: true, letters: "-@!#" },
+  { name: "HTML", endings: "html htm xml svg vue svelte plist", open: "<!--", close: "-->", constants: "", letters: "-" },
+  { name: "YAML", endings: "yml yaml", line: "#", constants: "true false null yes no on off", names: true, letters: "-" },
+  { name: "TOML", endings: "toml ini cfg conf editorconfig gitconfig", line: "#", long: ["\"\"\""], names: true, letters: "-" },
+  { name: "Markdown", endings: "md markdown mdx", quotes: "", constants: "" },
+]
+const HTML = 16
+const MARKDOWN = 19
+
+/// What a line can begin in. From `LONG` on, it is the text with that number.
+const CODE: u8 = 0
+const NOTE: u8 = 1
+const FENCE: u8 = 2
+const LONG: u8 = 8
+const EVERY = 128
+export struct Syntax {
+  _table: i64
+  _words: Map<string, Tone>
+  /// What every 128th line begins in, as far as that is known.
+  _states: u8[]
+
+  static new(path: string): Syntax {
+    const table = tableFor(path)
+    const words = new Map<string, Tone>()
+    for (const word of TABLES[table].keywords.split(" ")) words.set(word.clone(), Tone.Keyword)
+    for (const word of TABLES[table].constants.split(" ")) words.set(word.clone(), Tone.Constant)
+    return { _table: table, _words: words, _states: [CODE] }
+  }
+
+  name(): string { return TABLES[this._table].name }
+  /// What begins a comment, or nothing if there is no such thing.
+  comment(): string { return TABLES[this._table].line }
+
+  /// What was known about the lines after this one does not count any more.
+  mut forget(line: i64) { while (this._states.length > line / EVERY + 1) this._states.pop() }
+
+  /// What a line begins in. Reads on from what is known, but not more than `most` bytes at once: then it says -1, and that
+  /// somebody should ask again.
+  mut stateAt(mut buffer: Buffer, line: i64, most: i64): i64 {
+    if (this._table == 0) return 0
+    let left = most
+    let runs: Run[] = []
+    while (this._states.length <= line / EVERY) {
+      const first = (this._states.length - 1) * EVERY
+      if (left <= 0) return -1
+      const state = this._over(buffer, first, first + EVERY, this._states[this._states.length - 1], mut left, mut runs)
+      this._states.push(state)
+    }
+    const first = line / EVERY * EVERY
+    return this._over(buffer, first, line, this._states[line / EVERY], mut left, mut runs) as i64
+  }
+
+  _over(buffer: Buffer, from: i64, to: i64, state: u8, mut left: i64, mut runs: Run[]): u8 {
+    const start = buffer.lineStart(from)
+    const end = buffer.lineStart(to)
+    left -= end - start
+    const text = buffer.slice(start, end)
+    let now = state
+    let at = 0
+    while (at < text.length) {
+      const stop = text.indexOf("\n", at) ?? text.length
+      runs.clear()
+      now = this.read(text.slice(at, stop), now, mut runs)
+      at = stop + 1
+    }
+    return now
+  }
+
+  /// Finds the colors of one line, and returns what the next one begins in.
+  read(line: string, state: u8, mut runs: Run[]): u8 {
+    if (this._table == 0 || line.length > LONGEST) return state
+    if (this._table == MARKDOWN) return readMarkdown(line, state, mut runs)
+    const table = TABLES[this._table]
+    let now = state
+    let at = 0
+    /// Code inside of `${ }`: the text it is in, and how many brackets are open.
+    let [outer, open] = [CODE, 0]
+    while (at < line.length) {
+      const from = at
+      if (now == NOTE) {
+        const end = line.indexOf(table.close, at)
+        at = end == null ? line.length : end + table.close.length
+        runs.push({ from, to: at, tone: Tone.Comment })
+        if (end == null) return NOTE
+        now = CODE
+        continue
+      }
+      if (now >= LONG) {
+        const quote = table.long[(now - LONG) as i64]
+        let inside = false
+        while (at < line.length) {
+          if (line[at] == "\\") { at += 2; continue }
+          if (quote == "`" && line[at] == "$" && at + 1 < line.length && line[at + 1] == "{") { inside = true; break }
+          if (startsAt(line, quote, at)) break
+          at += 1
+        }
+        if (at >= line.length) { runs.push({ from, to: line.length, tone: Tone.Text }); return now }
+        at += inside ? 2 : quote.length
+        runs.push({ from, to: inside ? at - 2 : at, tone: Tone.Text })
+        if (inside) { runs.push({ from: at - 2, to: at, tone: Tone.Mark }); outer = now; open = 1 }
+        now = CODE
+        continue
+      }
+      const byte = line[at]
+      if (isSpace(byte)) { at += 1; continue }
+      if (table.line != "" && startsAt(line, table.line, at) && (table.line != "#" || at == 0 || isSpace(line[at - 1]))) {
+        runs.push({ from, to: line.length, tone: Tone.Comment })
+        return CODE
+      }
+      if (table.open != "" && startsAt(line, table.open, at)) {
+        const end = line.indexOf(table.close, at + table.open.length)
+        at = end == null ? line.length : end + table.close.length
+        runs.push({ from, to: at, tone: Tone.Comment })
+        if (end == null) return NOTE
+        continue
+      }
+      const long = table.long.findIndex(quote => startsAt(line, quote, at))
+      if (long != null) {
+        now = LONG + long as u8
+        at += table.long[long].length
+        runs.push({ from, to: at, tone: Tone.Text })
+        continue
+      }
+      if (table.quotes.bytes().includes(byte)) {
+        let to = at + 1
+        while (to < line.length && line[to] != byte) to += line[to] == "\\" ? 2 : 1
+        // An apostrophe alone, as in Rust and in prose, is not the start of a text.
+        if (to >= line.length && byte == "'" ) { at += 1; continue }
+        at = to + 1 < line.length ? to + 1 : line.length
+        runs.push({ from, to: at, tone: table.names && follows(line, at) == ":" ? Tone.Name : Tone.Text })
+        continue
+      }
+      if (byte >= "0" && byte <= "9") {
+        while (at < line.length && (isWord(line[at]) || line[at] == "." && at + 1 < line.length && isWord(line[at + 1]) || line[at] == "%")) at += 1
+        runs.push({ from, to: at, tone: Tone.Number })
+        continue
+      }
+      if (isWord(byte) || table.letters.bytes().includes(byte)) {
+        at += 1
+        while (at < line.length && (isWord(line[at]) || table.letters.bytes().includes(line[at]))) at += 1
+        const word = line.slice(from, at)
+        const next = follows(line, at)
+        let tone = this._words.get(word) ?? Tone.Plain
+        // `a.default` is a field, whatever it is called.
+        if (from > 0 && line[from - 1] == "." && tone == Tone.Keyword) tone = Tone.Plain
+        if (tone == Tone.Plain) {
+          if (this._table == HTML) tone = from > 0 && (line[from - 1] == "<" || line[from - 1] == "/") ? Tone.Keyword : next == "=" ? Tone.Name : Tone.Plain
+          else if (table.names && (next == ":" || next == "=")) tone = Tone.Name
+          else if (next == "(") tone = Tone.Call
+          else if (byte >= "A" && byte <= "Z") tone = isLoud(word) ? Tone.Constant : Tone.Type
+        }
+        if (tone != Tone.Plain) runs.push({ from, to: at, tone })
+        continue
+      }
+      if (open > 0) {
+        if (byte == "{") open += 1
+        else if (byte == "}") {
+          open -= 1
+          if (open == 0) { runs.push({ from, to: at + 1, tone: Tone.Mark }); now = outer; at += 1; continue }
+        }
+      }
+      at += 1
+      if ("=+-*/<>!&|?:%^~".bytes().includes(byte)) runs.push({ from, to: at, tone: Tone.Mark })
+    }
+    return open > 0 ? outer : now
+  }
+}
+
+function readMarkdown(line: string, state: u8, mut runs: Run[]): u8 {
+  const fence = line.trimStart().startsWith("```")
+  if (state == FENCE) { runs.push({ from: 0, to: line.length, tone: fence ? Tone.Mark : Tone.Text }); return fence ? CODE : FENCE }
+  if (fence) { runs.push({ from: 0, to: line.length, tone: Tone.Mark }); return FENCE }
+  if (line.startsWith("#")) { runs.push({ from: 0, to: line.length, tone: Tone.Heading }); return CODE }
+  let at = 0
+  while (at < line.length && isSpace(line[at])) at += 1
+  if (at < line.length && ("-*+>|".bytes().includes(line[at])) && at + 1 < line.length && line[at + 1] == " ") { runs.push({ from: at, to: at + 1, tone: Tone.Keyword }); at += 1 }
+  while (at < line.length) {
+    const from = at
+    const tone = line[at] == "`" ? Tone.Text : startsAt(line, "**", at) ? Tone.Constant : line[at] == "[" ? Tone.Name : Tone.Plain
+    const sign = tone == Tone.Constant ? 2 : 1
+    const end = tone == Tone.Plain ? null : line.indexOf(tone == Tone.Text ? "`" : tone == Tone.Name ? "](" : "**", at + sign)
+    if (end == null) { at += 1; continue }
+    at = end + sign
+    runs.push({ from, to: at, tone })
+    if (tone == Tone.Name) {
+      const close = line.indexOf(")", at)
+      if (close != null) { runs.push({ from: at, to: close + 1, tone: Tone.Comment }); at = close + 1 }
+    }
+  }
+  return CODE
+}
+
+function tableFor(path: string): i64 {
+  const slash = lastOf(path, "/")
+  const name = path.slice(slash + 1, path.length)
+  const ending = name.slice(lastOf(name, ".") + 1, name.length)
+  if (name == "Makefile" || name == "Dockerfile" || name.startsWith(".zsh") || name.startsWith(".bash") || name == ".gitignore") return TABLES.findIndex(t => t.name == "Shell") ?? 0
+  for (let i = 0; i < TABLES.length; i++) for (const other of TABLES[i].endings.split(" ")) if (other == ending) return i
+  return 0
+}
+
+export function lastOf(text: string, byte: u8): i64 {
+  let at = text.length - 1
+  while (at >= 0 && text[at] != byte) at -= 1
+  return at
+}
+
+function startsAt(line: string, what: string, at: i64): bool { return at + what.length <= line.length && line.slice(at, at + what.length) == what }
+function follows(line: string, at: i64): u8 {
+  let to = at
+  while (to < line.length && line[to] == " ") to += 1
+  return to < line.length ? line[to] : 0
+}
+/// Whether a word is written in large letters only, as constants are.
+function isLoud(word: string): bool { return word.length > 1 && word.bytes().every(b => b >= "A" && b <= "Z" || b == "_" || b >= "0" && b <= "9") }

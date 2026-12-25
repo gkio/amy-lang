@@ -514,6 +514,13 @@ place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu
 between systems. On macOS they call Core Text, Metal and AppKit through `objc_msgSend`, so there is no C or Objective-C
 to build, and a program without `window` links none of it.
 
+**Styles are kept by what they are made of, and only by that.** With a sheet, `css/engine.amy` computes a style once for nodes that
+have the same rules, the same style around them and the same fields. A field that changes with every step makes a new one
+every time. So the place of what is on a canvas is not part of the key: the program says where that is, and its style does
+not depend on it. Before, each step of the cursor in `examples/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
+Sizes that a program animates do belong to a style. For those there is a limit, 256 styles and two for each node, after which all
+are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy` moves something and allows no allocation.
+
 **JSON goes straight into values.** `JSON.parse` is written in Amy, in `std/json.amy`, once for each kind of type.
 `for...in` repeats its body for every field, so every struct gets a reader of its own. It expects the fields in the order
 in which they are declared, and only looks further where that is wrong. A value starts as zeros, which already are an

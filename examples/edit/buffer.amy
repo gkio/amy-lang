@@ -1,0 +1,258 @@
+//! The text of a file in pieces of some 64 KB. A change only copies one piece, so typing costs the same in a file of 1 KB
+//! and in one of 1 GB. Positions are bytes, and lines count from 0.
+import { openFile } from "fs"
+
+const PIECE = 65536
+
+struct Piece { text: string, breaks: i64 }
+
+export struct Buffer {
+  length: i64 = 0
+  lines: i64 = 1
+  /// Whether the file ends its lines with \r\n. Here they always end with \n.
+  crlf: bool = false
+  _pieces: Piece[]
+  /// The piece that was used last, how many bytes are before it, and how many line breaks. The next one is mostly near.
+  _at: i64 = 0
+  _from: i64 = 0
+  _breaks: i64 = 0
+  /// A place whose line is known, and the last end of a line with the place from where it was looked for.
+  _spot: i64 = 0
+  _spotLine: i64 = 0
+  _endFrom: i64 = 1
+  _end: i64 = 0
+
+  static new(text: string): Buffer {
+    let buffer: Buffer = { _pieces: [] }
+    for (const piece of cut(text)) buffer._add(piece.text.clone(), piece.breaks)
+    if (buffer._pieces.length == 0) buffer._pieces.push({ text: "", breaks: 0 })
+    return buffer
+  }
+
+  /// Reads a file right into its pieces.
+  static open(path: string): Buffer throws {
+    const file = try openFile(path)
+    let buffer: Buffer = { _pieces: [] }
+    while (true) {
+      let text = ""
+      if (try file.read(mut text) == 0) break
+      if (buffer._pieces.length == 0 && text.includes("\r\n")) buffer.crlf = true
+      const breaks = countBreaks(text)
+      buffer._add(text, breaks)
+    }
+    if (buffer._pieces.length == 0) buffer._pieces.push({ text: "", breaks: 0 })
+    if (!buffer.crlf) return buffer
+    let plain = new Buffer(buffer.slice(0, buffer.length).replaceAll("\r\n", "\n"))
+    plain.crlf = true
+    return plain
+  }
+
+  mut _add(own text: string, breaks: i64) {
+    this.length += text.length
+    this.lines += breaks
+    this._pieces.push({ text, breaks })
+  }
+
+  /// Goes to the piece with this byte. Between two of them, it is the second one.
+  mut _find(at: i64) {
+    while (at < this._from) this._back()
+    while (this._at < this._pieces.length - 1 && at >= this._from + this._pieces[this._at].text.length) this._on()
+  }
+  mut _on() { this._from += this._pieces[this._at].text.length; this._breaks += this._pieces[this._at].breaks; this._at += 1 }
+  mut _back() { this._at -= 1; this._from -= this._pieces[this._at].text.length; this._breaks -= this._pieces[this._at].breaks }
+
+  mut byte(at: i64): u8 {
+    if (at < 0 || at >= this.length) return 0
+    this._find(at)
+    return this._pieces[this._at].text[at - this._from]
+  }
+
+  /// What is between two places. Those behind the end count as the end.
+  mut slice(from: i64, to: i64): string {
+    let out = ""
+    let at = from
+    const last = to < this.length ? to : this.length
+    while (at < last) {
+      this._find(at)
+      const text = this._pieces[this._at].text
+      const end = last - this._from < text.length ? last - this._from : text.length
+      out += text.slice(at - this._from, end)
+      at = this._from + end
+    }
+    return out
+  }
+
+  /// The line that a byte is in.
+  mut lineOf(at: i64): i64 {
+    this._find(at)
+    const [from, line] = this._known(at)
+    this._spotLine = line + countBreaks(this._pieces[this._at].text.slice(from - this._from, at - this._from))
+    this._spot = at
+    return this._spotLine
+  }
+
+  /// The last place whose line is known, if it helps to find this one, or else where the piece begins. Whoever goes through
+  /// a text line by line, or from cursor to cursor, only ever reads what is between two of them.
+  _known(at: i64): [i64, i64] { return this._spot > this._from && this._spot <= at ? [this._spot, this._spotLine] : [this._from, this._breaks] }
+
+  /// Where a line starts. After the last one, that is the end of the text.
+  mut lineStart(line: i64): i64 {
+    if (line <= 0) return 0
+    if (line >= this.lines) return this.length
+    while (line <= this._breaks) this._back()
+    while (line > this._breaks + this._pieces[this._at].breaks) this._on()
+    const text = this._pieces[this._at].text
+    let at = 0
+    if (this._spot > this._from && this._spot <= this._from + text.length && this._spotLine >= line && this._spotLine - line < 8) {
+      // Not far behind a known place: back from there.
+      at = this._spot - this._from
+      for (let more = this._spotLine - line; at > 0; at--) if (text[at - 1] == "\n") { if (more == 0) break; more -= 1 }
+    } else {
+      const [from, known] = this._known(this._spotLine < line ? this._from + text.length : this._from)
+      at = from - this._from
+      for (let now = known; now < line; now++) at = (text.indexOf("\n", at) ?? 0) + 1
+    }
+    this._spot = this._from + at
+    this._spotLine = line
+    return this._spot
+  }
+
+  /// Where the line with this byte ends, without its line break.
+  mut lineEnd(at: i64): i64 {
+    if (at >= this._endFrom && at <= this._end) return this._end
+    let from = at
+    this._endFrom = at
+    this._end = this.length
+    while (from < this.length) {
+      this._find(from)
+      const text = this._pieces[this._at].text
+      const found = text.indexOf("\n", from - this._from)
+      if (found != null) { this._end = this._from + found; break }
+      from = this._from + text.length
+    }
+    return this._end
+  }
+
+  mut replace(from: i64, to: i64, added: string) {
+    if (this._spot > from) { this._spot = 0; this._spotLine = 0 }
+    if (this._end >= from) { this._endFrom = 1; this._end = 0 }
+    this._find(from)
+    const first = this._at
+    const [start, breaks] = [this._from, this._breaks]
+    let made = this._pieces[first].text.slice(0, from - start).clone()
+    made += added
+    this._find(to)
+    const last = this._at
+    const rest = this._pieces[last].text
+    made += rest.slice(to - this._from, rest.length)
+    this._at = first
+    this._from = start
+    this._breaks = breaks
+    for (let i = first; i <= last; i++) { this.lines -= this._pieces[i].breaks; this.length -= this._pieces[i].text.length }
+    if (first == last && made.length <= 2 * PIECE) {
+      const count = countBreaks(made)
+      this.lines += count
+      this.length += made.length
+      this._pieces[first] = { text: made, breaks: count }
+      return
+    }
+    let after: Piece[] = []
+    while (this._pieces.length > last + 1) { const piece = this._pieces.pop(); if (piece != null) after.push(piece) }
+    while (this._pieces.length > first) this._pieces.pop()
+    for (const piece of cut(made)) this._add(piece.text.clone(), piece.breaks)
+    while (after.length > 0) { const piece = after.pop(); if (piece != null) this._pieces.push(piece) }
+    if (this._pieces.length == 0) this._pieces.push({ text: "", breaks: 0 })
+    if (this._at >= this._pieces.length) this._back()
+  }
+
+  /// Where `words` is next, from `from` on, or -1. Without `exact`, large and small letters of ASCII are the same.
+  mut search(words: string, from: i64, exact: bool): i64 {
+    if (words == "" || from >= this.length) return -1
+    let at = from < 0 ? 0 : from
+    while (at < this.length) {
+      this._find(at)
+      const text = this._pieces[this._at].text
+      const end = this._from + text.length
+      const found = within(text, words, at - this._from, exact)
+      if (found >= 0) return this._from + found
+      // It can also begin here and end in the next piece.
+      const edge = end - words.length + 1 > at ? end - words.length + 1 : at
+      if (end < this.length) {
+        const to = end + words.length - 1 < this.length ? end + words.length - 1 : this.length
+        const over = within(this.slice(edge, to), words, 0, exact)
+        if (over >= 0) return edge + over
+      }
+      at = end
+    }
+    return -1
+  }
+
+  /// The one before `to`, or -1.
+  mut searchBack(words: string, to: i64, exact: bool): i64 {
+    // ponytail: goes back in steps of 64 KB and searches each from its start.
+    let end = to
+    while (end > 0) {
+      const from = end > PIECE ? end - PIECE : 0
+      const room = this.slice(from, end + words.length - 1 < to ? end + words.length - 1 : to)
+      let last = -1
+      let at = within(room, words, 0, exact)
+      while (at >= 0) { last = at; at = within(room, words, at + 1, exact) }
+      if (last >= 0) return from + last
+      end = from
+    }
+    return -1
+  }
+
+  /// Every piece in order, for whoever writes them to a file.
+  each(use: (text: string) => void) { for (const piece of this._pieces) use(piece.text) }
+}
+
+export function countBreaks(text: string): i64 {
+  let count = 0
+  for (const byte of text.bytes()) if (byte == "\n") count += 1
+  return count
+}
+
+function cut(text: string): Piece[] {
+  let pieces: Piece[] = []
+  for (let at = 0; at < text.length; at += PIECE) {
+    const part = text.slice(at, at + PIECE < text.length ? at + PIECE : text.length)
+    pieces.push({ text: part.clone(), breaks: countBreaks(part) })
+  }
+  return pieces
+}
+
+function lower(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte }
+
+/// The first place of `words` in `text` from `from` on, or -1.
+export function within(text: string, words: string, from: i64, exact: bool): i64 {
+  if (exact) return text.indexOf(words, from) ?? -1
+  // Looks for the letter of the word that is rarest in code, small and large, and only there at the rest.
+  let [rare, rank] = [0, 100]
+  for (let i = 0; i < words.length; i++) {
+    const found = COMMON.bytes().indexOf(lower(words[i]))
+    const own = found == null ? 0 : found + 1
+    if (own < rank) { rank = own; rare = i }
+  }
+  const small = lower(words[rare])
+  const large = small >= "a" && small <= "z" ? small - 32 : small
+  const last = text.length - words.length
+  let at = from
+  // In short parts: a large letter that never comes would be looked for up to the end each time.
+  while (at <= last) {
+    const end = at + WINDOW < last + 1 ? at + WINDOW : last + 1
+    const part = text.slice(at + rare, end + rare).bytes()
+    const one = part.indexOf(small) ?? part.length
+    const next = large == small ? one : part.slice(0, one).indexOf(large) ?? one
+    at += next
+    if (next == part.length) continue
+    let same = 0
+    while (same < words.length && lower(text[at + same]) == lower(words[same])) same += 1
+    if (same == words.length) return at
+    at += 1
+  }
+  return -1
+}
+const WINDOW = 1024
+/// The letters of code, the rarest first.
+const COMMON = "zqjxkwvybghmfpuclds,.(ainortes"

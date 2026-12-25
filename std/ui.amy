@@ -17,7 +17,7 @@
 //! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
 import { What } from "ui/events";
 import { hold } from "ui/image";
-import { Ui, add, amy_ui, arrange, close, current, edit, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
+import { Ui, add, amy_ui, arrange, close, current, edit, focusOn, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -69,6 +69,8 @@ export struct Style {
   disabled: bool = false
   /// What the pointer looks like over it, if it can be used.
   pointer: Pointer = Pointer.Auto
+  /// Gets the keyboard when it appears.
+  autofocus: bool = false
   /// Whether it is the one that was picked, as in a row of tabs. Rules see it as `:checked`.
   chosen: bool = false
   /// How many lines an `input` shows, and which numbers a `slider` can take.
@@ -133,6 +135,15 @@ export function smooth(goal: f64, pace: f64 = 20.0, place: string = __caller): f
 /// Runs the bodies of all windows again. Unlike everything else here, it can be called from any thread: when a task has
 /// something new to show.
 export function wake() { wakeAll(); }
+
+/// Puts a text into the clipboard.
+export function copy(text: string) {
+  unsafe {
+    mut ui = current("copy")[0];
+    ui.copied = text.clone();
+    ui.hasCopied = true;
+  }
+}
 
 /// What draws the window, such as "Metal, Apple M4 Pro".
 export function graphics(): string { unsafe { return current("graphics")[0].gpu.clone(); } }
@@ -266,12 +277,14 @@ function applyStyle(mut ui: Ui, node: i64, style: Style) {
   own.bold = style.bold ?? own.bold;
   own.mono = style.mono ?? own.mono;
   own.pointer = style.pointer;
+  if (style.autofocus) appear(ui, ui.trees[0].nodes[node].id, ui.trees[0].nodes[node].slot);
   if (style.disabled) disable(ui, node);
   if (style.class != "" || style.id != "" || style.css != "") nameFor(ui, node, style.class, style.id, style.css);
   ui.trees[0].nodes[node].given = givenBy(style);
 }
 
 /// Keeps the names that the rules of a sheet ask for.
+function appear(mut ui: Ui, id: i64, slot: i64) { if (ui.slots.items[slot].since == ui.pass) focusOn(ui, id, false); }
 function nameFor(mut ui: Ui, node: i64, classes: string, id: string, css: string) {
   mut tree = ui.trees[0];
   const from = tree.letters.length;
@@ -487,6 +500,11 @@ export function input(mut value: string, hint: string = "", look: Look | null = 
       ui.editors.push({});
     }
     const at = ui.slots.items[slot].editor;
+    // As when Tab goes to it: typing replaces what is there.
+    if (ui.focusedAt == ui.time && ui.focus == ui.trees[0].nodes[node].id && ui.slots.items[slot].since == ui.pass) {
+      ui.editors[at].place(0, false);
+      ui.editors[at].place(value.length, true);
+    }
     const changed = ui.focus == ui.trees[0].nodes[node].id && edit(ui, at, mut value, lines > 1);
     ui.editors[at].fit(value);
     name(ui, node, hint);
@@ -674,6 +692,12 @@ export struct Paint { color: i64 = -1, border: i64 = -1, thick: f64 = 1.0, radiu
 /// `y`. Angles are in degrees.
 export struct Pose { x: f64 = 0.0, y: f64 = 0.0, scaleX: f64 = 1.0, scaleY: f64 = 1.0, angle: f64 = 0.0, skewX: f64 = 0.0, skewY: f64 = 0.0, aboutX: f64 = 0.0, aboutY: f64 = 0.0 }
 
+/// What was typed: a text, or a key that means something. `replaces` says how many bytes before the cursor it takes the place
+/// of, such as the letter that gets an accent.
+export struct Typed { text: string = "", key: Key = Key.Other, shift: bool = false, alt: bool = false, main: bool = false, pasted: bool = false, replaces: i64 = 0 }
+/// `composing` is what an input method shows but has not written yet, and `shows` whether the cursor does right now.
+export struct Writing { typed: Typed[], composing: string, focused: bool, shows: bool }
+
 /// What draws on a canvas, and what the pointer does there. Places count from its upper left corner.
 export struct Pen {
   width: f64
@@ -759,6 +783,36 @@ export struct Pen {
       const node = onCanvas(ui, Role.Button, label, x, y, width, height, place);
       ui.trees[0].nodes[node].checked = chosen;
       return takeHit(ui, node);
+    }
+  }
+
+  /// Lets the canvas take what is typed, as a text editor does: a press on it is enough, and so is that nobody else has the
+  /// keyboard. `line` is the text around the cursor for screen readers and input methods, `from` and `to` what is chosen in
+  /// it with the cursor at `to`, and the others are the place of the cursor. All keys arrive here, but for letters with the
+  /// main key that text has no use for: those are for `shortcut`.
+  writes(label: string, line: string, from: i64, to: i64, x: f64, y: f64, height: f64, place: string = __caller): Writing {
+    unsafe {
+      mut ui = current("writes")[0];
+      const node = onCanvas(ui, Role.Writer, label, x, y, 1.0, height, place);
+      say(ui, node, line);
+      const [id, slot] = [ui.trees[0].nodes[node].id, ui.trees[0].nodes[node].slot];
+      if (ui.slots.items[slot].editor < 0) { ui.slots.items[slot].editor = ui.editors.length; ui.editors.push({}); }
+      if (ui.focus == 0) { ui.focus = id; ui.touchedAt = ui.time; }
+      let out: Writing = { typed: [], composing: "", focused: ui.focus == id && ui.active, shows: ui.cursorShows() };
+      mut editor = ui.editors[ui.slots.items[slot].editor];
+      editor.cursor = to;
+      editor.anchor = from;
+      editor.first = editor.start();
+      out.composing = editor.composing.clone();
+      if (ui.focus != id) return out;
+      for (const event of ui.typed) {
+        out.typed.push({
+          text: event.text.clone(), key: event.key, shift: event.shift, alt: event.alt, main: ui.apple ? event.command : event.control,
+          pasted: event.pasted, replaces: event.at,
+        });
+      }
+      if (ui.typed.length > 0) { ui.again = true; ui.typed.clear(); }
+      return out;
     }
   }
 
@@ -1174,7 +1228,7 @@ export struct Place { x: f64, y: f64, width: f64, height: f64 }
 struct Found { x: f64, y: f64, left: f64, top: f64, width: f64, height: f64 }
 
 /// In the order of `Role` and of `Shape`.
-const roles = ["none", "text", "heading", "button", "checkbox", "radio", "slider", "input", "list", "option", "image", "area"];
+const roles = ["none", "text", "heading", "button", "checkbox", "radio", "slider", "input", "list", "option", "image", "area", "writer"];
 const shapes = ["block", "row", "text", "canvas"];
 
 function tenth(n: f64): f64 { return floor(n * 10.0 + 0.5) / 10.0; }

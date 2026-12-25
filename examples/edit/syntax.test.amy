@@ -1,0 +1,42 @@
+import { test } from "test"
+import { Buffer } from "./buffer"
+import { Run, Syntax, Tone } from "./syntax"
+
+const SIGNS = ".ctnkTf!=ah"
+/// One sign for each letter that has a color.
+function colors(syntax: Syntax, line: string, mut state: u8): string {
+  let runs: Run[] = []
+  state = syntax.read(line, state, mut runs)
+  let out = ""
+  for (const run of runs) {
+    while (out.length < run.from) out += " "
+    while (out.length < run.to) out += SIGNS.slice(run.tone as i64, run.tone as i64 + 1)
+  }
+  return out
+}
+
+test("words, texts and comments have their colors, also over several lines", t => {
+  const amy = new Syntax("a/main.amy")
+  let state: u8 = 0
+  t.is(colors(amy, "const a = f(0x1f) // x", mut state), "kkkkk   = f nnnn  cccc")
+  t.is(colors(amy, "`a ${b + \"}\"} c", mut state), "ttt==  = ttt=tt")
+  t.is(colors(amy, "d` /* e", mut state), "tt cccc")
+  t.is(colors(amy, "*/ x.default", mut state), "cc")
+  t.is(state, 0)
+  const json = new Syntax("x.json")
+  t.is(colors(json, "\"a\": [true, \"b\"]", mut state), "aaa=  !!!!  ttt")
+})
+
+test("a line far below knows that it is in a comment, in steps if that takes long", t => {
+  let buffer = new Buffer("/*\n" + "x\n".repeat(5000) + "*/ let\n")
+  let syntax = new Syntax("a.rs")
+  t.is(syntax.stateAt(mut buffer, 4000, 1000), -1)
+  let tries = 0
+  while (syntax.stateAt(mut buffer, 4000, 1000) < 0) tries += 1
+  t.ok(tries > 2)
+  t.is(syntax.stateAt(mut buffer, 4000, 1000), 1)
+  t.is(syntax.stateAt(mut buffer, 5002, 100000), 0)
+  buffer.replace(0, 2, "")
+  syntax.forget(0)
+  t.is(syntax.stateAt(mut buffer, 4000, 100000), 0)
+})

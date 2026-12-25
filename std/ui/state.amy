@@ -369,7 +369,7 @@ extend Ui {
   blinksIn(now: i64): i64 {
     const node = this.nodeOf(this.focus);
     const rests = now - this.touchedAt;
-    if (node < 0 || this.trees[1].nodes[node].role != Role.Input || !this.active || rests > BLINKS) return -1;
+    if (node < 0 || !writes(this.trees[1].nodes[node].role) || !this.active || rests > BLINKS) return -1;
     return BLINK - rests % BLINK;
   }
 
@@ -456,6 +456,8 @@ function accept(mut ui: Ui, own event: Event): bool {
   }
 }
 
+/// Whether something takes what is typed.
+export function writes(role: Role): bool { return role == Role.Input || role == Role.Writer; }
 function touches(role: Role): bool { return role == Role.Area || role == Role.Slider; }
 
 /// What the pointer should look like where it is.
@@ -570,7 +572,10 @@ function pressPointer(mut ui: Ui, own event: Event): bool {
   const role = ui.trees[1].nodes[node].role;
   if (role == Role.Area) {
     if (ui.held == 0) ui.held = id;
-    focusOn(ui, ui.trees[1].nodes[node].focusable ? id : 0, false);
+    // Whoever writes on a canvas gets the keyboard with a press on it.
+    let to = ui.trees[1].nodes[node].focusable ? id : 0;
+    for (let i = node + 1; i < ui.trees[1].nodes[node].end; i++) if (ui.trees[1].nodes[i].role == Role.Writer) to = ui.trees[1].nodes[i].id;
+    focusOn(ui, to, false);
     return tell(ui, id, event);
   }
   if (event.button != 0 && (event.button != 1 || role != Role.Input)) return false;
@@ -730,7 +735,11 @@ function keepFocus(mut ui: Ui) {
     if (nodes[i].id == ui.focus) found = true; else place += 1;
   }
   if (ui.focus == 0) return;
-  if (found) ui.focusPlace = place; else { ui.focus = 0; ui.showFocus = false; }
+  if (found) { ui.focusPlace = place; return; }
+  ui.focus = 0;
+  ui.showFocus = false;
+  // After a search field is gone, a writer goes on.
+  for (const node of nodes) if (node.role == Role.Writer) ui.focus = node.id;
 }
 
 function nextFocus(mut ui: Ui, back: bool): bool {
@@ -774,6 +783,16 @@ function pressKey(mut ui: Ui, own event: Event): bool {
   const node = ui.nodeOf(ui.focus);
   const role = node < 0 ? Role.None : ui.trees[1].nodes[node].role;
   const plain = !event.control && !event.alt && !event.command;
+  if (role == Role.Writer) {
+    const main = ui.apple ? event.command : event.control;
+    ui.touchedAt = ui.time;
+    if (main && event.key == Key.Other && event.text == "v") { ui.wantsPaste = true; return true; }
+    // Letters with the main key are for `shortcut`, but for those that every text knows.
+    if (event.key != Key.Other || main && !event.alt && (event.text == "a" || event.text == "c" || event.text == "x" || event.text == "y" || event.text == "z")) {
+      ui.typed.push(event);
+      return true;
+    }
+  }
   if (event.key == Key.Tab && plain) return nextFocus(ui, event.shift);
   if (role == Role.Input) {
     ui.touchedAt = ui.time;
@@ -999,7 +1018,7 @@ function releaseKey(mut ui: Ui, own event: Event): bool {
 
 function typeText(mut ui: Ui, own event: Event): bool {
   const node = ui.nodeOf(ui.focus);
-  if (node < 0 || ui.trees[1].nodes[node].role != Role.Input) return false;
+  if (node < 0 || !writes(ui.trees[1].nodes[node].role)) return false;
   ui.touchedAt = ui.time;
   if (event.what == What.Compose) {
     const editor = ui.slots.items[ui.trees[1].nodes[node].slot].editor;
@@ -1008,7 +1027,13 @@ function typeText(mut ui: Ui, own event: Event): bool {
     ui.editors[editor].composingAt = event.at;
     return true;
   }
-  ui.follow = true;
+  const writer = ui.trees[1].nodes[node];
+  if (writer.role == Role.Writer) {
+    // The letter that gets an accent is chosen by now, see `replace`.
+    mut editor = ui.editors[ui.slots.items[writer.slot].editor];
+    event.at = max((editor.first - editor.start()) as f64, 0.0) as i64;
+    editor.composing = "";
+  } else ui.follow = true;
   ui.typed.push(event);
   return true;
 }

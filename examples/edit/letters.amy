@@ -1,0 +1,73 @@
+//! Letters and columns. Every letter takes one column of the monospaced font, a wide one two, and a tab goes on to the next
+//! multiple of `TAB`: so places on the screen follow from the text alone, without asking the font.
+
+export const TAB = 4
+/// Lines above this are not code that somebody wrote. In them each byte is a column, so that nobody has to read them all.
+export const LONGEST = 20000
+
+function isInside(text: string, at: i64): bool { return at < text.length && (text[at] & 0xc0) == 0x80 }
+
+function code(text: string, at: i64): i64 {
+  const first = text[at] as i64
+  if (first < 0x80) return first
+  let value = first < 0xe0 ? first & 0x1f : first < 0xf0 ? first & 0x0f : first & 0x07
+  for (let i = at + 1; isInside(text, i); i++) value = (value << 6) | (text[i] & 0x3f) as i64
+  return value
+}
+
+/// Accents, skin colors, and what chooses between two looks: they belong to the letter before.
+function joins(c: i64): bool { return c >= 0x300 && c <= 0x36f || c >= 0xfe00 && c <= 0xfe0f || c >= 0x1f3fb && c <= 0x1f3ff || c == 0x200d }
+
+/// Where the letter at `at` ends.
+export function after(text: string, at: i64): i64 {
+  if (at >= text.length) return text.length
+  let to = at + 1
+  while (isInside(text, to)) to += 1
+  while (to < text.length && text[to] >= 0x80) {
+    const next = code(text, to)
+    if (!joins(next)) break
+    to += 1
+    while (isInside(text, to)) to += 1
+    // A joiner also takes what follows: families and professions are one emoji.
+    if (next == 0x200d && to < text.length && text[to] >= 0x80) { to += 1; while (isInside(text, to)) to += 1 }
+  }
+  return to
+}
+
+/// Where the letter before `at` begins.
+export function before(text: string, at: i64): i64 {
+  let from = at - 1
+  while (from > 0 && text[from] >= 0x80) from -= 1
+  while (after(text, from) < at) from = after(text, from)
+  return from < 0 ? 0 : from
+}
+
+/// The column after a letter that begins in `column`.
+export function columnAfter(text: string, at: i64, column: i64): i64 {
+  if (text[at] == "\t") return column + TAB - column % TAB
+  if (text[at] < 0x80) return column + 1
+  const c = code(text, at)
+  const wide = c >= 0x1100 && (c <= 0x115f || c >= 0x2e80 && c <= 0xa4cf || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff
+    || c >= 0xfe30 && c <= 0xfe6f || c >= 0xff00 && c <= 0xff60 || c >= 0xffe0 && c <= 0xffe6 || c >= 0x1f300)
+  return column + (wide ? 2 : 1)
+}
+
+export function columnOf(line: string, at: i64): i64 {
+  let column = 0
+  for (let i = 0; i < at; i = after(line, i)) column = columnAfter(line, i, column)
+  return column
+}
+
+/// The place in a line that is nearest to a column.
+export function atColumn(line: string, column: f64): i64 {
+  let from = 0
+  for (let i = 0; i < line.length; i = after(line, i)) {
+    const to = columnAfter(line, i, from)
+    if (column < (from + to) as f64 / 2.0) return i
+    from = to
+  }
+  return line.length
+}
+
+export function isWord(byte: u8): bool { return byte >= 0x80 || byte >= "a" && byte <= "z" || byte >= "A" && byte <= "Z" || byte >= "0" && byte <= "9" || byte == "_" }
+export function isSpace(byte: u8): bool { return byte == " " || byte == "\t" || byte == "\n" }
