@@ -1101,7 +1101,7 @@ function hasBadEscape(source: string): bool {
 function hexAt(source: string, at: i64): bool { return at < source.length && isHex(source[at]) }
 
 /// The character that `lt`, `#60` or `#x3c` stands for.
-function entity(name: string): u32 | null {
+export function entity(name: string): u32 | null {
   if (name.length < 2 || name.length > 10) return null
   if (name[0] != "#") {
     for (const known of entities) if (known.name == name) return known.point

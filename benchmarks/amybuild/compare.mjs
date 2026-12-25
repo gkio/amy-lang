@@ -1,9 +1,11 @@
 // Development servers on the same app in the same headless Chrome, taking turns: how long until the server answers and the
 // page shows, how long an edit takes to arrive, and what it costs in memory and processor time.
 //
-//   node compare.mjs <amybuild program> [--rounds 3] [--edits 100] [--modules 10,1000,10000]
+//   node compare.mjs <amybuild program> [--rounds 3] [--edits 100] [--modules 10,1000,10000] [--react]
 //
-// Vite and Rsbuild come from ~/.cache/amybuild-bench (`npm i vite@8.4.6 @rsbuild/core@2.3.10` there), Bun from the PATH.
+// With --react, the modules are React components in TypeScript, and an edit goes through React Refresh. Vite, Rsbuild and React
+// come from ~/.cache/amybuild-bench (`npm i vite@8.4.6 @rsbuild/core@2.3.10 react react-dom @vitejs/plugin-react
+// @rsbuild/plugin-react` there), Bun from the PATH.
 import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -30,7 +32,7 @@ function makeApp(folder, size, tool) {
     write(`m${i}.js`, children.map((child) => `import { v${child} } from './m${child}.js'\n`).join('')
       + `export const v${i} = ${[`${1}`, ...children.map((child) => `v${child}`)].join(' + ')}\n${body}\n`)
   }
-  write('greet.js', `export const greet = () => 'start'\n`)
+  write('greet.js', greeting(false, 'start'))
   write('style.css', '#out { color: rgb(0, 0, 0) }\n')
   const accept = tool === 'rsbuild'
     ? `if (import.meta.webpackHot) import.meta.webpackHot.accept('./greet.js', () => show(greet()))`
@@ -48,6 +50,36 @@ function makeApp(folder, size, tool) {
     write('rsbuild.config.mjs', `export default { source: { entry: { index: './main.js' } }, html: { template: './index.html' }, dev: { lazyCompilation: false } }\n`)
   }
 }
+
+/** The same with components: each module has one with types, state and children. */
+function makeReact(folder, size, tool) {
+  fs.mkdirSync(folder, { recursive: true })
+  fs.symlinkSync(packages, path.join(folder, 'node_modules'))
+  const write = (name, text) => fs.writeFileSync(path.join(folder, name), text)
+  write('package.json', '{ "private": true, "type": "module" }\n')
+  write('tsconfig.json', '{ "compilerOptions": { "target": "ES2022", "jsx": "react-jsx", "module": "ESNext", "moduleResolution": "bundler" } }\n')
+  for (let i = 0; i < size; i++) {
+    const children = [2 * i + 1, 2 * i + 2].filter((child) => child < size)
+    const body = Array.from({ length: 8 }, (_, k) => `function f${i}_${k}<T extends number>(a: T, b: number = ${k}): number { return (a as number) + b * ${k} }`).join('\n')
+    write(`m${i}.tsx`, `import { useState, type ReactNode } from 'react'\n` + children.map((child) => `import { C${child}, v${child} } from './m${child}'\n`).join('')
+      + `interface Props${i} { label?: string; children?: ReactNode }\n${body}\n`
+      + `export const v${i}: number = ${[`f${i}_0(1)`, ...children.map((child) => `v${child}`)].join(' + ')}\n`
+      + `export function C${i}({ label = 'm${i}', children }: Props${i}) {\n  const [on, set] = useState<boolean>(false)\n`
+      + `  return (\n    <div className={on ? 'on' : 'off'} title={label} onClick={() => set(!on)}>\n      ${children.map((child) => `<C${child} />`).join('')}{children}\n    </div>\n  )\n}\n`)
+  }
+  write('greet.tsx', greeting(true, 'start'))
+  write('style.css', '#out { color: rgb(0, 0, 0) }\n')
+  write('app.tsx', `import { Greet } from './greet'\nimport { C0, v0 } from './m0'\nexport function App() { return <><p id="out"><Greet /> {v0}</p><C0 /></> }\n`)
+  write('main.tsx', `import { createRoot } from 'react-dom/client'\nimport { App } from './app'\nimport './style.css'\ncreateRoot(document.getElementById('root')!).render(<App />)\n`)
+  const script = tool === 'rsbuild' ? '' : '<script type="module" src="./main.tsx"></script>'
+  write('index.html', `<!doctype html>\n<html><head></head>\n<body><div id="root"></div>${script}</body></html>\n`)
+  if (tool === 'vite') write('vite.config.mjs', `import react from '@vitejs/plugin-react'\nexport default { plugins: [react()] }\n`)
+  if (tool === 'rsbuild') {
+    write('rsbuild.config.mjs', `import { pluginReact } from '@rsbuild/plugin-react'\nexport default { plugins: [pluginReact()], source: { entry: { index: './main.tsx' } }, html: { template: './index.html' }, dev: { lazyCompilation: false } }\n`)
+  }
+}
+const isReact = process.argv.includes('--react')
+const greeting = (react, text) => react ? `export function Greet() { return <b>{'${text}'}</b> }\n` : `export const greet = () => '${text}'\n`
 
 const all_tools = {
   amybuild: (folder, port) => [amybuild, ['dev', folder, '--port', port]],
@@ -137,7 +169,7 @@ const end = (server) => { server.kill('SIGKILL'); running.delete(server) }
 
 async function measure(tool, size, round) {
   const folder = path.join(temporary, `${tool}-${size}-${round}`)
-  makeApp(folder, size, tool)
+  ;(isReact ? makeReact : makeApp)(folder, size, tool)
   const port = String(await freePort())
   const [command, args] = tools[tool](folder, port)
   const page = await openPage()
@@ -160,7 +192,7 @@ async function measure(tool, size, round) {
 
     const scripts = [], styles = [], frames = []
     for (let i = 0; i < edits; i++) {
-      const [change, frame] = await edit(page, path.join(folder, 'greet.js'), `export const greet = () => 't${i}'\n`,
+      const [change, frame] = await edit(page, path.join(folder, isReact ? 'greet.tsx' : 'greet.js'), greeting(isReact, `t${i}`),
         `document.querySelector('#out')?.textContent === 't${i} ${size}'`)
       scripts.push(change)
       frames.push(frame)

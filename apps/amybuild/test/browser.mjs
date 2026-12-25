@@ -19,7 +19,8 @@ const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'amybuild-'))
 const root = path.join(temporary, 'app')
 fs.cpSync(new URL('app', import.meta.url).pathname, root, { recursive: true })
 fs.writeFileSync(path.join(temporary, 'secret.txt'), 'secret')
-fs.writeFileSync(path.join(root, '.env'), 'secret')
+fs.cpSync(new URL('packages', import.meta.url).pathname, path.join(root, 'node_modules'), { recursive: true })
+fs.writeFileSync(path.join(root, '.env'), 'HIDDEN=secret\nVITE_OPEN="open" # for all\n')
 fs.symlinkSync(path.join(temporary, 'secret.txt'), path.join(root, 'link.txt'))
 const file = (name) => path.join(root, name)
 const write = (name, text) => fs.writeFileSync(file(name), text)
@@ -210,6 +211,45 @@ assert.ok(bundled.length > 20)
 await forms(`window.log = []; import('/forms/main.js').then(() => 0)`)
 await until(forms, `window.finished`, 2)
 assert.deepEqual(bundled, JSON.parse(await forms(`JSON.stringify(window.log)`)))
+
+// TypeScript, JSX, packages of npm and code for Node. The first six are what esbuild makes of `types.ts`.
+const typed = await openPage(`http://localhost:${port}/typed/`)
+await until(typed, `(${overlay}) + document.querySelector('#title')?.textContent`, 'typed typed')
+assert.deepEqual(JSON.parse(await typed(`JSON.stringify(window.log)`)), [
+  15, 'square 4', true, 'square', ['extra', 'name', 'size', 'swapped', 'text'],
+  ['field 3 undefined', 'method 3 object', 'parameter 3 number', 'class 1 undefined'],
+  { 0: 'Small', 5: 'Large', 6: 'Huge', 7: 'Both', 9: 'More', Small: 0, Large: 5, Huge: 6, Name: 'name', Both: 7, More: 9 },
+  'Huge', 2, ['one', 'two'], 'round', 3, { a: 1 }, 'function', 1,
+  'default of old', '1,for browsers,undefined,common,8,true', 'MODULE_NOT_FOUND', ['code', 'default', 'early', 'said'], 'module inner', 'inner',
+  'development', 'open', 'hidden'])
+assert.equal(await typed(`document.querySelector('main').innerHTML`), '<h1 id="title">typed typed</h1><i id="a">a</i><i id="b">b</i>'
+  + '<p id="text">two   words &amp; "more" in lines</p><b>many</b>')
+assert.equal(await typed(`getComputedStyle(document.querySelector('#title')).color`), 'rgb(1, 2, 3)')
+
+// Components, hooks and style sheets are replaced while the page goes on. Other hooks mean that the state cannot be kept.
+await typed(`window.marker = 1`)
+const change = (name, from, to) => write(name, fs.readFileSync(file(name), 'utf8').replace(from, to))
+change('typed/item.tsx', '{label}</i>', '{label}!</i>')
+await until(typed, `document.querySelector('#a').textContent`, 'a!')
+change('typed/app.tsx', '<b>many', '<b>lots')
+await until(typed, `document.querySelector('b').textContent`, 'lots')
+change('typed/app.tsx', `{ label: 'b' }`, `{ label: 'c' }`)
+await until(typed, `document.querySelector('#c')?.textContent`, 'c!')
+change('typed/main.css', '3)', '4)')
+await until(typed, `getComputedStyle(document.querySelector('#title')).color`, 'rgb(1, 2, 4)')
+assert.deepEqual(JSON.parse(await typed(`JSON.stringify([window.refreshed, window.marker])`)), [['1,0', '1,0', '0,1'], 1])
+
+// A mistake is shown in the line of the file, and a package that is missing until somebody installs it.
+change('typed/item.tsx', 'label: string }', 'label: }')
+await until(typed, `(${overlay}).includes('/typed/item.tsx:1:34')`, true)
+change('typed/item.tsx', 'label: }', 'label: string }')
+await until(typed, overlay, '')
+change('typed/item.tsx', '\n', `\nimport { late } from 'late'\n`)
+change('typed/item.tsx', '{label}!', '{late}')
+await until(typed, `(${overlay}).includes('cannot resolve "late"')`, true)
+fs.mkdirSync(file('node_modules/late'))
+write('node_modules/late/index.js', 'export const late = "late"\n')
+await until(typed, `document.querySelector('#a').textContent + (${overlay})`, 'late')
 
 // The server goes and comes back with other files.
 server.child.kill()

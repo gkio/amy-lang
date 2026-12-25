@@ -4,6 +4,8 @@ import { Form, Unit, findCircles, link, newUnit } from "./link"
 import { scanPage, scanStyle } from "./scan"
 import { Edit, problemAt, readScript } from "./script"
 import { replaceUses } from "./scope"
+import { compile } from "./types"
+import { Language } from "../jsparse/scan"
 import { joinPath, urlOf } from "./url"
 import { acceptKey, textFrame } from "./websocket"
 
@@ -137,4 +139,30 @@ test("shared modules on top of each other are climbed once", t => {
   const change = changed(mut graph, 72)
   t.ok(!change.reload)
   t.is(change.replaced.length, 73)
+})
+
+test("types go, and all else stays where it was", t => {
+  const text = `import { A, type B, c } from "./a"
+import { D } from "./d"
+interface I { a: A }
+export const x = <T,>(a: T, b?: number): T => (a as unknown as T)!
+let y = c as any
+(x)(1)
+export { type B, x as z }
+`
+  const made = compile(text, Language.TypeScript, {})
+  t.is(made.error, "")
+  const lines = made.text.split("\n")
+  const before = text.split("\n")
+  t.is(lines.length, before.length)
+  // `A` and `D` were only types.
+  t.is(lines[0].split(" ").filter(part => part != "").join(" "), `import { c } from "./a"`)
+  t.is(lines[0].indexOf("c }"), before[0].indexOf("c }"))
+  t.is(lines[1].trim(), ";")
+  t.is(lines[2].trim(), ";")
+  t.is(lines[3].split(" ").filter(part => part != "").join(" "), "export const x = ( a , b ) => (a )")
+  t.is(lines[3].indexOf("=>"), before[3].indexOf("=>"))
+  t.is(lines[4].trim(), "let y = c;")
+  t.is(lines[6], "export {         x as z }")
+  t.ok(compile("let a = 1\nlet b: = 2\n", Language.TypeScript, {}).error.startsWith("2:8"))
 })

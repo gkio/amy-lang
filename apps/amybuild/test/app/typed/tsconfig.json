@@ -1,0 +1,5 @@
+{
+  // As most projects write it, with a comma too many.
+  "extends": "./tsconfig.base",
+  "compilerOptions": { "paths": { "@/*": ["./*"] }, },
+}

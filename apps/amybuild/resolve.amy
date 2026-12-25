@@ -1,0 +1,450 @@
+//! Which file an import means: by its ending, `paths` of `tsconfig.json`, and packages of npm with their `exports`. Works with
+//! whole paths. Asks for each folder once and remembers what is in it, until somebody calls `forget`.
+
+import { readFile, readFolder } from "fs"
+import { unescaped } from "../jsparse/characters"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { COMPUTED, Kind, Tree } from "../jsparse/tree"
+import { Options } from "./types"
+
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+extern function free(memory: Ptr<u8>)
+extern function strlen(text: Ptr<u8>): i64
+
+/// How a module asks: `Style` is `@import` in a style sheet.
+export enum Way { Import, Require, Style }
+
+/// What Node has and a browser does not. A script that asks for one gets an empty object, as with the other bundlers.
+const NODE = ["assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib"]
+
+/// The file for something that is left out on purpose.
+export const EMPTY = "/@empty"
+
+const ENDINGS = [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"]
+
+/// A file in JSON, read as JavaScript, so that comments and commas too many do not matter.
+struct Json {
+  folder: string
+  tree: Tree
+
+  root(): i64 {
+    // `export default {...}`
+    const tree = this.tree
+    return tree.problem != null || tree.nodes.length < 3 ? 0 : tree.nodes.length - 3
+  }
+  /// The value with this name in an object, or 0.
+  field(node: i64, name: string): i64 {
+    if (node == 0 || this.tree.kind(node) != Kind.Object) return 0
+    for (const part of this.tree.parts(node)) if (this.tree.kind(part) == Kind.Property && this.name(part) == name) return part - 1
+    return 0
+  }
+  name(property: i64): string { return this.text(this.tree.firstPart(property)) }
+  /// The text of a string, or an empty one.
+  text(node: i64): string {
+    if (node == 0 || this.tree.kind(node) != Kind.String) return ""
+    return unescaped(this.tree.text.slice(this.tree.start(node) + 1, this.tree.end(node) - 1))
+  }
+}
+
+/// `paths` of a `tsconfig.json`: what stands before and behind the star, and where that leads.
+struct Alias { before: string, after: string, star: bool, targets: string[] }
+
+struct Config {
+  aliases: Alias[] = []
+  base: string = ""
+  define: bool = true
+  source: string = "react"
+  jsx: bool = false
+}
+
+export struct Resolver {
+  /// The names in each folder, and whether they are folders themselves.
+  folders: Map<string, Map<string, bool>>
+  packages: Map<string, Json>
+  configs: Map<string, i64>
+  known: Config[] = []
+
+  /// Something may be new or gone.
+  mut forget() { this.folders.clear() }
+
+  /// The file that `spec` means in `file`, without links in its path, or `null`.
+  mut find(file: string, spec: string, way: Way): string | null {
+    const folder = folderOf(file)
+    if (spec.startsWith("/")) return this.file(spec, way)
+    if (spec.startsWith("./") || spec.startsWith("../") || spec == "." || spec == "..") return this.redirected(this.file(joined(folder, spec), way))
+    if (spec.startsWith("#")) {
+      const own = this.packageOf(folder)
+      const json = this.packages.get(own)
+      if (json == null) return null
+      const to = this.mapped(own, json.field(json.root(), "imports"), spec, way)
+      return to == "" ? null : to.startsWith("/") ? this.file(to, way) : this.find(file, to, way)
+    }
+    if (way != Way.Style && !folder.includes("/node_modules/")) {
+      const alias = this.aliased(folder, spec, way)
+      if (alias != null) return alias
+    }
+    const own = this.packageOf(folder)
+    const replaced = this.browserOf(own, spec)
+    if (replaced == EMPTY) return EMPTY
+    if (replaced != "") return this.file(replaced, way)
+    const found = this.packaged(folder, spec, way)
+    if (found != null) return found
+    const plain = spec.startsWith("node:") ? spec.slice(5, spec.length) : spec
+    if (NODE.includes(plain.slice(0, plain.indexOf("/") ?? plain.length))) return EMPTY
+    // In style sheets, `a.css` is a neighbour if there is no such package.
+    return way == Way.Style ? this.file(joined(folder, spec), way) : null
+  }
+
+  // ---- files ----
+
+  /// Whether there is something at this path, and if it is a folder. `null` if there is nothing.
+  mut at(path: string): bool | null {
+    const slash = lastSlash(path)
+    const folder = slash == 0 ? "/" : path.slice(0, slash)
+    if (!this.folders.has(folder)) {
+      const names = new Map<string, bool>()
+      try { for (const entry of readFolder(folder)) names.set(entry.name.clone(), entry.isFolder) } catch {}
+      this.folders.set(folder.clone(), names)
+    }
+    const names = this.folders.get(folder)
+    return names == null ? null : names.get(path.slice(slash + 1, path.length))
+  }
+
+  mut isFile(path: string): bool { return this.at(path) == false }
+
+  /// The file at this path, maybe with an ending or as the index of a folder.
+  mut file(path: string, way: Way): string | null {
+    const kind = this.at(path)
+    if (kind == false) return path.clone()
+    if (way == Way.Style) {
+      if (kind == null && this.isFile(`${path}.css`)) return `${path}.css`
+      return null
+    }
+    for (const ending of ENDINGS) if (this.isFile(`${path}${ending}`)) return `${path}${ending}`
+    // TypeScript wants the name that the file will have: `./a.js` for `a.ts`.
+    for (const [from, to] of [[".js", ".ts"], [".js", ".tsx"], [".jsx", ".tsx"], [".mjs", ".mts"], [".cjs", ".cts"]] as [string, string][]) {
+      if (kind == null && path.endsWith(from) && this.isFile(`${path.slice(0, path.length - from.length)}${to}`)) return `${path.slice(0, path.length - from.length)}${to}`
+    }
+    if (kind != true) return null
+    if (this.isFile(`${path}/package.json`)) {
+      const main = this.mainOf(path, way)
+      if (main != "" && main != path) {
+        const found = this.file(main, way)
+        if (found != null) return found
+      }
+    }
+    for (const ending of ENDINGS) if (this.isFile(`${path}/index${ending}`)) return `${path}/index${ending}`
+    return null
+  }
+
+  // ---- packages ----
+
+  /// The closest folder above with a `package.json`, or nothing.
+  mut packageOf(folder: string): string {
+    let at = folder.clone()
+    while (at.length > 1) {
+      if (this.isFile(`${at}/package.json`)) {
+        this.open(at)
+        return at
+      }
+      at = folderOf(at).clone()
+    }
+    return ""
+  }
+
+  mut open(folder: string) {
+    if (this.packages.has(folder)) return
+    this.packages.set(folder.clone(), readJson(`${folder}/package.json`))
+  }
+
+  mut packaged(from: string, spec: string, way: Way): string | null {
+    let slash = spec.indexOf("/")
+    if (spec.startsWith("@") && slash != null) slash = spec.indexOf("/", slash + 1)
+    const name = spec.slice(0, slash ?? spec.length)
+    const rest = `.${spec.slice(slash ?? spec.length, spec.length)}`
+    // A package can use its own name.
+    const own = this.packageOf(from)
+    const self = this.packages.get(own)
+    if (self != null && self.text(self.field(self.root(), "name")) == name && self.field(self.root(), "exports") != 0) return this.inside(own, rest, way)
+    let at = from.clone()
+    while (true) {
+      const place = `${at == "/" ? "" : at}/node_modules`
+      if (!at.endsWith("/node_modules") && this.at(place) != null && this.at(`${place}/${name}`) != null) {
+        // Links lead to where the package really is, so that nobody gets it twice.
+        const real = realOf(`${place}/${name}`)
+        if (real != null) return this.inside(real, rest, way)
+      }
+      if (at.length <= 1) return null
+      at = folderOf(at).clone()
+      if (at == "") at = "/"
+    }
+  }
+
+  /// `rest` is `.` or `./more`.
+  mut inside(folder: string, rest: string, way: Way): string | null {
+    this.open(folder)
+    const json = this.packages.get(folder)
+    if (json == null) return null
+    const exports = json.field(json.root(), "exports")
+    if (exports != 0) {
+      const to = this.mapped(folder, exports, rest, way)
+      return to == "" ? null : this.redirected(this.file(to, way))
+    }
+    if (rest == ".") {
+      const main = this.mainOf(folder, way)
+      return this.redirected(this.file(main == "" ? `${folder}/index` : main, way) ?? this.file(`${folder}/index`, way))
+    }
+    return this.redirected(this.file(joined(folder, rest), way))
+  }
+
+  mainOf(folder: string, way: Way): string {
+    const json = this.packages.get(folder)
+    if (json == null) {
+      const own = readJson(`${folder}/package.json`)
+      return mainIn(own, folder, way)
+    }
+    return mainIn(json, folder, way)
+  }
+
+  /// What `exports` or `imports` say about a name, as a whole path or another package. Nothing if they do not have it.
+  mapped(folder: string, map: i64, name: string, way: Way): string {
+    const json = this.packages.get(folder)
+    if (json == null || map == 0) return ""
+    const tree = json.tree
+    const isMap = tree.kind(map) == Kind.Object && tree.parts(map).some(part => tree.kind(part) == Kind.Property && (json.name(part).startsWith(".") || json.name(part).startsWith("#")))
+    if (!isMap) return name == "." ? target(json, map, "", way) : ""
+    const exact = json.field(map, name)
+    if (exact != 0) return target(json, exact, "", way)
+    // The longest one with a star that fits.
+    let best = 0
+    let length = -1
+    let star = ""
+    for (const part of tree.parts(map)) {
+      const key = json.name(part)
+      const at = key.indexOf("*") ?? (key.endsWith("/") ? key.length : -1)
+      if (at < 0 || at <= length || !name.startsWith(key.slice(0, at))) continue
+      const after = at < key.length ? key.slice(at + 1, key.length) : ""
+      if (name.length < at + after.length || !name.endsWith(after)) continue
+      best = part - 1
+      length = at
+      star = name.slice(at, name.length - after.length).clone()
+    }
+    return best == 0 ? "" : target(json, best, star, way)
+  }
+
+  /// What the field `browser` of a package puts in the place of a name: a path, `EMPTY`, or nothing.
+  browserOf(folder: string, name: string): string {
+    const json = this.packages.get(folder)
+    if (json == null) return ""
+    const map = json.field(json.root(), "browser")
+    if (map == 0 || json.tree.kind(map) != Kind.Object) return ""
+    let to = json.field(map, name)
+    if (to == 0 && name.endsWith(".js")) to = json.field(map, name.slice(0, name.length - 3))
+    if (to == 0) return ""
+    if (json.tree.kind(to) == Kind.False) return EMPTY
+    const text = json.text(to)
+    return text.startsWith(".") ? joined(folder, text) : ""
+  }
+
+  mut redirected(file: string | null): string | null {
+    if (file == null) return null
+    const own = this.packageOf(folderOf(file))
+    if (own == "") return file
+    const to = this.browserOf(own, `.${file.slice(own.length, file.length)}`)
+    if (to == "") return file
+    return to == EMPTY ? EMPTY : this.file(to, Way.Import)
+  }
+
+  // ---- tsconfig.json ----
+
+  mut options(file: string): Options {
+    const config = this.known[this.configOf(folderOf(file))]
+    return { define: config.define, source: config.source.clone() }
+  }
+
+  mut configOf(folder: string): i64 {
+    const old = this.configs.get(folder)
+    if (old != null) return old
+    let result = 0
+    if (this.known.length == 0) this.known.push({})
+    if (folder.length > 1 && !folder.endsWith("/node_modules")) {
+      if (this.isFile(`${folder}/tsconfig.json`)) {
+        let config: Config = {}
+        readConfig(`${folder}/tsconfig.json`, 0, mut config)
+        this.known.push(config)
+        result = this.known.length - 1
+      } else result = this.configOf(folderOf(folder))
+    }
+    this.configs.set(folder.clone(), result)
+    return result
+  }
+
+  mut aliased(folder: string, spec: string, way: Way): string | null {
+    const at = this.configOf(folder)
+    let places: string[] = []
+    let best = -1
+    for (const alias of this.known[at].aliases) {
+      const fits = alias.star ? spec.length >= alias.before.length + alias.after.length && spec.startsWith(alias.before) && spec.endsWith(alias.after) : spec == alias.before
+      const length = alias.star ? alias.before.length : spec.length + 1
+      if (!fits || length <= best) continue
+      best = length
+      const middle = alias.star ? spec.slice(alias.before.length, spec.length - alias.after.length) : ""
+      places = alias.targets.map(to => {
+        const star = to.indexOf("*")
+        return star == null ? to.clone() : `${to.slice(0, star)}${middle}${to.slice(star + 1, to.length)}`
+      })
+    }
+    const base = this.known[at].base
+    if (base != "") places.push(joined(base, spec))
+    for (const place of places) {
+      const found = this.file(place, way)
+      if (found != null) return found
+    }
+    return null
+  }
+}
+
+export function newResolver(): Resolver { return { folders: new Map(), packages: new Map(), configs: new Map() } }
+
+function mainIn(json: Json, folder: string, way: Way): string {
+  const root = json.root()
+  const fields = way == Way.Style ? ["style", "main"] : way == Way.Require ? ["browser", "main", "module"] : ["browser", "module", "main"]
+  for (const field of fields) {
+    const text = json.text(json.field(root, field))
+    if (text != "") return joined(folder, text)
+  }
+  return ""
+}
+
+/// What a value in `exports` leads to: a text, the first condition that holds, or the first of a list.
+function target(json: Json, node: i64, star: string, way: Way): string {
+  const tree = json.tree
+  switch (tree.kind(node)) {
+    case Kind.String:
+      const text = json.text(node)
+      const at = text.indexOf("*")
+      const full = at != null ? `${text.slice(0, at)}${star}${text.slice(at + 1, text.length)}` : text.endsWith("/") ? `${text}${star}` : text
+      return full.startsWith(".") ? joined(json.folder, full) : full
+    case Kind.Object:
+      for (const part of tree.parts(node)) {
+        if (tree.kind(part) != Kind.Property || !holds(json.name(part), way)) continue
+        const found = target(json, part - 1, star, way)
+        if (found != "") return found
+      }
+      return ""
+    case Kind.Array:
+      for (const part of tree.parts(node)) {
+        const found = target(json, part, star, way)
+        if (found != "") return found
+      }
+      return ""
+    default: return ""
+  }
+}
+
+function holds(condition: string, way: Way): bool {
+  switch (condition) {
+    case "browser": case "module": case "development": case "default": return true
+    case "import": return way == Way.Import
+    case "require": return way == Way.Require
+    case "style": return way == Way.Style
+    default: return false
+  }
+}
+
+/// Reads a `tsconfig.json` over what it extends. Of one that only refers to others, the first counts.
+function readConfig(path: string, depth: i64, mut config: Config) {
+  if (depth > 8) return
+  const json = readJson(path)
+  const root = json.root()
+  if (root == 0) return
+  const above = json.field(root, "extends")
+  if (above != 0) {
+    const all = json.tree.kind(above) == Kind.Array ? json.tree.parts(above) : [above]
+    for (const one of all) {
+      const name = json.text(one)
+      if (name == "") continue
+      let resolver = newResolver()
+      const file = name.startsWith(".") || name.startsWith("/") ? joined(json.folder, name) : resolver.packaged(json.folder, name, Way.Require) ?? resolver.packaged(json.folder, `${name}/tsconfig.json`, Way.Require) ?? ""
+      if (file == "") continue
+      readConfig(resolver.isFile(file) ? file : `${file}.json`, depth + 1, mut config)
+    }
+  }
+  const options = json.field(root, "compilerOptions")
+  const references = json.field(root, "references")
+  if (options == 0 && references != 0) {
+    const parts = json.tree.parts(references)
+    const to = parts.length == 0 ? "" : json.text(json.field(parts[0], "path"))
+    if (to != "") readConfig(to.endsWith(".json") ? joined(json.folder, to) : `${joined(json.folder, to)}/tsconfig.json`, depth + 1, mut config)
+  }
+  if (options == 0) return
+  const source = json.text(json.field(options, "jsxImportSource"))
+  if (source != "") config.source = source
+  const year = json.text(json.field(options, "target"))
+  if (year != "") config.define = isNew(year)
+  const define = json.field(options, "useDefineForClassFields")
+  if (define != 0) config.define = json.tree.kind(define) == Kind.True
+  const base = json.text(json.field(options, "baseUrl"))
+  if (base != "") config.base = joined(json.folder, base)
+  const paths = json.field(options, "paths")
+  if (paths == 0 || json.tree.kind(paths) != Kind.Object) return
+  config.aliases.clear()
+  const from = config.base == "" ? json.folder : config.base
+  for (const part of json.tree.parts(paths)) {
+    if (json.tree.kind(part) != Kind.Property || json.tree.kind(part - 1) != Kind.Array) continue
+    const key = json.name(part)
+    const star = key.indexOf("*")
+    const targets: string[] = []
+    for (const one of json.tree.parts(part - 1)) targets.push(joined(from, json.text(one)))
+    config.aliases.push({ before: key.slice(0, star ?? key.length).clone(), after: star == null ? "" : key.slice(star + 1, key.length).clone(), star: star != null, targets })
+  }
+}
+
+/// From ES2022 on, TypeScript leaves fields as they are.
+function isNew(target: string): bool {
+  if (target.length < 6 || (target[0] | 32) != "e") return true
+  const year = parseInt(target.slice(2, target.length))
+  return year == null || year >= 2022
+}
+
+function readJson(path: string): Json {
+  let text = ""
+  try { text = try readFile(path) } catch {}
+  return { folder: folderOf(path).clone(), tree: parse(`export default ${text}`, Language.JavaScript, Goal.Module) }
+}
+
+// ---- paths ----
+
+function lastSlash(path: string): i64 {
+  let slash = path.length - 1
+  while (slash > 0 && path[slash] != "/") slash--
+  return slash
+}
+
+export function folderOf(file: string): ref string { return file.slice(0, lastSlash(file)) }
+
+/// `path` as seen from `folder`, without `.` and `..`.
+export function joined(folder: string, path: string): string {
+  const parts: string[] = []
+  const whole = path.startsWith("/") ? path.clone() : `${folder}/${path}`
+  for (const part of whole.split("/")) {
+    if (part == "" || part == ".") continue
+    if (part == "..") parts.pop()
+    else parts.push(part.clone())
+  }
+  return `/${parts.join("/")}`
+}
+
+/// The path without any links in it, or `null` if there is nothing.
+export function realOf(path: string): string | null {
+  const name = `${path}\0`
+  const bytes = name.bytes()
+  unsafe {
+    const real = realpath(__address(bytes[0]), null)
+    if (real == null) return null
+    const text = __text(real, strlen(real)).clone()
+    free(real)
+    return text
+  }
+}

@@ -26,7 +26,7 @@ export struct Change {
   /// No module can take it.
   reload: bool = false
   updates: Update[] = []
-  /// Style sheets of pages that have to be loaded again.
+  /// Style sheets of pages and scripts that have to be loaded again.
   styles: i64[] = []
   /// Modules whose new version is going to run.
   replaced: i64[] = []
@@ -108,13 +108,12 @@ export struct Graph {
     if (seen.includes(id)) return
     seen.push(id)
     this.modules[id].version++
-    if (this.modules[id].entry) { if (!change.styles.includes(id)) change.styles.push(id) }
+    const byScript = this.modules[id].importers.some(one => this.modules[one].type == Type.Script)
+    if (this.modules[id].entry || byScript) { if (!change.styles.includes(id)) change.styles.push(id) }
     else if (this.modules[id].importers.length == 0 && !this.dropped(id)) change.reload = true
     const importers = this.modules[id].importers.map(x => x)
     for (const importer of importers) {
-      // A script or a page with a style sheet in it: only a reload is sure.
       if (this.modules[importer].type == Type.Style) this.restyle(importer, mut seen, mut change)
-      else if (this.modules[importer].type != Type.Page) change.reload = true
     }
   }
 }

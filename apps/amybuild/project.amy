@@ -3,16 +3,15 @@
 import { FileWatcher, fileInfo, openFile, readFile, readFolder, watchFiles } from "fs"
 import { client } from "./client"
 import { Graph, Change, Type } from "./graph"
+import { Language } from "../jsparse/scan"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
+import { EMPTY, Resolver, Way, folderOf, joined, newResolver, realOf } from "./resolve"
 import { Link, Part, scanPage, scanStyle } from "./scan"
 import { Script, Use, problemAt, readScript } from "./script"
+import { Options, compile } from "./types"
 import { decode, isExternal, joinPath, textOf, urlOf } from "./url"
 
 extern function getpid(): i32
-extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
-extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
-extern function free(memory: Ptr<u8>)
-extern function strlen(text: Ptr<u8>): i64
 
 /// What is known of the file of a module.
 struct State {
@@ -44,7 +43,7 @@ export struct Text { id: i64, path: string, text: string }
 struct Answer { id: i64, code: Text[] }
 
 /// What many threads read at once.
-struct Job { file: string, type: Type, checked: bool }
+struct Job { file: string, type: Type, options: Options }
 struct Loaded { found: bool = false, text: string = "", script: Script = {}, size: i64 = -1, modified: i64 = 0 }
 
 /// A few looks after a change, so that it covers the coarsest clock of a file system. Only if it does not tell itself.
@@ -57,6 +56,8 @@ const WATCHES = 128
 const GLANCES = 256
 
 const PAGE = "/@amybuild/page"
+/// In front of the whole path of a file that is not below the root, such as a package.
+const OUTSIDE = "/@fs"
 
 /// `path` is that of the page, if it is one.
 export struct Page { body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8", path: string = "" }
@@ -74,7 +75,8 @@ export struct Project {
   /// Counts what a page could have missed.
   version: i64 = 0
 
-  /// What imports are called that do not say the whole name of the file.
+  resolver: Resolver
+  /// What was found for the folder of a file and the name that it asks for.
   aliases: Map<string, i64>
   /// Who imports what has changed, so the circles have to be looked for again.
   rewired: bool = false
@@ -106,7 +108,7 @@ export struct Project {
 
   /// The answer for the path of a request.
   mut get(request: string): Page {
-    if (request == "/@amybuild/client.js") return { body: `const __at="${this.at()}";${client}`, type: "text/javascript; charset=utf-8" }
+    if (request == "/@amybuild/client.js") return { body: this.head(), type: "text/javascript; charset=utf-8" }
     const isBundle = request.startsWith(`${PAGE}/`)
     const isMap = isBundle && request.endsWith(".js.map")
     const isModule = request.startsWith("/@amybuild/module/")
@@ -115,7 +117,13 @@ export struct Project {
     // What starts with a dot is nobody's business: `.env`, `.git`.
     if (path == null || path.includes("/.")) return { body: "Not found", status: 404 }
     if (isModule) return this.module(path)
-    const found = find(this.root, path)
+    // Of all other files, only those that a script asked for.
+    if (path.startsWith(`${OUTSIDE}/`)) {
+      const id = this.graph.ids.get(path)
+      if (id == null || this.units[id].form != Form.Url || !readInto(this.states[id].file, mut this.buffer)) return { body: "Not found", status: 404 }
+      return { body: this.buffer.clone(), type: mime(path) }
+    }
+    const found = find(this.root, path) ?? find(this.root, `/public${path}`)
     if (found == null) return { body: "Not found", status: 404 }
     const type = mime(found)
     if (typeOf(found) == Type.Page) {
@@ -128,19 +136,22 @@ export struct Project {
       return { body: this.style(id), type }
     }
     const id = this.idOf(found)
-    if (!this.states[id].loaded) {
-      this.states[id].raw = true
-      this.states[id].loaded = true
-      this.enter(this.states[id].file)
-      this.unwatched.push(id)
-      const info = fileInfo(this.states[id].file)
-      if (info != null) {
-        this.states[id].size = info.size
-        this.states[id].modified = info.modified
-      }
-    }
+    if (!this.states[id].loaded) this.serve(id)
     if (!readInto(this.states[id].file, mut this.buffer)) return { body: "Not found", status: 404 }
+    if (typeOf(found) == Type.Script) return { body: this.made(id).text, type: "text/javascript; charset=utf-8" }
     return { body: this.buffer.clone(), type }
+  }
+
+  /// From now on, browsers get the file as it is.
+  mut serve(id: i64) {
+    this.states[id].raw = true
+    this.states[id].loaded = true
+    this.enter(this.states[id].file)
+    this.unwatched.push(id)
+    const info = fileInfo(this.states[id].file)
+    if (info == null) return
+    this.states[id].size = info.size
+    this.states[id].modified = info.modified
   }
 
   /// Reads a page or a style sheet with all that it needs, if that has not happened yet.
@@ -158,7 +169,8 @@ export struct Project {
 
   /// A module that a script asks for while it runs, with all that it needs, as `client.amy` understands it.
   mut module(path: string): Page {
-    const found = find(this.root, path)
+    const file = this.resolver.file(this.fileOf(path), Way.Import)
+    const found = file == null ? null : find(this.root, this.pathOf(file))
     if (found == null || typeOf(found) != Type.Script && !found.endsWith(".json")) return { body: "Not found", status: 404 }
     const id = this.prepare(found)
     this.need(id, "", true)
@@ -188,10 +200,29 @@ export struct Project {
   mut idOf(path: string): i64 {
     const id = this.graph.id(path, isExternal(path) ? Type.External : typeOf(path))
     if (id == this.states.length) {
-      this.states.push({ file: isExternal(path) ? "" : `${this.root}${path}` })
+      this.states.push({ file: isExternal(path) ? "" : this.fileOf(path) })
       this.units.push(newUnit(path))
     }
     return id
+  }
+
+  /// Where the module is on disk, and back.
+  fileOf(path: string): string { return path.startsWith(`${OUTSIDE}/`) ? path.slice(OUTSIDE.length, path.length).clone() : `${this.root}${path}` }
+  pathOf(file: string): string {
+    return file.startsWith(this.root) && file.length > this.root.length && file[this.root.length] == "/" ? file.slice(this.root.length, file.length).clone() : `${OUTSIDE}${file}`
+  }
+
+  /// What a script says about its language, without the text of `buffer` being JavaScript already.
+  mut optionsOf(file: string): Options {
+    if (languageOf(file) == null) return {}
+    let options = this.resolver.options(file)
+    options.refresh = !isPackaged(file)
+    return options
+  }
+  /// The file in `buffer` as the browser understands it, or why it cannot.
+  mut made(id: i64): Loaded {
+    const file = this.states[id].file.clone()
+    return compiled(file, this.buffer.clone(), this.optionsOf(file))
   }
 
   /// Reads modules and all that they import, one generation after the other, each with all processors.
@@ -201,10 +232,10 @@ export struct Project {
       const jobs: Job[] = []
       for (const id of wanted) {
         const file = this.states[id].file
-        jobs.push({ file: file.clone(), type: this.graph.modules[id].type, checked: this.enter(file) })
+        this.enter(file)
+        jobs.push({ file: file.clone(), type: this.graph.modules[id].type, options: this.optionsOf(file) })
       }
-      const root = this.root
-      let all = jobs.parallelMap(job => load(root, job))
+      let all = jobs.parallelMap(job => load(job))
       let next: i64[] = []
       while (wanted.length > 0) {
         const id = wanted.pop() ?? 0
@@ -237,16 +268,20 @@ export struct Project {
     const accepts: i64[] = []
     if (type == Type.Script && problem == "") {
       for (const request of script.requests) {
-        const to = this.resolve(path, request.spec, mut next)
+        let to = this.resolve(path, request.spec, request.use == Use.Require ? Way.Require : Way.Import, mut next)
+        if (to < 0 && request.use == Use.Require) {
+          // Code for Node looks whether something is there, and only needs an error if not.
+          to = this.idOf(`${OUTSIDE}/missing/${request.spec}`)
+          this.states[to].loaded = true
+          this.states[to].file = ""
+        }
         if (to < 0) {
-          const bare = !request.spec.startsWith(".") && !request.spec.startsWith("/")
-          const why = bare ? "packages of npm are not supported yet" : "it is not in the project"
-          problem = `${path}:${problemAt(text, request.start, `cannot resolve "${request.spec}": ${why}`)}`
+          problem = `${path}:${problemAt(text, request.start, `cannot resolve "${request.spec}": there is no such package in node_modules`)}`
           break
         }
-        if (this.graph.modules[to].type == Type.Style) {
-          problem = `${path}:${problemAt(text, request.start, "a script cannot import a style sheet yet; use a <link> in the page")}`
-          break
+        if (this.graph.modules[to].type == Type.Style && this.units[to].form != Form.Style) {
+          this.units[to].form = Form.Style
+          this.units[to].stale = true
         }
         targets.push(to)
         if (request.use == Use.Accept) accepts.push(to)
@@ -273,11 +308,11 @@ export struct Project {
         if (!imports.includes(targets[i])) imports.push(targets[i])
         if (script.requests[i].use == Use.Static && !deps.includes(targets[i])) deps.push(targets[i])
       }
-      this.units[id].form = Form.Script
+      this.units[id].form = script.common ? Form.Common : Form.Script
     } else if (type == Type.Style) {
       for (const ref of scanStyle(text)) {
         if (ref.link == Link.Address || isExternal(ref.spec)) continue
-        const to = this.resolve(path, ref.spec, mut next)
+        const to = this.resolve(path, ref.spec, Way.Style, mut next)
         if (to >= 0 && !imports.includes(to)) imports.push(to)
       }
     } else if (type == Type.Page) {
@@ -287,7 +322,7 @@ export struct Project {
       }
       for (const ref of scanPage(text)) {
         if (ref.part != Part.Style || isExternal(ref.spec)) continue
-        const to = this.resolve(path, ref.spec, mut next)
+        const to = this.resolve(path, ref.spec, Way.Style, mut next)
         if (to >= 0 && !imports.includes(to)) imports.push(to)
       }
     } else this.units[id].form = Form.Json
@@ -305,11 +340,23 @@ export struct Project {
     this.units[id].deps = deps
     this.units[id].script = script
     this.graph.link(id, imports, accepts, accepted)
-    if (shapeOf(this.units[id]) != before) {
+    if (type == Type.Style) {
+      let seen: i64[] = []
+      this.repaint(id, mut seen)
+    } else if (shapeOf(this.units[id]) != before) {
       let seen: i64[] = []
       this.spread(id, mut seen)
     }
     return true
+  }
+
+  /// Style sheets have those in them that they import.
+  mut repaint(id: i64, mut seen: i64[]) {
+    if (seen.includes(id)) return
+    seen.push(id)
+    this.units[id].stale = true
+    const importers = this.graph.modules[id].importers.filter(one => this.graph.modules[one].type == Type.Style)
+    for (const importer of importers) this.repaint(importer, mut seen)
   }
 
   /// Somebody imports `name` from the module, or all of it.
@@ -326,7 +373,7 @@ export struct Project {
     const ids: i64[] = []
     for (const ref of scanPage(text)) {
       if (ref.part == Part.Script && !isExternal(ref.spec)) {
-        const to = this.resolve(path, ref.spec, mut next)
+        const to = this.resolve(path, ref.spec, Way.Style, mut next)
         if (to >= 0) ids.push(to)
       } else if (ref.part == Part.Inline) {
         const id = this.idOf(`${path}#${ids.length}`)
@@ -345,36 +392,49 @@ export struct Project {
     return ids
   }
 
-  /// The module that `spec` means in the file `from`, or -1 if that cannot be one.
-  mut resolve(from: string, spec: string, mut next: i64[]): i64 {
-    if (isExternal(spec)) {
+  /// The module that `spec` means in the file `from`, or -1 if there is no such package.
+  mut resolve(from: string, spec: string, way: Way, mut next: i64[]): i64 {
+    if (isExternal(spec) && !spec.startsWith("#") && !spec.startsWith("node:")) {
       const id = this.idOf(spec)
       this.states[id].loaded = true
       this.units[id].form = Form.External
       return id
     }
-    if (typeOf(from) != Type.Style && typeOf(from) != Type.Page && !spec.startsWith("./") && !spec.startsWith("../") && !spec.startsWith("/")) return -1
-    const joined = joinPath(from, spec)
-    if (joined == null || joined.includes("/.")) return -1
-    const known = this.graph.ids.get(joined) ?? this.aliases.get(joined)
+    const key = `${folderOf(from)}\0${way as i64}${spec}`
+    const known = this.aliases.get(key)
     if (known != null) return known
-    let path = joined.clone()
-    const type = typeOf(joined)
-    if (type == Type.Other && !joined.endsWith(".json")) {
-      const found = find(this.root, joined) ?? find(this.root, `${joined}.js`) ?? find(this.root, `${joined}/index.js`)
-      path = found ?? `${joined}.js`
-      if (found != null && path != joined) this.aliases.set(joined.clone(), this.graph.ids.get(path) ?? this.graph.modules.length)
+    const file = this.fileOf(from)
+    // In a page or a style sheet it is a URL.
+    let path = way == Way.Style ? joinPath(from, spec) : null
+    if (path != null && find(this.root, path) == null) path = null
+    if (path == null) {
+      const name = way == Way.Style || spec.startsWith("#") ? spec : spec.slice(0, spec.indexOf("?") ?? spec.length)
+      const found = this.resolver.find(file, name.startsWith("/") ? `${this.root}${name}` : name, way)
+      if (found != null) path = found == EMPTY ? EMPTY : this.pathOf(found)
+    }
+    if (path == null) {
+      if (way != Way.Style && !spec.startsWith(".") && !spec.startsWith("/")) return -1
+      // Whoever makes that file later is heard.
+      const place = way == Way.Style ? joinPath(from, spec) : this.pathOf(spec.startsWith("/") ? `${this.root}${spec}` : joined(folderOf(file), decode(spec)))
+      if (place == null) return -1
+      path = typeOf(place) == Type.Other && !place.endsWith(".json") && way != Way.Style ? `${place}.js` : place
     }
     const old = this.graph.ids.get(path)
-    if (old != null) return old
+    if (old != null) {
+      if (!this.units[old].missing) this.aliases.set(key, old)
+      return old
+    }
     const id = this.idOf(path)
-    if (typeOf(path) == Type.Other && !path.endsWith(".json")) {
+    if (path == EMPTY) {
+      this.units[id].form = Form.Empty
+      this.states[id].loaded = true
+      this.states[id].file = ""
+    } else if (typeOf(path) == Type.Other && !path.endsWith(".json")) {
       // Only its address matters.
       this.units[id].form = Form.Url
-      this.states[id].raw = true
-      this.states[id].loaded = true
-      this.unwatched.push(id)
+      this.serve(id)
     } else next.push(id)
+    this.aliases.set(key, id)
     return id
   }
 
@@ -403,8 +463,9 @@ export struct Project {
     let codes = stale.parallelMap(id => link(units, id))
     while (stale.length > 0) {
       const id = stale.pop() ?? 0
-      const code = codes.pop()
+      let code = codes.pop()
       if (code == null) break
+      if (this.units[id].form == Form.Style) code.text = `__d[${id}]=[[],(function(__e,__m){__m.sheet(${JSON.stringify(this.style(id))});return{}}),4,${JSON.stringify(urlOf(this.units[id].path, 0))}];\n`
       let problem = code.problem.clone()
       const type = this.graph.modules[id].type
       if (type == Type.Page || type == Type.Style) {
@@ -414,7 +475,7 @@ export struct Project {
       }
       this.units[id].code = code
       this.units[id].stale = false
-      if (type != Type.Page && type != Type.Style) this.fresh.push(id)
+      if (type != Type.Page && (type != Type.Style || this.units[id].form == Form.Style)) this.fresh.push(id)
       if (problem != "") {
         this.unlinked.set(id, `${this.units[id].path}:${problem}`)
         continue
@@ -451,6 +512,10 @@ export struct Project {
     }
     // Something came into a folder or left it: maybe a file that was looked for.
     if (around) for (let id = 0; id < this.states.length; id++) if (this.states[id].gone && !ids.includes(id)) ids.push(id)
+    if (around || changed.length == 0 && this.errors.size > 0) {
+      this.resolver.forget()
+      this.aliases.clear()
+    }
     for (let i = 0; i < WATCHES && this.unwatched.length > 0; i++) {
       const id = this.unwatched.pop() ?? 0
       this.watch(id)
@@ -460,6 +525,7 @@ export struct Project {
 
     let next: i64[] = []
     for (const id of ids) if (this.look(id, mut next)) change.reload = true
+    if (around || changed.length == 0 && this.errors.size > 0) this.retry(mut next)
     if (next.length > 0) this.crawl(next)
     this.connect()
     for (let id = 0; id < this.states.length && this.errors.size > 0; id++) if (this.graph.dropped(id)) this.errors.delete(id)
@@ -471,6 +537,21 @@ export struct Project {
     this.repaired = false
     if (change.reload) this.fresh.clear()
     return change
+  }
+
+  /// Asks again for what was not found, which may be there by now, maybe with another ending.
+  mut retry(mut next: i64[]) {
+    const again: i64[] = []
+    for (const [id, _] of this.errors) if (this.states[id].broken != "" && !this.states[id].gone) again.push(id)
+    for (let id = 0; id < this.units.length; id++) {
+      if (this.units[id].missing) for (const importer of this.graph.modules[id].importers) if (!again.includes(importer) && this.graph.modules[importer].type == Type.Script) again.push(importer)
+    }
+    for (const id of again) {
+      const file = this.states[id].file
+      if (file == "" || !readInto(file, mut this.buffer)) continue
+      const loaded = this.made(id)
+      if (loaded.script.error == "" && this.accept(id, loaded, mut next) && !this.held.includes(id)) this.held.push(id)
+    }
   }
 
   /// Looks at one file. True if only loading the page again can show the change.
@@ -496,14 +577,15 @@ export struct Project {
     }
     const gone = info == null || !readInto(this.states[id].file, mut this.buffer)
     if (this.units[id].missing) {
-      if (!this.enter(this.states[id].file) || gone) return false
+      if (gone) return false
+      this.enter(this.states[id].file)
       this.states[id].loaded = true
       this.watch(id)
-      const script = this.graph.modules[id].type == Type.Script ? readScript(this.buffer) : ({} as Script)
-      this.accept(id, { found: true, text: this.buffer.clone(), script }, mut next)
+      this.accept(id, this.made(id), mut next)
       return false
     }
-    const isOld = !gone && (this.states[id].broken != "" ? this.buffer == this.states[id].broken : this.buffer == this.units[id].text)
+    const loaded = gone ? ({} as Loaded) : this.made(id)
+    const isOld = !gone && loaded.text == (this.states[id].broken != "" ? this.states[id].broken : this.units[id].text)
     if (isOld) {
       this.states[id].vanished = 0
       if (!this.states[id].gone) return false
@@ -528,8 +610,7 @@ export struct Project {
     this.states[id].gone = false
     // Another file may have taken its place.
     this.watch(id)
-    const script = this.graph.modules[id].type == Type.Script ? readScript(this.buffer) : ({} as Script)
-    if (this.accept(id, { found: true, text: this.buffer.clone(), script }, mut next) && !this.held.includes(id)) this.held.push(id)
+    if (this.accept(id, loaded, mut next) && !this.held.includes(id)) this.held.push(id)
     return false
   }
 
@@ -543,33 +624,29 @@ export struct Project {
 
   mut watch(id: i64) {
     const file = this.states[id].file.clone()
-    if (file == "") return
+    // Nobody edits what npm has put there, and there can be thousands.
+    if (file == "" || isPackaged(file)) return
     const watch = this.watcher.add(file)
     if (watch >= 0) this.watches.set(watch, id)
     else if (fileInfo(file) != null) this.deaf = true
   }
 
-  /// Whether the folder of a file is really below the root. From the first time on, it is watched.
-  mut enter(file: string): bool {
+  /// Watches the folder of a file, from the first time on.
+  mut enter(file: string) {
+    if (file == "" || isPackaged(file)) return
     const folder = folderOf(file)
-    const known = this.folders.get(folder)
-    if (known != null) return known >= 0
+    if (this.folders.has(folder)) return
     const real = realOf(folder)
     if (real == null) {
       // There is no such folder yet. The closest one that exists hears of it.
       let above = folderOf(folder).clone()
-      while (above != this.root && fileInfo(above) == null) above = folderOf(above).clone()
+      while (above.length > 1 && fileInfo(above) == null) above = folderOf(above).clone()
       this.watcher.addFolder(above)
-      return true
-    }
-    if (real != this.root && !isBelow(this.root, real)) {
-      this.folders.set(folder.clone(), -1)
-      return false
+      return
     }
     const watch = this.watcher.addFolder(folder)
     if (watch < 0) this.deaf = true
     else this.folders.set(folder.clone(), watch)
-    return true
   }
 
   // ---- what a browser gets ----
@@ -629,10 +706,12 @@ export struct Project {
     }
   }
 
+  /// The start of every script for a page, in one line more than `client` has.
+  head(): string { return `const __at="${this.at()}",__env=${environment(this.root)};${client}` }
+
   mut bundle(id: i64): string {
     const orders = this.orders(id)
-    const start = `const __at="${this.at()}";${client}`
-    let out = start.clone()
+    let out = this.head()
     for (const order of orders) {
       for (const one of order.ids) {
         out.push(this.units[one].code.text)
@@ -655,11 +734,14 @@ export struct Project {
     for (const order of this.orders(id)) {
       for (const one of order.ids) {
         const code = this.units[one].code
-        if (this.units[one].form == Form.Script && code.start > 0) {
+        if ((this.units[one].form == Form.Script || this.units[one].form == Form.Common) && code.start > 0) {
+          // The tools show the file as it is, not without its types.
+          let text = this.units[one].text.clone()
+          if (languageOf(this.units[one].path) != null) readInto(this.states[one].file, mut text)
           let mappings = "AAAA"
           for (const byte of this.units[one].text.bytes()) if (byte == "\n") mappings.push(";AACA")
           const path = JSON.stringify(this.units[one].path)
-          sections += `${sections == "" ? "" : ","}{"offset":{"line":${line - 1},"column":${code.start}},"map":{"version":3,"names":[],"sources":[${path}],"sourcesContent":[${JSON.stringify(this.units[one].text)}],"mappings":"${mappings}"}}`
+          sections += `${sections == "" ? "" : ","}{"offset":{"line":${line - 1},"column":${code.start}},"map":{"version":3,"names":[],"sources":[${path}],"sourcesContent":[${JSON.stringify(text)}],"mappings":"${mappings}"}}`
         }
         for (const byte of code.text.bytes()) if (byte == "\n") line++
       }
@@ -730,6 +812,26 @@ export struct Project {
   }
 }
 
+/// `import.meta.env`: the mode, and what the `.env` files say about names that start with `VITE_`. All others are secrets.
+function environment(root: string): string {
+  const values = new Map<string, string>()
+  for (const name of [".env", ".env.local", ".env.development", ".env.development.local"]) {
+    let text = ""
+    if (!readInto(`${root}/${name}`, mut text)) continue
+    for (const whole of text.split("\n")) {
+      const line = whole.trim()
+      const at = line.indexOf("=")
+      if (at == null || !line.startsWith("VITE_")) continue
+      const value = line.slice(at + 1, line.length).trim()
+      const quote = value.length > 1 && (value[0] == "\"" || value[0] == "'") ? value.indexOf(value.slice(0, 1), 1) : null
+      values.set(line.slice(0, at).trim().clone(), quote != null ? value.slice(1, quote).clone() : value.slice(0, value.indexOf(" #") ?? value.length).trim().clone())
+    }
+  }
+  let out = `{BASE_URL:"/",MODE:"development",DEV:true,PROD:false,SSR:false`
+  for (const [name, value] of values) out += `,${JSON.stringify(name)}:${JSON.stringify(value)}`
+  return `${out}}`
+}
+
 /// The answer for a page. It needs only that file, so a browser gets it while all others are still being read. `null` if the
 /// request is for something else.
 export function openPage(root: string, request: string): Page | null {
@@ -778,54 +880,46 @@ export function openProject(folder: string): Project throws {
   if (root == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
   return {
     root, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
-    watches: new Map(), folders: new Map(),
+    watches: new Map(), folders: new Map(), resolver: newResolver(),
   }
 }
 
 /// Reads and parses one file.
-function load(root: string, job: Job): Loaded {
-  let loaded: Loaded = {}
-  if (!job.checked) return loaded
-  if (isLink(job.file)) {
-    const real = realOf(job.file)
-    if (real == null || !isBelow(root, real)) return loaded
-  }
+function load(job: Job): Loaded {
   const info = fileInfo(job.file)
-  if (info == null) return loaded
+  if (info == null) return {}
+  let text = ""
   // Not with `readInto`: that leaves room for more, which a thousand files would keep.
-  try { loaded.text = try readFile(job.file) } catch { return loaded }
-  loaded.found = true
+  try { text = try readFile(job.file) } catch { return {} }
+  let loaded = compiled(job.file, text, job.options)
   loaded.size = info.size
   loaded.modified = info.modified
-  if (job.type == Type.Script) loaded.script = readScript(loaded.text)
   return loaded
 }
 
-function folderOf(file: string): ref string {
-  let slash = file.length - 1
-  while (file[slash] != "/") slash--
-  return file.slice(0, slash)
-}
-
-function isLink(path: string): bool {
-  const name = `${path}\0`
-  const bytes = name.bytes()
-  let to: u8[8]
-  unsafe { return readlink(__address(bytes[0]), __address(to[0]), 8) >= 0 }
-}
-
-/// The path without any links in it, or `null` if there is nothing.
-function realOf(path: string): string | null {
-  const name = `${path}\0`
-  const bytes = name.bytes()
-  unsafe {
-    const real = realpath(__address(bytes[0]), null)
-    if (real == null) return null
-    const text = __text(real, strlen(real)).clone()
-    free(real)
-    return text
+/// The text of a file as JavaScript, if it is a script, and what is in it.
+function compiled(file: string, own text: string, options: Options): Loaded {
+  const language = languageOf(file)
+  if (language != null) {
+    const result = compile(text, language, options)
+    if (result.error != "") return { found: true, text, script: { error: result.error } }
+    let script = readScript(result.text)
+    script.typed = language != Language.Jsx
+    return { found: true, text: result.text, script }
   }
+  if (typeOf(file) != Type.Script) return { found: true, text }
+  const script = readScript(text)
+  return { found: true, text, script }
 }
+
+/// What has to become JavaScript first.
+function languageOf(file: string): Language | null {
+  if (file.endsWith(".ts") || file.endsWith(".mts") || file.endsWith(".cts")) return Language.TypeScript
+  return file.endsWith(".tsx") ? Language.Tsx : file.endsWith(".jsx") ? Language.Jsx : null
+}
+
+/// Whether npm has put it there.
+function isPackaged(file: string): bool { return file.includes("/node_modules/") }
 
 function isBelow(root: string, path: string): bool {
   return path.length > root.length && path.startsWith(root) && path[root.length] == "/" && !path.slice(root.length, path.length).includes("/.")
@@ -849,7 +943,7 @@ function readInto(path: string, mut text: string): bool {
 }
 
 function typeOf(path: string): Type {
-  if (path.endsWith(".js") || path.endsWith(".mjs")) return Type.Script
+  if (path.endsWith(".js") || path.endsWith(".mjs") || path.endsWith(".cjs") || languageOf(path) != null) return Type.Script
   if (path.endsWith(".css")) return Type.Style
   if (path.endsWith(".html")) return Type.Page
   return Type.Other
@@ -860,7 +954,7 @@ function mime(path: string): string {
     [".html", "text/html; charset=utf-8"], [".js", "text/javascript; charset=utf-8"], [".mjs", "text/javascript; charset=utf-8"],
     [".css", "text/css; charset=utf-8"], [".json", "application/json"], [".svg", "image/svg+xml"], [".png", "image/png"],
     [".jpg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"], [".ico", "image/x-icon"], [".woff2", "font/woff2"],
-    [".wasm", "application/wasm"], [".txt", "text/plain; charset=utf-8"],
+    [".wasm", "application/wasm"], [".avif", "image/avif"], [".woff", "font/woff"], [".ttf", "font/ttf"], [".mp3", "audio/mpeg"], [".mp4", "video/mp4"], [".txt", "text/plain; charset=utf-8"],
   ]
   for (let i = 0; i < types.length; i++) if (path.endsWith(types[i][0])) return types[i][1].clone()
   return "application/octet-stream"

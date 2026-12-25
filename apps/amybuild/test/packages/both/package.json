@@ -1,0 +1,10 @@
+{
+  "name": "both",
+  "main": "./nothing.js",
+  "exports": {
+    ".": { "node": "./nothing.js", "import": "./module.mjs", "require": "./common.cjs" },
+    "./lib/*": [{ "nobody": "./nothing.js" }, "./lib/*.js"],
+    "./secret": null
+  },
+  "imports": { "#inner": "./lib/inner.js" }
+}

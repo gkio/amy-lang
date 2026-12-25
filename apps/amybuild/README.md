@@ -1,8 +1,7 @@
 # AmyBuild
 
-A development server for HTML, CSS and native JavaScript modules, written in Amy. Edits show in the browser without loading
-the page again. This is the first milestone of [#45](https://github.com/gkio/amy-lang/issues/45); it does not build for
-production yet.
+A development server for web apps in JavaScript, TypeScript, JSX and CSS, with packages of npm, written in Amy. Edits show in the browser without loading
+the page again. It does not build for production yet: [#45](https://github.com/gkio/amy-lang/issues/45).
 
 ```sh
 amy build apps/amybuild/amybuild.amy -o amybuild
@@ -13,7 +12,8 @@ amy build apps/amybuild/amybuild.amy -o amybuild
 
 | Changed | The page |
 | --- | --- |
-| a style sheet, also one that another `@import`s | gets the new rules |
+| a style sheet of the page or of a script, also one that another `@import`s | gets the new rules |
+| a React component or a hook | draws it again and keeps its state, unless its hooks are others now |
 | a module that accepts itself, or that whoever imports it accepts | runs the new module, and keeps its state |
 | a module that nobody accepts, a page, any other file | loads again |
 | a module in an import cycle that a change has to go through | loads again |
@@ -26,13 +26,25 @@ if (import.meta.hot) {
 }
 ```
 
+## What it understands
+
+- **TypeScript and JSX**: `.ts`, `.mts`, `.cts`, `.tsx`, `.jsx`. Types are only removed, never checked. Enums, namespaces,
+  `constructor(private a)` and `experimentalDecorators` work. From the closest `tsconfig.json` come `paths`, `baseUrl`,
+  `target`, `useDefineForClassFields`, `jsxImportSource` and `extends`. Imports that only types need go away.
+- **React Refresh**, without a plugin or package for it.
+- **Packages** from every `node_modules` above the file, with `exports`, `imports`, `browser`, `module` and `main`, links of a
+  workspace, and code for Node (`require`, `module.exports`). What only Node has, such as `fs`, is an empty object.
+- `import "./a.css"`, `import data from "./a.json"`, and the address of any other file: `import logo from "./logo.svg"`.
+- `import.meta.env` with `VITE_…` from the `.env` files, `import.meta.hot`, `process.env.NODE_ENV`, and files in `public/`.
+
 ## What it does not do yet
 
-TypeScript and JSX, packages of npm (`import "react"`), CSS imported by JavaScript, CSS modules, columns in source maps, and
-`amybuild build`, `preview` and `analyze`. Imports need `./`, `../` or `/`; `.js` and `/index.js` may be left out.
+CSS modules, Sass, `import.meta.glob`, `?raw` and `?worker`, workers in TypeScript, columns in source maps, and `amybuild build`,
+`preview` and `analyze`. No Vue or Svelte files, no `namespace A.B`, no `emitDecoratorMetadata`. A changed `tsconfig.json` or
+`package.json` needs a new start.
 
 Only files below the folder are served, none that start with a dot, none through a link that leads outside, and only to
-requests for `localhost` or `127.0.0.1`.
+requests for `localhost` or `127.0.0.1`. A file elsewhere, as in a workspace, is served only if a script imports it.
 
 ## How it works
 
@@ -42,6 +54,8 @@ line stays a line.
 
 | File | |
 | --- | --- |
+| `types.amy` | makes JavaScript of TypeScript and JSX, and finds the components |
+| `resolve.amy` | which file an import means |
 | `script.amy`, `scan.amy` | what a script, a style sheet or a page needs and offers, with [jsparse](../jsparse) for scripts |
 | `link.amy`, `scope.amy` | makes a function of a module, finds circles, and says when an import leads nowhere |
 | `graph.amy` | who imports whom, and what a change means; no files and no connections |
@@ -51,6 +65,9 @@ line stays a line.
 
 - The server starts reading before anybody asks, with all processors, and sends the page at once, while it still reads the
   rest.
+- TypeScript becomes JavaScript as text: types turn into spaces, so lines and mostly columns stay, and the result is read
+  again as JavaScript. Twice as much to read, but nobody else has to know what a type is. All 11,324 files of VS Code
+  take 1.2 s of one processor.
 - An import is a constant of the function, since whatever it comes from has run before. Only what changes later
   (`export let`), and what is in a circle, is looked up at each use.
 - A module offers only what somebody imports. That made the first page a third faster to run. If an edit needs more, the
@@ -60,7 +77,10 @@ line stays a line.
   for 50 looks, since a program may be about to write it.
 
 `test/browser.mjs` runs `test/app/forms` twice, as AmyBuild sends it and as the browser loads the same files by itself. Both
-have to do the same in the same order.
+have to do the same in the same order. TypeScript was compared with esbuild: of the files of VS Code, the 6,659 without enums,
+decorators or fields in constructors are the same program, but for 8 where an import too many stays or fields are written
+another way; the rest is run, not compared. 66 packages of npm (React, MUI, D3, Three, lodash, Apollo, ...) offer the same
+names as in a bundle of esbuild.
 
 ## Measured
 
@@ -90,7 +110,22 @@ edits for 10 modules, where Vite and Rsbuild are from a run of their own.
 | CSS edit to changed page | 1.5 ms | 2.5 ms |
 | memory | 60 MiB | 553 MiB |
 
-The others can do more: TypeScript, JSX and npm. Here all of them only had plain JavaScript to serve. Of the first page with
-10,000 modules, 0.15 s are the server, nearly all of it opening files.
+Of the first page with 10,000 modules, 0.15 s are the server, nearly all of it opening files.
 
-`node benchmarks/amybuild/compare.mjs ./amybuild` repeats it, with Vite and Rsbuild as well.
+The same with React components in TypeScript, where an edit goes through React Refresh. 2 rounds with 12 edits each, and one
+with 6 edits for 10,000 modules:
+
+| 1,000 components | AmyBuild | Bun | Vite | Rsbuild |
+| --- | ---: | ---: | ---: | ---: |
+| first page | 129 ms | 172 ms | 955 ms | 387 ms |
+| edit of a component to changed page | 1.6 ms | 2.9 ms | 67 ms | 72 ms |
+| CSS edit to changed page | 1.1 ms | 1.7 ms | 63 ms | 66 ms |
+| memory | 19 MiB | 115 MiB | 334 MiB | 380 MiB |
+
+| 10,000 components | AmyBuild | Bun |
+| --- | ---: | ---: |
+| first page | 749 ms | 1,044 ms |
+| edit of a component to changed page | 2.6 ms | 3.6 ms |
+| memory | 88 MiB | 633 MiB |
+
+`node benchmarks/amybuild/compare.mjs ./amybuild` repeats it, with `--react` for the second part.
