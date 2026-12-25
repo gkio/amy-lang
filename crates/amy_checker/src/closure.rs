@@ -8,7 +8,8 @@
 //! A function that is kept can outlast the variables around it, so its struct has their values instead: numbers are
 //! copied and everything else moves in. It can be called through any number of borrows at once, so it cannot change them.
 use super::call::{Arg, Target};
-use super::own::Part;
+use super::follow::Root;
+use super::own::{numbered, Need, Part};
 use super::{node, Checker, Frame, Instance, Item, State};
 use amy_ast::{Arrow, Expr, ExprKind, Mode, Param, Signature, TyExpr, TyKind};
 use amy_ast::intern::Name;
@@ -32,6 +33,8 @@ pub(super) struct Closure {
     pub parts: Vec<Vec<Part>>,
     /// Those of which a function in it keeps a copy, and where that is.
     pub copied: Vec<(usize, Span)>,
+    /// What it relies on for them, after checks around it.
+    pub needs: Vec<(usize, Need)>,
     /// What is left to finish: the parameters, the state of the checker, and the code.
     unfinished: Option<(Vec<L>, Frame, E)>,
 }
@@ -76,14 +79,14 @@ impl Outer {
 }
 
 /// An outer variable that an arrow function uses.
-struct Capture {
+pub(super) struct Capture {
     /// The local standing for it inside, and the variable itself.
-    local: L,
+    pub local: L,
     outer: L,
     /// Where it is changed first, if it is.
     changed: Option<Span>,
-    /// What it is known not to be whenever the function runs.
-    known: Vec<usize>,
+    /// What it and its fields are known not to be whenever the function runs; see `known_about`.
+    pub known: Vec<(usize, usize)>,
 }
 
 impl Closure {
@@ -294,7 +297,8 @@ impl Checker<'_> {
     /// Makes a function whose parameters and code `check` returns. What that uses from around it is captured.
     #[allow(clippy::type_complexity)]
     pub(super) fn closure_of(&mut self, span: Span, signature: FnType, check: &mut dyn FnMut(&mut Self, &FnType) -> Res<(Vec<L>, E)>) -> Res<E> {
-        let mut frame = Frame::new(signature.ret);
+        let known = self.f.known.iter().copied().filter(|(spot, _)| matches!(spot.root, Root::Table(_))).collect();
+        let mut frame = Frame { known, ..Frame::new(signature.ret) };
         std::mem::swap(&mut self.f, &mut frame);
         self.f.outer = Some(Box::new(Outer { frame, captures: Vec::new(), span, kept: signature.how == Use::Kept }));
         self.f.fails = signature.error.is_some();
@@ -309,6 +313,7 @@ impl Checker<'_> {
         }
         // The body may run any number of times during the call.
         self.forget_changed(span);
+        let fields = self.known_fields();
         let mut borrows = Vec::new();
         for c in &captures {
             // One that takes a variable over says where it uses that. So does a loop, whose body does not look like a function.
@@ -323,6 +328,8 @@ impl Checker<'_> {
             inner.locals[c.local].ty = borrow.ty;
             borrows.push(borrow);
         }
+        self.f.known.retain(|(spot, _)| !spot.is_field());
+        self.f.known.extend(fields);
 
         let (error, fails) = (signature.error, inner.failed);
         self.settle_error(error, fails, span)?;
@@ -336,6 +343,7 @@ impl Checker<'_> {
             calls: captures.iter().map(|c| &inner.locals[c.local]).find(|l| self.is_passed_function(l.ty)).map(|l| l.name),
             parts: Vec::new(),
             copied: Vec::new(),
+            needs: Vec::new(),
             unfinished: None,
         });
         self.instances.push(Instance { name: "arrow function".into(), user: self.user, state: State::InProgress, decl: None, depth: 0, by: self.checking });
@@ -497,6 +505,9 @@ impl Checker<'_> {
             part.join(&mut self.closures[id].parts[at(l)]);
         }
         self.closures[id].copied = used.copied.into_iter().map(|(l, span)| (at(l), span)).collect();
+        // The function around this one has to confirm it.
+        self.f.followed.extend(used.needs.iter().map(|(_, need)| need.at()));
+        self.closures[id].needs = numbered(used.needs, at);
         self.instances[self.closures[id].function].state = State::Done(Box::new(function));
         Ok(())
     }
@@ -578,7 +589,7 @@ impl Checker<'_> {
         r
     }
 
-    fn captures(&self) -> &[Capture] {
+    pub(super) fn captures(&self) -> &[Capture] {
         self.f.outer.as_ref().map_or(&[], |outer| &outer.captures)
     }
 
@@ -595,21 +606,14 @@ impl Checker<'_> {
         }
         let (outer, variable, mut known) = self.outside(|c| {
             let l = c.local(name)?;
-            Some((l, Local { ty: c.place_of(l, span).ty, ..c.f.locals[l] }, c.excluded(l)))
+            Some((l, Local { ty: c.place_of(l, span).ty, ..c.f.locals[l] }, c.known_about(Root::Local(l)).collect::<Vec<_>>()))
         })?;
-        // The function can run again after a change further down in it.
-        known.retain(|tag| self.lasts(variable, *tag, span));
+        // The function can run again after a change further down in it. One of a field shows later: see `follow.rs`.
+        known.retain(|(path, tag)| *path != 0 || self.lasts(variable, *tag, span));
         let local = self.f.locals.len();
         self.f.locals.push(Local { binding: Binding::Captured, ..variable });
         self.f.outer.as_mut()?.captures.push(Capture { local, outer, changed: None, known });
         Some(local)
-    }
-
-    /// What a local is known not to be at this point; see `Known`.
-    pub(super) fn excluded(&self, l: L) -> Vec<usize> {
-        let here = self.f.known.iter().filter(|(known, _)| *known == l).map(|(_, tag)| *tag);
-        let around = self.captures().iter().filter(|c| c.local == l).flat_map(|c| &c.known);
-        here.chain(around.copied()).collect()
     }
 
     /// Notes that the address of `l` is taken, if that is an outer variable, also for the functions around this one.

@@ -10,6 +10,7 @@ mod constant;
 mod evaluate;
 mod facts;
 mod fail;
+mod follow;
 mod foreign;
 mod group;
 mod inspect;
@@ -395,6 +396,8 @@ struct Checker<'a> {
     starts_threads: bool,
     /// Where something is changed through the first, it is also changed through the second.
     links: Vec<(Span, Span)>,
+    /// The fields that something was known about: the one each is in, and its name. The first stands for a variable itself.
+    paths: Vec<(usize, Name)>,
     /// The functions `test` and `run` of the standard module for tests.
     test: Option<(usize, usize)>,
     /// What an editor asks. Then mistakes do not stop the check.
@@ -416,6 +419,8 @@ enum Implied {
     Fails(Span),
     /// A function uses the array or struct declared here, so it is a table.
     Table(Span),
+    /// The field used first was checked, but what is second may have changed it since, if anything did. So it counts as not checked.
+    Unsure(Span, Span),
 }
 
 /// Why the compiler copies a text that the program only names.
@@ -593,6 +598,12 @@ struct Frame {
     /// If the caller changes what this function returns a borrow of: how many parameters it has.
     lends: Option<usize>,
     known: Known,
+    /// Where the program relies on what is known of a field, also in the arrow functions in this function.
+    followed: Set<Span>,
+    /// What was known of fields, and where that ended.
+    forgotten: Vec<(follow::Spot, Span)>,
+    /// The variables that hold what a field was known to be, and where that is used.
+    claimed: Vec<(L, Span)>,
     /// Variables of a `for...in`, with the field that each is the name of.
     keys: Vec<(L, Name)>,
     /// Whether a `try` around this point allows calls that can fail, and how many of those around it handle errors.
@@ -622,13 +633,13 @@ struct Frame {
     looked: Set<Span>,
 }
 
-/// What locals are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
+/// What places are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
 /// counting from 1.
-type Known = Vec<(L, usize)>;
+type Known = Vec<(follow::Spot, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, named: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), followed: Set::default(), forgotten: Vec::new(), claimed: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, named: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -714,6 +725,7 @@ impl<'a> Checker<'a> {
             completed: Vec::new(),
             starts_threads: false,
             links: Vec::new(),
+            paths: vec![(0, Name::new(""))],
             test: None,
             question: None,
         }

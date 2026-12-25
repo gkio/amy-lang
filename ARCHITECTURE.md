@@ -52,6 +52,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_system`** `memory.rs`, `heap.rs`, `usage.rs` | what Rust's compiler cannot check: machine code, shared memory, processes; memory for threads that compile; clocks |
 | **`amy_checker`** `lib.rs`, `body.rs`, `call.rs` | names, types, generics, narrowing of `T \| null` |
 | `fail.rs` | `throw`, `try` and `catch` |
+| `follow.rs` | what a check has said about a variable or a field, until something seen here changes it |
 | `closure.rs` | arrow functions, and which outer variables they use |
 | `constant.rs` | tables that functions share, and defaults of fields |
 | `evaluate.rs` | runs functions while compiling, for tables that they make |
@@ -65,6 +66,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `limit.rs` | interfaces, and the check of functions where they are written |
 | `layout.rs` | where fields are in memory |
 | `own.rs` | who owns what, which borrows are in the way, where values are dropped |
+| `own/confirm.rs` | whether a checked field is still what the check said, wherever `follow.rs` relied on it |
 | `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
@@ -201,6 +203,13 @@ which is checked as if it said `mut` for `this`. Nobody writes it, as nobody wri
 types: a parameter that cannot contain what is returned, such as the key, stays as it is. `Implied::Lent` keeps what is
 only true in that version apart, so a program that changes nothing gets the same code as before. An error in there names
 the call that wanted to change something.
+
+**A check of a field is confirmed by the ownership pass.** After `if (user.city != null)`, TypeScript goes on believing it when a call
+sets the field to null, and Kotlin and Dart refuse to believe it if anybody could change the field. Neither knows what a call does. Amy
+does, but only once the types are known, and the types need the answer. So the check of the types assumes that a field stays as
+it is until something it sees changes it, and notes where it relied on that (`follow.rs`). The ownership pass then knows all changes, also through
+calls, other names and closures, and confirms each place (`own/confirm.rs`). If it cannot, `Implied::Unsure` has the function checked again
+without the assumption there. That gives the ordinary error and names the change, and nothing that was accepted before is refused.
 
 **A struct that borrows is a borrow.** The language has no lifetimes, so nothing could say how long an array of borrows
 lasts. C# has the same problem and solves it with `ref struct`, which may hold borrows and can be stored nowhere. In

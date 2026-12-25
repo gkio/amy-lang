@@ -770,7 +770,7 @@ for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("="
 ## Null
 
 Only a `T | null` can be null, and its value can be used where the compiler knows it is there.
-Comparing a variable with `null` is what tells it:
+Comparing it with `null` is what tells it:
 
 ```ts
 function parity(n: i64 | null): string {
@@ -786,8 +786,31 @@ print(next + 1)                  // error: this may be null; compare it with `nu
 ```
 
 This follows `if`, `else`, `&&`, `||`, `!`, `?:`, loops and early exits. Assigning a value makes the
-variable usable as well; assigning `null`, or passing it as `mut`, ends that. It works for variables,
-not for fields: put `node.next` in a `const` first.
+variable usable as well; assigning `null`, or passing it as `mut`, ends that.
+
+It works for fields too, until something may have changed the field or what it is in: an assignment, or a call that changes what it is
+given, also by way of another function or another name. A call that only reads changes nothing, nor does one that changes the
+city itself:
+
+```ts
+struct City { name: string }
+struct User { city: City | null, age: i64 = 0 }
+
+function rename(city: City) { city.name += "!" }
+function leave(user: User) { user.city = null }
+
+function show(user: User) {
+  if (user.city == null) return
+  user.age += 1
+  rename(user.city)
+  print(user.city.name)                       // still there
+  leave(user)
+  print(user.city.name)                       // error: this may be null; compare it with `null` first
+}
+```
+
+The same holds for parts of a tuple and for constants. An item, as in `users[i].city`, and what a call returns can be something else
+each time: put those in a `const` first.
 
 ## One of several types
 
@@ -828,7 +851,7 @@ print(shapes[0].radius)                       // error: this can be Circle or Sq
   the one with a default for all others. If
   there are two, `{ side: 2.0 } as Square` says which.
 - Only a `type` can have members that are not null: `function show(id: i64 | string)` is an error.
-- What is known about a variable ends when it gets another value or is passed as `mut`, as with `null`.
+- What is known about a variable or a field ends as with `null`. A `switch` tells it only about a variable, `instanceof` about both.
 - `extend Shape { ... }` adds methods to all of them. Such a method can change what is in `this`, but not make it a
   different `Shape`, since the call would not show that. A function with a `mut` parameter can.
 - If a member is a `type` as well, a first `switch` finds that, and a second one what it is.

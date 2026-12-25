@@ -246,7 +246,7 @@ print(evaluate(simplify(e)))                           // -2
   write `Expr | null` where it is used. Every choice except `T | null` needs a name of its own with `type`.
 - An object becomes the member with exactly its fields. If two fit, say which: `{ side: 2.0 } as Square`.
   `switch` and `instanceof` tell them apart also if their fields are the same.
-- Only variables are narrowed. For a field or an item: `const part = e.left`, then `part instanceof Num`.
+- `instanceof` narrows variables and fields, `switch` only variables. For an item: `const part = parts[i]`, then `part instanceof Num`.
 
 ## Newer parts
 
@@ -292,16 +292,17 @@ cells[0] = 1
 struct Node { value: i64, next: Node | null }
 
 function last(node: Node): i64 {
-  const next = node.next                               // a field has to go into a variable first
-  if (next == null) return node.value
-  return last(next)                                    // here it is a Node
+  if (node.next == null) return node.value
+  return last(node.next)                               // here it is a Node
 }
 print(last({ value: 1, next: { value: 2, next: null } }))
 const port = parseInt("80x") ?? 8080
 ```
 
-A test narrows a variable through `if`, `else`, `&&`, `||`, `?:`, loops and early `return`, `continue` and `break`, until
-the variable gets another value. `??` gives a value for `null`. There is no `?.` and no `!`.
+A test narrows a variable or a field through `if`, `else`, `&&`, `||`, `?:`, loops and early `return`, `continue` and `break`, until
+something may have changed it: a new value, or a call that changes `node`, also without `mut` in front. The error then says which. Ask again after
+that, or take `const next = node.next` before. An item (`nodes[i].next`) and the result of a call always need such a `const`. `??` gives
+a value for `null`. There is no `?.` and no `!`.
 
 If the items themselves can be `null`, compare twice: `pop`, `at`, `get` and `receive` of a `(string | null)[]`, `Map` or
 `Channel` return a `string | null | null`.
