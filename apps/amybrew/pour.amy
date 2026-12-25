@@ -21,6 +21,7 @@ import { comparePackages, isHead, versionOf } from "./version"
 import {
   Action, FOLDERS, measure, weigh, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries, lockFormulae, Before, Part, putBack, BUSY,
 } from "./keg"
+import { warningOfTools } from "./xcode"
 import { cleanWork, forget, remember, workFolder } from "./work"
 import {
   Kind, entryAt, targetAt, environment, isLink, makeFolders, folderOf, removeEmptyFolder, removeFile, renamePath, setInterruptible, setMode,
@@ -76,8 +77,12 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
       if (first != "") writeOutput(first)
       if (!wishes.forCask && (more || order.verb == "upgrade" && order.names.length == 0)) writeOutput(view.asText(order))
     }
+    const [warning, tier] = jobs.some(job => job.bottle.made) ? warningOfTools(settings.system) : ["", ""]
+    if (warning != "" && !settings.terminal) printError(warning.slice(0, warning.length - 1))
     setInterruptible(false)
     answer = putAll(settings, packages, order, work, wishes, times, sources)
+    if (settings.terminal) answer.errors = `${warning}${answer.errors}`
+    else answer.errors += tier
   } catch (e) {
     cleanWork(work)
     throw e

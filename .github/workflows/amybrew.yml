@@ -10,6 +10,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# Macs are rare there: only the newest state is worth one.
+concurrency:
+  group: amybrew-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: macos-15
@@ -34,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos-15, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last two damaged half bundle tap, renamed alias" }
+          - { os: macos-15, what: formulae, cases: "uninstall reinstall install upgrade link cleanup post keg" }
           - { os: macos-26, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last two damaged half bundle tap, renamed alias" }
           - { os: macos-26, what: casks, cases: "cask system" }
           - { os: macos-26, what: sources, cases: "source," }

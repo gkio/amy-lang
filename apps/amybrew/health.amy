@@ -14,6 +14,7 @@ import { compareVersions } from "./version"
 import { propertiesOf } from "./mac"
 import { FOLDERS } from "./keg"
 import { putFirst } from "./shell"
+import { Room, TOOLS, Trouble, adviceOf, againTools, checkTools, hasTools, roomOf } from "./xcode"
 import { caskNames, formulaNames, taps } from "./taps"
 import { warningOfTaps } from "./tapping"
 import { textList } from "./values"
@@ -21,9 +22,6 @@ import { sdkFor } from "./compiler"
 import { timed } from "./look"
 import { capitals, small } from "./spelling"
 import { Kind, ask, entryAt, environment, isFolder, isWritable, realPath, targetAt, today } from "./unix"
-
-/// What a check has found. `text` ends as brew's texts do: with a line break if an empty line comes before the advice.
-struct Trouble { text: string, tier: i64 = 1, advice: string = "", commands: string[] = [], affects: string[] = [], links: string[] = [] }
 
 /// The checks, in the order in which they run. The last two take the longest.
 const CHECKS = [
@@ -74,10 +72,6 @@ export function doctor(settings: Settings, packages: Packages, names: string[], 
   return answer
 }
 
-function adviceOf(one: Trouble): string {
-  return one.advice != "" || one.commands.length == 0 ? one.advice : `You can solve this by running:\n  ${one.commands.join("\n  ")}`
-}
-
 function described(one: Trouble): Json {
   const all = Json.object()
   all.set("text", Json.of(one.text))
@@ -97,45 +91,6 @@ function described(one: Trouble): Json {
 function lined(text: string, all: string[]): string { return `${text}\n${all.map(one => `  ${one}\n`).join("")}` }
 
 // ---- What the checks look at ----
-
-const TOOLS = "/Library/Developer/CommandLineTools"
-
-/// The tools of Apple for making programs. Versions are "" where there is nothing.
-struct Room { paths: string[], developer: string, xcode: string, xcodeVersion: string, toolsVersion: string }
-
-function roomOf(): Room {
-  let developer = ""
-  try { ask(["/usr/bin/xcode-select", "--print-path"], mut developer) } catch (e) { }
-  developer = developer.trim().clone()
-  const own = developer != "" && developer != TOOLS && isFolder(developer)
-  const xcode = own ? developer.clone() : isFolder("/Applications/Xcode.app") ? "/Applications/Xcode.app/Contents/Developer" : ""
-  const version = xcode == "" ? "" : propertiesOf(`${xcode.slice(0, xcode.length - 10)}/version.plist`, ["CFBundleShortVersionString"])[0].clone()
-  let tools = ""
-  if (hasTools()) for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0].clone()
-  const paths: string[] = []
-  for (const path of (environment("PATH") ?? "").split(":")) if (path != "" && !paths.some(other => other == path)) paths.push(path)
-  return { paths, developer, xcode, xcodeVersion: version, toolsVersion: tools }
-}
-
-function hasTools(): bool { return entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None }
-
-/// The oldest and the newest version of Xcode for a version of macOS, and the newest Command Line Tools and their clang.
-function versionsFor(system: i64): string[] {
-  switch (system) {
-    case 27: return ["27.0", "27.0", "27.0", "2100.3.34.2"]
-    case 26: return ["26.0", "27.0", "26.6", "2100.1.1.101"]
-    case 15: return ["16.0", "26.3", "16.4", "1700.0.13.5"]
-    case 14: return ["15.0", "16.2", "16.2", "1600.0.26.6"]
-    case 13: return ["14.1", "15.2", "15.1", "1500.1.0.2.5"]
-    case 12: return ["13.1", "14.2", "14.2", "1400.0.29.202"]
-    case 11: return ["12.2", "13.2.1", "13.2", "1300.0.29.30"]
-    default: return [`${system}.0`, `${system}.0`, `${system}.0`, ""]
-  }
-}
-
-function againTools(system: i64): string {
-  return `Update them from Software Update in ${system > 12 ? "System Settings" : "System Preferences"}.\n\nIf that doesn't show you any updates, run:\n  sudo rm -rf ${TOOLS}\n  sudo xcode-select --install\n\nAlternatively, manually download them from:\n  https://developer.apple.com/download/all/.\nYou should download the Command Line Tools for Xcode ${versionsFor(system)[2]}.\n`
-}
 
 function pathAdvice(folder: string): string { return `Consider setting your PATH for example like so:\n  ${putFirst(folder)}\n` }
 
@@ -226,7 +181,6 @@ function receiptOf(settings: Settings, name: string): Json {
 function check(settings: Settings, packages: Packages, room: Room, name: string, found: Trouble[]) throws {
   const prefix = settings.prefix
   const day = today()
-  const limits = versionsFor(settings.system)
   switch (name) {
     case "check_access_directories": {
       const folders = FOLDERS.map(folder => `${prefix}/${folder}`)
@@ -365,24 +319,9 @@ function check(settings: Settings, packages: Packages, room: Room, name: string,
       const commands = ["git config --global core.autocrlf input"]
       found.push({ text: "Suspicious Git newline settings found.\n\nThe detected Git newline settings will cause checkout problems:\n  core.autocrlf = true\n", advice: lined("If you are not routinely dealing with Windows-based projects,\nconsider removing these by running:", commands), commands })
     }
-    case "check_for_installed_developer_tools": if (!hasTools() && room.xcode == "") found.push({ text: "No developer tools installed.\n", advice: "Install the Command Line Tools:\n  xcode-select --install\n" })
-    case "check_xcode_minimum_version": if (room.xcodeVersion != "" && compareVersions(room.xcodeVersion, limits[0]) < 0) found.push({ text: `Xcode ${room.xcodeVersion} at ${room.xcode.slice(0, room.xcode.length - 19)} is below the minimum supported version.\n`, advice: `Update to Xcode ${limits[1]} or delete the old version.\nXcode can be updated from the App Store.\n` })
-    case "check_xcode_up_to_date": if (room.xcodeVersion != "" && compareVersions(room.xcodeVersion, limits[0]) >= 0 && compareVersions(room.xcodeVersion, limits[1]) < 0) found.push({ text: `A newer Xcode release is available. You have Xcode ${room.xcodeVersion}.`, tier: 2, advice: `Update to Xcode ${limits[1]} or delete the old version.\n\nXcode can be updated from the App Store.\n` })
-    case "check_clt_minimum_version": if (room.toolsVersion != "" && compareVersions(room.toolsVersion, limits[0]) < 0) found.push({ text: "Your Command Line Tools are below the minimum supported version.\n", advice: againTools(settings.system) })
-    case "check_clt_up_to_date": {
-      if (room.toolsVersion == "" || limits[3] == "" || compareVersions(room.toolsVersion, limits[0]) < 0 || compareVersions(room.toolsVersion.split(".").filter((_, i) => i < 3).join("."), limits[2]) > 0) return
-      let said = ""
-      try ask([`${TOOLS}/usr/bin/clang`, "--version"], mut said)
-      const at = said.indexOf("clang-")
-      if (at == null) return
-      const version = said.slice(at + 6, said.length).split(")")[0]
-      if (compareVersions(version, limits[3]) < 0) found.push({ text: "A newer Command Line Tools release is available.", tier: 2, advice: againTools(settings.system) })
-    }
-    case "check_if_supported_sdk_available": {
-      if (!hasTools() && room.xcode == "" || isFolder(sdkFor(settings.system, !hasTools()))) return
-      const what = hasTools() ? "Command Line Tools (CLT)" : "Xcode"
-      found.push({ text: `Your ${what} does not support macOS ${settings.system}.\nIt is either outdated or was modified.\n`, advice: `Please update your ${what} or delete it if no updates are available.\n${hasTools() ? againTools(settings.system) : "Xcode can be updated from the App Store.\n"}` })
-    }
+    case "check_for_installed_developer_tools": case "check_xcode_minimum_version": case "check_xcode_up_to_date": case "check_clt_minimum_version": case "check_clt_up_to_date": case "check_if_supported_sdk_available":
+      const one = try checkTools(settings.system, room, name)
+      if (one != null) found.push(one)
     case "check_xcode_prefix": if (room.xcode.includes(" ")) found.push({ text: "Xcode is installed to a directory with a space in the name.\nThis will cause some formulae to fail to build.\n" })
     case "check_xcode_prefix_exists": if (room.xcode != "" && !isFolder(room.xcode)) found.push({ text: `The directory Xcode is reportedly installed to doesn't exist:\n  ${room.xcode}\n`, advice: "You may need to `xcode-select` the proper path if you have moved Xcode.\n" })
     case "check_xcode_select_path": {

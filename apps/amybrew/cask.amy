@@ -649,7 +649,7 @@ function takeAway(settings: Settings, packages: Packages, mut site: Site, succes
     if (one.keys[0] == "uninstall") rules.push(copyOf(rule))
     if (one.keys[0] == "zap" && zaps) all.push(copyOf(rule))
   }
-  if (zaps && all.length == 0) answer.errors += `Warning: No zap stanza present for Cask '${token}'\n`
+  if (zaps && !list.items.some(one => one.keys[0] == "zap")) answer.errors += `Warning: No zap stanza present for Cask '${token}'\n`
   const means: Means = { token, folder: site.folder, apps: site.comesBack ? [] : appsIn(things), force: site.force, comesBack: site.comesBack, upgrade: upgrades, keepsOpen: site.keepsOpen }
   const isEarly = (thing: Thing): bool => thing.word == "preflight_steps" || thing.word == "uninstall_preflight_steps"
   for (const thing of things) if (isEarly(thing)) try takeOut(settings, thing, mut site, successors, mut journal, mut answer)

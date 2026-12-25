@@ -4,14 +4,14 @@ import { readFolder, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Json, Type, copyOf, plain } from "./json"
 import { Answer, arrow } from "./answer"
-import { Journal, asRoot } from "./journal"
+import { Journal, asRoot, rooted } from "./journal"
 import { Thing, Way, completionPlace, shellsOf } from "./parts"
 import { Means, runScript } from "./removal"
 import { isGuarded } from "./guarded"
 import { checkCaskSteps, doCaskSteps } from "./steps"
 import { QUARANTINE, attribute, propertiesOf, setAttribute } from "./mac"
 import {
-  Kind, entryAt, environment, folderOf, isFolder, isWritable, linkTarget, makeFolders, nameOf, processId, realPath, removeFile, run, sandboxed, setMode, targetAt,
+  Kind, ask, entryAt, environment, folderOf, isFolder, isWritable, linkTarget, makeFolders, nameOf, processId, realPath, removeFile, run, sandboxed, setMode, targetAt,
 } from "./unix"
 
 /// About one cask while its parts are on their way. `apps` is the folder for apps, and `away` the one for what has to go. `kept` are
@@ -263,7 +263,11 @@ function installPackage(thing: Thing, site: Site, mut answer: Answer) throws {
     if (try run(["/usr/bin/plutil", "-convert", "xml1", "-o", choices, `${choices}.json`]) != 0) throw new Error(`the choices for ${thing.source} could not be written`, "PKG")
     for (const word of ["-applyChoiceChangesXML", choices]) words.push(word)
   }
-  try asRoot(words)
+  let said = ""
+  const status = try ask(try rooted(words), mut said)
+  // It also says there if the computer has to be started again.
+  answer.out += said
+  if (status != 0) throw new Error(`the installer of macOS ended with ${status} for ${thing.source}:\n${said.trim()}`, "PKG")
 }
 
 function completionName(thing: Thing, token: string): string {

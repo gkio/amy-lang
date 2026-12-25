@@ -1,0 +1,96 @@
+//! The tools of Apple for making programs: which are there, and whether they are new enough. `doctor` asks for all of it, and before
+//! something is made from source AmyBrew warns as brew does.
+import { propertiesOf } from "./mac"
+import { compareVersions } from "./version"
+import { sdkFor } from "./compiler"
+import { Kind, ask, entryAt, environment, isFolder } from "./unix"
+
+/// What a check has found. `text` ends as brew's texts do: with a line break if an empty line comes before the advice.
+export struct Trouble { text: string, tier: i64 = 1, advice: string = "", commands: string[] = [], affects: string[] = [], links: string[] = [] }
+
+export function adviceOf(one: Trouble): string {
+  return one.advice != "" || one.commands.length == 0 ? one.advice : `You can solve this by running:\n  ${one.commands.join("\n  ")}`
+}
+
+export const TOOLS = "/Library/Developer/CommandLineTools"
+
+/// The tools of Apple for making programs. Versions are "" where there is nothing.
+export struct Room { paths: string[], developer: string, xcode: string, xcodeVersion: string, toolsVersion: string }
+
+export function roomOf(): Room {
+  let developer = ""
+  try { ask(["/usr/bin/xcode-select", "--print-path"], mut developer) } catch (e) { }
+  developer = developer.trim().clone()
+  const own = developer != "" && developer != TOOLS && isFolder(developer)
+  const xcode = own ? developer.clone() : isFolder("/Applications/Xcode.app") ? "/Applications/Xcode.app/Contents/Developer" : ""
+  const version = xcode == "" ? "" : propertiesOf(`${xcode.slice(0, xcode.length - 10)}/version.plist`, ["CFBundleShortVersionString"])[0].clone()
+  let tools = ""
+  if (hasTools()) for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0].clone()
+  const paths: string[] = []
+  for (const path of (environment("PATH") ?? "").split(":")) if (path != "" && !paths.some(other => other == path)) paths.push(path)
+  return { paths, developer, xcode, xcodeVersion: version, toolsVersion: tools }
+}
+
+export function hasTools(): bool { return entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None }
+
+/// The oldest and the newest version of Xcode for a version of macOS, and the newest Command Line Tools and their clang.
+function versionsFor(system: i64): string[] {
+  switch (system) {
+    case 27: return ["27.0", "27.0", "27.0", "2100.3.34.2"]
+    case 26: return ["26.0", "27.0", "26.6", "2100.1.1.101"]
+    case 15: return ["16.0", "26.3", "16.4", "1700.0.13.5"]
+    case 14: return ["15.0", "16.2", "16.2", "1600.0.26.6"]
+    case 13: return ["14.1", "15.2", "15.1", "1500.1.0.2.5"]
+    case 12: return ["13.1", "14.2", "14.2", "1400.0.29.202"]
+    case 11: return ["12.2", "13.2.1", "13.2", "1300.0.29.30"]
+    default: return [`${system}.0`, `${system}.0`, `${system}.0`, ""]
+  }
+}
+
+export function againTools(system: i64): string {
+  return `Update them from Software Update in ${system > 12 ? "System Settings" : "System Preferences"}.\n\nIf that doesn't show you any updates, run:\n  sudo rm -rf ${TOOLS}\n  sudo xcode-select --install\n\nAlternatively, manually download them from:\n  https://developer.apple.com/download/all/.\nYou should download the Command Line Tools for Xcode ${versionsFor(system)[2]}.\n`
+}
+
+/// What brew says before it makes something from source, and at the very end: whether the tools of Apple are there and new enough.
+export function warningOfTools(system: i64): [string, string] throws {
+  const found: Trouble[] = []
+  const room = roomOf()
+  for (const name of ["check_for_installed_developer_tools", "check_xcode_up_to_date", "check_clt_up_to_date"]) {
+    const one = try checkTools(system, room, name)
+    if (one != null) found.push(one)
+  }
+  let said = ""
+  let tier = 1
+  for (const one of found) {
+    said += `Warning: ${`${one.text}\n${adviceOf(one).trim()}`.trimEnd()}\n\n`
+    if (one.tier > tier) tier = one.tier
+  }
+  return [said, tier == 1 ? "" : `\nThis is a Tier ${tier} configuration:\n  https://docs.brew.sh/Support-Tiers#tier-${tier}\n`]
+}
+
+/// What one of the checks of `doctor` finds, by its name in brew.
+export function checkTools(system: i64, room: Room, name: string): Trouble | null throws {
+  const limits = versionsFor(system)
+  switch (name) {
+    case "check_for_installed_developer_tools": if (!hasTools() && room.xcode == "") return { text: "No developer tools installed.\n", advice: "Install the Command Line Tools:\n  xcode-select --install\n" }
+    case "check_xcode_minimum_version": if (room.xcodeVersion != "" && compareVersions(room.xcodeVersion, limits[0]) < 0) return { text: `Xcode ${room.xcodeVersion} at ${room.xcode.slice(0, room.xcode.length - 19)} is below the minimum supported version.\n`, advice: `Update to Xcode ${limits[1]} or delete the old version.\nXcode can be updated from the App Store.\n` }
+    case "check_xcode_up_to_date": if (room.xcodeVersion != "" && compareVersions(room.xcodeVersion, limits[0]) >= 0 && compareVersions(room.xcodeVersion, limits[1]) < 0) return { text: `A newer Xcode release is available. You have Xcode ${room.xcodeVersion}.`, tier: 2, advice: `Update to Xcode ${limits[1]} or delete the old version.\n\nXcode can be updated from the App Store.\n` }
+    case "check_clt_minimum_version": if (room.toolsVersion != "" && compareVersions(room.toolsVersion, limits[0]) < 0) return { text: "Your Command Line Tools are below the minimum supported version.\n", advice: againTools(system) }
+    case "check_clt_up_to_date": {
+      if (room.toolsVersion == "" || limits[3] == "" || compareVersions(room.toolsVersion, limits[0]) < 0 || compareVersions(room.toolsVersion.split(".").filter((_, i) => i < 3).join("."), limits[2]) > 0) return null
+      let said = ""
+      try ask([`${TOOLS}/usr/bin/clang`, "--version"], mut said)
+      const at = said.indexOf("clang-")
+      if (at == null) return null
+      const version = said.slice(at + 6, said.length).split(")")[0]
+      if (compareVersions(version, limits[3]) < 0) return { text: "A newer Command Line Tools release is available.", tier: 2, advice: againTools(system) }
+    }
+    case "check_if_supported_sdk_available": {
+      if (!hasTools() && room.xcode == "" || isFolder(sdkFor(system, !hasTools()))) return null
+      const what = hasTools() ? "Command Line Tools (CLT)" : "Xcode"
+      return { text: `Your ${what} does not support macOS ${system}.\nIt is either outdated or was modified.\n`, advice: `Please update your ${what} or delete it if no updates are available.\n${hasTools() ? againTools(system) : "Xcode can be updated from the App Store.\n"}` }
+    }
+    default: return null
+  }
+  return null
+}

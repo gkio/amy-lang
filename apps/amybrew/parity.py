@@ -406,6 +406,6 @@ if __name__ == "__main__":
                         print(f"    {name}: amybrew {a}\n    {name}: brew    {b}")
     after = tree()
     # Whoever takes a lock makes a file there, and brew takes it away again.
-    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path) and path != f"{prefix}/var/homebrew/locks"}
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path) and not path.startswith(f"{prefix}/var/homebrew/locks")}
     print(f"{wrong} different, {len(changed)} changed files {sorted(changed)[:5]}")
     sys.exit(wrong != 0 or bool(changed))

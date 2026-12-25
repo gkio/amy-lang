@@ -493,7 +493,7 @@ function installFor(settings: Settings, own words: Words): Answer throws {
   }
   try wishesFrom(words, mut wishes, mut own)
   own.whole = words.names.length == 0
-  if (!own.dry || isInstall) try invite(settings, words.names)
+  if (!own.dry) try invite(settings, words.names)
   let packages = try packagesWith(settings, mut words.names, isInstall ? Meant.Offered : Meant.Installed, settings.updateAfter)
   const renamed = try renameInstalled(settings, packages, [], own.dry)
   if (renamed.errors != "") printError(renamed.errors.trim())

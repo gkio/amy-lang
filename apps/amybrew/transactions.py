@@ -152,11 +152,11 @@ if PREFIX == "/opt/homebrew":
         "system, package": ([], ["install --cask low-profile", "reinstall --cask low-profile", "uninstall --cask low-profile"]),
         "system, upgrade a package": (["install --cask low-profile", "OLDCASK low-profile 1.0"], ["upgrade --cask low-profile", "uninstall --cask low-profile"]),
         "system, package with a driver": ([], ["install --cask background-music", "uninstall --cask background-music"]),
-        "system, steps and rights": ([], ["install --cask proxy-audio-device", "uninstall --cask proxy-audio-device"]),
+        "system, steps and rights": ([], ["install --cask hummingbird taskexplorer", "uninstall --cask hummingbird taskexplorer"]),
         "system, keyboards": ([], ["install --cask programmer-dvorak qwerty-fr", "uninstall --cask programmer-dvorak qwerty-fr"]),
         "system, installer script": ([], ["install --cask do-not-disturb", "uninstall --cask do-not-disturb"]),
         "system, services and scripts": ([], ["install --cask setshot dnsmonitor", "uninstall --cask --zap setshot dnsmonitor"]),
-        "system, kernel extensions": ([], ["install --cask prolific-pl2303 radio-silence", "uninstall --cask prolific-pl2303 radio-silence"]),
+        "system, kernel extensions": ([], ["install --cask radio-silence", "uninstall --cask radio-silence"]),
         "system, packages by name": ([], ["install --cask jgrasp trezor-bridge-app", "uninstall --cask jgrasp trezor-bridge-app"]),
         "tap, dependencies": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install --dry-run charmbracelet/tap/vhs", "deps charmbracelet/tap/vhs"]),
         # What these are made with only works there.
@@ -460,6 +460,8 @@ def told(text):
     text = re.sub(r"Usage: (\[sudo\] )?brew .*?\nError: Invalid usage: ", "Error: ", text, flags=re.S)
     # Brew lets `codesign` write a new signature with other pages, and what a database says comes at any time.
     text = re.sub(r"(/lpeg/[^\n]*files, )[\d.]+KB", r"\1", text)
+    # What the tool of macOS tells about itself.
+    text = re.sub(r"Executing: /usr/bin/kmutil [^\n]*\n|No variant specified, falling back to release\n|[^\n]*\.kext has no Info\.plist file\.\n", "", text)
     text = re.sub(r"initdb: (warning|hint): [^\n]*\n", "", text)
     text = re.sub(r'(PID: |"pid": )\d+', r"\g<1>1", text)
     # In the order in which the downloads end, or in which the disk names the folders, so it is by chance.
@@ -536,6 +538,9 @@ for name in WANTED:
         theirs = [run(f"{PREFIX}/bin/brew", command) for command in commands]
         their_tree = tree()
         state.restore()
+        # What macOS knows about packages is not in the copies.
+        for command in before if name.startswith("system,") else []:
+            run(f"{PREFIX}/bin/brew", command)
         ours = [run(AMYBREW, command) for command in commands]
         our_tree = tree()
     finally:

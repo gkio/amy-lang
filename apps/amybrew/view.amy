@@ -188,7 +188,9 @@ function counts(order: Order): [i64, i64] {
 /// `jq`, `1.6 -> 1.8.2` and `(439.8KB)`.
 function wordsOf(job: Job, size: i64): string[] {
   const version = job.old == "" || job.old == job.bottle.formula.version ? job.bottle.formula.version : `${job.old} -> ${job.bottle.formula.version}`
-  return size == 0 ? [job.bottle.formula.name.clone(), version] : [job.bottle.formula.name.clone(), version, `(${readableSize(size)})`]
+  const entry = job.bottle.formula.entry
+  const name = entry.has("tap") ? `${entry.textAt("tap")}/${job.bottle.formula.name}` : job.bottle.formula.name.clone()
+  return size == 0 ? [name, version] : [name, version, `(${readableSize(size)})`]
 }
 
 /// Several lines get columns with two spaces between them, and one line has only one.
