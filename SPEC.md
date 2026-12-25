@@ -1806,6 +1806,7 @@ what the body throws. The body is only borrowed until then.
 | `css(sheet)` | rules in CSS for what is in the window, see below |
 | `smooth(goal, pace)` | a number that goes to its goal over several pictures, and turns around without a jump |
 | `canvas(pen => { })` | draws by itself: `pen.box`, `line`, `curve`, `text` and `image`; `pen.slider` and `pen.dial` do what controls do, and the program draws them |
+| `tray(title, open => sign, options)` | a program in the menu bar. The body returns a `Sign` with a text and small bars. A click on it opens a panel, and `open` says whether to describe what is in there |
 | `animate()`, `closeWindow()`, `graphics()` | runs the body again for the next picture; closes the window; names what draws |
 | `new Screen(width, height)` | shows a body without a window, for tests |
 

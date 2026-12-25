@@ -23,11 +23,12 @@ import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
 import { runWindow, wakeAll } from "ui/system";
+import { runTray } from "ui/tray";
 import { NO_LIMIT, shapePlain } from "ui/text";
 import { Mark, MarkKind, Turn, join } from "ui/tree";
 import { PI, abs, cos, floor, max, min, round, sin, tan } from "math";
 export { css } from "ui/css/engine";
-export { Key, WindowOptions } from "ui/events";
+export { Key, Sign, WindowOptions } from "ui/events";
 export { Image } from "ui/image";
 export { areKeys } from "ui/keys";
 export { Spring, chase } from "ui/motion";
@@ -105,7 +106,18 @@ export function window<E>(title: string, body: () => void throws E, options: Win
   }
 }
 
-/// Closes the window, as its button does. The program goes on after `window`.
+/// Puts a program into the menu bar, without a place in the Dock. The body returns the sign that stands there. A click on it
+/// brings a panel down, and the next one elsewhere, or Escape, puts it away. `open` says whether to describe what is in the
+/// panel. While it is not open, the body only runs after `wake`, and a program has less to find out.
+export function tray<E>(title: string, body: (open: bool) => Sign throws E, options: WindowOptions | null = null): void throws {
+  unsafe {
+    const wanted: WindowOptions = {};
+    const error = try runTray(title, __code(runPanel(null, body)), __address(body) as Ptr<u8>, options == null ? wanted.width : options.width, options == null ? 0.0 : options.height);
+    if (error != null) throw unboxError(error);
+  }
+}
+
+/// Closes the window, as its button does. The program goes on after `window`, or after `tray`.
 export function closeWindow() { unsafe { current("closeWindow")[0].closed = true; } }
 
 /// Runs the body again for the next picture, as often as the screen shows one. Say it as long as something moves.
@@ -1377,4 +1389,7 @@ function tenth(n: f64): f64 { return floor(n * 10.0 + 0.5) / 10.0; }
 /// Calls the body of a window.
 function run<E>(ui: Ptr<Ui>, body: () => void throws E) {
   unsafe { try { body() } catch (error) { ui[0].error = keepError(error); } }
+}
+function runPanel<E>(ui: Ptr<Ui>, body: (open: bool) => Sign throws E) {
+  unsafe { try { ui[0].sign = try body(!ui[0].away); if (shortcut("escape")) ui[0].hides = true; } catch (error) { ui[0].error = keepError(error); } }
 }

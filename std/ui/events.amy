@@ -58,3 +58,6 @@ export struct WindowOptions {
   minWidth: f64 = 200.0
   minHeight: f64 = 100.0
 }
+
+/// What a program shows in the menu bar: small bars from 0 to 1, and a text behind them.
+export struct Sign { text: string = "", bars: f64[] = [] }

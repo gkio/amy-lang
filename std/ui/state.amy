@@ -3,7 +3,7 @@
 //! tests can do everything that people do.
 import { Editor, Move } from "ui/edit";
 import { Glides } from "ui/glide";
-import { Event, Key, What } from "ui/events";
+import { Event, Key, Sign, What } from "ui/events";
 import { Chord } from "ui/keys";
 import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
@@ -141,6 +141,10 @@ export struct Ui {
   wantsMenu: bool = false
   /// How high the window can become that is always as high as what is in it, or 0 if it has a height of its own.
   most: f64 = 0.0
+  /// For a program in the menu bar: what stands there, whether its panel is away, and whether it should be put away.
+  sign: Sign
+  away: bool = false
+  hides: bool = false
   /// Whether the cursor moved, so that it has to be scrolled to.
   follow: bool = false
   /// When the cursor of an input was last moved, so that it only blinks if it rests.
@@ -152,7 +156,7 @@ export struct Ui {
 export function newUi(shape: Ptr<u8>): Ui {
   return {
     trees: [{}, {}], slots: { places: new Map() }, texts: { places: new Map(), shape: shape }, themes: [light()], given: light(),
-    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, chord: {}, counts: {}, glides: {}, engine: {},
+    width: 0.0, height: 0.0, touch: { what: What.Move }, press: { what: What.Key }, chord: {}, counts: {}, glides: {}, engine: {}, sign: {},
   };
 }
 

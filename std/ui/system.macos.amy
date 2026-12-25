@@ -53,6 +53,8 @@ export struct Window {
   quiet: i64 = 0
   /// Whether the window has a new size, or somebody pulls at an edge. Pictures have to come together with the frame of the window then.
   resizing: bool = false
+  /// Until when its frame moves by itself, so that nobody may change it.
+  busyUntil: i64 = 0
   /// How narrow somebody can make it.
   minWidth: f64 = 0.0
   /// Whether the layer knows about that.
@@ -69,6 +71,9 @@ export struct Window {
   spoken: bool = false
   /// Without it, the content goes up to the edge, and the window is pulled by whatever is there.
   bar: bool = true
+  /// Whether it belongs to a sign in the menu bar, and is put away right now: see `tray.macos.amy`.
+  panel: bool = false
+  hidden: bool = false
   parts: Map<i64, Ptr<u8>>
   told: i64 = 0
   /// How long a picture took, from the event until everything was handed to the graphics processor.
@@ -83,6 +88,24 @@ export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, options: 
     if (pthread_main_np() == 0) throw new Error("macOS only allows windows on the first thread of a program", "ETHREAD");
     const pool = openPool();
     const app = startApp(title);
+    const window = try makeWindow(code, body);
+    mut own = window[0];
+    own.bar = options.bar;
+    open(window, title, options);
+    while (own.ui.error == null && !own.ui.closed) wait(window, app);
+    const error = own.ui.error;
+    own.ui.error = null;
+    close(window);
+    closePool(pool);
+    __drop(window[0]);
+    free(window as Ptr<u8>);
+    return error;
+  }
+}
+
+/// All that belongs to a window, but not the one that the system shows.
+export function makeWindow(code: Ptr<u8>, body: Ptr<u8>): Ptr<Window> throws {
+  unsafe {
     const window = malloc(__size<Window>()) as Ptr<Window>;
     if (window == null) panic("out of memory");
     __write(window[0], { ui: newUi(__codeHere(shape(null, null))), painter: newPainter(), fonts: newFonts(), gpu: try openGpu(), parts: new Map() });
@@ -97,21 +120,12 @@ export function runWindow(code: Ptr<u8>, body: Ptr<u8>, title: string, options: 
     own.painter.put = __codeHere(put(null, null));
     own.painter.load = __codeHere(load(null, null));
     own.ui.gpu = nameOf(own.gpu);
-    own.bar = options.bar;
-    open(window, title, options);
-    while (own.ui.error == null && !own.ui.closed) wait(window, app);
-    const error = own.ui.error;
-    own.ui.error = null;
-    close(window);
-    closePool(pool);
-    __drop(window[0]);
-    free(window as Ptr<u8>);
-    return error;
+    return window;
   }
 }
 
 /// Tests and measurements set `AMY_UI_BACKGROUND`, so that their windows do not take the keyboard from anybody.
-function inBackground(): bool { unsafe { return getenv("AMY_UI_BACKGROUND\0"._bytes._items) != null; } }
+export function inBackground(): bool { unsafe { return getenv("AMY_UI_BACKGROUND\0"._bytes._items) != null; } }
 
 function startApp(title: string): Ptr<u8> {
   const app = send(classOf("NSApplication\0"), "sharedApplication\0");
@@ -140,7 +154,7 @@ function startApp(title: string): Ptr<u8> {
   return app;
 }
 
-function addMenu(bar: Ptr<u8>, title: string): Ptr<u8> {
+export function addMenu(bar: Ptr<u8>, title: string): Ptr<u8> {
   const item = make("NSMenuItem\0");
   const menu = send1(send(classOf("NSMenu\0"), "alloc\0"), "initWithTitle:\0", textFor(title));
   send1(item, "setSubmenu:\0", menu);
@@ -150,11 +164,12 @@ function addMenu(bar: Ptr<u8>, title: string): Ptr<u8> {
   return menu;
 }
 
-function addItem(menu: Ptr<u8>, title: string, action: string, key: string) {
+export function addItem(menu: Ptr<u8>, title: string, action: string, key: string) {
   send3(menu, "addItemWithTitle:action:keyEquivalent:\0", textFor(title), selector(action), textFor(key));
 }
 
-function open(window: Ptr<Window>, title: string, options: WindowOptions) {
+/// For a panel, the caller has made the window of the system, and shows it later.
+export function open(window: Ptr<Window>, title: string, options: WindowOptions) {
   unsafe {
     mut own = window[0];
     makeClasses();
@@ -165,12 +180,12 @@ function open(window: Ptr<Window>, title: string, options: WindowOptions) {
     const main = send(classOf("NSScreen\0"), "mainScreen\0");
     const screen: Rect = main == null ? { x: 0.0, y: 0.0, width: 1280.0, height: 800.0 } : getRect(main, "visibleFrame\0");
     const width = min(options.width, screen.width);
-    if (options.fits) own.ui.most = screen.height - 40.0;
-    const high = min(options.height > 0.0 && !options.fits ? options.height : ceil(wantedHeight(__address(own.ui), width)), screen.height - 40.0);
+    if (options.fits && !own.panel) own.ui.most = screen.height - 40.0;
+    const high = own.panel ? options.height : min(options.height > 0.0 && !options.fits ? options.height : ceil(wantedHeight(__address(own.ui), width)), screen.height - 40.0);
     own.ui.width = width;
     own.ui.height = high;
     // It has a title, and can be closed, minimized and resized.
-    own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width: own.ui.width, height: high }, own.bar ? 15 : 15 | 32768, 2, 0);
+    if (!own.panel) own.window = openWindow(send(classOf("NSWindow\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width: own.ui.width, height: high }, own.bar ? 15 : 15 | 32768, 2, 0);
     if (!own.bar) {
       // An empty toolbar of the flat kind puts the buttons into the middle of 38 points.
       const tools = make("NSToolbar\0");
@@ -203,11 +218,12 @@ function open(window: Ptr<Window>, title: string, options: WindowOptions) {
     send1(own.window, "setDelegate:\0", own.view);
     send1(send(classOf("NSApplication\0"), "sharedApplication\0"), "setDelegate:\0", own.view);
     send1(own.window, "makeFirstResponder:\0", own.view);
-    send(own.window, "center\0");
+    if (!own.panel) send(own.window, "center\0");
     fit(own);
     own.link = retain(send2(own.view, "displayLinkWithTarget:selector:\0", own.view, selector("tick:\0")));
     sendNumber(own.link, "setPaused:\0", 1);
     send2(own.link, "addToRunLoop:forMode:\0", send(classOf("NSRunLoop\0"), "currentRunLoop\0"), constant("NSRunLoopCommonModes\0"));
+    if (own.panel) return;
     settle(__address(own.ui));
     // The body can close the window right away.
     if (own.ui.error == null && !own.ui.closed) show(window);
@@ -217,7 +233,7 @@ function open(window: Ptr<Window>, title: string, options: WindowOptions) {
   }
 }
 
-function close(window: Ptr<Window>) {
+export function close(window: Ptr<Window>) {
   unsafe {
     mut own = window[0];
     send(own.link, "invalidate\0");
@@ -254,7 +270,7 @@ function readLook(mut ui: Ui) {
 // ---- the loop ----
 
 /// Handles one event, or sleeps until there is one.
-function wait(window: Ptr<Window>, app: Ptr<u8>) {
+export function wait(window: Ptr<Window>, app: Ptr<u8>) {
   unsafe {
     mut own = window[0];
     const pool = openPool();
@@ -292,6 +308,14 @@ function step(window: Ptr<Window>) {
     mut own = window[0];
     const ui = __address(own.ui);
     if (ui[0].busy || ui[0].closed || ui[0].error != null) return;
+    if (own.hidden) {
+      // Nobody sees more than the sign.
+      const woke = ui[0].events.some(event => event.what == What.Wake);
+      if (ui[0].events.some(event => event.what == What.Close)) ui[0].closed = true;
+      ui[0].events.clear();
+      if (woke) { settle(ui); send(own.window, "amyLook\0"); }
+      return;
+    }
     const now = nanoseconds();
     // Nothing moved while the link stood still.
     ui[0].before = own.runs ? ui[0].time : now - 8333333;
@@ -302,11 +326,13 @@ function step(window: Ptr<Window>) {
     update(ui);
     exchange(own);
     if (ui[0].error != null || ui[0].closed) return;
+    // As everywhere on macOS, Escape and what else says so.
+    if (ui[0].hides) { ui[0].hides = false; send1(own.window, "cancelOperation:\0", null); }
     pointAs(own, false);
-    const frame = getRect(own.window, "frame\0");
-    // While somebody pulls, the system has the frame in its hands. The next picture after that takes care of it.
-    const more = ui[0].most > 0.0 && !own.resizing ? ui[0].height - getRect(own.view, "frame\0").height : 0.0;
-    if (more != 0.0) grow(own, frame, more);
+    if (own.panel) send(own.window, "amyLook\0");
+    // While somebody pulls, or a panel comes down, the system has the frame in its hands. The next picture after that takes care of it.
+    const more = ui[0].most > 0.0 && !own.resizing && !own.hidden && now >= own.busyUntil ? ui[0].height - getRect(own.view, "frame\0").height : 0.0;
+    if (more != 0.0) grow(own, more);
     if (ui[0].stale || ui[0].moving) show(window);
     if (more != 0.0) own.resizing = false;
     if (own.spoken && passes != ui[0].counts.passes) announce(window);
@@ -314,8 +340,9 @@ function step(window: Ptr<Window>) {
 }
 
 /// Makes the window as high as what is in it. Its title stays where it is, unless it would go beyond the lower end of the screen.
-function grow(mut window: Window, frame: Rect, more: f64) {
+function grow(mut window: Window, more: f64) {
   unsafe {
+    const frame = getRect(window.window, "frame\0");
     const screen = send(window.window, "screen\0");
     const low = screen == null ? 0.0 : getRect(screen, "visibleFrame\0").y;
     window.resizing = true;
@@ -341,14 +368,15 @@ function tick(me: Ptr<u8>, what: Ptr<u8>, link: Ptr<u8>) {
     closePool(pool);
     mut own = window[0];
     if (frames != own.ui.counts.frames || own.ui.moving || own.ui.lively) own.quiet = 0; else own.quiet += 1;
-    if (own.quiet < PATIENCE) return;
+    // What was moving when a panel was put away goes on once it is back.
+    if (own.quiet < PATIENCE && !own.hidden) return;
     own.runs = false;
     sendNumber(own.link, "setPaused:\0", 1);
   }
 }
 
 /// Paints the window, and gives the picture to the screen if it differs from the last one.
-function show(window: Ptr<Window>) {
+export function show(window: Ptr<Window>) {
   unsafe {
     mut own = window[0];
     // Of a window that nobody sees, 2 is missing. It is painted once it is back.
@@ -385,7 +413,8 @@ function show(window: Ptr<Window>) {
 /// Gives the title bar the look that the program has, and the window its color, which shows where there is no picture yet.
 function shadeTitle(mut window: Window) {
   const color = window.ui.themes[0].background;
-  if (window.behind != color) {
+  // That of a panel has round corners, which the picture has.
+  if (window.behind != color && !window.panel) {
     window.behind = color;
     const part = (by: i64): f64 => (color >> by & 255) as f64 / 255.0;
     send1(window.window, "setBackgroundColor:\0", sendRect(classOf("NSColor\0"), "colorWithSRGBRed:green:blue:alpha:\0", part(16), part(8), part(0), 1.0));

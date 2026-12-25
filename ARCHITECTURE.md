@@ -519,7 +519,7 @@ runs the body of the window, which fills a flat list of nodes, and compares noth
 without knowing anything about fonts or screens. `paint.amy` turns nodes into quads of 80 bytes: boxes, letters, lines
 and shadows are all the same to the graphics processor, so one call draws them. If the quads are the same as before, no
 picture is made. What has to survive a pass, such as how far something is scrolled, is in slots that are found by the
-place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu` and `system` are the only files that differ
+place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu`, `system` and `tray` are the only files that differ
 between systems. On macOS they call Core Text, Metal and AppKit through `objc_msgSend`, so there is no C or Objective-C
 to build, and a program without `window` links none of it.
 

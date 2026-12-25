@@ -42,6 +42,7 @@ try window("Settings") {
 | | |
 | --- | --- |
 | `window(title, options) { }` | fails if there is no graphics processor, or with what the body throws. `WindowOptions`: `{ width: 480, height: 0, bar: true }`; 0 is as high as its content. Without `bar`, the content goes up to the upper edge: leave 78 points for the buttons of the window, the rest of the first 38 pulls it |
+| `tray(title, open => sign, options)` | a program in the menu bar instead, see [below](#in-the-menu-bar) |
 | `closeWindow()`, `graphics()` | closes it from the body; what draws it: `"Metal, Apple M4 Pro"` |
 | `smooth(goal, pace = 20.0): f64` | a number on its way to `goal`, see [below](#what-moves) |
 | `animate()` | runs the body again for the next picture of the screen; say it as long as something moves |
@@ -264,6 +265,34 @@ With a sheet, `transition` and `@keyframes` work as in a browser; an item with o
 `chase(mut spring, goal, seconds, pace, calm)` are for drawing on a canvas, with `animate()`; a `calm` below 1 goes too far at first.
 **Nothing moves if the system is set to reduced motion, or with `fades: 0` in the theme.** A `Screen` stands still until `wait(seconds)`.
 
+## In the menu bar
+
+`tray` puts a program into the menu bar of macOS, without a place in the Dock. The body returns the `Sign` that stands there: a text, small
+bars from 0 to 1, or both. A click on it brings a panel down, and the next one elsewhere, or Escape, puts it away. `open` says whether to
+describe what is in the panel.
+
+```ts
+import { Sign, button, closeWindow, text, tray } from "ui"
+
+let count = 0
+try tray("Counter", open => {
+  if (open) {
+    text(`Count: ${count}`)
+    if (button("Add one")) count++
+    if (button("Quit")) closeWindow()
+  }
+  return { text: `${count}`, bars: [0.2, 0.9] } as Sign
+}, { width: 260 })
+```
+
+The panel is as high as what is in it, also when that changes, unless `height` is given. While it is away, the body only runs after `wake()`,
+and its pictures take no memory. So the thread that finds something out should ask for less then as well: `examples/stats` keeps `open` next
+to the numbers in a `Mutex`, and wakes its thread through a pipe when it becomes true. Never hold the `Mutex` while asking the system.
+
+- Whoever asks for `shortcut("escape")` in the body gets it first. So a menu in the panel closes before the panel does.
+- There is no button to end the program unless you make one: `closeWindow()`.
+- `examples/stats/apple.amy` shows how to call AppKit for a symbol, an icon, a setting that stays, and opening an address.
+
 ## What often goes wrong
 
 - **A control is known by its place in the source**, the blocks around it, and its number if the place is used several
@@ -332,4 +361,5 @@ first. `photo(scale)` draws with the fonts and the graphics processor of the com
 `Photo`: `width`, `height`, `points` with blue, green, red and opacity, and `gpu`. Nothing moves by itself in a test: transitions are at their
 end at once. After a first `wait(0.0)`, time goes on only with `wait(seconds)`, and the next `show` is that much later.
 
-With `AMY_UI_BACKGROUND=1`, windows do not take the keyboard, for scripts that open them.
+With `AMY_UI_BACKGROUND=1`, windows do not take the keyboard, for scripts that open them, and the panel of a `tray` opens by itself.
+Its sign is drawn by another process, so only the accessibility interface can press it: `AXExtrasMenuBar`, then `AXPress`.
