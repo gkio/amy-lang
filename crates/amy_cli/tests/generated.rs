@@ -130,6 +130,21 @@ fn long_texts_are_expected_where_bytes_are_read() {
     assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
 }
 
+/// LLVM reads and writes many bytes at once, but no bits.
+#[test]
+fn many_bools_are_handled_at_once() {
+    let code = "function invert(xs: bool[]) { __noInline(); for (let i = 0; i < xs.length; i++) xs[i] = !xs[i] }
+const xs = [true, false]
+invert(xs)
+print(xs)\n";
+    let path = source("bools", code).with_extension("ll");
+    std::fs::write(&path, amy().arg("ir").arg(path.with_extension("amy")).output().unwrap().stdout).unwrap();
+    let output = Command::new("clang").args(["-O3", "-S", "-emit-llvm", "-o", "-"]).arg(&path).output().unwrap();
+    let ir = String::from_utf8(output.stdout).unwrap();
+    let invert = ir.split("\n}\n").find(|f| f.lines().any(|l| l.starts_with("define") && l.contains("@\"invert:"))).expect("it is called");
+    assert!(invert.contains("store <"), "{invert}");
+}
+
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the
 /// readers of JSON, that took up to a quarter longer.
 #[cfg(target_os = "macos")]

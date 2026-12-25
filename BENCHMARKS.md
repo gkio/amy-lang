@@ -174,9 +174,10 @@ takes 28 million cycles in Amy and 29 with `memchr`, `the` 27 and 28. Zig is slo
 was the same in two separate runs and is not explained. Swift is missing because its strings compare Unicode characters, not
 bytes. That is different work and took 27 billion cycles.
 
-**`wc`: an eighth of the cycles of Rust or C++.** The loop remembers whether it is inside a word. Amy keeps that
-as one bit, which LLVM recognises, and so it can handle 16 bytes at a time. Rust and C++ store a `bool` as a
-byte, and there LLVM gives up. With the same number instead of a `bool`, Rust needs 135 million cycles.
+**`wc`: an eighth of the cycles of Rust or C++.** The loop remembers whether it is inside a word. Amy keeps such a
+variable as one bit, which LLVM recognises, and so it can handle 16 bytes at a time. Rust and C++ store every `bool` as a
+byte, and there LLVM gives up. In arrays, Amy does too, where single bits would be the slow way. With the same number
+instead of a `bool`, Rust needs 135 million cycles.
 The rest is how Amy counts. A counter has 64 bits, so only two fit into a register of the processor, next to 16 bytes of
 text. In a loop over bytes that only counts, Amy uses counters of one byte and adds them to the real ones after every
 192 rounds, before they can overflow. That took `wc` from 179 to 61 million cycles. The idea is from the Rust crate
