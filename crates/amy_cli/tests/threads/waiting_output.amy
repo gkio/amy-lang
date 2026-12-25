@@ -1,0 +1,18 @@
+// One thread prints more than anybody reads, and another one makes maps meanwhile. It says so with a file, and only then does
+// the test begin to read.
+import { writeFile } from "fs";
+import { args } from "process";
+import { Group, sleep } from "tasks";
+
+function makeMaps(file: string) throws {
+  const group = new Group();
+  group.thread(() => print("x".repeat(1000000)));
+  // By then, it is in the middle of its line.
+  try sleep(200);
+  const squares = new Map<i64, i64>();
+  for (let i = 0; i < 1000; i++) squares.set(i, i * i);
+  try writeFile(file, `${squares.size}`);
+}
+
+try makeMaps(args()[0]);
+print("done");
