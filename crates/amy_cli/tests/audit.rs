@@ -87,7 +87,7 @@ const REJECTED: &[(&str, &str, &str, &str)] = &[
     ("A40", "let xs = [1] ⏎ xs.shift()", "2:1", "i64[] has no method `shift`"),
     ("A40", "for (const [i, x] of [1].entries()) print(i)", "1:22", "i64[] has no method `entries`"),
     ("M7", r#"const m = new Map<string, i64>() ⏎ print(m["a"])"#, "2:9", "expected i64, found string"),
-    ("M7", "const m = new Map<string, i64>() ⏎ for (const k of m.keys()) print(k)", "2:17", "Map<string, i64> has no method `keys`"),
+    ("M7", "const m = new Map<string, i64>() ⏎ for (const k of m.keys()) print(k)", "2:17", "Map<string, i64> has no method `keys`; it has `clear`, `delete`, `forEach`, `format`, `get`, `getOrInsert`, `has`, `set`, `size`, `toString`"),
     ("M10", "struct P { x: i64, x: i64 }", "1:20", "this struct already has a field `x`"),
     ("M13", "struct P { p: P } ⏎ const m = new Map<P, i64>()", "1:8", "`P` contains itself, so it would have infinite size"),
     ("M13", "struct P { p: P } ⏎ struct Q { ps: P[2] } ⏎ function f(q: Q) { const r = q }", "1:8", "`P` contains itself, so it would have infinite size"),

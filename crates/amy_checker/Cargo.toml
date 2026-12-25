@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 amy_ast.workspace = true
 amy_common.workspace = true
+amy_std.workspace = true
 amy_hir.workspace = true
 
 [lints]

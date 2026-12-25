@@ -53,6 +53,9 @@ impl Checker<'_> {
                     Target { decl, targs: Vec::new(), receiver: None }
                 }
                 None if name.text().starts_with("__") => return self.intrinsic(name, explicit, args, hint, span),
+                None if let Some(module) = super::library_module(name.text()) => {
+                    return err(at, format!("`{name}` is not defined; it is in the library: `import {{ {name} }} from \"{module}\"`"));
+                }
                 _ => return err(at, format!("`{name}` is not a function")),
             },
             ExprKind::Member(base, name) => match self.struct_name(base) {
@@ -488,7 +491,8 @@ impl Checker<'_> {
                     self.require_one(&base)?;
                     // A whole number is an `i64` if nothing said anything else.
                     let ty = self.types.resolve(base.ty);
-                    err(at, format!("{} has no method `{name}`", self.show(ty)))
+                    let meant = self.meant(ty, name);
+                    err(at, format!("{} has no method `{name}`{meant}", self.show(ty)))
                 }
             },
         }

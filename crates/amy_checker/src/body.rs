@@ -1636,7 +1636,8 @@ impl Checker<'_> {
                 let call = if self.decls[method.decl].func.params.len() == 1 { format!("() => ....{name}()") } else { format!("x => ....{name}(x)") };
                 return err(span, format!("`{name}` is a method, which can only be called; for a function that does that, write `{call}`"));
             }
-            return err(span, format!("{} has no field `{name}`", self.show(ty)));
+            let meant = self.meant(ty, name);
+            return err(span, format!("{} has no field `{name}`{meant}", self.show(ty)));
         };
         if let Some(home) = self.home(base.ty) {
             self.require_visible(name, home, span)?;

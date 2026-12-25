@@ -1,0 +1,14 @@
+// A name that does not exist: the one that was probably meant, what there is, or the import that is missing.
+struct Point { name: string, age: i64 }
+
+function field(): i64 { return [1, 2].lenght }
+//! 4: i64[] has no field `lenght`; did you mean `length`?
+function own(p: Point): string { return p.nmae }
+//! 6: Point has no field `nmae`; did you mean `name`?
+function method(p: Point) { p.zzzzzz() }
+//! 8: Point has no method `zzzzzz`; it has `age`, `name`, `toString`
+function call(): string { return try readFile("a.txt") }
+//! 10: `readFile` is not defined; it is in the library: `import { readFile } from "fs"`
+function type(): i64 { const m: Mutex<i64> = new Mutex(1); return 0 }
+//! 12: unknown type `Mutex`; it is in the library: `import { Mutex } from "shared"`
+field()

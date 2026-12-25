@@ -107,7 +107,11 @@ impl<'a> Checker<'a> {
         }
         let variable = |stmt: &Stmt| matches!(stmt.kind, StmtKind::Let { name: part, .. } | StmtKind::Unpack { pattern: part, .. } if self.declares(part, name));
         let is_later = self.modules[self.module].module.main.iter().any(variable);
-        let more = if is_later { " here: it is no constant, so only the statements after it can use it" } else { "" };
+        let more = if is_later {
+            " here: it is no constant, so only the statements after it can use it".to_string()
+        } else {
+            super::library_module(name.text()).map_or(String::new(), |module| format!("; it is in the library: `import {{ {name} }} from \"{module}\"`"))
+        };
         err(span, format!("`{name}` is not defined{more}"))
     }
 

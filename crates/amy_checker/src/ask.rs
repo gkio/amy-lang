@@ -543,6 +543,16 @@ impl Checker<'_> {
         self.offer(offers);
     }
 
+    /// What to add to "there is no `name` in a value of type `ty`", from the same list that an editor offers.
+    pub(super) fn meant(&mut self, ty: Ty, name: Name) -> String {
+        // What the library asks of a type, as `print` does with `format`, is no name that the program wrote.
+        if self.modules[self.module].standard {
+            return String::new();
+        }
+        let names = self.members(ty).into_iter().map(|offer| offer.name.to_string()).filter(|other| !other.starts_with('_')).collect();
+        super::did_you_mean(name.text(), names)
+    }
+
     fn members(&mut self, ty: Ty) -> Vec<Offer> {
         if ty == NEVER {
             return Vec::new();
