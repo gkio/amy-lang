@@ -1,0 +1,4 @@
+const xs = [[1], [2]]
+const ys = [xs.at(0)]
+print(ys.length)
+//! 2: a ref i64[] | null only borrows, so it can be a variable, a parameter or a result, but nothing can keep it

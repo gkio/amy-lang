@@ -1,0 +1,5 @@
+function later<T>(value: T): () => i64 { return () => value == null ? 0 : 1 }
+const xs = [[1], [2]]
+const f = later(xs.at(0))
+print(f())
+//! 1: `value` only borrows its value; a function that is kept needs a value of its own

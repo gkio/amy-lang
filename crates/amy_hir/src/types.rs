@@ -112,6 +112,9 @@ struct Info {
 }
 
 pub struct Types {
+    /// Whether a type parameter can stand for a borrow, as that of `extend<T> T | null` does for a value that is
+    /// borrowed and may be null. Only set while looking for a method.
+    pub for_methods: bool,
     infos: Vec<Info>,
     index: Map<T, Ty>,
     vars: Vec<Var>,
@@ -132,7 +135,7 @@ pub struct Mark {
 
 impl Types {
     pub fn new() -> Self {
-        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new(), ref_structs: Vec::new(), interfaces: Vec::new() };
+        let mut t = Types { infos: Vec::new(), index: Map::default(), vars: Vec::new(), trail: Vec::new(), ref_structs: Vec::new(), interfaces: Vec::new(), for_methods: false };
         for (_, kind) in NAMED {
             t.add(kind.clone());
         }
@@ -368,7 +371,14 @@ impl Types {
                 }
                 // A borrow must not end up in an array or a field, where nothing tracks it, and
                 // `null` alone is no type to store.
-                if b == NULL || self.borrows(b) || self.occurs(a, b) {
+                // A borrow that may be null is the exception: it has no place that could be passed instead of it, and
+                // `complete` refuses every type that would keep it.
+                let lent = match self.kind(b) {
+                    T::Option(inner) => matches!(self.kind(*inner), T::Ref(_)),
+                    T::Ref(_) => self.for_methods,
+                    _ => false,
+                };
+                if b == NULL || self.borrows(b) && !lent || self.occurs(a, b) {
                     return false;
                 }
                 self.bind(a, b);

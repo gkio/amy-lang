@@ -28,7 +28,8 @@ first message, run again. `...` stands for a name or a type here.
 | `... ends with this function, so a borrow of it cannot be returned` | return the value itself: remove `ref` |
 | `this value would be freed before it is used; store it in a variable first` | give the temporary text or array a name with `const` |
 | ``this is a part of `a`, whose type names no type parameter of the result`` | in `f<K, V>(a: K, b: V): ref V`, callers take it that the result is no part of `a`. Return a part of `b`, or give `a` a type that names `V` |
-| `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct` cannot go into an array, a map or another struct. Store an index, or a copy of the text |
+| `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct`, or what `xs.at(0)` and `map.get(key)` give, cannot go into an array, a map or another struct. Store an index, or check for `null` and store a copy |
+| `` `f` returns a borrow, and has to say so `` | write the type of the result that the message names, as in `: ref string \| null` |
 | `` cannot change `x`: it is a constant that functions share `` | pass it as a parameter, or copy what is in it into a variable |
 
 ## Null and types

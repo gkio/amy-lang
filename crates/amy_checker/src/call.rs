@@ -424,7 +424,10 @@ impl Checker<'_> {
         };
         let env = extend.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
         let target = self.within(module, env, |c| c.ty(extend.target))?;
-        Ok(self.types.unify(target, ty).then_some(targs))
+        self.types.for_methods = true;
+        let fits = self.types.unify(target, ty);
+        self.types.for_methods = false;
+        Ok(fits.then_some(targs))
     }
 
     pub(super) fn method(&mut self, mut base: E, mut name: Name, at: Span) -> Res<Target> {

@@ -1179,7 +1179,12 @@ impl<'a> Checker<'a> {
             let ret = self.show(self.f.ret);
             self.mistake(func.span, format!("`{}` must return {ret} on every path", func.name))?;
         }
-        Ok(Function { fails, ..self.finish(Some(decl), params, code)? })
+        let function = self.finish(Some(decl), params, code)?;
+        // A type parameter can stand for a borrow that may be null, so the result can be one without a word about it.
+        if func.ret.is_none() && self.types.borrows(function.ret) {
+            return err(func.span, format!("`{}` returns a borrow, and has to say so: `: {}`", func.name, self.show(function.ret)));
+        }
+        Ok(Function { fails, ..function })
     }
 
     fn declared_params(&mut self, decl: usize) -> Res<Vec<Ty>> {

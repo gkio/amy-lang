@@ -421,6 +421,10 @@ last.push(4)
 Borrows are kept in variables, and in the fields of a [`ref struct`](#structs-that-borrow). Arrays and other structs never
 have any.
 
+A borrowed value that may be `null`, as `scores.get("Ann")` and `rows.at(0)` give, can be passed to any function that
+only looks at it: `print(scores.get("Ann"))`. A function that would keep it is refused, and one that returns it without a
+declared type has to say `: ref i64[] | null`.
+
 ## Arrays of a fixed length
 
 `T[4]` has room for exactly four items, and stores them in place: in the variable, or in the struct that has it as a
