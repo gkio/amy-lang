@@ -23,9 +23,10 @@ code after it, and that alone made finding primes 11 to 15 % slower on some proc
 ([#42](https://github.com/gkio/amy-lang/issues/42)). So each run has the code at other places in memory.
 
 `benchmarks/instructions.py` does the same with the number of instructions, also for reading and writing JSON. That number hardly
-depends on the computer, so it shows changes that times hide, on Linux from 0.1 % on and with the function that they are in. GitHub adds it
-to the page. The change that made reading JSON
-slower in [#16](https://github.com/gkio/amy-lang/issues/16) only shows on a Mac: +14 % for `citm_catalog` there and nothing on
+depends on the computer, so it shows changes that times hide, on Linux from 0.1 % on and with the function that they are in.
+There it also estimates the cycles, since data that is in no cache costs a hundred times as much as an instruction. GitHub adds
+both to the page. The change that made reading JSON slower in [#16](https://github.com/gkio/amy-lang/issues/16) only shows on a
+Mac: +14 % for `citm_catalog` there and nothing on
 Linux, so run it on both.
 
 ## Rules
@@ -213,8 +214,8 @@ The native languages differ by less than the measurement does. Almost all of the
 process. The first start of a *new* file takes 65 to 110 ms in all of them, because macOS checks it first.
 
 **`amy run` starts from source, like Bun, and a little faster**, as long as the source has not changed. It keeps
-the programs it builds. Checking the source and finding the program takes about 5 ms more than starting the
-program itself. After a change, this program takes about 50 ms, most of it in clang. On Macs with Apple's
+the programs it builds, and reads the source each time to see that nothing changed. It no longer parses it for that, which the
+table does not show yet: it now takes 9.3 million cycles instead of 39.6, and starting the program itself 9.0. After a change, this program takes about 50 ms, most of it in clang. On Macs with Apple's
 processors, `amy run` loads the machine code into memory and starts it there. An executable would have to be linked
 and then checked by macOS, which made it 300 ms. `go run` makes one, and takes 70 ms if nothing changed.
 

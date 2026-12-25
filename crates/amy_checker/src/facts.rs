@@ -45,10 +45,11 @@ pub(super) fn in_words(facts: Facts) -> &'static str {
 }
 
 /// What the core of the library uses for numbers and memory, and nobody notices. The secrets of the hashes are made once.
-const INWARD: [&str; 26] = [
-    "aligned_alloc", "amy_addOverflows", "amy_checks", "amy_depot", "amy_giveBack", "amy_hasGrown", "amy_hasPages", "amy_highHalf", "amy_load",
+const INWARD: [&str; 30] = [
+    "aligned_alloc", "amy_addOverflows", "amy_canSleep", "amy_checks", "amy_depot", "amy_giveBack", "amy_hasGrown", "amy_hasPages", "amy_highHalf", "amy_load",
     "amy_mulOverflows", "amy_mulOverflowsUnsigned", "amy_onMac", "amy_onX86", "amy_pointer", "amy_powersOfTen", "amy_replace", "amy_secrets", "amy_setShelves",
-    "amy_shares", "amy_shelves", "amy_store", "amy_subOverflows", "amy_swap", "getentropy", "sched_yield", "strtod",
+    "amy_shares", "amy_shelves", "amy_sleeping", "amy_sleepWhile", "amy_store", "amy_subOverflows", "amy_swap", "amy_wake", "getentropy",
+    "sched_yield", "strtod",
 ];
 
 /// Remembers what it found out about each function.
@@ -94,6 +95,14 @@ impl Works {
         }
         self.known.extend(nodes.iter().map(|(id, node)| (*id, node.facts)));
         self.known[&id]
+    }
+
+    /// What happens when a value of this type goes away.
+    pub(super) fn of_drop(&mut self, program: &Program, sources: &Sources, ty: Ty) -> Facts {
+        let mut look = Look { program, node: Node { facts: 0, calls: Vec::new(), written: false, open: false }, trusted: false, inside: Vec::new() };
+        look.drop(ty);
+        // What such a function changes is the value that goes away.
+        look.node.calls.iter().fold(look.node.facts, |facts, (id, _)| facts | self.of(program, sources, *id) & !CHANGES)
     }
 
     fn visit(&self, program: &Program, sources: &Sources, id: usize, nodes: &mut Map<usize, Node>, order: &mut Vec<usize>) {
@@ -181,6 +190,7 @@ impl<'p> Look<'p> {
                 self.drop(place.ty);
             }
             K::Drop(place) => self.drop(place.ty),
+            K::Again if self.node.written => self.note(ENDLESS),
             K::Keep(..) => self.note(ALLOCATES),
             K::Choice(i, _) if self.program.shapes.is_boxed(e.ty, *i) => self.note(ALLOCATES),
             // Such as what is called when a thread ends.

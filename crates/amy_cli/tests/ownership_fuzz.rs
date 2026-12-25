@@ -3,7 +3,8 @@
 //! the rest must run without an invalid access, a leak or a data race, whichever paths they take.
 //!
 //! A second kind of program changes numbers and lengths in arrays of arrays, all in the same loops. A third one gives away texts
-//! that are parts of structs, which the compiler moves if it can and copies otherwise.
+//! that are parts of structs, which the compiler moves if it can and copies otherwise. A fourth one compares fields with `null`, and
+//! asks itself whether they are there wherever the compiler lets it use them.
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
@@ -1199,38 +1200,33 @@ fn amy(args: &[&str], file: &Path) -> (bool, String, String) {
     (output.status.success(), text(&output.stdout), text(&output.stderr))
 }
 
-fn check(seed: u64, threads: bool) {
-    let certain = !threads || seed.is_multiple_of(2);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fuzz-{seed}{}", if threads { "-threads" } else { "" }));
-    std::fs::create_dir_all(&dir).unwrap();
-    let library = if seed.is_multiple_of(2) { CHAIN } else { include_str!("cases/lib/memory.amy") };
-    std::fs::write(dir.join("memory.amy"), library).unwrap();
-    let file = dir.join("main.amy");
-    let mut rng = Rng(seed);
-    let mut functions: Vec<_> = (0..FUNCTIONS).map(|id| (id, function(id, &mut rng, threads, certain))).collect();
+/// Writes a program that runs all of the functions that the compiler accepts. `call` adds one of them to `calls`.
+fn leave_out_refused(seed: u64, file: &Path, start: &str, functions: &mut Vec<(usize, String)>, call: impl Fn(usize) -> String) {
     // The compiler reports every function it rejects, by line.
+    let all = functions.len();
     let errors = loop {
-        let mut source = [if threads { BOX_FOR_THREADS } else { BOX }, PRELUDE].concat();
+        let mut source = start.to_string();
         let mut ends = Vec::new();
-        for (_, code) in &functions {
+        for (_, code) in &*functions {
             source += code;
             ends.push(source.lines().count());
         }
         // Through an array, since `clang` builds a function that is called in one place into its caller. With all of them in
         // one, that took most of the time of this test.
         source += "let calls: ((i: i64) => i64)[] = [];\nconst ids: i64[] = [];\n";
-        for (id, _) in &functions {
-            writeln!(source, "calls.push(i => try f{id}(i, Box.new(i)) catch -7); ids.push({id});").unwrap();
+        for (id, _) in &*functions {
+            source += &call(*id);
+            source.push('\n');
         }
         source += "for (let at = 0; at < ids.length; at++) {\n  let sum = 0;\n  for (let i = 0; i < 12; i++) sum = sum * 31 + calls[at](i);\n  print(`f${ids[at]} ${sum}`);\n}\n";
-        std::fs::write(&file, source).unwrap();
-        let (ok, _, errors) = amy(&["ir"], &file);
+        std::fs::write(file, source).unwrap();
+        let (ok, _, errors) = amy(&["ir"], file);
         if ok {
             break errors;
         }
-        if functions.len() == FUNCTIONS {
+        if functions.len() == all {
             // Why the generator writes too much that is refused, for whoever changes it.
-            std::fs::write(dir.join("refused.txt"), &errors).unwrap();
+            std::fs::write(file.with_file_name("refused.txt"), &errors).unwrap();
         }
         let bad: Vec<usize> = errors
             .split("error ")
@@ -1243,6 +1239,19 @@ fn check(seed: u64, threads: bool) {
         assert!(!functions.is_empty(), "seed {seed}: nothing is left, and still:\n{errors}");
     };
     assert_eq!(errors, "");
+}
+
+fn check(seed: u64, threads: bool) {
+    let certain = !threads || seed.is_multiple_of(2);
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fuzz-{seed}{}", if threads { "-threads" } else { "" }));
+    std::fs::create_dir_all(&dir).unwrap();
+    let library = if seed.is_multiple_of(2) { CHAIN } else { include_str!("cases/lib/memory.amy") };
+    std::fs::write(dir.join("memory.amy"), library).unwrap();
+    let file = dir.join("main.amy");
+    let mut rng = Rng(seed);
+    let mut functions: Vec<_> = (0..FUNCTIONS).map(|id| (id, function(id, &mut rng, threads, certain))).collect();
+    let start = [if threads { BOX_FOR_THREADS } else { BOX }, PRELUDE].concat();
+    leave_out_refused(seed, &file, &start, &mut functions, |id| format!("calls.push(i => try f{id}(i, Box.new(i)) catch -7); ids.push({id});"));
     let (source, twin) = (std::fs::read_to_string(&file).unwrap(), dir.join("loops.amy"));
     let plain = [("of boxesOf(list))", "of list)"), ("of list.values())", "of list)"), ("of upTo(3))", "of [0, 1, 2])")];
     std::fs::write(&twin, plain.iter().fold(source, |source, (lazy, loop_)| source.replace(lazy, loop_))).unwrap();
@@ -1401,6 +1410,162 @@ function person(i: i64): Person { return { name: text(i), city: i % 2 == 0 ? nul
     assert!(ok, "seed {seed}, program {}:\n{errors}", moved.display());
     let differs = out.lines().zip(wanted.lines()).find(|(a, b)| a != b);
     assert!(out == wanted, "seed {seed}, program {}: copies change {differs:?}", moved.display());
+}
+
+const USERS: &str = r#"
+struct Mayor { name: string, tag: i64 = 77 }
+struct City { name: string, tag: i64 = 77, mayor: Mayor | null = null }
+struct User { city: City | null, age: i64 }
+function city(n: i64): City { return { name: `a name that needs memory of its own, ${n}`, mayor: n % 3 == 0 ? null : { name: `the same for a mayor, ${n}` } }; }
+function user(n: i64): User { return { city: n % 4 == 0 ? null : city(n), age: n }; }
+// These do not use what the compiler believes.
+function sure(user: User) { if (user.city == null) panic("there is no city"); }
+function sureOfMayor(user: User) { const city = user.city; if (city == null || city.mayor == null) panic("there is no mayor"); }
+function real(city: City): i64 { if (city.tag != 77) panic("this is no city"); return city.name.length; }
+function realMayor(mayor: Mayor): i64 { if (mayor.tag != 77) panic("this is no mayor"); return mayor.name.length; }
+function look(user: User): i64 { return user.age; }
+function maybe(user: User, n: i64): i64 { user.age += 1; if ((n + user.age) % 2 == 0) user.city = null; return n; }
+function through(user: User, n: i64): i64 { return maybe(user, n); }
+function rename(city: City, n: i64) { city.name = `renamed to something that is long, ${n}`; if (n % 2 == 0) city.mayor = null; }
+function clear(mut city: City | null, n: i64) { if (n % 2 == 0) city = null; }
+function twice(run: () => void) { run(); run(); }
+function fail(n: i64) { if (n % 3 == 0) throw new Error("on purpose"); }
+"#;
+
+/// Whether something in the code may change `at.city`.
+fn changes(code: &str, at: &str) -> bool {
+    [format!("maybe({at},"), format!("through({at},"), format!("{at}.city = "), format!("mut {at}.city"), format!("other = {at};"), format!("{at} = user(")]
+        .iter()
+        .any(|change| code.contains(change))
+}
+
+/// Statements that compare fields of `p` and `q` with `null`, use them and change them. `known` guesses which of them the compiler
+/// takes to be there, so that not too much is refused.
+fn checks(rng: &mut Rng, known: &mut [bool; 2], loops: bool, arrow: bool, depth: usize) -> String {
+    let mut code = String::new();
+    for _ in 0..1 + rng.below(3) {
+        let i = rng.below(2);
+        let at = ["p", "q"][i];
+        let n = format!("n + {}", rng.below(5));
+        let within = |rng: &mut Rng, mut inner: [bool; 2], loops, arrow| {
+            let code = checks(rng, &mut inner, loops, arrow, depth + 1);
+            (code, inner)
+        };
+        // Something that runs again knows only what nothing in it changes.
+        let again = |rng: &mut Rng, mut start: [bool; 2], loops, arrow| loop {
+            let (code, _) = within(rng, start, loops, arrow);
+            let kept = [start[0] && !changes(&code, "p"), start[1] && !changes(&code, "q")];
+            if kept == start {
+                break (code, start);
+            }
+            start = kept;
+        };
+        let (before, risky) = (*known, rng.below(6) == 0);
+        code += &match rng.below(if depth < 2 { 24 } else { 14 }) {
+            0..5 if known[i] || risky => [
+                format!("sure({at}); sum += real({at}.city);"),
+                format!("sure({at}); {at}.city.name += \"!\"; sum += {at}.city.name.length;"),
+                format!("if ({at}.city.mayor != null) {{ sureOfMayor({at}); sum += realMayor({at}.city.mayor); }}"),
+                format!("rename({at}.city, {n}); sure({at}); sum += real({at}.city);"),
+                format!("if ({at}.city.mayor != null) {{ {at}.city.name += \"?\"; sureOfMayor({at}); sum += realMayor({at}.city.mayor); }}"),
+                format!("{{ const kept = {at}.city; {at}.age += 1; sum += real(kept); }}"),
+            ][rng.below(6)].clone(),
+            5 if known[i] => {
+                known[i] = false;
+                format!("sum += {at}.city.name.length + maybe({at}, {n});")
+            }
+            0..=5 if rng.below(3) > 0 => format!("sum += {at}.city != null && {at}.age > {} ? real({at}.city) : 1;", rng.below(9)),
+            0..=5 if risky => format!("sum += {at}.city == null || maybe({at}, {n}) > 3 ? 2 : real({at}.city);"),
+            0..=5 => format!("sum += {at}.city == null || look({at}) > 3 ? 2 : real({at}.city);"),
+            6 => {
+                *known = [i == 0 || known[0], i == 1 || known[1]];
+                let leave = if loops { ["continue", "break"][rng.below(2)] } else if arrow { "return" } else { "return sum" };
+                format!("if ({at}.city == null) {leave};")
+            }
+            7 => {
+                known[i] = true;
+                [format!("{at}.city = city({n});"), format!("if ({at}.city == null) {at}.city = city({n});")][rng.below(2)].clone()
+            }
+            8 | 9 => {
+                known[i] = false;
+                [
+                    format!("sum += maybe({at}, {n});"),
+                    format!("sum += through({at}, {n});"),
+                    format!("{at}.city = null;"),
+                    format!("{{ const other = {at}; sum += maybe(other, {n}); }}"),
+                    format!("{{ const other = {at}; if ({n} > 4) other.city = null; }}"),
+                    format!("twice(() => {{ sum += maybe({at}, {n}); }});"),
+                ][rng.below(6)].clone()
+            }
+            10 => format!("sum += look({at}); {at}.age += 1;"),
+            11 if !arrow => {
+                known[i] = false;
+                format!("{at} = user({n});")
+            }
+            12 if !arrow => {
+                known[i] = false;
+                format!("clear(mut {at}.city, {n});")
+            }
+            11..14 => format!("sum += {at}.age;"),
+            14..17 => {
+                let (mut there, mut gone) = (before, before);
+                (there[i], gone[i]) = (true, false);
+                let ((a, x), (b, y)) = (within(rng, there, loops, arrow), within(rng, gone, loops, arrow));
+                *known = [x[0] && y[0], x[1] && y[1]];
+                if rng.below(2) == 0 { format!("if ({at}.city != null) {{\n{a}}} else {{\n{b}}}") } else { format!("if (!({at}.city != null)) {{\n{b}}} else {{\n{a}}}") }
+            }
+            17 | 18 => {
+                let (round, after) = again(rng, before, true, arrow);
+                *known = after;
+                format!("for (let i = 0; i < 3; i++) {{\n{round}}}")
+            }
+            19 => {
+                let (round, after) = again(rng, [known[0] && i != 0, known[1] && i != 1], false, true);
+                *known = [i == 0 || after[0], i == 1 || after[1]];
+                // Without a way out of the loop but its end.
+                format!("{{ let rounds = 0;\nwhile ({at}.city == null) {{\ntwice(() => {{\n{round}}});\nrounds += 1; if (rounds > 2) {at}.city = city({n});\n}} }}")
+            }
+            20 | 21 => {
+                let (body, after) = again(rng, before, false, true);
+                *known = after;
+                format!("twice(() => {{\n{body}}});")
+            }
+            _ => {
+                let (body, a) = again(rng, before, false, true);
+                let (handler, b) = within(rng, a, loops, arrow);
+                *known = [a[0] && b[0], a[1] && b[1]];
+                format!("try {{\ntwice(() => {{\n{body}}});\ntry fail({n} + sum);\n}} catch (e) {{\n{handler}}}")
+            }
+        };
+        code.push('\n');
+    }
+    code
+}
+
+/// Wherever the compiler takes a field to be there, it is.
+fn check_fields(seed: u64) {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fields-{seed}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (file, mut rng) = (dir.join("main.amy"), Rng(seed));
+    let function = |id| {
+        let code: String = (0..3).map(|_| checks(&mut rng, &mut [false; 2], false, false, 0)).collect();
+        (id, format!("function f{id}(n: i64): i64 {{\nlet p = user(n);\nlet q = user(n + 1);\nlet sum = 0;\n{code}return sum;\n}}\n"))
+    };
+    let mut functions: Vec<_> = (0..FUNCTIONS / 4).map(function).collect();
+    leave_out_refused(seed, &file, USERS, &mut functions, |id| format!("calls.push(i => f{id}(i)); ids.push({id});"));
+    assert!(functions.len() > FUNCTIONS / 16, "seed {seed}: only {} functions were accepted", functions.len());
+    compare(seed, &file, true);
+    println!("seed {seed}, fields: ran {} of {} functions", functions.len(), FUNCTIONS / 4);
+}
+
+#[test]
+fn a_field_is_what_a_check_said() {
+    let first = std::env::var("AMY_FUZZ_SEED").map_or(1, |s| s.parse().unwrap());
+    std::thread::scope(|s| {
+        for seed in first..first + PROGRAMS {
+            s.spawn(move || check_fields(seed));
+        }
+    });
 }
 
 #[test]

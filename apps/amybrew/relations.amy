@@ -241,7 +241,7 @@ export function uses(settings: Settings, packages: Packages, names: string[], sh
   const kinds = shape.kinds
   let walk = walkOf(shape.kinds)
   if (shape.installed && !kinds.build && !kinds.test && !kinds.implicit && !kinds.optional && !kinds.spare) {
-    if (!shape.casks) for (const one of try survey(settings, packages)) if (wanted.every(name => one.needs.some(need => need == name))) found.push(try fullName(packages, { name: one.name.clone(), isCask: false }))
+    if (!shape.casks) for (const one of try survey(settings, packages)) if (wanted.every(name => one.needs.some(need => need == name))) found.push(one.full.clone())
     if (!shape.formulae) for (const one of installedOnes(settings, false, true)) if (try reaches(settings, packages, one, wanted, walk, recursive)) found.push(try fullName(packages, one))
   } else {
     // Without going deeper, only what has the name somewhere can ask for it, or what comes in a file that has to be unpacked with it.

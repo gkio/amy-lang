@@ -1,0 +1,251 @@
+// Whatever may change the field or what it is in ends what a check said, also where the call does not say `mut`.
+struct Mayor { name: string }
+struct City { name: string, mayor: Mayor | null = null }
+struct User {
+  city: City | null = null
+  age: i64 = 1
+  mut leave() { this.city = null }
+}
+struct Row { xs: i64[] }
+struct Table { row: Row | null = null }
+function edit(user: User) { user.city = null }
+function same(user: User) { edit(user) }
+function count(user: User): i64 { user.city = null; return 1 }
+function both(mut user: User, n: i64) { user.city = null }
+function rename(city: City) { city.mayor = null }
+function clear(mut city: City | null) { city = null }
+function empty(table: Table): i64 { table.row = null; return 0 }
+function give<T>(mut value: T, change: (mut value: T) => void) { change(mut value) }
+function fail(user: User) { if (user.age > 1) throw new Error("on purpose") }
+// a new value
+function f0(own given: User) {
+  let user = given
+  if (user.city == null) return
+  user.city = null
+  print(user.city.name)
+}
+// the whole
+function f1(own given: User) {
+  let user = given
+  if (user.city == null) return
+  user = {}
+  print(user.city.name)
+}
+// a call
+function f2(own given: User) {
+  let user = given
+  if (user.city == null) return
+  edit(user)
+  print(user.city.name)
+}
+// a call that says so
+function f3(own given: User) {
+  let user = given
+  if (user.city == null) return
+  edit(mut user)
+  print(user.city.name)
+}
+// a method
+function f4(own given: User) {
+  let user = given
+  if (user.city == null) return
+  user.leave()
+  print(user.city.name)
+}
+// a call further in
+function f5(own given: User) {
+  let user = given
+  if (user.city == null) return
+  same(user)
+  print(user.city.name)
+}
+// a generic one
+function f6(own given: User) {
+  let user = given
+  if (user.city == null) return
+  give(mut user, u => { u.city = null })
+  print(user.city.name)
+}
+// another name, given to a call
+function f7(own given: User) {
+  let user = given
+  if (user.city == null) return
+  const other = user; edit(other)
+  print(user.city.name)
+}
+// another name
+function f8(own given: User) {
+  let user = given
+  if (user.city == null) return
+  const other = user; other.city = null
+  print(user.city.name)
+}
+// the field itself
+function f9(own given: User) {
+  let user = given
+  if (user.city == null) return
+  clear(mut user.city)
+  print(user.city.name)
+}
+// taken out
+function f10(own given: User) {
+  let user = given
+  if (user.city == null) return
+  let city = user.city; print(city.name)
+  print(user.city.name)
+}
+// on one way
+function f11(own given: User) {
+  let user = given
+  if (user.city == null) return
+  if (user.age == 1) edit(user)
+  print(user.city.name)
+}
+// a function
+function f12(own given: User) {
+  let user = given
+  if (user.city == null) return
+  const leave = () => { user.city = null }; leave()
+  print(user.city.name)
+}
+// a question whose answer nobody uses
+function f13(own given: User) {
+  let user = given
+  if (user.city == null) return
+  edit(user); const gone = user.city == null
+  print(user.city.name)
+}
+// another answer
+function f14(own given: User) {
+  let user = given
+  if (user.city == null) return
+  edit(user); if (user.city != null) return
+  print(user.city.name)
+}
+// an argument that asks again
+function f15(own given: User) {
+  let user = given
+  if (user.city == null) return
+  both(mut user, user.city == null ? 0 : 1)
+  print(user.city.name)
+}
+// in one expression
+function f16(own given: User) {
+  let user = given
+  if (user.city == null) return
+  print(count(user) + user.city.name.length)
+}
+// in a condition
+function f17(own given: User) {
+  let user = given
+  if (user.city == null) return
+  if (count(user) == 1 && user.city.name == "x") print("x")
+}
+// later in a loop
+function f18(own given: User) {
+  let user = given
+  if (user.city == null) return
+  for (let i = 0; i < 2; i++) {
+    print(user.city.name)
+    edit(user)
+  }
+}
+// after a loop
+function f19(own given: User) {
+  let user = given
+  if (user.city == null) return
+  while (user.age < 5) { user.age += 1; edit(user) }
+  print(user.city.name)
+}
+// in a function that runs twice
+function f20(own given: User) {
+  let user = given
+  if (user.city == null) return
+  [1, 2].forEach(x => { print(user.city.name); user.city = null })
+}
+// before an error
+function f21(own given: User) {
+  let user = given
+  if (user.city == null) return
+  try { edit(user); try fail(user) } catch (e) { print(user.city.name) }
+}
+// before an error, though asked again
+function f22(own given: User) {
+  let user = given
+  if (user.city == null) return
+  try { edit(user); if (user.city == null) try fail(user) } catch (e) { print(user.city.name) }
+}
+// what a part of it was
+function g0(user: User) {
+  if (user.city == null || user.city.mayor == null) return
+  rename(user.city)
+  print(user.city.mayor.name)
+}
+// while it is used
+function g1(table: Table) {
+  if (table.row != null) print(table.row.xs[empty(table)])
+}
+// without a check, and by way of a variable
+function g2(user: User) {
+  const known = user.city != null
+  if (known) print(user.city.name)
+}
+f0({})
+f1({})
+f2({})
+f3({})
+f4({})
+f5({})
+f6({})
+f7({})
+f8({})
+f9({})
+f10({})
+f11({})
+f12({})
+f13({})
+f14({})
+f15({})
+f16({})
+f17({})
+f18({})
+f19({})
+f20({})
+f21({})
+f22({})
+g0({})
+g1({})
+g2({})
+//! 25: this may be null; compare it with `null` first
+//! 32: this may be null; compare it with `null` first
+//! 39: this may be null; compare it with `null` first
+//! 46: this may be null; compare it with `null` first
+//! 53: this may be null; compare it with `null` first
+//! 60: this may be null; compare it with `null` first
+//! 67: this may be null; compare it with `null` first
+//! 74: this may be null; compare it with `null` first
+//! 81: this may be null; compare it with `null` first
+//! 88: this may be null; compare it with `null` first
+//! 95: `user.city` no longer has a value here
+//! 102: this may be null; compare it with `null` first
+//! 109: this may be null; compare it with `null` first
+//! 116: this may be null; compare it with `null` first
+//! 123: this may be null; compare it with `null` first
+//! 130: this may be null; compare it with `null` first
+//! 136: this may be null; compare it with `null` first
+//! 142: this may be null; compare it with `null` first
+//! 149: this may be null; compare it with `null` first
+//! 158: this may be null; compare it with `null` first
+//! 164: this may be null; compare it with `null` first
+//! 170: this may be null; compare it with `null` first
+//! 176: this may be null; compare it with `null` first
+//! 182: this may be null; compare it with `null` first
+//! 186: this may be null; compare it with `null` first
+//! 191: this may be null; compare it with `null` first
+//! it was checked, but this may have changed it since
+// An index can mean another item each time, so those are still not followed.
+function h(users: User[], i: i64) {
+  if (users[i].city != null) print(users[i].city.name)
+}
+h([], 0)
+//! 248: this may be null; store it in a `const`, and compare it with `null` first

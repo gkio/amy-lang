@@ -14,6 +14,12 @@ const FEATURES: [&str; 6] = ["-msimd128", "-mbulk-memory", "-msign-ext", "-mnont
 /// The stack is first in memory, so that one that is full ends the program instead of changing other values. The last 16 MB are
 /// left out: no address begins with the byte that stands for no function.
 const LINK: [&str; 11] = ["--no-entry", "--export=main", "--export-table", "--allow-undefined", "--gc-sections", "--strip-all", "--stack-first", "-zstack-size=1048576", "--max-memory=4278190080", "-O2", "--compress-relocations"];
+/// For programs with threads: all of them have the same memory, which the page makes, and variables of their own.
+const SHARED: [&str; 4] = ["--shared-memory", "--import-memory", "--export=__wasm_init_tls", "--export=__tls_size"];
+
+fn has_threads(compiled: &Generated) -> bool {
+    compiled.ir.contains("@amy_serve(")
+}
 
 /// Writes the folder.
 pub fn build(file: &Path, compiled: &Generated, folder: &Path) -> Result<(), String> {
@@ -23,8 +29,9 @@ pub fn build(file: &Path, compiled: &Generated, folder: &Path) -> Result<(), Str
     // Only a program that opens a window has this in it, or one that draws into pictures.
     let window = compiled.ir.contains("@ui_open(");
     let window_part = if compiled.ir.contains("@ui_open") { amy_std::WINDOW } else { "" };
+    let threads_part = if has_threads(compiled) { amy_std::THREADS } else { "" };
     // Without comments and indentation, which nobody has to load. No text in there needs them.
-    let lines = amy_std::HOST.lines().chain(window_part.lines()).map(str::trim_start);
+    let lines = [amy_std::HOST, threads_part, window_part].into_iter().flat_map(str::lines).map(str::trim_start);
     let script = lines.filter(|line| !line.is_empty() && !line.starts_with("//")).collect::<Vec<_>>().join("\n");
     let body = if window {
         format!("<style>html, body {{ height: 100%; margin: 0; overflow: hidden }} canvas {{ display: block; width: 100%; height: 100% }}</style>\n<canvas></canvas>\n<script type=\"module\">\n  import {{ start }} from \"./{name}.js\";\n  start(\"{name}.wasm\", {{ canvas: document.querySelector(\"canvas\"), title: text => {{ document.title = text; }} }});\n</script>")
@@ -45,7 +52,8 @@ pub fn run(compiled: &Generated, args: &[&str]) -> Result<ExitStatus, String> {
     std::fs::create_dir_all(&folder).map_err(|e| cannot_write(&folder, &e))?;
     let run = || {
         program(compiled, &folder.join("program.wasm"))?;
-        for (name, text) in [("host.mjs", amy_std::HOST), ("node.mjs", amy_std::NODE)] {
+        let host = format!("{}{}", amy_std::HOST, if has_threads(compiled) { amy_std::THREADS } else { "" });
+        for (name, text) in [("host.mjs", host.as_str()), ("node.mjs", amy_std::NODE)] {
             std::fs::write(folder.join(name), text).map_err(|e| cannot_write(&folder, &e))?;
         }
         let status = Command::new("node").arg(folder.join("node.mjs")).arg(folder.join("program.wasm")).args(args).status();
@@ -59,16 +67,21 @@ pub fn run(compiled: &Generated, args: &[&str]) -> Result<ExitStatus, String> {
 fn program(compiled: &Generated, output: &Path) -> Result<(), String> {
     let object = output.with_extension(format!("{}.o", std::process::id()));
     let mut clang = clang::command_for(Mode::Fast, Target::WEB);
+    let threads = has_threads(compiled);
+    if threads {
+        clang.arg("-matomics");
+    }
     let made = clang::start(clang.args(FEATURES).arg("-c"), &object, &[]).and_then(|clang| clang::finish(clang, &compiled.ir));
     // Apple left it out of its own for years.
     let made = made.map_err(|e| if e.contains("No available targets") { look::error("this `clang` cannot make WebAssembly: `brew install llvm` has one that can, and `AMY_CLANG` says where it is") } else { e });
-    let linked = made.and_then(|()| link(&object, output));
+    let linked = made.and_then(|()| link(&object, output, threads));
     let _ = std::fs::remove_file(&object);
     linked
 }
 
-fn link(object: &Path, output: &Path) -> Result<(), String> {
+fn link(object: &Path, output: &Path, threads: bool) -> Result<(), String> {
     let mut linker = linker()?;
+    linker.args(SHARED.iter().filter(|_| threads));
     let done = linker.args(LINK).arg(object).arg("-o").arg(output).output().map_err(|e| look::error(&format!("cannot run `{}`: {e}", linker.get_program().display())))?;
     if !done.status.success() {
         return Err(look::error(&format!("the program could not be linked\n{}", String::from_utf8_lossy(&done.stderr))));

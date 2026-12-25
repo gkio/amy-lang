@@ -97,6 +97,8 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
     }
     let at = part.from
     const end = part.to
+    // The end of the one before.
+    while (stop < source.stops.length && source.stops[stop] <= at) stop++
     while (true) {
       while (edit < source.edits.length && source.edits[edit].start < at) edit++
       while (use < uses.length && (uses[use].from as i64) < at) use++
@@ -148,15 +150,17 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
         continue
       }
       const one = uses[use]
-      at = one.to as i64
+      const symbol = one.symbol as i64
+      const member = one.role == Role.Member ? words.members.get(use) : null
+      // What follows a name that is no module stays as it is.
+      at = one.role == Role.Member && member == null ? one.from as i64 + source.names.names[source.names.symbols[symbol].name].length : one.to as i64
       printer.mark(one.from as i64, true)
       const written = text.slice(one.from as i64, at)
-      const symbol = one.symbol as i64
       let name = written
       if (symbol < 0) {
         if (isCommon && written == "global") name = "globalThis"
         else if (minify && one.role == Role.Plain && written == "undefined" && !isFollowed(text, at)) name = "void 0"
-      } else if (one.role == Role.Member || one.role == Role.MemberCalled) name = words.members.get(use) ?? written
+      } else if (member != null) name = member
       else if (source.names.symbols[symbol].slot < 0) name = words.symbols.get(symbol) ?? written
       else if (slots.length > 0 && !source.names.sealed) name = slots[source.names.symbols[symbol].slot]
       use++
@@ -167,6 +171,8 @@ export function print(text: string, source: Source, isCommon: bool, alive: bool[
       } else if (one.role == Role.Called && name.includes(".")) printer.word(`(0,${name})`, minify)
       else printer.word(name, minify)
     }
+    // What followed can be gone, and a `(` be next.
+    if (!minify && stop < source.stops.length && source.stops[stop] == end) printer.keep(";")
     if (!minify && printer.out.length > 0) printer.keep("\n")
   }
   if (printer.pending) printer.out.push(open ? "," : ";")

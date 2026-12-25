@@ -22,10 +22,14 @@
 //!
 //! Text is copied where these rules would refuse the program: nobody can tell a copy of a text from the text.
 //! If that only shows later, as when a moved text is used again, the next attempt copies it.
+mod confirm;
+
 use super::iterate::ITEM;
 use super::body::WHOLE;
 use super::group::Work;
 use super::{node, Checker, Implied, Why};
+pub(super) use confirm::{numbered, Need};
+use confirm::Fact;
 use amy_ast::intern::{Map, Name};
 use amy_common::source::{err, Diag, Res, Span};
 use amy_hir::{Binding, Callee, Intrinsic, Local, E, K, L};
@@ -65,7 +69,10 @@ impl Checker<'_> {
             used: Used::default(),
             taken: Vec::new(),
             silent,
+            lost: Vec::new(),
+            ahead: Vec::new(),
         };
+        pass.look_ahead(code);
         locals_in(code, &mut |l| *pass.uses.entry(l).or_default() += 1);
         for l in params {
             pass.declare(*l);
@@ -91,6 +98,8 @@ pub(super) struct Used {
     pub parts: Vec<(L, Part)>,
     /// Those of which a kept function in it has a copy, and where that uses them.
     pub copied: Vec<(L, Span)>,
+    /// What it relies on for them, after checks around it.
+    pub needs: Vec<(L, Need)>,
 }
 
 /// A part of a variable, as seen from that variable.
@@ -145,6 +154,10 @@ struct Pass<'c, 'a> {
     taken: Vec<Span>,
     /// The parameters that what the function returns is no part of, as its declared types say. See `lends_nothing`.
     silent: Vec<L>,
+    /// What was known of fields and may have changed, and where. See `confirm.rs`.
+    lost: Vec<(Path, Span)>,
+    /// What an arrow function changes anywhere in it.
+    ahead: Vec<(Path, Span)>,
 }
 
 /// What is known at one point of the function.
@@ -159,6 +172,8 @@ struct Flow {
     /// Locals whose value a kept function has, or has a copy of, and where it uses them. In JavaScript it would see
     /// what they change to, so they no longer do.
     kept: Moved,
+    /// What fields are certain not to be.
+    facts: Vec<Fact>,
     /// Whether this point cannot be reached.
     dead: bool,
 }
@@ -177,7 +192,13 @@ impl Flow {
         });
         all.lend(&other.lent);
         all.keep(&other.kept);
+        all.facts.retain(|fact| other.facts.contains(fact));
         all
+    }
+
+    /// What is known where all of these meet.
+    fn all<'f>(flows: impl Iterator<Item = &'f Flow>) -> Flow {
+        flows.cloned().reduce(|all, flow| all.union(&flow)).unwrap_or_default()
     }
 
     fn keep(&mut self, more: &[(L, Span)]) {
@@ -258,9 +279,9 @@ enum Step {
 }
 
 impl Step {
-    /// Whether what it leads to can go away before the variable does.
-    fn is_apart(&self) -> bool {
-        matches!(self, Step::Apart | Step::Boxed(_))
+    /// Whether what it leads to can go away before the variable does. So can what a choice is, once that is something else.
+    fn can_go(&self) -> bool {
+        matches!(self, Step::Apart | Step::Boxed(_) | Step::Member(_))
     }
 }
 
@@ -390,6 +411,7 @@ impl Pass<'_, '_> {
             K::Return(..) => self.return_(e)?,
             K::Break | K::Continue => self.jump(e)?,
             K::Throw(_) => self.throw(e)?,
+            K::Again => unreachable!("`again.rs` comes later"),
             K::Catch(..) => self.catch(e)?,
             K::Check(call, _, failed) => {
                 self.value(call)?;
@@ -456,6 +478,7 @@ impl Pass<'_, '_> {
     /// Walks a place without using up what it holds.
     fn place(&mut self, e: &mut E) -> Res<()> {
         self.steps(e)?;
+        self.confirm(e);
         match Path::of(e, self.c) {
             Some(path) => self.readable(&path, e.span),
             None => Ok(()),
@@ -525,6 +548,7 @@ impl Pass<'_, '_> {
             match &mut capture.k {
                 K::Borrow(place, exclusive) if !(copied && self.is_text(place.ty) && !*exclusive) => {
                     self.steps(place)?;
+                    self.confirm_body(ty, i, place);
                     self.busy.extend(Path::of(place, self.c).map(|path| path.root));
                     for (path, exclusive) in self.parts(ty, i, place, *exclusive) {
                         self.readable(&path, place.span)?;
@@ -558,9 +582,11 @@ impl Pass<'_, '_> {
 
     /// Hands a function that is kept the values that it uses.
     fn take_along(&mut self, closure: &mut E) -> Res<()> {
+        let ty = closure.ty;
         let K::Closure(captures) = &mut closure.k else { unreachable!("made like this") };
-        for e in captures {
+        for (i, e) in captures.iter_mut().enumerate() {
             self.place(e)?;
+            self.confirm_body(ty, i, e);
             let Path { root, .. } = Path::of(e, self.c).expect("a variable is a place");
             let text = self.is_text(e.ty);
             if text && self.c.implied.contains(&Implied::Taken(e.span)) {
@@ -837,7 +863,7 @@ impl Pass<'_, '_> {
     fn hold(&mut self, place: &E) {
         let Some(path) = Path::of(place, self.c) else { return self.sources(place, None) };
         self.busy.push(path.root);
-        if path.steps.iter().any(Step::is_apart) {
+        if path.steps.iter().any(Step::can_go) {
             self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
         }
     }
@@ -852,6 +878,7 @@ impl Pass<'_, '_> {
 
     fn changeable(&mut self, path: &Path, at: Span, action: &str) -> Res<()> {
         if action == "change" {
+            self.forget(path, at);
             self.note(path, true);
             self.changed.push((path.root, at));
             if let Some((l, kept)) = self.flow.kept.iter().find(|(l, _)| *l == path.root) {
@@ -993,7 +1020,10 @@ impl Pass<'_, '_> {
                 return Err(Diag { span: b.span, msg, note: Some((a, "this argument can change it")) });
             }
         }
-        self.loans.truncate(outer);
+        // Something after an argument may have asked again, but the call only starts now.
+        for loan in self.loans.split_off(outer).into_iter().filter(|loan| loan.exclusive) {
+            self.forget(&loan.path, loan.span);
+        }
         self.busy.truncate(busy);
         self.flow.moved.extend(saved);
         Ok(())
@@ -1073,7 +1103,7 @@ impl Pass<'_, '_> {
             K::Str(_) | K::Bytes(_) | K::Table(_) | K::Constant(_) | K::Items(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
-            | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}
+            | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Again | K::Throw(_) => {}
         }
     }
 
@@ -1097,6 +1127,9 @@ impl Pass<'_, '_> {
         }
         if let Some(place) = args.first_mut() {
             self.place(place)?;
+            if let (Intrinsic::Write | Intrinsic::Drop | Intrinsic::Address, Some(path)) = (kind, Path::of(place, self.c)) {
+                self.forget(&path, place.span);
+            }
         }
         if let Some(value) = args.get_mut(1) {
             self.value(value)?;
@@ -1118,6 +1151,7 @@ impl Pass<'_, '_> {
     fn assign(&mut self, e: &mut E) -> Res<()> {
         let (K::Assign(place, value) | K::OpAssign(_, place, value)) = &mut e.k else { unreachable!() };
         let (outer, busy) = (self.loans.len(), self.busy.len());
+        let member = if let K::Choice(i, _) = value.k { Some(i) } else { None };
         // A local may be given a new value whether or not it still has one. An outer variable has one.
         let path = Path::of(place, self.c);
         let refills = path.as_ref().is_some_and(|path| self.flow.parts.iter().any(|(gone, _)| gone == path));
@@ -1140,6 +1174,7 @@ impl Pass<'_, '_> {
             self.is_there(path, place.span)?;
         }
         self.writable(place, "change")?;
+        self.learn_value(place, member);
         if !self.needs_drop(place.ty) {
             return Ok(());
         }
@@ -1407,10 +1442,13 @@ impl Pass<'_, '_> {
 
     fn branch(&mut self, e: &mut E) -> Res<()> {
         let K::If(cond, then, other) = &mut e.k else { unreachable!() };
+        let [yes, no] = self.told(cond);
         self.scope(cond, Self::value)?;
         let before = self.flow.clone();
+        self.learn(yes);
         self.scope(then, Self::value)?;
         let a = std::mem::replace(&mut self.flow, before);
+        self.learn(no);
         self.scope(other, Self::value)?;
         self.meet(then, a, other)
     }
@@ -1477,7 +1515,7 @@ impl Pass<'_, '_> {
         let worked = std::mem::take(&mut self.flow);
         // Every error must leave the same locals behind. As for a `break`, what one lacks is only known now.
         let throws = self.catches.pop().unwrap().throws;
-        let all = throws.iter().fold(Flow::default(), |all, flow| all.union(flow));
+        let all = Flow::all(throws.iter());
         let missing: Vec<_> = throws.iter().map(|flow| self.missing(&all, flow)).collect::<Res<_>>()?;
         before_throws(body, &mut missing.into_iter());
         self.flow = Flow { dead: unreachable, ..all };
@@ -1566,6 +1604,8 @@ impl Pass<'_, '_> {
                 used: Used::default(),
                 taken: self.taken.clone(),
                 silent: self.silent.clone(),
+                lost: self.lost.clone(),
+                ahead: self.ahead.clone(),
             };
             let lent = first.rounds(&mut e.clone())?;
             self.flow.lend(&lent);
@@ -1582,6 +1622,7 @@ impl Pass<'_, '_> {
 
     /// Walks a loop. Returns what tasks can still borrow when a round is over.
     fn rounds(&mut self, e: &mut E) -> Res<Vec<Lent>> {
+        self.forget_ahead(e);
         let busy = self.busy.len();
         // A use anywhere in the loop comes up again in the next round.
         let (borrows, held) = (&self.borrows, &mut self.busy);
@@ -1595,8 +1636,12 @@ impl Pass<'_, '_> {
         let stepped = !matches!(step.k, K::Void);
         self.loops.last_mut().unwrap().continues = stepped.then(Vec::new);
 
+        let [yes, no] = self.told(cond);
         self.scope(cond, Self::value)?;
-        let tested = self.flow.clone();
+        let round = self.flow.clone();
+        self.learn(no);
+        let tested = std::mem::replace(&mut self.flow, round);
+        self.learn(yes);
         self.scope(body, Self::value)?;
         if stepped {
             self.arrive(body, entry)?;
@@ -1621,7 +1666,7 @@ impl Pass<'_, '_> {
         // drop once the whole loop has been seen.
         let Loop { breaks, lent, .. } = self.loops.pop().unwrap();
         let ends = if endless { &[][..] } else { std::slice::from_ref(&tested) };
-        let all = breaks.iter().chain(ends).fold(Flow::default(), |all, flow| all.union(flow));
+        let all = Flow::all(breaks.iter().chain(ends));
         if !endless {
             let drops = self.missing(&all, &tested)?;
             if !drops.is_empty() {

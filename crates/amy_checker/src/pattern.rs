@@ -8,6 +8,7 @@
 //! left to look into. A `case` with a condition can always fail to fit, so it does not count. One with a number or a text
 //! only leaves nothing of that.
 use super::body::both;
+use super::follow::Spot;
 use super::{node, Checker, Item, Known};
 use amy_ast::*;
 use amy_hir::{E, K, L};
@@ -78,7 +79,7 @@ impl Checker<'_> {
         let known = self.f.known.clone();
         let (mut yes, mut no) = match &shape {
             Shape::Tag(tag, inner) => {
-                let (yes, no) = self.split(l, *tag);
+                let (yes, no) = self.split(Spot::of(l), ty, *tag);
                 (yes, if inner.fits_all() && guard.is_none() { no } else { known.clone() })
             }
             _ => (known.clone(), known.clone()),
@@ -86,7 +87,7 @@ impl Checker<'_> {
         let mut tests = fit.tests;
         if let Shape::Tag(tag, _) = &shape {
             // The first test is for the tag, which nobody has to ask for if no other one is left.
-            let ruled_out = self.excluded(l);
+            let ruled_out = self.excluded(Spot::of(l));
             if self.tags(ty).all(|other| other == *tag || ruled_out.contains(&other)) {
                 tests.remove(0);
             }

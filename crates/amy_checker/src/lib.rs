@@ -2,6 +2,7 @@
 //!
 //! Generic code is checked once per set of type arguments, with those types known. That keeps
 //! one pass for generic and plain code, and every type in the output is concrete.
+pub mod again;
 mod ask;
 mod body;
 mod call;
@@ -10,6 +11,7 @@ mod constant;
 mod evaluate;
 mod facts;
 mod fail;
+mod follow;
 mod foreign;
 mod group;
 mod inspect;
@@ -140,6 +142,8 @@ pub struct Program {
     /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
     /// which is how the standard library starts them, or C can call its functions.
     pub starts_threads: bool,
+    /// The functions with a call of themselves.
+    pub recursive: Vec<usize>,
     /// Only the library and the code that is generated differ, so whoever loads the files says it.
     pub target: Target,
 }
@@ -321,7 +325,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, instead, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, target: Target::HERE };
+    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, instead, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, recursive: c.recursive.into_iter().collect(), target: Target::HERE };
     program.joined = timed("join", |joined: &Vec<_>| format!("{} calls", joined.len()), || join::join(&mut program, sources, makers));
     Ok(program)
 }
@@ -378,6 +382,8 @@ struct Checker<'a> {
     used: Used,
     /// The instances that start or end tasks.
     works: Map<usize, Work>,
+    /// Those with a call of themselves.
+    recursive: Set<usize>,
     f: Frame,
     /// The `user` of the function being checked, and its instance.
     user: Span,
@@ -395,6 +401,8 @@ struct Checker<'a> {
     starts_threads: bool,
     /// Where something is changed through the first, it is also changed through the second.
     links: Vec<(Span, Span)>,
+    /// The fields that something was known about: the one each is in, and its name. The first stands for a variable itself.
+    paths: Vec<(usize, Name)>,
     /// The functions `test` and `run` of the standard module for tests.
     test: Option<(usize, usize)>,
     /// What an editor asks. Then mistakes do not stop the check.
@@ -416,6 +424,8 @@ enum Implied {
     Fails(Span),
     /// A function uses the array or struct declared here, so it is a table.
     Table(Span),
+    /// The field used first was checked, but what is second may have changed it since, if anything did. So it counts as not checked.
+    Unsure(Span, Span),
 }
 
 /// Why the compiler copies a text that the program only names.
@@ -593,6 +603,12 @@ struct Frame {
     /// If the caller changes what this function returns a borrow of: how many parameters it has.
     lends: Option<usize>,
     known: Known,
+    /// Where the program relies on what is known of a field, also in the arrow functions in this function.
+    followed: Set<Span>,
+    /// What was known of fields, and where that ended.
+    forgotten: Vec<(follow::Spot, Span)>,
+    /// The variables that hold what a field was known to be, and where that is used.
+    claimed: Vec<(L, Span)>,
     /// Variables of a `for...in`, with the field that each is the name of.
     keys: Vec<(L, Name)>,
     /// Whether a `try` around this point allows calls that can fail, and how many of those around it handle errors.
@@ -622,13 +638,13 @@ struct Frame {
     looked: Set<Span>,
 }
 
-/// What locals are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
+/// What places are known not to be at some point: null if the number is 0, or else that member of a choice or an enum,
 /// counting from 1.
-type Known = Vec<(L, usize)>;
+type Known = Vec<(follow::Spot, usize)>;
 
 impl Frame {
     fn new(ret: Ty) -> Self {
-        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, named: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
+        Frame { ret, locals: Vec::new(), visible: Vec::new(), loops: Vec::new(), in_unsafe: false, lends: None, known: Vec::new(), followed: Set::default(), forgotten: Vec::new(), claimed: Vec::new(), keys: Vec::new(), marked: false, catches: 0, groups: Vec::new(), fails: true, failed: false, error: None, failing: 0, constant: false, named: false, outer: None, jump: None, addressed: Vec::new(), seen: Set::default(), looked: Set::default() }
     }
 }
 
@@ -703,6 +719,7 @@ impl<'a> Checker<'a> {
             closures: Vec::new(),
             used: Used::default(),
             works: Map::default(),
+            recursive: Set::default(),
             f: Frame::new(VOID),
             user: Span::default(),
             checking: None,
@@ -714,6 +731,7 @@ impl<'a> Checker<'a> {
             completed: Vec::new(),
             starts_threads: false,
             links: Vec::new(),
+            paths: vec![(0, Name::new(""))],
             test: None,
             question: None,
         }
@@ -1492,7 +1510,7 @@ impl<'a> Checker<'a> {
         self.go_on(checked, ())?;
         // Who owns what does not change what anything is.
         let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(decl, &params, locals, &mut code))? };
-        Ok(Function { params, ret, locals, code, fails: false })
+        Ok(Function { params, ret, locals, code, fails: false, repeats: false })
     }
 
     fn resolve(&mut self, e: &mut E) -> Res<()> {
@@ -1542,6 +1560,9 @@ impl<'a> Checker<'a> {
             let instance = self.instance(*decl, targs, e.span);
             if let Some(work) = self.work(*decl) {
                 self.works.insert(instance, work);
+            }
+            if self.checking == Some(instance) {
+                self.recursive.insert(instance);
             }
             *callee = Callee::Fn(instance);
             if self.instances.len() > MAX_INSTANCES || self.instances.len() > MANY_INSTANCES && self.grows(instance) {

@@ -1,0 +1,9 @@
+// The right side made it null, and the name was written into that: `c` was a city again, with only a name.
+struct City { name: string, xs: i64[] }
+function clear(mut c: City | null): string { c = null; return "Rome" }
+function empty(mut c: City | null): i64 { c = null; return 0 }
+function f(own given: City | null) { let c = given; if (c != null) c.name = clear(mut c) }
+function g(own given: City | null) { let c = given; if (c != null) print(c.xs[empty(mut c)]) }
+f(null); g(null)
+//! 5: cannot change `c` here
+//! 6: cannot change `c` here

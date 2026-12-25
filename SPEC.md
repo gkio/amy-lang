@@ -207,6 +207,18 @@ print(largest(2.5, 1.5))
 Parameters need types. The return type may be left out unless the function calls itself. A generic
 function is compiled again for every type it is used with, and checked then.
 
+A function that calls itself last is a loop. It takes no more stack for that, however often it does so, in every build:
+
+```ts
+function sum(n: i64, soFar: i64): i64 { return n == 0 ? soFar : sum(n - 1, soFar + n) }
+print(sum(10000000, 0))
+```
+
+That is so for `return f(...)`, also with `try`, and for the last statement of a function that returns nothing. Its variables are
+freed before the next round and not after all of them. If that could be noticed, it stays a call: if freeing one of them does more
+than give memory back, such as a `drop` that prints, or if an argument borrows from one of them. `return 1 + f(...)` is a call, too,
+as the addition comes last, and so are functions that call each other.
+
 A parameter can have a default, which has to be a literal, a constant by its name, an empty `{}` or `[]`, or an arrow
 function. With `{}`, a struct of options takes its own defaults: `function get(url: string, options: Options = {})`. Those after it need one too.
 
@@ -770,7 +782,7 @@ for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("="
 ## Null
 
 Only a `T | null` can be null, and its value can be used where the compiler knows it is there.
-Comparing a variable with `null` is what tells it:
+Comparing it with `null` is what tells it:
 
 ```ts
 function parity(n: i64 | null): string {
@@ -786,8 +798,31 @@ print(next + 1)                  // error: this may be null; compare it with `nu
 ```
 
 This follows `if`, `else`, `&&`, `||`, `!`, `?:`, loops and early exits. Assigning a value makes the
-variable usable as well; assigning `null`, or passing it as `mut`, ends that. It works for variables,
-not for fields: put `node.next` in a `const` first.
+variable usable as well; assigning `null`, or passing it as `mut`, ends that.
+
+It works for fields too, until something may have changed the field or what it is in: an assignment, or a call that changes what it is
+given, also by way of another function or another name. A call that only reads changes nothing, nor does one that changes the
+city itself:
+
+```ts
+struct City { name: string }
+struct User { city: City | null, age: i64 = 0 }
+
+function rename(city: City) { city.name += "!" }
+function leave(user: User) { user.city = null }
+
+function show(user: User) {
+  if (user.city == null) return
+  user.age += 1
+  rename(user.city)
+  print(user.city.name)                       // still there
+  leave(user)
+  print(user.city.name)                       // error: this may be null; compare it with `null` first
+}
+```
+
+The same holds for parts of a tuple and for constants. An item, as in `users[i].city`, and what a call returns can be something else
+each time: put those in a `const` first.
 
 ## One of several types
 
@@ -828,7 +863,7 @@ print(shapes[0].radius)                       // error: this can be Circle or Sq
   the one with a default for all others. If
   there are two, `{ side: 2.0 } as Square` says which.
 - Only a `type` can have members that are not null: `function show(id: i64 | string)` is an error.
-- What is known about a variable ends when it gets another value or is passed as `mut`, as with `null`.
+- What is known about a variable or a field ends as with `null`. A `switch` tells it only about a variable, `instanceof` about both.
 - `extend Shape { ... }` adds methods to all of them. Such a method can change what is in `this`, but not make it a
   different `Shape`, since the call would not show that. A function with a `mut` parameter can.
 - If a member is a `type` as well, a first `switch` finds that, and a second one what it is.
@@ -1155,8 +1190,8 @@ error Index 3 is outside an array of length 3
   is counted too, in optimised builds sometimes too low.
 - An error only looks at the latest 128 calls that led to a `throw`, because most errors are caught at once, and says that there
   were more. A panic looks at all of them.
-- Functions that call themselves or each other can run as a loop. The report then ends with `calls may be missing,
-  since f can run as a loop`. This only happens in optimised builds.
+- A function that calls itself last is [a loop](#functions), and in optimised builds, functions that call each other can be
+  one. The report then ends with `calls may be missing, since f can run as a loop`.
 - An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.
   `made at` says where it was made if that is another line than the `throw`.
 - Running out of memory, an array or a map that would be too large, and a failure while reporting another one are
@@ -2065,8 +2100,10 @@ Those are its state, exported functions are what can happen and what has to hold
 it in Node. Programs do and print the same as elsewhere, with these differences:
 
 - There is no `"audio"`, `"bench"`, `"fs"`, `"http"`, `"net"` and `"terminal"`, and there are no functions of C. An import of one is an error of the compiler.
-- **Tasks run one after the other**, each in the thread that waits for it. `parallelMap` and groups have the same results. A task that waits for
-  another one, over a channel or a `Mutex`, runs that one meanwhile. If none can go on, the program ends with "all tasks wait for one another".
+- **Tasks and `parallelMap` use all processors if the server allows it.** A page only has threads if it came with the headers `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`. Without them, tasks run one after the other, each when somebody waits for it, with the same results.
+- **A task that waits keeps its thread.** If all threads are busy, one that waits for a task, a channel, a `Mutex` or the time runs another task meanwhile, and goes on after that
+  one. So tasks that wait for each other in turns need a thread each, and `group.thread` does not make one more. If none can go on, the program ends with "all tasks wait for one another".
 - `sleep` lets the page go on if the browser can put a program aside (Chrome 137, Firefox 153, Safari 27 and later). In older ones it keeps the page busy.
 - Calls can be nested less deep: 6,000 to 15,000 times, as the browser decides how large the stack is.
 - Panics and errors nobody caught say what happened, but not where.
@@ -2077,11 +2114,12 @@ typed, and there is an element with a role and a name for each control. While no
 
 - A page has one window. A second one at the same time fails with `EBUSY`, `tray` fails with `ENOSYS`, and options about the frame of a window do nothing.
 - `closeWindow()` ends the program and leaves the canvas empty. What comes after `window(...) { }` only runs in browsers that can put a program aside.
-- Tasks that were started before the window opened go on when it is closed.
+- Without threads, tasks that were started before the window opened go on when it is closed.
 - Some shortcuts belong to the browser, such as those for a new tab, and never arrive.
 - It needs WebGL 2. Without it, `window` fails with `ENODEV`, as it does in Node.
 
-For a page of one's own, `app.js` exports `start(source, { canvas, args, write })`, where `source` is `fetch("app.wasm")`.
+For a page of one's own, `app.js` exports `start(source, { canvas, args, write, threads })`, where `source` is `fetch("app.wasm")`. `threads` is how many there may be, by default as many as there are
+processors. In Node, `AMY_WORKERS` says it, as for other programs.
 
 In WebAssembly, addresses have 32 bits, so a program has 4 GB at most. `i64` and the size of a `Ptr<T>` in a struct are the same as elsewhere.
 

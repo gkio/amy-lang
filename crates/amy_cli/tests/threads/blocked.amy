@@ -1,0 +1,13 @@
+// Four threads print more than a pipe takes, and one only sleeps. The last line on standard error says how many microseconds
+// of processor time that took.
+import { sleep } from "clock";
+import { Group } from "tasks";
+
+extern function clock(): i64;
+
+{
+  const group = new Group();
+  for (let i = 0; i < 4; i++) group.thread(() => { for (let k = 0; k < 40000; k++) print(k); });
+  group.thread(() => { for (let k = 0; k < 10; k++) sleep(1); });
+}
+unsafe { printError(clock()); }

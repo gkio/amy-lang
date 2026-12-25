@@ -4,13 +4,13 @@
 import { check } from "../jsparse/check"
 import { parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
-import { COMPUTED, CONST, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING, DIRECTIVE } from "../jsparse/tree"
+import { COMPUTED, CONST, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING, DIRECTIVE, VAR } from "../jsparse/tree"
 import { Mark } from "./maps"
 import { HEAD, LISTED, NameUse, Names, Places, QUIET, Role, WRITTEN, readNames, readPlaces } from "./names"
 import { Edit, Script, Span, Use, content, describe, problemAt, spanOf } from "./script"
 import { isFollowed, joins, shrink } from "./shrink"
 
-/// A statement of the module itself, with the comments before it. `uses` are places in `names.uses`. A `pure` one does
+/// A statement of the module itself, with the comments before it, or one of the variables that it declares. `uses` are places in `names.uses`. A `pure` one does
 /// nothing that anybody could see, and one that is `gone` only linked modules. `joins` says which ones
 /// can share their `const`, `let` or `var`: neighbours with the same number, if it is not 0.
 export struct Part { from: i64, to: i64, uses: i64, usesEnd: i64, pure: bool, gone: bool, joins: u8 }
@@ -77,7 +77,7 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
   let source: Source = { names, own, edits, raws: [], stops: [], parts: [], hasThis: false }
   const requests = new Map<i64, i64>()
   for (let i = 0; i < script.requests.length; i++) requests.set(script.requests[i].start, i)
-  const spaces = script.imports.filter(one => one.whole).map(one => source.names.top.get(one.local.of(text)) ?? -1)
+  const imported = script.imports.map(one => source.names.top.get(one.local.of(text)) ?? -1)
   let node = tree.root()
   while (node > 0) {
     if (dead.length > 0 && dead.includes(node)) {
@@ -112,7 +112,7 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
         const value = valueOf(tree, node, known)
         if (value != null) source.edits.push({ start, end, text: isFollowed(text, end) || value.startsWith("{") ? `(${value})` : value })
         // `ns.a = 1` has to fail, so it stays as it is.
-        else if (spaces.length > 0 && (places.meanings[node] & 7) != WRITTEN) member(tree, node, spaces, mut source.names.uses)
+        else if (imported.length > 0 && (places.meanings[node] & 7) != WRITTEN) member(tree, node, imported, mut source.names.uses)
       case Kind.This: source.hasThis = true
       default: {}
     }
@@ -120,19 +120,41 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
     node--
   }
   for (let i = 0; i < source.raws.length / 2; i++) source.raws.swap(i, source.raws.length - 1 - i)
+  const many = script.common ? [] : tree.parts(tree.root()).map(part => tree.kind(part) == Kind.ExportNamed && tree.has(part, HAS_DECLARATION) ? tree.last(part) : part).filter(part => tree.kind(part) == Kind.Variables && (tree.flags(part) & 7) < USING && tree.before(part, tree.last(part)) != 0)
+  for (const node of many) {
+    const kind = tree.flags(node) & 7
+    const word = kind == CONST && !(known.minify && places.steady) ? "const" : kind == VAR ? "var" : "let"
+    const all = tree.parts(node)
+    for (let i = 1; i < all.length; i++) {
+      source.stops.push(tree.end(all[i - 1]))
+      source.edits.push({ start: tree.end(all[i - 1]), end: tree.start(all[i]), text: word })
+    }
+  }
   source.stops.sort((a, b) => a - b)
   sortEdits(mut source.edits)
 
   let at = 0
   let use = 0
   for (const node of tree.parts(tree.root())) {
+    const kind = tree.kind(node)
+    const inner = kind == Kind.ExportNamed && tree.has(node, HAS_DECLARATION) ? tree.last(node) : node
+    if (many.length > 0 && many.includes(inner)) {
+      const all = tree.parts(inner)
+      for (let i = 0; i < all.length; i++) {
+        const end = i == all.length - 1 ? tree.end(node) : tree.end(all[i])
+        const first = use
+        while (use < source.names.uses.length && source.names.uses[use].from as i64 < end) use++
+        source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: isPure(tree, all[i], known), gone: false, joins: joins(tree, inner, places.steady) })
+        at = end
+      }
+      continue
+    }
     const end = tree.end(node)
     const first = use
     while (use < source.names.uses.length && source.names.uses[use].from as i64 < end) use++
-    const kind = tree.kind(node)
     const gone = kind == Kind.Import || kind == Kind.ExportAll || kind == Kind.Hashbang || kind == Kind.Empty || kind == Kind.ExportNamed && !tree.has(node, HAS_DECLARATION)
       || kind == Kind.ExpressionStatement && tree.kind(node - 1) == Kind.String && !script.common
-    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: gone || isPure(tree, node, known), gone, joins: joinsOf(tree, node, places.steady) })
+    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: gone || isPure(tree, node, known), gone, joins: joins(tree, inner, places.steady) })
     at = end
   }
   return source
@@ -183,8 +205,8 @@ function exportDefault(tree: Tree, node: i64, inner: i64, own: i64, mut edits: E
   edits.push({ start: place, end: place, text: "", symbol: own + DEFAULT })
 }
 
-/// `ns.a` means the export `a` of the other module, if nobody else has the name `ns`.
-function member(tree: Tree, node: i64, spaces: i64[], mut uses: NameUse[]) {
+/// `ns.a` can mean the export `a` of another module, if `ns` was imported. Only `bundle` knows.
+function member(tree: Tree, node: i64, imported: i64[], mut uses: NameUse[]) {
   const object = tree.before(node, tree.last(node))
   if (tree.kind(object) != Kind.Name || tree.has(node, OPTIONAL)) return
   const at = tree.start(object) as u32
@@ -195,7 +217,7 @@ function member(tree: Tree, node: i64, spaces: i64[], mut uses: NameUse[]) {
     if (uses[middle].from < at) low = middle + 1
     else high = middle
   }
-  if (low == uses.length || uses[low].from != at || uses[low].role != Role.Plain || !spaces.includes(uses[low].symbol as i64)) return
+  if (low == uses.length || uses[low].from != at || uses[low].role != Role.Plain || !imported.includes(uses[low].symbol as i64) || tree.source(object).includes("\\")) return
   uses[low].to = tree.end(node) as u32
   uses[low].role = Role.Member
 }
@@ -386,9 +408,4 @@ function isCalm(tree: Tree, node: i64, parts: i64[]): bool {
   if (callee == "Symbol" || callee == "Symbol.for" || callee == "__jsx" || callee == "__jsxs") return true
   if (callee == "Object.create") return parts.length == 2 && tree.kind(parts[1]) == Kind.Null
   return callee == "Object.freeze" && parts.length == 2 && (tree.kind(parts[1]) == Kind.Object || tree.kind(parts[1]) == Kind.Array)
-}
-
-function joinsOf(tree: Tree, node: i64, steady: bool): u8 {
-  const inner = tree.kind(node) == Kind.ExportNamed && tree.has(node, HAS_DECLARATION) ? tree.last(node) : node
-  return joins(tree, inner, steady)
 }
