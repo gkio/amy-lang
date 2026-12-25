@@ -752,7 +752,7 @@ struct Shelf { page: Ptr<Page>, others: Ptr<Page> }
 /// The boxes that other threads freed, each with the address of the next. It has a place among the shelves that is far
 /// from them, so that writing here does not take them away from the processor that uses them.
 struct Post { freed: i64, next: Ptr<Shelf> }
-const POST = 136;
+const POST = 48;
 
 /// What all threads share: the empty pages, and shelves of threads that have ended, for the next ones.
 struct Depot {
@@ -787,7 +787,7 @@ const LARGE_BLOCK = 4194304;
 extern function amy_hasPages(): bool;
 /// Whether there can be several threads.
 extern function amy_shares(): bool;
-/// The `Shelf` of every size, in steps of 8 bytes. Null for a thread that has not needed any so far.
+/// The `Shelf` of every size, see `shelfOf`. Null for a thread that has not needed any so far.
 extern function amy_shelves(): Ptr<Shelf>;
 /// Gives this thread its shelves. When it ends, `leave` is called with them.
 extern function amy_setShelves(shelves: Ptr<Shelf>, leave: Ptr<u8>): void;
@@ -798,6 +798,16 @@ extern function amy_hasGrown(): Ptr<i64>;
 extern function aligned_alloc(step: i64, size: i64): Ptr<u8>;
 extern function amy_giveBack(memory: Ptr<u8>, size: i64): void;
 
+/// Which shelf has boxes for so many bytes. The sizes are 8 bytes apart up to 128, and then there are eight for each doubling,
+/// so at most an eighth stays unused. A thread has a page for each size that it takes, and its first 16 KB are the least that
+/// it needs. With a size for every 8 bytes, a program with ten threads and texts of all lengths took half as much memory again.
+function shelfOf(size: i64): i64 { return size <= 128 ? (size + 7) / 8 : (size - 1 >> stepOf(size)) + stepOf(size) * 8 - 23; }
+
+/// How large these boxes are.
+function roomOf(size: i64): i64 { return size <= 128 ? (size + 7) / 8 * 8 : (size - 1 >> stepOf(size)) + 1 << stepOf(size); }
+
+function stepOf(size: i64): i64 { return 60 - leadingZeros((size - 1) as u64); }
+
 function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
 
 /// The same, or null if there is no memory left.
@@ -806,7 +816,7 @@ function tryBox(size: i64): Ptr<u8> {
     if (!amy_hasPages() || size > LARGEST_BOX) return malloc(size);
     const shelves = amy_shelves();
     if (shelves == null) return firstBox(size);
-    const page = shelves[(size + 7) / 8].page;
+    const page = shelves[shelfOf(size)].page;
     if (page == null || page[0].free == null) return firstBox(size);
     const box = page[0].free;
     page[0].free = box[0] as Ptr<Ptr<u8>>;
@@ -950,8 +960,8 @@ function firstBox(size: i64): Ptr<u8> {
       if (amy_shelves() == null && !enterShelves()) return null;
       if (collect(amy_shelves())) return tryBox(size);
     }
-    const room = (size + 7) / 8 * 8;
-    mut shelf = amy_shelves()[room / 8];
+    const room = roomOf(size);
+    mut shelf = amy_shelves()[shelfOf(size)];
     if (shelf.page == null || shelf.page[0].unused + room > PAGE) {
       if (shelf.page != null) { shelf.page[0].offered = false; shelf.page[0].used -= 1; }
       if (shelf.others == null) shelf.page = newPage(room);
@@ -1015,7 +1025,7 @@ function newPage(room: i64): Ptr<Page> {
 function sortIn(page: Ptr<Page>) {
   __noInline();
   unsafe {
-    mut shelf = page[0].owner[page[0].room / 8];
+    mut shelf = page[0].owner[shelfOf(page[0].room)];
     if (!page[0].offered) {
       page[0].next = shelf.others;
       page[0].previous = null;
