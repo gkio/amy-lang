@@ -12,6 +12,7 @@ name = "amy"
 path = "src/main.rs"
 
 [dependencies]
+amy_bundle.workspace = true
 amy_codegen.workspace = true
 amy_common.workspace = true
 amy_driver.workspace = true

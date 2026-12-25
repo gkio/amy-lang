@@ -1,0 +1,3 @@
+unsafe { let one: i64 = __uninit() }
+//! 1: `__uninit` only makes arrays of a fixed length
+//? one report

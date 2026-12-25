@@ -9,11 +9,11 @@
 
 import { replaceUses } from "./scope"
 import { Edit, Script, Use, problemAt } from "./script"
-import { urlOf } from "./url"
+import { plain, urlOf } from "./url"
 
 /// `None` is one that never could be read. `Common` is written for Node, `Url` a file that a script only wants the address of,
-/// `Empty` what a browser does not have, and `Style` a style sheet that a script imports.
-export enum Form { None, Script, Common, Json, Url, External, Empty, Style }
+/// `Empty` what a browser does not have, `Style` a style sheet that a script imports, and `Text` a file as a text.
+export enum Form { None, Script, Common, Json, Url, External, Empty, Style, Text }
 
 export struct Unit {
   path: string
@@ -179,8 +179,9 @@ export function link(units: Unit[], id: i64): Code {
   switch (unit.form) {
     case Form.None: code.text = `${head}function(){throw Object.assign(new Error(${JSON.stringify(`${unit.path} cannot be used`)}),{code:"MODULE_NOT_FOUND"})}),0];\n`
     case Form.External: code.text = `${head}async function(){return await import(${JSON.stringify(unit.path)})}),2];\n`
-    case Form.Url: code.text = `${head}function(){return{default:${JSON.stringify(urlOf(unit.path, 0))}}}),0];\n`
+    case Form.Url: code.text = `${head}function(){return{default:${JSON.stringify(urlOf(plain(unit.path), 0))}}}),32];\n`
     case Form.Json: code.text = `${head}function(){const v=JSON.parse(${JSON.stringify(unit.text)});return{...v,default:v}}),32];\n`
+    case Form.Text: code.text = `${head}function(){return{default:${JSON.stringify(unit.text)}}}),32];\n`
     case Form.Empty: code.text = `${head}function(){return{default:{}}}),32];\n`
     case Form.Common:
       const url = urlOf(unit.path, 0)

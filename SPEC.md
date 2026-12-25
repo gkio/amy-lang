@@ -434,6 +434,7 @@ print(unit.cells.length)         // 4
 ```
 
 - Without a value, numbers are 0 and a `bool` is `false`. Of other types, all items have to be given.
+- `__uninit()` as the value leaves it unfilled, which only [`unsafe` code](#unsafe-code) can do.
 - An index that is known when the program is compiled is checked then: `buffer[4096]` is an error. Others are checked
   when the program runs, as for any array.
 - It can be passed to whatever only reads a `T[]`, and has the methods that only read. It cannot grow or shrink, so
@@ -1410,6 +1411,11 @@ the compiler relies on numbers never being stored over the address or the length
 extern function getpid(): i32
 unsafe { print(getpid() > 0) }
 ```
+
+`let buffer: u8[4096] = __uninit()` makes an array of a fixed length without filling it with zeros first. For a buffer that C
+fills, that can take longer than the work itself. Whatever is read before something was written there can be anything, and
+different each time. `--sanitize` puts the byte 170 (`0xaa`) everywhere, so that such a mistake shows. Items that need to be
+freed, such as `string`, cannot be left out.
 
 C functions can take and return numbers, pointers and the structs of the next section.
 

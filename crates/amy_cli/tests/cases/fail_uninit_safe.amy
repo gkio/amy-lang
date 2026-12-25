@@ -1,0 +1,3 @@
+let bytes: u8[4] = __uninit()
+//! 1: `__uninit` is unchecked; call it inside `unsafe { }`
+//? one report

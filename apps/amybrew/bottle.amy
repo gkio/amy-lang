@@ -6,7 +6,7 @@ import { Json, Type, parseJson, pretty, copyOf } from "./json"
 import { leave } from "./answer"
 import { Formula, formulaOf, needsOf, Use } from "./formula"
 import { Download } from "./fetch"
-import { relink, Linkage } from "./macho"
+import { isLinked, relink, Linkage } from "./macho"
 import { Part, partsOf } from "./keg"
 import { versionOf } from "./version"
 import { Kind, entryAt, linkTarget, makeLink, removeFile, setMode, relativePath, folderOf, nameOf, start, sandboxed } from "./unix"
@@ -87,7 +87,7 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
   if (entryAt(root).kind != Kind.Folder) throw leave(`the bottle of ${name} has another version in it`)
   const notes = try notesOf(settings, bottle)
   for (const key of ["built_prefix", "source", "relocated_build_prefix"]) if (notes.tab.has(key)) throw leave(`the bottle of ${name} has its own ${key}`)
-  if (!notes.tab.has("changed_files") || !notes.tab.has("linkage_files")) throw leave(`the bottle of ${name} does not say which files have paths in them`)
+  if (!notes.tab.has("changed_files")) throw leave(`the bottle of ${name} does not say which files have paths in them`)
   if (entryAt(`${root}/.bottle`).kind != Kind.None) throw leave(`${name} has settings for etc or var`)
   const parts = try partsOf(root)
   for (const part of parts) {
@@ -96,7 +96,11 @@ export function prepare(settings: Settings, packages: Packages, bottle: Bottle, 
   }
   for (const path of notes.tab.textsAt("changed_files")) try replaceText(settings, `${root}/${path}`)
   if (bottle.formula.entry.has("bottle_cellar")) {
-    for (const path of notes.tab.textsAt("linkage_files")) try connect(settings, bottle, root, home, path)
+    // Older bottles do not say which programs have paths in them.
+    if (notes.tab.has("linkage_files")) for (const path of notes.tab.textsAt("linkage_files")) try connect(settings, bottle, root, home, path)
+    else for (const part of parts) {
+      if (part.entry.kind == Kind.File && part.entry.size >= 32 && isLinked(`${root}/${part.path}`)) try connect(settings, bottle, root, home, part.path)
+    }
   }
   try writePapers(settings, packages, bottle, notes, root, time, brew)
   return try partsOf(root)

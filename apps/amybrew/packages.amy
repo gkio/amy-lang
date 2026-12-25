@@ -178,6 +178,13 @@ function kept(path: string, source: Entry): Mapped | null {
   } catch (e) { return null }
 }
 
+/// Puts the packages of a new file next to it, as brew keeps them, if Homebrew signed them.
+export function takeOut(path: string) throws {
+  const source = targetAt(path)
+  try unpack(path, source)
+  if (kept(`${path}.payload`, source) == null) throw notSigned()
+}
+
 function notSigned(): Error { return new Error("the packages in the cache are not signed by Homebrew", "SIGNATURE") }
 
 /// Takes the packages out of what was loaded, in the way brew does.

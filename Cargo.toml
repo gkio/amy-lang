@@ -10,6 +10,7 @@ repository = "https://github.com/gkio/amy-lang"
 
 [workspace.dependencies]
 amy_ast = { path = "crates/amy_ast" }
+amy_bundle = { path = "crates/amy_bundle" }
 amy_checker = { path = "crates/amy_checker" }
 amy_codegen = { path = "crates/amy_codegen" }
 amy_common = { path = "crates/amy_common" }

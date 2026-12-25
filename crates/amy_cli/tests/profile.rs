@@ -270,20 +270,20 @@ fn counts_copies_of_a_known_size() {
     assert_eq!(copies, 3000, "{run}");
 }
 
-/// Reading eight bytes at once is a `memcpy` too, but no copy. What a struct has no field for is not made, and the text of a
-/// small object needs no memory of its own.
+/// Reading eight bytes at once is a `memcpy` too, but no copy. What a struct has no field for is not made, and the text is
+/// read where it is, except for its last 128 bytes.
 #[test]
-fn reading_small_json_copies_only_its_text() {
-    let amy = Profiler::new("small-json");
-    let program = amy.0.join("small.amy");
+fn reading_json_copies_only_its_end() {
+    let amy = Profiler::new("json");
+    let program = amy.0.join("json.amy");
     fs::write(&program, r#"struct Point { horizontal: i64, vertical: i64 }
-const text = `{"horizontal":1,"nobody asked for this long key":["nor for a \\"text\\" that needs memory"],"vertical":2}`
+const text = `{"horizontal":1,"nobody asked for this long key":["nor for a \\"text\\" that ${"goes on ".repeat(1000)}"],"vertical":2}`
 let sum = 0
 for (let i = 0; i < 1000; i++) sum += (try JSON.parse<Point>(text)).vertical
 print(sum)
 "#).unwrap();
     let run = amy.run(&["--collect", "memory", program.to_str().unwrap()]);
-    assert_eq!(run["metrics"]["copies"], 1000, "{run}");
+    assert!(run["metrics"]["copied_bytes"].as_u64() < Some(150_000), "{run}");
     assert!(run["metrics"]["allocations"].as_u64() < Some(100), "{run}");
 }
 
@@ -569,7 +569,9 @@ fn explains_every_name_it_uses() {
     let amy = Profiler::new("names");
     let (help, _) = amy.ask(&["help", "all", "--json"]);
     let (short, _) = amy.ask(&["help"]);
-    assert!(short.to_string().len() <= 4096, "{}", short.to_string().len());
+    // It has the path of `amy`, which is longer in some folders than in others.
+    let size = short.to_string().replace(env!("CARGO_BIN_EXE_amy"), "amy").len();
+    assert!(size <= 4096, "{size}");
     for topic in short["topics"].as_object().unwrap().keys() {
         assert_eq!(amy.ask(&["help", topic]).0[topic], help[topic]);
     }

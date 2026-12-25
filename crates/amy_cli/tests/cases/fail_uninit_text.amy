@@ -1,0 +1,3 @@
+unsafe { let names: string[3] = __uninit() }
+//! 1: nothing may be unfilled in a string[3], because its items are freed
+//? one report

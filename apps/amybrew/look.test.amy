@@ -1,5 +1,5 @@
 import { test } from "test"
-import { Look, Row, Tone, loading, shortened, sized, timed } from "./look"
+import { Group, Look, Row, Shade, Tone, loading, shortened, sized, timed } from "./look"
 
 function look(width: i64 = 80, height: i64 = 40, color: bool = false): Look { return { color, live: true, width, height, pinkCode: "35" } }
 
@@ -30,4 +30,16 @@ test("sizes, times and long texts", t => {
   t.is([400000, 80000000, 99600000, 1449000000].map(time => timed(time)).join(", "), "0 ms, 80 ms, 0.1 s, 1.4 s")
   t.is(shortened("Analyze how space is used", 14), "Analyze how…")
   t.is(shortened("Übergroßes", 5), "Über…")
+})
+
+test("groups drop the descriptions first, and then the states", t => {
+  const groups: Group[] = [
+    { title: "Installed", shade: Shade.Good, items: [{ name: "sqlite", state: "formula 3.54.1 → 3.55.0", about: "Command-line interface for SQLite" }] },
+    { title: "Formulae", shade: Shade.Main },
+    { title: "Casks", shade: Shade.Main, items: [{ name: "slite", about: "Team communication and collaboration software" }] },
+  ]
+  t.is(look(80).groups(groups, false), "Installed\nsqlite   formula 3.54.1 → 3.55.0   Command-line interface for SQLite\n\nCasks\nslite    Team communication and collaboration software\n")
+  t.is(look(40).groups(groups, false), "Installed\nsqlite   formula 3.54.1 → 3.55.0\n\nCasks\nslite    Team communication and…\n")
+  t.is(look(18).groups(groups, false), "Installed\nsqlite\n\nCasks\nslite\n")
+  t.is(look(80).groups(groups, true), "Installed\nsqlite\n\nCasks\nslite\n")
 })

@@ -2,7 +2,7 @@
 //! that anybody else can see has changed, and brew can still do all of it instead.
 import { readFolder, writeFile, writeOutput } from "fs"
 import { Settings, systemNumber } from "./settings"
-import { Packages, packagesAge } from "./packages"
+import { Packages } from "./packages"
 import { Json, Type } from "./json"
 import { Answer, arrow, leave, isPlainName, LEAVE } from "./answer"
 import { Board, Look, Row, Tone, loading, sized, timed } from "./look"
@@ -12,7 +12,7 @@ import { Bottle, bottleOf, sizesIn, unpack, prepare } from "./bottle"
 import { arrived, fetch, loaded, copyOf } from "./fetch"
 import { now } from "clock"
 import { survey } from "./installed"
-import { isDeprecated, isDisabled } from "./search"
+import { isDeprecated, isDisabled } from "./state"
 import { foldersIn, isFromCore, linkedVersion, receipt, LINKED, OPT } from "./cellar"
 import {
   Part, Action, measure, readableSize, planLinks, link, setLink, unlinkFiles, partsOf, namesFor, makeFixedFolders, forgetLibraries,
@@ -33,7 +33,6 @@ export function install(settings: Settings, packages: Packages, names: string[],
     throw leave(`there is no formula ${name}`)
   }
   if (packages.hasCask(name) && !wishes.formula) throw leave(`there is a cask ${name} too`)
-  if (settings.updateAfter >= 0 && packagesAge(settings) > settings.updateAfter) throw leave("brew updates itself first")
   if (entryAt(`${settings.cellar}/${name}`).kind != Kind.None) return try alreadyThere(settings, packages, name)
   if (cleanupIsDue(settings)) throw leave("brew cleans up after this")
 
@@ -61,7 +60,6 @@ export function install(settings: Settings, packages: Packages, names: string[],
     // If brew has to do it after all, it does not ask again.
     setEnvironment("HOMEBREW_NO_ASK", "1")
   }
-  if (!settings.terminal) printError(`==> Fetching downloads for: ${name}`)
   const downloads = bottles.map(bottle => copyOf(bottle.manifest))
   for (const bottle of bottles) downloads.push(copyOf(bottle.file))
   try fetch(settings, downloads, view.look.live, () => {
@@ -70,10 +68,6 @@ export function install(settings: Settings, packages: Packages, names: string[],
   })
   view.refresh(settings, bottles)
   if (settings.terminal) view.unpacking()
-  else {
-    printError(`✔︎ Bottle ${name} (${bottles[bottles.length - 1].formula.version})`)
-    for (const bottle of bottles) if (!bottle.asked) printError(`✔︎ Bottle ${bottle.formula.name} (${bottle.formula.version})`)
-  }
 
   const work = try workFolder(settings)
   let caveats = ""
@@ -84,7 +78,13 @@ export function install(settings: Settings, packages: Packages, names: string[],
     cleanWork(work)
     throw e
   }
-  if (bottles.length > 1 && !settings.terminal) try writeOutput(try planText(settings, bottles))
+  if (!settings.terminal) {
+    // Only now, as brew would say it again if it had to do the rest.
+    printError(`==> Fetching downloads for: ${name}`)
+    printError(`✔︎ Bottle ${name} (${bottles[bottles.length - 1].formula.version})`)
+    for (const bottle of bottles) if (!bottle.asked) printError(`✔︎ Bottle ${bottle.formula.name} (${bottle.formula.version})`)
+    if (bottles.length > 1) try writeOutput(try planText(settings, bottles))
+  }
   setInterruptible(false)
   try {
     makeFixedFolders(settings)
@@ -113,7 +113,7 @@ struct View {
   look: Look
   board: Board
   rows: Row[]
-  /// How many bytes everything takes when it is unpacked.
+  /// How many bytes everything takes when it is unpacked, or -1 if a bottle does not say so.
   disk: i64 = 0
   began: i64
 
@@ -133,7 +133,7 @@ struct View {
         try {
           const sizes = sizesIn(path)
           this.rows[i].size = sizes.file
-          this.disk += sizes.disk
+          this.disk = sizes.disk == 0 || this.disk < 0 ? -1 : this.disk + sizes.disk
         } catch (e) { }
       }
       this.rows[i].got = loaded(settings, bottles[i].file)
@@ -150,8 +150,10 @@ struct View {
   amounts(): string {
     let size = 0
     for (const row of this.rows) size += row.size
-    return `${sized(size)} to download, ${sized(this.disk)} on disk`
+    return `${sized(size)} to download${this.onDisk()}`
   }
+
+  onDisk(): string { return this.disk > 0 ? `, ${sized(this.disk)} on disk` : "" }
 
   plan(): string { return `${this.table(Tone.Quiet)}\nWould install ${this.rows.length}: ${this.amounts()}\n` }
 
@@ -177,7 +179,7 @@ struct View {
   mut unpacking() { this.board.show(`${this.table(Tone.Plain)}\n${this.look.grey("unpacking")}\n`) }
 
   mut done(caveats: string) {
-    const end = `${this.rows.length} installed in ${timed(now() - this.began)}, ${sized(this.disk)} on disk\n`
+    const end = `${this.rows.length} installed in ${timed(now() - this.began)}${this.onDisk()}\n`
     this.board.last(`${this.table(Tone.Plain)}\n${end}${caveats == "" ? "" : `\n${this.look.grey(caveats.slice(0, caveats.length - 1))}\n`}`)
   }
 }

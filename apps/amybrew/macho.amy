@@ -31,6 +31,17 @@ export function isMachO(path: string): bool {
   } catch (e) { return false }
 }
 
+/// Whether it is a program, a library or a bundle, and so may load others. For one processor or for several.
+export function isLinked(path: string): bool {
+  try {
+    const head = Mapped.open(path).text(0, 16)
+    const bytes = head.bytes()
+    if (numberAt(bytes, 0) == 0xfeedfacf) return [2, 6, 8].some(kind => kind == numberAt(bytes, 12))
+    // A class of Java starts with the same four bytes, and then has its version where the number of processors is.
+    return numberAt(bytes, 0) == 0xbebafeca && bytes[4] == 0 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] < 43
+  } catch (e) { return false }
+}
+
 /// Gives every path in a file the one that `change` returns, and keeps those for which it returns `null`.
 export function relink(path: string, change: (name: string) => string | null): Linkage throws {
   const file = try Mapped.open(path)

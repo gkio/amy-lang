@@ -2,14 +2,16 @@
 
 import { FileWatcher, fileInfo, openFile, readFile, readFolder, watchFiles } from "fs"
 import { client } from "./client"
+import { scopeStyle } from "./css"
+import { filesOf } from "./glob"
 import { Graph, Change, Type } from "./graph"
 import { Language } from "../jsparse/scan"
 import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
 import { EMPTY, Resolver, Way, folderOf, joined, newResolver, realOf } from "./resolve"
 import { Link, Part, scanPage, scanStyle } from "./scan"
-import { Script, Use, problemAt, readScript } from "./script"
+import { Glob, Script, Use, expand, problemAt, readScript } from "./script"
 import { Options, compile } from "./types"
-import { decode, isExternal, joinPath, textOf, urlOf } from "./url"
+import { decode, isExternal, joinPath, plain, textOf, urlOf } from "./url"
 
 extern function getpid(): i32
 
@@ -32,6 +34,8 @@ struct State {
   gone: bool = false
   /// How many looks in a row found it gone or empty. That is also how a file looks that a program is about to write.
   vanished: i64 = 0
+  /// What a script gets from a style sheet, or what the globs of a script have found.
+  names: string = ""
 }
 
 /// Modules in the order of the bundle, and those that the page starts one after the other. A circle depends on where it is
@@ -207,7 +211,10 @@ export struct Project {
   }
 
   /// Where the module is on disk, and back.
-  fileOf(path: string): string { return path.startsWith(`${OUTSIDE}/`) ? path.slice(OUTSIDE.length, path.length).clone() : `${this.root}${path}` }
+  fileOf(path: string): string {
+    const own = plain(path)
+    return own.startsWith(`${OUTSIDE}/`) ? own.slice(OUTSIDE.length, own.length).clone() : `${this.root}${own}`
+  }
   pathOf(file: string): string {
     return file.startsWith(this.root) && file.length > this.root.length && file[this.root.length] == "/" ? file.slice(this.root.length, file.length).clone() : `${OUTSIDE}${file}`
   }
@@ -222,7 +229,7 @@ export struct Project {
   /// The file in `buffer` as the browser understands it, or why it cannot.
   mut made(id: i64): Loaded {
     const file = this.states[id].file.clone()
-    return compiled(file, this.buffer.clone(), this.optionsOf(file))
+    return compiled(this.graph.modules[id].type, file, this.buffer.clone(), this.optionsOf(file))
   }
 
   /// Reads modules and all that they import, one generation after the other, each with all processors.
@@ -266,6 +273,17 @@ export struct Project {
     let problem = script.error == "" ? "" : `${path}:${script.error}`
     const targets: i64[] = []
     const accepts: i64[] = []
+    if (script.globs.length > 0) {
+      const names = this.globbed(id, script)
+      this.states[id].names = names
+      let from = 0
+      const files = this.states[id].names.split("\n")
+      for (let i = 0; i < script.globs.length; i++) {
+        const count = parseInt(files[from]) ?? 0
+        expand(mut script, i, files.slice(from + 1, from + 1 + count))
+        from += count + 1
+      }
+    }
     if (type == Type.Script && problem == "") {
       for (const request of script.requests) {
         let to = this.resolve(path, request.spec, request.use == Use.Require ? Way.Require : Way.Import, mut next)
@@ -306,7 +324,7 @@ export struct Project {
     if (type == Type.Script) {
       for (let i = 0; i < targets.length; i++) {
         if (!imports.includes(targets[i])) imports.push(targets[i])
-        if (script.requests[i].use == Use.Static && !deps.includes(targets[i])) deps.push(targets[i])
+        if ((script.requests[i].use == Use.Static || script.requests[i].use == Use.Whole) && !deps.includes(targets[i])) deps.push(targets[i])
       }
       this.units[id].form = script.common ? Form.Common : Form.Script
     } else if (type == Type.Style) {
@@ -314,6 +332,16 @@ export struct Project {
         if (ref.link == Link.Address || isExternal(ref.spec)) continue
         const to = this.resolve(path, ref.spec, Way.Style, mut next)
         if (to >= 0 && !imports.includes(to)) imports.push(to)
+      }
+      if (isScoped(path)) {
+        const made = scopeStyle(text, "")
+        for (const local of made.locals) for (const part of local.parts) {
+          const to = part.from == "" ? -1 : this.resolve(path, part.from, Way.Style, mut next)
+          if (to < 0 || deps.includes(to)) continue
+          deps.push(to)
+          this.units[to].form = Form.Style
+          if (!imports.includes(to)) imports.push(to)
+        }
       }
     } else if (type == Type.Page) {
       for (const to of this.scripts(path, text, mut next)) {
@@ -325,7 +353,7 @@ export struct Project {
         const to = this.resolve(path, ref.spec, Way.Style, mut next)
         if (to >= 0 && !imports.includes(to)) imports.push(to)
       }
-    } else this.units[id].form = Form.Json
+    } else this.units[id].form = path.endsWith(".json") ? Form.Json : Form.Text
     if (type == Type.Script) {
       for (const one of script.imports) this.need(targets[one.request], one.name.of(text), one.whole)
       for (const one of script.exports) if (one.request >= 0) this.need(targets[one.request], one.local.of(text), one.whole)
@@ -348,6 +376,52 @@ export struct Project {
       this.spread(id, mut seen)
     }
     return true
+  }
+
+  /// The files that each glob of a script means, below their number.
+  mut globbed(id: i64, script: Script): string {
+    const path = this.units[id].path.clone()
+    const folder = folderOf(this.states[id].file == "" ? this.fileOf(path) : this.states[id].file).clone()
+    const root = this.root.clone()
+    let names = ""
+    for (const glob of script.globs) {
+      const files = filesOf(mut this.resolver, folder, root, glob.patterns)
+      const isWhole = glob.patterns.length > 0 && glob.patterns[0].startsWith("/")
+      let count = 0
+      let own = ""
+      for (const file of files) {
+        if (file == this.fileOf(path)) continue
+        this.enter(file)
+        own += `${isWhole ? file.slice(root.length, file.length) : relative(folder, file)}\n`
+        count++
+      }
+      names += `${count}\n${own}`
+    }
+    return names
+  }
+
+  /// A style sheet as a module: puts its rules into the page, and gives the names of a CSS module.
+  mut sheet(id: i64): string {
+    const url = JSON.stringify(urlOf(this.units[id].path, 0))
+    const path = this.units[id].path.clone()
+    let names = ""
+    let text = this.style(id)
+    if (isScoped(path)) {
+      const made = scopeStyle(text, suffixOf(path))
+      text = made.text.clone()
+      for (const local of made.locals) {
+        let value = ""
+        for (const part of local.parts) {
+          if (value != "") value += `+" "+`
+          const to = part.from == "" ? -1 : this.styleAt(id, part.from)
+          value += to < 0 ? JSON.stringify(part.name) : `__e[${to}].default[${JSON.stringify(part.name)}]`
+        }
+        names += `${JSON.stringify(local.name)}:${value},`
+      }
+    }
+    if (names != this.states[id].names && this.states[id].names != "") this.graph.modules[id].renamed = true
+    this.states[id].names = names.clone()
+    return `__d[${id}]=[[${this.units[id].deps.join()}],(function(__e,__m){__m.sheet(${JSON.stringify(text)});const v={${names}};return{...v,default:v}}),4,${url}];\n`
   }
 
   /// Style sheets have those in them that they import.
@@ -410,7 +484,8 @@ export struct Project {
     if (path == null) {
       const name = way == Way.Style || spec.startsWith("#") ? spec : spec.slice(0, spec.indexOf("?") ?? spec.length)
       const found = this.resolver.find(file, name.startsWith("/") ? `${this.root}${name}` : name, way)
-      if (found != null) path = found == EMPTY ? EMPTY : this.pathOf(found)
+      // What a file is wanted as is a part of its name. Others only keep browsers from remembering it.
+      if (found != null) path = found == EMPTY ? EMPTY : `${this.pathOf(found)}${spec.slice(plain(spec).length, spec.length)}`
     }
     if (path == null) {
       if (way != Way.Style && !spec.startsWith(".") && !spec.startsWith("/")) return -1
@@ -429,7 +504,7 @@ export struct Project {
       this.units[id].form = Form.Empty
       this.states[id].loaded = true
       this.states[id].file = ""
-    } else if (typeOf(path) == Type.Other && !path.endsWith(".json")) {
+    } else if (typeOf(path) == Type.Other && !path.endsWith(".json") && !path.endsWith("?raw") && !path.endsWith("?inline")) {
       // Only its address matters.
       this.units[id].form = Form.Url
       this.serve(id)
@@ -465,7 +540,7 @@ export struct Project {
       const id = stale.pop() ?? 0
       let code = codes.pop()
       if (code == null) break
-      if (this.units[id].form == Form.Style) code.text = `__d[${id}]=[[],(function(__e,__m){__m.sheet(${JSON.stringify(this.style(id))});return{}}),4,${JSON.stringify(urlOf(this.units[id].path, 0))}];\n`
+      if (this.units[id].form == Form.Style) code.text = this.sheet(id)
       let problem = code.problem.clone()
       const type = this.graph.modules[id].type
       if (type == Type.Page || type == Type.Style) {
@@ -543,6 +618,11 @@ export struct Project {
   mut retry(mut next: i64[]) {
     const again: i64[] = []
     for (const [id, _] of this.errors) if (this.states[id].broken != "" && !this.states[id].gone) again.push(id)
+    for (let id = 0; id < this.units.length; id++) {
+      if (this.units[id].script.globs.length == 0 || again.includes(id)) continue
+      const own: Script = { globs: this.units[id].script.globs.map(one => ({ start: 0, end: 0, patterns: one.patterns.map(x => x.clone()) } as Glob)) }
+      if (this.globbed(id, own) != this.states[id].names) again.push(id)
+    }
     for (let id = 0; id < this.units.length; id++) {
       if (this.units[id].missing) for (const importer of this.graph.modules[id].importers) if (!again.includes(importer) && this.graph.modules[importer].type == Type.Script) again.push(importer)
     }
@@ -891,14 +971,15 @@ function load(job: Job): Loaded {
   let text = ""
   // Not with `readInto`: that leaves room for more, which a thousand files would keep.
   try { text = try readFile(job.file) } catch { return {} }
-  let loaded = compiled(job.file, text, job.options)
+  let loaded = compiled(job.type, job.file, text, job.options)
   loaded.size = info.size
   loaded.modified = info.modified
   return loaded
 }
 
 /// The text of a file as JavaScript, if it is a script, and what is in it.
-function compiled(file: string, own text: string, options: Options): Loaded {
+function compiled(type: Type, file: string, own text: string, options: Options): Loaded {
+  if (type != Type.Script) return { found: true, text }
   const language = languageOf(file)
   if (language != null) {
     const result = compile(text, language, options)
@@ -907,7 +988,6 @@ function compiled(file: string, own text: string, options: Options): Loaded {
     script.typed = language != Language.Jsx
     return { found: true, text: result.text, script }
   }
-  if (typeOf(file) != Type.Script) return { found: true, text }
   const script = readScript(text)
   return { found: true, text, script }
 }
@@ -916,6 +996,32 @@ function compiled(file: string, own text: string, options: Options): Loaded {
 function languageOf(file: string): Language | null {
   if (file.endsWith(".ts") || file.endsWith(".mts") || file.endsWith(".cts")) return Language.TypeScript
   return file.endsWith(".tsx") ? Language.Tsx : file.endsWith(".jsx") ? Language.Jsx : null
+}
+
+/// A CSS module: its classes are only its own.
+function isScoped(path: string): bool { return path.endsWith(".module.css") }
+
+/// What makes its names different from those of others.
+function suffixOf(path: string): string {
+  let hash: u32 = 2166136261
+  for (const byte of path.bytes()) hash = (hash ^ byte as u32) * 16777619
+  const digits = "abcdefghijklmnopqrstuvwxyz0123456789"
+  let out = "_"
+  for (let i = 0; i < 5; i++) {
+    out.push(digits.slice((hash % 36) as i64, (hash % 36) as i64 + 1))
+    hash /= 36
+  }
+  return out
+}
+
+/// `file` as an import in `folder` would say it.
+function relative(folder: string, file: string): string {
+  const from = folder.split("/")
+  const to = file.split("/")
+  let same = 0
+  while (same < from.length && same < to.length - 1 && from[same] == to[same]) same++
+  const up = "../".repeat(from.length - same)
+  return `${up == "" ? "./" : up}${to.slice(same, to.length).join("/")}`
 }
 
 /// Whether npm has put it there.

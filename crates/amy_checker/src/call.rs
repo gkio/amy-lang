@@ -241,6 +241,7 @@ impl Checker<'_> {
             "__size" => (Size, true, 0),
             "__needsDrop" => (NeedsDrop, true, 0),
             "__zero" => (Zero, false, 0),
+            "__uninit" => (Uninit, false, 0),
             "__read" => (Read, false, 1),
             "__write" => (Write, false, 2),
             "__drop" => (Drop, false, 1),
@@ -279,8 +280,11 @@ impl Checker<'_> {
             let ty = self.ty(self.ast().types[ty])?;
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), if kind == Size { I64 } else { BOOL }, span));
         }
-        if let NoInline | Rare | Apart | Inline | Zero = kind {
-            let ty = if kind == Zero { hint.unwrap_or(VOID) } else { VOID };
+        if let NoInline | Rare | Apart | Inline | Zero | Uninit = kind {
+            let ty = if let Zero | Uninit = kind { hint.unwrap_or(VOID) } else { VOID };
+            if kind == Uninit && !matches!(self.types.kind(ty), T::Fixed(..)) {
+                return err(span, "`__uninit` only makes arrays of a fixed length, as in `let bytes: u8[4096] = __uninit()`");
+            }
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), ty, span));
         }
         if kind == Threaded {

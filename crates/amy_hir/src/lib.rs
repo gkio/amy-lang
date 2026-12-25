@@ -113,6 +113,8 @@ pub enum Intrinsic {
     /// A value whose memory is all zeros, whatever type is wanted. An array, a text or a map is empty then, and
     /// `T | null` is null.
     Zero,
+    /// An array of a fixed length that nobody filled. Each byte has to be written before it is read.
+    Uninit,
     /// Moves the value out and leaves the place as if it were empty.
     Read,
     /// Fills an empty place, dropping nothing.

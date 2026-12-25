@@ -15,6 +15,8 @@ export struct Module {
   selfAccepts: bool = false
   /// A page loads it itself.
   entry: bool = false
+  /// A style sheet that has other names for scripts now.
+  renamed: bool = false
   /// Something has imported it at some time.
   linked: bool = false
 }
@@ -73,7 +75,8 @@ export struct Graph {
     if (this.modules[id].type == Type.Style) {
       let seen: i64[] = []
       this.restyle(id, mut seen, mut change)
-      return
+      if (!this.modules[id].renamed) return
+      this.modules[id].renamed = false
     }
     let above: i64[] = []
     if (!this.climb(id, mut above, mut change)) change.reload = true

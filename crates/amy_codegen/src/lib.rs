@@ -2783,6 +2783,7 @@ done:
             }
             K::Intrinsic(Intrinsic::Size, ty, _) => self.size(*ty).to_string(),
             K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
+            K::Intrinsic(Intrinsic::Uninit, ..) => "undef".into(),
             K::Intrinsic(Intrinsic::Threaded, ..) => self.threaded().to_string(),
             // Whoever takes the address of a function that has a name for C wants C to call it.
             K::Code(id, _) if !self.p.for_c.iter().any(|(_, known)| known == id) => {
@@ -3386,9 +3387,15 @@ done:
                     emit!(self, "store i64 0, ptr {room}");
                     return String::new();
                 }
-                K::Intrinsic(Intrinsic::Zero, ty, _) => {
+                K::Intrinsic(kind @ (Intrinsic::Zero | Intrinsic::Uninit), ty, _) => {
+                    // With a sanitizer, whoever reads what nobody filled finds the bytes 0xaa, as in Zig.
+                    let byte = match (kind, self.mode) {
+                        (Intrinsic::Zero, _) => 0,
+                        (_, Mode::Sanitized | Mode::Races) => 0xaa,
+                        _ => return String::new(),
+                    };
                     self.declare("llvm.memset.p0.i64", "void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
-                    emit!(self, "call void @llvm.memset.p0.i64(ptr {to}, i8 0, i64 {}, i1 false)", self.size(*ty));
+                    emit!(self, "call void @llvm.memset.p0.i64(ptr {to}, i8 {byte}, i64 {}, i1 false)", self.size(*ty));
                     return String::new();
                 }
                 K::Call(..) => return self.call(e, Some(to)),

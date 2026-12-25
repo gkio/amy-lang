@@ -1,0 +1,4 @@
+.box:hover > .in:not(.out), .box { composes: base from "./base.module.css"; composes: wide from global; animation: 1s turn }
+@media print { .late { color: red } }
+@keyframes turn { 12.5% { left: 0.5em } }
+:global(.wide) .in { content: ".text" }

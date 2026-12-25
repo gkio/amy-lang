@@ -102,13 +102,26 @@ export struct Resolver {
   mut at(path: string): bool | null {
     const slash = lastSlash(path)
     const folder = slash == 0 ? "/" : path.slice(0, slash)
+    this.enter(folder)
+    const names = this.folders.get(folder)
+    return names == null ? null : names.get(path.slice(slash + 1, path.length))
+  }
+
+  /// The names in a folder, those of folders with `/` at the end.
+  mut names(folder: string): string[] {
+    this.enter(folder)
+    const all: string[] = []
+    const names = this.folders.get(folder)
+    if (names != null) for (const [name, isFolder] of names) all.push(isFolder ? `${name}/` : name.clone())
+    return all
+  }
+
+  mut enter(folder: string) {
     if (!this.folders.has(folder)) {
       const names = new Map<string, bool>()
       try { for (const entry of readFolder(folder)) names.set(entry.name.clone(), entry.isFolder) } catch {}
       this.folders.set(folder.clone(), names)
     }
-    const names = this.folders.get(folder)
-    return names == null ? null : names.get(path.slice(slash + 1, path.length))
   }
 
   mut isFile(path: string): bool { return this.at(path) == false }
