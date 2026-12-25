@@ -157,7 +157,8 @@ impl Sources {
         let (lo, hi) = ((span.lo - base) as usize, (span.hi - base) as usize);
         let row = self.lines[file].partition_point(|start| *start as usize <= lo);
         let start = self.lines[file][row - 1] as usize;
-        let line = text[start..].split('\n').next().unwrap_or("");
+        let end = self.lines[file].get(row).map_or(text.len(), |next| *next as usize - 1);
+        let line = &text[start..end];
         let line = line.strip_suffix('\r').unwrap_or(line);
         let from = (lo - start).min(line.len());
         (line, from..(hi - start).clamp(from, line.len()), row)

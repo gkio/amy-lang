@@ -318,6 +318,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | JSON is read where it is | 3511d0e | no copy of the text |
 | A choice between borrowed values stays a borrow | 333d013 | `(m.get(k) ?? "").length` copies nothing |
 
+### Slice printable ASCII when making a source excerpt
+
+- **Why:** For each bounds-check site, the renderer built a separate string for every character, even on a line of plain ASCII.
+- **Decision:** Use byte offsets as columns for printable ASCII. Use cached line ends and keep the original renderer for tabs and Unicode.
+- **Measured:** Full `amy ir` with 1,024 indexed accesses on one generated line: 5,436 to 93 ms on Linux x86-64 and 1,432 to 83 ms on Apple Silicon. IR and diagnostics matched byte for byte.
+
 ### Wrong results that came up
 
 - A variable whose address was given away could lose what was written to it, if the function called itself last ([#87](https://github.com/gkio/amy-lang/pull/87)).
@@ -432,7 +438,6 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 
 - **Types:** `struct S2 { a: S1[], b: S1 | null }` and so on: `amy ir` takes 0.14 s for 128 layers and 5.0 s for 512. `complete` calls `contains` for each type, which searches a list of all types it has seen. Finding the circles once
   with Tarjan's algorithm takes about 60 lines, and 512 layers took 1 % of the instructions with it.
-- **One long line:** `s += xs[i]` 256 times on one line takes 0.35 s, 1,024 times 5.4 s. For each check, the excerpt for a report makes a text for every character of the line. Work out the characters of a line once. Only generated code is like that.
 
 ### 13. `amy run` after an edit
 
