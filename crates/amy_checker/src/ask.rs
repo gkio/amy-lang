@@ -243,7 +243,7 @@ impl Checker<'_> {
                 _ => args.ids().collect(),
             },
             // Without the call, nothing says what the parameters of an arrow function are.
-            ExprKind::Arrow(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::This | ExprKind::Ident(_) | ExprKind::Missing => Vec::new(),
+            ExprKind::Arrow(_) | ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Str(_) | ExprKind::Bytes(_) | ExprKind::Bool(_) | ExprKind::Null | ExprKind::This | ExprKind::Ident(_) | ExprKind::Missing => Vec::new(),
         }
     }
 

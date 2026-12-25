@@ -1572,6 +1572,21 @@ replaced. `readFolder(path): FolderEntry[] throws`. A `FolderEntry` has a `name:
 returns all of standard input once nobody can write to it any more. `writeOutput(text) throws` writes a text as it is, without a line
 break and without copying it first, and fails at once if that does not work. `print` only says so at the end of the program.
 
+`embedText(path): string` and `embedBytes(path): u8[]` make a file a part of the program, so nothing is read when it runs:
+
+```ts
+import { embedText, embedBytes } from "fs"
+
+const page = embedText("./page.html")
+const logo = embedBytes("../assets/logo.png")
+```
+
+The compiler reads the file, so the path is written out. It begins with `./` or `../` and starts from the file that says it,
+as in an import. A file from outside of the project is refused, also behind a symbolic link: the project is the nearest folder
+above that has a `.git`, or without one, the folder of the file that says it. A text has to be UTF-8. `amy run` and `--watch`
+notice when the file changes. The bytes stay where the program has them: they can be read and passed on, but whoever wants to
+change or keep them makes a copy.
+
 A file that may be too large to have all of it in memory can be read in pieces:
 
 ```ts

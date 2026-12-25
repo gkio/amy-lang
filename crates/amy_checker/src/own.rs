@@ -410,7 +410,7 @@ impl Pass<'_, '_> {
                 }
                 self.value(result)?;
             }
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Table(_) => {}
             K::Struct(_) | K::Items(_) => {
                 let mut fields: Vec<&mut E> = match &mut e.k {
                     K::Struct(fields) => fields.iter_mut().map(|(_, field)| field).collect(),
@@ -791,6 +791,7 @@ impl Pass<'_, '_> {
             K::Deref(b) if let K::Table(table) = b.k => {
                 match self.c.table_name(table) {
                     Some(name) => err(e.span, format!("`{name}` is a constant that functions share, so nothing can take it over; make a copy instead")),
+                    None if matches!(self.c.tables[table].k, K::Bytes(_)) => err(e.span, "the bytes of a file are a part of the program, so nothing can take them over; make a copy instead"),
                     None => err(e.span, "the `[]` after `??` is borrowed like the value before it, so nothing can take it over; declare the result with `const`"),
                 }
             }
@@ -1069,7 +1070,7 @@ impl Pass<'_, '_> {
             // It has values of its own.
             K::Keep(..) => {}
             // What is in the program itself is never freed.
-            K::Str(_) | K::Table(_) | K::Items(_) => {}
+            K::Str(_) | K::Bytes(_) | K::Table(_) | K::Items(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
             | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Throw(_) => {}

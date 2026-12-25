@@ -1267,11 +1267,17 @@ impl Checker<'_> {
         // The left side is borrowed, so the result is. An empty array needs no memory: the program has one for good, as
         // it has its texts, and that can be borrowed like the other side.
         if empty && self.types.borrows(self.f.locals[l].ty) && !self.types.has_vars(ty) {
-            let borrow = self.types.add(T::Ref(ty));
-            self.tables.push(node(K::Items(Vec::new()), ty, span));
-            b = node(K::Deref(node(K::Table(self.tables.len() - 1), borrow, span).into()), ty, span);
+            b = self.in_table(node(K::Items(Vec::new()), ty, span));
         }
         Ok(node(K::Seq(code, node(K::If(present.into(), value.into(), b.into()), ty, span).into()), ty, span))
+    }
+
+    /// Puts a value that is always the same in a table without a name.
+    fn in_table(&mut self, value: E) -> E {
+        let (ty, span) = (value.ty, value.span);
+        self.tables.push(value);
+        let borrow = self.types.add(T::Ref(ty));
+        node(K::Deref(node(K::Table(self.tables.len() - 1), borrow, span).into()), ty, span)
     }
 
     /// Appends `b` to the text of `a`. A longer chain keeps appending to the same string.
@@ -1504,6 +1510,11 @@ impl Checker<'_> {
             ExprKind::Bool(b) => node(K::Bool(b), BOOL, span),
             ExprKind::Null => node(K::Null, NULL, span),
             ExprKind::Str(text) => node(K::Str(text), STR, span),
+            ExprKind::Bytes(bytes) => {
+                let ty = self.types.array(U8);
+                let value = node(K::Bytes(bytes), ty, span);
+                if self.f.constant { value } else { self.in_table(value) }
+            }
             ExprKind::Template(parts) => {
                 let parts = self.exprs(parts.ids())?;
                 self.template(parts, span)?

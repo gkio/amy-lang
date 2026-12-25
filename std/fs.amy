@@ -32,6 +32,14 @@ export function readFile(path: string): string throws {
   return text;
 }
 
+/// The text in a file, which becomes a part of the program: nothing is read when it runs. The path is written out and begins
+/// with `./` or `../`, as in an import. The file is UTF-8, and inside of the project: the nearest folder above that has a `.git`,
+/// or without one, the folder of the file that says this.
+export function embedText(path: string): string { panic("`embedText` can only be called with a path that is written out"); }
+
+/// The same for any file, such as an image. The bytes stay where the program has them, and cannot be changed.
+export function embedBytes(path: string): u8[] { panic("`embedBytes` can only be called with a path that is written out"); }
+
 /// Opens a file to read it in pieces, for one that is too large to have all of it in memory.
 export function openFile(path: string): File throws {
   const name = try cText(path);

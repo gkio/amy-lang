@@ -1,5 +1,6 @@
 //! Reads the files of a program and all that they import, each once.
-use amy_ast::{Import, Module, Param, TyKind, intern};
+use amy_ast::intern::{self, Name};
+use amy_ast::{ExprKind, Import, Module, Param, TyKind};
 use amy_checker::{Entry, Loaded, Program};
 use amy_codegen::Mode;
 use amy_common::look;
@@ -90,6 +91,8 @@ pub struct Loader {
     /// Where folders really are, by the paths that lead there.
     folders: HashMap<PathBuf, PathBuf>,
     pub loads: Loads,
+    /// The files that became a part of the program, with what they were when they were read.
+    embedded: HashMap<PathBuf, (Stamp, &'static Vec<u8>)>,
     open: Option<Open>,
     /// Whether to go on after a mistake, and where in the entry file a name could be missing.
     partly: bool,
@@ -256,10 +259,15 @@ impl Loader {
             Some(cursor) => Ok(parse::parse_partly(&lex::lex_partly(source, cursor))),
             None => lex::lex(source).and_then(|tokens| parse::parse(&tokens)),
         };
-        let module = match module {
+        let mut module = match module {
             Ok(module) => module,
             Err(d) => return Some(Err(d)),
         };
+        if let Err(d) = self.embed(&mut module, path.parent().unwrap_or(Path::new("")))
+            && partly.is_none()
+        {
+            return Some(Err(d));
+        }
         let folder = path.parent().unwrap_or(Path::new(""));
         let named = module.imports.iter().map(|import| match (file_of(import, folder), import.path.text()) {
             (Some(path), _) => *self.loaded.get(self.keys.get(&path)?)?,
@@ -352,7 +360,8 @@ impl Loader {
     }
 
     /// Adds a module after those that it imports.
-    fn add(&mut self, module: Module, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
+    fn add(&mut self, mut module: Module, folder: &Path, source: Source, standard: bool) -> Result<usize, Diag> {
+        self.embed(&mut module, folder).or_else(|d| if self.partly { Ok(()) } else { Err(d) })?;
         let mut imports = Vec::new();
         for import in &module.imports {
             let imported = self.import(import, folder, standard);
@@ -370,6 +379,62 @@ impl Loader {
         }
         self.modules.push(Loaded { module: module.into(), imports, source, standard });
         Ok(self.modules.len() - 1)
+    }
+
+    /// Puts the contents of files in place of `embedText("./page.html")` and `embedBytes("./logo.png")` in a file of `folder`.
+    fn embed(&mut self, module: &mut Module, folder: &Path) -> Result<(), Diag> {
+        let named = |name: &str| module.imports.iter().any(|import| import.path.text() == "fs" && import.names.iter().any(|(n, _)| n.text() == name));
+        let functions: Vec<_> = ["embedText", "embedBytes"].into_iter().filter(|name| named(name)).collect();
+        if functions.is_empty() {
+            return Ok(());
+        }
+        let ast = &mut module.ast;
+        for id in ast.exprs.ids() {
+            let ExprKind::Call(callee, args) = ast.exprs[id].kind else { continue };
+            let ExprKind::Ident(name) = ast.exprs[callee].kind else { continue };
+            let Some(function) = functions.iter().find(|function| **function == name.text()) else { continue };
+            let mut args = args.ids();
+            let (Some(arg), None) = (args.next(), args.next()) else { continue };
+            let span = ast.exprs[arg].span;
+            let ExprKind::Str(path) = ast.exprs[arg].kind else {
+                return Err(Diag::new(span, format!("`{function}` reads the file while compiling, so its path has to be written out, as in `{function}(\"./file\")`")));
+            };
+            let bytes = self.embedded(path.text(), folder).map_err(|msg| Diag::new(span, msg))?;
+            ast.exprs[id].kind = match *function {
+                "embedBytes" => ExprKind::Bytes(bytes),
+                _ => match str::from_utf8(bytes) {
+                    Ok(text) => ExprKind::Str(Name::new(text)),
+                    Err(_) => return Err(Diag::new(span, "this file is no UTF-8 text; use `embedBytes`")),
+                },
+            };
+        }
+        Ok(())
+    }
+
+    /// What is in a file that a file of `folder` embeds. A program can be given to others, so nothing gets into it from outside
+    /// of the project: the nearest folder above that has a `.git`, or without one, `folder` itself.
+    fn embedded(&mut self, name: &str, folder: &Path) -> Result<&'static Vec<u8>, String> {
+        if !name.starts_with("./") && !name.starts_with("../") {
+            return Err("this path has to begin with `./` or `../`, as in an import".into());
+        }
+        let path = folder.join(name);
+        let stamp = Stamp::of(&path);
+        self.loads.retain(|(known, _)| *known != path);
+        self.loads.push((path.clone(), stamp.clone()));
+        if let Some((known, bytes)) = self.embedded.get(&path)
+            && *known == stamp
+        {
+            return Ok(bytes);
+        }
+        let unreadable = |e: io::Error| format!("cannot read {}: {e}", path.display());
+        let (file, home) = (path.canonicalize().map_err(unreadable)?, self.folder(&folder.join(".")).map_err(unreadable)?);
+        let project = home.ancestors().find(|above| above.join(".git").exists()).unwrap_or(&home);
+        if !file.starts_with(project) {
+            return Err(format!("{} is outside of the project, which is {}", file.display(), project.display()));
+        }
+        let bytes: &'static Vec<u8> = Box::leak(Box::new(std::fs::read(&file).map_err(unreadable)?));
+        self.embedded.insert(path, (stamp, bytes));
+        Ok(bytes)
     }
 
     /// The module that an import in a file of `folder` names.

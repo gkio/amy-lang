@@ -154,6 +154,7 @@ impl<'a> Checker<'a> {
         };
         match kind {
             ExprKind::Str(_) => Ok(Kind::Text),
+            ExprKind::Bytes(_) => Ok(Kind::Table),
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) => Ok(Kind::Number),
             ExprKind::Unary(_, a) | ExprKind::Cast(a, _) => number(a),
             ExprKind::Binary(_, a, b) => number(a).and(number(b)),

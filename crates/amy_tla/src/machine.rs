@@ -343,6 +343,7 @@ impl<'a> Machine<'a> {
             K::Call(..) | K::Closure(_) | K::Keep(..) | K::Code(..) | K::ForC(..) => return self.refuse(e.span, "a function that is passed or kept"),
             K::Float(_) => return self.refuse(e.span, "a number with a fraction"),
             K::Str(_) => return self.refuse(e.span, "text"),
+            K::Bytes(_) => return self.refuse(e.span, "the contents of a file"),
             K::Throw(_) | K::Check(..) | K::Catch(..) => return self.refuse(e.span, "`throw` or `try`"),
             K::Intrinsic(..) | K::IsNull(_) | K::View(..) => return self.refuse(e.span, "`unsafe` code"),
         })

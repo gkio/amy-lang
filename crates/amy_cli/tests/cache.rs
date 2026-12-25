@@ -68,3 +68,44 @@ fn builds_with_the_recording_of_the_same_program() {
     fs::write(&source, program(2)).unwrap();
     assert_eq!(build().0, Some(1));
 }
+
+/// A file that is a part of the program counts like its source. Nothing gets in that is not in the project.
+#[test]
+fn files_become_a_part_of_the_program() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("embed-test");
+    let _ = fs::remove_dir_all(&folder);
+    let project = folder.join("project");
+    fs::create_dir_all(project.join(".git")).unwrap();
+    fs::create_dir_all(project.join("code")).unwrap();
+    fs::write(folder.join("secret.txt"), "outside").unwrap();
+    std::os::unix::fs::symlink(folder.join("secret.txt"), project.join("link.txt")).unwrap();
+    fs::write(project.join("logo.png"), [0u8, 200, 255, 34, 92, 10]).unwrap();
+    let source = project.join("code/program.amy");
+    let run = |code: &str| {
+        fs::write(&source, format!("import {{ embedText, embedBytes }} from \"fs\"\n{code}\n")).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_amy")).env("XDG_CACHE_HOME", &folder).arg("run").arg(&source).output().unwrap();
+        String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap()
+    };
+    let page = "const page = embedText(\"../page.html\")\nprint(page)";
+    let missing = run(page);
+    assert!(missing.contains("cannot read ") && missing.contains("program.amy:2:24"), "{missing}");
+    for text in ["one", "two \"é\"", ""] {
+        fs::write(project.join("page.html"), text).unwrap();
+        assert_eq!(run(page), format!("{text}\n"));
+    }
+    fs::remove_file(project.join("page.html")).unwrap();
+    assert_eq!(run(page), missing);
+
+    assert_eq!(run("const logo = embedBytes(\"../logo.png\")\nfunction sum(): i64 { let n = 0; for (const b of logo) n += b as i64; return n }\nprint(`${logo} ${sum()}`)"), "[0, 200, 255, 34, 92, 10] 591\n");
+    for (code, wanted) in [
+        ("print(embedText(\"../../secret.txt\"))", "secret.txt is outside of the project, which is "),
+        ("print(embedText(\"../link.txt\"))", "secret.txt is outside of the project, which is "),
+        ("print(embedText(\"/etc/hosts\"))", "has to begin with `./` or `../`"),
+        ("print(embedText(\"../logo.png\"))", "this file is no UTF-8 text; use `embedBytes`"),
+        ("const name = \"../logo.png\"\nprint(embedBytes(name))", "its path has to be written out"),
+        ("let logo = embedBytes(\"../logo.png\")", "are a part of the program, so nothing can take them over; make a copy"),
+    ] {
+        let said = run(code);
+        assert!(said.contains(wanted) && !said.contains("outside\n"), "{code}: {said}");
+    }
+}

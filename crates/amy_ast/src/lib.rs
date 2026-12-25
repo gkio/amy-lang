@@ -332,6 +332,8 @@ pub enum ExprKind {
     Int(u64),
     Float(f64),
     Str(Name),
+    /// What `embedBytes` read from a file.
+    Bytes(&'static Vec<u8>),
     Template(List<Expr>),
     Bool(bool),
     Null,

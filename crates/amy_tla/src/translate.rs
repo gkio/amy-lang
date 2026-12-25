@@ -479,6 +479,7 @@ impl<'a> Translator<'a> {
             K::Null => NULL.into(),
             K::Float(_) => return Err(self.refuse(e.span, "a number with a fraction")),
             K::Str(_) => return Err(self.refuse(e.span, "text")),
+            K::Bytes(_) => return Err(self.refuse(e.span, "the contents of a file")),
             K::Local(l) => self.current(*l),
             K::Field(base, i) => {
                 let is_array = item(self.program, base.ty).is_some();

@@ -2457,20 +2457,24 @@ done:
 
     /// A private constant holding `text`.
     fn string(&mut self, text: &str) -> String {
+        self.bytes(text.as_bytes())
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) -> String {
+        let plain = |bytes| str::from_utf8(bytes).expect("all others have an escape");
         let name = self.constant_name();
         self.module.extend([&name, " = private unnamed_addr constant ["]);
-        push_number(&mut self.module, text.len());
+        push_number(&mut self.module, bytes.len());
         self.module.push_str(" x i8] c\"");
-        // What needs no escape is whole characters, but in between can be in the middle of one.
         let mut start = 0;
-        for (at, b) in text.bytes().enumerate().filter(|(_, b)| matches!(b, b'"' | b'\\' | 0..=31 | 127..)) {
+        for (at, b) in bytes.iter().enumerate().filter(|(_, b)| matches!(b, b'"' | b'\\' | 0..=31 | 127..)) {
             if start < at {
-                self.module.push_str(&text[start..at]);
+                self.module.push_str(plain(&bytes[start..at]));
             }
             write!(self.module, "\\{b:02X}").unwrap();
             start = at + 1;
         }
-        self.module.extend([&text[start..], "\"\n"]);
+        self.module.extend([plain(&bytes[start..]), "\"\n"]);
         name
     }
 
@@ -2488,6 +2492,7 @@ done:
         let array = |items: &str, length: usize| ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"));
         match &e.k {
             K::Str(text) => array(&self.string(text.text()), text.text().len()),
+            K::Bytes(bytes) => array(&self.bytes(bytes), bytes.len()),
             K::Items(items) if items.is_empty() && matches!(self.p.types.kind(e.ty), T::Fixed(..)) => gap(self.size(e.ty)).1,
             K::Items(items) if items.is_empty() => array("null", 0),
             K::Items(items) => {

@@ -481,6 +481,11 @@ impl Checker<'_> {
                 let length = V::Number(Number::Int(items.len() as i128));
                 V::Fields(vec![V::Place(Place::new(m.allocate(items), 0)), length, V::Number(Number::Int(0))])
             }
+            K::Bytes(bytes) => {
+                m.steps += bytes.len();
+                let (length, items) = (V::Number(Number::Int(bytes.len() as i128)), bytes.iter().map(|b| V::Number(Number::Int(*b as i128))).collect());
+                V::Fields(vec![V::Place(Place::new(m.allocate(items), 0)), length, V::Number(Number::Int(0))])
+            }
             K::Closure(values) => V::Fields(values.iter().map(|value| self.run_code(m, value)).collect::<Run<_>>()?),
             // ponytail: a list of a million would nest as deep here. Put such values in `memory` if a table ever needs them.
             K::Choice(i, _) if self.shapes.is_boxed(e.ty, *i) => return later(e.span, &format!("{}, which contains itself,", self.show(e.ty))),

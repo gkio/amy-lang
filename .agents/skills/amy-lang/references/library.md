@@ -98,6 +98,7 @@ print(numbers.length)
 
 | | |
 | --- | --- |
+| `embedText(path): string`, `embedBytes(path): u8[]` | a file that becomes a part of the program while compiling: `const page = embedText("./page.html")`. The path is written out, begins with `./` or `../`, and stays inside of the project (the folder with `.git`). Bytes are borrowed: `.clone()` to keep or change them |
 | `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file: for data that matters, write another one and [rename](#not-there) it |
 | `exists(path): bool`, `remove(path) throws` | |
 | `fileInfo(path): FileInfo \| null` | `info.size` in bytes and `info.modified`, nanoseconds since 1970, without opening the file; `null` if there is none |
