@@ -79,18 +79,6 @@ written file was empty. Fixing that brought p95 from about 2.4 to 1.3 ms.
 Say which of these the gap comes from. If it is the architecture, say so early, with the numbers and what a change would
 cost, instead of reporting small gains.
 
-### Traps
-
-- **Try the output of a new architecture by hand before you build it.** A script writes three or four variants of the
-  result, and you measure those. For AmyBuild that took minutes, and showed that exports which nobody imports cost a third
-  of the time that the browser needs to run a page.
-- **Compare only what was built the same way, in turns.** A profiled run against an ordinary one showed 264 ms against
-  160 ms for a change that brought nothing (332 against 323 ms in turns).
-- **A large share in the profiler is not a gain yet.** `Checker.exports` seemed to be half of the time for parsing. Written
-  anew, an ordinary build took as long as before.
-- **If only the slowest runs are bad (p95, p99), look for a mistake before you tune.** AmyBuild sometimes believed that a
-  file was empty while another program was writing it. Without that, p95 fell from 2.4 to 1.3 ms.
-
 ### Look for these first
 
 Found by measuring `apps/usage`, which reads 14 GB of logs, if nothing else is said. "Tried" means measured, but not built yet.
@@ -105,8 +93,6 @@ Found by measuring `apps/usage`, which reads 14 GB of logs, if nothing else is s
 | Room behind each text that is kept: 64 KiB for each of 1,000 files (AmyBuild) | read it with its exact size | 45 MiB | 9 MiB |
 | Checking everything now and then, in case the system did not report a change (AmyBuild, 10,000 files) | a few each time | 0.5 % of a core | 0.1 % |
 | Copying the input to have room behind its end | read it where it is (#66) | 200 MB for 100 MB | open |
-| Room behind each text that is kept: 64 KiB for each of 1,000 files | read it with its exact size | 45 MiB | 9 MiB |
-| Looking at everything regularly, only to be sure | at a few each time, if the system reports changes | 0.5 % of a core | 0.1 % |
 
 - **These brought nothing:** more threads than processors, larger reads, the largest files first, `mmap` instead of `read` into one
   buffer that is used again (1.4 s against 1.15 s of processor time), and longer texts without `malloc` (5 to 9 cycles).
@@ -129,9 +115,6 @@ Test behavior, not implementation details. Write the minimum number of tests nee
 - Run relevant tests once after the change and the full suite once before finishing.
 - Do not rerun passing tests unless relevant code has changed.
 - For complex bugs or risky changes, test as thoroughly as necessary.
-- If the real thing exists, compare with it. The same modules in AmyBuild and directly in Chrome showed three mistakes that
-  its own tests had missed.
-- Run a test that depends on timing four times at once. It soon shows whether a failure is chance or a mistake.
 - If the real thing exists, compare with it. Running the same modules in AmyBuild and directly in Chrome found three
   mistakes that our own tests had missed.
 - Run a test that depends on timing four times at once. It shows quickly whether a failure is chance or a bug.
