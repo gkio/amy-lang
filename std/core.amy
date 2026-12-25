@@ -513,12 +513,15 @@ export struct Map<K, V> {
         this._gone = 0;
         this._deleted = [];
       }
-      const memory = enlarge(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
-      release(this._places as Ptr<u8>, (this._mask + 1) * 4);
-      const empty = calloc(places, 4);
-      if (empty == null) stopNow("out of memory");
-      this._entries = memory as Ptr<Entry<K, V>>;
-      this._places = empty as Ptr<u32>;
+      const size = __size<Entry<K, V>>();
+      const before = this._mask == 0 ? 0 : this._mask + 1;
+      if (places != before) {
+        this._entries = resize(this._entries as Ptr<u8>, before / 2 * size, this._used as i64 * size, places / 2 * size) as Ptr<Entry<K, V>>;
+        if (before > 0) freeBox(this._places as Ptr<u8>, before * 4);
+        this._places = (places * 4 > LARGEST_BOX ? present(calloc(places, 4)) : takeBox(places * 4)) as Ptr<u32>;
+      }
+      // What comes from `calloc` is empty already.
+      if (places == before || places * 4 <= LARGEST_BOX) for (let i = 0; i < places; i++) this._places[i] = 0;
       this._mask = places - 1;
       findSecrets();
       for (let i = 0; i < this._used; i++) {
@@ -540,8 +543,8 @@ export struct Map<K, V> {
     if (this._mask == 0) return;
     this._dropEntries();
     unsafe {
-      release(this._entries as Ptr<u8>, (this._mask + 1) / 2 * __size<Entry<K, V>>());
-      release(this._places as Ptr<u8>, (this._mask + 1) * 4);
+      freeBox(this._entries as Ptr<u8>, (this._mask + 1) / 2 * __size<Entry<K, V>>());
+      freeBox(this._places as Ptr<u8>, (this._mask + 1) * 4);
     }
   }
 }
@@ -975,6 +978,17 @@ function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
   unsafe {
     if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
     return present(realloc(memory, size));
+  }
+}
+
+/// Gives `used` bytes a block of `size` bytes instead of `room`. Unlike `enlarge`, both can be from a page, and `room` can be 0.
+function resize(memory: Ptr<u8>, room: i64, used: i64, size: i64): Ptr<u8> {
+  unsafe {
+    if (room > LARGEST_BOX && size > LARGEST_BOX || !amy_hasPages() && room > 0) return enlarge(memory, size);
+    const moved = takeBox(size);
+    if (used > 0) memcpy(moved, memory, used);
+    if (room > 0) freeBox(memory, room);
+    return moved;
   }
 }
 
