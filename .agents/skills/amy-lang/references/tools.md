@@ -184,6 +184,7 @@ end by itself: `--timeout 10`.
 | `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
 | a large text made of another large one, as in `` `<${big}>` `` or `push(x.repeat(n))`: both exist at once, 202 MB for a text of 100 MB | `push` small parts to one text: 104 MB |
 | a text that is stored in a struct or an array and used again afterwards, or that something else keeps: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own, and the last use of a text, also as `out.push(person.name)`, moves it |
+| `const text = this.text`, then a call that changes `this.text`: a copy (`implicit-copy`). A call that only does `this.at += 1` needs none | read what you need before that call |
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |

@@ -5,6 +5,7 @@
 mod ask;
 mod body;
 mod call;
+mod change;
 mod closure;
 mod constant;
 mod evaluate;
@@ -38,6 +39,7 @@ pub use ask::{meanings, offers, Kind, Meaning, Offer};
 pub use keep::Kept;
 use ask::Question;
 use closure::{Closure, FnType, Outer, Use};
+use change::Spared;
 use own::Used;
 use fail::CANNOT_FAIL;
 use whole::Need;
@@ -235,7 +237,7 @@ impl Entry {
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
     let mut implied = Set::default();
-    let mut copied = Map::default();
+    let (mut copied, mut spared) = (Map::default(), Map::default());
     let (c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mains) = timed("round of checking*", round, || {
@@ -243,8 +245,9 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
             let (needed, mains) = c.run(entries, tests);
             (c, needed, mains)
         });
+        let outcome = c.outcome(&mut spared);
         copied.extend(std::mem::take(&mut c.copied));
-        match c.outcome() {
+        match outcome {
             Ok(errors) if errors.is_empty() => break (c, needed, mains),
             Ok(errors) => return Err(errors),
             Err(found) => implied.extend(found),
@@ -325,6 +328,8 @@ struct Checker<'a> {
     /// What this attempt adds to that.
     found: Set<Implied>,
     copied: Map<Span, Why>,
+    /// The texts that are not copied because a function should leave them alone.
+    spared: Vec<Spared>,
     /// Types that `complete` is done with.
     completed: Vec<bool>,
     starts_threads: bool,
@@ -641,6 +646,7 @@ impl<'a> Checker<'a> {
             implied,
             found: Set::default(),
             copied: Map::default(),
+            spared: Vec::new(),
             completed: Vec::new(),
             starts_threads: false,
             links: Vec::new(),
@@ -683,8 +689,14 @@ impl<'a> Checker<'a> {
         mains
     }
 
-    /// What the check came to: all mistakes. Fails with what turned out to be implied and was not known before.
-    fn outcome(&mut self) -> Result<Vec<Diag>, Set<Implied>> {
+    /// What the check came to: all mistakes. Fails with what turned out to be implied and was not known before. `spared` has
+    /// the texts that no attempt so far copied, although they are borrowed while what they are in changes.
+    fn outcome(&mut self, spared: &mut Map<Span, Why>) -> Result<Vec<Diag>, Set<Implied>> {
+        timed("spare texts", |_| String::new(), || self.settle_spared(spared));
+        if !self.errors.is_empty() && self.found.is_empty() {
+            // Where a copy of one made another one needless, only that helps against a mistake that `own` tried to avoid.
+            spared.drain().for_each(|(place, why)| self.copy_text(place, why));
+        }
         if !self.found.is_empty() && self.endless.is_none() {
             self.follow_links();
             return Err(std::mem::take(&mut self.found));
