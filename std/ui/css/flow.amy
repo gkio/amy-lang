@@ -683,15 +683,16 @@ function closed(own: Styled): bool { return isScroller(own) || (own.content[1] &
 function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
   const f = asked(frameOf(flow, node, ask.parent, true), ask);
   let known = ownSize(f, ask, true);
-  if (!ask.place && has(known[0]) && (has(known[1]) || ask.axis == 0)) return sized(known[0], orZero(known[1]));
   const own = styleOf(flow.styles, flow.looks, node);
-  const derived = shaped(known, own.aspect);
-  for (let i = 0; i < 2; i++) if (!has(known[i])) known[i] = clamp(derived[i], f.least[i], f.most[i]);
   const back = own.back;
   const away = outOfFlow(own);
   const open = !closed(own) && !away;
   const touches: bool[2] = [ask.joins[0] && open && f.inset[1] == 0.0, ask.joins[1] && open && f.inset[3] == 0.0];
-  const joins: bool[2] = [touches[0], touches[1] && !has(f.size[1])];
+  // Whatever its height is, the margins at its top belong to what is above it.
+  if (!ask.place && has(known[0]) && (has(known[1]) && !touches[0] || ask.axis == 0)) return sized(known[0], orZero(known[1]));
+  const derived = shaped(known, own.aspect);
+  for (let i = 0; i < 2; i++) if (!has(known[i])) known[i] = clamp(derived[i], f.least[i], f.most[i]);
+  const joins: bool[2] = [touches[0], touches[1] && !has(known[1])];
   const mineIn = [own.margin[1], own.margin[3]];
   const items = own.items[0];
   const content = own.content[1];
@@ -720,7 +721,7 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
     }
     width = raise(clamp(most + f.sum[0], f.least[0], f.most[0]), f.sum[0]);
   }
-  if (!ask.place && (has(known[1]) || ask.axis == 0)) return sized(width, orZero(known[1]));
+  if (!ask.place && (has(known[1]) && !touches[0] || ask.axis == 0)) return sized(width, orZero(known[1]));
 
   const inner = max(width - f.sum[0], 0.0);
   const parent: f64[2] = [inner, has(base[1]) ? base[1] : ask.own ? raise(f.size[1], f.least[1]) - f.sum[1] : NO];

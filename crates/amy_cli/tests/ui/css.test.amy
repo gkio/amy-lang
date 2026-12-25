@@ -341,3 +341,13 @@ test("a box costs the same however deep it is", t => {
     t.ok((screen.boxes() - before) / 12 < 40)
   }
 })
+
+test("margins at the top go out of a box, also if its height is known", t => {
+  let screen = new Screen(200, 200)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } .plain { display: block } .fixed { display: block; height: 50px } .low { margin-top: 20px }")
+    block("plain") { block("fixed") { text("in", "low") } }
+    text("after")
+  })
+  t.is(screen.place("after").y, 70.0)
+})
