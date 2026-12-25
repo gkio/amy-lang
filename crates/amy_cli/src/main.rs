@@ -2,7 +2,7 @@ mod events;
 mod watch;
 
 use amy_bundle::Order;
-use amy_codegen::{Mode, Generated};
+use amy_codegen::{Mode, Generated, units};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
 use amy_common::target::Target;
@@ -13,6 +13,7 @@ use amy_system::heap;
 use amy_driver::object;
 use std::convert::Infallible;
 use std::ffi::OsString;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -197,6 +198,9 @@ struct Build<'a> {
     profile: Option<&'a str>,
 }
 
+/// From how many lines of IR on `amy build` cuts a program into units. One clang needs about 5 s for them.
+const LINES_FOR_UNITS: usize = 100_000;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Program,
@@ -298,7 +302,25 @@ impl<'a> Build<'a> {
             let _ = std::fs::remove_file(&object);
             return linked;
         }
+        if let Some(units) = self.most_units(&ir).and_then(|most| units::split(&ir, most)) {
+            // Not next to the program, since nobody would delete them there if a signal ends this.
+            let folder = std::env::temp_dir().join(format!("amy-build.{:016x}", RandomState::new().hash_one(())));
+            std::fs::create_dir(&folder).map_err(|e| look::error(&format!("cannot create {}: {e}", folder.display())))?;
+            let made = clang::finish_units(self.mode, &units, &mut clang, &folder.join("unit"), output, &libraries);
+            let _ = std::fs::remove_dir_all(&folder);
+            return made;
+        }
         clang::finish(clang::start(clang.args(more), output, &libraries)?, &ir)
+    }
+
+    /// Into how many units a program may be cut, which `clang` compiles at the same time. It does not depend on this computer, so
+    /// that others get the same program. `None` where clang is told more than usual, which is for the fastest program or not for
+    /// every unit, and where waiting for one clang is no trouble: units cost a program up to 3 % of its speed.
+    fn most_units(&self, ir: &str) -> Option<usize> {
+        let is_usual = self.kind == Kind::Program && self.mode == Mode::Fast && self.target == Target::HERE && self.cpu.is_none() && !self.recorded;
+        let told = || std::env::var("AMY_UNITS").ok()?.parse().ok();
+        let usual = || (ir.lines().count() >= LINES_FOR_UNITS).then_some(usize::MAX);
+        if is_usual { told().or_else(usual) } else { None }
     }
 }
 

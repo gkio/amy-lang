@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 
 /// The command that makes one object file of several, without the files.
 pub fn merge() -> Command {
@@ -98,20 +99,31 @@ pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
     end(clang, written)
 }
 
-/// Compiles the units of a program at the same time, each into a file next to `output`, and has `linker` make `output` of them.
-pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, output: &Path, libraries: &[String]) -> Result<(), String> {
-    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", output.display()).into()).collect();
-    let started: Vec<_> = objects.iter().map(|object| start(command(mode).arg("-c"), object, &[])).collect();
-    // It reads everything before it starts to work, so none of them waits for long.
-    let given = started.into_iter().zip(units).map(|(clang, unit)| {
-        let mut clang = clang?;
-        let mut input = clang.stdin.take().expect("`start` makes a pipe");
-        let written = unit.iter().try_for_each(|part| input.write_all(part.as_bytes()));
-        Ok((clang, written))
+/// Compiles the units of a program, as many at the same time as there are processors, and has `linker` make `output` of them.
+/// `place` is where their files go, without the end of the name.
+pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, place: &Path, output: &Path, libraries: &[String]) -> Result<(), String> {
+    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", place.display()).into()).collect();
+    let waiting = Mutex::new(units.iter().zip(&objects));
+    // One starts after the other. Otherwise, a clang could get the pipe of another one, which then waits for more to come.
+    let next = || {
+        let mut waiting = waiting.lock().expect("nothing panics here");
+        waiting.next().map(|(unit, object)| (unit, start(command(mode).arg("-c"), object, &[])))
+    };
+    let work = || {
+        while let Some((unit, clang)) = next() {
+            let mut clang = clang?;
+            let mut input = clang.stdin.take().expect("`start` makes a pipe");
+            let written = unit.iter().try_for_each(|part| input.write_all(part.as_bytes()));
+            drop(input);
+            end(clang, written)?;
+        }
+        Ok(())
+    };
+    let compiled: Result<(), String> = std::thread::scope(|threads| {
+        let workers: Vec<_> = (0..processors().min(units.len())).map(|_| threads.spawn(work)).collect();
+        workers.into_iter().try_for_each(|worker| worker.join().expect("nothing panics here"))
     });
-    let given: Vec<Result<_, String>> = given.collect();
-    let ended: Vec<Result<(), String>> = given.into_iter().map(|given| given.and_then(|(clang, written)| end(clang, written))).collect();
-    let made = ended.into_iter().collect::<Result<(), String>>().and_then(|()| {
+    let made = compiled.and_then(|()| {
         let linker = linker.args(&objects).arg("-o").arg(output).args(link_arguments(libraries)).stdin(Stdio::null()).stderr(Stdio::piped()).spawn();
         end(linker.map_err(|e| look::error(&format!("cannot run clang: {e}")))?, Ok(()))
     });
@@ -119,6 +131,10 @@ pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, output: &P
         let _ = std::fs::remove_file(object);
     }
     made
+}
+
+pub fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
 /// Waits for a clang that has all of its input.
