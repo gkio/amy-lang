@@ -1,0 +1,149 @@
+//! What can be on or off, and what other programs find of Homebrew: completions and pages of taps, and versions of languages.
+import { exists, readFile, readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Answer, refusal } from "./answer"
+import { Words, flagsOf } from "./words"
+import { Tap, taps } from "./taps"
+import { foldersIn } from "./cellar"
+import {
+  Kind, entryAt, environment, folderOf, isLink, makeFolders, makeLink, relativePath, removeEmptyFolder, removeFile, resolved, run, targetAt,
+} from "./unix"
+
+/// What brew has noted for itself, in the settings of its repository.
+function noted(settings: Settings, key: string): string {
+  try {
+    let inside = false
+    for (const raw of readFile(`${settings.repository}/.git/config`).split("\n")) {
+      const line = raw.trim()
+      if (line.startsWith("[")) inside = line == "[homebrew]"
+      else if (inside && line.startsWith(`${key} = `)) return line.slice(key.length + 3, line.length)
+    }
+  } catch (e) { }
+  return ""
+}
+
+/// Notes it in the same place, "" to forget it. Without the repository of brew there is nobody who would read it.
+function note(settings: Settings, key: string, value: string) throws {
+  if (!exists(`${settings.repository}/.git/config`) || noted(settings, key) == value) return
+  const words = ["/usr/bin/git", "-C", settings.repository, "config"]
+  for (const word of value == "" ? ["--unset-all", `homebrew.${key}`] : ["--replace-all", `homebrew.${key}`, value]) words.push(word)
+  if (try run(words) != 0) throw new Error(`git could not change ${settings.repository}/.git/config`, "GIT")
+}
+
+/// `analytics`, `developer` and `completions`.
+export function turn(settings: Settings, words: Words): Answer throws {
+  try flagsOf(words, [])
+  const wish = words.names.length == 0 ? "state" : words.names[0]
+  if (words.names.length > 1) throw new Error("This command does not take more than 1 argument.", "USAGE")
+  switch (`${words.command} ${wish}`) {
+    case "analytics state": return { out: `AmyBrew sends no analytics.${noted(settings, "analyticsdisabled") == "true" || !exists(`${settings.repository}/.git/config`) ? "" : " Brew does, unless you turn them off: amybrew analytics off"}\n` }
+    case "analytics off": { try note(settings, "analyticsdisabled", "true"); return {} }
+    case "analytics on": throw refusal("AmyBrew has no analytics that could be turned on")
+    case "developer state": return { out: `Developer mode is ${noted(settings, "devcmdrun") == "true" ? "enabled" : "disabled"}. It is only for brew.\n` }
+    case "developer on": { try note(settings, "devcmdrun", "true"); return {} }
+    case "developer off": { try note(settings, "devcmdrun", ""); return {} }
+    case "completions state": return { out: `Completions are ${noted(settings, "linkcompletions") == "true" ? "" : "not "}linked.\n` }
+    case "completions link": case "completions unlink": {
+      const on = wish == "link"
+      try note(settings, "linkcompletions", on ? "true" : "false")
+      let answer: Answer = { out: `Completions are ${on ? "now" : "no longer"} linked.\n` }
+      for (const tap of taps(settings)) if (on || !tap.name.startsWith("homebrew/")) answer.errors += try linkFiles(settings, tap, COMPLETIONS, on)
+      return answer
+    }
+  }
+  throw new Error(`Unknown subcommand: ${wish}`, "USAGE")
+}
+
+const COMPLETIONS = ["completions/bash:etc/bash_completion.d", "completions/zsh:share/zsh/site-functions", "completions/fish:share/fish/vendor_completions.d"]
+const PAGES = "manpages:share/man/man1"
+
+/// Lets shells and `man` find what a tap has for them. Completions only if the user wants them, as they are run.
+export function linkTap(settings: Settings, tap: Tap): string throws {
+  const wanted = tap.name.startsWith("homebrew/") || noted(settings, "linkcompletions") == "true"
+  const taken = try linkFiles(settings, tap, [PAGES], true)
+  return `${taken}${try linkFiles(settings, tap, COMPLETIONS, wanted)}`
+}
+
+export function unlinkTap(settings: Settings, tap: Tap) throws {
+  try linkFiles(settings, tap, [PAGES], false)
+  try linkFiles(settings, tap, COMPLETIONS, false)
+}
+
+/// Makes or removes the links to what is in some folders of a tap. Returns what is in the way.
+function linkFiles(settings: Settings, tap: Tap, folders: string[], on: bool): string throws {
+  const taken: string[] = []
+  for (const pair of folders) {
+    const [from, to] = [`${tap.path}/${pair.split(":")[0]}`, `${settings.prefix}/${pair.split(":")[1]}`]
+    for (const file of filesIn(from, "")) {
+      const [source, link] = [`${from}/${file}`, `${to}/${file}`]
+      const isMine = isLink(link) && resolved(link) == source
+      if (on) {
+        if (isMine) continue
+        if (isLink(link)) try removeFile(link)
+        if (entryAt(link).kind != Kind.None) { taken.push(link); continue }
+        try makeFolders(folderOf(link))
+        try makeLink(relativePath(folderOf(link), source), link)
+      } else if (isMine) {
+        try removeFile(link)
+        removeEmptyFolder(folderOf(link))
+      }
+    }
+  }
+  return taken.length == 0 ? "" : `Error: Could not link:\n${taken.join("\n")}\n\nDelete these paths, then run:\n  amybrew tap --repair\n`
+}
+
+function filesIn(folder: string, inside: string): string[] {
+  const files: string[] = []
+  try {
+    for (const entry of readFolder(`${folder}/${inside}`)) {
+      const path = inside == "" ? entry.name : `${inside}/${entry.name}`
+      if (entry.isFolder) { for (const file of filesIn(folder, path)) files.push(file) }
+      else files.push(path)
+    }
+  } catch (e) { }
+  return files
+}
+
+/// `nodenv-sync`, `pyenv-sync` and `rbenv-sync`: links in the folder of such a program to the versions that are installed here. The
+/// older ones with the same first numbers lead to them too, unless HOMEBREW_ENV_SYNC_STRICT is set.
+export function sync(settings: Settings, words: Words): Answer throws {
+  try flagsOf(words, [])
+  const tool = words.command.slice(0, words.command.length - 5)
+  const [language, isNode, isPython] = [tool == "nodenv" ? "node" : tool == "pyenv" ? "python" : "ruby", tool == "nodenv", tool == "pyenv"]
+  const root = environment(`HOMEBREW_${tool == "nodenv" ? "NODENV" : tool == "pyenv" ? "PYENV" : "RBENV"}_ROOT`) ?? `${environment("HOME") ?? ""}/.${tool}`
+  const mark = `${root}/.${tool}_sync_running`
+  if (exists(mark)) return {}
+  const versions = `${root}/versions`
+  try makeFolders(versions)
+  try writeFile(mark, "")
+  let wrong = ""
+  try { linkVersions(settings, versions, language, isNode, isPython, (environment("HOMEBREW_ENV_SYNC_STRICT") ?? "") != "") } catch (e) { wrong = e.message }
+  try removeFile(mark)
+  if (wrong != "") throw new Error(wrong, "LINK")
+  return {}
+}
+
+function linkVersions(settings: Settings, versions: string, language: string, isNode: bool, isPython: bool, isStrict: bool) throws {
+  const name = (numbers: i64[]) => `${versions}/${numbers[0]}.${numbers[1]}.${numbers[2]}`
+  for (const formula of foldersIn(settings.cellar)) {
+    if (formula != language && !formula.startsWith(`${language}@`)) continue
+    for (const version of foldersIn(`${settings.cellar}/${formula}`)) {
+      const parts = version.slice(0, version.indexOf("_") ?? version.length).split(".").map(part => parseInt(part) ?? 0)
+      while (parts.length < 3) parts.push(0)
+      for (let minor = isNode && !isStrict ? 0 : parts[1]; minor <= parts[1]; minor++) for (let patch = isStrict ? parts[2] : 0; patch <= parts[2]; patch++) {
+        const link = name([parts[0], minor, patch])
+        if (!(try replaceLink(link, `${settings.cellar}/${formula}/${version}`)) || !isPython) continue
+        for (const program of ["python3", "pip3", "wheel3", "idle3", "pydoc3"]) try replaceLink(`${link}/bin/${program}`, `${link}/bin/${program}.${minor}`)
+      }
+    }
+  }
+  for (const entry of try readFolder(versions)) if (isLink(`${versions}/${entry.name}`) && targetAt(`${versions}/${entry.name}`).kind == Kind.None) try removeFile(`${versions}/${entry.name}`)
+}
+
+/// Says no if something that is not a link is there.
+function replaceLink(path: string, target: string): bool throws {
+  if (isLink(path)) try removeFile(path)
+  else if (entryAt(path).kind != Kind.None) return false
+  try makeLink(target, path)
+  return true
+}

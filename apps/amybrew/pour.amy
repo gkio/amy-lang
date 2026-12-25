@@ -30,6 +30,7 @@ import {
 export function carryOut(settings: Settings, packages: Packages, order: Order, wishes: Wishes, first: string): Answer throws {
   const jobs = order.jobs
   if (jobs.length == 0) return {}
+  if (wishes.warning != "") printError(wishes.warning)
   if (!wishes.dry) {
     try lockFormulae(settings, jobs.map(job => job.bottle.formula.name), `amybrew ${order.verb} ${order.names.join(" ")}`)
     // What was planned has to fit what is there now that nobody else can change it.

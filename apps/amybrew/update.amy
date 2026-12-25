@@ -5,6 +5,8 @@ import { Group, Look, Shade, counted, timed } from "./look"
 import { now } from "clock"
 import { Packages, loadPackages, packagesAge } from "./packages"
 import { refresh } from "./refresh"
+import { renameInstalled } from "./rename"
+import { writeOutput } from "fs"
 import { countOld } from "./upgrade"
 
 export function update(settings: Settings): Answer throws {
@@ -24,6 +26,9 @@ export function update(settings: Settings): Answer throws {
     packages.eachFormula(name => { if (!known.has(name)) formulae.push(name.clone()) })
     packages.eachCask(name => { if (!known.has(`cask ${name}`)) casks.push(name.clone()) })
   }
+  const renamed = try renameInstalled(settings, packages, [], false)
+  if (renamed.errors != "") printError(renamed.errors.trim())
+  try writeOutput(renamed.out)
   const old = try countOld(settings, packages)
   if (!settings.terminal) {
     if (formulae.length + casks.length == 0) return { out: "Already up-to-date.\n" }

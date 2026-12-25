@@ -4,7 +4,7 @@ of its own, see screens.py.
 
 parity.py LAB AMYBREW [words of one command]
 """
-import concurrent.futures, datetime, glob, hashlib, json, os, subprocess, sys
+import concurrent.futures, datetime, glob, hashlib, json, os, re, subprocess, sys
 
 lab, amybrew = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 PREFIX = prefix = os.environ.get("LAB_PREFIX", f"{lab}/prefix")
@@ -13,12 +13,35 @@ ENVIRONMENT = {
     "HOME": f"{lab}/home", "USER": os.environ["USER"], "PATH": f"{prefix}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "xterm-256color",
     "LANG": "en_US.UTF-8", "HOMEBREW_CACHE": f"{lab}/cache", "HOMEBREW_LOGS": f"{lab}/logs", "HOMEBREW_TEMP": f"{lab}/tmp",
     "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "AMYBREW_PREFIX": prefix, "HOMEBREW_BROWSER": "/bin/echo",
+    # Otherwise brew updates itself before it looks into the list of programs.
+    "HOMEBREW_API_AUTO_UPDATE_SECS": "100000000",
 }
+subprocess.run([amybrew, "which-formula", "rg"], env=ENVIRONMENT, capture_output=True)
 
 # Without this folder, `brew list --versions --cask` ends with an error of Ruby.
 os.makedirs(f"{PREFIX}/Caskroom", exist_ok=True)
 
 QUERIES = """
+which-formula rg convert
+which-formula nothinglikethisatall
+exec jq --version
+exec --formulae=jq -- jq --version
+exec nothinglikethisatall
+exec --formulae=jq --deny-network jq
+source jq wget
+docs
+options jq
+linkage jq
+linkage --reverse jq
+linkage --test --strict jq
+linkage --test sqlite
+linkage lua
+linkage nothinglikethisatall
+command nothinglikethisatall
+completions
+alias
+unalias nothing
+tap-info nothing/there
 --prefix
 --prefix jq
 --prefix wget
@@ -98,6 +121,14 @@ desc nothing-like-this
 info
 info jq
 info jq sqlite
+info --json=v2 jq hex-fiend gcc
+info --json postgresql@18
+info --json=v2 --installed
+info --json=v2 --cask libreoffice-language-pack touchosc-editor calhash
+info --json=v1 --cask sloth
+info --json=v3 jq
+info --json=v2 nothing-like-this
+info abook
 info wget
 info python@3.14
 info oniguruma
@@ -213,6 +244,11 @@ def check(line):
     # For a wrong use brew prints its help first.
     if "Error: Invalid usage: " in theirs[2]:
         theirs = (theirs[0], "", "Error: " + theirs[2].split("Error: Invalid usage: ")[1])
+    # Said once in each Homebrew.
+    theirs = (theirs[0], theirs[1], re.sub(r"Warning: [a-z-]+ is a developer command.*?brew developer off\n\n", "", theirs[2], flags=re.S))
+    # Brew notes this time in UTC, and then reads it as if it were local.
+    out, said = [re.sub(r'"installed_time": \d+', "", text) for text in (out, theirs[1])]
+    theirs = (theirs[0], said, theirs[2])
     # In the order in which the downloads end.
     if words(errors) == words(theirs[2]):
         errors = theirs[2]

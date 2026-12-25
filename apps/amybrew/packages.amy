@@ -53,6 +53,13 @@ export struct Packages {
     return at == null ? "" : this.names.slice(at + name.length + 1, this.names.indexOf("\n", at) ?? this.names.length)
   }
 
+  /// Everything that stands for a name in such a part, by name.
+  oldNames(part: string, name: string): string[] {
+    const found: string[] = []
+    this.each(part, (old, now) => { if (now == name) found.push(old.clone()) })
+    return found
+  }
+
   /// What a package says about itself, or "".
   describe(about: Package): string {
     if (about.from < 0) return this.adopted[-1 - about.from].entry.textAt("desc")
@@ -92,15 +99,15 @@ export struct Packages {
     if (!isSigned(head.textAt("protected"), head.textAt("signature"), this.payload, this.start)) throw notSigned()
   }
 
-  /// The commit of homebrew/cask that the packages are from. It stands behind all of them.
-  caskHead(): string {
+  /// The commit of homebrew/cask or homebrew/core that the packages are from. It stands behind all of them.
+  tapHead(isCask: bool): string {
     const end = this.names.indexOf("\n#", this.names.indexOf(`#${CASKS}\n`) ?? 0) ?? this.names.length
     let line = end
     while (line > 0 && this.names[line - 1] != "\n") line -= 1
     const words = this.names.slice(line, end).split("\t")
     const from = this.start + (words.length > 2 ? parseInt(words[2]) ?? 0 : 0)
     const rest = this.payload.text(from, this.payload.size)
-    const key = "\"cask_tap_git_head\":\""
+    const key = isCask ? "\"cask_tap_git_head\":\"" : "\"formula_tap_git_head\":\""
     const at = rest.indexOf(key)
     return at == null ? "" : rest.slice(at + key.length, rest.indexOf("\"", at + key.length) ?? rest.length)
   }

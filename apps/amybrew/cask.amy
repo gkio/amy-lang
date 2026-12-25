@@ -5,7 +5,7 @@
 //! casks are opened and checked, nothing that anybody else can see has changed, and a cask that fails is as it was before.
 import { checkCask } from "./forbidden"
 import { fullName } from "./taps"
-import { writeFile, writeOutput } from "fs"
+import { readFolder, writeFile, writeOutput } from "fs"
 import { now } from "clock"
 import { Settings, systemNumber } from "./settings"
 import { Packages, packagesPath, replaceFile } from "./packages"
@@ -28,7 +28,7 @@ import { inColumns } from "./view"
 import { autoremove } from "./cleanup"
 import { sha256 } from "./verify"
 import { Journal, empty } from "./journal"
-import { Thing, Way, copyOfThing, languagesIn, noted, onlyPath, placeIn, placesOf, thingsOf, toRemove } from "./parts"
+import { Thing, Way, copyOfThing, inLanguage, languagesIn, noted, onlyPath, placeIn, placesOf, realText, thingsOf, toRemove } from "./parts"
 import { Crate, crateOf, markAll, nameAgain, open } from "./crate"
 import { Means, follow, openAgain } from "./removal"
 import { Site, checkThing, putIn, takeOut } from "./placing"
@@ -119,30 +119,6 @@ function arrival(look: Look, things: Thing[], time: i64): string {
 
 // ---- Planning ----
 
-/// The cask in the language of the user, if there are several.
-function inLanguage(entry: Json, languages: string[]): Json {
-  const at = entry.place("language_variations")
-  if (at < 0) return copyOf(entry)
-  let best = -1
-  for (const language of languages) {
-    const parts = language.split("-")
-    // First exactly this one, then `zh` with `CN`, then `zh` alone.
-    for (let round = 0; round < 3 && best < 0; round++) for (let i = 0; i < entry.items[at].items.length; i++) {
-      const names = entry.items[at].items[i].textsAt(":languages")
-      const has = (name: string): bool => names.some(other => other == name)
-      if (best < 0 && (round == 0 ? has(language) : round == 1 ? has(`${parts[0]}-${parts[parts.length - 1]}`) || parts.length > 1 && has(parts[parts.length - 1]) : has(parts[0]))) best = i
-    }
-    if (best >= 0) break
-  }
-  for (let i = 0; i < entry.items[at].items.length; i++) if (best < 0 && entry.items[at].items[i].isTrue(":default")) best = i
-  const own = copyOf(entry)
-  const change = best < 0 ? -1 : entry.items[at].items[best].place(":overrides")
-  if (change < 0) return own
-  const news = entry.items[at].items[best].items[change]
-  for (let i = 0; i < news.keys.length; i++) own.set(news.keys[i], copyOf(news.items[i]))
-  return own
-}
-
 function named(system: string): string {
   let text = ""
   for (const word of system.split("_")) text += `${text == "" ? "" : " "}${"ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(word[0] as i64 - 97, word[0] as i64 - 96)}${word.slice(1, word.length)}`
@@ -216,7 +192,7 @@ function planned(settings: Settings, packages: Packages, token: string, old: str
   try checkCask(settings, token, entry.textAt("tap"), things.map(thing => thing.word))
   const crate = try crateOf(settings, token, version, entry, things)
   if (how.needsSum && crate.files[0].sum == "") throw refuse(`Cask '${token}' does not have a sha256 checksum defined and was not installed.`)
-  let caveats = entry.textAt("raw_caveats").replaceAll("$APPDIR", apps).replaceAll("$HOMEBREW_PREFIX", settings.prefix)
+  let caveats = realText(entry.textAt("raw_caveats"), settings, apps)
   if (entry.isTrue("caveats_rosetta") && !isFolder("/Library/Apple/usr/share/rosetta")) {
     caveats += `${token} was built for Intel Macs and requires Rosetta 2.\nRosetta 2 is difficult to remove. To accept the licence and install it, run:\n  softwareupdate --install-rosetta --agree-to-license\n`
   }
@@ -394,7 +370,7 @@ export function noteRenewed(settings: Settings, packages: Packages, token: strin
     journal.move(`${work}/notes`, `${root}/.metadata/${newest}`)
     const paper = caskReceipt(settings, token)
     const source = Json.object()
-    for (const pair of [["tap", "homebrew/cask"], ["tap_git_head", packages.caskHead()], ["version", newest], ["path", packagesPath(settings)]]) source.set(pair[0], Json.of(pair[1]))
+    for (const pair of [["tap", "homebrew/cask"], ["tap_git_head", packages.tapHead(true)], ["version", newest], ["path", packagesPath(settings)]]) source.set(pair[0], Json.of(pair[1]))
     paper.set("uninstall_artifacts", toRemove(list))
     paper.set("source", source)
     replaceFile(`${root}/.metadata/INSTALL_RECEIPT.json`, pretty(paper))
@@ -726,6 +702,8 @@ export function uninstallCasks(settings: Settings, packages: Packages, tokens: s
       const pin = `${settings.prefix}/var/homebrew/pinned_casks/${token}`
       if (isLink(pin)) removeFile(pin)
       journal.finish()
+      // Its old names.
+      if (entryAt(root).kind == Kind.None) for (const entry of readFolder(settings.caskroom)) if (linkTarget(`${settings.caskroom}/${entry.name}`) == token) removeFile(`${settings.caskroom}/${entry.name}`)
       empty(site.away)
     } catch (e) {
       const rest = journal.undo()

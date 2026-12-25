@@ -1,0 +1,453 @@
+//! `info --json`: everything about packages for other programs, with the same fields as brew has.
+import { exists, writeOutput } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Json, Type, copyOf, plain, write } from "./json"
+import { formulaOf, licenseOf } from "./formula"
+import { LINKED, caskReceipt, caskVersion, foldersIn, linkedVersion, receipt } from "./cellar"
+import { placed } from "./service"
+import { inLanguage, languagesIn, noted, placesOf, placeIn, realText, thingsOf, withoutColon } from "./parts"
+import { placesOfInstalled } from "./papers"
+import { isOutdated, thereOf } from "./plan"
+import { comparePackages } from "./version"
+import { Target, installedOnes, targetsOf } from "./relations"
+import { Words, kindsOf } from "./words"
+import { Answer, refusal } from "./answer"
+import { isOld } from "./aging"
+import { ask, environment, isLink, nameOf, resolved, today } from "./unix"
+
+/// The answer to `info --json`: about some packages, what is installed, or everything that there is.
+export function tellAsJson(settings: Settings, packages: Packages, words: Words, form: string, installed: bool, variations: bool): Answer throws {
+  const kinds = try kindsOf(words)
+  const isOld = form != "--json=v2"
+  if (isOld && form != "--json" && form != "--json=v1") throw new Error(`invalid JSON version: ${form.slice(7, form.length)}`, "USAGE")
+  if (isOld && kinds.casks) throw new Error("Cannot specify `--cask` when using `--json=v1`.", "USAGE")
+  if (variations) throw refusal("the list of packages only has what is for this Mac, so `--variations` cannot be answered")
+  let answer: Answer = {}
+  let targets: Target[] = []
+  if (words.names.length > 0) targets = try targetsOf(packages, words.names, isOld || kinds.formulae, kinds.casks, mut answer.errors)
+  else if (installed) {
+    for (const one of installedOnes(settings, !kinds.casks, !isOld && !kinds.formulae)) if (one.isCask ? packages.hasCask(one.name) : packages.hasFormula(one.name)) targets.push({ name: one.name.clone(), isCask: one.isCask })
+  }
+  else for (const isCask of [false, true]) {
+    if (isCask ? isOld || kinds.formulae : kinds.casks) continue
+    packages.each(isCask ? "casks" : "formulae", (name, rest) => { targets.push({ name: name.clone(), isCask }) })
+  }
+  if (words.names.length == 0) targets.sort((a, b) => a.name == b.name ? 0 : a.name < b.name ? -1 : 1)
+  // Everything about all packages is 50 MB, so what is ready is written at once.
+  let out = isOld ? "" : "{\n"
+  for (const isCask of [false, true]) {
+    if (isCask && isOld) break
+    const inner = isOld ? "  " : "    "
+    let some = false
+    out += isOld ? "[" : `  "${isCask ? "casks" : "formulae"}": [`
+    for (const one of targets) {
+      if (one.isCask != isCask) continue
+      out += some ? `,\n${inner}` : `\n${inner}`
+      some = true
+      write(isCask ? try caskAsJson(settings, packages, one.name) : try formulaAsJson(settings, packages, one.name), inner, mut out)
+      if (out.length > 1000000) { try writeOutput(out); out = "" }
+    }
+    out += `${some ? `\n${isOld ? "" : "  "}` : ""}]${isOld ? "" : isCask ? "\n}" : ",\n"}`
+  }
+  answer.out = `${out}\n`
+  return answer
+}
+
+function textOr(text: string): Json { return text == "" ? Json.nothing() : Json.of(text) }
+function textsOf(texts: string[]): Json { const list = Json.list(); for (const text of texts) list.items.push(Json.of(text)); return list }
+function partOf(entry: Json, key: string, otherwise: Json): Json { const at = entry.place(key); return at < 0 ? copyOf(otherwise) : copyOf(entry.items[at]) }
+/// Without the colons that symbols have in the packages.
+function bare(json: Json): Json {
+  let now: Json = { type: json.type, text: json.type == Type.Text ? withoutColon(json.text) : json.text.clone() }
+  for (const key of json.keys) now.keys.push(withoutColon(key))
+  for (const item of json.items) now.items.push(bare(item))
+  return now
+}
+
+// ---- Formulae ----
+
+function formulaAsJson(settings: Settings, packages: Packages, name: string): Json throws {
+  const formula = try formulaOf(packages, name)
+  const entry = formula.entry
+  const all = Json.object()
+  const tap = entry.has("tap") ? entry.textAt("tap") : "homebrew/core"
+  const isCore = tap == "homebrew/core"
+  all.set("name", Json.of(name))
+  all.set("full_name", Json.of(isCore ? name : `${tap}/${name}`))
+  all.set("tap", Json.of(tap))
+  all.set("oldnames", textsOf(entry.textsAt("oldnames")))
+  const aliases = entry.textsAt("aliases")
+  aliases.sort()
+  all.set("aliases", textsOf(aliases))
+  all.set("versioned_formulae", textsOf(entry.textsAt("versioned_formulae")))
+  all.set("desc", textOr(entry.textAt("desc")))
+  all.set("license", textOr(licenseOf(entry)))
+  all.set("homepage", textOr(entry.textAt("homepage")))
+  const versions = Json.object()
+  versions.set("stable", textOr(entry.textAt("stable_version")))
+  versions.set("head", entry.has("head_url_args") ? Json.of("HEAD") : Json.nothing())
+  versions.set("bottle", Json.bool(entry.has("bottle_checksum")))
+  all.set("versions", versions)
+  all.set("urls", urlsOf(entry))
+  const patches = Json.list()
+  const given = entry.place("stable_patches")
+  if (given >= 0) for (const patch of entry.items[given].items) {
+    if (patch.has("data")) continue
+    const one = Json.object()
+    for (let i = 0; i < patch.keys.length; i++) if (patch.keys[i] != "type") one.set(patch.keys[i].clone(), copyOf(patch.items[i]))
+    patches.items.push(one)
+  }
+  all.set("patches", patches)
+  all.set("local_patch_checksums", partOf(entry, "local_patch_checksums", Json.object()))
+  all.set("revision", Json.number(entry.numberAt("revision")))
+  all.set("version_scheme", Json.number(entry.numberAt("version_scheme")))
+  all.set("compatibility_version", partOf(entry, "compatibility_version", Json.nothing()))
+  const held = entry.place("no_autobump_args")
+  all.set("autobump", Json.bool(held < 0))
+  all.set("no_autobump_message", held < 0 ? Json.nothing() : Json.of(withoutColon(entry.items[held].textAt(":because"))))
+  all.set("skip_livecheck", Json.bool(false))
+  all.set("bottle", bottleOf(settings, entry, name))
+  const condition = entry.place("pour_bottle_args")
+  all.set("pour_bottle_only_if", condition < 0 ? Json.nothing() : Json.of(withoutColon(entry.items[condition].textAt(":only_if"))))
+  const reasons = entry.textsAt("keg_only_args")
+  all.set("keg_only", Json.bool(reasons.length > 0))
+  const reason = Json.object()
+  if (reasons.length > 0) { reason.set("reason", Json.of(reasons[0])); reason.set("explanation", Json.of(reasons.length > 1 ? reasons[1] : "")) }
+  all.set("keg_only_reason", reasons.length > 0 ? reason : Json.nothing())
+  all.set("options", Json.list())
+  addNeeds(entry, "stable", all)
+  all.set("requirements", requirementsOf(entry))
+  const conflicts = Json.list()
+  const why = Json.list()
+  const others = entry.place("conflicts")
+  if (others >= 0) for (const one of entry.items[others].items) {
+    conflicts.items.push(Json.of(one.type == Type.Text ? one.text : one.items[0].text))
+    why.items.push(one.items.length > 1 ? textOr(one.items[1].textAt(":because")) : Json.nothing())
+  }
+  all.set("conflicts_with", conflicts)
+  all.set("conflicts_with_reasons", why)
+  all.set("link_overwrite", textsOf(entry.textsAt("link_overwrite_paths")))
+  all.set("caveats", textOr(entry.textAt("caveats").replaceAll("$HOMEBREW_CELLAR", "$HOMEBREW_PREFIX/Cellar").replaceAll("/$HOME/", `${environment("HOME") ?? ""}/`)))
+  const here = foldersIn(`${settings.cellar}/${name}`)
+  here.sort((a, b) => comparePackages(a, b))
+  const installed = Json.list()
+  let isMine = false
+  for (const version of here) {
+    const paper = try receipt(settings, name, version)
+    const from = paper.place("source") >= 0 ? paper.items[paper.place("source")].textAt("tap") : ""
+    if (from != "" && from != tap) continue
+    isMine = true
+    const one = Json.object()
+    const bom = `${settings.cellar}/${name}/${version}/sbom.spdx.json`
+    one.set("sbom", exists(bom) ? Json.of(bom) : Json.nothing())
+    one.set("version", Json.of(version))
+    one.set("used_options", partOf(paper, "used_options", Json.list()))
+    for (const key of ["built_as_bottle", "poured_from_bottle", "time", "runtime_dependencies", "installed_on_request"]) one.set(key, partOf(paper, key, Json.nothing()))
+    installed.items.push(one)
+  }
+  all.set("installed", installed)
+  const there = thereOf(settings, name)
+  all.set("linked_keg", textOr(isMine ? linkedVersion(settings, LINKED, name) : ""))
+  all.set("pinned", Json.bool(isMine && there.pinned))
+  all.set("outdated", Json.bool(isMine && isOutdated(settings, name, there, formula.version, entry.numberAt("version_scheme"))))
+  addEnd(entry, all)
+  all.set("post_install_steps", partOf(entry, "post_install_steps", Json.list()))
+  all.set("post_install_defined", Json.bool(entry.isTrue("post_install_defined")))
+  all.set("service", serviceAsJson(settings, entry))
+  all.set("tap_git_head", textOr(isCore ? packages.tapHead(false) : entry.textAt("tap_git_head")))
+  all.set("ruby_source_path", textOr(isCore ? `Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb` : entry.textAt("ruby_source_path")))
+  const sum = Json.object()
+  if (entry.textAt("ruby_source_checksum") != "") sum.set("sha256", Json.of(entry.textAt("ruby_source_checksum")))
+  all.set("ruby_source_checksum", sum)
+  const needsOnly = (key: string): string => {
+    const list = Json.list()
+    const at = entry.place(key)
+    if (at >= 0) for (const need of entry.items[at].items) if (!(need.type == Type.Text ? need.text : need.keys[0]).startsWith(":")) list.items.push(copyOf(need))
+    return plain(list)
+  }
+  const isSame = needsOnly("head_dependencies") == needsOnly("stable_dependencies")
+    && plain(partOf(entry, "head_uses_from_macos", Json.list())) == plain(partOf(entry, "stable_uses_from_macos", Json.list()))
+  if (entry.has("head_url_args") && !isSame) {
+    const head = Json.object()
+    addNeeds(entry, "head", head)
+    all.set("head_dependencies", head)
+  }
+  return all
+}
+
+function urlsOf(entry: Json): Json {
+  const urls = Json.object()
+  for (const kind of ["stable", "head"]) {
+    const at = entry.place(`${kind}_url_args`)
+    if (at < 0 || entry.items[at].items.length == 0) continue
+    const more = entry.items[at].items.length > 1 ? bare(entry.items[at].items[1]) : Json.object()
+    const one = Json.object()
+    const url = entry.items[at].items[0].text
+    one.set("url", Json.of(url.startsWith("\\:") ? url.slice(1, url.length) : url))
+    for (const key of kind == "stable" ? ["tag", "revision", "using"] : ["branch", "using"]) one.set(key, textOr(more.textAt(key)))
+    if (kind == "stable") one.set("checksum", textOr(entry.textAt("stable_checksum")))
+    urls.set(kind, one)
+  }
+  return urls
+}
+
+function bottleOf(settings: Settings, entry: Json, name: string): Json {
+  const all = Json.object()
+  const sum = entry.textAt("bottle_checksum")
+  if (sum == "") return all
+  const root = entry.textAt("bottle_root_url") != "" ? entry.textAt("bottle_root_url") : "https://ghcr.io/v2/homebrew/core"
+  const file = Json.object()
+  file.set("cellar", Json.of(entry.has("bottle_cellar") ? entry.textAt("bottle_cellar") : ":any_skip_relocation"))
+  file.set("url", Json.of(`${root}/${name.replaceAll("@", "/").replaceAll("+", "x")}/blobs/sha256:${sum}`))
+  file.set("sha256", Json.of(sum))
+  const files = Json.object()
+  files.set(entry.has("bottle_tag") ? withoutColon(entry.textAt("bottle_tag")).clone() : settings.tag.clone(), file)
+  const stable = Json.object()
+  stable.set("rebuild", Json.number(entry.numberAt("bottle_rebuild")))
+  stable.set("root_url", Json.of(root))
+  stable.set("files", files)
+  all.set("stable", stable)
+  return all
+}
+
+const USES = [":build", "", ":test", ":recommended", ":optional", ":no_linkage"]
+
+/// What the stable version or the newest one from the repository needs, by the use of it.
+function addNeeds(entry: Json, kind: string, all: Json) {
+  const lists = [Json.list(), Json.list(), Json.list(), Json.list(), Json.list(), Json.list()]
+  const at = entry.place(`${kind}_dependencies`)
+  if (at >= 0) for (const need of entry.items[at].items) {
+    const name = need.type == Type.Text ? need.text : need.keys[0]
+    if (name.startsWith(":")) continue
+    const tags = need.type == Type.Text ? [] : need.items[0].type == Type.Text ? [need.items[0].text] : need.items[0].items.map(tag => tag.text)
+    const has = (tag: string) => tags.some(other => other == tag)
+    const isPlain = ![":optional", ":recommended", ":build", ":test"].some(tag => has(tag))
+    for (let i = 0; i < 6; i++) if ((i == 1 ? isPlain : has(USES[i])) && !lists[i].items.some(one => one.text == name)) lists[i].items.push(Json.of(name))
+  }
+  const names = Json.list()
+  const bounds = Json.list()
+  const system = entry.place(`${kind}_uses_from_macos`)
+  if (system >= 0) for (const one of entry.items[system].items) {
+    const name = Json.object()
+    const bound = Json.object()
+    let isPlain = false
+    for (const part of one.items) {
+      if (part.type == Type.Text) { isPlain = true; names.items.push(Json.of(part.text)); continue }
+      for (let i = 0; i < part.keys.length; i++) if (part.keys[i] == ":since") bound.set("since", bare(part.items[i])); else name.set(part.keys[i].clone(), bare(part.items[i]))
+    }
+    if (!isPlain) names.items.push(name)
+    bounds.items.push(bound)
+  }
+  const keys = ["build_dependencies", "dependencies", "test_dependencies", "recommended_dependencies", "optional_dependencies", "no_linkage_dependencies"]
+  for (let i = 0; i < 6; i++) all.set(keys[i], copyOf(lists[i]))
+  all.set("uses_from_macos", names)
+  all.set("uses_from_macos_bounds", bounds)
+}
+
+const SYSTEMS = ["big_sur=11", "monterey=12", "ventura=13", "sonoma=14", "sequoia=15", "tahoe=26", "golden_gate=27"]
+
+function numberOf(system: string): string {
+  const name = withoutColon(system)
+  const found = SYSTEMS.find(one => one.startsWith(`${name}=`))
+  return found == null ? name.clone() : found.slice(name.length + 1, found.length)
+}
+
+/// What a formula needs that is no formula: a system, a processor or Xcode.
+function requirementsOf(entry: Json): Json {
+  const list = Json.list()
+  for (const kind of ["stable", "head"]) {
+    const at = entry.place(`${kind}_dependencies`)
+    if (at >= 0) for (const need of entry.items[at].items) {
+      const name = need.type == Type.Text ? need.text : need.keys[0]
+      if (!name.startsWith(":")) continue
+      const tags: string[] = need.type == Type.Text ? [] : need.items[0].type == Type.Text ? [need.items[0].text] : need.items[0].items.map(tag => tag.text)
+      const hasVersion = tags.length > 0 && tags[0] != ":build" && tags[0] != ":test"
+      const one = Json.object()
+      one.set("name", Json.of(withoutColon(name)))
+      for (const key of ["cask", "download"]) one.set(key, Json.nothing())
+      one.set("version", hasVersion ? Json.of(numberOf(tags[0])) : Json.nothing())
+      one.set("contexts", textsOf(tags.filter((tag, i) => i > 0 || !hasVersion).map(tag => withoutColon(tag))))
+      const known = list.items.findIndex(other => ["name", "version"].every(key => other.textAt(key) == one.textAt(key)) && plain(other.items[other.place("contexts")]) == plain(one.items[one.place("contexts")]))
+      if (known != null) { if (kind == "head") { const specs = list.items[known]; specs.items[specs.place("specs")].items.push(Json.of("head")) }; continue }
+      one.set("specs", textsOf([kind]))
+      list.items.push(one)
+    }
+    if (!entry.has("head_url_args")) break
+  }
+  return list
+}
+
+/// Whether a package is on its way out, or gone.
+function addEnd(entry: Json, all: Json) {
+  const day = today()
+  const args = (kind: string) => { const at = entry.place(`${kind}_args`); return at < 0 ? Json.object() : bare(entry.items[at]) }
+  const [end, last] = [args("deprecate"), args("disable")]
+  const isGone = last.keys.length > 0 && last.textAt("date") <= day
+  // A day to disable it means that it is deprecated until then, if nothing else is said about that.
+  const early = end.keys.length > 0 ? copyOf(end) : copyOf(last)
+  const isEnding = end.keys.length > 0 ? end.textAt("date") <= day : last.keys.length > 0 && !isGone
+  const add = (kind: string, past: string, from: Json, isNow: bool, reason: Json) => {
+    all.set(past, Json.bool(isNow))
+    all.set(`${kind}_date`, textOr(from.textAt("date")))
+    all.set(`${kind}_reason`, isNow ? textOr(reason.textAt("because")) : Json.nothing())
+    for (const other of ["formula", "cask"]) all.set(`${kind}_replacement_${other}`, isNow ? textOr(reason.textAt(`replacement_${other}`)) : Json.nothing())
+    const whole = Json.object()
+    for (const key of ["date", "because", "replacement_formula", "replacement_cask"]) whole.set(key, textOr(from.textAt(key)))
+    all.set(kind == "deprecation" ? "deprecate_args" : "disable_args", from.keys.length == 0 ? Json.nothing() : whole)
+  }
+  add("deprecation", "deprecated", end, isEnding, early)
+  add("disable", "disabled", last, isGone, last)
+}
+
+const SERVICE = [
+  "name", "run", "run_type", "interval", "cron", "keep_alive", "launch_only_once", "require_root", "environment_variables", "working_dir", "root_dir", "input_path",
+  "log_path", "error_log_path", "restart_delay", "throttle_interval", "stop_timeout", "nice", "process_type", "macos_legacy_timers", "sockets",
+]
+
+/// Without colons, and with real places.
+function put(settings: Settings, json: Json): Json {
+  let now: Json = { type: json.type, text: json.type == Type.Text ? placed(settings, withoutColon(json.text)) : json.text.clone() }
+  for (const key of json.keys) now.keys.push(withoutColon(key))
+  for (const item of json.items) now.items.push(put(settings, item))
+  return now
+}
+
+function serviceAsJson(settings: Settings, entry: Json): Json {
+  if (!["service_args", "service_run_args", "service_run_kwargs", "service_name_args"].some(key => entry.has(key))) return Json.nothing()
+  const said = Json.object()
+  const own = entry.place("service_name_args")
+  if (own >= 0) said.set("name", bare(entry.items[own]))
+  const [run, systems, args] = [entry.place("service_run_args"), entry.place("service_run_kwargs"), entry.place("service_args")]
+  if (run < 0 && systems < 0) return said
+  for (const key of SERVICE) {
+    if (key == "run") { said.set("run", run >= 0 ? put(settings, entry.items[run].items[0]) : put(settings, entry.items[systems])); continue }
+    if (args >= 0) for (const one of entry.items[args].items) {
+      if (one.items[0].text != `:${key}` || one.items.length < 2) continue
+      const value = put(settings, one.items[1])
+      // What is not said and what is not so are the same.
+      if (value.type == Type.Bool && value.text == "false" || value.type == Type.Text && value.text == "" || value.type == Type.Object && value.keys.length == 0) continue
+      said.set(key, value)
+    }
+  }
+  return said
+}
+
+// ---- Casks ----
+
+function caskAsJson(settings: Settings, packages: Packages, token: string): Json throws {
+  const found = try packages.cask(token)
+  if (found == null) throw new Error(`No available cask with the name "${token}".`, "UNKNOWN")
+  const all = Json.object()
+  const tap = found.textAt("tap_string") == "" ? "homebrew/cask" : found.textAt("tap_string")
+  const isCore = tap == "homebrew/cask"
+  const version = caskVersion(settings, token)
+  const paper = caskReceipt(settings, token)
+  const from = paper.place("source") >= 0 ? paper.items[paper.place("source")].textAt("tap") : ""
+  const isMine = version != "" && (from == "" || from == tap)
+  const places = isMine ? try placesOfInstalled(settings, token) ?? placesOf([]) : try placesOf([])
+  const entry = inLanguage(found, languagesIn(places))
+  const apps = placeIn(places, "appdir")
+  all.set("token", Json.of(token))
+  all.set("full_token", Json.of(isCore ? token : `${tap}/${token}`))
+  const old: string[] = []
+  for (const list of ["formula_tap_migrations", "cask_tap_migrations"]) for (const name of packages.oldNames(list, `${tap}/${token}`)) old.push(name)
+  if (isCore) for (const name of packages.oldNames("cask_renames", token)) old.push(name)
+  all.set("old_tokens", textsOf(old))
+  all.set("tap", Json.of(tap))
+  all.set("name", partOf(entry, "names", Json.list()))
+  all.set("desc", textOr(entry.textAt("desc")))
+  all.set("homepage", textOr(entry.textAt("homepage")))
+  const urls = entry.place("url_args")
+  all.set("url", urls < 0 || entry.items[urls].items.length == 0 ? Json.nothing() : Json.of(entry.items[urls].items[0].text))
+  const more = entry.place("url_kwargs")
+  const specs = more < 0 ? Json.object() : bare(entry.items[more])
+  // The only symbol that brew keeps with its colon.
+  if (more >= 0 && entry.items[more].has(":user_agent")) specs.set("user_agent", copyOf(entry.items[more].items[entry.items[more].place(":user_agent")]))
+  all.set("url_specs", specs)
+  const newest = withoutColon(entry.textAt("version")).clone()
+  all.set("version", Json.of(newest))
+  const held = entry.textAt("no_autobump_message")
+  all.set("autobump", Json.bool(held == ""))
+  all.set("no_autobump_message", textOr(withoutColon(held)))
+  all.set("skip_livecheck", Json.bool(false))
+  const things = try thingsOf(settings, noted(settings, entry, apps), places, `${settings.caskroom}/${token}/${isMine ? version : newest}`)
+  all.set("installed", textOr(isMine ? version : ""))
+  all.set("installed_time", isMine ? partOf(paper, "time", Json.nothing()) : Json.nothing())
+  let app = ""
+  for (const thing of things) if (thing.word == "app" && app == "") app = thing.target.clone()
+  for (const pair of [["bundle_version", "CFBundleVersion"], ["bundle_short_version", "CFBundleShortVersionString"]]) all.set(pair[0], textOr(isMine && app != "" ? wordOfApp(app, pair[1]) : ""))
+  const pin = `${settings.prefix}/var/homebrew/pinned_casks/${token}`
+  const pinned = isMine && isLink(pin)
+  all.set("pinned", Json.bool(pinned))
+  all.set("pinned_version", textOr(pinned ? nameOf(resolved(pin)) : ""))
+  all.set("outdated", Json.bool(isMine && isOld(settings, token, version, entry, false)))
+  all.set("sha256", textOr(withoutColon(entry.textAt("sha256"))))
+  const artifacts = Json.list()
+  const parts = try noted(settings, entry, apps)
+  for (const one of parts.items) {
+    const word = one.keys[0]
+    const next = copyOf(one)
+    if (word != "zap" && word != "uninstall") {
+      const list = Json.list()
+      list.items.push(copyOf(one))
+      for (const thing of try thingsOf(settings, list, places, `${settings.caskroom}/${token}/${isMine ? version : newest}`)) if (thing.target != "") next.set("target", Json.of(thing.target))
+    }
+    artifacts.items.push(next)
+  }
+  all.set("artifacts", artifacts)
+  all.set("caveats", textOr(realText(entry.textAt("raw_caveats"), settings, apps)))
+  all.set("caveats_rosetta", entry.isTrue("caveats_rosetta") ? Json.bool(true) : Json.nothing())
+  const needs = Json.object()
+  const asked = entry.place("depends_on_args")
+  if (asked >= 0) for (let i = 0; i < entry.items[asked].keys.length; i++) {
+    const key = withoutColon(entry.items[asked].keys[i])
+    const value = entry.items[asked].items[i]
+    const system = Json.object()
+    if (key == "macos" || key == "maximum_macos" || key == "linux") {
+      if (value.type == Type.List) system.set("==", textsOf(value.items.map(one => numberOf(one.text))))
+      else if (value.text != ":any") system.set(key == "macos" ? ">=" : "<=", textsOf([numberOf(value.text)]))
+      needs.set(key, system)
+    } else if (key == "arch") {
+      const list = Json.list()
+      for (const one of value.type == Type.Text ? [value.text] : value.items.map(item => item.text)) {
+        const kind = Json.object()
+        kind.set("type", Json.of(one == ":arm64" ? "arm" : "intel"))
+        kind.set("bits", Json.number(64))
+        list.items.push(kind)
+      }
+      needs.set(key, list)
+    } else needs.set(key, bare(value))
+  }
+  all.set("depends_on", needs)
+  const others = entry.place("conflicts_with_args")
+  all.set("conflicts_with", others < 0 ? Json.nothing() : bare(entry.items[others]))
+  const container = entry.place("container_args")
+  all.set("container", container < 0 ? Json.nothing() : bare(entry.items[container]))
+  const names = Json.list()
+  const renames = entry.place("renames")
+  if (renames >= 0) for (const pair of entry.items[renames].items) {
+    const one = Json.object()
+    one.set("from", copyOf(pair.items[0]))
+    one.set("to", copyOf(pair.items[1]))
+    names.items.push(one)
+  }
+  all.set("rename", names)
+  all.set("auto_updates", partOf(entry, "auto_updates", Json.nothing()))
+  addEnd(entry, all)
+  all.set("tap_git_head", textOr(isCore ? packages.tapHead(true) : entry.textAt("tap_git_head")))
+  all.set("languages", partOf(entry, "languages", Json.list()))
+  all.set("ruby_source_path", textOr(entry.textAt("ruby_source_path")))
+  const sum = entry.place("ruby_source_checksum")
+  const checksum = Json.object()
+  if (sum >= 0) checksum.set("sha256", Json.of(entry.items[sum].type == Type.Text ? entry.items[sum].text : entry.items[sum].textAt(":sha256")))
+  all.set("ruby_source_checksum", checksum)
+  return all
+}
+
+/// What an app says about itself in its `Info.plist`, or "".
+function wordOfApp(path: string, key: string): string {
+  let said = ""
+  try { if (ask(["/usr/bin/plutil", "-extract", key, "raw", "-o", "-", `${path}/Contents/Info.plist`], mut said) != 0) return "" } catch (e) { return "" }
+  return said.trim().clone()
+}

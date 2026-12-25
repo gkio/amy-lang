@@ -20,6 +20,8 @@ extern function mkdir(path: Ptr<u8>, mode: i32): i32
 extern function rmdir(path: Ptr<u8>): i32
 extern function chmod(path: Ptr<u8>, mode: i32): i32
 extern function access(path: Ptr<u8>, mode: i32): i32
+extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64
+extern function _dyld_shared_cache_contains_path(path: Ptr<u8>): bool
 extern function isatty(file: i32): i32
 extern function time(at: Ptr<i64>): i64
 extern function localtime_r(at: Ptr<i64>, to: Ptr<i32>): Ptr<i32>
@@ -49,6 +51,8 @@ extern function kill(id: i32, number: i32): i32
 extern function getpid(): i32
 extern function getrlimit(what: i32, to: Ptr<u64>): i32
 extern function setrlimit(what: i32, from: Ptr<u64>): i32
+extern function execve(path: Ptr<u8>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function _NSGetExecutablePath(to: Ptr<u8>, size: Ptr<u32>): i32
 extern function getcwd(into: Ptr<u8>, size: u64): Ptr<u8>
 extern function getppid(): i32
 extern function proc_name(id: i32, to: Ptr<u8>, size: u32): i32
@@ -177,9 +181,37 @@ export function isFolder(path: string): bool { return targetAt(path).kind == Kin
 export function isLink(path: string): bool { return entryAt(path).kind == Kind.Link }
 
 /// Whether the user may write to it. Also `false` if there is nothing.
+/// Whether it is a file that can be run.
+export function isExecutable(path: string): bool {
+  const name = `${path}\0`
+  // X_OK
+  unsafe { return targetAt(path).kind == Kind.File && access(__address(name.bytes()[0]), 1) == 0 }
+}
+
 export function isWritable(path: string): bool {
   const name = `${path}\0`
   unsafe { return access(__address(name.bytes()[0]), 2) == 0 }
+}
+
+/// Up to 32 bytes from the start of a file, or none if it cannot be read. Unlike `Mapped`, this does not touch the rest.
+export function firstBytes(path: string): u8[] {
+  const name = `${path}\0`
+  const bytes: u8[] = []
+  let room: u8[32]
+  unsafe {
+    const file = open(__address(name.bytes()[0]), 0x1000000)
+    if (file < 0) return bytes
+    const count = pread(file, __address(room[0]), 32, 0)
+    close(file)
+    for (let i = 0; i < count; i++) bytes.push(room[i])
+  }
+  return bytes
+}
+
+/// Whether macOS has a library. Those of the system are not files of their own.
+export function isInSystem(path: string): bool {
+  const name = `${path}\0`
+  unsafe { return _dyld_shared_cache_contains_path(__address(name.bytes()[0])) }
 }
 
 /// A file that is in memory only as far as somebody looks at it. It stays as it was, also if the path gets another file.
@@ -577,6 +609,28 @@ const OPEN_SERVICES = `(global-name "com.apple.SecurityServer") (global-name "co
 function quoted(path: string): string {
   const real = realPath(path) ?? path
   return `"${real.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`
+}
+
+/// Becomes another program, if that can be started. The first word is its name, or its path.
+export function become(words: string[]) throws {
+  const texts = words.map(word => `${word}\0`)
+  if (!words[0].includes("/")) for (const folder of (environment("PATH") ?? "").split(":")) if (isExecutable(`${folder}/${words[0]}`)) { texts[0] = `${folder}/${words[0]}\0`; break }
+  const starts = addresses(texts)
+  // What this program wants to survive, that one may not.
+  setInterruptible(true)
+  unsafe { execve(starts[0], __address(starts[0]), _NSGetEnviron()[0]) }
+  throw new Error(`cannot run ${words[0]}`, "ENOEXEC")
+}
+
+/// Where this program is.
+export function ownPath(): string {
+  let path: u8[4096]
+  let size: u32 = 4096
+  unsafe {
+    if (_NSGetExecutablePath(__address(path[0]), __address(size)) != 0) return "amybrew"
+    const name = __text(__address(path[0]), strlen(__address(path[0]))).clone()
+    return realPath(name) ?? name
+  }
 }
 
 /// Waits for a program that was started, and returns its status: 128 and more if a signal ended it.

@@ -1,0 +1,119 @@
+//! Gives what is installed the name that Homebrew has for it now. The folder with the old name becomes a link to the new one, so that
+//! what others know about it stays right.
+import { readFile, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Packages, replaceFile } from "./packages"
+import { Json, parseJson, plain, pretty } from "./json"
+import { Answer, arrow } from "./answer"
+import { LINKED, OPT, PINNED, foldersIn, isCaskFromCore, isFromCore, receipt } from "./cellar"
+import { FOLDERS, link, lockCasks, lockFormulae, partsOf, planLinks, setLink, unlinkFiles } from "./keg"
+import { isOutdated, thereOf } from "./plan"
+import { formulaOf } from "./formula"
+import { Kind, entryAt, isLink, linkTarget, makeLink, nameOf, removeFile, renamePath, resolved } from "./unix"
+
+/// An old name, and the one that it has now.
+struct Rename { old: string, name: string, isCask: bool }
+
+/// What is installed under a name that Homebrew has given up, or was stopped while it got the new one.
+function renames(settings: Settings, packages: Packages): Rename[] {
+  const found: Rename[] = []
+  for (const isCask of [false, true]) {
+    for (const old of foldersIn(isCask ? settings.caskroom : settings.cellar)) {
+      const name = packages.target(isCask ? "cask_renames" : "formula_renames", old)
+      if (name == "" || (isCask ? packages.hasCask(old) || !packages.hasCask(name) : packages.hasFormula(old) || !packages.hasFormula(name))) continue
+      const isMoved = isLink(`${isCask ? settings.caskroom : settings.cellar}/${old}`)
+      if (isMoved ? isCask || !isLink(`${settings.prefix}/${LINKED}/${old}`) : !(isCask ? isCaskFromCore(settings, old) : isFromCore(settings, old))) continue
+      found.push({ old, name, isCask })
+    }
+  }
+  return found
+}
+
+/// Renames what is installed under an old name: only `names`, which can be old or new ones, or everything.
+export function renameInstalled(settings: Settings, packages: Packages, names: string[], dry: bool): Answer throws {
+  let answer: Answer = {}
+  for (const one of renames(settings, packages)) {
+    if (names.length > 0 && !names.some(name => name == one.old || name == one.name)) continue
+    if (dry) { answer.out += arrow(`Would migrate ${one.isCask ? "cask" : "formula"} ${one.old} to ${one.name}`); continue }
+    if (one.isCask) try renameCask(settings, one.old, one.name, mut answer)
+    else try renameFormula(settings, packages, one.old, one.name, mut answer)
+  }
+  return answer
+}
+
+/// Each step leaves something that works, and what is left of it if this ends in between is done the next time.
+function renameFormula(settings: Settings, packages: Packages, old: string, name: string, mut answer: Answer) throws {
+  try lockFormulae(settings, [name, old], "amybrew migrate")
+  const [from, to] = [`${settings.cellar}/${old}`, `${settings.cellar}/${name}`]
+  const [linked, used] = [versionOf(settings, LINKED, old), versionOf(settings, OPT, old)]
+  answer.out += arrow(`Migrating formula ${old} to ${name}`)
+  answer.out += arrow(`Unlinking ${old}`)
+  if (!isLink(from)) {
+    if (entryAt(to).kind != Kind.None) throw new Error(`${old} is called ${name} now, and both are installed. One of them has to go: amybrew uninstall ${old}`, "RENAME")
+    answer.out += arrow(`Moving ${old} versions to ${to}`)
+    try renamePath(from, to)
+    try makeLink(name, from)
+  }
+  if (used != "") for (const other of [old, name]) try setLink(`${settings.prefix}/opt/${other}`, `${to}/${used}`)
+  const pin = `${settings.prefix}/${PINNED}/${old}`
+  if (isLink(pin)) {
+    try setLink(`${settings.prefix}/${PINNED}/${name}`, `${to}/${nameOf(resolved(pin))}`)
+    try removeFile(pin)
+  }
+  if (used != "" || linked != "") answer.out += arrow(`Relinking ${name}`)
+  if (linked != "") {
+    const keg = `${to}/${linked}`
+    const parts = try partsOf(keg)
+    try unlinkFiles(settings, `${from}/${linked}`, parts)
+    // Some may be there from the last time.
+    try unlinkFiles(settings, keg, parts)
+    try link(settings, try planLinks(settings, keg, keg, parts, "", FOLDERS.map(folder => folder)))
+    try setLink(`${settings.prefix}/${LINKED}/${name}`, keg)
+    try removeFile(`${settings.prefix}/${LINKED}/${old}`)
+  }
+  for (const version of foldersIn(to)) {
+    const paper = try receipt(settings, name, version)
+    const at = paper.place("source")
+    if (at < 0 || paper.items[at].textAt("path") == "") continue
+    paper.items[at].set("path", Json.of(`${settings.repository}/Library/Taps/homebrew/homebrew-core/Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb`))
+    try replaceFile(`${to}/${version}/INSTALL_RECEIPT.json`, pretty(paper))
+  }
+  const formula = try formulaOf(packages, name)
+  if (isOutdated(settings, name, thereOf(settings, name), formula.version, formula.entry.numberAt("version_scheme"))) {
+    answer.errors += `Warning: ${name} is outdated.\nTo avoid broken installations, as soon as possible please run:\n  brew upgrade\nOr, if you're OK with a less reliable fix:\n  brew upgrade ${name}\n`
+  }
+}
+
+/// The version that a link stands for, also if its folder has another name by now.
+function versionOf(settings: Settings, folder: string, name: string): string {
+  const path = `${settings.prefix}/${folder}/${name}`
+  return linkTarget(path) == null ? "" : nameOf(resolved(path))
+}
+
+function renameCask(settings: Settings, old: string, token: string, mut answer: Answer) throws {
+  try lockCasks(settings, [token, old])
+  const [from, to] = [`${settings.caskroom}/${old}`, `${settings.caskroom}/${token}`]
+  if (entryAt(to).kind == Kind.Folder) throw new Error(`${old} is called ${token} now, and both are installed. One of them has to go: amybrew uninstall --cask ${old}`, "RENAME")
+  answer.out += arrow(`Migrating cask ${old} to ${token}`)
+  // The files about it say its name. They are changed while the folder still has the old one, as brew reads any file there.
+  for (const version of foldersIn(`${from}/.metadata`)) for (const time of foldersIn(`${from}/.metadata/${version}`)) {
+    const folder = `${from}/.metadata/${version}/${time}/Casks`
+    for (const end of ["json", "rb"]) {
+      const path = `${folder}/${old}.${end}`
+      if (entryAt(path).kind == Kind.None) continue
+      const text = try readFile(path)
+      let now = text.replaceAll(`cask "${old}" do`, `cask "${token}" do`)
+      if (end == "json") { const entry = try parseJson(text); entry.set("token", Json.of(token)); now = plain(entry) }
+      try writeFile(`${folder}/${token}.${end}`, now)
+      try removeFile(path)
+    }
+  }
+  if (isLink(to)) try removeFile(to)
+  try renamePath(from, to)
+  try makeLink(token, from)
+  const pin = `${settings.prefix}/var/homebrew/pinned_casks/${old}`
+  if (isLink(pin)) {
+    try setLink(`${settings.prefix}/var/homebrew/pinned_casks/${token}`, `${to}/${nameOf(resolved(pin))}`)
+    try removeFile(pin)
+  }
+}

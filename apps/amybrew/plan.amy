@@ -127,7 +127,7 @@ export function choose(settings: Settings, packages: Packages, name: string, ask
     if (other != name && isLink(`${settings.prefix}/${LINKED}/${nameOf(other)}`)) throw new Error(`${name} and ${other} cannot be linked at the same time. \`amybrew unlink ${other}\` makes room for ${name}.`, "CONFLICT")
   }
   for (const other of entry.textsAt("oldnames")) {
-    if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw refusal(`${name} is installed under its old name ${other}`)
+    if (entryAt(`${settings.cellar}/${other}`).kind == Kind.Folder) throw refusal(`${name} is installed under its old name. First: amybrew migrate ${other}`)
   }
   for (const other of entry.textsAt("aliases")) {
     const path = `${settings.prefix}/opt/${other}`

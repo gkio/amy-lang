@@ -2,7 +2,7 @@
 import { Spelling, insteadOf } from "./spelling"
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
-import { Json, Type } from "./json"
+import { Json, Type, copyOf } from "./json"
 import { refusal, isPlainName } from "./answer"
 
 /// A formula in the version that Homebrew offers. `version` has the revision, such as `1.25.0_2`.
@@ -91,31 +91,25 @@ function collect(settings: Settings, packages: Packages, name: string, above: st
   }
 }
 
-/// Such as `MIT or (Apache-2.0 and BSD-3-Clause)`.
+/// Such as `MIT OR (Apache-2.0 AND BSD-3-Clause)`.
 export function licenseOf(entry: Json): string {
   const at = entry.place("license")
-  return at < 0 ? "" : licenseText(entry.items[at], false)
+  return at < 0 ? "" : licenseText(entry.items[at], false, "")
 }
 
-function licenseText(license: Json, inside: bool): string {
-  if (license.type == Type.Text) {
-    if (!license.text.startsWith(":")) return license.text.clone()
-    return license.text.slice(1, license.text.length).split("_").map(word => `${big(word.slice(0, 1))}${word.slice(1, word.length)}`).join(" ")
-  }
+/// `kind` is how the license belongs to the others around it, if it does not say that itself.
+function licenseText(license: Json, inside: bool, kind: string): string {
+  if (license.type == Type.Text) return license.text.startsWith(":") ? `LicenseRef-Homebrew-${license.text.slice(1, license.text.length).replaceAll("_", "-")}` : license.text.clone()
   if (license.type != Type.Object || license.keys.length == 0) return ""
   const parts: string[] = []
-  let word = " and "
+  const isOne = license.keys.length == 1
+  const way = isOne && license.keys[0].startsWith(":") ? license.keys[0] : kind
   for (let i = 0; i < license.keys.length; i++) {
     const key = license.keys[i]
-    if (key == ":any_of" || key == ":all_of" || key == ":one_of") {
-      if (key != ":all_of") word = " or "
-      for (const item of license.items[i].items) parts.push(licenseText(item, license.items[i].items.length > 1))
-    } else parts.push(`${key} WITH ${license.items[i].textAt(":with")}`)
+    if (!isOne) { const one = Json.object(); one.set(key.clone(), copyOf(license.items[i])); parts.push(licenseText(one, true, "")) }
+    else if (key.startsWith(":")) for (const item of license.items[i].items) parts.push(licenseText(item, true, key))
+    else parts.push(`${key} WITH ${license.items[i].textAt(":with")}`)
   }
-  return inside && parts.length > 1 ? `(${parts.join(word)})` : parts.join(word)
-}
-
-function big(letter: string): string {
-  const at = "abcdefghijklmnopqrstuvwxyz".indexOf(letter)
-  return at == null || letter == "" ? letter.clone() : "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(at, at + 1).clone()
+  const text = parts.join(way == ":any_of" ? " OR " : " AND ")
+  return inside && isOne ? `(${text})` : text
 }

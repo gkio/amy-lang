@@ -137,6 +137,7 @@ function tableOf(settings: Settings, rows: Row[]): string {
 }
 
 function removeAll(settings: Settings, packages: Packages, all: Installed[], going: Gone[], more: string[], force: bool, mut answer: Answer) throws {
+  if (going.length == 0 && more.length == 0) return
   try lockFormulae(settings, more, `brew uninstall ${going.map(one => one.name).join(" ")}`)
   const work = try workFolder(settings)
   setInterruptible(false)

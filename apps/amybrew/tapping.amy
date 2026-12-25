@@ -9,15 +9,16 @@ import { Tap, Trust, aliasNames, caskNames, fileOf, formulaNames, headOf, remote
 import { caskReceipt, foldersIn, receipt, tapOf } from "./cellar"
 import { measure, partsOf } from "./keg"
 import { replaceFile } from "./packages"
+import { linkTap, unlinkTap } from "./switches"
 import { small } from "./spelling"
 import { counted } from "./look"
 import {
-  Kind, entryAt, folderOf, lockFile, makeFolders, nameOf, realPath, removeAll, removeEmptyFolder, run, setMode, start, targetAt, userId, wait,
+  Kind, entryAt, environment, folderOf, lockFile, makeFolders, nameOf, readFirstLine, realPath, removeAll, removeEmptyFolder, run, setMode, start, targetAt, userId, wait,
 } from "./unix"
 
 const GIT = ["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "/usr/bin/git", "-c", "core.hooksPath=/dev/null"]
 
-function git(words: string[]): string[] {
+export function git(words: string[]): string[] {
   const all = GIT.map(word => word)
   for (const word of words) all.push(word.clone())
   return all
@@ -32,7 +33,7 @@ export function tapName(given: string): string throws {
   return `${small(parts[0])}/${repo.startsWith("homebrew-") ? repo.slice(9, repo.length) : repo}`
 }
 
-function find(settings: Settings, name: string): Tap | null {
+export function find(settings: Settings, name: string): Tap | null {
   for (const one of taps(settings)) if (one.name == name) return { name: one.name, path: one.path }
   return null
 }
@@ -75,7 +76,17 @@ export function tap(settings: Settings, given: string, url: string, speaks: bool
     throw new Error(`${from} could not be loaded, so ${name} was not tapped.`, "TAP")
   }
   if (try run(["/bin/mv", half, path]) != 0) throw new Error(`${path} could not be made`, "TAP")
-  return { errors: `Tapped${try contents({ name, path })}.\n` }
+  const said = `Tapped${try contents({ name, path })}.\n`
+  return { errors: `${said}${try linkTap(settings, { name, path })}` }
+}
+
+/// Lets a tap come from another place, with everything in it.
+export function moveTap(settings: Settings, given: string, url: string) throws {
+  const there = find(settings, try tapName(given))
+  if (there == null || remoteOf(there) == url) return
+  try checkTap(settings, there.name, url)
+  if (try run(git(["-C", there.path, "remote", "set-url", "origin", url])) != 0) throw new Error(`git could not change where ${there.name} comes from`, "TAP")
+  try resetTaps(settings, [there.path])
 }
 
 /// What is installed from a tap, formulae first.
@@ -109,9 +120,47 @@ export function untap(settings: Settings, name: string): Answer throws {
   const there = find(settings, name)
   if (there == null) throw new Error(`No available tap ${name}.`, "TAP")
   const said = try contents(there)
+  try unlinkTap(settings, there)
   try removeAll(there.path)
   removeEmptyFolder(folderOf(there.path))
   return { errors: `Untapping ${name}...\nUntapped${said}.\n` }
+}
+
+/// The taps that are there although nothing in them is trusted.
+export function ignoredTaps(settings: Settings): string[] {
+  const free = environment("HOMEBREW_NO_REQUIRE_TAP_TRUST") ?? ""
+  if (free != "" && free != "0" && free != "false") return []
+  const all = store(settings)
+  return taps(settings).map(tap => tap.name).filter(name => !name.startsWith("homebrew/") && !KEYS.some(key => all.textsAt(key).some(one => one == small(name) || one.startsWith(`${small(name)}/`))))
+}
+
+/// What to say before an installation about taps that are ignored, or "".
+export function warningOfTaps(settings: Settings): string {
+  const names = ignoredTaps(settings)
+  if (names.length == 0) return ""
+  const all = names.join(" ")
+  if (settings.terminal) {
+    return `Warning: ${names.length == 1 ? "A tap is" : "Some taps are"} ignored, as you do not trust ${names.length == 1 ? "it" : "them"}: ${names.join(", ")}\nTo use ${names.length == 1 ? "it" : "them"}: amybrew trust ${all}\nOtherwise: amybrew untap ${all}`
+  }
+  const formulae: string[] = []
+  const casks: string[] = []
+  for (const name of names) {
+    const inside = installedFrom(settings, name)
+    if (inside.formulae.length > 0) formulae.push(`  brew trust --formula ${inside.formulae.map(one => `${name}/${one}`).join(" ")}\n`)
+    if (inside.casks.length > 0) casks.push(`  brew trust --cask ${inside.casks.map(one => `${name}/${one}`).join(" ")}\n`)
+  }
+  const has = formulae.length + casks.length > 0
+  const away = `Untap them with:\n  brew untap ${all}\n`
+  let text = `Warning: The following taps are not trusted:\n${names.map(name => `  ${name}\n`).join("")}\nHomebrew is currently ignoring formulae, casks and commands\nfrom these taps because tap trust is required.\n`
+  text += has ? "Prefer trusting only the specific formulae, casks or commands you need.\n" : away
+  if (formulae.length > 0) text += `Trust installed formulae from these taps with:\n${formulae.join("")}`
+  if (casks.length > 0) text += `Trust installed casks from these taps with:\n${casks.join("")}`
+  const kinds: string[] = []
+  for (const kind of ["formulae", "casks", "commands"]) if (kind == "commands" || (kind == "formulae" ? formulae.length : casks.length) == 0) kinds.push(kind)
+  const ways = kinds.map(kind => { const one = kind == "formulae" ? "formula" : kind.slice(0, kind.length - 1); return `  brew trust --${one} <user>/<tap>/<${one}>\n` })
+  text += `Trust ${has ? "other " : ""}specific ${kinds.length < 3 ? kinds.join(" and ") : "formulae, casks and commands"} with:\n${ways.join("")}`
+  text += `Whole-tap trust is broader and includes all current and future formulae,\ncasks and commands from the listed taps. Trust whole taps with:\n  brew trust ${all}\n`
+  return `${text}${has ? away : ""}For more information, see:\n  https://docs.brew.sh/Tap-Trust\n`
 }
 
 // ---- Updates ----
@@ -157,6 +206,28 @@ export function finishPull(settings: Settings, pulling: Pulling): string throws 
   let warnings = ""
   for (let i = 0; i < running.length; i++) if (wait(running[i]) != 0) warnings += `Warning: the tap ${names[i]} could not be updated\n`
   return warnings
+}
+
+/// Makes taps what they are at the place where they come from, whatever was changed here.
+export function resetTaps(settings: Settings, given: string[]): Answer throws {
+  const folders = given.length > 0 ? given.map(path => realPath(path) ?? path) : taps(settings).map(tap => tap.path)
+  for (const folder of folders) if (!exists(`${folder}/.git`)) throw new Error(`${folder} is not a Git repository!`, "TAP")
+  let answer: Answer = {}
+  for (const folder of folders) {
+    if (remoteOf({ name: "", path: folder }) == "") { answer.errors += `Warning: No remote 'origin' in ${folder}, skipping update and reset.\n`; continue }
+    printError(`==> Fetching ${folder}...`)
+    for (const words of [["fetch", "--quiet", "--force", "--tags", "origin"], ["remote", "set-head", "origin", "--auto"], ["checkout", "--quiet", "--force", "-B", "", "origin/HEAD"]]) {
+      const all = ["-C", folder]
+      for (const word of words) all.push(word)
+      if (words[0] == "checkout") {
+        const head = readFirstLine(`${folder}/.git/refs/remotes/origin/HEAD`)
+        all[6] = head.startsWith("ref: refs/remotes/origin/") ? head.slice(25, head.length) : "main"
+      }
+      if (try run(git(all), "/dev/null") != 0) throw new Error(`git could not ${words[0]} in ${folder}`, "TAP")
+    }
+    printError(`==> Reset ${folder}`)
+  }
+  return answer
 }
 
 // ---- Trust ----

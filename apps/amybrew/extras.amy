@@ -1,0 +1,94 @@
+//! The smaller commands: about taps and the files of packages, programs that others bring, and switches.
+import { Settings } from "./settings"
+import { Packages, packagesAge, packagesPath } from "./packages"
+import { Answer, refusal } from "./answer"
+import { Words, flagsOf, kindsOf, withKinds } from "./words"
+import { Target, targetsOf } from "./relations"
+import { Meant, packagesWith } from "./adopt"
+import { refresh } from "./refresh"
+import { formulaOf } from "./formula"
+import { alias, edit, execute, inSandbox, notFoundInit, unalias, whichFormula } from "./running"
+import { commandPaths, filesOf, history, newTap, openSource, show, tapInfo } from "./origins"
+import { resetTaps } from "./tapping"
+import { sync, turn } from "./switches"
+import { update } from "./update"
+import { linkage } from "./linkage"
+import { browse } from "./about"
+import { removeAll } from "./unix"
+
+/// What the command says, or null if it is another one.
+export function extra(settings: Settings, mut words: Words): Answer | null throws {
+  switch (words.command) {
+    case "which-formula": return try whichFormula(settings, words)
+    case "command-not-found-init": return try notFoundInit(words)
+    case "exec": return try execute(settings, words)
+    case "sandbox-exec": {
+      const isClosed = (try flagsOf(words, ["--deny-network"]))[0]
+      if (words.names.length < 2) throw new Error("This command requires a folder and a command.", "USAGE")
+      return try inSandbox(settings, words.names[0], isClosed, words.names.slice(1, words.names.length))
+    }
+    case "alias": return try alias(settings, words)
+    case "unalias": return try unalias(settings, words)
+    case "tap-info": return try tapInfo(settings, words)
+    case "tap-new": return try newTap(settings, words)
+    case "command": return try commandPaths(settings, words)
+    case "analytics": case "developer": case "completions": return try turn(settings, words)
+    case "nodenv-sync": case "pyenv-sync": case "rbenv-sync": return try sync(settings, words)
+    case "linkage": return try linkage(settings, try packagesWith(settings, mut words.names, Meant.There), words)
+    case "docs": { try flagsOf(words, []); try browse(["https://docs.brew.sh"]); return {} }
+    case "source": {
+      try flagsOf(words, [])
+      if (words.names.length == 0) { try browse(["https://github.com/gkio/amy-lang/tree/main/apps/amybrew"]); return {} }
+      words.flags.push("--formula")
+      let answer: Answer = {}
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
+      const targets = try meant(list, words, mut answer)
+      if (answer.errors != "") printError(answer.errors.trim())
+      return try openSource(settings, list, targets)
+    }
+    case "options": {
+      const given = try flagsOf(words, ["--compact", "--installed"])
+      // Only formulae of other taps have some. Homebrew itself has given them up.
+      const list = given[1] ? try packagesWith(settings, mut words.names, Meant.There) : try packagesWith(settings, mut words.names, Meant.Offered)
+      for (const name of words.names) try formulaOf(list, name)
+      return {}
+    }
+    case "cat": case "formula": case "edit": case "log": {
+      if (words.names.length == 0) throw new Error("This command requires at least 1 formula or cask argument.", "USAGE")
+      if (words.command != "log") try withKinds(words, [])
+      const list = try packagesWith(settings, mut words.names, Meant.Offered)
+      let answer: Answer = {}
+      const targets = try meant(list, words, mut answer)
+      if (answer.errors != "") printError(answer.errors.trim())
+      if (words.command == "cat") return try show(settings, list, targets)
+      if (words.command == "log") return try history(settings, list, targets, words)
+      const files = try filesOf(settings, list, targets)
+      if (words.command == "formula") return { out: files.map(path => `${path}\n`).join("") }
+      try edit(files)
+      return {}
+    }
+    case "update-if-needed": {
+      try flagsOf(words, [])
+      const age = packagesAge(settings)
+      return settings.updateAfter < 0 || age >= 0 && age <= settings.updateAfter ? {} as Answer : try update(settings)
+    }
+    case "update-reset": {
+      try flagsOf(words, [])
+      const answer = try resetTaps(settings, words.names)
+      if (words.names.length > 0) return answer
+      // Then the list comes as a whole, and not only if it is newer.
+      try removeAll(`${packagesPath(settings)}.etag`)
+      const trouble = try refresh(settings)
+      if (trouble != "") throw refusal(trouble)
+      return answer
+    }
+  }
+  return null
+}
+
+/// The packages that are named, with a warning if a name can mean two.
+function meant(packages: Packages, words: Words, mut answer: Answer): Target[] throws {
+  const kinds: Words = { command: words.command, flags: words.flags.filter(flag => flag.startsWith("--formula") || flag.startsWith("--cask")), names: [] }
+  const only = try kindsOf(kinds)
+  return try targetsOf(packages, words.names, only.formulae, only.casks, mut answer.errors)
+}

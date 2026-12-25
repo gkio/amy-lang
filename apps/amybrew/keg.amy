@@ -352,6 +352,7 @@ export const BUSY = "BUSY"
 
 /// Keeps every brew and AmyBrew away from some formulae until this program ends.
 export function lockFormulae(settings: Settings, names: string[], command: string) throws {
+  if (names.length == 0) return
   const folder = `${settings.prefix}/var/homebrew/locks`
   try makeFolders(folder)
   for (const name of names) {
