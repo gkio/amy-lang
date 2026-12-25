@@ -661,7 +661,7 @@ function alignBaselines(mut flow: Flow, grid: Grid) {
       if (other.from[1] != own.from[1] || !onBaseline(flow, other)) continue;
       const above = orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, other.node).margin[1], grid.inner[0]));
       if (turn == 0) {
-        const got = askFor(flow, other.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, joins: [false, false] });
+        const got = askFor(flow, other.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, base: true, joins: [false, false] });
         flow.cells[k].baseline = baselineOf(got, styleOf(flow.styles, flow.looks, other.node));
         most = max(most, flow.cells[k].baseline + above);
       } else flow.cells[k].shim = most - other.baseline - above;
