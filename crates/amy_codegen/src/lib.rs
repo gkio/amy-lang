@@ -618,14 +618,14 @@ const OWN_SET_MINE: &str = "define internal void @amy_setMine(i64 %key, ptr %p) 
 
 /// Where the shelves of this thread are, for `std/core.amy`.
 const ONE_THREAD_HAS_SHELVES: &str = "
-@amy.depot = internal global [8 x ptr] zeroinitializer
+@amy.depot = internal global [12 x ptr] zeroinitializer
 define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
 define internal void @amy_setShelves(ptr %shelves, ptr %leave) alwaysinline nounwind { ret void }
 ";
 /// The first shelves are there for whoever comes first. The key makes the system call `amy.threadEnds`, also for threads
 /// that C started. As it has to be there before the first box, the program starts with that.
 const THREADS_HAVE_SHELVES: &str = "
-@amy.depot = internal global [8 x ptr] [ptr null, ptr null, ptr null, ptr null, ptr null, ptr @amy.shelves, ptr null, ptr null], align 128
+@amy.depot = internal global [12 x ptr] [ptr null, ptr null, ptr null, ptr null, ptr null, ptr @amy.shelves, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null], align 128
 @amy.shelvesKey = internal global i64 0
 @amy.leaveShelves = internal global ptr null
 define internal void @amy.threadEnds(ptr %shelves) nounwind {

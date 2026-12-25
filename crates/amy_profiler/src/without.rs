@@ -141,8 +141,11 @@ impl Programs {
                 break;
             }
         }
+        // Large blocks are then only as large as they have to be, so they cannot grow where they are.
+        let waits = self.source.symbol("isKept");
         let mut kept = changed(ir, |name, head, body| match calls.contains_key(name) || gives.iter().any(|gives| gives == name) {
             true => format!("{head}  ret void\n"),
+            false if name == waits => format!("{head}  ret i1 false\n"),
             false => format!("{head}{body}"),
         });
         kept = kept.lines().filter(|line| !line.starts_with("  call void @free(")).flat_map(|line| [line, "\n"]).collect();

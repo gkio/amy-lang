@@ -98,6 +98,23 @@ fn memory_is_used_again() {
     assert!(often * 4 < once * 5, "{often} instead of {once}");
 }
 
+/// So does the memory of large blocks. macOS alone would keep that of each size.
+#[test]
+fn large_blocks_are_used_again() {
+    let [one, all] = [40, 3].map(|first| {
+        let code = format!("let total = 0
+for (let size = {first}; size <= 40; size++) {{
+  const xs: u8[] = Array.withRoom(size * 1000000)
+  for (let i = 0; i < size * 1000000; i++) xs.push(i as u8)
+  total += xs[size]
+}}
+print(total)
+");
+        peak(&mut Command::new(build(&format!("blocks_from_{first}"), &code)))
+    });
+    assert!(all < 2 * one, "{all} instead of {one}");
+}
+
 /// A function that calls itself last takes no more stack for it, also if the result is a struct, or the rest of what is made.
 #[test]
 fn last_calls_that_make_a_struct_are_loops() {

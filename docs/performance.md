@@ -290,6 +290,20 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### Large blocks on macOS take each other's place
+
+- **Why:** macOS 27 uses a freed block of more than 2 MiB again only for one of exactly the same size, and one that `realloc` made larger never. It keeps the memory of all of them. So a program that read
+  40 files of 1 to 40 MB, one at a time, ended with all 822 MB. Once a block of 4 MiB had grown, each one was given back when it was freed instead, and then nearly all of the time went to asking for the same memory again.
+- **Decision:** each block from 2 to 64 MiB gets addresses for 64 MiB, since addresses that nobody writes to need no memory. So any of them can take the place of any other, and it grows where it is. Those that were freed
+  wait in a list in the `Depot`, by the same rule as empty pages: up to 64 MiB keep their memory, and more only if the program needed again what the system had back. Behind each block stands how much of it was ever in use, so the sum is right.
+- **Not taken:** sizes that are powers of two, each with its own blocks. Then blocks of several sizes wait at once, and what grows is copied: 105 instead of 44 MB for the files. A fixed limit of 64 MiB: 40 arrays of 4 MB that are made
+  anew each round took 1.8 times as long. Asking `malloc_size`, which knows the addresses and not how many of them have memory.
+- **As before:** Linux, blocks above 64 MiB, and programs without pages: with `--sanitize`, or with threads in a library or on an Intel Mac.
+- **Cost:** 32 KB more for each large block in use, and what waits in the list. A program that cuts 40 files into lines had a footprint of 118 MB and has 146. The limit never falls again, as with pages.
+- **For who changes this:** `release` and `freeBox` may only get what `takeBox`, `newBlock`, `emptyBlock` or `enlarge` made, with its size. A block of `calloc` has no addresses behind it for `Large`.
+- **Numbers** (M cycles, medians of 5 in turns on a busy M1 Max; memory is the most that was resident): the files 361 → 318 and 822 → 44 MB; 60 copies of a text of 8 MB 138 → 54; 50 times `filter` over a million numbers 171 → 100;
+  200 times the same on ten threads 983 → 481 and 356 → 109 MB; 60 arrays of 3 to 6 MB from one thread to another 53 → 20 and 191 → 12 MB. Real programs hardly notice: AmyBuild with 16,000 modules takes as long and 593 instead of 570 MB, Sass 76 MB as before.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

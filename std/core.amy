@@ -7,6 +7,7 @@ extern function calloc(count: i64, size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
 extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
 extern function memchr(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
@@ -513,12 +514,11 @@ export struct Map<K, V> {
         this._gone = 0;
         this._deleted = [];
       }
-      const memory = enlarge(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
+      const size = __size<Entry<K, V>>();
+      const memory = enlarge(this._entries as Ptr<u8>, this._used as i64 * size, (this._mask + 1) / 2 * size, places / 2 * size);
       release(this._places as Ptr<u8>, (this._mask + 1) * 4);
-      const empty = calloc(places, 4);
-      if (empty == null) stopNow("out of memory");
       this._entries = memory as Ptr<Entry<K, V>>;
-      this._places = empty as Ptr<u32>;
+      this._places = emptyBlock(places * 4) as Ptr<u32>;
       this._mask = places - 1;
       findSecrets();
       for (let i = 0; i < this._used; i++) {
@@ -803,7 +803,16 @@ struct Depot {
   /// Where the pages begin that were never used, and how many there are.
   fresh: Ptr<Page>
   left: i64
+  /// The same for large blocks on macOS, see `isKept`: those that kept their memory, how many bytes that is, how many more than
+  /// `MOST_KEPT` it may be, and those without memory.
+  large: Ptr<Large>
+  kept: i64
+  moreKept: i64
+  bareLarge: Ptr<Large>
 }
+
+/// Stands behind a large block. `used` is how many of its bytes were ever in use, so that they may have memory.
+struct Large { next: Ptr<Large>, used: i64 }
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
@@ -817,6 +826,9 @@ const PAGES = 16;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
+/// See `isKept`. All blocks that wait keep so much memory together, or more by the rule for `FEWEST_SPARES`.
+const LEAST_KEPT = 2097152;
+const MOST_KEPT = 67108864;
 
 /// Whether boxes come from pages. Not in programs that check their own use of memory or tell `amy profile` about it.
 extern function amy_hasPages(): bool;
@@ -848,7 +860,7 @@ function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
 /// The same, or null if there is no memory left.
 function tryBox(size: i64): Ptr<u8> {
   unsafe {
-    if (!amy_hasPages() || size > LARGEST_BOX) return malloc(size);
+    if (!amy_hasPages() || size > LARGEST_BOX) return newBlock(size);
     const shelves = amy_shelves();
     if (shelves == null) return firstBox(size);
     const page = shelves[shelfOf(size)].page;
@@ -970,20 +982,86 @@ function holdDepot(): Ptr<Depot> {
 
 function releaseDepot() { unsafe { if (amy_shares()) amy_store(__address(amy_depot()[0].lock), 0); } }
 
-/// Makes a block larger that is not from a page.
-function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
+/// Memory that is not from a page. Null if there is none left.
+function newBlock(size: i64): Ptr<u8> { unsafe { return isKept(size) ? takeLarge() : malloc(size); } }
+
+/// The same with zeros in it.
+function emptyBlock(size: i64): Ptr<u8> {
   unsafe {
-    if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
-    return present(realloc(memory, size));
+    if (!isKept(size)) return present(calloc(size, 1));
+    const memory = present(takeLarge());
+    memset(memory, 0, size);
+    return memory;
   }
 }
 
-/// Frees memory that is not from a page. Once a block of about 5 MiB has grown, macOS 27 keeps its memory after `free`
-/// without using it again, unless the program says before that it does not need the contents.
+/// Gives a block another size, or makes one if `room` is 0. Its first `used` bytes stay.
+function enlarge(memory: Ptr<u8>, used: i64, room: i64, size: i64): Ptr<u8> {
+  unsafe {
+    if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
+    if (!isKept(room) && !isKept(size)) return present(realloc(memory, size));
+    if (isKept(room) && isKept(size) && size >= room) return memory;
+    const other = present(newBlock(size));
+    if (used > 0) memcpy(other, memory, used);
+    release(memory, room);
+    return other;
+  }
+}
+
+/// Frees what `newBlock`, `emptyBlock` or `enlarge` made with this size. Once a block of about 5 MiB has grown with `realloc`,
+/// macOS 27 keeps its memory after `free` without using it again, unless the program says before that it does not need the contents.
 function release(memory: Ptr<u8>, size: i64) {
   unsafe {
+    if (isKept(size)) { keepLarge(memory, size); return; }
     if (size >= LARGE_BLOCK && amy_load(amy_hasGrown()) != 0) amy_giveBack(memory, size);
     free(memory);
+  }
+}
+
+/// Whether a block of this size waits for its next use in a list after it was freed. macOS 27 uses one of more than 2 MiB
+/// again only for exactly the same size, and keeps the memory of all others. So each gets addresses for 64 MiB there. Then it
+/// can take the place of any other, and grows where it is. Addresses that nobody writes to need no memory.
+///
+/// Programs without pages may have threads that `holdDepot` does not know about.
+function isKept(size: i64): bool { unsafe { return amy_onMac() && amy_hasPages() && size > LEAST_KEPT && size <= MOST_KEPT; } }
+
+function largeOf(memory: Ptr<u8>): Ptr<Large> { unsafe { return __address(memory[MOST_KEPT]) as Ptr<Large>; } }
+
+/// A block for any size that `isKept`, or null if there is no memory left.
+function takeLarge(): Ptr<u8> {
+  __noInline();
+  unsafe {
+    mut depot = holdDepot()[0];
+    let block = depot.large;
+    if (block != null) { depot.large = block[0].next; depot.kept -= block[0].used; }
+    else {
+      block = depot.bareLarge;
+      if (block != null) { depot.bareLarge = block[0].next; depot.moreKept += block[0].used; block[0].used = 0; }
+    }
+    releaseDepot();
+    if (block != null) return __address((block as Ptr<u8>)[-MOST_KEPT]);
+    const memory = malloc(MOST_KEPT + PAGE);
+    if (memory != null) largeOf(memory)[0] = { next: null, used: 0 };
+    return memory;
+  }
+}
+
+function keepLarge(memory: Ptr<u8>, size: i64) {
+  __noInline();
+  unsafe {
+    const block = largeOf(memory);
+    if (block[0].used < size) block[0].used = size;
+    mut depot = holdDepot()[0];
+    const stays = depot.kept + block[0].used <= MOST_KEPT + depot.moreKept;
+    if (stays) { block[0].next = depot.large; depot.large = block; depot.kept += block[0].used; }
+    releaseDepot();
+    if (stays) return;
+    // That takes long, so not while others wait.
+    amy_giveBack(memory, block[0].used);
+    holdDepot();
+    block[0].next = depot.bareLarge;
+    depot.bareLarge = block;
+    releaseDepot();
   }
 }
 
@@ -1119,7 +1197,7 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   unsafe {
     const old = items as Ptr<u8>;
     // Memory from a page cannot grow where it is.
-    if (room * size > LARGEST_BOX || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
+    if (room * size > LARGEST_BOX || !amy_hasPages() && room > 0) return { items: enlarge(old, length * size, room * size, more * size) as Ptr<T>, room: more };
     const moved = takeBox(more * size);
     if (length > 0) memcpy(moved, old, length * size);
     if (room > 0) freeBox(old, room * size);
