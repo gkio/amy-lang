@@ -290,6 +290,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### LSP tests reuse their large-stack workers
+
+- **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.
+- **Decision:** Give each existing worker the same compiler stack size and run its fixture jobs there. Keep the fixtures, questions, assertions and worker count unchanged.
+- **Measured:** Four affected tests took 309 to 256 seconds in two alternating Linux release pairs on four pinned CPUs, with 6,684 to 12 thread creations. This is the test sweep, not whole CI.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
