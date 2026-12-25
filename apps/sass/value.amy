@@ -302,8 +302,16 @@ const UNKNOWN = [
   "get-function", "global-variable-exists", "inspect", "keywords", "mixin-exists", "variable-exists", "type-of",
 ]
 
-/// Calls a function of Sass itself. `null` if it is one of CSS.
-export function builtIn(name: string, args: Value[], mut problem: string): Value | null {
+/// Whether a function only looks at its first value. That can be a whole theme, so it is not copied for these.
+export function onlyLooks(name: string): bool {
+  switch (name) {
+    case "map-get": case "map-has-key": case "map-keys": case "map-values": case "nth": case "length": case "index": return true
+    default: return false
+  }
+}
+
+/// Calls a function of Sass itself. `null` if it is one of CSS. Those that only look at their first value find it in `first`.
+export function builtIn(name: string, first: Value, args: Value[], mut problem: string): Value | null {
   switch (name) {
     case "math.div": {
       if (!has(args, 2, name, mut problem)) return nothing()
@@ -334,15 +342,15 @@ export function builtIn(name: string, args: Value[], mut problem: string): Value
       return copy(args[best])
     }
     case "map-get": case "map-has-key": {
-      if (!has(args, 2, name, mut problem) || !isMap(args[0], mut problem)) return nothing()
-      const at = keyAt(args[0], args[1])
+      if (!has(args, 2, name, mut problem) || !isMap(first, mut problem)) return nothing()
+      const at = keyAt(first, args[1])
       if (name == "map-has-key") return truth(at >= 0)
-      return at < 0 ? nothing() : copy(args[0].items[at + 1])
+      return at < 0 ? nothing() : copy(first.items[at + 1])
     }
     case "map-keys": case "map-values": {
-      if (!has(args, 1, name, mut problem) || !isMap(args[0], mut problem)) return nothing()
+      if (!has(args, 1, name, mut problem) || !isMap(first, mut problem)) return nothing()
       const items: Value[] = []
-      for (let i = name == "map-keys" ? 0 : 1; i < args[0].items.length; i += 2) items.push(copy(args[0].items[i]))
+      for (let i = name == "map-keys" ? 0 : 1; i < first.items.length; i += 2) items.push(copy(first.items[i]))
       return { type: Type.List, items, flags: COMMA }
     }
     case "map-merge": {
@@ -359,18 +367,18 @@ export function builtIn(name: string, args: Value[], mut problem: string): Value
     }
     case "nth": {
       if (!has(args, 2, name, mut problem) || !isNumber(args[1], mut problem)) return nothing()
-      const count = countOf(args[0])
+      const count = countOf(first)
       const at = args[1].number as i64
       if (at == 0 || at > count || at < -count) { problem = `there is no item ${at} in a list of ${count}`; return nothing() }
-      return itemOf(args[0], at < 0 ? count + at : at - 1)
+      return itemOf(first, at < 0 ? count + at : at - 1)
     }
     case "length": {
       if (!has(args, 1, name, mut problem)) return nothing()
-      return numeric(countOf(args[0]) as f64)
+      return numeric(countOf(first) as f64)
     }
     case "index": {
       if (!has(args, 2, name, mut problem)) return nothing()
-      for (let i = 0; i < countOf(args[0]); i++) if (same(itemOf(args[0], i), args[1])) return numeric((i + 1) as f64)
+      for (let i = 0; i < countOf(first); i++) if (first.type == Type.List ? same(first.items[i], args[1]) : same(itemOf(first, i), args[1])) return numeric((i + 1) as f64)
       return nothing()
     }
     case "append": {
