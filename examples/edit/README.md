@@ -7,6 +7,7 @@ not saved.
 ```sh
 amy build examples/edit/main.amy -o edit
 ./edit folder            # or files, or nothing for what was open the last time
+amy build --dmg examples/edit/main.amy    # as an app with an icon: 1.7 MB, and 0.5 MB in the disk image
 ```
 
 `⌘P` goes to a file, and `:120`, `@name` and `>command` in it to a line, a function or a command. That list also shows the
