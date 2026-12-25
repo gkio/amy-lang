@@ -2,8 +2,8 @@ import { test } from "test"
 import { readFile, writeFile } from "fs"
 import { parseJson } from "./json"
 import { readSettings } from "./settings"
-import { finish, placeSettings } from "./steps"
-import { entryAt, Kind, linkTarget, makeFolders, removeTree, setEnvironment } from "./unix"
+import { doCaskSteps, finish, placeSettings } from "./steps"
+import { entryAt, environment, Kind, linkTarget, makeFolders, removeTree, setEnvironment } from "./unix"
 
 // Every kind of step that changes files itself. Those that run programs of formulae are compared with brew in `transactions.py`.
 const STEPS = `{"post_install_steps": [
@@ -41,4 +41,27 @@ test("last steps of a formula", t => {
   t.is(linkTarget(`${root}/var/log/a.conf`) ?? "", `${keg}/share/demo/a.conf`)
   t.ok(entryAt(`${root}/etc/linux.conf`).kind == Kind.None && entryAt(`${root}/var/x1`).kind == Kind.None)
   try removeTree(root)
+})
+
+// As `orbctl` and `gcloud` do: a folder in the home folder, which a later step finds again. The real home is one that no sandbox lets
+// them write to, so that this also fails if the home of the test is a folder for temporary files.
+const HOMELY = `[
+  {"type": "run", "command": {"path": "/bin/sh"}, "args": ["-c", "mkdir \\"$HOME/.demo\\" \\"$HOME/.config\\" && touch \\"$XDG_CONFIG_HOME/demo\\""]},
+  {"type": "run", "command": {"path": "/bin/sh"}, "args": ["-c", "cd \\"$HOME/.demo\\" && echo \\"$HOME\\""], "stdout_path": {"base": "homebrew_prefix", "path": "var/home"}},
+  {"type": "run", "command": {"path": "/bin/sh"}, "args": ["-c", "echo new > \\"$1\\"", "sh", "/Users/Shared/amybrew-steps-test/file"], "writable_paths": [{"path": "/Users/Shared/amybrew-steps-test"}]}]`
+
+test("programs of steps have a home of their own, and write where a cask says", t => {
+  const root = "/private/tmp/amybrew-home-test"
+  const shared = "/Users/Shared/amybrew-steps-test"
+  const home = environment("HOME") ?? ""
+  for (const folder of [root, shared]) { try removeTree(folder); try makeFolders(folder) }
+  setEnvironment("AMYBREW_PREFIX", root)
+  setEnvironment("HOME", "/Users/Shared")
+  try makeFolders(`${root}/Caskroom/demo/1`)
+  try doCaskSteps(readSettings(), try parseJson(HOMELY), "demo", "1", `${root}/Caskroom/demo/1`, `${root}/apps`, false)
+  setEnvironment("HOME", home)
+  const own = (try readFile(`${root}/var/home`)).trim()
+  t.ok(own != "/Users/Shared" && entryAt(own).kind == Kind.None)
+  t.is(try readFile(`${shared}/file`), "new\n")
+  for (const folder of [root, shared]) try removeTree(folder)
 })

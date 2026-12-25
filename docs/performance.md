@@ -200,6 +200,13 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Floor:** the smallest window of macOS takes 724 M, with Metal 748 M, and one with a word in Amy 816 M. So a start has little left to gain. Of its memory, 46 MB are the three pictures that `CAMetalLayer` takes turns with.
   Two would save 15 MB. Not done: nobody has checked whether a screen with 120 pictures a second would miss some then.
 
+### A sandbox asks once where a folder is ([#55](https://github.com/gkio/amy-lang/issues/55))
+
+- **Why:** AmyBrew starts each program of a package in a sandbox. Its rules name the real path of about 17 folders, and the same list stood in them twice, for reading and for writing. Each time the system was asked again and the texts were made again.
+- **Decision:** the list is made once and put into both rules. The rules are the same to the byte. That pays for the home folder of their own that these programs now get.
+- **Not taken:** `/usr/bin/env HOME=...` in front of each program, as brew does it. One more program to start took 1.3 ms for each step, 14 % of a short one. `start` gives the variables to `posix_spawn` instead.
+- **Numbers:** 200 steps, before the home folder and after both: 47,663 → 35,663 allocations, 7.4 → 7.8 MB allocated, a peak of 11.4 → 13.6 KB, and the same time (1.83 and 1.85 s, ordinary builds in turns).
+
 ### Other work of the same days
 
 | Change | Commit | Result |

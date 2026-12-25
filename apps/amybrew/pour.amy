@@ -25,7 +25,7 @@ import { warningOfTools } from "./xcode"
 import { Claim, claimOf, demandProof, wantsProof } from "./proof"
 import { cleanWork, forget, remember, workFolder } from "./work"
 import {
-  Kind, entryAt, targetAt, environment, isLink, makeFolders, folderOf, removeEmptyFolder, removeFile, renamePath, setInterruptible, setMode,
+  Kind, cleanUp, entryAt, targetAt, environment, isLink, makeFolders, folderOf, removeEmptyFolder, removeFile, renamePath, setInterruptible, setMode,
   unixTime, wait, readFirstLine, isTerminal, removeAll, moveTo, newFolder, run,
 } from "./unix"
 
@@ -326,9 +326,6 @@ function makeInPlace(settings: Settings, packages: Packages, job: Job, work: str
   else cleanUp(base)
   return said
 }
-
-/// What was only needed to make something. macOS deletes it later if it cannot be deleted now.
-function cleanUp(folder: string) { try { removeAll(folder) } catch (e) { } }
 
 /// Gives a keg that is in its place the names in `opt`, and links its files.
 function linkUp(settings: Settings, job: Job, was: Before, keg: string, parts: Part[]) throws {

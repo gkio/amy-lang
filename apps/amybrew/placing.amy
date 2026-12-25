@@ -11,7 +11,7 @@ import { isGuarded } from "./guarded"
 import { checkCaskSteps, doCaskSteps } from "./steps"
 import { QUARANTINE, attribute, propertiesOf, setAttribute } from "./mac"
 import {
-  Kind, ask, entryAt, environment, folderOf, isFolder, isWritable, linkTarget, makeFolders, nameOf, processId, realPath, removeFile, run, sandboxed, setMode, targetAt,
+  Kind, ask, cleanUp, entryAt, environment, folderOf, housed, isFolder, isWritable, linkTarget, makeFolders, nameOf, newFolder, processId, realPath, removeFile, run, sandboxed, setMode, targetAt,
 } from "./unix"
 
 /// About one cask while its parts are on their way. `apps` is the folder for apps, and `away` the one for what has to go. `kept` are
@@ -278,6 +278,12 @@ function completionName(thing: Thing, token: string): string {
 
 /// Asks a program for the completions that shells should offer for it. It runs in a sandbox, and if it cannot, that is only told.
 function generate(settings: Settings, thing: Thing, site: Site, mut journal: Journal, mut answer: Answer) throws {
+  const home = try newFolder(`${settings.temporary}/${site.token}-completions`)
+  try { completionsFrom(settings, thing, site, home, mut journal, mut answer) } catch (e) { cleanUp(home); throw e }
+  cleanUp(home)
+}
+
+function completionsFrom(settings: Settings, thing: Thing, site: Site, home: string, mut journal: Journal, mut answer: Answer) throws {
   const first = thing.args.items[0].text
   const program = first.startsWith("/") ? first : `${site.folder}/${first}`
   if (targetAt(program).kind == Kind.File && (targetAt(program).mode & 0o111) == 0) try setMode(program, targetAt(program).mode | 0o111)
@@ -301,7 +307,7 @@ function generate(settings: Settings, thing: Thing, site: Site, mut journal: Jou
     }
     const path = `${settings.prefix}/${completionPlace(`${shell}_completion`, completionName(thing, site.token))}`
     const fresh = `${environment("TMPDIR") ?? "/tmp"}/amybrew-${processId()}.${shell}`
-    if (try run(sandboxed(words, ["/private/tmp", environment("TMPDIR") ?? "/private/tmp"], [folderOf(site.folder), folderOf(program)], []), fresh, "/dev/null") != 0) {
+    if (try run(housed(sandboxed(words, [home, "/private/tmp", environment("TMPDIR") ?? "/private/tmp"], [folderOf(site.folder), folderOf(program)], []), home), fresh, "/dev/null") != 0) {
       answer.errors += `Warning: Failed to generate ${shell} completions from ${program}\n`
       try removeFile(fresh)
       continue

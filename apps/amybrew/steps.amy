@@ -13,7 +13,7 @@ import { asRoot, rooted } from "./journal"
 import { fromHome } from "./parts"
 import { scriptFor } from "./bootstrap"
 import {
-  Kind, ask, entryAt, targetAt, environment, folderOf, isFolder, isWritable, linkTarget, makeFolders, makeLink, nameOf, realPath, relativePath, removeAll, removeFile,
+  Kind, ask, cleanUp, entryAt, targetAt, environment, folderOf, housed, isFolder, isWritable, linkTarget, makeFolders, makeLink, nameOf, newFolder, realPath, relativePath, removeAll, removeFile,
   renamePath, run, sandboxed, setMode, touch,
 } from "./unix"
 
@@ -56,8 +56,8 @@ function copyFile(from: string, to: string) throws {
 }
 
 /// The formula or the cask that the steps are about. `keg` has its files. Only a cask has `apps`, the folder for apps, and other
-/// folders where its programs may write.
-export struct Place { prefix: string, name: string, version: string, keg: string, apps: string = "", more: string[] = [] }
+/// folders where its programs may write. While steps are done there is `home`, a new folder that all programs get as their home, as with brew.
+export struct Place { prefix: string, name: string, version: string, keg: string, home: string = "", apps: string = "", more: string[] = [] }
 
 /// The kinds of steps that `finish` can do. Steps for Linux do nothing here.
 const STEPS = [
@@ -78,10 +78,22 @@ export function checkCaskSteps(steps: Json, name: string) throws {
 
 /// Does steps of a cask, whose files are in `folder`. If it only `goesAway`, the links go that were made when it came.
 export function doCaskSteps(settings: Settings, steps: Json, token: string, version: string, folder: string, apps: string, goesAway: bool): string throws {
-  const place: Place = { prefix: settings.prefix, name: token, version, keg: folder, apps }
-  for (const step of steps.items) for (const key of ["path", "source", "target"]) {
-    const at = step.place(key)
-    if (at >= 0) place.more.push(folderOf(pathOf(settings, place, step.items[at])))
+  const home = try newFolder(`${settings.temporary}/${token}-steps`)
+  try {
+    const said = caskSteps(settings, steps, { prefix: settings.prefix, name: token, version, keg: folder, home, apps }, goesAway)
+    cleanUp(home)
+    return said
+  } catch (e) { cleanUp(home); throw e }
+}
+
+function caskSteps(settings: Settings, steps: Json, own place: Place, goesAway: bool): string throws {
+  for (const step of steps.items) {
+    for (const key of ["path", "source", "target"]) {
+      const at = step.place(key)
+      if (at >= 0) place.more.push(folderOf(pathOf(settings, place, step.items[at])))
+    }
+    const at = step.place("writable_paths")
+    if (at >= 0) for (const one of step.items[at].items) place.more.push(pathOf(settings, place, one))
   }
   let said = ""
   const known = new Map<string, bool>()
@@ -113,13 +125,17 @@ export function checkSteps(entry: Json, name: string) throws {
 export function finish(settings: Settings, formula: Formula, keg: string): string throws {
   const at = formula.entry.place("post_install_steps")
   if (at < 0) return ""
+  const home = try newFolder(`${settings.temporary}/${formula.name}-steps`)
   const place: Place = {
-    prefix: settings.prefix.clone(), name: formula.name.clone(), keg: keg.clone(), version: formula.version.slice(0, formula.version.indexOf("_") ?? formula.version.length),
+    prefix: settings.prefix.clone(), name: formula.name.clone(), keg: keg.clone(), home: home.clone(), version: formula.version.slice(0, formula.version.indexOf("_") ?? formula.version.length),
   }
   let said = ""
   // What a condition says is found out once, before the first step that asks for it.
   const known = new Map<string, bool>()
-  for (const step of formula.entry.items[at].items) if (applies(settings, place, step, known)) said += try doStep(settings, place, step)
+  try {
+    for (const step of formula.entry.items[at].items) if (applies(settings, place, step, known)) said += doStep(settings, place, step)
+  } catch (e) { cleanUp(home); throw e }
+  cleanUp(home)
   return said
 }
 
@@ -367,10 +383,7 @@ function runStep(settings: Settings, place: Place, step: Json, command: string[]
   }
   if (output != "") try makeFolders(folderOf(output))
   if (step.isTrue("sudo")) words = try rooted(words)
-  else {
-    words = confined(settings, place, words)
-    if (place.apps != "" && !step.isTrue("network_access")) words[2] = words[2].replaceAll("(allow default)", "(allow default)(deny network*)")
-  }
+  else words = confined(settings, place, words, place.apps != "" && !step.isTrue("network_access"))
   let said = ""
   // What a formula says is only in the way of somebody who watches, unless it goes wrong.
   const status = output == "" && place.apps == "" && !step.isTrue("suppress_stderr") ? try ask(words, mut said, "")
@@ -386,14 +399,16 @@ function mustRun(settings: Settings, place: Place, words: string[]) throws {
 }
 
 /// The same words, for a program that may write where the files of formulae are, and to the folders for temporary files.
-function confined(settings: Settings, place: Place, words: string[]): string[] {
+function confined(settings: Settings, place: Place, words: string[], offline: bool = false): string[] {
   const writes = ["Cellar", "etc", "var", "bin", "sbin", "lib", "include", "share", "Frameworks", "libexec"].map(folder => `${settings.prefix}/${folder}`)
-  for (const folder of [settings.cache, "/private/tmp", "/private/var/tmp", environment("TMPDIR") ?? "/private/tmp"]) writes.push(folder.clone())
+  for (const folder of [settings.cache, place.home, "/private/tmp", "/private/var/tmp", environment("TMPDIR") ?? "/private/tmp"]) writes.push(folder.clone())
   if (place.apps != "") { writes.push(folderOf(place.keg)); writes.push(place.apps.clone()) }
   for (const folder of place.more) writes.push(folder.clone())
   const own = ["locks", "tmp"].map(folder => `${settings.prefix}/var/homebrew/${folder}`)
   if (settings.repository != settings.prefix) own.push(settings.repository.clone())
-  return sandboxed(words, writes, [settings.prefix, settings.repository], own)
+  const all = sandboxed(words, writes, [settings.prefix, settings.repository], own)
+  if (offline) all[2] = all[2].replaceAll("(allow default)", "(allow default)(deny network*)")
+  return housed(all, place.home)
 }
 
 function linkFrom(from: string, to: string) throws {
