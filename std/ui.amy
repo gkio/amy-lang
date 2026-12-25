@@ -901,12 +901,28 @@ export struct Pen {
     }
   }
 
+  /// What happened just now also happened for a part of the canvas.
+  _tell(mut part: Pen) {
+    part.pressed = this.pressed;
+    part.moved = this.moved;
+    part.released = this.released;
+    part.button = this.button;
+    part.clicks = this.clicks;
+    part.shift = this.shift;
+    part.alt = this.alt;
+    part.main = this.main;
+    part.wheelX = this.wheelX;
+    part.wheelY = this.wheelY;
+    part.zoom = this.zoom;
+  }
+
   /// Everything that is drawn in the body only shows inside of a part of the canvas.
   clip<E>(x: f64, y: f64, width: f64, height: f64, body: (pen: Pen) => void throws E): void throws E {
-    const inner: Pen = {
+    let inner: Pen = {
       width: this.width, height: this.height, x: this.x, y: this.y, over: this.over, held: this.held, _left: max(this._left, x),
       _top: max(this._top, y), _right: min(this._right, x + width), _bottom: min(this._bottom, y + height), _turn: this._turn,
     };
+    this._tell(mut inner);
     try body(inner);
   }
 
@@ -926,6 +942,7 @@ export struct Pen {
       width: this.width, height: this.height, x: (d * right - c * under) / size, y: (a * under - b * right) / size, over: this.over, held: this.held,
       _left: -1000000.0, _top: -1000000.0, _right: 1000000.0, _bottom: 1000000.0,
     };
+    this._tell(mut inner);
     unsafe {
       mut ui = current("turned")[0];
       let made: Turn = { a, b, c, d, e, f, left: this._left, top: this._top, right: this._right, bottom: this._bottom };
