@@ -87,6 +87,30 @@ search chrome
 search --cask chrmoe
 search rust
 search
+deps --annotate --include-build --include-test abseil
+deps --include-test abseil
+deps --include-requirements --include-build --annotate --union sourcekitten swiftlint
+deps --tree --prune --annotate --include-requirements swiftlint wget
+deps --graph --dot --include-build wget
+deps --graph jq
+deps --HEAD --include-build jq hello
+deps --tree --HEAD ballerburg
+deps --include-implicit --direct megatools crun --union
+deps --os=linux --arch=intel wget --include-build
+deps --os sequoia wget
+deps --installed --include-requirements --direct
+deps --direct --full-name --cask restic-browser
+deps --include-requirements --direct --cask agentiloop-agent aptible --union
+deps --tree --graph jq
+deps --prune jq
+deps --installed --missing jq
+deps --formula --cask jq
+deps --os=all jq
+deps --arch=foo jq
+deps --missing --include-requirements swiftlint
+deps --skip-recommended jq
+uses --include-implicit lzip
+uses --include-build --installed readline
 deps jq
 deps
 deps --installed
@@ -249,6 +273,8 @@ def check(line):
     # Brew notes this time in UTC, and then reads it as if it were local.
     out, said = [re.sub(r'"installed_time": \d+', "", text) for text in (out, theirs[1])]
     theirs = (theirs[0], said, theirs[2])
+    # An old name, which brew only shows if it asks for all.
+    theirs = (theirs[0], theirs[1].replace(" openssl openssl@4 ", " openssl@4 "), theirs[2])
     # In the order in which the downloads end.
     if words(errors) == words(theirs[2]):
         errors = theirs[2]

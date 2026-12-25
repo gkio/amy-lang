@@ -2,6 +2,11 @@
 import { How } from "./cask"
 import { caskOptions } from "./parts"
 
+/// The flags that have a value, which can also be the next word.
+const VALUES = ["--os", "--arch", "--bottle-tag", "--file", "--language", "--branch", "--max-count", "--max-wait", "--sudo-service-user", "--days", "--category", "--minimum-version", "--min-version",
+  "--severity", "--hide", "--command", "--destdir", "--appdir", "--keyboard-layoutdir", "--colorpickerdir", "--prefpanedir", "--qlplugindir", "--mdimporterdir", "--dictionarydir", "--fontdir", "--servicedir",
+  "--input-methoddir", "--internet-plugindir", "--audio-unit-plugindir", "--vst-plugindir", "--vst3-plugindir", "--screen-saverdir"]
+
 /// The words of a command: `flags` in the order given, and `names`.
 export struct Words { command: string, flags: string[], names: string[] }
 
@@ -14,6 +19,7 @@ export function wordsOf(words: string[]): Words {
     if (starts && found.names.length > 0) { if (words[i] != "--" || found.names.length > 1 || found.command == "exec") found.names.push(words[i]) }
     else if (words[i] == "--") onlyNames = true
     else if (starts && i + 1 < words.length && (words[i] == "--formulae" || words[i] == "--sandbox")) { found.flags.push(`${words[i]}=${words[i + 1]}`); i += 1 }
+    else if (!onlyNames && i + 1 < words.length && (VALUES.some(flag => flag == words[i]) || words[i] == "--prune" && found.command == "cleanup")) { found.flags.push(`${words[i]}=${words[i + 1]}`); i += 1 }
     else if (words[i].startsWith("-") && !onlyNames) found.flags.push(words[i])
     else found.names.push(words[i])
   }
@@ -28,6 +34,19 @@ export function flagsOf(words: Words, known: string[]): bool[] throws {
 
 export function unknownFlag(command: string, flag: string): Error { return new Error(`AmyBrew has no flag ${flag} for ${command}. All about this command: amybrew help ${command}`, "USAGE") }
 
+/// Takes the value of a flag such as `--os=linux` out of the flags. Returns "" if it is not there.
+export function takeValue(mut flags: string[], flag: string): string {
+  let value = ""
+  for (const one of flags) if (one.startsWith(`${flag}=`)) value = one.slice(flag.length + 1, one.length).clone()
+  flags = flags.filter(one => !one.startsWith(`${flag}=`))
+  return value
+}
+
+/// Stops if two flags are given that contradict each other.
+export function exclusive(words: Words, one: string, other: string) throws {
+  if (words.flags.some(flag => flag == one) && words.flags.some(flag => flag == other)) throw new Error(`Options ${one} and ${other} are mutually exclusive.`, "USAGE")
+}
+
 /// Whether only formulae or only casks are meant.
 export struct Only { formulae: bool, casks: bool }
 
@@ -36,7 +55,7 @@ const KINDS = ["--formula", "--formulae", "--cask", "--casks"]
 export function kindsOf(words: Words): Only throws {
   const given = KINDS.map(flag => words.flags.some(other => other == flag))
   const [formulae, casks] = [given[0] || given[1], given[2] || given[3]]
-  if (formulae && casks) throw new Error("--formula and --cask are mutually exclusive.", "USAGE")
+  if (formulae && casks) throw new Error("Options --formula and --cask are mutually exclusive.", "USAGE")
   return { formulae, casks }
 }
 

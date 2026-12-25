@@ -9,6 +9,10 @@ struct Command { names: string[], after: string, does: string, flags: string[] =
 const KINDS = "--formula, --cask|only formulae, or only casks"
 const DRY = "-n, --dry-run|only say what would be done"
 const PLACES = "--appdir=, --fontdir= ...|put apps, fonts and so on somewhere else"
+const BUILDING = "--include-build, --include-test|also for building or testing"
+const OPTIONAL = "--include-optional|also what it works without"
+const IMPLICIT = "--include-implicit|also what unpacks its source"
+const LESS = "--skip-recommended|without what is only recommended"
 
 function commands(): Command[] {
   return [
@@ -29,8 +33,8 @@ function commands(): Command[] {
     { names: ["desc"], after: "NAME ...", does: "one line about each", flags: [KINDS, "-s, --search|find a text in names and descriptions", "-n, --name|only in names", "-d, --description|only in descriptions"] },
     { names: ["home", "homepage"], after: "[NAME ...]", does: "open the page of a package in the browser", flags: [KINDS] },
     { names: ["list", "ls"], after: "[NAME ...]", does: "what is installed, or the files of a package", flags: [KINDS, "--versions|with versions", "--versions --json|for programs", "--pinned|only what is pinned", "-1, -l, -r, -t|as in `ls`"] },
-    { names: ["deps"], after: "[NAME ...]", does: "what a package needs", flags: [KINDS, "--tree|as a tree", "--direct|only what it asks for itself", "--installed|for everything that is installed", "--missing|only what is not there", "--union|all, instead of what they have in common", "-n, --topological|in the order of installation", "--for-each|a line for each", "--include-build, --include-test|also for building or testing"] },
-    { names: ["uses"], after: "NAME ...", does: "what needs a package", flags: [KINDS, "--installed|only what is installed", "--recursive|also what needs that", "--missing|only what is not there", "--include-build, --include-test|also for building or testing"] },
+    { names: ["deps"], after: "[NAME ...]", does: "what a package needs", flags: [KINDS, "--tree, --graph|as a tree, or drawn in the browser", "--dot, --prune|graph as text; tree: each part only once", "-1, --direct, --declared|only what it asks for itself", "--installed|for everything that is installed", "--missing|only what is not there", "--union|all, instead of what they have in common", "-n, --topological|in the order of installation", "--for-each|a line for each", "--full-name|with the tap", "--annotate|say what each is for", BUILDING, OPTIONAL, IMPLICIT, LESS, "--include-requirements|also what is no formula, such as Xcode", "--HEAD|of the newest source", "--os=, --arch=|on another system", "--brewfile=|for what a Brewfile lists"] },
+    { names: ["uses"], after: "NAME ...", does: "what needs a package", flags: [KINDS, "--installed|only what is installed", "--recursive|also what needs that", "--missing|only what is not there", BUILDING, OPTIONAL, IMPLICIT, LESS] },
     { names: ["leaves"], after: "", does: "what nothing else needs", flags: ["-r, --installed-on-request|only what you wanted", "-p, --installed-as-dependency|only what came for something else"] },
     { names: ["missing"], after: "[NAME ...]", does: "what is needed and not there" },
     { names: ["services"], after: "[list | info | start | stop | restart | run | kill | cleanup] [NAME ...]", does: "what runs in the background", flags: ["--all|all of them", "--json|for programs", "-v, --verbose|with everything", "--keep|stop: start again with the next login", "--no-wait, --max-wait=|stop: how long to wait", "--file=|start: with this service file", "--sudo-service-user=|start as root: as this user"] },

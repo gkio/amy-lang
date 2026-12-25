@@ -1,9 +1,8 @@
 //! What somebody who looks after this Mac does not want on it, as `HOMEBREW_FORBIDDEN_FORMULAE` and others say.
-import { Json, Type } from "./json"
+import { Json, Type, withoutColon } from "./json"
 import { Settings } from "./settings"
 import { remoteOf, taps } from "./taps"
 import { small } from "./spelling"
-import { withoutColon } from "./parts"
 import { environment } from "./unix"
 
 function words(name: string): string[] { return (environment(`HOMEBREW_${name}`) ?? "").replaceAll("\n", " ").split(" ").filter(word => word != "") }

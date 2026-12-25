@@ -144,6 +144,19 @@ function findBroken(folder: string, found: string[]) {
   } catch (e) { }
 }
 
+/// A text as a part of an address.
+export function encoded(text: string): string {
+  let out = ""
+  const digits = "0123456789ABCDEF"
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    const [high, low] = [c as i64 / 16, c as i64 % 16]
+    const isPlain = c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_" || c == "." || c == "~"
+    out += isPlain ? text.slice(i, i + 1) : `%${digits.slice(high, high + 1)}${digits.slice(low, low + 1)}`
+  }
+  return out
+}
+
 /// Opens pages in the browser that the user wants.
 export function browse(pages: string[]) throws {
   const words = [environment("HOMEBREW_BROWSER") ?? ""]
