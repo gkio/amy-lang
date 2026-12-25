@@ -144,6 +144,12 @@ fn shared_values() {
     try_schedules("shared", &["1"]);
 }
 
+/// Trees of groups that are cancelled in all ways, also while they grow: everything in them wakes up, and nothing else does.
+#[test]
+fn cancelled_trees() {
+    try_schedules("cancel", &["2"]);
+}
+
 /// A group whose time is over ends early, once, and says so. One that ends in time forgets its limit.
 #[test]
 fn time_limits() {

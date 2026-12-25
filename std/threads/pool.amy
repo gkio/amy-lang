@@ -985,7 +985,7 @@ export function finishTasks(group: Ptr<State>, early: bool) {
   unsafe {
     group[0].worker[0].group = group[0].owner;
     if (group[0].open == 0 && group[0].worker[0].end == group[0].base) return;
-    if (early) stopTasks(group);
+    if (early) leaveTasks(group);
     amy_rarely(__code(runRest(null, null)), group as Ptr<u8>, null);
   }
 }
@@ -1040,9 +1040,20 @@ export function waitForOthers(me: Ptr<Worker>, group: Ptr<State>) {
   }
 }
 
-/// Tells the tasks of a group to stop, because it ends early.
+/// Tells the tasks of a group to stop, because its own thread leaves the block early. If all are over, nobody waits in there.
+function leaveTasks(group: Ptr<State>) {
+  unsafe {
+    if (amy_load(__address(group[0].over)) != group[0].open) stopTasks(group);
+    else amy_replace(__address(group[0].cancelled), 0, STOPPED);
+  }
+}
+
+/// Tells the tasks of a group to stop.
 function stopTasks(group: Ptr<State>) {
-  unsafe { if (amy_replace(__address(group[0].cancelled), 0, STOPPED) == 1) endWaits(group); }
+  unsafe {
+    // Whoever cancelled a group around this one ends the waits in here as well.
+    if (amy_replace(__address(group[0].cancelled), 0, STOPPED) == 1 && !isCancelled(group[0].owner)) endWaits(group);
+  }
 }
 
 /// Lets those tasks of a cancelled group go on that wait for something else than work.
@@ -1077,7 +1088,7 @@ export function endGroup(group: Ptr<State>, early: bool): Ptr<Error> {
 export function failGroup(group: Ptr<State>, error: Ptr<Error>): Ptr<Error> {
   unsafe {
     const pool = group[0].worker[0].pool;
-    stopTasks(group);
+    leaveTasks(group);
     amy_pause();
     hold(pool);
     // If a task was first, the block may only have failed because of that.
