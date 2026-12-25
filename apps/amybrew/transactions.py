@@ -379,7 +379,7 @@ def told(text):
     text = re.sub(r"Warning: linkage is a developer command.*?brew developer off\n\n", "", text, flags=re.S)
     text = re.sub(r"(was successfully installed)[!.]", r"\1.", text)
     # Brew explains the whole command before it says what is wrong.
-    text = re.sub(r"Usage: brew .*?\nError: Invalid usage: ", "Error: ", text, flags=re.S)
+    text = re.sub(r"Usage: (\[sudo\] )?brew .*?\nError: Invalid usage: ", "Error: ", text, flags=re.S)
     # Brew lets `codesign` write a new signature with other pages, and what a database says comes at any time.
     text = re.sub(r"(/lpeg/[^\n]*files, )[\d.]+KB", r"\1", text)
     text = re.sub(r"initdb: (warning|hint): [^\n]*\n", "", text)

@@ -15,6 +15,9 @@ ENVIRONMENT = {
     "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "AMYBREW_PREFIX": prefix, "HOMEBREW_BROWSER": "/bin/echo",
 }
 
+# Without this folder, `brew list --versions --cask` ends with an error of Ruby.
+os.makedirs(f"{PREFIX}/Caskroom", exist_ok=True)
+
 QUERIES = """
 --prefix
 --prefix jq

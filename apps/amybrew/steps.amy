@@ -371,7 +371,11 @@ function runStep(settings: Settings, place: Place, step: Json, command: string[]
     words = confined(settings, place, words)
     if (place.apps != "" && !step.isTrue("network_access")) words[2] = words[2].replaceAll("(allow default)", "(allow default)(deny network*)")
   }
-  const status = try run(words, output == "" ? "/dev/null" : `${output}.new`, step.isTrue("suppress_stderr") ? "/dev/null" : "")
+  let said = ""
+  // What a formula says is only in the way of somebody who watches, unless it goes wrong.
+  const status = output == "" && place.apps == "" && !step.isTrue("suppress_stderr") ? try ask(words, mut said, "")
+    : try run(words, output == "" ? "/dev/null" : `${output}.new`, step.isTrue("suppress_stderr") ? "/dev/null" : "")
+  if (!settings.terminal || status != 0) try writeOutput(said)
   if (output != "" && status == 0) try renamePath(`${output}.new`, output)
   if (status != 0 && !step.isTrue("allow_failure")) throw new Error(`${nameOf(command[0])} ended with ${status}`, "STEP")
 }
