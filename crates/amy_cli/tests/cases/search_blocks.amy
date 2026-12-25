@@ -27,21 +27,35 @@ function check<T>(name: string, other: T, wanted: T) {
   print(`${name}: ${wrong} wrong`)
 }
 
-check<u8>("u8", 1, 255)           //= u8: 0 wrong
-check<bool>("bool", false, true)  //= bool: 0 wrong
-check<Color>("enum", Color.Red, Color.Green)  //= enum: 0 wrong
-check<i16>("i16", 256, 1)         //= i16: 0 wrong
-check<i32>("i32", 65536, 0)       //= i32: 0 wrong
-check<i64>("i64", 4294967296, 0)  //= i64: 0 wrong
-check<f32>("f32", 0.5, 0.25)      //= f32: 0 wrong
-check<f64>("f64", 1.0, -0.0)      //= f64: 0 wrong
-check<i32 | null>("null", 0, null)  //= null: 0 wrong
-check<Point>("struct", { x: 1, y: 2 }, { x: 2, y: 1 })  //= struct: 0 wrong
-check<string>("text", "a", "b")   //= text: 0 wrong
+check<u8>("u8", 1, 255)
+//= u8: 0 wrong
+check<bool>("bool", false, true)
+//= bool: 0 wrong
+check<Color>("enum", Color.Red, Color.Green)
+//= enum: 0 wrong
+check<i16>("i16", 256, 1)
+//= i16: 0 wrong
+check<i32>("i32", 65536, 0)
+//= i32: 0 wrong
+check<i64>("i64", 4294967296, 0)
+//= i64: 0 wrong
+check<f32>("f32", 0.5, 0.25)
+//= f32: 0 wrong
+check<f64>("f64", 1.0, -0.0)
+//= f64: 0 wrong
+check<i32 | null>("null", 0, null)
+//= null: 0 wrong
+check<Point>("struct", { x: 1, y: 2 }, { x: 2, y: 1 })
+//= struct: 0 wrong
+check<string>("text", "a", "b")
+//= text: 0 wrong
 
 // NaN is equal to nothing, not even to itself, and both zeros are equal.
 const floats: f64[] = []
 for (let i = 0; i < 20; i++) floats.push(i == 13 ? 0.0 / 0.0 : i == 17 ? -0.0 : 1.0)
-print(floats.includes(0.0 / 0.0))  //= false
-print(floats.indexOf(0.0) ?? -1)  //= 17
-print(floats == floats)  //= false
+print(floats.includes(0.0 / 0.0))
+//= false
+print(floats.indexOf(0.0) ?? -1)
+//= 17
+print(floats == floats)
+//= false
