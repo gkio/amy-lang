@@ -1352,6 +1352,7 @@ impl<'a> Reader<'a> {
             } else if called == FRAME {
                 Some(Instruction::Frame { to: self.make(f, name, ty) })
             } else if called == CALLS {
+                f.arguments.truncate(start);
                 let table = self.named(b"amy.calls", Symbol::Named);
                 self.alias(f, name, Operand::Symbol(table, 0));
                 return Some(());

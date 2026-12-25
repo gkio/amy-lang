@@ -1,0 +1,543 @@
+//! What a Brewfile can name besides packages of Homebrew: extensions of VS Code, apps of the App Store, and what npm, Go, Cargo, uv and
+//! Krew have. Each of them is asked through its own program.
+import { readFile } from "fs"
+import { Settings } from "./settings"
+import { Entry } from "./brewfile"
+import { Json, Type, parseJson, plain } from "./json"
+import { compareVersions } from "./version"
+import { foldersIn } from "./cellar"
+import { small } from "./spelling"
+import { ask, environment, folderOf, isExecutable, isFolder, isLink, nameOf, newFolder, realPath, removeAll, removeFile, run, start, wait } from "./unix"
+
+/// Who installs one kind of line. `label` is what brew calls one of its packages in `check`, `one` in a sentence, and `title` all of
+/// them. `programs` are the names of the program, of which the first counts that is there, and `comes` is the package that brings it.
+/// With `together` it can take several names at once.
+export struct Shop { kind: string, label: string, one: string, title: string, programs: string[], comes: string, together: bool }
+
+/// In the order in which `dump` writes them.
+export function shops(): Shop[] {
+  return [
+    { kind: "mas", label: "App", one: "app", title: "Mac App Store apps", programs: ["mas"], comes: "mas", together: true },
+    { kind: "vscode", label: "VSCode Extension", one: "VSCode extension", title: "VSCode extensions", programs: ["code", "codium", "cursor", "code-insiders"], comes: "visual-studio-code", together: true },
+    { kind: "go", label: "Go Package", one: "Go package", title: "Go packages", programs: ["go"], comes: "go", together: false },
+    { kind: "cargo", label: "Cargo Package", one: "Cargo package", title: "Cargo packages", programs: ["cargo"], comes: "rust", together: true },
+    { kind: "uv", label: "uv Tool", one: "uv tool", title: "uv tools", programs: ["uv"], comes: "uv", together: false },
+    { kind: "krew", label: "Krew Plugin", one: "Krew plugin", title: "Krew plugins", programs: ["kubectl-krew"], comes: "krew", together: false },
+    { kind: "npm", label: "npm Package", one: "npm package", title: "npm packages", programs: ["npm"], comes: "node", together: true },
+  ]
+}
+
+/// Something that is installed. `id` is the number of an app, or the file of a Go program. `origin` is all that is known about where it
+/// comes from: a commit behind `#` for Cargo, a module for Go, and the versions that uv may take.
+export struct Thing { name: string, id: string = "", version: string = "", source: string = "", extras: string[] = [], origin: string = "" }
+
+/// One of them on this Mac. `program` is "" if it is not there.
+export struct Store {
+  shop: Shop
+  program: string
+  things: Thing[]
+
+  /// What a line of a Brewfile stands for here, or -1.
+  find(entry: Entry): i64 {
+    for (let i = 0; i < this.things.length; i++) {
+      const thing = this.things[i]
+      switch (this.shop.kind) {
+        case "mas": if (parseInt(thing.id) == parseInt(entry.at("id"))) return i
+        case "vscode": if (thing.name == small(entry.name)) return i
+        case "cargo": if (thing.name == entry.name.trim() && thing.source == plainSource(entry.at("source"))) return i
+        case "uv": if (thing.name == uvName(entry.name) && thing.source == entry.at("source").trim() && sameTexts(thing.extras, inOrder(entry.listAt("with")))) return i
+        default: if (thing.name == entry.name) return i
+      }
+    }
+    return -1
+  }
+}
+
+function sameTexts(a: string[], b: string[]): bool { return a.join("\n") == b.join("\n") }
+
+/// Without spaces around them, each once, sorted.
+function inOrder(texts: string[]): string[] {
+  const all: string[] = []
+  for (const text of texts) if (text.trim() != "" && !all.some(other => other == text.trim())) all.push(text.trim().clone())
+  all.sort()
+  return all
+}
+
+// ---- What is there ----
+
+/// The program of a shop: where the user would find it, or among what is installed here.
+function programOf(settings: Settings, shop: Shop): string {
+  for (const name of shop.programs) for (const folder of `${environment("PATH") ?? ""}:${settings.prefix}/bin`.split(":")) {
+    const path = `${folder}/${name}`
+    if (folder.startsWith("/") && !isFolder(path) && isExecutable(path)) return path
+  }
+  return ""
+}
+
+/// The words that start the program. npm finds its own Node only in the PATH.
+function calling(settings: Settings, program: string, rest: string[]): string[] {
+  const words = ["/usr/bin/env", `PATH=${folderOf(program)}:${environment("PATH") ?? "/usr/bin:/bin"}:${settings.prefix}/opt/node/bin`, program]
+  for (const word of rest) words.push(word)
+  return words
+}
+
+/// Asks for all that is installed. For Go it is what is in its folder for programs.
+function asking(kind: string): string[] {
+  switch (kind) {
+    case "vscode": return ["--list-extensions"]
+    case "npm": return ["list", "-g", "--depth=0", "--json"]
+    case "cargo": return ["install", "--list"]
+    case "uv": return ["tool", "list", "--show-with", "--show-extras", "--show-version-specifiers"]
+    default: return ["list"]
+  }
+}
+const GO = "at=$(\"$0\" env GOBIN) || exit; [ -n \"$at\" ] || at=$(\"$0\" env GOPATH)/bin; [ -d \"$at\" ] || exit 0; exec \"$0\" version -m \"$at\""
+
+/// The shops for these kinds of lines, with what they have installed. All of them are asked at the same time, as each needs a while.
+export function visit(settings: Settings, kinds: string[]): Store[] throws {
+  const stores: Store[] = []
+  if (kinds.length == 0) return stores
+  const folder = try newFolder(`${settings.temporary}/amybrew-shops-`)
+  const running: i64[] = []
+  let wrong = ""
+  for (const shop of shops()) {
+    if (!kinds.some(kind => kind == shop.kind)) continue
+    const program = programOf(settings, shop)
+    let id = -1
+    if (program != "") {
+      const words = shop.kind == "go" ? calling(settings, "/bin/sh", ["-c", GO, program]) : calling(settings, program, asking(shop.kind))
+      try { id = start(words, `${folder}/${shop.kind}`, `${folder}/${shop.kind}-errors`) } catch (e) { wrong = e.message }
+    }
+    running.push(id)
+    stores.push({ shop: { kind: shop.kind, label: shop.label, one: shop.one, title: shop.title, programs: shop.programs.map(name => name), comes: shop.comes, together: shop.together }, program, things: [] })
+  }
+  for (let i = 0; i < stores.length; i++) {
+    if (running[i] < 0) continue
+    const status = wait(running[i])
+    const kind = stores[i].shop.kind
+    try { stores[i].things = thingsIn(kind, readFile(`${folder}/${kind}`), status) } catch (e) {
+      let said = ""
+      try { said = readFile(`${folder}/${kind}-errors`).trim() } catch (e) { }
+      wrong = `${stores[i].program} could not list its ${stores[i].shop.title}: ${said == "" ? e.message : said}`
+    }
+  }
+  try removeAll(folder)
+  if (wrong != "") throw new Error(wrong, "SHOP")
+  return stores
+}
+
+/// Reads what the program of a shop has listed.
+export function thingsIn(kind: string, text: string, status: i64 = 0): Thing[] throws {
+  if (kind == "npm") return try npmThings(text, status)
+  if (status != 0) throw new Error(`it ended with ${status}`, "SHOP")
+  const things: Thing[] = []
+  if (kind == "go") return goThings(text)
+  for (const line of text.split("\n")) {
+    const thing = kind == "mas" ? appIn(line) : kind == "cargo" ? crateIn(line) : kind == "uv" ? toolIn(line) : wordIn(line, kind == "vscode")
+    if (thing != null && !things.some(other => other.name == thing.name && other.id == thing.id && other.source == thing.source)) things.push(copyOfThing(thing))
+  }
+  if (kind == "mas") things.sort((a, b) => small(a.name) < small(b.name) ? -1 : 1)
+  if (kind == "uv") things.sort((a, b) => a.name < b.name ? -1 : 1)
+  return things
+}
+
+function copyOfThing(thing: Thing): Thing { return { name: thing.name, id: thing.id, version: thing.version, source: thing.source, extras: thing.extras.map(text => text), origin: thing.origin } }
+
+function isDigit(c: u8): bool { return c >= "0" && c <= "9" }
+
+/// A plugin of Krew, or an extension such as `golang.go`. VS Code writes other lines too, such as notes about its own updates.
+function wordIn(line: string, isExtension: bool): Thing | null {
+  const word = line.trim()
+  if (word == "" || word.includes(" ")) return null
+  if (!isExtension) return { name: word.clone() }
+  const dot = word.indexOf(".") ?? 0
+  if (dot == 0 || dot + 1 == word.length || word.startsWith("-") || word[dot + 1] == ".") return null
+  for (let i = 0; i < word.length; i++) if (!(word[i] >= "a" && word[i] <= "z" || word[i] >= "A" && word[i] <= "Z" || isDigit(word[i]) || word[i] == "-" || i >= dot && (word[i] == "." || word[i] == "_"))) return null
+  return { name: small(word) }
+}
+
+/// `497799835  Xcode  (15.4)`.
+function appIn(line: string): Thing | null {
+  const text = line.trim()
+  let digits = 0
+  while (digits < text.length && isDigit(text[digits])) digits++
+  if (digits == 0 || digits == text.length || text[digits] != " ") return null
+  const rest = text.slice(digits, text.length).trim()
+  let end = rest.length
+  while (end > 0 && rest[end - 1] != " ") end--
+  const version = rest.slice(end, rest.length).replaceAll("(", "").replaceAll(")", "")
+  for (let i = 0; i < version.length; i++) if (!isDigit(version[i]) && version[i] != ".") return null
+  return end == 0 ? null : { name: visible(rest.slice(0, end).trim()), id: text.slice(0, digits).clone(), version }
+}
+
+/// Without letters that nobody sees, which the names of some apps have: control characters, and marks for the direction of the text.
+function visible(text: string): string {
+  let kept = ""
+  let from = 0
+  for (let i = 0; i < text.length; i++) {
+    const next = i + 1 < text.length ? text[i + 1] : 0
+    const last = i + 2 < text.length ? text[i + 2] : 0
+    const size = text[i] < 32 || text[i] == 127 ? 1 : text[i] == 0xc2 && (next < 0xa0 || next == 0xad) ? 2
+      : text[i] == 0xe2 && (next == 0x80 && (last >= 0x8b && last <= 0x8f || last >= 0xaa && last <= 0xae) || next == 0x81 && last >= 0xa0 && last <= 0xaf) || text[i] == 0xef && next == 0xbb && last == 0xbf ? 3 : 0
+    if (size == 0) continue
+    kept += text.slice(from, i)
+    from = i + size
+    i = from - 1
+  }
+  return kept + text.slice(from, text.length)
+}
+
+/// `ripgrep v14.1.0:`, or with where it comes from: `tool v0.1.0 (https://github.com/some/tool?branch=main#1a2b3c4d):`.
+function crateIn(line: string): Thing | null {
+  if (line.startsWith(" ") || line.startsWith("\t")) return null
+  const words = line.split(" ").filter(word => word != "")
+  if (words.length < 2 || !words[1].startsWith("v") || words[1].length < 2 || words[0].includes(":")) return null
+  const origin = words.length > 2 && words[2].startsWith("(") ? words[2].slice(1, words[2].length).split(")")[0].clone() : ""
+  return { name: words[0].clone(), version: words[1].slice(1, words[1].length).split(":")[0].clone(), source: plainSource(origin), origin }
+}
+
+/// Where Git finds a crate, without the commit. "" for a folder on this Mac, which means nothing anywhere else.
+function plainSource(source: string): string {
+  const plain = source.trim().split("#")[0]
+  return ["ssh://", "git://", "http://", "https://"].some(start => plain.startsWith(start)) ? plain.clone() : ""
+}
+
+/// `black v24.2.0 [required: >=24] [with: click, rich>=13] [extras: jupyter]`. Lines with `-` name its programs.
+function toolIn(line: string): Thing | null {
+  const words = line.split(" ").filter(word => word != "")
+  if (words.length < 2 || line.startsWith(" ") || line.startsWith("-") || !words[1].startsWith("v")) return null
+  const required = inBrackets(line, "required")
+  const extras = inOrder(inBrackets(line, "extras").split(","))
+  const isAddress = (required.startsWith("git+") || required.startsWith("https://") || required.startsWith("http://") || required.endsWith(".git")) && !isLocal(required)
+  return { name: extras.length == 0 ? words[0].clone() : `${words[0]}[${extras.join(",")}]`, extras: withOthers(inBrackets(line, "with")), source: isAddress ? required : "", origin: isBound(required) ? required : "" }
+}
+
+function inBrackets(line: string, key: string): string {
+  const parts = line.split(`[${key}:`)
+  return parts.length < 2 ? "" : parts[1].split("]")[0].trim().clone()
+}
+
+/// Whether uv took a tool from this Mac.
+export function isLocal(source: string): bool {
+  const plain = source.startsWith("git+") ? source.slice(4, source.length) : source
+  return ["file://", "/", "./", "../"].some(start => plain.startsWith(start))
+}
+
+/// Whether this says which versions are allowed.
+function isBound(text: string): bool { return ["<", ">", "!=", "==", "~="].some(start => text.startsWith(start)) }
+
+/// The packages that uv has installed with a tool. A comma can also stand between two limits of one version: `rich>=13, <14`.
+function withOthers(text: string): string[] {
+  const all: string[] = []
+  for (const part of text.split(", ")) {
+    const one = part.trim()
+    if (one == "") continue
+    if (isBound(one) && all.length > 0) {
+      let end = 0
+      while ("<>=!~".includes(one.slice(end, end + 1)) && end + 1 < one.length) end++
+      all[all.length - 1] = `${all[all.length - 1]}, ${one.slice(0, end)}${one.slice(end, one.length).trim()}`
+      continue
+    }
+    // `name git+https://…` is `name @ git+https://…` for uv itself.
+    const address = one.indexOf("file://") ?? one.indexOf(" ")
+    const isDirect = address != null && address > 0 && !one.includes(" @ ") && one.slice(address, one.length).includes("://")
+    all.push(isDirect && address != null ? `${one.slice(0, address).trim()} @ ${one.slice(address, one.length).trim()}` : one.clone())
+  }
+  return inOrder(all)
+}
+
+/// `black[ jupyter,d ]` as `black[d,jupyter]`.
+function uvName(name: string): string {
+  const parts = name.trim().split("[")
+  if (parts.length != 2 || !parts[1].endsWith("]")) return name.trim()
+  const extras = inOrder(parts[1].slice(0, parts[1].length - 1).split(","))
+  return extras.length == 0 ? parts[0].trim() : `${parts[0].trim()}[${extras.join(",")}]`
+}
+
+/// The answer of `go version -m`: a line for each file, and behind it lines with a tab, such as `path`, and `mod` with module and version.
+function goThings(text: string): Thing[] {
+  const things: Thing[] = []
+  for (const line of text.split("\n")) {
+    const words = line.trim().split("\t")
+    if (line != "" && !line.startsWith("\t")) {
+      const end = line.indexOf(": ") ?? line.length
+      things.push({ name: "", id: line.slice(0, end).clone() })
+    } else if (things.length > 0 && words[0] == "path" && words.length > 1) things[things.length - 1].name = words[1].clone()
+    else if (things.length > 0 && words[0] == "mod" && words.length > 2) { things[things.length - 1].origin = words[1].clone(); things[things.length - 1].version = words[2].clone() }
+  }
+  // Go also looks into the folders inside, where the user may keep something else.
+  let folder = things.length == 0 ? "" : folderOf(things[0].id)
+  for (const thing of things) if (folderOf(thing.id).length < folder.length) folder = folderOf(thing.id)
+  const kept: Thing[] = []
+  for (const thing of things) if (thing.name != "" && thing.name != "command-line-arguments" && folderOf(thing.id) == folder && !nameOf(thing.id).startsWith(".") && !isLink(thing.id)) kept.push(copyOfThing(thing))
+  // In the order of the files, and not in that of the disk.
+  kept.sort((a, b) => a.id < b.id ? -1 : 1)
+  return kept
+}
+
+/// npm ends with 1 if something about what is installed is not as it should be, and still lists it.
+function npmThings(text: string, status: i64): Thing[] throws {
+  const all = try parseJson(text)
+  const at = all.place("dependencies")
+  const error = all.place("error")
+  const isOnlyMessy = status == 1 && at >= 0 && error >= 0 && all.items[error].textAt("code") == "ELSPROBLEMS"
+  if (all.type != Type.Object || status != 0 && !isOnlyMessy || status == 0 && error >= 0) throw new Error("its list is not as expected", "SHOP")
+  const things: Thing[] = []
+  if (at >= 0) for (let i = 0; i < all.items[at].keys.length; i++) {
+    if (all.items[at].keys[i] != "npm" && !all.items[at].items[i].isTrue("missing")) things.push({ name: all.items[at].keys[i].clone(), version: all.items[at].items[i].textAt("version") })
+  }
+  return things
+}
+
+/// The lines for a Brewfile.
+export function linesOf(store: Store): string[] {
+  const quoted = (text: string): string => plain(Json.of(text)).replaceAll("#{", "\\#{")
+  const lines: string[] = []
+  for (const thing of store.things) {
+    let line = `${store.shop.kind} ${quoted(thing.name)}`
+    if (store.shop.kind == "mas") line += `, id: ${thing.id}`
+    if (thing.extras.length > 0) line += `, with: [${thing.extras.map(text => quoted(text)).join(", ")}]`
+    if (thing.source != "") line += `, source: ${quoted(thing.source)}`
+    if (!lines.some(other => other == line)) lines.push(line)
+  }
+  return lines
+}
+
+// ---- What is old ----
+
+/// Runs the program and gets what it says, with what it says about mistakes if `all`.
+function said(settings: Settings, store: Store, rest: string[], all: bool = false): string throws {
+  const words = ["/bin/sh", "-c", `cd "$0" && exec "$@"${all ? " 2>&1" : ""}`, settings.temporary]
+  for (const word of calling(settings, store.program, rest)) words.push(word)
+  let text = ""
+  if (try ask(words, mut text) != 0) throw new Error(`\`${nameOf(store.program)} ${rest.join(" ")}\` failed${all && text != "" ? `: ${text.trim()}` : ""}`, "SHOP")
+  return text
+}
+
+/// For each line whether there is something newer than what is installed for it. What cannot be found out is a warning.
+export function oldOnes(settings: Settings, store: Store, entries: Entry[], mut warnings: string): bool[] {
+  let names: string[] = []
+  try {
+    const wanted = entries.map(entry => store.find(entry) >= 0 ? entry.name : "").filter(name => name != "")
+    if (wanted.length == 0) return entries.map(entry => false)
+    if (store.shop.kind == "mas") names = said(settings, store, ["outdated"]).split("\n").map(line => line.trim().split(" ")[0])
+    if (store.shop.kind == "npm") names = oldPackages(settings, store, wanted)
+    if (store.shop.kind == "krew") said(settings, store, ["update"])
+  } catch (e) { warnings += `Warning: Unable to check for upgrades of ${store.shop.title}. Using the installed versions.\n${e.message}\n`; return entries.map(entry => false) }
+  const old: bool[] = []
+  for (const entry of entries) {
+    const at = store.find(entry)
+    let isOld = false
+    if (at >= 0) try {
+      const thing = store.things[at]
+      switch (store.shop.kind) {
+        case "mas": isOld = names.some(id => parseInt(id) == parseInt(thing.id))
+        case "npm": isOld = names.some(name => name == entry.name)
+        case "go": isOld = isOldProgram(settings, store, thing.name)
+        case "cargo": isOld = isOldCrate(settings, store, thing)
+        case "uv": isOld = isOldTool(settings, store, entry, thing)
+        case "krew": isOld = isOldPlugin(settings, store, entry.name)
+        default: { }
+      }
+    } catch (e) { warnings += `Warning: Unable to check ${entry.name} for upgrades. Using the installed version.\n${e.message}\n` }
+    old.push(isOld)
+  }
+  return old
+}
+
+/// npm ends with 1 if something is old. A package with the same name can also belong to another one.
+function oldPackages(settings: Settings, store: Store, names: string[]): string[] throws {
+  const rest = ["outdated", "-g", "--depth=0", "--json", "--"]
+  for (const name of names) rest.push(name)
+  let text = ""
+  const status = try ask(calling(settings, store.program, rest), mut text)
+  const all = try parseJson(text.trim() == "" ? "{}" : text)
+  if (status > 1 || all.type != Type.Object || status == 1 && all.keys.length == 0) throw new Error("`npm outdated` failed", "SHOP")
+  if (all.keys.length == 0) return []
+  const root = (try said(settings, store, ["root", "-g"])).trim()
+  const real = realPath(root) ?? root
+  const old: string[] = []
+  for (let i = 0; i < all.keys.length; i++) {
+    const records = all.items[i].type == Type.List ? all.items[i].items.map(item => item.textAt("location")) : [all.items[i].textAt("location")]
+    if (records.some(place => place == `${real}/${all.keys[i]}` || place == `${root}/${all.keys[i]}`)) old.push(all.keys[i].clone())
+  }
+  return old
+}
+
+function withoutV(version: string): string { return version.startsWith("v") ? version.slice(1, version.length) : version }
+
+function isOldProgram(settings: Settings, store: Store, name: string): bool throws {
+  for (const thing of store.things) {
+    if (thing.name != name) continue
+    if (thing.version == "" || thing.version == "(devel)") return true
+    const newest = (try said(settings, store, ["list", "-m", "-f", "{{.Version}}", `${thing.origin}@latest`])).trim()
+    if (compareVersions(withoutV(newest), withoutV(thing.version)) > 0) return true
+  }
+  return false
+}
+
+function isOldCrate(settings: Settings, store: Store, thing: Thing): bool throws {
+  if (thing.source == "") {
+    if (thing.origin != "") return false
+    let newest = ""
+    try {
+      const line = said(settings, store, ["search", "--limit", "1", "--color=never", "--", thing.name]).split("\n")[0]
+      if (line.startsWith(`${thing.name} = "`)) newest = line.split("\"")[1].clone()
+    } catch (e) { }
+    if (newest == "") {
+      // `version: 1.0.0 (latest 1.2.0)`.
+      for (const line of (try said(settings, store, ["info", "--color=never", thing.name], true)).split("\n")) if (line.startsWith("version: ")) newest = (line.includes("(latest ") ? line.split("(latest ")[1].split(")")[0] : line.split(" ")[1]).clone()
+    }
+    if (newest == "" || !isDigit(newest[0])) throw new Error("Cargo did not say which version is the newest", "SHOP")
+    return compareVersions(newest, thing.version) > 0
+  }
+  const [url, choice] = [thing.source.split("?")[0], thing.source.includes("?") ? thing.source.split("?")[1] : ""]
+  const [key, name] = [choice.split("=")[0], choice.includes("=") ? choice.split("=")[1] : ""]
+  const words = ["/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "/usr/bin/git", "ls-remote", "--exit-code", "--", url]
+  if (key == "rev" && isCommit(name)) return false
+  if (key == "branch") words.push(`refs/heads/${name}`)
+  else if (key == "tag") { words.push(`refs/tags/${name}`); words.push(`refs/tags/${name}^{}`) }
+  else if (key == "rev") for (const word of [name, `refs/heads/${name}`, `refs/tags/${name}`, `refs/tags/${name}^{}`]) words.push(word)
+  else words.push("HEAD")
+  let text = ""
+  if (try ask(words, mut text) != 0) throw new Error(`git could not ask ${url}`, "SHOP")
+  const lines = text.split("\n").filter(line => line != "")
+  // `^{}` is the commit that a tag stands for.
+  const line = lines.find(line => line.endsWith("^{}")) ?? lines[0]
+  const installed = thing.origin.includes("#") ? thing.origin.split("#")[1] : ""
+  if (installed == "") throw new Error("Cargo did not say which commit is installed", "SHOP")
+  return !line.startsWith(installed)
+}
+
+function isCommit(text: string): bool {
+  for (let i = 0; i < text.length; i++) if (!(isDigit(text[i]) || text[i] >= "a" && text[i] <= "f" || text[i] >= "A" && text[i] <= "F")) return false
+  return text.length >= 7 && text.length <= 40
+}
+
+/// The Python of a tool, whose folder has the name of the tool in small letters and with `-`.
+function pythonOf(settings: Settings, store: Store, name: string): string throws {
+  const plain = small(name.split("[")[0]).replaceAll("_", "-").replaceAll(".", "-")
+  return `${(try said(settings, store, ["tool", "dir"])).trim()}/${plain.split("-").filter(part => part != "").join("-")}/bin/python`
+}
+
+function newerTool(entry: Entry, thing: Thing): string { return entry.at("source") != "" ? `${entry.name} @ ${entry.at("source").trim()}` : `${entry.name}${thing.origin}` }
+
+function isOldTool(settings: Settings, store: Store, entry: Entry, thing: Thing): bool throws {
+  const rest = ["pip", "install", "--dry-run", "--upgrade-package", entry.name, "--python", try pythonOf(settings, store, entry.name), newerTool(entry, thing)]
+  for (const other of inOrder(entry.listAt("with"))) rest.push(other)
+  const lines = (try said(settings, store, rest, true)).split("\n")
+  if (lines.some(line => (line.startsWith("Would install ") || line.startsWith("Would uninstall ")) && line.includes(" package"))) return true
+  if (lines.some(line => line.trim() == "Would make no changes")) return false
+  throw new Error("uv did not say what it would do", "SHOP")
+}
+
+function isOldPlugin(settings: Settings, store: Store, name: string): bool throws {
+  const root = environment("KREW_ROOT") ?? ""
+  const paper = try readFile(`${root == "" ? `${environment("HOME") ?? ""}/.krew` : root}/receipts/${nameOf(name)}.yaml`)
+  let installed = ""
+  let inSpec = false
+  for (const line of paper.split("\n")) {
+    if (line != "" && !line.startsWith(" ")) inSpec = line.trim() == "spec:"
+    else if (inSpec && line.startsWith("  version: ")) installed = line.slice(11, line.length).trim().replaceAll("\"", "")
+  }
+  const lines = (try said(settings, store, ["info", name])).split("\n")
+  const newest = lines.find(line => line.startsWith("VERSION: ")) ?? ""
+  if (installed == "" || newest == "") throw new Error(`Invalid Krew version for ${name}`, "SHOP")
+  return compareVersions(withoutV(newest.slice(9, newest.length).trim()), withoutV(installed)) > 0
+}
+
+// ---- Installing and removing ----
+
+/// What installs these lines, or makes them new. Several commands if it takes more than one.
+export function installing(settings: Settings, store: Store, entries: Entry[]): string[][] throws {
+  const commands: string[][] = []
+  const names = entries.map(entry => entry.name)
+  const isThere = entries.map(entry => store.find(entry) >= 0)
+  const add = (command: string[], more: string[]) => { const words = command.map(word => word); for (const word of more) words.push(word); commands.push(words) }
+  switch (store.shop.kind) {
+    case "mas": {
+      const [old, fresh]: [string[], string[]] = [[], []]
+      for (let i = 0; i < entries.length; i++) if (isThere[i]) old.push(entries[i].at("id")); else fresh.push(entries[i].at("id"))
+      if (old.length > 0) add(["upgrade"], old)
+      if (fresh.length > 0) add(["install"], fresh)
+    }
+    case "vscode": {
+      const words: string[] = []
+      for (const name of names) { words.push("--install-extension"); words.push(name) }
+      if (isThere.some(one => one)) words.push("--force")
+      add(words, [])
+    }
+    case "npm": add(["install", "--min-release-age=1", `--cache=${settings.cache}/npm_cache`, "--ignore-scripts", "-g"], names)
+    case "go": for (const name of names) add(["install", `${name}@latest`], [])
+    case "krew": for (let i = 0; i < names.length; i++) add(isThere[i] ? ["upgrade", nameOf(names[i])] : ["install", names[i]], [])
+    case "cargo": {
+      const sources = entries.map(entry => plainSource(entry.at("source")))
+      for (let i = 0; i < sources.length; i++) {
+        if (sources.indexOf(sources[i]) != i) continue
+        const words = ["install", "--locked"]
+        const parts = sources[i].split("?")
+        if (sources[i] != "") { words.push("--git"); words.push(parts[0].clone()) }
+        if (parts.length > 1 && parts[1].includes("=")) { words.push(`--${parts[1].split("=")[0]}`); words.push(parts[1].split("=")[1].clone()) }
+        const mine: string[] = []
+        for (let k = 0; k < sources.length; k++) if (sources[k] == sources[i]) mine.push(names[k].clone())
+        add(words, mine)
+      }
+    }
+    default: for (const entry of entries) {
+      const at = store.find(entry)
+      const source = entry.at("source").trim()
+      const words = ["tool", "install", at >= 0 ? newerTool(entry, store.things[at]) : source == "" ? entry.name : source]
+      if (at >= 0) { words.push("--upgrade"); words.push("--python"); words.push(try pythonOf(settings, store, entry.name)) }
+      else if (newestPython(settings) != "") { words.push("--python"); words.push(newestPython(settings)) }
+      for (const other of inOrder(entry.listAt("with"))) { words.push("--with"); words.push(other) }
+      add(words, [])
+    }
+  }
+  return commands
+}
+
+/// The newest Python that is installed as a formula, or "".
+function newestPython(settings: Settings): string {
+  let best = ""
+  for (const name of foldersIn(settings.cellar)) {
+    if (!name.startsWith("python@")) continue
+    const version = name.slice(7, name.length)
+    if (isExecutable(`${settings.prefix}/opt/${name}/bin/python${version}`) && (best == "" || compareVersions(version, best) > 0)) best = version.clone()
+  }
+  return best == "" ? "" : `${settings.prefix}/opt/python@${best}/bin/python${best}`
+}
+
+/// Whether it can take several names at once.
+export function takesSeveral(kind: string): bool { return shops().some(shop => shop.kind == kind && shop.together) }
+
+/// Installs with one of the commands of `installing`. An app that was never bought has to be got first.
+export function carry(settings: Settings, store: Store, command: string[], shows: bool, mut said: string): bool throws {
+  if (try call(settings, store, command, shows, mut said)) return true
+  if (store.shop.kind != "mas" || command[0] != "install") return false
+  const words = ["get"]
+  for (const id of command.slice(1, command.length)) words.push(id)
+  return try call(settings, store, words, shows, mut said)
+}
+
+/// Runs a command of a shop. What it says is only shown if that is wanted, or if it fails.
+function call(settings: Settings, store: Store, rest: string[], shows: bool, mut said: string): bool throws {
+  const words = calling(settings, store.program, rest)
+  if (shows) return try run(words) == 0
+  const quiet = ["/bin/sh", "-c", "exec \"$@\" 2>&1", "sh"]
+  for (const word of words) quiet.push(word)
+  let text = ""
+  if (try ask(quiet, mut text) == 0) return true
+  said += text
+  return false
+}
+
+/// Removes one thing. A Go program is only a file.
+export function remove(settings: Settings, store: Store, thing: Thing, mut said: string): bool throws {
+  switch (store.shop.kind) {
+    case "go": try removeFile(thing.id); return true
+    case "vscode": return try call(settings, store, ["--uninstall-extension", thing.name], false, mut said)
+    case "npm": return try call(settings, store, ["uninstall", "-g", thing.name], false, mut said)
+    case "uv": return try call(settings, store, ["tool", "uninstall", thing.name.split("[")[0]], false, mut said)
+    default: return try call(settings, store, ["uninstall", store.shop.kind == "mas" ? thing.id : nameOf(thing.name)], false, mut said)
+  }
+}

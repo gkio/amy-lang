@@ -599,10 +599,60 @@ test(\"the last use of a text moves it\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { names.clear(); const person: Person = { name: word(0), age: 1 }; names.push(person.name) })
   t.is(names.length, 1)
 })
+function behind(text: string, start: string): string { let rest = text; while (rest.startsWith(start)) rest = rest.slice(start.length, rest.length); return rest }
+test(\"a text that gets shorter is not copied\", t => {
+  const text = word(0)
+  t.within({ allocations: 0, copies: 0 }, () => { let n = 0; let rest = text; while (rest.length > 0) { rest = rest.slice(1, rest.length); n += 1 } t.is(n, 35) })
+  t.within({ allocations: 1, copies: 1 }, () => { let rest = word(0); while (rest.length > 30) rest = rest.slice(1, rest.length); t.is(rest.length, 30) })
+  t.within({ allocations: 1, copies: 1 }, () => { t.is(behind(text, \"a \").length, 33) })
+})
 ",
     );
     let ran = project.run(&["test"]);
     assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
+}
+
+/// What a function changes around a text is no reason to copy the text. If it changes the text itself, that is one.
+#[test]
+fn a_text_stays_where_it_is_while_functions_change_what_is_around_it() {
+    let project = Project::new("spared_texts");
+    project.tests(
+        "a.test.amy",
+        "import { Test } from \"test\"
+struct Place { column: i64
+  mut next() { this.column += 1 }
+}
+struct Lexer { text: string, place: Place, words: string[], at: i64
+  mut skip() { this.at += 1; this.place.next() }
+  mut skipTo(end: i64) { if (this.at < end) this.skipFrom(end) }
+  mut skipFrom(end: i64) { this.skip(); this.skipTo(end) }
+  mut named(): i64 { const text = this.text; while (text[this.at] != \" \") this.skip(); return text.length }
+  mut taken(): i64 { const { text, words } = this; const word = words[0]; this.skipTo(6); return text.length + word.length }
+  mut part(): i64 { const word = this.text.slice(this.at, this.text.length); this.skipTo(6); return word.length }
+  mut inside(): i64 { const text = this.text; twice(() => this.skip()); return text.length }
+  mut given(): i64 { return this.skipIn(this.text) }
+  mut skipIn(text: string): i64 { while (text[this.at] != \" \") this.skip(); return text.length }
+  mut cleared(): i64 { const text = this.text; this.clear(); return text.length }
+  mut clear() { this.text = \"\" }
+}
+function twice(work: () => void) { work(); work() }
+function lexer(): Lexer {
+  return { text: \"a-word that is followed by others\".clone(), place: { column: 1 }, words: [\"a word that does not fit in place\".clone()], at: 0 }
+}
+function check(t: Test, work: (mut lexer: Lexer) => i64) {
+  let used = lexer()
+  t.within({ allocations: 0, copies: 0 }, () => { work(mut used) }, 0)
+}
+test(\"named\", t => check(t, lexer => lexer.named()))
+test(\"taken\", t => check(t, lexer => lexer.taken()))
+test(\"part\", t => check(t, lexer => lexer.part()))
+test(\"inside\", t => check(t, lexer => lexer.inside()))
+test(\"given\", t => check(t, lexer => lexer.given()))
+test(\"cleared\", t => check(t, lexer => lexer.cleared()))
+",
+    );
+    let ran = project.run(&["test"]);
+    has(&ran, &["✔ named", "✔ taken", "✔ part", "✔ inside", "✔ given", "✖ cleared", "Exceeded   a.test.amy:16:37 in Lexer.cleared"]);
 }
 
 #[test]

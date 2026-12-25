@@ -120,7 +120,7 @@ logs of a failed build on the web.
 | For people who look after formulae: `audit`, `style`, `test`, `livecheck`, `bump-formula-pr`, `bottle` ... | says that it does not have them. It has `create`, `extract`, `edit`, `cat`, `log`, `linkage`, `tap-new` and `unpack` |
 | Formulae and casks of taps | reads their Ruby itself, without running it. If one does something that AmyBrew does not know, it names the line, and nothing is changed |
 | `verify`, `HOMEBREW_VERIFY_ATTESTATIONS` | checks with GitHub's program `gh`, and says how to get it if it is not there |
-| `bundle` | installs taps, formulae and casks. It says so for each line about the App Store, VS Code, npm, Cargo and so on, and does not install those |
+| `bundle exec` | gives everything behind the name of the program to that program. `brew` takes `--version` and other flags of its own out |
 | `HOMEBREW_NO_INSTALL_FROM_API` | refused: AmyBrew always starts from the signed list of packages |
 | Intel Macs and Linux | not supported. AmyBrew can `fetch` for them |
 
@@ -136,7 +136,7 @@ prints into a pipe, are those of `brew`, so that your scripts go on working.
   taken away again. If AmyBrew is killed in the middle, the next command puts everything back first: GitHub kills it 60 times in each of six
   commands, each time a little later, and then compares all files.
 - **It takes the locks of `brew`**, so that the two do not change one package at the same time.
-- **It is compared with `brew`,** file by file: 141 kinds of installing, upgrading, removing and building leave the same as `brew` does, and 306
+- **It is compared with `brew`,** file by file: 145 kinds of installing, upgrading, removing and building leave the same as `brew` does, and 306
   questions get the same answer.
 
 Not tested: a Mac that loses its power in the middle of an installation.

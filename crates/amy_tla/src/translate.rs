@@ -610,6 +610,7 @@ impl<'a> Translator<'a> {
                 }
                 nothing()
             }
+            K::Again => unreachable!("`amy tla` gets the program without this"),
             K::Break => {
                 let Loop { next, changed, .. } = self.f.loops.last().expect("the checker found the loop");
                 let call = apply(next, &self.all_current(changed));

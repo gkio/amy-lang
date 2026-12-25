@@ -1,5 +1,5 @@
 //! Programs that are not part of AmyBrew: those that formulae bring, those that the user or a tap has added as `brew-NAME`, and aliases.
-import { exists, readFile, readFolder, writeFile } from "fs"
+import { exists, readFile, readFolder, writeFile, writeOutput } from "fs"
 import { Settings } from "./settings"
 import { Answer, isPlainName, refusal } from "./answer"
 import { Words, flagsOf, unknownFlag } from "./words"
@@ -139,14 +139,19 @@ function isHere(settings: Settings, name: string): bool { return isFolder(`${set
 
 /// `sandbox-exec`: runs a program that can only write into one folder and those for temporary files and downloads.
 export function inSandbox(settings: Settings, place: string, isClosed: bool, command: string[]): Answer throws {
+  try become(try fenced(settings, place, isClosed, command))
+  return {}
+}
+
+/// The words that run it so.
+export function fenced(settings: Settings, place: string, isClosed: bool, command: string[]): string[] throws {
   const folder = realPath(place) ?? ""
   if (!isFolder(folder) || !isWritable(folder)) throw new Error(`\`${place}\` is not a writable directory.`, "USAGE")
   const own = tidy(environment("TMPDIR") ?? "/private/tmp")
   const writes = [folder, "/private/tmp", "/private/var/tmp", own, `${folderOf(own)}/C`, settings.cache, "/dev/tty", "/dev/ptmx", "/dev/zero", "/dev/random", "/dev/fd"]
   const words = ["/bin/sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "sandbox", folder]
   for (const word of command) words.push(word)
-  try become(sandboxed(words, writes, [settings.prefix, settings.repository], isClosed ? [] : ["/System"]))
-  return {}
+  return sandboxed(words, writes, [settings.prefix, settings.repository], isClosed ? [] : ["/System"])
 }
 
 // ---- Commands that others have added ----
@@ -288,7 +293,16 @@ export function unalias(settings: Settings, words: Words): Answer throws {
 
 /// Opens files in the editor of the user.
 export function edit(files: string[]) throws {
-  const program = environment("HOMEBREW_EDITOR") ?? environment("VISUAL") ?? environment("EDITOR") ?? "/usr/bin/vim"
+  let program = ""
+  for (const name of ["HOMEBREW_EDITOR", "VISUAL", "EDITOR"]) if (program == "") program = environment(name) ?? ""
+  if (program == "") {
+    // The first of these that is there, as with brew.
+    const folders = (environment("PATH") ?? "").split(":").filter(folder => folder.startsWith("/"))
+    const known = ["code", "codium", "cursor", "code-insiders", "subl", "mate", "bbedit"]
+    program = known.find(name => folders.some(folder => isExecutable(`${folder}/${name}`))) ?? "vim"
+    printError(`Warning: Using ${program} because no editor was set in the environment.\nThis may change in the future, so we recommend setting \`$EDITOR\`\nor \`$HOMEBREW_EDITOR\` to your preferred text editor.`)
+  }
+  try writeOutput(`Editing ${files.join("\n")}\n`)
   // It can have words behind its name, such as `code --wait`.
   const words = ["/bin/sh", "-c", `exec ${program} "$@"`, "sh"]
   for (const file of files) words.push(file)

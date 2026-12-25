@@ -41,7 +41,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | File | Job |
 | --- | --- |
 | **`amy_driver`** `loader.rs`, `clang.rs` | loads files and their imports; calls `clang` |
-| `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
+| `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days, and notes what each was made of |
+| `build.rs` | a hash of the compiler's own source, so that no compiler takes what another one noted |
 | `web.rs` | makes WebAssembly with `clang` and `wasm-ld`, writes the page around it, or runs it in Node |
 | `recorded.rs` | keeps what programs did with `amy record`, for `amy build --recorded` |
 | `object.rs` | runs object files from memory on Macs with Apple's processors |
@@ -52,6 +53,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_system`** `memory.rs`, `heap.rs`, `usage.rs` | what Rust's compiler cannot check: machine code, shared memory, processes; memory for threads that compile; clocks |
 | **`amy_checker`** `lib.rs`, `body.rs`, `call.rs` | names, types, generics, narrowing of `T \| null` |
 | `fail.rs` | `throw`, `try` and `catch` |
+| `follow.rs` | what a check has said about a variable or a field, until something seen here changes it |
 | `closure.rs` | arrow functions, and which outer variables they use |
 | `constant.rs` | tables that functions share, and defaults of fields |
 | `evaluate.rs` | runs functions while compiling, for tables that they make |
@@ -59,12 +61,16 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `again.rs` | a loop for each function that calls itself last |
+| `stack.rs` | short arrays that need no memory of their own |
 | `facts.rs` | what a function can do besides returning a value |
 | `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
 | `limit.rs` | interfaces, and the check of functions where they are written |
 | `layout.rs` | where fields are in memory |
 | `own.rs` | who owns what, which borrows are in the way, where values are dropped |
+| `own/confirm.rs` | whether a checked field is still what the check said, wherever `follow.rs` relied on it |
+| `change.rs` | which part of a struct a function changes, so that a text in another part needs no copy |
 | `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
@@ -75,6 +81,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `abi.rs` | how C passes structs on each processor |
 | `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
+| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
@@ -84,6 +91,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `*/system.*.amy` | what differs between macOS, Linux and the web; `std/lib.rs` says which file is for which, and what the web has none for |
 | `web/host.js`, `web/node.mjs`, `web/index.html` | what a page needs besides the program, and what runs it in Node instead |
 | `web/window.js` | what the frameworks of the system do elsewhere: events, the hidden text field, screen readers, letters and WebGL. Only programs with a window have it |
+| `web/threads.js` | starts workers, puts what they print in order, and gives the program memory of its own kind if a page may not share any. Only programs with tasks have it |
 
 ## Decisions
 
@@ -93,15 +101,43 @@ What was decided for speed and memory after the search of December 2026, with wh
 Writing text means no bindings, no matching LLVM version to install and output that can be read.
 The price is build time: of the 61 ms it takes to build a program that prints one word, 58 are spent in
 `clang`, and of the 109 ms for `examples/wc.amy`, 105. So `amy run` builds a program only once: the name of
-the executable is a hash of the LLVM IR and of the `clang` command. Everything before `clang` runs every
-time, which takes a few milliseconds and leaves no question about which files a program depends on.
+the executable is a hash of the LLVM IR, of the `clang` command and of the libraries that are not part of the system.
+
+**Without a change, `amy run` parses nothing.** Making the IR only to get that hash took most of the time of a start. Now a
+note says which files the program was read from, with a hash of each text, and the hash of the IR that came out. If all
+texts are still the same, so is the program. That leaves no question about which files it depends on:
+
+- An import names one path. If no file is there, that is an error, and nothing is looked for elsewhere. So no new file can
+  take the place of another, and the same texts at the same paths import the same files.
+- Texts are compared, not times: every file is read and hashed again. The hashes in the note are of the texts that were compiled, not of
+  what is on the disk a moment later.
+- Two paths to one file are one module, and two files with the same text are two. The note has that as well.
+- What else the IR depends on is in the name of the note: the path as it was given or the text after `-e`, the current folder and the
+  home folder, since reports show paths from there, and the compiler. That is a hash of its source and of the standard library, which `build.rs` makes,
+  and what the system says of the executable: its number, its size and its times.
+- `clang`, its options and the libraries are looked at on each start, as they are after compiling.
+
+A damaged note does not fit its own hash, and whatever is wrong with one, the answer is to compile. Pipes and `/dev/stdin` are never
+read for this, since nothing would be left for the compiler. With `--sanitize`, everything is built again each time.
+A program with files from `embedText` or `embedBytes` gets no note, since it also matters where its project begins. Any other way of finding
+files, or of reading them while compiling, has to be in the note or prevent it.
 
 **`run` and `watch` need no executable on a Mac.** macOS examines every new executable before its first start, which
 takes about 0.2 s, more than compiling most programs. It does not examine what a process writes into its own memory. So
 there, `clang` only makes an object file, and a new `amy` process puts it into memory, fills in the addresses and calls
-its `main`, as `tcc -run` and LLVM's JITLink do. It knows the few kinds of sections and relocations that Amy programs
-have. If there is anything else, it links an executable after all. Programs are as fast as from an executable, since the
+its `main`, as `tcc -run` and LLVM's JITLink do. If nothing was compiled, that is the same process. It knows the few kinds of sections and relocations that Amy programs
+have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
+
+**`run` compiles a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
+change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
+are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
+to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
+their code. A function with one caller is in the unit of that caller, and variables that only one unit uses stay unknown to the others. That is
+how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
+table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
+about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
+module, since its programs are compiled once and run often.
 
 **`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
 `crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
@@ -190,6 +226,22 @@ start. The other side of it: a function that is not inlined knows the address of
 memory, in the caller too. Where such a call is rare and the same variable usually gets its value in another way, as with
 the digits of a float, the call gets a variable of its own.
 
+**A function changes only the part that it changes.** After `const text = this.text`, a call of `this.skip()`, which does
+`this.at += 1`, borrows all of `this` to change it. That alone would copy the text, so a lexer would copy its whole source for
+each token. `own.rs` cannot look into `skip` yet, because it may not have been checked. It notes the text as spared and goes on.
+At the end of a round, `change.rs` looks in the finished code of `skip`, and of all that it passes that part on to, for something
+that changes it. If there is, the text gets its copy in the next round. An unknown function, one that is kept, a method of an
+array and unsafe code count as changing everything. This is only for texts, because a copy is a way out if it goes wrong: an array
+in the same place is an error with or without a look into `skip`, so what a function does inside never decides whether its
+callers compile.
+
+**A text that only gets shorter borrows.** A `let` owns its value, so `rest = rest.slice(end, rest.length)` would copy all that is
+left in each round, and a loop over the words of a long text would take the square of its length. If a `let` text
+only ever becomes a part of itself, `own.rs` lets it borrow as a `const` does (`Shrinking`). What it borrows at first has all
+that it will ever be, so nothing new has to be checked. Whoever gets it to keep gets a copy of what is left. A new text, as in
+`let rest = read()`, stays whole in a variable of its own until `rest` ends, but only if `rest` gets shorter in a loop and nobody
+gets it to keep: otherwise one copy is cheaper. Where the borrow is in the way of anything, the variable owns its text as before.
+
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
 annotations. It keeps the rules short, and every function can be checked on its own.
@@ -201,6 +253,13 @@ which is checked as if it said `mut` for `this`. Nobody writes it, as nobody wri
 types: a parameter that cannot contain what is returned, such as the key, stays as it is. `Implied::Lent` keeps what is
 only true in that version apart, so a program that changes nothing gets the same code as before. An error in there names
 the call that wanted to change something.
+
+**A check of a field is confirmed by the ownership pass.** After `if (user.city != null)`, TypeScript goes on believing it when a call
+sets the field to null, and Kotlin and Dart refuse to believe it if anybody could change the field. Neither knows what a call does. Amy
+does, but only once the types are known, and the types need the answer. So the check of the types assumes that a field stays as
+it is until something it sees changes it, and notes where it relied on that (`follow.rs`). The ownership pass then knows all changes, also through
+calls, other names and closures, and confirms each place (`own/confirm.rs`). If it cannot, `Implied::Unsure` has the function checked again
+without the assumption there. That gives the ordinary error and names the change, and nothing that was accepted before is refused.
 
 **A struct that borrows is a borrow.** The language has no lifetimes, so nothing could say how long an array of borrows
 lasts. C# has the same problem and solves it with `ref struct`, which may hold borrows and can be stored nowhere. In
@@ -312,13 +371,19 @@ grow. To say where, the calls in a circle of functions have numbers as well, als
 that lead to the circle do not, because that made programs up to 45 % larger. A program in which no function leads to
 itself, and that has no light tasks, has none of this.
 
-A call in the last step of a function is where this and speed collide: LLVM does not turn a call with a number into a
-jump. If a function calls itself and surely gives away no address of its own variables, the compiler says so to LLVM,
-which then still makes a loop of it. In a circle of several functions, the last calls have no number. In both cases the
+**A function that calls itself last is a loop before any code is generated** (`again.rs`). LLVM would only do it when it optimizes,
+not for a call with a number, and not if a text has to be freed after it. So a program that ran could fill the stack in `amy test`. Now
+the typed tree says it: the arguments go into new variables, what the function has is freed, the parameters get their new values, and
+`K::Again` goes back to the start. Every code generator gets the same tree, and one jump is all that they have to know. The order of
+frees changes, which nobody may notice: `facts.rs` says whether freeing something does more than that, and an argument may borrow only
+what the caller lent. As in Scheme and OCaml this is a promise and not an optimization, but only for a function and itself.
+
+Other calls in the last step of a function are where numbers and speed collide: LLVM does not turn a call with a number into a
+jump. In a circle of several functions, the last calls therefore have none. In both cases the
 report says that calls may be missing. LLVM also moves rare code out of functions. Its return addresses are in the
 table, but those of the functions it came from are not, and nothing is missing if they are skipped.
 
-`return { value: n, next: count(n + 1) }` counts as well: the address of a new box is stored before the box is filled, so the call
+`return { value: n, next: count(n + 1) }` is left to LLVM, and so a loop only in optimized builds: the address of a new box is stored before the box is filled, so the call
 that fills its last field is the last thing that happens. OCaml calls this tail modulo constructor. A list is then made as fast as by
 a loop (5.4 instead of 11.3 ns an item) and can have any length. Not yet if the rest of another list is given away in that call, as
 that lies in the frame of the function (#63).
@@ -334,10 +399,15 @@ is dropped. So functions have no tables for unwinding and calls no second exit, 
 single instruction for it. The price is that only what is in the list gets put back. The list belongs to the program and
 not to a thread, since a panic on any thread has to give the terminal back, also on one of a C library. The memory of a node is never freed while an action may still use it, since a panic frees nothing.
 
-**Only programs with more threads have locks.** `__threaded()` is known when a program is compiled, and what is under it
-is left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That
-one is held for a few instructions at a time, and never while something can wait or panic. Boxes need no lock, since
-each thread has pages of its own.
+**Only programs with more threads have locks.** `__threaded()` is known when a program is compiled, and what is under it is
+left out of all others. There is one lock for the output and the secrets of maps, and one for the list of `atEnd`. That one
+is held for a few instructions at a time, and never while something can wait or panic. Whoever has the first one may be
+writing, which lasts until somebody reads. So the others sleep after some tries, and the one that is done wakes one of them.
+They ask the system for that directly (`amy_sleepWhile`, a futex, which macOS has since 14.4; before that, they go on
+trying), because a panic and a full stack come here as well, in the middle of anything, where a `pthread_mutex_t` must not
+be used. To sleep a little and ask again would not do: next to a thread that prints without a pause, the output is only free
+for moments, and a sleeper misses them. For the same reason, one that was woken in vain is given the output the next time.
+Boxes need no lock, since each thread has pages of its own.
 
 **Tasks belong to a block.** A task that could outlive its caller could not borrow anything, which is why Go needs a garbage
 collector there and `tokio::spawn` asks for `'static`. Here the block that made a group cannot end before the group does.
@@ -572,8 +642,14 @@ question as always, and a program needs no change. Its parts:
 - *32 bits, with fields as wide as elsewhere.* 64-bit WebAssembly checks each access by hand, because it cannot leave that to the memory of the processor: loops over arrays took up to
   twice as long, and Safari has none of it. So addresses have 4 bytes, but in a struct they get 8, as `layout.rs` places them. That wastes some memory, and in return all of the
   library that counts on `__size` works as it is. LLVM does not know about it: a table of `ptr` has half the size that the program uses, so tables are `i64` there.
-- *One thread.* `threads/light.web.amy` runs a task where somebody waits for it, on top of the stack. That is enough for all that ends by itself, and needs no
-  permission of the server, which shared memory would.
+- *Threads are workers with the same memory.* The pool is the one of all systems. What it needs of C, such as `pthread_mutex_lock` and `pthread_create`, is atomic
+  instructions (`web::THREADS`), so the script only starts the workers. Each then waits in the memory of the program for work, and never goes back to JavaScript. All are there before
+  `main` begins, since a page that is busy cannot start any. The thread of the page may not sleep: it is put aside, or looks again and again.
+- *The same file without threads.* A page only has shared memory if the server sends two headers. The program says in one byte that it wants it, and `web/threads.js` changes that byte
+  if there is none. Then the pool has one thread, and nothing else differs.
+- *Tasks have no stack of their own.* `threads/light.web.amy` lets a thread that waits run another task on top of the one that waits, but leaves it to other threads first. For tasks that
+  wait for each other in turns, that needs a thread each. If all threads wait, the program ends and says so instead of standing still. `WebAssembly.promising` could give each task a stack, but only
+  where JavaScript is running, so workers would have to go back to it for each wait.
 - *A bug of LLVM.* Up to version 22, it puts the 64 answers of a comparison of 64 bytes into a number in the wrong order ([#190358](https://github.com/llvm/llvm-project/issues/190358)).
   `web::masks` does it in four parts, which is right with all versions.
 
@@ -693,7 +769,9 @@ The ownership rules carry the promise of memory safety, so most of the testing i
 - **Random programs.** `crates/amy_cli/tests/ownership_fuzz.rs` writes functions that move, borrow, replace and free
   values at random, and call others that fail at times. Whatever the compiler accepts has to run without an invalid access or a leak, and
   has to print the same when optimised. This matters because the rules are also passed to LLVM as
-  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs.
+  `noalias` and `readonly`, and a wrong promise there breaks only optimised programs. Two more kinds of programs exist twice, once as
+  written and once with a `.clone()` at each text that may be borrowed, and both have to print the same: one names texts in structs while
+  methods change things around them, the other makes texts shorter in loops.
 - **Planted bugs.** To check that the random programs can find mistakes at all, 22 bugs were put into
   the compiler one at a time. Some went unnoticed at first; the generator was extended until it found
   each of them. Four more were planted when closures were added and six with errors, and each was noticed. Of nine

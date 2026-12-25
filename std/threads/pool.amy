@@ -7,7 +7,7 @@
 //! says where to look first, and if it is out of date, that costs time and never a task.
 //!
 //! The lock of the pool is for what happens rarely: starting and waking threads, waiting for long, and errors.
-import { hasThreads, isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
+import { findSleep, hasThreads, isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
 
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
@@ -313,6 +313,7 @@ function makePool(unused: Ptr<u8>, unused2: Ptr<u8>) {
     // Every thread may use a map or throw an error. From here on, they only read these numbers.
     findSecrets();
     findProgram();
+    findSleep();
     const worker = newWorker(pool);
     if (worker == null) panic("out of memory");
     amy_setMine(pool[0].key, worker);

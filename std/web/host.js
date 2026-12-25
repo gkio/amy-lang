@@ -14,12 +14,10 @@ const canPark = "Suspending" in WebAssembly && "promising" in WebAssembly;
 
 /// Runs the program at `source`, a URL, a response or the bytes, and returns its status once it ended. `write` gets what it
 /// prints, with 1 or 2 for the kind, and `canvas` shows its window. `own` has functions for what the program declares
-/// as `extern`.
-export async function start(source, { args = [], write = toConsole(), isTerminal = false, canvas = null, title = null, own = {} } = {}) {
-  const page = { memory: null, table: null, inside: 0, parked: false, canvas, title };
-  /// Memory moves when it grows, so nobody may keep these. Addresses above 2 GB arrive as negative numbers.
-  page.bytes = (at, size) => new Uint8Array(page.memory.buffer, at >>> 0, size);
-  page.text = (at, size) => decoder.decode(page.bytes(at, size));
+/// as `extern`. `threads` says how many there may be if the program uses them, and `helper` makes one more.
+export async function start(source, { args = [], write = toConsole(), isTerminal = false, canvas = null, title = null, own = {}, threads, helper } = {}) {
+  const page = newPage();
+  Object.assign(page, { canvas, title, closed: null });
   /// Calls a function of the program by its address. While `main` waits for its window, that is how everything else runs.
   page.call = (code, ...values) => {
     page.inside += 1;
@@ -35,29 +33,21 @@ export async function start(source, { args = [], write = toConsole(), isTerminal
     if (canPark) return page.closed;
     throw new Waits();
   };
-
+  // Both are only there if the program needs them.
+  const others = typeof connectThreads === "function" ? connectThreads(page, write, threads, helper) : null;
+  const windows = typeof connectWindow === "function" ? connectWindow(page) : { ui_mayOpen: () => 0, ui_openGpu: () => -1, ui_wake() {} };
   const env = {
+    ...common(page, isTerminal),
     write(file, at, size) { write(file, page.bytes(at, size)); return size; },
     exit(status) { throw new Ended(status); },
-    isatty: () => isTerminal ? 1 : 0,
-    random(at, size) { crypto.getRandomValues(page.bytes(at, size)); },
-    /// Only another thread could change what somebody waits for, and there is none.
-    pthread_cond_wait() { throw new Error("all tasks wait for one another"); },
-    /// As in C, whatever comes after the number ends it.
-    strtod(at) {
-      const all = page.bytes(at);
-      let end = 0;
-      while ("+-.0123456789Ee".includes(String.fromCharCode(all[end]))) end++;
-      return Number(decoder.decode(all.subarray(0, end)));
-    },
-    amy_now: () => performance.now(),
-    amy_mayPark: () => canPark && page.inside === 0 ? 1 : 0,
+    // While a window is open, an event would find what it was doing half done.
+    amy_mayPark: () => canPark && page.inside === 0 && !page.isOpen?.() ? 1 : 0,
     amy_park: page.park(milliseconds => new Promise(done => setTimeout(done, Math.ceil(milliseconds)))),
-    ...numbers,
-    ...typeof connectWindow === "function" ? connectWindow(page) : { ui_mayOpen: () => 0, ui_openGpu: () => -1 },
+    ...others?.env,
+    ...windows,
     ...own,
   };
-  const module = await compile(source);
+  const module = await (others ? others.compile(source, env) : compile(source));
   const missing = WebAssembly.Module.imports(module).filter(({ name }) => !(name in env)).map(({ name }) => name).filter(name => {
     // Without a page there is no window, and so nobody calls these.
     if (name.startsWith("ui_")) env[name] = () => { throw new Error("there is no page"); };
@@ -65,21 +55,55 @@ export async function start(source, { args = [], write = toConsole(), isTerminal
   });
   if (missing.length > 0) throw new Error(`the program calls ${missing.join(", ")}, so \`start\` needs \`own\` with that`);
   const { exports } = await WebAssembly.instantiate(module, { env });
-  page.exports = exports;
-  page.memory = exports.memory;
-  page.table = exports.__indirect_function_table;
+  page.connect(exports);
 
-  const main = canPark ? WebAssembly.promising(exports.main) : exports.main;
-  try {
+  const run = async () => {
+    const main = canPark ? WebAssembly.promising(exports.main) : exports.main;
     try { return await main(args.length + 1, writeArguments(page, args)); } catch (error) {
       if (!(error instanceof Waits)) throw error;
       return await page.closed;
     }
+  };
+  try {
+    return await (others ? others.run(run, module, env) : run());
   } catch (error) {
     if (error instanceof Ended) return error.status;
     write(2, encoder.encode(`error ${explain(error)}\n`));
     return 101;
+  } finally {
+    await others?.end();
   }
+}
+
+/// What the host knows about the program and its memory.
+function newPage() {
+  const page = { memory: null, table: null, exports: null, inside: 0 };
+  /// Memory moves when it grows, so nobody may keep these. Addresses above 2 GB arrive as negative numbers.
+  page.bytes = (at, size) => new Uint8Array(page.memory.buffer, at >>> 0, size);
+  page.text = (at, size) => decoder.decode(page.bytes(at, size));
+  page.connect = exports => {
+    page.exports = exports;
+    page.memory ??= exports.memory;
+    page.table = exports.__indirect_function_table;
+  };
+  return page;
+}
+
+/// What every thread of a program needs.
+function common(page, isTerminal) {
+  return {
+    isatty: () => isTerminal ? 1 : 0,
+    random(at, size) { page.bytes(at, size).set(crypto.getRandomValues(new Uint8Array(size))); },
+    /// As in C, whatever comes after the number ends it.
+    strtod(at) {
+      const all = page.bytes(at);
+      let end = 0;
+      while ("+-.0123456789Ee".includes(String.fromCharCode(all[end]))) end++;
+      return Number(decoder.decode(all.slice(0, end)));
+    },
+    amy_now: () => performance.now(),
+    ...numbers,
+  };
 }
 
 const decoder = new TextDecoder();
@@ -87,11 +111,16 @@ const encoder = new TextEncoder();
 
 async function compile(source) {
   if (ArrayBuffer.isView(source)) return WebAssembly.compile(source);
-  const response = await (source instanceof Response ? source : fetch(source));
-  if (!response.ok) throw new Error(`${response.url} answers ${response.status}`);
+  const response = await answer(source);
   // While it loads, which only works if the server says what it is.
   if (response.headers.get("Content-Type")?.toLowerCase() === "application/wasm") return WebAssembly.compileStreaming(response);
   return WebAssembly.compile(await response.arrayBuffer());
+}
+
+async function answer(source) {
+  const response = await (source instanceof Response ? source : fetch(source));
+  if (!response.ok) throw new Error(`${response.url} answers ${response.status}`);
+  return response;
 }
 
 /// What the program cannot say itself any more.

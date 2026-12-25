@@ -46,7 +46,7 @@ impl<'a> Checker<'a> {
     /// Checks the functions that `limits` is about, for any type that they could be used with. Nothing of that is part of the
     /// program.
     pub(super) fn definitions(&mut self) {
-        let first = self.instances.len();
+        let (first, spared) = (self.instances.len(), self.spared.len());
         for decl in 0..self.decls.len() {
             let Some(limits) = self.limits(decl) else { continue };
             // The argument tells apart two parameters that extend the same interface.
@@ -59,6 +59,7 @@ impl<'a> Checker<'a> {
             self.instance(decl, types, Span::default());
         }
         self.functions(&mut first.clone());
+        self.spared[spared..].iter_mut().for_each(|text| text.to = None);
         self.instances.truncate(first);
         self.instance_ids.retain(|_, id| *id < first);
         self.works.retain(|id, _| *id < first);
