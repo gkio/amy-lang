@@ -39,6 +39,25 @@ test("boxes, corners and letters are where the layout says, at both scales", t =
   }
 })
 
+test("with the letters of this computer, a text breaks after a resize as if it were new", t => {
+  const texts = ["The quick brown fox jumps over the lazy dog, again and again.", "日本語の文章はどこでも改行できます。もう少し長い文章です。", "שלום עולם, זה טקסט ארוך with English in it", "Emoji 👨‍👩‍👧 and 🏳️‍🌈 between\nseveral words"]
+  const show = (mut screen: Screen) => screen.show(() => {
+    css(".row { display: flex } .grow { flex: 1 } .large { font-size: 20px }")
+    for (const one of texts) block("row") { text("Title"); text(one, "grow"); text(one, "large") }
+  })
+  let screen = new Screen(500, 400)
+  try { screen.real() } catch (error) { t.ok(error.code == "ENODEV" || error.code == "ENOSYS"); return }
+  show(mut screen)
+  for (const width of [320, 210, 400]) {
+    screen.resize(width, 400)
+    show(mut screen)
+    let other = new Screen(width, 400)
+    try other.real()
+    show(mut other)
+    t.is(`${screen}`, `${other}`)
+  }
+})
+
 test("a sheet paints gradients, edges, shadows, and what is turned, transparent or cut off", t => {
   let screen = new Screen(200, 200)
   screen.show(() => {

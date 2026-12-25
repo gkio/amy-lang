@@ -75,7 +75,7 @@ function plain(flow: Flow, node: i64, all: Ask): Ask {
   if (has(ask.known[0])) ask.room[0] = WIDE;
   // With `aspect-ratio`, a box knows its height although nobody gave it one, and that can be loose too.
   if (isLeaf || !has(ask.known[1]) && (needs & BY_HEIGHT) == 0) ask.loose = false;
-  if (isLeaf) ask.axis = 2;
+  if (isLeaf && (ask.axis != 0 || ask.place)) ask.axis = 2;
   return ask;
 }
 
@@ -87,7 +87,7 @@ export function measure(mut flow: Flow, node: i64, known: f64[2], parent: f64[2]
 
 // ---- text, and whatever draws itself ----
 
-function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
+function contentOf(mut flow: Flow, node: i64, room: f64, place: bool, onlyWidth: bool): f64[3] {
   unsafe {
     mut own = flow.nodes[node];
     const style = styleOf(flow.styles, flow.looks, node);
@@ -96,21 +96,22 @@ function contentOf(mut flow: Flow, node: i64, room: f64, place: bool): f64[3] {
       return [limited(room) ? min(room, 160.0) : room > 0.0 ? 160.0 : 0.0, style.grow > 0.0 ? 48.0 : 120.0, NO];
     }
     mut texts = flow.texts[0];
+    const free = style.whiteSpace != NOWRAP && style.whiteSpace != PRE;
     let whole = flow.work[node].whole;
     if (whole < 0) {
-      whole = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT, style.face);
+      whole = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT, style.face, free);
       flow.work[node].whole = whole;
     }
     let at = whole;
     const full = ceil(texts.items[whole].width);
-    const free = style.whiteSpace != NOWRAP && style.whiteSpace != PRE;
     const least = free ? ceil(texts.items[whole].least) : full;
     let width = full;
     if (free && room < full) {
       width = limited(room) ? max(room, least) : least;
+      // Only its height needs the lines.
+      if (onlyWidth) return [width, 0.0, NO];
       // What is too long for an input of one line is moved along in it.
       if (own.wrap || own.role != Role.Input) at = texts.find(flow.letters[0].slice(own.from, own.to), style.fontSize, style.weight >= 600.0, style.mono, max(width, 1.0), style.face);
-      if (room < least) width = least;
     }
     if (place) flow.work[node].paragraph = at;
     const paragraph = texts.items[at];
@@ -143,7 +144,7 @@ function leaf(mut flow: Flow, node: i64, ask: Ask): Got {
   }
   if (!ask.place && has(width) && has(height)) return sized(wide(width), high(height));
   const room = has(width) ? max(clamp(width, lowX, most[0]) - f.sum[0], 0.0) : limited(ask.room[0]) ? max(clamp(ask.room[0], lowX, most[0]) - f.sum[0], 0.0) : ask.room[0];
-  const content = contentOf(flow, node, room, ask.place);
+  const content = contentOf(flow, node, room, ask.place, ask.axis == 0 && !ask.place);
   const x = wide(or(width, content[0] + f.sum[0]));
   let y = has(height) ? height : content[1] + f.sum[1];
   if (!has(height) && aspect > 0.0) y = max(y, highOf(x));
