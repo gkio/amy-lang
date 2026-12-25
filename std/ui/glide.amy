@@ -44,7 +44,7 @@ export struct Glides {
       const down = slots.items[slot].placeY - y;
       slots.items[slot].placeX = x;
       slots.items[slot].placeY = y;
-      if (still || held >= i && held < nodes[i].end) continue;
+      if (still || held >= i && held < nodes[i].end || inList && nodes[up].folds) continue;
       // What a sheet moves comes in as that says. And what is new with everything around it is simply there.
       const enters = fresh && !inList && !nodes[up].fresh && slots.items[slot].mover < 0;
       if (!enters && (fresh || right == 0.0 && down == 0.0)) continue;

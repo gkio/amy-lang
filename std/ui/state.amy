@@ -1111,8 +1111,9 @@ function endLeap(mut ui: Ui) {
   let found = -1;
   for (let i = list + 1; i < nodes[list].end && (by > 0 || found < 0); i++) if (nodes[i].role == Role.Option && canFocus(nodes[i])) found = i;
   if (found < 0) return;
-  ui.hit = nodes[found].id;
-  focusOn(ui, ui.hit, true);
+  const [id, waits] = [nodes[found].id, nodes[found].waits];
+  if (!waits) ui.hit = id;
+  focusOn(ui, id, true);
 }
 
 /// Goes to the next one of the same list, and presses it. After the last radio button comes the first.
@@ -1131,7 +1132,7 @@ function choose(mut ui: Ui, from: i64, by: i64): bool {
   if (next < 0 && nodes[from].role == Role.Radio) next = by < 0 ? last : first;
   if (next < 0 || next == from) return true;
   focusOn(ui, ui.trees[1].nodes[next].id, true);
-  ui.hit = ui.focus;
+  if (!ui.trees[1].nodes[next].waits) ui.hit = ui.focus;
   return true;
 }
 

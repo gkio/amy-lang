@@ -56,7 +56,7 @@ try window("Settings") {
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, { from: 0, to: 1, step: 0 })` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
 | `input(mut text, hint = "", { lines: 1 }): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
-| `list(count, height, index => { })` | any number of rows, each `height` high; only those that can be seen are described |
+| `list(count, height, index => { }, look, moving)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0 |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |
@@ -81,7 +81,7 @@ function card(title: string, body: () => void) {
 A `Style` has `padding`, `paddingX`, `paddingY`, `gap`, `width`, `height`, `minWidth`, `minHeight`, `grow`, `align` (`Align`: `Auto`,
 `Start`, `Center`, `End`, `Stretch`), `justify` (`Justify`: `Start`, `Center`, `End`, `Between`), `wrap`, `scroll`, `background`, `hover`,
 `pressed`, `border`, `borderWidth`, `radius`, `shadow`, `color`, `size`, `bold`, `mono`, `disabled`, `chosen`, `pointer`, `autofocus`, which gives
-something the keyboard when it appears, and `keys`, which do the same as a click. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
+something the keyboard when it appears, `waits`, and `keys`, which do the same as a click. The ones about text also hold for everything inside. Sizes are in points, which are as large on every screen.
 
 ```ts
 import { input, key, list, option, text } from "ui"
@@ -203,7 +203,7 @@ They behave as in [UI SDK](https://ui-sdk.dev/docs), whatever a style makes of t
 | `button` | Space when it is let go, Enter at once. Leaving it before letting go is no press |
 | `checkbox` | Space. Enter is left to `shortcut("enter")`, as in a form |
 | `radio` | those that change the same variable are one group. Tab goes to the chosen one, or the first. The arrow keys choose the next one, and after the last comes the first |
-| `option` | the same for those in one block, but it stops at the ends. Options below each other know Up and Down, those beside each other Left and Right; the other two keys are left to `shortcut`. Home and End go to the ends, also in a `list` of a million |
+| `option` | the same for those in one block, but it stops at the ends. Options below each other know Up and Down, those beside each other Left and Right; the other two keys are left to `shortcut`. Home and End go to the ends, also in a `list` of a million. With `waits: true`, arrows only go to it, and Space, Enter or a press chooses: for rows that open something |
 | `input` | all keys that text has elsewhere on the computer, as macOS says them (also Control with A, E, K, Y), the menu "Edit" and the one of the right button. Two clicks choose a word, three a line, and pulling goes on so. With several lines, up and down go by the lines that can be seen, it scrolls if a style gives it a `height` and grows if not, and Enter with `main` is left to `shortcut("main+enter")`. With one line, up and down go to its ends unless a `shortcut` took them |
 | `slider`, `splitter` | arrow keys one step (1 % without `step`, 16 points for a `splitter`), with Shift or the page keys ten, Home and End. A press goes there; a knob or line that is taken beside its middle does not jump; Escape puts it back. An arrow moves the line of a `splitter` to where it points. The last value of a slider is the highest one on its `step` |
 | what scrolls | a press beside the thumb of the bar goes one page there, with Option right to that place, and Escape while pulling puts it back. One movement of the wheel stays with the block where it began |

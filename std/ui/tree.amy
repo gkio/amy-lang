@@ -68,8 +68,11 @@ export struct Node {
   // What can be done with it.
   focusable: bool = false
   disabled: bool = false
-  /// Whether it is a `fold`, so that the keyboard goes back to what is before it when it closes.
+  /// Whether it opens and closes by itself: a `fold`, or a `list` with rows on their way. Then what is in it does not glide too, and
+  /// the keyboard goes back to what is before it when it is gone.
   folds: bool = false
+  /// Whether the arrow keys only go to it, and do not choose it.
+  waits: bool = false
   /// For what can be on or off, and for sliders, from 0 to 1. Of a radio button, `value` says where the value is that it changes.
   checked: bool = false
   value: f64 = 0.0
