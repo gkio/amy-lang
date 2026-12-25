@@ -1,0 +1,152 @@
+// What a program made by Amy needs from a page. `start` runs it: the functions that Amy's library calls are in `env`, by the
+// names that they have in `std/*/*.web.amy` and in the C library.
+
+/// Ends a program from inside of it.
+class Ended {
+  constructor(status) { this.status = status; }
+}
+
+/// Whether the browser can put a running program aside until something happened: Chrome 137, Firefox 153, Safari 27.
+const canPark = "Suspending" in WebAssembly && "promising" in WebAssembly;
+
+/// Runs the program at `source`, a URL, a response or the bytes, and returns its status once it ended. `write` gets what it
+/// prints, with 1 or 2 for the kind, and `canvas` shows its window. `own` has functions for what the program declares
+/// as `extern`.
+export async function start(source, { args = [], write = toConsole(), isTerminal = false, canvas = null, title = null, own = {} } = {}) {
+  const page = { memory: null, table: null, inside: 0, parked: false, canvas, title };
+  /// Memory moves when it grows, so nobody may keep these. Addresses above 2 GB arrive as negative numbers.
+  page.bytes = (at, size) => new Uint8Array(page.memory.buffer, at >>> 0, size);
+  page.text = (at, size) => decoder.decode(page.bytes(at, size));
+  /// Calls a function of the program by its address. While `main` waits for its window, that is how everything else runs.
+  page.call = (code, ...values) => {
+    page.inside += 1;
+    try { return page.table.get(code)(...values); } finally { page.inside -= 1; }
+  };
+  page.park = work => canPark ? new WebAssembly.Suspending(work) : work;
+
+  const env = {
+    write(file, at, size) { write(file, page.bytes(at, size)); return size; },
+    exit(status) { throw new Ended(status); },
+    isatty: () => isTerminal ? 1 : 0,
+    random(at, size) { crypto.getRandomValues(page.bytes(at, size)); },
+    /// Only another thread could change what somebody waits for, and there is none.
+    pthread_cond_wait() { throw new Error("all tasks wait for one another"); },
+    /// As in C, whatever comes after the number ends it.
+    strtod(at) {
+      const all = page.bytes(at);
+      let end = 0;
+      while ("+-.0123456789Ee".includes(String.fromCharCode(all[end]))) end++;
+      return Number(decoder.decode(all.subarray(0, end)));
+    },
+    amy_now: () => performance.now(),
+    amy_mayPark: () => canPark && page.inside === 0 ? 1 : 0,
+    amy_park: page.park(milliseconds => new Promise(done => setTimeout(done, Math.ceil(milliseconds)))),
+    ...numbers,
+    ...typeof connectWindow === "function" ? connectWindow(page) : {},
+    ...own,
+  };
+  const module = await compile(source);
+  const missing = WebAssembly.Module.imports(module).filter(({ name }) => !(name in env)).map(({ name }) => name);
+  if (missing.length > 0) throw new Error(`the program calls ${missing.join(", ")}, so \`start\` needs \`own\` with that`);
+  const { exports } = await WebAssembly.instantiate(module, { env });
+  page.memory = exports.memory;
+  page.table = exports.__indirect_function_table;
+
+  const main = canPark ? WebAssembly.promising(exports.main) : exports.main;
+  try {
+    return await main(args.length + 1, writeArguments(page, exports, args));
+  } catch (error) {
+    if (error instanceof Ended) return error.status;
+    write(2, encoder.encode(`error ${explain(error)}\n`));
+    return 101;
+  }
+}
+
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+async function compile(source) {
+  if (ArrayBuffer.isView(source)) return WebAssembly.compile(source);
+  const response = await (source instanceof Response ? source : fetch(source));
+  if (!response.ok) throw new Error(`${response.url} answers ${response.status}`);
+  // While it loads, which only works if the server says what it is.
+  if (response.headers.get("Content-Type")?.toLowerCase() === "application/wasm") return WebAssembly.compileStreaming(response);
+  return WebAssembly.compile(await response.arrayBuffer());
+}
+
+/// What the program cannot say itself any more.
+function explain(error) {
+  // A `RangeError` or `InternalError` is about the stack of the browser, and the other text about the one in memory.
+  if (/call stack|recursion|out of bounds/i.test(error.message)) return "the stack is full, probably of a function that calls itself again and again";
+  return error instanceof WebAssembly.RuntimeError ? error.stack : error.message;
+}
+
+/// Texts with a zero at the end, and before them the address of each and a last one that is null, as C has them.
+function writeArguments(page, exports, args) {
+  const texts = ["amy", ...args].map(text => encoder.encode(`${text}\0`));
+  const table = (texts.length + 1) * 4;
+  const size = texts.reduce((sum, text) => sum + text.length, table);
+  const at = exports.amy_room(size);
+  let next = at + table;
+  const addresses = new Uint32Array(page.memory.buffer, at, texts.length + 1);
+  texts.forEach((text, i) => { addresses[i] = next; page.bytes(next, text.length).set(text); next += text.length; });
+  addresses[texts.length] = 0;
+  return at;
+}
+
+/// The console only takes whole lines.
+function toConsole() {
+  const rest = ["", "", ""];
+  const decoders = rest.map(() => new TextDecoder());
+  return (file, bytes) => {
+    const lines = (rest[file] + decoders[file].decode(bytes, { stream: true })).split("\n");
+    rest[file] = lines.pop();
+    if (lines.length > 0) console[file === 2 ? "error" : "log"](lines.join("\n"));
+  };
+}
+
+/// The functions of numbers that WebAssembly has no instruction for. As in C, 1 to the power of anything is 1, and `round` goes
+/// away from 0.
+const numbers = {
+  ...Object.fromEntries(["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "hypot", "cbrt"].map(name => [name, Math[name]])),
+  pow: (x, y) => x === 1 || x === -1 && Math.abs(y) === Infinity ? 1 : x ** y,
+  round: x => Math.abs(x) < 4503599627370496 ? Math.sign(x) * Math.floor(Math.abs(x) + (Math.abs(x) === 0.49999999999999994 ? 0 : 0.5)) || x * 0 : x,
+  fmod: (x, y) => x % y,
+  fma,
+};
+
+/// `x * y + z`, rounded once: exact with whole numbers of any length, and then rounded by the browser.
+function fma(x, y, z) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || x === 0 || y === 0) return x * y + z;
+  const [a, b, c] = [x, y, z].map(split);
+  const low = Math.min(a.power + b.power, c.power);
+  const sum = (a.whole * b.whole << BigInt(a.power + b.power - low)) + (c.whole << BigInt(c.power - low));
+  if (sum === 0n) return x * y + z === 0 ? x * y + z : 0;
+  return join(sum, low);
+}
+
+/// A number as a whole one times a power of two.
+function split(x) {
+  const bits = new BigUint64Array(new Float64Array([x]).buffer)[0];
+  const exponent = Number(bits >> 52n & 2047n);
+  const part = (bits & 0xfffffffffffffn) | (exponent > 0 ? 1n << 52n : 0n);
+  return { whole: x < 0 ? -part : part, power: Math.max(exponent, 1) - 1075 };
+}
+
+function join(whole, power) {
+  let size = whole < 0n ? -whole : whole;
+  const length = size.toString(2).length;
+  // So many bits do not fit, also because the result is one of the smallest.
+  const over = Math.max(length - 53, -1074 - power);
+  if (over > 0) {
+    const cut = BigInt(over);
+    const rest = size & (1n << cut) - 1n;
+    const half = 1n << cut - 1n;
+    size >>= cut;
+    if (rest > half || rest === half && size & 1n) size += 1n;
+    power += over;
+  }
+  // In two steps, since a power of its own can be too large or too small.
+  const middle = Math.trunc(power / 2);
+  return (whole < 0n ? -1 : 1) * Number(size) * 2 ** middle * 2 ** (power - middle);
+}

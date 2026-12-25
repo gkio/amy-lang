@@ -1,0 +1,160 @@
+
+// ---- memory on the web ----
+// A part of core.amy in programs for WebAssembly, which have no C library. The compiler calls the functions below wherever
+// the library says `malloc`, `memcpy` and so on: see `INSTEAD_OF_C` in the checker.
+
+/// The first number of each size of free blocks, then where memory begins that was never used, and where it ends.
+extern function amy_heap(): Ptr<i64>;
+/// Where the memory of the program ends, after getting so many more pages of 64 KB. 0 if there are no more.
+extern function amy_morePages(count: i64): i64;
+extern function amy_heapStart(): i64;
+
+const UNUSED = 118;
+const END = 119;
+/// In front of each block is its size, with room so that all blocks begin at a multiple of 16.
+const HEAD = 16;
+
+/// Free blocks are in a list for each size, of which there are four between a power of two and the next. So at most a fifth of a
+/// block is of no use. Boxes up to 1 KB are not from here but from pages, which are.
+struct Fit { size: i64, list: i64 }
+
+function fitOf(size: i64): Fit {
+  const power = size <= 128 ? 7 : 64 - leadingZeros((size - 1) as u64);
+  const parts = size <= 0 ? 1 : (size - 1 >> power - 3) + 1;
+  return { size: parts << power - 3, list: (power - 7) * 4 + parts };
+}
+
+function takeBlock(size: i64): Ptr<u8> {
+  unsafe {
+    const fit = fitOf(size);
+    const heap = amy_heap();
+    const free = heap[fit.list];
+    if (free != 0) { heap[fit.list] = (amy_pointer(free) as Ptr<i64>)[0]; return amy_pointer(free); }
+    const at = unused() + HEAD;
+    if (!reach(at + fit.size)) return null;
+    const block = amy_pointer(at);
+    (block as Ptr<i64>)[-1] = fit.size;
+    return block;
+  }
+}
+
+function unused(): i64 {
+  unsafe {
+    const heap = amy_heap();
+    if (heap[UNUSED] == 0) { heap[UNUSED] = amy_heapStart() + 15 & -16; heap[END] = amy_morePages(0); }
+    return heap[UNUSED];
+  }
+}
+
+/// Makes everything up to `end` a part of the blocks. Returns whether there was memory for it.
+function reach(end: i64): bool {
+  unsafe {
+    const heap = amy_heap();
+    if (end > heap[END]) {
+      // Growing takes a while, so there is always some more than needed.
+      const spare = heap[END] / 8;
+      let all = amy_morePages((end - heap[END] + spare + 65535) / 65536);
+      if (all == 0) all = amy_morePages((end - heap[END] + 65535) / 65536);
+      if (all == 0) return false;
+      heap[END] = all;
+    }
+    heap[UNUSED] = end;
+    return true;
+  }
+}
+
+function freeBlock(block: Ptr<u8>) {
+  if (block == null) return;
+  unsafe {
+    const heap = amy_heap();
+    const at = block as i64;
+    const size = (block as Ptr<i64>)[-1];
+    // The last one leaves room for one of any size.
+    if (at + size == heap[UNUSED]) { heap[UNUSED] = at - HEAD; return; }
+    const list = fitOf(size).list;
+    (block as Ptr<i64>)[0] = heap[list];
+    heap[list] = at;
+  }
+}
+
+function resizeBlock(block: Ptr<u8>, size: i64): Ptr<u8> {
+  if (block == null) return takeBlock(size);
+  unsafe {
+    const old = (block as Ptr<i64>)[-1];
+    if (size <= old) return block;
+    const wanted = fitOf(size).size;
+    const at = block as i64;
+    // The last one only gets longer, so a program that fills one array never copies it.
+    if (at + old == amy_heap()[UNUSED]) {
+      if (!reach(at + wanted)) return null;
+      (block as Ptr<i64>)[-1] = wanted;
+      return block;
+    }
+    const moved = takeBlock(size);
+    if (moved == null) return null;
+    memcpy(moved, block, old);
+    freeBlock(block);
+    return moved;
+  }
+}
+
+/// Only for what is never freed, the pages of small boxes, so it has no size in front of it. It ends at a multiple of 16.
+function takeAligned(step: i64, size: i64): Ptr<u8> {
+  const at = unused() + step - 1 & -step;
+  if (!reach(at + (size + 15 & -16))) return null;
+  unsafe { return amy_pointer(at); }
+}
+
+function takeEmpty(count: i64, size: i64): Ptr<u8> {
+  unsafe {
+    const block = takeBlock(count * size);
+    return block == null ? null : memset(block, 0, count * size);
+  }
+}
+
+/// The instruction that copies is slow to start, so what is short is copied in steps of 8 bytes.
+function copyBlock(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8> {
+  __noInline();
+  unsafe {
+    if (size > 64) { amy_copy(to, from, size); return to; }
+    if (size < 8) { for (let i = 0; i < size; i++) to[i] = from[i]; return to; }
+    // Read before anything is written, because it can be a part of the step before.
+    const last = eightBytes(from, size - 8);
+    for (let i = 0; i + 8 <= size; i += 8) (__address(to[i]) as Ptr<u64>)[0] = eightBytes(from, i);
+    (__address(to[size - 8]) as Ptr<u64>)[0] = last;
+    return to;
+  }
+}
+extern function amy_copy(to: Ptr<u8>, from: Ptr<u8>, size: i64): void;
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
+
+function compareBlocks(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32 {
+  unsafe {
+    let i = 0;
+    while (i + 8 <= size && eightBytes(a, i) == eightBytes(b, i)) i += 8;
+    while (i < size && a[i] == b[i]) i++;
+    return i == size ? 0 : a[i] as i32 - b[i] as i32;
+  }
+}
+
+function findByte(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8> {
+  unsafe {
+    // Eight at a time: only a byte that is the same becomes 0 in `differs`, and then its highest bit is set in `found`.
+    const all = byte as u8 as u64 * 0x0101010101010101;
+    let i = 0;
+    while (i + 8 <= size) {
+      const differs = eightBytes(text, i) ^ all;
+      const found = (differs - 0x0101010101010101) & ~differs & 0x8080808080808080;
+      if (found != 0) return __address(text[i + trailingZeros(found) / 8]);
+      i += 8;
+    }
+    while (i < size) { if (text[i] == byte as u8) return __address(text[i]); i++; }
+    return null;
+  }
+}
+
+function lengthOfText(text: Ptr<u8>): i64 {
+  let length = 0;
+  unsafe { while (text[length] != 0) length++; }
+  return length;
+}

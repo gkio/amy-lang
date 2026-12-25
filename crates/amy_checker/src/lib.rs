@@ -70,6 +70,12 @@ const MAX_LEAVES: usize = 1 << 12;
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
 
+/// The functions of `std/core/memory.web.amy`, which only programs for the web have, and those of C that they stand for.
+const INSTEAD_OF_C: [(&str, &str); 9] = [
+    ("malloc", "takeBlock"), ("realloc", "resizeBlock"), ("calloc", "takeEmpty"), ("free", "freeBlock"), ("aligned_alloc", "takeAligned"),
+    ("amy.copyBlock", "copyBlock"), ("memcmp", "compareBlocks"), ("memchr", "findByte"), ("strlen", "lengthOfText"),
+];
+
 /// Where `std/test.amy` calls this, the program calls `spend` before each allocation and copy.
 const COUNTS: &str = "amy_counts";
 
@@ -124,6 +130,8 @@ pub struct Program {
     pub outside: usize,
     /// What has to run first for the program to say that its stack is full.
     pub watch: usize,
+    /// On the web, the functions that are called in place of those of C.
+    pub instead: Vec<(&'static str, usize)>,
     /// Why the compiler copies the texts at these places.
     pub copied: Vec<(Span, Why)>,
     /// The calls that go through an array which another call just made, and why that array is still made, if it is.
@@ -286,7 +294,7 @@ impl Entry {
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
     let mut implied = Set::default();
     let mut copied = Map::default();
-    let (c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
+    let (mut c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mains) = timed("round of checking*", round, || {
             let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
@@ -306,12 +314,13 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
     let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
+    let instead = std::mem::take(&mut c.instead);
     let makers = c.makers();
     let (names, functions) = c.instances.into_iter().map(|i| match i.state {
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, target: Target::HERE };
+    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, instead, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, target: Target::HERE };
     program.joined = timed("join", |joined: &Vec<_>| format!("{} calls", joined.len()), || join::join(&mut program, sources, makers));
     Ok(program)
 }
@@ -345,6 +354,7 @@ struct Checker<'a> {
     filling: Vec<Span>,
     /// The other names for types that are being looked up, to notice one that needs itself.
     naming: Vec<usize>,
+    instead: Vec<(&'static str, usize)>,
     prepare: Option<usize>,
     for_c: Vec<(Name, usize)>,
     spend: Option<usize>,
@@ -670,6 +680,7 @@ impl<'a> Checker<'a> {
             filling: Vec::new(),
             naming: Vec::new(),
             prepare: None,
+            instead: Vec::new(),
             for_c: Vec::new(),
             spend: None,
             extends: Vec::new(),
@@ -703,6 +714,9 @@ impl<'a> Checker<'a> {
     fn run(&mut self, entries: &[Entry], tests: Option<usize>) -> ([usize; 8], Vec<Function>) {
         self.declare_items(0, entries);
         let needed = self.needed();
+        if self.scopes[0].contains_key(&Name::new(INSTEAD_OF_C[0].1)) {
+            self.instead = INSTEAD_OF_C.iter().map(|(c, own)| (*c, self.core(own))).collect();
+        }
         self.test = tests.map(|tests| {
             let [test, run] = ["test", "run"].map(|name| self.function_of(tests, name));
             (test, self.instance(run, Vec::new(), Span::default()))
@@ -1436,9 +1450,10 @@ impl<'a> Checker<'a> {
         // C gets a struct of its own, and not where this one is.
         let params = func.params.iter().zip(&signature.types).map(|(p, t)| if p.mode != Mode::Mut && self.is_for_c(*t) { *t } else { self.passed(*t, p.mode) }).collect();
         self.extern_ids.insert(decl, self.externs.len());
-        // The standard library knows when it waits, and what only takes and returns fractions is mathematics.
+        // The standard library knows when it waits, and what only takes and returns fractions is mathematics. One that takes
+        // nothing is not: it would always return the same, and asks for something such as the time.
         let standard = self.modules[self.decls[decl].module].standard;
-        let mathematics = by_value.chain([ret]).all(|t| self.types.is_float(t));
+        let mathematics = !func.params.is_empty() && by_value.chain([ret]).all(|t| self.types.is_float(t));
         let name = func.symbol.text();
         let quiet = MEMORY.contains(&name) || SPECIAL_NAMES.contains(&name) || QUIET.iter().any(|group| group.contains(&name));
         self.externs.push(Extern {

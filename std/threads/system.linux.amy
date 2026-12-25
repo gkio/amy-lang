@@ -42,6 +42,9 @@ export function processors(): i64 {
   }
 }
 
+/// Whether there are any but the first.
+export function hasThreads(): bool { return true; }
+
 /// How to ask for memory that is not a file and belongs to this program alone, and that is only there once used.
 export function ownMemory(): i32 { return 0x4022; }
 

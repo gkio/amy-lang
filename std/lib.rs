@@ -1,4 +1,5 @@
 //! The standard library, which is written in Amy and built into the compiler.
+use amy_common::target::{System, Target};
 
 /// The standard library, part of the compiler: what is the same on all systems.
 pub const MODULES: &[(&str, &str)] = &[
@@ -89,14 +90,45 @@ const LINUX: &[(&str, &str)] = &[
     ("threads/system", include_str!("threads/system.linux.amy")),
 ];
 
-/// The text of a module for Linux or for macOS.
-pub fn module(name: &str, linux: bool) -> Option<&'static str> {
-    let own = if linux { LINUX } else { MACOS };
-    MODULES.iter().chain(own).find(|(known, _)| *known == name).map(|(_, text)| *text)
+/// These come first, so a module can also be another one as a whole there.
+const WEB: &[(&str, &str)] = &[
+    ("core", concat!(include_str!("core.amy"), include_str!("core/memory.web.amy"))),
+    ("clock/system", include_str!("clock/system.web.amy")),
+    ("threads/light", include_str!("threads/light.web.amy")),
+    ("threads/system", include_str!("threads/system.web.amy")),
+];
+
+/// What a page needs besides the program, and what runs it in Node instead.
+pub const HOST: &str = include_str!("web/host.js");
+pub const NODE: &str = include_str!("web/node.mjs");
+/// The page itself, with TITLE and BODY to fill in.
+pub const PAGE: &str = include_str!("web/index.html");
+
+/// Modules that programs for the web cannot have, and what a page lacks for them.
+const NOT_ON_WEB: &[(&str, &str)] = &[
+    ("audio", "nothing here plays sound in a page yet"),
+    ("bench", "no page can count the cycles of the processor"),
+    ("fs", "a page cannot open files"),
+    ("http", "a page cannot wait for connections"),
+    ("net", "a page cannot open connections of its own"),
+    ("terminal", "a page has no terminal"),
+];
+
+/// The text of a module for a system, or why there is none.
+pub fn module(name: &str, system: System) -> Result<&'static str, String> {
+    if system == System::Web && let Some((_, why)) = NOT_ON_WEB.iter().find(|(missing, _)| *missing == name) {
+        return Err(format!("programs for the web have no \"{name}\": {why}"));
+    }
+    let own = match system {
+        System::Mac => MACOS,
+        System::Linux => LINUX,
+        System::Web => WEB,
+    };
+    own.iter().chain(MODULES).find(|(known, _)| *known == name).map(|(_, text)| *text).ok_or_else(|| format!("there is no standard module \"{name}\""))
 }
 
 /// What is in a file of the standard library, by the name that messages give it.
 pub fn text(path: &str) -> &'static str {
     let name = path.strip_prefix("std/").and_then(|path| path.strip_suffix(".amy"));
-    name.and_then(|name| module(name, cfg!(target_os = "linux"))).unwrap_or("")
+    name.and_then(|name| module(name, Target::HERE.system).ok()).unwrap_or("")
 }
