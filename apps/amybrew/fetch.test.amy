@@ -1,0 +1,23 @@
+import { test } from "test"
+import { exists, writeFile } from "fs"
+import { partOf, takeOver } from "./fetch"
+import { readSettings } from "./settings"
+import { environment, makeFolders, processId, removeAll, start, wait } from "./unix"
+
+test("takes over only what a program that is gone has left", (t) => {
+  let settings = readSettings()
+  settings.cache = `${environment("TMPDIR") ?? "/tmp/"}amybrew-fetch-${processId()}`
+  const folder = `${settings.cache}/downloads`
+  try makeFolders(folder)
+  const other = try start(["/bin/sleep", "1"])
+  // No process has such a number as the other two.
+  const left = [`a--jq.${other}.amybrew.incomplete`, "b--jq.99999999.amybrew.incomplete", "b--jq2.99999999.amybrew.incomplete"]
+  for (const name of left) try writeFile(`${folder}/${name}`, "half")
+  takeOver(settings, left, `${folder}/a--jq`)
+  takeOver(settings, left, `${folder}/b--jq`)
+  t.is(exists(partOf(`${folder}/a--jq`)), false)
+  t.is(exists(partOf(`${folder}/b--jq`)), true)
+  t.is(exists(`${folder}/b--jq2.99999999.amybrew.incomplete`), true)
+  try removeAll(settings.cache)
+  wait(other)
+})

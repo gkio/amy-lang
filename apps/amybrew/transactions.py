@@ -116,6 +116,7 @@ CASES = {
     "bundle, cleanup": (["install jq lua", "install --cask sloth hex-fiend"], ['BREWFILE brew "jq"; cask "hex-fiend"', "bundle cleanup --global", "bundle cleanup --global --cask", "bundle cleanup --global --force", "bundle cleanup --global"]),
     "bundle, change the list": ([], ['BREWFILE # The most important; brew "jq"; brew "lua" # for scripts; cask "sloth"', "bundle add --global wget", "bundle add --global --cask hex-fiend --no-describe", "bundle remove --global lua sloth", "bundle remove --global --formula wget", "SHOW"]),
     "upgrade, one is disabled": (["KEG icu4c@77 77.1"], ["outdated", "upgrade --dry-run", "upgrade", "upgrade icu4c@77"]),
+    "upgrade, one cannot be installed here (says otherwise)": (["install jq", "OLD jq 1.6", "KEG python@3.11 3.11.0"], ["upgrade --dry-run"]),
     "alias, led to an older one": (["KEG icu4c@78 78.3", "LINK opt/icu4c ../Cellar/icu4c@78/78.3"], ["install icu4c@79", "uninstall icu4c@79"]),
     "alias, led somewhere else": (["LINK opt/icu4c /usr/share"], ["install icu4c@79"]),
     "cask, its old name is a link": (["install --cask sloth", "LINK Caskroom/sloth-old sloth"], ["list", "list --cask", "list --versions", "doctor check_cask_corrupt_dirs"]),

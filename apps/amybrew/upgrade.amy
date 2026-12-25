@@ -93,9 +93,17 @@ export function upgrade(settings: Settings, packages: Packages, names: string[],
   // What others need goes first. It is there for itself, and not only for them.
   const seen: string[] = []
   for (const name of wanted) try inOrder(settings, packages, name, wanted, seen)
-  for (const name of seen) try add(settings, packages, wishes, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs)
+  for (const name of seen) {
+    const count = order.jobs.length
+    try { add(settings, packages, wishes, name, wasAsked(settings, name, thereOf(settings, name).used), order.jobs) } catch (e) {
+      // If it is about everything, one that cannot be installed here does not keep the others from it.
+      if (names.length > 0 || e.code == "DOWNLOAD") throw e
+      while (order.jobs.length > count) order.jobs.pop()
+      first.errors += `Warning: ${name} is left as it is: ${e.message}\n`
+    }
+  }
   if (order.jobs.length == 0) {
-    if (names.length == 0 && settings.terminal) first.out += UP_TO_DATE
+    if (names.length == 0 && settings.terminal && first.errors == "") first.out += UP_TO_DATE
     first.out += kept
     return first
   }

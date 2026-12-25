@@ -136,7 +136,7 @@ prints into a pipe, are those of `brew`, so that your scripts go on working.
   taken away again. If AmyBrew is killed in the middle, the next command puts everything back first: GitHub kills it 60 times in each of six
   commands, each time a little later, and then compares all files.
 - **It takes the locks of `brew`**, so that the two do not change one package at the same time.
-- **It is compared with `brew`,** file by file: 140 kinds of installing, upgrading, removing and building leave the same as `brew` does, and 306
+- **It is compared with `brew`,** file by file: 141 kinds of installing, upgrading, removing and building leave the same as `brew` does, and 306
   questions get the same answer.
 
 Not tested: a Mac that loses its power in the middle of an installation.

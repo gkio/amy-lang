@@ -1,12 +1,12 @@
 //! Homebrew's own formulae as they are written, for when somebody wants one made here instead of its bottle.
-import { exists, readFile, writeFile } from "fs"
+import { exists, readFile } from "fs"
 import { Settings } from "./settings"
-import { Packages } from "./packages"
+import { Packages, replaceFile } from "./packages"
 import { Json, copyOf } from "./json"
 import { readRecipe } from "./recipe"
 import { sha256OfText } from "./verify"
 import { pageAt } from "./web"
-import { ask, folderOf, makeFolders, renamePath } from "./unix"
+import { ask, folderOf, makeFolders } from "./unix"
 
 /// Where the file of a formula is in homebrew/core.
 export function placeInCore(name: string): string { return `Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb` }
@@ -22,8 +22,7 @@ export function signedFile(settings: Settings, packages: Packages, isCask: bool,
   if (text == "") throw new Error(`${file} could not be loaded from GitHub.`, "NET")
   if (sha256OfText(text) != sum) throw new Error(`${file} from GitHub is not what Homebrew has signed.`, "SUM")
   try makeFolders(folderOf(path))
-  try writeFile(`${path}.amybrew`, text)
-  try renamePath(`${path}.amybrew`, path)
+  try replaceFile(path, text)
   return path
 }
 
