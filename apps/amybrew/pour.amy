@@ -3,7 +3,7 @@
 import { writeFile, writeOutput } from "fs"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
-import { Answer, arrow } from "./answer"
+import { Answer, arrow, sentence } from "./answer"
 import { Job, thereOf } from "./plan"
 import { View } from "./view"
 import { unpack, prepare } from "./bottle"
@@ -260,8 +260,3 @@ function removeOld(settings: Settings, order: Order, work: string, mut text: str
   return freed
 }
 
-export function sentence(names: string[]): string {
-  let text = ""
-  for (let i = 0; i < names.length; i++) text += i == 0 ? names[i] : i + 1 == names.length ? ` and ${names[i]}` : `, ${names[i]}`
-  return text
-}

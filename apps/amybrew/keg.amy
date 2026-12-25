@@ -11,9 +11,9 @@ import {
 } from "./unix"
 
 /// The folders whose content is linked into the prefix, in the order of brew.
-const FOLDERS = ["bin", "etc", "include", "lib", "sbin", "share", "var", "Frameworks"]
+export const FOLDERS = ["bin", "etc", "include", "lib", "sbin", "share", "var", "Frameworks"]
 /// The folders that stay, also if they are empty.
-const FIXED = ["bin", "etc", "include", "lib", "sbin", "share", "Frameworks", "opt", "var/homebrew/linked"]
+export const FIXED = ["bin", "etc", "include", "lib", "sbin", "share", "Frameworks", "opt", "var/homebrew/linked"]
 
 /// A file, link or folder. `path` starts at the keg.
 export struct Part { path: string, entry: Entry }

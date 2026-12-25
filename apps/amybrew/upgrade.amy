@@ -1,7 +1,7 @@
 //! `upgrade` and `outdated`: which formulae are there in an older version, and how they get the newest one.
 import { Settings } from "./settings"
 import { Packages } from "./packages"
-import { Json, Type } from "./json"
+import { Json, Type, pretty } from "./json"
 import { Answer, arrow, leave } from "./answer"
 import { formulaOf, closureOf, nameOfFormula } from "./formula"
 import { add, choose, isOutdated, thereOf, wasAsked } from "./plan"
@@ -10,12 +10,47 @@ import { copyOf, fetch } from "./fetch"
 import { Order, Wishes } from "./order"
 import { inColumns } from "./view"
 import { carryOut } from "./pour"
-import { comparePackages } from "./version"
-import { foldersIn, isFromCore, receipt } from "./cellar"
-import { isLink, nameOf } from "./unix"
+import { comparePackages, compareVersions } from "./version"
+import { caskVersion, foldersIn, isCaskFromCore, isFromCore, receipt } from "./cellar"
+import { appOf } from "./cask"
+import { propertiesOf } from "./mac"
+import { isDisabled } from "./state"
+import { targetsOf } from "./relations"
+import { Look, Row } from "./look"
+import { isLink, nameOf, today } from "./unix"
 
-/// A formula that is there in older versions only.
-export struct Old { name: string, versions: string[], newest: string, pinned: bool }
+/// A formula or a cask that is there in older versions only.
+export struct Old { name: string, versions: string[], newest: string, pinned: bool, isCask: bool = false }
+
+/// All casks of Homebrew itself that are old. What updates itself is old if the app is, or if the user is `greedy`.
+export function outdatedCasks(settings: Settings, packages: Packages, greedy: bool): Old[] throws {
+  const found: Old[] = []
+  const day = today()
+  for (const token of foldersIn(settings.caskroom)) {
+    const here = caskVersion(settings, token)
+    const about = packages.aboutCask(token)
+    if (here == "" || about == null || isDisabled(about, day) || !isCaskFromCore(settings, token)) continue
+    const entry = try packages.cask(token)
+    if (entry == null) continue
+    const newest = entry.textAt("version")
+    if (newest == here || newest == "latest" || newest == "") continue
+    if (entry.isTrue("auto_updates") && !greedy && !isAppOlder(appOf(settings, token, here), newest)) continue
+    found.push({ name: token.clone(), versions: [here], newest: newest.clone(), pinned: isLink(`${settings.prefix}/var/homebrew/pinned_casks/${token}`), isCask: true })
+  }
+  found.sort((a, b) => a.name < b.name ? -1 : 1)
+  return found
+}
+
+/// Whether an app that updates itself has not done so yet. `newest` can be `4.2,1234`, with the build after the comma.
+/// ponytail: brew also knows apps that mix both numbers. Such an app counts as new here.
+function isAppOlder(app: string, newest: string): bool {
+  if (app == "") return false
+  const own = propertiesOf(`${app}/Contents/Info.plist`, ["CFBundleShortVersionString", "CFBundleVersion"])
+  const parts = newest.split(",")
+  if (own[0] == "" || own[0] == newest || own[1] == newest) return false
+  const order = compareVersions(own[0], parts[0])
+  return order < 0 || order == 0 && parts.length > 1 && own[1] != "" && compareVersions(own[1], parts[1]) < 0
+}
 
 /// All formulae of Homebrew itself that are old, in the order of the folder. The names of those from other taps go to `foreign`.
 export function outdatedFormulae(settings: Settings, packages: Packages, mut foreign: string[]): Old[] throws {
@@ -133,15 +168,40 @@ function needsOne(settings: Settings, name: string, version: string, others: str
 }
 
 /// `outdated`, as brew prints it.
-export function outdated(settings: Settings, packages: Packages, names: string[], verbose: bool, quiet: bool, asJson: bool): Answer throws {
-  let foreign: string[] = []
-  const all = try outdatedFormulae(settings, packages, mut foreign)
-  all.sort((a, b) => a.name < b.name ? -1 : 1)
+/// What `outdated` shows: formulae, casks, or both; with their versions; as JSON.
+export struct Show { formulae: bool = true, casks: bool = true, verbose: bool = false, json: bool = false, greedy: bool = false }
+
+export function outdated(settings: Settings, packages: Packages, names: string[], show: Show): Answer throws {
   let answer: Answer = {}
-  for (const old of all) {
-    if (names.length > 0 && !names.some(name => name == old.name)) continue
-    answer.out += verbose ? `${old.name} (${old.versions.join(", ")}) < ${old.newest}${old.pinned ? ` [pinned at ${thereOf(settings, old.name).used}]` : ""}\n` : `${old.name}\n`
-    if (names.length > 0) answer.status = 1
+  const wanted = try targetsOf(packages, names, !show.casks, !show.formulae, mut answer.errors)
+  let foreign: string[] = []
+  const lists = [show.formulae ? try outdatedFormulae(settings, packages, mut foreign) : [], show.casks ? try outdatedCasks(settings, packages, show.greedy) : []]
+  lists[0].sort((a, b) => a.name < b.name ? -1 : 1)
+  const all = Json.object()
+  const rows: Row[] = []
+  for (let i = 0; i < 2; i++) {
+    const list = Json.list()
+    for (const old of lists[i]) {
+      if (names.length > 0 && !wanted.some(one => one.name == old.name && one.isCask == old.isCask)) continue
+      if (names.length > 0) answer.status = 1
+      const at = !old.pinned ? "" : old.isCask ? old.versions[0] : thereOf(settings, old.name).used
+      if (show.json) {
+        const one = Json.object()
+        one.set("name", Json.of(old.name))
+        const versions = Json.list()
+        for (const version of old.versions) versions.items.push(Json.of(version))
+        one.set("installed_versions", versions)
+        one.set("current_version", Json.of(old.newest))
+        one.set("pinned", Json.bool(old.pinned))
+        one.set("pinned_version", old.pinned ? Json.of(at) : Json.nothing())
+        list.items.push(one)
+      } else if (settings.terminal && show.verbose) rows.push({ name: old.name.clone(), beside: `${old.versions.join(", ")} → ${old.newest}${old.pinned ? ", pinned" : ""}` })
+      else answer.out += show.verbose ? `${old.name} (${old.versions.join(", ")}) ${old.isCask ? "!=" : "<"} ${old.newest}${old.pinned ? ` [pinned at ${at}]` : ""}\n` : `${old.name}\n`
+    }
+    all.set(i == 0 ? "formulae" : "casks", list)
   }
+  if (show.json) answer.out = `${pretty(all)}\n`
+  if (rows.length > 0) answer.out = `${Look.of(settings).table(rows)}\n${rows.length == 1 ? "1 package has" : `${rows.length} packages have`} a newer version. To get it: amybrew upgrade\n`
+  else if (settings.terminal && !show.json && answer.out == "") answer.out = "Everything has its newest version\n"
   return answer
 }

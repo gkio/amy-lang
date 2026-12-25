@@ -638,6 +638,24 @@ function removable(settings: Settings, token: string, version: string): Thing[] 
   return things
 }
 
+/// Where the app of an installed cask is, or "" if it has none or several.
+export function appOf(settings: Settings, token: string, version: string): string {
+  try {
+    const paper = caskReceipt(settings, token)
+    const at = paper.place("uninstall_artifacts")
+    if (at < 0) return ""
+    const places = parseJson(readFile(`${settings.caskroom}/${token}/.metadata/config.json`))
+    let app = ""
+    for (const one of paper.items[at].items) {
+      if (one.keys[0] != "app") continue
+      if (app != "") return ""
+      const words = one.items[0].items
+      app = `${placeIn(places, "appdir")}/${nameOf(words.length > 1 && words[1].textAt("target") != "" ? words[1].textAt("target") : words[0].text)}`
+    }
+    return app
+  } catch (e) { return "" }
+}
+
 /// Apps that are open have to be told to end, which brew does.
 function nothingRuns(list: Json) throws {
   for (const rules of list.items) {

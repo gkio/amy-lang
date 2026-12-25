@@ -1,0 +1,193 @@
+//! `cleanup` and `autoremove`: takes away what nobody needs any more. Old versions, old downloads, links that lead nowhere.
+import { readFolder, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Answer, arrow } from "./answer"
+import { Look, Shade } from "./look"
+import { formulaOf } from "./formula"
+import { caskVersion, foldersIn, isFromCore, racks } from "./cellar"
+import { isOutdated, thereOf } from "./plan"
+import { comparePackages, isHead } from "./version"
+import { survey, neededByCasks, unneeded } from "./installed"
+import { FIXED, FOLDERS, cleanWork, forgetLibraries, lockFormulae, measure, partsOf, readableSize, weigh, workFolder } from "./keg"
+import { removeKeg } from "./uninstall"
+import { Kind, entryAt, environment, isLink, linkTarget, removeEmptyFolder, removeFile, removeTree, renamePath, resolved, targetAt, touch, unixTime } from "./unix"
+
+/// `days` is how old a download may be, `scrub` takes away also the newest ones of what is not installed.
+export struct Broom { dry: bool = false, scrub: bool = false, days: i64 = 120 }
+
+/// What is said, and how many bytes are free then.
+struct Dirt { text: string = "", bytes: i64 = 0, warnings: string = "" }
+
+export function cleanup(settings: Settings, packages: Packages, names: string[], broom: Broom): Answer throws {
+  let dirt: Dirt = {}
+  const work = broom.dry ? "" : try workFolder(settings)
+  for (const rack of racks(settings)) {
+    if (names.length == 0 && !isKept(rack.name) || names.some(name => name == rack.name)) try oldKegs(settings, packages, rack.name, broom, work, mut dirt)
+  }
+  if (names.length == 0 && settings.autoremove) {
+    const answer = try autoremove(settings, packages, broom.dry)
+    dirt.text += answer.out
+  }
+  try downloads(settings, packages, names, broom, mut dirt)
+  if (names.length == 0) {
+    oldLogs(settings, broom, mut dirt)
+    brokenLinks(settings, broom.dry, mut dirt)
+    if (!broom.dry) try writeFile(`${settings.cache}/.cleaned`, "")
+  }
+  if (!broom.dry) cleanWork(work)
+  if (settings.terminal) {
+    const look = Look.of(settings)
+    const end = dirt.bytes == 0 && dirt.text == "" ? "Nothing to clean up" : broom.dry ? `Would free ${readableSize(dirt.bytes)}` : `${readableSize(dirt.bytes)} free again`
+    return { out: `${dirt.text == "" ? "" : `${look.grey(dirt.text.slice(0, dirt.text.length - 1))}\n\n`}${end}\n`, errors: dirt.warnings }
+  }
+  if (dirt.bytes > 0) dirt.text += arrow(broom.dry ? `This operation would free approximately ${readableSize(dirt.bytes)} of disk space.` : `This operation has freed approximately ${readableSize(dirt.bytes)} of disk space.`)
+  return { out: dirt.text, errors: dirt.warnings }
+}
+
+/// Whether the user wants to keep everything of a formula.
+function isKept(name: string): bool { return (environment("HOMEBREW_NO_CLEANUP_FORMULAE") ?? "").split(",").some(other => other == name) }
+
+function oldKegs(settings: Settings, packages: Packages, name: string, broom: Broom, work: string, mut dirt: Dirt) throws {
+  const there = thereOf(settings, name)
+  if (there.versions.length < 2 || !packages.hasFormula(name) || !isFromCore(settings, name)) return
+  const newest = (try formulaOf(packages, name)).version
+  const versions = there.versions.filter(version => !isHead(version))
+  versions.sort((a, b) => comparePackages(a, b))
+  const isThere = versions.some(version => version == newest)
+  for (let i = 0; i < versions.length; i++) {
+    const version = versions[i]
+    if (isThere ? comparePackages(version, newest) >= 0 : i + 1 == versions.length) continue
+    const keg = `${settings.cellar}/${name}/${version}`
+    if (version == there.used || version == there.linked) { dirt.warnings += `Warning: Skipping (old) ${keg} due to it being linked\n`; continue }
+    if (there.pinned && resolved(`${settings.prefix}/var/homebrew/pinned/${name}`) == keg) { dirt.warnings += `Warning: Skipping (old) ${keg} due to it being pinned\n`; continue }
+    const parts = try partsOf(keg)
+    const [_, size] = weigh(keg, parts)
+    dirt.bytes += size
+    dirt.text += broom.dry ? `Would remove: ${keg} (${measure(keg, parts)})\n` : `Removing: ${keg}... (${measure(keg, parts)})\n`
+    if (broom.dry) continue
+    try lockFormulae(settings, [name], "brew cleanup")
+    try renamePath(keg, `${work}/${name}-${version}`)
+    forgetLibraries(settings, keg)
+  }
+}
+
+/// Takes one file away, with the download that it leads to.
+function take(settings: Settings, path: string, dry: bool, mut dirt: Dirt) {
+  const target = isLink(path) ? resolved(path) : ""
+  const entry = target == "" ? entryAt(path) : targetAt(path)
+  // For brew a link has no size. A person wants to know what is free then.
+  const size = entry.kind != Kind.File || target != "" && !settings.terminal ? 0 : entry.size
+  dirt.bytes += size
+  dirt.text += dry ? `Would remove: ${path} (${readableSize(size)})\n` : `Removing: ${path}... (${readableSize(size)})\n`
+  if (dry) return
+  try {
+    if (target.startsWith(`${settings.cache}/downloads/`) && targetAt(target).kind == Kind.File) removeFile(target)
+    if (entryAt(path).kind == Kind.Folder) removeTree(path)
+    else removeFile(path)
+  } catch (e) { dirt.warnings += `Warning: ${e.message}\n` }
+}
+
+function namesIn(folder: string): string[] {
+  try {
+    const names = readFolder(folder).map(entry => entry.name)
+    names.sort()
+    return names
+  } catch (e) { return [] }
+}
+
+/// A download has a link such as `jq--1.8.2` or `Cask/sloth--3.6.zip`. It is old if there is a newer version, or if it lies there for long.
+function downloads(settings: Settings, packages: Packages, names: string[], broom: Broom, mut dirt: Dirt) throws {
+  const now = unixTime()
+  const isOld = (path: string) => now - targetAt(path).modified / 1000000000 > broom.days * 86400
+  for (const isCask of [false, true]) {
+    const folder = isCask ? `${settings.cache}/Cask` : settings.cache
+    for (const file of namesIn(folder)) {
+      const path = `${folder}/${file}`
+      const at = file.indexOf("--")
+      if (at == null || file.startsWith(".")) continue
+      const start = file.slice(0, at)
+      const name = !isCask && start.endsWith("_bottle_manifest") ? start.slice(0, start.length - 16) : start
+      if (names.length > 0 && !names.some(other => other == name)) continue
+      const version = file.slice(at + 2, file.length)
+      let gone = broom.days == 0 || targetAt(path).kind == Kind.None || isOld(path)
+      if (!gone && !isCask && packages.hasFormula(name)) {
+        const formula = try formulaOf(packages, name)
+        const rebuild = formula.entry.numberAt("bottle_rebuild")
+        const newest = name != start && rebuild > 0 ? `${formula.version}-${rebuild}` : formula.version
+        gone = version != newest && !version.startsWith(`${newest}.`) || broom.scrub && !thereOf(settings, name).versions.some(other => other == formula.version)
+      } else if (!gone && isCask && packages.hasCask(name)) {
+        const entry = try packages.cask(name)
+        const newest = entry == null ? "" : entry.textAt("version")
+        gone = version != newest && !version.startsWith(`${newest}.`) || broom.scrub && caskVersion(settings, name) != newest
+      }
+      if (gone) take(settings, path, broom.dry, mut dirt)
+    }
+  }
+  if (names.length > 0 || broom.dry) return
+  // What no link leads to: brew never finds it again. What was interrupted today can still go on.
+  const used = new Map<string, bool>()
+  for (const folder of [settings.cache, `${settings.cache}/Cask`]) for (const file of namesIn(folder)) if (isLink(`${folder}/${file}`)) used.set(resolved(`${folder}/${file}`), true)
+  for (const file of namesIn(`${settings.cache}/downloads`)) {
+    const path = `${settings.cache}/downloads/${file}`
+    if (!used.has(path) && (!file.endsWith(".incomplete") || now - targetAt(path).modified / 1000000000 > 86400)) take(settings, path, false, mut dirt)
+  }
+}
+
+/// What a formula has written while it was installed goes after 30 days.
+function oldLogs(settings: Settings, broom: Broom, mut dirt: Dirt) {
+  const logs = environment("HOMEBREW_LOGS") ?? `${environment("HOME") ?? ""}/Library/Logs/Homebrew`
+  const days = broom.days < 30 ? broom.days : 30
+  for (const name of foldersIn(logs)) {
+    if (!name.startsWith(".") && unixTime() - entryAt(`${logs}/${name}`).modified / 1000000000 > days * 86400) take(settings, `${logs}/${name}`, broom.dry, mut dirt)
+  }
+}
+
+/// Links in the prefix that lead nowhere, and folders that are empty.
+function brokenLinks(settings: Settings, dry: bool, mut dirt: Dirt) {
+  const folders = FOLDERS.map(folder => folder)
+  folders.push("opt")
+  folders.push("var/homebrew/linked")
+  let links = 0
+  let empty = 0
+  for (const root of folders) {
+    const parts: string[] = []
+    try { for (const part of partsOf(`${settings.prefix}/${root}`)) if (part.entry.kind == Kind.Folder || part.entry.kind == Kind.Link) parts.push(part.path.clone()) } catch (e) { }
+    // The deepest ones first, so that a folder is empty once all in it is gone.
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const path = `${settings.prefix}/${root}/${parts[i]}`
+      if (isLink(path)) {
+        if (targetAt(path).kind != Kind.None) continue
+        if (dry) { dirt.text += `Would remove (broken link): ${path}\n`; continue }
+        try { removeFile(path); links += 1 } catch (e) { }
+      } else if (!dry && root != "etc" && root != "var" && !FIXED.some(folder => folder == `${root}/${parts[i]}`) && removeEmptyFolder(path)) empty += 1
+    }
+  }
+  if (links + empty > 0) dirt.text += `Pruned ${links} symbolic links ${empty > 0 ? `and ${empty} directories ` : ""}from ${settings.prefix}\n`
+}
+
+/// Takes away what came for something else that is gone.
+export function autoremove(settings: Settings, packages: Packages, dry: bool): Answer throws {
+  const names = try unneeded(try survey(settings, packages), try neededByCasks(settings, packages), [])
+  let answer: Answer = {}
+  if (names.length == 0) return answer
+  answer.out = `${arrow(`${dry ? "Would autoremove" : "Autoremoving"} ${names.length} unneeded ${names.length == 1 ? "formula" : "formulae"}:`)}${names.join("\n")}\n`
+  if (dry) return answer
+  try lockFormulae(settings, names, "brew autoremove")
+  const work = try workFolder(settings)
+  for (const name of names) for (const version of foldersIn(`${settings.cellar}/${name}`)) try removeKeg(settings, packages, name, version, work, true, mut answer)
+  cleanWork(work)
+  return answer
+}
+
+/// Whether nothing was cleaned up for 30 days. Counts from now on if it never was.
+export function isDue(settings: Settings): bool {
+  if (!settings.cleanup) return false
+  const path = `${settings.cache}/.cleaned`
+  const last = entryAt(path)
+  if (last.kind == Kind.None) {
+    try { writeFile(path, "") } catch (e) { }
+    return false
+  }
+  return unixTime() - last.modified / 1000000000 > 30 * 86400
+}

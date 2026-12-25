@@ -25,6 +25,15 @@ CASES = {
     "uninstall, still needed": (["install jq"], ["uninstall oniguruma"]),
     "uninstall both": (["install jq"], ["uninstall jq oniguruma"]),
     "uninstall, nothing there": ([], ["uninstall jq"]),
+    "uninstall, although needed": (["install jq"], ["uninstall --ignore-dependencies oniguruma", "missing", "install jq", "install oniguruma"]),
+    "uninstall, several versions": (["install lua", "OLD lua 5.3", "upgrade lua"], ["uninstall lua", "uninstall --force lua"]),
+    "uninstall, all versions": (["install lua", "OLD lua 5.3", "upgrade lua"], ["uninstall --force lua nothing-like-this"]),
+    "link and unlink": (["install jq"], ["unlink --dry-run jq", "unlink jq", "unlink jq", "link --dry-run jq", "link jq", "link jq"]),
+    "link, keg-only": (["install sqlite"], ["link sqlite", "link --force sqlite", "unlink sqlite"]),
+    "pin": (["install jq"], ["pin jq lua", "pin jq", "list --pinned --versions", "uninstall jq", "unpin jq", "unpin jq", "uninstall jq"]),
+    "cleanup": (["install lua", "OLD lua 5.3", "upgrade lua"], ["cleanup --dry-run lua", "cleanup lua", "cleanup lua"]),
+    "autoremove": (["install jq lua", "tab --no-installed-on-request jq"], ["autoremove --dry-run", "autoremove", "autoremove"]),
+    "last steps again": (["install ca-certificates jq"], ["postinstall ca-certificates", "postinstall jq"]),
     "install": ([], ["install jq"]),
     "install, dependency is there": (["install oniguruma"], ["install jq"]),
     "install, already there": (["install jq"], ["install jq"]),
@@ -64,6 +73,9 @@ if PREFIX == "/opt/homebrew":
         "many, checked by brew": ([], ["install neovim", "BREW linkage --test neovim", "BREW missing", "BREW list --versions"]),
     }
 
+
+# What brew leaves differently for no reason that anybody could miss: an empty folder, and a second name that it forgets.
+ALLOWED = {("uninstall, several versions", "/prefix/opt"), ("uninstall, all versions", "/prefix/opt"), ("link, keg-only", "/prefix/opt/sqlite3")}
 
 WANTED = [name for name in CASES if not WANTED or name in WANTED or "ALONE" not in os.environ and any(name.startswith(part) for part in WANTED)]
 
@@ -263,7 +275,7 @@ for name in WANTED:
                 wrong.append(f"{command}: {what}\n    brew:    {x!r}\n    amybrew: {y!r}")
     for path in sorted(their_tree.keys() | our_tree.keys()):
         a, b = their_tree.get(path), our_tree.get(path)
-        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)):
+        if a != b and not (path.startswith("libraries ") and "wrong" not in (a, b)) and (name, path.replace(LAB, "")) not in ALLOWED:
             wrong.append(f"{path.replace(LAB, '')}\n    brew:    {lines(a, b)}\n    amybrew: {lines(b, a)}")
     left = "" if alone else "  (left to brew: " + "; ".join(re.findall(r"left to brew: ([^\n]*)", "".join(o[2] for o in ours))) + ")"
     print("\n  ".join([f"{'ok  ' if not wrong else 'DIFF'} {name}{left}  {len(our_tree)} paths"] + wrong[:12]), flush=True)
