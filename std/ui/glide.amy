@@ -26,7 +26,8 @@ export struct Glides {
     const still = calm || width != this.width || height != this.height;
     this.width = width;
     this.height = height;
-    if (still) this.items.clear();
+    // Only a picture takes away what is at rest or gone, and in a test nobody asks for one.
+    if (still || this.items.length > nodes.length) this.items.clear();
     for (let i = 0; i < nodes.length; i++) {
       const slot = nodes[i].slot;
       const fresh = slots.items[slot].shown != this.turn - 1;
