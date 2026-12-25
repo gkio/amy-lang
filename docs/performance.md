@@ -164,6 +164,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** if such a function crashes because of a wrong pointer, up to 64 KiB of collected output are lost.
 - **Numbers:** 400,000 lines with `labs` 400,000 → 71 calls of `write`.
 
+### An unchanged program starts without being parsed ([#92](https://github.com/gkio/amy-lang/pull/92))
+
+- **Why:** the kept program is named after a hash of its LLVM IR. So `amy run` had to read, parse, check and generate everything, only to find out that nothing had changed.
+- **Decision:** a note next to the program has a hash of the text of each file it was made of. The next start reads these files again and compares. If all are the same, it starts the program.
+  An import names exactly one path, so no new file can take the place of another. The compiler, the folder and the home folder are in the name of the note. Options, `AMY_CLANG`, `LIBRARY_PATH` and libraries of one's own are looked at on each start.
+- **Never an old program:** each doubt ends in compiling as before. Whoever adds a way to find or read files while compiling has to put it into the note, or prevent the note, as `embedText` does.
+- **Not taken:** the times and sizes of source files. It would save reading them, but an edit can keep both.
+- **Cost:** after an edit, the files are read twice. Without `clang`, that is 0.4 % for AmyBuild and 24 % at worst, for 2,000 files with the change in the last one. Programs with embedded files start as slowly as before.
+- **Not noticed, as before:** another `clang` under the same name, and what it finds through `PATH`, `SDKROOT` or `CPATH`.
+- **Numbers:** the second run on an M1 Max, least of 9 to 15 in turns: one line 39.6 → 9.3 M cycles, AmyBuild 345 → 13, 2,000 imports 465 → 136, of which 104 are to open, read and close the files. Allocations of the compiler for AmyBuild,
+  on Linux: 2.5 million → 178.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
@@ -203,7 +215,6 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 | --- | --- | --- | --- |
 | [#95](https://github.com/gkio/amy-lang/pull/95) | `const text = this.text` stays a borrow if the methods called next do not change `text` | a lexer over 1 MB copied 200 GB, then 1 MB | A mistake would be a use of freed memory, so a second review is under way |
 | [#101](https://github.com/gkio/amy-lang/pull/101) | a `let` text that only gets shorter borrows | `rest = rest.slice(...)` over 1 MB: 100 GB → 1 MB copied | The same review. Fields (`this.rest = ...`) still copy |
-| [#92](https://github.com/gkio/amy-lang/pull/92) | `amy run` starts an unchanged program without parsing it | AmyBuild 345 → 13 M cycles | Compares contents, never times. Whoever adds a way to find files has to add it there |
 | [#94](https://github.com/gkio/amy-lang/pull/94) | idle connections let go of buffers over 64 KiB, large answers are sent without a copy | 1,000 clients with 1 MB each: 968 → 12 MiB | Many answers at once took up to 23 % more cycles when last measured. 16 KiB as the limit cost 9 % |
 | [#86](https://github.com/gkio/amy-lang/pull/86) | threads sleep while another one writes the output | 8 threads, 4 s without a reader: 23 → 0.3 s of processor time | One line next to threads that print all the time can take 5 times as long. Must keep working before macOS 14.4 |
 | [#98](https://github.com/gkio/amy-lang/pull/98) | an item of a `bool[]` is read as a byte, so loops use SIMD | 10 to 40 times on x86-64 for counting, inverting, comparing and copying | On x86-64 without AVX2, game of life takes 1.6 times as long and `xs.map(x => x > 500)` 1.7 times |
