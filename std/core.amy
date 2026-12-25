@@ -444,8 +444,9 @@ export struct Map<K, V> {
   format(mut out: string) {
     out.push("{");
     unsafe {
-      for (let i = this._next(0); i < this._used; i = this._next(i + 1)) {
-        if (out[out.length - 1] != "{") out.push(", ");
+      const first = this._next(0);
+      for (let i = first; i < this._used; i = this._next(i + 1)) {
+        if (i > first) out.push(", ");
         this._entries[i].key.format(mut out);
         out.push(": ");
         this._entries[i].value.format(mut out);
