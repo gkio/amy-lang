@@ -6,7 +6,7 @@ import { now } from "clock"
 import { mapped } from "./copy"
 import { processors, Program, reason, run } from "./host"
 import { gopsOf, movable, Movie, openMovie, Part, splice, Track } from "./mp4"
-import { encoderFor, Encoder, lookalike, nameOf, obstacle, part, pieces, Range, rangeOf, rateFor, sizeAt, spread } from "./plan"
+import { better, encoderFor, Encoder, lookalike, nameOf, obstacle, part, pieces, Range, rangeOf, rateFor, sizeAt, spread } from "./plan"
 import { Media, probe, Stream } from "./probe"
 import { bytes, Candidate, Options, Quality, Report, seconds, sizeOf } from "./report"
 import { inTurns, team, THREADS } from "./turns"
@@ -14,9 +14,8 @@ import { inTurns, team, THREADS } from "./turns"
 /// Every frame has to come this close to the original, in dB of PSNR over all of its pixels. From 40 dB on, studies call video
 /// visually lossless.
 const FLOOR = 40.0
-/// How often pieces with a frame below that are encoded again, and how much better each time.
+/// How often pieces with a frame below that are encoded again.
 const ROUNDS = 3
-const STEP = 4
 
 /// A piece of the video: its first sample, how many there are, when the first is shown, and its bytes now.
 struct Piece { first: i64, frames: i64, at: i64, now: i64 }
@@ -84,6 +83,7 @@ export function visual(media: Media, video: Stream, from: string, folder: string
   const mixed = video.get("codec_name") == (encoder == Encoder.X264 ? "h264" : "hevc")
   const path = `${folder}/visual.mp4`
   let check = works.map((work, i) => i)
+  const rates = works.map(work => rate)
   const best = works.map(work => { const none: Quality = { least: 0.0, sum: 0.0, frames: 0 }; return none })
   for (let round = 0; round <= ROUNDS; round++) {
     const parts: Part[] = []
@@ -103,8 +103,8 @@ export function visual(media: Media, video: Stream, from: string, folder: string
     }
     if (bad.length == 0) break
     if (round == ROUNDS) { report.tried.push(`${label}: no, some frames stay below ${FLOOR} dB`); return }
-    const better = rate - STEP * (round + 1)
-    const again = try inTurns(bad.length, workers, k => try encode(shop, works[bad[k]], bad[k], better < 1 ? 1 : better))
+    for (const i of bad) rates[i] = better(rates[i], FLOOR - best[i].least)
+    const again = try inTurns(bad.length, workers, k => try encode(shop, works[bad[k]], bad[k], rates[bad[k]]))
     for (let k = 0; k < bad.length; k++) sizes[bad[k]] = again[k]
     check = bad
   }

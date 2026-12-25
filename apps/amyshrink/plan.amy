@@ -1,4 +1,5 @@
 //! What can be done with a video, and which parts of it are worth encoding anew. Nothing here starts a program or reads a file.
+import { ceil } from "math"
 import { Gop } from "./mp4"
 import { fraction, Stream } from "./probe"
 import { seconds } from "./report"
@@ -67,7 +68,7 @@ export function encoderFor(stream: Stream, max: bool): Encoder {
 /// Measured on recordings: `veryfast` at 12 is as small and as good as `medium` at 15, in half the time.
 export function rangeOf(encoder: Encoder, max: bool): Range {
   if (encoder == Encoder.X264) return { best: 12, most: 17, preset: "veryfast" }
-  return max ? { best: 14, most: 18, preset: "medium" } : { best: 13, most: 18, preset: "fast" }
+  return max ? { best: 14, most: 21, preset: "medium" } : { best: 13, most: 18, preset: "fast" }
 }
 
 /// What so many bytes become if the encoder is told to be `steps` worse.
@@ -82,6 +83,12 @@ export function rateFor(about: i64, goal: i64, range: Range): i64 {
   let rate = range.best
   while (rate < range.most && sizeAt(about, rate - range.best) > goal) rate++
   return rate
+}
+
+/// The setting for a piece that was `missing` dB too far off. One step brings a little less than 1 dB.
+export function better(rate: i64, missing: f64): i64 {
+  const next = rate - 1 - ceil(missing) as i64
+  return next < 1 ? 1 : next
 }
 
 export function lookalike(encoder: Encoder, range: Range, rate: i64, stream: Stream, threads: i64): string[] {

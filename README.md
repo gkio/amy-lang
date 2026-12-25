@@ -120,7 +120,8 @@ is a web server, and `dungeon.amy` is a game for the terminal. Larger programs a
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
 [`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyBuild](apps/amybuild/README.md)
-serves a web app and shows edits in the browser without loading the page again.
+serves a web app and shows edits in the browser without loading the page again. [AmyShrink](apps/amyshrink/README.md)
+makes videos smaller at top quality and measures every frame of the result.
 
 ### AmyBrew
 

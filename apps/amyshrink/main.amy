@@ -14,7 +14,7 @@ const HELP = `AmyShrink makes videos smaller and measures every frame of the res
 
   -o, --output PATH   the new file, or a folder for the results of several files
       --exact         changes no pixel; saves much less
-      --max           takes much longer and gets smaller
+      --max           takes much longer; video from a camera gets smaller
       --dry-run       says what would come out, and writes nothing
       --allow-larger  also writes a result that is not smaller
       --drop-extras   leaves out tracks and tags that MP4 cannot hold

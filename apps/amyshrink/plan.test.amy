@@ -1,5 +1,5 @@
 import { test } from "test"
-import { apart, choose, Encoder, guess, Guess, ownOf, pieces, rangeOf, rateFor, spread, worth } from "./plan"
+import { apart, better, choose, Encoder, guess, Guess, ownOf, pieces, rangeOf, rateFor, spread, worth } from "./plan"
 import { parse } from "./probe"
 
 function still(now: i64): Guess { return { now, key: 90, rest: 10, frames: 60, micros: 1000000 } }
@@ -56,4 +56,6 @@ test("quality only goes down as far as the goal needs, and never below what look
   t.is(rateFor(100, 200, range), range.best)
   t.is(rateFor(210, 200, range), range.best + 1)
   t.is(rateFor(9000, 200, range), range.most)
+  t.is(better(21, 0.3), 19)
+  t.is(better(2, 9.0), 1)
 })
