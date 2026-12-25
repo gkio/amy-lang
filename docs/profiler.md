@@ -80,7 +80,8 @@ the first time, and nothing can be slower. `code` says how many functions are th
 went: `outside` is a check of an index, `malloc` new memory.
 
 One build is one sample of all places that code can have in memory, and those alone change the time of some programs by more than 10 %.
-So each round links both programs anew, with a little room of a random size before each function. What is left is what the change did.
+So each round links both programs anew, with a little room of a random size before each function. Where the stack begins matters as well, and depends
+on how long the environment is. So each round has a variable of another length in it, `AMY_COMPARE_ROOM`. What is left is what the change did.
 
 `parts` splits the time of the usual run into `start_ms`, `own_code_ms`, `kernel_ms` and `waiting_ms`, which add up to `elapsed_ms`.
 `counts` has what each asks the system for. `cause` is the one reason that fits:

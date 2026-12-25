@@ -23,9 +23,10 @@ code after it, and that alone made finding primes 11 to 15 % slower on some proc
 ([#42](https://github.com/gkio/amy-lang/issues/42)). So each run has the code at other places in memory.
 
 `benchmarks/instructions.py` does the same with the number of instructions, also for reading and writing JSON. That number hardly
-depends on the computer, so it shows changes that times hide, on Linux from 0.1 % on and with the function that they are in. GitHub adds it
-to the page. The change that made reading JSON
-slower in [#16](https://github.com/gkio/amy-lang/issues/16) only shows on a Mac: +14 % for `citm_catalog` there and nothing on
+depends on the computer, so it shows changes that times hide, on Linux from 0.1 % on and with the function that they are in.
+There it also estimates the cycles, since data that is in no cache costs a hundred times as much as an instruction. GitHub adds
+both to the page. The change that made reading JSON slower in [#16](https://github.com/gkio/amy-lang/issues/16) only shows on a
+Mac: +14 % for `citm_catalog` there and nothing on
 Linux, so run it on both.
 
 ## Rules
