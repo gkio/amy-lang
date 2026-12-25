@@ -122,8 +122,10 @@ export function exists(path: string): bool {
   try { const name = cText(path); unsafe { return access(name._bytes._items, 0) == 0; } } catch { return false; }
 }
 
-/// The size in bytes, and when the content was last changed, in nanoseconds since 1970.
-export struct FileInfo { size: i64, modified: i64 }
+/// The size in bytes, and when the content was last changed, in nanoseconds since 1970. Programs can set that date to any
+/// other, and npm gives all files the same one. No program can set `changed`: when the content, the name, the owner or the
+/// date was last changed. Whoever keeps what is in a file has to compare all three.
+export struct FileInfo { size: i64, modified: i64, changed: i64 }
 
 /// What the system knows of a file, without opening it. `null` if there is none.
 export function fileInfo(path: string): FileInfo | null {
@@ -137,7 +139,12 @@ export function fileInfo(path: string): FileInfo | null {
     name[i] = path[i];
   }
   unsafe { if (stat(__address(name[0]), __address(found[0])) != 0) return null; }
-  return { size: found[sizeAt], modified: found[modifiedAt] * 1000000000 + found[modifiedAt + 1] };
+  // The two dates are neighbours on all systems.
+  return {
+    size: found[sizeAt],
+    modified: found[modifiedAt] * 1000000000 + found[modifiedAt + 1],
+    changed: found[modifiedAt + 2] * 1000000000 + found[modifiedAt + 3],
+  };
 }
 
 /// Has the system say when files change, so that a program does not have to keep asking. It says only that something

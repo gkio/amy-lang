@@ -13,7 +13,7 @@ const RED = 0xdc505f
 const YELLOW = 0xffcb14
 const ORANGE = 0xff8a1f
 
-const CHOICES = ["Processor", "Memory", "Network", "Nothing"]
+const CHOICES = ["Processor", "Memory", "Network", "Storage", "Nothing"]
 
 struct Drawn { name: string, color: i64, image: Image, width: f64, height: f64 }
 
@@ -289,6 +289,7 @@ export function signOf(board: Board): Sign {
     case Shows.Load: { const load = ((board.load.user + board.load.system) * 100.0 + 0.5) as i64; words = `${load < 10 ? "\u{2007}" : ""}${load} %` }
     case Shows.Memory: words = memory.total == 0 ? "" : `${(memory.used * 100 / memory.total)} %`
     case Shows.Traffic: words = `↓ ${speed(board.traffic.down)}`
+    case Shows.Storage: words = board.volumes.length == 0 ? "" : `${(board.volumes[0].free as f64 / 1000000000.0 + 0.5) as i64} GB free`
     case Shows.Nothing: {}
   }
   return { text: words, bars }

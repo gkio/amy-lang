@@ -607,7 +607,9 @@ function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
     own.flow.limits = __address(own.limits);
     own.flow.css = __address(own.css);
   }
-  return layOutFlow(own.flow, ui.trees[1].nodes.length, width, height);
+  const high = layOutFlow(own.flow, ui.trees[1].nodes.length, width, height);
+  ui.counts.boxes += own.flow.asked - own.flow.known;
+  return high;
 }
 
 /// The box that something `absolute` or `fixed` is placed in.

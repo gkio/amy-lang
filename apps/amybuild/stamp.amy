@@ -62,7 +62,7 @@ export function assetOf(path: string, content: string): string {
 }
 
 /// As long as a mark, so that no column moves.
-function hashOf(text: string): string {
+export function hashOf(text: string): string {
   let hash: u64 = 14695981039346656037
   // Eight bytes at a time.
   const whole = text.length - text.length % 8

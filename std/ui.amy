@@ -1389,6 +1389,9 @@ export struct Screen {
   /// How often the body ran.
   passes(): i64 { return this._ui.counts.passes; }
 
+  /// How many boxes were laid out with a style sheet. One counts again whenever it is tried with another size.
+  boxes(): i64 { return this._ui.counts.boxes; }
+
   /// Everything in the window as a screen reader gets it, and where it is: one line for each, with those inside of a
   /// block further to the right.
   format(mut out: string) {

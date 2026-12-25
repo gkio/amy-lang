@@ -47,6 +47,9 @@ test("a button only says where to go, and what the menu bar shows can be chosen"
   screen.click("Network")
   screen.show(() => panel.show(mut now))
   t.is([signOf(now).text, `${signOf(now).bars.length}`], ["↓ 2.5 MB/sec", "8"])
+  screen.click("Storage")
+  screen.show(() => panel.show(mut now))
+  t.is(signOf(now).text, "127 GB free")
 })
 
 test("Escape closes the menu before the panel, and a panel that is opened again has none", t => {

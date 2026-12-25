@@ -47,6 +47,31 @@ add(1); add(22);
 let n = 1;
 n = n + 2 + 3;
 print(small + n);
+
+// `t = `${t}...`` does the same, also for items. If a part changes the text or where it is, the text is still the one from before.
+struct Log { text: string, lines: string[], at: i64
+  add(part: string) { this.text = `${this.text}${part}${this.text.length};`; this.lines[this.at] = `${this.lines[this.at]}${part}, ${this.at}`; }
+  next(): string { this.text += "changed"; this.at = 1 - this.at; return `<${this.at}>`; }
+  addNext() { this.text = `${this.text}${this.next()}`; this.text = this.text + this.next(); }
+}
+function change(mut text: string): string { text += " changed"; return "!"; }
+function other(mut i: i64): i64 { i = 1 - i; return i; }
+let own = "";
+own = `${own}`;
+own = `${own}a text with memory`;
+own = `${own}${own.slice(2, 6)}${""}${own.length}${1.5}${p}|${own}`;
+own = `${own + "+"}${own.length}`;
+own = `${own}${change(mut own)}`;
+own = own + change(mut own);
+try { own = `${own}, before ${try half(4)} ${try half(3)}, after`; } catch (e) { print(`${e.message}, ${own}`); }
+const log: Log = { text: "log ", lines: ["", "a line with memory of its own"], at: 1 };
+log.add("one"); log.addNext(); log.add("two");
+print(`${log.text} ${log.lines.join(" | ")}`);
+let i = 0;
+list[i] = `${list[i]}${i}${other(mut i)}`;
+list[i] = list[i] + i + list[i] + other(mut i);
+list[list.length - 1] = `${list[list.length - 1]}${list.length}${list[0].length}`;
+print(list.join(" | "));
 //= a text with memory of its own|a text with memory of its own|29|a text|text|a a |
 //= a text with memory of its own|a text with memory of its own|29|a text|text|a a |803xyaa textb11.5true92ca 
 //= <a text with memory of its own|a text with memory of its own|29|a text|text|a a |803xyaa textb11.5true92ca !
@@ -56,3 +81,6 @@ print(small + n);
 //= there and there again 5?23
 //= xy0 long enough for memory of its own
 //= <10><224>6
+//= odd: 3, a text with memorytext181.5(1, 2)|a text with memory+52!!
+//= log one4;<0><1>two15;  | a line with memory of its ownone, 1two, 1
+//= xy0 long enough for memory of its own01 | y1y0239

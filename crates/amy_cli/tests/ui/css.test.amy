@@ -167,6 +167,53 @@ test("rows of less than 1fr are as high as in a browser", t => {
   t.is(`${screen}`, "window  0 0 400x300\n  block  0 0 90x75\n    block  0 0 90x56.3\n      block  0 0 90x100\n  block  0 75 90x50\n    block  0 75 90x12.5\n      block  0 75 90x100\n    block  0 87.5 90x12.5\n      block  0 87.5 90x60")
 })
 
+/// Where the cells of a grid are that has four columns and three rows, and one more pixel for each further one.
+function placesOf(how: string, cells: string[]): string {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css(`
+      window { padding: 0; gap: 0; align-items: start }
+      .g { display: grid; grid: ". . . ." 1px "side . . ." 1px ". . . ." 1px / 1px 1px 1px 1px; grid-auto-rows: 1px; grid-auto-columns: 1px }
+    `)
+    block({ class: "g", css: how }) { for (const cell of cells) block({ css: cell }) }
+  })
+  return `${screen}`.split("\n    block  ").slice(1, cells.length + 1).join(", ")
+}
+
+test("the cells of a grid are where a browser puts them", t => {
+  const cells = [
+    "grid-area: 2 / 2 / 4 / 4", "grid-column: span 2", "grid-row: span 2", "grid-column: 4", "grid-row: 1", "grid-row: 1; grid-column: span 2", "grid-area: side", "",
+    "grid-column: span 3; grid-row: span 2", "grid-column: 1; grid-row: span 2", "", "grid-column: -1 / span 2", "grid-row: 3; grid-column: span 2", "", "", "grid-column: 2 / 2", "",
+  ]
+  // Asked of Chrome.
+  t.is(placesOf("", cells), "1 1 2x2, 3 0 2x1, 5 0 1x2, 3 1 1x1, 0 0 1x1, 1 0 2x1, 0 1 1x1, 4 1 1x1, 0 3 3x2, 0 5 1x2, 1 5 1x1, 4 5 2x1, 3 2 2x1, 1 6 1x1, 2 6 1x1, 1 7 1x1, 2 7 1x1")
+  t.is(placesOf("grid-auto-flow: dense", cells), "1 1 2x2, 3 0 2x1, 5 0 1x2, 3 1 1x1, 0 0 1x1, 1 0 2x1, 0 1 1x1, 4 1 1x1, 0 3 3x2, 0 5 1x2, 0 2 1x1, 4 3 2x1, 3 2 2x1, 5 2 1x1, 3 3 1x1, 1 5 1x1, 3 4 1x1")
+  t.is(placesOf("grid-auto-flow: column", cells), "1 1 2x2, 1 3 2x1, 3 1 1x2, 3 0 1x1, 6 0 1x1, 7 0 2x1, 0 1 1x1, 7 1 1x1, 7 2 3x2, 0 2 1x2, 8 1 1x1, 4 0 2x1, 10 2 2x1, 10 3 1x1, 11 0 1x1, 1 0 1x1, 11 1 1x1")
+  t.is(placesOf("grid-auto-flow: column dense", cells), "1 1 2x2, 1 3 2x1, 3 1 1x2, 3 0 1x1, 0 0 1x1, 6 0 2x1, 0 1 1x1, 2 0 1x1, 4 1 3x2, 0 2 1x2, 3 3 1x1, 4 0 2x1, 7 2 2x1, 4 3 1x1, 5 3 1x1, 1 0 1x1, 6 3 1x1")
+})
+
+test("a large dense grid takes no longer for each cell than a small one", t => {
+  // Each of these leaves a hole at the end of its row. Looking for room from the start again each time took minutes.
+  let cells: string[] = []
+  for (let i = 0; i < 5000; i++) cells.push("grid-column: span 3")
+  cells.push("")
+  const places = placesOf("grid-auto-flow: dense", cells).split(", ")
+  t.is([places[1], places[4999], places[5000]].join(", "), "0 1 3x1, 0 4999 3x1, 3 0 1x1")
+})
+
+test("no line is further away than the 10,000th", t => {
+  t.is(placesOf("", ["grid-row: 20000", "grid-row: 9999"]), "0 9999 1x1, 0 9998 1x1")
+})
+
+test("baselines above their boxes are on one line with the others", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } .g { display: grid; grid-template-columns: repeat(3, 50px); align-items: baseline }")
+    block("g") { for (const up of [0, -30, -40]) block { text(`${up}`, { css: `margin-top: ${up}px` }) } }
+  })
+  t.is([0, -30, -40].map(up => screen.place(`${up}`).y), [0.0, 0.0, 0.0])
+})
+
 test("text looks as the sheet says", t => {
   let screen = new Screen(400, 300)
   screen.show(() => {
@@ -322,4 +369,32 @@ test("a menu goes above its button if there is no room below, and scrolls if the
   opened = { at: 150, items: 30 }
   screen = new Screen(100, 200)
   t.is(y(mut screen, opened), [6.0, 296.0])
+})
+
+/// A text and a box in a box, and so on. `kinds` are the classes of the boxes, in turns.
+function nested(left: i64, kinds: string[]) {
+  css(".row { display: flex } .column { display: flex; flex-direction: column } .grid { display: grid; grid-template-columns: auto 1fr; align-items: baseline }")
+  if (left > 0) block(kinds[left % kinds.length]) { text("a b c"); nested(left - 1, kinds) }
+}
+
+test("a box costs the same however deep it is", t => {
+  for (const kinds of [["row", "column"], ["grid"]]) {
+    let screen = new Screen(400, 300)
+    screen.show(() => nested(12, kinds))
+    const before = screen.boxes()
+    screen.resize(401, 300)
+    screen.show(() => nested(12, kinds))
+    // It was over 2,500 for each level when boxes had room for fewer answers than there were questions.
+    t.ok((screen.boxes() - before) / 12 < 40)
+  }
+})
+
+test("margins at the top go out of a box, also if its height is known", t => {
+  let screen = new Screen(200, 200)
+  screen.show(() => {
+    css("window { padding: 0; gap: 0 } .plain { display: block } .fixed { display: block; height: 50px } .low { margin-top: 20px }")
+    block("plain") { block("fixed") { text("in", "low") } }
+    text("after")
+  })
+  t.is(screen.place("after").y, 70.0)
 })

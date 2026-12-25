@@ -805,7 +805,7 @@ impl Gen {
     fn text(&mut self) {
         let any = |g: &mut Self| ["text", "note", "words[0]", "words[words.length - 1]", "words[0].slice(0, 1)", "`${n}`"][g.rng.below(6)];
         let (a, b, name) = (any(self), any(self), self.name("w"));
-        let code = match self.rng.below(9) {
+        let code = match self.rng.below(11) {
             0 => format!("text = {a};"),
             1 => format!("words.push({a}); words.push({b});"),
             2 => format!("words[0] = {a};"),
@@ -814,6 +814,8 @@ impl Gen {
             5 => format!("n += store(words, {a}, {b});"),
             6 => format!("for (let {name} = 0; {name} < 2; {name}++) {{ words.push({a}); n += once(() => {{ words.push({b}); return words.length; }}); }}"),
             7 => format!("const {name} = {} ? {a} : {b}; text = \"new\"; words = [note]; n += {name}.length;", self.condition()),
+            8 => format!("text = `${{text}}, ${{{a}}}${{{b}}}`; note = note + {a} + text.length;"),
+            9 => format!("words[0] = `${{words[0]}}${{{a}}}`; words[words.length - 1] = words[words.length - 1] + {a} + {b};"),
             _ => format!("n += words.map({name} => {name}).join({a}).length;"),
         };
         // Words grow with every round, so they start anew once there are many.

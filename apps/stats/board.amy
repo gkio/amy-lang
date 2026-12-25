@@ -6,8 +6,8 @@ import { History } from "./history"
 import { Battery, Load, Memory, Reader, Traffic, battery, moment, nameIn } from "./system"
 
 /// What the menu bar shows behind the bars.
-export enum Shows { Load, Memory, Traffic, Nothing }
-export const SHOWS = [Shows.Load, Shows.Memory, Shows.Traffic, Shows.Nothing]
+export enum Shows { Load, Memory, Traffic, Storage, Nothing }
+export const SHOWS = [Shows.Load, Shows.Memory, Shows.Traffic, Shows.Storage, Shows.Nothing]
 
 export struct App { name: string, path: string, share: f64 }
 export struct Icon { path: string, picture: Picture }
@@ -61,14 +61,15 @@ export const MOST_ICONS = 12
 export struct Sampler {
   _reader: Reader
   _volumeAt: i64 = 0
-  _batteryAt: i64 = 0
   _looked: bool = false
 
   static new(): Sampler { return { _reader: new Reader() } }
 
-  /// Finds out what is needed now, and returns after how many milliseconds to come again.
-  mut take(board: Mutex<Board>): i64 {
+  /// Finds out what is needed now, and returns after how many milliseconds to come again. `changed` says that the system told of another
+  /// disk, connection or battery. These are only asked for then, and when the panel opens.
+  mut take(board: Mutex<Board>, changed: bool): i64 {
     const now = moment()
+    if (changed) { this._volumeAt = 0; this._reader.reconnect() }
     const [open, shows] = [board.use(b => b.open), board.use(b => b.shows)]
     const load = this._reader.load()
     board.use(b => { b.load = load; b.history.add(load.user + load.system, now) })
@@ -77,6 +78,7 @@ export struct Sampler {
       this._looked = false
       if (shows == Shows.Memory) { const memory = this._reader.memory(); board.use(b => { b.memory = memory }) }
       if (shows == Shows.Traffic) { const traffic = this._reader.traffic(); board.use(b => { b.traffic = traffic.copy() }) }
+      if (shows == Shows.Storage) this._disks(board, now)
       return 2000
     }
     if (!this._looked) {
@@ -87,7 +89,6 @@ export struct Sampler {
       const [memory, power] = [this._reader.memory(), battery()]
       const disks = volumes()
       this._volumeAt = now
-      this._batteryAt = now
       board.use(b => { b.memory = memory; b.battery = power; b.volumes = disks.map(disk => disk.copy()); b.full = true })
       return 400
     }
@@ -102,9 +103,16 @@ export struct Sampler {
       b.apps = tops.map(top => { return { name: nameIn(top.path), path: top.path.clone(), share: top.share } as App })
       b.keep(icons)
     })
-    if (now - this._batteryAt > 10 * SECOND) { this._batteryAt = now; const power = battery(); board.use(b => { b.battery = power }) }
-    // Asks another program, so it is not free.
-    if (now - this._volumeAt > 60 * SECOND) { this._volumeAt = now; const disks = volumes(); board.use(b => { b.volumes = disks.map(disk => disk.copy()) }) }
+    if (changed) { const power = battery(); board.use(b => { b.battery = power }) }
+    this._disks(board, now)
     return 1000
+  }
+
+  /// How much room is left changes without a word, so it is asked for once per minute. That is not free: another program answers.
+  mut _disks(board: Mutex<Board>, now: i64) {
+    if (this._volumeAt != 0 && now - this._volumeAt <= 60 * SECOND) return
+    this._volumeAt = now
+    const disks = volumes()
+    board.use(b => { b.volumes = disks.map(disk => disk.copy()) })
   }
 }

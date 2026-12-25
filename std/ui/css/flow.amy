@@ -5,10 +5,11 @@
 //! A box is asked how large it is for some known sizes and some room, often several times, and in the end where its
 //! children go. Whatever comes in pairs is an array: 0 is across, and 1 is down.
 import {
-  asked, both, Ask, Call, Flow, Frame, Got, Item, Joint, MEMOS, Memo, NO, TIGHT, WIDE, Work, baselineOf, clamp, edgeOf, fallback, frameOf, gaps, has, hides, isScroller, leaveAt, limited, lower, meantBy, nodeOf, offsetOf, or, orZero, outOfFlow, pointsOf, putAt, raise, roomLess, same, sameAsk, selfOf, shaped, shiftOf, sidesOf, sized, styleOf,
+  answers, asked, both, Ask, BY_HEIGHT, BY_LOW, BY_ROOM, Call, Flow, Frame, Got, Item, Joint, MEMOS, MOST_MEMOS, NO, TIGHT, WIDE, Work, baselineOf, clamp, edgeOf, fallback, frameOf, gaps, has, hides, isScroller, leaveAt, limited, lower, meantBy, nodeOf, offsetOf, or, orZero, outOfFlow, pointsOf, putAt, raise, roomLess, selfOf, shaped, shiftOf, sidesOf, sized, styleOf,
 } from "ui/css/box";
 import { gridBox } from "ui/css/grid";
 import { AT_AUTO, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, BLOCK, COLUMN, COLUMN_REVERSE, CONTENTS, FILL, FIXED, FLEX, GRID, LEAST, MOST, NONE, NOWRAP, NO_SIZE, POINTS, PRE, ROW_REVERSE, SAFE, STATIC, Styled, WRAP_REVERSE } from "ui/css/style";
+import { TrackKind } from "ui/css/value";
 import { NO_LIMIT } from "ui/text";
 import { Role, Shape, join } from "ui/tree";
 import { ceil, max, min } from "math";
@@ -17,18 +18,16 @@ import { ceil, max, min } from "math";
 function boxCalled(flow: Ptr<Flow>, call: Ptr<Call>) { unsafe { call[0].got = boxOf(flow[0], call[0].node, call[0].ask); } }
 
 /// How large a box is, and with `place`, where everything in it goes.
-export function boxOf(mut flow: Flow, node: i64, ask: Ask): Got {
+export function boxOf(mut flow: Flow, node: i64, all: Ask): Got {
   flow.asked += 1;
-  const from = node * MEMOS;
-  // Where its children are is from the last time that they were placed, so only the first memo knows about that.
-  if (ask.place) { if (flow.memos[from].node == node && sameAsk(flow.memos[from].ask, ask)) { flow.known += 1; return flow.memos[from].got; } }
-  else for (let i = from; i < from + MEMOS; i++) {
-    const memo = flow.memos[i];
-    if (memo.node != node) continue;
-    let asked = memo.ask;
-    // Whoever was placed knows its size as well.
-    if (i == from) { asked.place = false; asked.axis = ask.axis; }
-    if (sameAsk(asked, ask)) { flow.known += 1; return memo.got; }
+  const ask = plain(flow, node, all);
+  let at = flow.work[node].memos;
+  while (at >= 0 && !(flow.memos[at].pass >= 0 && answers(flow.memos[at].ask, ask))) at = flow.memos[at].next;
+  // Its children are where they were placed last, so to place them, only that answer counts.
+  if (at >= 0 && (!ask.place || ask.base || at == flow.work[node].placed)) {
+    flow.known += 1;
+    flow.memos[at].pass = flow.pass;
+    return flow.memos[at].got;
   }
   const shape = nodeOf(flow, node).shape;
   const display = styleOf(flow.styles, flow.looks, node).display;
@@ -37,10 +36,47 @@ export function boxOf(mut flow: Flow, node: i64, ask: Ask): Got {
   if (ask.low && !ask.place && styleOf(flow.styles, flow.looks, node).usual != 0 && isScroller(styleOf(flow.styles, flow.looks, node))) got.size[1] = min(got.size[1], max(48.0, orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).least[1], NO))));
   const opened = nodeOf(flow, node).opened;
   if (opened < 1.0 && !has(ask.known[1])) got.size[1] = got.size[1] * opened;
-  const at = ask.place ? from : from + 1 + flow.work[node].memo % (MEMOS - 1);
-  if (!ask.place) flow.work[node].memo += 1;
-  flow.memos[at] = { ask, got, node };
+  if (at < 0) at = roomFor(flow, node, ask, got);
+  mut memo = flow.memos[at];
+  memo.ask = ask;
+  memo.got = got;
+  memo.pass = flow.pass;
+  if (ask.place) flow.work[node].placed = at;
   return got;
+}
+
+/// Where a new answer goes: to where one is that no longer holds, or if there are some already, the oldest one that this pass
+/// did not need. If it needs all of them, there have to be more.
+function roomFor(mut flow: Flow, node: i64, ask: Ask, got: Got): i64 {
+  let [old, count] = [-1, 0];
+  for (let at = flow.work[node].memos; at >= 0; at = flow.memos[at].next) {
+    count += 1;
+    if (at != flow.work[node].placed && (old < 0 || flow.memos[at].pass < flow.memos[old].pass)) old = at;
+  }
+  if (old >= 0) {
+    const pass = flow.memos[old].pass;
+    if (pass < 0 || count >= (pass < flow.pass ? MEMOS : MOST_MEMOS)) return old;
+  }
+  flow.memos.push({ ask, got, pass: flow.pass, next: flow.work[node].memos });
+  flow.work[node].memos = flow.memos.length - 1;
+  return flow.memos.length - 1;
+}
+
+/// The question without what does not matter for this box. So there are only a few different ones, however deep it is. To
+/// find an answer, all that is in the box is asked again, so asking twice on each level would take twice the time for each.
+function plain(flow: Flow, node: i64, all: Ask): Ask {
+  const needs = flow.work[node].needs;
+  const isLeaf = nodeOf(flow, node).shape == Shape.Text || nodeOf(flow, node).shape == Shape.Canvas;
+  const onlyWidth = all.axis == 0 && (needs & BY_HEIGHT) == 0;
+  let ask = all;
+  if (onlyWidth) { ask.known[1] = NO; ask.parent[1] = NO; }
+  if (onlyWidth || has(ask.known[1]) || (needs & BY_ROOM) == 0) ask.room[1] = WIDE;
+  if (onlyWidth || (needs & BY_LOW) == 0) ask.low = false;
+  if (has(ask.known[0])) ask.room[0] = WIDE;
+  // With `aspect-ratio`, a box knows its height although nobody gave it one, and that can be loose too.
+  if (isLeaf || !has(ask.known[1]) && (needs & BY_HEIGHT) == 0) ask.loose = false;
+  if (isLeaf) ask.axis = 2;
+  return ask;
 }
 
 /// One size of a box that is only measured.
@@ -194,6 +230,14 @@ function flexBox(mut flow: Flow, node: i64, ask: Ask): Got {
   }
   const end = flow.items.length;
   const room: f64[2] = [has(known[0]) ? max(innerSize[0], 0.0) : roomLess(ask.room[0], f.sum[0]), has(known[1]) ? max(innerSize[1], 0.0) : roomLess(ask.room[1], f.sum[1])];
+
+  // How high its items are does not matter for how wide the widest of them is.
+  if (down && !ask.place && ask.axis == 0 && (flow.work[node].needs & BY_HEIGHT) == 0) {
+    let wide = 0.0;
+    for (let i = first; i < end; i++) { crossSize(flow, i, main, false, known, innerSize, room, 0.0, false, false); wide = max(wide, flow.items[i].outer[0]); }
+    leave(flow, first, flow.lines.length);
+    return sized(max(clamp(clamp(wide, f.least[0] - f.sum[0], f.most[0] - f.sum[0]) + f.sum[0], f.least[0], f.most[0]), f.sum[0]), 0.0);
+  }
 
   for (let i = first; i < end; i++) findBasis(flow, i, main, base, innerSize, room, wraps, crossGiven);
 
@@ -639,15 +683,16 @@ function closed(own: Styled): bool { return isScroller(own) || (own.content[1] &
 function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
   const f = asked(frameOf(flow, node, ask.parent, true), ask);
   let known = ownSize(f, ask, true);
-  if (!ask.place && has(known[0]) && (has(known[1]) || ask.axis == 0)) return sized(known[0], orZero(known[1]));
   const own = styleOf(flow.styles, flow.looks, node);
-  const derived = shaped(known, own.aspect);
-  for (let i = 0; i < 2; i++) if (!has(known[i])) known[i] = clamp(derived[i], f.least[i], f.most[i]);
   const back = own.back;
   const away = outOfFlow(own);
   const open = !closed(own) && !away;
   const touches: bool[2] = [ask.joins[0] && open && f.inset[1] == 0.0, ask.joins[1] && open && f.inset[3] == 0.0];
-  const joins: bool[2] = [touches[0], touches[1] && !has(f.size[1])];
+  // Whatever its height is, the margins at its top belong to what is above it.
+  if (!ask.place && has(known[0]) && (has(known[1]) && !touches[0] || ask.axis == 0)) return sized(known[0], orZero(known[1]));
+  const derived = shaped(known, own.aspect);
+  for (let i = 0; i < 2; i++) if (!has(known[i])) known[i] = clamp(derived[i], f.least[i], f.most[i]);
+  const joins: bool[2] = [touches[0], touches[1] && !has(known[1])];
   const mineIn = [own.margin[1], own.margin[3]];
   const items = own.items[0];
   const content = own.content[1];
@@ -676,7 +721,7 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
     }
     width = raise(clamp(most + f.sum[0], f.least[0], f.most[0]), f.sum[0]);
   }
-  if (!ask.place && (has(known[1]) || ask.axis == 0)) return sized(width, orZero(known[1]));
+  if (!ask.place && (has(known[1]) && !touches[0] || ask.axis == 0)) return sized(width, orZero(known[1]));
 
   const inner = max(width - f.sum[0], 0.0);
   const parent: f64[2] = [inner, has(base[1]) ? base[1] : ask.own ? raise(f.size[1], f.least[1]) - f.sum[1] : NO];
@@ -993,8 +1038,7 @@ function prepare(mut flow: Flow, count: i64) {
   flow.known = 0;
   const work: Work = { at: [0.0, 0.0], size: [0.0, 0.0], area: [0.0, 0.0, 0.0, 0.0], align: [AT_START, AT_START], cage: [0.0, 0.0, 0.0, 0.0], edges: [0.0, 0.0, 0.0, 0.0] };
   while (flow.work.length < count) flow.work.push(work);
-  const memo: Memo = { ask: { known: [NO, NO], parent: [NO, NO], room: [NO, NO], joins: [false, false] }, got: sized(0.0, 0.0) };
-  while (flow.memos.length < count * MEMOS) flow.memos.push(memo);
+  flow.pass += 1;
   findKeys(flow, count, work);
   for (let i = 1; i < count; i++) {
     // Whoever is `contents` is not there, but what is in it is.
@@ -1029,9 +1073,11 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
       const another = i > 0 && flow.work[nodeOf(flow, i).parent].fresh;
       mut work = flow.work[i];
       if (work.key != flow.keys[i]) {
+        const memos = work.memos;
         work = fresh;
         work.key = flow.keys[i];
-        for (let j = 0; j < MEMOS; j++) flow.memos[i * MEMOS + j].node = -1;
+        work.memos = memos;
+        for (let at = memos; at >= 0; at = flow.memos[at].next) flow.memos[at].pass = -1;
         continue;
       }
       work.fresh = false;
@@ -1044,7 +1090,30 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
       if (work.whole >= 0) texts.items[work.whole].used = texts.now;
       if (work.paragraph >= 0) texts.items[work.paragraph].used = texts.now;
     }
+    for (let i = count - 1; i >= 0; i--) {
+      if (flow.work[i].fresh) flow.work[i].needs |= needsOf(flow, i);
+      const parent = nodeOf(flow, i).parent;
+      if (i > 0 && flow.work[parent].fresh) flow.work[parent].needs |= needsAbove(flow, i, parent);
+    }
   }
+}
+
+/// Which of `BY_HEIGHT` and the others are true for a node by its own style.
+function needsOf(flow: Flow, node: i64): i64 {
+  const own = styleOf(flow.styles, flow.looks, node);
+  const down = own.display == FLEX && (own.direction == COLUMN || own.direction == COLUMN_REVERSE);
+  let needs = down || own.display == GRID ? BY_ROOM : 0;
+  if (own.aspect > 0.0 || down && own.wrap != NOWRAP) needs |= BY_HEIGHT;
+  // How many rows there are can decide in which column something is.
+  unsafe { if (own.display == GRID) for (let i = own.tracks[1].from; i < own.tracks[1].to; i++) { const kind = flow.css[0].pool.tracks[i].kind; if (kind == TrackKind.Fill || kind == TrackKind.FitAll) needs |= BY_HEIGHT; } }
+  return own.usual != 0 && isScroller(own) ? needs | BY_LOW : needs;
+}
+
+/// And which are true for its parent because of it. Only rows pass on the room for their height.
+function needsAbove(flow: Flow, node: i64, parent: i64): i64 {
+  const needs = flow.work[node].needs;
+  const outer = styleOf(flow.styles, flow.looks, parent).display;
+  return needs & (BY_HEIGHT | BY_LOW) | ((outer == FLEX || outer == CONTENTS) && (needs & (BY_HEIGHT | BY_ROOM)) != 0 ? BY_ROOM : 0);
 }
 
 /// Adds a child after all that have the same `order` or a lower one.

@@ -550,6 +550,7 @@ impl<'a> Translator<'a> {
                 format!("<<{}>>", items.join(", "))
             }
             K::Table(i) => self.table(*i)?,
+            K::Constant(_) => unreachable!("the checker replaces it"),
             K::Assign(place, value) | K::Replace(place, value) => {
                 let place = self.place(place)?;
                 let value = self.value(value)?;

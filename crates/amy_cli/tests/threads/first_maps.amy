@@ -1,0 +1,17 @@
+// Threads that C starts make the first maps of a program, all at the same time. They have to find the same random numbers, or
+// the first thread would not find what they put in.
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: (data: Ptr<Map<i64, i64>>) => Ptr<u8>, data: Ptr<Map<i64, i64>>): i32;
+extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
+
+const maps: (Map<i64, i64>)[] = [];
+for (let i = 0; i < 8; i++) maps.push(new Map());
+let threads: i64[8];
+unsafe {
+  for (let i = 0; i < 8; i++) {
+    pthread_create(__address(threads[i]), null, data => { unsafe { for (let n = 0; n < 100; n++) data[0].set(n, n); } return null; }, __address(maps[i]));
+  }
+  for (const thread of threads) pthread_join(thread, null);
+}
+let found = 0;
+for (const map of maps) for (let n = 0; n < 100; n++) if (map.has(n)) found++;
+print(found);

@@ -64,3 +64,21 @@ const shelf: Shelf = { books: new Map() }
 shelf.books.set("Emma", 3)
 print(shelf.books)
 //= {Emma: 3}
+
+// Whoever takes out the oldest entry each time does not pass all those that went before, which would take minutes here.
+const queue = new Map<i64, i64>()
+for (let i = 0; i < 1200000; i++) queue.set(i, i)
+for (let i = 0; i < 1200000; i += 3) queue.delete(i)
+let taken = 0
+let last = -1
+let inOrder = true
+while (queue.size > 0) {
+  let oldest = -1
+  for (const [key, _] of queue) { oldest = key; break }
+  if (oldest <= last || !queue.delete(oldest)) inOrder = false
+  last = oldest
+  taken++
+}
+queue.set(5, 6)
+print(`${taken} ${last} ${inOrder} ${queue}`)
+//= 800000 1199999 true {5: 6}

@@ -1,0 +1,134 @@
+//! The texts of all files that the last run has read, in one file. Asking for the dates of a file takes 1 µs, and opening it
+//! more than 10 on macOS, which also lets threads wait for each other while they do: 6,300 files need 55 ms with any number of
+//! them. So whoever starts again only asks for the dates, and opens what has changed.
+//!
+//! First come the texts, one after the other, then a line for each: where it starts, `stampOf` its file, and the path. The
+//! last 13 bytes say where the lines start. A pack is never changed, only replaced by a whole new one.
+import { now } from "clock"
+import { FileInfo, fileInfo, remove } from "fs"
+
+extern function creat(path: Ptr<u8>, mode: i32): i32
+extern function open(path: Ptr<u8>, how: i32): i32
+extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function close(file: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function getpid(): i32
+
+const VERSION = "amybuild pack 1\n"
+/// A second change within one tick of the clock leaves the dates as they are, so files as young as this are not kept. The
+/// coarsest file system counts in steps of 2 seconds.
+const YOUNG = 2000000000
+/// Added to a place, so that it always has as many digits.
+const BASE = 1000000000000
+const DIGITS = 13
+/// Written at once.
+const PIECE = 1 << 18
+
+struct Place { start: i64, stamp: i64 }
+
+/// Only the lines are in memory. The texts stay on disk until somebody asks.
+export struct Pack {
+  file: i32 = -1
+  lines: string = ""
+  places: Map<string, Place>
+
+  mut drop() { if (this.file >= 0) unsafe { close(this.file) } }
+}
+
+export function emptyPack(): Pack { return { places: new Map() } }
+
+/// What tells one version of a file from another. Dates that programs can set are not enough: npm gives the files of all
+/// versions of a package the same one.
+function stampOf(info: FileInfo): string { return `${info.size} ${info.modified} ${info.changed} ` }
+
+/// An empty one if there is none, or if it is not whole.
+export function openPack(path: string): Pack {
+  const info = fileInfo(path)
+  if (info == null || info.size < VERSION.length + DIGITS) return emptyPack()
+  let pack = emptyPack()
+  const name = `${path}\0`
+  unsafe { pack.file = open(__address(name.bytes()[0]), 0) }
+  if (pack.file < 0 || pack.part(0, VERSION.length) != VERSION) return emptyPack()
+  const last = info.size - DIGITS
+  const start = (parseInt(pack.part(last, DIGITS) ?? "") ?? 0) - BASE
+  if (start < VERSION.length || start > last) return emptyPack()
+  pack.lines = pack.part(start, last - start) ?? ""
+  let at = 0
+  while (at < pack.lines.length) {
+    const end = pack.lines.indexOf("\n", at) ?? pack.lines.length
+    const space = pack.lines.indexOf(" ", at) ?? pack.lines.length
+    let name = space + 1
+    for (let i = 0; i < 3 && name < end; i++) name = (pack.lines.indexOf(" ", name) ?? end) + 1
+    if (name >= end) return emptyPack()
+    pack.places.set(pack.lines.slice(name, end).clone(), { start: parseInt(pack.lines.slice(at, space)) ?? -1, stamp: space + 1 })
+    at = end + 1
+  }
+  return pack
+}
+
+extend Pack {
+  /// What is in `file`, if it still is what it was.
+  textOf(file: string, info: FileInfo): string | null {
+    const place = this.places.get(file)
+    if (place == null || place.start < 0) return null
+    const stamp = stampOf(info)
+    if (place.stamp + stamp.length > this.lines.length || this.lines.slice(place.stamp, place.stamp + stamp.length) != stamp) return null
+    return this.part(place.start, info.size)
+  }
+
+  part(start: i64, size: i64): string | null {
+    if (size == 0) return ""
+    let text = " ".repeat(size)
+    unsafe { return pread(this.file, __address(text.bytes()[0]), size, start) == size ? text : null }
+  }
+}
+
+struct Kept { file: string, info: FileInfo, text: string }
+
+/// Collects what goes into a new pack. Nothing is written before the end: whoever makes a file or a folder while others open
+/// theirs has them wait.
+export struct Packer { began: i64, files: Kept[] = [] }
+
+export function newPacker(): Packer { return { began: now() } }
+
+extend Packer {
+  mut add(file: string, info: FileInfo, own text: string) {
+    if (text.length == info.size && !file.includes("\n")) this.files.push({ file: file.clone(), info, text })
+  }
+
+  /// Puts the pack in its place, where nobody sees it before it is whole, also not another run at the same time. It is only
+  /// there to save time, so nobody hears of it if there cannot be one.
+  mut store(path: string) {
+    let own = path.clone()
+    unsafe {
+      own += `.${getpid()}`
+      const from = `${own}\0`
+      const to = `${path}\0`
+      const file = creat(__address(from.bytes()[0]), 0o666)
+      const made = fileInfo(own)
+      if (file < 0 || made == null) return
+      // When the first file was read, by the clock of the file system.
+      const since = made.changed - (now() - this.began)
+      let piece = VERSION.clone()
+      let length = 0
+      let lines = ""
+      let whole = true
+      while (true) {
+        const one = this.files.pop()
+        if (one != null && one.info.changed >= since - YOUNG) continue
+        if (one != null) {
+          lines += `${length + piece.length} ${stampOf(one.info)}${one.file}\n`
+          piece += one.text
+        } else piece += `${lines}${BASE + length + piece.length}`
+        if (one != null && piece.length < PIECE) continue
+        whole = whole && write(file, __address(piece.bytes()[0]), piece.length) == piece.length
+        length += piece.length
+        piece.clear()
+        if (one == null) break
+      }
+      if (close(file) == 0 && whole && rename(__address(from.bytes()[0]), __address(to.bytes()[0])) == 0) return
+    }
+    try { try remove(own) } catch {}
+  }
+}

@@ -59,52 +59,40 @@ when a gap stays:
    memory, a loop that only reads the files. If we are near that floor and still behind, tuning our code cannot close the
    gap.
 2. **Then question the architecture.** What do we do that the fastest one does not do at all: more requests, more passes,
-   more copies, asking instead of being told? Read their source, do not guess. AmyBuild sent every module as a file of its
-   own, so 90 % of its first page was the browser asking for 1,000 files (526 ms against 46 ms for one file).
+   more copies, asking instead of being told? Read their source, do not guess.
 3. **Then the code itself:** the data structures, the algorithm, what is computed again although nothing changed.
 4. **Then** memory and hot lines, as above.
 
 **Before you build a new architecture, try its output by hand.** Let a script write three or four variants of the result
-and measure those. For AmyBuild that took minutes, and showed that exports nobody uses cost a third of the time the browser
-needs to run the page.
+and measure those.
 
 **Before you believe a gain, compare like with like:** both versions built the same way, in turns. Never a profiled run with
-an ordinary one: relative paths seemed to bring AmyBuild from 264 to 160 ms that way, and brought nothing (332 and 323 ms in
-turns). A large share in the profiler is no gain yet either: `Checker.exports` looked like half of the parsing, and rewriting
-it changed nothing in an ordinary build.
+an ordinary one. A large share in the profiler is no gain yet either: only an ordinary build shows whether it is one.
 
-**If only the slowest runs are bad (p95, p99), look for a bug before tuning.** AmyBuild sometimes believed that a half
-written file was empty. Fixing that brought p95 from about 2.4 to 1.3 ms.
+**If only the slowest runs are bad (p95, p99), look for a bug before tuning.**
 
 Say which of these the gap comes from. If it is the architecture, say so early, with the numbers and what a change would
 cost, instead of reporting small gains.
 
 ### Look for these first
 
-Found by measuring `apps/usage`, which reads 14 GB of logs, if nothing else is said. "Tried" means measured, but not built yet.
+| What costs | Instead |
+| --- | --- |
+| Making what nobody asked for, such as texts for fields the struct does not have | go over it, and still report its mistakes |
+| `malloc` for something small that ends at once | room on the stack, but only if small: it is cleared first |
+| Reading the same data twice, such as copies under another name | compare a few places, then read one of them |
+| Asking again although nothing changed | keep the answer, and ask only for what changed |
+| Answering only when everything is read | the newest first, the rest while that is shown |
+| Room behind each text that is kept | read it with its exact size |
+| Checking everything now and then, in case the system did not report a change | a few each time |
+| Copying the input to have room behind its end | read it where it is |
 
-| What costs | Instead | Before | After |
-| --- | --- | ---: | ---: |
-| Making what nobody asked for: `JSON.parse` built texts that the struct has no field for | go over it, and still report its mistakes | 4.9 million allocations | 2.0 million |
-| `malloc` for something small that ends at once | room on the stack, up to 512 bytes: more is slower, since it is cleared first (#67) | 102 cycles | 71 |
-| Reading the same data twice: logs that were copied under another name | compare a few places, then read one of them | 17.2 s of processor time | 13.8 s |
-| Asking again although nothing changed: listing 3,700 folders at each start | keep the list, and ask only when each folder changed (tried) | 0.15 s | 0.10 s |
-| Answering only when everything is read | the newest first, the rest while that is shown (tried) | 2.3 s | 0.12 s |
-| Room behind each text that is kept: 64 KiB for each of 1,000 files (AmyBuild) | read it with its exact size | 45 MiB | 9 MiB |
-| Checking everything now and then, in case the system did not report a change (AmyBuild, 10,000 files) | a few each time | 0.5 % of a core | 0.1 % |
-| Copying the input to have room behind its end | read it where it is (#66) | 200 MB for 100 MB | open |
+- **Rarely worth trying:** more threads than processors, larger reads, the largest files first, `mmap` instead of `read` into one
+  buffer that is used again.
+- **Doubt the tool too.** If a number cannot be true, make the smallest program that shows it.
 
-- **These brought nothing:** more threads than processors, larger reads, the largest files first, `mmap` instead of `read` into one
-  buffer that is used again (1.4 s against 1.15 s of processor time), and longer texts without `malloc` (5 to 9 cycles).
-- **Doubt the tool too.** The profiler said 3.4 GB were copied out of 1.2 GB: it counted each reading of 8 bytes. If a
-  number cannot be true, make the smallest program that shows it.
-
-All of it together, for the first run of `amyusage` (medians of 5 runs in turns on a busy M1 Max, same output):
-
-| Logs | Before | After | ccusage |
-| --- | ---: | ---: | ---: |
-| Claude Code, 8 GB | 0.55 s | 0.49 s | 0.56 s |
-| with Codex, 14 GB | 3.06 s | 2.33 s | 4.12 s |
+Results of measurements do not belong in this file, since they get old: put them in the README of the app, `BENCHMARKS.md` or
+the issue.
 
 ## When you design something people see
 
@@ -124,8 +112,7 @@ Test behavior, not implementation details. Write the minimum number of tests nee
 - Run relevant tests once after the change and the full suite once before finishing.
 - Do not rerun passing tests unless relevant code has changed.
 - For complex bugs or risky changes, test as thoroughly as necessary.
-- If the real thing exists, compare with it. Running the same modules in AmyBuild and directly in Chrome found three
-  mistakes that our own tests had missed.
+- If the real thing exists, compare with it, such as the same modules in AmyBuild and directly in Chrome.
 - Run a test that depends on timing four times at once. It shows quickly whether a failure is chance or a bug.
 
 Stop when correctness is established. More tests do not necessarily mean better code. Required profiling and performance checks still apply.

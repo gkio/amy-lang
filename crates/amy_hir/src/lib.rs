@@ -58,6 +58,9 @@ pub enum K {
     Items(Vec<E>),
     /// A borrow of an entry of `Program::tables`.
     Table(usize),
+    /// A constant that is made of others, named in the value of another one. Its type can still depend on what that is used
+    /// for. The checker replaces it by the value as soon as the types are settled, so nothing after that sees one.
+    Constant(usize),
     /// A choice that is this one of its members, and the value of that.
     Choice(usize, B),
     /// An arrow function: borrows of the outer variables it uses, or copies of numbers. Its type says which function
@@ -177,7 +180,7 @@ pub struct Function {
 macro_rules! children {
     ($e:expr, $f:expr, $iter:ident) => {
         match $e {
-            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Local(_) | K::Code(..) | K::Table(_)
+            K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Local(_) | K::Code(..) | K::Table(_) | K::Constant(_)
             | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Throw(_) => {}
             K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::IsMember(a, _) | K::Choice(_, a) | K::Keep(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),

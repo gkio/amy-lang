@@ -1153,6 +1153,8 @@ error Index 3 is outside an array of length 3
   missing or has changed since. Whoever has the program can read such lines.
 - The list has at most 16 different calls. A call that repeats directly is shown once with a count, and what is left out
   is counted too, in optimised builds sometimes too low.
+- An error only looks at the latest 128 calls that led to a `throw`, because most errors are caught at once, and says that there
+  were more. A panic looks at all of them.
 - Functions that call themselves or each other can run as a loop. The report then ends with `calls may be missing,
   since f can run as a loop`. This only happens in optimised builds.
 - An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.
@@ -1590,7 +1592,8 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
 `fileInfo(path): FileInfo | null` says how long a file is (`size`, in bytes) and when it was last changed (`modified`,
-nanoseconds since 1970) without opening it. `watchFiles(): FileWatcher throws` has the system say when files change.
+nanoseconds since 1970) without opening it. Programs can set that date to any other. `changed` is when anything about the file
+was last changed, which none can set: who keeps what is in a file compares all three. `watchFiles(): FileWatcher throws` has the system say when files change.
 `watcher.add(path)` watches a file, and `addFolder(path)` what is added to, removed from or renamed in a folder; both give
 a number, or -1 if the system refuses. `watcher.signal().wait(ms, mut changed)` waits at most that long, puts the numbers of
 what changed into `changed` and is `true` if anything did. `add` has to be called again for a file that another one has
