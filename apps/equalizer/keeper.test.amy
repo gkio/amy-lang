@@ -1,0 +1,56 @@
+//! When taps are opened and closed, on a made-up Mac: nothing on this one is touched.
+import { test } from "test"
+import { OUTPUT, Output, Program } from "./devices"
+import { newEngine } from "./engine"
+import { Part, Status, Watch, Wish, numberOf } from "./keeper"
+
+/// Writes down what it was asked to do.
+struct Fake {
+  uses: string = "a", did: string[], refuses: string = ""
+
+  mut programs(): Program[] { return [{ id: "music", name: "Music", path: "", pid: 1, objects: [7], playing: true }] }
+  mut devices(scope: u32): Output[] { return scope != OUTPUT ? [] : [{ object: 1, uid: "a", name: "A", headphones: false }, { object: 2, uid: "b", name: "B", headphones: false }] }
+  usual(scope: u32): string { return this.uses.clone() }
+  mut open(key: string, part: Part): void throws { if (part.output == this.refuses) throw new Error("no device", "ENODEV"); this.did.push(`open ${part.output}`) }
+  mut close(key: string) { this.did.push(`close ${key.slice(0, 1)}`) }
+}
+const SECOND = 1000000000
+function watching(): Watch<Fake> { return new Watch(numberOf(newEngine(48000) as Ptr<u8>), { did: [] } as Fake) }
+
+test("a tap follows the device of the Mac, and the old one is closed first", t => {
+  let watch = watching()
+  let wish: Wish = { on: true, slots: [""], places: [""], routes: [] }
+  t.ok(watch.round(wish, 0).status == Status.On)
+  watch.mac.uses = "b"
+  watch.round(wish, SECOND)
+  wish.on = false
+  t.ok(watch.round(wish, 2 * SECOND).status == Status.Off)
+  t.is(watch.mac.did, ["open a", "close a", "open b", "close b"])
+})
+
+test("why it stopped can be read until the next try", t => {
+  let watch = watching()
+  let wish: Wish = { on: true, slots: [""], places: [""], routes: [] }
+  watch.round(wish, 0)
+  t.ok(watch.round(wish, 7 * SECOND).status == Status.On)
+  t.ok(watch.round(wish, 9 * SECOND).status == Status.Failed)
+  // The thread takes the wish back then, and the next program that starts or ends wakes it up.
+  wish.on = false
+  const later = watch.round(wish, 10 * SECOND)
+  t.ok(later.status == Status.Failed && later.message.startsWith("Only silence"))
+  watch.mac.refuses = "a"
+  wish.on = true
+  wish.tries = 1
+  t.is(watch.round(wish, 11 * SECOND).message, "no device")
+  watch.mac.refuses = ""
+  const last = watch.round(wish, 12 * SECOND)
+  t.ok(last.status == Status.On && last.message == "")
+})
+
+test("a device that does not want to leaves the others alone", t => {
+  let watch = watching()
+  watch.mac.refuses = "b"
+  const report = watch.round({ on: true, slots: ["", "music"], places: ["", "b"], routes: [{ output: "b", engine: watch.engine }] }, 0)
+  t.ok(report.status == Status.On && report.message == "no device")
+  t.is(watch.mac.did, ["open a"])
+})

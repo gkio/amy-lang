@@ -19,6 +19,7 @@ export const LINE = 4;
 export const PICTURE = 5;
 // 6 to 8 are in "ui/css/draw".
 export const VIDEO = 9;
+export const CURVE = 10;
 
 /// All numbers have 4 bytes, so that they are in this order in memory, which the shaders rely on. Places are in points
 /// of the screen.
@@ -298,6 +299,39 @@ export function line(mut painter: Painter, x: f64, y: f64, toX: f64, toY: f64, t
   }, -1);
 }
 
+/// A line through heights that are evenly apart, and the area between it and a base, or a second line. All of it is one quad:
+/// the heights are in the numbers, and the graphics processor finds the two around each point by its place.
+function curve(mut painter: Painter, points: f32[], mark: Mark, x: f64, y: f64, clip: Clip) {
+  const count = mark.to - mark.from;
+  const two = mark.picture == 1;
+  const scale = painter.scale;
+  let [top, bottom] = [two ? points[mark.to] as f64 : mark.u, two ? points[mark.to] as f64 : mark.u];
+  let deep = 0.0;
+  for (let i = 0; i < count; i++) {
+    const [high, base] = [points[mark.from + i] as f64, two ? points[mark.to + i] as f64 : mark.u];
+    deep = max(deep, abs(high - base));
+    top = min(top, min(high, base));
+    bottom = max(bottom, max(high, base));
+  }
+  const around = mark.size / 2.0 + 1.0 / scale;
+  if (x - around >= clip.right || x + mark.width + around <= clip.left || y + top - around >= clip.bottom || y + bottom + around <= clip.top) return;
+  if (painter.numbers.length == 0) painter.numbers.push(0.0 as f32);
+  const at = painter.numbers.length;
+  const under = bytes(mark.border) as i64;
+  painter.numbers.reserve(at + 7 + count * 2);
+  painter.numbers.push(count as f32);
+  painter.numbers.push((two ? 1.0 : 0.0) as f32);
+  painter.numbers.push(max(deep * scale, 1.0) as f32);
+  for (let shift = 0; shift < 32; shift += 8) painter.numbers.push(((under >> shift & 255) as f64 / 255.0) as f32);
+  for (let i = mark.from; i < mark.to + (two ? count : 0); i++) painter.numbers.push(((points[i] as f64 + y) * scale) as f32);
+  push(painter, {
+    x: ((x - around) * scale) as f32, y: ((y + top - around) * scale) as f32, width: ((mark.width + around * 2.0) * scale) as f32, height: ((bottom - top + around * 2.0) * scale) as f32,
+    left: (clip.left * scale) as f32, top: (clip.top * scale) as f32, right: (clip.right * scale) as f32, bottom: (clip.bottom * scale) as f32,
+    u: (x * scale) as f32, v: (mark.width * scale / (count - 1) as f64) as f32, uWidth: ((mark.u + y) * scale) as f32, vHeight: mark.v as f32,
+    color: bytes(mark.color), border: bytes(mark.height as i64), radius: (mark.uWidth * scale) as f32, thick: (mark.size * scale) as f32, kind: CURVE as i32, a: at as i32, b: 0, c: 0,
+  }, -1);
+}
+
 // ---- letters ----
 
 /// Draws a paragraph. `lean` says where its lines are in `width`.
@@ -534,8 +568,8 @@ export function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: 
       painter.mask = mask;
       if (wanted >= 0) turnMarks(painter, ui.trees[1].turns[wanted], node, clip);
     }
-    // An `image` fills its node, whatever size that got.
-    if (ui.trees[1].marks[i].width < 0.0) { ui.trees[1].marks[i].width = node.width; ui.trees[1].marks[i].height = node.height; }
+    // An `image` fills its node, whatever size that got. Only that: a line has its end in `width`, which can be left of the canvas.
+    if (ui.trees[1].marks[i].kind == MarkKind.Picture && ui.trees[1].marks[i].width < 0.0) { ui.trees[1].marks[i].width = node.width; ui.trees[1].marks[i].height = node.height; }
     const mark = ui.trees[1].marks[i];
     let own: Clip = { left: node.x + mark.clipLeft, top: node.y + mark.clipTop, right: node.x + mark.clipRight, bottom: node.y + mark.clipBottom };
     // The canvas itself is not turned.
@@ -543,6 +577,7 @@ export function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: 
     const x = node.x + mark.x;
     const y = node.y + mark.y;
     if (own.left >= own.right || own.top >= own.bottom) continue;
+    if (mark.kind == MarkKind.Curve) { curve(painter, ui.trees[1].points, mark, x, node.y, own); continue; }
     if (mark.kind == MarkKind.Line) { line(painter, x, y, node.x + mark.width, node.y + mark.height, mark.size, mark.color, own); continue; }
     if (x >= own.right || y >= own.bottom || mark.kind != MarkKind.Text && (x + mark.width <= own.left || y + mark.height <= own.top)) continue;
     if (mark.kind == MarkKind.Box) box(painter, x, y, mark.width, mark.height, { color: mark.color, border: mark.border, thick: mark.border < 0 ? 0.0 : mark.size, radius: mark.radius }, own);

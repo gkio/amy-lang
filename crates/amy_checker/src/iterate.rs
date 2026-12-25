@@ -157,7 +157,7 @@ impl<'a> Checker<'a> {
         let args: Vec<_> = args.ids().collect();
         let wanted = match name.text() { "reduce" => 2, "toArray" => 0, _ => 1 };
         if args.len() != wanted {
-            return err(span, format!("`{name}` takes {wanted} arguments, but {} were given", args.len()));
+            return err(span, format!("`{name}` {}", super::takes(wanted, "argument", args.len())));
         }
         let (each, result) = match name.text() {
             "find" => return self.find_in_chain(root, steps, takes, args[0], code, span).map(Some),
@@ -235,7 +235,7 @@ impl<'a> Checker<'a> {
         }
         let Some((root, mut steps, mut takes)) = self.chain(base, code)? else { return Ok(None) };
         let args: Vec<_> = args.ids().collect();
-        let [arg] = args[..] else { return err(span, format!("`{name}` takes 1 arguments, but {} were given", args.len())) };
+        let [arg] = args[..] else { return err(span, format!("`{name}` {}", super::takes(1, "argument", args.len()))) };
         steps.push(match name.text() {
             "map" => Step::Map(self.function_of_step(arg, 2, code)?, span),
             "filter" => Step::Filter(self.function_of_step(arg, 2, code)?, span),
@@ -722,4 +722,10 @@ impl<'a> Checker<'a> {
     }
 }
 
-pub(super) const UNUSED: &str = "a generator and a chain only run when something asks for their values; use a `for (const x of ...)`, or end it with `toArray()`, `reduce(...)`, `find(...)` or `forEach(...)`";
+/// What to say of a method that a chain does not have.
+pub(super) fn no_step(name: Name) -> String {
+    format!("a chain has no `{name}`; it goes on with `map`, `filter` or `take`, and ends in a `for (const x of ...)` or with {HOW_TO_END}")
+}
+
+const HOW_TO_END: &str = "`toArray()`, `reduce(...)`, `find(...)`, `some(...)`, `every(...)` or `forEach(...)`";
+pub(super) const UNUSED: &str = "a generator and a chain only run when something asks for their values; use a `for (const x of ...)`, or end it with `toArray()`, `reduce(...)`, `find(...)`, `some(...)`, `every(...)` or `forEach(...)`";

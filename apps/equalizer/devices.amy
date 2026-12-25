@@ -1,0 +1,134 @@
+//! Which programs play something, and where it can go. Only asks the system, and changes nothing.
+import { chars, classOf, countOf, pool, release, send, sendNumber, sendWith, textOf } from "./objects"
+
+extern framework "CoreAudio"
+extern framework "AppKit"
+extern function AudioObjectGetPropertyDataSize(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: Ptr<u32>): i32
+extern function AudioObjectGetPropertyData(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: Ptr<u32>, data: Ptr<u8>): i32
+extern function getpid(): i32
+
+/// AudioObjectPropertyAddress
+export extern struct What { name: u32, scope: u32, element: u32 }
+
+export const SYSTEM = 1 as u32
+export const ALL = 0x676c6f62 as u32 // 'glob'
+export const INPUT = 0x696e7074 as u32 // 'inpt'
+export const OUTPUT = 0x6f757470 as u32 // 'outp'
+
+/// Properties are known by four letters.
+export function code(name: string): u32 { return ((name[0] as i64 << 24) | (name[1] as i64 << 16) | (name[2] as i64 << 8) | name[3] as i64) as u32 }
+
+export function sizeOf(object: u32, name: string, scope: u32): i64 {
+  const what: What = { name: code(name), scope, element: 0 }
+  let size = 0 as u32
+  unsafe { return AudioObjectGetPropertyDataSize(object, __address(what), 0, null, __address(size)) == 0 ? size as i64 : 0 }
+}
+
+export function numbers(object: u32, name: string, scope: u32 = 0x676c6f62): u32[] {
+  const found: u32[] = []
+  const what: What = { name: code(name), scope, element: 0 }
+  const count = sizeOf(object, name, scope) / 4
+  if (count == 0) return found
+  for (let i = 0; i < count; i++) found.push(0)
+  let size = (count * 4) as u32
+  unsafe { if (AudioObjectGetPropertyData(object, __address(what), 0, null, __address(size), __address(found[0]) as Ptr<u8>) != 0) size = 0 }
+  // There can be fewer by now.
+  while (found.length > size as i64 / 4) found.pop()
+  return found
+}
+
+export function number(object: u32, name: string): i64 { const all = numbers(object, name); return all.length == 0 ? 0 : all[0] as i64 }
+
+export function rateOf(device: u32): f64 {
+  const what: What = { name: code("nsrt"), scope: ALL, element: 0 }
+  let size = 8 as u32
+  let rate = 48000.0
+  unsafe { return AudioObjectGetPropertyData(device, __address(what), 0, null, __address(size), __address(rate) as Ptr<u8>) == 0 ? rate : 48000.0 }
+}
+
+export function words(object: u32, name: string): string {
+  const what: What = { name: code(name), scope: ALL, element: 0 }
+  let size = 8 as u32
+  let text: Ptr<u8> = null
+  unsafe { if (AudioObjectGetPropertyData(object, __address(what), 0, null, __address(size), __address(text) as Ptr<u8>) != 0) return "" }
+  const found = textOf(text)
+  release(text)
+  return found
+}
+
+/// A device that plays or records. `uid` is what the system knows it by, also after a restart.
+export struct Output { object: u32, uid: string, name: string, headphones: bool, rate: f64 = 48000.0 }
+
+export function outputs(): Output[] { return devices(OUTPUT) }
+export function inputs(): Output[] { return devices(INPUT) }
+
+/// Some programs bring devices that are only for themselves. The Mac does not offer them either.
+function mayBeUsual(device: u32, scope: u32): bool { const all = numbers(device, "dflt", scope); return all.length > 0 && all[0] != 0 }
+
+function devices(scope: u32): Output[] {
+  return pool(() => {
+    const found: Output[] = []
+    for (const device of numbers(SYSTEM, "dev#")) {
+      if (sizeOf(device, "stm#", scope) == 0 || !mayBeUsual(device, scope) || number(device, "hidn") != 0) continue
+      const [kind, name] = [number(device, "tran"), words(device, "lnam")]
+      // One that somebody put together privately, such as the one of this program, or one that only shares a screen.
+      if (kind == code("grup") as i64 && name.startsWith("Amy Equalizer")) continue
+      found.push({ object: device, uid: words(device, "uid "), name, headphones: kind == code("blue") as i64 || kind == code("blea") as i64 || name.includes("eadphone"), rate: rateOf(device) })
+    }
+    return found
+  })
+}
+
+/// What the Mac uses itself.
+export function usual(scope: u32 = 0x6f757470): u32 { return number(SYSTEM, scope == INPUT ? "dIn " : "dOut") as u32 }
+
+/// A program with everything of it that can play, such as the helpers of a browser. `path` is where it is on the disk.
+export struct Program { id: string, name: string, path: string, pid: i64, objects: i64[], playing: bool }
+
+export function programs(): Program[] {
+  return pool(() => {
+    const found: Program[] = []
+    const all = numbers(SYSTEM, "prs#")
+    if (all.length == 0) return found
+    const apps = send(send(classOf("NSWorkspace\0"), "sharedWorkspace\0"), "runningApplications\0")
+    for (let i = 0; i < countOf(apps, "count\0"); i++) {
+      const app = sendNumber(apps, "objectAtIndex:\0", i)
+      // Only those with a window can be in the list.
+      if (countOf(app, "activationPolicy\0") != 0) continue
+      const id = textOf(send(app, "bundleIdentifier\0"))
+      if (id != "") found.push({ id, name: textOf(send(app, "localizedName\0")), path: textOf(send(send(app, "bundleURL\0"), "path\0")), pid: countOf(app, "processIdentifier\0") & 0xffffffff, objects: [], playing: false })
+    }
+    unsafe {
+      const own = getpid() as i64
+      for (const object of all) {
+        const pid = number(object, "ppid")
+        if (pid == own) continue
+        const at = ownerOf(found, words(object, "pbid"), pid)
+        if (at < 0) continue
+        found[at].objects.push(object as i64)
+        if (number(object, "piro") != 0) found[at].playing = true
+      }
+    }
+    return found
+  })
+}
+
+/// The index of the program that a process belongs to: itself, or the one whose name its own begins with.
+function ownerOf(programs: Program[], id: string, pid: i64): i64 {
+  for (let i = 0; i < programs.length; i++) if (programs[i].pid == pid || programs[i].id == id) return i
+  // Safari lets a process of the system play.
+  if (id.startsWith("com.apple.WebKit")) return programs.findIndex(each => each.id == "com.apple.Safari") ?? -1
+  return programs.findIndex(each => id.startsWith(`${each.id}.`)) ?? -1
+}
+
+/// This process, for the list of those that are left alone.
+export function ownObject(): i64 {
+  const what: What = { name: code("id2p"), scope: ALL, element: 0 }
+  let size = 4 as u32
+  let object = 0 as u32
+  unsafe {
+    let pid = getpid()
+    AudioObjectGetPropertyData(SYSTEM, __address(what), 4, __address(pid) as Ptr<u8>, __address(size), __address(object) as Ptr<u8>)
+  }
+  return object as i64
+}

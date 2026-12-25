@@ -1,0 +1,108 @@
+//! The sound without a window, without threads and without a device: nothing on this Mac is touched.
+import { test } from "test"
+import { sin } from "math"
+import { newEngine, render } from "./engine"
+import { Program } from "./devices"
+import { demoReport } from "./demo"
+import { Status, split } from "./keeper"
+import { Hand } from "./loudness"
+import { demo, newKnob, withSound } from "./sound"
+
+test("a volume follows the Mac and turns it, and does not jump back meanwhile", t => {
+  let [knob, hand] = [newKnob(), {} as Hand]
+  knob.hear({ volume: 0.5 })
+  // Starting changes nothing on the Mac.
+  t.ok(knob.volume == 0.5 && !knob.give(mut hand))
+  knob.turn(0.4, true)
+  t.ok(knob.give(mut hand) && hand.volume == 0.4 && hand.turns == 1 && !knob.give(mut hand))
+  // What the Mac says while it is held, or about an older turn, waits.
+  knob.hear({ volume: 0.4375, answered: 0 })
+  t.is(knob.volume, 0.4)
+  knob.turn(0.4, false)
+  t.is(knob.volume, 0.4)
+  // This device only knows sixteenths, and in the end it shows what was really taken.
+  knob.hear({ volume: 0.375, answered: 1 })
+  t.is(knob.volume, 0.375)
+  // A key turns it by less than one step. It stays, so that the next ones get there.
+  knob.turn(0.39, false)
+  knob.hear({ volume: 0.375, answered: 2 })
+  t.is(knob.volume, 0.39)
+  knob.hear({ volume: 0.25, muted: true, answered: 2 })
+  t.ok(knob.volume == 0.25 && knob.muted)
+})
+
+test("a program gets a tap once it has something of its own, and only one on each device", t => {
+  let sound = demo(newEngine(48000))
+  t.ok(!sound.on && sound.wish().slots.length == 1)
+  sound.settings.setGain("demo.Music", "Music", 3, 5)
+  sound.settings.setFader("demo.Safari", "Safari", 0.5)
+  sound.settings.setOutput("demo.TV", "TV", "demo.speakers")
+  sound.changed()
+  const wish = sound.wish()
+  t.is(wish.slots, ["", "demo.Music", "demo.Safari", "demo.TV"])
+  t.is(wish.places, ["", "", "", "demo.speakers"])
+  let report = demoReport()
+  for (let i = 0; i < report.programs.length; i++) report.programs[i].objects = [i + 10]
+  const parts = split(wish, report.programs, report.outputs, report.usual, 1)
+  // Music, Safari and all others on the device of the Mac, and TV alone on its own. Nobody is in two of them.
+  t.is(parts.map(each => each.output.clone()), ["demo.headphones", "demo.speakers"])
+  t.is(parts.map(each => each.groups.map(group => [group.slot, group.objects[0]])), [[[1, 10], [2, 11]], [[3, 14]]])
+  t.ok(parts[0].others != null && parts[1].others == null)
+  t.ok(parts[0].key().includes("all but [10, 11, 14]") || parts[0].key().includes("all but 10,11,14"))
+  // If its device is gone, or is that of the Mac, it is one of the others there.
+  let less = demoReport()
+  const headphones = less.outputs.pop()
+  if (headphones == null) return
+  const gone = split(wish, report.programs, [headphones], report.usual, 1)
+  t.is(gone.map(each => each.groups.length), [3])
+  t.is(split(wish, report.programs, report.outputs, "demo.speakers", 1).map(each => each.groups.length), [3])
+  t.is(split(wish, report.programs, report.outputs, "nothing", 1).length, 0)
+})
+
+test("the lamps of a program show it, also if its row was open before it had anything of its own", t => {
+  const engine = newEngine(48000)
+  let sound = demo(engine)
+  sound.watch("demo.Music")
+  sound.settings.setGain("demo.Music", "Music", 3, 2)
+  sound.changed()
+  sound.publish()
+  const wave: f32[] = []
+  for (let i = 0; i < 4096; i++) wave.push((sin(i as f64 * 6.283185307179586 * 1000.0 / 48000.0) * 0.5) as f32)
+  let out: f32[] = wave.map(x => x)
+  unsafe {
+    engine[0].sources[1] = { left: __address(wave[0]), right: __address(wave[0]), step: 1 }
+    for (let i = 0; i < 4; i++) { render(engine, 2, __address(out[0]), __address(out[0]), 1, 4096); sound.listen(0.1) }
+  }
+  t.ok(sound.level("demo.Music") > 0.5 && sound.band(1000) > 0.5 && sound.band(16000) < 0.2)
+})
+
+test("a failure switches it off, but not one of an older try", t => {
+  let sound = demo(newEngine(48000))
+  sound.power(true)
+  let old = demoReport()
+  old.status = Status.Failed
+  sound.learn(old)
+  t.ok(sound.on)
+  let later = demoReport()
+  later.status = Status.Failed
+  later.answered = sound.wish().tries
+  sound.learn(later)
+  t.ok(!sound.on)
+})
+
+test("setting everything back leaves the volume of the Mac alone", t => {
+  let sound = demo(newEngine(48000))
+  sound.settings.boost = 0.8
+  sound.settings.choosePreset("demo.Music", "Music", "Rock")
+  sound.changed()
+  sound.reset()
+  t.is([sound.settings.boost, sound.settings.gainOf("demo.Music", 0), sound.volume()], [0.0, 0.0, 0.62])
+  let hand: Hand = {}
+  t.ok(!sound.output.give(mut hand))
+})
+
+test("if the window fails, the threads end, and the reason is passed on", t => {
+  let why = ""
+  try { try withSound(true, sound => { throw new Error("no screen", "ENODEV") }) } catch (error) { why = error.message.clone() }
+  t.is(why, "no screen")
+})

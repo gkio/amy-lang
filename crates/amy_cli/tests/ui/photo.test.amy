@@ -110,3 +110,67 @@ test("a canvas turns and skews what is drawn, and shows a part of a picture", t 
   }
   t.ok(abs(seen.x + 20.0) < 0.001 && abs(seen.y) < 0.001)
 })
+
+test("a curve fills what is between its line and the base, with another color below it", t => {
+  let screen = new Screen(200, 100)
+  screen.show(() => {
+    css("window { background: #fff; padding: 0 } canvas { height: 100px }")
+    canvas((pen: Pen) => {
+      pen.curve([50.0, 10.0, 10.0, 50.0, 90.0, 90.0, 50.0], 20, 120, { color: 0x0000ff, thick: 4, fill: 0x00ff00, below: 0xff0000, base: 50 })
+      pen.between([20.0, 20.0], [40.0, 80.0], 150, 40, { fill: 0x00ff00, left: 0 })
+    })
+  })
+  try {
+    const photo = screen.photo(2.0)
+    const at = (x: i64, y: i64) => color(photo, x * 2, y * 2)
+    t.is([at(50, 30), at(110, 70), at(50, 10), at(110, 90)], [0x00ff00, 0xff0000, 0x0000ff, 0x0000ff])
+    // Nothing is above the line, on the other side of the base, or beside its ends.
+    t.is([at(50, 5), at(50, 60), at(110, 40), at(10, 50), at(146, 50)], [0xffffff, 0xffffff, 0xffffff, 0xffffff, 0xffffff])
+    // The second line goes down from 40 to 80, and the area fades towards it.
+    t.is(at(155, 55), 0xffffff)
+    const [near, far] = [at(185, 22) >> 16, at(185, 65) >> 16]
+    t.ok(near < 40 && far > 180 && far < 255)
+  } catch (error) {
+    t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+  }
+})
+
+test("lines and curves that go beyond a canvas on any side only show what is inside", t => {
+  let screen = new Screen(200, 160)
+  screen.show(() => {
+    css("window { background: #fff; padding: 30px 50px } canvas { width: 100px; height: 100px }")
+    canvas((pen: Pen) => {
+      // Cut on the left, on the right, above and below.
+      pen.line(-40, 20, 20, 20, { color: 0x0000ff, thick: 4 })
+      pen.line(20, 30, -40, 30, { color: 0x0000ff, thick: 4 })
+      pen.line(80, 20, 140, 20, { color: 0x0000ff, thick: 4 })
+      pen.line(50, -40, 50, 20, { color: 0x0000ff, thick: 4 })
+      pen.line(50, 140, 50, 80, { color: 0x0000ff, thick: 4 })
+      pen.curve([50.0, 50.0, 50.0], -40, 60, { color: 0x0000ff, thick: 4, fill: 0x0000ff, base: 60 })
+      pen.curve([50.0, 50.0, 50.0], 80, 60, { color: 0x0000ff, thick: 4, fill: 0x0000ff, base: 60 })
+      // Outside with all of it, once on each side.
+      for (const place of [[-60.0, 0.0], [160.0, 0.0], [0.0, -60.0], [0.0, 160.0]]) {
+        const [x, y] = [place[0], place[1]]
+        pen.line(x, y, x + 20.0, y + 20.0, { color: 0xff0000, thick: 4 })
+        pen.line(x + 20.0, y, x, y + 20.0, { color: 0xff0000, thick: 4 })
+        pen.curve([y, y + 20.0, y], x, 20, { color: 0xff0000, thick: 4, fill: 0xff0000, base: y })
+      }
+      pen.box(-20, 10, -20, 20, { color: 0xff0000 })
+    })
+  })
+  try {
+    const photo = screen.photo()
+    const parts = [[0, 18, 20, 22], [0, 28, 20, 32], [80, 18, 100, 22], [48, 0, 52, 20], [48, 80, 52, 100], [0, 48, 20, 60], [80, 48, 100, 60]]
+    let [wrong, missing] = [0, 0]
+    for (let y = 0; y < 160; y++) for (let x = 0; x < 200; x++) {
+      const [left, top, now] = [x - 50, y - 30, color(photo, x, y)]
+      // Round ends and soft edges go up to 4 points further, but not out of the canvas.
+      const near = left >= 0 && top >= 0 && left < 100 && top < 100 && parts.some(p => left >= p[0] - 4 && top >= p[1] - 4 && left < p[2] + 4 && top < p[3] + 4)
+      if (!near && now != 0xffffff) wrong += 1
+      if (now != 0x0000ff && parts.some(p => left >= p[0] && top >= p[1] && left < p[2] && top < p[3])) missing += 1
+    }
+    t.is([wrong, missing], [0, 0])
+  } catch (error) {
+    t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+  }
+})

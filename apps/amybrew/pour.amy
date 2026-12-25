@@ -7,7 +7,7 @@ import { Answer, arrow, sentence } from "./answer"
 import { Job, thereOf } from "./plan"
 import { View } from "./view"
 import { unpack, prepare } from "./bottle"
-import { copyOf, fetch } from "./fetch"
+import { copyOfDownload, fetch } from "./fetch"
 import { Advice, adviceOf, adviceText } from "./advice"
 import { placeSettings, finish } from "./steps"
 import { oldDownloads, drop } from "./cached"
@@ -39,13 +39,13 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
   const more = jobs.some(job => !order.names.some(name => name == job.bottle.formula.name))
   const asks = wishes.asks && (more || order.names.length == 0) && isTerminal(0) && settings.terminal
   if (wishes.dry || asks) {
-    try fetch(settings, jobs.map(job => copyOf(job.bottle.manifest)))
+    try fetch(settings, jobs.map(job => copyOfDownload(job.bottle.manifest)))
     view.refresh(settings, order)
     if (wishes.dry) return { out: settings.terminal ? view.plan(order) : view.asText(order) }
     if (!view.asked(order)) return { status: 1 }
   }
-  const downloads = jobs.map(job => copyOf(job.bottle.manifest))
-  for (const job of jobs) downloads.push(copyOf(job.bottle.file))
+  const downloads = jobs.map(job => copyOfDownload(job.bottle.manifest))
+  for (const job of jobs) downloads.push(copyOfDownload(job.bottle.file))
   try fetch(settings, downloads, view.look.live, () => {
     view.refresh(settings, order)
     view.showLoading()
@@ -58,13 +58,13 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
   try {
     makeReady(settings, packages, order, work)
     if (!settings.terminal) {
-      printError(`==> Fetching downloads for: ${sentence(view.wanted(order))}`)
+      if (!wishes.forCask) printError(`==> Fetching downloads for: ${sentence(view.wanted(order))}`)
       for (const job of jobs) printError(`✔︎ Bottle ${job.bottle.formula.name} (${job.bottle.formula.version})`)
       if (first != "") writeOutput(first)
-      if (more || order.verb == "upgrade" && order.names.length == 0) writeOutput(view.asText(order))
+      if (!wishes.forCask && (more || order.verb == "upgrade" && order.names.length == 0)) writeOutput(view.asText(order))
     }
     setInterruptible(false)
-    answer = putAll(settings, order, work)
+    answer = putAll(settings, order, work, wishes.forCask)
   } catch (e) {
     cleanWork(work)
     throw e
@@ -82,7 +82,7 @@ export function carryOut(settings: Settings, packages: Packages, order: Order, w
   if (settings.terminal) view.done(order, freed, text, answer.errors)
   else {
     if (removed != "") answer.out += `${arrow("Cleanup")}${removed}`
-    if (text != "") answer.out += `${arrow("Caveats")}${text}`
+    if (text != "" && !wishes.forCask) answer.out += `${arrow("Caveats")}${text}`
     if (order.verb == "upgrade" && jobs.length > 1) answer.out += view.summary(order)
   }
   if (settings.terminal) answer.errors = ""
@@ -143,7 +143,7 @@ export function brewVersion(settings: Settings): string {
   return version == "" ? "7.0.22" : version
 }
 
-function putAll(settings: Settings, order: Order, work: string): Answer throws {
+function putAll(settings: Settings, order: Order, work: string, forCask: bool): Answer throws {
   let answer: Answer = {}
   const quiet = settings.terminal
   try makeFixedFolders(settings)
@@ -160,7 +160,7 @@ function putAll(settings: Settings, order: Order, work: string): Answer throws {
       }
       if (name != job.owner) try writeOutput(arrow(`${job.old == "" ? "Installing" : "Upgrading"} ${job.owner} dependency: ${name} (${job.old == "" ? "" : `${job.old} -> `}${version})`))
       else if (order.verb == "reinstall") try writeOutput(arrow(`Reinstalling ${name} `))
-      else if (others.length > 0) try writeOutput(arrow(`Installing ${name}`))
+      else if (others.length > 0 || forCask) try writeOutput(arrow(`Installing ${name}`))
       try writeOutput(arrow(`Pouring ${job.bottle.file.name}`))
     }
     try putInPlace(settings, job, work)

@@ -44,3 +44,20 @@ export struct Event {
   /// When it happened, in nanoseconds of `now`.
   time: i64 = 0
 }
+
+/// What a window can be told when it opens.
+export struct WindowOptions {
+  width: f64 = 480.0
+  /// Without it, the window is as high as what is in it when it opens.
+  height: f64 = 0.0
+  /// Without it, the content goes up to the edge, behind the buttons of the window.
+  bar: bool = true
+  /// Whether it stays as high as what is in it: it grows and shrinks with that, up to the height of the screen.
+  fits: bool = false
+  /// How far somebody can make it smaller.
+  minWidth: f64 = 200.0
+  minHeight: f64 = 100.0
+}
+
+/// What a program shows in the menu bar: small bars from 0 to 1, and a text behind them.
+export struct Sign { text: string = "", bars: f64[] = [] }

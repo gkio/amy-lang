@@ -90,6 +90,10 @@ pub const MODULES: &[(&str, &str)] = &[
     #[cfg(not(target_os = "linux"))]
     ("ui/system", include_str!("ui/system.macos.amy")),
     ("ui/text", include_str!("ui/text.amy")),
+    #[cfg(target_os = "linux")]
+    ("ui/tray", include_str!("ui/tray.linux.amy")),
+    #[cfg(not(target_os = "linux"))]
+    ("ui/tray", include_str!("ui/tray.macos.amy")),
     ("ui/theme", include_str!("ui/theme.amy")),
     ("ui/tree", include_str!("ui/tree.amy")),
     ("threads", include_str!("threads.amy")),

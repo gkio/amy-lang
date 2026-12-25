@@ -1,0 +1,50 @@
+//! The parts around the tap that can be checked without one. No test starts it: that would ask for a permission, and change what is heard.
+import { test } from "test"
+import { freeEngine, newEngine } from "./engine"
+import { Buffer, Buffers, Live, describe, play } from "./tap"
+import { countOf, numberFor, pool, send } from "./objects"
+
+extern struct Three { count: u32, unused: u32, a: Buffer, b: Buffer, c: Buffer }
+
+function wave(frames: i64, value: f64): f32[] { const all: f32[] = []; for (let i = 0; i < frames; i++) all.push(value as f32); return all }
+
+test("the callback finds the taps behind the device's own inputs, whatever the buffers look like", t => {
+  const engine = newEngine(48000)
+  const slots = [2, 0]
+  const spare = wave(8192, 0)
+  const [microphone, both, left, right] = [wave(512, 0.9), wave(1024, 0.25), wave(512, 0.125), wave(512, 0.5)]
+  const [out, more] = [wave(2048, 7), wave(512, 7)]
+  unsafe {
+    const live: Live = { engine, slots: __address(slots[0]), taps: 1, buffers: 1, spare: __address(spare[0]) }
+    const input: Three = { count: 2, unused: 0, a: { channels: 1, size: 2048, data: __address(microphone[0]) }, b: { channels: 2, size: 4096, data: __address(both[0]) }, c: { channels: 0, size: 0, data: null } }
+    const output: Three = { count: 1, unused: 0, a: { channels: 4, size: 8192, data: __address(out[0]) }, b: { channels: 0, size: 0, data: null }, c: { channels: 0, size: 0, data: null } }
+    const [all, from, to] = [__address(live), __address(input) as Ptr<Buffers>, __address(output) as Ptr<Buffers>]
+    const run = () => { unsafe { for (let i = 0; i < 20; i++) play(0, null, from, null, to, null, all) } }
+    // One tap with both sides in one buffer, and a device with four channels, of which the last two stay silent.
+    run()
+    t.is([out[2044] as f64, out[2045] as f64, out[2046] as f64], [0.25, 0.25, 0.0])
+    // Two buffers, one for each side, and a device with one channel gets the middle of both.
+    all[0].buffers = 2
+    const [in3, out3] = [from as Ptr<Three>, to as Ptr<Three>]
+    in3[0].count = 3
+    in3[0].b = { channels: 1, size: 2048, data: __address(left[0]) }
+    in3[0].c = { channels: 1, size: 2048, data: __address(right[0]) }
+    out3[0].a = { channels: 1, size: 2048, data: __address(more[0]) }
+    run()
+    t.is(more[511] as f64, 0.3125)
+    // At the very start there can be less than the device wants. That is silence, and nothing is read behind the end.
+    in3[0].b.size = 100
+    run()
+    t.is(more[511] as f64, 0.0)
+    t.within({ allocations: 0, copies: 0 }, run)
+  }
+  freeEngine(engine)
+})
+
+test("a tap is private, and mutes a program only while somebody listens, so that nothing stays silent after a crash", t => {
+  pool(() => {
+    const about = describe([numberFor(1)], true)
+    if (about == null) return
+    t.is([countOf(about, "isPrivate\0") & 1, countOf(about, "isMuted\0"), countOf(about, "isExclusive\0") & 1, countOf(send(about, "processes\0"), "count\0")], [1, 2, 1, 1])
+  })
+})

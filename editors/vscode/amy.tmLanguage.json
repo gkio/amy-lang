@@ -65,8 +65,12 @@
       "patterns": [{ "include": "#code" }]
     },
     "members": {
-      "comment": "After a `.` and as the name of a method, keywords are plain names.",
+      "comment": "After a `.` and as the name of a field or a method, keywords are plain names. Before a `:`, that leaves out `default`, `false`, `null`, `this` and `true`, which can also stand there as themselves.",
       "patterns": [
+        {
+          "name": "variable.other.property.amy",
+          "match": "\\b(?:as|break|case|catch|const|continue|else|enum|export|for|function|if|import|instanceof|let|match|new|return|struct|switch|throw|try|unsafe|while|yield)(?=\\s*:)"
+        },
         {
           "match": "(\\.)\\s*([A-Za-z_$][\\w$]*)(?=(?:<[\\w$\\s,|<>\\[\\]]*>)?\\()",
           "captures": { "1": { "name": "punctuation.accessor.amy" }, "2": { "name": "entity.name.function.amy" } }
@@ -89,8 +93,21 @@
           }
         },
         {
-          "match": "\\b(struct|enum|type(?=\\s+[A-Za-z_$][\\w$]*\\s*[=<]))\\s+([A-Za-z_$][\\w$]*)",
-          "captures": { "1": { "name": "storage.type.amy" }, "2": { "name": "entity.name.type.amy" } }
+          "match": "\\b(?:(extern)\\s+)?(struct|enum|type(?=\\s+[A-Za-z_$][\\w$]*\\s*[=<]))\\s+([A-Za-z_$][\\w$]*)",
+          "captures": {
+            "1": { "name": "storage.modifier.amy" },
+            "2": { "name": "storage.type.amy" },
+            "3": { "name": "entity.name.type.amy" }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(library|framework)(?=\\s*[\"'])",
+          "captures": { "1": { "name": "storage.modifier.amy" }, "2": { "name": "storage.type.amy" } }
+        },
+        {
+          "comment": "Elsewhere, a type before a `:` is the name of a field or a parameter.",
+          "match": "\\b(case)\\s+(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string)(?=\\s*:)",
+          "captures": { "1": { "name": "keyword.control.amy" }, "2": { "name": "support.type.primitive.amy" } }
         },
         {
           "match": "\\b(const|let|mut)\\s+([A-Za-z_$][\\w$]*)\\s+(of|in)\\b",
@@ -103,13 +120,26 @@
       ]
     },
     "words": {
-      "comment": "The first eight patterns are names everywhere else, so they look at what follows.",
+      "comment": "The patterns down to `support.function.amy` are names everywhere else, so they look at what is around them.",
       "patterns": [
         { "name": "storage.type.amy", "match": "^\\s*extend(?=\\s*<|\\s+[A-Za-z_$])" },
-        { "name": "storage.type.amy", "match": "^\\s*(?:export\\s+)?interface(?=\\s+[A-Za-z_$])" },
+        {
+          "match": "^\\s*(?:(export)\\s+)?(interface)(?=\\s+[A-Za-z_$])",
+          "captures": { "1": { "name": "keyword.control.import.amy" }, "2": { "name": "storage.type.amy" } }
+        },
         { "name": "storage.modifier.amy", "match": "\\bextends(?=\\s+[A-Za-z_$])" },
-        { "name": "storage.modifier.amy", "match": "\\b(?:mut|own|static)(?=\\s+[A-Za-z_$])" },
-        { "name": "storage.modifier.amy", "match": "\\bref(?=\\s+[A-Za-z_$(])" },
+        {
+          "comment": "`mut name`, `mut *name()` and `mut { x }`, but neither `own as f64` nor `own * f(x)`.",
+          "name": "storage.modifier.amy",
+          "match": "\\b(?:mut|own|static)(?=\\s+\\*?(?!(?:as|catch|instanceof)\\b)[A-Za-z_$])|\\bmut(?=\\s+\\{)"
+        },
+        { "name": "storage.modifier.amy", "match": "\\bref(?=\\s+(?!(?:as|catch|instanceof)\\b)[A-Za-z_$(])" },
+        {
+          "comment": "After the `)` or the type that ends a signature.",
+          "name": "storage.modifier.amy",
+          "match": "(?<=[\\w$)\\]>]\\s)(?<!return\\s)throws(?=\\s*(?:[{},;/]|$)|\\s+[A-Za-z_$])"
+        },
+        { "name": "keyword.control.loop.amy", "match": "(?<=[\\]}]\\s)of(?=\\s)" },
         { "name": "keyword.control.import.amy", "match": "\\bfrom(?=\\s*[\"'])" },
         { "name": "support.type.primitive.amy", "match": "\\b(?:i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|never)\\b(?![(:])" },
         { "name": "support.function.amy", "match": "\\b(?:print|panic|parseInt|parseFloat|__\\w+)(?=(?:<[\\w$\\s,|<>\\[\\]]*>)?\\()" },
@@ -134,7 +164,7 @@
     "operators": {
       "comment": "A lone `<` or `>` is an operator only after a space; otherwise it brackets types.",
       "patterns": [
-        { "name": "keyword.operator.amy", "match": "=>|<<=?|>>=|[!=]==?|[-+*/%&|^<>]=|\\+\\+|--|&&|\\|\\||\\?\\?|[-+*/%&|^~!=?]|(?<=\\s)(?:>>|[<>])" }
+        { "name": "keyword.operator.amy", "match": "\\.\\.\\.|=>|<<=?|>>=|[!=]==?|[-+*/%&|^<>]=|\\+\\+|--|&&|\\|\\||\\?\\?|[-+*/%&|^~!=?]|(?<=\\s)(?:>>|[<>])" }
       ]
     }
   }

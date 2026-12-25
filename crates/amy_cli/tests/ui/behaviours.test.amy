@@ -1,0 +1,293 @@
+//! Who gets a press, and who keeps the keyboard, as in ui-sdk and on macOS.
+import { test } from "test"
+import { Key, Screen, block, button, css, fold, input, key, option, popup, radio, row, scroll, shortcut, slider, space, splitter, text } from "ui"
+
+/// One page for each question. `Screen.show` gets a function that changes this, so all of it is one struct.
+enum Page { Row, Covered, Words, Off, Busy, List, Part, Long, Menu }
+struct Shown {
+  page: Page, pressed: i64 = 0, off: bool = false, open: bool = true, name: string = "", rows: string[] = [], chosen: string = "b", inner: bool = false
+
+  mut body() {
+    switch (this.page) {
+      case Page.Row: if (option("Mail", false, () => { text("Mail"); button("Delete", { disabled: true }) })) this.pressed += 1
+      case Page.Covered:
+        css(".panel { position: absolute; top: 0; left: 0; width: 300px; height: 300px } .glass { position: absolute; inset: 0; pointer-events: none }")
+        if (button("Save")) this.pressed += 1
+        if (this.off) block("panel") { text("A panel over it") }
+        block("glass")
+      case Page.Words: if (option("Row", false, () => { text("Words") })) this.pressed += 1
+      case Page.Off: block({ disabled: this.off }) { block() { if (button("Save")) this.pressed += 1 } }
+      case Page.Busy:
+        if (button("Save", { disabled: this.off })) { this.pressed += 1; this.off = true }
+        button("Next")
+      case Page.List: for (const row of this.rows) key(row) { if (option(row, this.chosen == row, () => { })) this.chosen = row.clone() }
+      case Page.Part:
+        button("Before")
+        if (button("Details")) this.open = !this.open
+        fold(this.open) { input(mut this.name, "Name") }
+        button("After")
+      case Page.Menu:
+        block({ css: "position: relative" }) {
+          if (button("Sort")) this.off = true
+          if (this.off && popup(null, () => {
+            for (const each of ["Name", "Size", "Date"]) if (button(each, { chosen: each == this.chosen })) { this.chosen = each.clone(); this.off = false }
+            if (button("More")) this.inner = true
+            if (this.inner && popup(null, () => { button("Last") })) this.inner = false
+          })) this.off = false
+        }
+        space()
+        if (button("Delete") || shortcut("d")) this.pressed += 1
+      case Page.Long:
+        input(mut this.name, "Name")
+        scroll({ height: 200 }) { for (let i = 0; i < 40; i++) button(`Row ${i}`, { height: 20 }) }
+    }
+  }
+  mut show(mut screen: Screen) { screen.show(() => this.body()) }
+  /// Returns where the first row is after the key.
+  mut press(mut screen: Screen, pressed: Key, shift: bool = false): f64 { screen.type(pressed, shift); this.show(mut screen); return screen.place("Row 0").y }
+  mut click(label: string): i64 {
+    let screen = new Screen(300, 300)
+    this.show(mut screen)
+    screen.click(label)
+    this.show(mut screen)
+    return this.pressed
+  }
+}
+
+test("what is on top takes the press, also if it does nothing with it", t => {
+  t.is(({ page: Page.Row } as Shown).click("Delete"), 0)
+  // The words on a button belong to it.
+  t.is(({ page: Page.Words } as Shown).click("Words"), 1)
+  t.is(({ page: Page.Covered } as Shown).click("Save"), 1)
+  t.is(({ page: Page.Covered, off: true } as Shown).click("Save"), 0)
+})
+
+test("a block that is disabled switches off all that is in it", t => {
+  let shown: Shown = { page: Page.Off, off: true }
+  let screen = new Screen(300, 300)
+  shown.show(mut screen)
+  screen.type(Key.Tab)
+  shown.show(mut screen)
+  t.is(screen.focused(), "")
+  t.is(shown.click("Save"), 0)
+  shown.off = false
+  t.is(shown.click("Save"), 1)
+})
+
+test("a button that is busy for a while keeps the keyboard, but does nothing", t => {
+  let shown: Shown = { page: Page.Busy }
+  let screen = new Screen(300, 200)
+  shown.show(mut screen)
+  screen.type(Key.Tab)
+  for (let i = 0; i < 3; i++) { screen.type(Key.Space); shown.show(mut screen) }
+  t.ok(shown.pressed == 1 && screen.focused() == "Save")
+  screen.type(Key.Tab)
+  shown.show(mut screen)
+  t.is(screen.focused(), "Next")
+})
+
+test("the keyboard stays near what is gone: at the next row, or at the button that closed a part", t => {
+  let list: Shown = { page: Page.List, rows: ["a", "b", "c", "d"] }
+  let screen = new Screen(300, 400)
+  list.show(mut screen)
+  screen.type(Key.Tab)
+  list.show(mut screen)
+  list.rows = ["a", "c", "d"]
+  list.chosen = "c"
+  list.show(mut screen)
+  screen.type(Key.Down)
+  list.show(mut screen)
+  t.is([screen.focused(), list.chosen], ["d", "d"])
+  list.rows = ["a"]
+  list.show(mut screen)
+  t.is(screen.focused(), "a")
+
+  let part: Shown = { page: Page.Part }
+  screen = new Screen(300, 300)
+  part.show(mut screen)
+  for (let i = 0; i < 3; i++) screen.type(Key.Tab)
+  part.show(mut screen)
+  t.is(screen.focused(), "Name")
+  part.open = false
+  part.show(mut screen)
+  part.show(mut screen)
+  t.is(screen.focused(), "Details")
+})
+
+/// The same for lists, lines and what scrolls.
+enum Kind { Beside, Below, Colors, Lists, Hidden, Tabs, Thirds, Scrolled, Nested }
+struct Moved {
+  kind: Kind, back: bool = false, size: f64 = 200.0, chosen: i64 = 0, color: i64 = 1
+
+  mut body() {
+    switch (this.kind) {
+      case Kind.Beside:
+        row({ wrap: false }) {
+          block({ width: this.back ? 300.0 : this.size, height: 100 })
+          splitter("Line", mut this.size, 50.0, 500.0, this.back)
+          block({ grow: 1 })
+        }
+      case Kind.Below: block({ gap: 0 }) { block({ height: this.size }); splitter("Line", mut this.size, 50.0, 500.0) }
+      case Kind.Colors:
+        radio("Small", mut this.chosen, 0)
+        radio("Large", mut this.chosen, 1)
+        radio("Red", mut this.color, 0)
+        radio("Blue", mut this.color, 1)
+      case Kind.Lists: for (let i = 0; i < 2; i++) key(i) { block() { for (let k = 0; k < 2; k++) this.choice(i * 2 + k) } }
+      case Kind.Hidden:
+        css(".unseen { visibility: hidden }")
+        for (let i = 0; i < 3; i++) block(i == 1 ? "unseen" : "seen") { this.choice(i) }
+      case Kind.Tabs: row() { for (let i = 0; i < 3; i++) this.choice(i) }
+      case Kind.Thirds: slider("Thirds", mut this.size, { from: 0, to: 11, step: 3 })
+      case Kind.Scrolled: scroll { row({ wrap: false }) { space(); if (button("X")) this.chosen += 1 }; for (let i = 0; i < 50; i++) text(`Line ${i}`) }
+      case Kind.Nested: scroll { block({ height: 100, scroll: true }) { for (let i = 0; i < 6; i++) text(`In ${i}`) }; block({ height: 900 }); text("End") }
+    }
+  }
+  mut choice(at: i64) { if (option(`Row ${at}`, this.chosen == at, () => { })) this.chosen = at }
+  mut show(mut screen: Screen) { screen.show(() => this.body()) }
+  /// Presses keys one after the other, after Tab.
+  mut keys(all: Key[]): string {
+    let screen = new Screen(600, 300)
+    this.show(mut screen)
+    screen.type(Key.Tab)
+    for (const one of all) { screen.type(one); this.show(mut screen) }
+    return screen.focused().clone()
+  }
+}
+
+test("an arrow moves the line between two parts to where it points, and the pointer keeps its distance", t => {
+  let beside: Moved = { kind: Kind.Beside }
+  beside.keys([Key.Right, Key.Up, Key.Down])
+  t.is(beside.size, 216.0)
+  let back: Moved = { kind: Kind.Beside, back: true }
+  back.keys([Key.Right])
+  t.is(back.size, 184.0)
+  let below: Moved = { kind: Kind.Below }
+  below.keys([Key.Down, Key.Down, Key.Up, Key.Left])
+  t.is(below.size, 216.0)
+
+  let pulled: Moved = { kind: Kind.Beside }
+  let screen = new Screen(600, 300)
+  pulled.show(mut screen)
+  const x = screen.place("Line").x
+  screen.moveTo(x + 3.0, 60.0)
+  screen.press()
+  pulled.show(mut screen)
+  screen.moveTo(x + 4.0, 60.0)
+  pulled.show(mut screen)
+  t.is(pulled.size, 201.0)
+})
+
+test("arrows stay in their list, go along it, and pass what cannot be seen", t => {
+  let colors: Moved = { kind: Kind.Colors }
+  t.is(colors.keys([Key.Down, Key.Down]), "Small")
+  t.is(colors.color, 1)
+  let lists: Moved = { kind: Kind.Lists }
+  t.is(lists.keys([Key.Down, Key.Down, Key.Down]), "Row 1")
+  t.is(lists.keys([Key.Right, Key.Up, Key.Left]), "Row 0")
+  t.is(lists.keys([Key.Tab]), "Row 2")
+  let hidden: Moved = { kind: Kind.Hidden }
+  t.is(hidden.keys([Key.Down]), "Row 2")
+  let tabs: Moved = { kind: Kind.Tabs }
+  t.is(tabs.keys([Key.Right, Key.Down, Key.Up]), "Row 1")
+  let thirds: Moved = { kind: Kind.Thirds, size: 0.0 }
+  thirds.keys([Key.End])
+  t.is(thirds.size, 9.0)
+})
+
+test("a scroll bar goes a page towards a press, Escape puts it back, and a button beside it can be pressed", t => {
+  let page: Moved = { kind: Kind.Scrolled }
+  let screen = new Screen(300, 200)
+  page.show(mut screen)
+  const start = screen.place("Line 0").y
+  const x = screen.place("X")
+  screen.moveTo(x.x + x.width - 10.0, x.y + 8.0)
+  screen.press()
+  screen.release()
+  page.show(mut screen)
+  t.is(page.chosen, 1)
+  screen.moveTo(280.0, 150.0)
+  screen.press()
+  screen.release()
+  page.show(mut screen)
+  const paged = start - screen.place("Line 0").y
+  t.ok(paged > 100.0 && paged < 200.0)
+  screen.moveTo(280.0, 40.0)
+  screen.press()
+  screen.moveTo(280.0, 120.0)
+  page.show(mut screen)
+  t.ok(start - screen.place("Line 0").y > 300.0)
+  screen.type(Key.Escape)
+  page.show(mut screen)
+  t.is(start - screen.place("Line 0").y, paged)
+})
+
+test("one movement of the wheel stays with what it began to scroll", t => {
+  let page: Moved = { kind: Kind.Nested }
+  let screen = new Screen(300, 200)
+  page.show(mut screen)
+  const start = screen.place("End").y
+  screen.moveTo(100.0, 50.0)
+  for (let i = 0; i < 6; i++) { screen.turnWheel(20.0); page.show(mut screen) }
+  t.is(screen.place("End").y, start)
+  screen.wait(0.5)
+  screen.turnWheel(20.0)
+  page.show(mut screen)
+  t.is(screen.place("End").y, start - 20.0)
+})
+
+test("keys that nobody wants scroll what is around the keyboard, or under the pointer", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Long }
+  shown.show(mut screen)
+  const top = screen.place("Row 0").y
+  t.is(shown.press(mut screen, Key.PageDown), top - 175.0)
+  t.is(shown.press(mut screen, Key.Down), top - 215.0)
+  t.is(shown.press(mut screen, Key.Space, true), top - 40.0)
+  t.is(shown.press(mut screen, Key.Home), top)
+  const all = shown.press(mut screen, Key.End)
+  t.ok(all < top - 600.0)
+  t.is(shown.press(mut screen, Key.PageDown), all)
+  screen.type(Key.Tab)                            // into the input, which has a use for these
+  shown.show(mut screen)
+  t.is(shown.press(mut screen, Key.Up), all)
+  t.is(shown.press(mut screen, Key.Home), all)
+  t.is(shown.press(mut screen, Key.PageUp), all + 175.0)
+})
+
+test("a popup has the keyboard for itself, and gives it back to the button that opened it", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Menu, chosen: "Size" }
+  // Returns what has the keyboard after the key.
+  const press = (mut screen: Screen, mut shown: Shown, pressed: Key): string => { screen.type(pressed); shown.show(mut screen); return screen.focused().clone() }
+  shown.show(mut screen)
+  t.is(press(mut screen, mut shown, Key.Tab), "Sort")
+  t.is(press(mut screen, mut shown, Key.Enter), "Size")
+  t.is([press(mut screen, mut shown, Key.Down), press(mut screen, mut shown, Key.Down), press(mut screen, mut shown, Key.Tab)], ["Date", "More", "Name"])
+  t.is([press(mut screen, mut shown, Key.Up), press(mut screen, mut shown, Key.Home), press(mut screen, mut shown, Key.End)], ["More", "Name", "More"])
+  // One in it closes on its own.
+  t.is([press(mut screen, mut shown, Key.Enter), press(mut screen, mut shown, Key.Escape)], ["Last", "More"])
+  screen.keys("d")
+  t.is([press(mut screen, mut shown, Key.Home), press(mut screen, mut shown, Key.Enter)], ["Name", "Sort"])
+  t.ok(shown.chosen == "Name" && !shown.off && shown.pressed == 0)
+  screen.keys("d")
+  shown.show(mut screen)
+  t.is(shown.pressed, 1)
+})
+
+test("a press beside a popup closes it and does nothing else, also on the button that opened it", t => {
+  let screen = new Screen(300, 300)
+  let shown: Shown = { page: Page.Menu }
+  shown.show(mut screen)
+  screen.click("Sort")
+  shown.show(mut screen)
+  t.ok(shown.off && screen.focused() == "")
+  screen.click("Delete")
+  shown.show(mut screen)
+  t.ok(!shown.off && shown.pressed == 0 && !screen.has("Name"))
+  for (const label of ["Sort", "Sort", "Sort", "More"]) { screen.click(label); shown.show(mut screen) }
+  t.ok(shown.off && shown.inner)
+  screen.click("Date")                            // in the outer one, so only the inner one closes, and it counts
+  shown.show(mut screen)
+  t.is([shown.chosen, `${shown.off} ${shown.inner}`], ["Date", "false false"])
+})

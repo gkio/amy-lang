@@ -6,12 +6,14 @@ import { sha256, sha256OfText } from "./verify"
 import { small } from "./spelling"
 import { ended, start, wait, makeFolders, makeLink, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
 
-/// `sum` is the SHA-256 that it has to have. `name` is how brew calls the file, and `link` the short name for it.
+/// `sum` is the SHA-256 that it has to have, or "" if nobody knows it: then it is loaded each time. `name` is how brew calls the
+/// file, and `link` the short name for it, or "". `words` are for curl, if the server wants to hear more than the address.
 export struct Download {
   url: string
   sum: string
   name: string
   link: string
+  words: string[] = []
 
   path(settings: Settings): string { return `${settings.cache}/downloads/${sha256OfText(this.url)}--${this.name}` }
 }
@@ -19,11 +21,19 @@ export struct Download {
 /// Loads what is not there yet, everything at the same time. Nothing gets its name before its sum is right. While it loads,
 /// `watch` is called about 50 times per second, if there is somebody who looks.
 export function fetch(settings: Settings, downloads: Download[], live: bool = false, watch: () => void = () => { }) throws {
+  for (const wrong of try fetchAll(settings, downloads, live, watch)) if (wrong != "") throw new Error(`${wrong}\nNothing was changed.`, "DOWNLOAD")
+}
+
+/// The same, but one that does not come does not stop the others. Returns what is wrong with each of them, or "".
+export function fetchAll(settings: Settings, downloads: Download[], live: bool = false, watch: () => void = () => { }): string[] throws {
   try makeFolders(`${settings.cache}/downloads`)
   if (downloads.some(one => one.link.startsWith("Cask/"))) try makeFolders(`${settings.cache}/Cask`)
-  const missing: Download[] = []
-  for (const one of downloads) {
+  const wrong = downloads.map(one => "")
+  const missing: i64[] = []
+  for (let i = 0; i < downloads.length; i++) {
+    const one = downloads[i]
     const path = one.path(settings)
+    if (one.sum == "") for (const old of [path, partOf(path)]) if (exists(old)) try removeFile(old)
     if (exists(path)) {
       if (try sha256(path) == one.sum) continue
       // Somebody was interrupted, or the disk has lost something. It is loaded again.
@@ -31,29 +41,35 @@ export function fetch(settings: Settings, downloads: Download[], live: bool = fa
     }
     // An earlier download may have come to its end without getting its name.
     if (isRight(settings, one)) { try renamePath(partOf(path), path); continue }
-    missing.push(copyOf(one))
+    missing.push(i)
   }
   if (missing.length > 0) {
     // What is left of an interrupted download goes on where it was. If that does not work out, it starts again.
-    const status = try load(settings, missing, live, watch)
-    if (status != 0 || missing.some(one => !isRight(settings, one))) {
-      for (const one of missing) if (!isRight(settings, one) && exists(partOf(one.path(settings)))) try removeFile(partOf(one.path(settings)))
-      const rest: Download[] = []
-      for (const one of missing) if (!isRight(settings, one)) rest.push(copyOf(one))
-      const again = try load(settings, rest, live, watch)
-      if (again != 0) throw new Error("Download failed. Nothing was changed.", "DOWNLOAD")
-    }
-    for (const one of missing) {
+    const status = try load(settings, missing.map(i => copyOfDownload(downloads[i])), live, watch)
+    const rest: i64[] = []
+    for (const i of missing) if (downloads[i].sum == "" ? status != 0 : !isRight(settings, downloads[i])) rest.push(i)
+    for (const i of rest) if (exists(partOf(downloads[i].path(settings)))) try removeFile(partOf(downloads[i].path(settings)))
+    const again = rest.length == 0 ? 0 : try load(settings, rest.map(i => copyOfDownload(downloads[i])), live, watch)
+    for (const i of missing) {
+      const one = downloads[i]
       const part = partOf(one.path(settings))
-      const sum = try sha256(part)
+      if (one.sum == "" && again != 0 && rest.length > 1) {
+        // Without a sum only curl knows whether it is all here, and it speaks of all of them together.
+        if (exists(part)) try removeFile(part)
+        if (try load(settings, [copyOfDownload(one)], live, watch) != 0) wrong[i] = "Download failed."
+      } else if (one.sum == "" && again != 0 || !exists(part)) wrong[i] = "Download failed."
+      if (wrong[i] != "") { wrong[i] += `\n     URL: ${one.url}`; continue }
+      const sum = one.sum == "" ? "" : try sha256(part)
       if (sum != one.sum) {
         try removeFile(part)
-        throw new Error(`SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}\n     URL: ${one.url}\nNothing was changed.`, "SUM")
+        wrong[i] = `SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}\n     URL: ${one.url}`
+        continue
       }
       try renamePath(part, one.path(settings))
     }
   }
-  for (const one of downloads) try shorten(settings, one)
+  for (let i = 0; i < downloads.length; i++) if (wrong[i] == "" && downloads[i].link != "") try shorten(settings, downloads[i])
+  return wrong
 }
 
 /// Brew takes files that end like this for unfinished ones, and deletes old ones.
@@ -94,20 +110,18 @@ function headOf(path: string): string { return `${path}.amybrew.head.incomplete`
 
 function load(settings: Settings, downloads: Download[], live: bool, watch: () => void): i64 throws {
   // One process for all, so that they share connections.
-  const words = [
-    "/usr/bin/curl", "--disable", "--fail", "--location", "--proto", "=https", "--silent", "--show-error", "--retry", "3",
-    "--connect-timeout", "15", "--parallel", "--parallel-max", "16", "--continue-at", "-",
-  ]
-  if (downloads.some(one => one.url.startsWith("https://ghcr.io/"))) {
-    // What GitHub gives to everybody. Nobody else gets to see it.
-    for (const word of ["--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ=="]) words.push(word)
-  }
+  const words = ["/usr/bin/curl", "--disable", "--parallel", "--parallel-max", "16"]
   const head = headOf(downloads[0].path(settings))
-  if (live && downloads.length == 1) for (const word of ["--dump-header", head]) words.push(word)
   for (const one of downloads) {
-    words.push("--output")
-    words.push(partOf(one.path(settings)))
-    words.push(one.url)
+    if (words.length > 5) words.push("--next")
+    // An address without encryption is only good if it is known what has to come.
+    const ways = one.sum != "" && one.url.startsWith("http:") ? "=http,https" : "=https"
+    for (const word of ["--fail", "--location", "--globoff", "--proto", ways, "--silent", "--show-error", "--retry", "3", "--connect-timeout", "15", "--continue-at", "-"]) words.push(word)
+    // What GitHub gives to everybody.
+    if (one.url.startsWith("https://ghcr.io/")) for (const word of ["--header", "Accept: application/vnd.oci.image.manifest.v1+json, */*", "--header", "Authorization: Bearer QQ=="]) words.push(word)
+    if (live && downloads.length == 1) for (const word of ["--dump-header", head]) words.push(word)
+    for (const word of one.words) words.push(word)
+    for (const word of ["--output", partOf(one.path(settings)), one.url]) words.push(word)
   }
   const id = try start(words)
   if (!live) return wait(id)
@@ -123,7 +137,7 @@ function load(settings: Settings, downloads: Download[], live: bool, watch: () =
 }
 
 /// The short name in the cache. Without it brew takes the file for something that nobody uses, and deletes it.
-function shorten(settings: Settings, one: Download) throws {
+export function shorten(settings: Settings, one: Download) throws {
   const link = `${settings.cache}/${one.link}`
   const target = `${one.link.startsWith("Cask/") ? "../" : ""}downloads/${sha256OfText(one.url)}--${one.name}`
   if (linkTarget(link) == target) return
@@ -131,4 +145,4 @@ function shorten(settings: Settings, one: Download) throws {
   try makeLink(target, link)
 }
 
-export function copyOf(one: Download): Download { return { url: one.url, sum: one.sum, name: one.name, link: one.link } }
+export function copyOfDownload(one: Download): Download { return { url: one.url, sum: one.sum, name: one.name, link: one.link, words: one.words.map(word => word) } }

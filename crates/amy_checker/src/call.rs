@@ -70,7 +70,14 @@ impl Checker<'_> {
                     if let Some(result) = self.chain_end(base, name, args, span)? {
                         return Ok(result);
                     }
-                    let mut base = self.expr(base, None)?;
+                    let mut base = match self.expr(base, None) {
+                        // It is a chain, and a chain has no such method.
+                        Err(mut unused) if unused.msg == super::iterate::UNUSED => {
+                            unused.msg = super::iterate::no_step(name);
+                            return Err(unused);
+                        }
+                        base => base?,
+                    };
                     if base.ty == STR
                         && name.text() == "push"
                         && let [only] = args.ids().collect::<Vec<_>>()[..]
@@ -417,7 +424,10 @@ impl Checker<'_> {
         };
         let env = extend.tparams.iter().map(|p| p.name).zip(targs.iter().copied()).collect();
         let target = self.within(module, env, |c| c.ty(extend.target))?;
-        Ok(self.types.unify(target, ty).then_some(targs))
+        self.types.for_methods = true;
+        let fits = self.types.unify(target, ty);
+        self.types.for_methods = false;
+        Ok(fits.then_some(targs))
     }
 
     pub(super) fn method(&mut self, mut base: E, mut name: Name, at: Span) -> Res<Target> {
@@ -426,6 +436,7 @@ impl Checker<'_> {
         if self.is_number(base.ty, name)? {
             base = node(K::Cast(base.into()), I64, at);
         }
+        let fixed = matches!(self.types.kind(base.ty), T::Fixed(..));
         if !itself {
             base = self.unfixed(base);
         }
@@ -446,6 +457,9 @@ impl Checker<'_> {
         match self.find(base.ty, name, at)? {
             Some((decl, _)) if self.is_static(decl) => err(at, format!("`{name}` is static; call it on the type")),
             Some(_) if name.text() == "drop" => err(at, "`drop` runs by itself when the value's owner goes away"),
+            Some((decl, _)) if fixed && self.decls[decl].func.params[0].mode == Mode::Mut => {
+                err(at, format!("an array of a fixed length has no `{name}`: nothing can be added to it or taken away; give its items new values, as in `xs[0] = 1`"))
+            }
             Some((decl, targs)) => {
                 self.require_visible(asked, self.decls[decl].module, at)?;
                 // Where a function can do this, the call says `mut`, and nothing that was known holds any more.
@@ -472,7 +486,9 @@ impl Checker<'_> {
                         }
                     }
                     self.require_one(&base)?;
-                    err(at, format!("{} has no method `{name}`", self.show(base.ty)))
+                    // A whole number is an `i64` if nothing said anything else.
+                    let ty = self.types.resolve(base.ty);
+                    err(at, format!("{} has no method `{name}`", self.show(ty)))
                 }
             },
         }
@@ -531,7 +547,7 @@ impl Checker<'_> {
         match (explicit.len(), func.tparams.len()) {
             (0, n) => targs.extend(self.fresh(n)),
             (given, n) if given == n => targs.extend(explicit),
-            (given, n) => return err(span, format!("`{}` takes {n} type arguments, but {given} were given", func.name)),
+            (given, n) => return err(span, format!("`{}` {}", func.name, super::takes(n, "type argument", given))),
         }
         // The types of functions are filled in once the other arguments are known.
         let hidden = targs.len();
@@ -564,7 +580,7 @@ impl Checker<'_> {
         let least = params.len() - defaults.clone().count();
         if given < least || given > most && !func.variadic {
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
-            return err(span, format!("`{}` takes {want} arguments, but {given} were given", func.name));
+            return err(span, format!("`{}` {}", func.name, super::takes(want, "argument", given)));
         }
         let rest = args.split_off(given.min(most));
         let args = args.into_iter().chain(defaults.skip(given.min(most) - least).map(Arg::Default));

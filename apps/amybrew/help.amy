@@ -1,0 +1,92 @@
+//! What AmyBrew can do, for `help` and `commands`.
+import { Settings } from "./settings"
+import { Answer } from "./answer"
+import { Look, Row, Tone } from "./look"
+
+/// A command: its names, what comes behind it, what it does, and its flags with what each of them does.
+struct Command { names: string[], after: string, does: string, flags: string[] = [] }
+
+const KINDS = "--formula, --cask|only formulae, or only casks"
+const DRY = "-n, --dry-run|only say what would be done"
+const PLACES = "--appdir=, --fontdir= ...|put apps, fonts and so on somewhere else"
+
+function commands(): Command[] {
+  return [
+    { names: ["install"], after: "NAME ...", does: "install formulae and casks", flags: [KINDS, DRY, "-y, --yes, --no-ask|do not ask", "-f, --force|casks: replace what is in the way", "--adopt|casks: take over an app that is there already", "--skip-cask-deps|casks: without what they need", "--require-sha|casks: only with a known checksum", "--no-binaries|casks: no commands for the shell", PLACES, "--language=|casks: in this language"] },
+    { names: ["uninstall", "remove", "rm", "zap"], after: "NAME ...", does: "remove them, and what only they needed", flags: [KINDS, DRY, "-f, --force|all versions, and casks although something is missing", "--ignore-dependencies|although something else needs it", "--zap|casks: their settings and caches too"] },
+    { names: ["reinstall"], after: "NAME ...", does: "install them again", flags: [KINDS, DRY] },
+    { names: ["upgrade"], after: "[NAME ...]", does: "install newer versions", flags: [KINDS, DRY, "-y, --yes, --no-ask|do not ask", "-g, --greedy|also casks that update themselves"] },
+    { names: ["update"], after: "", does: "load the newest list of packages" },
+    { names: ["outdated"], after: "[NAME ...]", does: "what has a newer version", flags: [KINDS, "-v, --verbose|with versions", "-q, --quiet|only names", "--json|for programs", "-g, --greedy|also casks that update themselves"] },
+    { names: ["search", "-S"], after: "TEXT or /EXPRESSION/", does: "find packages", flags: [KINDS, "--desc|look into descriptions"] },
+    { names: ["info", "abv"], after: "[NAME ...]", does: "what is known about a package", flags: [KINDS, "--installed|about everything that is installed"] },
+    { names: ["desc"], after: "NAME ...", does: "one line about each", flags: [KINDS, "-s, --search|find a text in names and descriptions", "-n, --name|only in names", "-d, --description|only in descriptions"] },
+    { names: ["home", "homepage"], after: "[NAME ...]", does: "open the page of a package in the browser", flags: [KINDS] },
+    { names: ["list", "ls"], after: "[NAME ...]", does: "what is installed, or the files of a package", flags: [KINDS, "--versions|with versions", "--versions --json|for programs", "--pinned|only what is pinned", "-1, -l, -r, -t|as in `ls`"] },
+    { names: ["deps"], after: "[NAME ...]", does: "what a package needs", flags: [KINDS, "--tree|as a tree", "--direct|only what it asks for itself", "--installed|for everything that is installed", "--missing|only what is not there", "--union|all, instead of what they have in common", "-n, --topological|in the order of installation", "--for-each|a line for each", "--include-build, --include-test|also for building or testing"] },
+    { names: ["uses"], after: "NAME ...", does: "what needs a package", flags: [KINDS, "--installed|only what is installed", "--recursive|also what needs that", "--missing|only what is not there", "--include-build, --include-test|also for building or testing"] },
+    { names: ["leaves"], after: "", does: "what nothing else needs", flags: ["-r, --installed-on-request|only what you wanted", "-p, --installed-as-dependency|only what came for something else"] },
+    { names: ["missing"], after: "[NAME ...]", does: "what is needed and not there" },
+    { names: ["services"], after: "[list | info | start | stop | restart | run | kill | cleanup] [NAME ...]", does: "what runs in the background", flags: ["--all|all of them", "--json|for programs", "-v, --verbose|with everything", "--keep|stop: start again with the next login", "--no-wait, --max-wait=|stop: how long to wait", "--file=|start: with this service file", "--sudo-service-user=|start as root: as this user"] },
+    { names: ["link", "ln"], after: "NAME ...", does: "let everything find a formula", flags: [DRY, "-f, --force|also if macOS has its own", "--overwrite|replace what is in the way"] },
+    { names: ["unlink"], after: "NAME ...", does: "the opposite", flags: [DRY] },
+    { names: ["pin"], after: "NAME ...", does: "never upgrade it", flags: [KINDS] },
+    { names: ["unpin"], after: "NAME ...", does: "upgrade it again", flags: [KINDS] },
+    { names: ["tab"], after: "NAME ...", does: "note whether you wanted a package yourself", flags: [KINDS, "--installed-on-request|it stays", "--no-installed-on-request|it goes when nothing needs it"] },
+    { names: ["postinstall"], after: "NAME ...", does: "do the last steps of an installation again" },
+    { names: ["autoremove"], after: "", does: "remove what came for something that is gone", flags: [DRY] },
+    { names: ["cleanup"], after: "[NAME ...]", does: "remove old versions and downloads", flags: [DRY, "-s, --scrub|also downloads of what is installed", "--prune=DAYS|all downloads that are older, or `all`"] },
+    { names: ["fetch"], after: "NAME ...", does: "load packages without installing them", flags: [KINDS, "--deps|also what they need", "-f, --force|again", "-v, --verbose|say where they are"] },
+    { names: ["formulae"], after: "", does: "the names of all formulae" },
+    { names: ["casks"], after: "", does: "the names of all casks" },
+    { names: ["shellenv"], after: "[SHELL]", does: "lines for the profile of your shell" },
+    { names: ["doctor", "dr"], after: "", does: "look for what often goes wrong" },
+    { names: ["config"], after: "", does: "what somebody needs to know to help you" },
+    { names: ["--prefix", "--cellar", "--caskroom", "--cache", "--repository"], after: "[NAME ...]", does: "where something is" },
+    { names: ["--version", "-v"], after: "", does: "the version of AmyBrew" },
+    { names: ["commands"], after: "", does: "the names of all commands" },
+    { names: ["help", "-h", "--help"], after: "[COMMAND]", does: "this, or all about one command" },
+  ]
+}
+
+/// Whether AmyBrew has a command with this name.
+export function isCommand(name: string): bool { return commands().some(one => one.names.some(other => other == name)) }
+
+const CHANGES = ["install", "uninstall", "remove", "rm", "zap", "reinstall", "upgrade", "update", "link", "ln", "unlink", "pin", "unpin", "tab", "postinstall", "autoremove", "cleanup", "fetch"]
+
+/// Whether a command changes something.
+export function isChange(name: string): bool { return CHANGES.some(other => other == name) }
+
+export function listCommands(): Answer {
+  const names: string[] = []
+  for (const one of commands()) for (const name of one.names) names.push(name)
+  names.sort()
+  return { out: `${names.join("\n")}\n` }
+}
+
+export function help(settings: Settings, name: string): Answer throws {
+  const look = Look.of(settings)
+  const all = commands()
+  if (name == "") {
+    let width = 0
+    for (const one of all) if (one.names[0].length > width) width = one.names[0].length
+    let out = `${look.bold("amybrew COMMAND [NAME ...]")}\n\n`
+    for (const one of all) out += `${look.main(one.names[0])}${" ".repeat(width + 2 - one.names[0].length)}${one.does}\n`
+    return { out: `${out}\n${look.grey("amybrew help COMMAND says all about one of them")}\n` }
+  }
+  const at = all.findIndex(one => one.names.some(other => other == name))
+  if (at == null) throw new Error(`AmyBrew has no command ${name}. All commands: amybrew commands`, "USAGE")
+  const one = all[at]
+  let out = `${look.bold(`amybrew ${one.names[0]}${one.after == "" ? "" : ` ${one.after}`}`)}\n${one.does}\n`
+  if (one.names.length > 1) out += `${look.grey(`also: ${one.names.filter(other => other != one.names[0]).join(", ")}`)}\n`
+  if (one.flags.length > 0) {
+    out += "\n"
+    let width = 0
+    for (const flag of one.flags) if ((flag.indexOf("|") ?? 0) > width) width = flag.indexOf("|") ?? 0
+    for (const flag of one.flags) {
+      const end = flag.indexOf("|") ?? 0
+      out += `${look.main(flag.slice(0, end))}${" ".repeat(width + 2 - end)}${flag.slice(end + 1, flag.length)}\n`
+    }
+  }
+  return { out }
+}

@@ -1,0 +1,22 @@
+//! An equalizer for everything that this Mac plays, in the menu bar: `amy build --app apps/equalizer/main.amy`.
+import { args, quit } from "process"
+import { animate, tray } from "ui"
+import { App } from "./app"
+import { Materials } from "./materials"
+import { withSound } from "./sound"
+
+try withSound(args().includes("--demo"), (mut sound) => {
+  let app = new App()
+  // They take 25 ms and more, so the sign in the menu bar comes first.
+  const made: Materials[] = []
+  let started = false
+  try tray("Amy Equalizer", open => {
+    if (made.length == 0 && (open || started)) made.push(new Materials())
+    started = true
+    const moves = sound.picture((mut sound) => { if (open) app.show(mut sound, made[0]); else sound.watch("-") })
+    if (open && moves) animate()
+    // Three bands, and flat while it is off.
+    return { bars: sound.on ? [0.5, 0.95, 0.65] : [0.35, 0.35, 0.35] }
+  }, { width: 784 })
+})
+quit(0)

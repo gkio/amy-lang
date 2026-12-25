@@ -12,7 +12,7 @@ assert PREFIX.startswith(("/private/tmp/", "/private/var/")) or os.environ.get("
 ENVIRONMENT = {
     "HOME": f"{lab}/home", "USER": os.environ["USER"], "PATH": f"{prefix}/bin:/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "xterm-256color",
     "LANG": "en_US.UTF-8", "HOMEBREW_CACHE": f"{lab}/cache", "HOMEBREW_LOGS": f"{lab}/logs", "HOMEBREW_TEMP": f"{lab}/tmp",
-    "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "AMYBREW_PREFIX": prefix, "AMYBREW_EXPLAIN": "1",
+    "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1", "AMYBREW_PREFIX": prefix, "HOMEBREW_BROWSER": "/bin/echo",
 }
 
 QUERIES = """
@@ -130,6 +130,50 @@ outdated --json
 outdated --json=v2 jq
 outdated jq
 outdated --cask
+--prefix jq python3 lua5
+--prefix --installed jq
+--prefix --installed wget
+--caskroom
+--caskroom sloth hex-fiend
+--repository
+--repository homebrew/core
+--cache
+--cache jq lua
+--cache --cask sloth firefox zoom
+--cache noti
+--cache nothing
+--taps
+tap
+formulae
+casks
+shellenv bash
+shellenv zsh
+shellenv fish
+shellenv tcsh
+shellenv pwsh
+list --versions python3 jq nothing
+list --installed-on-request
+list --no-installed-on-request
+list --poured-from-bottle --installed-on-request
+search
+search --formula --cask jq
+search /^jq/
+search /(?i)^FIRE/
+search /a(/
+search --desc json processor
+search "quoted
+desc -s json
+desc -n jq
+desc -d /^Lightweight.*JSON/
+desc -n --cask fire
+desc nothing
+info lua5
+fetch jq
+fetch jq lua
+fetch --cask sloth
+home jq
+home --cask sloth
+home
 """.strip().splitlines()
 
 
@@ -156,14 +200,20 @@ def differing(a, b):
     return repr(a[at:at + 200]), repr(b[at:at + 200])
 
 
+def words(errors):
+    return sorted(errors.split("\n")) if "✔︎" in errors else errors
+
+
 def check(line):
     status, out, errors = piped(amybrew, line.split())
-    first, _, rest = errors.partition("\n")
-    native = first == "amybrew: done without brew"
-    reason = first.removeprefix("amybrew: left to brew: ")
     theirs = reference(line)
-    same = (status, out, rest) == theirs
-    return line, native, reason, same, (status, out, rest), theirs
+    # For a wrong use brew prints its help first.
+    if "Error: Invalid usage: " in theirs[2]:
+        theirs = (theirs[0], "", "Error: " + theirs[2].split("Error: Invalid usage: ")[1])
+    # In the order in which the downloads end.
+    if words(errors) == words(theirs[2]):
+        errors = theirs[2]
+    return line, (status, out, errors) == theirs, (status, out, errors), theirs
 
 
 def tree():
@@ -174,17 +224,19 @@ def tree():
 if __name__ == "__main__":
     lines = [" ".join(sys.argv[3:])] if len(sys.argv) > 3 else QUERIES
     before = tree()
-    STATE = [str(datetime.date.today()), sorted(before.items()), [os.stat(path).st_mtime_ns for path in glob.glob(f"{lab}/cache/api/internal/*.jws.json")], open(f"{prefix}/.git/HEAD").read()]
+    STATE = [str(datetime.date.today()), sorted(before.items()), [os.stat(path).st_mtime_ns for path in glob.glob(f"{lab}/cache/api/internal/*.jws.json")], sorted(os.listdir(f"{lab}/cache/downloads")), open(f"{prefix}/.git/HEAD").read()]
     wrong = 0
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        for line, native, reason, same, mine, theirs in pool.map(check, lines):
-            print(f"{'same     ' if same else 'DIFFERENT'} {'native' if native else 'brew  '} {line}{'' if native else f'   ({reason})'}") if not same or not native or "VERBOSE" in os.environ else None
+        for line, same, mine, theirs in pool.map(check, lines):
+            print(f"{'same     ' if same else 'DIFFERENT'} {line}") if not same or "VERBOSE" in os.environ else None
             if not same:
                 wrong += 1
                 for name, a, b in zip(("status", "out", "errors"), mine, theirs):
                     if a != b:
                         a, b = differing(a, b)
                         print(f"    {name}: amybrew {a}\n    {name}: brew    {b}")
-    changed = {path for path in before.keys() | tree().keys() if before.get(path) != tree().get(path)} if before != tree() else set()
+    after = tree()
+    # Whoever takes a lock makes a file there, and brew takes it away again.
+    changed = {path for path in before.keys() | after.keys() if before.get(path) != after.get(path) and path != f"{prefix}/var/homebrew/locks"}
     print(f"{wrong} different, {len(changed)} changed files {sorted(changed)[:5]}")
     sys.exit(wrong != 0 or bool(changed))

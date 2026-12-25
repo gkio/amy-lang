@@ -1,0 +1,150 @@
+//! What brew notes about an installed cask: which parts it has, for the day when it goes away, and where they went.
+import { readFile, writeFile } from "fs"
+import { Settings } from "./settings"
+import { Packages, packagesPath } from "./packages"
+import { Json, copyOf, parseJson } from "./json"
+import { Thing } from "./parts"
+import { closureOf, formulaOf } from "./formula"
+import { needAsJson } from "./bottle"
+import { needsOfCask } from "./installed"
+import { caskReceipt, foldersIn } from "./cellar"
+import { brewVersion } from "./pour"
+import { propertiesOf } from "./mac"
+import { Kind, entryAt, folderOf, isFolder, linkTarget, systemCount, systemValue } from "./unix"
+
+/// What was asked for, and when it was done. `adopted` says that an app was there before.
+export struct Coming { asked: bool, time: i64, adopted: bool = false }
+
+/// The receipt of a cask. `list` are the parts that matter when it goes away.
+export function receiptOf(settings: Settings, packages: Packages, version: string, entry: Json, list: Json, things: Thing[], coming: Coming): Json throws {
+  const paper = Json.object()
+  paper.set("homebrew_version", Json.of(brewVersion(settings)))
+  paper.set("loaded_from_api", Json.bool(true))
+  paper.set("loaded_from_internal_api", Json.bool(true))
+  paper.set("uninstall_flight_blocks", Json.bool(false))
+  paper.set("installed_on_request", Json.bool(coming.asked))
+  paper.set("time", Json.number(coming.time))
+  paper.set("runtime_dependencies", try needsOf(settings, packages, entry))
+  const source = Json.object()
+  source.set("tap", Json.of("homebrew/cask"))
+  source.set("tap_git_head", Json.of(packages.caskHead()))
+  source.set("version", Json.of(version))
+  source.set("path", Json.of(packagesPath(settings)))
+  const apps: string[] = []
+  for (const thing of things) if (thing.word == "app") apps.push(thing.target.clone())
+  if (entry.isTrue("auto_updates") && apps.length == 1 && version != "latest" && !coming.adopted) {
+    const found = propertiesOf(`${apps[0]}/Contents/Info.plist`, ["CFBundleShortVersionString", "CFBundleVersion"])
+    let short = found[0]
+    if (short.endsWith(` (${found[1]})`)) short = short.slice(0, short.length - found[1].length - 3).trim()
+    if (short != "") source.set("bundle_short_version", Json.of(short))
+    if (found[1] != "") source.set("bundle_version", Json.of(found[1]))
+  }
+  paper.set("source", source)
+  paper.set("arch", Json.of("arm64"))
+  paper.set("uninstall_artifacts", copyOf(list))
+  paper.set("built_on", try thisMac(settings))
+  return paper
+}
+
+/// The casks and formulae that a cask needs, also what these need.
+function needsOf(settings: Settings, packages: Packages, entry: Json): Json throws {
+  const all = Json.object()
+  const direct = needsOfCask(entry, ":cask")
+  const formulae = needsOfCask(entry)
+  const casks: string[] = []
+  const others: string[] = formulae.map(name => name)
+  try gather(packages, direct, casks, others)
+  if (casks.length > 0) {
+    const list = Json.list()
+    for (const token of casks) {
+      const one = Json.object()
+      one.set("full_name", Json.of(token))
+      const about = try packages.cask(token)
+      one.set("version", Json.of(about == null ? "" : about.textAt("version")))
+      one.set("declared_directly", Json.bool(direct.some(name => name == token)))
+      list.items.push(one)
+    }
+    all.set("cask", list)
+  }
+  const names: string[] = []
+  for (const name of others) {
+    for (const need of [name.clone()]) if (!names.some(other => other == need)) names.push(need)
+    for (const need of try closureOf(settings, packages, name)) if (!names.some(other => other == need)) names.push(need)
+  }
+  if (names.length > 0) {
+    const list = Json.list()
+    for (const name of names) list.items.push(needAsJson(try formulaOf(packages, name), formulae.some(other => other == name)))
+    all.set("formula", list)
+  }
+  return all
+}
+
+/// Adds the casks that these need, each of them only once.
+function gather(packages: Packages, tokens: string[], casks: string[], formulae: string[]): void throws {
+  for (const token of tokens) {
+    if (casks.some(other => other == token)) continue
+    casks.push(token.clone())
+    const entry = try packages.cask(token)
+    if (entry == null) continue
+    for (const name of needsOfCask(entry)) if (!formulae.some(other => other == name)) formulae.push(name)
+    try gather(packages, needsOfCask(entry, ":cask"), casks, formulae)
+  }
+}
+
+/// The parts of an installed cask, as it has noted them.
+export function partsOfInstalled(settings: Settings, token: string): Json | null {
+  const paper = caskReceipt(settings, token)
+  const at = paper.place("uninstall_artifacts")
+  return at < 0 || paper.isTrue("uninstall_flight_blocks") ? null : copyOf(paper.items[at])
+}
+
+/// The folder in the Caskroom that has the files of an installed cask. With files from a Git repository, it is one inside.
+export function sourceOf(settings: Settings, token: string, version: string): string {
+  const root = `${settings.caskroom}/${token}`
+  for (const time of foldersIn(`${root}/.metadata/${version}`)) {
+    try {
+      const file = parseJson(readFile(`${root}/.metadata/${version}/${time}/Casks/${token}.json`))
+      const at = file.place("url_specs")
+      const only = at < 0 ? "" : file.items[at].textAt("only_path")
+      if (only != "") return `${root}/${version}/${only}`
+    } catch (e) { }
+  }
+  return `${root}/${version}`
+}
+
+/// Where the parts of an installed cask went, or null if nobody has noted it.
+export function placesOfInstalled(settings: Settings, token: string): Json | null {
+  try { return parseJson(readFile(`${settings.caskroom}/${token}/.metadata/config.json`)) } catch (e) { return null }
+}
+
+const TOOLS = "/Library/Developer/CommandLineTools"
+
+/// What brew notes about the Mac.
+function thisMac(settings: Settings): Json throws {
+  const families = [0x1b588bb3, 0x573b5eec, 0xda33d83d, 0xfa33415e, 0x5f4dea93, 0x72015832, 0x6f5129ac, 0x17d5b93a, 0x1d5a87e8, 0xf76c5b1a]
+  const names = [
+    "firestorm_icestorm", "firestorm_icestorm", "blizzard_avalanche", "ibiza", "lobos", "palma", "donan", "brava", "hidra", "sotra",
+  ]
+  const family = families.indexOf(systemCount("hw.cpufamily"))
+  const mac = Json.object()
+  mac.set("os", Json.of("Macintosh"))
+  // Without the last number: 27 for 27.0, and 15.8 for 15.8.1.
+  const numbers = systemValue("kern.osproductversion").split(".")
+  if (numbers.length > 1) numbers.pop()
+  mac.set("os_version", Json.of(`macOS ${numbers.join(".")}`))
+  mac.set("cpu_family", Json.of(family == null ? "dunno" : `arm_${names[family]}`))
+  let developer = linkTarget("/var/db/xcode_select_link") ?? ""
+  if (developer == "" || developer == TOOLS || !isFolder(developer)) developer = "/Applications/Xcode.app/Contents/Developer"
+  const xcode = propertiesOf(`${folderOf(developer)}/version.plist`, ["CFBundleShortVersionString"])[0]
+  mac.set("xcode", xcode == "" ? Json.nothing() : Json.of(xcode))
+  let tools = ""
+  if (entryAt(`${TOOLS}/usr/bin/clang`).kind != Kind.None) {
+    for (const folder of ["/Library/Apple/System/Library/Receipts", "/var/db/receipts"]) {
+      if (tools == "") tools = propertiesOf(`${folder}/com.apple.pkg.CLTools_Executables.plist`, ["PackageVersion"])[0]
+    }
+  }
+  mac.set("clt", tools == "" ? Json.nothing() : Json.of(tools))
+  mac.set("preferred_perl", Json.of(settings.system >= 14 ? "5.34" : "5.30"))
+  return mac
+}
+

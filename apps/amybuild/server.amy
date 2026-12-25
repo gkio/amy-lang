@@ -17,8 +17,7 @@ struct Message {
   type: string
   message: string = ""
   path: string = ""
-  url: string = ""
-  text: string | null = null
+  text: string = ""
   updates: Update[] = []
   disposed: i64[] = []
   code: Text[] = []
@@ -65,8 +64,7 @@ function announce(mut project: Project, change: Change, mut clients: Sender<stri
   for (const id of change.styles) {
     const path = project.graph.modules[id].path
     print(`style ${path}`)
-    const text = project.whole(id) ? project.style(id) : null
-    send(mut clients, { type: "css", path: urlOf(path, 0), url: project.url(id), text })
+    send(mut clients, { type: "css", path: urlOf(path, 0), text: project.style(id) })
   }
   if (change.updates.length == 0) return
   const updates: Update[] = []

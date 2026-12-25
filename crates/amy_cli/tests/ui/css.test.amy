@@ -226,6 +226,21 @@ test("transitions begin, turn back, go elsewhere and end", t => {
   }
 })
 
+test("what grows is another size in each picture", t => {
+  let screen = new Screen(600, 400)
+  const body = (): void => { css("@keyframes grow { from { width: 0 } to { width: 100px } } block { height: 10px; animation: grow 1s linear }"); block() }
+  screen.wait(0.0)
+  let [before, stood] = ["", 0]
+  for (let i = 0; i < 60; i++) {
+    screen.show(body)
+    const now = `${screen}`
+    if (now == before) stood += 1
+    before = now
+    screen.wait(0.016)
+  }
+  t.is(stood, 0)
+})
+
 test("without time nothing moves, and everything is where it ends", t => {
   let state: Moving = {}
   let screen = new Screen(600, 400)
@@ -279,4 +294,32 @@ test("what moves on a canvas does not leave a style behind for each step", t => 
   let moving: Clip = {}
   screen.show(() => track(moving))
   t.within({ allocations: 0, copies: 0 }, () => { moving.step += 1.0; screen.show(() => track(moving)) })
+})
+
+struct Opened { at: f64, items: i64 }
+function menuAt(opened: Opened) {
+  css(`window { padding: 0; gap: 0 } .all { height: 200px; overflow: hidden auto; gap: 0 } .room { flex: none; gap: 0 } .pick { flex: none; position: relative; height: 20px }
+    .menu { position: absolute; top: calc(100% + 4px); left: 0; width: 80px; overflow: hidden auto; gap: 0; position-try-fallbacks: flip-block } .menu > button { flex: none; height: 10px; min-height: 0; padding: 0 }`)
+  block("all") {
+    block({ class: "room", height: opened.at })
+    block("pick") { block("menu") { for (let i = 0; i < opened.items; i++) button(i == 0 ? "First" : i == opened.items - 1 ? "Last" : "Other") } }
+    block({ class: "room", height: 400.0 })
+  }
+}
+
+test("a menu goes above its button if there is no room below, and scrolls if there is none at all", t => {
+  let opened: Opened = { at: 20, items: 10 }
+  let screen = new Screen(100, 200)
+  const y = (mut screen: Screen, opened: Opened) => { screen.show(() => menuAt(opened)); return [screen.place("First").y, screen.place("Last").y] }
+  t.is(y(mut screen, opened), [44.0, 134.0])
+  opened.at = 150
+  t.is(y(mut screen, opened), [46.0, 136.0])
+  // What counts is where the button is seen just now.
+  screen.moveTo(50, 100)
+  screen.turnWheel(100)
+  t.is(y(mut screen, opened), [74.0, 164.0])
+  // There is more room above, from 6 to 146, but not for all of it.
+  opened = { at: 150, items: 30 }
+  screen = new Screen(100, 200)
+  t.is(y(mut screen, opened), [6.0, 296.0])
 })

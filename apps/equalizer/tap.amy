@@ -1,0 +1,189 @@
+//! Takes the sound of other programs, and gives it to a device after the engine has worked on it. For macOS 14.2 and later.
+//!
+//! **How**: a process tap hands over what a program plays. One tap for each program with a fader of its own and one for all
+//! others are put together with the device into one aggregate device. That has a single clock, which is the one of the device, so
+//! there is one callback where the taps are the input and the device is the output, and nothing in between that could run dry.
+//!
+//! **The Mac never stays silent**: the taps are `CATapMutedWhenTapped`, so the system mutes a program only as long as somebody reads its
+//! tap. Taps and the aggregate device are private: they belong to this process, and the system removes them when it ends, also when it
+//! crashes or is killed. `close` does it in the order in which nothing is read any more before anything is gone.
+import { Engine, SOURCES, render } from "./engine"
+import { ALL, INPUT, OUTPUT, What, code, numbers, ownObject, rateOf, sizeOf, words } from "./devices"
+import { chars, classOf, listFor, numberFor, release, send, sendNumber, sendWith, tableFor, textFor } from "./objects"
+
+extern framework "CoreAudio"
+extern function AudioHardwareCreateProcessTap(description: Ptr<u8>, tap: Ptr<u32>): i32
+extern function AudioHardwareDestroyProcessTap(tap: u32): i32
+extern function AudioHardwareCreateAggregateDevice(description: Ptr<u8>, device: Ptr<u32>): i32
+extern function AudioHardwareDestroyAggregateDevice(device: u32): i32
+extern function AudioDeviceCreateIOProcID(device: u32, code: (device: u32, now: Ptr<u8>, input: Ptr<Buffers>, inputTime: Ptr<u8>, output: Ptr<Buffers>, outputTime: Ptr<u8>, data: Ptr<Live>) => i32, data: Ptr<Live>, id: Ptr<Ptr<u8>>): i32
+extern function AudioDeviceDestroyIOProcID(device: u32, id: Ptr<u8>): i32
+extern function AudioDeviceStart(device: u32, id: Ptr<u8>): i32
+extern function AudioDeviceStop(device: u32, id: Ptr<u8>): i32
+extern function AudioObjectSetPropertyData(object: u32, what: Ptr<What>, moreSize: u32, more: Ptr<u8>, size: u32, data: Ptr<u8>): i32
+extern function calloc(count: i64, size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+
+/// AudioBufferList and AudioBuffer
+export extern struct Buffer { channels: u32, size: u32, data: Ptr<f32> }
+export extern struct Buffers { count: u32, unused: u32, first: Buffer }
+
+/// What the callback gets. All of it is there before the sound starts, and freed after it has ended.
+export struct Live {
+  engine: Ptr<Engine>
+  /// Which source of the engine each tap is, how many taps there are, and how many buffers they have. Those of the taps are the
+  /// last ones: a device that can record has its own before them.
+  slots: Ptr<i64>
+  taps: i64
+  buffers: i64
+  /// The right side, for a device that has only one.
+  spare: Ptr<f32>
+}
+const SPARE = 8192
+
+/// The programs that one tap takes, as the system numbers them. Slot 0 is for all others.
+export struct Group { slot: i64, objects: i64[] }
+
+export struct Tap {
+  _taps: u32[] = []
+  _device: u32 = 0
+  _call: Ptr<u8> = null
+  _live: Ptr<Live> = null
+  _running: bool = false
+
+  /// Starts. From then on, what these programs play goes through the engine to the device with this name. With `others`, so does everything
+  /// else, but not the processes in that list.
+  static open(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null): Tap throws {
+    let tap: Tap = {}
+    // Whatever was made until something fails is taken back by `drop`.
+    try tap._start(engine, output, groups, others)
+    return tap
+  }
+
+  mut _start(engine: Ptr<Engine>, output: string, groups: Group[], others: i64[] | null) throws {
+    unsafe {
+      this._live = calloc(1, __size<Live>()) as Ptr<Live>
+      mut live = this._live[0]
+      live.engine = engine
+      live.slots = calloc(SOURCES, 8) as Ptr<i64>
+      live.spare = calloc(SPARE, 4) as Ptr<f32>
+      for (let i = 0; i < SOURCES; i++) engine[0].sources[i] = { left: null, right: null, step: 0 }
+      const list: Ptr<u8>[] = []
+      // The sound of this program is not taken, or it would go round in circles.
+      const apart: Ptr<u8>[] = [numberFor(ownObject())]
+      if (others != null) for (const each of others) apart.push(numberFor(each))
+      for (let i = 0; i < groups.length + (others != null ? 1 : 0); i++) {
+        const last = i == groups.length
+        const mine: Ptr<u8>[] = last ? [] : groups[i].objects.map(each => numberFor(each))
+        const about = describe(last ? apart : mine, last)
+        if (about == null) throw new Error("this needs macOS 14.2 or later", "ENOSYS")
+        let id = 0 as u32
+        const status = AudioHardwareCreateProcessTap(about, __address(id))
+        release(about)
+        try check("take the sound of other programs", status)
+        this._taps.push(id)
+        live.slots[i] = last ? 0 : groups[i].slot
+        live.taps += 1
+        live.buffers += split(id) ? 2 : 1
+        list.push(tableFor([textFor("uid"), textFor(words(id, "tuid")), textFor("drift"), numberFor(1)]))
+      }
+      const about = tableFor([
+        textFor("name"), textFor("Amy Equalizer"), textFor("uid"), textFor(`amy-equalizer-${ownObject()}-${this._taps[0]}`), textFor("master"), textFor(output),
+        textFor("private"), numberFor(1), textFor("stacked"), numberFor(0), textFor("tapautostart"), numberFor(1),
+        textFor("subdevices"), listFor([tableFor([textFor("uid"), textFor(output)])]), textFor("taps"), listFor(list),
+      ])
+      try check("put the devices together", AudioHardwareCreateAggregateDevice(about, __address(this._device)))
+      engine[0].rate = rateOf(this._device)
+      try check("prepare the sound", AudioDeviceCreateIOProcID(this._device, play, this._live, __address(this._call)))
+      deaf(this._device, this._call, this._taps.length)
+      try check("start the sound", AudioDeviceStart(this._device, this._call))
+      this._running = true
+    }
+  }
+
+  mut drop() {
+    unsafe {
+      if (this._running) AudioDeviceStop(this._device, this._call)
+      // Returns after the last callback has ended.
+      if (this._call != null) AudioDeviceDestroyIOProcID(this._device, this._call)
+      if (this._device != 0) AudioHardwareDestroyAggregateDevice(this._device)
+      for (const each of this._taps) AudioHardwareDestroyProcessTap(each)
+      if (this._live == null) return
+      free(this._live[0].slots as Ptr<u8>)
+      free(this._live[0].spare as Ptr<u8>)
+      free(this._live as Ptr<u8>)
+    }
+  }
+}
+
+/// A CATapDescription of these processes, or of all but these: private, and `CATapMutedWhenTapped`.
+export function describe(objects: Ptr<u8>[], others: bool): Ptr<u8> {
+  const kind = classOf("CATapDescription\0")
+  if (kind == null) return null
+  const about = sendWith(send(kind, "alloc\0"), others ? "initStereoGlobalTapButExcludeProcesses:\0" : "initStereoMixdownOfProcesses:\0", listFor(objects))
+  sendWith(about, "setName:\0", textFor("Amy Equalizer"))
+  sendNumber(about, "setPrivate:\0", 1)
+  sendNumber(about, "setMuteBehavior:\0", 2)
+  return about
+}
+
+function check(what: string, status: i32) throws { if (status != 0) throw new Error(`could not ${what}: error ${status}`, "ENODEV") }
+
+/// Whether a tap has a buffer for each side.
+function split(tap: u32): bool {
+  // AudioStreamBasicDescription has its flags at 12, and `kAudioFormatFlagIsNonInterleaved` is 32.
+  const format = numbers(tap, "tfmt")
+  return format.length > 3 && (format[3] & 32) != 0
+}
+
+/// Devices that can record do not start to do so, only because they play: no light, and no bad sound of headphones.
+function deaf(device: u32, call: Ptr<u8>, taps: i64) {
+  const streams = sizeOf(device, "stm#", INPUT) / 4
+  if (streams <= taps) return
+  // AudioHardwareIOProcStreamUsage: which callback, how many streams, and 0 or 1 for each. As numbers of 4 bytes.
+  const usage: u32[] = [0, 0, streams as u32]
+  for (let i = 0; i < streams; i++) usage.push(i < streams - taps ? 0 : 1)
+  // Its size is that of a C struct.
+  if (usage.length % 2 == 1) usage.push(0)
+  const what: What = { name: code("suse"), scope: INPUT, element: 0 }
+  unsafe {
+    (__address(usage[0]) as Ptr<Ptr<u8>>)[0] = call
+    // If a device does not know this, it records, and nobody listens.
+    AudioObjectSetPropertyData(device, __address(what), 0, null, (12 + streams * 4) as u32, __address(usage[0]) as Ptr<u8>)
+  }
+}
+
+/// What the device calls whenever it wants sound, on the thread for audio. What is not allowed there is in `engine.amy`.
+export function play(device: u32, now: Ptr<u8>, input: Ptr<Buffers>, inputTime: Ptr<u8>, output: Ptr<Buffers>, outputTime: Ptr<u8>, data: Ptr<Live>): i32 {
+  unsafe {
+    mut live = data[0]
+    const [inputs, outputs] = [__address(input[0].first), __address(output[0].first)]
+    const count = output[0].count as i64
+    if (count == 0 || outputs[0].channels == 0) return 0
+    for (let i = 0; i < count; i++) if (outputs[i].data != null) for (let k = 0; k < outputs[i].size as i64 / 4; k++) outputs[i].data[k] = 0.0
+    const step = outputs[0].channels as i64
+    const frames = outputs[0].size as i64 / 4 / step
+    if (outputs[0].data == null) return 0
+    let at = input[0].count as i64 - live.buffers
+    for (let i = 0; i < live.taps; i++) {
+      const slot = __address(live.engine[0].sources[live.slots[i]])
+      slot[0].left = null
+      if (at < 0 || at >= input[0].count as i64) continue
+      const [each, channels] = [inputs[at], inputs[at].channels as i64]
+      // Less than the device wants is not played: the taps have the same clock, so that is only so at the very start.
+      if (each.data != null && channels > 0 && each.size as i64 / 4 / channels >= frames) {
+        slot[0].step = channels
+        slot[0].right = channels > 1 ? __address(each.data[1]) : at + 1 < input[0].count as i64 && inputs[at + 1].data != null && live.buffers > live.taps ? inputs[at + 1].data : each.data
+        slot[0].left = each.data
+      }
+      at += channels == 1 && live.buffers > live.taps ? 2 : 1
+    }
+    if (step > 1) render(live.engine, SOURCES, outputs[0].data, __address(outputs[0].data[1]), step, frames)
+    else if (count > 1 && outputs[1].data != null) render(live.engine, SOURCES, outputs[0].data, outputs[1].data, 1, frames)
+    else if (frames <= SPARE) {
+      render(live.engine, SOURCES, outputs[0].data, live.spare, 1, frames)
+      for (let i = 0; i < frames; i++) outputs[0].data[i] = (outputs[0].data[i] + live.spare[i]) * 0.5
+    }
+    return 0
+  }
+}

@@ -1,0 +1,153 @@
+//! What AmyBrew says about itself and about this Homebrew: `shellenv`, `config`, `doctor`, `commands` and `help`.
+import { readFolder } from "fs"
+import { Settings } from "./settings"
+import { Packages, packagesAge } from "./packages"
+import { Answer, sentence } from "./answer"
+import { Look, Row, Tone, counted } from "./look"
+import { caskVersion, foldersIn, isFromCore } from "./cellar"
+import { isDeprecated, isDisabled } from "./state"
+import { missing } from "./relations"
+import { formulaOf } from "./formula"
+import { thereOf } from "./plan"
+import { propertiesOf } from "./mac"
+import { FOLDERS } from "./keg"
+import { Kind, ask, entryAt, environment, environmentLines, folderOf, isFolder, isWritable, nameOf, parentName, run, systemValue, targetAt, today } from "./unix"
+
+export const VERSION = "0.2.0"
+
+/// Lines that a shell reads at its start, so that it finds what is installed.
+export function shellenv(settings: Settings, given: string): Answer {
+  const prefix = settings.prefix
+  if (`${environment("PATH") ?? ""}:`.startsWith(`${prefix}/bin:${prefix}/sbin:`)) return {}
+  const parent = given != "" ? given : parentName()
+  const named = parent != "" ? parent : nameOf(environment("SHELL") ?? "")
+  const shell = named.startsWith("-") ? named.slice(1, named.length) : named
+  const pairs = [["HOMEBREW_PREFIX", prefix], ["HOMEBREW_CELLAR", settings.cellar], ["HOMEBREW_REPOSITORY", settings.repository]]
+  switch (shell) {
+    case "fish": return { out: `${pairs.map(pair => `set --global --export ${pair[0]} "${pair[1]}";\n`).join("")}fish_add_path --global --move --path "${prefix}/bin" "${prefix}/sbin";
+if test -n "$MANPATH"; set --global --export MANPATH (string replace --regex '^:*(.*?):*$' ':$1' -- "$MANPATH"); end;
+if not set --query INFOPATH; set INFOPATH ''; end; set --global --export INFOPATH "${prefix}/share/info" $INFOPATH;
+` }
+    case "csh": case "tcsh": return { out: `${pairs.map(pair => `setenv ${pair[0]} ${pair[1]};\n`).join("")}setenv PATH "${prefix}/bin:${prefix}/sbin:$PATH";
+test \${?MANPATH} -eq 1 && test -n "\${MANPATH}" && setenv MANPATH :\`printf '%s' "\${MANPATH}" | /usr/bin/sed -e 's/^:*//' -e 's/:*$//'\`;
+test \${?INFOPATH} -eq 1 || setenv INFOPATH '';
+setenv INFOPATH "${prefix}/share/info:\${INFOPATH}";
+` }
+    case "pwsh": case "pwsh-preview": {
+      const process = "[System.EnvironmentVariableTarget]::Process)"
+      const set = "[System.Environment]::SetEnvironmentVariable("
+      return { out: `${pairs.map(pair => `${set}'${pair[0]}','${pair[1]}',${process}\n`).join("")}${set}'PATH',$('${prefix}/bin:${prefix}/sbin:'+$ENV:PATH),${process}
+if (\${ENV:MANPATH}) { ${set}'MANPATH',(':'+\${ENV:MANPATH}.Trim(':')),${process} }
+${set}'INFOPATH',('${prefix}/share/info:'+\${ENV:INFOPATH}),${process}
+` }
+    }
+    default: return { out: `${pairs.map(pair => `export ${pair[0]}="${pair[1]}";\n`).join("")}${shell == "zsh" ? `fpath[1,0]="${prefix}/share/zsh/site-functions";\nexport FPATH;\n` : ""}export PATH="${prefix}/bin:${prefix}/sbin\${PATH+:$PATH}";
+[ -z "\${MANPATH-}" ] || { export MANPATH="\${MANPATH%"\${MANPATH##*[!:]}"}"; export MANPATH=":\${MANPATH#"\${MANPATH%%[!:]*}"}"; };
+export INFOPATH="${prefix}/share/info:\${INFOPATH:-}";
+` }
+  }
+}
+
+/// What somebody needs to know to understand a problem.
+export function config(settings: Settings): Answer throws {
+  const age = packagesAge(settings)
+  const lines = [
+    ["AmyBrew", VERSION], ["HOMEBREW_PREFIX", settings.prefix], ["HOMEBREW_REPOSITORY", settings.repository], ["HOMEBREW_CELLAR", settings.cellar],
+    ["HOMEBREW_CACHE", settings.cache], ["Packages", age < 0 ? "not loaded yet" : `loaded ${age / 3600} hours ago`],
+  ]
+  const known = lines.map(line => line[0])
+  const variables = environmentLines().filter(line => line.startsWith("HOMEBREW_"))
+  variables.sort()
+  for (const line of variables) {
+    const at = line.indexOf("=") ?? line.length - 1
+    const name = line.slice(0, at)
+    // A token is nobody's business.
+    const isSecret = ["TOKEN", "KEY", "PASSWORD", "SECRET"].some(word => name.includes(word))
+    if (!known.some(other => other == name)) lines.push([name, isSecret ? "set" : line.slice(at + 1, line.length)])
+  }
+  lines.push(["CPU", `${systemValue("machdep.cpu.brand_string")}, ${settings.tag == "" ? "not supported" : settings.tag}`])
+  lines.push(["macOS", systemValue("kern.osproductversion")])
+  let tools = ""
+  const status = try ask(["/usr/bin/xcode-select", "--print-path"], mut tools)
+  const xcode = `${folderOf(tools.trim())}/version.plist`
+  lines.push(["Developer tools", status != 0 ? "none" : `${tools.trim()}${entryAt(xcode).kind == Kind.None ? "" : ` ${propertiesOf(xcode, ["CFBundleShortVersionString"])[0]}`}`])
+  return { out: lines.map(line => `${line[0]}: ${line[1]}\n`).join("") }
+}
+
+/// Looks for what often goes wrong. `status` is 1 if there is something.
+export function doctor(settings: Settings, packages: Packages): Answer throws {
+  const found: string[] = []
+  const day = today()
+  const folders = [settings.prefix, settings.cellar, settings.caskroom, `${settings.prefix}/opt`, `${settings.prefix}/var/homebrew`]
+  for (const folder of FOLDERS) folders.push(`${settings.prefix}/${folder}`)
+  const closed = folders.filter(folder => isFolder(folder) && !isWritable(folder))
+  if (closed.length > 0) found.push(`Warning: These folders cannot be changed by you:\n${closed.map(folder => `  ${folder}\n`).join("")}To change that:\n  sudo chown -R "$USER" ${closed.join(" ")}\n`)
+  const paths = (environment("PATH") ?? "").split(":")
+  const own = paths.findIndex(path => path == `${settings.prefix}/bin`)
+  const system = paths.findIndex(path => path == "/usr/bin")
+  if (own == null) found.push(`Warning: ${settings.prefix}/bin is not in your PATH, so nothing that is installed can be found.\nPut this into the profile of your shell:\n  eval "$(${settings.prefix}/bin/amybrew shellenv)"\n`)
+  else if (system != null && system < own) found.push(`Warning: /usr/bin comes before ${settings.prefix}/bin in your PATH, so programs of macOS are used instead of those that are installed.\n`)
+
+  const names = foldersIn(settings.cellar)
+  names.sort()
+  const gone: string[] = []
+  const old: string[] = []
+  const off: string[] = []
+  const loose: string[] = []
+  for (const name of names) {
+    const about = packages.aboutFormula(name)
+    const there = thereOf(settings, name)
+    if (about != null) {
+      if (isDisabled(about, day)) off.push(name.clone())
+      else if (isDeprecated(about, day)) old.push(name.clone())
+      if (there.linked == "" && there.used != "" && !(try formulaOf(packages, name)).entry.has("keg_only_args")) loose.push(name.clone())
+    } else if (packages.target("formula_renames", name) == "" && isFromCore(settings, name)) gone.push(name.clone())
+  }
+  const oldCasks: string[] = []
+  const offCasks: string[] = []
+  const goneCasks: string[] = []
+  for (const token of foldersIn(settings.caskroom)) {
+    if (caskVersion(settings, token) == "") continue
+    const about = packages.aboutCask(token)
+    if (about == null) goneCasks.push(token.clone())
+    else if (isDisabled(about, day)) offCasks.push(token.clone())
+    else if (isDeprecated(about, day)) oldCasks.push(token.clone())
+  }
+  say(found, "Some installed formulae need others that are not there. `amybrew missing` says which.", (try missing(settings, packages, [])).out.split("\n").filter(line => line != ""))
+  say(found, "These formulae are not linked, so nothing finds them. `amybrew link NAME` changes that:", loose)
+  say(found, "These formulae are deprecated. Look for others that do the same:", old)
+  say(found, "These formulae are disabled and get no updates any more:", off)
+  say(found, "These formulae do not exist any more:", gone)
+  say(found, "These casks are deprecated:", oldCasks)
+  say(found, "These casks are disabled and get no updates any more:", offCasks)
+  say(found, "Homebrew does not have these casks, so they get no updates from there:", goneCasks)
+  const broken: string[] = []
+  for (const folder of FOLDERS) findBroken(`${settings.prefix}/${folder}`, broken)
+  say(found, "These links lead to nothing. `amybrew cleanup` removes them:", broken)
+  if (found.length == 0) return { out: "Your system is ready to brew.\n" }
+  return { errors: found.join("\n"), status: 1 }
+}
+
+function say(found: string[], text: string, about: string[]) {
+  if (about.length > 0) found.push(`Warning: ${text}\n${about.map(line => `  ${line}\n`).join("")}`)
+}
+
+/// Links in a folder that lead to nothing. Links to other folders are not followed.
+function findBroken(folder: string, found: string[]) {
+  try {
+    for (const entry of readFolder(folder)) {
+      const path = `${folder}/${entry.name}`
+      const kind = entryAt(path).kind
+      if (kind == Kind.Link && targetAt(path).kind == Kind.None) found.push(path)
+      else if (kind == Kind.Folder) findBroken(path, found)
+    }
+  } catch (e) { }
+}
+
+/// Opens pages in the browser that the user wants.
+export function browse(pages: string[]) throws {
+  const words = [environment("HOMEBREW_BROWSER") ?? ""]
+  if (words[0] == "") words[0] = "/usr/bin/open"
+  for (const page of pages) words.push(page)
+  if (try run(words) != 0) throw new Error(`${words[0]} could not open ${pages.join(" ")}`, "BROWSER")
+}

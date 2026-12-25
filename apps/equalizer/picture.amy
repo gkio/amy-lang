@@ -1,0 +1,76 @@
+//! Pictures that the system draws: the icon of a program, a symbol, and one out of a file.
+import { Image } from "ui"
+import { chars, classOf, pool, release, send, sendWith, sendWithTwo, textFor } from "./objects"
+
+extern framework "AppKit"
+extern struct Rect { x: f64, y: f64, width: f64, height: f64 }
+extern struct Size { width: f64, height: f64 }
+extern function CGColorSpaceCreateDeviceRGB(): Ptr<u8>
+extern function CGColorSpaceRelease(space: Ptr<u8>): void
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, line: i64, space: Ptr<u8>, info: u32): Ptr<u8>
+extern function CGContextRelease(context: Ptr<u8>): void
+extern function CGContextSetBlendMode(context: Ptr<u8>, mode: i32): void
+extern function CGContextSetRGBFillColor(context: Ptr<u8>, red: f64, green: f64, blue: f64, opacity: f64): void
+extern function CGContextFillRect(context: Ptr<u8>, place: Rect): void
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as sizeOf(to: Ptr<u8>, what: Ptr<u8>): Size
+extern function objc_msgSend as drawIn(to: Ptr<u8>, what: Ptr<u8>, place: Rect): void
+extern function objc_msgSend as contextFor(to: Ptr<u8>, what: Ptr<u8>, context: Ptr<u8>, flipped: bool): Ptr<u8>
+extern function objc_msgSend as lookFor(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>
+
+/// The icon that a program has in the Dock.
+export function iconOf(path: string): Image { return pool(() => drawn(sendWith(send(classOf("NSWorkspace\0"), "sharedWorkspace\0"), "iconForFile:\0", textFor(path)), 64, 64, -1)) }
+
+/// One of the symbols that macOS has for its own programs, with two points of the screen for each point.
+export function symbolOf(name: string, size: f64, color: i64): Image {
+  return pool(() => {
+    unsafe {
+      const plain = sendWithTwo(classOf("NSImage\0"), "imageWithSystemSymbolName:accessibilityDescription:\0", textFor(name), null)
+      if (plain == null) return new Image(1, 1)
+      const look = lookFor(classOf("NSImageSymbolConfiguration\0"), sel_registerName(chars("configurationWithPointSize:weight:\0")), size, 0.0)
+      const symbol = sendWith(plain, "imageWithSymbolConfiguration:\0", look)
+      const own = sizeOf(symbol, sel_registerName(chars("size\0")))
+      return drawn(symbol, (own.width * 2.0 + 0.5) as i64, (own.height * 2.0 + 0.5) as i64, color)
+    }
+  })
+}
+
+/// One that stands in the program as base64, in a format that macOS can read.
+export function pictureFrom(base64: string): Image {
+  return pool(() => {
+    const data = sendWithTwo(send(classOf("NSData\0"), "alloc\0"), "initWithBase64EncodedString:options:\0", textFor(base64), null)
+    const read = sendWith(classOf("NSBitmapImageRep\0"), "imageRepWithData:\0", data)
+    release(data)
+    if (read == null) return new Image(1, 1)
+    unsafe { const own = sizeOf(read, sel_registerName(chars("size\0"))); return drawn(read, own.width as i64, own.height as i64, -1) }
+  })
+}
+
+/// With a color, all of it gets that one.
+function drawn(picture: Ptr<u8>, width: i64, height: i64, color: i64): Image {
+  let made = new Image(width, height)
+  const points: u8[] = Array.withRoom(width * height * 4)
+  for (let i = 0; i < width * height * 4; i++) points.push(0)
+  unsafe {
+    const space = CGColorSpaceCreateDeviceRGB()
+    // Blue first, and the colors multiplied by the opacity.
+    const context = CGBitmapContextCreate(__address(points[0]), width, height, 8, width * 4, space, 8194)
+    CGColorSpaceRelease(space)
+    if (context == null) return made
+    const all: Rect = { x: 0, y: 0, width: width as f64, height: height as f64 }
+    const graphics = classOf("NSGraphicsContext\0")
+    send(graphics, "saveGraphicsState\0")
+    sendWith(graphics, "setCurrentContext:\0", contextFor(graphics, sel_registerName(chars("graphicsContextWithCGContext:flipped:\0")), context, false))
+    drawIn(picture, sel_registerName(chars("drawInRect:\0")), all)
+    send(graphics, "restoreGraphicsState\0")
+    if (color >= 0) {
+      // Only where something is: kCGBlendModeSourceIn.
+      CGContextSetBlendMode(context, 18)
+      CGContextSetRGBFillColor(context, (color >> 16 & 255) as f64 / 255.0, (color >> 8 & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, 1.0)
+      CGContextFillRect(context, all)
+    }
+    CGContextRelease(context)
+  }
+  made.set(points)
+  return made
+}

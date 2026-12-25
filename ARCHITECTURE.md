@@ -541,7 +541,7 @@ runs the body of the window, which fills a flat list of nodes, and compares noth
 without knowing anything about fonts or screens. `paint.amy` turns nodes into quads of 80 bytes: boxes, letters, lines
 and shadows are all the same to the graphics processor, so one call draws them. If the quads are the same as before, no
 picture is made. What has to survive a pass, such as how far something is scrolled, is in slots that are found by the
-place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu` and `system` are the only files that differ
+place in the source (`__caller`), the blocks around it, and `key`. `fonts`, `gpu`, `system` and `tray` are the only files that differ
 between systems. On macOS they call Core Text, Metal and AppKit through `objc_msgSend`, so there is no C or Objective-C
 to build, and a program without `window` links none of it.
 
@@ -552,10 +552,19 @@ last lies on top. Dear ImGui decides it like this too. So a dialog needs no scop
 anybody wanted the key. Only then the menu gets it, which is why ⌘W can close a tab. The menu "Edit" still comes first, because
 macOS asks people before a program reads the clipboard in any other way. `ui/keys` does not know that there are windows.
 
+**A window and its picture change size in the same moment.** The layer hands its picture over within the transaction of AppKit
+(`presentsWithTransaction`), but only while the size changes, because it costs time in all others. If a picture is late all the same,
+the old one stays at the upper left corner instead of being stretched, and what is uncovered has the color of the theme and not
+black. What Zed does, a view that draws in `displayLayer:`, was worse here. Of the pictures of a screen recording while a program
+changed the size of its window, 24 to 39 % showed something wrong before, and 11 to 20 % do now; for a window of AppKit alone it is
+5 to 12 %. The computer was very busy during these, and both ran in turns. A window with `fits` asks for the height of its content
+in each pass, which is a second layout, and gets it together with the picture. A `fold` is laid out as if it were open, and then only
+a part of its height counts. So nothing in it moves or wraps while it opens.
+
 **Styles are kept by what they are made of, and only by that.** With a sheet, `css/engine.amy` computes a style once for nodes that
 have the same rules, the same style around them and the same fields. A field that changes with every step makes a new one
 every time. So the place of what is on a canvas is not part of the key: the program says where that is, and its style does
-not depend on it. Before, each step of the cursor in `examples/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
+not depend on it. Before, each step of the cursor in `apps/edit` left 2.4 KB behind, 21.8 MB after 9,600 steps instead of 3.2.
 Sizes that a program animates do belong to a style. For those there is a limit, 256 styles and two for each node, after which all
 are computed anew; it used to be 4,096, which is 10 MB. A test in `css.test.amy` moves something and allows no allocation.
 

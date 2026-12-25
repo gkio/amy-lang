@@ -1,4 +1,4 @@
 let words = ["a", "b"];
 let kept = [];
 kept.push(words.at(0));
-//! 3: expected unknown, found ref string | null
+//! 2: a ref string | null only borrows, so it can be a variable, a parameter or a result, but nothing can keep it

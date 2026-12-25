@@ -1,0 +1,189 @@
+//! What the amplifier is made of: leather, woven cloth, and turned brass. Small pictures that are worked out once, two points of
+//! the screen for each point, so that nothing has to be read from a file.
+import { PI, abs, atan2, cos, exp, floor, max, min, sin, sqrt } from "math"
+import { Image } from "ui"
+import { symbolOf } from "./picture"
+import { rocker } from "./rocker"
+
+/// How large the pictures are, in points. That of a cap and of the ring have room for their shadow.
+export const LEATHER = 128.0
+export const CLOTH_WIDE = 224.0
+export const CLOTH_HIGH = 96.0
+export const CAP = 40.0
+export const LEVER_WIDE = 16.0
+export const LEVER_HIGH = 28.0
+const FINE = 2.0
+
+/// Red, green and blue from 0 to 255, and the opacity from 0 to 1.
+struct Tone { red: f64, green: f64, blue: f64, opacity: f64 = 1.0 }
+
+/// The symbols of the system that the window shows, and what it calls them.
+export enum Sign { Speaker, Microphone, Bolt, Headphones, Laptop, Box, Sliders, Cross, Chevron, Dots }
+const SIGNS = ["speaker.wave.2.fill", "mic.fill", "bolt.fill", "headphones", "laptopcomputer", "hifispeaker.fill", "slider.vertical.3", "xmark", "chevron.down", "ellipsis"]
+const SIZES = [14.0, 14.0, 14.0, 13.0, 13.0, 13.0, 15.0, 13.0, 10.0, 14.0]
+
+export struct Materials {
+  leather: Image
+  cloth: Image
+  cap: Image
+  ring: Image
+  lever: Image
+  /// The brass in a rail, from its upper to its lower edge.
+  fill: Image
+  patch: Image
+  /// One for each `Sign`.
+  signs: Image[]
+
+  static new(): Materials {
+    const signs = SIGNS.map((each, i) => symbolOf(each, SIZES[i], 0xefe8d6))
+    return { leather: leather(), cloth: cloth(), cap: cap(), ring: ring(), lever: lever(), fill: fill(), patch: rocker(), signs }
+  }
+}
+
+/// A picture whose points come from a function of the place of their middle, in points.
+function painted(width: f64, height: f64, tone: (x: f64, y: f64) => Tone): Image {
+  const [across, down] = [(width * FINE) as i64, (height * FINE) as i64]
+  const points: u8[] = Array.withRoom(across * down * 4)
+  for (let y = 0; y < down; y++) for (let x = 0; x < across; x++) put(points, tone((x as f64 + 0.5) / FINE, (y as f64 + 0.5) / FINE))
+  let made = new Image(across, down)
+  made.set(points)
+  return made
+}
+
+function put(points: u8[], tone: Tone) {
+  points.push(byte(tone.blue * tone.opacity))
+  points.push(byte(tone.green * tone.opacity))
+  points.push(byte(tone.red * tone.opacity))
+  points.push(byte(tone.opacity * 255.0))
+}
+function byte(x: f64): u8 { return max(0.0, min(x + 0.5, 255.0)) as i64 as u8 }
+
+function toneOf(color: i64): Tone { return { red: (color >> 16 & 255) as f64, green: (color >> 8 & 255) as f64, blue: (color & 255) as f64 } }
+function between(a: Tone, b: Tone, share: f64): Tone { return { red: a.red + (b.red - a.red) * share, green: a.green + (b.green - a.green) * share, blue: a.blue + (b.blue - a.blue) * share, opacity: a.opacity + (b.opacity - a.opacity) * share } }
+/// `top` over `under`, where only a share of the point is `top`.
+function over(under: Tone, top: Tone, share: f64): Tone {
+  const [mine, rest] = [top.opacity * share, under.opacity * (1.0 - top.opacity * share)]
+  const all = mine + rest
+  if (all <= 0.0) return under
+  return { red: (top.red * mine + under.red * rest) / all, green: (top.green * mine + under.green * rest) / all, blue: (top.blue * mine + under.blue * rest) / all, opacity: all }
+}
+
+/// A color on its way through others, which are at these shares.
+function along(at: f64, places: f64[], colors: i64[]): Tone {
+  for (let i = 1; i < places.length; i++) if (at <= places[i]) return between(toneOf(colors[i - 1]), toneOf(colors[i]), max(at - places[i - 1], 0.0) / (places[i] - places[i - 1]))
+  return toneOf(colors[colors.length - 1])
+}
+
+/// How much of a point is inside of an edge that is `inside` points away from its middle.
+function cover(inside: f64): f64 { return max(0.0, min(inside * FINE + 0.5, 1.0)) }
+/// How far a place is inside of a box with round corners.
+function insideOf(x: f64, y: f64, left: f64, top: f64, width: f64, height: f64, radius: f64): f64 {
+  const [a, b] = [abs(x - left - width / 2.0) - width / 2.0 + radius, abs(y - top - height / 2.0) - height / 2.0 + radius]
+  return radius - sqrt(max(a, 0.0) * max(a, 0.0) + max(b, 0.0) * max(b, 0.0)) - min(max(a, b), 0.0)
+}
+
+// ---- cloth ----
+
+/// Threads that go over and under each other, three times beside each other in 28 points. The rest is copies of that.
+function cloth(): Image {
+  const [across, down, wide, high] = [(CLOTH_WIDE * FINE) as i64, (CLOTH_HIGH * FINE) as i64, 56, 16]
+  const one: Tone[] = Array.withRoom(wide * high)
+  for (let y = 0; y < high; y++) for (let x = 0; x < wide; x++) one.push(thread((x as f64 + 0.5) / 4.0 * 3.0 % 14.0, (y as f64 + 0.5) / 4.0 * 3.0 % 12.0))
+  const points: u8[] = Array.withRoom(across * down * 4)
+  for (let y = 0; y < down; y++) for (let x = 0; x < across; x++) put(points, one[y % high * wide + x % wide])
+  let made = new Image(across, down)
+  made.set(points)
+  return made
+}
+
+/// One crossing is 14 wide and 12 high here.
+function thread(x: f64, y: f64): Tone {
+  let tone = toneOf(0x070707)
+  for (const at of [[8.6, 0.3], [1.6, 6.3]]) tone = over(tone, along((x - at[0]) / 3.8, [0.0, 0.5, 1.0], [0x1d1c1b, 0x34332f, 0x171615]), cover(insideOf(x, y, at[0], at[1], 3.8, 5.4, 1.3) / 1.5))
+  for (const at of [[0.4, 1.0], [7.4, 7.0]]) tone = over(tone, along((y - at[1]) / 4.0, [0.0, 0.45, 1.0], [0x8b8982, 0x5d5b56, 0x2a2927]), cover(insideOf(x, y, at[0], at[1], 6.2, 4.0, 1.7) / 1.5))
+  return tone
+}
+
+// ---- leather ----
+
+/// Grain is noise with creases, and light from the upper left on it. Its edges fit together.
+function leather(): Image {
+  const size = (LEATHER * FINE) as i64
+  const heights: f64[] = Array.withRoom(size * size)
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    let [sum, share, cells] = [0.0, 1.0, 44]
+    for (let i = 0; i < 2; i++) {
+      sum += abs(noise(x as f64 / size as f64 * cells as f64, y as f64 / size as f64 * cells as f64, cells)) * share
+      share /= 2.0
+      cells *= 2
+    }
+    heights.push(sum)
+  }
+  const points: u8[] = Array.withRoom(size * size * 4)
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const at = (a: i64, b: i64) => heights[(b + size) % size * size + (a + size) % size]
+    const [right, up] = [(at(x + 1, y) - at(x - 1, y)) * 3.2, (at(x, y + 1) - at(x, y - 1)) * 3.2]
+    const light = (0.353 * right + 0.504 * up + 0.788) / sqrt(right * right + up * up + 1.0)
+    const grey = 4.0 + max(light, 0.0) * 44.0
+    put(points, { red: grey * 1.03, green: grey, blue: grey * 0.97 })
+  }
+  let made = new Image(size, size)
+  made.set(points)
+  return made
+}
+
+/// Between -1 and 1, and the same again after `cells`.
+function noise(x: f64, y: f64, cells: i64): f64 {
+  const [left, top] = [floor(x) as i64, floor(y) as i64]
+  const [a, b] = [x - left as f64, y - top as f64]
+  const pull = (i: i64, k: i64) => {
+    const seed = ((left + i) % cells * 374761393 + (top + k) % cells * 668265263 + cells * 97) & 0xffffffff
+    const mixed = (seed ^ seed >> 13) * 1274126177 & 0xffffffff
+    const [one, two] = [(mixed >> 8 & 255) as f64 / 127.5 - 1.0, (mixed >> 16 & 255) as f64 / 127.5 - 1.0]
+    return one * (a - i as f64) + two * (b - k as f64)
+  }
+  const [u, v] = [a * a * (3.0 - 2.0 * a), b * b * (3.0 - 2.0 * b)]
+  const [upper, lower] = [pull(0, 0) * (1.0 - u) + pull(1, 0) * u, pull(0, 1) * (1.0 - u) + pull(1, 1) * u]
+  return upper * (1.0 - v) + lower * v
+}
+
+// ---- brass ----
+
+const NOTHING: Tone = { red: 0.0, green: 0.0, blue: 0.0, opacity: 0.0 }
+/// The shadow of a round thing, `soft` points wide.
+function shade(distance: f64, radius: f64, soft: f64, strong: f64): Tone { return { red: 0.0, green: 0.0, blue: 0.0, opacity: strong / (1.0 + exp((distance - radius) / soft)) } }
+
+/// Turned brass, 24 wide, with a groove around the middle.
+function cap(): Image {
+  return painted(CAP, CAP, (x, y) => {
+    const [a, b] = [x - CAP / 2.0, y - CAP / 2.0]
+    const far = sqrt(a * a + b * b)
+    let tone = shade(sqrt(a * a + (b - 2.5) * (b - 2.5)), 12.0, 1.5, 0.7)
+    tone = over(tone, toneOf(0x2d2108), cover(13.0 - far))
+    const turn = (atan2(a, 0.0 - b) / (2.0 * PI) + 1.0 - 20.0 / 360.0) % 1.0
+    const metal = along(turn, [0.0, 0.12, 0.25, 0.38, 0.5, 0.63, 0.75, 0.88, 1.0], [0xf8e6b4, 0xa97f3a, 0xefd592, 0x8d6629, 0xf4dfa6, 0xa67c38, 0xecd08c, 0x8d6629, 0xf8e6b4])
+    tone = over(tone, metal, cover(12.0 - far))
+    return over(tone, { red: 60.0, green: 38.0, blue: 6.0, opacity: 0.55 }, cover(0.35 - abs(far - 7.9)))
+  })
+}
+
+/// What the lever comes out of, 22 wide.
+function ring(): Image {
+  return painted(CAP, CAP, (x, y) => {
+    const [a, b] = [x - CAP / 2.0, y - CAP / 2.0]
+    const far = sqrt(a * a + b * b)
+    const metal = along(far, [5.3, 5.6, 9.3, 15.5], [0x0a0908, 0xb08a45, 0xf0d696, 0x7b5a22])
+    return over(shade(sqrt(a * a + (b - 2.0) * (b - 2.0)), 11.0, 1.1, 0.6), metal, cover(11.0 - far))
+  })
+}
+
+/// The lever as it points down, as it is before it turns around (8, 5), 4 points below its upper end.
+function lever(): Image {
+  return painted(LEVER_WIDE, LEVER_HIGH, (x, y) => {
+    const metal = along((x - 4.0) / 8.0, [0.0, 0.4, 1.0], [0x8a6529, 0xf8e6b4, 0xa97f3a])
+    const dark = shade(0.0 - insideOf(x, y, 4.0, 3.0, 8.0, 17.0, 3.5), 0.0, 0.9, 0.55)
+    return over(dark, metal, cover(insideOf(x, y, 4.0, 1.0, 8.0, 17.0, 3.5)))
+  })
+}
+
+function fill(): Image { return painted(1, 6, (x, y) => along(y / 6.0, [0.0, 0.6, 1.0], [0xf0d696, 0xb98f47, 0x8a6529])) }

@@ -1,0 +1,188 @@
+//! The thread that owns the tap, so that the window never waits for the system: starting takes some tenths of a second. It sleeps
+//! until the window wants something, or until the system says that a program plays, or that another device is there.
+import { Mutex } from "shared"
+import { now } from "clock"
+import { wake } from "ui"
+import { INPUT, OUTPUT, Output, Program } from "./devices"
+import { Engine, heard } from "./engine"
+import { pool } from "./objects"
+import { Group } from "./tap"
+
+extern function dispatch_semaphore_create(count: i64): Ptr<u8>
+extern function dispatch_semaphore_signal(bell: Ptr<u8>): i64
+extern function dispatch_semaphore_wait(bell: Ptr<u8>, until: u64): i64
+extern function dispatch_time(from: u64, nanoseconds: i64): u64
+
+/// A device that some programs have for themselves, with an engine of its own.
+export struct Route { output: string, engine: i64 }
+/// What is wanted. `slots` says which source of the engine each program has; the first one, without a name, is all others. `places` has
+/// the device of each of them, and "" for the one that the Mac uses. `tries` is how often somebody switched it so far.
+export struct Wish {
+  on: bool, slots: string[], places: string[], routes: Route[], tries: i64 = 0, quit: bool = false
+
+  copy(): Wish { return { on: this.on, slots: this.slots.map(x => x.clone()), places: this.places.map(x => x.clone()), routes: this.routes.map(x => { return { output: x.output.clone(), engine: x.engine } as Route }), tries: this.tries, quit: this.quit } }
+}
+export enum Status { Off, On, Failed }
+/// What is so. `usual` and `usualInput` are what the Mac uses itself, and `rate` is that of the device that plays, or would.
+/// `answered` is the number of the last try that this already knows of.
+export struct Report {
+  status: Status, message: string, programs: Program[], outputs: Output[], inputs: Output[], usual: string, usualInput: string, rate: f64, answered: i64 = 0
+
+  copy(): Report {
+    const programs = this.programs.map(p => { return { id: p.id.clone(), name: p.name.clone(), path: p.path.clone(), pid: p.pid, objects: p.objects.map(x => x), playing: p.playing } as Program })
+    const copies = (all: Output[]) => all.map(o => { return { object: o.object, uid: o.uid.clone(), name: o.name.clone(), headphones: o.headphones, rate: o.rate } as Output })
+    return { status: this.status, message: this.message.clone(), programs, outputs: copies(this.outputs), inputs: copies(this.inputs), usual: this.usual.clone(), usualInput: this.usualInput.clone(), rate: this.rate, answered: this.answered }
+  }
+}
+export struct Shared { wish: Wish, report: Report, version: i64, bell: i64 }
+
+/// After so many seconds without any sound, although something plays, the permission is probably missing.
+const PATIENCE = 8
+
+export function newShared(): Shared {
+  unsafe { return { wish: { on: false, slots: [""], places: [""], routes: [] }, report: { status: Status.Off, message: "", programs: [], outputs: [], inputs: [], usual: "", usualInput: "", rate: 48000 }, version: 0, bell: numberOf(dispatch_semaphore_create(0)) } }
+}
+
+/// Wakes the thread up.
+export function ring(bell: i64) { unsafe { dispatch_semaphore_signal(pointer(bell)) } }
+
+/// What plays on one device. `others` has all processes that are not its business, or is `null` if it takes only those in `groups`.
+export struct Part { output: string, engine: i64, rate: f64, groups: Group[], others: i64[] | null
+
+  /// A text that differs if anything does.
+  key(): string {
+    const others = this.others != null ? `all but ${this.others}` : "own"
+    return `${this.output} ${this.rate} ${this.groups.map(each => `${each.slot}:${each.objects}`)} ${others}`
+  }
+}
+struct Running { key: string, engine: i64 }
+
+/// Which programs play on which device. The first part is that of the Mac, and gets everything that has no place of its own. A device that is
+/// gone, and one that is the same as that of the Mac, need none.
+export function split(wish: Wish, found: Program[], places: Output[], own: string, engine: i64): Part[] {
+  const parts: Part[] = []
+  const at = places.findIndex(each => each.uid == own) ?? -1
+  if (at < 0) return parts
+  const others: i64[] = []
+  const groupsFor = (output: string) => {
+    const groups: Group[] = []
+    for (let i = 1; i < wish.slots.length; i++) {
+      const wanted = wish.places[i]
+      const there = wanted != "" && wanted != own && places.some(each => each.uid == wanted) && wish.routes.some(each => each.output == wanted)
+      if (output != (there ? wanted : "")) continue
+      for (const each of found) if (each.id == wish.slots[i] && each.objects.length > 0) groups.push({ slot: i, objects: each.objects.map(x => x) })
+    }
+    return groups
+  }
+  parts.push({ output: own.clone(), engine, rate: places[at].rate, groups: groupsFor(""), others: null })
+  for (const route of wish.routes) {
+    const groups = route.output == own ? [] : groupsFor(route.output)
+    const to = places.findIndex(each => each.uid == route.output) ?? -1
+    if (groups.length > 0 && to >= 0) parts.push({ output: route.output.clone(), engine: route.engine, rate: places[to].rate, groups, others: null })
+  }
+  for (const part of parts) for (const group of part.groups) for (const each of group.objects) others.push(each)
+  parts[0].others = others
+  return parts
+}
+
+/// What the keeper asks of a Mac. `open` and `close` are about the part with this key. `ThisMac` is the real one, and tests make one up.
+export interface Mac {
+  mut programs(): Program[]
+  mut devices(scope: u32): Output[]
+  usual(scope: u32): string
+  mut open(key: string, part: Part): void throws
+  mut close(key: string): void
+}
+
+export struct Watch<M extends Mac> {
+  engine: i64
+  mac: M
+  /// What is open just now.
+  _running: Running[] = []
+  /// Why it does not play, until the next try.
+  _message: string = ""
+  _tries: i64 = 0
+  _heardAt: i64 = 0
+  _startedAt: i64 = 0
+  /// Whether any sound ever came, so that the permission is there.
+  _proven: bool = false
+
+  static new(engine: i64, own mac: M): Watch<M> { return { engine, mac } }
+
+  /// Whether nobody knows yet that there will be sound, so that it is better to look again soon.
+  waits(): bool { return this._running.length > 0 && !this._proven }
+
+  /// Looks at what there is, and makes the taps fit to what is wanted.
+  mut round(wish: Wish, time: i64): Report {
+    let [found, places, recorders] = [this.mac.programs(), this.mac.devices(OUTPUT), this.mac.devices(INPUT)]
+    const own = this.mac.usual(OUTPUT)
+    if (wish.tries != this._tries) { this._tries = wish.tries; this._message = "" }
+    if (wish.on) this._fit(split(wish, found, places, own, this.engine), time)
+    else this._closeAll()
+    if (this._running.length > 0 && this._heard() != this._heardAt) this._proven = true
+    if (this.waits() && found.some(each => each.playing) && time - this._startedAt > PATIENCE * 1000000000) {
+      // Without the permission, the system hands over silence. Nobody hears anything then, so it is better to stop.
+      this._closeAll()
+      this._message = "Only silence arrives. Allow it in System Settings › Privacy & Security › Screen & System Audio Recording, and switch it on again."
+    }
+    const status = this._running.length > 0 ? Status.On : this._message != "" ? Status.Failed : Status.Off
+    const at = places.findIndex(each => each.uid == own) ?? -1
+    const rate = at < 0 ? 48000.0 : places[at].rate
+    return { status, message: this._message.clone(), programs: found, outputs: places, inputs: recorders, usual: own, usualInput: this.mac.usual(INPUT), rate, answered: wish.tries }
+  }
+
+  /// Closes what is not wanted any more before it opens anything: a program can only be in one tap.
+  mut _fit(parts: Part[], time: i64) {
+    const keys = parts.map(each => each.key())
+    if (this._running.length == 0) this._startedAt = time
+    for (let i = this._running.length - 1; i >= 0; i--) {
+      if (keys.includes(this._running[i].key)) continue
+      this.mac.close(this._running[i].key)
+      this._running.swap(i, this._running.length - 1)
+      this._running.pop()
+    }
+    if (this._running.length == keys.length) return
+    this._message = ""
+    for (let i = 0; i < parts.length; i++) {
+      if (this._running.some(each => each.key == keys[i])) continue
+      try { try this.mac.open(keys[i], parts[i]) }
+      catch (error) {
+        this._message = error.message.clone()
+        if (i == 0) { this._closeAll(); return }
+        // Another device did not want to. Its programs are heard as without this, until something changes.
+      }
+      this._running.push({ key: keys[i].clone(), engine: parts[i].engine })
+    }
+    this._heardAt = this._heard()
+  }
+
+  mut _closeAll() { for (const each of this._running) this.mac.close(each.key); this._running.clear() }
+
+  _heard(): i64 { let sum = 0; for (const each of this._running) sum += heard(pointer(each.engine) as Ptr<Engine>); return sum }
+}
+
+/// Runs until `quit` is wished. Then the taps are gone.
+export function keep<M extends Mac>(shared: Mutex<Shared>, engine: i64, own mac: M) {
+  const bell = shared.use(s => s.bell)
+  let watch = new Watch(engine, mac)
+  while (true) {
+    const wish = shared.use(s => s.wish.copy())
+    if (wish.quit) return
+    pool(() => {
+      const report = watch.round(wish, now())
+      shared.use(s => {
+        // It only starts again if somebody asks for it.
+        if (report.status == Status.Failed && s.wish.tries == wish.tries) s.wish.on = false
+        s.report = report.copy()
+        s.version += 1
+      })
+    })
+    wake()
+    unsafe { dispatch_semaphore_wait(pointer(bell), watch.waits() ? dispatch_time(0, 1000000000) : 0xffffffffffffffff) }
+  }
+}
+
+/// An address as a number, and back. The compiler lets no address go to another thread, since nobody can see who else uses what is
+/// there. Here it is right: the engine says itself what belongs to whom, and the bell is made for that. Both are there until the program ends.
+export function numberOf(address: Ptr<u8>): i64 { const own = address; unsafe { return (__address(own) as Ptr<i64>)[0] } }
+export function pointer(number: i64): Ptr<u8> { const own = number; unsafe { return (__address(own) as Ptr<Ptr<u8>>)[0] } }

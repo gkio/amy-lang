@@ -20,13 +20,16 @@ first message, run again. `...` stands for a name or a type here.
 | `cannot change ... here` + `this still borrows it` | a `const` into it is used further down. Move that use up, keep an index, or copy the value |
 | `cannot use ... here` | something that changes it is still in use: a `mut` variable, an arrow function or a task |
 | `cannot change a borrowed value` | an item of a slice. Keep an index into the array |
+| ``an array of a fixed length has no `push` `` | `let a: i64[4]` always has four items. Give them new values with `a[i] = ...`, or use `i64[]` |
+| ``a chain has no `first` `` | after `values()` come `map`, `filter` and `take`, and then one of the ends that the message lists |
 | `... is moved inside a loop` | make the value inside the loop, or copy it in each round |
 | `... is passed twice, and the function changes it` | pass a copy as one of them |
 | `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
 | `... ends with this function, so a borrow of it cannot be returned` | return the value itself: remove `ref` |
 | `this value would be freed before it is used; store it in a variable first` | give the temporary text or array a name with `const` |
 | ``this is a part of `a`, whose type names no type parameter of the result`` | in `f<K, V>(a: K, b: V): ref V`, callers take it that the result is no part of `a`. Return a part of `b`, or give `a` a type that names `V` |
-| `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct` cannot go into an array, a map or another struct. Store an index, or a copy of the text |
+| `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct`, or what `xs.at(0)` and `map.get(key)` give, cannot go into an array, a map or another struct. Store an index, or check for `null` and store a copy |
+| `` `f` returns a borrow, and has to say so `` | write the type of the result that the message names, as in `: ref string \| null` |
 | `` cannot change `x`: it is a constant that functions share `` | pass it as a parameter, or copy what is in it into a variable |
 
 ## Null and types
@@ -71,7 +74,7 @@ first message, run again. `...` stands for a name or a type here.
 | `` `x` is not defined here: it is no constant`` | functions do not see variables of the top level: pass it |
 | `` `f` calls itself, so it needs an explicit return type`` | add it. An arrow function cannot call itself: use `function` |
 | `... must return ... on every path` | a `return` at the end, or `panic("...")` where it cannot come |
-| `` `slice` takes 2 arguments, but 1 were given`` | `s.slice(from, s.length)` |
+| `` `slice` takes 2 arguments, but 1 was given`` | `s.slice(from, s.length)` |
 | `` `x` would hold no value`` | `sort`, `push` and `reserve` return nothing |
 | `this function is kept, so it cannot change ...` | put what changes into a struct with a `mut` method |
 | `cannot change ...: the function here has its own copy` | the function was made before the change: make it after that, or pass the value as a parameter |

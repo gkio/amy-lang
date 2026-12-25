@@ -453,6 +453,12 @@ impl Checker<'_> {
     /// Checks the body once for every field, because each can have another type. In there, `key` is the name of that
     /// field, which makes `object[key]` the field itself.
     fn for_in(&mut self, key: Id<Expr>, object: Id<Expr>, body: Block, span: Span) -> Res<E> {
+        if let Expr { kind: ExprKind::Ident(name), span } = self.ast().exprs[object]
+            && self.local(name).is_none()
+            && let Some(Item::Enum(_)) = self.lookup(name)
+        {
+            return err(span, format!("`{name}` is an enum, and `for...in` goes through the fields of a struct; an enum cannot list its members yet"));
+        }
         let object = self.expr(object, None)?;
         let fields = self.fields(object.ty)?;
         let Some(home) = self.home(object.ty).filter(|_| object.is_place()) else {
@@ -1593,8 +1599,10 @@ impl Checker<'_> {
         self.require_one(&base)?;
         let (ty, fields) = (base.ty, self.fields(base.ty)?);
         let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
-            if self.method(base, name, span).is_ok() {
-                return err(span, format!("`{name}` is a method, which can only be called; for a function that does that, write `x => ....{name}(x)`"));
+            if let Ok(method) = self.method(base, name, span) {
+                // `this` is its first parameter.
+                let call = if self.decls[method.decl].func.params.len() == 1 { format!("() => ....{name}()") } else { format!("x => ....{name}(x)") };
+                return err(span, format!("`{name}` is a method, which can only be called; for a function that does that, write `{call}`"));
             }
             return err(span, format!("{} has no field `{name}`", self.show(ty)));
         };

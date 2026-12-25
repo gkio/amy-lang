@@ -1,7 +1,7 @@
 //! One installed version of a formula: its files, and the links to them in the prefix. Both follow the rules of brew's `keg.rb`.
 import { readFolder, readFile } from "fs"
 import { Settings } from "./settings"
-import { leave } from "./answer"
+import { refusal } from "./answer"
 import { replaceFile } from "./packages"
 import { Json, parseJson, plain } from "./json"
 import { foldersIn } from "./cellar"

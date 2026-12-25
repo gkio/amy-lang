@@ -33,7 +33,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          - { os: macos-15, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last" }
+          - { os: macos-26, what: formulae, cases: "uninstall reinstall install upgrade link pin autoremove cleanup post keg many service database last" }
+          - { os: macos-26, what: casks, cases: "cask system" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -52,18 +55,20 @@ jobs:
           apps/amybrew/lab.sh "$LAB" /opt/homebrew
           "$LAB/brew-lab" --version
       - name: Are all files the same as after brew?
-        run: ALONE=1 python3 apps/amybrew/transactions.py "$LAB" amybrew
+        run: ALONE=1 python3 apps/amybrew/transactions.py "$LAB" amybrew $CASES
+        env:
+          CASES: ${{ matrix.cases }}
       - name: Does it say what brew says?
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.what == 'formulae' }}
         run: |
           "$LAB/brew-lab" install jq
           VERBOSE=1 python3 apps/amybrew/parity.py "$LAB" amybrew
           "$LAB/brew-lab" uninstall jq
       - name: What is seen in a terminal
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.what == 'formulae' }}
         run: python3 apps/amybrew/screens.py "$LAB" amybrew --save screens.json --size 72x40 --color --keys y "search sqlite" "install neovim" "uninstall neovim"
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.what == 'formulae' }}
         with:
           name: screens-${{ matrix.os }}
           path: screens.json

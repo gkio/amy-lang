@@ -142,3 +142,9 @@ function distance(a: string, b: string): i64 {
   }
   return row[b.length]
 }
+
+export function capitals(text: string): string {
+  const bytes: u8[] = text.bytes().map(c => c >= "a" && c <= "z" ? c - 32 : c)
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}

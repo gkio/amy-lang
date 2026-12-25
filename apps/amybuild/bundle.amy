@@ -1,0 +1,908 @@
+//! Makes the chunks of a production build. All modules of a chunk share one scope, as if somebody had written them into one
+//! file, and only what is needed is in it. No files here: records in, texts out.
+//!
+//! 1. From the pages on, finds which statements are needed.
+//! 2. Gives each module to a chunk, together with all that is loaded by the same pages and `import()`s.
+//! 3. Gives names, and lets all processors print the modules.
+
+import { Form, Unit } from "./link"
+import { Role } from "./names"
+import { Spot } from "./maps"
+import { Printed, Words, print } from "./print"
+import { Use, problemAt } from "./script"
+import { DEFAULT, INTEROP, SPACE, WRAPPER, Source } from "./source"
+import { markOf } from "./stamp"
+
+export struct Chunk {
+  name: string
+  /// The one module that wants it, or -1 if there are several, and the page, if it is one.
+  entry: i64
+  page: i64
+  modules: i64[]
+  /// Style sheets, in their order.
+  styles: i64[] = []
+  /// The chunks that have to run before.
+  imports: i64[] = []
+  text: string = ""
+  /// Where its modules are, if there will be a source map.
+  spots: Spot[] = []
+}
+
+/// A name in another module: `member` is one of an object that is only known when it runs. No module, no such name.
+struct Want { module: i64, symbol: i64, member: string }
+function none(): Want { return { module: -1, symbol: 0, member: "" } }
+
+/// A name in a chunk. `key` is the module and the symbol, or below 0 for one of `HELPERS`.
+struct Name { key: i64, text: string, count: i64 }
+
+/// What a chunk needs to run others. Each has its own, since they are small.
+const HELPERS = [
+  ["cjs", `(f,m)=>()=>(m||f.call((m={exports:{}}).exports,m.exports,m),m.exports)`],
+  ["esm", `m=>{let o=m!==null&&(typeof m=="object"||typeof m=="function")?{...m}:{};if(!m?.__esModule||!("default"in m))o.default=m;return o}`],
+  ["ns", `a=>{let f={[Symbol.toStringTag]:{value:"Module"},__esModule:{value:!0}};for(let n of Object.keys(a).sort())f[n]={enumerable:!0,get:a[n]};return Object.preventExtensions(Object.create(null,f))}`],
+  ["load", `(f,l)=>Promise.all(l.map(u=>{let h=new URL(u,import.meta.url).href,s=h.endsWith(".css");if(document.querySelector('link[href="'+h+'"]'))return;let e=document.createElement("link");e.rel=s?"stylesheet":"modulepreload";e.href=h;if(!s)e.crossOrigin="";let p=s&&new Promise((y,n)=>{e.onload=y;e.onerror=()=>n(Error("cannot load "+h))});document.head.append(e);return p})).then(f)`],
+  ["missing", `n=>{throw Object.assign(Error("Cannot find module '"+n+"'"),{code:"MODULE_NOT_FOUND"})}`],
+]
+/// What React offers and never changes. So each gets a name of its own, and no call has to look for it in the module. Their
+/// symbols are behind `SPACE`.
+// ponytail: only React. For others, somebody has to prove that nobody changes the exports later.
+const RUNTIME = ["jsx", "jsxs", "Fragment", "jsxDEV"]
+const REACT = ["useState", "useEffect", "useRef", "useMemo", "useCallback", "useContext", "useReducer", "useLayoutEffect", "useId", "createElement", "createContext", "forwardRef", "memo",
+  "Fragment", "cloneElement", "isValidElement", "Children", "lazy", "Suspense", "startTransition", "useTransition", "useDeferredValue", "useImperativeHandle", "useSyncExternalStore"]
+const NOTHING: string[] = []
+const CJS = 0
+const ESM = 1
+const NS = 2
+const LOAD = 3
+const LOST = 4
+
+struct Linker {
+  /// The exports of large modules by name.
+  tables: Map<string, i64>[]
+  included: bool[]
+  /// For each module, its statements and symbols that are needed.
+  alive: bool[][] = []
+  used: bool[][] = []
+  open: bool[]
+  runs: bool[]
+  /// The modules that each one cannot run without.
+  edges: i64[][]
+  /// What each import means, and which import a symbol is.
+  bound: Want[][] = []
+  imports: Map<i64, i64>[] = []
+  members: Map<i64, Want>[] = []
+  /// Modules that `import()` loads, and who does.
+  lazy: i64[] = []
+  loaders: Map<i64, i64[]>
+  modules: i64[] = []
+  parts: Place[] = []
+  problems: string = ""
+
+  /// The module runs, if running it does something.
+  mut run(units: Unit[], id: i64) {
+    if (units[id].form == Form.Common) this.runs[id] = true
+    this.include(units, id)
+    if (units[id].form == Form.Common) this.need(units, id, ownOf(units[id]) + WRAPPER)
+  }
+
+  mut include(units: Unit[], id: i64) {
+    if (this.included[id]) return
+    this.included[id] = true
+    this.modules.push(id)
+  }
+
+  mut link(from: i64, to: i64) { if (from != to && !this.edges[from].includes(to)) this.edges[from].push(to) }
+
+  /// Something in `from` uses what `want` means.
+  mut use(units: Unit[], from: i64, want: Want) {
+    this.link(from, want.module)
+    this.need(units, want.module, want.symbol)
+  }
+
+  mut need(units: Unit[], id: i64, symbol: i64) {
+    const source = units[id].source
+    if (source == null || symbol < 0 || this.used[id][symbol]) return
+    this.used[id][symbol] = true
+    this.include(units, id)
+    if (symbol == source.own + SPACE) this.offer(units, id)
+    else if (symbol == source.own + INTEROP) this.used[id][source.own + WRAPPER] = true
+    else if (symbol > source.own + SPACE) this.need(units, id, source.own + INTEROP)
+    else if (symbol == source.own + DEFAULT) {
+      for (const edit of source.edits) if (edit.symbol == symbol) this.want(id, partAt(source, edit.start))
+    } else if (symbol < source.own) {
+      const declared = source.names.symbols[symbol]
+      if (!declared.again) this.want(id, partAt(source, declared.at))
+      else for (let part = 0; part < source.parts.length; part++) {
+        for (let use = source.parts[part].uses; use < source.parts[part].usesEnd; use++) {
+          if (source.names.uses[use].symbol as i64 == symbol) { this.want(id, part); break }
+        }
+      }
+    }
+  }
+
+  mut want(module: i64, part: i64) {
+    if (this.alive[module][part]) return
+    this.alive[module][part] = true
+    this.parts.push({ module, part })
+  }
+
+  /// Somebody can ask for any export.
+  mut offer(units: Unit[], id: i64) {
+    if (this.open[id]) return
+    this.open[id] = true
+    this.include(units, id)
+    if (units[id].form == Form.Common || units[id].form == Form.External) this.need(units, id, ownOf(units[id]) + INTEROP)
+    else if (units[id].form != Form.Script) this.need(units, id, ownOf(units[id]) + DEFAULT)
+    else for (const name of namesOf(units, id)) {
+      const want = lookup(units, this.tables, id, name, 0)
+      if (want.module >= 0) this.use(units, id, want)
+    }
+  }
+
+  mut finish(units: Unit[]) {
+    while (this.modules.length > 0 || this.parts.length > 0) {
+      const id = this.modules.pop()
+      if (id != null) {
+        const unit = units[id]
+        for (let i = 0; i < unit.script.requests.length; i++) {
+          const to = unit.targets[i]
+          const use = unit.script.requests[i].use
+          if (use != Use.Static || units[to].calm) continue
+          if (units[to].missing) this.lost(unit, i)
+          this.link(id, to)
+          this.run(units, to)
+        }
+        // What a CSS module composes from comes before it.
+        if (unit.form == Form.Style) for (const to of unit.deps) { this.link(id, to); this.run(units, to) }
+        const source = unit.source
+        if (source != null) for (let part = 0; part < source.parts.length; part++) if (!source.parts[part].pure || unit.form == Form.Common) this.want(id, part)
+        continue
+      }
+      const place = this.parts.pop()
+      if (place != null) this.follow(units, place.module, place.part)
+    }
+  }
+
+  /// All that one statement needs.
+  mut follow(units: Unit[], id: i64, at: i64) {
+    const unit = units[id]
+    const source = unit.source
+    if (source == null) return
+    const part = source.parts[at]
+    if (part.gone) return
+    for (let use = part.uses; use < part.usesEnd; use++) {
+      const name = source.names.uses[use]
+      const symbol = name.symbol as i64
+      if (symbol < 0 || source.names.symbols[symbol].slot >= 0) continue
+      const from = this.imports[id].get(symbol)
+      if (from == null) { this.need(units, id, symbol); continue }
+      const one = unit.script.imports[from]
+      if (name.role == Role.Member || name.role == Role.MemberCalled) {
+        const text = unit.text.slice(name.from as i64, name.to as i64)
+        const member = text.slice((text.indexOf(".") ?? 0) + 1, text.length).trim()
+        const want = lookup(units, this.tables, unit.targets[one.request], member == "default" ? "" : member, 0)
+        if (want.module >= 0) this.use(units, id, want)
+        this.members[id].set(use, want)
+        continue
+      }
+      const { module, symbol: meant } = this.bound[id][from]
+      if (module >= 0) this.use(units, id, { module, symbol: meant, member: "" })
+      else if (units[unit.targets[one.request]].missing) this.lost(unit, one.request)
+      else if (!unit.script.typed) {
+        const what = one.name.isEmpty() ? "default export" : `export \`${one.name.of(unit.text)}\``
+        this.blame(`${unit.path}:${problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, `${units[unit.targets[one.request]].path} has no ${what}`)}`)
+      }
+    }
+    for (let i = 0; i < unit.script.requests.length; i++) {
+      const request = unit.script.requests[i]
+      if (request.start < part.from || request.start >= part.to || request.use == Use.Static || request.use == Use.Accept) continue
+      const to = unit.targets[i]
+      if (units[to].missing) { this.lost(unit, i); continue }
+      if (request.use == Use.Dynamic) {
+        if (units[to].form == Form.External) continue
+        if (!this.loaders.has(to)) {
+          this.lazy.push(to)
+          this.loaders.set(to, [])
+        }
+        const loaders = this.loaders.get(to)
+        if (loaders != null && !loaders.includes(id)) loaders.push(id)
+        this.offer(units, to)
+        this.run(units, to)
+        continue
+      }
+      const other = units[to].source
+      if (other == null) continue
+      const form = units[to].form
+      const symbol = form == Form.Common ? (request.use == Use.Require ? WRAPPER : INTEROP) : form == Form.Script || request.use == Use.Whole ? SPACE : DEFAULT
+      this.use(units, id, { module: to, symbol: other.own + symbol, member: "" })
+    }
+  }
+
+  mut lost(unit: Unit, request: i64) {
+    const one = unit.script.requests[request]
+    this.blame(`${unit.path}:${problemAt(unit.text, one.start, `cannot resolve "${one.spec}": there is no such file`)}`)
+  }
+  mut blame(problem: string) { if (!this.problems.includes(problem)) this.problems += `${this.problems == "" ? "" : "\n\n"}${problem}` }
+}
+struct Place { module: i64, part: i64 }
+
+function ownOf(unit: Unit): i64 {
+  const source = unit.source
+  return source == null ? 0 : source.own
+}
+
+function partAt(source: Source, at: i64): i64 {
+  let low = 0
+  let high = source.parts.length - 1
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (source.parts[middle].to <= at) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+function namesOf(units: Unit[], id: i64): string[] {
+  let seen: i64[] = []
+  let names: string[] = []
+  // A package of icons offers thousands.
+  let taken = new Map<string, bool>()
+  offered(units, id, mut seen, mut names, mut taken)
+  return names
+}
+
+export struct Bundle { chunks: Chunk[], problems: string }
+
+export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool): Bundle {
+  let linker: Linker = {
+    tables: units.map(tableOf), included: units.map(_ => false), open: units.map(_ => false), runs: units.map(_ => false),
+    edges: units.map(_ => []), loaders: new Map(),
+  }
+  for (const unit of units) {
+    const source = unit.source
+    linker.alive.push(source == null ? [] : source.parts.map(_ => false))
+    const used = source == null ? [] : source.names.symbols.map(_ => false)
+    for (const _ of fixedOf(unit)) used.push(false)
+    linker.used.push(used)
+    linker.bound.push([])
+    linker.members.push(new Map())
+    let symbols = new Map<i64, i64>()
+    if (source != null) for (let i = 0; i < unit.script.imports.length; i++) {
+      const symbol = source.names.top.get(unit.script.imports[i].local.of(unit.text))
+      if (symbol != null) symbols.set(symbol, i)
+    }
+    linker.imports.push(symbols)
+  }
+  for (let id = 0; id < units.length; id++) {
+    if (units[id].source == null) continue
+    const bound = units[id].script.imports.map(one => {
+      const to = units[id].targets[one.request]
+      return one.whole ? all(units, to) : lookup(units, linker.tables, to, one.name.of(units[id].text), 0)
+    })
+    linker.bound[id] = bound
+  }
+  for (const page of pages) for (const to of units[page].deps) {
+    linker.edges[page].push(to)
+    linker.run(units, to)
+  }
+  linker.finish(units)
+  if (linker.problems != "") return { chunks: [], problems: linker.problems }
+  return { chunks: divide(units, linker, pages, minify, mapped), problems: "" }
+}
+
+function tableOf(unit: Unit): Map<string, i64> {
+  const table = new Map<string, i64>()
+  if (unit.script.exports.length > 8) for (let i = unit.script.exports.length - 1; i >= 0; i--) table.set(unit.script.exports[i].name.of(unit.text).clone(), i)
+  return table
+}
+
+/// What `import * as` gives.
+function all(units: Unit[], id: i64): Want {
+  const source = units[id].source
+  if (source == null) return none()
+  return { module: id, symbol: source.own + (units[id].form == Form.Common || units[id].form == Form.External ? INTEROP : SPACE), member: "" }
+}
+
+function fixedOf(unit: Unit): ref string[] {
+  if (unit.form != Form.Common) return NOTHING
+  if (unit.path.endsWith("/react/index.js")) return REACT
+  return unit.path.endsWith("/react/jsx-runtime.js") || unit.path.endsWith("/react/jsx-dev-runtime.js") ? RUNTIME : NOTHING
+}
+
+/// What the export `name` of a module is. No name is the default one.
+function lookup(units: Unit[], tables: Map<string, i64>[], id: i64, name: string, depth: i64): Want {
+  const unit = units[id]
+  const source = unit.source
+  // Two modules that only send each other on have no such name.
+  if (source == null || depth > 64) return none()
+  const fixed = fixedOf(unit).indexOf(name)
+  if (fixed != null) return { module: id, symbol: source.own + SPACE + 1 + fixed, member: "" }
+  if (unit.form == Form.Common || unit.form == Form.External) return { module: id, symbol: source.own + INTEROP, member: name == "" ? "default" : name.clone() }
+  if (unit.form != Form.Script) return { module: id, symbol: source.own + DEFAULT, member: name == "default" ? "" : name.clone() }
+  let at = tables[id].get(name) ?? -1
+  if (unit.script.exports.length <= 8) at = unit.script.exports.findIndex(one => one.name.of(unit.text) == name) ?? -1
+  if (at >= 0) {
+    const one = unit.script.exports[at]
+    if (one.request >= 0) {
+      const to = unit.targets[one.request]
+      return one.whole ? all(units, to) : lookup(units, tables, to, one.local.of(unit.text), depth + 1)
+    }
+    return { module: id, symbol: one.local.isEmpty() ? source.own + DEFAULT : source.names.top.get(one.local.of(unit.text)) ?? -1, member: "" }
+  }
+  if (name == "") return none()
+  let result = none()
+  for (const star of unit.script.stars) {
+    const one = lookup(units, tables, unit.targets[star], name, depth + 1)
+    if (one.module < 0) continue
+    // What only a run can tell is worth less than what is certain.
+    if (one.member != "" && result.module >= 0) continue
+    if (result.module >= 0 && result.member == "" && (result.module != one.module || result.symbol != one.symbol)) return none()
+    result = { module: one.module, symbol: one.symbol, member: one.member.clone() }
+  }
+  return result
+}
+
+/// All names that a module offers, with `default`.
+function offered(units: Unit[], id: i64, mut seen: i64[], mut names: string[], mut taken: Map<string, bool>) {
+  if (seen.includes(id)) return
+  const isFirst = seen.length == 0
+  seen.push(id)
+  const unit = units[id]
+  if (unit.form != Form.Script) return
+  for (const one of unit.script.exports) {
+    const name = one.name.of(unit.text)
+    if (name == "" && !isFirst || taken.has(name)) continue
+    taken.set(name.clone(), true)
+    names.push(name.clone())
+  }
+  for (const star of unit.script.stars) offered(units, unit.targets[star], mut seen, mut names, mut taken)
+}
+
+// ---- which module goes where ----
+
+function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mapped: bool): Chunk[] {
+  const count = units.length
+  const entries = pages.map(x => x)
+  for (const one of linker.lazy) entries.push(one)
+
+  // The order in which they would run if all were loaded at once.
+  let order: i64[] = []
+  let seen = units.map(_ => false)
+  for (const entry of entries) ordered(units, entry, mut seen, mut order)
+  const rank = units.map(_ => 0)
+  for (let i = 0; i < order.length; i++) rank[order[i]] = i
+
+  // For each entry, what it needs, and what is there already when it is loaded, whoever does it.
+  const reach: bool[][] = []
+  for (const entry of entries) {
+    const own = units.map(_ => false)
+    const todo = [entry]
+    own[entry] = true
+    while (todo.length > 0) for (const to of linker.edges[todo.pop() ?? 0]) if (!own[to]) {
+      own[to] = true
+      todo.push(to)
+    }
+    reach.push(own)
+  }
+  const there: bool[][] = []
+  for (let e = 0; e < entries.length; e++) there.push(units.map(_ => e >= pages.length))
+  // Whatever one of those who load it may lack goes, until nothing goes any more.
+  let changed = true
+  while (changed) {
+    changed = false
+    for (let e = pages.length; e < entries.length; e++) {
+      const loaders = linker.loaders.get(entries[e])
+      if (loaders != null) for (const loader of loaders) for (let f = 0; f < entries.length; f++) {
+        if (!reach[f][loader]) continue
+        for (let id = 0; id < count; id++) if (there[e][id] && !reach[f][id] && !there[f][id]) {
+          there[e][id] = false
+          changed = true
+        }
+      }
+    }
+  }
+
+  // ponytail: one chunk for each set of entries. If there are too many small ones, join them up to some size.
+  let chunks: Chunk[] = []
+  const chunkOf = units.map(_ => -1)
+  const known = new Map<string, i64>()
+  for (const id of order) {
+    if (!linker.included[id] && !pages.includes(id)) continue
+    let key = ""
+    let first = -1
+    let sets = 0
+    for (let e = 0; e < entries.length; e++) if (reach[e][id] && !there[e][id]) {
+      key += `${e},`
+      if (first < 0) first = e
+      sets++
+    }
+    if (first < 0) continue
+    let at = known.get(key) ?? -1
+    if (at < 0) {
+      at = chunks.length
+      known.set(key, at)
+      chunks.push({ name: sets > 1 ? "shared" : stem(units[entries[first]].path), entry: sets == 1 ? entries[first] : -1, page: sets == 1 && first < pages.length ? pages[first] : -1, modules: [] })
+    }
+    chunkOf[id] = at
+    if (units[id].form == Form.Style) chunks[at].styles.push(id)
+    if (units[id].source != null) chunks[at].modules.push(id)
+  }
+  for (let c = 0; c < chunks.length; c++) {
+    const from = chunks[c].modules.map(x => x)
+    if (chunks[c].page >= 0) from.push(chunks[c].page)
+    for (const id of from) for (const to of linker.edges[id]) {
+      if (chunkOf[to] >= 0 && chunkOf[to] != c && !chunks[c].imports.includes(chunkOf[to])) chunks[c].imports.push(chunkOf[to])
+    }
+  }
+  write(units, linker, mut chunks, chunkOf, minify, mapped)
+  return chunks
+}
+
+/// `id` behind all that it names. Without calling itself, because a chain can be as long as the project.
+function ordered(units: Unit[], id: i64, mut seen: bool[], mut order: i64[]) {
+  if (seen[id]) return
+  const path = [id]
+  const next = [0]
+  seen[id] = true
+  while (path.length > 0) {
+    const top = path.length - 1
+    const unit = units[path[top]]
+    const isPage = unit.script.requests.length == 0
+    if (next[top] == (isPage ? unit.deps.length : unit.targets.length)) {
+      order.push(path[top])
+      path.pop()
+      next.pop()
+      continue
+    }
+    const at = next[top]
+    next[top]++
+    const to = isPage ? unit.deps[at] : unit.targets[at]
+    if (seen[to] || !isPage && (unit.script.requests[at].use == Use.Dynamic || unit.script.requests[at].use == Use.Accept)) continue
+    seen[to] = true
+    path.push(to)
+    next.push(0)
+  }
+}
+
+/// A short name for a file: `/a/list.tsx` and `/list/index.tsx` are both `list`.
+function stem(path: string): string {
+  const parts = path.split("/")
+  let name = parts[parts.length - 1]
+  if (name.startsWith("index.") && parts.length > 2) name = parts[parts.length - 2]
+  let out = ""
+  const end = name.indexOf(".") ?? name.length
+  for (let i = 0; i < end; i++) {
+    const byte = name[i]
+    const plain = (byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" && i > 0
+    out.push(plain ? name.slice(i, i + 1) : "_")
+  }
+  return out == "" ? "chunk" : out
+}
+
+// ---- names and texts ----
+
+/// A name in a chunk: the module and its symbol. Below 0 is one of `HELPERS`.
+function keyOf(want: Want): i64 { return want.module << 32 | want.symbol }
+
+struct Tally {
+  at: Map<i64, i64>
+  names: Name[] = []
+  /// False if it is new. Then it needs a name.
+  mut more(key: i64, count: i64): bool {
+    const known = this.at.get(key)
+    if (known != null) this.names[known].count += count
+    return known != null
+  }
+  mut add(key: i64, text: string, count: i64) {
+    if (this.more(key, count)) return
+    this.at.set(key, this.names.length)
+    this.names.push({ key, text: text.clone(), count })
+  }
+  textOf(key: i64): string {
+    const at = this.at.get(key)
+    return at == null ? "" : this.names[at].text.clone()
+  }
+}
+
+const RESERVED = ["do", "if", "in", "as", "is", "of", "for", "let", "new", "try", "var", "case", "else", "enum", "eval", "null", "this", "true", "void", "with", "await", "async", "break",
+  "catch", "class", "const", "false", "super", "throw", "while", "yield", "delete", "export", "import", "public", "return", "static", "switch", "typeof", "default", "extends", "finally",
+  "package", "private", "continue", "debugger", "function", "arguments", "interface", "protected", "implements", "instanceof", "undefined"]
+
+function originalName(unit: Unit, source: Source, symbol: i64): string {
+  const own = symbol - source.own
+  if (own < 0) return source.names.names[source.names.symbols[symbol].name].clone()
+  if (own > SPACE) return fixedOf(unit)[own - SPACE - 1].clone()
+  const name = stem(unit.path)
+  return own == DEFAULT ? `${name}_default` : own == WRAPPER ? `require_${name}` : own == INTEROP ? `import_${name}` : `${name}_exports`
+}
+
+/// Short names, one after the other.
+function shortName(count: i64): string {
+  const letters = "etnriaoscludfpmhg_vybxSCwTEDOkAjMNPFILRzBVHUWGKqJYXZQ$0123456789"
+  let i = count
+  let name = letters.slice(i % 54, i % 54 + 1).clone()
+  i = i / 54
+  while (i > 0) {
+    i--
+    name.push(letters.slice(i % 64, i % 64 + 1))
+    i = i / 64
+  }
+  return name
+}
+
+struct Job { chunk: i64, module: i64, words: Words, opened: bool, open: bool, joins: u8 = 0 }
+
+/// Where somebody else finds the file of a chunk, from another one.
+export function fileOf(chunks: Chunk[], at: i64, isStyle: bool): string { return `${chunks[at].name}-${markOf(at, isStyle)}.${isStyle ? "css" : "js"}` }
+
+/// The chunk itself, and all that have to be there before it.
+export function closure(chunks: Chunk[], at: i64): i64[] {
+  const all = [at]
+  for (let i = 0; i < all.length; i++) for (const to of chunks[all[i]].imports) if (!all.includes(to)) all.push(to)
+  return all
+}
+
+struct Writer {
+  tallies: Tally[] = []
+  /// What others want of each chunk, and under which name they get it.
+  exports: Map<i64, string>[] = []
+  chunkOf: i64[]
+  /// Modules that need an object with all exports, and those that `import()` finds in the exports of their chunk.
+  spaces: bool[]
+  native: bool[]
+
+  /// Counts what one module uses.
+  mut count(units: Unit[], linker: Linker, id: i64) {
+    const unit = units[id]
+    const source = unit.source
+    if (source == null) return
+    const c = this.chunkOf[id]
+    for (let at = 0; at < source.parts.length; at++) {
+      if (!linker.alive[id][at]) continue
+      const part = source.parts[at]
+      if (!part.gone) for (let use = part.uses; use < part.usesEnd; use++) {
+        const symbol = source.names.uses[use].symbol as i64
+        if (symbol < 0 || source.names.symbols[symbol].slot >= 0) continue
+        const from = linker.imports[id].get(symbol)
+        const member = from == null ? null : linker.members[id].get(use)
+        if (from == null) this.tallies[c].add(id << 32 | symbol, source.names.names[source.names.symbols[symbol].name], 1)
+        else if (member != null) this.want(units, c, member, 1)
+        else this.want(units, c, linker.bound[id][from], 1)
+      }
+    }
+    for (let k = 0; source.own + k < linker.used[id].length; k++) if (linker.used[id][source.own + k]) this.tallies[c].add(id << 32 | (source.own + k), originalName(unit, source, source.own + k), 1)
+    for (let i = 0; i < unit.script.requests.length; i++) {
+      const use = unit.script.requests[i].use
+      if (use == Use.Require || use == Use.Whole) this.want(units, c, asked(units, unit.targets[i], use), 1)
+    }
+  }
+
+  mut want(units: Unit[], c: i64, want: Want, count: i64) {
+    if (want.module < 0) return
+    const source = units[want.module].source
+    if (source != null && !this.tallies[c].more(keyOf(want), count)) this.tallies[c].add(keyOf(want), originalName(units[want.module], source, want.symbol), count)
+  }
+
+  /// The chunk of a module has to know all that the module offers.
+  mut spread(units: Unit[], linker: Linker, id: i64, isObject: bool) {
+    const source = units[id].source
+    if (source == null) return
+    const own = all(units, id)
+    if (isObject) this.want(units, this.chunkOf[id], own, 1)
+    if (own.symbol != source.own + SPACE) return
+    if (isObject) {
+      if (this.spaces[id]) return
+      this.spaces[id] = true
+    }
+    if (units[id].form == Form.Script) for (const name of namesOf(units, id)) this.want(units, this.chunkOf[id], lookup(units, linker.tables, id, name, 0), 1)
+    else this.want(units, this.chunkOf[id], { module: id, symbol: source.own + DEFAULT, member: "" }, 1)
+  }
+
+  mut share() {
+    for (let c = 0; c < this.tallies.length; c++) for (const name of this.tallies[c].names) {
+      const owner = this.chunkOf[name.key >> 32]
+      if (owner != c && owner >= 0) this.exports[owner].set(name.key, "")
+    }
+  }
+}
+
+/// What `require` and a glob get for a module.
+function asked(units: Unit[], id: i64, use: Use): Want {
+  const source = units[id].source
+  if (source == null) return none()
+  const form = units[id].form
+  if (use == Use.Whole) return all(units, id)
+  return { module: id, symbol: source.own + (form == Form.Common ? WRAPPER : form == Form.Script ? SPACE : form == Form.External ? INTEROP : DEFAULT), member: "" }
+}
+
+function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: i64[], minify: bool, mapped: bool) {
+  let writer: Writer = { chunkOf, spaces: units.map(_ => false), native: units.map(_ => false) }
+  for (const _ of chunks) {
+    writer.tallies.push({ at: new Map() })
+    writer.exports.push(new Map())
+  }
+  for (const chunk of chunks) for (const id of chunk.modules) writer.count(units, linker, id)
+  // In this order, and not by their numbers: two builds have to give the same names.
+  for (const chunk of chunks) for (const id of chunk.modules) {
+    const source = units[id].source
+    if (source != null && linker.used[id][source.own + SPACE]) writer.spread(units, linker, id, true)
+  }
+  // `import()` gives a chunk as it is, if nobody else wants anything of it. Otherwise there is an object in it.
+  for (const id of linker.lazy) {
+    if (writer.chunkOf[id] < 0) continue
+    const isPlain = units[id].form == Form.Script && chunks[writer.chunkOf[id]].entry == id && units[id].script.stars.every(star => units[units[id].targets[star]].form == Form.Script)
+    writer.native[id] = isPlain
+    writer.spread(units, linker, id, !isPlain)
+  }
+  let changed = true
+  while (changed) {
+    changed = false
+    writer.share()
+    for (const id of linker.lazy) {
+      const c = writer.chunkOf[id]
+      if (c < 0 || !writer.native[id] || writer.exports[c].size == 0) continue
+      writer.native[id] = false
+      writer.spread(units, linker, id, true)
+      changed = true
+    }
+  }
+  for (const id of linker.lazy) {
+    const c = writer.chunkOf[id]
+    const loaders = linker.loaders.get(id)
+    if (c >= 0 && !writer.native[id] && loaders != null && loaders.some(one => writer.chunkOf[one] != c)) writer.exports[c].set(keyOf(all(units, id)), "")
+  }
+
+  // ---- names ----
+  const slots: string[][] = []
+  const helpers: string[][] = []
+  for (let c = 0; c < chunks.length; c++) {
+    let taken = new Map<string, bool>()
+    for (const word of RESERVED) taken.set(word.clone(), true)
+    const counts: i64[] = []
+    for (const id of chunks[c].modules) {
+      const source = units[id].source
+      if (source == null) continue
+      for (const name of source.names.free) if (!taken.has(name)) taken.set(name.clone(), true)
+      if (!minify || source.names.sealed) for (const symbol of source.names.symbols) if (symbol.slot >= 0 && !taken.has(source.names.names[symbol.name])) taken.set(source.names.names[symbol.name].clone(), true)
+      while (counts.length < source.names.slots) counts.push(0)
+      for (const symbol of source.names.symbols) if (symbol.slot >= 0) counts[symbol.slot] += symbol.count
+    }
+    for (const [key, _] of writer.exports[c]) if (writer.tallies[c].at.get(key) == null) {
+      const id = key >> 32
+      const source = units[id].source
+      if (source != null) writer.tallies[c].add(key, originalName(units[id], source, key & 0xffffffff), 1)
+    }
+    for (let i = 0; i < HELPERS.length; i++) writer.tallies[c].add(-1 - i, `__${HELPERS[i][0]}`, 0)
+    const names: string[] = counts.map(_ => "")
+    if (minify) {
+      const all: Ranked[] = []
+      for (let i = 0; i < counts.length; i++) all.push({ slot: i, name: -1, count: counts[i] })
+      for (let i = 0; i < writer.tallies[c].names.length; i++) all.push({ slot: -1, name: i, count: writer.tallies[c].names[i].count })
+      all.sort((a, b) => b.count - a.count)
+      let next = 0
+      for (const one of all) {
+        let name = shortName(next)
+        while (taken.has(name)) {
+          next++
+          name = shortName(next)
+        }
+        next++
+        if (one.slot >= 0) names[one.slot] = name
+        else writer.tallies[c].names[one.name].text = name
+      }
+    } else {
+      for (mut one of writer.tallies[c].names) {
+        let name = one.text.clone()
+        for (let i = 1; taken.has(name); i++) name = `${one.text}$${i}`
+        taken.set(name.clone(), true)
+        one.text = name
+      }
+      names.clear()
+    }
+    slots.push(names)
+    const own: string[] = []
+    for (let i = 0; i < HELPERS.length; i++) own.push(writer.tallies[c].textOf(-1 - i))
+    helpers.push(own)
+    let count = 0
+    const keys: i64[] = []
+    for (const [key, _] of writer.exports[c]) keys.push(key)
+    for (const key of keys) {
+      writer.exports[c].set(key, minify ? shortName(count) : writer.tallies[c].textOf(key))
+      count++
+    }
+  }
+
+  // ---- texts ----
+  const everywhere: i64[] = []
+  for (let c = 0; c < chunks.length; c++) if (chunks[c].page >= 0) for (const one of closure(chunks, c)) everywhere.push(one)
+  const jobs: Job[] = []
+  for (let c = 0; c < chunks.length; c++) for (const id of chunks[c].modules) jobs.push({ chunk: c, module: id, words: wordsOf(units, linker, writer, chunks, everywhere, helpers[c], id), opened: false, open: false })
+  // Two modules with a `const` where they meet share it.
+  let left = -1
+  for (let i = 0; i < jobs.length && minify; i++) {
+    const { chunk, module: id } = jobs[i]
+    const source = units[id].source
+    if (source == null || units[id].form == Form.External) continue
+    const first = linker.alive[id].findIndex((isAlive, part) => isAlive && !source.parts[part].gone)
+    if (first == null) continue
+    let last = source.parts.length - 1
+    while (!linker.alive[id][last] || source.parts[last].gone) last--
+    const isPlain = units[id].form == Form.Script || units[id].form != Form.Common && !writer.spaces[id]
+    const joins = isPlain ? source.parts[first].joins : 0
+    if (left >= 0 && jobs[left].chunk == chunk && joins != 0 && joins == jobs[left].joins) {
+      jobs[left].open = true
+      jobs[i].opened = true
+    }
+    jobs[i].joins = isPlain ? source.parts[last].joins : 0
+    left = i
+  }
+  let printed = jobs.parallelMap(job => {
+    const unit = units[job.module]
+    const source = unit.source
+    if (source == null) return { text: "", legal: "", marks: [] } as Printed
+    return print(unit.text, source, unit.form == Form.Common, linker.alive[job.module], job.words, slots[job.chunk], minify, mapped, job.opened, job.open)
+  })
+  let at = 0
+  for (let c = 0; c < chunks.length; c++) {
+    let body = ""
+    let head = ""
+    // Objects that only know how to get each export. In a circle, others ask for them before their module has run.
+    let spaces = ""
+    let legal = ""
+    const line = minify ? "" : "\n"
+    for (const id of chunks[c].modules) {
+      const unit = units[id]
+      const source = unit.source
+      const { text, legal: comments, marks } = printed[at]
+      at++
+      if (source == null) continue
+      const nameOf = (k: i64): string => writer.tallies[c].textOf(id << 32 | (source.own + k))
+      if (comments != "" && !legal.includes(comments)) legal += comments
+      if (unit.form == Form.External) {
+        head += `import*as ${nameOf(INTEROP)} from${JSON.stringify(unit.path)};${line}`
+        continue
+      }
+      if (writer.spaces[id]) {
+        let fields = ""
+        if (unit.form == Form.Script) for (const name of namesOf(units, id)) {
+          const want = lookup(units, linker.tables, id, name, 0)
+          if (want.module >= 0) fields += `${fields == "" ? "" : ","}${field(name)}:()=>${textOf(writer, c, want)}`
+        } else fields = `...${nameOf(DEFAULT)},default:${nameOf(DEFAULT)}`
+        // Of data, a copy. It stands behind what it copies.
+        if (unit.form == Form.Script) spaces += `var ${nameOf(SPACE)}=${helpers[c][NS]}({${fields}});${line}`
+        else body += `${text}var ${nameOf(SPACE)}={${fields}};${line}`
+      }
+      let start = body.length
+      if (unit.form == Form.Common) {
+        const isEval = unit.script.loose
+        const before = `var ${nameOf(WRAPPER)}=${helpers[c][CJS]}(`
+        const parameters = isEval || source.names.sealed ? "exports,module" : `${minify ? slots[c][0] : "exports"},${minify ? slots[c][1] : "module"}`
+        const isFunction = source.hasThis || isEval
+        const top = isFunction ? `function(${parameters}){` : `(${parameters})=>{`
+        if (isEval) {
+          // A chunk is a module, and one place that is none would stop all of it.
+          let all = ""
+          for (let i = 0; i < unit.script.requests.length; i++) all += `()=>${requestOf(units, writer, chunks, everywhere, helpers[c], c, id, i)},`
+          body += `${before}(0,eval)(${JSON.stringify(`(__r=>${top}${text}\n})`)})([${all}]));${line}`
+        } else {
+          body += before + top
+          start = body.length
+          body += text.endsWith(";") ? text.slice(0, text.length - 1) : text
+          body += `});${line}`
+        }
+        if (linker.used[id][source.own + INTEROP]) {
+          body += `var ${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}());${line}`
+          const fixed = fixedOf(unit)
+          for (let i = 0; i < fixed.length; i++) if (linker.used[id][source.own + SPACE + 1 + i]) body += `var ${nameOf(SPACE + 1 + i)}=${nameOf(INTEROP)}.${fixed[i]};${line}`
+        }
+        else if (linker.runs[id]) body += `${nameOf(WRAPPER)}();${line}`
+      } else if (!writer.spaces[id] || unit.form == Form.Script) body += text
+      if (mapped && (unit.form == Form.Script || unit.form == Form.Common && !unit.script.loose)) chunks[c].spots.push({ module: id, start, marks: marks.map(x => x) })
+    }
+    // What others have made.
+    for (const from of chunks[c].imports) {
+      let list = ""
+      for (const name of writer.tallies[c].names) {
+        if (name.key < 0 || writer.chunkOf[name.key >> 32] != from) continue
+        const theirs = writer.exports[from].get(name.key) ?? ""
+        list += `${list == "" ? "" : ","}${theirs == name.text ? theirs.clone() : `${theirs} as ${name.text}`}`
+      }
+      head += `import${list == "" ? "" : `{${list}}from`}"./${fileOf(chunks, from, false)}";${line}`
+    }
+    for (let i = 0; i < HELPERS.length; i++) if (i == NS ? spaces != "" : calls(body, helpers[c][i])) head += `var ${helpers[c][i]}=${HELPERS[i][1]};${line}`
+    head += spaces
+    let given = ""
+    for (const [key, name] of writer.exports[c]) {
+      const own = writer.tallies[c].textOf(key)
+      given += `${given == "" ? "" : ","}${own == name ? own : `${own} as ${name}`}`
+    }
+    if (chunks[c].entry >= 0 && writer.native[chunks[c].entry]) for (const name of namesOf(units, chunks[c].entry)) {
+      const want = lookup(units, linker.tables, chunks[c].entry, name, 0)
+      if (want.module < 0) continue
+      if (want.member != "") body += `const ${name == "" ? "default_" : `${name}_`}=${textOf(writer, c, want)};`
+      const own = want.member != "" ? (name == "" ? "default_" : `${name}_`) : textOf(writer, c, want)
+      const outer = field(name)
+      given += `${given == "" ? "" : ","}${own == outer ? own : `${own} as ${outer}`}`
+    }
+    chunks[c].text = `${head}${body}${given == "" ? "" : `export{${given}};`}\n${legal}`
+    for (mut spot of chunks[c].spots) spot.start += head.length
+  }
+}
+
+/// Whether a function is called by this name somewhere, which may also be the end of another one.
+function calls(text: string, name: string): bool {
+  const call = `${name}(`
+  let at = text.indexOf(call) ?? -1
+  while (at >= 0) {
+    const before = text[at == 0 ? 0 : at - 1]
+    if (at == 0 || !((before | 32) >= "a" && (before | 32) <= "z" || before >= "0" && before <= "9" || before == "_" || before == "$" || before == ".")) return true
+    at = text.indexOf(call, at + 1) ?? -1
+  }
+  return false
+}
+
+struct Ranked { slot: i64, name: i64, count: i64 }
+
+/// The name of an export as the key of an object.
+function field(name: string): string {
+  if (name == "") return "default"
+  for (const byte of name.bytes()) {
+    if (!((byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$" || byte > 127)) return JSON.stringify(name)
+  }
+  return name.clone()
+}
+
+function textOf(writer: Writer, c: i64, want: Want): string {
+  if (want.module < 0) return "void 0"
+  const name = writer.tallies[c].textOf(keyOf(want))
+  if (want.member == "") return name
+  const key = field(want.member)
+  return key.startsWith("\"") ? `${name}[${key}]` : `${name}.${key}`
+}
+
+function wordsOf(units: Unit[], linker: Linker, writer: Writer, chunks: Chunk[], everywhere: i64[], helpers: string[], id: i64): Words {
+  const unit = units[id]
+  const c = writer.chunkOf[id]
+  let words: Words = { symbols: new Map(), requests: [], members: new Map() }
+  const source = unit.source
+  if (source == null) return words
+  for (let symbol = 0; symbol < source.names.symbols.length; symbol++) {
+    if (source.names.symbols[symbol].slot >= 0) continue
+    const from = linker.imports[id].get(symbol)
+    if (from != null) words.symbols.set(symbol, textOf(writer, c, linker.bound[id][from]))
+    else {
+      const name = writer.tallies[c].textOf(id << 32 | symbol)
+      if (name != "") words.symbols.set(symbol, name)
+    }
+  }
+  for (const [use, want] of linker.members[id]) words.members.set(use, textOf(writer, c, want))
+  for (let i = 0; i < unit.script.requests.length; i++) words.requests.push(unit.script.loose ? `__r[${i}]()` : requestOf(units, writer, chunks, everywhere, helpers, c, id, i))
+  return words
+}
+
+/// What stands for `require("...")`, `import("...")` and a file of a glob.
+function requestOf(units: Unit[], writer: Writer, chunks: Chunk[], everywhere: i64[], helpers: string[], c: i64, id: i64, at: i64): string {
+  const request = units[id].script.requests[at]
+  const to = units[id].targets[at]
+  if (request.use == Use.Static || request.use == Use.Accept) return ""
+  if (request.use != Use.Dynamic) {
+    const want = asked(units, to, request.use)
+    if (want.module < 0) return `${helpers[LOST]}(${JSON.stringify(request.spec)})`
+    const name = textOf(writer, c, want)
+    return units[to].form == Form.Common && request.use == Use.Require ? `${name}()` : name
+  }
+  if (units[to].form == Form.External) return `import(${JSON.stringify(units[to].path)})`
+  const other = writer.chunkOf[to]
+  // It stands in something that nobody needs.
+  if (other < 0) return "void 0"
+  if (other == c) return `Promise.resolve().then(()=>${textOf(writer, c, all(units, to))})`
+  let list = ""
+  for (const one of closure(chunks, other)) {
+    if (everywhere.includes(one)) continue
+    if (chunks[one].styles.length > 0) list += `${list == "" ? "" : ","}"./${fileOf(chunks, one, true)}"`
+    if (one != other) list += `${list == "" ? "" : ","}"./${fileOf(chunks, one, false)}"`
+  }
+  let text = `import("./${fileOf(chunks, other, false)}")`
+  if (list != "") text = `${helpers[LOAD]}(()=>${text},[${list}])`
+  return writer.native[to] ? text : `${text}.then(m=>m.${writer.exports[other].get(keyOf(all(units, to))) ?? ""})`
+}

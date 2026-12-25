@@ -6,7 +6,7 @@ function c() { print(xs.values().map(x => x + 1)) }
 function d() { if (count(3).length > 1) print(1) }
 function e() { for (const [k, v] of count(3)) print(k) }
 a(); b(); c(); d(); e()
-//! 3: a generator and a chain only run when something asks for their values; use a `for (const x of ...)`, or end it with `toArray()`, `reduce(...)`, `find(...)` or `forEach(...)`
+//! 3: a generator and a chain only run when something asks for their values; use a `for (const x of ...)`, or end it with `toArray()`, `reduce(...)`, `find(...)`, `some(...)`, `every(...)` or `forEach(...)`
 //! 4: a generator and a chain only run
 //! 5: a generator and a chain only run
 //! 6: a generator and a chain only run

@@ -224,3 +224,52 @@ function nameEnd(text: string, at: i64): i64 {
 }
 
 function word(text: string, at: i64): ref string { return text.slice(at, nameEnd(text, at)) }
+
+/// The same rules without comments, and without spaces that mean nothing.
+export function shrinkStyle(text: string): string {
+  let out = ""
+  let at = 0
+  let space = false
+  // A semicolon that is only written if no brace follows.
+  let held = false
+  while (at < text.length) {
+    const byte = text[at]
+    if (byte <= " ") { space = true; at++; continue }
+    if (byte == "/" && at + 1 < text.length && text[at + 1] == "*") {
+      const end = skipped(text, at)
+      if (text[at + 2] == "!") out.push(text.slice(at, end))
+      else space = true
+      at = end
+      continue
+    }
+    const last: u8 = out.length > 0 ? out[out.length - 1] : 0x7b
+    // `--a: ;` is a value, and nothing at all is none for older browsers.
+    const isEmpty = last == ":" && !held && (byte == ";" || byte == "}")
+    if (held && byte != "}" && byte != ";") { out.push(";"); space = false }
+    if (byte == ";") {
+      if (space && isEmpty) out.push(" ")
+      held = last != "{" && last != "}"
+      space = false
+      at++
+      continue
+    }
+    held = false
+    if (space && (isEmpty || !isTight(last, true) && !isTight(byte, false))) out.push(" ")
+    space = false
+    let end = at + 1
+    if (byte == "\"" || byte == "'") end = skipped(text, at)
+    else if (byte == "\\") end = at + 2
+    else if (byte == "(" && at >= 3 && text.slice(at - 3, at) == "url") end = skipped(text, at)
+    if (end > text.length) end = text.length
+    out.push(text.slice(at, end))
+    at = end
+  }
+  if (held) out.push(";")
+  return out
+}
+
+/// Whether a space after this byte means nothing, or before it.
+function isTight(byte: u8, isAfter: bool): bool {
+  if (byte == "{" || byte == "}" || byte == ";" || byte == ",") return true
+  return isAfter ? byte == "(" || byte == ":" : byte == ")" || byte == "!"
+}

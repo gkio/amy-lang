@@ -1,0 +1,7 @@
+function same<T>(value: T): T { return value }
+function bad(): i64 {
+  const got = same([[1]].at(0))
+  return got == null ? 0 : got[0]
+}
+print(bad())
+//! 3: this value would be freed before it is used; store it in a variable first

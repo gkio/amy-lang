@@ -1,0 +1,110 @@
+//! What is known about the computer, and how often it is worth finding out. The thread that reads writes it down here, and the
+//! panel shows it.
+import { Mutex } from "shared"
+import { Picture, Volume, iconOf, volumes } from "./apple"
+import { History } from "./history"
+import { Battery, Load, Memory, Reader, Traffic, battery, moment, nameIn } from "./system"
+
+/// What the menu bar shows behind the bars.
+export enum Shows { Load, Memory, Traffic, Nothing }
+export const SHOWS = [Shows.Load, Shows.Memory, Shows.Traffic, Shows.Nothing]
+
+export struct App { name: string, path: string, share: f64 }
+export struct Icon { path: string, picture: Picture }
+
+export struct Board {
+  load: Load = {}
+  history: History
+  memory: Memory = {}
+  traffic: Traffic = {}
+  /// The first is the one of the system.
+  volumes: Volume[] = []
+  battery: Battery | null = null
+  apps: App[] = []
+  /// Pictures of these and of some that were there before.
+  icons: Icon[] = []
+  /// Whether somebody looks, how often the panel was opened, and whether what is only read then is there.
+  open: bool = false
+  opened: i64 = 0
+  full: bool = false
+  shows: Shows
+
+  static new(shows: Shows): Board { return { history: new History(), shows } }
+
+  knows(path: string): bool { return this.icons.some(icon => icon.path == path) }
+
+  /// Keeps new pictures. The oldest ones go, but never those of apps that are shown.
+  mut keep(icons: Icon[]) {
+    for (const icon of icons) this.icons.push({ path: icon.path.clone(), picture: icon.picture.copy() })
+    for (let i = 0; i < this.icons.length && this.icons.length > MOST_ICONS;) {
+      if (this.apps.some(app => app.path == this.icons[i].path)) { i += 1; continue }
+      this.icons.swap(i, this.icons.length - 1)
+      this.icons.pop()
+    }
+  }
+
+  /// Notes whether somebody looks. Returns whether they have just begun.
+  mut look(open: bool): bool {
+    const begins = open && !this.open
+    if (begins) this.opened += 1
+    this.open = open
+    return begins
+  }
+}
+
+const SECOND = 1000000000
+/// How many apps are shown, and how many pictures of them are kept.
+const APPS = 3
+export const MOST_ICONS = 12
+
+/// Reads the system. It belongs to one thread.
+export struct Sampler {
+  _reader: Reader
+  _volumeAt: i64 = 0
+  _batteryAt: i64 = 0
+  _looked: bool = false
+
+  static new(): Sampler { return { _reader: new Reader() } }
+
+  /// Finds out what is needed now, and returns after how many milliseconds to come again.
+  mut take(board: Mutex<Board>): i64 {
+    const now = moment()
+    const [open, shows] = [board.use(b => b.open), board.use(b => b.shows)]
+    const load = this._reader.load()
+    board.use(b => { b.load = load; b.history.add(load.user + load.system, now) })
+    if (!open) {
+      // Only what stands in the menu bar, which is one question to the kernel for each.
+      this._looked = false
+      if (shows == Shows.Memory) { const memory = this._reader.memory(); board.use(b => { b.memory = memory }) }
+      if (shows == Shows.Traffic) { const traffic = this._reader.traffic(); board.use(b => { b.traffic = traffic.copy() }) }
+      return 2000
+    }
+    if (!this._looked) {
+      // These say what happened since the last question, which may be hours ago. So this one only starts to count.
+      this._looked = true
+      this._reader.tops(0)
+      this._reader.traffic()
+      const [memory, power] = [this._reader.memory(), battery()]
+      const disks = volumes()
+      this._volumeAt = now
+      this._batteryAt = now
+      board.use(b => { b.memory = memory; b.battery = power; b.volumes = disks.map(disk => disk.copy()); b.full = true })
+      return 400
+    }
+    const [memory, traffic] = [this._reader.memory(), this._reader.traffic()]
+    const tops = this._reader.tops(APPS)
+    // Drawing a picture takes a millisecond, so it is not done while the panel waits for the board.
+    let icons: Icon[] = []
+    for (const top of tops) if (!board.use(b => b.knows(top.path))) icons.push({ path: top.path.clone(), picture: iconOf(top.path, 40) })
+    board.use(b => {
+      b.memory = memory
+      b.traffic = traffic.copy()
+      b.apps = tops.map(top => { return { name: nameIn(top.path), path: top.path.clone(), share: top.share } as App })
+      b.keep(icons)
+    })
+    if (now - this._batteryAt > 10 * SECOND) { this._batteryAt = now; const power = battery(); board.use(b => { b.battery = power }) }
+    // Asks another program, so it is not free.
+    if (now - this._volumeAt > 60 * SECOND) { this._volumeAt = now; const disks = volumes(); board.use(b => { b.volumes = disks.map(disk => disk.copy()) }) }
+    return 1000
+  }
+}

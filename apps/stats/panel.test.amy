@@ -1,0 +1,74 @@
+import { test } from "test"
+import { Screen, Key } from "ui"
+import { Board, SHOWS, Shows } from "./board"
+import { Panel, fixed, signOf, speed } from "./panel"
+import { appIn, nameIn } from "./system"
+
+const GB = 1000000000
+const GIB = 1073741824
+
+/// A computer on battery that works at 46.8 %.
+function board(): Board {
+  let made = new Board(Shows.Load)
+  made.look(true)
+  made.full = true
+  made.load = { system: 0.1282, user: 0.34 }
+  made.history.add(0.4682, 100 * GB)
+  made.volumes = [{ name: "Macintosh HD", total: 512 * GB, free: 1268 * GB / 10 }, { name: "Backup", total: 4000 * GB, free: 1250 * GB }]
+  made.battery = { level: 72, minutes: 312 }
+  made.memory = { total: 16 * GIB, used: 8 * GIB, cached: 3 * GIB, swap: 0 }
+  made.traffic = { name: "Wi-Fi", up: 1536.0, down: 2500000.0 }
+  made.apps = [{ name: "Safari", path: "/Applications/Safari.app", share: 0.125 }]
+  return made
+}
+
+test("the panel says what is on the board, in the units that people know", t => {
+  let [now, panel] = [board(), new Panel("MacBook Pro")]
+  let screen = new Screen(420, 640)
+  screen.show(() => panel.show(mut now))
+  const wanted = ["126.8", "385.2 GB used", "Macintosh HD 512 GB", "72", "5.2 hours left", "46.82", "12.5%", "System: 13% | User: 34% | Idle: 53%", "Memory Used: 8.00 GB", "Memory Free: 8.00 GB", "Backup", "1.25 TB of 4.00 TB free", "1.5 KB/sec", "2.5 MB/sec"]
+  t.is(wanted.filter(words => !screen.has(words)).join(", "), "")
+  // Without a battery there is no card for one.
+  now.battery = null
+  screen.show(() => panel.show(mut now))
+  t.ok(!screen.has("Remaining Battery"))
+})
+
+test("a button only says where to go, and what the menu bar shows can be chosen", t => {
+  let [now, panel] = [board(), new Panel("MacBook Pro")]
+  let screen = new Screen(420, 640)
+  screen.show(() => panel.show(mut now))
+  screen.click("Show Resources")
+  screen.show(() => panel.show(mut now))
+  t.ok(panel.goes.endsWith("Activity%20Monitor.app"))
+  t.is(signOf(now).text, "47 %")
+  screen.click("Settings")
+  screen.show(() => panel.show(mut now))
+  screen.click("Network")
+  screen.show(() => panel.show(mut now))
+  t.is([signOf(now).text, `${signOf(now).bars.length}`], ["↓ 2.5 MB/sec", "8"])
+})
+
+test("Escape closes the menu before the panel, and a panel that is opened again has none", t => {
+  let [now, panel] = [board(), new Panel("MacBook Pro")]
+  let screen = new Screen(420, 640)
+  for (const again of [false, true]) {
+    screen.show(() => panel.show(mut now))
+    screen.click("More")
+    screen.show(() => panel.show(mut now))
+    t.ok(screen.has("Quit System Status"))
+    if (again) { now.look(false); now.look(true) } else screen.type(Key.Escape)
+    screen.show(() => panel.show(mut now))
+    t.ok(!screen.has("Quit System Status"))
+  }
+})
+
+test("all processes of an app are one, and pictures of apps that are shown are never thrown away", t => {
+  const browser = "/Applications/Safari.app/Contents/XPCServices/Tab.xpc/Contents/MacOS/Tab"
+  t.is([nameIn(appIn(browser)), nameIn(appIn("/usr/bin/clang"))], ["Safari", "clang"])
+  let now = board()
+  for (let i = 0; i < 40; i++) now.keep([{ path: i == 0 ? "/Applications/Safari.app" : `${i}`, picture: {} }])
+  t.is(now.icons.length, 12)
+  t.ok(now.knows("/Applications/Safari.app"))
+  t.is([fixed(5.25, 1), speed(999.0)], ["5.3", "999 bytes/sec"])
+})

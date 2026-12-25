@@ -136,7 +136,8 @@ export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut 
 /// Tells the layout and what is inside that they have to look at this style again.
 function note(mut made: Styled, prop: Prop, key: i64) {
   const all = join(key, prop as i64);
-  if (!isPaint(prop)) made.like = join(made.like, all);
+  // Below 0 would say that nothing moves.
+  if (!isPaint(prop)) made.like = join(made.like, all) & 0x7fffffffffffffff;
   if (isInherited(prop)) made.heirs = join(made.heirs, all);
 }
 

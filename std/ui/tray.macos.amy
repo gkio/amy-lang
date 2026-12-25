@@ -1,0 +1,341 @@
+//! Programs that live in the menu bar: a sign up there, and a panel that comes down from it. `tray.linux.amy` has the same
+//! function for Linux.
+//!
+//! The panel is a window like all others, but that it is without a frame, takes the keyboard without bringing the program
+//! to the front, and is only put away instead of closed. While it is away, its body only runs after `wake`, for the sign.
+import { nanoseconds } from "clock/system";
+import { Sign } from "ui/events";
+import { Rect, chars, classOf, closePool, constant, finishClass, getRect, make, method, newClass, openPool, release, retain, selector, send, send1, send4, sendFloat, sendNumber, sendSize, textFor } from "ui/objc";
+import { settle, wantedHeight } from "ui/state";
+import { Window, addItem, addMenu, close, inBackground, makeWindow, open, show, wait } from "ui/system";
+import { ceil, max, min } from "math";
+
+extern framework "AppKit";
+extern framework "CoreGraphics";
+extern library "objc";
+extern function objc_msgSend as setFrame(to: Ptr<u8>, what: Ptr<u8>, frame: Rect, shows: i64): void;
+extern function objc_msgSend as makePanel(to: Ptr<u8>, what: Ptr<u8>, content: Rect, style: i64, backing: i64, later: i64): Ptr<u8>;
+extern function objc_msgSend as sendLater(to: Ptr<u8>, what: Ptr<u8>, does: Ptr<u8>, with: Ptr<u8>, seconds: f64): void;
+extern function objc_msgSend as setRates(to: Ptr<u8>, what: Ptr<u8>, least: f32, most: f32, best: f32);
+extern function objc_msgSend as sizedImage(to: Ptr<u8>, what: Ptr<u8>, picture: Ptr<u8>, width: f64, height: f64): Ptr<u8>;
+extern function objc_msgSend as fontOf(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>;
+extern function object_getInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, into: Ptr<Ptr<u8>>): Ptr<u8>;
+extern function object_setInstanceVariable(object: Ptr<u8>, name: Ptr<u8>, value: Ptr<u8>): Ptr<u8>;
+extern function class_addIvar(class: Ptr<u8>, name: Ptr<u8>, size: i64, alignment: i64, types: Ptr<u8>): bool;
+extern function pthread_main_np(): i32;
+extern function CGColorSpaceCreateDeviceRGB(): Ptr<u8>;
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, row: i64, colors: Ptr<u8>, kind: u32): Ptr<u8>;
+extern function CGBitmapContextCreateImage(context: Ptr<u8>): Ptr<u8>;
+extern function CGPathCreateWithRoundedRect(rect: Rect, x: f64, y: f64, turned: Ptr<u8>): Ptr<u8>;
+extern function CGContextAddPath(context: Ptr<u8>, path: Ptr<u8>): void;
+extern function CGContextFillPath(context: Ptr<u8>): void;
+extern function CGContextSetRGBFillColor(context: Ptr<u8>, red: f64, green: f64, blue: f64, opacity: f64): void;
+
+/// The bars of a sign: their width with the gap behind them, and their height, in points.
+const STEP = 4.0;
+const HIGH = 14.0;
+/// How far the panel is below the menu bar, how far it comes down, and how many seconds that takes.
+const GAP = 6.0;
+const DROP = 10.0;
+const COMES = 0.2;
+const GOES = 0.14;
+
+struct Tray {
+  window: Ptr<Window>
+  item: Ptr<u8> = null
+  panel: Ptr<u8> = null
+  shown: Sign
+  width: f64
+  height: f64
+  open: bool = false
+  /// When it was put away, because the click that does so can be the one on the sign, which is no wish to open it again.
+  left: i64 = 0
+}
+
+export function runTray(title: string, code: Ptr<u8>, body: Ptr<u8>, width: f64, height: f64): Ptr<Error> throws {
+  unsafe {
+    if (pthread_main_np() == 0) throw new Error("macOS only allows windows on the first thread of a program", "ETHREAD");
+    const pool = openPool();
+    const app = startApp(title);
+    const window = try makeWindow(code, body);
+    mut own = window[0];
+    own.panel = true;
+    own.hidden = true;
+    own.ui.away = true;
+    let tray: Tray = { window, shown: {}, width, height };
+    makeClass();
+    const panel = makePanel(send(classOf("AmyPanel\0"), "alloc\0"), selector("initWithContentRect:styleMask:backing:defer:\0"), { x: 0.0, y: 0.0, width, height: 100.0 }, 128, 2, 0);
+    object_setInstanceVariable(panel, chars("amy\0"), __address(tray) as Ptr<u8>);
+    tray.panel = panel;
+    own.window = panel;
+    sendNumber(panel, "setReleasedWhenClosed:\0", 0);
+    // Above other windows, on every desk, also next to a program that fills the screen, and not among the windows that keys go through.
+    sendNumber(panel, "setLevel:\0", 25);
+    sendNumber(panel, "setCollectionBehavior:\0", 1 | 64 | 256);
+    sendNumber(panel, "setHidesOnDeactivate:\0", 0);
+    sendNumber(panel, "setOpaque:\0", 0);
+    send1(panel, "setBackgroundColor:\0", send(classOf("NSColor\0"), "clearColor\0"));
+    sendNumber(panel, "setHasShadow:\0", 1);
+    open(window, title, { width, height: 100.0 });
+    // Numbers and bars that move a little are as smooth with 60 pictures per second as with 120, for half the work.
+    setRates(own.link, selector("setPreferredFrameRateRange:\0"), 30.0, 60.0, 60.0);
+    sendFloat(own.layer, "setCornerRadius:\0", 18.0);
+    send1(own.layer, "setCornerCurve:\0", constant("kCACornerCurveContinuous\0"));
+    sendNumber(own.layer, "setMasksToBounds:\0", 1);
+    send4(send(classOf("NSNotificationCenter\0"), "defaultCenter\0"), "addObserver:selector:name:object:\0", panel, selector("amyAway:\0"), constant("NSWindowDidResignKeyNotification\0"), panel);
+    raise(tray, title);
+    settle(__address(own.ui));
+    look(tray);
+    // Nobody presses the sign in a measurement. It only has its place once the menu bar knows about it.
+    if (inBackground()) sendLater(panel, selector("performSelector:withObject:afterDelay:\0"), selector("amyPress:\0"), null, 0.5);
+    while (own.ui.error == null && !own.ui.closed) wait(window, app);
+    const error = own.ui.error;
+    own.ui.error = null;
+    send1(send(classOf("NSNotificationCenter\0"), "defaultCenter\0"), "removeObserver:\0", panel);
+    send1(classOf("NSObject\0"), "cancelPreviousPerformRequestsWithTarget:\0", panel);
+    object_setInstanceVariable(panel, chars("amy\0"), null);
+    send1(send(classOf("NSStatusBar\0"), "systemStatusBar\0"), "removeStatusItem:\0", tray.item);
+    release(tray.item);
+    close(window);
+    closePool(pool);
+    __drop(window[0]);
+    free(window as Ptr<u8>);
+    return error;
+  }
+}
+
+/// The program has no place in the Dock and no menu of its own. The one it makes is never seen, but its keys work.
+function startApp(title: string): Ptr<u8> {
+  const app = send(classOf("NSApplication\0"), "sharedApplication\0");
+  sendNumber(app, "setActivationPolicy:\0", 1);
+  if (send(app, "mainMenu\0") != null) return app;
+  const bar = make("NSMenu\0");
+  const own = addMenu(bar, title);
+  addItem(own, `Quit ${title}`, "terminate:\0", "q");
+  const edit = addMenu(bar, "Edit");
+  addItem(edit, "Undo", "undo:\0", "z");
+  addItem(edit, "Redo", "redo:\0", "Z");
+  addItem(edit, "Cut", "cut:\0", "x");
+  addItem(edit, "Copy", "copy:\0", "c");
+  addItem(edit, "Paste", "paste:\0", "v");
+  addItem(edit, "Select All", "selectAll:\0", "a");
+  send1(app, "setMainMenu:\0", bar);
+  release(bar);
+  send(app, "finishLaunching\0");
+  return app;
+}
+
+function makeClass() {
+  unsafe {
+    const panel = newClass("AmyPanel\0", "NSPanel\0");
+    if (panel == null) return;
+    class_addIvar(panel, chars("amy\0"), 8, 3, chars("^v\0"));
+    // Without a frame, a window only takes the keyboard if it says so.
+    method(panel, "canBecomeKeyWindow\0", "c@:\0", __codeHere(yes(null, null)));
+    method(panel, "amyPress:\0", "v@:@\0", __codeHere(onPress(null, null, null)));
+    method(panel, "amyAway:\0", "v@:@\0", __codeHere(onAway(null, null, null)));
+    method(panel, "amyGone:\0", "v@:@\0", __codeHere(onGone(null, null, null)));
+    method(panel, "amyLook\0", "v@:\0", __codeHere(onLook(null, null)));
+    method(panel, "cancelOperation:\0", "v@:@\0", __codeHere(onAway(null, null, null)));
+    finishClass(panel);
+  }
+}
+
+function yes(me: Ptr<u8>, what: Ptr<u8>): bool { return true; }
+
+function trayOf(panel: Ptr<u8>): Ptr<Tray> {
+  unsafe {
+    let tray: Ptr<u8> = null;
+    object_getInstanceVariable(panel, chars("amy\0"), __address(tray));
+    return tray as Ptr<Tray>;
+  }
+}
+
+function onPress(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
+  unsafe {
+    const tray = trayOf(me);
+    if (tray == null) return;
+    if (tray[0].open) putAway(tray[0]);
+    else if (nanoseconds() - tray[0].left > 300000000) comeDown(tray[0]);
+  }
+}
+
+/// Somebody clicked elsewhere, or pressed Escape.
+function onAway(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
+  unsafe { const tray = trayOf(me); if (tray != null && tray[0].open) putAway(tray[0]); }
+}
+
+function onGone(me: Ptr<u8>, what: Ptr<u8>, sender: Ptr<u8>) {
+  unsafe {
+    const tray = trayOf(me);
+    if (tray == null || tray[0].open) return;
+    mut own = tray[0].window[0];
+    own.hidden = true;
+    send1(me, "orderOut:\0", null);
+    // Now the program knows that nobody looks any more.
+    own.ui.away = true;
+    settle(__address(own.ui));
+    look(tray[0]);
+    // Gives the memory of its pictures back: 12 MB for 420 x 620 points.
+    sendSize(own.layer, "setDrawableSize:\0", 1.0, 1.0);
+  }
+}
+
+/// The body has run. What stands in the menu bar can be new.
+function onLook(me: Ptr<u8>, what: Ptr<u8>) { unsafe { const tray = trayOf(me); if (tray != null) look(tray[0]); } }
+
+// ---- the panel ----
+
+function comeDown(mut tray: Tray) {
+  unsafe {
+    mut own = tray.window[0];
+    tray.open = true;
+    own.ui.away = false;
+    const seen = getRect(screenOf(tray), "visibleFrame\0");
+    own.ui.most = tray.height > 0.0 ? 0.0 : seen.height - 2.0 * GAP;
+    const high = min(tray.height > 0.0 ? tray.height : ceil(wantedHeight(__address(own.ui), tray.width)), seen.height - 2.0 * GAP);
+    const sign = signFrame(tray);
+    // Below the middle of the sign, and never beyond the edge of the screen.
+    const x = max(min(sign.x + (sign.width - tray.width) / 2.0, seen.x + seen.width - tray.width - GAP), seen.x + GAP);
+    const y = min(sign.y, seen.y + seen.height) - GAP - high;
+    const still = own.ui.given.fades <= 0.0;
+    const again = !own.hidden;
+    own.hidden = false;
+    // What it showed before is old. It is painted before anybody sees it.
+    if (!again) own.shown = false;
+    own.ui.hides = false;
+    own.ui.stale = true;
+    if (!again) sendFloat(tray.panel, "setAlphaValue:\0", still ? 1.0 : 0.0);
+    setFrame(tray.panel, selector("setFrame:display:\0"), { x, y: again || still ? y : y + DROP, width: tray.width, height: high }, 0);
+    sendSize(own.layer, "setDrawableSize:\0", own.ui.width * own.ui.scale, own.ui.height * own.ui.scale);
+    settle(__address(own.ui));
+    if (own.ui.error != null || own.ui.closed) return;
+    show(tray.window);
+    if (inBackground()) send(tray.panel, "orderFrontRegardless\0"); else send1(tray.panel, "makeKeyAndOrderFront:\0", null);
+    if (!still) move(tray, { x, y, width: tray.width, height: high }, 1.0, COMES);
+    press(tray, true);
+    // What changes until then cannot change its height.
+    own.busyUntil = nanoseconds() + (COMES * 1000000000.0) as i64;
+    sendLater(send(classOf("NSApplication\0"), "sharedApplication\0"), selector("performSelector:withObject:afterDelay:\0"), selector("amyWake\0"), null, COMES + 0.01);
+  }
+}
+
+function putAway(mut tray: Tray) {
+  unsafe {
+    mut own = tray.window[0];
+    tray.open = false;
+    tray.left = nanoseconds();
+    press(tray, false);
+    const still = own.ui.given.fades <= 0.0;
+    if (!still) {
+      const frame = getRect(tray.panel, "frame\0");
+      move(tray, { x: frame.x, y: frame.y + DROP / 2.0, width: frame.width, height: frame.height }, 0.0, GOES);
+    }
+    sendLater(tray.panel, selector("performSelector:withObject:afterDelay:\0"), selector("amyGone:\0"), null, still ? 0.0 : GOES);
+  }
+}
+
+/// The system moves and fades it, together with its shadow.
+function move(tray: Tray, to: Rect, opacity: f64, seconds: f64) {
+  unsafe {
+    const changes = classOf("NSAnimationContext\0");
+    send(changes, "beginGrouping\0");
+    const now = send(changes, "currentContext\0");
+    sendFloat(now, "setDuration:\0", seconds);
+    send1(now, "setTimingFunction:\0", send1(classOf("CAMediaTimingFunction\0"), "functionWithName:\0", constant("kCAMediaTimingFunctionEaseOut\0")));
+    const moving = send(tray.panel, "animator\0");
+    sendFloat(moving, "setAlphaValue:\0", opacity);
+    setFrame(moving, selector("setFrame:display:\0"), to, 0);
+    send(changes, "endGrouping\0");
+  }
+}
+
+// ---- the sign ----
+
+function buttonOf(tray: Tray): Ptr<u8> { return send(tray.item, "button\0"); }
+
+/// The sign stays marked while its panel is open, as those of the system do.
+function press(tray: Tray, on: bool) { sendNumber(buttonOf(tray), "highlight:\0", on ? 1 : 0); }
+
+function screenOf(tray: Tray): Ptr<u8> {
+  const own = send(send(buttonOf(tray), "window\0"), "screen\0");
+  return own != null ? own : send(classOf("NSScreen\0"), "mainScreen\0");
+}
+
+function signFrame(tray: Tray): Rect { return getRect(send(buttonOf(tray), "window\0"), "frame\0"); }
+
+function raise(mut tray: Tray, title: string) {
+  unsafe {
+    // -1 is as wide as what is in it.
+    tray.item = retain(sendFloat(send(classOf("NSStatusBar\0"), "systemStatusBar\0"), "statusItemWithLength:\0", -1.0));
+    const button = buttonOf(tray);
+    send1(button, "setTarget:\0", tray.panel);
+    send1(button, "setAction:\0", selector("amyPress:\0"));
+    // When the button goes down, as for the menus next to it.
+    sendNumber(button, "sendActionOn:\0", 1 << 1);
+    // Digits that are all as wide, so that nothing up there moves when one changes.
+    send1(button, "setFont:\0", fontOf(classOf("NSFont\0"), selector("monospacedDigitSystemFontOfSize:weight:\0"), 12.0, 0.23));
+    send1(button, "setAccessibilityTitle:\0", textFor(title));
+    send1(button, "setToolTip:\0", textFor(title));
+  }
+}
+
+/// Asks the program what stands up there, and changes what differs.
+function look(mut tray: Tray) {
+  unsafe {
+    const sign = tray.window[0].ui.sign;
+    const text = sign.text != tray.shown.text;
+    let bars = sign.bars.length != tray.shown.bars.length;
+    // Half a point is as little as a screen shows.
+    for (let i = 0; !bars && i < sign.bars.length; i++) bars = steps(sign.bars[i]) != steps(tray.shown.bars[i]);
+    if (!text && !bars) return;
+    const button = buttonOf(tray);
+    const pool = openPool();
+    if (bars) {
+      const image = sign.bars.length == 0 ? null : draw(sign.bars);
+      send1(button, "setImage:\0", image);
+      release(image);
+    }
+    // 2 is an image on the left, 1 one alone, and 0 none.
+    sendNumber(button, "setImagePosition:\0", sign.bars.length == 0 ? 0 : sign.text == "" ? 1 : 2);
+    send1(button, "setTitle:\0", textFor(sign.text == "" || sign.bars.length == 0 ? sign.text.clone() : ` ${sign.text}`));
+    closePool(pool);
+    tray.shown = { text: sign.text.clone(), bars: sign.bars.map(bar => bar) };
+  }
+}
+
+function steps(level: f64): i64 { return (max(min(level, 1.0), 0.0) * HIGH * 2.0 + 0.5) as i64; }
+
+/// The bars as a picture whose color the menu bar chooses.
+function draw(bars: f64[]): Ptr<u8> {
+  unsafe {
+    const width = bars.length as f64 * STEP - 1.0;
+    const colors = CGColorSpaceCreateDeviceRGB();
+    // Two points of the screen for each one here. 1 is a color that is multiplied by its opacity.
+    const context = CGBitmapContextCreate(null, (width * 2.0) as i64, (HIGH * 2.0) as i64, 8, 0, colors, 1);
+    release(colors);
+    if (context == null) return null;
+    for (let i = 0; i < bars.length; i++) {
+      const x = i as f64 * STEP * 2.0;
+      fill(context, x, HIGH * 2.0, 0.28);
+      // Even nothing is a dot.
+      fill(context, x, max(steps(bars[i]) as f64, 3.0), 1.0);
+    }
+    const picture = CGBitmapContextCreateImage(context);
+    release(context);
+    const image = sizedImage(send(classOf("NSImage\0"), "alloc\0"), selector("initWithCGImage:size:\0"), picture, width, HIGH);
+    release(picture);
+    sendNumber(image, "setTemplate:\0", 1);
+    return image;
+  }
+}
+
+function fill(context: Ptr<u8>, x: f64, high: f64, opacity: f64) {
+  unsafe {
+    const path = CGPathCreateWithRoundedRect({ x, y: 0.0, width: (STEP - 1.0) * 2.0, height: high }, 1.5, 1.5, null);
+    CGContextSetRGBFillColor(context, 0.0, 0.0, 0.0, opacity);
+    CGContextAddPath(context, path);
+    CGContextFillPath(context);
+    release(path);
+  }
+}

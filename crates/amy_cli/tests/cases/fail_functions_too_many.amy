@@ -1,4 +1,4 @@
 const f: (x: i64) => i64 = x => x
 print(f(1, 2))
-//! 2: `f` takes 1 arguments, but 2 were given
+//! 2: `f` takes 1 argument, but 2 were given
 //? one report

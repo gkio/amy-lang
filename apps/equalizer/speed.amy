@@ -1,0 +1,37 @@
+//! How long the audio thread works on one buffer of 512 frames: `amy run apps/equalizer/speed.amy`. Plays nothing.
+import { now } from "clock"
+import { sin } from "math"
+import { Engine, freeEngine, newEngine, render, set } from "./engine"
+import { Biquad, biquad, frequencyAt } from "./filters"
+
+function measure(bands: i64, sources: i64) {
+  const engine = newEngine(48000)
+  const sound: f32[] = []
+  const out: f32[] = []
+  for (let i = 0; i < 1024; i++) { sound.push((sin(i as f64 * 0.05) * 0.2) as f32); out.push(0.0 as f32) }
+  const filters: Biquad[] = []
+  const gains: f64[] = []
+  for (let i = 0; i < bands; i++) filters.push(biquad({ frequency: frequencyAt((i as f64 + 0.5) / bands as f64), gain: 3, q: 2 }, 48000))
+  for (let i = 0; i < sources; i++) gains.push(0.5)
+  set(engine, filters, 0.5, 0.5, gains)
+  unsafe {
+    for (let i = 0; i < sources; i++) engine[0].sources[i] = { left: __address(sound[0]), right: __address(sound[1]), step: 2 }
+    // The fastest of many rounds, since other programs only ever make them slower.
+    let best = 1 << 60
+    for (let round = 0; round < 300; round++) {
+      const from = now()
+      for (let i = 0; i < 20; i++) render(engine, sources, __address(out[0]), __address(out[1]), 2, 512)
+      const took = now() - from
+      if (round > 20 && took < best) best = took
+    }
+    const each = best as f64 / 20.0
+    print(`${bands} bands, ${sources} programs: ${(each / 51.2 + 0.5) as i64 as f64 / 10.0} ns for each frame, ${(each / 1066.66 + 0.5) as i64 as f64 / 100.0} % of the time that a buffer has`)
+  }
+  freeEngine(engine)
+}
+
+measure(0, 1)
+measure(3, 1)
+measure(10, 1)
+measure(31, 1)
+measure(10, 8)

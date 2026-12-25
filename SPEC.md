@@ -421,6 +421,10 @@ last.push(4)
 Borrows are kept in variables, and in the fields of a [`ref struct`](#structs-that-borrow). Arrays and other structs never
 have any.
 
+A borrowed value that may be `null`, as `scores.get("Ann")` and `rows.at(0)` give, can be passed to any function that
+only looks at it: `print(scores.get("Ann"))`. A function that would keep it is refused, and one that returns it without a
+declared type has to say `: ref i64[] | null`.
+
 ## Arrays of a fixed length
 
 `T[4]` has room for exactly four items, and stores them in place: in the variable, or in the struct that has it as a
@@ -1805,6 +1809,9 @@ what the body throws. The body is only borrowed until then.
 | `look(theme)`, `themed(theme) { }`, `theme()` | change and read colors and sizes. Without them, a window looks as the system does: light, dark, or with high contrast |
 | `css(sheet)` | rules in CSS for what is in the window, see below |
 | `smooth(goal, pace)` | a number that goes to its goal over several pictures, and turns around without a jump |
+| `fold(open, look) { }` | a part that opens and closes with a motion, as high as what is in it |
+| `canvas(pen => { })` | draws by itself: `pen.box`, `line`, `curve`, `text` and `image`; `pen.slider` and `pen.dial` do what controls do, and the program draws them |
+| `tray(title, open => sign, options)` | a program in the menu bar. The body returns a `Sign` with a text and small bars. A click on it opens a panel, and `open` says whether to describe what is in there |
 | `animate()`, `closeWindow()`, `graphics()` | runs the body again for the next picture; closes the window; names what draws |
 | `new Screen(width, height)` | shows a body without a window, for tests |
 

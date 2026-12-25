@@ -1,0 +1,43 @@
+//! Regular expressions, as macOS has them. What Ruby writes in another way, such as `(?=`, is not understood and said.
+import { small } from "./spelling"
+
+extern function regcomp(to: Ptr<u8>, pattern: Ptr<u8>, flags: i32): i32
+extern function regexec(pattern: Ptr<u8>, text: Ptr<u8>, count: u64, found: Ptr<u8>, flags: i32): i32
+
+/// What somebody looks for. Of a text only what `simple` keeps counts. Between two slashes, it is an expression.
+export struct Pattern {
+  text: string
+  isExpression: bool
+  /// `regex_t` of macOS.
+  made: u64[4]
+
+  static of(query: string): Pattern throws {
+    const isExpression = query.length > 1 && query.startsWith("/") && query.endsWith("/")
+    let made: u64[4]
+    if (!isExpression) return { text: simple(query), isExpression, made }
+    const source = `${query.slice(1, query.length - 1)}\0`
+    // Extended, only whether it fits, and with `\d`.
+    unsafe { if (regcomp(__address(made[0]) as Ptr<u8>, __address(source.bytes()[0]), 0o405) != 0) throw new Error(`${query} is not a valid regex.`, "USAGE") }
+    return { text: query, isExpression, made }
+  }
+
+  fits(name: string): bool {
+    if (!this.isExpression) return simple(name).includes(this.text)
+    const text = `${name}\0`
+    unsafe { return regexec(__address(this.made[0]) as Ptr<u8>, __address(text.bytes()[0]), 0, null, 0) == 0 }
+  }
+}
+
+/// Letters, digits, `@` and `+` in small letters: all that counts.
+export function simple(text: string): string { return kept(small(text)) }
+
+function kept(text: string): string {
+  let same = true
+  for (const c of text.bytes()) if (!counts(c)) same = false
+  if (same) return text
+  const bytes = text.bytes().filter(c => counts(c))
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+function counts(c: u8): bool { return c >= "a" && c <= "z" || c >= "0" && c <= "9" || c == "@" || c == "+" }

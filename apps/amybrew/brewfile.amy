@@ -1,0 +1,269 @@
+//! A Brewfile: a list of what somebody wants installed, with lines such as `brew "jq", link: false`.
+//!
+//! To brew it is a Ruby program that can do anything. Nearly all of them only have such lines, with or without a condition, and these
+//! are what is read here. Everything else is an error with its line, as a guess could install the wrong things.
+
+import { small } from "./spelling"
+
+/// `appdir: "/Apps"`. What is inside of `args: { }` is called `args.appdir`. Symbols such as `:changed` are text here.
+export struct Option { key: string, values: string[] }
+
+/// One line. `name` is how brew calls the package, and `full` how it is written, `from` and `to` where in the file.
+export struct Entry {
+  kind: string
+  name: string
+  full: string
+  options: Option[]
+  from: i64
+  to: i64
+
+  /// The value of an option, or "".
+  at(key: string): string {
+    for (const option of this.options) if (option.key == key) return option.values.join(" ")
+    return ""
+  }
+
+  /// The values of a list, or of nothing.
+  listAt(key: string): string[] {
+    for (const option of this.options) if (option.key == key) return option.values.map(value => value)
+    return []
+  }
+}
+
+export const KINDS = ["tap", "brew", "cask", "mas", "vscode", "npm", "cargo", "go", "uv", "krew", "flatpak", "winget"]
+
+enum Part { Word, Key, Text, Sign, Line, End }
+
+struct Token { part: Part, text: string, from: i64, to: i64 }
+
+export function readBrewfile(text: string): Entry[] throws {
+  const reader: Reader = { text, tokens: try tokensOf(text) }
+  try reader.lines(true, false)
+  return reader.entries
+}
+
+function mistake(text: string, at: i64, reason: string): Error {
+  return new Error(`Invalid Brewfile: line ${text.slice(0, at).split("\n").length}: ${reason}`, "BREWFILE")
+}
+
+function isLetter(c: u8): bool { return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" }
+
+function tokensOf(text: string): Token[] throws {
+  const tokens: Token[] = []
+  let i = 0
+  let depth = 0
+  while (i < text.length) {
+    const from = i
+    const c = text[i]
+    if (c == "\n") {
+      i++
+      // A line goes on after a comma, and inside of brackets.
+      const last = tokens.length == 0 ? "" : tokens[tokens.length - 1].text
+      if (depth == 0 && !(last == "," && tokens[tokens.length - 1].part == Part.Sign)) tokens.push({ part: Part.Line, text: "", from, to: i })
+    } else if (c == " " || c == "\t" || c == "\r") i++
+    else if (c == "#") while (i < text.length && text[i] != "\n") i++
+    else if (c == "\"" || c == "'") {
+      const bytes: u8[] = []
+      i++
+      while (i < text.length && text[i] != c) {
+        if (text[i] == "\\" && i + 1 < text.length) {
+          i++
+          if (c == "\"" && text[i] == "n") { bytes.push(10); i++; continue }
+        } else if (c == "\"" && text[i] == "#" && i + 1 < text.length && text[i + 1] == "{") throw mistake(text, i, "AmyBrew cannot work out `#{…}`, which is Ruby")
+        bytes.push(text[i])
+        i++
+      }
+      if (i == text.length) throw mistake(text, from, "a text has no end")
+      i++
+      const value = textOf(bytes)
+      const isKey = i < text.length && text[i] == ":" && !(i + 1 < text.length && text[i + 1] == ":")
+      if (isKey) i++
+      tokens.push({ part: isKey ? Part.Key : Part.Text, text: value, from, to: i })
+    } else if (c == ":" && i + 1 < text.length && isLetter(text[i + 1])) {
+      i++
+      while (i < text.length && isLetter(text[i])) i++
+      const name = text.slice(from + 1, i).clone()
+      // `:id => 1` is the old way to write `id: 1`.
+      let after = i
+      while (after < text.length && text[after] == " ") after++
+      const isKey = text.slice(after, text.length).startsWith("=>")
+      if (isKey) i = after + 2
+      tokens.push({ part: isKey ? Part.Key : Part.Text, text: name, from, to: i })
+    } else if (isLetter(c)) {
+      while (i < text.length && (isLetter(text[i]) || text[i] == "." || text[i] == "?" || text[i] == ":" && i + 1 < text.length && (text[i + 1] == ":" || text[i - 1] == ":"))) i++
+      const isKey = i < text.length && text[i] == ":"
+      const word = text.slice(from, i).clone()
+      if (isKey) i++
+      tokens.push({ part: isKey ? Part.Key : Part.Word, text: word, from, to: i })
+    } else {
+      if (c == "(" || c == "[" || c == "{") depth++
+      if (c == ")" || c == "]" || c == "}") depth--
+      i++
+      if ((c == "&" || c == "|") && i < text.length && text[i] == c) i++
+      tokens.push({ part: Part.Sign, text: text.slice(from, i).clone(), from, to: i })
+    }
+  }
+  tokens.push({ part: Part.End, text: "", from: text.length, to: text.length })
+  return tokens
+}
+
+function textOf(bytes: u8[]): string {
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+struct Reader {
+  text: string
+  tokens: Token[]
+  at: i64 = 0
+  entries: Entry[] = []
+  /// What `cask_args` has said for all casks after it.
+  args: Option[] = []
+
+  is(part: Part, text: string): bool { return this.tokens[this.at].part == part && this.tokens[this.at].text == text }
+  wrong(reason: string): Error { return mistake(this.text, this.tokens[this.at].from, reason) }
+
+  /// Lines up to the end of the file, or of an `if`. Those that do not count here are read too, but not kept.
+  lines(counts: bool, inside: bool): bool throws {
+    while (true) {
+      const token = this.tokens[this.at]
+      if (token.part == Part.End) {
+        if (inside) throw this.wrong("an `if` has no `end`")
+        return counts
+      }
+      if (token.part == Part.Line || token.part == Part.Sign && token.text == ";") { this.at++; continue }
+      if (inside && token.part == Part.Word && (token.text == "end" || token.text == "else")) return counts
+      if (token.part != Part.Word) throw this.wrong(`AmyBrew does not know what \`${token.text}\` means here`)
+      if (token.text == "if" || token.text == "unless") try this.choice(counts)
+      else try this.line(counts)
+    }
+    return counts
+  }
+
+  choice(counts: bool): i64 throws {
+    const opposite = this.is(Part.Word, "unless")
+    this.at++
+    const holds = (try this.condition()) != opposite
+    try this.lines(counts && holds, true)
+    if (this.is(Part.Word, "else")) {
+      this.at++
+      try this.lines(counts && !holds, true)
+      if (!this.is(Part.Word, "end")) throw this.wrong("an `if` has no `end`")
+    }
+    this.at++
+    return this.at
+  }
+
+  /// `a && b || c`, of things that are the same on every Mac that AmyBrew runs on.
+  condition(): bool throws {
+    let any = false
+    let all = true
+    while (true) {
+      let opposite = false
+      while (this.is(Part.Sign, "!")) { opposite = !opposite; this.at++ }
+      const word = this.tokens[this.at].text
+      let holds = false
+      switch (word) {
+        case "OS.mac?": case "Hardware::CPU.arm?": case "true": holds = true
+        case "OS.linux?": case "Hardware::CPU.intel?": case "false": holds = false
+        default: throw this.wrong(`AmyBrew cannot work out whether \`${word}\` holds. It knows OS.mac?, OS.linux?, Hardware::CPU.arm? and Hardware::CPU.intel?`)
+      }
+      this.at++
+      all = all && holds != opposite
+      if (this.is(Part.Sign, "&&")) { this.at++; continue }
+      any = any || all
+      all = true
+      if (!this.is(Part.Sign, "||")) return any
+      this.at++
+    }
+    return any
+  }
+
+  line(counts: bool): i64 throws {
+    const from = this.tokens[this.at].from
+    const kind = this.tokens[this.at].text.clone()
+    const isArgs = kind == "cask_args"
+    if (!isArgs && !KINDS.some(other => other == kind)) throw this.wrong(`AmyBrew does not know \`${kind}\``)
+    this.at++
+    const inBrackets = this.is(Part.Sign, "(")
+    if (inBrackets) this.at++
+    let full = ""
+    const options: Option[] = []
+    if (!isArgs) {
+      if (this.tokens[this.at].part != Part.Text) throw this.wrong(`\`${kind}\` needs a name in quotes`)
+      full = this.tokens[this.at].text.clone()
+      this.at++
+      if (this.is(Part.Sign, ",")) this.at++
+      if (this.tokens[this.at].part == Part.Text && kind == "tap") {
+        options.push({ key: "clone_target", values: [this.tokens[this.at].text.clone()] })
+        this.at++
+        if (this.is(Part.Sign, ",")) this.at++
+      }
+    }
+    try this.options("", options)
+    if (inBrackets) {
+      if (!this.is(Part.Sign, ")")) throw this.wrong("a `)` is missing")
+      this.at++
+    }
+    let holds = true
+    if (this.is(Part.Word, "if") || this.is(Part.Word, "unless")) {
+      const opposite = this.is(Part.Word, "unless")
+      this.at++
+      holds = (try this.condition()) != opposite
+    }
+    const end = this.tokens[this.at]
+    if (end.part != Part.Line && end.part != Part.End && !(end.part == Part.Sign && end.text == ";")) throw this.wrong(`AmyBrew does not know what \`${end.text}\` means here`)
+    if (!counts || !holds) return this.at
+    if (isArgs) {
+      for (const option of options) this.args.push({ key: `args.${option.key}`, values: option.values.map(value => value) })
+      return this.at
+    }
+    if (kind == "cask") for (const option of this.args) if (!options.some(other => other.key == option.key)) options.push({ key: option.key.clone(), values: option.values.map(value => value) })
+    this.entries.push({ kind, name: nameFor(kind, full), full, options, from, to: end.from })
+    return this.at
+  }
+
+  /// `key: value, key: value`. What is in `{ }` gets the key before it in front.
+  options(before: string, options: Option[]): i64 throws {
+    while (true) {
+      if (before == "" && this.is(Part.Sign, "{")) { this.at++; try this.options("", options); this.at++ }
+      if (this.tokens[this.at].part != Part.Key) return this.at
+      const key = `${before}${this.tokens[this.at].text}`
+      this.at++
+      const token = this.tokens[this.at]
+      if (token.part == Part.Text || token.part == Part.Word) { options.push({ key, values: [token.text.clone()] }); this.at++ }
+      else if (this.is(Part.Sign, "{")) {
+        this.at++
+        try this.options(`${key}.`, options)
+        if (!this.is(Part.Sign, "}")) throw this.wrong("a `}` is missing")
+        this.at++
+      } else if (this.is(Part.Sign, "[")) {
+        this.at++
+        const values: string[] = []
+        while (this.tokens[this.at].part == Part.Text) {
+          values.push(this.tokens[this.at].text.clone())
+          this.at++
+          if (this.is(Part.Sign, ",")) this.at++
+        }
+        if (!this.is(Part.Sign, "]")) throw this.wrong("AmyBrew only knows lists of texts")
+        this.at++
+        options.push({ key, values })
+      } else throw this.wrong(`AmyBrew does not know the value of \`${key}\``)
+      if (!this.is(Part.Sign, ",")) return this.at
+      this.at++
+    }
+    return this.at
+  }
+}
+
+/// The name that brew uses for what is written.
+function nameFor(kind: string, full: string): string {
+  if (kind != "brew" && kind != "cask" && kind != "tap") return full.clone()
+  const plain = small(full)
+  const words = plain.split("/")
+  if (kind == "tap") return words.length == 2 && words[1].startsWith("homebrew-") ? `${words[0]}/${words[1].slice(9, words[1].length)}` : plain
+  if (words.length != 3) return plain
+  if (kind == "cask") return words[2].clone()
+  const tap = words[1].startsWith("homebrew-") ? words[1].slice(9, words[1].length) : words[1]
+  return `${words[0]}/${tap}/${words[2]}`
+}

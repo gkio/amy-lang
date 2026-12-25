@@ -1369,10 +1369,12 @@ impl Parser<'_> {
             Tok::Ident(_) => self.next_is(Arrow),
             Tok::Sym(LParen) => match self.after_group(LParen, RParen) {
                 Tok::Sym(Arrow) => true,
-                // Only a parameter list can start `()` or `(x:`, so this is a return type and
+                // Only a parameter list can start `()`, `(x:` or `(mut x:`, so this is a return type and
                 // not the second half of a ternary.
                 Tok::Sym(Colon) => {
-                    self.next_is(RParen) || (self.next_is_ident() && self.at(2).tok == Tok::Sym(Colon))
+                    let mode = matches!(self.at(1).tok, Tok::Ident(word) if matches!(word.text(), "mut" | "own")) && matches!(self.at(2).tok, Tok::Ident(_));
+                    let name = if mode { 2 } else { 1 };
+                    self.next_is(RParen) || matches!(self.at(name).tok, Tok::Ident(_)) && self.at(name + 1).tok == Tok::Sym(Colon)
                 }
                 _ => false,
             },
@@ -1726,6 +1728,7 @@ mod tests {
     #[test]
     fn arrows_and_ternaries() {
         check("f(x => x, (a, b) => { return a }, (): i32 => 1)", &["f(arrow/1,arrow/2,arrow/0)"]);
+        check("f((mut a: T): i32 => 1, (own a: T): i32 => 1)", &["f(arrow/1,arrow/1)"]);
         check("a ? (b) : c", &["(a ? b : c)"]);
         check("(a)", &["a"]);
     }

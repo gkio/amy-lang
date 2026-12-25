@@ -1,0 +1,72 @@
+//! `fetch` and `--cache`: downloads without installing anything.
+import { Settings } from "./settings"
+import { Packages } from "./packages"
+import { Answer, arrow } from "./answer"
+import { Board, Look, counted } from "./look"
+import { Target } from "./relations"
+import { bottleOf } from "./bottle"
+import { closureOf, formulaOf } from "./formula"
+import { parcelOf } from "./cask"
+import { Download, copyOfDownload, fetchAll } from "./fetch"
+import { Kind, entryAt, removeFile } from "./unix"
+
+/// Something to load, and what is said when it is here.
+struct Piece { file: Download, said: string }
+
+function piecesOf(settings: Settings, packages: Packages, one: Target): Piece[] throws {
+  const pieces: Piece[] = []
+  if (one.isCask) {
+    const parcel = try parcelOf(settings, packages, one.name)
+    for (const file of parcel.files) pieces.push({ file: copyOfDownload(file), said: `Cask ${one.name} (${parcel.version})` })
+    return pieces
+  }
+  const bottle = try bottleOf(settings, try formulaOf(packages, one.name), [], true)
+  pieces.push({ file: copyOfDownload(bottle.manifest), said: `Bottle Manifest ${one.name} (${bottle.formula.version})` })
+  pieces.push({ file: copyOfDownload(bottle.file), said: `Bottle ${one.name} (${bottle.formula.version})` })
+  return pieces
+}
+
+/// Where the download of each is, or will be.
+export function cachePaths(settings: Settings, packages: Packages, targets: Target[]): Answer throws {
+  let out = ""
+  for (const one of targets) {
+    const pieces = try piecesOf(settings, packages, one)
+    out += `${pieces[pieces.length - 1].file.path(settings)}\n`
+  }
+  return { out }
+}
+
+export struct Loading { again: bool = false, needs: bool = false, details: bool = false }
+
+export function load(settings: Settings, packages: Packages, targets: Target[], how: Loading): Answer throws {
+  try packages.check()
+  const all: Target[] = []
+  const add = (name: string, isCask: bool) => { if (!all.some(other => other.name == name && other.isCask == isCask)) all.push({ name: name.clone(), isCask }) }
+  for (const one of targets) {
+    add(one.name, one.isCask)
+    if (how.needs && !one.isCask) for (const name of try closureOf(settings, packages, one.name)) add(name, false)
+  }
+  let answer: Answer = {}
+  if (all.length > 1) answer.out += `Fetching: ${all.map(one => one.name).join(", ")}\n`
+  const downloads: Download[] = []
+  const said: string[] = []
+  for (const one of all) {
+    answer.out += arrow(`Fetching ${one.name} from homebrew/${one.isCask ? "cask" : "core"}`)
+    for (const piece of try piecesOf(settings, packages, one)) {
+      if (how.again && entryAt(piece.file.path(settings)).kind != Kind.None) try removeFile(piece.file.path(settings))
+      downloads.push(copyOfDownload(piece.file))
+      said.push(piece.said.clone())
+    }
+  }
+  const look = Look.of(settings)
+  let board: Board = { look: Look.of(settings) }
+  if (look.live) board.show(look.grey(`loading ${counted(all.length, "package")}\n`))
+  const wrong = try fetchAll(settings, downloads)
+  if (look.live) board.show("")
+  for (let i = 0; i < downloads.length; i++) {
+    if (wrong[i] != "") { answer.errors += `Error: ${said[i]}: ${wrong[i]}\n`; answer.status = 1; continue }
+    answer.errors += `✔︎ ${said[i]}\n`
+    if (how.details) answer.out += `${downloads[i].path(settings)}\n`
+  }
+  return answer
+}

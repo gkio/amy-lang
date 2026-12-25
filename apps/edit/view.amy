@@ -1,6 +1,6 @@
 //! Shows a document and lets people work on it. Only the lines that can be seen are read, colored and drawn, so a file of a
 //! gigabyte costs the same as a small one.
-import { Key, Pen, Pointer, Spring, Typed, animate, chase, copy, fade } from "ui"
+import { Key, Paint, Pen, Pointer, Spring, Typed, animate, chase, copy, fade } from "ui"
 import { Cursor, Document, Kind, Move, indentOf } from "./document"
 import { Run, Syntax, Tone } from "./syntax"
 import { LONGEST, after, atColumn, columnAfter, columnOf, isWord } from "./letters"
@@ -55,6 +55,8 @@ export struct View {
   _look: i64 = -1
   _letter: f64 = 0.0
   _letterSize: f64 = 0.0
+  /// How much room it has, small picture and numbers included.
+  wide: f64 = 0.0
 
   static new(): View { return { y: {}, _caretX: {}, _caretY: {}, _push: {}, _drag: Drag.None, _grip: { from: 0, to: 0 }, _dots: [], _drawn: [-1, -1, -1] } }
 
@@ -84,6 +86,7 @@ export struct View {
   mut show(pen: Pen, mut d: Document, mut syntax: Syntax, look: Colors, marks: Marks, seconds: f64, label: string) {
     if (this._letterSize != this.size) { this._letter = pen.widthOf("0".repeat(64), { size: this.size, mono: true }) / 64.0; this._letterSize = this.size }
     const [letter, row] = [this._letter, this.height()]
+    this.wide = pen.width
     const gutter = floor(max((`${d.text.lines}`).length as f64, 3.0) * letter + 34.0)
     const map = pen.width > 620.0 ? 96.0 : 10.0
     const [width, height] = [pen.width - gutter - map, pen.height]
@@ -149,6 +152,8 @@ export struct View {
     let runs: Run[] = []
     let place = begin
     let indent = 0
+    // The cursor whose text goes on in the next line, and from where to where it is marked in this one.
+    let [goesOn, upperLeft, upperRight] = [-1, 0.0, 0.0]
     pen.clip(gutter - 6.0, 0, width + 6.0, height, pen => {
       for (let n = from; n < to; n++) {
         const found = seen.indexOf("\n", min((place - begin) as f64, seen.length as f64) as i64)
@@ -174,6 +179,15 @@ export struct View {
           if (left > pen.width) break
           const right = c.end() > end ? spot(end) + letter * 0.6 : spot(c.end())
           pen.box(left, y, max(right - left, 2.0), row, { color: look.chosen, radius: 3 })
+          // Several lines are one shape: only its outer corners are round.
+          if (goesOn == i) {
+            const corner: Paint = { color: look.chosen }
+            if (left >= upperLeft && left < upperRight) pen.box(left, y, 3, 3, corner)
+            if (right > upperLeft && right <= upperRight) pen.box(right - 3.0, y, 3, 3, corner)
+            if (upperLeft >= left && upperLeft < right) pen.box(upperLeft, y - 3.0, 3, 3, corner)
+            if (upperRight > left && upperRight <= right) pen.box(upperRight - 3.0, y - 3.0, 3, 3, corner)
+          }
+          if (c.end() > end) { goesOn = i; upperLeft = left; upperRight = right }
         }
         if (same != "" || marks.words != "") {
           const wanted = marks.words != "" ? marks.words : same
@@ -184,7 +198,7 @@ export struct View {
             found = within(line, wanted, found + wanted.length, marks.words == "" || marks.exact)
           }
         }
-        for (const at of pair) if (at >= place && at < end) pen.box(spot(at) - 0.5, y + 1.0, letter + 1.0, row - 2.0, { border: look.quiet, radius: 3 })
+        for (const at of pair) if (at >= place && at < end) pen.box(spot(at), y + row - 3.0, letter, 1.5, { color: look.accent })
 
         // Thin lines show how deep it is. An empty line goes on with those of the one before.
         const own = indentOf(line)

@@ -1,46 +1,6 @@
-//! `import.meta.glob("./pages/*.tsx")`: which files a pattern means.
+//! Patterns for files, as in `import.meta.glob("./pages/*.tsx")` and in the `sideEffects` of a package. Pure.
 
-import { Resolver, joined } from "./resolve"
-
-/// All files that fit one of the patterns, and none of those with `!` in front, as whole paths in the order of their names.
-export function filesOf(mut resolver: Resolver, folder: string, root: string, patterns: string[]): string[] {
-  let found: string[] = []
-  const wanted: string[] = []
-  const unwanted: string[] = []
-  for (const pattern of patterns) {
-    const not = pattern.startsWith("!")
-    const own = not ? pattern.slice(1, pattern.length) : pattern
-    for (const one of alternatives(own.startsWith("/") ? `${root}${own}` : joined(folder, own))) {
-      if (not) unwanted.push(one.clone())
-      else wanted.push(one.clone())
-    }
-  }
-  for (const pattern of wanted) {
-    const parts = pattern.split("/")
-    // As much of it as is a plain path.
-    let start = 0
-    while (start < parts.length - 1 && !isPattern(parts[start])) start++
-    walk(mut resolver, parts.slice(0, start).join("/"), pattern, unwanted, mut found)
-  }
-  found.sort()
-  return found
-}
-
-function walk(mut resolver: Resolver, folder: string, pattern: string, unwanted: string[], mut found: string[]) {
-  const deep = pattern.includes("**")
-  const depth = pattern.split("/").length
-  for (const entry of resolver.names(folder)) {
-    const isFolder = entry.endsWith("/")
-    const name = isFolder ? entry.slice(0, entry.length - 1) : entry
-    if (name.startsWith(".") || name == "node_modules") continue
-    const path = `${folder}/${name}`
-    if (isFolder) {
-      if (deep || path.split("/").length < depth) walk(mut resolver, path, pattern, unwanted, mut found)
-    } else if (fits(pattern, path) && !unwanted.some(not => fits(not, path)) && !found.includes(path)) found.push(path)
-  }
-}
-
-function isPattern(part: string): bool { return part.includes("*") || part.includes("?") || part.includes("[") }
+export function isPattern(part: string): bool { return part.includes("*") || part.includes("?") || part.includes("[") }
 
 /// `a.{ts,tsx}` as `a.ts` and `a.tsx`.
 export function alternatives(pattern: string): string[] {
