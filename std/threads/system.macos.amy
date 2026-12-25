@@ -20,6 +20,9 @@ export function now(): i64 { return nanoseconds(); }
 /// How many processors there are.
 export function processors(): i64 { unsafe { return sysconf(58); } }
 
+/// Whether there are any but the first.
+export function hasThreads(): bool { return true; }
+
 /// How to ask for memory that is not a file and belongs to this program alone.
 export function ownMemory(): i32 { return 0x1002; }
 

@@ -5,7 +5,7 @@ import { writeWhole } from "./document"
 
 /// `language` is what somebody chose. It can be missing in files from before there was a choice: only what can be `null` may be.
 export struct Tab { path: string, text: string | null, cursor: i64, y: f64, language: string | null = null }
-export struct Session { folder: string, tabs: Tab[], shown: i64, side: bool, size: f64 }
+export struct Session { folder: string, tabs: Tab[], shown: i64, side: bool, size: f64, theme: string | null = null }
 
 extern function getenv(name: Ptr<u8>): Ptr<u8>
 extern function strlen(text: Ptr<u8>): i64

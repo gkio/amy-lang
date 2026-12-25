@@ -73,6 +73,7 @@ export struct Syntax {
   }
 
   name(): string { return TABLES[this._table].name }
+  number(): i64 { return this._table }
   /// What begins a comment, or nothing if there is no such thing.
   comment(): string { return TABLES[this._table].line }
 
@@ -244,6 +245,9 @@ export function languages(): string[] {
   })
   return names
 }
+
+/// The name of a file in this language, to find its icon.
+export function fileIn(language: string): string { return `a.${TABLES[TABLES.findIndex(t => t.name == language) ?? 0].endings.split(" ")[0]}` }
 
 function tableFor(path: string): i64 {
   const slash = lastOf(path, "/")

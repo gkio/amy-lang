@@ -15,7 +15,8 @@ try window("Counter") {
 
 **The body runs again whenever something happened**, and says what the window shows now. So keep the state in variables
 outside of it, change them where a control returns `true`, and never store controls. While nothing happens, nothing runs.
-`window` returns when the window is closed. macOS opens windows; Linux does not yet, but `Screen` works there.
+`window` returns when the window is closed. macOS opens windows, and `amy build --wasm` puts them into a page;
+Linux does not yet, but `Screen` works there. In a page there is one window, no `tray`, and no frame: see "Programs for the web" in SPEC.md.
 
 ## What there is
 
@@ -58,7 +59,7 @@ try window("Settings") {
 | `checkbox(label, mut on)`, `radio(label, mut value, choice)` | return whether they changed the value just now |
 | `slider(label, mut value, { from: 0, to: 1, step: 0 })` | the value is an `f64`, and with `step` only every such number. Higher than wide, it goes from the bottom to the top |
 | `input(mut text, hint = "", { lines: 1 }): bool` | a line of text, or several. `true` after each letter that changed it, not for Enter: for that, ask `shortcut("enter")` in the line after it |
-| `list(count, height, index => { }, look, moving, name)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass a `Moving`, `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0. With `name`, such as `index => files[index].name`, letters find rows |
+| `list(count, height, index => { }, look, moving, name, seen)` | any number of rows, each `height` high; only those that can be seen are described. While a folder opens or closes, pass a `Moving`, `{ from, to, share }`: of these rows, `share` is there (take it from `smooth`), and those below move along. Keep the rows until it is 0. With `name`, such as `index => files[index].name`, letters find rows. When `seen` changes, it scrolls to that row: for arrow keys that choose while the keyboard is in an input |
 | `option(label, chosen) { }` | something to choose, with anything in it; `true` once when it was. The arrow keys go to the next one |
 | `splitter(label, mut size, from, to, back = false)` | a line to pull between two parts; `size` is that of the part before it, or after it with `back` |
 | `image(picture, label)` | an `Image`: `new Image(width, height)`, then `picture.set(points)` as often as you like, 4 bytes each: blue, green, red, opacity; `take(surface, release)` shows a CVPixelBuffer of macOS without a copy |

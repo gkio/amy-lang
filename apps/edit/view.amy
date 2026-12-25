@@ -5,22 +5,9 @@ import { Cursor, Document, Kind, Move, indentOf } from "./document"
 import { Run, Syntax, Tone } from "./syntax"
 import { LONGEST, after, atColumn, columnAfter, columnOf, isWord } from "./letters"
 import { within } from "./buffer"
+import { Colors } from "./themes"
 import { now } from "clock"
 import { abs, ceil, floor, max, min, round } from "math"
-
-export struct Colors {
-  back: i64, side: i64, raised: i64, line: i64, text: i64, quiet: i64, faint: i64, accent: i64, chosen: i64
-  /// In the order of `Tone`.
-  tones: i64[]
-}
-export const DARK: Colors = {
-  back: 0x1a1b20, side: 0x15161a, raised: 0x24262d, line: 0x22242b, text: 0xd9dbe3, quiet: 0x8b8f9c, faint: 0x4b4f5c, accent: 0xf472b6, chosen: 0x3b3f55,
-  tones: [0xd9dbe3, 0x6d7280, 0xa8d5a2, 0xf5a97f, 0xf07fb8, 0x7fc8f5, 0x9db8ff, 0xf6c177, 0x9aa0b0, 0x8fd6cf, 0xf07fb8]
-}
-export const LIGHT: Colors = {
-  back: 0xffffff, side: 0xf5f5f7, raised: 0xececf0, line: 0xf4f4f7, text: 0x24262d, quiet: 0x71757f, faint: 0xb6b9c2, accent: 0xdb2777, chosen: 0xd5dcf7,
-  tones: [0x24262d, 0x8b909c, 0x3f8148, 0xb8541a, 0xc02672, 0x1273a8, 0x3b56c4, 0xa15c00, 0x5d6270, 0x137a72, 0xc02672]
-}
 
 /// Room above the first line and below the last one.
 const EDGE = 6.0
@@ -49,6 +36,7 @@ export struct View {
   _drawn: [i64, i64, i64]
   _drawnAt: i64 = 0
   _look: i64 = -1
+  _language: i64 = -1
   _letter: f64 = 0.0
   _letterSize: f64 = 0.0
   /// How much room it has, small picture and numbers included.
@@ -202,7 +190,7 @@ export struct View {
         let column = 0
         for (const run of runs) {
           if (run.from > put) column = this._put(pen, line, put, run.from, column, origin, y + under, look.tones[0], false)
-          column = this._put(pen, line, run.from, run.to, column, origin, y + under, look.tones[run.tone as i64], run.tone == Tone.Heading)
+          column = this._put(pen, line, run.from, run.to, column, origin, y + under, look.tones[run.tone as i64], run.tone == Tone.Heading || look.gray && run.tone == Tone.Keyword)
           put = run.to
         }
         if (put < line.length) this._put(pen, line, put, line.length, column, origin, y + under, look.tones[0], false)
@@ -359,14 +347,15 @@ export struct View {
   mut _read(mut d: Document, mut syntax: Syntax, look: Colors, from: i64, to: i64) {
     const [version, first, last] = this._drawn
     const fits = from >= first && (to <= last || last == d.text.lines) && first >= 0
-    if (fits && this._look == look.back && (version == d.version || now() - this._drawnAt < 200000000)) return
+    if (fits && this._look == look.number && this._language == syntax.number() && (version == d.version || now() - this._drawnAt < 200000000)) return
     const start = max((from - 200) as f64, 0.0) as i64
     const end = min((to + 200) as f64, d.text.lines as f64) as i64
     let state = syntax.stateAt(mut d.text, start, 100000)
     // Its comments are not known yet: the next picture tries again.
     this._drawn = [state < 0 ? -1 : d.version, start, end]
     this._drawnAt = state < 0 ? 0 : now()
-    this._look = look.back
+    this._look = look.number
+    this._language = syntax.number()
     if (state < 0) state = 0
     this._dots.clear()
     let runs: Run[] = []
@@ -391,7 +380,7 @@ export struct View {
   }
   mut _dot(line: i64, from: i64, to: i64, color: i64) {
     const end = min(to as f64, 88.0)
-    if (end > from as f64) this._dots.push({ line, from: from as f64, to: end, color: fade(color, 0.5) })
+    if (end > from as f64) this._dots.push({ line, from: from as f64, to: end, color: fade(color, 0.7) })
   }
 }
 

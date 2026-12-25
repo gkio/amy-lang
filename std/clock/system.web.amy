@@ -1,0 +1,18 @@
+//! The clock of a page. `system.macos.amy` has the same functions for macOS.
+
+/// Milliseconds since the page was opened, with a fraction.
+extern function amy_now(): f64;
+/// Whether the program can be put aside until later. Not while the page waits for the answer to a click or a key, and not in
+/// browsers that cannot do so at all.
+extern function amy_mayPark(): i32;
+extern function amy_park(milliseconds: f64): void;
+
+export function nanoseconds(): i64 { unsafe { return (amy_now() * 1000000.0) as i64; } }
+
+/// On macOS, a file that says when time is over. A page has none.
+export function startTimer(nanoseconds: i64): i32 { return -1; }
+
+/// The page goes on meanwhile, or else it stands still.
+export function waitUntil(time: i64) {
+  unsafe { while (nanoseconds() < time) if (amy_mayPark() == 1) amy_park((time - nanoseconds()) as f64 / 1000000.0); }
+}

@@ -1,0 +1,50 @@
+import { test } from "test"
+import { Screen, canvas } from "ui"
+import { Icons } from "./icons"
+import { Colors, colorsOf, themes } from "./themes"
+
+/// From 1 for the same color to 21 for black on white, as the rules for the web count it.
+function contrast(a: i64, b: i64): f64 {
+  const [one, two] = [light(a), light(b)]
+  return one > two ? (one + 0.05) / (two + 0.05) : (two + 0.05) / (one + 0.05)
+}
+function light(color: i64): f64 {
+  const part = (by: i64): f64 => { const share = (color >> by & 255) as f64 / 255.0; return share * share * (share * 0.2 + 0.8) }
+  return part(16) * 0.2126 + part(8) * 0.7152 + part(0) * 0.0722
+}
+
+test("every theme can be read, also beside the text", t => {
+  const names = themes()
+  t.is(names.length, 56)
+  for (const name of names) {
+    const look = colorsOf(name, true)
+    if (name != "" && name != "Black and white") t.is(look.name, name)
+    t.is(look.tones.length, 11)
+    t.is(look.dark, light(look.back) < 0.3)
+    const bad = [contrast(look.text, look.back) < 4.5, contrast(look.quiet, look.side) < 3.0, contrast(look.accent, look.back) < 2.7, contrast(look.text, look.chosen) < 3.0, look.raised == look.back]
+    t.is(`${name}: ${bad}`, `${name}: [false, false, false, false, false]`)
+  }
+  t.is([colorsOf("", true).name, colorsOf("", false).name, colorsOf("Black and white", false).name, colorsOf("gone", true).name], ["Amy Dark", "Amy Light", "White", "Amy Dark"])
+})
+
+test("a file has the icon of its name, or else of its longest ending", t => {
+  const icons = new Icons(colorsOf("", true))
+  const same = (a: string, b: string): bool => icons.file(a) == icons.file(b)
+  t.ok(same("a/b/Main.RS", "x.rs") && same("Dockerfile", "docker-compose.yml") && !same("a.d.ts", "a.ts") && !same("package.json", "a.json"))
+  t.ok(same("what.is.this", "nothing") && !same("main.amy", "nothing"))
+  t.ok(icons.folder("src", true) == icons.folder("src", false) + 1 && icons.folder("src", false) != icons.folder("some", false))
+})
+
+test("an icon looks the same, however many were drawn before it", t => {
+  const [alone, late] = [try photoAfter(0), try photoAfter(200)]
+  let same = alone.length == late.length
+  for (let i = 0; i < alone.length && same; i++) same = alone[i] == late[i]
+  t.ok(same && alone.some(point => point != alone[0]))
+})
+function photoAfter(before: i64): u8[] throws {
+  let icons = new Icons(colorsOf("", true))
+  let screen = new Screen(40, 40)
+  for (let i = 0; i < 2; i++) screen.show(() => canvas(pen => { for (let cell = 0; cell < before; cell++) icons.draw(pen, cell, 500, 500); icons.draw(pen, icons.file("a.rs"), 0, 0) }))
+  const photo = try screen.photo(2.0)
+  return photo.points.map(point => point)
+}

@@ -1,15 +1,17 @@
 //! The window: tabs, files, the bar to search, and what `main+p` opens. All of it is described anew for each picture.
-import { animate, block, button, canvas, css, hints, input, key, keyLabel, list, Moving, option, popup, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
+import { animate, block, button, canvas, css, hints, input, key, keyLabel, list, look, mix, Moving, option, popup, row, scroll, shortcut, smooth, space, splitter, text, theme, wake, Pen } from "ui"
 import { fileInfo } from "fs"
 import { Sender } from "channels"
 import { Mutex } from "shared"
 import { now } from "clock"
 import { floor, max, min } from "math"
 import { Document, Move } from "./document"
-import { Syntax, languages, lastOf } from "./syntax"
-import { DARK, LIGHT, Marks, View } from "./view"
-import { Entry, Found, fits, look } from "./project"
-import { Session, Tab, store } from "./session"
+import { Syntax, fileIn, languages, lastOf } from "./syntax"
+import { Marks, View } from "./view"
+import { Entry, Found, entriesOf, fits } from "./project"
+import { Icons } from "./icons"
+import { AMY, Colors, PLAIN, colorsOf, controls, on, themes } from "./themes"
+import { Session, Tab } from "./session"
 
 /// `language` is what somebody chose, or empty if the ending of the name says it.
 export struct File { id: i64, d: Document, syntax: Syntax, view: View, language: string = "", modified: i64 = 0, differs: bool = false, _title: string = "", _titled: i64 = -1 }
@@ -19,9 +21,11 @@ extend File {
   mut speak(language: string) { this.language = language.clone(); this.syntax = new Syntax(this.d.path, language) }
 }
 
-export enum Ask { None, Go, Search, Save, Leave, Language }
-struct Item { title: string, detail: string, points: i64, path: string = "", line: i64 = -1, command: i64 = -1, language: string = "" }
-const COMMANDS = ["Save", "Save as ...", "New file", "Close file", "Find", "Find and replace", "Find in all files", "Go to line", "Go to function", "Comment lines", "Double lines", "Delete lines", "Move lines up", "Move lines down", "Select all of this word", "Split into lines", "Show or hide the files", "Larger text", "Smaller text", "Choose language"]
+export enum Ask { None, Go, Search, Save, Leave, Language, Theme }
+struct Item { title: string, detail: string, points: i64, path: string = "", line: i64 = -1, command: i64 = -1, language: string = "", theme: string = "", icon: i64 = -1 }
+const COMMANDS = ["Save", "Save as ...", "New file", "Close file", "Find", "Find and replace", "Find in all files", "Go to line", "Go to function", "Comment lines", "Double lines", "Delete lines", "Move lines up", "Move lines down", "Select all of this word", "Split into lines", "Show or hide the files", "Larger text", "Smaller text", "Choose language", "Choose theme"]
+/// The sign of each command.
+const SIGNS = ["save", "save-all", "file-plus", "file-x", "search", "replace", "search", "hash", "square-function", "message-square-code", "copy", "trash", "arrow-up", "arrow-down", "text-cursor-input", "split", "panel-left", "a-arrow-up", "a-arrow-down", "code-xml", "palette"]
 
 /// What the tasks in the background found, and what they should search for.
 export struct Shared { files: string[], found: Found[], wanted: string = "" }
@@ -62,15 +66,22 @@ export struct App {
   message: string = ""
   _last: i64 = 0
   _looked: i64 = 0
-  /// Whether it writes down what is open, which tests do not want.
-  keeps: bool = false
+  /// Where what is open goes, to be written down. Tests have none.
+  keeps: Sender<Session> | null = null
   _stored: i64 = 0
   _storedAt: i64 = 0
   seconds: f64 = 0.0
+  /// The name of the theme, or empty for the usual one.
+  theme: string = ""
+  icons: Icons
+  _look: Colors
+  /// For which theme these colors, icons and this sheet are.
+  _dressed: string = "-"
+  _sheet: string = ""
 
   static new(folder: string): App {
-    let app: App = { folder, ask: Ask.None }
-    if (folder != "") app._entries = look(folder, 0)
+    let app: App = { folder, ask: Ask.None, icons: new Icons(colorsOf(AMY, true)), _look: colorsOf(AMY, true) }
+    if (folder != "") app._entries = entriesOf(folder, 0)
     return app
   }
 
@@ -142,14 +153,19 @@ export struct App {
   }
 
   /// Keeps what is not saved every few seconds, so that not even a crash loses more.
-  /// ponytail: not above 10 MB, which would be felt while typing. A thread could write those.
+  /// ponytail: not above 10 MB, since all of it is written each time.
   mut _remember(time: i64) {
     let [size, versions] = [0, 0]
     for (const file of this.files) { versions += file.d.version; if (file.d.isDirty()) size += file.d.text.length }
     if (versions == this._stored || time - this._storedAt < 2000000000 || size > 10000000) return
     this._stored = versions
     this._storedAt = time
-    if (size > 0 && this.keeps) store(this.session())
+    if (size > 0) this._keep()
+  }
+  /// A thread writes it: a busy disk can take a tenth of a second, and nobody should feel that while typing.
+  _keep() {
+    const keeps = this.keeps
+    if (keeps != null) try { keeps.send(this.session()) } catch { }
   }
 
   session(): Session {
@@ -158,12 +174,13 @@ export struct App {
       const text = file.d.isDirty() ? file.d.whole() : null
       tabs.push({ path: file.d.path.clone(), text, cursor: file.d.cursors[0].to, y: file.view.y.at, language: file.language.clone() })
     }
-    return { folder: this.folder.clone(), tabs, shown: this.shown, side: this.side, size: this.size }
+    return { folder: this.folder.clone(), tabs, shown: this.shown, side: this.side, size: this.size, theme: this.theme.clone() }
   }
 
   mut restore(session: Session) {
     this.side = session.side
     this.size = session.size
+    this.theme = (session.theme ?? "").clone()
     for (const tab of session.tabs) {
       const text = tab.text
       if (text != null) { let d = new Document(tab.path, text); d.touch(); this._add(d) }
@@ -191,7 +208,7 @@ export struct App {
     this._watch()
     this._remember(time)
     this._keys()
-    css(SHEET)
+    this._dress()
     row("app") {
       const wide = smooth(this.side && this.folder != "" ? this.wide : 0.0, 22.0)
       if (wide > 1.0) {
@@ -209,45 +226,66 @@ export struct App {
     if (this.ask == Ask.Leave) this._leave()
   }
 
+  /// Puts on the theme. While somebody goes through the list, it is the one they are at.
+  mut _dress() {
+    const name = this.ask == Ask.Theme && this._picked < this._items.length ? this._items[this._picked].theme : this.theme
+    const isDark = theme().dark
+    const wanted = `${name} ${isDark}`
+    if (wanted != this._dressed) {
+      this._dressed = wanted
+      this._look = colorsOf(name, isDark)
+      this.icons.paint(colorsOf(name, isDark))
+      const own = this._look
+      this._sheet = `window { --back: ${hex(own.back)}; --side: ${hex(own.side)}; --raised: ${hex(own.raised)}; --quiet: ${hex(own.quiet)}; --rose: ${hex(own.accent)}; --on: ${hex(on(own.accent))}; --picked: ${hex(mix(own.raised, own.accent, 0.2))}; background: var(--back) }`
+    }
+    // The usual one leaves the controls to the system, which knows who needs more contrast.
+    if (name != AMY) look(controls(this._look))
+    css(SHEET)
+    css(this._sheet)
+  }
+
   mut _page() {
-    const dark = theme().dark
+    const colors = this._look
     mut file = this.files[this.shown]
     const marks: Marks = { words: this.find ? this._words : "" }
     const label = titleOf(mut file)
     const seconds = this.seconds
     key(file.id) {
-      canvas((pen: Pen) => { if (dark) file.view.show(pen, mut file.d, mut file.syntax, DARK, marks, seconds, label); else file.view.show(pen, mut file.d, mut file.syntax, LIGHT, marks, seconds, label) }, "page", "Text")
+      canvas((pen: Pen) => { file.view.show(pen, mut file.d, mut file.syntax, colors, marks, seconds, label) }, "page", "Text")
     }
     this.size = file.view.size
     if (file.view.wide > 0.0) this._room = file.view.wide
   }
 
   mut _tabs(bare: bool) {
-    let close = -1
+    let [close, fresh] = [-1, false]
     const numbered = hints()
     // They get narrower, and when that does not help, only those around the shown one are there.
     const count = this.files.length
-    const room = this._room - (bare ? 90.0 : 16.0)
-    const most = room <= 0.0 || count as f64 * 74.0 <= room ? count : max(floor((room - 48.0) / 74.0), 1.0) as i64
+    const room = this._room - (bare ? 124.0 : 50.0)
+    const most = room <= 0.0 || count as f64 * 98.0 <= room ? count : max(floor((room - 48.0) / 98.0), 1.0) as i64
     if (this.shown < this._first) this._first = this.shown
     if (this.shown >= this._first + most) this._first = this.shown - most + 1
     if (this._first + most > count) this._first = count - most
     row(bare ? "tabs bare" : "tabs") {
       for (let i = this._first; i < this._first + most; i++) {
-        mut file = this.files[i]
-        const title = titleOf(mut file)
-        key(file.id) {
+        const title = titleOf(mut this.files[i])
+        const [id, dirty, icon] = [this.files[i].id, this.files[i].d.isDirty(), iconOf(this.icons, this.files[i])]
+        key(id) {
           if (option(title, i == this.shown, () => {
+            this.icons.show(icon)
             text(title, "name")
             // Who holds the key and hesitates sees which number goes where.
             if (numbered && i < 9) text(`${i + 1}`, "close number")
-            else if (button(file.d.isDirty() ? "●" : "×", file.d.isDirty() ? "close dirty" : "close")) close = i
+            else if (button(dirty ? "●" : "×", dirty ? "close dirty" : "close")) close = i
           }, "tab")) this.shown = i
         }
       }
       if (most < count && button(`+${count - most}`, "close more")) this.begin(Ask.Go, "")
+      if (this.icons.button("New file", "plus", this._look)) fresh = true
     }
     if (close >= 0) this.close(close)
+    if (fresh) this.create()
   }
 
   mut _tree() {
@@ -262,6 +300,7 @@ export struct App {
         if (option(entry.name, entry.path == path, () => {
           block({ width: entry.depth as f64 * 14.0 })
           text(entry.isFolder ? "›" : "", open ? "arrow open" : "arrow")
+          this.icons.show(entry.isFolder ? this.icons.folder(entry.name, open) : this.icons.file(entry.name))
           text(entry.name, entry.isFolder ? "folder" : "file")
         }, { class: "entry", waits: true, keys: !entry.isFolder ? "" : open ? "left" : "right" })) pressed = i
       }
@@ -309,23 +348,30 @@ export struct App {
   }
 
   mut _status() {
-    mut file = this.files[this.shown]
+    const file = this.files[this.shown]
     const c = file.d.cursors[file.d.cursors.length - 1]
     const line = file.d.text.lineOf(c.to)
     const column = c.to - file.d.text.lineStart(line) + 1
-    let [chosen, asks] = [0, false]
+    let [chosen, asks, dresses, turns] = [0, false, false, false]
+    const icon = this.icons.file(fileIn(file.syntax.name()))
     for (const one of file.d.cursors) chosen += one.end() - one.start()
     row("status") {
+      if (this.folder != "" && this.icons.button(this.side ? "Hide the files" : "Show the files", "panel-left", this._look)) turns = true
       text(file.d.cursors.length > 1 ? `${file.d.cursors.length} cursors` : `Line ${line + 1}, column ${column}`)
       if (chosen > 0) text(`${chosen} chosen`)
       if (file.differs) text("Changed on disk", "warning")
-      text(this.message)
-      space()
+      text(this.message, "message")
       text(file.d.unit == "\t" ? "Tabs" : `Spaces: ${file.d.unit.length}`)
       if (file.d.text.crlf) text("CRLF")
-      if (button(file.syntax.name(), "language")) asks = true
+      block("speaks") {
+        this.icons.show(icon)
+        if (button(file.syntax.name(), "language")) asks = true
+      }
+      if (this.icons.button("Choose theme", "palette", this._look)) dresses = true
     }
     if (asks) this.begin(Ask.Language, "")
+    if (dresses) this.begin(Ask.Theme, "")
+    if (turns) this.side = !this.side
   }
 
   // ---- searching in the file ----
@@ -338,16 +384,18 @@ export struct App {
     const [from, to] = [now.start(), now.end()]
     block({ class: "find", height: high }) {
       row("line") {
+        this.icons.show(this.icons.sign("search"), 0.65)
         if (input(mut this._words, "Find", { class: "field", autofocus: true })) this._next_(true, from)
         if (shortcut("enter")) this._next_(true, to)
         if (shortcut("shift+enter")) this._next_(false, from)
         if (this._words != "") { this._tally(); text(this._count == 0 ? "Nothing" : `${this._count} found`, "count") }
-        if (button("‹", "small")) this._next_(false, from)
-        if (button("›", "small")) this._next_(true, to)
+        if (this.icons.button("Previous", "chevron-up", this._look)) this._next_(false, from)
+        if (this.icons.button("Next", "chevron-down", this._look)) this._next_(true, to)
         if (button("All", "small") && this._words != "") { this.files[at].d.chooseEvery(this._words, false); this.find = false }
-        if (button("×", "small")) this.find = false
+        if (this.icons.button("Close", "x", this._look)) this.find = false
       }
       if (this.replace) row("line") {
+        this.icons.show(this.icons.sign("replace"), 0.65)
         input(mut this._other, "Replace with", "field")
         if ((shortcut("enter") || button("Replace", "small")) && this._words != "") {
           if (to - from == this._words.length && this.files[at].d.text.search(this._words, from, false) == from) this.files[at].d.write(this._other)
@@ -385,16 +433,16 @@ export struct App {
     if (shortcut("main+p")) this.begin(Ask.Go, "")
     if (shortcut("main+shift+p")) this.begin(Ask.Go, ">")
   }
-  mut begin(ask: Ask, typed: string) { this.ask = ask; this._typed = typed; this._picked = 0; this._itemsFor = "-" }
+  mut begin(ask: Ask, typed: string) { this.ask = ask; this._typed = typed; this._picked = 0; this._itemsFor = "-"; this._items = [] }
 
   mut _palette(shared: Mutex<Shared>, ask: Sender<bool>) {
-    const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save || this.ask == Ask.Language
+    const asks = this.ask == Ask.Go || this.ask == Ask.Search || this.ask == Ask.Save || this.ask == Ask.Language || this.ask == Ask.Theme
     if (!asks) return
     block("veil") {
       if (popup("palette", () => {
         // The page hears nothing while this is open.
         this._starts()
-        const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : this.ask == Ask.Language ? "Language" : "File name, :line, @function, >command"
+        const hint = this.ask == Ask.Save ? "Path of the file" : this.ask == Ask.Search ? "Find in all files" : this.ask == Ask.Language ? "Language" : this.ask == Ask.Theme ? "Theme" : "File name, :line, @function, >command"
         if (input(mut this._typed, hint, { class: "ask", autofocus: true })) this._picked = 0
         this._fill(shared, ask)
         if (shortcut("down")) this._picked = this._picked + 1 < this._items.length ? this._picked + 1 : 0
@@ -402,18 +450,36 @@ export struct App {
         let taken = shortcut("enter") ? this._picked : -1
         const count = this._items.length
         // All languages can be seen at once, in two columns.
-        const all = this.ask == Ask.Language
-        const from = all ? 0 : max(this._picked as f64 - 11.0, 0.0) as i64
-        block(all ? "items two" : "items") {
-          for (let i = from; i < count && (all || i < from + 12); i++) {
-            const item = this._items[i]
-            if (option(item.title, i == this._picked, () => { text(item.title, "title"); space(); text(item.detail, "detail") }, "item")) taken = i
-          }
+        if (this.ask == Ask.Language) block("items two") { for (let i = 0; i < count; i++) if (this._row(i)) taken = i }
+        else if (count > 0) key(this._itemsFor) {
+          list(count, 31, i => { if (this._row(i)) taken = i }, { class: "items", height: min(count as f64, 12.0) * 31.0 }, null, i => "", this._picked)
         }
         if (this.ask == Ask.Save && taken >= 0) { this.save(this._typed); this.ask = Ask.None }
         else if (taken >= 0 && taken < count) this._take(taken)
       })) this.ask = Ask.None
     }
+  }
+
+  mut _row(i: i64): bool {
+    const [title, detail, theme] = [this._items[i].title.clone(), this._items[i].detail.clone(), this._items[i].theme.clone()]
+    const icon = this._items[i].icon >= 0 ? this._items[i].icon : this.icons.file(this._items[i].path == "" ? title : this._items[i].path)
+    return option(title, i == this._picked, () => {
+      if (this.ask == Ask.Theme) this._sample(theme); else this.icons.show(icon)
+      text(title, "title")
+      space()
+      text(detail, "detail")
+    }, "item")
+  }
+
+  /// The colors of a theme, on its own background.
+  _sample(name: string) {
+    const own = colorsOf(name, theme().dark)
+    canvas(pen => {
+      pen.box(0, 0, 66, 18, { color: own.back, border: mix(own.back, own.text, 0.25), radius: 5 })
+      const some = [own.tones[0], own.tones[4], own.tones[6], own.tones[2], own.accent]
+      for (let i = 0; i < some.length; i++) pen.box(8.0 + i as f64 * 11.0, 6, 6, 6, { color: some[i], radius: 3 })
+      pen.passWheel()
+    }, "sample")
   }
 
   /// What fits what was typed, best first.
@@ -436,17 +502,32 @@ export struct App {
     let items: Item[] = []
     if (typed.startsWith(":")) {
       const line = parseInt(typed.slice(1, typed.length)) ?? 0
-      this._items = [{ title: `Go to line ${line}`, detail: "", points: 0, line: line - 1 }]
+      this._items = [{ title: `Go to line ${line}`, detail: "", points: 0, line: line - 1, icon: this.icons.sign("hash") }]
       return
     }
     if (this.ask == Ask.Language) {
       if (typed == this._itemsFor) return
       this._itemsFor = typed.clone()
       const now = this.files[this.shown].syntax.name()
-      for (const name of languages()) { const points = fits(name, typed); if (points != -1) items.push({ title: name.clone(), detail: name == now ? "✓" : "", points, language: name.clone() }) }
+      for (const name of languages()) { const points = fits(name, typed); if (points != -1) items.push({ title: name.clone(), detail: name == now ? "✓" : "", points, language: name.clone(), icon: this.icons.file(fileIn(name)) }) }
       items.sort((a, b) => b.points - a.points)
       this._items = items
       if (typed == "") this._picked = this._items.findIndex(item => item.title == now) ?? 0
+      return
+    }
+    if (this.ask == Ask.Theme) {
+      if (typed == this._itemsFor) return
+      this._itemsFor = typed.clone()
+      const names = themes()
+      for (let i = 0; i < names.length; i++) {
+        const [name, title] = [names[i], names[i] == AMY ? "Amy" : names[i]]
+        const points = fits(title, typed)
+        const kind = name == AMY || name == PLAIN ? "like the system" : colorsOf(name, true).dark ? "dark" : "light"
+        if (points != -1) items.push({ title: title.clone(), detail: name == this.theme ? `✓  ${kind}` : kind, points: typed == "" ? -i : points, theme: name.clone() })
+      }
+      items.sort((a, b) => b.points - a.points)
+      this._items = items
+      if (typed == "") this._picked = this._items.findIndex(item => item.theme == this.theme) ?? 0
       return
     }
     let count = 0
@@ -458,7 +539,7 @@ export struct App {
       const words = typed.slice(1, typed.length).trim()
       for (let i = 0; i < COMMANDS.length; i++) {
         const points = fits(COMMANDS[i], words)
-        if (points != -1) items.push({ title: COMMANDS[i], detail: keyLabel(SHORTCUTS[i]), points, command: i })
+        if (points != -1) items.push({ title: COMMANDS[i], detail: keyLabel(SHORTCUTS[i]), points, command: i, icon: this.icons.sign(SIGNS[i]) })
       }
     } else if (typed.startsWith("@")) {
       mut d = this.files[this.shown].d
@@ -467,7 +548,7 @@ export struct App {
       for (let i = 0; i < lines.length; i++) {
         const title = defines(lines[i])
         const points = title == "" ? -1 : fits(title, words)
-        if (points != -1) items.push({ title: title.clone(), detail: `${i + 1}`, points: words == "" ? -i : points, line: i })
+        if (points != -1) items.push({ title: title.clone(), detail: `${i + 1}`, points: words == "" ? -i : points, line: i, icon: this.icons.sign("square-function") })
       }
     } else {
       for (const file of this.files) if (file.d.path != "" && fits(file.d.path, typed) != -1) items.push({ title: nameOf(file.d.path), detail: "open", points: fits(nameOf(file.d.path), typed) + 1500, path: file.d.path.clone() })
@@ -493,8 +574,12 @@ export struct App {
   mut _take(at: i64) {
     const [path, line, command] = [this._items[at].path.clone(), this._items[at].line, this._items[at].command]
     const language = this._items[at].language.clone()
+    const [dresses, theme] = [this.ask == Ask.Theme, this._items[at].theme.clone()]
     this.ask = Ask.None
+    if (dresses) this.theme = theme
     if (language != "") this.files[this.shown].speak(language)
+    // A choice is kept at once, and not only when the text changes.
+    if (dresses || language != "") this._keep()
     if (path != "") this.open(path)
     if (line >= 0) {
       mut file = this.files[this.shown]
@@ -538,6 +623,7 @@ export struct App {
       case "Larger text": this._resize(1.0)
       case "Smaller text": this._resize(-1.0)
       case "Choose language": this.begin(Ask.Language, "")
+      case "Choose theme": this.begin(Ask.Theme, "")
       default: {}
     }
   }
@@ -583,16 +669,22 @@ export struct App {
   }
 }
 /// In the order of `COMMANDS`.
-const SHORTCUTS = ["main+s", "main+shift+s", "main+n", "main+w", "main+f", "main+alt+f", "main+shift+f", "main+g", "main+r", "main+/", "main+shift+d", "main+shift+k", "alt+up", "alt+down", "main+shift+g", "main+shift+l", "main+b", "main++", "main+-", "main+k m"]
+const SHORTCUTS = ["main+s", "main+shift+s", "main+n", "main+w", "main+f", "main+alt+f", "main+shift+f", "main+g", "main+r", "main+/", "main+shift+d", "main+shift+k", "alt+up", "alt+down", "main+shift+g", "main+shift+l", "main+b", "main++", "main+-", "main+k m", "main+k main+t"]
 
 function list_(folder: string, depth: i64, opened: string[], all: Entry[]) {
-  for (const entry of look(folder, depth)) {
+  for (const entry of entriesOf(folder, depth)) {
     all.push({ path: entry.path.clone(), name: entry.name.clone(), depth, isFolder: entry.isFolder })
     if (entry.isFolder && opened.includes(entry.path)) list_(entry.path, depth + 1, opened, all)
   }
 }
 
 export function nameOf(path: string): string { return path == "" ? "Untitled" : path.slice(lastOf(path, "/") + 1, path.length).clone() }
+
+/// By its name, or by the language that somebody chose if the name says nothing.
+function iconOf(icons: Icons, file: File): i64 {
+  const own = file.d.path == "" ? 0 : icons.file(file.d.path)
+  return own > 0 ? own : icons.file(fileIn(file.syntax.name()))
+}
 
 /// A file without a name is called like its first line that is not empty. That is only looked for again after a change.
 export function titleOf(mut file: File): string {
@@ -607,6 +699,8 @@ function firstLine(mut d: Document): string {
   const start = d.text.slice(0, end).trimStart()
   return start == "" ? nameOf("") : start.slice(0, start.indexOf("\n") ?? start.length).trimEnd().clone()
 }
+
+function hex(color: i64): string { return `rgb(${color >> 16 & 255} ${color >> 8 & 255} ${color & 255})` }
 
 /// The line without its bracket, if something gets its name there.
 function defines(line: string): string {
@@ -625,8 +719,11 @@ function defines(line: string): string {
 }
 
 const SHEET = `
-window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; --raised: #24262d; --quiet: #8b8f9c; --rose: #f472b6; background: var(--back) }
-@media (prefers-color-scheme: light) { window { --back: #ffffff; --side: #f5f5f7; --raised: #ececf0; --quiet: #71757f; --rose: #db2777 } }
+window { padding: 0; gap: 0; font-size: 13px }
+.icon { flex: none; width: 16px; height: 16px }
+.sign { flex: none; width: 24px; height: 20px }
+.sample { flex: none; width: 66px; height: 18px }
+.speaks { display: flex; align-items: center; gap: 2px }
 .app { display: flex; flex: 1; min-height: 0; gap: 0 }
 .side { display: flex; flex-direction: column; background: var(--side); overflow: hidden; gap: 0 }
 .head { height: 38px; flex: none; padding: 11px 0 0 84px }
@@ -642,7 +739,8 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .main { display: flex; flex-direction: column; flex: 1; min-width: 0; gap: 0 }
 .tabs { display: flex; height: 38px; flex: none; gap: 2px; padding: 6px 8px 0 8px; background: var(--side); overflow: hidden }
 .tabs.bare { padding-left: 82px }
-.tab { display: flex; flex: 0 1 180px; min-width: 72px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 12px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
+.tabs .sign { height: 32px }
+.tab { display: flex; flex: 0 1 180px; min-width: 96px; height: 32px; align-items: center; gap: 6px; padding: 0 6px 0 10px; border-radius: 8px 8px 0 0; color: var(--quiet); background: transparent; transition: background 120ms, color 120ms }
 .tab:hover { background: var(--raised) }
 .tab:checked { background: var(--back); color: var(--text) }
 .name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
@@ -652,24 +750,25 @@ window { padding: 0; gap: 0; font-size: 13px; --back: #1a1b20; --side: #15161a; 
 .dirty { color: var(--rose); font-size: 9px }
 .number { background: var(--border); color: var(--text); font-size: 11px }
 .page { flex: 1; min-height: 0; background: var(--back) }
-.status { display: flex; height: 25px; flex: none; align-items: center; gap: 18px; padding: 0 12px; background: var(--side); color: var(--quiet); font-size: 11.5px }
-.language { height: 19px; padding: 0 6px; margin-right: -6px; border: none; border-radius: 5px; line-height: 19px; font-size: 11.5px; color: var(--quiet); background: transparent }
+.status { display: flex; height: 25px; flex: none; align-items: center; gap: 18px; padding: 0 12px; background: var(--side); color: var(--quiet); font-size: 11.5px; white-space: nowrap }
+.message { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis }
+.language { height: 19px; padding: 0 6px; border: none; border-radius: 5px; line-height: 19px; font-size: 11.5px; color: var(--quiet); background: transparent }
 .language:hover { background: var(--raised); color: var(--text) }
 .warning { color: var(--rose) }
 .find { flex: none; padding: 9px 10px 0 10px; gap: 8px; background: var(--side); overflow: hidden }
 .line { display: flex; align-items: center; gap: 6px }
+.line .sign { height: 28px; width: 28px }
 .field { flex: 1; height: 28px; padding: 4px 9px; border-radius: 7px }
 .count { color: var(--quiet); font-size: 12px; padding: 0 6px }
 .small { height: 28px; padding: 0 10px; border-radius: 7px; line-height: 26px }
-.strong { background: var(--rose); border-color: transparent; color: white }
+.strong { background: var(--rose); border-color: transparent; color: var(--on) }
 .veil { position: fixed; inset: 0; background: rgb(0 0 0 / 0.22); animation: dim 140ms ease-out }
 .palette { position: absolute; top: 56px; left: calc(50% - 290px); width: 580px; padding: 8px; gap: 6px; border-radius: 14px; background: var(--raised); border: 1px solid var(--border); box-shadow: 0 18px 60px rgb(0 0 0 / 0.45); animation: drop 190ms cubic-bezier(0.2, 1.1, 0.3, 1) }
 .ask { width: 100%; height: 36px; padding: 8px 12px; border-radius: 9px; font-size: 14px }
-.items { gap: 1px }
 .two { display: grid; grid-auto-flow: column; grid-template-columns: 1fr 1fr; grid-template-rows: repeat(10, 30px); gap: 1px 6px }
-.item { display: flex; height: 30px; align-items: center; gap: 12px; padding: 0 12px; border-radius: 8px; background: transparent; overflow: hidden }
+.item { display: flex; flex: 1; min-width: 0; height: 30px; align-items: center; gap: 12px; padding: 0 12px; border-radius: 8px; background: transparent; overflow: hidden }
 .item:hover { background: rgb(127 127 140 / 0.12) }
-.item:checked { background: rgb(244 114 182 / 0.18) }
+.item:checked { background: var(--picked) }
 .title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .detail { color: var(--quiet); font-size: 11.5px; white-space: nowrap }
 .ask-first { width: 420px; left: calc(50% - 210px); padding: 18px; gap: 16px }

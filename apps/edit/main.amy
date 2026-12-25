@@ -7,7 +7,7 @@ import { Group } from "tasks"
 import { wake, window } from "ui"
 import { App, Shared } from "./app"
 import { Found, searchAll, walk } from "./project"
-import { environment, load, store } from "./session"
+import { Session, environment, load, store } from "./session"
 
 function full(path: string): string { return path.startsWith("/") ? path.clone() : path == "." ? environment("PWD") : `${environment("PWD")}/${path}` }
 function isFolder(path: string): bool { try { readFolder(path); return true } catch { return false } }
@@ -17,7 +17,8 @@ const last = load()
 let folder = given.find(path => isFolder(path)) ?? ""
 if (given.length == 0 && last != null) folder = last.folder
 let app = new App(folder)
-app.keeps = true
+const sessions = new Channel<Session>(2)
+app.keeps = sessions.sender()
 if (last != null && (given.length == 0 || last.folder == folder)) app.restore(last)
 for (const path of given) if (path != folder) app.open(path)
 
@@ -40,7 +41,14 @@ if (folder != "") group.thread(() => {
   } catch { }
 })
 
+const keeping = group.thread(sessions => {
+  try { while (true) { const session = sessions.receive(); if (session == null) return; store(session) } } catch { }
+}, sessions)
+
 try window("Amy Edit", { width: 1180, height: 780, bar: false }) { app.show(shared, ask) }
+// What is still being written goes first: it has the same file.
+app.keeps = null
+keeping.join()
 store(app.session())
-// Not after the thread, which may still go through a large folder.
+// Not after the other thread, which may still go through a large folder.
 quit(0)

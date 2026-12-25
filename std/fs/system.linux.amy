@@ -6,6 +6,20 @@ export const nameAt = 19;
 export const modifiedAt = 11;
 export const sizeAt = 6;
 
+extern function getrlimit(kind: i32, limit: Ptr<i64>): i32;
+extern function setrlimit(kind: i32, limit: Ptr<i64>): i32;
+
+/// Lets the program open as many files as the system allows without asking anybody. Programs may usually open 1,024 to start
+/// with, and every connection is one. 7 is RLIMIT_NOFILE.
+export function openMoreFiles() {
+  let limit: i64[2];
+  unsafe {
+    if (getrlimit(7, __address(limit[0])) != 0 || limit[0] >= limit[1]) return;
+    limit[0] = limit[1];
+    setrlimit(7, __address(limit[0]));
+  }
+}
+
 // ---- watching, with inotify ----
 
 extern function inotify_init1(flags: i32): i32;

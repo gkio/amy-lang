@@ -1,6 +1,7 @@
 //! Size, alignment and field offsets of every type.
 use amy_ast::intern::{Map, Set};
 use crate::Shapes;
+use amy_common::target::Target;
 use amy_hir::types::{Ty, Types, ARRAY, ROOM, T};
 
 pub struct Layout {
@@ -22,17 +23,24 @@ pub(crate) const FREE: u8 = 160;
 
 /// Lays out every struct type and choice, and those that hold what a closure uses. None contains itself other than in
 /// a box; the checker guarantees it.
-pub fn layouts(types: &Types, shapes: &Shapes) -> Map<Ty, Layout> {
-    let mut done = Map::default();
+pub fn layouts(types: &Types, shapes: &Shapes, target: Target) -> Map<Ty, Layout> {
+    let mut done = Done { layouts: Map::default(), highest: if target.web() { 3 } else { 7 } };
     for ty in shapes.fields.keys() {
         size_align(types, shapes, &mut done, *ty);
     }
-    done
+    done.layouts
+}
+
+/// What was laid out so far, and which of the 8 bytes for an address is the highest one that is in use.
+struct Done {
+    layouts: Map<Ty, Layout>,
+    highest: u64,
 }
 
 /// How many bytes a value of type `t` takes, all parts of which are recorded.
 pub fn size(types: &Types, shapes: &Shapes, t: Ty) -> u64 {
-    size_align(types, shapes, &mut Map::default(), t).0
+    // Where a byte is that says something else does not matter for that.
+    size_align(types, shapes, &mut Done { layouts: Map::default(), highest: 7 }, t).0
 }
 
 /// The types of values that are in a union or a box, whole or as a part. Where one was, there can be one of another type
@@ -62,11 +70,11 @@ pub fn scalar(types: &Types, t: Ty) -> Option<(u64, u64)> {
     Some((size, size))
 }
 
-fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty) -> (u64, u64) {
+fn size_align(types: &Types, shapes: &Shapes, done: &mut Done, t: Ty) -> (u64, u64) {
     if let Some(scalar) = scalar(types, t) {
         return scalar;
     }
-    if let Some(layout) = done.get(&t) {
+    if let Some(layout) = done.layouts.get(&t) {
         return (layout.size, layout.align);
     }
     let layout = match types.kind(t) {
@@ -74,7 +82,7 @@ fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty)
         // A union has no member 0, so that can stand for null.
         T::Option(inner) if types.is_union(*inner) => {
             let (size, align) = size_align(types, shapes, done, *inner);
-            Layout { size, align, offsets: Vec::new(), tag: done[inner].tag, null: 0, free: done[inner].free }
+            Layout { size, align, offsets: Vec::new(), tag: done.layouts[inner].tag, null: 0, free: done.layouts[inner].free }
         }
         T::Option(inner) if let (size, align) = size_align(types, shapes, done, *inner) && let Some((at, null)) = free(types, shapes, done, *inner) => {
             Layout { size, align, offsets: Vec::new(), tag: Some(at), null, free: (null > FREE).then(|| (at, null - 1)) }
@@ -107,7 +115,7 @@ fn size_align(types: &Types, shapes: &Shapes, done: &mut Map<Ty, Layout>, t: Ty)
         }
     };
     let result = (layout.size, layout.align);
-    done.insert(t, layout);
+    done.layouts.insert(t, layout);
     result
 }
 
@@ -131,12 +139,12 @@ fn structure(sizes: &[(u64, u64)], in_order: bool) -> Layout {
 }
 
 /// A byte in a type that is laid out, and a value that it never has.
-fn free(types: &Types, shapes: &Shapes, done: &Map<Ty, Layout>, t: Ty) -> Option<(u64, u8)> {
+fn free(types: &Types, shapes: &Shapes, done: &Done, t: Ty) -> Option<(u64, u8)> {
     match types.kind(t) {
         T::Bool => Some((0, u8::MAX)),
         // No address of a program is that high.
-        T::Function(..) => Some((7, u8::MAX)),
+        T::Function(..) => Some((done.highest, u8::MAX)),
         T::Enum(id) => (!shapes.crowded.contains(id)).then_some((0, u8::MAX)),
-        _ => done.get(&t)?.free,
+        _ => done.layouts.get(&t)?.free,
     }
 }

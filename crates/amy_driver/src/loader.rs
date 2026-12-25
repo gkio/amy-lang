@@ -337,9 +337,7 @@ impl Loader {
     }
 
     fn standard(&mut self, name: &str, from: Span) -> Result<usize, Diag> {
-        let Some(text) = amy_std::module(name, self.target.linux) else {
-            return Err(Diag::new(from, format!("there is no standard module \"{name}\"")));
-        };
+        let text = amy_std::module(name, self.target.system).map_err(|why| Diag::new(from, why))?;
         let key = standard_key(name);
         if let Some(id) = self.loaded.get(&key) {
             return Ok(id.expect("standard modules do not import each other in circles"));

@@ -6,7 +6,7 @@ use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
 use amy_common::target::Target;
-use amy_driver::{Input, cache, clang, recorded};
+use amy_driver::{Input, cache, clang, recorded, web};
 use amy_driver::loader::Loads;
 use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -29,6 +29,8 @@ const USAGE: &str = "usage:
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
   amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
+  amy build --wasm <file.amy>      make a folder with a web page that runs the program, for any web server
+  amy run --wasm <file.amy>        run it as WebAssembly in Node, which has no windows
   amy record <file.amy> [args...]  run, and keep what the program does often. `amy record --more` adds to it
   amy build --recorded <file.amy>  the same as `build`, but made for what was recorded, which often makes it faster
   amy build --library <file.amy>   compile to a library for C, with the `extern` functions written there
@@ -80,6 +82,10 @@ fn main() -> ExitCode {
         }
         ["help", command] => return help(command, false),
         ["-e", text, ref rest @ ..] => run(Input::Eval(text), mode, rest).map(|never| match never {}),
+        ["run", "--wasm", file, ref rest @ ..] if mode == Mode::Fast => {
+            let compiled = on_big_stack(|| amy_driver::compile_for(Target::WEB, Input::File(file), mode, &mut Vec::new()));
+            compiled.and_then(|compiled| web::run(&compiled, rest)).map(|status| ExitCode::from(status.code().map_or(1, |code| code as u8)))
+        }
         ["run", file, ref rest @ ..] => run(Input::File(file), mode, rest).map(|never| match never {}),
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
         ["test"] => amy_test_runner::test(None, soon),
@@ -213,6 +219,7 @@ impl<'a> Build<'a> {
                 Some(("--target", name)) => { build.target = Target::named(name)?; continue }
                 Some(("--sign", name)) => { build.identity = Some(name); continue }
                 Some(("--notarize", name)) => { build.profile = Some(name); continue }
+                None if *option == "--wasm" => { build.target = Target::WEB; continue }
                 None if *option == "--recorded" => { build.recorded = true; continue }
                 None if *option == "--library" => Kind::Library,
                 None if *option == "--app" => Kind::App,
@@ -234,7 +241,10 @@ impl<'a> Build<'a> {
         if build.target != Target::HERE && (build.kind != Kind::Program || build.recorded) {
             return Err("`--target` is for programs, without `--library`, `--app`, `--dmg` and `--recorded`".into());
         }
-        if build.target.mac() && Target::HERE.linux {
+        if build.target.web() && (mode != Mode::Fast || build.cpu.is_some()) {
+            return Err("programs for the web are built without `--sanitize` and `--cpu`".into());
+        }
+        if build.target.mac() && Target::HERE.linux() {
             return Err("programs for macOS need the libraries of Apple, which only a Mac has".into());
         }
         let app = matches!(build.kind, Kind::App | Kind::Disk);
@@ -248,6 +258,10 @@ impl<'a> Build<'a> {
 
     fn run(&self) -> Result<(), String> {
         let path = Path::new(self.file).with_extension("");
+        if self.target.web() {
+            let compiled = on_big_stack(|| amy_driver::compile_for(self.target, Input::File(self.file), self.mode, &mut Vec::new()))?;
+            return web::build(Path::new(self.file), &compiled, self.output.unwrap_or(&path));
+        }
         match (self.kind, self.output) {
             (Kind::App | Kind::Disk, output) => {
                 let order = Order { file: Path::new(self.file), disk: self.kind == Kind::Disk, output, identity: self.identity, profile: self.profile };
@@ -277,7 +291,7 @@ impl<'a> Build<'a> {
         let Generated { ir, libraries, .. } = compiled;
         // On ARM, `-march` takes the version of the architecture.
         clang.args(self.cpu.map(|name| format!("{}={name}", if self.target.arm { "-mcpu" } else { "-march" })));
-        if self.target.linux && !Target::HERE.linux {
+        if self.target.linux() && !Target::HERE.linux() {
             let object = output.with_extension(format!("{}.o", std::process::id()));
             let made = clang::finish(clang::start(clang.arg("-c"), &object, &[])?, &ir);
             let linked = made.and_then(|()| clang::link_with_zig(self.target, &object, output, &libraries));

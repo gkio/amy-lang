@@ -1,18 +1,28 @@
 //! What a program is made for: a system and a processor.
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum System {
+    Mac,
+    /// With the C library of GNU.
+    Linux,
+    /// WebAssembly with addresses of 32 bits, in a browser or in Node. Amy still gives each address 8 bytes of memory, so that
+    /// everything is where it is on the other systems.
+    Web,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
-    /// Linux with the C library of GNU, or else macOS.
-    pub linux: bool,
-    /// ARM with 64 bits, or else x86-64.
+    pub system: System,
+    /// ARM with 64 bits, or else x86-64, if it is not for the web.
     pub arm: bool,
 }
 
-const NAMES: [(&str, Target, &str); 4] = [
-    ("macos-arm64", Target { linux: false, arm: true }, "arm64-apple-macosx"),
-    ("macos-x64", Target { linux: false, arm: false }, "x86_64-apple-macosx"),
-    ("linux-arm64", Target { linux: true, arm: true }, "aarch64-linux-gnu"),
-    ("linux-x64", Target { linux: true, arm: false }, "x86_64-linux-gnu"),
+const NAMES: [(&str, Target, &str); 5] = [
+    ("macos-arm64", Target { system: System::Mac, arm: true }, "arm64-apple-macosx"),
+    ("macos-x64", Target { system: System::Mac, arm: false }, "x86_64-apple-macosx"),
+    ("linux-arm64", Target { system: System::Linux, arm: true }, "aarch64-linux-gnu"),
+    ("linux-x64", Target { system: System::Linux, arm: false }, "x86_64-linux-gnu"),
+    ("web", Target::WEB, "wasm32-unknown-unknown"),
 ];
 
 impl Default for Target {
@@ -23,7 +33,8 @@ impl Default for Target {
 
 impl Target {
     /// The computer that this compiler was built for.
-    pub const HERE: Target = Target { linux: cfg!(target_os = "linux"), arm: cfg!(target_arch = "aarch64") };
+    pub const HERE: Target = Target { system: if cfg!(target_os = "linux") { System::Linux } else { System::Mac }, arm: cfg!(target_arch = "aarch64") };
+    pub const WEB: Target = Target { system: System::Web, arm: false };
 
     /// The one that `--target` names, or a message with all of them.
     pub fn named(name: &str) -> Result<Target, String> {
@@ -37,6 +48,14 @@ impl Target {
     }
 
     pub fn mac(self) -> bool {
-        !self.linux
+        self.system == System::Mac
+    }
+
+    pub fn linux(self) -> bool {
+        self.system == System::Linux
+    }
+
+    pub fn web(self) -> bool {
+        self.system == System::Web
     }
 }
