@@ -569,6 +569,32 @@ fn showing_what_is_borrowed_and_may_be_missing_allocates_nothing() {
     assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
 }
 
+/// What the compiler makes cheaper by itself. Each line had more allocations or copies before.
+#[test]
+fn what_costs_no_memory_stays_so() {
+    let project = Project::new("budget_wins");
+    project.tests(
+        "a.test.amy",
+        "struct Person { name: string, age: i64 }
+function word(i: i64): string { return \"a text that needs memory of its own\".slice(i, 35).clone() }
+test(\"a chain is one loop\", t => {
+  const xs = [1, 2, 3, 4]
+  t.within({ allocations: 0 }, () => { t.is(xs.map(x => x * 2).filter(x => x > 2).reduce((sum, x) => sum + x, 0), 18) })
+})
+test(\"a short array that is only read is on the stack\", t => {
+  t.within({ allocations: 0 }, () => { let sum = 0; for (let i = 0; i < 9; i++) for (const x of [i, i * 2, 7]) sum += x; t.is(sum, 171) })
+})
+test(\"the last use of a text moves it\", t => {
+  let names: string[] = Array.withRoom(1)
+  t.within({ allocations: 1, copies: 1 }, () => { names.clear(); const person: Person = { name: word(0), age: 1 }; names.push(person.name) })
+  t.is(names.length, 1)
+})
+",
+    );
+    let ran = project.run(&["test"]);
+    assert_eq!(ran.status, Some(0), "{}{}", ran.out, ran.err);
+}
+
 #[test]
 fn budgets_count_in_all_threads_until_the_work_ends() {
     let project = Project::new("budget_threads");
