@@ -427,12 +427,13 @@ export struct Map<K, V> {
   }
 
   mut clear() {
+    if (this._used == 0) return;
     this._dropEntries();
     this.size = 0;
     this._used = 0;
     this._gone = 0;
     this._deleted.clear();
-    if (this._mask > 0) this._rebuild();
+    this._rebuild();
   }
 
   forEach(visit: (value: V, key: K) => void) {
@@ -502,6 +503,10 @@ export struct Map<K, V> {
     // A fifth has to be free, or a map that always gets as many keys as it loses would do this all the time.
     while (places / 2 <= this.size + this.size / 4) places *= 2;
     if (places > 1 << 31) stopNow("the map is too large");
+    const size = __size<Entry<K, V>>();
+    const before = this._mask == 0 ? 0 : this._mask + 1;
+    // A small one that becomes empty keeps its memory, since often as many entries come next.
+    if (this.size == 0 && before > 8 && before / 2 * size <= LARGEST_BOX) places = before;
     unsafe {
       if (this._deleted.length > 0) {
         let kept = 0;
@@ -511,10 +516,8 @@ export struct Map<K, V> {
         }
         this._used = kept as u32;
         this._gone = 0;
-        this._deleted = [];
+        if (places == before) this._deleted.clear(); else this._deleted = [];
       }
-      const size = __size<Entry<K, V>>();
-      const before = this._mask == 0 ? 0 : this._mask + 1;
       if (places != before) {
         this._entries = resize(this._entries as Ptr<u8>, before / 2 * size, this._used as i64 * size, places / 2 * size) as Ptr<Entry<K, V>>;
         if (before > 0) freeBox(this._places as Ptr<u8>, before * 4);

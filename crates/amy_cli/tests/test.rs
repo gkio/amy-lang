@@ -602,6 +602,12 @@ test(\"a text that gets shorter is not copied\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { let rest = word(0); while (rest.length > 30) rest = rest.slice(1, rest.length); t.is(rest.length, 30) })
   t.within({ allocations: 1, copies: 1 }, () => { t.is(behind(text, \"a \").length, 33) })
 })
+test(\"a small map that becomes empty keeps its memory\", t => {
+  const map = new Map<i64, i64>()
+  const use = () => { for (let i = 0; i < 20; i++) map.set(i, i); map.clear(); map.set(1, 1); map.delete(1) }
+  use()
+  t.within({ allocations: 0 }, use)
+})
 ",
     );
     let ran = project.run(&["test"]);
