@@ -8,7 +8,7 @@ import { Form, Unit, findCircles, link, newUnit } from "./link"
 import { scanPage, scanStyle } from "./scan"
 import { Edit, Use, problemAt, readScript } from "./script"
 import { replaceUses } from "./scope"
-import { bundle } from "./bundle"
+import { Bundle, bundle } from "./bundle"
 import { mapOf } from "./maps"
 import { newPacker, openPack } from "./pack"
 import { asked, routesOf } from "./proxy"
@@ -252,6 +252,31 @@ test("a chunk has only what is needed, with a name of its own for each", t => {
   t.is(made.chunks[1].text.split("\n")[0], `import{used}from"./index-${markOf(0, false)}.js";`)
   const wrong = bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", `import { b } from "./b.js"\nb()`], ["/b.js", "export const c = 1"]], false), [0], false, false)
   t.is(wrong.problems.split("\n")[0], "/a.js:1:10: /b.js has no export `b`")
+})
+
+test("many `export *` in one file give what a few would", t => {
+  const files = [["/index.html", "./main.js"], ["/main.js", ""], ["/all.js", `export const own = "mine"\n`],
+    ["/more.js", `export * from "./all.js"\nexport { m1 as same } from "./m1.js"\nexport const deep = "deep"`], ["/node.js", "exports.x = 1"]]
+  for (let i = 0; i < 9; i++) {
+    files[2][1] += `export * from "./m${i}.js"\n`
+    files.push([`/m${i}.js`, `export const m${i} = "is${i}", own = "theirs", twice = ${i}`])
+  }
+  files[2][1] += `export * from "./more.js"\n`
+  files[6][1] += `\nexport { m1 as same } from "./m1.js"`
+  const build = (names: string, more: string): Bundle => {
+    const all = files.map(file => file.map(text => text.clone()))
+    all[1][1] = `import { ${names} } from "./all.js"\nconsole.log(${names})`
+    all[2][1] += more
+    return bundle(unitsOf(all, false), [0], false, false)
+  }
+  const made = build("m8, own, same, deep", "")
+  t.is(made.problems, "")
+  t.ok(made.chunks[0].text.includes("console.log(m8, own, m1, deep)"))
+  t.is(["is8", "mine", "is1"].filter(part => !made.chunks[0].text.includes(`"${part}"`)).join(), "")
+  // Two different ones are none.
+  for (const name of ["twice", "gone"]) t.ok(build(name, "").problems.includes(`/all.js has no export \`${name}\``))
+  // Only a run can tell what a module for Node has, so all others come first.
+  t.ok(build("m8, gone", `export * from "./node.js"`).chunks[0].text.includes("console.log(m8, import_node.gone)"))
 })
 
 test("what nobody uses goes, also single variables and members of modules", t => {
