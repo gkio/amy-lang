@@ -59,6 +59,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `group.rs`, `send.rs` | groups of tasks: where they end and what stays borrowed until then; what can go to another thread |
 | `pattern.rs` | patterns in a `case`: what they test and name, and which values no `case` is for |
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
+| `again.rs` | a loop for each function that calls itself last |
+| `stack.rs` | short arrays that need no memory of their own |
 | `facts.rs` | what a function can do besides returning a value |
 | `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
@@ -307,13 +309,19 @@ grow. To say where, the calls in a circle of functions have numbers as well, als
 that lead to the circle do not, because that made programs up to 45 % larger. A program in which no function leads to
 itself, and that has no light tasks, has none of this.
 
-A call in the last step of a function is where this and speed collide: LLVM does not turn a call with a number into a
-jump. If a function calls itself and surely gives away no address of its own variables, the compiler says so to LLVM,
-which then still makes a loop of it. In a circle of several functions, the last calls have no number. In both cases the
+**A function that calls itself last is a loop before any code is generated** (`again.rs`). LLVM would only do it when it optimizes,
+not for a call with a number, and not if a text has to be freed after it. So a program that ran could fill the stack in `amy test`. Now
+the typed tree says it: the arguments go into new variables, what the function has is freed, the parameters get their new values, and
+`K::Again` goes back to the start. Every code generator gets the same tree, and one jump is all that they have to know. The order of
+frees changes, which nobody may notice: `facts.rs` says whether freeing something does more than that, and an argument may borrow only
+what the caller lent. As in Scheme and OCaml this is a promise and not an optimization, but only for a function and itself.
+
+Other calls in the last step of a function are where numbers and speed collide: LLVM does not turn a call with a number into a
+jump. In a circle of several functions, the last calls therefore have none. In both cases the
 report says that calls may be missing. LLVM also moves rare code out of functions. Its return addresses are in the
 table, but those of the functions it came from are not, and nothing is missing if they are skipped.
 
-`return { value: n, next: count(n + 1) }` counts as well: the address of a new box is stored before the box is filled, so the call
+`return { value: n, next: count(n + 1) }` is left to LLVM, and so a loop only in optimized builds: the address of a new box is stored before the box is filled, so the call
 that fills its last field is the last thing that happens. OCaml calls this tail modulo constructor. A list is then made as fast as by
 a loop (5.4 instead of 11.3 ns an item) and can have any length. Not yet if the rest of another list is given away in that call, as
 that lies in the frame of the function (#63).

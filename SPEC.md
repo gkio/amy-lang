@@ -207,6 +207,18 @@ print(largest(2.5, 1.5))
 Parameters need types. The return type may be left out unless the function calls itself. A generic
 function is compiled again for every type it is used with, and checked then.
 
+A function that calls itself last is a loop. It takes no more stack for that, however often it does so, in every build:
+
+```ts
+function sum(n: i64, soFar: i64): i64 { return n == 0 ? soFar : sum(n - 1, soFar + n) }
+print(sum(10000000, 0))
+```
+
+That is so for `return f(...)`, also with `try`, and for the last statement of a function that returns nothing. Its variables are
+freed before the next round and not after all of them. If that could be noticed, it stays a call: if freeing one of them does more
+than give memory back, such as a `drop` that prints, or if an argument borrows from one of them. `return 1 + f(...)` is a call, too,
+as the addition comes last, and so are functions that call each other.
+
 A parameter can have a default, which has to be a literal, a constant by its name, an empty `{}` or `[]`, or an arrow
 function. With `{}`, a struct of options takes its own defaults: `function get(url: string, options: Options = {})`. Those after it need one too.
 
@@ -1155,8 +1167,8 @@ error Index 3 is outside an array of length 3
   is counted too, in optimised builds sometimes too low.
 - An error only looks at the latest 128 calls that led to a `throw`, because most errors are caught at once, and says that there
   were more. A panic looks at all of them.
-- Functions that call themselves or each other can run as a loop. The report then ends with `calls may be missing,
-  since f can run as a loop`. This only happens in optimised builds.
+- A function that calls itself last is [a loop](#functions), and in optimised builds, functions that call each other can be
+  one. The report then ends with `calls may be missing, since f can run as a loop`.
 - An error that is caught and thrown again lists the calls of both times. After many times, only their number is given.
   `made at` says where it was made if that is another line than the `throw`.
 - Running out of memory, an array or a map that would be too large, and a failure while reporting another one are

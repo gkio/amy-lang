@@ -2244,8 +2244,6 @@ done:
         // The statements of the program itself are not written as a function.
         let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
         let described = self.describe(|g| id.map_or_else(|| "(top level)".into(), |id| g.shown(id)), symbol, place);
-        let counter = self.counter("calls", place);
-        self.count(counter);
         for (l, local) in f.locals.iter().enumerate() {
             self.slot(&numbered("%s", l), local.ty);
         }
@@ -2280,6 +2278,15 @@ done:
                 self.store(ty, &format!("%p{l}"), &slot, "");
             }
         }
+        if f.repeats {
+            emit!(self, "br label %again");
+            self.label("again".into());
+            if id.is_some_and(|id| self.stops.contains(&Wanted::Function(id))) {
+                self.places.repeats(id.map_or("", |id| &self.p.names[id]));
+            }
+        }
+        let counter = self.counter("calls", place);
+        self.count(counter);
         self.value(&f.code);
         if f.code.ty == NEVER {
             emit!(self, "unreachable");
@@ -3084,6 +3091,10 @@ done:
                 self.unreachable()
             }
             K::Catch(body, handler) => self.catch(body, handler, e.ty, None),
+            K::Again => {
+                self.terminate(format_args!("br label %again"));
+                String::new()
+            }
             K::Break | K::Continue => {
                 let (end, next) = self.code.loops.last().unwrap().clone();
                 let target = if matches!(e.k, K::Break) { end } else { next };

@@ -2,6 +2,7 @@
 //!
 //! Generic code is checked once per set of type arguments, with those types known. That keeps
 //! one pass for generic and plain code, and every type in the output is concrete.
+pub mod again;
 mod ask;
 mod body;
 mod call;
@@ -140,6 +141,8 @@ pub struct Program {
     /// Whether the program can have more than one thread: anything takes the address of a function for another thread,
     /// which is how the standard library starts them, or C can call its functions.
     pub starts_threads: bool,
+    /// The functions with a call of themselves.
+    pub recursive: Vec<usize>,
     /// Only the library and the code that is generated differ, so whoever loads the files says it.
     pub target: Target,
 }
@@ -321,7 +324,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         State::Done(function) => (i.name, *function),
         _ => unreachable!("unchecked function without an error"),
     }).unzip();
-    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, instead, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, target: Target::HERE };
+    let mut program = Program { functions, tables: c.tables, types: c.types, names, structs, unions, enums, externs: c.externs, libraries, prepare: c.prepare, for_c: c.for_c, spend: c.spend, shapes: c.shapes, mains, report, flush, finish, take_box, free_box, panic, outside, watch, instead, copied: copied.into_iter().collect(), joined: Vec::new(), starts_threads, recursive: c.recursive.into_iter().collect(), target: Target::HERE };
     program.joined = timed("join", |joined: &Vec<_>| format!("{} calls", joined.len()), || join::join(&mut program, sources, makers));
     Ok(program)
 }
@@ -378,6 +381,8 @@ struct Checker<'a> {
     used: Used,
     /// The instances that start or end tasks.
     works: Map<usize, Work>,
+    /// Those with a call of themselves.
+    recursive: Set<usize>,
     f: Frame,
     /// The `user` of the function being checked, and its instance.
     user: Span,
@@ -703,6 +708,7 @@ impl<'a> Checker<'a> {
             closures: Vec::new(),
             used: Used::default(),
             works: Map::default(),
+            recursive: Set::default(),
             f: Frame::new(VOID),
             user: Span::default(),
             checking: None,
@@ -1492,7 +1498,7 @@ impl<'a> Checker<'a> {
         self.go_on(checked, ())?;
         // Who owns what does not change what anything is.
         let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(decl, &params, locals, &mut code))? };
-        Ok(Function { params, ret, locals, code, fails: false })
+        Ok(Function { params, ret, locals, code, fails: false, repeats: false })
     }
 
     fn resolve(&mut self, e: &mut E) -> Res<()> {
@@ -1542,6 +1548,9 @@ impl<'a> Checker<'a> {
             let instance = self.instance(*decl, targs, e.span);
             if let Some(work) = self.work(*decl) {
                 self.works.insert(instance, work);
+            }
+            if self.checking == Some(instance) {
+                self.recursive.insert(instance);
             }
             *callee = Callee::Fn(instance);
             if self.instances.len() > MAX_INSTANCES || self.instances.len() > MANY_INSTANCES && self.grows(instance) {
