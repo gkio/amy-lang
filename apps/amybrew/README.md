@@ -81,14 +81,14 @@ A script gets the output of `brew`, to the letter: the tables and colours are on
 
 | | Homebrew | AmyBrew | |
 | --- | ---: | ---: | ---: |
-| `search wget` | 501 ms | **11 ms** | 46 × |
-| `install jq` | 4,840 ms | **80 ms** | 60 × |
-| `uninstall jq` | 835 ms | **21 ms** | 40 × |
-| `update`, nothing new | 1,600 ms | **215 ms** | 7 × |
-| `install --cask sloth`, from a zip file | 2,089 ms | **81 ms** | 26 × |
-| `install --cask hex-fiend`, from a disk image | 3,616 ms | **940 ms** | 4 × |
+| `search wget` | 501 ms | **11 ms** | 46× |
+| `install jq` | 4,840 ms | **80 ms** | 60× |
+| `uninstall jq` | 835 ms | **21 ms** | 40× |
+| `update`, nothing new | 1,600 ms | **215 ms** | 7× |
+| `install --cask sloth`, from a zip file | 2,089 ms | **81 ms** | 26× |
+| `install --cask hex-fiend`, from a disk image | 3,616 ms | **940 ms** | 4× |
 | Most memory while installing | 98 to 110 MB | **7 to 10 MB** | |
-| Commands | all | the seven above; `brew` does the others | |
+| Commands of its own | all | 7 | |
 
 Medians of 5 to 15 runs in turns with Homebrew 7.0.22, on an Apple M1 Max with macOS 27 that was busy with other work too.
 **All files were in the cache:** the first time, you also wait for the download, which takes both as long. From a disk image it is
