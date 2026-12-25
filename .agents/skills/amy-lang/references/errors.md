@@ -12,6 +12,7 @@ first message, run again. `...` stands for a name or a type here.
 | Message | Do |
 | --- | --- |
 | `` `x` no longer has a value here`` | it was moved by `let b = x`, `push(x)`, a field, `return` or an `own` parameter. Use it before that, borrow with `const b = x`, or give away a copy |
+| `` `n` is no longer whole here, without `n.tags` `` | `let t = n.tags` took a field out. Use `n` as a whole before that, or give the field a new value first: `n.tags = []` |
 | `` `x` only borrows its value; declare the parameter `own` to take it over`` | you store or return a parameter. Write `own x`, or return a copy; to only lend it on, use the result type `ref T` |
 | `` `x` only borrows its value; declare it with `let` to take it over`` | `x` stands for an item of something else: store a copy, or take the item out with `pop()` |
 | `this value is part of a larger one and cannot be moved out of it` | `let x = xs[0]`, `filter` on structs, `return this.items`. Use `const x = xs[0]`, or copy the fields into a new struct |

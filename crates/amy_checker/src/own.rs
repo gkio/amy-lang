@@ -247,10 +247,21 @@ struct Path {
 #[derive(Clone, PartialEq)]
 enum Step {
     Field(usize),
-    /// Something in memory of its own, which can go away before the variable does: an element, or what is in a box.
-    /// Which element it is is not tracked.
+    /// An element, which is in memory of its own that can go away before the variable does. Which element it is is not
+    /// tracked.
     Apart,
     Inside,
+    /// What a choice is if it is this member of its type.
+    Member(usize),
+    /// The same for a member that is in a box, so in memory of its own.
+    Boxed(usize),
+}
+
+impl Step {
+    /// Whether what it leads to can go away before the variable does.
+    fn is_apart(&self) -> bool {
+        matches!(self, Step::Apart | Step::Boxed(_))
+    }
 }
 
 impl Path {
@@ -264,8 +275,9 @@ impl Path {
             K::Index(base, _) if matches!(c.types.kind(base.ty), T::Ptr(_)) => return None,
             K::Index(base, _) => (base, Step::Apart),
             K::Field(base, i) => (base, Step::Field(*i)),
-            K::Member(base, i) if c.shapes.is_boxed(base.ty, *i) => (base, Step::Apart),
-            K::Member(base, _) | K::Deref(base) => (base, Step::Inside),
+            K::Member(base, i) if c.shapes.is_boxed(base.ty, *i) => (base, Step::Boxed(*i)),
+            K::Member(base, i) => (base, Step::Member(*i)),
+            K::Deref(base) => (base, Step::Inside),
             _ => return None,
         };
         let mut path = Path::of(base, c)?;
@@ -649,9 +661,12 @@ impl Pass<'_, '_> {
         // Without the name of what only the compiler has a name for.
         let mut text = if name.text().starts_with('(') { String::new() } else { name.to_string() };
         for step in &path.steps {
-            let Step::Field(i) = step else { break };
+            let (Step::Field(i) | Step::Member(i) | Step::Boxed(i)) = step else { break };
             let Some((field, inner)) = self.c.shapes.fields.get(&ty).and_then(|fields| fields.get(*i)) else { break };
-            text += &if field.text() == i.to_string() { format!("[{i}]") } else { format!(".{field}") };
+            // A check says which member a value is, and no name does.
+            if let Step::Field(_) = step {
+                text += &if field.text() == i.to_string() { format!("[{i}]") } else { format!(".{field}") };
+            }
             ty = *inner;
         }
         text.trim_start_matches('.').into()
@@ -669,6 +684,8 @@ impl Pass<'_, '_> {
         match &e.k {
             K::Local(_) => true,
             K::Field(whole, _) => !self.c.shapes.drops.contains_key(&whole.ty) && self.is_part(whole),
+            // What a value is known to be after a check.
+            K::Member(whole, _) => self.is_part(whole),
             _ => false,
         }
     }
@@ -800,7 +817,7 @@ impl Pass<'_, '_> {
     fn hold(&mut self, place: &E) {
         let Some(path) = Path::of(place, self.c) else { return self.sources(place, None) };
         self.busy.push(path.root);
-        if path.steps.contains(&Step::Apart) {
+        if path.steps.iter().any(Step::is_apart) {
             self.loans.push(Loan { path, exclusive: false, holder: None, span: place.span });
         }
     }
@@ -1294,8 +1311,32 @@ impl Pass<'_, '_> {
         if !gone(&Path::overlaps) {
             return vec![self.drop_(place)];
         }
+        if matches!(self.c.types.kind(place.ty), T::Option(_) | T::Union(..)) {
+            return vec![self.drop_members(place, flow)];
+        }
         let fields = self.c.shapes.fields[&place.ty].iter().enumerate().filter(|(_, (_, ty))| self.needs_drop(*ty));
         fields.flat_map(|(i, (_, ty))| self.drop_rest(node(K::Field(again(&place).into(), i), *ty, place.span), flow)).collect()
+    }
+
+    /// Drops what is left of a choice that something is gone from. That was taken out of one member after a check, on
+    /// another way than this one perhaps. So if the value is that member, the rest of it goes, and the box it is in. If it
+    /// is anything else, all of it is there.
+    fn drop_members(&self, place: E, flow: &Flow) -> E {
+        let span = place.span;
+        let members = self.c.shapes.fields[&place.ty].iter().enumerate().rev();
+        members.fold(self.drop_(again(&place)), |otherwise, (i, (_, ty))| {
+            let member = node(K::Member(again(&place).into(), i), *ty, span);
+            let path = Path::of(&member, self.c).expect("a part of a variable");
+            if !flow.parts.iter().any(|(gone, _)| path.contains(gone)) {
+                return otherwise;
+            }
+            let mut rest = self.drop_rest(again(&member), flow);
+            if self.c.shapes.is_boxed(place.ty, i) {
+                rest.push(node(K::Free(member.into()), VOID, span));
+            }
+            let is_it = node(K::IsMember(again(&place).into(), i), BOOL, span);
+            node(K::If(is_it.into(), node(K::Block(rest), VOID, span).into(), otherwise.into()), VOID, span)
+        })
     }
 
     fn drop_(&self, place: E) -> E {
@@ -1454,12 +1495,21 @@ impl Pass<'_, '_> {
                 return Err(Diag { span: at, msg, note: still(loan, at) });
             }
             let Local { ty, span, .. } = self.locals[path.root];
+            // The part was taken out of what the value is after a check. On this way, it may be something else.
+            let mut checks = Vec::new();
             let place = path.steps.iter().fold(node(K::Local(path.root), ty, span), |whole, step| {
-                let Step::Field(i) = step else { unreachable!("only fields leave the rest of a variable") };
+                let (Step::Field(i) | Step::Member(i) | Step::Boxed(i)) = step else { unreachable!("only these lead to a part of a variable") };
                 let ty = self.c.shapes.fields[&whole.ty][*i].1;
-                node(K::Field(whole.into(), *i), ty, span)
+                if let Step::Field(_) = step {
+                    return node(K::Field(whole.into(), *i), ty, span);
+                }
+                checks.push(node(K::IsMember(again(&whole).into(), *i), BOOL, span));
+                node(K::Member(whole.into(), *i), ty, span)
             });
-            drops.extend(self.drop_rest(place, flow));
+            let rest = self.drop_rest(place, flow);
+            let nothing = |span| node(K::Void, VOID, span);
+            let guarded = |rest: Vec<E>, check: E| vec![node(K::If(check.into(), node(K::Block(rest), VOID, span).into(), nothing(span).into()), VOID, span)];
+            drops.extend(if rest.is_empty() { rest } else { checks.into_iter().rev().fold(rest, guarded) });
         }
         Ok(drops)
     }

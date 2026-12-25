@@ -1,0 +1,113 @@
+// After a check for `null` or with `instanceof`, one field can be taken out of a value, and the rest stays.
+struct N { v: i64, tags: string[] }
+function f(own n: N | null) {
+  if (n != null) {
+    let t = n.tags
+    print(n.v)
+    print(t.length)
+  }
+}
+f({ v: 1, tags: ["a"] })
+//= 1
+//= 1
+f(null)
+
+// The field gets a new value, and the list is whole again.
+struct Node { value: i64, name: string[], next: Node | null }
+function reverse(own list: Node | null): Node | null {
+  let done: Node | null = null
+  let rest = list
+  while (rest != null) {
+    let next = rest.next
+    rest.next = done
+    done = rest
+    rest = next
+  }
+  return done
+}
+function chain(n: i64): Node | null {
+  let list: Node | null = null
+  for (let i = 0; i < n; i += 1) list = { value: i, name: [`n${i}`], next: list }
+  return list
+}
+let turned = reverse(chain(3))
+while (turned != null) {
+  print(turned.value)
+  turned = turned.next
+}
+//= 0
+//= 1
+//= 2
+
+struct Add { left: string[], right: string[] }
+struct Num { value: i64, why: string[] }
+type Expr = Add | Num
+function left(own e: Expr): string[] {
+  if (e instanceof Add) {
+    let { left, right } = e
+    return left
+  }
+  return []
+}
+print(left({ left: ["a", "b"], right: ["c"] }))
+//= [a, b]
+print(left({ value: 1, why: [] }))
+//= []
+
+// One field is taken and nothing is put back: the rest and the box go at the end, on every way.
+function head(own list: Node | null, deep: bool): string[] {
+  let found: string[] = []
+  if (list != null) {
+    if (deep) {
+      let next = list.next
+      if (next != null) found = next.name
+    } else {
+      found = list.name
+    }
+    print(list.value)
+  }
+  return found
+}
+print(head(chain(3), true))
+//= 2
+//= [n1]
+print(head(chain(3), false))
+//= 2
+//= [n2]
+print(head(chain(1), true))
+//= 0
+//= []
+print(head(null, true))
+//= []
+
+// A part is gone on one of two ways, and the value is another member on the third.
+function parts(own e: Expr, take: bool): string[] {
+  let out: string[] = []
+  if (e instanceof Add) {
+    if (take) out = e.right
+  } else {
+    out = e.why
+    e.why = ["new"]
+    print(e.why)
+  }
+  return out
+}
+print(parts({ left: ["l"], right: ["r"] }, true))
+//= [r]
+print(parts({ left: ["l"], right: ["r"] }, false))
+//= []
+print(parts({ value: 1, why: ["w"] }, true))
+//= [new]
+//= [w]
+
+// A new value for the variable ends what was left of the old one.
+function again(own e: Expr): i64 {
+  if (e instanceof Add) {
+    let l = e.left
+    e = { value: l.length, why: l }
+  }
+  if (e instanceof Num) return e.value
+  return -1
+}
+print(again({ left: ["a", "b"], right: ["c"] }))
+//= 2

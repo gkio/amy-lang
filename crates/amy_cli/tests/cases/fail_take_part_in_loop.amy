@@ -1,0 +1,10 @@
+struct N { v: i64, tags: string[] }
+function f(own n: N | null) {
+  let all: string[][] = []
+  while (n != null) {
+    all.push(n.tags)
+    if (all.length > 2) n = null
+  }
+}
+f({ v: 1, tags: ["a"] })
+//! 5: `n.tags` is moved inside a loop, so the next round would not have it
