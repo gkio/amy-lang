@@ -119,8 +119,25 @@ There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
-[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyBuild](apps/amybuild/README.md)
-serves a web app and shows edits in the browser without loading the page again.
+[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost.
+
+### AmyBuild
+
+<img align="right" alt="Amy with a blue helmet holds a thumb up" src="assets/mascot/build.webp" width="97" height="150">
+
+[AmyBuild](apps/amybuild/README.md) serves a web app while you write it, shows each edit in the browser without loading the page
+again, and builds the app when it is done. It reads JavaScript, TypeScript, JSX, CSS and packages of npm:
+
+```sh
+amy build apps/amybuild/amybuild.amy -o amybuild
+./amybuild dev my-app
+./amybuild build my-app
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="apps/amybuild/images/dev-dark.svg">
+  <img alt="Bar charts for 1,000 React components. First page: AmyBuild 105 ms, Bun 166 ms, Rsbuild 395 ms, Vite 1,013 ms. From an edit to the changed page: AmyBuild 1.4 ms, Bun 2.7 ms, Rsbuild 74 ms, Vite 65 ms. Memory of the server: AmyBuild 26 MiB, Bun 115 MiB, Rsbuild 392 MiB, Vite 345 MiB." src="apps/amybuild/images/dev-light.svg">
+</picture>
 
 ### AmyBrew
 

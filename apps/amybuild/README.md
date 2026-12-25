@@ -1,135 +1,226 @@
-# AmyBuild
+<p align="center">
+  <img alt="Amy, a Jack Russell with a pink bandana and a blue helmet, holds a thumb up" src="../../assets/mascot/build.webp" height="220">
+</p>
 
-A development server for web apps in JavaScript, TypeScript, JSX and CSS, with packages of npm, written in Amy. Edits show in the browser without loading
-the page again. It does not build for production yet: [#45](https://github.com/gkio/amy-lang/issues/45).
+<h1 align="center">AmyBuild</h1>
+
+<p align="center">
+  Serves a web app while you write it, and builds it when it is done.<br>
+  JavaScript, TypeScript, JSX, CSS and packages of npm. One program, nothing to configure.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> &nbsp;·&nbsp;
+  <a href="#use">Use</a> &nbsp;·&nbsp;
+  <a href="#compared-with-the-others">Compared with the others</a> &nbsp;·&nbsp;
+  <a href="#what-it-understands">What it understands</a> &nbsp;·&nbsp;
+  <a href="#what-is-missing">What is missing</a> &nbsp;·&nbsp;
+  <a href="#how-it-works">How it works</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/dev-dark.svg">
+    <img alt="Bar charts. First page: AmyBuild 105 ms, Bun 166 ms, Rsbuild 395 ms, Vite 1,013 ms. From an edit to the changed page: AmyBuild 1.4 ms, Bun 2.7 ms, Rsbuild 74 ms, Vite 65 ms. Memory of the server: AmyBuild 26 MiB, Bun 115 MiB, Rsbuild 392 MiB, Vite 345 MiB." src="images/dev-light.svg">
+  </picture>
+</p>
+
+<p align="center">
+  <i>A React app with 1,000 components in TypeScript, in the same Chrome.</i>
+</p>
+
+## Install
+
+There is no download yet. You build [Amy](../../README.md#try-it) with Rust, and with it one file that needs nothing else:
 
 ```sh
-amy build apps/amybuild/amybuild.amy -o amybuild
-./amybuild dev my-app            # [--port 5173]
+git clone https://github.com/gkio/amy-lang && cd amy-lang
+cargo build --release
+target/release/amy build apps/amybuild/amybuild.amy -o ~/.local/bin/amybuild
 ```
 
-## What an edit does
+> [!NOTE]
+> **This is an early version**, tested with generated apps and 66 packages of npm, not yet with large apps of real companies. It runs on
+> macOS and Linux.
+
+## Use
+
+A project is a folder with an `index.html`, as for Vite:
+
+```html
+<div id="root"></div>
+<script type="module" src="./src/main.tsx"></script>
+```
+
+```sh
+amybuild dev                       # http://localhost:5173, or --port 3000
+amybuild build                     # into dist
+amybuild build my-app --out site   # another folder, another place
+```
+
+| `amybuild build` | |
+| --- | --- |
+| `--out dist` | where the result goes, below the project or anywhere with a `/` in front |
+| `--base /shop/` | where it will stand on its server |
+| `--page index.html` | once for each page, if there is more than one |
+| `--sourcemap` | a map beside each script, so that errors show your own lines and names |
+| `--no-minify` | to read what was made |
+
+The files can go to any server. All but the pages have a hash of their content in the name, so browsers may keep them for ever.
+
+### What an edit does
 
 | Changed | The page |
 | --- | --- |
-| a style sheet of the page or of a script, also one that another `@import`s | gets the new rules |
 | a React component or a hook | draws it again and keeps its state, unless its hooks are others now |
+| a style sheet, also one that another `@import`s | gets the new rules |
 | a module that accepts itself, or that whoever imports it accepts | runs the new module, and keeps its state |
-| a module that nobody accepts, a page, any other file | loads again |
-| a module in an import cycle that a change has to go through | loads again |
+| any other module, a page, any other file, or an import cycle on the way | loads again |
 | something broken: a syntax error, a missing import, a deleted file | stays, and shows where the problem is until it is gone |
+
+React needs no plugin for this. Everything else can say what to do, as in Vite:
 
 ```js
 if (import.meta.hot) {
-  import.meta.hot.accept('./greet.js', (greet) => show(greet.greet()))   // or accept() for the module itself
-  import.meta.hot.dispose(() => clearInterval(timer))                    // before the new one runs
+  // Or accept() for the module itself.
+  import.meta.hot.accept('./greet.js', (greet) => show(greet.greet()))
+  // Before the new one runs.
+  import.meta.hot.dispose(() => clearInterval(timer))
 }
 ```
 
+## Compared with the others
+
+**While you write.** The same app for all, with React components in TypeScript. An edit is the time until the page has changed.
+
+| Components | | AmyBuild | Bun | Vite | Rsbuild |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| **10** | first page | **45 ms** | 79 ms | 309 ms | 239 ms |
+| | edit of a component | **1.5 ms** | 2.7 ms | 63 ms | 65 ms |
+| | memory | **11 MiB** | 57 MiB | 196 MiB | 206 MiB |
+| **1,000** | first page | **105 ms** | 166 ms | 1,013 ms | 395 ms |
+| | edit of a component | **1.4 ms** | 2.7 ms | 65 ms | 74 ms |
+| | edit of a style sheet | **1.1 ms** | 1.7 ms | 63 ms | 68 ms |
+| | memory | **26 MiB** | 115 MiB | 345 MiB | 392 MiB |
+| **10,000** | first page | **678 ms** | 983 ms | 7,480 ms | 2,059 ms |
+| | edit of a component | **2.7 ms** | 3.9 ms | 71 ms | 235 ms |
+| | memory | **120 MiB** | 633 MiB | 1,087 MiB | 1,079 MiB |
+
+**When it is done.** The same apps, minified:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/build-dark.svg">
+    <img alt="Bar charts. Time of a build: AmyBuild 38 ms, Bun 42 ms, esbuild 62 ms, Rsbuild 278 ms, Vite 215 ms. Memory of a build: AmyBuild 27 MiB, Bun 73 MiB, esbuild 131 MiB, Rsbuild 243 MiB, Vite 196 MiB. Size of the result: AmyBuild 450 kB, Bun 405 kB, esbuild 482 kB, Rsbuild 498 kB, Vite 423 kB." src="images/build-light.svg">
+  </picture>
+</p>
+
+| Components | | AmyBuild | Bun | esbuild | Vite | Rsbuild |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| **1,000** | time | **38 ms** | 42 ms | 62 ms | 215 ms | 278 ms |
+| | memory | **27 MiB** | 73 MiB | 131 MiB | 196 MiB | 243 MiB |
+| | size | 450 kB | **405 kB** | 482 kB | 423 kB | 498 kB |
+| | size with gzip | 89.9 kB | 86.0 kB | 104.1 kB | **82.6 kB** | 87.0 kB |
+| **10,000** | time | **274 ms** | 297 ms | 505 ms | 729 ms | 2,545 ms |
+| | memory | **172 MiB** | 465 MiB | 974 MiB | 605 MiB | 909 MiB |
+| | size | 2,533 kB | **2,196 kB** | 2,867 kB | 2,305 kB | 3,046 kB |
+| | size with gzip | 270.9 kB | 267.0 kB | 417.2 kB | **214.3 kB** | 247.4 kB |
+
+The time of a build is close to that of Bun, and the result is **not the smallest**. Most of that is one thing: each element is a call that
+Bun writes as `t(…)` and Vite as `f.jsx(…)`, and AmyBuild still as `(0,s.jsx)(…)`.
+
+All tools took turns on an Apple M1 Max with macOS 27, with some other work going on. Medians: 1 to 3 rounds with 6 to 12 edits while
+writing, and 9 or 5 builds. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10. `node benchmarks/amybuild/compare.mjs amybuild --react` repeats the first table.
+
 ## What it understands
 
-- **TypeScript and JSX**: `.ts`, `.mts`, `.cts`, `.tsx`, `.jsx`. Types are only removed, never checked. Enums, namespaces,
-  `constructor(private a)` and `experimentalDecorators` work. From the closest `tsconfig.json` come `paths`, `baseUrl`,
-  `target`, `useDefineForClassFields`, `jsxImportSource` and `extends`. Imports that only types need go away.
-- **React Refresh**, without a plugin or package for it.
-- **Packages** from every `node_modules` above the file, with `exports`, `imports`, `browser`, `module` and `main`, links of a
-  workspace, and code for Node (`require`, `module.exports`). What only Node has, such as `fs`, is an empty object.
-- `import "./a.css"`, `import data from "./a.json"`, and the address of any other file: `import logo from "./logo.svg"`.
-  `?url` gives the address of every file, `?raw` its text.
-- **CSS modules**, `a.module.css`: classes, ids and keyframes get names of their own, with `composes`, `:global` and `:local`.
-- `import.meta.glob("./pages/**/*.{ts,tsx}", { eager, import, query })`, also with files that come later.
-- `import.meta.env` with `VITE_…` from the `.env` files, `import.meta.hot`, `process.env.NODE_ENV`, and files in `public/`.
+| | `dev` | `build` |
+| --- | :---: | :---: |
+| TypeScript and JSX: `.ts`, `.mts`, `.cts`, `.tsx`, `.jsx`, with enums, namespaces and `experimentalDecorators` | ✓ | ✓ |
+| `paths`, `baseUrl`, `target`, `jsxImportSource`, `useDefineForClassFields`, `extends` of the closest `tsconfig.json` | ✓ | ✓ |
+| Packages: `exports`, `imports`, `browser`, `module`, `main`, links of a workspace, and `require` | ✓ | ✓ |
+| `import "./a.css"`, `@import`, and `url()` in style sheets | ✓ | ✓ |
+| CSS modules, `a.module.css`, with `composes`, `:global` and `:local` | ✓ | ✓ |
+| `import logo from "./logo.svg"`, `import data from "./a.json"`, `?url`, `?raw` | ✓ | ✓ |
+| `import.meta.glob("./pages/**/*.{ts,tsx}", { eager, import, query })` | ✓ | ✓ |
+| `import.meta.env` with `VITE_…` from the `.env` files, and `process.env.NODE_ENV` | ✓ | ✓ |
+| Files in `public/` | ✓ | ✓ |
+| React Refresh and `import.meta.hot` | ✓ | gone |
+| `import("./page")` | at once | a file of its own |
+| Several pages | ✓ | ✓, and what they share once |
+| Code that nobody uses | stays | gone, statement by statement |
+| Source maps | lines | lines, columns and names |
 
-## What it does not do yet
+Types are only removed, never checked: that is what `tsc --noEmit` is for. What only Node has, such as `fs`, is an empty object.
 
-Sass, `@value` in CSS modules, `?worker`, workers in TypeScript, columns in source maps, and `amybuild build`,
-`preview` and `analyze`. No Vue or Svelte files, no `namespace A.B`, no `emitDecoratorMetadata`. A changed `tsconfig.json` or
-`package.json` needs a new start.
+## What is missing
 
-Only files below the folder are served, none that start with a dot, none through a link that leads outside, and only to
-requests for `localhost` or `127.0.0.1`. A file elsewhere, as in a workspace, is served only if a script imports it.
+- **Style sheets:** Sass and Less, PostCSS and Tailwind, `@value` in CSS modules.
+- **Scripts:** `?inline`, workers (`?worker`), `new URL("./a.png", import.meta.url)`, `emitDecoratorMetadata`, `namespace A.B`.
+- **Frameworks:** Vue and Svelte files. There are no plugins.
+- **Pages:** `%VITE_NAME%` in the HTML.
+- **Commands:** `preview` and `analyze`.
+- While you write, a changed `tsconfig.json` or `package.json` needs a new start, and `import()` is loaded with the rest of the page.
+
+What comes next is in [#45](https://github.com/gkio/amy-lang/issues/45).
+
+The server answers only requests for `localhost` or `127.0.0.1`, with files below the folder: none that start with a dot, and none through a
+link that leads outside. A file elsewhere, as in a workspace, is served only if a script imports it.
 
 ## How it works
 
-A browser that has to ask for 1,000 files takes half a second for that alone. So it gets one script for the page, in which
-each module is a function, and after an edit only the modules that changed, over a WebSocket. Nothing is minified, and every
-line stays a line.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/steps-dark.svg">
+    <img alt="Two rows of four steps. From saving a file to the page: the system tells which file has changed; only that file is read again; one message takes the module to the page over a WebSocket; React draws it again and the state of the component stays. From a folder to files for a server: many files are read at once; only what is used stays; short names; few files with a hash in the name." src="images/steps-light.svg">
+  </picture>
+</p>
+
+**One request instead of 1,000.** A browser that has to ask for each module takes half a second for that alone. So a page gets one script, in
+which each module is a function, and after an edit only the modules that changed.
+
+**Nobody waits for the slowest file.** The first version read files in generations: all that the page imports, then all that those import. Each
+generation waited for its largest file, while nine processors had nothing to do. Now each file goes on as soon as it is here. That took the
+build of 1,000 components from 44 to 33 ms.
+
+**Types turn into spaces.** So every line stays where you wrote it, and nothing after that has to know what a type is.
+
+**A build sees one file.** All modules of a chunk share one scope, as if somebody had written them into one file. Only then is it known
+which statements nobody needs, and the most used names get the shortest letters.
 
 | File | |
 | --- | --- |
 | `types.amy` | makes JavaScript of TypeScript and JSX, and finds the components |
-| `resolve.amy`, `glob.amy` | which file an import means, and which files a pattern |
-| `css.amy` | gives the names in a CSS module to that file alone |
 | `script.amy`, `scan.amy` | what a script, a style sheet or a page needs and offers, with [jsparse](../jsparse) for scripts |
-| `link.amy`, `scope.amy` | makes a function of a module, finds circles, and says when an import leads nowhere |
-| `graph.amy` | who imports whom, and what a change means; no files and no connections |
-| `project.amy` | the files: which are served, what has changed, what a browser gets |
+| `style.amy`, `css.amy` | style sheets, and the names in CSS modules |
+| `resolve.amy`, `glob.amy` | which file an import means, and which files a pattern |
+| `project.amy`, `read.amy` | the files: reads them all at once, and knows what has changed |
+| **`dev`** | |
+| `page.amy`, `link.amy`, `scope.amy` | the one script of a page: makes a function of each module, and finds circles |
+| `graph.amy` | who imports whom, and what a change means |
 | `server.amy`, `websocket.amy` | HTTP and WebSocket |
-| `client.amy` | the script in the page: runs the modules, and puts new ones in their place |
+| `client.amy` | runs in the page, and puts new modules in the place of old ones |
+| **`build`** | |
+| `source.amy`, `names.amy` | what each statement of a module does, and which variable each name means |
+| `bundle.amy` | what is needed, in which chunk, and under which name |
+| `shrink.amy`, `print.amy` | shorter ways to write the same |
+| `maps.amy`, `stamp.amy` | source maps, and the hashes in the names of files |
+| `build.amy` | puts all of it together, and writes the files |
 
-- The server starts reading before anybody asks, with all processors, and sends the page at once, while it still reads the
-  rest.
-- TypeScript becomes JavaScript as text: types turn into spaces, so lines and mostly columns stay, and the result is read
-  again as JavaScript. Twice as much to read, but nobody else has to know what a type is. All 11,324 files of VS Code
-  take 1.2 s of one processor.
-- An import is a constant of the function, since whatever it comes from has run before. Only what changes later
-  (`export let`), and what is in a circle, is looked up at each use.
-- A module offers only what somebody imports. That made the first page a third faster to run. If an edit needs more, the
-  module that is already running gives it, without running again.
-- `import()` of a name that is only known in the browser asks the server, so that no module exists twice.
-- The system says which file has changed (kqueue on macOS, inotify on Linux). A file that is empty or gone has to stay so
-  for 50 looks, since a program may be about to write it.
+Most of these are pure: text in, text out, no files. So many threads can work at once, and tests need no folders.
 
-`test/browser.mjs` runs `test/app/forms` twice, as AmyBuild sends it and as the browser loads the same files by itself. Both
-have to do the same in the same order. TypeScript was compared with esbuild: of the files of VS Code, the 6,659 without enums,
-decorators or fields in constructors are the same program, but for 8 where an import too many stays or fields are written
-another way; the rest is run, not compared. 66 packages of npm (React, MUI, D3, Three, lodash, Apollo, ...) offer the same
-names as in a bundle of esbuild.
+### How it is tested
 
-## Measured
+- 66 packages of npm, such as React, MUI, D3, Three, lodash and Apollo, are built with AmyBuild and with esbuild. Both results
+  offer the same in Chrome, minified and not.
+- An app with unusual imports runs as AmyBuild makes it and as the browser loads the same files by itself. Both do the same in the same
+  order.
+- The types in the source of VS Code, 11,324 files, are taken out in 1.2 s of one processor. Of the 6,659 files without enums, decorators
+  or fields in constructors, all but 8 are the same program as from esbuild, and those keep an import too many or write fields another way.
 
-The same generated app in the same headless Chrome, taking turns, on a busy M1 Max (load 18 to 39), so small differences
-mean nothing. Bun 1.5.0, Vite 8.4.6, Rsbuild 2.3.10; medians of 3 rounds with 25 to 30 edits each, and of 14 rounds with 12
-edits for 10 modules, where Vite and Rsbuild are from a run of their own.
+```sh
+amy test apps/amybuild
+node apps/amybuild/test/browser.mjs ~/.local/bin/amybuild     # in a Chrome without a window
+```
 
-| 10 modules | AmyBuild | Bun | Vite | Rsbuild |
-| --- | ---: | ---: | ---: | ---: |
-| first page | 56 ms | 62 ms | 466 ms | 552 ms |
-| JS edit to changed page | 1.4 ms | 3.4 ms | 68 ms | 65 ms |
-| CSS edit to changed page | 1.6 ms | 2.3 ms | 67 ms | 67 ms |
-| memory | 3.3 MiB | 39 MiB | 131 MiB | 205 MiB |
-
-| 1,000 modules | AmyBuild | Bun | Vite | Rsbuild |
-| --- | ---: | ---: | ---: | ---: |
-| first page | 98 ms | 213 ms | 882 ms | 1,050 ms |
-| JS edit to changed page | 1.6 ms | 5.4 ms | 67 ms | 95 ms |
-| the same, slowest of 20 | 4.3 ms | 19 ms | 87 ms | 184 ms |
-| CSS edit to changed page | 1.7 ms | 3.3 ms | 67 ms | 104 ms |
-| memory | 9.4 MiB | 91 MiB | 250 MiB | 380 MiB |
-
-| 10,000 modules | AmyBuild | Bun |
-| --- | ---: | ---: |
-| first page | 477 ms | 785 ms |
-| JS edit to changed page | 1.6 ms | 3.6 ms |
-| CSS edit to changed page | 1.5 ms | 2.5 ms |
-| memory | 60 MiB | 553 MiB |
-
-Of the first page with 10,000 modules, 0.15 s are the server, nearly all of it opening files.
-
-The same with React components in TypeScript, where an edit goes through React Refresh. 2 rounds with 12 edits each, and one
-with 6 edits for 10,000 modules:
-
-| 1,000 components | AmyBuild | Bun | Vite | Rsbuild |
-| --- | ---: | ---: | ---: | ---: |
-| first page | 129 ms | 172 ms | 955 ms | 387 ms |
-| edit of a component to changed page | 1.6 ms | 2.9 ms | 67 ms | 72 ms |
-| CSS edit to changed page | 1.1 ms | 1.7 ms | 63 ms | 66 ms |
-| memory | 19 MiB | 115 MiB | 334 MiB | 380 MiB |
-
-| 10,000 components | AmyBuild | Bun |
-| --- | ---: | ---: |
-| first page | 749 ms | 1,044 ms |
-| edit of a component to changed page | 2.6 ms | 3.6 ms |
-| memory | 88 MiB | 633 MiB |
-
-`node benchmarks/amybuild/compare.mjs ./amybuild` repeats it, with `--react` for the second part.
+`draw.py` draws the pictures above.
