@@ -15,10 +15,10 @@
 //!
 //! Whatever needs to be recognized, such as the button that has the keyboard, is known by the place in the source, the
 //! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
-import { What } from "ui/events";
+import { Event, What } from "ui/events";
 import { hold } from "ui/image";
 import { eventOf, labelOf, namesOf } from "ui/keys";
-import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight } from "ui/state";
+import { Ui, add, amy_ui, arrange, asks, close, current, edit, focusOn, keepError, name, newUi, open, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -893,11 +893,28 @@ export struct Pen {
           if (ui.held == id) value += (ui.grip - ui.y) / reach * (to - from) * (event.shift ? 0.1 : 1.0);
           ui.grip = ui.y;
         } else value = turned(ui, value, from, to, step);
-      } else if (this.wheelY != 0.0 && this.x >= x && this.y >= y && this.x < x + width && this.y < y + height) value -= this.wheelY / 8.0 * step * (this.shift ? 0.1 : 1.0);
+      } else if (this.wheelY != 0.0 && ui.touch.dy != 0.0 && ui.time - ui.passedAt > 300000000 && this.x >= x && this.y >= y && this.x < x + width && this.y < y + height) {
+        value -= this.wheelY / 8.0 * step * (this.shift ? 0.1 : 1.0);
+        ui.touch.dy = 0.0;
+      }
       value = max(from, min(to, value));
       ui.trees[0].nodes[node].value = to <= from ? 0.0 : (value - from) / (to - from);
       if (value != before) ui.again = true;
       return value != before;
+    }
+  }
+
+  /// The wheel is not for this canvas, so what is around it scrolls. Say it at the end, since a dial under the pointer may have taken
+  /// it. For as long as something scrolls that way no dial does, or each one that comes under the pointer would change.
+  passWheel() {
+    unsafe {
+      mut ui = current("passWheel")[0];
+      const node = ui.nodeOf(ui.touched);
+      if (this.wheelY == 0.0 || ui.touch.dy == 0.0 || node < 0) return;
+      const event: Event = { what: What.Wheel, x: ui.x, y: ui.y, dy: ui.touch.dy };
+      ui.touch.dy = 0.0;
+      ui.passedAt = ui.time;
+      wheelFrom(ui, ui.trees[1].nodes[node].parent, event);
     }
   }
 

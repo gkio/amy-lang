@@ -184,6 +184,7 @@ function track(clip: Clip) {
 - **Knobs and faders as in sound programs**: `pen.dial(label, mut value, from, to, step, normal, x, y, width, height, reach)` goes up and
   down with the pointer from wherever it was, `reach` points for all of it, a tenth as fast with the Shift key. A double click
   brings back `normal`, and the wheel and the arrow keys go by `step`. It draws nothing either.
+- **A canvas takes the wheel** from the block that scrolls around it. If it has no use for it, say `pen.passWheel()` at its end.
 - **To type into a canvas**, `pen.writes(label, line, from, to, x, y, height)` returns a `Writing`. Its `typed` is a `Typed[]`: letters
   and keys in their order, also from the clipboard and from input methods. `line` is the text around the cursor, `from` and `to` what is
   chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.

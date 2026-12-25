@@ -112,6 +112,8 @@ export struct Ui {
   /// What happened to the canvas or slider under the pointer in this pass.
   touched: i64 = 0
   touch: Event
+  /// When a canvas last gave the wheel away.
+  passedAt: i64 = -1000000000000
   /// A key that no control had a use for, and what becomes of it. `pressed` while the body is asked.
   press: Event
   pressed: bool = false
@@ -666,7 +668,12 @@ function turnWheel(mut ui: Ui, own event: Event): bool {
   let node = -1;
   const nodes = ui.trees[1].nodes;
   for (let i = nodes.length - 1; i >= 0 && node < 0; i--) if (contains(ui, i, event.x, event.y)) node = i;
-  for (; node >= 0; node = ui.trees[1].nodes[node].parent) {
+  return wheelFrom(ui, node, event);
+}
+
+/// Gives the wheel to a canvas, or scrolls what is around: whichever comes first on the way out from a node.
+export function wheelFrom(mut ui: Ui, from: i64, own event: Event): bool {
+  for (let node = from; node >= 0; node = ui.trees[1].nodes[node].parent) {
     const own = ui.trees[1].nodes[node];
     if (own.role == Role.Area && !own.disabled) return tell(ui, own.id, event);
     if (event.what == What.Wheel && event.dy != 0.0 && scrolls(own) && scrollTo(ui, node, ui.slots.items[own.slot].scroll + event.dy)) return true;

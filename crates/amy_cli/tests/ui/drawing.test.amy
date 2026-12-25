@@ -200,6 +200,28 @@ test("a canvas takes what is typed, and gives the keyboard away only as long as 
   t.is(state.find, "y")
 })
 
+test("a canvas can give the wheel to what is around it, and no dial takes it on the way", t => {
+  let gain = 0.0
+  let screen = new Screen(200, 100)
+  const show = (mut screen: Screen, mut gain: f64) => screen.show(() => {
+    for (let i = 0; i < 5; i++) canvas((pen: Pen) => {
+      if (i == 1) pen.dial("Gain", mut gain, -20, 20, 0.5, 3, 0, 0, 200, 60)
+      pen.passWheel()
+    }, { height: 60 }, `Canvas ${i}`)
+  })
+  screen.wait(0)
+  show(mut screen, mut gain)
+  const before = screen.place("Gain").y
+  screen.moveTo(100, 30)
+  for (let i = 0; i < 4; i++) { screen.turnWheel(16); show(mut screen, mut gain); screen.wait(0.05) }
+  t.is([before - screen.place("Gain").y, gain], [64.0, 0.0])
+  // It is under the pointer now. Later on, the wheel is for the dial again.
+  screen.wait(1)
+  screen.turnWheel(-16)
+  show(mut screen, mut gain)
+  t.is([before - screen.place("Gain").y, gain], [64.0, 1.0])
+})
+
 test("a dial goes by how far it is pulled, back with a double click, and by steps with wheel and keys", t => {
   let gain = 0.0
   let screen = new Screen(200, 200)
