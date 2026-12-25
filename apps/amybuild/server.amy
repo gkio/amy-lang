@@ -190,7 +190,7 @@ export function serve(own project: Project, port: i64) throws {
     let wait = 0
     let changed: i64[] = []
     // Before anybody asks.
-    hub.use(state => { if (exists("index.html")) state.project.prepare("/index.html") })
+    hub.use(state => { if (exists(`${root}/index.html`)) state.project.prepare("/index.html") })
     while (true) {
       signal.wait(wait, mut changed)
       wait = hub.use(state => {
