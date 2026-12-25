@@ -168,14 +168,22 @@ function track(clip: Clip) {
 - **What happened** is only `true` in one pass: `pressed`, `moved`, `released`. `held` stays `true` from the press until the
   release, also outside of the canvas. `x`, `y`, `over`, `button`, `clicks`, `shift`, `alt`, `main`, `wheelX`, `wheelY`, and `zoom`
   for two fingers. `width` and `height` are its size.
-- **To draw**: `box`, `line`, `text`, `image(picture, x, y, width, height, radius, opacity, part)` where `part` is
+- **To draw**: `box`, `line`, `curve`, `text`, `image(picture, x, y, width, height, radius, opacity, part)` where `part` is
   a `Place` from 0 to 1, `turned(pose, pen => { })` for things that are turned or scaled, where a `Pose` is
   `{ x, y, scaleX, scaleY, angle, skewX, skewY, aboutX, aboutY }` and the pointer inside is turned back, `clip(x, y, width, height, pen => { })` for
   a part of it, `widthOf(text, paint)`. A `Paint` has `color`, `border`, `thick`, `radius`, `size`, `bold`, `mono`.
+- **A graph is one `curve`**, not a line for each piece: `pen.curve(heights, x, width, look)` takes the places of the line, counted
+  from the top and evenly apart. A `Curve` has the `color` and `thick` of the line, the `fill` between it and `base`, another one `below`
+  the base, `left` for how much of the fill is still there at the base (0 to 1), and `ends` for how wide both ends fade.
+  `pen.between(heights, bases, x, width, look)` fills what is between two lines. All of it is one box for the graphics processor and
+  4 bytes for each height; one for every second point of the width looks as good as one for each.
 - **Name its parts** with `part(label, x, y, width, height, chosen)`: Tab goes to them, and screen readers and tests find them.
   What the pointer does there is still up to you.
 - **A slider with a look of its own**: `pen.slider(label, mut value, from, to, step, x, y, width, height)` does everything that `slider`
   does, also for the pointer, and draws nothing. Do not write the dragging yourself.
+- **Knobs and faders as in sound programs**: `pen.dial(label, mut value, from, to, step, normal, x, y, width, height, reach)` goes up and
+  down with the pointer from wherever it was, `reach` points for all of it, a tenth as fast with the Shift key. A double click
+  brings back `normal`, and the wheel and the arrow keys go by `step`. It draws nothing either.
 - **To type into a canvas**, `pen.writes(label, line, from, to, x, y, height)` returns a `Writing`. Its `typed` is a `Typed[]`: letters
   and keys in their order, also from the clipboard and from input methods. `line` is the text around the cursor, `from` and `to` what is
   chosen in it, the rest the place of the cursor. Before each text, take away its `replaces` bytes: the letter that got an accent.

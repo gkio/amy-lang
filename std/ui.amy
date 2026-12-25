@@ -708,6 +708,11 @@ export function splitter(label: string, mut size: f64, from: f64, to: f64, back:
 /// How a box, a line or text on a canvas looks. Colors are numbers; without one, there is nothing.
 export struct Paint { color: i64 = -1, border: i64 = -1, thick: f64 = 1.0, radius: f64 = 0.0, size: f64 = 12.0, bold: bool = false, mono: bool = false }
 
+/// How a curve looks: its line, and the area between it and `base`, a place counted from the top. `below` is the color of the
+/// area where the line is under the base, and the same as above if it is left out. The area gets weaker towards the base, where
+/// `left` of it is still there, from 0 to 1. `ends` is how wide the curve fades at both ends.
+export struct Curve { color: i64 = -1, thick: f64 = 1.0, fill: i64 = -1, below: i64 | null = null, base: f64 = 0.0, left: f64 = 1.0, ends: f64 = 0.0 }
+
 /// How a part of a canvas is drawn: scaled, slanted and turned around the place `aboutX`, `aboutY`, and then moved by `x` and
 /// `y`. Angles are in degrees.
 export struct Pose { x: f64 = 0.0, y: f64 = 0.0, scaleX: f64 = 1.0, scaleY: f64 = 1.0, angle: f64 = 0.0, skewX: f64 = 0.0, skewY: f64 = 0.0, aboutX: f64 = 0.0, aboutY: f64 = 0.0 }
@@ -754,6 +759,31 @@ export struct Pen {
 
   line(x: f64, y: f64, toX: f64, toY: f64, paint: Paint) {
     this._mark({ kind: MarkKind.Line, x: x, y: y, width: toX, height: toY, color: paint.color, size: paint.thick });
+  }
+
+  /// A line through `heights`, places counted from the top which are evenly apart from `x` to `x + width`, and the area under
+  /// it. All of it costs as much as one box and 4 bytes for each height, so one for every second point of the canvas is not too many.
+  curve(heights: f64[], x: f64, width: f64, look: Curve) { this._curve(heights, [], x, width, look); }
+
+  /// The same with the area between two lines: `bases` are the heights of the second one, which is not drawn itself.
+  between(heights: f64[], bases: f64[], x: f64, width: f64, look: Curve) {
+    if (bases.length != heights.length) panic(`a curve with ${heights.length} heights cannot have ${bases.length} bases`);
+    this._curve(heights, bases, x, width, look);
+  }
+
+  _curve(heights: f64[], bases: f64[], x: f64, width: f64, look: Curve) {
+    if (heights.length < 2 || width <= 0.0) return;
+    unsafe {
+      mut ui = current("curve")[0];
+      const from = ui.trees[0].points.length;
+      for (const each of heights) ui.trees[0].points.push(max(-100000.0, min(each, 100000.0)) as f32);
+      const to = ui.trees[0].points.length;
+      for (const each of bases) ui.trees[0].points.push(max(-100000.0, min(each, 100000.0)) as f32);
+      this._mark({
+        kind: MarkKind.Curve, x: x, y: 0.0, width: width, height: look.color as f64, color: look.fill, size: look.color < 0 ? 0.0 : look.thick, from: from, to: to,
+        picture: bases.length > 0 ? 1 : 0, u: look.base, v: look.left, uWidth: look.ends, border: look.below ?? look.fill,
+      });
+    }
   }
 
   /// `x` and `y` are the upper left corner of the text, which stays on one line.
@@ -844,6 +874,30 @@ export struct Pen {
       const node = onCanvas(ui, Role.Slider, label, x, y, width, height, place);
       ui.trees[0].nodes[node].handle = true;
       return slide(ui, node, mut value, from, to, step, 0.0);
+    }
+  }
+
+  /// What a knob or a fader does, without how it looks. Pulling up makes `value` larger and `reach` points are all of it, a
+  /// tenth as fast with the Shift key; a press alone changes nothing. A double click brings back `normal`. The wheel and the
+  /// arrow keys go by `step`, and Escape puts back what was there before pulling. Returns whether `value` changed.
+  dial(label: string, mut value: f64, from: f64, to: f64, step: f64, normal: f64, x: f64, y: f64, width: f64, height: f64, reach: f64 = 160.0, place: string = __caller): bool {
+    unsafe {
+      mut ui = current("dial")[0];
+      const node = onCanvas(ui, Role.Slider, label, x, y, width, height, place);
+      ui.trees[0].nodes[node].handle = true;
+      const [id, before] = [ui.trees[0].nodes[node].id, value];
+      if (ui.touched == id && to > from) {
+        const event = ui.touch;
+        if (event.what == What.Down) { ui.gripFrom = value; ui.grip = ui.y; if (event.clicks == 2) value = normal; }
+        else if (event.what == What.Move) {
+          if (ui.held == id) value += (ui.grip - ui.y) / reach * (to - from) * (event.shift ? 0.1 : 1.0);
+          ui.grip = ui.y;
+        } else value = turned(ui, value, from, to, step);
+      } else if (this.wheelY != 0.0 && this.x >= x && this.y >= y && this.x < x + width && this.y < y + height) value -= this.wheelY / 8.0 * step * (this.shift ? 0.1 : 1.0);
+      value = max(from, min(to, value));
+      ui.trees[0].nodes[node].value = to <= from ? 0.0 : (value - from) / (to - from);
+      if (value != before) ui.again = true;
+      return value != before;
     }
   }
 

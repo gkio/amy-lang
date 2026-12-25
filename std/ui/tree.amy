@@ -150,7 +150,10 @@ export struct Mark {
   turn: i64 = -1
 }
 
-export enum MarkKind { Box, Line, Text, Picture }
+/// A `Curve` has its heights in the points of the tree, from `from` to `to`, and those of its other edge right behind them if
+/// `picture` is 1. `height` is the color of the line, `color` and `border` those of the area above and below the base, `u` the
+/// base, `v` how much of the area is left there, and `uWidth` how wide the ends fade.
+export enum MarkKind { Box, Line, Text, Picture, Curve }
 
 /// What only the rules of a sheet ask for: names, as parts of the text of the tree, and which row of a list it is.
 export struct Named {
@@ -169,6 +172,8 @@ export struct Tree {
   nodes: Node[] = []
   letters: string = ""
   marks: Mark[] = []
+  /// The heights of its curves.
+  points: f32[] = []
   /// How parts of canvases are turned, counted from the corner of their canvas.
   turns: Turn[] = []
   clips: Clip[] = []
@@ -180,6 +185,7 @@ export struct Tree {
     this.nodes.clear();
     this.letters.clear();
     this.marks.clear();
+    this.points.clear();
     this.turns.clear();
     this.named.clear();
     for (const picture of this.pictures) letGo(picture);
