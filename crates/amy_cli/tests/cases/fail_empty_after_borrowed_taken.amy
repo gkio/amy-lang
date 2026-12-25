@@ -1,0 +1,4 @@
+const groups = new Map<string, string[]>()
+let group = groups.get("a") ?? []
+print(group.length)
+//! 2: this value is borrowed and cannot be moved

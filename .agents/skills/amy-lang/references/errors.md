@@ -26,6 +26,7 @@ first message, run again. `...` stands for a name or a type here.
 | `... is passed twice, and the function changes it` | pass a copy as one of them |
 | `this method only borrows this` | you give away a field of `this`. Declare the method `own`, or return a copy |
 | `... ends with this function, so a borrow of it cannot be returned` | return the value itself: remove `ref` |
+| `... a change to that one would be lost; to change what the map has, write map.getOrInsert(key, [])` | `const g = map.get(key) ?? []` is for reading. `map.getOrInsert(key, []).push(x)` adds to the list in the map |
 | `this value would be freed before it is used; store it in a variable first` | give the temporary text or array a name with `const` |
 | ``this is a part of `a`, whose type names no type parameter of the result`` | in `f<K, V>(a: K, b: V): ref V`, callers take it that the result is no part of `a`. Return a part of `b`, or give `a` a type that names `V` |
 | `a ... only borrows, so it can be a variable, a parameter or a result, but nothing can keep it` | a `ref struct`, or what `xs.at(0)` and `map.get(key)` give, cannot go into an array, a map or another struct. Store an index, or check for `null` and store a copy |
@@ -44,6 +45,8 @@ first message, run again. `...` stands for a name or a type here.
 | `expected i32, found i64; convert it with as` | `x as i32` keeps the low bits |
 | `expected bool, found ...` | compare: `n != 0`, `text != ""`, `x != null` |
 | `cannot tell which struct this is` | `const p: P = { ... }` or `{ ... } as P` |
+| `... has no field ...; did you mean ...?`, `...; it has ...` | the name does not exist; the message has the one that was probably meant, or all that there are |
+| `... is not defined; it is in the library: import { ... } from "..."` | add that import |
 | `cannot infer T`, `x needs a type` | nothing says what is in it: `const xs: i64[] = []` or a first `xs.push(1)`, `let x: string \| null = null` |
 | `P has no method format` | `print` of a struct or a function: add `format(mut out: string)`, or print `inspect(p)` from `"log"` |
 | `this operator does not apply to ...` | no `<` for `bool`, arrays and structs; no `==` for functions and types of the library such as `Map`: compare parts |

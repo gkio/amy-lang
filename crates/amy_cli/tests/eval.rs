@@ -36,3 +36,28 @@ fn distinguishes_missing_empty_and_invalid_code() {
     assert!(error.stdout.is_empty());
     assert!(String::from_utf8_lossy(&error.stderr).contains("<eval>:2:"));
 }
+
+fn amy(args: &[&str]) -> (Option<i32>, String, String) {
+    let dir = env!("CARGO_TARGET_TMPDIR");
+    let output = Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(dir).env("XDG_CACHE_HOME", dir).args(args).output().unwrap();
+    (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
+}
+
+/// What it is, what a command takes, and what was wrong with a call, instead of the whole usage for each of them.
+#[test]
+fn says_what_it_is_and_what_was_wrong() {
+    let (status, out, _) = amy(&["version"]);
+    let mut lines = out.lines();
+    assert!(status == Some(0) && lines.next().is_some_and(|line| line.starts_with("amy 0.")) && lines.next().is_some_and(|line| line.contains("clang")), "{out}");
+    let (status, out, _) = amy(&["help", "run"]);
+    assert!(status == Some(0) && out.contains("amy run <file.amy>") && out.contains("--sanitize") && !out.contains("amy build"), "{out}");
+    let (status, _, errors) = amy(&["build", "x.amy", "--nope"]);
+    assert!(status == Some(2) && errors.contains("`amy build` has no option `--nope`") && !errors.contains("amy run"), "{errors}");
+    let (status, _, errors) = amy(&["frobnicate"]);
+    assert!(status == Some(2) && errors.contains("amy has no command `frobnicate`"), "{errors}");
+    // The first line of a script is for the system, and the lines keep their numbers.
+    std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join("script.amy"), "#!/usr/bin/env -S amy run\nprint(1)\n").unwrap();
+    assert_eq!(amy(&["run", "script.amy"]).1, "1\n");
+    std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join("script.amy"), "#!/usr/bin/env -S amy run\nprint(nothing)\n").unwrap();
+    assert!(amy(&["run", "script.amy"]).2.contains("script.amy:2:7"));
+}

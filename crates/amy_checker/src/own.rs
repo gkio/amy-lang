@@ -726,6 +726,15 @@ impl Pass<'_, '_> {
         if e.is_place() {
             return self.steps(e);
         }
+        // A choice between values that have names is looked at where they are, as a `const` of it would be. Taking
+        // the chosen one over to look at it would leave its variable without it.
+        if self.needs_drop(e.ty) && self.names_places(e) {
+            let (ty, span) = (e.ty, e.span);
+            let chosen = std::mem::replace(e, node(K::Void, ty, span));
+            let borrow = node(K::Borrow(chosen.into(), false), self.c.types.add(T::Ref(ty)), span);
+            *e = node(K::Deref(borrow.into()), ty, span);
+            return self.steps(e);
+        }
         self.value(e)?;
         if self.needs_drop(e.ty) && !matches!(e.k, K::Str(_)) {
             self.keep(e);
@@ -780,7 +789,10 @@ impl Pass<'_, '_> {
                 Ok(free.into_iter().chain(outer).collect())
             }
             K::Deref(b) if let K::Table(table) = b.k => {
-                err(e.span, format!("`{}` is a constant that functions share, so nothing can take it over; make a copy instead", self.c.table_name(table)))
+                match self.c.table_name(table) {
+                    Some(name) => err(e.span, format!("`{name}` is a constant that functions share, so nothing can take it over; make a copy instead")),
+                    None => err(e.span, "the `[]` after `??` is borrowed like the value before it, so nothing can take it over; declare the result with `const`"),
+                }
             }
             K::Deref(b) => {
                 let K::Local(l) = b.k else { return err(e.span, "this value is borrowed and cannot be moved") };

@@ -447,6 +447,50 @@ struct Parameters {
     ret: Option<Ty>,
 }
 
+/// How many letters have to change, go or come to make one name of the other. Two that swapped places count once.
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut rows = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            rows[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let changed = rows[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                let swapped = i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1];
+                let least = changed.min(rows[i - 1][j] + 1).min(rows[i][j - 1] + 1);
+                if swapped { least.min(rows[i - 2][j - 2] + 1) } else { least }
+            };
+        }
+    }
+    rows[a.len()][b.len()]
+}
+
+/// What to add to "there is no `name`": the one of `names` that was probably meant, or else all of them if they are
+/// few. One letter may be wrong, missing, too many or swapped with the next, and two in a long name: more finds
+/// `reserve` for `reverse`, which nobody mistyped.
+fn did_you_mean(name: &str, mut names: Vec<String>) -> String {
+    names.sort();
+    names.dedup();
+    let near = |other: &&String| (distance(&name.to_lowercase(), &other.to_lowercase()), other.len());
+    match names.iter().min_by_key(near) {
+        Some(best) if near(&best).0 <= if name.len() < 8 { 1 } else { 2 } => format!("; did you mean `{best}`?"),
+        Some(_) if (2..=10).contains(&names.len()) => format!("; it has {}", names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")),
+        _ => String::new(),
+    }
+}
+
+/// The module of the library that exports `name`, to say which import is missing.
+fn library_module(name: &str) -> Option<&'static str> {
+    let exports = |text: &str| {
+        text.lines().filter_map(|line| line.strip_prefix("export ")).any(|declared| {
+            let words = declared.split(|c: char| !c.is_alphanumeric() && c != '_').filter(|word| !word.is_empty());
+            words.skip_while(|word| ["function", "struct", "ref", "const", "enum", "type", "interface", "extern"].contains(word)).next() == Some(name)
+        })
+    };
+    amy_std::MODULES.iter().find(|(module, text)| *module != "core" && !module.contains('/') && exports(text)).map(|(module, _)| *module)
+}
+
 /// How many were wanted and how many came: "takes 1 argument, but 2 were given".
 fn takes(wanted: impl std::fmt::Display, what: &str, given: usize) -> String {
     let wanted = wanted.to_string();
@@ -1526,7 +1570,10 @@ impl<'a> Checker<'a> {
             (None, Some(Item::Struct(id))) => self.structs[id].decl.tparams.len(),
             (None, Some(Item::Union(id))) => self.unions[id].0.tparams.len(),
             (None, Some(Item::Enum(_))) => 0,
-            _ => return err(t.span, format!("unknown type `{name}`")),
+            _ => {
+                let import = library_module(name.text()).map_or(String::new(), |module| format!("; it is in the library: `import {{ {name} }} from \"{module}\"`"));
+                return err(t.span, format!("unknown type `{name}`{import}"));
+            }
         };
         if args.len() != wanted {
             return err(t.span, format!("`{name}` {}", takes(wanted, "type argument", args.len())));

@@ -1,0 +1,33 @@
+// `map.get(key) ?? []`: the left side is borrowed, so the result is, and the empty array needs no memory.
+const groups = new Map<string, string[]>()
+groups.set("a", ["x", "y"])
+const group = groups.get("a") ?? []
+print(group.length)
+//= 2
+const none = groups.get("zz") ?? []
+print(none.length)
+//= 0
+
+function size(items: string[]): i64 { return items.length }
+function all(groups: Map<string, string[]>, name: string): ref string[] { return groups.get(name) ?? [] }
+print(size(groups.get("a") ?? []) + size(groups.get("zz") ?? []))
+//= 2
+print(all(groups, "a").length + all(groups, "zz").length)
+//= 2
+for (const item of groups.get("a") ?? []) print(item)
+//= x
+//= y
+print((groups.get("zz") ?? []).length)
+//= 0
+
+// A choice between variables that is only looked at leaves both where they are.
+let first = ["a"]
+let second = ["b", "c"]
+const long = first.length > 1
+print((long ? first : second).length)
+//= 2
+for (const item of long ? first : second) print(item)
+//= b
+//= c
+print(first.length + second.length)
+//= 3
