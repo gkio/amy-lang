@@ -2,7 +2,7 @@
 use std::fs::{self, File};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 #[test]
@@ -37,7 +37,41 @@ fn builds_only_what_changed() {
     fs::write(&source, program("one")).unwrap();
     assert_eq!(run(&[]), ("one word\n".into(), Some(3), 2));
     assert_eq!(run(&["--sanitize"]), ("one word\n".into(), Some(3), 3));
-    assert_eq!(fs::read_dir(folder.join("amy")).unwrap().count(), 3);
+    // Three programs, and what the last one that needs no sanitizer was made of.
+    assert_eq!(fs::read_dir(folder.join("amy")).unwrap().count(), 4);
+}
+
+/// Without a change, the files are read before the compiler would read them. What can be read only once is left to it.
+#[test]
+fn runs_what_is_written_now() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("unchanged-test");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("other")).unwrap();
+    let run = |within: &Path, file: &str, input: Stdio| {
+        let output = Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(within).env("XDG_CACHE_HOME", &folder).args(["run", file]).stdin(input).output().unwrap();
+        String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap()
+    };
+    let program = |n: i64| format!("import {{ n }} from \"./n\"\nprint(n() + {n})\n");
+    let number = |n: i64| format!("export function n(): i64 {{ return {n} }}\n");
+    let other = folder.join("other");
+    for (within, n) in [(&folder, 1), (&other, 2)] {
+        fs::write(within.join("main.amy"), program(n)).unwrap();
+        fs::write(within.join("n.amy"), number(10 * n)).unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(run(&folder, "main.amy", Stdio::null()), "11\n");
+        assert_eq!(run(&other, "main.amy", Stdio::null()), "22\n");
+    }
+    fs::write(folder.join("n.amy"), number(30)).unwrap();
+    assert_eq!(run(&folder, "main.amy", Stdio::null()), "31\n");
+    fs::remove_file(folder.join("n.amy")).unwrap();
+    assert!(run(&folder, "main.amy", Stdio::null()).contains("cannot read ./n.amy"));
+    fs::write(folder.join("n.amy"), number(30)).unwrap();
+    let input = folder.join("input.amy");
+    for n in [1, 1, 5, 5] {
+        fs::write(&input, format!("print({n})\n")).unwrap();
+        assert_eq!(run(&folder, "/dev/stdin", File::open(&input).unwrap().into()), format!("{n}\n"));
+    }
 }
 
 /// The answer has to be the same, and a recording must never be taken for a program that has changed since.

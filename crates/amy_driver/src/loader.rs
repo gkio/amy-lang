@@ -8,9 +8,10 @@ use amy_common::phases::timed;
 use amy_common::source::{Diag, Source, Sources, Span};
 use amy_common::target::Target;
 use amy_parser::{lex, parse};
+use crate::cache::hash;
 use std::collections::{BTreeSet, HashMap};
-use std::fs::Metadata;
-use std::io;
+use std::fs::{File, Metadata};
+use std::io::{self, Read};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -79,6 +80,42 @@ impl Files<'_> {
 /// the system than the `identity`, which an editor needs instead, as it has files that are not on the disk yet. For a
 /// standard module, it is only a path that no file has.
 type Key = (PathBuf, u64, u64);
+
+/// What a program is made of besides the standard library: for each path that was read, in order, a hash of the text and of
+/// which paths before it lead to the same file, since that is one module. An import names one path, and if there is no file,
+/// nothing else is looked for. So while all of this is the same, loading the program again would read the same.
+pub type Contents = Vec<(String, u64)>;
+
+#[derive(Default)]
+struct Hashes {
+    /// Each file, and the number of the first path that led there.
+    files: HashMap<Key, usize>,
+    paths: usize,
+}
+
+impl Hashes {
+    fn next(&mut self, key: Key, text: &[u8]) -> u64 {
+        let file = *self.files.entry(key).or_insert(self.paths);
+        self.paths += 1;
+        hash(&(file, text))
+    }
+}
+
+/// Whether reading the files of a program again would lead to the same `Contents`. They are not parsed.
+pub fn is_unchanged<'a>(mut contents: impl Iterator<Item = (&'a str, u64)>) -> bool {
+    let (mut loader, mut hashes, mut text) = (Loader::default(), Hashes::default(), Vec::new());
+    let mut read = |path: &Path| {
+        let key = loader.key(path).ok()?;
+        // What was read from a pipe is gone. On macOS, that is so for `/dev/stdin` even if it is a file.
+        if key.0.starts_with("/dev") || !path.is_file() {
+            return None;
+        }
+        text.clear();
+        File::open(path).ok()?.read_to_end(&mut text).ok()?;
+        Some(hashes.next(key, &text))
+    };
+    contents.all(|(path, hash)| read(Path::new(path)) == Some(hash))
+}
 
 /// Loads files and everything they import, each only once.
 #[derive(Clone, Default)]
@@ -193,6 +230,17 @@ impl Loader {
             found.extend(self.modules[id].imports.iter().filter(|id| reached.insert(**id)));
         }
         reached
+    }
+
+    /// What was read for a program without mistakes.
+    pub fn contents(&self) -> Contents {
+        let mut hashes = Hashes::default();
+        let content = |(path, _): &(PathBuf, Stamp)| {
+            let key = &self.keys[path];
+            let id = self.loaded[key].expect("it was read completely");
+            (path.to_string_lossy().into(), hashes.next(key.clone(), self.modules[id].source.text.as_bytes()))
+        };
+        self.loads.iter().map(content).collect()
     }
 
     /// Whether a file adds methods to types, which are there for all files of a program.
