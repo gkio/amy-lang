@@ -1,0 +1,222 @@
+
+// ---- memory on the web ----
+// A part of core.amy in programs for WebAssembly, which have no C library. The compiler calls the functions below wherever
+// the library says `malloc`, `memcpy` and so on: see `INSTEAD_OF_C` in the checker.
+
+/// The first number of each size of free blocks, then where memory begins that was never used, and where it ends.
+extern function amy_heap(): Ptr<i64>;
+/// Where the memory of the program ends, after getting so many more pages of 64 KB. 0 if there are no more.
+extern function amy_morePages(count: i64): i64;
+extern function amy_heapStart(): i64;
+
+const UNUSED = 118;
+const END = 119;
+/// Where `powersOfTen` has its table, or 0.
+const POWERS = 120;
+/// In front of each block is its size, with room so that all blocks begin at a multiple of 16.
+const HEAD = 16;
+
+/// Free blocks are in a list for each size, of which there are four between a power of two and the next. So at most a fifth of a
+/// block is of no use. Boxes up to 1 KB are not from here but from pages, which are.
+struct Fit { size: i64, list: i64 }
+
+function fitOf(size: i64): Fit {
+  const power = size <= 128 ? 7 : 64 - leadingZeros((size - 1) as u64);
+  const parts = size <= 0 ? 1 : (size - 1 >> power - 3) + 1;
+  return { size: parts << power - 3, list: (power - 7) * 4 + parts };
+}
+
+function takeBlock(size: i64): Ptr<u8> {
+  unsafe {
+    const fit = fitOf(size);
+    const heap = amy_heap();
+    const free = heap[fit.list];
+    if (free != 0) { heap[fit.list] = (amy_pointer(free) as Ptr<i64>)[0]; return amy_pointer(free); }
+    const at = unused() + HEAD;
+    if (!reach(at + fit.size)) return null;
+    const block = amy_pointer(at);
+    (block as Ptr<i64>)[-1] = fit.size;
+    return block;
+  }
+}
+
+function unused(): i64 {
+  unsafe {
+    const heap = amy_heap();
+    if (heap[UNUSED] == 0) { heap[UNUSED] = amy_heapStart() + 15 & -16; heap[END] = amy_morePages(0); }
+    return heap[UNUSED];
+  }
+}
+
+/// Makes everything up to `end` a part of the blocks. Returns whether there was memory for it.
+function reach(end: i64): bool {
+  unsafe {
+    const heap = amy_heap();
+    if (end > heap[END]) {
+      // Growing takes a while, so there is always some more than needed.
+      const spare = heap[END] / 8;
+      let all = amy_morePages((end - heap[END] + spare + 65535) / 65536);
+      if (all == 0) all = amy_morePages((end - heap[END] + 65535) / 65536);
+      if (all == 0) return false;
+      heap[END] = all;
+    }
+    heap[UNUSED] = end;
+    return true;
+  }
+}
+
+function freeBlock(block: Ptr<u8>) {
+  if (block == null) return;
+  unsafe {
+    const heap = amy_heap();
+    const at = block as i64;
+    const size = (block as Ptr<i64>)[-1];
+    // The last one leaves room for one of any size.
+    if (at + size == heap[UNUSED]) { heap[UNUSED] = at - HEAD; return; }
+    const list = fitOf(size).list;
+    (block as Ptr<i64>)[0] = heap[list];
+    heap[list] = at;
+  }
+}
+
+function resizeBlock(block: Ptr<u8>, size: i64): Ptr<u8> {
+  if (block == null) return takeBlock(size);
+  unsafe {
+    const old = (block as Ptr<i64>)[-1];
+    if (size <= old) return block;
+    const wanted = fitOf(size).size;
+    const at = block as i64;
+    // The last one only gets longer, so a program that fills one array never copies it.
+    if (at + old == amy_heap()[UNUSED]) {
+      if (!reach(at + wanted)) return null;
+      (block as Ptr<i64>)[-1] = wanted;
+      return block;
+    }
+    const moved = takeBlock(size);
+    if (moved == null) return null;
+    memcpy(moved, block, old);
+    freeBlock(block);
+    return moved;
+  }
+}
+
+/// Only for what is never freed, the pages of small boxes, so it has no size in front of it. It ends at a multiple of 16.
+function takeAligned(step: i64, size: i64): Ptr<u8> {
+  const at = unused() + step - 1 & -step;
+  if (!reach(at + (size + 15 & -16))) return null;
+  unsafe { return amy_pointer(at); }
+}
+
+function takeEmpty(count: i64, size: i64): Ptr<u8> {
+  unsafe {
+    const block = takeBlock(count * size);
+    return block == null ? null : memset(block, 0, count * size);
+  }
+}
+
+/// The instruction that copies is slow to start, so what is short is copied in steps of 8 bytes.
+function copyBlock(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8> {
+  __noInline();
+  unsafe {
+    if (size > 64) { amy_copy(to, from, size); return to; }
+    if (size < 8) { for (let i = 0; i < size; i++) to[i] = from[i]; return to; }
+    // Read before anything is written, because it can be a part of the step before.
+    const last = eightBytes(from, size - 8);
+    for (let i = 0; i + 8 <= size; i += 8) (__address(to[i]) as Ptr<u64>)[0] = eightBytes(from, i);
+    (__address(to[size - 8]) as Ptr<u64>)[0] = last;
+    return to;
+  }
+}
+extern function amy_copy(to: Ptr<u8>, from: Ptr<u8>, size: i64): void;
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
+
+function compareBlocks(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32 {
+  unsafe {
+    let i = 0;
+    while (i + 8 <= size && eightBytes(a, i) == eightBytes(b, i)) i += 8;
+    while (i < size && a[i] == b[i]) i++;
+    return i == size ? 0 : a[i] as i32 - b[i] as i32;
+  }
+}
+
+function findByte(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8> {
+  unsafe {
+    // Eight at a time: only a byte that is the same becomes 0 in `differs`, and then its highest bit is set in `found`.
+    const all = byte as u8 as u64 * 0x0101010101010101;
+    let i = 0;
+    while (i + 8 <= size) {
+      const differs = eightBytes(text, i) ^ all;
+      const found = (differs - 0x0101010101010101) & ~differs & 0x8080808080808080;
+      if (found != 0) return __address(text[i + trailingZeros(found) / 8]);
+      i += 8;
+    }
+    while (i < size) { if (text[i] == byte as u8) return __address(text[i]); i++; }
+    return null;
+  }
+}
+
+function lengthOfText(text: Ptr<u8>): i64 {
+  let length = 0;
+  unsafe { while (text[length] != 0) length++; }
+  return length;
+}
+
+// ---- fractions ----
+
+/// The first 128 bits of 10^-292 up to 10^324, rounded up: the table that `powers.rs` of the code generator puts into other programs. Here it
+/// is worked out when the first fraction is printed, in the same way: it would be 10 KB of each page, and nothing makes those smaller.
+function powersOfTen(): Ptr<u64> {
+  unsafe {
+    const heap = amy_heap();
+    if (heap[POWERS] != 0) return amy_pointer(heap[POWERS]) as Ptr<u64>;
+    const table = takeBlock(617 * 16) as Ptr<u64>;
+    // Whole numbers in parts of 32 bits, the lowest first.
+    const parts = takeBlock(40 * 8) as Ptr<u64>;
+    if (table == null || parts == null) panic("out of memory");
+    // Dividing 2^1152 by ten again and again and rounding down is as exact as dividing once.
+    let count = 37;
+    for (let i = 0; i < 40; i++) parts[i] = i == 36 ? 1 : 0;
+    for (let power = 291; power >= 0; power--) {
+      let rest: u64 = 0;
+      for (let i = count - 1; i >= 0; i--) {
+        const part = rest << 32 | parts[i];
+        parts[i] = part / 10;
+        rest = part % 10;
+      }
+      if (parts[count - 1] == 0) count -= 1;
+      firstBits(parts, count, __address(table[power * 2]));
+    }
+    count = 6;
+    for (let i = 0; i < 40; i++) parts[i] = i == 5 ? 1 : 0;
+    for (let power = 292; power < 617; power++) {
+      firstBits(parts, count, __address(table[power * 2]));
+      let carry: u64 = 0;
+      for (let i = 0; i < count; i++) {
+        const product = parts[i] * 10 + carry;
+        parts[i] = product & 0xffffffff;
+        carry = product >> 32;
+      }
+      if (carry > 0) { parts[count] = carry; count += 1; }
+    }
+    freeBlock(parts as Ptr<u8>);
+    heap[POWERS] = table as i64;
+    return table;
+  }
+}
+
+/// The first 128 bits of a whole number that has more, rounded up, with the higher half first.
+function firstBits(parts: Ptr<u64>, count: i64, to: Ptr<u64>) {
+  unsafe {
+    const missing = (leadingZeros(parts[count - 1]) - 32) as u64;
+    const next = parts[count - 5] << missing;
+    let above = (next & 0xffffffff) != 0;
+    for (let i = 0; i < count - 5; i++) above = above || parts[i] != 0;
+    const high = parts[count - 1] << 32 | parts[count - 2];
+    const low = parts[count - 3] << 32 | parts[count - 4];
+    to[0] = high << missing | (missing == 0 ? 0 : low >> 64 - missing);
+    to[1] = low << missing | next >> 32;
+    if (!above) return;
+    to[1] += 1;
+    if (to[1] == 0) to[0] += 1;
+  }
+}

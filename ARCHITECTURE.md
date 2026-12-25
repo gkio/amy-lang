@@ -42,6 +42,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | --- | --- |
 | **`amy_driver`** `loader.rs`, `clang.rs` | loads files and their imports; calls `clang` |
 | `cache.rs` | keeps the programs `amy run` has built, until nobody ran them for five days |
+| `web.rs` | makes WebAssembly with `clang` and `wasm-ld`, writes the page around it, or runs it in Node |
 | `recorded.rs` | keeps what programs did with `amy record`, for `amy build --recorded` |
 | `object.rs` | runs object files from memory on Macs with Apple's processors |
 | **`amy_cli`** `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
@@ -72,6 +73,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
 | **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
 | `abi.rs` | how C passes structs on each processor |
+| `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
@@ -79,7 +81,9 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `xctrace.rs`, `perf.rs` | what watches a program from outside, on macOS and Linux: counters of the processor and the inside of the kernel |
 | **`amy_tla`** | `amy tla`; [docs/tla.md](docs/tla.md) says how it works |
 | **`std`** `threads/pool.amy`, `threads/light.amy` | the threads that share the work, and the light tasks; `parallelMap`, groups, channels, `net` and `shared.amy` with its mutex are built on them |
-| `*/system.*.amy` | what differs between macOS and Linux; the compiler contains the one for its system |
+| `*/system.*.amy` | what differs between macOS, Linux and the web; `std/lib.rs` says which file is for which, and what the web has none for |
+| `web/host.js`, `web/node.mjs`, `web/index.html` | what a page needs besides the program, and what runs it in Node instead |
+| `web/window.js` | what the frameworks of the system do elsewhere: events, the hidden text field, screen readers, letters and WebGL. Only programs with a window have it |
 
 ## Decisions
 
@@ -553,6 +557,35 @@ libraries, and programs that check themselves use `malloc` if they have threads.
 
 **A borrowed array is an address and a length.** A slice therefore costs nothing, and string literals
 and parts of strings need no copy.
+
+**The web is one more system.** `Target` has it beside macOS and Linux, so the checker, the code generator and the library ask the same
+question as always, and a program needs no change. Its parts:
+
+- *No Emscripten and no C library.* `clang` makes the object, `wasm-ld` links it, and `std/web/host.js` gives it what a page has: a clock, random numbers, a place to
+  write. What C does elsewhere, such as `malloc` and `memcpy`, is Amy (`std/core/memory.web.amy`) or an instruction of WebAssembly. A program that prints one
+  word is 5 KB that way.
+- *32 bits, with fields as wide as elsewhere.* 64-bit WebAssembly checks each access by hand, because it cannot leave that to the memory of the processor: loops over arrays took up to
+  twice as long, and Safari has none of it. So addresses have 4 bytes, but in a struct they get 8, as `layout.rs` places them. That wastes some memory, and in return all of the
+  library that counts on `__size` works as it is. LLVM does not know about it: a table of `ptr` has half the size that the program uses, so tables are `i64` there.
+- *One thread.* `threads/light.web.amy` runs a task where somebody waits for it, on top of the stack. That is enough for all that ends by itself, and needs no
+  permission of the server, which shared memory would.
+- *A bug of LLVM.* Up to version 22, it puts the 64 answers of a comparison of 64 bytes into a number in the wrong order ([#190358](https://github.com/llvm/llvm-project/issues/190358)).
+  `web::masks` does it in four parts, which is right with all versions.
+
+**A window in a page is drawn, and not translated into HTML.** Translated controls would look and behave differently in each browser, and `std/ui` would exist twice. So a page is a
+system like macOS, with the same four files, and `std/web/window.js` is what the frameworks of the system are there:
+
+- *Drawing.* The shader is a port of the one in `gpu.macos.amy`, and both have to be changed together: a test compares their pictures point by point. WebGL 2 has no buffers that a
+  shader can read, so the quads are in a texture of whole numbers. The browser draws each letter once into another texture. WebGPU would have no use here: one call draws everything.
+- *Waiting.* A page cannot wait, as nothing would arrive meanwhile. `WebAssembly.Suspending` puts the program aside in the middle of `window`. Browsers without it leave `main` by an
+  error that nobody in the program sees: its stack stays where it is, so the body keeps its variables. Events then call into the program.
+- *When to draw.* Presses and keys are handled at once, because only then a page may use the clipboard or keep the browser from doing something of its own. Movements and the
+  wheel wait for the next picture. `requestAnimationFrame` is only asked for if something changed or moves.
+- *Typing.* Phones and input methods only work with a real text field, so there is one that nobody sees, with the text around the cursor. What was typed is found by comparing it with
+  what the program knows, and not from the keys: corrections, dictation and Android have none.
+- *Screen readers.* An element that nobody sees lies over each control, with its role, name and value. They are brought up to date a tenth of a second after the last change.
+- *Size.* People wait for each byte, so functions of `std/ui` are compiled to be small there, which saves a fifth of the todo app, and the program's own to be fast. The table of the
+  powers of ten that printing fractions needs is worked out when it is first used.
 
 **Windows are described anew after each event.** `std/ui` is written in Amy, down to the calls of the system. `state.amy`
 runs the body of the window, which fills a flat list of nodes, and compares nothing: a pass over the settings panel takes

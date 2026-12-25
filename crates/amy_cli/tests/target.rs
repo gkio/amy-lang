@@ -40,7 +40,7 @@ fn says_what_cannot_be_built() {
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(!output.status.success() && said.contains(wanted), "{options:?}: {said}");
     };
-    says(&["--target=windows-x64"], "`windows-x64` is no target; there are macos-arm64, macos-x64, linux-arm64, linux-x64");
+    says(&["--target=windows-x64"], "`windows-x64` is no target; there are macos-arm64, macos-x64, linux-arm64, linux-x64, web");
     let far = if cfg!(target_arch = "aarch64") { "--target=linux-x64" } else { "--target=linux-arm64" };
     says(&[far, "--library"], "`--target` is for programs");
     if cfg!(target_os = "linux") {

@@ -17,7 +17,7 @@ pub enum Rules {
 
 impl Rules {
     pub fn of(target: Target) -> Rules {
-        match (target.arm, target.linux) {
+        match (target.arm, target.linux()) {
             (false, _) => Rules::X86,
             (true, true) => Rules::Arm,
             (true, false) => Rules::Apple,

@@ -4,6 +4,7 @@ pub mod debug;
 mod mode;
 pub mod places;
 mod powers;
+mod web;
 
 pub use mode::Mode;
 use amy_ast::{BinOp, Library, UnOp};
@@ -11,7 +12,6 @@ use amy_ast::intern::{Map, Set};
 use amy_checker::{Extern, Program, Why};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
-use amy_common::target::Target;
 use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
@@ -58,7 +58,10 @@ define internal ptr @amy_argument(i64 %i) nounwind {
   %argument = load ptr, ptr %place
   ret ptr %argument
 }
-define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
+";
+
+/// The web has its own, since LLVM calls a function of C for this one there.
+const HIGH_HALF: &str = "define internal i64 @amy_highHalf(i64 %a, i64 %b) alwaysinline nounwind {
   %x = zext i64 %a to i128
   %y = zext i64 %b to i128
   %product = mul nuw i128 %x, %y
@@ -849,10 +852,12 @@ enum Kind {
 
 fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Observed {
     let in_memory = kind == Kind::InMemory;
-    let layouts = layouts(&program.types, &program.shapes);
+    let layouts = layouts(&program.types, &program.shapes, program.target);
     let sharing = sharing(&program.types, &program.shapes);
     let (stops, calls, ordinary, circles) = stops(program, sources, mode);
     let attributes = match mode {
+        // LLVM would call `strlen` for the loop in the function that stands for it.
+        _ if program.target.web() => "nounwind \"no-builtin-strlen\"",
         Mode::Fast | Mode::Quick => "nounwind",
         Mode::Sanitized => "nounwind sanitize_address",
         Mode::Races => "nounwind sanitize_thread",
@@ -863,6 +868,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let optional = OPTIONAL.iter().filter(|(name, _)| !(in_memory && IN_MEMORY.contains(name)));
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
     let change = ["amy_change"].iter().filter(|_| !in_memory);
+    let web = program.target.web();
     let mut g = Gen {
         p: program,
         mode,
@@ -876,9 +882,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         layouts,
         sharing,
         sources,
-        module: HELPERS.to_string(),
+        module: if web { HELPERS.replace("x ptr]", "x i64]") } else { [HELPERS, HIGH_HALF].concat() },
         strings: 0,
-        declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).map(|name| name.to_string()).collect(),
+        declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).copied().chain(web::names().filter(|_| web)).map(|name| name.to_string()).collect(),
         asked: Set::default(),
         called: Set::default(),
         stored: Map::default(),
@@ -890,11 +896,16 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         code: Code::default(),
     };
     if !in_memory {
-        g.module.push_str(SPECIAL);
-        g.module.push_str(if program.target.arm { MASK_ON_ARM } else { MASK_ON_X86 });
+        let masks = [SPECIAL, if program.target.arm { MASK_ON_ARM } else { MASK_ON_X86 }].concat();
+        g.module.push_str(&if web { web::masks(&masks) } else { masks });
     }
     g.declare("write", "i64 @write(i32, ptr, i64)");
     g.declare("_exit", "void @_exit(i32) noreturn");
+    if web {
+        let instead: Vec<_> = program.instead.iter().map(|(name, id)| (*name, g.symbol(*id))).collect();
+        g.module.push_str(&web::library(&instead));
+        program.instead.iter().for_each(|(_, id)| g.want(Wanted::Function(*id)));
+    }
     g.system();
     let shares = g.pages(kind);
     for external in &program.externs {
@@ -943,7 +954,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         }
         // Without functions that call themselves, a stack only gets full if it is small. Sanitizers say it themselves, and
         // what signals do is up to the program that uses a library.
-        if !watches && !mode.checks() && kind != Kind::Library && (!g.circles.is_empty() || g.called.contains("amy_change")) {
+        if !watches && !web && !mode.checks() && kind != Kind::Library && (!g.circles.is_empty() || g.called.contains("amy_change")) {
             g.want(Wanted::Function(program.watch));
             watches = true;
             continue;
@@ -953,7 +964,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         g.want(Wanted::Function(id));
         prepare = Some(id);
     }
-    if g.called.contains(POWERS) {
+    if g.called.contains(POWERS) && !web {
         g.powers();
     }
     let mut places = Vec::new();
@@ -970,8 +981,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         g.module.push_str(if g.called.contains("amy_cleanups") { CLEAN_UP } else { NO_CLEAN_UP });
     }
     // What a terminal is asked for its size with.
-    let request = if program.target.linux { "21523" } else { "1074295912" };
-    for (name, definition) in optional {
+    let request = if program.target.linux() { "21523" } else { "1074295912" };
+    for (name, definition) in optional.filter(|(name, _)| !(web && web::names().any(|own| own == *name))) {
         if g.called.contains(name) {
             match *name {
                 "amy_window" => g.declare("ioctl", "i32 @ioctl(i32, i64, ...)"),
@@ -980,7 +991,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             }
             let definition = if mode.checks() && *definition == PUBLISH { PUBLISH_CHECKED } else { definition };
             // A library that is loaded later has no such place.
-            let own = program.target.linux && kind == Kind::Program;
+            let own = (program.target.linux() || web) && kind == Kind::Program;
             // `amy test` translates programs without `clang`, and knows no assembly.
             let direct = program.target.mac() && program.target.arm && mode != Mode::Quick && !mode.checks();
             let definition = match *name {
@@ -1005,7 +1016,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     };
     let main = main.replace("PANIC", &g.symbol(program.panic));
     // Of the same kind as the function that becomes a part of it, or the sanitizer would not check that.
-    let main = main.replace(") nounwind {", &format!(") {}{FRAME} {{", g.attributes));
+    let main = main.replace(") nounwind {", &format!(") {}{} {{", g.attributes, if web { "" } else { FRAME }));
     let stop = if g.called.contains("amy_runtime") { STOP_THREADS } else { "" };
     let mut main = main.replacen("  call void @amy.finish()\n", &format!("{stop}  call void @amy.finish()\n"), 1);
     let watch = if watches { format!("  call void {}()\n", g.symbol(program.watch)) } else { String::new() };
@@ -1772,16 +1783,18 @@ impl Gen<'_> {
     /// What differs between systems. `fcntl` takes any number of arguments, which functions
     /// declared in Amy cannot.
     fn system(&mut self) {
-        let Target { linux, arm } = self.p.target;
-        let x86 = !arm;
+        let (linux, arm) = (self.p.target.linux(), self.p.target.arm);
+        let x86 = !arm && !self.p.target.web();
         // Sets the flags of a file to `O_NONBLOCK`.
         let flag = if linux { 0x800 } else { 4 };
-        self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
+        if !self.p.target.web() {
+            self.declare("fcntl", "i32 @fcntl(i32, i32, ...)");
+        }
         writeln!(self.module, "define internal i1 @amy_onX86() alwaysinline nounwind {{\n  ret i1 {x86}\n}}").unwrap();
         // Tells the system that the whole pages in a block are not needed any more: `MADV_FREE_REUSABLE` on macOS, and
         // `MADV_DONTNEED` on Linux. There, `free` gives large blocks back itself, which leaves those from `PAGE`.
         let (page, advice, most) = if linux { (4096, 4, 65536) } else { (16384, 7, i64::MAX) };
-        let give_back = if self.mode.checks() {
+        let give_back = if self.mode.checks() || self.p.target.web() {
             String::new()
         } else {
             self.declare("madvise", "i32 @madvise(ptr, i64, i32)");
@@ -1804,6 +1817,9 @@ done:
         writeln!(self.module, "define internal void @amy_giveBack(ptr %memory, i64 %size) nounwind {{
 {give_back}  ret void
 }}").unwrap();
+        if self.p.target.web() {
+            return;
+        }
         writeln!(self.module, "define internal i32 @amy_neverWait(i32 %file) nounwind {{\n  %result = call i32 (i32, i32, ...) @fcntl(i32 %file, i32 4, i32 {flag})\n  ret i32 %result\n}}").unwrap();
     }
 
@@ -1811,7 +1827,7 @@ done:
     fn pages(&mut self, kind: Kind) -> bool {
         // `amy test` translates programs without `clang`, and knows neither assembly nor variables of a thread. A library
         // that is loaded later has no such variables either.
-        let Target { linux, arm } = self.p.target;
+        let (linux, arm) = (self.p.target.linux(), self.p.target.arm);
         let can_share = kind == Kind::Program && self.mode != Mode::Quick && (linux || arm);
         let pages = !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none() && (!self.has_threads() || can_share);
         let shares = pages && self.has_threads();
@@ -1819,7 +1835,9 @@ done:
             writeln!(self.module, "define internal i1 @{name}() alwaysinline nounwind {{\n  ret i1 {value}\n}}").unwrap();
         }
         let on_linux = SHELVES_ON_LINUX.replace("OWN", if arm { OWN_SHELVES_ON_ARM } else { OWN_SHELVES_ON_X86 });
-        self.module.push_str(if !shares { ONE_THREAD_HAS_SHELVES } else if linux { &on_linux } else { SHELVES_ON_MAC });
+        // An address has 8 bytes in Amy also on the web, where LLVM has 4 for it.
+        let one = if self.p.target.web() { ONE_THREAD_HAS_SHELVES.replace("x ptr]", "x i64]") } else { ONE_THREAD_HAS_SHELVES.into() };
+        self.module.push_str(if !shares { &one } else if linux { &on_linux } else { SHELVES_ON_MAC });
         if shares {
             self.module.push_str(THREADS_HAVE_SHELVES);
             self.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)");
@@ -1842,7 +1860,7 @@ done:
                 self.declare(name, prototype);
             }
         }
-        if self.p.target.linux && !in_memory && (self.called.contains("amy_mine") || self.called.contains("amy_setMine")) {
+        if !self.p.target.mac() && !in_memory && (self.called.contains("amy_mine") || self.called.contains("amy_setMine")) {
             self.module.push_str(OWN);
         }
         if self.called.contains("amy_pause") {
@@ -2157,7 +2175,8 @@ done:
         let (body, frame) = (std::mem::take(&mut self.code.body), self.frame(Some(Wanted::Function(id))));
         write!(self.module, "\ndefine internal {returned} @kept.{id}({}) {}{frame}{described} {{\n{body}}}\n", given.join(", "), self.attributes).unwrap();
         if is_constant {
-            writeln!(self.module, "@keptBlock.{id} = internal unnamed_addr constant <{{ ptr, ptr }}> <{{ ptr @kept.{id}, ptr null }}>, align 8").unwrap();
+            let [(ty, code), (_, none)] = [format!("@kept.{id}"), "null".into()].map(|address| self.stored_address(address));
+            writeln!(self.module, "@keptBlock.{id} = internal unnamed_addr constant <{{ {ty}, {ty} }}> <{{ {ty} {code}, {ty} {none} }}>, align 8").unwrap();
             return;
         }
 
@@ -2279,12 +2298,14 @@ done:
                 Some(Intrinsic::Inline) => "alwaysinline ",
                 Some(Intrinsic::Rare) => "cold noinline ",
                 Some(_) => "noinline ",
+                // People wait until a page has it, and a window has to be done only once for each picture.
+                None if self.p.target.web() && self.sources.file_of(f.code.span).0.starts_with("std/ui") => "minsize optsize ",
                 None => "",
             },
         };
         let frame = self.frame(id.map(Wanted::Function));
         let convention = id.map_or("", |id| self.convention(id));
-        let probes = if *memory > PAGE { PROBES } else { "" };
+        let probes = if *memory > PAGE && !self.p.target.web() { PROBES } else { "" };
         self.module.extend(["\ndefine internal", convention, " ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, probes, &described, " {\nentry:\n", slots, body, "}\n"]);
     }
 
@@ -2358,12 +2379,13 @@ done:
 
     /// Whether code of the program can run on several threads.
     fn has_threads(&self) -> bool {
-        self.p.starts_threads
+        self.p.starts_threads && !self.p.target.web()
     }
 
     /// The attribute of functions that can be on the way to a failure.
     fn frame(&self, function: Option<Wanted>) -> &'static str {
-        if function.is_none_or(|function| self.stops.contains(&function)) { FRAME } else { "" }
+        // Nobody can look at the frames of WebAssembly.
+        if !self.p.target.web() && function.is_none_or(|function| self.stops.contains(&function)) { FRAME } else { "" }
     }
 
     /// Whether the current function does nothing but report failures.
@@ -2373,7 +2395,8 @@ done:
 
     /// What a call carries that can lead to a failure: the number of its place. With `points`, a report can point at it.
     fn place(&mut self, span: Span, points: bool) -> String {
-        if self.only_reports() {
+        // No system but these writes a table of calls.
+        if self.only_reports() || self.p.target.web() {
             return String::new();
         }
         let name = self.code.id.map_or("main", |id| &self.p.names[id]);
@@ -2506,7 +2529,12 @@ done:
     /// ones here, since a choice looks like the member that it is.
     fn constant(&mut self, e: &E) -> (String, String) {
         // Without room, an array is never freed.
-        let array = |items: &str, length: usize| ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"));
+        let web = self.p.target.web();
+        let array = |items: &str, length: usize| if web {
+            ("<{ ptr, i32, i64, i64 }>".into(), format!("<{{ ptr {items}, i32 0, i64 {length}, i64 0 }}>"))
+        } else {
+            ("<{ ptr, i64, i64 }>".into(), format!("<{{ ptr {items}, i64 {length}, i64 0 }}>"))
+        };
         match &e.k {
             K::Str(text) => array(&self.string(text.text()), text.text().len()),
             K::Bytes(bytes) => array(&self.bytes(bytes), bytes.len()),
@@ -2544,7 +2572,8 @@ done:
             K::Choice(i, value) => {
                 let inside = if self.is_boxed(e.ty, *i) {
                     let (ty, inside) = self.constant(value);
-                    (8, ("ptr".into(), self.constant_at(&ty, &inside, self.align(value.ty))))
+                    let address = self.constant_at(&ty, &inside, self.align(value.ty));
+                    (8, self.stored_address(address))
                 } else {
                     (self.size(value.ty), self.constant(value))
                 };
@@ -2552,8 +2581,16 @@ done:
                 let parts = [inside.clone(), gap(tag - inside.0), (1, ("i8".into(), (i + 1).to_string()))];
                 self.filled(parts.into(), self.size(e.ty))
             }
-            _ => (self.ll(e.ty).into(), self.value(e)),
+            _ => match self.ll(e.ty) {
+                "ptr" => { let address = self.value(e); self.stored_address(address) }
+                ty => (ty.into(), self.value(e)),
+            },
         }
+    }
+
+    /// An address in a table. It takes 8 bytes there, also on the web, where LLVM has 4 for it.
+    fn stored_address(&self, value: String) -> (String, String) {
+        if self.p.target.web() { ("<{ ptr, i32 }>".into(), format!("<{{ ptr {value}, i32 0 }}>")) } else { ("ptr".into(), value) }
     }
 
     /// Parts one after another, each with its size, and zeros up to the size of the whole.

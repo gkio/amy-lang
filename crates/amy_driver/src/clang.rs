@@ -33,11 +33,11 @@ pub fn command_for(mode: Mode, target: Target) -> Command {
         // Apple's version of LLVM moves what a program has several times into functions of their own, also out of the
         // busiest loops. Reading JSON took up to a quarter longer.
         clang.args(["-mllvm", "-enable-machine-outliner=never"]);
-    } else {
+    } else if target.linux() {
         // LLVM's table of calls has addresses in it. Each start would have to adjust them in a program that can be
         // anywhere, for which the system makes its code writable. Linkers other than GNU's refuse that.
         clang.arg("-no-pie");
-        if target != Target::HERE && Target::HERE.linux {
+        if target != Target::HERE && Target::HERE.linux() {
             clang.args(library_folders());
         }
     }

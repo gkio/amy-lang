@@ -98,6 +98,20 @@ amy run hello.amy
 | **on a Mac** | yes | yes | with `zig` | with `zig` |
 | **on Linux, x86-64** | no | no | with `gcc-aarch64-linux-gnu` | yes |
 
+### In a browser
+
+`amy build --wasm file.amy` writes a folder with the program as WebAssembly, a small script and a page. Any web server can serve it, and there is nothing to install:
+
+```sh
+amy run --wasm examples/scores.amy    # runs in Node, to try it
+amy build --wasm app.amy -o site      # site/app.wasm, site/app.js, site/index.html
+```
+
+Programs with windows work too: `amy build --wasm examples/ui/todo.amy` makes a page that looks and behaves like the window on a Mac.
+
+It needs `wasm-ld`, which comes with LLVM (`brew install lld`), with Zig and with Rust. What a page cannot do, such as opening files or connections, is an error of the compiler
+with the line of the import. [SPEC.md](SPEC.md#programs-for-the-web) says what else is different.
+
 ### In VS Code
 
 The extension shows errors, types and definitions, and completes names while you type. It needs [Node.js](https://nodejs.org) to build.

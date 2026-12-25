@@ -125,6 +125,9 @@ dependencies = [
 [[package]]
 name = "amy_std"
 version = "0.1.0"
+dependencies = [
+ "amy_common",
+]
 
 [[package]]
 name = "amy_system"

@@ -15,7 +15,8 @@ try window("Counter") {
 
 **The body runs again whenever something happened**, and says what the window shows now. So keep the state in variables
 outside of it, change them where a control returns `true`, and never store controls. While nothing happens, nothing runs.
-`window` returns when the window is closed. macOS opens windows; Linux does not yet, but `Screen` works there.
+`window` returns when the window is closed. macOS opens windows, and `amy build --wasm` puts them into a page;
+Linux does not yet, but `Screen` works there. In a page there is one window, no `tray`, and no frame: see "Programs for the web" in SPEC.md.
 
 ## What there is
 

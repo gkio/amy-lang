@@ -7,7 +7,7 @@
 //! says where to look first, and if it is out of date, that costs time and never a task.
 //!
 //! The lock of the pool is for what happens rarely: starting and waking threads, waiting for long, and errors.
-import { isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
+import { hasThreads, isFirstThread, lendPages, now, processors, ownMemory, waitAtMost } from "threads/system";
 
 extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
 extern function pthread_join(thread: i64, result: Ptr<u8>): i32;
@@ -373,7 +373,7 @@ function stopPool(pool: Ptr<Pool>, unused: Ptr<u8>) {
 // ---- threads ----
 
 /// What a new thread needs, known to all others, or null if there is no memory. The lock is held, or there is only one.
-function newWorker(pool: Ptr<Pool>): Ptr<Worker> {
+export function newWorker(pool: Ptr<Pool>): Ptr<Worker> {
   unsafe {
     const worker = malloc(__size<Worker>()) as Ptr<Worker>;
     if (worker == null) return null;
@@ -771,7 +771,7 @@ function makeRoom(me: Ptr<Worker>, unused: Ptr<u8>) {
 }
 
 /// The oldest task that another thread has not begun with, which this one now has to run, or null.
-function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>): Ptr<Child> {
+export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>): Ptr<Child> {
   unsafe {
     const top = amy_load(__address(other[0].top));
     const bottom = amy_load(__address(other[0].bottom));
@@ -797,7 +797,7 @@ function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>): Ptr<Child> {
 }
 
 /// A task of any other thread, or null. The first look is at the one that had some the last time.
-function findTask(me: Ptr<Worker>): Ptr<Child> {
+export function findTask(me: Ptr<Worker>): Ptr<Child> {
   unsafe {
     const last = amy_pointer(amy_load(__address(me[0].pool[0].workers))) as Ptr<Worker>;
     const start = me[0].victim == null ? last : me[0].victim;
@@ -849,6 +849,7 @@ export function openGroup(group: Ptr<State>) {
 /// Lets a thread of its own run a task.
 export function startApart(child: Ptr<Child>, unused: Ptr<u8>) {
   unsafe {
+    if (!hasThreads()) { offer(child[0].group[0].worker, child); return; }
     const pool = child[0].group[0].worker[0].pool;
     // No task of a thread has this number.
     child[0].at = -2;
