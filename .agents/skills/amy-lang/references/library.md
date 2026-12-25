@@ -87,6 +87,8 @@ print(numbers.length)
 - The type says what the text has to look like: structs, arrays, `Map<string, T>`, `T | null`, text, numbers, `bool`.
 - A missing field is `null` if its type allows that. Otherwise it is an error, **even if the struct has a default for it**:
   declare such a field as `T | null`, and use `??` when you read it.
+- The text is read where it is, so only the value needs memory: a text of 100 MB with one number in it needs 104 MB, not 204.
+  Fields that the struct does not have cost nothing but the time to read over them, so leave out what you do not need.
 - Unknown fields are skipped. Comments and a comma at the end are allowed. The error code is `BAD_JSON`, and the message
   has the line and column.
 - Enums can be written, as numbers, but not read. A `type` with several members can do neither: use a struct with fields

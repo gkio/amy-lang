@@ -178,6 +178,7 @@ end by itself: `--timeout 10`.
 | `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
+| a large text made of another large one, as in `` `<${big}>` `` or `push(x.repeat(n))`: both exist at once, 202 MB for a text of 100 MB | `push` small parts to one text: 104 MB |
 | a text that is stored in a struct or an array: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own |
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
