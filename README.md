@@ -107,7 +107,8 @@ amy run --wasm examples/scores.amy    # runs in Node, to try it
 amy build --wasm app.amy -o site      # site/app.wasm, site/app.js, site/index.html
 ```
 
-Programs with windows work too: `amy build --wasm examples/ui/todo.amy` makes a page that looks and behaves like the window on a Mac.
+Programs with windows work too: `amy build --wasm examples/ui/todo.amy` makes a page that looks and behaves like the window on a Mac. Tasks and `parallelMap` run on all processors
+if the server sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and one after the other if not.
 
 It needs `wasm-ld`, which comes with LLVM (`brew install lld`), with Zig and with Rust. What a page cannot do, such as opening files or connections, is an error of the compiler
 with the line of the import. [SPEC.md](SPEC.md#programs-for-the-web) says what else is different.

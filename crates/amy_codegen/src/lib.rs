@@ -903,7 +903,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     g.declare("_exit", "void @_exit(i32) noreturn");
     if web {
         let instead: Vec<_> = program.instead.iter().map(|(name, id)| (*name, g.symbol(*id))).collect();
-        g.module.push_str(&web::library(&instead));
+        g.module.push_str(&web::library(&instead, has_threads(program)));
         program.instead.iter().for_each(|(_, id)| g.want(Wanted::Function(*id)));
     }
     g.system();
@@ -1027,7 +1027,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
     }
     let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
-    let key = if shares { KEY_FOR_SHELVES } else { "" };
+    let key = if shares && !web { KEY_FOR_SHELVES } else { "" };
     let mut main = main.replacen(before, &format!("{key}{watch}{prepare}{before}"), 1);
     if mode.is_observed() {
         // `profile/runtime.c` has these. Every page of the counters is replaced by one of the file that keeps them.
@@ -1377,6 +1377,12 @@ fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: 
 /// The functions that C can call by their names, at any time.
 fn called_by_c(program: &Program) -> impl Iterator<Item = &usize> {
     program.for_c.iter().map(|(_, id)| id)
+}
+
+/// Whether code of the program can run on several threads. Elsewhere, C could call a function that it was given on one of its own. A page
+/// calls all of them on the same, so there it is only the library that starts any.
+fn has_threads(program: &Program) -> bool {
+    if program.target.web() { program.externs.iter().any(|function| function.name.text() == "pthread_create") } else { program.starts_threads }
 }
 
 /// The functions that lead to one whose address is taken, which is how the standard library starts work on other
@@ -1828,7 +1834,7 @@ done:
         // `amy test` translates programs without `clang`, and knows neither assembly nor variables of a thread. A library
         // that is loaded later has no such variables either.
         let (linux, arm) = (self.p.target.linux(), self.p.target.arm);
-        let can_share = kind == Kind::Program && self.mode != Mode::Quick && (linux || arm);
+        let can_share = kind == Kind::Program && self.mode != Mode::Quick && (linux || arm || self.p.target.web());
         let pages = !self.mode.checks() && !self.mode.shows_memory() && self.p.spend.is_none() && (!self.has_threads() || can_share);
         let shares = pages && self.has_threads();
         for (name, value) in [("amy_hasPages", pages), ("amy_shares", shares)] {
@@ -1837,8 +1843,12 @@ done:
         let on_linux = SHELVES_ON_LINUX.replace("OWN", if arm { OWN_SHELVES_ON_ARM } else { OWN_SHELVES_ON_X86 });
         // An address has 8 bytes in Amy also on the web, where LLVM has 4 for it.
         let one = if self.p.target.web() { ONE_THREAD_HAS_SHELVES.replace("x ptr]", "x i64]") } else { ONE_THREAD_HAS_SHELVES.into() };
-        self.module.push_str(if !shares { &one } else if linux { &on_linux } else { SHELVES_ON_MAC });
+        self.module.push_str(if !shares { &one } else if self.p.target.web() { web::SHELVES } else if linux { &on_linux } else { SHELVES_ON_MAC });
         if shares {
+            // Workers stay until the program is over, so nothing of theirs has to be handed on.
+            if self.p.target.web() {
+                return true;
+            }
             self.module.push_str(THREADS_HAVE_SHELVES);
             self.declare("pthread_setspecific", "i32 @pthread_setspecific(i64, ptr)");
             self.declare("pthread_key_create", "i32 @pthread_key_create(ptr, ptr)");
@@ -2379,7 +2389,7 @@ done:
 
     /// Whether code of the program can run on several threads.
     fn has_threads(&self) -> bool {
-        self.p.starts_threads && !self.p.target.web()
+        has_threads(self.p)
     }
 
     /// The attribute of functions that can be on the way to a failure.
