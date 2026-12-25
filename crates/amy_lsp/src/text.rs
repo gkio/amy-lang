@@ -54,6 +54,53 @@ impl Text {
     /// The text with another one in place of what is between two positions, or `None` if they are in the wrong order.
     pub fn edit(&self, from: Position, to: Position, with: &str) -> Option<Text> {
         let (from, to) = (self.offset(from), self.offset(to));
-        (from <= to).then(|| Text::new([&self.content[..from], with, &self.content[to..]].concat()))
+        if from > to {
+            return None;
+        }
+        let content = [&self.content[..from], with, &self.content[to..]].concat();
+        let line = self.starts.partition_point(|start| *start as usize <= from);
+        let same_line = self.starts.get(line).is_none_or(|start| (*start as usize) > to);
+        // Removing the text between CR and LF joins two line breaks into one.
+        let joins_crlf = with.is_empty()
+            && from > 0
+            && self.content.as_bytes()[from - 1] == b'\r'
+            && self.content.as_bytes().get(to) == Some(&b'\n');
+        if !same_line || joins_crlf || content.len() > u32::MAX as usize
+            || self.content.len() > u32::MAX as usize
+            || with.bytes().any(|byte| matches!(byte, b'\r' | b'\n'))
+        {
+            return Some(Text::new(content));
+        }
+        let starts = if with.len() == to - from || line == self.starts.len() {
+            self.starts.clone()
+        } else {
+            let removed = to - from;
+            self.starts.iter().enumerate().map(|(i, &start)| {
+                if i < line { start } else { (start as usize - removed + with.len()) as u32 }
+            }).collect()
+        };
+        Some(Text { content: content.into(), starts })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Position, Text};
+
+    #[test]
+    fn edited_line_starts_match_a_fresh_index() {
+        let at = |line, character| Position { line, character };
+        for (old, from, to, with, expected) in [
+            ("hi\r\nworld", at(0, 0), at(0, 2), "é", "é\r\nworld"),
+            ("hi\nworld", at(0, 0), at(0, 2), "xy", "xy\nworld"),
+            ("hi\n🌱", at(1, 0), at(1, 1), "x", "hi\nx🌱"),
+            ("\rx\nlast", at(1, 0), at(1, 1), "", "\r\nlast"),
+            ("abc", at(0, 1), at(0, 2), "\r\n", "a\r\nc"),
+        ] {
+            let got = Text::new(old).edit(from, to, with).unwrap();
+            let fresh = Text::new(expected);
+            assert_eq!(got.content, fresh.content);
+            assert_eq!(got.starts, fresh.starts);
+        }
     }
 }
