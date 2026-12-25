@@ -1,6 +1,7 @@
 mod events;
 mod watch;
 
+use amy_bundle::Order;
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
@@ -10,9 +11,10 @@ use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use amy_driver::object;
 use std::convert::Infallible;
+use std::ffi::OsString;
 use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 #[global_allocator]
@@ -29,6 +31,8 @@ const USAGE: &str = "usage:
   amy record <file.amy> [args...]  run, and keep what the program does often. `amy record --more` adds to it
   amy build --recorded <file.amy>  the same as `build`, but made for what was recorded, which often makes it faster
   amy build --library <file.amy>   compile to a library for C, with the `extern` functions written there
+  amy build --app <file.amy>       make an app for the Mac. `file.app.json` can say its name, icon and so on
+  amy build --dmg <file.amy>       the same in a disk image, which is what you give to others
   amy ir <file.amy>                print the generated LLVM IR
   amy profile help                 say what a program spends time and memory on, as JSON for coding agents
   amy tla <model.tla.amy>          check what a model claims in every state it can reach, with TLA+
@@ -39,6 +43,8 @@ const USAGE: &str = "usage:
   --sanitize=thread makes it report memory that several threads use at once while one changes it.
   --cpu=native, right after `build`, uses all that this processor can do, and --cpu=x86-64-v3 what processors of
   that kind can. The program does not run on older ones. Without it, it runs on every one.
+  --sign=<certificate>, for `--app` and `--dmg`, says who made the app, and --notarize=<profile> has Apple look at it, so
+  that other Macs open it without a warning. `xcrun notarytool store-credentials <profile>` keeps your access to Apple.
 ";
 
 fn main() -> ExitCode {
@@ -53,19 +59,6 @@ fn main() -> ExitCode {
     if mode != Mode::Fast {
         args.remove(1);
     }
-    // Not for `run`: a folder with kept programs can be shared with a machine that has another processor.
-    let cpu = args.get(1).filter(|_| args[0] == "build").and_then(|arg| arg.strip_prefix("--cpu=")).filter(|name| !name.is_empty());
-    if cpu.is_some() {
-        args.remove(1);
-    }
-    let library = args.get(1) == Some(&"--library") && args[0] == "build";
-    if library {
-        args.remove(1);
-    }
-    let recorded = args.get(1) == Some(&"--recorded") && args[0] == "build";
-    if recorded {
-        args.remove(1);
-    }
     // For programs that are compiled more often than they run for long.
     let soon = if mode == Mode::Fast { Mode::Quick } else { mode };
     let result = match args[..] {
@@ -78,8 +71,10 @@ fn main() -> ExitCode {
         ["test"] => amy_test_runner::test(None, soon),
         ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
         ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
-        ["build", file] => build(file, mode, cpu, library, recorded, &output(file, library)).map(|()| ExitCode::SUCCESS),
-        ["build", file, "-o", output] => build(file, mode, cpu, library, recorded, Path::new(output)).map(|()| ExitCode::SUCCESS),
+        ["build", ref options @ ..] => match Build::read(options, mode) {
+            Some(build) => build.run().map(|()| ExitCode::SUCCESS),
+            None => return usage(),
+        },
         ["record", "--more", file, ref rest @ ..] => record(file, rest, true),
         ["record", file, ref rest @ ..] if !file.starts_with('-') => record(file, rest, false),
         ["profile", ref rest @ ..] => Ok(amy_profiler::main(rest)),
@@ -97,10 +92,7 @@ fn main() -> ExitCode {
                 _ => ExitCode::SUCCESS,
             }
         }),
-        _ => {
-            eprint!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        _ => return usage(),
     };
     result.unwrap_or_else(|report| {
         look::show(&report);
@@ -108,32 +100,103 @@ fn main() -> ExitCode {
     })
 }
 
+fn usage() -> ExitCode {
+    eprint!("{USAGE}");
+    ExitCode::from(2)
+}
+
 fn compile(file: &str, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     on_big_stack(|| amy_driver::compile(Input::File(file), mode, loads))
 }
 
-/// Next to `file`, with the name that the system expects.
-fn output(file: &str, library: bool) -> PathBuf {
-    let path = Path::new(file).with_extension("");
-    match path.file_name() {
-        Some(name) if library => path.with_file_name(format!("lib{}.{}", name.display(), std::env::consts::DLL_EXTENSION)),
-        _ => path,
-    }
+/// What `amy build` was asked for.
+struct Build<'a> {
+    file: &'a str,
+    output: Option<&'a Path>,
+    mode: Mode,
+    /// Not for `run`: a folder with kept programs can be shared with a machine that has another processor.
+    cpu: Option<&'a str>,
+    recorded: bool,
+    kind: Kind,
+    identity: Option<&'a str>,
+    profile: Option<&'a str>,
 }
 
-fn build(file: &str, mode: Mode, cpu: Option<&str>, library: bool, recorded: bool, output: &Path) -> Result<(), String> {
-    let (compiled, mut clang) = if library {
-        (on_big_stack(|| amy_driver::compile_library(file, mode))?, clang::library(mode, output))
-    } else {
-        (compile(file, mode, &mut Vec::new())?, clang::command(mode))
-    };
-    if recorded {
-        clang.arg(recorded::flag(file, &compiled)?);
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Program,
+    Library,
+    App,
+    Disk,
+}
+
+impl<'a> Build<'a> {
+    /// Options come first, in any order.
+    fn read(mut args: &[&'a str], mode: Mode) -> Option<Build<'a>> {
+        let mut build = Build { file: "", output: None, mode, cpu: None, recorded: false, kind: Kind::Program, identity: None, profile: None };
+        while let [option, rest @ ..] = args
+            && option.starts_with("--")
+        {
+            args = rest;
+            let kind = match option.split_once('=') {
+                Some((_, "")) => return None,
+                Some(("--cpu", name)) => { build.cpu = Some(name); continue }
+                Some(("--sign", name)) => { build.identity = Some(name); continue }
+                Some(("--notarize", name)) => { build.profile = Some(name); continue }
+                None if *option == "--recorded" => { build.recorded = true; continue }
+                None if *option == "--library" => Kind::Library,
+                None if *option == "--app" => Kind::App,
+                None if *option == "--dmg" => Kind::Disk,
+                _ => return None,
+            };
+            if build.kind != Kind::Program {
+                return None;
+            }
+            build.kind = kind;
+        }
+        (build.file, build.output) = match *args {
+            [file] => (file, None),
+            [file, "-o", output] => (file, Some(Path::new(output))),
+            _ => return None,
+        };
+        let app = matches!(build.kind, Kind::App | Kind::Disk);
+        // An app runs on its own, without what the sanitizers of this compiler need.
+        let fits = if app { mode == Mode::Fast } else { build.identity.is_none() && build.profile.is_none() };
+        fits.then_some(build)
     }
-    let Generated { ir, libraries, .. } = compiled;
-    // On ARM, `-march` takes the version of the architecture.
-    clang.args(cpu.map(|name| format!("{}={name}", if cfg!(target_arch = "aarch64") { "-mcpu" } else { "-march" })));
-    clang::finish(clang::start(&mut clang, output, &libraries)?, &ir)
+
+    fn run(&self) -> Result<(), String> {
+        let path = Path::new(self.file).with_extension("");
+        match (self.kind, self.output) {
+            (Kind::App | Kind::Disk, output) => {
+                let order = Order { file: Path::new(self.file), disk: self.kind == Kind::Disk, output, identity: self.identity, profile: self.profile };
+                amy_bundle::make(&order, |program, more| self.compile(program, more))
+            }
+            (_, Some(output)) => self.compile(output, &[]),
+            // Next to the file, with the name that the system expects.
+            (Kind::Library, None) => {
+                let name = path.file_name().unwrap_or_default().display();
+                self.compile(&path.with_file_name(format!("lib{name}.{}", std::env::consts::DLL_EXTENSION)), &[])
+            }
+            (Kind::Program, None) => self.compile(&path, &[]),
+        }
+    }
+
+    /// `more` is for clang.
+    fn compile(&self, output: &Path, more: &[OsString]) -> Result<(), String> {
+        let (compiled, mut clang) = if self.kind == Kind::Library {
+            (on_big_stack(|| amy_driver::compile_library(self.file, self.mode))?, clang::library(self.mode, output))
+        } else {
+            (compile(self.file, self.mode, &mut Vec::new())?, clang::command(self.mode))
+        };
+        if self.recorded {
+            clang.arg(recorded::flag(self.file, &compiled)?);
+        }
+        let Generated { ir, libraries, .. } = compiled;
+        // On ARM, `-march` takes the version of the architecture.
+        clang.args(self.cpu.map(|name| format!("{}={name}", if cfg!(target_arch = "aarch64") { "-mcpu" } else { "-march" })));
+        clang::finish(clang::start(clang.args(more), output, &libraries)?, &ir)
+    }
 }
 
 fn record(file: &str, args: &[&str], more: bool) -> Result<ExitCode, String> {
