@@ -1043,6 +1043,9 @@ impl Pass<'_, '_> {
             self.c.starts_threads |= kind == Intrinsic::Code;
             return Ok(());
         }
+        if kind == Intrinsic::Uninit && self.needs_drop(ty) {
+            return err(e.span, format!("nothing may be unfilled in a {}, because its items are freed", self.c.show(ty)));
+        }
         if let Some(place) = args.first_mut() {
             self.place(place)?;
         }
@@ -1052,7 +1055,7 @@ impl Pass<'_, '_> {
         let mut args = args.into_iter().map(Box::new);
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
-            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline | Intrinsic::Zero | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline | Intrinsic::Zero | Intrinsic::Uninit | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
             Intrinsic::Code | Intrinsic::CodeHere => unreachable!("handled above"),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,

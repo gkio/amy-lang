@@ -567,6 +567,7 @@ impl Checker<'_> {
             (Intrinsic::Size, _) if self.types.is_int(ty) => V::Number(Number::Int(crate::layout::size(&self.types, &self.shapes, ty) as i128)),
             (Intrinsic::Size, _) => return later(span, MEMORY),
             (Intrinsic::Zero, _) => self.zero(m, ty, span)?,
+            (Intrinsic::Uninit, _) => return later(span, MEMORY),
             (Intrinsic::Read, [place]) => {
                 let place = self.place(m, place)?;
                 std::mem::replace(m.slot(&place, span)?, V::Gone)

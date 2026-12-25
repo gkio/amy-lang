@@ -24,11 +24,12 @@ export function checksum(text: string): u64 {
 | `Ptr<T>` | an address, may be `null`; `p[i]` reads and writes it, `p as Ptr<u8>` changes its type |
 | `__address(x)` | the address of a variable, a field or an item. It is good until that moves: not after a `push` |
 | `__text(pointer, length)` | borrows memory as text. Add `.clone()` to keep it |
+| `let b: u8[4096] = __uninit()` | an array of a fixed length without zeros in it, for a buffer that is filled at once: 6 instead of 168 cycles for 4 KB. Write each item before you read it; with `--sanitize` they start as 170. Without `__uninit()`, it always starts with zeros |
 
 - **Text for C** ends with `\0` and needs a variable that lives as long as C uses it:
   `const path = "/tmp/x\0"`, `const bytes = path.bytes()`, then `__address(bytes[0])`.
-- **A buffer that C fills** is an array with items, not only with room: `push` zeros first, then pass `__address(buffer[0])` and
-  `buffer.length`.
+- **A buffer that C fills** is an array with items, not only with room: `let buffer: u8[4096]`, or `push` zeros first. Then pass
+  `__address(buffer[0])` and `buffer.length`.
 - **A struct for C** has to be an `extern struct`: others store their largest fields first. Nothing compares it with the one in C.
 - **Errors**: C says by its result that it failed. Then, before anything else, `throw systemError("cannot open", path)` from
   `"system"`: it finds the reason itself, as in `cannot open x.txt: No such file or directory` with the code `ENOENT`.

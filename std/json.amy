@@ -4,6 +4,7 @@
 //! What this does is known from sonic-rs, simdjson and yyjson: look at 16 bytes of a text at once, take eight digits
 //! at once, and expect the fields in the order in which programs write them, which is the same every time.
 
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 /// How many of the 16 bytes at `text` are in front of the first that cannot simply be copied.
 extern function amy_plainText(text: Ptr<u8>): i64;
 /// How many of the 16 bytes at `text` are spaces in front of the first that is none.
@@ -16,8 +17,8 @@ extern function amy_arePlain(a: u64, b: u64): bool;
 export struct JSON {
   /// The value written in `text`. The type that is wanted says what it has to look like.
   static parse<T>(text: string): T throws {
-    let ending: u8[160];
     unsafe {
+      let ending: u8[160] = __uninit();
       let json = Reader.new(text, __address(ending[0]));
       let value: T = __zero();
       try value._readJson(mut json);
@@ -36,8 +37,9 @@ export struct JSON {
 /// How deep objects and arrays can contain each other. Reading each takes some of the stack.
 const DEEPEST = 128;
 
-/// So many bytes in front of the end, reading goes on in a copy with 32 zeros after them. That is more than what is read
-/// between two looks at `limit`: 17 bytes of space, two halves of a number, its point, its exponent and 16 bytes after that.
+/// So many bytes in front of the end, reading goes on in a copy with 32 zeros after them. That is more than is read between
+/// two looks at `limit`, which is at most 117: 19 bytes with spaces and a comma, a key of 32, a space, a number of 49 with its
+/// point and exponent, and 16 bytes at once after that.
 const ENDING = 128;
 
 /// A text being read, and the position in it.
@@ -61,7 +63,7 @@ struct Reader {
   /// By how many spaces a line starts further to the right for each object or array around it, as far as is known.
   step: i64
 
-  /// `ending` has room for `ENDING` bytes and 32 more, all of them zeros.
+  /// `ending` has room for `ENDING` bytes and 32 more.
   static new(text: string, ending: Ptr<u8>): Reader {
     unsafe {
       const whole = text._bytes._items;
@@ -73,7 +75,7 @@ struct Reader {
     }
   }
 
-  /// Goes on in a copy of what is left, which is less than `ENDING` bytes.
+  /// Goes on in a copy of what is left, which is less than `ENDING` bytes. After `back`, this can happen again.
   mut turn() {
     __apart();
     unsafe {
@@ -702,9 +704,11 @@ struct Writer {
   }
 }
 
-/// Copies less than `ENDING` bytes, and nothing else. From 16 on, two copies that overlap take less time than a call of C.
+/// Copies less than `ENDING` bytes, and puts 32 zeros after them. From 16 on, two copies that overlap take less time than a
+/// call of C.
 function copyEnding(to: Ptr<u8>, from: Ptr<u8>, length: i64) {
   unsafe {
+    memset(__address(to[length]), 0, 32);
     if (length >= 64) {
       memcpy(to, from, 64);
       memcpy(__address(to[length - 64]), __address(from[length - 64]), 64);

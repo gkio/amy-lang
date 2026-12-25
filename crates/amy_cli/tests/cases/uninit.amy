@@ -1,0 +1,20 @@
+// `__uninit()` leaves an array of a fixed length as it is found. Without it, one still starts with zeros.
+struct Buffer { bytes: u8[32], length: i64 }
+
+function made(): Buffer { unsafe { return { bytes: __uninit(), length: 0 } } }
+function first<T>(value: T): T { unsafe { let items: T[4] = __uninit(); items[0] = value; return items[0] } }
+function used(): i64 { let items: i64[64]; for (let i = 0; i < 64; i++) items[i] = i + 1; return items[63] }
+function clean(): i64 { let items: i64[64]; let sum = 0; for (let i = 0; i < 64; i++) sum += items[i]; return sum }
+
+let buffer = made()
+buffer.bytes[3] = 7
+print(`${buffer.bytes[3]} ${buffer.length} ${first(5)} ${first(true)}`)
+//= 7 0 5 true
+print(`${used()} ${clean()}`)
+//= 64 0
+unsafe {
+  let grid: u8[4][4] = __uninit()
+  grid[1][2] = 3
+  print(grid[1][2])
+}
+//= 3
