@@ -101,6 +101,7 @@ function arrays(): i64 {
   let found = 0
   if (items.includes(7)) {
     found += items.indexOf(8) ?? 100
+    found += items == table ? 1000 : 1
   }
   const first = items[0]
   const count = items.length

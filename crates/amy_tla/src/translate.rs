@@ -6,7 +6,7 @@
 //! argument whose last value is part of the result.
 //!
 //! What this does not know, it refuses. It never leaves anything out.
-use crate::facts::{builtin, is_exclusive, item_of_loop, Builtin, Facts};
+use crate::facts::{array_of, builtin, is_exclusive, item_of_loop, Builtin, Facts};
 use crate::value::{field, identifier, item, target, unsupported, LARGEST, NULL};
 use amy_ast::{BinOp, UnOp};
 use amy_ast::intern::{Map, Set};
@@ -491,6 +491,7 @@ impl<'a> Translator<'a> {
                 }
             }
             K::Index(base, i) => {
+                let base = array_of(self.program, base);
                 self.require(base.ty, e.span)?;
                 let items = self.value(base)?;
                 let items = if items.contains([' ', '(']) { self.bind("items", items) } else { items };
@@ -917,6 +918,9 @@ impl<'a> Translator<'a> {
     }
 
     fn builtin(&mut self, kind: Builtin, args: &'a [E]) -> Res<String> {
+        if kind == Builtin::Block {
+            return args.get(2).map_or(Ok("0".into()), |from| self.value(from));
+        }
         if let Builtin::Empty | Builtin::Reserve = kind {
             let rest = if kind == Builtin::Reserve { &args[1..] } else { args };
             for arg in rest {

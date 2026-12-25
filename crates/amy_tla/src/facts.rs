@@ -6,6 +6,7 @@ use amy_checker::Program;
 use amy_common::source::Sources;
 use amy_hir::{Callee, Function, E, K, L};
 use amy_hir::types::T;
+use crate::value::item;
 
 /// The methods of arrays that work on memory. A sequence of TLA+ does the same.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -15,6 +16,8 @@ pub enum Builtin {
     Pop,
     Clear,
     Reserve,
+    /// Where the first block of items begins that has what is looked for. A model looks at one item after the other.
+    Block,
 }
 
 pub fn builtin(program: &Program, sources: &Sources, id: usize) -> Option<Builtin> {
@@ -24,9 +27,18 @@ pub fn builtin(program: &Program, sources: &Sources, id: usize) -> Option<Builti
         "Array.pop" => Builtin::Pop,
         "Array.clear" => Builtin::Clear,
         "Array.reserve" => Builtin::Reserve,
+        "blockWith" | "sameBlocks" => Builtin::Block,
         _ => return None,
     };
     program.functions[id].code.first_span().is_some_and(|span| sources.is_standard(span)).then_some(found)
+}
+
+/// The array whose items the library reads through their address, as in `this._items[i]`, or `base` itself.
+pub fn array_of<'a>(program: &Program, base: &'a E) -> &'a E {
+    match &base.k {
+        K::Field(array, 0) if item(program, array.ty).is_some() => array,
+        _ => base,
+    }
 }
 
 /// The variable that a place is in.

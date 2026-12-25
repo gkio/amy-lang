@@ -2,7 +2,7 @@
 //!
 //! It works out how a model starts, and goes through what TLC reports: if this comes to another state than TLC did, the
 //! translation is wrong, and nothing that TLC says counts. It never calls C, so nothing outside of the model can notice.
-use crate::facts::{builtin, is_exclusive, Builtin};
+use crate::facts::{array_of, builtin, is_exclusive, Builtin};
 use crate::translate::text_of;
 use crate::value::{item, unsupported, Value};
 use amy_ast::{BinOp, UnOp};
@@ -250,7 +250,7 @@ impl<'a> Machine<'a> {
                 _ => return self.refuse(e.span, "the memory of an array or of text"),
             },
             K::Index(base, i) => {
-                let Value::Array(mut items) = self.value(base)? else { return self.refuse(e.span, "text") };
+                let Value::Array(mut items) = self.value(array_of(self.program, base))? else { return self.refuse(e.span, "text") };
                 let i = self.index(items.len(), i, e.span)?;
                 items.swap_remove(i)
             }
@@ -388,6 +388,7 @@ impl<'a> Machine<'a> {
                 return Ok(Value::Array(Vec::new()));
             }
             Some(Builtin::Reserve) => return self.values(&args[1..]).map(|_| Value::Void),
+            Some(Builtin::Block) => return args.get(2).map_or(Ok(Value::Int(0)), |from| self.value(from)),
             Some(kind) => {
                 let place = self.place(&args[0])?;
                 let added = self.values(&args[1..])?;
