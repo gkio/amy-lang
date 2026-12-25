@@ -238,6 +238,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
+### What is only painted is no part of the key for a layout
+
+- **Why:** the answers of a layout are kept as long as the key of a box is the same, and the number of its style was a part of that. Another color is another style, so a hover laid out the box, all that is around it, and
+  because styles depend on the one around them, all that is in it.
+- **Decision:** the key has a hash of the style in which everything that is only painted is taken out before (`shapeOf` in `std/ui/css/engine.amy`). `PAINTED` in `motion.amy` lists that once, for animations too.
+  A property or field that nobody put there counts for the layout: forgetting one costs time, but never shows an old layout. What `min()` makes is found again instead of added, else an equal style would have another hash.
+- **Not taken:** finding the styles of what is inside by what they can inherit, instead of by the style around them. It needs to know which rules say `inherit` or `var()`, and saved less than 1 %, since equal nodes share one
+  style and both styles of a hover are kept.
+- **Cost:** one more hash for each new style, not for each node. The first picture and a resize take the same within 0.5 %.
+- **Numbers:** 400 cards with 1,605 nodes, instructions for one picture: hover of a card 6.91 → 4.42 M, of the box around all of them 17.9 → 4.43 M, with 6,407 → 0 boxes laid out. 6,405 nodes: 27.3 → 17.6 and 71.7 → 17.6 M.
+- **Still open:** the rest is the body that runs again, and the walk over all nodes for their styles and places.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
@@ -329,7 +341,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 1 | [`parallelMap` in a light task uses one thread](#1-parallelmap-in-a-light-task-uses-one-thread) | 4.6 to 6.6 times | low, together with 9 | run |
 | 6 | [`sort` of what is nearly in order](#6-sort-does-not-use-parts-that-are-in-order) | 6 to 34 times | medium | run |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
-| 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 9 | [Workers of tasks that are over](#9-light-tasks-that-used-grouprun-stay-in-a-list) | 300 times the processor time after a burst | medium to high | code |
 | 10 | [JSON texts with many escapes](#10-jsonstringify-of-texts-with-many-escapes) | 7 to 17 times slower than Bun | low to medium | run |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
@@ -376,12 +387,6 @@ struct Lexer { text: string
 - **Case:** 64,000 calls for a text of 64 KB: 0.18 s, and 0.002 with `ref string`. For 16 KB it was 0.01, so it is quadratic.
 - **Fix:** if each `return` gives a part of a parameter, make a second version that returns a borrow, for callers that only read. `Implied::Lent` does that for other functions.
 - **Until then:** write `ref string`. Texts of up to 23 bytes need no memory, so it only matters for longer ones.
-
-### 8. A hover that only changes a colour lays out again
-
-- **Cause:** `findKeys` in `std/ui/css/flow.amy` takes the number of the whole style as part of the key for a layout. A new colour is a new style, so the box and all around it are laid out again. `Styled.like`, a key without colours, exists, but only animations have it.
-- **Size:** 2.0 instead of 9.5 ms for one hover over 4,000 cards, after the fix of the grid.
-- **Fix:** work out `like` for each style from the fields that matter for a layout. If one is left out, a window shows an old layout. So let the compiler or a test list the fields.
 
 ### 9. Light tasks that used `group.run` stay in a list
 

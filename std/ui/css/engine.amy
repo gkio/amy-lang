@@ -9,13 +9,13 @@ import { drawTree } from "ui/css/draw";
 import { Flow, NO, has, hides, outOfFlow, pointsOf } from "ui/css/box";
 import { layOutFlow } from "ui/css/flow";
 import { FIRST, LARGE, SMALL, changed } from "ui/css/letters";
-import { MIDWAY, Motions, begin, colors, end, moved } from "ui/css/motion";
+import { MIDWAY, Motions, PAINTED, begin, colors, end, moved } from "ui/css/motion";
 import { Prop } from "ui/css/property";
 import { exact, word } from "ui/css/scan";
 import {
   ACTIVE, AT_BETWEEN, AT_CENTER, AT_END, AT_NORMAL, AT_START, AT_STRETCH, AUTO, BLOCK, CHECKED, CLIP, COLUMN, COLUMN_REVERSE, CONTENTS, DISABLED, EMPTY, FIXED, FLEX, FOCUS, FOCUS_VISIBLE, FOCUS_WITHIN,
-  HIDDEN, HOVER, Known, LAST, LAST_OF_TYPE, LIMITS, Limit, NONE, NORMAL, NOWRAP, NO_SIZE, PLACEHOLDER, POINTS, ROW, SCROLL, SOLID, START, STATIC, STICKY, Size, Styled, WRAP, plain,
-  copyOf,
+  HIDDEN, HOVER, Known, LAST, LAST_OF_TYPE, Limit, NONE, NORMAL, NOWRAP, NO_SIZE, PLACEHOLDER, POINTS, ROW, SCROLL, SOLID, START, STATIC, STICKY, Size, Styled, WRAP, plain,
+  copyOf, sizeWithin,
 } from "ui/css/style";
 import { Value, What, color, sumOf } from "ui/css/value";
 import { append } from "ui/css/property";
@@ -464,6 +464,7 @@ function dress(mut own: Dresser, mut ui: Ui) {
         putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, false);
         settle(made, usual, outer, ui.trees[1].nodes[i], ui.themes[ui.trees[1].nodes[i].theme], own.limits);
         made.face = faceOf(own.css, ui.texts, made);
+        made.like = shapeOf(made, own.initial);
         at = own.styles.length;
         own.styles.push(made);
         own.made.set(key, at);
@@ -481,6 +482,18 @@ function dress(mut own: Dresser, mut ui: Ui) {
   end(own.motions, ui);
   own.css.rootSize = theme.size;
   if (own.css.complaints.length > 0) tell(own);
+}
+
+/// A number for all in a style that the layout can ask for, so that another color lays out nothing. What is only painted is
+/// taken out before, so a new field counts until somebody says otherwise.
+function shapeOf(made: Styled, initial: Styled): i64 {
+  let own = copyOf(made);
+  for (const prop of PAINTED) take(prop, false, own, initial);
+  take(Prop.Transition, false, own, initial);
+  take(Prop.Animation, false, own, initial);
+  own.names = 0;
+  // Gaps between fields are the same, since all styles are copies of one. If they were not, there would only be a layout more.
+  unsafe { return __text(__address(own) as Ptr<u8>, __size<Styled>())._hash() as i64 & 0x7fffffffffffffff; }
 }
 
 /// Gives a node and all that is in it the theme that the names in this scope make.
@@ -528,8 +541,7 @@ function settle(mut own: Styled, usual: Styled, outer: Styled, node: Node, theme
       const all: Size = { part: 1.0, by: POINTS };
       if (node.givenWidth >= 0.0 && own.most[0].by == NO_SIZE && own.size[0].points == node.givenWidth) own.most[0] = all;
       if (node.minWidth > 0.0 && own.least[0].by == POINTS && own.least[0].points == node.minWidth) {
-        limits.push({ low: own.least[0], high: all, less: true, loose: true });
-        own.least[0] = { part: 1.0, by: LIMITS + limits.length - 1 };
+        own.least[0] = sizeWithin(limits, { low: own.least[0], high: all, less: true, loose: true });
       }
     }
     own.usual = row ? (box && free(1) ? AT_STRETCH : AT_CENTER) : node.shape == Shape.Text ? AT_START : AT_STRETCH;
