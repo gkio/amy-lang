@@ -73,3 +73,33 @@ print(together(3))
 function outside(at: i64): i64 { const xs = [1, 2]; return xs[at] }
 print(outside(1))
 //= 2
+
+// A function that calls itself with such an array gives it something of its own variables, so LLVM must not take the call for
+// one after which they are gone.
+struct Reader {
+  signs: string[]
+  at: i64 = 0
+  isAt(sign: string): bool { return this.signs[this.at] == sign }
+  mut until(ends: string[]): i64 throws {
+    let count = 0
+    while (true) {
+      if (this.at == this.signs.length) { if (ends.length == 0) break; throw new Error("no end", "END") }
+      if (ends.length == 1 && this.isAt(ends[0])) break
+      if (this.isAt("(")) { this.at += 1; count += try this.until([")"]) }
+      count += 1
+      this.at += 1
+    }
+    return count
+  }
+}
+let reader: Reader = { signs: ["a", "(", "b", "/", ")"] }
+print(try reader.until([]))
+//= 4
+struct Pair { a: i64, b: string }
+function lastOf(pair: Pair, n: i64): i64 {
+  if (n == 0) return pair.a + pair.b.length
+  const pairs: Pair[2] = [{ a: pair.a + 1, b: "x" }, { a: pair.a + 2, b: "yz" }]
+  return lastOf(pairs[n % 2], n - 1) * 2
+}
+print(lastOf({ a: 1, b: "" }, 4))
+//= 144

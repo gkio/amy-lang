@@ -1116,7 +1116,10 @@ struct Code {
     params: Vec<L>,
     /// The calls after which it has nothing left to do.
     last: Set<*const E>,
+    /// Whether `unsafe` code can give away where one of its variables is.
     takes_address: bool,
+    /// Whether it uses an array of a fixed length as any other array.
+    views: bool,
     exit: Exit,
     /// Its LLVM return type.
     returned: String,
@@ -1409,10 +1412,10 @@ fn hands_over(program: &Program) -> Set<usize> {
     }
 }
 
-/// Whether `unsafe` code in a function can give away where one of its variables is.
-fn takes_address(e: &E) -> bool {
-    let mut found = matches!(e.k, K::Intrinsic(Intrinsic::Address, ..));
-    e.each(&mut |child| found |= takes_address(child));
+/// Whether `is` holds for a part of the code.
+fn has(e: &E, is: &dyn Fn(&E) -> bool) -> bool {
+    let mut found = is(e);
+    e.each(&mut |child| found = found || has(child, is));
     found
 }
 
@@ -2209,7 +2212,8 @@ done:
         self.code = Code { id, params: f.params.clone(), exit, returned, block: "entry".into(), slots, body, ..Code::default() };
         if self.mode.is_fast() {
             last_calls(&f.code, true, &mut self.code.last);
-            self.code.takes_address = takes_address(&f.code);
+            self.code.takes_address = has(&f.code, &|e| matches!(e.k, K::Intrinsic(Intrinsic::Address, ..)));
+            self.code.views = has(&f.code, &|e| matches!(&e.k, K::View(array, _) if matches!(array.k, K::Borrow(..))));
             self.scanned(&f.code);
         }
         // The statements of the program itself are not written as a function.
@@ -2418,22 +2422,37 @@ done:
         false
     }
 
+    /// Whether the items of an array may be in a variable of this function, which then has a fixed length.
+    fn views_variable(&self, e: &E) -> bool {
+        match &e.k {
+            K::View(array, _) if matches!(array.k, K::Borrow(..)) => !self.outlives_call(array),
+            K::Local(l) if self.code.views && self.p.types.is_borrow(e.ty) => !self.code.params.contains(l),
+            _ => {
+                let mut found = false;
+                e.each(&mut |part| found |= self.views_variable(part));
+                found
+            }
+        }
+    }
+
     /// Whether an argument surely does not lead to a variable of this function.
     fn outlives_call(&self, arg: &E) -> bool {
-        // An array is passed as the address of its items, which are never in a variable, unless they are the bytes of a
-        // short text.
+        // An array is passed as the address of its items, which are only in a variable if they are the bytes of a short text
+        // or if the array has a fixed length.
         let bytes = matches!(self.p.types.kind(arg.ty), T::Ref(of) if *of == STR || matches!(self.p.types.kind(*of), T::Struct(ARRAY, item) if item[0] == U8));
         if self.layout(arg.ty).is_some() || self.ll(arg.ty) != "ptr" && !bytes {
-            return self.layout(arg.ty).is_none();
+            return self.layout(arg.ty).is_none() && !self.views_variable(arg);
         }
         let mut place = arg;
         if let K::Borrow(borrowed, _) = &arg.k {
             place = borrowed;
-            while let K::Field(base, _) | K::Member(base, _) = &place.k {
+            while let K::Field(base, _) | K::Member(base, _) | K::Index(base, _) = &place.k
+                && (!matches!(place.k, K::Index(..)) || matches!(self.p.types.kind(base.ty), T::Fixed(..)))
+            {
                 place = base;
             }
             // A constant, or an item of an array.
-            if matches!(&place.k, K::Str(_)) || matches!(&place.k, K::Index(array, _) if !self.is_own_text(array)) {
+            if matches!(&place.k, K::Str(_)) || matches!(&place.k, K::Index(array, _) if !self.is_own_text(array) && !self.views_variable(array)) {
                 return true;
             }
             let K::Deref(borrow) = &place.k else { return false };
