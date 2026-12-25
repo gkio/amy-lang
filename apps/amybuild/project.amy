@@ -861,9 +861,13 @@ export function openProject(folder: string, own known: Known | null = null): Pro
 /// Where the pack is, or nothing if there is no place for it. Projects can share `node_modules` through a link, and other
 /// modules are asked for while developing.
 function packOf(root: string, isDev: bool): string {
-  const packages = `${root}/node_modules`
-  if (!isFolder(packages)) return ""
-  return `${packages}/.amybuild/${isDev ? "dev" : "build"}-${hashOf(root)}`
+  // An app of a workspace often has none of its own.
+  let above = root.clone()
+  while (!isFolder(`${above}/node_modules`)) {
+    if (above.length <= 1) return ""
+    above = folderOf(above).clone()
+  }
+  return `${above}/node_modules/.amybuild/${isDev ? "dev" : "build"}-${hashOf(root)}`
 }
 
 export function makeFolder(path: string) {

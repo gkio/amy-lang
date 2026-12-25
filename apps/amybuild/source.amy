@@ -86,8 +86,9 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
     }
     const start = tree.start(node)
     // Whether it ends a statement, and whoever stands above has not written the end.
-    const isOpen = (places.meanings[node] & (QUIET | HEAD)) == 0 && text[tree.end(node) - 1] != ";"
+    // An empty module ends where it starts.
     const end = tree.end(node)
+    const isOpen = end > 0 && (places.meanings[node] & (QUIET | HEAD)) == 0 && text[end - 1] != ";"
     switch (tree.kind(node)) {
       case Kind.Regex: case Kind.TemplateElement: if (end > start) source.raws.push(spanOf(tree, node))
       case Kind.ExpressionStatement: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue: case Kind.Debugger:

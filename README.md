@@ -773,7 +773,8 @@ their functions in 0.52 s, on one core and with 69 MiB. TypeScript 7, in Go, tak
 cores and with 956 MiB. `tsrs`, in Rust, does that in 0.18 s with 513 MiB.
 
 [BENCHMARKS.md](BENCHMARKS.md) has the method, the causes behind the differences, more languages and the raw data. The authors of
-Amy wrote all programs: if one can be better in your language, please open an issue.
+Amy wrote all programs: if one can be better in your language, please open an issue. [docs/performance.md](docs/performance.md) says what
+made Amy faster and smaller, what is still slow, and what was tried without a gain.
 
 ## What is missing
 

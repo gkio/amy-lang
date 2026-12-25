@@ -13,6 +13,7 @@ only reported by others.
 | [Concurrency and libraries](docs/research/concurrency-and-std.md) | How do the fastest maps, sorts, parsers, number formats and I/O work? |
 | [Testing](docs/research/testing.md) | How do AVA, Rust, Go and Bun run tests, and which way of building them suits Amy? |
 | [Making programs faster](docs/research/speed.md) | Where do existing programs lose time, what helped, and what did not? |
+| [Performance](docs/performance.md) | Which costs grow faster than they should? What was decided, what is still open, and what is not worth trying again? |
 
 ## What it changed
 

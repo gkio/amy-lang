@@ -264,6 +264,11 @@ test("the name of a chunk changes with all that it leads to", t => {
   t.is(name("1"), name("1"))
 })
 
+test("a file with nothing in it is a module", t => {
+  const known: Known = { env: new Map(), minify: true, maps: false }
+  t.is(read("/empty.js", "", {}, known).script.error, "")
+})
+
 test("a pack gives back only what is still the same", t => {
   const path = "/tmp/amybuild-pack-test"
   const was: FileInfo = { size: 3, modified: 5, changed: 7 }
