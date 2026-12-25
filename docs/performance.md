@@ -309,6 +309,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - Baselines above their box were aligned wrongly, and `grid-row: 1000000` took 246 MiB (#84). A box lost the margins at its top while it was measured (#96).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
+### Wide struct literals
+
+- **Why:** The checker searched the declaration and the values already given for each field.
+- **Decision:** Index names once per literal at 64 or more declared fields and track supplied fields by index. Keep the allocation-free scan for smaller structs.
+- **Measured:** Six 4,096-field literals, with release compiler builds and LLVM excluded. Apple Silicon: checking 94.0 to 10.6 ms, fresh process 115.9 to 30.9 ms (medians of 12 alternating samples). Linux x86-64: fresh-process CPU 200.8 to 64.8 ms, with 13.44 MiB peak RSS on both.
+
 ## In review
 
 On 25 December 2026, built and not on `main`. The pull request says where each stands. Whoever merges one moves it to [Decisions](#decisions).
@@ -430,7 +436,6 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 ### 15. Memory
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
-- **`readFile` of an empty file** reserves 64 KiB and keeps it, of which one page is really there: 16 KB for each file on a Mac, 4 on Linux. Give it back at the end of `readAll` if most of it is unused.
 - **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls.
 - **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
@@ -479,6 +484,8 @@ Do not start again without new facts.
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
 ## Measured and fine
+
+A read at apparent EOF probes one byte before reserving a full buffer and returns an inline empty string when no bytes are read. Retaining 12,000 empty reads used 47.8 to 0.88 MiB peak RSS on Linux x86-64 and 5.11 to 1.86 MiB on Apple Silicon. Nonempty data is still read even if the reported size is zero.
 
 No need to look again, unless something there has changed.
 
