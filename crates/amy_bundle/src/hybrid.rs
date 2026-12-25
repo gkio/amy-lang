@@ -1,8 +1,9 @@
 //! What it takes for signatures to survive in the disk images of `hdiutil makehybrid`.
 //!
-//! That writes an image as if it were a CD, straight from a folder, as Chrome's own tool `pkg-dmg` has it do. Everything else
-//! (`hdiutil create`, `diskutil image create`) attaches an empty disk, copies onto it and waits until it is let go again, which
-//! takes seconds instead of a tenth of one, and fails if something looks at the disk meanwhile. Two things are left to do.
+//! That writes an image as if it were a CD, straight from a folder, as Chrome's own tool `pkg-dmg` has it do. Everything else that
+//! takes a folder (`hdiutil create`, `diskutil image create from`) attaches an empty disk, copies onto it and waits until it is let
+//! go again. That takes seconds instead of a tenth of one, and fails if something looks at the disk meanwhile. Two things are left
+//! to do.
 use std::fs::{self, File};
 use std::io::{self, Error, Write};
 use std::os::unix::fs::FileExt;
