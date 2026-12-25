@@ -106,6 +106,15 @@ All of it together, for the first run of `amyusage` (medians of 5 runs in turns 
 | Claude Code, 8 GB | 0.55 s | 0.49 s | 0.56 s |
 | with Codex, 14 GB | 3.06 s | 2.33 s | 4.12 s |
 
+## When you design something people see
+
+**Everything is aligned.** Nothing has an edge of its own.
+
+- Put all rows of a screen on one grid. Icons and switches share a middle, texts a left edge, menus and numbers a column, also
+  between a row and what opens below it. The margins left and right are the same.
+- Marks belong to what they measure: a knob at its largest value is exactly on the last mark, at zero on the middle one.
+- Measure it, do not judge by eye: print the edges (`print(screen)`, or `getBoundingClientRect` in a page) and compare the numbers.
+
 ## Testing
 
 Test behavior, not implementation details. Write the minimum number of tests needed to cover the change and prevent regressions.
