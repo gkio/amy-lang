@@ -1,8 +1,18 @@
 // The clock for 40 ms, then 60 ms of work in a light task, then 60 ms here. `aside` works next to them, but nobody waits for it.
-// That one counts rounds and not time: on a busy computer it had 50 ms of the clock, but not 20 of a processor.
+// That one works until its thread had 50 ms of a processor: on a busy computer, 50 ms of the clock can be less than 20 of those,
+// and how long a number of rounds takes depends on the processor.
 import { Channel } from "channels"
 import { now } from "clock"
 import { Group, sleep } from "tasks"
+
+extern function clock_gettime(clock: i32, time: Ptr<i64>): i32
+
+/// For how long this thread had a processor. The clock for that is 16 on macOS and 3 on Linux, which has no 16.
+function worked(): i64 {
+  const time = [0, 0]
+  unsafe { if (clock_gettime(16, __address(time[0])) != 0) clock_gettime(3, __address(time[0])) }
+  return time[0] * 1000000000 + time[1]
+}
 
 // Asks for the time so rarely that nearly all of it is work of its own.
 function work(milliseconds: i64): i64 {
@@ -13,7 +23,8 @@ function work(milliseconds: i64): i64 {
 }
 function aside(): i64 {
   let x = 1
-  for (let i = 0; i < 25000000; i++) x = (x * 69069 + 1) & 0x7fffffff
+  const until = worked() + 50000000
+  while (worked() < until) for (let i = 0; i < 100000; i++) x = (x * 69069 + 1) & 0x7fffffff
   return x
 }
 function first(): i64 throws { try sleep(40); return work(60) }
