@@ -4,6 +4,7 @@ pub mod debug;
 mod mode;
 pub mod places;
 mod powers;
+pub mod units;
 mod web;
 
 pub use mode::Mode;
@@ -388,6 +389,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_settings", "@amy.settings = internal global [2 x i64] zeroinitializer\ndefine internal ptr @amy_settings() alwaysinline ATTRIBUTES { ret ptr @amy.settings }\n"),
     ("amy_frame", "declare ptr @llvm.frameaddress.p0(i32)\ndefine internal ptr @amy_frame() alwaysinline ATTRIBUTES {\n  %frame = call ptr @llvm.frameaddress.p0(i32 0)\n  ret ptr %frame\n}\n"),
     ("amy_calls", CALLS),
+    ("amy_units", "define internal i64 @amy_units() alwaysinline ATTRIBUTES { ret i64 1 }\n"),
     ("amy_window", WINDOW),
     // The assembly is empty, but LLVM does not look into it.
     ("amy_hide", "define internal i64 @amy_hide(i64 %n) alwaysinline ATTRIBUTES {\n  %hidden = call i64 asm sideeffect \"\", \"=r,0\"(i64 %n)\n  ret i64 %hidden\n}\n"),
@@ -709,11 +711,12 @@ const NO_PAUSE: &str = "define internal void @amy_pause() alwaysinline nounwind 
 
 /// The table in which LLVM writes, for every call with a "deopt" list, the address after it and the numbers in the list.
 /// Where a function becomes part of its caller, the list of that call is put in front of those in the function. So each
-/// names all functions that the source has there. The intrinsic makes sure that there is a table.
+/// names all functions that the source has there. The intrinsic makes sure that there is a table. There is one of them
+/// for each unit, see `units.rs`, and `amy_units` says how many.
 const CALLS: &str = "
 @\"\\01__LLVM_StackMaps\" = external hidden global i8
 declare void @llvm.experimental.stackmap(i64, i32, ...)
-define internal ptr @amy_calls() noinline ATTRIBUTES {
+define internal ptr @amy_calls(i64 %unit) noinline ATTRIBUTES {
   call void (i64, i32, ...) @llvm.experimental.stackmap(i64 0, i32 0)
   ret ptr @\"\\01__LLVM_StackMaps\"
 }

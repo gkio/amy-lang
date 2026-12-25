@@ -1,13 +1,23 @@
 //! `clang`, which turns LLVM IR into programs.
 use amy_codegen::Mode;
+use amy_codegen::units::Unit;
 use amy_common::look;
 use amy_common::target::Target;
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+/// The command that makes one object file of several, without the files.
+pub fn merge() -> Command {
+    let mut clang = program();
+    clang.args(["-r", "-nostdlib"]);
+    clang
+}
+
+fn program() -> Command {
+    Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()))
+}
 
 /// The command that makes an executable from LLVM IR, without the files.
 pub fn command(mode: Mode) -> Command {
@@ -16,7 +26,7 @@ pub fn command(mode: Mode) -> Command {
 
 /// The same for another computer. Between macOS and Linux, clang can only make an object file, see `link_with_zig`.
 pub fn command_for(mode: Mode, target: Target) -> Command {
-    let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
+    let mut clang = program();
     clang.args(match mode {
         Mode::Fast | Mode::Profiled | Mode::Traced | Mode::Sized | Mode::Counted => &["-O3"][..],
         Mode::Quick => &["-O0", "-mllvm", "-global-isel=0"],
@@ -85,6 +95,34 @@ pub fn start(clang: &mut Command, output: &Path, libraries: &[String]) -> Result
 /// Gives `ir` to a started clang and waits until its output is complete.
 pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
     let written = clang.stdin.take().expect("`start` makes a pipe").write_all(ir.as_bytes());
+    end(clang, written)
+}
+
+/// Compiles the units of a program at the same time, each into a file next to `output`, and has `linker` make `output` of them.
+pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, output: &Path, libraries: &[String]) -> Result<(), String> {
+    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", output.display()).into()).collect();
+    let started: Vec<_> = objects.iter().map(|object| start(command(mode).arg("-c"), object, &[])).collect();
+    // It reads everything before it starts to work, so none of them waits for long.
+    let given = started.into_iter().zip(units).map(|(clang, unit)| {
+        let mut clang = clang?;
+        let mut input = clang.stdin.take().expect("`start` makes a pipe");
+        let written = unit.iter().try_for_each(|part| input.write_all(part.as_bytes()));
+        Ok((clang, written))
+    });
+    let given: Vec<Result<_, String>> = given.collect();
+    let ended: Vec<Result<(), String>> = given.into_iter().map(|given| given.and_then(|(clang, written)| end(clang, written))).collect();
+    let made = ended.into_iter().collect::<Result<(), String>>().and_then(|()| {
+        let linker = linker.args(&objects).arg("-o").arg(output).args(link_arguments(libraries)).stdin(Stdio::null()).stderr(Stdio::piped()).spawn();
+        end(linker.map_err(|e| look::error(&format!("cannot run clang: {e}")))?, Ok(()))
+    });
+    for object in &objects {
+        let _ = std::fs::remove_file(object);
+    }
+    made
+}
+
+/// Waits for a clang that has all of its input.
+fn end(clang: Child, written: std::io::Result<()>) -> Result<(), String> {
     let output = clang.wait_with_output().map_err(|e| look::error(&format!("clang: {e}")))?;
     if !output.status.success() || written.is_err() {
         let said = String::from_utf8_lossy(&output.stderr);
@@ -114,8 +152,7 @@ pub fn link(object: &Path) -> Result<PathBuf, String> {
     let executable = object.with_extension("linked");
     if !executable.exists() {
         let unfinished = object.with_extension(std::process::id().to_string());
-        let mut clang = Command::new(std::env::var_os("AMY_CLANG").unwrap_or("clang".into()));
-        let status = clang.arg(&object).arg("-o").arg(&unfinished).status().map_err(|e| look::error(&format!("cannot run clang: {e}")))?;
+        let status = program().arg(&object).arg("-o").arg(&unfinished).status().map_err(|e| look::error(&format!("cannot run clang: {e}")))?;
         if !status.success() {
             return Err(look::error(&format!("clang cannot make a program of {}", object.display())));
         }

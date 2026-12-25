@@ -25,7 +25,8 @@ extern function amy_output(): Ptr<Output>;
 extern function amy_secrets(): Ptr<u64>;
 extern function getentropy(to: Ptr<u8>, size: i64): i32;
 extern function amy_frame(): Ptr<Frame>;
-extern function amy_calls(): Ptr<u8>;
+extern function amy_calls(unit: i64): Ptr<u8>;
+extern function amy_units(): i64;
 extern function amy_places(): Ptr<Places>;
 extern function amy_program(): Ptr<i64>;
 extern function amy_failure(): Ptr<Failure>;
@@ -2609,11 +2610,12 @@ struct TableFunction { address: i64, stack: i64, calls: i64 }
 function findProgram() {
   __noInline();
   unsafe {
-    const table = amy_calls() as Ptr<Table>;
-    const functions = __address(amy_calls()[16]) as Ptr<TableFunction>;
     let start = 0;
     let end = 0;
-    if ((table[0].version & 255) == 3) {
+    for (let unit = 0; unit < amy_units(); unit++) {
+      const table = amy_calls(unit) as Ptr<Table>;
+      const functions = __address(amy_calls(unit)[16]) as Ptr<TableFunction>;
+      if ((table[0].version & 255) != 3) continue;
       for (let i = 0; i < table[0].functions as i64; i++) {
         const address = functions[i].address;
         if (start == 0 || address < start) start = address;
@@ -2631,7 +2633,14 @@ function findProgram() {
 /// innermost first. None if it is not in the table, as with code that LLVM moved out of a function.
 function addNumbers(mut found: i64[], address: i64) {
   unsafe {
-    const table = amy_calls();
+    for (let unit = 0; unit < amy_units(); unit++) if (addFrom(unit, found, address)) return;
+  }
+}
+
+/// The same for the table of one unit. Says whether the address is in there.
+function addFrom(unit: i64, mut found: i64[], address: i64): bool {
+  unsafe {
+    const table = amy_calls(unit);
     const head = table as Ptr<Table>;
     const functions = __address(table[16]) as Ptr<TableFunction>;
     const large = 16 + head[0].functions as i64 * 24;
@@ -2647,13 +2656,14 @@ function addNumbers(mut found: i64[], address: i64) {
             const number = fourBytes(table, value + 8) as i64;
             found.push(table[value] == 5 ? eightBytes(table, large + number * 8) as i64 : number);
           }
-          return;
+          return true;
         }
         at = (at + 16 + values * 12 + 7) & -8;
         at = (at + 4 + (fourBytes(table, at) >> 16) as i64 * 4 + 7) & -8;
       }
     }
   }
+  return false;
 }
 
 /// What the compiler noted about the source, as lines of text with parts between tabs. Written by places.rs.

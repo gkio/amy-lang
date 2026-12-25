@@ -77,6 +77,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `abi.rs` | how C passes structs on each processor |
 | `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
+| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
@@ -102,8 +103,18 @@ time, which takes a few milliseconds and leaves no question about which files a 
 takes about 0.2 s, more than compiling most programs. It does not examine what a process writes into its own memory. So
 there, `clang` only makes an object file, and a new `amy` process puts it into memory, fills in the addresses and calls
 its `main`, as `tcc -run` and LLVM's JITLink do. It knows the few kinds of sections and relocations that Amy programs
-have. If there is anything else, it links an executable after all. Programs are as fast as from an executable, since the
+have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
+
+**`run` compiles a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
+change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
+are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
+to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
+their code. A function with one caller is in the unit of that caller, and variables that only one unit uses stay unknown to the others. That is
+how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
+table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
+about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
+module, since its programs are compiled once and run often.
 
 **`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
 `crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so

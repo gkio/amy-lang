@@ -151,6 +151,42 @@ fn a_long_top_level_calls_its_functions() {
     assert!(!arrows.is_empty() && !arrows.contains(&true), "{main}");
 }
 
+/// `amy run` cuts a program of this size into units. It still computes the same, and a report has the calls of all units.
+#[test]
+fn a_program_can_be_in_units() {
+    let xs: Vec<i64> = (0..400).map(|i| i * 7).collect();
+    let mut code = String::from("struct Seen { all: string[], sum: i64 }\n");
+    let (mut sum, mut total, mut all) = (0, xs[399], Vec::new());
+    for i in 0..400 {
+        let next = if i < 399 { format!("step{}(seen, xs, at + 1)", i + 1) } else { "xs[at]".to_string() };
+        write!(code, "function step{i}(mut seen: Seen, xs: i64[], at: i64): i64 {{
+  for (const x of xs) if (x % {} == 0) seen.sum += x * {i}
+  if (at % 50 == 0) seen.all.push(`${{at}}: ${{seen.sum}}`)
+  return seen.sum + {next}
+}}
+", i + 2).unwrap();
+        sum += xs.iter().filter(|x| *x % (i + 2) == 0).map(|x| x * i).sum::<i64>();
+        total += sum;
+        if i % 50 == 0 {
+            all.push(format!("{i}: {sum}"));
+        }
+    }
+    code += "let seen: Seen = { all: [], sum: 0 }
+const xs: i64[] = []
+for (let i = 0; i < 400; i++) xs.push(i * 7)
+print(step0(seen, xs, 0))
+print(seen.all.join(\", \"))
+print(step100(seen, xs, 101))
+";
+    let output = amy().arg("run").arg(source("units", &code)).output().unwrap();
+    let report = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{total}\n{}\n", all.join(", ")), "{report}");
+    let calls: Vec<&str> = report.lines().filter_map(|line| line.trim().strip_prefix("at ")?.split(' ').next()).collect();
+    let expected: Vec<String> = (100..400).rev().map(|i| format!("step{i}")).chain(["main".to_string()]).collect();
+    assert!(calls.len() > 10 && calls.iter().all(|call| expected.iter().any(|name| name == call)), "{report}");
+    assert!(calls.is_sorted_by_key(|call| expected.iter().position(|name| name == call)) && calls.first() == Some(&"step399"), "{report}");
+}
+
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the
 /// readers of JSON, that took up to a quarter longer.
 #[cfg(target_os = "macos")]
