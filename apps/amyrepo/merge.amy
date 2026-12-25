@@ -1,0 +1,104 @@
+//! How two descriptions of the same target become one, as Nx does it. The upper one wins key by key, unless both say what to
+//! run and disagree: then nothing of the lower one is left. Pure.
+
+import { Json, Type, copyOf } from "./json"
+
+/// In a list or an object, this stands for what the lower layer has there.
+const SPREAD = "..."
+
+/// `command: "x"` is short for the executor that runs commands.
+export function desugared(own target: Json): Json {
+  let whole = target
+  const at = whole.place("command")
+  if (at < 0) return whole
+  const command = copyOf(whole.items[at])
+  let rest: Json = { type: Type.Object, from: whole.from, at: whole.at }
+  for (let i = 0; i < whole.keys.length; i++) if (i != at && whole.keys[i] != "options") rest.set(whole.keys[i], copyOf(whole.items[i]))
+  const options = whole.get("options")
+  let all: Json = options == null ? { type: Type.Object, from: command.from, at: command.at } : copyOf(options)
+  rest.set("executor", { type: Type.Text, text: "nx:run-commands", from: command.from, at: command.at })
+  all.set("command", command)
+  rest.set("options", all)
+  return rest
+}
+
+/// What a target runs, as far as its options say so.
+function identity(target: Json): string {
+  const options = target.get("options")
+  if (options == null) return ""
+  const executor = target.textAt("executor")
+  if (executor == "nx:run-script") return options.textAt("script")
+  if (executor != "nx:run-commands") return ""
+  const command = options.textAt("command")
+  if (command != "") return command
+  const all = options.get("commands")
+  if (all == null) return ""
+  return all.items.map(one => one.type == Type.Text ? one.text : one.textAt("command")).join(" && ")
+}
+
+export function areCompatible(a: Json, b: Json): bool {
+  const first = a.textAt("executor")
+  const second = b.textAt("executor")
+  if (first == "" || second == "") return true
+  if (first != second) return false
+  const one = identity(a)
+  const two = identity(b)
+  return one == "" || two == "" || one == two
+}
+
+/// `upper` on top of `lower`.
+export function mergeTarget(lower: Json, upper: Json): Json {
+  if (!areCompatible(lower, upper)) return copyOf(upper)
+  const all = mergeObject(lower, upper)
+  for (const part of ["options", "configurations"]) {
+    const below = lower.get(part)
+    const above = upper.get(part)
+    if (below != null && above != null && below.type == Type.Object && above.type == Type.Object) all.set(part, part == "options" ? mergeObject(below, above) : mergeEach(below, above))
+  }
+  return all
+}
+
+function mergeEach(lower: Json, upper: Json): Json {
+  const all = copyOf(lower)
+  for (let i = 0; i < upper.keys.length; i++) {
+    const below = lower.get(upper.keys[i])
+    all.set(upper.keys[i], below == null ? copyOf(upper.items[i]) : mergeObject(below, upper.items[i]))
+  }
+  return all
+}
+
+function mergeObject(lower: Json, upper: Json): Json {
+  const all = copyOf(lower)
+  const spread = upper.place(SPREAD)
+  for (let i = 0; i < upper.keys.length; i++) {
+    // What is written before the `...` only fills gaps.
+    if (i == spread || i < spread && lower.has(upper.keys[i])) continue
+    all.set(upper.keys[i], mergeValue(lower, upper.keys[i], upper.items[i]))
+  }
+  return all
+}
+
+function mergeValue(below: Json, key: string, upper: Json): Json {
+  const lower = below.get(key)
+  if (lower == null || lower.type != upper.type) return copyOf(upper)
+  if (upper.type == Type.Object && upper.has(SPREAD)) return mergeObject(lower, upper)
+  if (upper.type != Type.List || !upper.items.some(item => isSpread(item))) return copyOf(upper)
+  const all: Json = { type: Type.List, from: upper.from, at: upper.at }
+  for (const item of upper.items) {
+    if (!isSpread(item)) all.items.push(copyOf(item))
+    else for (const one of lower.items) all.items.push(copyOf(one))
+  }
+  return all
+}
+function isSpread(item: Json): bool { return item.type == Type.Text && item.text == SPREAD }
+
+/// Without a `...` that had nothing to stand for.
+export function withoutSpreads(json: Json): Json {
+  if (json.type != Type.List && json.type != Type.Object) return copyOf(json)
+  const all: Json = { type: json.type, from: json.from, at: json.at }
+  for (let i = 0; i < json.items.length; i++) {
+    if (json.type == Type.List) { if (!isSpread(json.items[i])) all.items.push(withoutSpreads(json.items[i])) }
+    else if (json.keys[i] != SPREAD) { all.keys.push(json.keys[i]); all.items.push(withoutSpreads(json.items[i])) }
+  }
+  return all
+}
