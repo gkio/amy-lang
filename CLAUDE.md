@@ -64,12 +64,24 @@ when a gap stays:
 3. **Then the code itself:** the data structures, the algorithm, what is computed again although nothing changed.
 4. **Then** memory and hot lines, as above.
 
+**Before you build a new architecture, try its output by hand.** Let a script write three or four variants of the result
+and measure those. For AmyBuild that took minutes, and showed that exports nobody uses cost a third of the time the browser
+needs to run the page.
+
+**Before you believe a gain, compare like with like:** both versions built the same way, in turns. Never a profiled run with
+an ordinary one: relative paths seemed to bring AmyBuild from 264 to 160 ms that way, and brought nothing (332 and 323 ms in
+turns). A large share in the profiler is no gain yet either: `Checker.exports` looked like half of the parsing, and rewriting
+it changed nothing in an ordinary build.
+
+**If only the slowest runs are bad (p95, p99), look for a bug before tuning.** AmyBuild sometimes believed that a half
+written file was empty. Fixing that brought p95 from about 2.4 to 1.3 ms.
+
 Say which of these the gap comes from. If it is the architecture, say so early, with the numbers and what a change would
 cost, instead of reporting small gains.
 
 ### Look for these first
 
-Each was found by measuring `apps/usage`, which reads 14 GB of logs. "Tried" means measured, but not built yet.
+Found by measuring `apps/usage`, which reads 14 GB of logs, if nothing else is said. "Tried" means measured, but not built yet.
 
 | What costs | Instead | Before | After |
 | --- | --- | ---: | ---: |
@@ -78,6 +90,8 @@ Each was found by measuring `apps/usage`, which reads 14 GB of logs. "Tried" mea
 | Reading the same data twice: logs that were copied under another name | compare a few places, then read one of them | 17.2 s of processor time | 13.8 s |
 | Asking again although nothing changed: listing 3,700 folders at each start | keep the list, and ask only when each folder changed (tried) | 0.15 s | 0.10 s |
 | Answering only when everything is read | the newest first, the rest while that is shown (tried) | 2.3 s | 0.12 s |
+| Room behind each text that is kept: 64 KiB for each of 1,000 files (AmyBuild) | read it with its exact size | 45 MiB | 9 MiB |
+| Checking everything now and then, in case the system did not report a change (AmyBuild, 10,000 files) | a few each time | 0.5 % of a core | 0.1 % |
 | Copying the input to have room behind its end | read it where it is (#66) | 200 MB for 100 MB | open |
 
 - **These brought nothing:** more threads than processors, larger reads, the largest files first, `mmap` instead of `read` into one
@@ -101,5 +115,8 @@ Test behavior, not implementation details. Write the minimum number of tests nee
 - Run relevant tests once after the change and the full suite once before finishing.
 - Do not rerun passing tests unless relevant code has changed.
 - For complex bugs or risky changes, test as thoroughly as necessary.
+- If the real thing exists, compare with it. Running the same modules in AmyBuild and directly in Chrome found three
+  mistakes that our own tests had missed.
+- Run a test that depends on timing four times at once. It shows quickly whether a failure is chance or a bug.
 
 Stop when correctness is established. More tests do not necessarily mean better code. Required profiling and performance checks still apply.
