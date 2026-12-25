@@ -1,0 +1,50 @@
+import { test } from "test"
+import { readBrewfile } from "./brewfile"
+
+function shown(text: string): string throws {
+  return (try readBrewfile(text)).map(entry => `${entry.kind} ${entry.name}${entry.options.map(option => ` ${option.key}=${option.values.join("+")}`).join("")}`).join("\n")
+}
+
+test("a Brewfile is a list of lines", t => {
+  t.is(try shown(`
+    # What I need
+    tap "User/homebrew-Tools", "https://example.com/tools.git", trusted: true
+    cask_args appdir: "~/Applications", require_sha: true
+    brew "Jq"   # small
+    brew 'user/homebrew-tools/thing', args: ["with-x", "HEAD"], link: false,
+      restart_service: :changed
+    brew("wget")
+    cask "user/tools/App", args: { appdir: "/Apps" }, :greedy => true
+    mas "Some \\"App\\"", id: 497799835
+  `), `tap user/tools clone_target=https://example.com/tools.git trusted=true
+brew jq
+brew user/tools/thing args=with-x+HEAD link=false restart_service=changed
+brew wget
+cask app args.appdir=/Apps greedy=true args.require_sha=true
+mas Some "App" id=497799835`)
+})
+
+test("only the lines for this Mac count", t => {
+  t.is(try shown(`
+    brew "a" if OS.mac?
+    brew "b" if OS.linux? || Hardware::CPU.intel?
+    brew "c" unless OS.linux?
+    if OS.linux?
+      brew "d"
+      brew "e" if OS.mac?
+    else
+      brew "f"
+    end
+    brew "g" if OS.mac? && !Hardware::CPU.intel?
+  `), "brew a\nbrew c\nbrew f\nbrew g")
+})
+
+test("what cannot be read is an error and never left out", t => {
+  const wrong = (text: string) => { let said = ""; try { shown(text) } catch (e) { said = e.message } return said }
+  t.is(wrong("brew \"a\"\n%w[x y].each { |f| brew f }"), "Invalid Brewfile: line 2: AmyBrew does not know what `%` means here")
+  t.is(wrong("cask \"x\" if File.exist?(\"/y\")"), "Invalid Brewfile: line 1: AmyBrew cannot work out whether `File.exist?` holds. It knows OS.mac?, OS.linux?, Hardware::CPU.arm? and Hardware::CPU.intel?")
+  t.is(wrong("brew \"#{x}\""), "Invalid Brewfile: line 1: AmyBrew cannot work out `#{…}`, which is Ruby")
+  t.is(wrong("if OS.mac?\nbrew \"a\""), "Invalid Brewfile: line 2: an `if` has no `end`")
+  t.is(wrong("brew \"a"), "Invalid Brewfile: line 1: a text has no end")
+  t.is(wrong("brew \"a\" \"b\""), "Invalid Brewfile: line 1: AmyBrew does not know what `b` means here")
+})

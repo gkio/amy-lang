@@ -2,7 +2,7 @@
 import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type, pretty } from "./json"
-import { Answer, arrow, leave } from "./answer"
+import { Answer, arrow, refusal } from "./answer"
 import { formulaOf, closureOf, nameOfFormula } from "./formula"
 import { add, choose, isOutdated, thereOf, wasAsked } from "./plan"
 import { minimumsOf } from "./bottle"
@@ -30,6 +30,12 @@ export function outdatedFormulae(settings: Settings, packages: Packages, mut for
     if (old != null) found.push({ name: old.name.clone(), versions: old.versions.map(version => version), newest: old.newest.clone(), pinned: old.pinned })
   }
   return found
+}
+
+/// How many formulae and casks have a newer version.
+export function countOld(settings: Settings, packages: Packages): i64 throws {
+  let foreign: string[] = []
+  return (try outdatedFormulae(settings, packages, mut foreign)).length + (try outdatedCasks(settings, packages, false)).length
 }
 
 function oldOf(settings: Settings, packages: Packages, name: string): Old | null throws {
@@ -60,7 +66,7 @@ export function upgrade(settings: Settings, packages: Packages, names: string[],
       first.status = 1
       continue
     }
-    if (!isFromCore(settings, name)) throw leave(`${name} is from another tap`)
+    if (!isFromCore(settings, name)) throw refusal(`${name} is from another tap`)
     if ((try oldOf(settings, packages, name)) == null) first.errors += `Warning: ${name} ${there.used != "" ? there.used : there.versions[0]} already installed\n`
     else if (there.pinned) pinned.push(name)
     else wanted.push(name)

@@ -1,4 +1,5 @@
 //! `cleanup` and `autoremove`: takes away what nobody needs any more. Old versions, old downloads, links that lead nowhere.
+import { fitsHere } from "./bottle"
 import { readFolder, writeFile } from "fs"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
@@ -99,7 +100,8 @@ function namesIn(folder: string): string[] {
 /// A download has a link such as `jq--1.8.2` or `Cask/sloth--3.6.zip`. It is old if there is a newer version, or if it lies there for long.
 function downloads(settings: Settings, packages: Packages, names: string[], broom: Broom, mut dirt: Dirt) throws {
   const now = unixTime()
-  const isOld = (path: string) => now - targetAt(path).modified / 1000000000 > broom.days * 86400
+  // The server says when a file was made, and the disk when it came.
+  const isOld = (path: string) => { const file = targetAt(path); return now - (file.modified > file.changed ? file.modified : file.changed) / 1000000000 > broom.days * 86400 }
   for (const isCask of [false, true]) {
     const folder = isCask ? `${settings.cache}/Cask` : settings.cache
     for (const file of namesIn(folder)) {
@@ -115,7 +117,8 @@ function downloads(settings: Settings, packages: Packages, names: string[], broo
         const formula = try formulaOf(packages, name)
         const rebuild = formula.entry.numberAt("bottle_rebuild")
         const newest = name != start && rebuild > 0 ? `${formula.version}-${rebuild}` : formula.version
-        gone = version != newest && !version.startsWith(`${newest}.`) || broom.scrub && !thereOf(settings, name).versions.some(other => other == formula.version)
+        const isHere = thereOf(settings, name).versions.some(other => other == formula.version)
+        gone = version != newest && !version.startsWith(`${newest}.`) && (name == start || isHere || fitsHere(settings, formula.entry)) || broom.scrub && !isHere
       } else if (!gone && isCask && packages.hasCask(name)) {
         const entry = try packages.cask(name)
         const newest = entry == null ? "" : entry.textAt("version")

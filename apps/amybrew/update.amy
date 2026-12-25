@@ -1,84 +1,49 @@
-//! `update`, for the usual case that nothing is new. Brew looks for new releases with git each time, because GitHub writes the
-//! `ETag` that would save it from this in another way now. Here both questions, whether there is a new brew and whether there
-//! are new packages, are asked at once. If the answer to one is yes, brew does the update: it also tells what is new.
-import { exists, readFile } from "fs"
+//! `update`: loads the newest list of packages, and tells what is new in it and what of it is installed here.
 import { Settings } from "./settings"
-import { Answer, leave } from "./answer"
-import { Look, timed } from "./look"
+import { Answer, arrow, refusal } from "./answer"
+import { Group, Look, Shade, counted, timed } from "./look"
 import { now } from "clock"
-import { Json, parseJson } from "./json"
-import { packagesPath } from "./packages"
-import { addressOf } from "./refresh"
-import { foldersIn } from "./cellar"
-import { compareVersions } from "./version"
-import { workFolder, cleanWork } from "./keg"
-import { environment, isWritable, lockFile, makeFolders, readFirstLine, run, touch } from "./unix"
+import { Packages, loadPackages, packagesAge } from "./packages"
+import { refresh } from "./refresh"
+import { countOld } from "./upgrade"
 
 export function update(settings: Settings): Answer throws {
-  const git = `${settings.repository}/.git`
-  if (foldersIn(`${settings.repository}/Library/Taps`).length > 0) throw leave("there are taps")
-  if ((environment("HOMEBREW_GITHUB_API_TOKEN") ?? "") != "") throw leave("there is a token for GitHub")
-  if (!isWritable(settings.repository) || exists(settings.cellar) && !isWritable(settings.cellar)) throw leave("Homebrew belongs to somebody else")
-  for (const path of ["all_commands_list.txt", "api/formula_names.txt", "api/cask_names.txt"]) {
-    if (!exists(`${settings.cache}/${path}`)) throw leave(`there is no ${path} in the cache`)
+  let before: Packages | null = null
+  try { before = loadPackages(settings) } catch (e) { }
+  const known = new Map<string, bool>()
+  if (before != null) {
+    before.eachFormula(name => { known.set(name.clone(), true) })
+    before.eachCask(name => { known.set(`cask ${name}`, true) })
   }
-  if (exists(`${settings.repository}/Library/LinkedKegs`)) throw leave("Homebrew is very old")
-  const config = try readFile(`${git}/config`)
-  if (config.includes("devcmdrun = true") || !config.includes("url = https://github.com/Homebrew/brew\n")) throw leave("this is no usual Homebrew")
-  if (readFirstLine(`${git}/HEAD`) != "ref: refs/heads/stable") throw leave("Homebrew does not follow the releases")
-  const commit = readFirstLine(`${git}/refs/heads/stable`)
-  const version = commit == "" ? "" : readFirstLine(`${git}/describe-cache/${commit}`)
-  if (!isRelease(version)) throw leave("Homebrew is at no release")
-  const path = packagesPath(settings)
-  const address = addressOf(settings)
-  const mark = readFirstLine(`${path}.etag`)
-  if (mark == "" || readFirstLine(`${path}.etag.url`) != address || !exists(path)) throw leave("it is not known which packages these are")
-
-  const locks = `${settings.prefix}/var/homebrew/locks`
-  try makeFolders(locks)
-  if (!(try lockFile(`${locks}/update`)) || !(try lockFile(`${locks}/packages.${settings.tag}.jws.json.download.lock`))) throw leave("another update is running")
-  const work = try workFolder(settings)
-  let news = ""
-  try { news = ask(work, address, mark, version, commit) } catch (e) { news = e.message }
-  cleanWork(work)
-  if (news != "") throw leave(news)
-  // Everybody can see now that somebody has looked.
-  try touch(path)
-  if (exists(`${git}/FETCH_HEAD`)) try touch(`${git}/FETCH_HEAD`)
-  if (!settings.terminal) return { out: "Already up-to-date.\n" }
-  const table = Look.of(settings).table([{ name: "packages", beside: "nothing new" }, { name: "homebrew", beside: `nothing newer than ${version}` }])
-  return { out: `${table}\nUp to date, checked in ${timed(now() - settings.began)}\n` }
+  const trouble = try refresh(settings)
+  if (trouble != "") throw refusal(trouble)
+  const packages = try loadPackages(settings)
+  const formulae: string[] = []
+  const casks: string[] = []
+  if (before != null) {
+    packages.eachFormula(name => { if (!known.has(name)) formulae.push(name.clone()) })
+    packages.eachCask(name => { if (!known.has(`cask ${name}`)) casks.push(name.clone()) })
+  }
+  const old = try countOld(settings, packages)
+  if (!settings.terminal) {
+    if (formulae.length + casks.length == 0) return { out: "Already up-to-date.\n" }
+    return { out: `${told(packages, "New Formulae", formulae, false)}${told(packages, "New Casks", casks, true)}` }
+  }
+  const groups: Group[] = [{ title: "New formulae", shade: Shade.Main }, { title: "New casks", shade: Shade.Main }]
+  for (const name of formulae) groups[0].items.push({ name: name.clone(), about: aboutOf(packages, name, false) })
+  for (const name of casks) groups[1].items.push({ name: name.clone(), about: aboutOf(packages, name, true) })
+  const look = Look.of(settings)
+  const text = look.groups(groups, false)
+  const rest = old == 0 ? "everything here is up to date" : `${look.in(Shade.Warning, `${old} outdated`)}: amybrew upgrade`
+  return { out: `${text}${text == "" ? "" : "\n"}${formulae.length + casks.length == 0 ? "Nothing new" : `${counted(formulae.length + casks.length, "new package")}`}, ${rest} ${look.grey(`(${timed(now() - settings.began)})`)}\n` }
 }
 
-/// What is new, or "".
-function ask(work: string, address: string, mark: string, version: string, commit: string): string throws {
-  const words = [
-    "/usr/bin/curl", "--disable", "--parallel", "--parallel-immediate", "--silent", "--compressed", "--proto", "=https", "--max-time", "10",
-    "--write-out", "%{http_code}\n", "--user-agent", "AmyBrew", "--header", "Accept: application/vnd.github+json",
-    "--header", "X-GitHub-Api-Version: 2022-11-28", "--output", `${work}/tags`, "https://api.github.com/repos/Homebrew/brew/tags?per_page=100",
-    "--next", "--silent", "--head", "--compressed", "--proto", "=https", "--max-time", "10", "--write-out", "%{http_code}\n", "--user-agent", "AmyBrew",
-    "--header", `If-None-Match: ${mark}`, "--output", "/dev/null", address,
-  ]
-  if (try run(words, `${work}/codes`, "/dev/null") != 0) return "the servers cannot be reached"
-  const codes = (try readFile(`${work}/codes`)).trim().split("\n")
-  codes.sort()
-  if (codes.join(" ") == "200 200") return "there are new packages"
-  if (codes.join(" ") != "200 304") return `the servers answered ${codes.join(" and ")}`
-  const tags = try parseJson(try readFile(`${work}/tags`))
-  let newest = ""
-  let at = ""
-  for (const tag of tags.items) {
-    const name = tag.textAt("name")
-    if (!isRelease(name) || newest != "" && compareVersions(name, newest) <= 0) continue
-    newest = name
-    const place = tag.place("commit")
-    at = place < 0 ? "" : tag.items[place].textAt("sha")
-  }
-  return newest == version && at == commit ? "" : `there is Homebrew ${newest}`
+function aboutOf(packages: Packages, name: string, isCask: bool): string {
+  const about = isCask ? packages.aboutCask(name) : packages.aboutFormula(name)
+  return about == null ? "" : packages.describe(about)
 }
 
-/// Three numbers, such as 7.0.22.
-function isRelease(version: string): bool {
-  const parts = version.split(".")
-  return parts.length == 3 && !parts.some(part => part == "" || part.bytes().some(c => c < "0" || c > "9"))
+function told(packages: Packages, title: string, names: string[], isCask: bool): string {
+  if (names.length == 0) return ""
+  return `${arrow(title)}${names.map(name => `${name}: ${aboutOf(packages, name, isCask)}\n`).join("")}`
 }

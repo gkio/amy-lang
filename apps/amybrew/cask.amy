@@ -8,7 +8,7 @@ import { now } from "clock"
 import { Settings, systemNumber } from "./settings"
 import { Packages, packagesPath, replaceFile } from "./packages"
 import { Json, Type, copyOf, plain, pretty } from "./json"
-import { Answer, arrow, isPlainName, leave, sentence } from "./answer"
+import { Answer, arrow, isPlainName, refusal, sentence } from "./answer"
 import { Board, Look, Row, Shade, Tone, counted, loading, timed } from "./look"
 import { Download, announced, copyOfDownload, fetchAll, loaded } from "./fetch"
 import { isUnknown, unknown } from "./search"
@@ -167,6 +167,18 @@ function checkNeeds(settings: Settings, entry: Json) throws {
   if (!entry.has("raw_artifacts")) throw refuse("This cask is not available on macOS.")
 }
 
+/// What has to be loaded for a cask in the language of the user, also if this Mac cannot have it.
+export struct Parcel { version: string, files: Download[] }
+
+export function parcelOf(settings: Settings, packages: Packages, token: string): Parcel throws {
+  const whole = try packages.cask(token)
+  if (whole == null) throw refuse(`Cask '${token}' is unavailable: No Cask with this name exists.`)
+  const entry = inLanguage(whole, languagesIn(try placesOf([])))
+  const version = entry.textAt("version")
+  const crate = try crateOf(settings, token, version, entry, [])
+  return { version, files: crate.files.map(file => copyOfDownload(file)) }
+}
+
 /// Everything about a cask that comes, or an error that says why it cannot.
 function planned(settings: Settings, packages: Packages, token: string, old: string, asked: bool, how: How): Job throws {
   const about = packages.aboutCask(token)
@@ -183,7 +195,7 @@ function planned(settings: Settings, packages: Packages, token: string, old: str
     if (at >= 0) for (let i = 0; i < before.items[at].keys.length; i++) if (!places.items[now].has(before.items[at].keys[i])) places.items[now].set(before.items[at].keys[i], copyOf(before.items[at].items[i]))
   }
   const entry = inLanguage(whole, languagesIn(places))
-  if (entry.textAt("tap_string") != "homebrew/cask") throw leave(`${token} is from another tap`)
+  if (entry.textAt("tap_string") != "homebrew/cask") throw refusal(`${token} is from another tap`)
   try checkNeeds(settings, entry)
   const others = entry.place("conflicts_with_args")
   if (others >= 0) for (const list of entry.items[others].items) {
@@ -192,7 +204,7 @@ function planned(settings: Settings, packages: Packages, token: string, old: str
     }
   }
   const version = entry.textAt("version")
-  if (version == "" || version.includes("/") || version.startsWith(".")) throw leave(`${token} has an unusual version`)
+  if (version == "" || version.includes("/") || version.startsWith(".")) throw refusal(`${token} has an unusual version`)
   const apps = placeIn(places, "appdir")
   const list = try noted(settings, entry, apps)
   const only = onlyPath(entry)
@@ -239,7 +251,7 @@ export function installCasks(settings: Settings, packages: Packages, tokens: str
       continue
     }
     if (how.force) { try { plan(settings, packages, token, here, true, how, jobs, formulae) } catch (e) { fail(settings, token, e, mut answer) } continue }
-    if (!how.dry) try setAsked(settings, token)
+    if (!how.dry && caskReceipt(settings, token).keys.length > 0) try mark(settings, token, true)
     if (!settings.upgradesOnInstall) answer.errors += `Warning: Cask '${token}' is already installed.\n`
     else olds.push(token)
   }
@@ -259,19 +271,21 @@ function tokenNow(packages: Packages, given: string): string {
   return token == "" ? given : token
 }
 
+/// Notes whether the user wants a cask, or only something else needs it. Returns whether that is new.
+export function mark(settings: Settings, token: string, asked: bool): bool throws {
+  const paper = caskReceipt(settings, token)
+  if (paper.keys.length == 0) throw new Error(`Tab file for ${token} does not exist.`, "MISSING")
+  if (paper.isTrue("installed_on_request") == asked) return false
+  paper.set("installed_on_request", Json.bool(asked))
+  try replaceFile(`${settings.caskroom}/${token}/.metadata/INSTALL_RECEIPT.json`, pretty(paper))
+  return true
+}
+
 /// An error about one cask. The others go on.
 function fail(settings: Settings, token: string, e: Error, mut answer: Answer) {
   const names = e.message.startsWith("Cask '") || e.message.startsWith(`${token}: `)
   answer.errors += `${settings.terminal ? Look.of(settings).red("Error:") : "Error:"} ${names ? "" : `${token}: `}${e.message.endsWith("\n") ? e.message.slice(0, e.message.length - 1) : e.message}\n`
   answer.status = 1
-}
-
-/// From now on it is there because the user wants it, and not only for another cask.
-function setAsked(settings: Settings, token: string) throws {
-  const paper = caskReceipt(settings, token)
-  if (paper.keys.length == 0 || paper.isTrue("installed_on_request")) return
-  paper.set("installed_on_request", Json.bool(true))
-  try replaceFile(`${settings.caskroom}/${token}/.metadata/INSTALL_RECEIPT.json`, pretty(paper))
 }
 
 export function reinstallCasks(settings: Settings, packages: Packages, tokens: string[], how: How): Answer throws {
@@ -417,7 +431,7 @@ function carry(settings: Settings, packages: Packages, jobs: Job[], formulae: st
     answer.out += verb == "upgrade" ? changes(jobs, "Would upgrade") : intended(jobs, !jobs.some(job => job.needs.length > 0))
     return
   }
-  if (!isWritable(settings.prefix)) throw leave(`${settings.prefix} belongs to somebody else`)
+  if (!isWritable(settings.prefix)) throw refusal(`${settings.prefix} belongs to somebody else`)
   try lockCasks(settings, jobs.map(job => job.token))
   for (const job of jobs) if (caskVersion(settings, job.token) != job.old) throw new Error(`${job.token} was changed by another program just now. Nothing was changed here.`, "BUSY")
   try packages.check()

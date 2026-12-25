@@ -15,15 +15,19 @@ export function targetsOf(packages: Packages, names: string[], onlyFormulae: boo
   const found: Target[] = []
   for (const given of names) {
     const token = onlyFormulae ? "" : tokenOf(packages, given)
+    let trouble = `Cask '${given}' is unavailable: No Cask with this name exists.`
     if (!onlyCasks) {
       try {
         const name = nameOfFormula(packages, given)
         found.push({ name, isCask: false })
         if (token != "") warnings += `Warning: Treating ${given} as a formula. For the cask, use homebrew/cask/${token} or specify the \`--cask\` flag. To silence this message, use the \`--formula\` flag.\n`
         continue
-      } catch (e) { if (onlyFormulae || e.code != "UNKNOWN") throw e }
+      } catch (e) {
+        if (onlyFormulae || e.code != "UNKNOWN") throw e
+        trouble = e.message
+      }
     }
-    if (token == "") throw new Error(onlyCasks ? `Cask '${given}' is unavailable: No Cask with this name exists.` : `No available formula with the name "${given}".`, "UNKNOWN")
+    if (token == "") throw new Error(trouble, "UNKNOWN")
     found.push({ name: token, isCask: true })
   }
   return found
@@ -243,4 +247,13 @@ export function describe(packages: Packages, targets: Target[]): string throws {
   }
   lines.sort()
   return lines.join("")
+}
+
+/// The page that a formula or a cask has in the web.
+export function homepage(packages: Packages, one: Target): string throws {
+  const entry = one.isCask ? try packages.cask(one.name) : try packages.formula(one.name)
+  const page = entry == null ? "" : entry.textAt("homepage")
+  // `open` would take anything else for a file or for a flag of its own.
+  if (!page.startsWith("https://") && !page.startsWith("http://")) throw new Error(`${one.name} has no homepage.`, "MISSING")
+  return page
 }

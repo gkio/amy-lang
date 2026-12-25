@@ -1,8 +1,9 @@
 //! What a formula needs, as brew reads it from the packages.
+import { Spelling } from "./spelling"
 import { Settings, systemNumber } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
-import { leave, isPlainName } from "./answer"
+import { refusal, isPlainName } from "./answer"
 
 /// A formula in the version that Homebrew offers. `version` has the revision, such as `1.25.0_2`.
 export struct Formula { name: string, version: string, entry: Json }
@@ -23,8 +24,14 @@ export function nameOfFormula(packages: Packages, given: string): string throws 
     const other = packages.target(list, plain)
     if (other != "" && packages.hasFormula(other)) return other.clone()
   }
-  if (!isPlainName(plain)) throw leave(plain.includes("/") ? `${given} is from another tap, which AmyBrew cannot install` : `${given} is no name of a formula`)
-  throw new Error(`No available formula with the name "${given}".`, "UNKNOWN")
+  if (!isPlainName(plain)) throw refusal(plain.includes("/") ? `${given} is from another tap, which AmyBrew cannot install` : `${given} is no name of a formula`)
+  let spelling = Spelling.of(given)
+  packages.eachFormula(name => spelling.offer(name))
+  const similar = spelling.corrections()
+  const last = similar.length == 0 ? "" : similar[similar.length - 1]
+  const before = similar.filter((name, i) => i + 1 < similar.length)
+  const either = before.length == 0 ? last : before.length == 1 ? `${before[0]} or ${last}` : `${before.join(", ")}, or ${last}`
+  throw new Error(`No available formula with the name "${given}".${last == "" ? "" : ` Did you mean ${either}?`}`, "UNKNOWN")
 }
 
 export enum Use { Run, Build, Test }
@@ -56,7 +63,7 @@ function useOf(tags: Json): Use throws {
   const words = tags.type == Type.List ? tags.items.map(item => item.text) : [tags.text]
   if (words.some(word => word == ":build")) return Use.Build
   if (words.some(word => word == ":test")) return Use.Test
-  if (words.some(word => word != ":no_linkage" && word != ":recommended")) throw leave(`a dependency is ${words.join(" ")}`)
+  if (words.some(word => word != ":no_linkage" && word != ":recommended")) throw refusal(`a dependency is ${words.join(" ")}`)
   return Use.Run
 }
 

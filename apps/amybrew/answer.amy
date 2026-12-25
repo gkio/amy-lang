@@ -1,11 +1,10 @@
-//! What a command says. Nothing is written before it is certain that brew does not have to do the command.
+//! What a command says.
 export struct Answer { out: string = "", errors: string = "", status: i64 = 0 }
 
-/// The code of an error that means: brew has to do this.
-export const LEAVE = "LEAVE"
+/// The code of an error that means: AmyBrew cannot do this, and has changed nothing.
+export const REFUSED = "REFUSED"
 
-/// Leaves the whole command to brew. The reason is shown with `AMYBREW_EXPLAIN=1`.
-export function leave(reason: string): Error { return new Error(reason, LEAVE) }
+export function refusal(reason: string): Error { return new Error(reason, REFUSED) }
 
 /// Whether a name can be looked up as it is. Paths, addresses, taps and capital letters are for brew.
 export function isPlainName(name: string): bool {

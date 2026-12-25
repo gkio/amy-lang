@@ -2,6 +2,9 @@
 import { Settings } from "./settings"
 import { readFile, readFolder, exists } from "fs"
 import { foldersIn } from "./cellar"
+import { Json, parseJson } from "./json"
+import { small } from "./spelling"
+import { linkTarget, nameOf } from "./unix"
 
 export struct Tap { name: string, path: string }
 
@@ -34,6 +37,31 @@ export function aliasNames(tap: Tap): string[] {
   const names: string[] = []
   try { for (const entry of readFolder(`${tap.path}/Aliases`)) names.push(entry.name) } catch (e) { }
   return names
+}
+
+/// What the user trusts, as `brew trust` notes it: whole taps, or single things in them.
+export struct Trust {
+  taps: string[] = []
+  formulae: string[] = []
+  casks: string[] = []
+
+  static of(settings: Settings): Trust {
+    try {
+      const all = parseJson(readFile(`${settings.config}/trust.json`))
+      return { taps: all.textsAt("trustedtaps"), formulae: all.textsAt("trustedformulae"), casks: all.textsAt("trustedcasks") }
+    } catch (e) { return {} }
+  }
+
+  covers(tap: string, name: string, isCask: bool): bool {
+    const whole = small(`${tap}/${name}`)
+    return this.taps.some(other => other == small(tap)) || (isCask ? this.casks : this.formulae).some(other => other == whole)
+  }
+}
+
+/// The formula in a tap that another name stands for.
+export function aliasTarget(tap: Tap, alias: string): string {
+  const file = nameOf(linkTarget(`${tap.path}/Aliases/${alias}`) ?? "")
+  return file.endsWith(".rb") ? file.slice(0, file.length - 3) : alias
 }
 
 /// Whether a tap says that some names have become others.

@@ -27,7 +27,7 @@ def environment(kind):
         "LANG": "en_US.UTF-8", "HOMEBREW_CACHE": f"{lab}/cache{kind}", "HOMEBREW_LOGS": f"{lab}/logs", "HOMEBREW_TEMP": f"{lab}/tmp",
         "HOMEBREW_NO_ANALYTICS": "1", "HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1", "HOMEBREW_NO_INSTALL_CLEANUP": "1",
         "HOMEBREW_CASK_OPTS": f"--appdir={lab}/apps",
-        "AMYBREW_PREFIX": prefix, "AMYBREW_EXPLAIN": "1",
+        "AMYBREW_PREFIX": prefix,
     }
 
 
@@ -45,7 +45,7 @@ def run(tool, words, kind=""):
             sys.exit(f"{tool} {' '.join(words)} failed: {said}{out.read().decode(errors='replace')}")
     return {
         "tool": tool, "command": " ".join(words), "seconds": seconds, "cpu": usage.ru_utime + usage.ru_stime,
-        "peak_mb": usage.ru_maxrss / 1e6, "load": os.getloadavg()[0], "delegated": "left to brew" in said,
+        "peak_mb": usage.ru_maxrss / 1e6, "load": os.getloadavg()[0],
     }
 
 
@@ -89,7 +89,7 @@ for command in dict.fromkeys(sample["command"] for sample in samples):
         mine = [s for s in samples if s["command"] == command and s["tool"] == tool]
         wall = [s["seconds"] for s in mine]
         print(f"{command:28}{tool:9}{at(wall, .5):9.3f}{at(wall, .95):8.3f}{min(wall):8.3f}{at([s['cpu'] for s in mine], .5):8.3f}"
-              f"{max(s['peak_mb'] for s in mine):9.0f}  {len(mine)}{'  left to brew' if any(s['delegated'] for s in mine) else ''}")
+              f"{max(s['peak_mb'] for s in mine):9.0f}  {len(mine)}")
 version = subprocess.run([f"{lab}/prefix/bin/brew", "--version"], env=environment(""), capture_output=True, text=True).stdout.strip()
 json.dump({"homebrew": version, "macos": platform.mac_ver()[0], "cpu": subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip(),
            "samples": samples}, open(options.out, "w"), indent=1)

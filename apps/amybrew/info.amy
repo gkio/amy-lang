@@ -1,5 +1,5 @@
 //! `info`: what there is to know about a package, for a person in a terminal, or in brew's words.
-import { readFolder } from "fs"
+import { exists, readFolder } from "fs"
 import { Settings } from "./settings"
 import { Packages } from "./packages"
 import { Json, Type } from "./json"
@@ -10,6 +10,7 @@ import { Target, installedOnes } from "./relations"
 import { needsOfCask } from "./installed"
 import { There, isOutdated, thereOf, wasAsked } from "./plan"
 import { serviceOf, Service } from "./service"
+import { Sizes, bottleOf, fitsHere, sizesIn } from "./bottle"
 import { adviceOf } from "./advice"
 import { caskReceipt, caskVersion, foldersIn, isFromCore, racks, receipt } from "./cellar"
 import { comparePackages } from "./version"
@@ -95,6 +96,13 @@ function aboutFormula(settings: Settings, packages: Packages, name: string): str
   const conflicts = conflictsOf(entry)
   if (conflicts.length > 0) lines.push(`Conflicts with:\n  ${conflicts.join("\n  ")}`)
   lines.push(now == "" ? "Not installed" : `Installed (${asked ? "on request" : "as dependency"})`)
+  if (now == "" && fitsHere(settings, entry)) try {
+    // Only if somebody has asked for it before, as it is not in the list of packages.
+    const bottle = bottleOf(settings, formulaOf(packages, name), [], false)
+    const sizes = exists(`${settings.cache}/${bottle.manifest.link}`) ? sizesIn(bottle.manifest.path(settings)) : {} as Sizes
+    if (sizes.file > 0) lines.push(`Bottle Size: ${readableSize(sizes.file)}`)
+    if (sizes.disk > 0) lines.push(`Installed Size: ${readableSize(sizes.disk)}`)
+  } catch (e) { }
   lines.push(`From: https://github.com/Homebrew/homebrew-core/blob/HEAD/Formula/${name.startsWith("lib") ? "lib" : name.slice(0, 1)}/${name}.rb`)
   if (licenseOf(entry) != "") lines.push(`License: ${licenseOf(entry)}`)
   if (now != "") {

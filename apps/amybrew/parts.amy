@@ -1,7 +1,7 @@
 //! What a cask consists of, and where each part of it belongs on this Mac.
 import { Settings } from "./settings"
 import { Json, Type, copyOf, plain } from "./json"
-import { leave } from "./answer"
+import { refusal } from "./answer"
 import { languages } from "./mac"
 import { environment, nameOf, tidy } from "./unix"
 
@@ -106,7 +106,7 @@ function chosen(words: string[]): Json throws {
       for (const language of value.split(",")) list.items.push(Json.of(language))
       own.set("languages", list)
     } else if (PLACES.some(place => place == key)) own.set(key, Json.of(tidy(fromHome(value))))
-    else if (word != "--require-sha" && word != "--no-binaries" && word != "--binaries") throw leave(`HOMEBREW_CASK_OPTS has ${word}`)
+    else if (word != "--require-sha" && word != "--no-binaries" && word != "--binaries") throw refusal(`HOMEBREW_CASK_OPTS has ${word}`)
   }
   return own
 }
@@ -166,9 +166,9 @@ export function realText(text: string, settings: Settings, apps: string): string
 /// The parts of a cask in the order in which brew notes them: `[{"app": ["Some.app"]}, …]`.
 export function noted(settings: Settings, entry: Json, apps: string): Json throws {
   const at = entry.place("raw_artifacts")
-  if (at < 0) throw leave("the cask has no parts")
+  if (at < 0) throw refusal("the cask has no parts")
   const list = Json.list()
-  for (const raw of entry.items[at].items) if (rankOf(withoutColon(raw.items[0].text)) < 0) throw leave(`the cask has a part that AmyBrew does not know: ${raw.items[0].text}`)
+  for (const raw of entry.items[at].items) if (rankOf(withoutColon(raw.items[0].text)) < 0) throw refusal(`the cask has a part that AmyBrew does not know: ${raw.items[0].text}`)
   for (let rank = 0; rank <= 13; rank++) for (const raw of entry.items[at].items) {
     const word = withoutColon(raw.items[0].text)
     if (rankOf(word) != rank) continue
@@ -226,10 +226,10 @@ export function thingsOf(settings: Settings, list: Json, places: Json, folder: s
     if (word == "zap" || word == "uninstall") continue
     const name = nameOfWord(word)
     const args = one.items[0].items
-    if (rankOf(word) < 0 || args.length == 0) throw leave(`a part of the cask is unusual: ${plain(one)}`)
+    if (rankOf(word) < 0 || args.length == 0) throw refusal(`a part of the cask is unusual: ${plain(one)}`)
     const first = args[0].type == Type.Text ? args[0].text : ""
     if (name == "") { things.push({ word, name, way: Way.Act, source: first, target: "", args: copyOf(one.items[0]) }); continue }
-    if (first == "" || first.split("/").some(part => part == "." || part == "..")) throw leave(`${first} is an unusual place`)
+    if (first == "" || first.split("/").some(part => part == "." || part == "..")) throw refusal(`${first} is an unusual place`)
     const wish = args.length > 1 ? args[1].textAt("target") : ""
     const source = word == "command_wrapper" ? `${folder}/.homebrew-command-wrappers/${first}` : first.startsWith("/") ? tidy(first) : tidy(`${folder}/${first}`)
     things.push({ word, name, way: rankOf(word) == 6 ? Way.Move : Way.Link, source, target: try targetOf(settings, places, word, source, wish), args: copyOf(one.items[0]) })
@@ -249,7 +249,7 @@ function targetOf(settings: Settings, places: Json, word: string, source: string
   if (word == "binary" || word == "command_wrapper") return `${settings.prefix}/bin/${path}`
   const key = word == "suite" ? "appdir" : word == "app_image" ? "appimagedir" : `${word}dir`
   const place = placeIn(places, key)
-  if (place == "") throw leave(`${name} does not say where it belongs`)
+  if (place == "") throw refusal(`${name} does not say where it belongs`)
   return tidy(`${place}/${path}`)
 }
 

@@ -1,13 +1,15 @@
 //! Commands that change how an installed formula is used, and not whether it is there: `link`, `unlink`, `pin`, `unpin`, and
 //! `postinstall`.
 import { Settings } from "./settings"
-import { Packages } from "./packages"
-import { Answer, arrow } from "./answer"
+import { Packages, replaceFile } from "./packages"
+import { Json, pretty } from "./json"
+import { mark } from "./cask"
+import { Answer, arrow, sentence } from "./answer"
 import { Target } from "./relations"
 import { formulaOf } from "./formula"
 import { thereOf } from "./plan"
 import { comparePackages } from "./version"
-import { caskVersion, foldersIn, LINKED, PINNED } from "./cellar"
+import { caskVersion, foldersIn, receipt, LINKED, PINNED } from "./cellar"
 import { putFirst } from "./shell"
 import { finish, placeSettings } from "./steps"
 import { Action, FOLDERS, link, linksTo, lockFormulae, makeFixedFolders, partsOf, planLinks, setLink, unlinkFiles } from "./keg"
@@ -140,6 +142,29 @@ export function postinstall(settings: Settings, packages: Packages, names: strin
     try placeSettings(settings, keg)
     if (!now.entry.has("post_install_steps")) { answer.errors += `Warning: ${name}: no \`post_install\` method was defined in the formula.\n`; continue }
     answer.errors += try finish(settings, { name: name.clone(), version, entry: now.entry }, keg)
+  }
+  return answer
+}
+
+/// Notes for each whether the user wants it, or only something else needs it.
+export function markAsked(settings: Settings, targets: Target[], asked: bool): Answer throws {
+  const missing = targets.map(one => (one.isCask ? caskVersion(settings, one.name) : newestOf(settings, one.name)) == "" ? one.name : "").filter(name => name != "")
+  if (missing.length > 0) throw new Error(`${sentence(missing)} ${missing.length == 1 ? "is" : "are"} not installed.`, "MISSING")
+  let answer: Answer = {}
+  for (const one of targets) {
+    let isNew = false
+    if (one.isCask) isNew = try mark(settings, one.name, asked)
+    else {
+      try lockFormulae(settings, [one.name], `amybrew tab ${one.name}`)
+      const used = thereOf(settings, one.name).used
+      const version = used == "" ? newestOf(settings, one.name) : used
+      const paper = try receipt(settings, one.name, version)
+      if (paper.keys.length == 0) throw new Error(`Tab file for ${one.name} does not exist.`, "MISSING")
+      isNew = paper.isTrue("installed_on_request") != asked
+      paper.set("installed_on_request", Json.bool(asked))
+      if (isNew) try replaceFile(`${settings.cellar}/${one.name}/${version}/INSTALL_RECEIPT.json`, pretty(paper))
+    }
+    answer.out += arrow(`${one.name} is ${isNew ? "now" : "already"} marked as ${asked ? "" : "not "}installed on request.`)
   }
   return answer
 }

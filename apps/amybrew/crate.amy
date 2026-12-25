@@ -5,7 +5,7 @@
 import { readFile, readFolder } from "fs"
 import { Settings } from "./settings"
 import { Json, copyOf } from "./json"
-import { leave } from "./answer"
+import { refusal } from "./answer"
 import { Download, shorten } from "./fetch"
 import { Thing, Way, withoutColon } from "./parts"
 import { foldersIn } from "./cellar"
@@ -26,21 +26,21 @@ const BROWSER = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605
 
 export function crateOf(settings: Settings, token: string, version: string, entry: Json, things: Thing[]): Crate throws {
   const urls = entry.textsAt("url_args")
-  if (urls.length != 1 || !urls[0].startsWith("https://") && !urls[0].startsWith("http://")) throw leave(`${token} has an unusual address`)
+  if (urls.length != 1 || !urls[0].startsWith("https://") && !urls[0].startsWith("http://")) throw refusal(`${token} has an unusual address`)
   const url = urls[0]
   const says = entry.textAt("sha256")
-  if (says != ":no_check" && says.length != 64) throw leave(`${token} does not say which SHA-256 it has on this Mac`)
+  if (says != ":no_check" && says.length != 64) throw refusal(`${token} does not say which SHA-256 it has on this Mac`)
   const sum = says.length == 64 ? says : ""
   const at = entry.place("url_kwargs")
   const more = at < 0 ? Json.object() : copyOf(entry.items[at])
-  for (const key of more.keys) if (![":verified", ":branch", ":only_path", ":user_agent", ":referer", ":cookies", ":using", ":data", ":header"].some(known => known == key)) throw leave(`the address of ${token} has ${key}`)
+  for (const key of more.keys) if (![":verified", ":branch", ":only_path", ":user_agent", ":referer", ":cookies", ":using", ":data", ":header"].some(known => known == key)) throw refusal(`the address of ${token} has ${key}`)
   const box = entry.place("container_args")
   const inner = box < 0 ? "" : entry.items[box].textAt(":nested")
   const plain = box >= 0 && entry.items[box].textAt(":type") == ":naked"
   if (url.endsWith(".git") || more.has(":branch")) return try fromRepository(token, url, more, things)
-  if (sum == "" && !url.startsWith("https://")) throw leave(`${token} comes without encryption and without a SHA-256, so nobody can know what it is`)
+  if (sum == "" && !url.startsWith("https://")) throw refusal(`${token} comes without encryption and without a SHA-256, so nobody can know what it is`)
   const using = more.textAt(":using")
-  if (using != "" && using != ":post") throw leave(`${token} is loaded with ${using}`)
+  if (using != "" && using != ":post") throw refusal(`${token} is loaded with ${using}`)
   const words = try wordsFor(more, using == ":post")
   const name = nameIn(url)
   const file: Download = { url, sum, name: name == "" ? token : name, link: `Cask/${token}--${version}${endingOf(name)}`, words }
@@ -133,12 +133,12 @@ function pairs(json: Json): string[] {
 function fromRepository(token: string, url: string, more: Json, things: Thing[]): Crate throws {
   const only = more.textAt(":only_path")
   const start = "https://github.com/"
-  if (!url.startsWith(start) || only == "" || things.some(thing => thing.way != Way.Move)) throw leave(`${token} is built from a repository`)
+  if (!url.startsWith(start) || only == "" || things.some(thing => thing.way != Way.Move)) throw refusal(`${token} is built from a repository`)
   const place = `https://raw.githubusercontent.com/${url.slice(start.length, url.length - 4)}/${more.textAt(":branch")}/${only}`
   const crate: Crate = { files: [], url, only }
   for (const thing of things) {
     const at = thing.source.indexOf(`/${only}/`)
-    if (at == null) throw leave(`${token} is built from a repository`)
+    if (at == null) throw refusal(`${token} is built from a repository`)
     const name = thing.source.slice(at + only.length + 2, thing.source.length)
     crate.files.push({ url: `${place}/${escaped(name)}`, sum: "", name: nameOf(name), link: "" })
   }
@@ -182,7 +182,7 @@ export function open(settings: Settings, crate: Crate, entry: Json, things: Thin
       try makeFolders(outer)
       try unpack(path, name, work, outer, mut closing, 0)
       const inner = matching(`${outer}/${crate.inner}`)
-      if (inner.length == 0) throw leave(`${crate.inner} is not in the download`)
+      if (inner.length == 0) throw refusal(`${crate.inner} is not in the download`)
       try unpack(inner[0], name, work, ready, mut closing, 0)
     }
   }
@@ -196,7 +196,7 @@ export function open(settings: Settings, crate: Crate, entry: Json, things: Thin
   }
 }
 
-function copyTo(from: string, to: string) throws { if (try run(["/bin/cp", "-p", from, to]) != 0) throw leave(`${nameOf(to)} could not be copied`) }
+function copyTo(from: string, to: string) throws { if (try run(["/bin/cp", "-p", from, to]) != 0) throw refusal(`${nameOf(to)} could not be copied`) }
 
 /// Unpacks an archive, and the archive in it if there is nothing else. `depth` says how many are around it.
 function unpack(path: string, name: string, work: string, ready: string, mut closing: i64[], depth: i64): void throws {
@@ -214,7 +214,7 @@ function unpack(path: string, name: string, work: string, ready: string, mut clo
     if (try run(sandboxed(all, [ready], [path], []), "", "/dev/null") != 0) {
       // Only one file that is made smaller, and no archive.
       const program = kind == "gz" ? "/usr/bin/gunzip" : kind == "bz2" ? "/usr/bin/bunzip2" : ""
-      if (try program == "" || run([program, "-c", path], `${ready}/${name}`) != 0) throw leave(`${nameOf(path)} could not be unpacked`)
+      if (try program == "" || run([program, "-c", path], `${ready}/${name}`) != 0) throw refusal(`${nameOf(path)} could not be unpacked`)
     }
     if (isFolder(`${ready}/__MACOSX`)) try removeTree(`${ready}/__MACOSX`)
   }
@@ -256,7 +256,7 @@ function listOf(path: string): string throws {
     if (at + size > file.size) break
     return file.text(at, at + size)
   }
-  throw leave("the zip file has an unusual end")
+  throw refusal("the zip file has an unusual end")
 }
 
 function numberAt(bytes: u8[], at: i64): i64 {
@@ -279,14 +279,14 @@ function unpackImage(path: string, work: string, ready: string, mut closing: i64
     if (file.text(at, at + bigAt(end.bytes(), 224)).includes("<key>LPic</key>")) {
       // It wants an agreement to be read before it opens. In another format it has none, and brew does the same.
       image = `${work}/${nameOf(path)}.cdr`
-      if (try run(["/usr/bin/hdiutil", "convert", "-quiet", "-format", "UDTO", "-o", image, path], "/dev/null", "/dev/null") != 0) throw leave("the disk image could not be opened")
+      if (try run(["/usr/bin/hdiutil", "convert", "-quiet", "-format", "UDTO", "-o", image, path], "/dev/null", "/dev/null") != 0) throw refusal("the disk image could not be opened")
     }
   }
   const mounts = `${work}/mounts-${closing.length}`
   try makeFolders(mounts)
   // Its own sums say nothing new: the SHA-256 of the whole file was right, or there is none.
   const attach = ["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-readonly", "-noverify", "-mountrandom", mounts, image]
-  if (try run(attach, "/dev/null", "/dev/null") != 0) throw leave("the disk image could not be opened")
+  if (try run(attach, "/dev/null", "/dev/null") != 0) throw refusal("the disk image could not be opened")
   const volumes = foldersIn(mounts)
   let count = 0
   let wrong = volumes.length == 0
@@ -309,7 +309,7 @@ function unpackImage(path: string, work: string, ready: string, mut closing: i64
     } catch (e) { wrong = true }
     closing.push(try start(["/bin/sh", "-c", DETACH, "sh", `${mounts}/${volume}`], "/dev/null", "/dev/null"))
   }
-  if (wrong || count == 0) throw leave("the disk image could not be read")
+  if (wrong || count == 0) throw refusal("the disk image could not be read")
 }
 
 /// Something may still look at the volume, such as Spotlight, so that it can take more than one try.
@@ -325,11 +325,11 @@ function bigAt(bytes: u8[], at: i64): i64 {
 /// others, and belong to those who may install programs.
 export function markAll(ready: string, mark: string, things: Thing[], folder: string) throws {
   const at = mark.indexOf(";")
-  if (at == null) throw leave("the download has an unusual mark")
+  if (at == null) throw refusal("the download has an unusual mark")
   // 0x100: it is where it belongs, so macOS need not run it from a copy elsewhere.
   const flags = hexValue(mark.slice(0, at)) | 0x100
   const now = `${hex4(flags)}${mark.slice(at, mark.length)}`
-  if (!setAttribute(ready, QUARANTINE, now)) throw leave("nothing can be marked here")
+  if (!setAttribute(ready, QUARANTINE, now)) throw refusal("nothing can be marked here")
   const apps: string[] = []
   let shared = false
   for (const thing of things) {
@@ -344,7 +344,7 @@ export function markAll(ready: string, mark: string, things: Thing[], folder: st
     if (part.entry.kind != Kind.Link) {
       let mode = part.entry.mode | 0o200
       if (mode != part.entry.mode) try setMode(path, mode)
-      if (!setAttribute(path, QUARANTINE, now)) throw leave(`${part.path} cannot be marked`)
+      if (!setAttribute(path, QUARANTINE, now)) throw refusal(`${part.path} cannot be marked`)
       if (inApp) {
         if (shared) mode |= part.entry.kind == Kind.Folder || (mode & 0o111) != 0 ? 0o555 : 0o444
         if ((mode & ~0o022) != (part.entry.mode | 0o200)) try setMode(path, mode & ~0o022)

@@ -1,43 +1,41 @@
-//! `--prefix`, `--cellar` and `list --versions`.
-import { readFile, readFolder } from "fs"
+//! `--prefix`, `--cellar` and `list`.
+import { readFolder } from "fs"
 import { Settings } from "./settings"
 import { Json, plain } from "./json"
-import { Answer, isPlainName, leave } from "./answer"
+import { Answer, isPlainName } from "./answer"
+import { nameOfFormula } from "./formula"
 import { Group, Look, Row, Shade, counted } from "./look"
 import { Packages, loadPackages } from "./packages"
 import { endOf } from "./search"
+import { packagesFor } from "./refresh"
 import { caskVersions, formulaVersions, timeOf, troubleOf, versionHere } from "./state"
-import { Rack, racks, foldersIn, isCaskFromCore, isFromCore, linkedVersion, caskVersion, OPT, LINKED, PINNED } from "./cellar"
-import { taps } from "./taps"
+import { Rack, racks, foldersIn, isCaskFromCore, isFromCore, linkedVersion, caskVersion, receipt, OPT, LINKED, PINNED } from "./cellar"
+import { formulaNames, taps } from "./taps"
 import { Target } from "./relations"
 import { isFolder, isLink, linkTarget, nameOf, realPath, folderOf, run, today } from "./unix"
 
-/// Where a formula is or would be, or the folder of all.
-export function place(settings: Settings, cellar: bool, names: string[]): Answer throws {
-  if (names.length > 1) throw leave("several names")
+/// Where formulae are or would be, or the folder of all. With `must`, they have to be there.
+export function place(settings: Settings, cellar: bool, names: string[], must: bool): Answer throws {
   const root = cellar ? settings.cellar : names.length == 0 ? settings.prefix : `${settings.prefix}/opt`
   if (names.length == 0) return { out: `${root}\n` }
-  const name = names[0]
-  if (!isPlainName(name)) throw leave("not a plain name")
-  // A link in the cellar is what a new name leaves behind.
-  if (taps(settings).length > 0 && !isFolder(`${settings.cellar}/${name}`)) throw leave("the formula may be from a tap")
-  if (isLink(`${settings.cellar}/${name}`)) throw leave("the formula has a new name")
-  const known = try lineOf(`${settings.cache}/api/formula_names.txt`, name, false)
-  if (known != "") return { out: `${root}/${name}\n` }
-  const alias = try lineOf(`${settings.cache}/api/formula_aliases.txt`, `${name}|`, true)
-  if (alias == "") throw leave("the formula is unknown")
-  return { out: `${root}/${alias.slice(name.length + 1, alias.length)}\n` }
+  let out = ""
+  const missing: string[] = []
+  for (const given of names) {
+    const name = try rackOf(settings, given)
+    if (must && !isFolder(`${settings.cellar}/${name}`)) { missing.push(name); continue }
+    out += `${root}/${name}\n`
+  }
+  if (missing.length > 0) return { errors: `Error: The following formulae are not installed:\n${missing.join(" ")}\n`, status: 1 }
+  return { out }
 }
 
-/// The line in a file that is or starts with a text, or "".
-function lineOf(path: string, text: string, start: bool): string throws {
-  let file = ""
-  try { file = readFile(path) } catch (e) { throw leave("brew has not listed the names yet") }
-  const key = start ? `\n${text}` : `\n${text}\n`
-  const all = `\n${file}`
-  const at = all.indexOf(key)
-  if (at == null) return ""
-  return all.slice(at + 1, all.indexOf("\n", at + 1) ?? all.length).clone()
+/// The name of the folder that a formula has in the cellar, or would have.
+function rackOf(settings: Settings, given: string): string throws {
+  const folder = `${settings.cellar}/${given}`
+  // A link in the cellar is what a new name leaves behind.
+  if (isPlainName(given) && isFolder(folder)) return nameOf(realPath(folder) ?? folder)
+  for (const tap of taps(settings)) for (const name of formulaNames(tap)) if (given == `${tap.name}/${name}`) return name
+  return try nameOfFormula(try packagesFor(settings), given)
 }
 
 /// `name version version` for each formula and cask, or for the ones that are named.
@@ -47,18 +45,21 @@ export function versions(settings: Settings, names: string[], formulae: bool, ca
     const sorted = names.map(name => name)
     sorted.sort()
     const rows: Row[] = []
-    for (const name of sorted) {
-      if (!isPlainName(name) || !isFolder(`${settings.cellar}/${name}`) || isLink(`${settings.cellar}/${name}`)) throw leave(`${name} is not installed under this name`)
-      const found = foldersIn(`${settings.cellar}/${name}`).join(" ")
+    let status = 0
+    for (const given of sorted) {
+      let name = given.clone()
+      let found = ""
+      if (formulae) try { name = rackOf(settings, given); found = foldersIn(`${settings.cellar}/${name}`).join(" ") } catch (e) { }
+      if (found == "" && casks) found = caskVersion(settings, name)
+      if (found == "") { status = 1; continue }
       out += `${name} ${found}\n`
       rows.push({ name, beside: found })
     }
-    return { out: settings.terminal ? Look.of(settings).table(rows) : out }
+    return { out: settings.terminal && rows.length > 0 ? `${Look.of(settings).table(rows)}\n` : out, status }
   }
   if (settings.terminal) return try shown(settings, formulae, casks)
   if (formulae) for (const rack of racks(settings)) out += `${rack.name} ${rack.versions.join(" ")}\n`
   if (casks) {
-    if (!formulae && !isFolder(settings.caskroom)) throw leave("there are no casks")
     for (const token of try caskTokens(settings)) out += `${token} ${caskVersion(settings, token)}\n`
   }
   return { out }
@@ -106,10 +107,8 @@ function shown(settings: Settings, formulae: bool, casks: bool): Answer throws {
 function caskTokens(settings: Settings): string[] throws {
   const tokens: string[] = []
   for (const token of foldersIn(settings.caskroom)) {
-    if (isLink(`${settings.caskroom}/${token}`)) throw leave("a cask has a new name")
-    // Whether brew still counts it as installed depends on more than its folder.
-    if (caskVersion(settings, token) == "") throw leave(`the cask ${token} has no version`)
-    tokens.push(token)
+    // A link is what a new name leaves behind, and a folder without a version what is left of an installation that failed.
+    if (!isLink(`${settings.caskroom}/${token}`) && caskVersion(settings, token) != "") tokens.push(token)
   }
   tokens.sort()
   return tokens
@@ -202,4 +201,24 @@ export function pinned(settings: Settings, formulae: bool, casks: bool, versions
   }
   lines.sort()
   return { out: lines.join("") }
+}
+
+/// Which formulae have to have what: whether the user wanted them, and whether they are bottles.
+export struct Filter { asked: bool, came: bool, poured: bool, built: bool }
+
+/// The formulae for which something of the filter is true. If it has several parts, it is said which.
+export function filtered(settings: Settings, filter: Filter): Answer throws {
+  let out = ""
+  const several = [filter.asked, filter.came, filter.poured, filter.built].filter(on => on).length > 1
+  for (const rack of racks(settings)) {
+    const paper = try receipt(settings, rack.name, versionHere(settings, rack.name))
+    const [asked, poured] = [paper.isTrue("installed_on_request"), paper.isTrue("poured_from_bottle")]
+    const states: string[] = []
+    if (filter.asked && asked) states.push("installed on request")
+    if (filter.came && !asked) states.push("installed as dependency")
+    if (filter.poured && poured) states.push("poured from bottle")
+    if (filter.built && !poured) states.push("built from source")
+    if (states.length > 0) out += `${rack.name}${several ? `: ${states.join(", ")}` : ""}\n`
+  }
+  return { out }
 }
