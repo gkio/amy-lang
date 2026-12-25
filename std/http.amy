@@ -30,6 +30,8 @@ function leastPart(): i64 { return 1 << 16; }
 /// Up to this size, the body of an answer is copied behind its head. Larger ones are sent from where they are, unless more requests
 /// have arrived already: then answers up to `leastPart` are sent together.
 function largestCopy(): i64 { return 1 << 12; }
+/// So many milliseconds a connection keeps the memory of a large request for the next one. Whoever sends many of them goes on by then.
+function soon(): i64 { return 100; }
 
 // ---- requests ----
 
@@ -471,6 +473,15 @@ function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throw
   try { try answerAll(mut socket, handler, patience); } catch (gone) {}
 }
 
+/// Receives the beginning of the next request if it comes soon.
+function comesSoon(mut socket: Socket, mut text: string): bool {
+  try {
+    const group = new Group();
+    try group.limit(soon());
+    return try socket.read(mut text) > 0;
+  } catch (late) { return false; }
+}
+
 /// Receives the rest of a request. Returns false if the client sends no more.
 function receiveRest(mut socket: Socket, mut request: Request, patience: i64): bool throws {
   const group = new Group();
@@ -500,6 +511,7 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
   let answers = "";
   let second = 0;
   let date = "";
+  let large = false;
   while (true) {
     request._head = readHead(request._text.slice(request._start, request._text.length));
     // The client may wait for these before it sends the rest.
@@ -509,7 +521,11 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
     }
     if (request._head.status == 0) {
       // Idle, unless the next request has begun: many at once arrive in pieces, and then the buffer is needed again at once.
-      if (request._start == request._text.length) { empty(mut answers); empty(mut request._text); }
+      if (request._start == request._text.length) {
+        empty(mut answers);
+        if (large) request._text._clear();
+        if (large && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
+      }
       else if (request._start > 0) request._text = request._text.slice(request._start, request._text.length).clone();
       request._start = 0;
       const complete = try receiveRest(mut socket, mut request, patience);
@@ -537,6 +553,7 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
       try sendAll(mut socket, answer.body.slice(rest, answer.body.length), patience);
     }
     request._start += request._head.end;
+    large = request._head.end > leastPart();
     if (!keep) break;
   }
 

@@ -619,6 +619,8 @@ fn idle_connections_keep_no_large_buffers() {
         stream
     };
     let idle: Vec<_> = (0..40).map(ask).collect();
+    // The memory stays for a moment, in case that the client goes on.
+    std::thread::sleep(std::time::Duration::from_millis(500));
     let grown = server.memory().saturating_sub(before);
     assert!(grown < 40_000, "{grown} KB for {} connections that did something once", idle.len());
     server.stop();

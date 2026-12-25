@@ -296,6 +296,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Give each existing worker the same compiler stack size and run its fixture jobs there. Keep the fixtures, questions, assertions and worker count unchanged.
 - **Measured:** Four affected tests took 309 to 256 seconds in two alternating Linux release pairs on four pinned CPUs, with 6,684 to 12 thread creations. This is the test sweep, not whole CI.
 
+### Idle connections let go of large buffers ([#94](https://github.com/gkio/amy-lang/pull/94))
+
+- **Why:** a connection of `server.answer` kept the buffers of its largest request and answer, and each large body was copied behind its head first.
+- **Decision:** buffers over 64 KiB go when there is nothing to do. A body over 4 KiB is sent from where it is, with one `writev`. After a request over 64 KiB the
+  memory stays for 100 ms more, in case that the client goes on.
+- **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show.
+  Also rejected: room for all of `Content-Length` at once, since then 60 bytes make the server ask for 16 MB.
+- **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
+  uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -327,7 +337,6 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 
 | | What | Gain | What to know |
 | --- | --- | --- | --- |
-| [#94](https://github.com/gkio/amy-lang/pull/94) | idle connections let go of buffers over 64 KiB, large answers are sent without a copy | 1,000 clients with 1 MB each: 968 → 12 MiB | Many answers at once took up to 23 % more cycles when last measured. 16 KiB as the limit cost 9 % |
 | [#98](https://github.com/gkio/amy-lang/pull/98) | an item of a `bool[]` is read as a byte, so loops use SIMD | 10 to 40 times on x86-64 for counting, inverting, comparing and copying | On x86-64 without AVX2, game of life takes 1.6 times as long and `xs.map(x => x > 500)` 1.7 times |
 | [#99](https://github.com/gkio/amy-lang/pull/99) | a cancelled group wakes only what waits in it | next to 16,000 waiting tasks: 1 ms → 0.2 µs | High risk: a mistake is a task that waits for ever |
 
