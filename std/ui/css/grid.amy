@@ -194,83 +194,120 @@ function whereOf(flow: Flow, grid: Grid, child: i64, axis: i64): Where {
   return { from: 0, to: min(count as f64, MOST_TRACKS as f64) as i64, set: false };
 }
 
-/// The end of something that is in the way in the direction `axis`, or `from` if there is nothing.
-function wayEnd(flow: Flow, grid: Grid, axis: i64, from: i64, to: i64, crossFrom: i64, crossTo: i64, all: bool): i64 {
+/// What is in the way of cells that get their place later. The first few are looked at one by one, and so is what goes
+/// over more than 64 tracks in both directions, which would be many bits. All others are in `bits`: of each line across,
+/// 64 tracks in the direction `axis` are one number.
+struct Taken { cells: i64[] = [], bits: Map<i64, i64> }
+const FEW = 8;
+
+function wordAt(line: i64, word: i64): i64 { return (line << 32) + word; }
+/// The bits of a word that are between two lines, of which one can be further away.
+function bitsOf(word: i64, from: i64, to: i64): i64 {
+  const start = word * 64;
+  const bits = from > start ? -1 << from - start : -1;
+  return to < start + 64 ? bits & ~(-1 << to - start) : bits;
+}
+
+function take(flow: Flow, mut taken: Taken, at: i64, axis: i64) {
+  const cell = flow.cells[at];
   const cross = 1 - axis;
-  let end = from;
-  for (let i = grid.cells; i < grid.end; i++) {
-    const cell = flow.cells[i];
-    // Without `dense`, what was placed one by one is before the next one, unless it goes over several tracks.
-    if (!cell.placed || !all && !cell.wide) continue;
-    if (cell.from[axis] < to && cell.to[axis] > from && cell.from[cross] < crossTo && cell.to[cross] > crossFrom && cell.to[axis] > end) end = cell.to[axis];
+  const [from, to] = [cell.from[axis], cell.to[axis]];
+  if (taken.cells.length < FEW || to - from > 64 && cell.to[cross] - cell.from[cross] > 64) { taken.cells.push(at); return; }
+  for (let line = cell.from[cross]; line < cell.to[cross]; line++) for (let word = from >> 6; word <= to - 1 >> 6; word++) {
+    taken.bits.getOrInsert(wordAt(line, word), 0) |= bitsOf(word, from, to);
   }
-  return end;
+}
+
+/// The end of something that is in the way in the direction `axis`, or `from` if there is nothing.
+function wayEnd(flow: Flow, taken: Taken, axis: i64, from: i64, to: i64, crossFrom: i64, crossTo: i64): i64 {
+  const cross = 1 - axis;
+  for (const i of taken.cells) {
+    const cell = flow.cells[i];
+    if (cell.from[axis] < to && cell.to[axis] > from && cell.from[cross] < crossTo && cell.to[cross] > crossFrom) return cell.to[axis];
+  }
+  if (taken.bits.size == 0) return from;
+  for (let line = crossFrom; line < crossTo; line++) for (let word = to - 1 >> 6; word >= from >> 6; word--) {
+    const bits = taken.bits.get(wordAt(line, word)) ?? 0;
+    const found = bits & bitsOf(word, from, to);
+    // From the last one on, up to the next that is free.
+    if (found != 0) return word * 64 + trailingZeros((~bits & -1 << 63 - leadingZeros(found as u64)) as u64);
+  }
+  return from;
 }
 
 /// Gives all cells their lines. `low` and `high` are the first and the last line, and grow with them.
 function placeAll(mut flow: Flow, grid: Grid, mut low: i64[2], mut high: i64[2], down: bool, dense: bool) {
+  let waits = false;
+  for (let i = grid.cells; i < grid.end; i++) if (!flow.cells[i].set[0] || !flow.cells[i].set[1]) waits = true;
+  if (!waits) return;
   const axis = down ? 1 : 0;
   const cross = 1 - axis;
+  let taken: Taken = { bits: new Map() };
+  // Where the last cell of a line ends, and with `dense` the last one of each size. The next one like it cannot be before
+  // that, so no part of the grid is searched twice for the same.
+  let ends = new Map<i64, i64>();
   for (let step = 0; step < 2; step++) for (let i = grid.cells; i < grid.end; i++) {
     const cell = flow.cells[i];
     if (!cell.set[cross] || cell.set[axis] != (step == 0)) continue;
     if (step == 1) {
-      const span = cell.to[axis];
-      let at = low[axis];
-      if (!dense) for (let k = grid.cells; k < grid.end; k++) {
-        const other = flow.cells[k];
-        if (other.placed && other.auto && other.from[cross] == cell.from[cross] && other.to[axis] > at) at = other.to[axis];
-      }
+      const wide = cell.to[axis];
+      const key = dense ? sizeAt(cell.from[cross], wide, cell.to[cross] - cell.from[cross]) : cell.from[cross];
+      let at = ends.get(key) ?? low[axis];
       while (true) {
-        const next = wayEnd(flow, grid, axis, at, at + span, cell.from[cross], cell.to[cross], true);
+        const next = wayEnd(flow, taken, axis, at, at + wide, cell.from[cross], cell.to[cross]);
         if (next == at) break;
         at = next;
       }
       flow.cells[i].from[axis] = at;
-      flow.cells[i].to[axis] = at + span;
-      flow.cells[i].auto = true;
+      flow.cells[i].to[axis] = at + wide;
+      ends.set(key, at + wide);
+      grow(flow, i, low, high);
     }
-    flow.cells[i].placed = true;
-    flow.cells[i].wide = true;
-    grow(flow, i, low, high);
+    take(flow, taken, i, axis);
   }
+  ends = new Map();
   const start: i64[2] = [low[0], low[1]];
   let at: i64[2] = [start[0], start[1]];
   for (let i = grid.cells; i < grid.end; i++) {
     const cell = flow.cells[i];
     if (cell.set[cross]) continue;
     const span = cell.to[cross];
+    const wide = cell.set[axis] ? cell.to[axis] - cell.from[axis] : cell.to[axis];
+    const key = sizeAt(cell.set[axis] ? cell.from[axis] : ANYWHERE, wide, span);
+    if (dense) {
+      const end = ends.get(key) ?? 0;
+      at[cross] = start[cross] + (end >> 32);
+      at[axis] = start[axis] + (end & 0xffffffff);
+    }
     if (cell.set[axis]) {
-      let b = dense ? start[cross] : cell.from[axis] < at[axis] ? at[cross] + 1 : at[cross];
-      while (true) {
-        const next = wayEnd(flow, grid, cross, b, b + span, cell.from[axis], cell.to[axis], true);
-        if (next == b) break;
-        b = next;
-      }
-      at = down ? [b, cell.from[axis]] : [cell.from[axis], b];
+      let line = !dense && cell.from[axis] < at[axis] ? at[cross] + 1 : at[cross];
+      for (let free = 0; free < span; line++) free = wayEnd(flow, taken, axis, cell.from[axis], cell.to[axis], line, line + 1) == cell.from[axis] ? free + 1 : 0;
+      at[cross] = line - span;
+      at[axis] = cell.from[axis];
     } else {
-      const wide = cell.to[axis];
       while (true) {
         const a = at[axis];
         if (a + wide > high[axis] && a != start[axis]) { at[cross] += 1; at[axis] = start[axis]; continue; }
-        const next = wayEnd(flow, grid, axis, a, a + wide, at[cross], at[cross] + span, dense);
+        const next = wayEnd(flow, taken, axis, a, a + wide, at[cross], at[cross] + span);
         if (next == a) break;
         at[axis] = next;
       }
     }
     mut own = flow.cells[i];
-    const wide = own.set[axis] ? own.to[axis] - own.from[axis] : own.to[axis];
     own.from[axis] = at[axis];
     own.to[axis] = at[axis] + wide;
     own.from[cross] = at[cross];
     own.to[cross] = at[cross] + span;
-    own.placed = true;
-    own.auto = true;
-    own.wide = span > 1 || own.set[axis];
     grow(flow, i, low, high);
-    if (dense) at = [start[0], start[1]]; else at[axis] += wide;
+    // Without `dense`, what is in only one line is before all that comes later.
+    if (dense || span > 1) take(flow, taken, i, axis);
+    at[axis] += wide;
+    if (dense) ends.set(key, (at[cross] - start[cross] << 32) + at[axis] - start[axis]);
   }
 }
+/// A size at a line, as one number. `lineOf` in "ui/css/apply" sees to it that 16 bits are enough for a size.
+function sizeAt(line: i64, wide: i64, span: i64): i64 { return ((line << 16) + wide << 16) + span; }
+const ANYWHERE = 1 << 30;
 function grow(flow: Flow, at: i64, mut low: i64[2], mut high: i64[2]) {
   const cell = flow.cells[at];
   for (let i = 0; i < 2; i++) { if (cell.from[i] < low[i]) low[i] = cell.from[i]; if (cell.to[i] > high[i]) high[i] = cell.to[i]; }
@@ -648,25 +685,32 @@ function spreadGaps(mut flow: Flow, grid: Grid, axis: i64) {
 
 function onBaseline(flow: Flow, cell: Cell): bool { const own = styleOf(flow.styles, flow.looks, cell.node); return (cell.self[1] & 31) == AT_BASELINE && own.margin[1].by != NO_SIZE && own.margin[3].by != NO_SIZE; }
 
+/// Moves down what is in the same row, so that all baselines are where the lowest is. Meanwhile, `more` of a row is how many
+/// things it has whose baseline nobody knows yet, and `plan` how far down the lowest one is.
 function alignBaselines(mut flow: Flow, grid: Grid) {
+  const rows = grid.at[1] + 1;
+  let any = false;
   for (let i = grid.cells; i < grid.end; i++) {
-    const own = flow.cells[i];
-    if (!onBaseline(flow, own) || own.baseline >= 0.0) continue;
-    let count = 0;
-    for (let k = i; k < grid.end; k++) if (flow.cells[k].from[1] == own.from[1] && onBaseline(flow, flow.cells[k])) count += 1;
-    if (count < 2) continue;
-    let most = 0.0;
-    for (let turn = 0; turn < 2; turn++) for (let k = i; k < grid.end; k++) {
-      const other = flow.cells[k];
-      if (other.from[1] != own.from[1] || !onBaseline(flow, other)) continue;
-      const above = orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, other.node).margin[1], grid.inner[0]));
-      if (turn == 0) {
-        const got = askFor(flow, other.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, joins: [false, false] });
-        flow.cells[k].baseline = baselineOf(got, styleOf(flow.styles, flow.looks, other.node));
-        most = max(most, flow.cells[k].baseline + above);
-      } else flow.cells[k].shim = most - other.baseline - above;
-    }
+    const cell = flow.cells[i];
+    if (has(cell.baseline) || !onBaseline(flow, cell)) continue;
+    flow.lanes[rows + 2 * cell.from[1]].more += 1.0;
+    any = true;
   }
+  if (!any) return;
+  for (let turn = 0; turn < 2; turn++) for (let i = grid.cells; i < grid.end; i++) {
+    const cell = flow.cells[i];
+    const row = rows + 2 * cell.from[1];
+    // One alone is where it would be anyway.
+    if (flow.lanes[row].more < 2.0 || !onBaseline(flow, cell)) continue;
+    const own = styleOf(flow.styles, flow.looks, cell.node);
+    const above = orZero(pointsOf(flow, own.margin[1], grid.inner[0]));
+    if (turn == 0) {
+      const got = askFor(flow, cell.node, { known: [NO, NO], parent: grid.inner, room: [TIGHT, TIGHT], own: true, place: true, joins: [false, false] });
+      flow.cells[i].baseline = baselineOf(got, own);
+      flow.lanes[row].plan = max(flow.lanes[row].plan, flow.cells[i].baseline + above);
+    } else flow.cells[i].shim = flow.lanes[row].plan - cell.baseline - above;
+  }
+  for (let i = rows; i < grid.to[1]; i += 2) { flow.lanes[i].more = 0.0; flow.lanes[i].plan = 0.0; }
 }
 
 /// Makes tracks as large as what is in them wants: first for what is in one track, then for more and more of them.
@@ -675,7 +719,7 @@ function intrinsicSizes(mut flow: Flow, grid: Grid, axis: i64) {
   let widest = 0;
   let flexes = false;
   for (let i = grid.cells; i < grid.end; i++) { const cell = flow.cells[i]; if (cell.flexible[axis]) flexes = true; else if (cell.to[axis] - cell.from[axis] > widest) widest = cell.to[axis] - cell.from[axis]; }
-  for (let span = 1; span <= widest + (flexes ? 1 : 0); span++) {
+  for (let span = 1; span <= widest + (flexes ? 1 : 0); span = nextSpan(flow, grid, axis, span, widest)) {
     const flex = span > widest;
     if (span == 1 && !flex) { singles(flow, grid, axis); continue; }
     let any = false;
@@ -719,6 +763,18 @@ function intrinsicSizes(mut flow: Flow, grid: Grid, axis: i64) {
     }
   }
   for (let i = from; i < to; i++) { mut lane = flow.lanes[i]; if (lane.limit == WIDE) lane.limit = lane.base; }
+}
+
+/// The next larger number of tracks that something goes over, or one more than the largest.
+function nextSpan(flow: Flow, grid: Grid, axis: i64, span: i64, widest: i64): i64 {
+  if (span >= widest) return span + 1;
+  let next = widest;
+  for (let i = grid.cells; i < grid.end; i++) {
+    const cell = flow.cells[i];
+    const wide = cell.to[axis] - cell.from[axis];
+    if (wide > span && wide < next && !cell.flexible[axis]) next = wide;
+  }
+  return next;
 }
 
 /// Of what is more than the fixed tracks, only as much as their `fr` together, if that is less than 1.
@@ -837,7 +893,7 @@ export function gridBox(mut flow: Flow, node: i64, ask: Ask): Got {
     const style = styleOf(flow.styles, flow.looks, child);
     if (outOfFlow(style)) continue;
     const mine = styleOf(flow.styles, flow.looks, node);
-    let cell: Cell = { node: child, from: [0, 0], to: [0, 0], set: [false, false], self: [0, 0], flexible: [false, false], intrinsic: [false, false], area: [NO, NO], leastSize: [NO, NO], mostSize: [NO, NO], floor: [NO, NO] };
+    let cell: Cell = { node: child, from: [0, 0], to: [0, 0], set: [false, false], self: [0, 0], flexible: [false, false], intrinsic: [false, false], area: [NO, NO], leastSize: [NO, NO], mostSize: [NO, NO], floor: [NO, NO], baseline: NO };
     for (let i = 0; i < 2; i++) {
       const place = whereOf(flow, grid, child, i);
       cell.from[i] = place.from;
