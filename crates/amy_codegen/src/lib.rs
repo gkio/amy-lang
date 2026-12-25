@@ -14,7 +14,7 @@ use amy_checker::{Extern, Program, Why};
 use amy_common::phases::timed;
 use amy_common::source::{Sources, Span};
 use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
-use amy_hir::types::{Ty, Types, ARRAY, BOOL, I64, MAP, NEVER, STR, T, U8, VOID};
+use amy_hir::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
@@ -3092,7 +3092,11 @@ done:
             }
             K::Assign(place, value) | K::Replace(place, value) => {
                 // The value is finished before the store, since it may read the place it replaces.
+                let single = self.compares_singly(value);
                 let (address, ty, value) = (self.address(place), value.ty, self.value(value));
+                if single {
+                    self.code.bytes.remove(&address);
+                }
                 if let K::Replace(..) = e.k {
                     self.drop_at(ty, &address, e.span);
                 }
@@ -3563,6 +3567,28 @@ done:
         address
     }
 
+    /// Whether an array is an item of another one, as in `field[y][x]`, and the processor is no ARM. Who goes through many rows at once
+    /// needs single items of each. As bytes, LLVM would first gather those in a register, which takes longer there.
+    fn is_row(&self, mut array: &E) -> bool {
+        while let K::Seq(_, inner) | K::Deref(inner) = &array.k {
+            array = inner;
+        }
+        !self.p.target.arm && matches!(array.k, K::Index(..))
+    }
+
+    /// Whether a `bool` that goes into an array says something about a number of 64 bits, as in `xs.map(x => x > 500)`, and one after the
+    /// other is faster. x86-64 has no instruction to compare two such integers before SSE4.2, and LLVM thinks that it is cheap.
+    /// In a browser, it does not pay for two numbers at once.
+    fn compares_singly(&self, value: &E) -> bool {
+        let web = self.p.target.web();
+        let wide = |e: &E| matches!(self.p.types.kind(e.ty), T::Int { bits: 64, .. }) || web && e.ty == F64;
+        match &value.k {
+            K::Call(_, args) if value.ty == BOOL && (web || self.p.target.basic) => args.iter().any(|arg| wide(arg) && matches!(arg.k, K::Index(..))),
+            K::Bin(_, x, _) if value.ty == BOOL && web => wide(x),
+            _ => false,
+        }
+    }
+
     /// Copies an operand, which for a struct is an address, into memory.
     fn store(&mut self, ty: Ty, value: &str, address: &str, tag: &str) -> String {
         if ty == VOID {
@@ -3847,6 +3873,7 @@ done:
             }
             K::Deref(pointer) => self.value(pointer),
             K::Index(base, i) => {
+                let row = self.is_row(base);
                 let (base, i) = if self.p.types.is_slice(base.ty) {
                     self.checked_index(base, i, e.span)
                 } else if let T::Fixed(_, length) = *self.p.types.kind(base.ty) {
@@ -3860,7 +3887,11 @@ done:
                 } else {
                     (self.value(base), self.value(i))
                 };
-                self.item(e.ty, &base, &i)
+                let address = self.item(e.ty, &base, &i);
+                if row {
+                    self.code.bytes.remove(&address);
+                }
+                address
             }
             K::Seq(code, place) => {
                 self.run(code);

@@ -306,6 +306,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
 
+### Each `bool` of an array is a byte ([#98](https://github.com/gkio/amy-lang/pull/98), [#164](https://github.com/gkio/amy-lang/issues/164))
+
+- **Why:** items were read and written as `i1`. LLVM handles many bytes at once, but single bits one by one. So every loop over a `bool[]` took one item at a time.
+- **Decision:** an item is an `i8` in memory, with a `!range` of 0 to 1. Variables and fields stay `i1`, see [below](#tried-and-dropped). Two cases stay `i1` as well, since LLVM
+  misjudges what they cost:
+  - **Rows of rows, not on ARM:** `field[y - 1][x] ? 1 : 0` and its neighbors, as in the game of life. LLVM gathered the bytes in a register first, 1.4 times as long.
+  - **`map` over 64-bit integers, on x86-64 without `--cpu`:** SSE2 cannot compare those, and LLVM thinks that it is cheap: 1.6 times as long. On the web also for `f64`, and in plain loops.
+- **Rejected:** `-fno-slp-vectorize` for all programs, and x86-64-v2 as the least processor: both change far more than this.
+- **Numbers** (quiet Linux server, ns of time for each of 16,000 items, least of 7 runs in turns, before → after): `xs[i] = !xs[i]` 0.36 → 0.02, `a[i] != b[i]` 0.84 → 0.04,
+  `out[i] = bytes[i] > 100` 0.41 → 0.03, `f64` 0.68 → 0.35. In Node, 0.66 → 0.03, 0.37 → 0.06 and 0.65 → 0.06 for the first three. The two cases above have the same machine code as
+  before, and so have all benchmarks but `sieve`, which takes 19 % less.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -337,7 +349,6 @@ On 25 December 2026, built and not on `main`. The pull request says where each s
 
 | | What | Gain | What to know |
 | --- | --- | --- | --- |
-| [#98](https://github.com/gkio/amy-lang/pull/98) | an item of a `bool[]` is read as a byte, so loops use SIMD | 10 to 40 times on x86-64 for counting, inverting, comparing and copying | On x86-64 without AVX2, game of life takes 1.6 times as long and `xs.map(x => x > 500)` 1.7 times |
 | [#99](https://github.com/gkio/amy-lang/pull/99) | a cancelled group wakes only what waits in it | next to 16,000 waiting tasks: 1 ms → 0.2 µs | High risk: a mistake is a task that waits for ever |
 
 ## Open
