@@ -48,3 +48,14 @@ print(pairs.size)
 //= 1
 print(at.get({ x: 1, y: 1 }) == null)
 //= false
+
+// Keys with two equal parts, or with nothing in one of them, are found as fast as others. If they all had one place, this
+// would take minutes.
+const twins = new Map<[i64 | null, i64 | null], i64>()
+for (let i = 0; i < 300000; i++) {
+  twins.set([i, i], i)
+  twins.set([null, i], i)
+  twins.set([i, null], i)
+}
+print(`${twins.size} ${twins.get([7, 7]) ?? 0} ${twins.has([7, 8])}`)
+//= 900000 7 false
