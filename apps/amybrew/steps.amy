@@ -344,7 +344,7 @@ function doStep(settings: Settings, place: Place, step: Json): string throws {
       if (script == "") return ""
       const numbers = place.version.split(".")
       const short = numbers.length > 1 ? `${numbers[0]}.${numbers[1]}` : numbers[0]
-      try mustRun(settings, place, ["/bin/bash", "-ec", script, "bash", place.keg, place.prefix, place.name, short, step.textAt("abi_version")])
+      try mustTell(settings, place, ["/bin/bash", "-ec", script, "bash", place.keg, place.prefix, place.name, short, step.textAt("abi_version")])
     }
   }
   return ""
@@ -384,17 +384,27 @@ function runStep(settings: Settings, place: Place, step: Json, command: string[]
   if (output != "") try makeFolders(folderOf(output))
   if (step.isTrue("sudo")) words = try rooted(words)
   else words = confined(settings, place, words, place.apps != "" && !step.isTrue("network_access"))
+  const errors = step.isTrue("suppress_stderr") ? "/dev/null" : ""
+  const shows = step.isTrue("print_stdout")
   let said = ""
-  // What a formula says is only in the way of somebody who watches, unless it goes wrong.
-  const status = output == "" && place.apps == "" && !step.isTrue("suppress_stderr") ? try ask(words, mut said, "")
-    : try run(words, output == "" ? "/dev/null" : `${output}.new`, step.isTrue("suppress_stderr") ? "/dev/null" : "")
-  if (!settings.terminal || status != 0) try writeOutput(said)
+  // As with brew, what it says is only shown if the step wants that. If it goes wrong, it helps to find out why.
+  const status = output == "" && (place.apps == "" || shows) ? try ask(words, mut said, errors) : try run(words, output == "" ? "/dev/null" : `${output}.new`, errors)
+  if (shows || status != 0) try writeOutput(said)
   if (output != "" && status == 0) try renamePath(`${output}.new`, output)
   if (status != 0 && !step.isTrue("allow_failure")) throw new Error(`${nameOf(command[0])} ended with ${status}`, "STEP")
 }
 
 function mustRun(settings: Settings, place: Place, words: string[]) throws {
   const status = try run(confined(settings, place, words), "/dev/null")
+  if (status != 0) throw new Error(`${nameOf(words[0])} ended with ${status}`, "STEP")
+}
+
+/// The same for the steps that brew knows itself, such as those for PHP. What they say is for the user, but only in the way of somebody who watches,
+/// unless it goes wrong.
+function mustTell(settings: Settings, place: Place, words: string[]) throws {
+  let said = ""
+  const status = try ask(confined(settings, place, words), mut said, "")
+  if (!settings.terminal || status != 0) try writeOutput(said)
   if (status != 0) throw new Error(`${nameOf(words[0])} ended with ${status}`, "STEP")
 }
 
