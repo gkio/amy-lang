@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "amy_bundle"
+version = "0.1.0"
+dependencies = [
+ "amy_common",
+ "serde_json",
+]
+
+[[package]]
 name = "amy_checker"
 version = "0.1.0"
 dependencies = [
@@ -22,6 +30,7 @@ dependencies = [
 name = "amy_cli"
 version = "0.1.0"
 dependencies = [
+ "amy_bundle",
  "amy_codegen",
  "amy_common",
  "amy_driver",

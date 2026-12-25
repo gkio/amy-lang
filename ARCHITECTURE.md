@@ -549,6 +549,12 @@ name of a field, a number, and 16 bytes at once. So it only looks once for each 
 to change over, and again in what can be of any length: texts, digits, spaces and comments. Nothing outside of the text is
 ever read. simdjson and sonic-rs copy the whole text, or read behind its end as long as that is in the same page of memory.
 
+Whoever changes the reader: the number of instructions says little about its speed there. With the call that changes over
+inside of the loop for texts, the position went through memory in each round, and 10 KB took 1.6 times as long with 1 % fewer
+instructions. Now loops keep it in a variable, and `turn` is `__apart()`. A call of its own for numbers with many digits,
+which `canada` never makes, cost 4 to 7 % there. Taking the last digits of a number at once instead of one by one cost it 20 to
+40 %, since the next position then has to wait for their number, which a loop lets the processor guess.
+
 **Reading JSON guesses, and checks the guess.** Where the next part starts depends on where the last one ends, so a
 processor would do one after the other. But it goes on with what it expects while a comparison is still running. So the
 reader does not count the spaces in front of a line: it expects as many as its depth calls for, and compares them. The

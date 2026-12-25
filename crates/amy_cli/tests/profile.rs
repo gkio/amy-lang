@@ -569,7 +569,9 @@ fn explains_every_name_it_uses() {
     let amy = Profiler::new("names");
     let (help, _) = amy.ask(&["help", "all", "--json"]);
     let (short, _) = amy.ask(&["help"]);
-    assert!(short.to_string().len() <= 4096, "{}", short.to_string().len());
+    // It has the path of `amy`, which is longer in some folders than in others.
+    let size = short.to_string().replace(env!("CARGO_BIN_EXE_amy"), "amy").len();
+    assert!(size <= 4096, "{size}");
     for topic in short["topics"].as_object().unwrap().keys() {
         assert_eq!(amy.ask(&["help", topic]).0[topic], help[topic]);
     }
