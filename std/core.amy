@@ -581,7 +581,7 @@ extend string {
 extend<T> T[] {
   _same(other: T[]): bool {
     if (this.length != other.length) return false;
-    for (let i = 0; i < this.length; i++) if (this[i] != other[i]) return false;
+    for (let i = sameBlocks(this, other); i < this.length; i++) unsafe { if (this._items[i] != other._items[i]) return false; }
     return true;
   }
   _hash(): u64 {
@@ -613,6 +613,53 @@ extend<T> T {
   _hash(): u64 { return __hash(this); }
   /// A key for a map to keep.
   _keep(): T { return __keep(this); }
+}
+
+/// How many items are compared at once, or 0 for large ones and texts, where that would be more work. The compiler makes
+/// vectors of such a block, but only if nothing leaves it in between.
+function perBlock<T>(items: T[]): i64 {
+  const size = __size<T>();
+  return __needsDrop<T>() || size == 0 || size > 8 ? 0 : size == 8 ? 8 : 16;
+}
+
+/// Where the first block with `item` begins, or the end if there is none. What has less than one block is left as it is.
+function blockWith<T>(items: T[], item: T, from: i64): i64 {
+  const block = perBlock(items);
+  const last = items.length - block;
+  if (block == 0 || from > last) return from;
+  let at = from;
+  for (; at <= last; at += block) if (hasInBlock(items, item, at, block)) return at;
+  // Looks at the last ones together with some that were there before.
+  return hasInBlock(items, item, last, block) ? at : items.length;
+}
+
+function hasInBlock<T>(items: T[], item: T, at: i64, block: i64): bool {
+  let found: u8 = 0;
+  unsafe {
+    const some = __address(items._items[at]);
+    for (let i = 0; i < block; i++) found |= (some[i] == item) as u8;
+  }
+  return found != 0;
+}
+
+/// The same for two arrays of one length: where the first block begins that is not the same in both.
+function sameBlocks<T>(a: T[], b: T[]): i64 {
+  const block = perBlock(a);
+  const last = a.length - block;
+  if (block == 0 || last < 0) return 0;
+  let at = 0;
+  for (; at <= last; at += block) if (differsInBlock(a, b, at, block)) return at;
+  return differsInBlock(a, b, last, block) ? at : a.length;
+}
+
+function differsInBlock<T>(a: T[], b: T[], at: i64, block: i64): bool {
+  let differs: u8 = 0;
+  unsafe {
+    const some = __address(a._items[at]);
+    const others = __address(b._items[at]);
+    for (let i = 0; i < block; i++) differs |= (some[i] != others[i]) as u8;
+  }
+  return differs != 0;
 }
 
 function hashNumber(n: u64): u64 { unsafe { return mix(n ^ amy_secrets()[0], amy_secrets()[1]); } }
@@ -1238,7 +1285,9 @@ extend<T> T[] {
 
   /// Where the first item equal to `item` is, looking from position `from`, or `null`.
   indexOf(item: T, from: i64 = 0): i64 | null {
-    for (let i = from; i < this.length; i++) if (this[i] == item) return i;
+    if (from >= this.length) return null;
+    if (this[from] == item) return from;
+    for (let i = blockWith(this, item, from); i < this.length; i++) unsafe { if (this._items[i] == item) return i; }
     return null;
   }
 
