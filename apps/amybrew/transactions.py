@@ -164,8 +164,9 @@ if PREFIX == "/opt/homebrew":
         "system, services and scripts": ([], ["install --cask setshot dnsmonitor", "uninstall --cask --zap setshot dnsmonitor"]),
         "system, kernel extensions": ([], ["install --cask radio-silence", "uninstall --cask radio-silence"]),
         "system, packages by name": ([], ["install --cask jgrasp trezor-bridge-app", "uninstall --cask jgrasp trezor-bridge-app"]),
-        "tap, an older version": (["tap charmbracelet/tap", "trust charmbracelet/tap", "tap-new --no-git test/old"], ["extract charmbracelet/tap/gum test/old --version=0.11", "extract charmbracelet/tap/gum test/old --version=0.11", "extract -f charmbracelet/tap/gum test/old --version 0.11", "extract charmbracelet/tap/gum test/old --version=77", "extract gum homebrew/core"]),
-        "tap, dependencies": (["tap charmbracelet/tap", "trust charmbracelet/tap"], ["install --dry-run charmbracelet/tap/vhs", "deps charmbracelet/tap/vhs"]),
+        "tap, an older version": (["tap charmbracelet/tap", "trust charmbracelet/tap", "tap-new --no-git test/old"], ["extract charmbracelet/tap/gum test/old --version=0.11", "extract charmbracelet/tap/gum test/old --version=0.11", "extract -f charmbracelet/tap/gum test/old --version 0.11", "extract charmbracelet/tap/gum test/old --version=77", "extract charmbracelet/tap/gum homebrew/core"]),
+        # Brew makes its folders also when it only says what it would do. So they are there before.
+        "tap, dependencies": (["tap charmbracelet/tap", "trust charmbracelet/tap", "install --dry-run jq"], ["install --dry-run charmbracelet/tap/vhs", "deps charmbracelet/tap/vhs"]),
         # What these are made with only works there.
         "source, by cargo": ([], ["install -s pfetch-rs"]),
         "source, by pip": ([], ["install -s ydiff"]),
@@ -333,6 +334,9 @@ def run(program, command):
         program, command = f"{PREFIX}/bin/brew", command[5:]
     command = command.replace("{PREFIX}", PREFIX)
     env = dict(os.environ, LAB_BIN=program, LAB_ENV=f"AMYBREW_PREFIX={PREFIX}")
+    # Without it, GitHub soon stops to answer, and then brew takes every tap for a private one.
+    if os.environ.get("HOMEBREW_GITHUB_API_TOKEN"):
+        env["LAB_ENV"] += f" HOMEBREW_GITHUB_API_TOKEN={os.environ['HOMEBREW_GITHUB_API_TOKEN']}"
     if command.startswith("TIDY "):
         # With the cleanup that the lab switches off, and as if the last one had been long ago.
         command = command[5:]
@@ -464,7 +468,7 @@ def told(text):
     text = re.sub(r"\nThis is a Tier 3 configuration:.*?discussions\n", "", text, flags=re.S)
     text = re.sub(r"\nPlease do not file Homebrew issues.*?discussions\n", "\n", text, flags=re.S)
     text = re.sub(r"\x1b\[[0-9;]*m", "", text)
-    text = text.replace("`amybrew trust", "`brew trust")
+    text = text.replace("`amybrew trust", "`brew trust").replace("  amybrew extract ", "  brew extract ")
     text = re.sub(r"Run brew tap-new [^\n]*\n|Cloning into '[^\n]*\n", "", text)
     # Git packs a repository a little differently each time.
     text = re.sub(r"(apped [^\n]*files, )[\d.]+KB", r"\1", text)
