@@ -119,6 +119,7 @@ mistake("print($[x$])", "`x` is not defined");
 | `cargo test -p amy_lsp cases::` | questions about all programs in `crates/amy_cli/tests/cases`, whole and damaged, and whether every way to an answer leads to the same; `AMY_QUESTIONS=10` asks more |
 | `cargo test --test lsp` | whole conversations with `amy lsp` |
 | `cd editors/vscode && npm run check && npm test` | the extension |
+| `cd editors/vscode/test/grammar && npm install && npm test` | the colours, also of all real programs; [those on GitHub](github-highlighting.md) are others |
 | `npm run package && npm run smoke -- $PWD/../../target/release/amy` | the packaged extension in a real VS Code with its own settings |
 
 ## What was learned from others
