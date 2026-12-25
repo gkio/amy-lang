@@ -204,6 +204,10 @@ one. For other loops over arrays of arrays, only the first round is generated se
 Together this makes a matrix multiplication thirteen times faster. A wrong tag would silently break programs, so
 only these two kinds of access have one, and a test compares random programs with and without optimisation.
 
+**A `bool` in an array is a byte for LLVM.** It reads and writes many bytes at once, but single bits one by one, so with `i1`, no loop
+over a `bool[]` could use SIMD. Variables and fields stay `i1`, which means the same bytes in memory. LLVM follows a variable of one
+bit best, and if it saw a byte in a field, `if (man.active) sum += man.pay` would become a jump for each item.
+
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
 at compile time and costs nothing extra.
