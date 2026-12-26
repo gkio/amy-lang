@@ -40,3 +40,8 @@ declare function outside(x: typeof limit): asserts x is 10
 
 export type { limit as Limit }
 export { choose, less, more, later, asked, pattern, shadow, over, Base as Root, outside }
+
+// Also the parameters of an arrow function start like this, so trying that first took twice as long for each level.
+function deep(a: any) { return (a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=(a=limit)))))))))))))))))))))))))))))))))))))))) }
+// The parameter does not use the function.
+const same = (over, deep = 1) => { function over() {} }
