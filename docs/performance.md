@@ -832,6 +832,35 @@ Hardly anybody has one like these yet.
   tests in 100 files stay at 24 ms, a single file at 14. Helpers did not shut themselves in yet then. Since they do: 10.8 → 1.6 s for the 96 files, on a computer with a load of 260 (median of 5, in turns).
 - **Left:** helpers wait until the last file is compiled, also if that is one for `clang`. `amy test --sanitize` still runs one after another.
 
+### `amy test` holds less at a time ([#217](https://github.com/gkio/amy-lang/issues/217))
+
+- **Why:** 1,000 small tests in 100 files took 65 MiB. Eight threads had 8 MiB each, and nearly all of that was the standard library, which each of them checks and compiles for itself.
+- **Decision**, from the largest part to the smallest:
+  - **As many threads as have enough to do**, one for each 40 KB. A small file can test a large program, so the largest test file is read first with all that it imports, and the others are taken to be like it. All threads go on with what was read.
+  - **The IR is never there as a whole.** `generate_for_memory` hands it on in parts of 32 KB, `Translation` makes machine code of each, and the text is used again. If a file of the program names a library that only the linker finds, the text is kept until it is
+    clear whether that is needed, and the generator stops as soon as it is.
+  - **Small blocks are cut from large free ones** (`heap.rs`). A table or text that doubles left blocks behind that only something of the same size could use. The thread that reads the standard library leaves its own to the others.
+  - **An `E` has 64 bytes instead of 80.** Only calls whose types are not settled yet were that large, and they have a box now. The arguments of a call and the statements of a block get room for exactly as many as there are.
+  - **Type variables are not in the index of types**, where nobody looks for them. Most types are such variables.
+  - `amy ir` and `amy build` ask for 4 KB for each function before they write IR. What is not used takes no memory.
+- **Not taken:** two threads for the 100 files: 30 instead of 65 MiB with the old compiler, but 76 instead of 60 ms. Fewer threads for the parts of one file: 3 ms longer. Asking after each function whether another library is needed, if the parts are translated anyway: no gain.
+  Translating all parts before the libraries are known: 10 % more instructions for tests of windows.
+- **Cost:** 100 files with 1,000 tests took 27.6 instead of 27.0 ms in the last comparison, and 28.6 instead of 30.1 in an earlier one, before the last changes, so count that as the same. If the largest file imports little and others much, there are too few threads. `amy ir` of AmyBuild has a larger footprint,
+  46 to 52 MiB, although 70 to 55 are resident: the allocator of macOS gives less back on the way.
+- **Numbers** (M1 Max with 8 fast cores, other programs running, old and new in turns, medians of 9 or more): the footprint of all processes, in MiB, and M instructions:
+
+| | Before | After | Instructions |
+| --- | ---: | ---: | ---: |
+| an empty test | 8.7 | 5.9 | 112 → 110 |
+| 1 test | 9.6 | 6.4 | 127 → 125 |
+| 1,000 tests, 1 file | 39.8 | 27.2 | 605 → 594 |
+| 1,000 tests, 100 files | 65.1 | 28.4 | 1,057 → 716 |
+| 10,000 tests, 100 files | 155.9 | 107.0 | 4,897 → 4,802 |
+
+  `amy ir`, resident: AmyBrew 169 → 136, AmyBuild 70 → 55, `calls` 17.7 → 13.8, with 2 to 2.5 % fewer instructions. The IR of all 436 programs in `apps`, `benchmarks` and `examples` is the same.
+- **Not measured:** Linux, where large pages can hide a part of this.
+- **Left:** each thread still checks the standard library for itself, about 2 MiB. Bun needs 20 MiB for the 1,000 tests, on one core.
+
 ### LSP tests reuse their large-stack workers
 
 - **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.

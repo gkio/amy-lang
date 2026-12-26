@@ -1065,6 +1065,10 @@ edit, and 51 ms without a change.
 
 Bun needs the least memory: it does all on one core, while Amy compiles on all of them, each with memory of its own.
 
+Measured again after [Amy came to hold less](docs/performance.md#amy-test-holds-less-at-a-time-217), only Amy and Bun, on macOS 27, medians of 7 in turns, for 1,000 tests
+in 1 file and in 100: Amy before 43 / 68, Amy now 30 / 32, Bun 31 / 31. With 10,000 tests in 100 files, Amy went from 159 to 111, and Bun needs 54. These numbers are higher than those in the table for
+Bun as well, so do not compare the two.
+
 **What Amy's time goes to.** With a single test, about 1 ms to find it and to start the process that runs it, 1.5 for reading the standard
 library, 2 for checking, 2 for making machine code, and the rest for starting and ending processes. Most of that is for the standard library that
 a test needs, not for the test. Every thread does it again, which is why 1,000 tests do not take much longer in one file than in 100.

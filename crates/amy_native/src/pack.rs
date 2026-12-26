@@ -1,5 +1,5 @@
 //! Hands a program that one process translated to another one, which runs it. That one has everything at other addresses.
-use super::{Image, Unit, link, system};
+use super::{Image, Translation, link, system};
 use amy_codegen::Generated;
 use amy_system::memory::{self, Libraries, Memory};
 use std::convert::Infallible;
@@ -8,13 +8,13 @@ use std::ffi::CString;
 /// How many numbers it begins with.
 const HEAD: usize = 8;
 
-/// Translates a program for `run`. Fails if that could not run it.
-pub fn pack(Generated { ir, libraries, places, .. }: &Generated) -> Result<Vec<u8>, String> {
+/// Packs a translated program for `run`. Fails if that could not run it.
+pub fn pack(translation: Translation, Generated { libraries, places, .. }: &Generated) -> Result<Vec<u8>, String> {
     if !memory::can_have_code() {
         return Err("the system does not run code from memory".into());
     }
     let system_libraries = Libraries::open(libraries).ok_or("a library is not one of the system")?;
-    let unit = Unit::translate(ir)?;
+    let unit = translation.finish()?;
     let mut memory = Vec::new();
     let room = &mut memory;
     let (image, bytes) = link(&unit, places, move |size| {

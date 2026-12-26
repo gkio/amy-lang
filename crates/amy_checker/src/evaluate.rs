@@ -461,7 +461,7 @@ impl Checker<'_> {
                     Callee::Extern(id) if let Some(over) = overflows(self.externs[*id].name.text(), &args) => V::Number(Number::Bool(over)),
                     Callee::Extern(id) => return later(e.span, &format!("`{}`, which is not written in Amy,", self.externs[*id].name)),
                     Callee::Kept => return later(e.span, KEPT),
-                    Callee::Pending { .. } => unreachable!("resolved with the types"),
+                    Callee::Pending(_) => unreachable!("resolved with the types"),
                 }
             }
             K::Intrinsic(kind, ty, args) => self.primitive(m, *kind, *ty, args, e.span)?,
