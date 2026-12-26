@@ -137,6 +137,37 @@ test("a window that changed looks like a new one", t => {
   t.ok(true)
 })
 
+/// Each bit of `on` is something that comes, goes or moves: a card at the end, a menu in front, one card in the middle, two
+/// others, and a text behind all of them.
+function cards(step: i64, on: i64) {
+  css(".card { display: flex }")
+  text(`Step ${step}`)
+  if ((on & 2) != 0) block("card") { text("Copy"); text("Paste") }
+  for (let i = 0; i < 30 + (on & 1); i++) {
+    if ((on & 4) != 0 && i == 15) continue
+    const card = (on & 8) != 0 && (i == 7 || i == 8) ? 15 - i : i
+    block("card") { text(`Card ${card}`); text("is about something"); button("Open") }
+  }
+  if ((on & 16) != 0) text("the end")
+}
+
+test("what comes or goes leaves everything else as it was", t => {
+  let old = new Screen(300, 300)
+  let most = 0
+  for (let step = 0; step < 260; step++) {
+    // One bit after the other, and then nothing for so long that old texts are forgotten.
+    const on = step < 32 ? step ^ step >> 1 : 0
+    const before = old.boxes()
+    old.show(() => cards(step, on))
+    if (step > 0 && old.boxes() - before > most) most = old.boxes() - before
+    let fresh = new Screen(300, 300)
+    fresh.show(() => cards(step, on))
+    if (`${old}` != `${fresh}`) { t.is(`${step}\n${old}`, `${step}\n${fresh}`); return }
+  }
+  // It was over 400, which is all of them.
+  t.ok(most < 40)
+})
+
 function turned(mut state: State) {
   css("button { position: absolute; left: 100px; top: 100px; width: 100px; height: 20px; transform: rotate(90deg) }")
   if (button("b")) state.count += 1
@@ -387,6 +418,21 @@ test("a box costs the same however deep it is", t => {
     // It was over 2,500 for each level when boxes had room for fewer answers than there were questions.
     t.ok((screen.boxes() - before) / 12 < 40)
   }
+})
+
+test("a row on one baseline stays where it is when only its size is asked for again", t => {
+  const row = (said: string, more: bool) => {
+    css(".row { display: flex; align-items: baseline } .wide { aspect-ratio: 2 }")
+    block("row") {
+      block { block("row") { block("wide") { button("Card 1") }; block { text(said) } } }
+      if (more) text("a")
+    }
+  }
+  let [old, fresh] = [new Screen(300, 300), new Screen(300, 300)]
+  for (const said of ["x", "some words that go on and on 51"]) old.show(() => row(said, false))
+  old.show(() => row("some words that go on and on 51", true))
+  fresh.show(() => row("some words that go on and on 51", true))
+  t.is(`${old}`, `${fresh}`)
 })
 
 test("margins at the top go out of a box, also if its height is known", t => {

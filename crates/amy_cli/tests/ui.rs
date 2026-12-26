@@ -14,7 +14,8 @@ fn root() -> PathBuf {
 fn amy(args: &[&str]) -> (String, Option<i32>) {
     let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
     // The window does not take the keyboard from whoever runs the tests.
-    amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).env("AMY_UI_BACKGROUND", "1").current_dir(root()).args(args);
+    // And each layout is compared with one that knows nothing from before.
+    amy.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR")).env("AMY_UI_BACKGROUND", "1").env("AMY_UI_CHECK", "1").current_dir(root()).args(args);
     let output = amy.output().unwrap();
     (String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr), output.status.code())
 }

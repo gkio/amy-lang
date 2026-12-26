@@ -27,7 +27,7 @@ export struct Line {
 
 export struct Paragraph {
   key: i64
-  /// When it was used last.
+  /// When it was used last, or -1 if it is gone and its number is free.
   used: i64 = 0
   lines: Line[] = []
   glyphs: Glyph[] = []
@@ -88,6 +88,8 @@ export struct Texts {
   /// Number 0 is none.
   faces: Face[] = []
   items: Paragraph[] = []
+  /// The numbers in `items` that the next paragraphs get.
+  free: i64[] = []
   places: Map<i64, i64>
   /// The function of the system that shapes, and what it knows about fonts.
   shape: Ptr<u8>
@@ -130,34 +132,34 @@ export struct Texts {
     }
     this.shaped += 1;
     this.glyphs += paragraph.glyphs.length;
-    this.items.push(paragraph);
-    this.places.set(key, this.items.length - 1);
-    return this.items.length - 1;
+    const free = this.free.pop();
+    const at = free == null ? this.items.length : free;
+    if (at == this.items.length) this.items.push(paragraph); else this.items[at] = paragraph;
+    this.places.set(key, at);
+    return at;
   }
 
-  /// Forgets what has not been used for long. Only before `arrange`, since nodes know the numbers.
+  /// Forgets what has not been used for long. All others keep their numbers, since the layout knows them from pass to pass.
+  /// Only before `arrange`, which says what is in use: the numbers of those that are gone soon stand for others.
   mut prune() {
     this.now += 1;
     const patience = this.glyphs > MOST_GLYPHS ? 2 : PATIENCE;
     if (this.now % patience != 0) return;
     if (patience == 2) this.glyphs = 0;
-    let kept = 0;
     for (let i = 0; i < this.items.length; i++) {
-      if (this.now - this.items[i].used >= patience) continue;
-      if (kept != i) this.items.swap(kept, i);
-      kept += 1;
+      if (this.items[i].used < 0 || this.now - this.items[i].used < patience) continue;
+      this.places.delete(this.items[i].key);
+      this.items[i] = { key: 0, used: -1 };
+      this.free.push(i);
     }
-    if (kept == this.items.length) return;
-    while (this.items.length > kept) this.items.pop();
-    this.forget(false);
   }
 
-  /// Finds the places anew, or forgets everything, as after a change of the scale.
-  mut forget(all: bool) {
+  /// Forgets everything, as after a change of the scale.
+  mut forget() {
     this.era += 1;
-    if (all) this.items.clear();
+    this.items.clear();
+    this.free.clear();
     this.places.clear();
-    for (let i = 0; i < this.items.length; i++) this.places.set(this.items[i].key, i);
   }
 }
 

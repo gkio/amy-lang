@@ -50,6 +50,8 @@ struct Dresser {
   reach: f64[] = []
   names: i64[] = []
   flow: Flow
+  /// For `check`.
+  other: Flow[] = []
   motions: Motions = {}
   /// The passes for which sheets were given, and nodes dressed.
   pass: i64 = 0
@@ -609,7 +611,26 @@ function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
   }
   const high = layOutFlow(own.flow, ui.trees[1].nodes.length, width, height);
   ui.counts.boxes += own.flow.asked - own.flow.known;
+  if (ui.checks) check(own, ui.trees[1].nodes.length, width, height);
   return high;
+}
+
+/// For tests: lays out everything once more without what is known from before, and stops the program if a node has another
+/// place or another text then.
+function check(mut own: Dresser, count: i64, width: f64, height: f64) {
+  if (own.other.length == 0) own.other.push({ nodes: null, slots: null, looks: null, styles: null, texts: null, letters: null, limits: null, css: null });
+  mut other = own.other[0];
+  other.nodes = own.flow.nodes; other.slots = own.flow.slots; other.looks = own.flow.looks; other.styles = own.flow.styles;
+  other.texts = own.flow.texts; other.letters = own.flow.letters; other.limits = own.flow.limits; other.css = own.flow.css;
+  other.whole = own.flow.whole;
+  other.era += 1;
+  layOutFlow(other, count, width, height);
+  for (let i = 0; i < count; i++) {
+    const [a, b] = [own.flow.work[i], other.work[i]];
+    const same = a.up == b.up && a.leaf == b.leaf && a.paragraph == b.paragraph && (a.whole == b.whole || b.whole < 0) && a.at[0] == b.at[0] && a.at[1] == b.at[1] && a.size[0] == b.size[0] && a.size[1] == b.size[1]
+      && a.edges[0] == b.edges[0] && a.edges[1] == b.edges[1] && a.edges[2] == b.edges[2] && a.edges[3] == b.edges[3];
+    if (!same && b.up >= 0) panic(`the layout kept an old answer for node ${i}: ${a.at} ${a.size} texts ${a.whole} ${a.paragraph}, and it should be ${b.at} ${b.size} texts ${b.whole} ${b.paragraph}`);
+  }
 }
 
 /// The box that something `absolute` or `fixed` is placed in.
