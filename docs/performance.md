@@ -405,6 +405,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
 
+### Comparing with what can be `null` copies nothing
+
+- **Why:** in `file.folder == name`, where only `folder` can be `null`, both sides had to have the same type first. So `name` became a `string | null`, which owns its text: a copy, freed right after the comparison.
+- **Decision:** a function for each order, `sameOrNull` and `sameAsOrNull` in `core.amy`, asks for `null` and then compares as usual. Both sides are arguments that it only looks at, so the rules about owners are those of any call.
+  It is used if both sides are the same type but for the `null`, and that type has something to free. Structs and arrays work the same way. Before, these did not
+  compile there if the one that cannot be `null` belonged to something.
+- **Not taken:** lending a text to the new `string | null`. That needs new rules about owners, and the parameters of [#221](https://github.com/gkio/amy-lang/issues/221) need them, not this. A union (`entry.key == name` with `string | i64`) still copies, and so
+  does the text in `file.tag == { name }`.
+- **Cost:** none found. Numbers have no owner and take the way they took, so programs without such a line keep their machine code.
+- **Numbers** (M1 Max, 5 rounds in turns, median cycles for each comparison): `file.folder == folder` over 10,000 files 35.8 → 4.0 (172 → 20 instructions), as fast as with `file.folder != null &&`
+  in front. Names of up to 23 bytes 6.9 → 1.9, `issue.owner != issue.title` 32.6 → 5.0.
+
 ### Each `bool` of an array is a byte ([#98](https://github.com/gkio/amy-lang/pull/98), [#164](https://github.com/gkio/amy-lang/issues/164))
 
 - **Why:** items were read and written as `i1`. LLVM handles many bytes at once, but single bits one by one. So every loop over a `bool[]` took one item at a time.

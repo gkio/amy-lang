@@ -1258,6 +1258,10 @@ function sameText(a: string, b: string): bool {
   unsafe { return a.length == b.length && sameBytes(a._bytes._items, b._bytes._items, a.length); }
 }
 
+/// Only one of the two can be null. Making a `T | null` of the other one would copy it.
+function sameOrNull<T>(a: T | null, b: T): bool { return a != null && a == b; }
+function sameAsOrNull<T>(a: T, b: T | null): bool { return b != null && a == b; }
+
 /// Below 0 if `a` comes before `b`, and above 0 if it comes after it. The order of the bytes is that of the characters.
 function compareText(a: string, b: string): i64 {
   unsafe {

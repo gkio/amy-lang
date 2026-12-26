@@ -606,6 +606,11 @@ test(\"a text that gets shorter is not copied\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { let rest = word(0); while (rest.length > 30) rest = rest.slice(1, rest.length); t.is(rest.length, 30) })
   t.within({ allocations: 1, copies: 1 }, () => { t.is(behind(text, \"a \").length, 33) })
 })
+struct File { name: string, folder: string | null }
+test(\"a text is compared with one that can be null where both are\", t => {
+  const files: File[] = [{ name: word(0), folder: word(0) }, { name: word(1), folder: null }]
+  t.within({ allocations: 0, copies: 0 }, () => { let n = 0; for (const file of files) if (file.folder == file.name || file.name != file.folder) n += 1; t.is(n, 2) })
+})
 ",
     );
     let ran = project.run(&["test"]);

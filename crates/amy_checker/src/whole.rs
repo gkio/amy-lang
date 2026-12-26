@@ -129,10 +129,12 @@ impl Checker<'_> {
     /// Whether two values, at least one of which consists of parts, are the same.
     pub(super) fn same(&mut self, a: E, b: E, span: Span) -> Res<E> {
         // One that can be null and one that cannot.
-        let (a, b) = match (self.types.nullable(a.ty), self.types.nullable(b.ty)) {
-            (Some(_), None) => { let b = self.coerce(b, a.ty)?; (a, b) }
-            (None, Some(_)) => { let a = self.coerce(a, b.ty)?; (a, b) }
-            _ => self.join(a, b)?,
+        let (a, b, in_place) = match (self.types.nullable(a.ty), self.types.nullable(b.ty)) {
+            (Some(whole), None) if self.is_owner(whole, b.ty, span)? => (a, b, Some("sameOrNull")),
+            (None, Some(whole)) if self.is_owner(whole, a.ty, span)? => (a, b, Some("sameAsOrNull")),
+            (Some(_), None) => { let b = self.coerce(b, a.ty)?; (a, b, None) }
+            (None, Some(_)) => { let a = self.coerce(a, b.ty)?; (a, b, None) }
+            _ => { let (a, b) = self.join(a, b)?; (a, b, None) }
         };
         if a.ty == NEVER || b.ty == NEVER {
             return Ok(node(K::Block(vec![a, b]), NEVER, span));
@@ -140,8 +142,22 @@ impl Checker<'_> {
         if let Some(why) = self.unfit(a.ty, Need::Compare, &mut Vec::new())? {
             return err(span, format!("{} cannot be compared: {why}", self.show(a.ty)));
         }
+        if let Some(function) = in_place {
+            return self.call_core(function, vec![a, b], span);
+        }
         let b = self.unfixed(b);
         self.within(0, Vec::new(), |c| c.call_method(a, "_same", vec![b], span))
+    }
+
+    /// Whether a value of type `t` is a `whole` with something to free. Only a copy of it could become a `T | null`.
+    fn is_owner(&mut self, whole: Ty, t: Ty, span: Span) -> Res<bool> {
+        // What is still open can become anything, also something that can be null.
+        if self.types.has_vars(whole) || self.types.has_vars(t) || self.types.resolve(whole) != self.types.resolve(t) {
+            return Ok(false);
+        }
+        let t = self.types.resolve(t);
+        self.complete(t, span)?;
+        Ok(self.shapes.needs_drop(t))
     }
 
     /// Why values of type `t` cannot be used like this, if so.
