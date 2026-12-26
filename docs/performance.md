@@ -259,6 +259,24 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | random | 17.7 → 17.7 | 17.8 → 18.0 | 33.6 → 33.7 |
 | in order, 1 % anywhere else | 15.6 → 15.6 | 13.5 → 13.5 | 25.5 → 25.6 |
 
+### `sort` compares instead of subtracting
+
+- **Why:** numbers took 1.4 to 1.5 times as long as in Rust. Up to 64 items there was no difference, so it was the loop that splits a part in two. It counts the items that are less, and with `(a, b) => a - b` LLVM takes that bit from the sign of the
+  difference: `add x, x, d, lsr #63`. This takes two cycles on Apple's processors, and each item waits for the one before. After a comparison it is `cinc`, which takes one. The loop alone: 0.63 ns for an item, and 0.39.
+- **Decision:** in an arrow function that is written as the argument of `sort`, the checker makes a comparison of `a - b` if that is the result (`compare_differences`). This also corrects the order: `[2147483647, -5, 3, -2147483648, 0]` was not sorted at all,
+  since the differences did not fit into an `i32`. And the item to compare with is read once for each part, not for each item: LLVM cannot know that writing to `spare` leaves it as it is.
+- **Not taken:** five other ways to write the loop with a difference, such as two pointers or writing to both ends. All took 0.66 to 0.80 ns. Declaring that the difference never overflows (`nsw`) gives the fast loop too, but if it does overflow, anything may happen.
+- **Cost:** a function that is passed by its name, as in `xs.sort(byAge)`, still subtracts.
+- **Numbers:** `i64` in random order, ns for an item, M1 Max in use, the least of 3 in turns.
+
+| Items | Before | Now | Rust, `sort_by` |
+| ---: | ---: | ---: | ---: |
+| 20 | 2.8 | 2.8 | 2.5 |
+| 64 | 4.7 | 4.1 | 6.1 |
+| 1,000 | 8.9 | 6.6 | 6.3 |
+| 100,000 | 16.2 | 12.3 | 12.0 |
+| 1,000,000 | 20.2 | 15.2 | 14.1 |
+
 ### Maps do not wait for the output (5ad7c9e, tests in [#91](https://github.com/gkio/amy-lang/pull/91))
 
 - **Why:** each map that grew took the lock of the output, only to see whether the random numbers of the hashes were there. 8 threads that made maps were as slow as one.
@@ -1415,7 +1433,7 @@ No need to look again, unless something there has changed.
 | Loops over arrays | 46 kernels within 1.1 times of C with the same checks, except `xs[ys[i]]` with 1.36. That was with arrays whose lengths LLVM knew. For others see [pixels](#llvm-knows-that-a-length-is-never-negative) |
 | Closures, generators, methods, interfaces, `reduce`, `some`, `find` | as a `for` loop in C |
 | Maps | 1 million `i64`: hits 224 M cycles, Rust 316, Go 1,167, Bun 721. 10 million entries as fast as Rust, with 286 MiB instead of 546 |
-| `sort` in random order | 0.95 to 1.25 times Rust for structs and texts, 1.5 for `i64` |
+| `sort` in random order | 0.95 to 1.25 times Rust for structs and texts, 1.02 to 1.08 for more than 64 `i64` |
 | Searching texts, `split`, `trim`, `join` | as fast as Rust or faster. Only a search in `aaaa…` is 4 to 10 times slower, and linear |
 | Numbers as text and back | 7 to 70 ns, also for the smallest and largest |
 | Small JSON messages | read in 41 ns, written in 32. Bun 66 and 54 |

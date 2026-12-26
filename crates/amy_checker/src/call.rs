@@ -633,7 +633,14 @@ impl Checker<'_> {
         }
         for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions.iter().cloned()).enumerate() {
             let function = match arg {
-                Arg::Written(arg) => self.function_argument(arg, wanted)?,
+                Arg::Written(arg) => {
+                    let known = self.closures.len();
+                    let function = self.function_argument(arg, wanted)?;
+                    if func.name.text() == "sort" && self.modules[self.decls[id].module].standard && self.closures.len() > known {
+                        self.compare_differences();
+                    }
+                    function
+                }
                 Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,
                 Arg::Body(plan) => self.body_function(&plan, wanted)?,
                 Arg::Made(_) => return err(span, format!("`{}` takes a function, so it can only be called; call it in a new function: `x => ...`", func.name)),
