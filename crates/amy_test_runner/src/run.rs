@@ -27,8 +27,8 @@ pub enum Event {
     Done { checks: u64 },
     /// The program reached the end of its file.
     Complete,
-    /// The same process goes on with the next file. `lib.rs` writes this one.
-    Next,
+    /// The program of the file has ended well, and the process goes on. `orders.rs` writes this one.
+    Over,
 }
 
 /// A text, or a part of it if it is long.
@@ -53,20 +53,31 @@ enum Process {
 /// Where the output of a program comes from.
 struct Output {
     pipe: PipeReader,
-    /// If there is a log, the program writes there itself, and only what C functions print comes through the pipe.
+    /// If there is a log and the program uses it, only what C functions print comes through the pipe. That is `printed`, which
+    /// is shown when there is time for it.
     log: Option<&'static Log>,
+    logs: bool,
     printed: Vec<u8>,
+    /// What was read from the log too early: a file that writes to the pipe comes before it.
+    ahead: Vec<u8>,
     /// Whether nothing more comes through the pipe.
     ended: bool,
 }
 
 /// How long to wait for the end of a program before looking for new output.
-const SHORTEST: Duration = Duration::from_millis(1);
-const LONGEST_WAIT: Duration = Duration::from_millis(16);
+pub const SHORTEST: Duration = Duration::from_millis(1);
+pub const LONGEST_WAIT: Duration = Duration::from_millis(16);
 
 impl Read for Output {
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let Some(log) = self.log else { return self.pipe.read(buffer) };
+        let first = if self.logs { &mut self.ahead } else { &mut self.printed };
+        if !first.is_empty() {
+            let count = first.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&first[..count]);
+            first.drain(..count);
+            return Ok(count);
+        }
+        let Some(log) = self.log.filter(|_| self.logs) else { return self.pipe.read(buffer) };
         let mut wait = SHORTEST;
         loop {
             // In this order, since the last output comes right before the end.
@@ -75,15 +86,34 @@ impl Read for Output {
             if count > 0 || ended {
                 return Ok(count);
             }
-            if memory::wait_for(self.pipe.as_fd(), wait)? {
-                let mut printed = [0; 4096];
-                let count = self.pipe.read(&mut printed)?;
-                self.printed.extend_from_slice(&printed[..count]);
-                self.ended = count == 0;
-            } else {
+            if !self.hears(wait)? {
                 wait = (wait * 2).min(LONGEST_WAIT);
             }
         }
+    }
+}
+
+impl Output {
+    fn is_there(&self) -> bool {
+        self.ended || if self.logs { !self.ahead.is_empty() || self.log.is_some_and(|log| !log.is_empty()) } else { !self.printed.is_empty() }
+    }
+
+    /// Waits for something to read or the end, but no longer than `time`. Returns whether there is any.
+    fn hears(&mut self, time: Duration) -> Result<bool> {
+        if self.is_there() {
+            return Ok(true);
+        }
+        let more = memory::wait_for(self.pipe.as_fd(), time)?;
+        if !self.logs {
+            return Ok(more);
+        }
+        if more {
+            let mut printed = [0; 4096];
+            let count = self.pipe.read(&mut printed)?;
+            self.printed.extend_from_slice(&printed[..count]);
+            self.ended = count == 0;
+        }
+        Ok(self.is_there())
     }
 }
 
@@ -103,27 +133,53 @@ impl Running {
         Ok(Running::new(Process::Command(child), pipe, None, mark))
     }
 
-    /// Starts a copy of this process that calls `run`, which uses the mark in the environment. With `log`, programs in
-    /// there write to it.
+    /// Starts a copy of this process that calls `run`, which uses the mark in the environment. No other process writes to the
+    /// `log`.
     ///
     /// # Safety
     /// No other thread may be running.
-    pub unsafe fn copy(run: impl FnOnce() -> i32, log: bool, mark: &str) -> Result<Running> {
-        let log = if log { Some(Log::start()?) } else { None };
+    pub unsafe fn copy(run: impl FnOnce() -> i32, log: &'static Log, mark: &str) -> Result<Running> {
         let (pipe, output) = std::io::pipe()?;
+        log.clear();
+        let run = || {
+            log.open();
+            run()
+        };
         // SAFETY: the caller made sure of it.
         let child = unsafe { memory::fork_and(output.as_fd(), run)? };
-        Ok(Running::new(Process::Copy(child), pipe, log, mark))
+        Ok(Running::new(Process::Copy(child), pipe, Some(log), mark))
     }
 
     fn new(process: Process, pipe: PipeReader, log: Option<&'static Log>, mark: &str) -> Running {
-        let output = Output { pipe, log, printed: Vec::new(), ended: false };
+        let output = Output { pipe, log, logs: log.is_some(), printed: Vec::new(), ahead: Vec::new(), ended: false };
         Running { process, output: BufReader::with_capacity(1 << 16, output), mark: mark.into() }
+    }
+
+    /// Says whether the file that comes next writes to the log.
+    pub fn use_log(&mut self, yes: bool) {
+        let early = self.output.buffer().to_vec();
+        self.output.consume(early.len());
+        let output = self.output.get_mut();
+        let first = if output.logs { &mut output.ahead } else { &mut output.printed };
+        first.splice(..0, early);
+        output.logs = yes;
     }
 
     /// Whether `next` may have to wait for the program.
     pub fn waits(&self) -> bool {
         self.output.buffer().is_empty()
+    }
+
+    /// Waits until `next` has something to say, but no longer than `time`. Returns whether it has.
+    pub fn hears(&mut self, time: Duration) -> Result<bool> {
+        Ok(!self.waits() || self.output.get_mut().hears(time)?)
+    }
+
+    /// Whether the process has ended. There can still be something to read.
+    pub fn is_over(&mut self) -> bool {
+        let output = self.output.get_mut();
+        // It cannot be read any more if it fails.
+        output.hears(Duration::ZERO).is_err() || output.ended
     }
 
     /// What happens next, or `None` when the program has ended. Fails if a message makes no sense.
@@ -155,14 +211,14 @@ impl Running {
             b'E' => Event::Threw(self.text(0)?),
             b'D' => Event::Done { checks: self.number()? as u64 },
             b'C' => Event::Complete,
-            b'N' => Event::Next,
+            b'N' => Event::Over,
             _ => return Err(nonsense()),
         };
         if self.byte()? == b'\n' { Ok(Some(event)) } else { Err(nonsense()) }
     }
 
     /// Waits for the program to end.
-    pub fn end(mut self) -> Result<ExitStatus> {
+    pub fn end(&mut self) -> Result<ExitStatus> {
         match &mut self.process {
             Process::Command(child) => child.wait(),
             Process::Copy(child) => child.wait(),

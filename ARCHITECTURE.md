@@ -49,7 +49,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_cli`** `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
 | **`amy_test_runner`** `lib.rs` | compiles test files, runs them and starts again after a crash |
 | `find.rs`, `pieces.rs`, and `part.rs` in `amy_checker` | which files are tests, how a big one is divided, and what a part of one does |
-| `orders.rs`, `log.rs`, `run.rs`, `report.rs` | what the process with the tests runs, what it tells, reading and printing that |
+| `processes.rs`, `orders.rs` | the processes with the tests, and what each of them runs |
+| `log.rs`, `run.rs`, `report.rs` | what they tell, reading and printing that |
 | **`amy_system`** `memory.rs`, `heap.rs`, `usage.rs` | what Rust's compiler cannot check: machine code, shared memory, processes; memory for threads that compile; clocks |
 | **`amy_checker`** `lib.rs`, `body.rs`, `call.rs` | names, types, generics, narrowing of `T \| null` |
 | `fail.rs` | `throw`, `try` and `catch` |
@@ -64,6 +65,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `again.rs` | a loop for each function that calls itself last |
 | `stack.rs` | short arrays that need no memory of their own |
 | `facts.rs` | what a function can do besides returning a value |
+| `reach.rs` | which test files nothing outside of their program notices, so that they can run next to others |
 | `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
 | `limit.rs` | interfaces, and the check of functions where they are written |

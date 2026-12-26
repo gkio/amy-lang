@@ -512,6 +512,7 @@ amy test                      # every `*.test.amy` in this folder and those insi
 amy test shop                 # those in the folder `shop`
 amy test shop/cart.test.amy   # one file
 amy test --sanitize           # also looks for mistakes in `unsafe` code; slower
+amy test --one-by-one         # never two files at the same time, also if they only calculate
 ```
 
 To test your own code, `export` it and import it like anywhere else. In `shop/cart.amy`:

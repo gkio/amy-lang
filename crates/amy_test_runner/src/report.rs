@@ -43,13 +43,20 @@ struct Running {
     failures: usize,
 }
 
-#[derive(Default)]
-struct Counts {
+#[derive(Clone, Copy, Default)]
+pub struct Counts {
     passed: usize,
     failed: usize,
     not_compiled: usize,
     incomplete: usize,
     empty: usize,
+}
+
+impl Counts {
+    /// How much went wrong while something ran.
+    pub fn bad(self) -> usize {
+        self.failed + self.incomplete
+    }
 }
 
 impl Report {
@@ -184,6 +191,18 @@ impl Report {
         self.out.flush()?;
         look::show(&format!("{problem}\n"));
         Ok(())
+    }
+
+    pub fn counts(&self) -> Counts {
+        self.counts
+    }
+
+    /// Takes back what a file added to the counts, since alone, all its tests pass.
+    pub fn passes_alone(&mut self, file: &Path, before: Counts, after: Counts, passed: usize) -> Result<()> {
+        self.counts.passed = self.counts.passed + passed + before.passed - after.passed;
+        self.counts.failed -= after.failed - before.failed;
+        self.counts.incomplete -= after.incomplete - before.incomplete;
+        self.about(file, "It failed next to other files, but passes alone, so it counts as passed. Unless the computer had no memory left,\n    this is a mistake of `amy test`: please report it. `amy test --one-by-one` runs no files at the same time")
     }
 
     /// Ends the report. Returns the status of `amy test`.

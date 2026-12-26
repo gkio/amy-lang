@@ -1,8 +1,9 @@
 //! Memory that test programs write to instead of a pipe, which takes no call of the system. What is in there also
-//! survives the program.
+//! survives the program. Each process that runs tests has its own.
 use amy_system::memory;
 use std::io::{ErrorKind, Result, Write};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::os::unix::process::parent_id;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -21,21 +22,32 @@ pub struct Log {
     reader: u32,
 }
 
-/// There is one, which every process that is forked shares with this one.
-static LOG: OnceLock<Log> = OnceLock::new();
+/// The one of this process, if it runs tests. It shares that with the one that it was forked from.
+static LOG: OnceLock<&Log> = OnceLock::new();
+/// Whether programs write there now. Otherwise they write to the pipe.
+static IN_USE: AtomicBool = AtomicBool::new(false);
 /// For the threads of a program.
 static WRITING: Mutex<()> = Mutex::new(());
 
 impl Log {
-    /// The log, empty. Only for when no program is running.
-    pub fn start() -> Result<&'static Log> {
-        if LOG.get().is_none() {
-            let (bytes, counts) = memory::shared(SIZE).zip(memory::shared_numbers(2)).ok_or(ErrorKind::OutOfMemory)?;
-            let _ = LOG.set(Log { bytes, written: &counts[0], read: &counts[1], reader: std::process::id() });
-        }
-        let log = LOG.get().expect("it was just made");
-        log.read.store(log.written.load(Ordering::Acquire), Ordering::Release);
-        Ok(log)
+    /// Room for one, which stays for ever.
+    pub fn new() -> Result<&'static Log> {
+        let (bytes, counts) = memory::shared(SIZE).zip(memory::shared_numbers(2)).ok_or(ErrorKind::OutOfMemory)?;
+        Ok(Box::leak(Box::new(Log { bytes, written: &counts[0], read: &counts[1], reader: std::process::id() })))
+    }
+
+    /// Forgets what is there. Only for when no program is writing to it.
+    pub fn clear(&self) {
+        self.read.store(self.written.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// Makes it the one of this process.
+    pub fn open(&'static self) {
+        let _ = LOG.set(self);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.written.load(Ordering::Acquire) == self.read.load(Ordering::Relaxed)
     }
 
     /// Moves what is there into `into`, as much as fits. Returns how much that was.
@@ -59,7 +71,8 @@ impl Log {
             let used = written.wrapping_sub(self.read.load(Ordering::Acquire)) as usize;
             let room = SIZE.saturating_sub(used);
             if room == 0 {
-                if !memory::is_running(self.reader) {
+                // A helper may not ask about other processes, but whose child it is.
+                if parent_id() != self.reader && !memory::is_running(self.reader) {
                     std::process::exit(1);
                 }
                 std::thread::sleep(PAUSE);
@@ -77,10 +90,19 @@ impl Log {
     }
 }
 
-/// What test programs call instead of the `write` of the system. Output goes to the log, and all else to its file.
+/// Says where the next program of this process writes to, which no other one is doing now.
+pub fn use_log(yes: bool) {
+    IN_USE.store(yes, Ordering::Release);
+}
+
+fn in_use() -> Option<&'static Log> {
+    LOG.get().copied().filter(|_| IN_USE.load(Ordering::Acquire))
+}
+
+/// What test programs call instead of the `write` of the system. Output goes to the log if that is in use, and all else to its file.
 pub extern "C" fn write(file: i32, text: *const u8, size: i64) -> i64 {
     // SAFETY: that is what programs promise when they call `write`.
-    match (LOG.get(), file) {
+    match (in_use(), file) {
         (Some(log), 1 | 2) => log.write(unsafe { memory::borrowed(text, size as usize) }),
         _ => return unsafe { memory::write(file, text.cast(), size as usize) as i64 },
     }
@@ -95,9 +117,9 @@ pub extern "C" fn write_all(file: i32, pieces: *const [i64; 2], count: i32) -> i
 }
 
 /// Writes a message of a test program, to where that writes.
-pub fn write_message(logs: bool, message: &str) {
-    match LOG.get() {
-        Some(log) if logs => log.write(message.as_bytes()),
+pub fn write_message(message: &str) {
+    match in_use() {
+        Some(log) => log.write(message.as_bytes()),
         // Without a pipe to write to, the program that comes next cannot tell anything either.
         _ => drop(std::io::stdout().write_all(message.as_bytes()).and_then(|()| std::io::stdout().flush())),
     }

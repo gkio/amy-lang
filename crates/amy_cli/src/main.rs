@@ -29,6 +29,7 @@ const USAGE: &str = "usage:
   amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
                                    without optimizing, to start sooner
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
+  amy test --one-by-one [folder]   the same, but never two files at the same time, also if they only calculate
   amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
   amy build --quick <file.amy>     the same, on several processors. A large program is there two to four times sooner,
@@ -93,8 +94,7 @@ fn main() -> ExitCode {
         }
         ["run", file, ref rest @ ..] => run(Input::File(file), mode, rest).map(|never| match never {}),
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
-        ["test"] => amy_test_runner::test(None, soon),
-        ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
+        ["test", ref rest @ ..] if let Some((path, alone)) = tests(rest) => amy_test_runner::test(path, soon, alone),
         ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
         ["build", ref options @ ..] => match Build::read(options, mode) {
             Ok(build) => build.run().map(|()| ExitCode::SUCCESS),
@@ -127,6 +127,16 @@ fn main() -> ExitCode {
         look::show(&report);
         ExitCode::FAILURE
     })
+}
+
+/// What `amy test` should run, and whether no two files at the same time. `None` if that makes no sense.
+fn tests<'a>(args: &[&'a str]) -> Option<(Option<&'a str>, bool)> {
+    let (alone, args) = args.split_first().filter(|(first, _)| **first == "--one-by-one").map_or((false, args), |(_, rest)| (true, rest));
+    match args {
+        [] => Some((None, alone)),
+        [path] if !path.starts_with('-') => Some((Some(path), alone)),
+        _ => None,
+    }
 }
 
 fn usage() -> ExitCode {
