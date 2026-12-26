@@ -1,0 +1,76 @@
+// What a function returns can take over the text that it starts with, also in `reduce`, and `(t ?? "") + x` extends `t`.
+function fail(n: i64): i64 throws { if (n % 2 == 1) throw new Error(`odd: ${n}`); return n; }
+function grow(own text: string, n: i64): string throws { return n == 9 ? text : `${text}, ${try fail(n)}`; }
+function saved(own text: string, n: i64): string { try { return try text + fail(n); } catch { return text + " is left"; } }
+function doubled(own text: string): string { return text + text; }
+function measured(own text: string): string { const same = text; return text + same.length + text.length; }
+function changing(mut text: string): string { text += " changed"; return "!"; }
+function changed(own text: string): string { return text + changing(mut text); }
+function first(own text: string, n: i64): string { for (let i = 0; i < 3; i++) if (i == n) return text + i; return text + "none"; }
+struct Item { name: string, tag: string | null }
+function named(own item: Item): string { return item.name + ` with a tag: ${item.tag}`; }
+function either(own text: string | null): string | null { if (text == null) return null; return text + "?"; }
+const start = "a text with memory of its own".clone();
+print(try grow(start, 2)); print(try grow(start, 9));
+try { print(try grow(start, 3)); } catch (e) { print(`${e.message}, ${start}`); }
+print(saved(start, 4)); print(saved(start, 5)); print(doubled(start)); print(measured(start)); print(changed(start));
+print(first(start, 1)); print(first(start, 7));
+const item: Item = { name: start, tag: "x" };
+print(named(item)); print(either(start)); print(either(null));
+
+const words = ["one", "two", "three"];
+function joined(a: string, b: string): string { return a + b; }
+const keep = (a: string, b: string, i: i64) => a + b + i;
+struct Kept { f: (a: string, b: string, i: i64) => string }
+const kept: Kept = { f: (a, b, i) => b + a };
+print(words.reduce((out, w) => out + w + " ", ""));
+print(words.reduce((out, w, i) => out == "" ? w : `${out}, ${w}${i}${out.length}`, ""));
+print(words.reduce((out, w) => out + out + w, start));
+print(words.reduce(joined, start)); print(words.reduce(keep, start)); print(words.reduce(kept.f, start));
+print(words.reduce((longest, w) => w.length > longest.length ? w : longest, ""));
+
+struct Page { text: string | null, items: (string | null)[], at: i64
+  add(x: string): i64 { this.text = (this.text ?? "") + x + this.at; this.items[this.at] = `${this.items[this.at] ?? "new "}${x}${this.text.length}`; return this.text.length; }
+  next(): string { this.text = this.at == 0 ? null : "other"; this.at = 1 - this.at; return `<${this.at}>`; }
+  addNext() { this.text = (this.text ?? "none") + this.next(); this.text = `${this.text ?? "none"}${this.next()}`; }
+}
+const page: Page = { text: null, items: [null, "a text with memory of its own"], at: 1 };
+print(page.add("one")); page.addNext(); print(page.text ?? "null"); page.addNext(); print(page.add("two")); page.at = 0; print(page.add("three")); print(page.items.map(x => x ?? "null").join(" | "));
+let maybe: string | null = null;
+const more = (n: i64) => { maybe = (maybe ?? "start") + n + (maybe ?? "").length; };
+more(1); more(22); print(maybe ?? "null");
+let last: string | null = null;
+for (let i = 0; i < 3; i++) last = (last ?? `empty`) + (last ?? "nothing") + i;
+print(last ?? "null");
+last = (last ?? "") + "end"; print(last.length);
+last = null;
+try { last = try (last ?? "lost") + fail(1); } catch (e) { print(`${e.message} ${last ?? "still null"}`); }
+//= a text with memory of its own, 2
+//= a text with memory of its own
+//= odd: 3, a text with memory of its own
+//= a text with memory of its own4
+//= a text with memory of its own is left
+//= a text with memory of its owna text with memory of its own
+//= a text with memory of its own2929
+//= a text with memory of its own!
+//= a text with memory of its own1
+//= a text with memory of its ownnone
+//= a text with memory of its own with a tag: x
+//= a text with memory of its own?
+//= null
+//= one two three 
+//= one, two13, three210
+//= a text with memory of its owna text with memory of its ownonea text with memory of its owna text with memory of its ownonetwoa text with memory of its owna text with memory of its ownonea text with memory of its owna text with memory of its ownonetwothree
+//= a text with memory of its ownonetwothree
+//= a text with memory of its ownone0two1three2
+//= threetwoonea text with memory of its own
+//= three
+//= 4
+//= one1<0><1>
+//= 20
+//= 26
+//= new three26 | a text with memory of its ownone4two20
+//= start10227
+//= emptynothing0emptynothing01emptynothing0emptynothing012
+//= 58
+//= odd: 1 still null

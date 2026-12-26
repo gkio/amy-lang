@@ -676,7 +676,7 @@ no such item.
 | `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64` |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
 | `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
-| `xs.reduce(f, start)` | combines all items with `f(result, item, index)` |
+| `xs.reduce(f, start)` | combines all items with `f(result, item, index)`, which gets `result` to keep, so it can also change it and return it |
 | `xs.find(test)`, `xs.findIndex(test)` | the first item that passes, borrowed, or where it is; or `null` |
 | `xs.some(test)`, `xs.every(test)` | whether any or all pass |
 | `Array.withRoom(n)` | an empty array with memory for `n` items |

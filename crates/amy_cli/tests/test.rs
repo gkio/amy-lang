@@ -599,6 +599,16 @@ test(\"the last use of a text moves it\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { names.clear(); const person: Person = { name: word(0), age: 1 }; names.push(person.name) })
   t.is(names.length, 1)
 })
+struct Page { text: string | null }
+function add(own text: string, i: i64): string { return i == 5 ? text : `${text}${i} ` }
+test(\"a text that is extended by its last use grows in place\", t => {
+  const words: string[] = []
+  for (let i = 0; i < 1000; i++) words.push(\"word\")
+  const page: Page = { text: null }
+  t.within({ allocations: 12, copies: 1 }, () => { t.is(words.reduce((out, w) => out + w + \" \", \"\").length, 5000) })
+  t.within({ allocations: 12, copies: 1 }, () => { page.text = null; for (const w of words) page.text = (page.text ?? \"\") + w + \" \"; t.is((page.text ?? \"\").length, 5000) })
+  t.within({ allocations: 12, copies: 1 }, () => { let out = \"\"; for (let i = 0; i < 1000; i++) out = add(out, i); t.is(out.length, 3888) })
+})
 function behind(text: string, start: string): string { let rest = text; while (rest.startsWith(start)) rest = rest.slice(start.length, rest.length); return rest }
 test(\"a text that gets shorter is not copied\", t => {
   const text = word(0)

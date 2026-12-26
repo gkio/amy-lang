@@ -179,8 +179,8 @@ end by itself: `--timeout 10`.
 | Looks harmless | Instead |
 | --- | --- |
 | `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
-| `m.set(k, (m.get(k) ?? "") + x)`, `out = (out ?? "") + x`: the same | `m.getOrInsert(k, "") += x`, `if (out == null) out = x; else out += x` |
-| `xs.reduce((out, x) => out + x, "")`: the same | `xs.join("")`, or a loop with `out += x` |
+| `m.set(k, (m.get(k) ?? "") + x)`: the same | `m.getOrInsert(k, "") += x` |
+| `xs.values().reduce((out, x) => out + x, "")`, and `out = add(out, x)` if `add` only borrows `out`: the same | `xs.reduce(...)` of the array itself; `function add(own out: string, x: string): string { return out + x }` |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | a loop of your own that leaves at the first number that fits, as in `if (x == 5) return i` | `indexOf`, `includes` and `==` look at 8 to 16 numbers at once: 3 times faster for `i64`, 15 for `u8` |
 | a `Map` or a table of your own for fixed words, such as keywords | `switch (word) { case "if": ... }` looks at the length first: 52 words take 4 ns, and nothing is allocated |

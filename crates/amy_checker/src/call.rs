@@ -88,7 +88,7 @@ impl Checker<'_> {
                         && let Some(parts) = self.text_parts(only)
                     {
                         self.require_mutable(&mut base, true)?;
-                        return self.append_parts(base, parts, None, span);
+                        return self.append_parts(base, parts, Vec::new(), span);
                     }
                     if self.holds_function(&base, name) {
                         let function = self.field(base, name, at)?;

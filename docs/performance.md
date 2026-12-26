@@ -161,7 +161,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   borrow becomes a copy by the usual rules, so nothing new decides what is safe.
 - **Cost:** some code that changes a text while it extends it is right now, and slower. One rare form of it no longer compiles.
 - **Numbers:** 64,000 steps 1,490 → 5.7 M cycles, 4 allocations instead of one for each step.
-- **Still copies:** `m.set(k, (m.get(k) ?? "") + x)`, `t = (t ?? "") + x`, `xs.reduce((out, x) => out + x, "")`, `t = x + t`. The skill says what to write instead.
+- **Still copies:** `m.set(k, (m.get(k) ?? "") + x)`, `t = x + t`. The skill says what to write instead.
+
+### A text that is returned longer keeps its memory ([#215](https://github.com/gkio/amy-lang/issues/215))
+
+- **Why:** `words.reduce((out, w) => out + w + " ", "")`, `t = (t ?? "") + x` and `out = add(out, x)` with `own text` copied all that was there, in each step.
+- **Decision:** where a function returns `a + b` or a template, and `a` belongs to it, `a` is moved and `b` goes behind it. `b` must not use `a`, no borrow of `a` may be in use, and an error in `b` must not lead to a `catch` of this
+  function. For the ownership pass this is a move like any other, so a mistake there is refused or copies. `reduce` gives its function the result so far to keep. If that is the name of a function that only borrows it, it still does.
+- **`t = (t ?? "") + x`** goes the way of #83: the parts are worked out while `t` is borrowed, then `t` becomes the text after `??` if it is `null`, and the parts go behind it. So it works for fields, items and outer variables too.
+- **Still copies:** `xs.values().reduce(...)`, where the function can be a part of a loop that runs again, `add(text, x)` without `own`, and `const s = a + b` at the last use of `a`, which is one copy and not one for each step.
+- **Cost:** a text that is taken over keeps its spare room, as in any move.
+- **Numbers:** 16,000 words, each of the three lines, bytes allocated: 3,028 → 0.78 MB, the same as `all += w + " "`; copied: 1,009 MB → 23 bytes. 50,000 words: 2,050 → 18 million instructions, 0.3 s → less than 0.01 s.
 
 ### A `throw` looks at 128 calls at most ([#89](https://github.com/gkio/amy-lang/pull/89))
 

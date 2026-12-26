@@ -537,6 +537,56 @@ impl Pass<'_, '_> {
         }
     }
 
+    /// Lets a text that is put together where a function `returns` it take over the memory of the one that it starts with, as in
+    /// `return out + word`. Copying all of that each time would take the square of the time in a loop.
+    ///
+    /// Only what belongs to this function can be taken over, and only if the parts behind it do not use it, no borrow of it is in
+    /// use, and no error in a part leads to code that is still in this function. Then this is an ordinary move, which the rest of
+    /// this pass checks like all others.
+    fn take_over(&mut self, returns: &mut E) {
+        let code = match &mut returns.k {
+            K::Choice(_, value) => return self.take_over(value),
+            K::If(_, a, b) => {
+                self.take_over(a);
+                return self.take_over(b);
+            }
+            K::Seq(code, _) => code,
+            _ => return,
+        };
+        // `let text = ""`, or with room for all parts, and `first.format(mut text)`. See `concat` in `body.rs`.
+        let [E { k: K::Let(_, Some(start)), .. }, E { k: K::Call(Callee::Fn(add), args), .. }, parts @ ..] = &mut code[..] else { return };
+        let of_core = |c: &Checker, function: usize, name: &str| {
+            c.instances[function].decl.is_some_and(|decl| c.decls[decl].module == 0 && c.decls[decl].func.name.text() == name)
+        };
+        let room = match &start.k {
+            K::Str(text) if text.text().is_empty() => None,
+            K::Call(Callee::Fn(made), room) if of_core(self.c, *made, "textWithRoom") => Some(room[0].clone()),
+            _ => return,
+        };
+        let [E { k: K::Borrow(first, false), .. }, text] = &mut args[..] else { return };
+        if first.ty != STR || !of_core(self.c, *add, "format") || !first.is_place() || self.is_lent(first) {
+            return;
+        }
+        let path = Path::of(first, self.c).expect("a part of a variable");
+        let mut used = self.c.implied.contains(&Implied::Copied(first.span)) || !self.catches.is_empty() && parts.iter().any(E::can_fail);
+        parts.iter().for_each(|part| locals_in(part, &mut |l| used |= l == path.root));
+        if used || self.conflict(&path, |_| true).is_some() || self.lent(&path, |_| true).is_some() {
+            return;
+        }
+        **start = std::mem::replace(&mut **first, node(K::Void, VOID, start.span));
+        match room {
+            Some(room) => {
+                *add = self.c.core("expectMore");
+                args.swap(0, 1);
+                args[1] = room;
+            }
+            None => {
+                locals_in(text, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
+                code.remove(1);
+            }
+        }
+    }
+
     /// How to say that what `loan` borrows can still change.
     fn changing(&self, loan: &Loan) -> &'static str {
         let named = loan.holder.is_some_and(|l| matches!(self.c.types.kind(self.locals[l].ty), T::Closure(..)));
@@ -1924,6 +1974,9 @@ impl Pass<'_, '_> {
 
     fn return_(&mut self, e: &mut E) -> Res<()> {
         let K::Return(value) = &mut e.k else { unreachable!() };
+        if let Some(value) = value {
+            self.take_over(value);
+        }
         match value {
             Some(nothing) if nothing.ty == VOID => {
                 self.value(nothing)?;
