@@ -1,6 +1,8 @@
 import { test } from "test"
 import { Goal, Language } from "../jsparse/scan"
 import { parse } from "../jsparse/parse"
+import { Kind, Tree } from "../jsparse/tree"
+import { Flow, codeIn } from "./flow"
 import { globalsOf } from "./globals"
 import { ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, READ, UNCERTAIN, WRITE } from "./kinds"
 import { mistakes } from "./mistakes"
@@ -57,5 +59,34 @@ test("what no engine runs has both places", t => {
     const tree = parse(text, isTypeScript ? Language.TypeScript : Language.JavaScript, Goal.Either)
     const found = mistakes(tree, modelOf(tree), "a.js", isTypeScript)
     t.is(found.map(one => `${one.message} ${one.start}${one.places.map(place => ` ${place.start}`).join()}`).join("; "), want)
+  }
+})
+
+/// The statement that begins with this text.
+function statement(tree: Tree, text: string): i64 {
+  for (let node = 1; node < tree.nodes.length; node++) if (tree.kind(node) == Kind.ExpressionStatement && tree.source(node).startsWith(text)) return node
+  return 0
+}
+
+test("what can run, and what every way passes", t => {
+  // The code of a function, whether `log()` can run, whether its end is reached without `return`, and whether each way from the start passes `log()`.
+  const cases: [string, bool, bool, bool][] = [
+    ["if (a) return 1; else throw a; log()", false, false, false],
+    ["try { return 1 } finally { log() }", true, false, true],
+    ["try { return 1 } finally { b() } log()", false, false, false],
+    ["out: while (a) { try { break out } finally { b() } log() }", false, true, false],
+    ["out: for (;;) { try { a(); continue out } finally { if (b) break out } } log()", true, true, true],
+    ["switch (a) { case 1: b(); break; default: log(); case 2: c() }", true, true, false],
+    ["switch (a) { case 1: return; default: return; case 2: b() } log()", true, true, false],
+    ["while (true) { if (a) return } log()", false, false, false],
+    ["do { a() } while (b && c); log()", true, true, true],
+    ["if (a?.b(c) ?? b) return; for (const d of a) log()", true, true, false],
+  ]
+  for (const [text, canRun, fallsOut, always] of cases) {
+    const tree = parse(`function f(a, b, c) { start(); ${text} }`, Language.JavaScript, Goal.Script)
+    let flow = Flow.of(tree)
+    flow.build(tree, codeIn(tree)[1])
+    const log = statement(tree, "log()")
+    t.is(`${text} ${flow.reaches(log, tree)} ${flow.fallsOut()} ${flow.passes(tree, statement(tree, "start()"), [log])}`, `${text} ${canRun} ${fallsOut} ${always}`)
   }
 })

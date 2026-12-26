@@ -1,0 +1,54 @@
+//! Prints the ways through each function of the files in a list, as the tests of ESLint write them, for `flow.py`.
+import { readFile, writeOutput } from "fs"
+import { args } from "process"
+import { Flow, codeIn } from "../../apps/jsmodel/flow"
+import { parse } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+
+let out = ""
+for (const line of (try readFile(args()[0])).trim().split("\n")) {
+  const words = line.split("\t")
+  const path = words[0]
+  const language = path.endsWith(".tsx") ? Language.Tsx : path.endsWith("ts") ? Language.TypeScript : Language.Jsx
+  const tree = parse(try readFile(path), language, words[1] == "module" ? Goal.Module : Goal.Script)
+  out += `F\t${path}\n`
+  const problem = tree.problem
+  if (problem != null) { out += `X ${problem.at} ${problem.message}\n`; continue }
+  // They get their numbers when they begin, and are written when they end.
+  const all = codeIn(tree)
+  const byEnd = all.map((node, i) => [node, i] as [i64, i64])
+  byEnd.sort((a, b) => a[0] - b[0])
+  let flow = Flow.of(tree)
+  for (const [node, number] of byEnd) {
+    flow.build(tree, node)
+    out += `${arrows(flow, `s${number + 1}_`)}\n`
+  }
+}
+try writeOutput(out)
+
+function arrows(flow: Flow, name: string): string {
+  let text = `initial->${name}1`
+  let last = 0
+  let open: [i64, i64][] = [[0, 0]]
+  const isDone = flow.segments.all.map(_ => false)
+  while (true) {
+    const next = open.pop()
+    if (next == null) break
+    const [segment, index] = next
+    if (isDone[segment] && index == 0) continue
+    isDone[segment] = true
+    const ways = flow.segments.allAfter(segment)
+    if (index >= ways.length) continue
+    const to = ways[index] as i64
+    text += last == segment ? `->${name}${to + 1}` : `;${name}${segment + 1}->${name}${to + 1}`
+    last = to
+    // What is left of this one comes after all others.
+    let all: [i64, i64][] = [[segment, index + 1]]
+    for (const one of open) all.push(one)
+    all.push([to, 0])
+    open = all
+  }
+  for (const one of flow.segments.returned) { text += last == one as i64 ? "->final" : `;${name}${one + 1}->final`; last = -1 }
+  for (const one of flow.segments.thrown) { text += last == one as i64 ? "->thrown" : `;${name}${one + 1}->thrown`; last = -1 }
+  return `${text};`
+}

@@ -1,0 +1,359 @@
+//! What can run after what in a function, a program, the value of a field or a static block. Pure.
+//!
+//! A segment is code that runs from its start to its end without a branch. The segments and the ways between them are those of ESLint's code paths, so
+//! rules written for ESLint see what they know. Where one place of the text belongs to several segments, as in `finally`, which is run after a normal
+//! end and on the way out of a `return`, the segments are a group. This file goes through the code, `segments.amy` joins the ways.
+//!
+//! Only what somebody asks about is built, and the memory for one function is used again for the next.
+import { Token } from "../jsparse/token"
+import { COMPUTED, HAS_BODY, HAS_FINALLY, HAS_INIT, HAS_NAME, HAS_TEST, HAS_UPDATE, HAS_VALUE, Kind, OPTIONAL, SHORTHAND, Tree } from "../jsparse/tree"
+import { Choice, Segments } from "./segments"
+
+/// From here on, up to the next mark, the code belongs to these segments.
+struct Mark { at: u64, group: u32, count: u32 }
+
+/// A node that was entered and not left. `seen` counts its parts so far, without types and decorators.
+struct Frame {
+  node: u32
+  kind: Kind
+  seen: u32 = 0
+  /// What is in these parentheses decides where to go, as in `if ((a && b))`.
+  decides: bool = false
+  /// A name here is not read or written, but declared or a key.
+  isDeclared: bool = false
+}
+
+export struct Flow {
+  segments: Segments
+  marks: Mark[]
+  _frames: Frame[]
+  /// For the first node of others, the outermost of them. For each of these, the next one further in.
+  _inside: u32[]
+  /// How many nodes up to this one can branch. Where that is none, nothing has to be looked at.
+  _branches: u32[]
+  _node: i64
+
+  static of(tree: Tree): Flow {
+    let flow: Flow = { segments: Segments.empty(), marks: [], _frames: [], _inside: [], _branches: [], _node: 0 }
+    flow.open(tree)
+    return flow
+  }
+
+  /// Finds the ways in a node of the tree that is open: a Program, a Function, a FunctionExpression, an Arrow, a StaticBlock, or the value of a Field or an Accessor.
+  mut build(tree: Tree, node: i64): void {
+    this.segments.start()
+    this.marks.clear()
+    this._frames.clear()
+    this._node = node
+    const isField = tree.kind(node) == Kind.Field || tree.kind(node) == Kind.Accessor
+    const root = isField ? tree.last(node) : node
+    if (isField) this._frames.push({ node: node as u32, kind: tree.kind(node) })
+    let at = tree.nodes[root].first as i64
+    while (at <= root) {
+      if (tree.nodes[at].first as i64 != at) { this._leave(tree, at); at++; continue }
+      // Everything that begins here, from the outside to the inside.
+      let next = this._inside[at] as i64
+      while (next > root) next = this._inside[next] as i64
+      let isOver = false
+      while (next != 0 && !isOver) {
+        if (this._enter(tree, next, next == node)) next = this._inside[next] as i64
+        else { at = next; isOver = true }
+      }
+      if (!isOver && this._enter(tree, at, at == node)) this._leave(tree, at)
+      at++
+    }
+    this.segments.finish()
+  }
+
+  /// Whether a node of the function that was built last can run. Nodes of functions inside of it do not count.
+  reaches(node: i64, tree: Tree): bool {
+    const mark = this._markOf(tree, node)
+    if (mark < 0) return false
+    const { group, count } = this.marks[mark]
+    return this.segments.isReachable(group, count)
+  }
+
+  /// Whether the function can end without a `return` or `throw`.
+  fallsOut(): bool { return this.segments.fallsOut }
+
+  /// Whether every way from a node to a normal end of the function passes one of these others. A `throw` is no normal end.
+  passes(tree: Tree, from: i64, others: i64[]): bool {
+    const start = this._markOf(tree, from)
+    if (start < 0) return true
+    const stops = this.segments.all.map(_ => false)
+    const begin = placeOf(tree, from)
+    // In the segments of `from` itself, only what comes later counts the first time.
+    const later = this.segments.all.map(_ => false)
+    for (const other of others) {
+      const mark = this._markOf(tree, other)
+      if (mark < 0) continue
+      const { group, count } = this.marks[mark]
+      for (let i = group as i64; i < (group + count) as i64; i++) {
+        const segment = this.segments.groups[i] as i64
+        stops[segment] = true
+        if (placeOf(tree, other) > begin) later[segment] = true
+      }
+    }
+    const { group, count } = this.marks[start]
+    const open: u32[] = []
+    const isDone = this.segments.all.map(_ => false)
+    for (let i = group as i64; i < (group + count) as i64; i++) {
+      const segment = this.segments.groups[i]
+      if (!this.segments.all[segment as i64].isReachable || later[segment as i64]) continue
+      if (this.segments.returned.includes(segment)) return false
+      for (const next of this.segments.after(segment as i64)) open.push(next)
+    }
+    while (true) {
+      const segment = open.pop()
+      if (segment == null) return true
+      if (isDone[segment as i64] || stops[segment as i64]) continue
+      isDone[segment as i64] = true
+      if (this.segments.returned.includes(segment)) return false
+      for (const next of this.segments.after(segment as i64)) open.push(next)
+    }
+  }
+
+  /// The last mark in front of a node, or -1 if it is not in this function.
+  _markOf(tree: Tree, node: i64): i64 {
+    const place = placeOf(tree, node)
+    let low = 0
+    let high = this.marks.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (this.marks[middle].at <= place) low = middle + 1
+      else high = middle
+    }
+    return node > this._node ? -1 : low - 1
+  }
+
+  /// Goes on with another tree, in the same memory. All that follows has to be about this one.
+  mut open(tree: Tree): void {
+    this._inside.clear()
+    this._inside.reserve(tree.nodes.length)
+    this._branches.clear()
+    this._branches.reserve(tree.nodes.length)
+    let branches: u32 = 0
+    for (let i = 0; i < tree.nodes.length; i++) {
+      if (canBranch(tree, i)) branches++
+      this._branches.push(branches)
+      const first = tree.nodes[i].first as i64
+      if (first == i) { this._inside.push(0); continue }
+      this._inside.push(this._inside[first])
+      this._inside[first] = i as u32
+    }
+  }
+
+  /// From now on, the code belongs to the segments that were made last.
+  mut _forward(at: u64): void {
+    if (!this.segments.forward()) return
+    this.marks.push({ at, group: this.segments.current, count: this.segments.currentCount })
+  }
+
+  /// Returns false if nothing inside of the node belongs to these ways.
+  mut _enter(tree: Tree, node: i64, isRoot: bool): bool {
+    const kind = tree.kind(node)
+    const at = placeOf(tree, node)
+    let decides = false
+    let isDeclared = false
+    // In a `try`, whatever can fail is a branch too.
+    const first = tree.nodes[node].first as i64
+    const isQuiet = this.segments.isTrying() ? first == node && kind > Kind.Name && kind != Kind.Yield : first > 0 && this._branches[first - 1] == this._branches[node]
+    if (this._frames.length > 0) {
+      const top = this._frames.length - 1
+      const { node: parent, kind: outer, seen, decides: outerDecides, isDeclared: outerDeclared } = this._frames[top]
+      if (isType(kind)) return false
+      if (kind != Kind.Decorator) this._frames[top].seen++
+      this._between(tree, parent as i64, outer, seen as i64, node)
+      if (isQuiet && !isRoot && outer != Kind.Field && outer != Kind.Accessor) { this._forward(at); return false }
+      if (kind == Kind.Logical || kind == Kind.Assign || kind == Kind.Paren) decides = outer == Kind.Paren ? outerDecides : isDecided(tree, parent as i64, outer, seen as i64)
+      if (kind == Kind.Name || kind == Kind.Typed || kind == Kind.Paren) isDeclared = outer == Kind.Typed || outer == Kind.Paren ? outerDeclared : isName(tree, parent as i64, outer, seen as i64)
+      const isValue = (outer == Kind.Field || outer == Kind.Accessor) && tree.has(parent as i64, HAS_VALUE) && tree.last(parent as i64) == node
+      if (!isRoot && (isValue && parent as i64 != this._node || kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow || kind == Kind.StaticBlock)) {
+        this._forward(at)
+        return false
+      }
+    }
+    switch (kind) {
+      case Kind.Chain: this.segments.chains.push(0)
+      case Kind.Call: case Kind.Member: case Kind.Index: if (tree.has(node, OPTIONAL)) this.segments.optional()
+      case Kind.Logical: this.segments.choose(choiceOf(tree.flags(node)), decides)
+      case Kind.Assign: if (isLogicalAssign(tree.flags(node))) this.segments.choose(choiceOf(tree.flags(node)), decides)
+      case Kind.Conditional: case Kind.If: this.segments.choose(Choice.Test, false)
+      case Kind.Switch:
+        let hasCase = false
+        for (let part = tree.last(node); part != 0 && !hasCase; part = tree.before(node, part)) hasCase = tree.kind(part) == Kind.Case && tree.has(part, HAS_TEST)
+        this.segments.enterSwitch(hasCase, this._label(tree))
+      case Kind.Case: if (this._frames[this._frames.length - 1].seen > 2) this.segments.fork()
+      case Kind.Try: this.segments.enterTry(tree.has(node, HAS_FINALLY))
+      case Kind.While: case Kind.DoWhile: case Kind.For: case Kind.ForIn: case Kind.ForOf: this.segments.enterLoop(kind, this._label(tree))
+      case Kind.Labeled: if (!isBreakable(tree.kind(tree.last(node)))) this.segments.enterBreak(false, tree.source(tree.firstPart(node)).clone())
+      default: {}
+    }
+    this._forward(at)
+    this._frames.push({ node: node as u32, kind, decides, isDeclared })
+    return true
+  }
+
+  /// What happens between two parts of a node, before the next one begins.
+  mut _between(tree: Tree, parent: i64, kind: Kind, index: i64, node: i64): void {
+    switch (kind) {
+      case Kind.Call: if (index == 1 && tree.has(parent, OPTIONAL)) this.segments.optionalRight()
+      case Kind.Member: case Kind.Index: if (index == 1 && tree.has(parent, OPTIONAL)) this.segments.optionalRight()
+      case Kind.Logical: if (index == 1) this.segments.right()
+      case Kind.Assign: if (index == 1 && isLogicalAssign(tree.flags(parent))) this.segments.right()
+      case Kind.Conditional: case Kind.If:
+        if (index == 1) this.segments.whenTrue()
+        else if (index == 2) this.segments.whenFalse()
+      case Kind.Case: if (index == (tree.has(parent, HAS_TEST) ? 1 : 0)) this.segments.caseBody(false, !tree.has(parent, HAS_TEST))
+      case Kind.Try:
+        if (tree.kind(node) == Kind.Catch) this.segments.enterCatch()
+        else if (index > 0) this.segments.enterFinally()
+      case Kind.While:
+        if (index == 0) this.segments.whileTest(isTrue(tree, node))
+        else this.segments.whileBody()
+      case Kind.DoWhile:
+        if (index == 0) this.segments.doBody()
+        else this.segments.doTest(isTrue(tree, node))
+      case Kind.For:
+        const test = tree.has(parent, HAS_INIT) ? 1 : 0
+        const update = test + (tree.has(parent, HAS_TEST) ? 1 : 0)
+        if (tree.last(parent) == node) this.segments.forBody()
+        else if (index >= update) this.segments.forUpdate()
+        else if (index >= test) this.segments.forTest(isTrue(tree, node))
+      case Kind.ForIn: case Kind.ForOf:
+        if (index == 0) this.segments.eachLeft()
+        else if (index == 1) this.segments.eachRight()
+        else this.segments.eachBody()
+      case Kind.Default: if (index == 1) this.segments.enterDefault()
+      default: {}
+    }
+  }
+
+  mut _leave(tree: Tree, node: i64): void {
+    const lastOne = this._frames.pop()
+    if (lastOne == null) return
+    const { kind, isDeclared, seen } = lastOne
+    const at = node as u64 << 32 | 0xffffffff
+    switch (kind) {
+      case Kind.Name:
+        // A name can fail to be read, but what comes next is a new segment only then.
+        if (!isDeclared) { this.segments.canThrow(); return }
+      case Kind.Chain: this.segments.leaveChain()
+      case Kind.If: case Kind.Conditional: case Kind.Logical: this.segments.chosen()
+      case Kind.Assign: if (isLogicalAssign(tree.flags(node))) this.segments.chosen()
+      case Kind.Switch: this.segments.leaveSwitch()
+      case Kind.Case:
+        const hasTest = tree.has(node, HAS_TEST)
+        if (seen as i64 == (hasTest ? 1 : 0)) this.segments.caseBody(true, !hasTest)
+        if (this.segments.headIsReachable()) return
+      case Kind.Try: this.segments.leaveTry()
+      case Kind.Break: case Kind.Continue:
+        this._forward(at)
+        const label = tree.last(node) == 0 ? "" : tree.source(tree.last(node)).clone()
+        if (kind == Kind.Break) this.segments.goBreak(label)
+        else this.segments.goContinue(label)
+        return
+      case Kind.Return: this._forward(at); this.segments.goReturn(); return
+      case Kind.Throw: this._forward(at); this.segments.goThrow(); return
+      case Kind.Call: case Kind.ImportCall: case Kind.Member: case Kind.Index: case Kind.New: this.segments.canThrow()
+      case Kind.Yield: this.segments.goYield()
+      case Kind.While: case Kind.DoWhile: case Kind.For: case Kind.ForIn: case Kind.ForOf: this.segments.leaveLoop()
+      case Kind.Default: this.segments.leaveDefault()
+      case Kind.Labeled: if (!isBreakable(tree.kind(tree.last(node)))) this.segments.leaveBreak()
+      default: {}
+    }
+    this._forward(at)
+    if (kind == Kind.Call && seen == 1 && tree.has(node, OPTIONAL)) this.segments.optionalRight()
+  }
+
+  /// The label right in front of the node that is entered, or "".
+  _label(tree: Tree): string {
+    const { node, kind } = this._frames[this._frames.length - 1]
+    return kind == Kind.Labeled ? tree.source(tree.firstPart(node as i64)).clone() : ""
+  }
+}
+
+/// All that has ways of its own, in the order of the text, for `Flow.build`.
+export function codeIn(tree: Tree): i64[] {
+  const found: i64[] = []
+  for (let node = 1; node < tree.nodes.length; node++) switch (tree.kind(node)) {
+    case Kind.Program: case Kind.Arrow: case Kind.StaticBlock: found.push(node)
+    case Kind.Function: case Kind.FunctionExpression: if (tree.has(node, HAS_BODY)) found.push(node)
+    case Kind.Field: case Kind.Accessor: if (tree.has(node, HAS_VALUE)) found.push(node)
+    default: continue
+  }
+  found.sort((a, b) => placeOf(tree, a) < placeOf(tree, b) ? -1 : 1)
+  return found
+}
+
+/// When a node is entered. Nodes that begin at the same one are entered from the outside to the inside, and left from the inside to the outside.
+function placeOf(tree: Tree, node: i64): u64 { return tree.nodes[node].first as u64 << 32 | (0xfffffffe - node) as u64 }
+
+function canBranch(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue:
+    case Kind.Labeled: case Kind.Switch: case Kind.Case: case Kind.Try: case Kind.Logical: case Kind.Conditional: case Kind.Yield: case Kind.Chain: case Kind.Default: return true
+    case Kind.Assign: return isLogicalAssign(tree.flags(node))
+    case Kind.Call: case Kind.Member: case Kind.Index: return tree.has(node, OPTIONAL)
+    default: return false
+  }
+}
+
+function isType(kind: Kind): bool { return kind >= Kind.TypeAnnotation || kind == Kind.Modifiers || kind == Kind.Interface || kind == Kind.TypeAlias || kind == Kind.Implements }
+
+function isBreakable(kind: Kind): bool { return kind >= Kind.For && kind <= Kind.DoWhile || kind == Kind.Switch }
+
+function isLogicalAssign(token: u8): bool { return token == Token.BothAssign as u8 || token == Token.EitherAssign as u8 || token == Token.CoalesceAssign as u8 }
+
+function choiceOf(token: u8): Choice {
+  if (token == Token.Both as u8 || token == Token.BothAssign as u8) return Choice.And
+  return token == Token.Either as u8 || token == Token.EitherAssign as u8 ? Choice.Or : Choice.Nullish
+}
+
+/// Whether a part of a node decides where it goes on.
+function isDecided(tree: Tree, parent: i64, kind: Kind, index: i64): bool {
+  switch (kind) {
+    case Kind.If: case Kind.Conditional: case Kind.While: return index == 0
+    case Kind.DoWhile: return index == 1
+    case Kind.For: return tree.has(parent, HAS_TEST) && index == (tree.has(parent, HAS_INIT) ? 1 : 0)
+    case Kind.Logical: return true
+    case Kind.Assign: return isLogicalAssign(tree.flags(parent))
+    default: return false
+  }
+}
+
+/// Whether a Name at this place is neither read nor written.
+function isName(tree: Tree, parent: i64, kind: Kind, index: i64): bool {
+  switch (kind) {
+    case Kind.Labeled: case Kind.Declarator: return index == 0
+    case Kind.Break: case Kind.Continue: case Kind.ArrayPattern: case Kind.Rest: case Kind.Catch: case Kind.ImportSpecifier: case Kind.ImportDefault: case Kind.ImportNamespace: return true
+    case Kind.Function: case Kind.FunctionExpression: case Kind.Class: case Kind.ClassExpression: return index == 0 && tree.has(parent, HAS_NAME)
+    case Kind.Property: return index == 0 && !tree.has(parent, COMPUTED) && !tree.has(parent, SHORTHAND)
+    case Kind.Method: case Kind.Field: case Kind.Accessor: return index == 0 && !tree.has(parent, COMPUTED)
+    default: return false
+  }
+}
+
+/// Whether a condition is always true. Only a literal is known to be.
+function isTrue(tree: Tree, node: i64): bool {
+  let inside = node
+  while (tree.kind(inside) == Kind.Paren) inside = tree.last(inside)
+  const text = tree.source(inside)
+  switch (tree.kind(inside)) {
+    case Kind.True: case Kind.Regex: return true
+    case Kind.String: return text.length > 2
+    // All that is not made of zeros: `0x0`, `.0e1` and `0n` are 0.
+    case Kind.Number: case Kind.BigInt: return !isZero(text)
+    default: return false
+  }
+}
+
+function isZero(text: string): bool {
+  const bytes = text.bytes()
+  const hasBase = bytes.length > 1 && bytes[0] == "0" && bytes[1] >= "A"  && bytes[1] != "e" && bytes[1] != "E" && bytes[1] != "n" && bytes[1] != "_"
+  for (let i = hasBase ? 2 : 0; i < bytes.length; i++) {
+    if (!hasBase && (bytes[i] == "e" || bytes[i] == "E")) return true
+    if (bytes[i] != "0" && bytes[i] != "." && bytes[i] != "_" && bytes[i] != "n") return false
+  }
+  return true
+}
