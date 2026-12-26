@@ -912,7 +912,8 @@ Hardly anybody has one like these yet.
     a `return` in it is a template or a sum, it never can, and the syntax tree says so. Most tests that call `label(n)` or the like were kept twice.
   - **What an arrow function needs until it is finished is in a box.** It made each entry of the list of arrow functions 688 bytes large, for as long as the program was checked.
   - **A test file is let go of once it is compiled**, unless another file imports it. A thread kept all that it had parsed until the end, 0.7 MB for each of its portions.
-- **Not taken:** freeing the code of each function once it is generated. 1 MB less is in use at the peak of a thread, but these are small blocks and the generator asks for large ones, so all of them together took 1 MiB more from the system. Large blocks that grow where they are, each with
+  - **Most portions have the same size, 48 KB.** They began with 72 and ended with 40, and the largest decides how much a thread needs. There are also fewer of them now, and for each the standard library is checked again.
+- **Not taken:** portions of 40 KB from the start: 3 MiB less than with 48, but 4.6 % more instructions than before. Freeing the code of each function once it is generated. 1 MB less is in use at the peak of a thread, but these are small blocks and the generator asks for large ones, so all of them together took 1 MiB more from the system. Large blocks that grow where they are, each with
   4 MB of addresses for itself, so that any can become any other: 1 MiB less for 0.6 % more instructions and 120 lines. Letting the compiling process forget machine code that it has placed: the number would fall, but the process that runs the tests still has the same pages.
 - **Numbers** (M1 Max, 8 threads, other programs running, in turns, medians of 15), all processes, 10,000 tests in 100 files:
 
@@ -922,8 +923,11 @@ Hardly anybody has one like these yet.
 | no second copy | 103.0 | 99.4 | 4,751 |
 | boxes for arrow functions | 98.0 | 94.5 | 4,746 |
 | test files let go of | 92.3 | 88.8 | 4,742 |
+| portions of 48 KB | 87.6 | 84.1 | 4,582 |
 
-  1,000 tests in one file: 31.0 → 28.9 resident, 594 → 586 M instructions. The IR of all 460 programs in `apps`, `benchmarks` and `examples` is the same.
+  The time fell from 85 to 79 ms (medians of 41). 1,000 tests, resident: 31.0 → 28.9 in one file and 32.7 → 30.1 in 100, with 1 % fewer instructions. 1 test: as before. The IR of all 460 programs in `apps`, `benchmarks` and `examples` is the same.
+- **Not measured:** Linux.
+- **Left:** Bun needs 54 MiB. Each of the eight threads still has about 8: 2 for the standard library, 4 for the checked code and types of its tests, where no part is larger than 0.6, and 2 that are free but have the wrong size. The process that runs the tests has 13.
 
 ### LSP tests reuse their large-stack workers
 
