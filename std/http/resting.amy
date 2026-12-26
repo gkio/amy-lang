@@ -1,0 +1,162 @@
+//! Connections of `server.answer` that have nothing to say. A light task keeps at least a page of stack while it waits, which is 16 KB
+//! on a Mac, and all that its deepest call ever used. Most connections are silent most of the time, and there can be thousands of
+//! them. So after a while without a request, the task of a connection ends, and all that is left is its socket in a list. When the
+//! client goes on, the connection gets a new task.
+//!
+//! That only pays off for many connections. As long as there are `few`, each waits in its task, with a time limit, and nobody looks.
+//!
+//! Nobody loses a request on the way: a socket is first put into the list and then registered in a queue of the system, which
+//! reports it once, also if something had arrived before that.
+import { Socket } from "net";
+import { DONE, LATE, Source, endWait, freeSource, newSource, signalsOf, waitForSide } from "threads/light";
+import { closePoller, newEvents, newPoller, watchOnce } from "threads/poller";
+import { Worker, amy_load, amy_pointer, usePool } from "threads/pool";
+import { now } from "threads/system";
+
+/// So many connections can have a task each while they are silent, which takes about 5 MB.
+function few(): i64 { return 256; }
+
+/// What is known of the connection whose socket has a number. The system always gives out the lowest free one.
+struct Place {
+  /// The connection if it rests. Otherwise a task has it.
+  socket: Socket | null
+  /// What the task waits with, a `Source`, or 0 if there is no such connection.
+  source: i64
+  /// The number of its wait when somebody last looked, or 0 if it did something else, and since when it is known to be silent,
+  /// in milliseconds.
+  wait: i64
+  since: i64
+}
+
+/// A wait that takes too long for a task.
+export struct Tired { worker: i64, wait: i64 }
+
+export struct Resting {
+  /// Where the system reports which of these can be read again, and room for that. Below 0 without one, and then none may rest.
+  queue: i32
+  events: i64
+  _open: bool
+  _places: Place[]
+  /// How many connections there are, and whether nobody looks after them, because there were only few.
+  _count: i64
+  _unwatched: bool
+
+  /// Whether connections should rest.
+  crowded(): bool { return this._open && this._count > few(); }
+
+  /// Has to know each connection before it has a task. Returns whether somebody has to begin to look after them.
+  mut enter(socket: Socket): bool {
+    const at = socket._file.number;
+    while (this._places.length <= at) this._places.push({ socket: null, source: 0, wait: 0, since: 0 });
+    this._places[at].source = socket._source as i64;
+    this._places[at].wait = 0;
+    this._count += 1;
+    const first = this._unwatched && this.crowded();
+    if (first) this._unwatched = false;
+    return first;
+  }
+
+  /// Forgets a connection. Its socket must still be open, since the next one can have the same number.
+  mut leave(at: i64) {
+    this._places[at].source = 0;
+    this._count -= 1;
+  }
+
+  /// Takes a connection whose task is about to end. If the system cannot watch it, the task keeps it.
+  mut rest(mut socket: Socket | null) {
+    if (socket == null || !this._open) return;
+    const at = socket._file.number;
+    exchange(mut this._places[at].socket, mut socket);
+    unsafe { if (!watchOnce(this.queue, at as i32, amy_pointer(at + 1))) exchange(mut this._places[at].socket, mut socket); }
+  }
+
+  /// Hands out a connection that the system has reported and that needs a task again. It can be gone by now, or have one already.
+  mut take(source: Ptr<u8>, mut ready: Socket[]) {
+    const at = source as i64 - 1;
+    if (at < 0 || at >= this._places.length) return;
+    this._places[at].wait = 0;
+    this._moveOut(at, mut ready);
+  }
+
+  /// Finds those that rest for longer than `patience` milliseconds, and the tasks that are in the same wait as the last time. If there
+  /// are only few by now, a task is only found if it waits for longer than `patience`, since it may have no time limit of its own.
+  /// Returns false if there are no connections at all: then nobody has to look before `enter` says so.
+  mut look(patience: i64, mut late: Socket[], mut tired: Tired[]): bool {
+    const time = now() / 1000000;
+    for (let at = 0; at < this._places.length; at++) {
+      if (this._places[at].source == 0) continue;
+      if (this._places[at].socket != null) {
+        if (time - this._places[at].since < patience) continue;
+        this._moveOut(at, mut late);
+        this.leave(at);
+        continue;
+      }
+      unsafe {
+        const side = __address((amy_pointer(this._places[at].source) as Ptr<Source>)[0].read);
+        const worker = amy_load(__address(side[0].waiter));
+        const wait = worker == 0 ? 0 : amy_load(__address(side[0].wait));
+        if (wait != 0 && wait == this._places[at].wait) {
+          if (this.crowded() || time - this._places[at].since >= patience) tired.push({ worker: worker, wait: wait });
+          continue;
+        }
+        this._places[at].wait = wait;
+        this._places[at].since = time;
+      }
+    }
+    this._unwatched = this._count == 0;
+    return this._count > 0;
+  }
+
+  /// Hands out all that rest, to be closed. From now on, connections keep their tasks.
+  mut end(mut rest: Socket[]) {
+    this._open = false;
+    for (let at = 0; at < this._places.length; at++) if (this._places[at].socket != null) { this._moveOut(at, mut rest); this.leave(at); }
+  }
+
+  mut _moveOut(at: i64, mut to: Socket[]) {
+    let socket: Socket | null = null;
+    exchange(mut this._places[at].socket, mut socket);
+    if (socket != null) to.push(socket);
+  }
+
+  mut drop() { unsafe { if (this.queue >= 0) closePoller(this.queue, amy_pointer(this.events) as Ptr<i64>); } }
+}
+
+/// `wanted` says whether connections may rest at all. If the system has no more files, they cannot either.
+export function resting(wanted: bool): Resting {
+  let queue = wanted ? newPoller() : -1 as i32;
+  const events = queue < 0 ? null : newEvents(queue);
+  if (queue >= 0 && events == null) { closePoller(queue, null); queue = -1; }
+  return { queue: queue, events: events as i64, _open: queue >= 0, _places: [], _count: 0, _unwatched: true };
+}
+
+/// Lets a task go on whose wait took too long, unless it did already.
+export function tell(tired: Tired) { unsafe { endWait(amy_pointer(tired.worker) as Ptr<Worker>, tired.wait, LATE); } }
+
+/// Waits for a queue of the system as others wait for a socket.
+export struct Bell {
+  _queue: i32
+  _source: Ptr<Source>
+
+  /// How often the queue had something new so far.
+  count(): i64 { unsafe { return signalsOf(__address(this._source[0].read)); } }
+
+  /// Waits until that is more than `seen`. Returns false if this task should stop, or if the system cannot watch the queue, which
+  /// the first call says.
+  mut wait(seen: i64): bool {
+    unsafe { return waitForSide(usePool(), this._queue, this._source, __address(this._source[0].read), seen) == DONE; }
+  }
+
+  mut drop() { unsafe { freeSource(usePool(), this._source); } }
+}
+
+export function bellOf(queue: i32): Bell { return { _queue: queue, _source: newSource(usePool()) }; }
+
+/// Exchanges two values without copying them.
+export function exchange<T>(mut a: T, mut b: T) {
+  unsafe {
+    let kept = __read(a);
+    __write(a, __read(b));
+    __write(b, kept);
+  }
+}

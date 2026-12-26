@@ -553,6 +553,19 @@ each in a list. `answer` has a light task for each, so its state is in ordinary 
 answer and refusing what is malformed are the same functions. `answer` sends all answers that are ready together, before it
 waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
 
+**A silent connection has no task.** A light task that waits keeps at least one page of stack, 16 KB on a Mac, and most connections are silent
+most of the time. So if there are more than 256 and `answer` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
+the list of `http/resting`. When the client goes on, it gets a new task. With fewer connections, each waits in its task with a time limit.
+
+- *Who notices.* One task looks through all connections each second, from the moment there are more than 256 until there are none. Whether connections may
+  rest only changes under the lock that also says whether somebody looks, so none ever waits without a time limit and without somebody who looks.
+  If one is in the same wait as the last time, that wait
+  is ended with `LATE`. A time limit for each connection would cost something for each request, and one that runs out looks at every light task of the program.
+- *Why no request is lost.* The socket is put into the list first and then registered in a second `kqueue` or `epoll`, which reports it once, also if
+  something had arrived before. The first queue has that one as one more file. A connection that is found wrongly gets a task, hears nothing, and rests again.
+- *Without it.* If the system has no more files or cannot watch a socket, the connection keeps its task and waits with a time limit. The same if
+  `patience` is less than 0.8 seconds.
+
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
 outlive the tasks.

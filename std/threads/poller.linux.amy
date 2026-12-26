@@ -68,6 +68,19 @@ export function watch(poller: i32, socket: i32, source: Ptr<u8>, writes: bool): 
   }
 }
 
+/// Has `poll` report once that a socket can be read, also if it can already: EPOLLIN and EPOLLONESHOT. Returns false if the system refuses.
+export function watchOnce(poller: i32, socket: i32, source: Ptr<u8>): bool {
+  unsafe {
+    let event: Space = noSpace();
+    const parts = __address(event) as Ptr<i32>;
+    parts[0] = 0x40000001;
+    parts[words() - 2] = source as i64 as i32;
+    parts[words() - 1] = (source as i64 >> 32) as i32;
+    // It stays registered after that, and then the system only has to be asked again.
+    return epoll_ctl(poller, 3, socket, parts) == 0 || epoll_ctl(poller, 1, socket, parts) == 0;
+  }
+}
+
 /// Waits until some sockets are ready, for that many nanoseconds, or without end if that is less than 0. Returns how many.
 export function poll(poller: i32, events: Ptr<i64>, nanoseconds: i64): i64 {
   unsafe {
