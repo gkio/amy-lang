@@ -1,0 +1,26 @@
+// A text can be cut inside of a character. JSON has to be UTF-8 all the same.
+const cut = "é".slice(0, 1)
+print(JSON.stringify(cut))
+print(JSON.stringify([`a${cut}\n`, "日本".slice(0, 5), "🎉".slice(1, 4), "é🎉日"]))
+const map = new Map<string, i64>()
+map.set(cut, 1)
+print(JSON.stringify(map))
+
+// At each place of the blocks that are checked together.
+let wrong = 0
+for (let n = 0; n < 200; n++) {
+  const start = "a".repeat(n)
+  for (const character of ["é", "日", "🎉"]) {
+    if (JSON.stringify(start + character) != `"${start}${character}"`) wrong++
+    if (JSON.stringify(start + character.repeat(40)) != `"${start}${character.repeat(40)}"`) wrong++
+    for (let size = 1; size < character.length; size++) {
+      if (JSON.stringify(start + character.slice(0, size)) != `"${start}${"\u{fffd}".repeat(size)}"`) wrong++
+      if (JSON.stringify(start + character.slice(size, character.length) + start) != `"${start}${"\u{fffd}".repeat(character.length - size)}${start}"`) wrong++
+    }
+  }
+}
+print(wrong)
+//= "�"
+//= ["a�\n","日��","���","é🎉日"]
+//= {"�":1}
+//= 0
