@@ -408,11 +408,13 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 
 ### Routes, headers and answers in pieces cost nothing to those who do not use them ([#171](https://github.com/gkio/amy-lang/issues/171))
 
-- **Decision:** `request.match` goes through path and pattern without allocating, and only once they fit a second time for the names. So a handler can try twenty patterns. Each piece of a body in chunks looks only at what is new: with one-byte chunks,
+- **Decision:** the routes run for each request and compare without allocating. Only `request.param` goes through the path again, for the name it wants. The path is found once for all of them, which took a route from 235 to 185 instructions.
+  So 42 routes instead of 2 cost 7,500 more for each request, 20 %. A tree of routes, as Bun has it, would need functions that are kept. These cannot fail or go to another thread. Each piece of a body in chunks looks only at what is new: with one-byte chunks,
   reading from the start each time would have been quadratic. The chunks are moved together in the buffer they came in.
 - **Files** are read 64 KiB at a time into the buffer of the connection, and up to 4 KiB of the end go out with the next answer. `sendfile` was not tried.
 - **Headers behind the last chunk** are read once too: 48 KB of them and then 10,000 packets of one byte took 3.4 s of processor time, now 0.46, and with `Server` 2.6 → 0.11.
 - **Cost:** 18 KB more code in a program with a server, and 64 KiB more memory in all, with 1 connection as with 240.
+- **`app.get` instead of `request.match` in one handler:** 1 to 2 % more instructions with `serve` and with `Server`, and the same memory.
 - **Numbers:** against the version before, in turns on a busy M1 Max: `Server` 31,962 → 31,894 instructions for each request with 64 connections, `serve` 38,369 → 39,120 (+2 %), and 3 to 5 % more with 240, with the same number of answers per second. Our own code is about 2 % of the
   samples in both, the rest is the system.
 

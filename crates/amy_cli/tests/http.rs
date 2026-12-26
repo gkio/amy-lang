@@ -7,22 +7,22 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ONE_BY_ONE: &str = r#"
-import { Request, Server } from "http";
+import { Request, Response, Server } from "http";
 
 let server = try new Server(0);
 print(server.port);
 let running = true;
 while (running) {
-  const request = server.next();
-  const path = request.path();
-  if (path == "/echo") server.respond(request, { body: request.body().clone() });
-  else if (path == "/large") server.respond(request, { body: "0123456789".repeat(3000000) });
-  else if (path == "/none") server.respond(request, { body: "ignored", status: 204 });
-  else if (path == "/status") server.respond(request, { body: "ignored".repeat(20000), status: parseInt(after(request)) ?? 500 });
-  else if (path == "/silent") continue;
-  else if (path == "/quit") { server.respond(request, { body: "bye" }); running = false; }
-  else if (path == "/header") server.respond(request, { headers: [["x-one", "1"], ["x-two", request.query("value") ?? "-"]], type: "" });
-  else server.respond(request, { body: `${request.method()} ${path} [${after(request)}] ${request.header("x-Test") ?? "-"}`, status: 201, type: "text/html" });
+  server.answer(app => {
+    app.all("/echo", request => Response.text(request.body().clone()));
+    app.get("/large", () => Response.text("0123456789".repeat(3000000)));
+    app.get("/none", () => ({ body: "ignored", status: 204 }));
+    app.get("/status", request => Response.text("ignored".repeat(20000), parseInt(after(request)) ?? 500));
+    app.get("/silent", () => { throw new Error("no answer"); });
+    app.get("/quit", () => { running = false; return Response.text("bye"); });
+    app.get("/header", request => ({ headers: [["x-one", "1"], ["x-two", request.query("value") ?? "-"]], type: "" }));
+    app.all("/*", request => ({ body: `${request.method()} ${request.path()} [${after(request)}] ${request.header("x-Test") ?? "-"}`, status: 201, type: "text/html" }));
+  });
 }
 
 /// What was sent behind the `?`.
@@ -32,7 +32,7 @@ function after(request: Request): ref string { const url = request.url(); return
 const AT_ONCE: &str = r#"
 import { Channel } from "channels";
 import { exists } from "fs";
-import { Request, serve } from "http";
+import { Request, Response, serve } from "http";
 import { Group, sleep } from "tasks";
 
 function run() throws {
@@ -40,19 +40,17 @@ function run() throws {
   const stop = stops.sender();
   const group = new Group();
   try group.task(() => {
-    try serve(0, request => {
-      const path = request.path();
-      if (path == "/echo") return { body: request.body().clone() };
-      if (path == "/large") return { body: "0123456789".repeat(3000000) };
-      if (path == "/none") return { body: "ignored", status: 204 };
-      if (path == "/status") return { body: "ignored".repeat(20000), status: parseInt(after(request)) ?? 500 };
-      if (path == "/silent") throw new Error("no answer");
-      if (path == "/quit") { try stop.send(true); return { body: "bye" }; }
-      if (path == "/busy") { while (!exists(after(request))) {} return { body: "done" }; }
-      if (path == "/sleep") { try sleep(parseInt(after(request)) ?? 0); return { body: "slept" }; }
-      if (path == "/header") return { headers: [["x-one", "1"], ["x-two", request.query("value") ?? "-"]], type: "" };
-      const text = `${request.method()} ${path} [${after(request)}] ${request.header("x-Test") ?? "-"}`;
-      return { body: text, status: 201, type: "text/html" };
+    try serve(0, app => {
+      app.all("/echo", request => Response.text(request.body().clone()));
+      app.get("/large", () => Response.text("0123456789".repeat(3000000)));
+      app.get("/none", () => ({ body: "ignored", status: 204 }));
+      app.get("/status", request => Response.text("ignored".repeat(20000), parseInt(after(request)) ?? 500));
+      app.get("/silent", () => { throw new Error("no answer"); });
+      app.get("/quit", () => { try stop.send(true); return Response.text("bye"); });
+      app.get("/busy", request => { while (!exists(after(request))) {} return Response.text("done"); });
+      app.get("/sleep", request => { try sleep(parseInt(after(request)) ?? 0); return Response.text("slept"); });
+      app.get("/header", request => ({ headers: [["x-one", "1"], ["x-two", request.query("value") ?? "-"]], type: "" }));
+      app.all("/*", request => ({ body: `${request.method()} ${request.path()} [${after(request)}] ${request.header("x-Test") ?? "-"}`, status: 201, type: "text/html" }));
     }, { listening: port => print(port) });
   });
   try stops.receive();
@@ -518,34 +516,35 @@ fn survives_damaged_requests(server: Server) {
 
 /// What a site needs: routes, JSON, forms, cookies, files, and answers in pieces.
 const SITE: &str = r#"
-import { cookie, files, Response, serve } from "http";
+import { cookie, Response, serve } from "http";
 import { args } from "process";
 import { Group, sleep } from "tasks";
 
 struct User { name: string }
 
-try serve(0, (request, mut reply) => {
-  const user = request.match("GET /users/:id/:part");
-  if (user != null) return Response.json([user.get("id"), user.get("part"), request.query("q") ?? "-", request.cookie("seen") ?? "-", request.address()]);
-  if (request.match("POST /users") != null) { const user: User = try request.json(); return Response.json(user, 201); }
-  if (request.match("POST /form") != null) return { body: request.form("a b") ?? "none", headers: [cookie("seen", "a;b", { maxAge: 60 })] };
-  if (request.match("/away") != null) return Response.redirect("/users/1/a");
-  if (request.match("/pieces") != null) {
+try serve(0, app => {
+  app.header("x-all", "1");
+  app.use(request => request.path() == "/secret" ? { status: 401 } : null);
+  app.get("/users/:id/:part", request => Response.json([request.param("id"), request.param("part"), request.query("q") ?? "-", request.cookie("seen") ?? "-", request.address()]));
+  app.post("/users", request => { const user: User = try request.json(); return Response.json(user, 201); });
+  app.post("/form", request => ({ body: request.form("a b") ?? "none", headers: [cookie("seen", "a;b", { maxAge: 60 })] }));
+  app.delete("/form", () => ({ status: 204 }));
+  app.post("/:any", () => ({ status: 204 }));
+  app.all("/away", () => Response.redirect("/users/1/a"));
+  app.get("/pieces", (request, reply) => {
     try reply.start({ type: "text/event-stream" });
     for (let i = 0; i < 3; i++) { try reply.write(`piece ${i}\n`); try sleep(5); }
     return { body: "end" };
-  }
-  if (request.match("/endless") != null) { while (true) { try reply.write("more"); try sleep(5); } }
-  if (request.match("/caught") != null) {
+  });
+  app.get("/endless", (request, reply) => { while (true) { try reply.write("more"); try sleep(5); } });
+  app.get("/caught", (request, reply) => {
     try reply.start({});
     try { const group = new Group(); try group.limit(200); try reply.write("x".repeat(30000000)); } catch (late) {}
     return { body: "end" };
-  }
-  if (request.match("/late-file") != null) { try reply.start({}); return try Response.file(`${args()[0]}/a.css`); }
-  if (request.match("/breaks") != null) { try reply.write("some"); throw new Error("on purpose"); }
-  const asset = request.match("GET /assets/*");
-  if (asset != null) return files(args()[0], asset.get("*"));
-  return { body: "Not found", status: 404 };
+  });
+  app.get("/late-file", (request, reply) => { try reply.start({}); return try Response.file(`${args()[0]}/a.css`); });
+  app.get("/breaks", (request, reply) => { try reply.write("some"); throw new Error("on purpose"); });
+  app.files("/assets/*", args()[0]);
 }, { listening: port => print(port), largestBody: 100 });
 "#;
 
@@ -568,9 +567,13 @@ fn serves_a_site() {
         read_answer(&mut stream)
     };
     assert_eq!(ask("GET /users/a%2Fb/%C3%A9?q=x+y&q=2", "cookie: a=1; seen=q%3B").1, r#"["a/b","é","x y","q;","127.0.0.1"]"#);
-    for path in ["GET /users/1", "GET /users//a", "GET /users/1/a/", "POST /users/1/a", "GET /users%2F1/a"] {
-        assert!(ask(path, "").0.starts_with("HTTP/1.1 404 "), "{path}");
+    for path in ["GET /users/1", "GET /users//a", "GET /users/1/a/", "GET /users%2F1/a"] {
+        let (head, _) = ask(path, "");
+        assert!(head.starts_with("HTTP/1.1 404 ") && head.contains("x-all: 1\r\n"), "{path}: {head}");
     }
+    let (head, _) = ask("GET /form", "");
+    assert!(head.starts_with("HTTP/1.1 405 ") && head.contains("allow: POST, DELETE\r\n"), "{head}");
+    assert!(ask("GET /secret", "").0.starts_with("HTTP/1.1 401 "));
     let (head, body) = ask("POST /users", "\n\n{\"name\":\"Ann\"}");
     assert!(head.starts_with("HTTP/1.1 201 ") && head.contains("Content-Type: application/json") && body == r#"{"name":"Ann"}"#, "{head}{body}");
     let (head, body) = ask("POST /users", "\n\n{\"nam\":1}");
