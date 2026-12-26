@@ -7,7 +7,7 @@ last commit that changed the compiler is compared with the one before it.
 First, the machine code of all programs in `benchmarks`, `apps` and `examples` is compared, which runs none of them. Then `amy profile compare`
 says of each benchmark whose code changed whether it is faster, and why. It is the only one that judges.
 
-Needs hyperfine 2 for the other languages, which are Bun, Rust, Blood, Go and Zig if they are there. A compiler that is not in the path, like that
+Needs hyperfine 2 for the page and the other languages, which are Bun, Rust, Blood, Go and Zig if they are there. A compiler that is not in the path, like that
 of Blood, can be unpacked into `target/blood`. `RUNS` says how often each version of Amy runs."""
 import json
 import math
@@ -352,7 +352,8 @@ def main():
         answers = {name: said for name, said in answers.items() if said["status"] == "ok"}
         for name, code in code_rows(answers):
             print(f"{name}: {'; '.join(calls_of(change) for change in code['changed'][:2])}")
-        programs = dict(zip(pictures.BENCHMARKS, pool.map(lambda name: build(name, amy), pictures.BENCHMARKS)))
+        others = shutil.which("hyperfine")
+        programs = dict(zip(pictures.BENCHMARKS, pool.map(lambda name: build(name, amy), pictures.BENCHMARKS))) if others else {}
     said = {}
     for name in pictures.BENCHMARKS:
         source = f"benchmarks/{name}/{name}.amy"
@@ -361,6 +362,11 @@ def main():
             print(f"\rComparing {name} with before", end="", flush=True)
             said[name] = ask(amy, old, root / source, RUNS, arguments(name))
     print()
+    if not others:
+        rows = [row for name in said if (row := compare(name, {"amy": [0]}, said[name]))]
+        for row in rows:
+            print(f"{row['title']:<26}{row['verdict']}  {why(row)}")
+        sys.exit(f"{headline(rows)}. Without hyperfine, nothing is compared with other languages, and benchmarks/COMPARE.md stays as it was")
     times = measure(programs)
     rows = [row for name in programs if (row := compare(name, times[name], said[name]))]
     rows.sort(key=lambda row: row["ratio"])
