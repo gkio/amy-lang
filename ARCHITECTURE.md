@@ -471,7 +471,9 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
   them. Workers stay until the program ends, so whoever still looks at one that left finds nothing there, or a new task that it may take.
 - *Waiting.* A thread that waits for a task runs others meanwhile, but only from the thread that took it. Those belong to what it
   waits for, so the wait cannot get longer through something unrelated. It works with one thread as well, since a
-  task that nobody took is run by whoever joins it.
+  task that nobody took is run by whoever joins it. For the same reason, a thread that waits for a part of an array takes other parts
+  of that array from anyone: the array needs them all. Nobody may read a task before it has taken it, so the place says which array a
+  part is of, in 15 bits that no address uses.
 - *Sleeping.* A thread looks for work for 0.1 to 0.2 ms before it sleeps. It says that it is going to and looks once more
   before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
   Before that, it writes out what was printed. That can take as long as nobody reads it, so a thread for light tasks does it

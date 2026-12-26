@@ -1106,6 +1106,53 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Watch out:** the same comparison gave 2.8 times for 50,000 files at a load of 115, and 1.1 at 3. Four threads get more of a busy computer than one, which is no merit of the program.
 - **Still open:** `--wait` was meant to be twice as fast for 50,000 files. On APFS it is not. Linux is not measured.
 
+### Few items are one block, also when maps are nested
+
+- **Why:** `parallelMap` works in blocks, never larger than a sixteenth of what is left. Of ten items, each was a block of its own, with all that belongs to one around it: 35 instructions for an item that takes 4. That was
+  the largest part of Skynet, where a million items are maps of ten.
+- **Decision:** fewer than 32 items are one block. In it, a thread only looks before each item whether somebody needs work, as it already did for slow items. The first map of all goes on item by item while
+  it does not know yet whether calling others was in vain.
+- **Safe because** nobody else reads a range, so there is no order in memory to keep. The thread looks before it takes the next item, not after: of two items, the second one would otherwise never be given away.
+- **Not taken:** leaving out the group of a range until something is given away (some 8 of about 150 instructions for a map). A second loop for one thread, since its code would be there twice for one case.
+- **Numbers** (busy M1 Max, 31 rounds in turns, the median): Skynet with `parallelMap`, one thread: 4.57 → 2.20 ms and 83 → 61 M instructions, Rayon 2.62 ms and 68 M. Eight threads: 0.94 → 0.64 ms, Rayon 2.28.
+  Ten cheap items: 13 % fewer instructions.
+
+### `join` calls the function of a task directly
+
+- **Why:** `join` read the address of the function from the memory of the task. Others can have that address, so LLVM could not know what it is, and called it through the pointer. For Rayon's `join`, the function is a part
+  of the type.
+- **Decision:** `Task` holds the address of the function as well. Where `join` comes after `run` in the same function, LLVM puts both in place, follows the value and sees a constant. What a task needs that somebody else took
+  has moved out of `join`, so that it is small enough for that. A task that its own thread runs in `join` no longer notes that it is over, since nobody asks.
+- **Safe because** no order in memory has changed: who runs a task is still decided by the one exchange of its place. If this thread wins it, no other has seen the task.
+- **Not taken:** keeping tasks to oneself until somebody asks, as Spice does and chili with 63 of 64 tasks. Between two looks, all others would find nothing while this thread is in a long task. A type for each function in `Task`:
+  the same code, but `[group.run(a), group.run(b)]` would no longer be an array.
+- **The ceiling:** without the fence in `put`, Fibonacci takes 1 % fewer cycles, and without the atomic exchange 6 %. A store with `release` instead of the fence takes 17 % more.
+- **Cost:** 8 bytes more for each `Task`.
+- **Numbers** (busy M1 Max, in turns): Fibonacci of 35, one thread, 15 rounds: 160 → 121 ms and 504 → 382 M cycles, Rayon 116 ms and 367. Fibonacci of 27, 31 rounds: one thread 3.36 → 2.61 ms, Rayon 2.55; eight threads
+  0.72 → 0.60, Rayon 0.54. Skynet with `group.run`, 21 rounds: one thread 12.6 → 11.0 ms.
+
+### The first `parallelMap` looks for one function in fewer libraries
+
+- **Why:** before the first thread starts, `findSleep` looked for two functions of the system in all libraries there are, which took 17 of the 28 µs that making the pool takes.
+- **Decision:** `RTLD_NEXT` instead of `RTLD_DEFAULT`, which only asks the libraries of the program: 7 µs.
+- **Not taken:** `dlopen` of the one library is as fast, but a program that names `dlopen` loads [`Security` and `CoreFoundation`](#security-and-corefoundation-are-loaded-by-their-first-call-103) at its start.
+- **Where the rest goes:** the system needs about 28 µs for the first thread and 10 to 13 for each other one, of which up to 5 are `mprotect` for the stack. The same in C, seven threads and nothing around the work, is the floor:
+  148 µs when this took 173 (with the random numbers left out as well, see [Tried and dropped](#tried-and-dropped)). Rayon starts its threads before the clock.
+- **Numbers** (busy M1 Max, 80 rounds in turns, eight threads, the first map of 100 items of 1.9 µs): median 152 → 142 µs, least 124 → 119. That is little more than the noise. The 10 µs were measured alone, 100 times.
+
+### Who waits for a part of an array takes other parts of it
+
+- **Why:** a thread that waits for a part only took work from the thread that has it. If that one had given everything on, there was nothing to take. With nearly all the work at the end of an array, the first thread was
+  done after 0.6 of 4.3 ms and only waited from then on.
+- **Decision:** it takes parts of the same array from any thread. The array needs all of them, so the wait does not get longer through something unrelated. Rayon takes anything there. Nobody may read a task before it has taken
+  it, so the place says which array a part is of, in 15 bits above the address.
+- **It looks elsewhere only after 8 µs,** and waits as long again after a part that took less than 2 µs. Looking at once, 100,000 cheap items took up to 4 % more instructions, because the last ones went back and forth.
+- **Safe because** the mark is written and exchanged together with the address, in the same steps as before: a release fence before the place is written, and one atomic exchange that only one thread wins. If two arrays have the
+  same mark, a thread takes work that it need not, and nothing else happens. `top` stays where it is if a task of something else was passed, since others still have to find that.
+- **Not taken:** following the chain of who waits for whom, 5 % faster in an earlier try. Light tasks do not look elsewhere, since their stacks are too small for many parts inside of each other.
+- **Cost:** 100,000 cheap items: at most 1 % more instructions.
+- **Numbers** (busy M1 Max, eight threads, in turns): 10,000 items, the last 100 take 1,000 times as long: 25 rounds 4.15 → 3.14 ms, Rayon 3.80; 31 rounds on a busier computer 5.03 → 3.73, Rayon 5.51. The least 3.77 → 3.03, Rayon 3.28.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -1236,6 +1283,8 @@ Do not start again without new facts.
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
 | Let the mixer clear only as much of its room as a block needs | 1 voice with 128 frames 102 → 92 M cycles, but 1.4 % more with 512, which is what macOS and Linux are asked for |
+| New threads that start the others, so that the first one goes on with its work | the first `parallelMap` 119.5 µs if the first thread starts all, 137.5 if one new thread does, and 156 if each helps. A new thread only runs 15 to 30 µs after it was made, and those that wait for it lose more than the first one gains |
+| Finding the random numbers of the hashes with the first map instead of with the first thread | 9 µs less, but then a map waits for a thread that prints while nobody reads. `maps_do_not_wait_for_the_output` found it |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 

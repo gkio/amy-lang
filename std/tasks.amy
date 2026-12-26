@@ -76,6 +76,9 @@ export struct Group {
 struct Task<R, E> {
   /// Followed by the result. Null once the task was joined.
   _child: Ptr<Child>
+  /// Runs the function here. Next to the call that started it, LLVM knows which one that is and can put it in place, while
+  /// it cannot know what others wrote to `_child` meanwhile.
+  _run: Ptr<u8>
 
   /// Waits until the task is over, and returns its result.
   own join(): R throws E {
@@ -83,7 +86,7 @@ struct Task<R, E> {
       const child = this._child;
       this._child = null;
       const memory: Memory<R> = { worker: child[0].group[0].worker, child: child };
-      waitFor(memory.worker, child);
+      waitFor(memory.worker, child, this._run);
       if (canFail<E>() && child[0].error != null) throw unboxError(child[0].error);
       return __read(resultOf<R>(child)[0]);
     }
@@ -158,12 +161,20 @@ function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, o
     memcpy(captured, __address(work) as Ptr<u8>, __size(work));
     __write((__address(captured[padded(__size(work))]) as Ptr<I>)[0], input);
     group[0].open += 1;
-    return { _child: child };
+    return { _child: child, _run: __code(perform(child, work)) };
   }
 }
 
 /// What a thread does for a task.
 function begin<I, R, E>(child: Ptr<Child>, work: (own input: I) => R throws E) {
+  unsafe {
+    perform(child, work);
+    if (finishTask(child)) dispose<R, E>(child, !wasTaken(child));
+  }
+}
+
+/// Runs the function of a task, and notes its result or error.
+function perform<I, R, E>(child: Ptr<Child>, work: (own input: I) => R throws E) {
   unsafe {
     const captured = child[0].captured;
     const input = __address(captured[padded(__size(work))]) as Ptr<I>;
@@ -175,7 +186,6 @@ function begin<I, R, E>(child: Ptr<Child>, work: (own input: I) => R throws E) {
       try { __write(resultOf<R>(child)[0], work(__read(input[0]))); } catch (failed) { noteError(child, keepError(failed)); }
     }
     if (withResult<R>() + padded(__size(work)) + __size<I>() > __size<Block>()) free(captured);
-    if (finishTask(child)) dispose<R, E>(child, !wasTaken(child));
   }
 }
 
