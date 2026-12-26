@@ -1412,6 +1412,8 @@ Do not start again without new facts.
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
+| Leaving out the report of failures where only LLVM sees that none can happen | 60 % of the code of a program with one line, and LLVM drops it at once: cut out by hand, `clang` takes 65 instead of 71 ms of processor time, and the same for `text` and Kanban |
+| Calling the linker of the system without `clang` | of 40 ms, `ld` alone takes 27. `clang` has to start anyway for the code, so at most 13 of the 136 ms of the smallest `amy build` are left, for knowing all of its arguments ourselves |
 | Each `bool` in a struct as a byte | `if (man.active) sum += man.pay` took ten times as long, since LLVM then read the other fields only behind a check |
 | An exact wake-up for the lock of the output | each `print` in a program with threads was 30 % slower. Nobody sleeps longer than 0.1 s instead |
 | `pthread_mutex_t` for the output | a full stack needs that lock in the handler of a signal, where it must not be used |
