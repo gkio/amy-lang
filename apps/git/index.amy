@@ -58,12 +58,13 @@ export struct Folder {
   folders: i64[] = []
 }
 
-export function readIndex(path: string): Index throws {
+/// `withFolders` is only needed by those who look for new files.
+export function readIndex(path: string, withFolders: bool): Index throws {
   const info: FileInfo | null = fileInfo(path)
   if (info == null) return { text: "", starts: [], written: 0, folders: [{ entry: -1, length: 0, nameStart: 0, parent: -1 }], files: [], tree: 0, treeEnd: 0 }
   let index: Index = { text: try readFile(path), starts: [], written: info.modified, folders: [], files: [], tree: 0, treeEnd: 0 }
   try index.findEntries()
-  index.findFolders()
+  if (withFolders) index.findFolders()
   return index
 }
 

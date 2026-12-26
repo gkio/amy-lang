@@ -40,7 +40,7 @@ struct Look { fold: bool, modes: bool, composed: bool, converts: bool, untracked
 
 export function readStatus(repo: Repo, untracked: Untracked): Status throws {
   const _visit = try Visit.to(repo.root, repo.prefix == "")
-  const index = try readIndex(`${repo.folder}/index`)
+  const index = try readIndex(`${repo.folder}/index`, untracked != Untracked.None)
   const look: Look = {
     fold: try repo.isSet("core.ignorecase", false), modes: try repo.isSet("core.filemode", true),
     composed: try repo.isSet("core.precomposeunicode", false), converts: try mayConvert(repo, index), untracked,
