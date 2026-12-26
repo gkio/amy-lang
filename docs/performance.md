@@ -1328,6 +1328,23 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 Tried without a gain: not leaving a number at names behind a dot, which mean nothing (the same within 0.5 %). Not tried: a map of our own. The one of the library keeps bits of the hash beside each place already, and its
 random numbers keep it fast for names that somebody chose to be slow.
 
+### Code is written without spaces 64 bytes at once ([#278](https://github.com/gkio/amy-lang/issues/278))
+
+`apps/jsprint/output.amy` writes JavaScript from its text and not from its tree, so what nobody changed is copied. `typescript.js` with 9.1 MB, best of 10, three times in turns, M1 Max:
+
+| | At first | Words in a page | 64 bytes at once |
+| --- | --- | --- | --- |
+| Without spaces | 24.1 ms | 17.7 | 12.0 |
+| Without spaces, with a map | 45.7 ms | 42.0 | 18.3 |
+| As it was, with a map | 29.5 ms | 29.6 | 6.8 |
+
+- **Words are collected in a page of 4 KB** and appended together. Before, each of 750,000 words was one call to `push`. A table with one byte for each kind of node says whether it matters.
+- **`amy_marks` says where the spaces are in 64 bytes, `amy_words` where the words are.** From these come the end of each word and all marks for the map, without a look at single bytes. Text without spaces is in one line, so
+  the line is looked up once for each piece and not for each mark.
+- **What is seldom goes the old way:** files with spaces that are no ASCII, and maps of files that are no ASCII, whose columns count differently.
+- **Comments are searched for `@` and `#` first.** Only few have one, and then come the four words that keep a comment: 0.8 ms.
+- **Still open:** the first change by node makes a list of the parents of all nodes, 5 ms for the 945,000 of `typescript.js`.
+
 ### Ways through code skip what has no branch ([#284](https://github.com/gkio/amy-lang/issues/284))
 
 `apps/jsmodel/flow.amy` finds the ways through a function as ESLint does. All 21,689 functions of `typescript.js`, best of 10, three times in turns, M1 Max: 32.4 ms at first, 16.3 now.
