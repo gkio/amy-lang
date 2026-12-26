@@ -331,7 +331,10 @@ On macOS, Amy got two events for each request, one of them only to say that the 
 events 0.30 times per request, `hyper` 0.08 times. Now it is one event, and 0.20 times. In turns with the version before, that is
 11.0 instead of 12.3 µs on one thread (`hyper` in the same rounds: 12.2), and 18.0 instead of 20.9 µs on eight, on a busy computer.
 
-**Where Amy loses:** on one thread, `answer` needs more processor time than `next`. Bun needs half the memory for an idle connection, and `next` a fiftieth. How long the slowest answers take changes more between runs
+**Since then, a connection only has a stack while there is a request.** In turns with the version before, on 2026-12-26: 300 idle connections take 2.6 instead of 20.3 KB each, where Bun takes 9.0 in the table above, and 512 busy ones
+5.0 instead of 12.6 MB in all. Processor time for each request is 10.4 instead of 10.8 µs on one thread and 13.1 instead of 15.3 on eight, on a busy computer.
+
+**Where Amy loses:** on one thread, `answer` needs more processor time than `next`, and `next` needs a ninth of the memory for an idle connection. How long the slowest answers take changes more between runs
 than between servers.
 
 ## Work on several threads
@@ -466,13 +469,23 @@ What all threads needed together says more about a computer that has other thing
 
 **Where Amy loses:**
 
-- *Many tasks that wait.* Each has a stack of its own that must stay where it is, since other tasks may have borrowed what is on it. It
-  takes at least one page, which is 16 KB on this computer and 4 KB on Linux, where a waiting task needs 5.1 KB, and one of Go 3.1.
-  Getting that page from the system and giving it back is also most of the time that such a task takes to start and end. Go moves
-  small stacks to larger ones, and Tokio has objects instead of stacks.
+- *Memory of a waiting task* is still six times that of Tokio, but see below.
 - *Processor time of starting tasks on eight threads* is 1.1 times that of Tokio: threads without work look for some. Since this table, a task takes
   128 instead of 192 bytes. In pairs, starting 300,000 of them on one thread takes 12 % less time, and 44 instead of 64 MB.
 - *Bun starts tasks fastest.* Its tasks begin as function calls on the same thread.
+
+**Since this table, a light task that waits has no stack,** see [performance](docs/performance.md#a-light-task-that-waits-has-no-stack). Five rounds in turns on 2026-12-26, load average 18 to 22, without Go:
+
+| | Threads | Amy before | Amy | Tokio | Bun | Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Memory of a waiting task, KB | 8 | 17.1 | 1.60 | 0.26 | 1.34 | 2.36 |
+| Processor time to start a task that waits, µs | 8 | 45.2 | 2.61 | 4.00 | 3.45 | 5.81 |
+| Two tasks, a value there and back, ns | 1 | 101 | 75.5 | 242 | 203 | 319 |
+| | 8 | 100 | 76.2 | 206 | 199 | 317 |
+| Skynet, ms | 1 | 167 | 119 | 446 | 371 | 539 |
+| | 8 | 32.8 | 27.0 | 398 | 405 | 555 |
+
+"Before" is from the table above, so from another day. A task that calls itself while it waits, or uses `run` or `parallelMap`, still takes 17 KB. Starting tasks that end at once did not get faster: 95.5 ns with one thread, and Bun 52.6.
 
 `amy profile` found what made several threads slow. Before that, Skynet took 124 ms on eight threads, longer than on four:
 71 % of the processor time went to asking whether another thread looks for work, in a way that took that number away from all
@@ -803,6 +816,8 @@ input, each drawn and with its sound mixed. All four draw the same 8,781,064 byt
 | 3,000 steps, peak memory | 6.8 MiB | 2.9 MiB | 6.6 MiB | 44.9 MiB |
 | 60,000 steps, peak memory | 7.9 MiB | 3.9 MiB | 10.9 MiB | 64.5 MiB |
 | size, bytes | 91,656 | 515,624 | 2,564,994 | 138,704,976 |
+
+Since this table, the sound library of macOS is only loaded for a sound, which this run has none of: 600 steps take 2.73 instead of 5.56 MiB, and Rust 2.62, measured on 2026-12-26.
 
 For Bun, the size is that of Bun itself. A step takes 4.95 allocations in Amy and 2.94 in Rust. In 60,000 steps, Amy's
 memory grows from 6.8 to 7.9 MiB and Rust's from 2.9 to 3.9.
