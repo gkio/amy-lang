@@ -35,7 +35,7 @@ One thing is allowed that YAML forbids, since `yaml`, js-yaml and many files do 
 
 ## Speed
 
-Best of 20, three times in turns, M1 Max, one thread (`benchmarks/data/speed.amy`).
+Best of 20, three times in turns, M1 Max, one thread (`benchmarks/data/speed.amy`). Node, Bun and js-yaml: best of 5 to 10. `yaml`: best of 3, once.
 
 | | Six `package-lock.json` in one, 6.8 MB | `pnpm-lock.yaml` of Nx, 2.1 MB | A source map with 5 MB of source text |
 | --- | --- | --- | --- |
