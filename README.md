@@ -22,12 +22,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.svg">
-    <img alt="Bar charts. Starting a program: Amy 3.4 ms, Rust 3.6, Go 4.3, Bun 13.6, Node 36. Sorting 5 million numbers: Amy 399 ms, Rust 406, Go 423, Bun 739, Node 860. Memory of a web server: Amy 1.8 MiB, Rust 3.6, Go 15.7, Bun 31, Node 85.2." src="docs/images/overview-light.svg">
+    <img alt="Bar charts. Starting a program: Amy 3.7 ms, Rust 3.8, Go 4.6, Bun 14.9, Node 37.1. Sorting 5 million numbers: Amy 379 ms, Rust 380, Go 404, Bun 739, Node 836. Memory of a web server: Amy 1.8 MiB, Rust 3.6, Go 15.7, Bun 31, Node 85.2." src="docs/images/overview-light.svg">
   </picture>
 </p>
 
 <p align="center">
-  <i>Shorter is better. Measured on an Apple M1 Max, the Rust server with hyper; <a href="BENCHMARKS.md">how it was done</a>.</i>
+  <i>Shorter is better. Measured on an Apple M1 Max, the Rust server with hyper; <a href="BENCHMARKS.md">how it was done</a>, and <a href="https://gkio.github.io/amy-lang/">what each version costs</a>.</i>
 </p>
 
 ```ts
@@ -733,24 +733,24 @@ are processor cycles compared with Amy, and each picture has its own scale. **Sh
 <details>
 <summary>The same numbers as a table</summary>
 
-| | Rust | Rust, tuned | C++ | Go | Mojo | Bun | Node |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Calling functions | 1.00 | – | 1.00 | 1.14 | 1.09 | 1.78 | 3.49 |
-| Arithmetic | 1.00 | – | 1.00 | 1.44 | 2.67 | 3.67 | 15.13 |
-| Finding primes | 1.17 | – | 1.41 | 1.28 | 1.28 | 1.63 | 2.07 |
-| Sorting numbers | 0.98 | – | 1.00 | 1.11 | 1.06 | 1.89 | 2.14 |
-| Searching and replacing | 2.48 | – | 2.30 | 2.61 | 1.65 | 2.30 | 4.54 |
-| Multiplying matrices | 11.76 | 0.99 | 1.00 | 15.50 | 13.45 | 8.78 | 10.30 |
-| Building 3 million texts | 5.75 | 3.15 | 4.42 | 9.47 | 2.97 | 11.85 | 23.37 |
-| Printing 2 million lines | 32.05 | 2.29 | 16.32 | 33.49 | 29.90 | 38.53 | 59.91 |
-| Counting words in 100 MB | 8.38 | 2.21 | 8.80 | 11.16 | 6.21 | 13.45 | 15.93 |
+| | Rust | Rust, tuned | C++ | Zig | Nim | Go | Mojo | Bun | Node |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Calling functions | 1.00 | – | 1.00 | 1.03 | 1.98 | 1.13 | 1.08 | 1.75 | 3.47 |
+| Arithmetic | 1.00 | – | 1.00 | 1.00 | 1.54 | 1.43 | 2.67 | 3.65 | 15.02 |
+| Finding primes | 1.21 | – | 1.46 | 1.30 | 1.76 | 1.31 | 1.33 | 1.69 | 2.09 |
+| Sorting numbers | 1.01 | – | 1.03 | 1.02 | 1.22 | 1.14 | 1.09 | 1.94 | 2.22 |
+| Searching and replacing | 3.52 | – | 3.25 | 9.65 | 6.50 | 3.69 | 2.35 | 3.28 | 6.48 |
+| Multiplying matrices | 11.79 | 0.99 | 1.00 | 9.62 | 24.39 | 15.52 | 13.47 | 8.75 | 10.31 |
+| Building 3 million texts | 5.65 | 3.14 | 3.43 | 4.64 | 5.78 | 9.50 | 3.00 | 12.67 | 23.85 |
+| Printing 2 million lines | 30.88 | 2.33 | 11.41 | 1.28 | 39.45 | 33.07 | 31.54 | 38.50 | 54.64 |
+| Counting words in 100 MB | 8.06 | 2.09 | 8.52 | 8.13 | 10.71 | 10.77 | 6.00 | 12.83 | 15.28 |
 
 </details>
 
 - **Calculating is as fast as in Rust and C++**, since LLVM compiles all three.
 - **Large leads are about how code is usually written.** Rust looks up the rows of a matrix again in every round, and
   `println!` calls the system for every line. "Rust, tuned" is what an expert would write instead. It is as fast as Amy
-  in multiplying matrices, and needs 2.2 to 3.2 times the cycles in the other three programs.
+  in multiplying matrices, and needs 2.1 to 3.1 times the cycles in the other three programs.
 - **Some of it is work that other compilers leave to you.** Texts of up to 23 bytes need no memory of their own. Amy checks once before a simple loop, not in every round, that it
   stays inside of its arrays. A loop that only counts bytes uses counters of one byte, so that the processor handles
   16 at a time. [What each program gains](BENCHMARKS.md#what-explains-the-differences).
