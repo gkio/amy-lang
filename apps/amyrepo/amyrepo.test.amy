@@ -1,5 +1,6 @@
-import { remove, writeFile } from "fs"
+import { writeFile } from "fs"
 import { test } from "test"
+import { run } from "../amyshrink/host"
 import { Member, lockFor, readLock } from "./lock"
 import { Sha256, hexOf, proofOf } from "./sha256"
 import { isPattern, readGlob, readGlobIn, readGlobs } from "./glob"
@@ -65,7 +66,7 @@ test("a project needs another for the first reason that is found", t => {
   }
   found.sort()
   t.is(found.join("\n"), "shop button: import apps/shop/index.ts:2\nshop theme: package.json apps/shop/package.json:2")
-  for (const [path, _] of files) try remove(`${root}/${path}`)
+  try run(["rm", "-rf", root])
 })
 
 test("SHA-256 and its proofs are those of the standard", t => {
