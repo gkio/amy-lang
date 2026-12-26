@@ -556,6 +556,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Came up:** letters that go on where their box ends vanished with the box once that was out of sight, also without any transform. Now the letters and their shadows count too.
 - **Cost:** 8 % more instructions for painting a page of 1,600 nodes where nothing moves, which is 1 % of the picture.
 - **Numbers** for a picture in which all cards move, in instructions: 1,600 cards 48.8 → 24.6 M and 6,400 cards 488 → 98 M. Painting 400 cards 3.2 → 1.0 M, with 29 instead of 801 quads.
+### The language server in very large projects
+
+Hardly anybody has one like these yet.
+
+- **A program with more than 2 MB of imports** got a new process for each key, which read all of them again. The limit is there because the compiler never frees what it makes of a text. What the program imports does not count towards
+  it any more, but only once, as the next process would need it too. A key with 2.9 MB in 200 files: 1,505 → 6 M instructions.
+  **Cost:** a process may now hold the imports twice, and 2 MB of other text. It got to 125 instead of 111 MB with these files.
+- **A file with thousands of mistakes** compared each of them with all others, to show those only once that two programs found. A set of them does the same. 2,500 mistakes: 687 → 154 M instructions in the server for a key, 10,000: 9,939 → 618.
 
 ### LSP tests reuse their large-stack workers
 

@@ -80,7 +80,7 @@ same, only later. A test asks about every program in `crates/amy_cli/tests/cases
 
 **Why other processes?** The compiler never frees text and names, since it normally ends soon. It also works
 recursively, and a program with 9,000 functions that call each other in long expressions overflows its stack, which
-nothing in Rust can catch. A process solves both: after 2 MB of text another one takes its place, and one that crashes or
+nothing in Rust can catch. A process solves both: after 2 MB of text, not counting the imports once, another one takes its place, and one that crashes or
 takes too long costs one answer. Threads in one process would be as fast, but gone with the first overflow.
 
 **Is an answer ever old?** Files that are open count as they are in the editor. Of other files, editors such as VS Code tell when they change

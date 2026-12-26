@@ -216,9 +216,9 @@ impl Documents {
             if self.open.iter().any(waits) || document.is_some_and(|document| !document.in_sync) {
                 continue;
             }
-            let mut list = Vec::new();
+            let (mut list, mut seen) = (Vec::new(), HashSet::new());
             for problem in self.open.values().flat_map(|d| &d.problems).filter(|p| p.file == file).flat_map(|p| &p.list) {
-                if !list.contains(problem) {
+                if seen.insert(problem) {
                     list.push(problem.clone());
                 }
             }

@@ -170,6 +170,21 @@ fn a_desk_answers_as_if_it_had_no_memory() {
     assert!(quick * 10 > tried * 9, "{quick} of {tried}");
 }
 
+/// Another process would have to read the imports again, however large they are.
+#[test]
+fn a_desk_stays_for_large_imports() {
+    let address = |name: &str| uri::uri(&std::env::temp_dir().canonicalize().unwrap().join(name));
+    let lib = format!("export const limit = 3\n//{}\n", "-".repeat(3 << 20));
+    amy_common::stack::on_big_stack(|| {
+        let mut desk = Desk::new();
+        for text in ["import { limit } from \"./lib\"\n", "import { limit } from \"./lib\"\nprint(limit)\n"] {
+            let open = vec![(address("main.amy"), text.into()), (address("lib.amy"), lib.as_str().into())];
+            let job = Job { root: address("main.amy"), open, disk: Some(0), task: Task::Check };
+            assert!(desk.try_answer(&job).is_some() && !desk.is_full());
+        }
+    });
+}
+
 /// A test says where it is, and only the text that is being edited has that place.
 #[test]
 fn a_desk_knows_files_with_tests() {
