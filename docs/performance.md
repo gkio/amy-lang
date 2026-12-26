@@ -50,6 +50,7 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 | Fewer instructions, and yet slower, or the other way round: one that waits for memory counts as much as any other | `benchmarks/instructions.py` also estimates cycles, with what misses a cache |
 | Two measurements at once | One at a time on a computer, with a lock if several people or agents work there |
 | `--collect waste` said 1 needless copy where 6.2 GB were copied: a slice is not a "whole copy" | Look at `allocated_bytes` and `copied_bytes` in `--collect memory` too |
+| A map with whole numbers in a row as keys takes at least 1.3 times as many instructions in 2.5 to 9 % of the runs, at worst 31 times, with the same build: the random numbers of its hashes are others in each run | Put the same fixed numbers into `findSecrets` of both builds |
 | Peak memory looked the same with one thread, and was 25 MB more with ten | Compare with ten threads and a large input before you believe a gain |
 | All tests were green and the first version was wrong or slower for constant and very short texts | Try worst cases by hand after each gain, before you push |
 | Three editors "scrolled" with 60 of 60 answers, and none had moved: a cursor that blinks makes new pictures too | Look at the last picture of each program. Count only pictures whose text changed |
@@ -156,6 +157,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** choosing the next entry without a branch. It cost 30 to 55 % on x86-64 for maps with holes everywhere.
 - **Cost:** no memory, since `_used` gave half of its 8 bytes. `delete` takes 1.5 to 4 % more instructions.
 - **Numbers:** a cache of 256,000 entries 15.9 → 0.54 s. Taking all of 320,000 out, one after the other, 20.0 → 0.08 s. Bun has the same trap.
+
+### A loop over a map passes deleted entries in one step ([#187](https://github.com/gkio/amy-lang/pull/187))
+
+- **Why:** `_gone` (above) only helps until the first entry that is left. With one old entry that stays, such as one in use in a cache or a stuck job in a queue, each short loop passed all
+  deleted ones behind it again.
+- **Decision:** `_deleted` has a number for each entry instead of a `bool`. The first and the last of some deleted ones in a row say how many these are. `delete` joins a new one with its
+  neighbours, which takes the same time however long the row is.
+- **Not taken:** leaving out `_gone`, since the first row says the same: no gain. Making `_deleted` with its whole size at once: 10 to 20 % more instructions. Adding the length of the row to
+  `_gone` without a loop: up to 20 % more cycles for a cache, since the processor waits for the number. Calling `_next` there: `delete` got too large to be put in line, 15 % more instructions.
+- **Cost:** 3 more bytes for each entry of a map that lost one: 29.4 instead of 26.2 MB at the peak for 1 million `i64` with `i64`. Queues and caches that go on for long allocate 1.5 times the bytes, as often as before.
+- **Numbers:** a cache with one entry in use, cycles for each step with 1,000, 4,000, 16,000 and 64,000 entries: 854, 3,301, 13,249, 42,982 → 48, 64, 85, 97. Loops over maps with
+  2 % and 50 % holes take 29 and 46 % fewer cycles, those without holes the same. `delete` and `set` stay within 3 % in instructions.
 
 ### `sort` merges what is in order already
 
