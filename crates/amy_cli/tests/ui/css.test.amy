@@ -365,6 +365,19 @@ test("what only turns, moves, fades or changes its color places nothing again, a
   t.ok(full > 1 && full < 5)
 })
 
+test("styles are forgotten while something spins, and what begins to change then starts from its own", t => {
+  let screen = new Screen(600, 400)
+  const body = (step: i64) => {
+    css(`@keyframes spin { to { transform: rotate(360deg) } } .spin { width: 20px; height: 20px; animation: spin 1s linear infinite }
+      .cell { transition: background 0.2s } .fades { transition: opacity 0.1s; height: 10px } .on { opacity: 0.5 }`)
+    block({ class: step % 2 == 1 ? "fades on" : "fades" }) { text("toast") }
+    block("spin")
+    block({ class: "cell", css: `width: ${100 + step}px` }) { text("cell") }
+  }
+  for (let step = 0; step < 300; step++) for (let i = 0; i < 3; i++) { screen.show(() => body(step)); screen.wait(0.016) }
+  t.ok(screen.has("cell"))
+})
+
 test("without time nothing moves, and everything is where it ends", t => {
   let state: Moving = {}
   let screen = new Screen(600, 400)

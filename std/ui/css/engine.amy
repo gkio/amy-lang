@@ -565,11 +565,19 @@ function goOnWith(mut own: Dresser, mut ui: Ui): bool {
   begin(own.motions, ui.pass);
   let fits = true;
   for (let k = 0; k < own.motions.movers.length && fits; k++) fits = goOnAt(own, ui, ui.nodeOf(own.motions.movers[k].id));
-  // Also if it does not fit: `dress` begins this pass again then, and would take all of them for new ones.
-  for (const node of ui.trees[1].nodes) ui.slots.items[node.slot].dressed = ui.pass;
-  if (!fits || !ui.lively) return false;
-  own.dressed = ui.pass;
-  return true;
+  const went = fits && ui.lively;
+  if (went) { own.dressed = ui.pass; allDressed(own, ui); } else unbegin(own, ui);
+  return went;
+}
+
+/// `moved` only marks what it is asked for.
+function allDressed(own: Dresser, mut ui: Ui) { for (const node of ui.trees[1].nodes) ui.slots.items[node.slot].dressed = own.motions.pass; }
+
+/// Makes a pass that has begun as if it had not, before `dress` does it. Otherwise that would come after itself, and take the numbers of
+/// styles that it has just forgotten for those of the last pass.
+function unbegin(mut own: Dresser, mut ui: Ui) {
+  own.motions.pass = own.motions.last;
+  allDressed(own, ui);
 }
 
 function goOnAt(mut own: Dresser, mut ui: Ui, i: i64): bool {
@@ -577,6 +585,8 @@ function goOnAt(mut own: Dresser, mut ui: Ui, i: i64): bool {
   if (i <= 0 || own.known[i].type == 0) return false;
   const [turns, layered] = [isMoved(own.styles[own.looks[i]]), isLayer(own.styles[own.looks[i]])];
   const at = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, ui.slots.items[ui.trees[1].nodes[i].slot].look, own.outers[ui.trees[1].nodes[i].parent]);
+  // Each style has a form at the same number, also one that only begins to move here.
+  if (at == own.forms.length) own.forms.push(copyOf(own.forms[ui.slots.items[ui.trees[1].nodes[i].slot].look]));
   const made = own.styles[at];
   // It ends, or what is in it is placed in another way from now on, or painted in another order.
   if (at != own.looks[i] || isMoved(made) != turns || isLayer(made) != layered) return false;
@@ -614,6 +624,7 @@ function compare(mut own: Dresser, mut ui: Ui) {
   const short = draw(own, mut ui);
   const [order, turned] = [ui.order.map(i => i), ui.turned.map(i => i)];
   goBack(ui);
+  unbegin(own, ui);
   own.dressed = -1;
   placeAll(ui);
   const full = draw(own, mut ui);

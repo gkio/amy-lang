@@ -158,6 +158,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | 300 keys in an inner map, 5,000 uses | 1,204 | 377 |
 | `nth` in a list of 300, 5,000 uses | 313 | 45 |
 | 3 keys, 20,000 uses among other functions | 511 | 459 |
+
 ### `calls` reads a value in brackets once, also if it could have been an arrow function
 
 - **Why:** `(a = b` can start parameters or a value. The parser tried parameters first and then read the same again as a value, also inside of that try, so each level of brackets doubled the work: 22 of them, in 90 bytes, took 12 billion instructions.
@@ -354,6 +355,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   what the layout keeps. Random windows with it found a mistake that was there before, see [below](#wrong-results-that-came-up).
 - **Numbers:** a menu that opens or closes in front of 1,605 nodes 17.7 → 4.2 million instructions and 6,409 → 10 boxes laid out, with 6,405 nodes 70.4 → 16.5 million.
   The worst of 260 passes in which nothing changes 18.2 → 4.2 million. A letter in a text of 23,000 letters, with 1,606 nodes around it, 29.3 → 15.1 million, and 6,421 → 5 boxes.
+
 ### A text is shaped once for all widths
 
 - **Why:** each new width of a window shaped every text that wraps from the start. Core Text takes about 1.1 M instructions for 60 words, nearly all to find the glyphs (`CTTypesetterCreateWithAttributedString`)
@@ -528,6 +530,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** instructions for one picture of 400 cards with 1,605 nodes: hover of a card 6.87 → 4.43 M, of the box around all of them 17.9 → 4.44 M, with 6,407 → 0 boxes laid out. With 6,405 nodes 27.3 → 17.7 and 71.5 → 17.7 M.
 - **Needs** the fix for rows on one baseline from [#180](https://github.com/gkio/amy-lang/pull/180): the more answers are kept, the more often that bug showed.
 - **Still open:** the rest is the body that runs again, and the walk over all nodes for their styles and places.
+
 ### The language server keeps the imports of a file
 
 - **Why:** what a program leaves unsaid, such as that a function changes its parameter, turns out while it is checked. If that is about an import, the imports are checked once more, and if it is about the library, which is kept,
@@ -539,6 +542,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   `amybrew/recipe.amy` 2,409 → 346 M and 376 → 30 ms (M1 Max, least of 7 in turns on a busy computer). Same mistakes in all of them.
 - **Still open:** nine of the 11 others start from nothing at each key as before, `amybuild/project.amy` with 3 G instructions. A generic function, or one that takes a function, is only checked for those who call it, so what it leaves
   unsaid only turns out with the file that is edited. If no import calls it, nothing that is kept depends on it, and only that file would have to be checked again.
+
 ### A method that returns a text lends it to who only looks at it
 
 - **Why:** `source(): string { return this.text }` gave each caller a text of its own, so `lexer.source().length` copied all of it. 4,096 calls on 64 KB copied 269 MB, and it grew with the square of the input.
@@ -554,6 +558,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   `ref string` itself. So does `const text = this.source()` if anything in `this` changes while `text` is in use, where `const text = this.text` needs no copy.
 - **Cost:** 0.3 to 1.5 % more instructions for the compiler (AmyBrew 11.66 → 11.84 G, AmyShrink 953 → 959 M), and the same memory.
 - **Numbers:** the 4,096 calls: 268.5 MB → 65.5 KB copied, 4,101 → 5 allocations, the same as with `ref string`. Of all programs here, AmyBrew, AmyShrink, Amy Edit and `stats` have such calls, most of them AmyBrew: 387. AmyBuild has none: of its 1,501 hidden copies for 1,500 modules, 1,500 are in a `mut` method that returns `string | null` and new texts too.
+
 ### Going through the parts of a text makes no array ([#220](https://github.com/gkio/amy-lang/issues/220))
 
 - **Why:** `for (const line of text.split("\n"))` copied each part into an array that ended with the loop, and `text.split(",")[1]` made all parts for one of them. The apps of this repository do the first 60 times, the second 83 times.
@@ -675,11 +680,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 ### A large program is compiled in units ([#6](https://github.com/gkio/amy-lang/issues/6))
 
 - **Why:** one `clang` uses one processor. `amy run` of AmyBuild took 17 s after an edit on a busy M1 Max, nearly all of it there.
-- **Decision:** `units.rs` cuts the IR into up to eight modules, and as many `clang` compile them. Small functions are in each unit that calls them, a function with one caller is in
+- **Decision:** `units.rs` cuts the IR into modules, and as many `clang` as there are processors compile them. It was up to eight, and is one for about 2,000 lines, 100 at most, since
+  [only what changed is compiled](#after-an-edit-only-the-units-that-changed-are-compiled-40). Small functions are in each unit that calls them, a function with one caller is in
   the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run`, `amy build --quick` and programs of 16,000 lines of IR or more.
 - **Not taken:** `llvm-split`, which copies nothing: `jsonfmt` needed 2.8 times the cycles. Without our copies it was 1.4 times. The same number of functions for each unit, the largest first, instead of the
-  order of calls: 3 % more. Sixteen units: no sooner, since one function of AmyBuild has 7,400 lines. Units for each `amy build`: its programs run often.
-- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. The same processor time, but all at once, and up to eight processes of 40 to 120 MB instead of one of 60 to 260.
+  order of calls: 3 % more. Units for each `amy build`: its programs run often.
+- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. A little more processor time, but all at once, and as many processes of 40 to 120 MB as there are processors instead of one of 60 to 260.
 - **Numbers** (empty cache, M1 Max at load 45, the best of 2 in turns): AmyBuild 17.2 → 6.2 s, `usage` 5.3 → 1.2, `amyshrink` 5.7 → 2.4, `calls` 1.8 → 0.8, `jsonfmt` 1.0 → 0.4. `jsonfmt` then needs 0.98 times the cycles, with `--width 80` 1.04 times
   (41 and 45 runs in turns).
 
@@ -692,6 +698,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** programs that calculate for long run slower than from `clang -O0`: `fib` 1.15 times the cycles, `collatz` 1.4, `strings` 1.1, `sort` 1.07, `matrix` 0.97. `amy run` is for those. `amy test` needs 0.3 % more instructions.
 - **Numbers** (M1 Max at load 200, medians in turns): one line 46 → 18 ms, `jsonfmt` 131 → 45, `calls` 210 → 57, `kanban` 173 → 53, `stats` 1,176 → 244, `edit` 1,516 → 311, `equalizer` 2,009 → 559, AmyBrew 7.1 → 2.7 s.
 - **Still open:** nearly all that is left is reading, checking and generating IR for the whole program again.
+
 ### `amy build --quick` uses units as well ([#6](https://github.com/gkio/amy-lang/issues/6))
 
 - **Why:** `amy build` of AmyBrew spends over a minute in one `clang`, on one processor, and AmyBuild 15 s.
@@ -702,14 +709,6 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   order from time to time, so the file was not always the same.
 - **Cost:** with `--quick`, AmyBuild needs 1.03 times the cycles, and building takes more memory: 0.3 → 0.7 GB for AmyBuild, 0.8 → 1.2 for AmyBrew.
 - **Numbers** (busy M1 Max, in turns, the least of 3 to 5, AmyBrew once): AmyBrew 73.6 → 25.5 s, AmyBuild 15.5 → 5.3, `amyshrink` 5.3 → 1.3, `jsonfmt` half the time.
-- **Decision:** `units.rs` cuts the IR into modules, and as many `clang` as there are processors compile them. It was up to eight, and is one for about 2,000 lines, 100 at most, since
-  [only what changed is compiled](#after-an-edit-only-the-units-that-changed-are-compiled-40). Small functions are in each unit that calls them, a function with one caller is in
-  the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run` and programs of 16,000 lines of IR or more.
-- **Not taken:** `llvm-split`, which copies nothing: `jsonfmt` needed 2.8 times the cycles. Without our copies it was 1.4 times. The same number of functions for each unit, the largest first, instead of the
-  order of calls: 3 % more. Units for `amy build`: its programs run often.
-- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. A little more processor time, but all at once, and as many processes of 40 to 120 MB as there are processors instead of one of 60 to 260.
-- **Numbers** (empty cache, M1 Max at load 45, the best of 2 in turns): AmyBuild 17.2 → 6.2 s, `usage` 5.3 → 1.2, `amyshrink` 5.7 → 2.4, `calls` 1.8 → 0.8, `jsonfmt` 1.0 → 0.4. `jsonfmt` then needs 0.98 times the cycles, with `--width 80` 1.04 times
-  (41 and 45 runs in turns).
 
 ### After an edit, only the units that changed are compiled ([#40](https://github.com/gkio/amy-lang/issues/40))
 
@@ -748,6 +747,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** the program is 35 KB larger, and a start with a full megabyte of lines takes 0.2 s more. Looking at size and date takes 4 of the 56 µs of a change.
 - **Numbers** (M1 Max at load 110, old and new in turns): one line more in a file of 16 MB 6.4 → 0.03 ms, the same for 256 KB. Moving a card over HTTP, median of 5 runs: 20 cards 1.0 → 0.34 ms, 2,000 cards (1 MB) 1.7 → 0.38, and with 40 MB of
   text 25 → 0.45, with 1.7 GB → 166 MB of memory.
+
 ### What moves looks only at itself, and is painted only if it can be seen
 
 - **Why:** the transform or shadow between two others needs a place in a list of the sheet, and such places are used again. All of them were in one list, which each moving node searched from the start, and which
@@ -758,6 +758,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Came up:** letters that go on where their box ends vanished with the box once that was out of sight, also without any transform. Now the letters and their shadows count too.
 - **Cost:** 8 % more instructions for painting a page of 1,600 nodes where nothing moves, which is 1 % of the picture.
 - **Numbers** for a picture in which all cards move, in instructions: 1,600 cards 48.8 → 24.6 M and 6,400 cards 488 → 98 M. Painting 400 cards 3.2 → 1.0 M, with 29 instead of 801 quads.
+
 ### The language server in very large projects
 
 Hardly anybody has one like these yet.
@@ -766,6 +767,7 @@ Hardly anybody has one like these yet.
   it any more, but only once, as the next process would need it too. A key with 2.9 MB in 200 files: 1,505 → 6 M instructions.
   **Cost:** a process may now hold the imports twice, and 2 MB of other text. It got to 125 instead of 111 MB with these files.
 - **A file with thousands of mistakes** compared each of them with all others, to show those only once that two programs found. A set of them does the same. 2,500 mistakes: 687 → 154 M instructions in the server for a key, 10,000: 9,939 → 618.
+
 ### Large blocks on macOS take each other's place ([#198](https://github.com/gkio/amy-lang/pull/198))
 
 - **Why:** macOS 27 uses a freed block of more than 2 MiB again only for one of exactly the same size, and one that `realloc` made larger never. It keeps the memory of all of them. So a program that read
@@ -780,6 +782,7 @@ Hardly anybody has one like these yet.
 - **Cost:** what waits in the list, and 64 GiB of addresses, which tools show as virtual size. A program that cuts 40 files into lines had a footprint of 118 MB and has 144. The limit never falls again, as with pages.
 - **Numbers** (M cycles, medians of 3 in turns on a busy M1 Max; memory is the most that was resident): the files 418 → 280 and 822 → 44 MB; 60 copies of a text of 8 MB 141 → 49; 50 times `filter` over a million numbers 194 → 108;
   200 times the same on ten threads 983 → 456 and 349 → 113 MB; 60 arrays of 3 to 6 MB from one thread to another 57 → 27 and 194 → 35 MB. Real programs hardly notice: AmyBuild with 16,000 modules takes as long and 596 instead of 572 MB, Sass 76 MB as before.
+
 ### `amy test` runs files side by side that nothing outside notices
 
 - **Why:** one process ran all files, one after another, whatever they did. The other processors only compiled.
@@ -829,6 +832,7 @@ Hardly anybody has one like these yet.
 - **What it costs:** a request after 2 to 3 seconds of silence takes 57 to 65 → 81 to 116 µs of a processor if there are more than 256 clients, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes up to 0.3 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
   of `patience` later than before, at most about 2 s, never earlier. A server is 34 KB larger. If `patience` is less than 0.8 s, nothing rests.
 - **Not measured:** Linux. A page is 4 KB there, so it should be about 8 KB for each connection with a small handler.
+
 ### Comparing with what can be `null` copies nothing
 
 - **Why:** in `file.folder == name`, where only `folder` can be `null`, both sides had to have the same type first. So `name` became a `string | null`, which owns its text: a copy, freed right after the comparison.
@@ -868,6 +872,7 @@ Hardly anybody has one like these yet.
 | `amybrew --version` | 5.4 → 3.0 ms | 12.7 → 8.6 M | 5.2 → 2.2 MB |
 | `amybrew list`, 60 packages | 5.7 → 3.4 ms | 12.8 → 9.0 M | 5.7 → 2.7 MB |
 | `amybrew info jq` | 7.2 → 4.4 ms | 16.0 → 10.9 M | 7.0 → 4.0 MB |
+
 ### LLVM knows that a length is never negative
 
 - **Why:** `for (let i = 0; i < count; i++) to[i] = grey(from[i * 4], from[i * 4 + 1], from[i * 4 + 2])` took one pixel at a time, 13 times as long as C. If a length may be any
@@ -943,6 +948,7 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   worked in random programs, but each needs a reason of its own why it is right.
 - **Still open:** fields of structs in one array (`if (r.on) s += r.pay`), callbacks such as `xs.map((x, i) => on[i] ? x : 0)`, loops that do not start at 0, and stores
   behind a condition.
+
 ### Threads share the stacks they are done with
 
 - **Why:** each thread had its own list of stacks without a task. A task often ends on another thread than it began on, so one thread made new stacks for ever while others kept more and more. None is freed before
@@ -963,6 +969,7 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Cost** (cycles, Linux x86-64 with SSE2, middle of nine runs in turns): canada the same, citm_catalog +9 %, twitter, much of which is Japanese, +38 %, a small object +4 %, the same in Russian +21 %. Long
   Russian texts take 2.2 times as long: the check takes 0.9 cycles for a byte there, as much as writing it.
 - **Still open:** moving bytes by a table, as simdjson does, needs fewer instructions. ARM always can, x86-64 only from SSSE3 on.
+
 ### AmyBuild only checks generated paths when copying public files
 
 - **Why:** The collision check compared each public file with all earlier public files, even though their paths are distinct.
@@ -1021,31 +1028,13 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
-| 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
-| 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` of a small program after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #151 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [`amy tla` with one thread](#16-amy-tla-with-one-thread) | 4.5 times | medium | code |
 
-### 7. A method that returns a text copies it
 
-```js
-struct Lexer { text: string
-  source(): string { return this.text }      // a copy for each call
-  view(): ref string { return this.text } }  // none
-```
-
-- **Case:** 64,000 calls for a text of 64 KB: 0.18 s, and 0.002 with `ref string`. For 16 KB it was 0.01, so it is quadratic.
-- **Fix:** if each `return` gives a part of a parameter, make a second version that returns a borrow, for callers that only read. `Implied::Lent` does that for other functions.
-- **Until then:** write `ref string`. Texts of up to 23 bytes need no memory, so it only matters for longer ones.
-
-### 8. A hover that only changes a colour lays out again
-
-- **Cause:** `findKeys` in `std/ui/css/flow.amy` takes the number of the whole style as part of the key for a layout. A new colour is a new style, so the box and all around it are laid out again. `Styled.like`, a key without colours, exists, but only animations have it.
-- **Size:** 2.0 instead of 9.5 ms for one hover over 4,000 cards, after the fix of the grid.
-- **Fix:** work out `like` for each style from the fields that matter for a layout. If one is left out, a window shows an old layout. So let the compiler or a test list the fields.
 
 ### 12. The compiler: types in layers, and long lines
 
