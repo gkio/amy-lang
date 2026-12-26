@@ -426,9 +426,11 @@ impl Parser<'_> {
         let end = self.pos;
         self.pos = handler.from;
         // Between here and the elements around it is nothing that this could leave open.
-        let around = (std::mem::take(&mut self.open), self.open_in_loop.take());
+        let loops = self.loops.clone();
+        self.loops.iter_mut().for_each(|(_, open)| *open = 0);
+        let around = (std::mem::take(&mut self.open), loops);
         let code = self.handler_code();
-        (self.open, self.open_in_loop) = around;
+        (self.open, self.loops) = around;
         let mut code = code?;
         self.pos = end;
         if self.asks_for_event(handler) {
@@ -505,6 +507,10 @@ impl Parser<'_> {
 
     /// Whether the code in this hole is a value to show, and not statements to run.
     fn is_shown(&self) -> bool {
+        // A loop with a label.
+        if matches!(self.peek(), Tok::Ident(_)) && self.at(1).tok == Tok::Sym(Colon) {
+            return false;
+        }
         if matches!(self.peek(), Tok::Sym(If | For | While | Switch | Const | Let | LBrace | Unsafe | Try | Return | Break | Continue | Throw | Semi) | Tok::HoleClose | Tok::TagOpen(_)) {
             return false;
         }

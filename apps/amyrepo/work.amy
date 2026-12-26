@@ -1,0 +1,463 @@
+//! Runs the tasks of a plan that are not done. What is known of earlier runs is looked at first, from the cheapest question to the
+//! dearest: whether anything changed at all, whether what a task depends on did, and only then the task itself.
+
+import { sleep } from "clock"
+import { FileWatcher, exists, remove, watchFiles, writeFile } from "fs"
+import { Command, commandOf, signsOf } from "./command"
+import { Back, Changed, End, Item, Ran, Step, View, Watch, runAll } from "./execute"
+import { Keys, contentOf, contentsOf, keysOf } from "./keys"
+import { Look, Opened, lookAll, openPicture } from "./open"
+import { Part, Picture } from "./picture"
+import { isShared, patternsOf } from "./outputs"
+import { RULES, Runs, allWritten, areWhole, datesOf, keepRuns, numberOf, runsAt } from "./runs"
+import { Filter, copyOf, filtered } from "./filter"
+import { lockOf } from "./locked"
+import { Remote } from "./remote"
+import { Kept, Store } from "./store"
+import { YOUNG, mixed, realTime, stampOf } from "./stamp"
+import { Task, Tasks, idOf, tasksFor } from "./tasks"
+
+/// `name` stands for what was asked for, or is "" if the same call can mean something else the next time. `store` is where results are kept, or "" for nowhere (`store.amy`), and
+/// `remote` where others have theirs.
+/// `words` go to the commands of the tasks that somebody asked for. `bail`: after something failed, nothing more starts.
+/// `listens`: a signal ends it (`runAll`). With `asked` it does not end when all is done, but goes on when files change.
+export struct Wish { name: string, force: bool, slots: i64, listens: bool = false, store: string = "", remote: Remote | null = null, asked: Asked | null = null, words: string[] = [], bail: bool = false }
+/// What somebody wants, to make the plan again: patterns for projects, and `cache` is where pictures are kept.
+export struct Asked { projects: string[], targets: string[], configuration: string, cache: string, filters: Filter[] = [] }
+export function planFor(ws: Picture, asked: Asked): Tasks {
+  const some = asked.filters.length > 0 ? filtered(ws, asked.filters) : ws.all()
+  const list = some.filter(i => asked.projects.length == 0 || ws.fits(i, asked.projects))
+  return tasksFor(ws, list, asked.targets, asked.configuration)
+}
+/// `left`: how many did not run since something before them failed. `restored`: how many were done before, somewhere or some time else.
+/// `note` is what people should know of the shared cache. `isOther`: the plan is another one now, so all of it has to start again.
+export struct Outcome { failed: string[], ran: i64, left: i64, restored: i64 = 0, isStopped: bool = false, note: string = "", isOther: bool = false }
+
+/// `view` shows what happens. Fails if a task cannot run here at all, before anything runs.
+export function runTasks<V extends View>(own opened: Opened, own tasks: Tasks, own wish: Wish, mut view: V): Outcome throws {
+  const isWatched = wish.asked != null
+  const { slots, listens, bail } = wish
+  let session = Session.of(opened, tasks, wish)
+  if (!isWatched && session.isAllDone()) return { failed: [], ran: 0, left: 0 }
+  session.look(true, [])
+  const steps = try session.stepsFor()
+  view.plan(session.items(steps))
+  for (const { id, output, logs } of session.news()) view.restored(id, output, logs)
+  let finite = 0
+  for (const step of steps) if (!step.isService) finite++
+  const so: Ran = steps.length == 0 && !isWatched ? { ends: [], times: [], outputs: [], isStopped: false } : try runAll(session.root, steps, slots < finite ? slots : finite < 1 ? 1 : finite, listens, bail, mut view, mut session)
+  view.finish()
+  session.record(so)
+  // Sending can take a while. So nobody sees a screen that stands still, and whoever stops it now loses nothing.
+  session.send()
+  return session.outcome(so)
+}
+
+/// What is known of a plan while it runs.
+struct Session {
+  root: string
+  _opened: Opened
+  _tasks: Tasks
+  _wish: Wish
+  _file: string
+  _runs: Runs
+  _store: Store
+  _ids: string[]
+  /// Whether all that a task wrote is still as it left it.
+  _whole: bool[]
+  _contents: u64[] = []
+  _keys: Keys
+  /// What each task depends on, or 0, and the same also for tasks whose results nobody may keep.
+  _numbers: u64[] = []
+  _loose: u64[] = []
+  _isDone: bool[] = []
+  /// What came back and was not shown yet, and what each task said that came back.
+  _news: i64[] = []
+  _kept: (Kept | null)[] = []
+  _restored: i64 = 0
+  /// For each task its step or -1, for each step its task, and whether that has a command.
+  _places: i64[] = []
+  _of: i64[] = []
+  _texts: string[] = []
+  _isRecorded: bool[] = []
+  /// Tasks that came back and are not in the notes yet.
+  _back: i64[] = []
+  _isAll: bool = true
+  /// What others do not have yet.
+  _unsent: string[] = []
+  _note: string = ""
+  _watcher: FileWatcher | null = null
+  _bell: string = ""
+  /// Something is there that the system does not watch, since that would be too many files. So somebody has to look now and then.
+  _isBlind: bool = false
+  /// The files that are watched, by the number that the system gave them.
+  _names: Map<i64, string>
+  _watched: Map<string, bool>
+
+  static of(own opened: Opened, own tasks: Tasks, own wish: Wish): Session {
+    const ids = tasks.list.map(task => idOf(opened.picture, task))
+    const file = opened.runsPath()
+    let runs = runsAt(file)
+    const root = opened.picture.root.clone()
+    const whole = wish.force ? ids.map(_ => false) : areWhole(root, mut runs, ids)
+    const store = Store.at(wish.store)
+    return {
+      root, _keys: Keys.none(), _opened: opened, _tasks: tasks, _wish: wish, _file: file, _runs: runs, _store: store, _whole: whole, _kept: ids.map(_ => null), _ids: ids,
+      _names: new Map(), _watched: new Map()
+    }
+  }
+
+  /// The cheapest question: whether nothing changed since the same call was done with all of it.
+  mut isAllDone(): bool {
+    const ws = this._opened.picture
+    // A picture that was just made has only the dates of files, and not of the other places.
+    const isWhole = this._opened.look.count() == ws.count(Part.Paths) + ws.count(Part.Folders) + ws.count(Part.Probes)
+    if (this._wish.name == "" || this._whole.includes(false) || !isWhole || !this._runs.knows(this._wish.name, numberOf(this._opened.look, this._opened.since))) return false
+    if (this._runs.isNew) keepRuns(this._file, this._runs)
+    return true
+  }
+
+  mut _count(own contents: u64[]) {
+    const lock = lockOf(this._opened.picture, contents, this._opened.lockPath(), RULES)
+    this._keys = Keys.of(this._opened.picture, contents, lock)
+    this._keys.words = this._wish.words.map(one => one)
+    this._numbers = keysOf(this._opened.picture, this._tasks, mut this._keys)
+    if (this._wish.asked != null) this._loose = keysOf(this._opened.picture, this._tasks, mut this._keys, true)
+  }
+
+  /// Works out what each task depends on now, and brings back what is kept, for all tasks or for some. Every number is known by now, also of what others wait
+  /// for. So all that is there comes back at once, in any order.
+  mut look(isAll: bool, some: i64[]) {
+    this._contents = contentsOf(this._opened.picture, this._opened.look)
+    this._count(this._contents.map(one => one))
+    this._settle(isAll, some)
+  }
+  mut _settle(isAll: bool, some: i64[]) {
+    const ws = this._opened.picture
+    if (isAll) this._isDone = this._ids.map(_ => false)
+    const open: i64[] = []
+    for (let i = 0; i < this._ids.length; i++) {
+      if (!isAll && !some.includes(i)) continue
+      const done = this._runs.done(this._ids[i])
+      this._isDone[i] = this._whole[i] && this._numbers[i] != 0 && done != null && done.key == this._numbers[i]
+      this._kept[i] = null
+      if (!this._isDone[i] && !this._wish.force && this._numbers[i] != 0 && this._store.folder != "") open.push(i)
+    }
+    const names = open.map(i => this._store.nameOf(this._ids[i], this._numbers[i]))
+    this._store.find(names)
+    const { remote } = this._wish
+    if (remote != null && this._store.folder != "") {
+      const problem = remote.fetch(mut this._store, names.filter(name => !this._store.has(name)))
+      if (problem != "") this._note = problem
+    }
+    const { _store: store, _tasks: tasks, _ids: ids } = this
+    const found: (Kept | null)[] = open.parallelMap((i, k) => {
+      if (!store.has(names[k])) return null
+      const patterns = patternsOf(ws, tasks.list[i])
+      return patterns == null ? null : store.bring(ws, names[k], ids[i], patterns, isShared(ws, tasks.list[i], patterns))
+    })
+    for (let k = 0; k < open.length; k++) {
+      const one = found[k]
+      if (one == null) continue
+      this._kept[open[k]] = { ms: one.ms, log: one.log.clone() }
+      this._news.push(open[k])
+      this._back.push(open[k])
+    }
+  }
+
+  /// Those that have to run, and all of them if it goes on when files change.
+  mut stepsFor(): Step[] throws {
+    const ws = this._opened.picture
+    const isWatched = this._wish.asked != null
+    const steps: Step[] = []
+    const problems: string[] = []
+    const { _tasks: tasks, _isDone: isDone, _kept: kept } = this
+    const { words } = this._wish
+    const none: string[] = []
+    // Each one reads its package.json.
+    const commands = tasks.list.parallelMap((task, i) => !isWatched && (isDone[i] || kept[i] != null) ? {} as Command : commandOf(ws, task, task.wanted ? words : none))
+    this._places = []
+    this._of = []
+    for (let i = 0; i < this._ids.length; i++) {
+      const isOver = this._isDone[i] || this._kept[i] != null
+      if (isOver && !isWatched) { this._places.push(-1); continue }
+      const { text, folder, variables, seen, isStrict, logs, problem } = commands[i]
+      const command: Command = { text: text.clone(), folder: folder.clone(), variables: variables.map(one => one), seen: seen.map(one => one), isStrict, logs: logs.clone(), problem: problem.clone() }
+      if (command.problem != "") problems.push(`${this._ids[i]}: ${command.problem}`)
+      const old = this._runs.done(this._ids[i])
+      this._places.push(steps.length)
+      this._of.push(i)
+      this._texts.push(textOf(command))
+      this._isRecorded.push(isOver)
+      const { parallel, continuous, wanted: isWanted } = tasks.list[i]
+      steps.push({ command, needs: [], ms: old == null ? 0 : old.ms, isAlone: !parallel, isService: continuous, isWanted, signs: continuous ? signsOf(ws, tasks.list[i]) : [], isDone: isOver })
+    }
+    for (let k = 0; k < this._of.length; k++) for (const { to, service, ready } of tasks.list[this._of[k]].needs) {
+      const place = this._places[to]
+      if (place < 0) continue
+      if (!service) steps[k].needs.push(place)
+      else if (!ready) steps[k].starts.push(place)
+      else if (steps[place].signs.length > 0) steps[k].readies.push(place)
+      else problems.push(`${this._ids[this._of[k]]}: nobody can tell when ${this._ids[to]} is ready`)
+    }
+    if (problems.length > 0) throw new Error(`cannot run ${problems.slice(0, problems.length > 5 ? 5 : problems.length).join(", ")}${problems.length > 5 ? ` and ${problems.length - 5} more` : ""}`, "UNKNOWN_TASK")
+    return steps
+  }
+  items(steps: Step[]): Item[] {
+    return steps.map((step, k) => { return { id: this._ids[this._of[k]].clone(), isService: step.isService, logs: step.command.logs.clone(), isEmpty: step.command.text == "", isDone: step.isDone } as Item })
+  }
+  /// What came back and was not shown yet.
+  mut news(): Back[] {
+    const all: Back[] = []
+    for (const i of this._news) {
+      const one = this._kept[i]
+      if (one != null) all.push({ id: this._ids[i].clone(), output: one.log.clone(), logs: this._opened.picture.textAt(this._opened.picture.config(this._tasks.list[i].target), "outputLogs").clone() })
+    }
+    this._restored += this._news.length
+    this._news = []
+    return all
+  }
+
+  /// The files as they are after tasks ran, and whether they are still what the tasks have seen. What was changed meanwhile is not, or nobody knows. So
+  /// whatever depends on it has no number then.
+  mut _lookAgain(): [Look, i64, bool] {
+    const { since: before } = this._opened
+    if (hasYoung(this._opened.look, this._contents.length, before) && realTime() - before < 25000000) sleep(25)
+    const since = realTime()
+    const look = lookAll(this.root, this._opened.picture)
+    let isSame = true
+    let sure = this._contents.map(one => one)
+    for (let i = 0; i < sure.length; i++) {
+      if (isAsBefore(this._opened.look, look, i, before)) continue
+      // It was so young that its date said nothing yet. By now it does, and what is in it is still what was looked at.
+      if (isSettled(this._opened.look, look, i, since) && contentOf(`${this.root}/${this._opened.picture.text(Part.Paths, i)}`) == this._contents[i]) continue
+      sure[i] = 0
+      isSame = false
+    }
+    if (!isSame) this._count(sure)
+    return [look, since, isSame]
+  }
+
+  /// Keeps what is done by now and was not kept yet.
+  mut record(so: Ran) {
+    const { ends, times, outputs } = so
+    const [look, since, isSame] = this._lookAgain()
+    const ws = this._opened.picture
+    const { _numbers: numbers, _tasks: tasks, _ids: ids, _store: store } = this
+    // Tasks whose outputs are right now, with their step or -1.
+    const good: [i64, i64][] = []
+    for (let k = 0; k < ends.length; k++) {
+      const at = this._of[k]
+      if (ends[k] == End.Left || this._isRecorded[k] || this._tasks.list[at].continuous) continue
+      this._isRecorded[k] = true
+      if (ends[k] == End.Good && numbers[at] != 0) good.push([at, k])
+      // What is known of it from before is about files that it has just written again.
+      else this._runs.put(ids[at], { key: 0, ms: times[k], paths: [], stamps: [] })
+    }
+    for (const i of this._back) if (numbers[i] != 0) good.push([i, -1])
+    this._back = []
+    const written = allWritten(ws, good.map(one => taskOf(tasks.list[one[0]])))
+    const dates = datesOf(ws, written)
+    for (let i = 0; i < good.length; i++) {
+      const [at, step] = good[i]
+      const one = this._kept[at]
+      const ms = step >= 0 ? times[step] : one == null ? 0 : one.ms
+      const done = dates[i]
+      this._whole[at] = done != null
+      if (done == null) { this._runs.put(ids[at], { key: 0, ms, paths: [], stamps: [] }); this._isAll = false; continue }
+      this._runs.put(ids[at], { key: numbers[at], ms, paths: done.paths.map(one => one), stamps: done.stamps.map(one => one), contents: done.contents.map(one => one) })
+    }
+    const { _texts: texts } = this
+    if (store.folder != "") {
+      const names = good.map(one => store.nameOf(ids[one[0]], numbers[one[0]]))
+      const small = good.parallelMap((one, i) => {
+        const [at, step] = one
+        const files = written[i]
+        if (step < 0 || files == null || texts[step] == "") return ""
+        return store.keep(ws.root, names[i], ids[at], times[step], outputs[step], files)
+      })
+      const all: [string, string][] = []
+      for (let i = 0; i < small.length; i++) if (small[i] != "") all.push([names[i].clone(), small[i].clone()])
+      store.add(all)
+      if (this._wish.remote != null) for (let i = 0; i < good.length; i++) if (good[i][1] >= 0 && texts[good[i][1]] != "") this._unsent.push(names[i].clone())
+    }
+    for (const name of this._keys.names) if (!this._runs.names.includes(name)) this._runs.names.push(name.clone())
+    if (this._wish.name != "" && this._isAll && !ends.includes(End.Left) && !ends.includes(End.Bad) && !numbers.includes(0)) this._runs.learn(this._wish.name, numberOf(look, since))
+    keepRuns(this._file, this._runs)
+    // The next change is compared with what the tasks have seen.
+    if (!isSame && this._wish.asked != null) this._count(this._contents.map(one => one))
+  }
+
+  mut send() {
+    const { remote } = this._wish
+    if (remote == null || this._unsent.length == 0) return
+    this._store.find(this._unsent)
+    const problem = remote.send(this._store, this._unsent)
+    if (problem != "") this._note = problem
+    this._unsent = []
+  }
+
+  outcome(so: Ran): Outcome {
+    const { ends, isStopped, isOther } = so
+    const failed: string[] = []
+    let ran = 0
+    let left = 0
+    for (let k = 0; k < ends.length; k++) {
+      if (ends[k] == End.Left) left++
+      // A package without such a script has nothing to run.
+      else if (this._texts[k] != "") ran++
+      if (ends[k] == End.Bad) failed.push(this._ids[this._of[k]].clone())
+    }
+    return { failed, ran, left, restored: this._restored, isStopped, note: this._note.clone(), isOther }
+  }
+
+  // ---- While files change ----
+
+  mut idle(so: Ran) { this.record(so); this.send() }
+
+  mut watch(): Watch | null {
+    if (this._wish.asked == null) return null
+    unsafe { this._bell = `/tmp/amyrepo-bell-${getpid()}` }
+    try {
+      try writeFile(this._bell, "")
+      let watcher = try watchFiles()
+      watcher.add(this._bell)
+      const signal = watcher.signal()
+      this._watcher = watcher
+      try this._watchAll()
+      return { signal, bell: this._bell.clone(), every: this._isBlind ? 1000 : -1 }
+    } catch { return null }
+  }
+  /// Files and folders that are not watched yet. What changed after it looked and before they were watched is told by nobody. So the bell makes it look
+  /// once more, which reads nothing if all dates are the same.
+  mut _watchAll() throws {
+    const ws = this._opened.picture
+    const paths: [string, bool][] = []
+    for (let i = 0; i < ws.count(Part.Paths); i++) paths.push([ws.text(Part.Paths, i).clone(), false])
+    for (let i = 0; i < ws.count(Part.Folders); i++) paths.push([ws.text(Part.Folders, i).clone(), true])
+    let isNew = false
+    for (const [path, isFolder] of paths) if (!this._watched.has(path)) { this._watchOne(path, isFolder); if (this._watched.has(path)) isNew = true }
+    if (isNew) try writeFile(this._bell, "look")
+  }
+  mut _rearm() { const watcher = this._watcher; if (watcher != null) watcher.add(this._bell) }
+  mut _watchOne(path: string, isFolder: bool) {
+    const watcher = this._watcher
+    if (watcher == null) return
+    const whole = path == "." || path == "" ? this.root : `${this.root}/${path}`
+    const number = isFolder ? watcher.addFolder(whole) : watcher.add(whole)
+    if (number < 0) {
+      // What is not there can come. What was refused would be refused again.
+      if (exists(whole)) { this._isBlind = true; this._watched.set(path.clone(), isFolder) } else this._watched.delete(path)
+      return
+    }
+    this._watched.set(path.clone(), isFolder)
+    this._names.set(number, path.clone())
+  }
+
+  /// Files say that something changed, and dates and contents say what. So it does no harm to hear too much.
+  mut again(changed: i64[], isRunning: bool[]): Changed {
+    const wasBlind = this._isBlind
+    this._rearm()
+    // Another file can have the place of the one that was watched.
+    for (const number of changed) {
+      const name = this._names.get(number)
+      if (name == null) continue
+      const path = name.clone()
+      const isFolder = this._watched.get(path) ?? false
+      this._watchOne(path, isFolder)
+    }
+    const asked = this._asked()
+    if (asked == null) return {}
+    let opened: Opened | null = null
+    // Somebody is in the middle of writing a `package.json`, and will be done with it soon.
+    try { opened = openPicture(this.root, asked.cache) } catch { return {} }
+    if (opened == null) return {}
+    // Mostly the same files are there and need the same ones, so only those with other dates have to be read.
+    const isSame = opened.picture.bytes == this._opened.picture.bytes
+    const news = isSame ? this._newsIn(opened) : []
+    if (isSame && news.length == 0) { this._opened = opened; return {} }
+    if (!isSame || news.some(one => isForCommands(opened.picture.text(Part.Paths, one[0])))) {
+      const tasks = planFor(opened.picture, asked)
+      if (!this._isSamePlan(opened, tasks)) return { isOther: true }
+      this._tasks = tasks
+    }
+    if (isSame) for (const one of news) this._contents[one[0]] = one[1]
+    else { opened.save(); this._contents = contentsOf(opened.picture, opened.look) }
+    this._opened = opened
+    if (!isSame) { try { this._watchAll() } catch { return { isOther: true } } }
+    if (this._isBlind && !wasBlind) return { isOther: true }
+    const old = this._loose.map(one => one)
+    this._count(this._contents.map(one => one))
+    const others: i64[] = []
+    for (let i = 0; i < this._ids.length; i++) if (this._loose[i] != old[i] && !this._tasks.list[i].continuous) others.push(i)
+    if (others.length == 0) return {}
+    // What runs is told to end first, and nothing comes back below it.
+    const idle = others.filter(i => !isRunning[this._places[i]])
+    const whole = areWhole(this.root, mut this._runs, this._ids)
+    for (const i of others) { this._whole[i] = whole[i]; this._isDone[i] = false; this._kept[i] = null }
+    if (idle.length > 0) this._settle(false, idle)
+    let runs: i64[] = []
+    let done: i64[] = []
+    for (const i of others) {
+      const isOver = this._isDone[i] || this._kept[i] != null
+      this._isRecorded[this._places[i]] = isOver
+      if (isOver) done.push(this._places[i]); else runs.push(this._places[i])
+    }
+    return { runs, done, back: this.news() }
+  }
+  /// The files whose contents are other ones than when it looked last, with what stands for them now.
+  _newsIn(opened: Opened): [i64, u64][] {
+    const { _opened: old, _contents: contents } = this
+    const young: i64[] = []
+    for (let i = 0; i < contents.length; i++) if (!isAsBefore(old.look, opened.look, i, old.since)) young.push(i)
+    const now = young.parallelMap(i => contentOf(`${opened.picture.root}/${opened.picture.text(Part.Paths, i)}`))
+    const news: [i64, u64][] = []
+    for (let i = 0; i < young.length; i++) if (now[i] != contents[young[i]]) news.push([young[i], now[i]])
+    return news
+  }
+  _asked(): Asked | null {
+    const { asked } = this._wish
+    return asked == null ? null : { projects: asked.projects.map(one => one), targets: asked.targets.map(one => one), configuration: asked.configuration.clone(), cache: asked.cache.clone(), filters: asked.filters.map(one => copyOf(one)) }
+  }
+  /// Whether every task is still there, runs the same, and waits for the same ones.
+  _isSamePlan(opened: Opened, tasks: Tasks): bool {
+    const ws = opened.picture
+    const none: string[] = []
+    if (tasks.list.length != this._ids.length || ws.problems.length != this._opened.picture.problems.length) return false
+    for (let i = 0; i < tasks.list.length; i++) {
+      const { needs } = tasks.list[i]
+      const { needs: before } = this._tasks.list[i]
+      if (idOf(ws, tasks.list[i]) != this._ids[i] || needs.length != before.length) return false
+      for (let k = 0; k < needs.length; k++) if (needs[k].to != before[k].to || needs[k].ready != before[k].ready || needs[k].service != before[k].service) return false
+      if (this._places[i] >= 0 && !tasks.list[i].continuous && textOf(commandOf(ws, tasks.list[i], tasks.list[i].wanted ? this._wish.words : none)) != this._texts[this._places[i]]) return false
+    }
+    return true
+  }
+  mut drop() { if (this._bell != "") { try { remove(this._bell) } catch { } } }
+}
+extern function getpid(): i32
+
+/// What a command is, as one text. "" if there is nothing to run.
+function textOf(command: Command): string { return command.text == "" ? "" : `${command.text}\n${command.folder}\n${command.variables.join("\n")}` }
+
+/// Whether commands are made from it.
+function isForCommands(path: string): bool { return path.endsWith(".json") || path.includes(".env") }
+
+function isAsBefore(before: Look, after: Look, file: i64, since: i64): bool {
+  const stamp = stampOf(before.info(file), since)
+  return stamp != YOUNG && after.same(file, stamp)
+}
+
+function hasYoung(look: Look, files: i64, since: i64): bool {
+  for (let i = 0; i < files; i++) if (stampOf(look.info(i), since) == YOUNG) return true
+  return false
+}
+function isSettled(before: Look, after: Look, file: i64, since: i64): bool {
+  const info = before.info(file)
+  return info != null && after.same(file, mixed(info)) && stampOf(info, since) != YOUNG
+}
+
+/// Only what it takes to find what it wrote.
+function taskOf(task: Task): Task {
+  return { project: task.project, target: task.target, configuration: task.configuration.clone(), outputs: task.outputs.map(one => one), cache: task.cache, parallel: task.parallel, continuous: task.continuous, wanted: task.wanted }
+}

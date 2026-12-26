@@ -16,7 +16,7 @@ unsafe {
   allocate(10);
   const child = fork();
   if (child == 0) {
-    allocate(50000);
+    allocate(5000);
     _exit(0);
   }
   let status: i32 = 1;

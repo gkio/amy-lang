@@ -1,0 +1,100 @@
+//! `--filter`, as Turborepo and pnpm have it: which projects somebody means, by name, folder or change, with those that they need or that need them.
+//!
+//!     web            this one, also with `*`           ./apps/*  or  {apps/*}   by folder
+//!     web...         and all that it needs             ...ui                    and all that need it
+//!     web^...        only what it needs                ...^ui                   only those that need it
+//!     [main]         what changed since then           !docs                    but not this one
+
+import { isPattern, readGlob } from "./glob"
+import { Picture } from "./picture"
+
+export struct Filter {
+  isNot: bool = false
+  /// A pattern for names, or for folders if it `isFolder`.
+  pattern: string = ""
+  isFolder: bool = false
+  /// A commit, or "".
+  since: string = ""
+  /// Projects that changed since then, by name. Whoever knows Git fills it in.
+  changed: string[] = []
+  hasNeeds: bool = false
+  hasUsers: bool = false
+  isWithoutSelf: bool = false
+}
+
+export function copyOf(one: Filter): Filter {
+  const { isNot, pattern, isFolder, since, changed, hasNeeds, hasUsers, isWithoutSelf } = one
+  return { isNot, pattern: pattern.clone(), isFolder, since: since.clone(), changed: changed.map(name => name), hasNeeds, hasUsers, isWithoutSelf }
+}
+
+/// Nothing if nobody can tell what it means.
+export function filterIn(text: string): Filter | null {
+  let filter: Filter = {}
+  let rest = text.trim().clone()
+  if (rest.startsWith("!")) { filter.isNot = true; rest = rest.slice(1, rest.length).clone() }
+  if (rest.startsWith("...")) { filter.hasUsers = true; rest = rest.slice(3, rest.length).clone(); if (rest.startsWith("^")) { filter.isWithoutSelf = true; rest = rest.slice(1, rest.length).clone() } }
+  if (rest.endsWith("...")) { filter.hasNeeds = true; rest = rest.slice(0, rest.length - 3).clone(); if (rest.endsWith("^")) { filter.isWithoutSelf = true; rest = rest.slice(0, rest.length - 1).clone() } }
+  const open = rest.indexOf("[")
+  if (open != null) {
+    if (!rest.endsWith("]")) return null
+    // `main...HEAD` means from there to now as well.
+    const range = rest.slice(open + 1, rest.length - 1)
+    filter.since = range.slice(0, range.indexOf("...") ?? range.length).clone()
+    if (filter.since == "") return null
+    rest = rest.slice(0, open).clone()
+  }
+  if (rest.startsWith("{") && rest.endsWith("}")) { filter.isFolder = true; rest = rest.slice(1, rest.length - 1).clone() }
+  if (rest.startsWith("./")) { filter.isFolder = true; rest = rest.slice(2, rest.length).clone() }
+  if (rest.length > 1 && rest.endsWith("/")) rest = rest.slice(0, rest.length - 1).clone()
+  if (rest == "" && filter.since == "") return null
+  filter.pattern = rest
+  return filter
+}
+
+/// The projects that all of them together mean, in their order. Those with a `!` take some away again.
+export function filtered(ws: Picture, filters: Filter[]): i64[] {
+  let isIn: bool[] = []
+  const hasOnlyNots = filters.every(one => one.isNot)
+  for (let i = 0; i < ws.projects(); i++) isIn.push(hasOnlyNots)
+  for (const isNot of [false, true]) for (const filter of filters) if (filter.isNot == isNot) for (const one of reached(ws, filter)) isIn[one] = !isNot
+  const all: i64[] = []
+  for (let i = 0; i < isIn.length; i++) if (isIn[i]) all.push(i)
+  return all
+}
+
+function reached(ws: Picture, filter: Filter): i64[] {
+  const { pattern, isFolder, since, changed, hasNeeds, hasUsers, isWithoutSelf } = filter
+  const selves: i64[] = []
+  for (let i = 0; i < ws.projects(); i++) if (isMeant(ws, i, pattern, isFolder) && (since == "" || changed.includes(ws.name(i)))) selves.push(i)
+  let isIn: bool[] = []
+  for (let i = 0; i < ws.projects(); i++) isIn.push(false)
+  if (hasNeeds) for (const one of around(ws, selves, false)) isIn[one] = true
+  if (hasUsers) for (const one of around(ws, selves, true)) isIn[one] = true
+  if (!isWithoutSelf) for (const one of selves) isIn[one] = true
+  const all: i64[] = []
+  for (let i = 0; i < isIn.length; i++) if (isIn[i]) all.push(i)
+  return all
+}
+function isMeant(ws: Picture, project: i64, pattern: string, isFolder: bool): bool {
+  if (pattern == "") return true
+  if (isFolder) return ws.folder(project) == pattern || fits(pattern, ws.folder(project))
+  // `ui` is `@team/ui` as well, as long as there is no other one.
+  const name = ws.name(project)
+  return name == pattern || fits(pattern, name) || !pattern.includes("/") && ws.project(pattern) < 0 && name.startsWith("@") && fits(pattern, name.slice((name.indexOf("/") ?? -1) + 1, name.length))
+}
+/// All that some need, or all that need them, without themselves unless one leads to the other.
+function around(ws: Picture, from: i64[], isUp: bool): i64[] {
+  const found: i64[] = []
+  let queue = from.map(one => one)
+  for (let i = 0; i < queue.length; i++) {
+    const [first, last] = isUp ? ws.users(queue[i]) : ws.edges(queue[i])
+    for (let at = first; at < last; at++) {
+      const one = isUp ? ws.user(at) : ws.to(at)
+      if (found.includes(one)) continue
+      found.push(one)
+      queue.push(one)
+    }
+  }
+  return found
+}
+function fits(pattern: string, text: string): bool { return pattern == text || pattern == "*" || isPattern(pattern) && readGlob(pattern).fits(text) }

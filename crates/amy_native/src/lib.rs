@@ -55,33 +55,58 @@ struct Unit {
     calls: Vec<(u32, u32)>,
 }
 
-impl Unit {
-    fn translate(ir: &str) -> Result<Unit, String> {
-        let mut unit = Unit::default();
-        let (mut function, mut translator) = (Function::default(), Translator::default());
-        let mut reader = Reader::new(ir, &mut unit.globals);
-        while reader.function(&mut function)? {
-            let symbol = function.symbol.expect("every function has a name");
-            unit.functions.push((symbol, unit.machine.code.len() as u32));
-            translator.function(&function, &mut unit.machine).map_err(|what| format!("{what} in {symbol:?}"))?;
-        }
-        drop(reader);
-        unit.calls = translator.calls;
-        Ok(unit)
+/// Translates a program part by part, as the code generator makes it.
+#[derive(Default)]
+pub struct Translation {
+    unit: Unit,
+    /// One of each is used for all functions.
+    function: Function,
+    translator: Translator,
+    /// Why the program cannot be translated.
+    problem: Option<String>,
+}
+
+impl Translation {
+    /// Goes on with a part that ends after a function. Returns whether the program can still be translated.
+    pub fn add(&mut self, ir: &str) -> bool {
+        self.problem = self.translate(ir).err();
+        self.problem.is_none()
     }
 
+    fn translate(&mut self, ir: &str) -> Result<(), String> {
+        let Translation { unit, function, translator, .. } = self;
+        let mut reader = Reader::new(ir, &mut unit.globals);
+        while reader.function(function)? {
+            let symbol = function.symbol.expect("every function has a name");
+            unit.functions.push((symbol, unit.machine.code.len() as u32));
+            translator.function(function, &mut unit.machine).map_err(|what| format!("{what} in {symbol:?}"))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Unit, String> {
+        self.unit.calls = self.translator.calls;
+        self.problem.map_or(Ok(self.unit), Err)
+    }
+}
+
+impl Unit {
     fn name(&self, index: u32) -> &str {
         str::from_utf8(&self.globals.names[index as usize]).expect("the code generator writes text")
     }
 }
 
-/// Translates a program and puts it into the room. Functions of the system can be replaced by others.
-pub fn compile(Generated { ir, libraries, places, .. }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
-    // Only the linker knows where to look for them, except for the one with mathematics.
-    if let Some(library) = libraries.iter().find(|library| *library != "m" || !memory::open_mathematics()) {
+/// Whether `place` finds the functions of a library. Only the linker knows where to look for others than the one with mathematics.
+pub fn is_known(library: &str) -> bool {
+    library == "m" && memory::open_mathematics()
+}
+
+/// Puts a translated program into the room. Functions of the system can be replaced by others.
+pub fn place(translation: Translation, Generated { libraries, places, .. }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
+    if let Some(library) = libraries.iter().find(|library| !is_known(library)) {
         return Err(format!("the library {library} is missing"));
     }
-    let unit = Unit::translate(ir)?;
+    let unit = translation.finish()?;
     let (image, bytes) = link(&unit, places, |size| room.take(size))?;
     let place = Place { start: bytes.as_ptr().addr() as u64, code: image.code, size: image.size };
     let replaced = |name: &str| replaced.iter().find(|(other, _)| *other == name).map(|(_, function)| *function as u64);

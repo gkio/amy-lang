@@ -76,7 +76,7 @@ export function waitShortly(tries: i64) { unsafe { if (tries < 100) for (let i =
 /// Nobody can take the place of a task.
 export function takeTurn(me: Ptr<Worker>) {}
 /// Notes that a task got or gave back a mutex. Nothing may run on top of one that has some: it could wait for the same one.
-export function noteMutex(me: Ptr<Worker>, more: i64) { unsafe { me[0].gap6.a += more; } }
+export function noteMutex(me: Ptr<Worker>, more: i64) { unsafe { me[0].mutexes += more; } }
 
 export function startLight(child: Ptr<Child>, unused: Ptr<u8>) { unsafe { offer(child[0].group[0].worker, child); } }
 
@@ -146,7 +146,7 @@ export function sleepLightly(until: i64): bool {
       if (hasToStop(me)) return false;
       const now = nanoseconds();
       if (now >= until) return true;
-      if (me[0].gap6.a == 0 && !othersRun(me, looks) && runOther(me)) { looks = 0; continue; }
+      if (me[0].mutexes == 0 && !othersRun(me, looks) && runOther(me)) { looks = 0; continue; }
       flush();
       if (me[0].pool[0].most > 0) {
         const nothing = 0;
@@ -167,7 +167,7 @@ function othersRun(me: Ptr<Worker>, looks: i64): bool {
     const pool = me[0].pool;
     if (pool[0].most == 0) return false;
     const others = amy_peek(__address(pool[0].free)) + amy_peek(__address(pool[0].searching));
-    return looks < PATIENCE && others > 0 || looks < 5 && me[0].gap6.a > 0;
+    return looks < PATIENCE && others > 0 || looks < 5 && me[0].mutexes > 0;
   }
 }
 

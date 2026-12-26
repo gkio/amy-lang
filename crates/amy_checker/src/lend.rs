@@ -62,6 +62,16 @@ pub(super) struct Lenders {
     waiting: usize,
 }
 
+/// Whether some `return` in the body of a function gives a text that is put together there, which can be seen before anything is
+/// checked. Then all that call it do not have to be kept for the case that it lends its text.
+fn makes_text(ast: &Ast, body: Block) -> bool {
+    body.ids().any(|stmt| match ast.stmts[stmt].kind {
+        StmtKind::Return(Some(value)) => matches!(ast.exprs[value].kind, ExprKind::Template(_) | ExprKind::Binary(..)),
+        StmtKind::If(_, a, b) => makes_text(ast, a) || makes_text(ast, b),
+        _ => false,
+    })
+}
+
 impl Checker<'_> {
     /// Keeps a function as it is written, if it could lend its text or uses one that another function could.
     pub(super) fn note_written(&mut self, decl: Option<usize>, params: &[L], ret: Ty, locals: &[Local], code: &E) {
@@ -191,7 +201,8 @@ impl Checker<'_> {
     /// Whether what a function says about itself allows a version that lends its text.
     fn may_lend(&self, decl: usize) -> bool {
         let Decl { func, module, lends, .. } = self.decls[decl];
-        !(lends || func.fails || func.generator || func.body.is_none() || self.modules[module].standard || func.params.iter().any(|p| p.mode == Mode::Mut))
+        let ast = &self.modules[module].module.ast;
+        !(lends || func.fails || func.generator || self.modules[module].standard || func.params.iter().any(|p| p.mode == Mode::Mut)) && func.body.is_some_and(|body| !makes_text(ast, body))
     }
 
     /// Whether something in `e` calls a function for a text that it may lend.

@@ -11,8 +11,8 @@
 //! One thread at a time waits for all sockets, the first that has nothing else to do. The others sleep until one wakes
 //! them. If that one is busy, those that have finished something look in between, and otherwise the watcher sees to it.
 import {
-  CANCELLED, Child, LATER, Limit, NEVER, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
-  freeStack, freeStacks, freeWorker, giveBlock, hide, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, stackAt, startOn, takeBlock, takeStack, thisWorker,
+  CANCELLED, Child, FLAT, LATER, Limit, NEVER, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
+  freeStack, freeStacks, freeWorker, giveBlock, hide, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, restAsThread, runTaken, stackAt, startOn, takeBlock, takeStack, tellOver, thisWorker,
   usePool, wake, workers,
 } from "threads/pool";
 import { closePoller, doze, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
@@ -25,7 +25,12 @@ extern function usleep(microseconds: u32): i32;
 /// Defined by the compiler.
 extern function amy_onX86(): bool;
 extern function amy_relax(): void;
+/// Begins with a task without a stack, or goes on with it, on this stack. Both return when it waits or is over. `frame` says where
+/// the task has what it keeps, and is null when it is over.
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
+extern function amy_letWait(code: Ptr<u8>, me: Ptr<Worker>): void;
+extern function amy_begin(code: Ptr<u8>, frame: Ptr<Ptr<u8>>, task: Ptr<Child>, captured: Ptr<u8>): void;
+extern function amy_goOn(frame: Ptr<Ptr<u8>>): void;
 extern function amy_setMine(key: i64, worker: Ptr<Worker>): void;
 /// Goes on with the stack `to`, and returns when somebody comes back to `from`.
 extern function amy_change(from: Ptr<Stack>, to: Ptr<Stack>): void;
@@ -100,7 +105,18 @@ struct Fiber {
   made: Ptr<Fiber>
   /// How many calls its task is in that need its thread, as `sleepOrStay` says.
   stays: i64
+  /// Whether it has no stack. Then it only runs on that of a `root`, and these are where its task has what it keeps, or null if it
+  /// has not begun, the group of the task, and who has that.
+  flat: bool
+  frame: Ptr<u8>
+  group: Ptr<State>
+  owner: Ptr<Worker>
+  /// How much is left of its turn after `onStack`, or 0.
+  turns: i64
 }
+
+/// What a task without a stack wants to have done on one.
+struct Call { code: Ptr<u8>, work: Ptr<u8>, caller: Ptr<Fiber> }
 
 /// A thread for light tasks. It alone uses the first part, and the lock protects the second.
 struct Light {
@@ -113,6 +129,11 @@ struct Light {
   /// Fibers without a task, and how many of them there are.
   spare: Ptr<Fiber>
   spares: i64
+  /// The same for those without a stack.
+  flat: Ptr<Fiber>
+  flats: i64
+  /// What the next stack is for, if that is no task.
+  call: Ptr<Call>
   /// Where its stacks are, `STACKS` at each place, and how many of the last ones it has opened.
   stacks: Ptr<u8>[]
   opened: i64
@@ -121,7 +142,7 @@ struct Light {
   /// The one that it has just left, and the same if that is for good.
   left: Ptr<Fiber>
   gone: Ptr<Fiber>
-  /// The one that the thread began with. It runs no tasks, but looks for them.
+  /// The one that the thread began with. It looks for tasks, and runs only those without a stack.
   root: Ptr<Fiber>
   round: i64
   rounds: i64
@@ -224,6 +245,9 @@ struct Lights {
   /// on another thread than it began on, so one of them would make new ones for ever while others keep more and more.
   bare: i64
   baring: i64
+  /// The same for fibers that never had a stack.
+  flat: i64
+  flattening: i64
 }
 
 /// One direction of a socket.
@@ -361,7 +385,7 @@ function makeLights(pool: Ptr<Pool>): Ptr<Lights> {
       __write(lights[0], {
         waits: { park: __code(park(null, null)), wake: __code(makeReady(null, null)), cancel: __code(cancelWaits(null, null)), stop: __code(stopLights(null, null)) },
         pool: pool, last: 0, started: 0, most: workers(), waiting: null, entry: 0, looking: 1, sleeping: 0, stopping: 0, watcher: 0, stack: null, worker: plainWorker(pool),
-        poller: -1, events: null, resting: 0, sockets: newPoller(), bell: null, guarded: 0, asked: 0, watches: 0, cancelling: 0, sources: null, free: null, opening: 0, bare: 0, baring: 0,
+        poller: -1, events: null, resting: 0, sockets: newPoller(), bell: null, guarded: 0, asked: 0, watches: 0, cancelling: 0, sources: null, free: null, opening: 0, bare: 0, baring: 0, flat: 0, flattening: 0,
       });
       if (lights[0].sockets >= 0) lights[0].bell = newEvents(lights[0].sockets);
       if (lights[0].bell == null || !addLight(lights)) panic("cannot start a thread for light tasks");
@@ -399,12 +423,12 @@ function addLight(lights: Ptr<Lights>): bool {
     const light = malloc(__size<Light>()) as Ptr<Light>;
     if (light == null) panic("out of memory");
     __write(light[0], {
-      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, stacks: [], opened: STACKS, wanted: null, left: null, gone: null,
+      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, flat: null, flats: 0, call: null, stacks: [], opened: STACKS, wanted: null, left: null, gone: null,
       root: null, round: 0, rounds: 0, turns: TURNS, kept: false, victim: null, looking: true, patient: true, thread: 0, next: lastLight(lights), gap: noSpace(), made: 0, soon: 0,
       changes: 0, seen: -1, looked: 0, noted: -1, lock: 0, ready: 0, fresh: 0, readyLast: null, tasks: [], oldest: 0, taken: [], asleep: AWAKE, called: false, times: [], first: 0, gap2: noSpace(),
     });
     // Not one that another thread is done with: it still names that thread until `change`, and `freeLight` expects this one in `made`.
-    const root = makeFiber(light);
+    const root = makeFiber(light, nextStack(light));
     light[0].root = root;
     if (!startOn(root[0].stack.bottom, withoutAside(STACK), __address(light[0].thread), __code(beginThread(null)), root as Ptr<u8>)) {
       amy_set(__address(lights[0].started), lights[0].most);
@@ -493,7 +517,7 @@ function freeLight(light: Ptr<Light>) {
 function newFiber(light: Ptr<Light>): Ptr<Fiber> {
   unsafe {
     const fiber = takeBare(light[0].lights);
-    if (fiber == null) return makeFiber(light);
+    if (fiber == null) return makeFiber(light, nextStack(light));
     takeStack(fiber[0].stack.bottom, STACK);
     fiber[0].stack.last = 0;
     return fiber;
@@ -511,13 +535,14 @@ function takeBare(lights: Ptr<Lights>): Ptr<Fiber> {
   }
 }
 
-function makeFiber(light: Ptr<Light>): Ptr<Fiber> {
+/// Without `stack`, it is for tasks that need none.
+function makeFiber(light: Ptr<Light>, stack: Ptr<u8>): Ptr<Fiber> {
   unsafe {
     const fiber = malloc(__size<Fiber>()) as Ptr<Fiber>;
     if (fiber == null) panic("out of memory");
     __write(fiber[0], {
-      worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: nextStack(light), size: STACK, last: 0, known: null }, light: light, next: null,
-      away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0,
+      worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: stack, size: STACK, last: 0, known: null }, light: light, next: null,
+      away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0, flat: stack == null, frame: null, group: null, owner: null, turns: 0,
     });
     fiber[0].worker.waits = __address(light[0].lights[0].waits);
     // Until it starts a task, it has no places, and no other thread has to know it.
@@ -588,7 +613,7 @@ function spareFiber(light: Ptr<Light>): Ptr<Fiber> {
 function change(me: Ptr<Fiber>, other: Ptr<Fiber>) {
   unsafe {
     const light = me[0].light;
-    light[0].turns = TURNS;
+    if (light[0].call == null) light[0].turns = TURNS;
     light[0].kept = false;
     light[0].left = me;
     amy_set(__address(light[0].changes), light[0].changes + 1);
@@ -616,8 +641,9 @@ function leave(me: Ptr<Fiber>, other: Ptr<Fiber>) {
     if (other == me) return;
     hide(__address(me[0].worker));
     const light = me[0].light;
-    // This stack must not wait for another one to be left, since the thread there could wait for this one.
-    if (other != null && amy_load(__address(other[0].away)) == 0) light[0].wanted = other;
+    // This stack must not wait for another one to be left, since the thread there could wait for this one. And a task without a
+    // stack needs one that nobody else goes on with meanwhile.
+    if (other != null && (other[0].flat || amy_load(__address(other[0].away)) == 0)) light[0].wanted = other;
     change(me, other == null || light[0].wanted != null ? light[0].root : other);
   }
 }
@@ -661,8 +687,99 @@ function serve(root: Ptr<Fiber>) {
       if (other == null) return;
       light[0].wanted = null;
       for (let i = 0; amy_load(__address(other[0].away)) == 0; i++) waitShortly(i);
-      change(root, other);
+      if (other[0].flat) runFlat(root, other); else change(root, other);
     }
+  }
+}
+
+/// Goes on with a task without a stack until it waits or is over, or begins with the one that the thread has just taken. After one that
+/// is over, it begins with the next at once, if that needs no stack either.
+function runFlat(root: Ptr<Fiber>, fiber: Ptr<Fiber>) {
+  unsafe {
+    const light = root[0].light;
+    fiber[0].light = light;
+    amy_set(__address(fiber[0].away), 0);
+    goOnAs(root, fiber);
+    while (true) {
+      light[0].turns = fiber[0].turns != 0 ? fiber[0].turns : TURNS;
+      fiber[0].turns = 0;
+      light[0].kept = false;
+      amy_set(__address(light[0].changes), light[0].changes + 1);
+      if (fiber[0].frame != null) amy_goOn(__address(fiber[0].frame));
+      else {
+        const task = light[0].task;
+        light[0].task = null;
+        beginFlat(fiber, task);
+      }
+      if (fiber[0].frame != null) {
+        goOnAs(fiber, root);
+        // From here on, another thread can go on with it. Whoever woke it before waits for this.
+        amy_store(__address(fiber[0].away), 1);
+        return;
+      }
+      fiber[0].worker.group = null;
+      tellOver(fiber[0].group, fiber[0].owner);
+      const next = pick(light, fiber);
+      if (next == fiber) continue;
+      goOnAs(fiber, root);
+      light[0].wanted = next;
+      keepFlat(light, fiber);
+      return;
+    }
+  }
+}
+
+function beginFlat(fiber: Ptr<Fiber>, task: Ptr<Child>) {
+  unsafe {
+    const group = task[0].group;
+    fiber[0].group = group;
+    fiber[0].owner = group[0].worker;
+    fiber[0].worker.group = group;
+    amy_store(__address(task[0].taker), fiber as i64);
+    amy_begin(task[0].code, __address(fiber[0].frame), task, task[0].captured);
+  }
+}
+
+/// From here on, the code on this stack is that of another fiber.
+function goOnAs(from: Ptr<Fiber>, to: Ptr<Fiber>) { unsafe { amy_setMine(from[0].worker.pool[0].key, __address(to[0].worker)); } }
+
+/// Keeps a fiber without a stack for the next task. It stays where it is until the program ends, since late news can be about it.
+function keepFlat(light: Ptr<Light>, fiber: Ptr<Fiber>) {
+  unsafe {
+    amy_set(__address(fiber[0].away), 1);
+    if (light[0].flats < SPARE) {
+      fiber[0].next = light[0].flat;
+      light[0].flat = fiber;
+      light[0].flats += 1;
+      return;
+    }
+    const lights = light[0].lights;
+    holdShortly(__address(lights[0].flattening));
+    fiber[0].next = amy_pointer(lights[0].flat) as Ptr<Fiber>;
+    amy_set(__address(lights[0].flat), fiber as i64);
+    releaseShortly(__address(lights[0].flattening));
+  }
+}
+
+/// A fiber for the task that a thread has just taken: with a stack, or without one if it needs none. That is `free` if it fits.
+function fiberFor(light: Ptr<Light>, free: Ptr<Fiber>): Ptr<Fiber> {
+  unsafe {
+    const needsNone = light[0].task[0].at == FLAT;
+    if (free != null && free[0].flat == needsNone) return free;
+    if (!needsNone) return spareFiber(light);
+    const flat = light[0].flat;
+    if (flat != null) {
+      light[0].flat = flat[0].next;
+      light[0].flats -= 1;
+      return flat;
+    }
+    const lights = light[0].lights;
+    if (amy_peek(__address(lights[0].flat)) == 0) return makeFiber(light, null);
+    holdShortly(__address(lights[0].flattening));
+    const other = amy_pointer(lights[0].flat) as Ptr<Fiber>;
+    if (other != null) amy_set(__address(lights[0].flat), other[0].next as i64);
+    releaseShortly(__address(lights[0].flattening));
+    return other != null ? other : makeFiber(light, null);
   }
 }
 
@@ -673,13 +790,18 @@ function live(unused: Ptr<u8>): Ptr<u8> {
     const me = thisWorker() as Ptr<Fiber>;
     arrive(me);
     while (true) {
-      const task = me[0].light[0].task;
-      me[0].light[0].task = null;
-      amy_store(__address(task[0].taker), me as i64);
-      runTaken(__address(me[0].worker), task);
+      const call = me[0].light[0].call;
+      let other: Ptr<Fiber> = null;
+      if (call != null) other = runCall(me, call);
+      else {
+        const task = me[0].light[0].task;
+        me[0].light[0].task = null;
+        amy_store(__address(task[0].taker), me as i64);
+        runTaken(__address(me[0].worker), task);
+        other = pick(me[0].light, me);
+        if (other == me) continue;
+      }
       const light = me[0].light;
-      const other = pick(light, me);
-      if (other == me) continue;
       if (light[0].spares < SPARE) {
         me[0].next = light[0].spare;
         light[0].spare = me;
@@ -693,6 +815,44 @@ function live(unused: Ptr<u8>): Ptr<u8> {
     return null;
   }
 }
+
+/// Does `work` on a stack, for a task that may have none: the same thread lends it one until `work` is over. That takes no lock, and is
+/// for what calls functions that nobody knows, and that could wait.
+export function onStack(work: () => void) {
+  if (__hasStack()) { work(); return; }
+  unsafe {
+    const me = thisWorker();
+    let call: Call = { code: __code(callWork(null, work)), work: __address(work) as Ptr<u8>, caller: me as Ptr<Fiber> };
+    askForStack(__address(call), call.caller[0].light);
+    amy_letWait(__code(park(null, null)), me);
+  }
+}
+
+function callWork(unused: Ptr<u8>, work: () => void) { work(); }
+
+function askForStack(call: Ptr<Call>, light: Ptr<Light>) {
+  unsafe {
+    light[0].call = call;
+    light[0].wanted = spareFiber(light);
+  }
+}
+
+/// Returns who goes on then: the one that asked.
+function runCall(me: Ptr<Fiber>, call: Ptr<Call>): Ptr<Fiber> {
+  unsafe {
+    const caller = call[0].caller;
+    me[0].light[0].call = null;
+    me[0].worker.group = caller[0].worker.group;
+    amy_call(call[0].code, null, call[0].work);
+    me[0].worker.group = null;
+    caller[0].turns = me[0].light[0].turns;
+    handBack(caller);
+    return caller;
+  }
+}
+
+/// `amy profile` puts something in here.
+function handBack(caller: Ptr<Fiber>) {}
 
 // ---- what comes next ----
 
@@ -714,7 +874,7 @@ function pick(light: Ptr<Light>, free: Ptr<Fiber>): Ptr<Fiber> {
     if (fiber == null && light[0].task == null) fiber = takeReady(light);
     if (fiber == null && light[0].task == null) fiber = takeSoon(light);
     if (fiber == null && light[0].task == null) light[0].task = takeFresh(light, true);
-    return light[0].task == null ? fiber : free != null ? free : spareFiber(light);
+    return light[0].task == null ? fiber : fiberFor(light, free);
   }
 }
 
@@ -728,7 +888,7 @@ function search(light: Ptr<Light>): Ptr<Fiber> {
       let fiber = pick(light, null);
       if (fiber == null && looks > 0) {
         fiber = steal(light);
-        if (light[0].task != null) fiber = spareFiber(light);
+        if (light[0].task != null) fiber = fiberFor(light, null);
       }
       if (fiber != null) {
         if (light[0].looking) lookNoMore(light);
@@ -1119,7 +1279,7 @@ function waitAsThread(me: Ptr<Worker>, wait: i64) {
     me[0].resting = lights[0].waiting;
     lights[0].waiting = me;
     if (isCancelled(me[0].group) && claim(me, wait, CANCELLED)) wake(me);
-    rest(me);
+    restAsThread(me);
     let at = __address(lights[0].waiting);
     while (at[0] != me) at = __address(at[0][0].resting);
     at[0] = me[0].resting;

@@ -1,4 +1,4 @@
 import { Server } from "http";
 const server = try new Server(0);
-[1, 2, 3].parallelMap(x => server.next().path().length + x);
+[1, 2, 3].parallelMap(x => { server.answer(app => {}); return x; });
 //! 3: `server` cannot change here

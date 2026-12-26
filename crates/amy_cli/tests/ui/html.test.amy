@@ -176,3 +176,22 @@ test("what a sheet moves in tags is painted again, but not laid out again", t =>
   t.is(screen.passes() - runs, 40 - alone)
   t.ok(alone >= 30 && alone <= 34)
 })
+
+function Rows() {
+  <main>
+    {outer: for (let i = 0; i < 3; i++) <section>
+      <h2>Row {i}</h2>
+      {for (let k = 0; k < 3; k++) <div><p>{i} {k}</p>{if (k == i) continue outer}</div>}
+      <p>End {i}</p>
+    </section>}
+  </main>
+  <footer>After</footer>
+}
+
+test("going on with a loop further out ends all elements in between", t => {
+  let screen = new Screen(400, 600)
+  screen.show(() => Rows())
+  t.ok(screen.has("2 2") && !screen.has("0 1") && !screen.has("End 0"))
+  t.is(screen.place("Row 2").x, screen.place("Row 0").x)
+  t.is(screen.place("After").x, screen.place("Row 0").x)
+})

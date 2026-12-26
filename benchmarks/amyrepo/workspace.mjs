@@ -110,7 +110,7 @@ export function makeWorkspace(root, size, files = 8) {
     // `made` is written by the build, so nobody would find it in a fresh checkout.
     if (makes) write(`${at}/.gitignore`, 'src/made\n')
   }
-  const git = (...words) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@localhost', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', ...words], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] }).toString()
+  const git = (...words) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@localhost', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...words], { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] }).toString()
   git('init', '-q', '-b', 'main')
   git('add', '-A')
   git('commit', '-q', '-m', 'All projects')

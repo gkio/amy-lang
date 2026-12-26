@@ -15,6 +15,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The files a program was read from, or should have been, each as it was right before that.
@@ -46,6 +47,8 @@ pub struct Files<'a> {
     pub entries: Vec<Entry>,
     /// The standard module for tests, if this is a program of `amy test`.
     tests: Option<usize>,
+    /// The text of `INSPECTOR`, which is only parsed if the program needs it.
+    inspector: Source,
     target: Target,
 }
 
@@ -60,10 +63,19 @@ impl Files<'_> {
     }
 
     pub fn check_as_written(&self) -> Result<Program, String> {
-        timed("check*", |_| String::new(), || amy_checker::check(&self.modules, self.sources, &self.entries, self.tests)).map_err(|errors| {
+        timed("check*", |_| String::new(), || self.checked()).map_err(|errors| {
             let columns = look::columns();
             errors.iter().map(|d| self.sources.report(d, columns)).collect::<Vec<_>>().join("\n")
         })
+    }
+
+    /// The same, with the mistakes as they are.
+    pub fn checked(&self) -> Result<Program, Vec<Diag>> {
+        let inspector = || {
+            let module = lex::lex(self.inspector).and_then(|tokens| parse::parse(&tokens)).expect("the library is right");
+            Loaded { module: module.into(), imports: Vec::new(), source: self.inspector, standard: true }
+        };
+        amy_checker::check(&self.modules, self.sources, &self.entries, self.tests, inspector)
     }
 
     /// The path and text of every file, with those of the standard library.
@@ -73,7 +85,12 @@ impl Files<'_> {
 
     /// Makes LLVM IR, or the full error report. `generate` is one of the functions of `amy_codegen`.
     pub fn compile<G>(&self, mode: Mode, generate: impl FnOnce(&Program, &Sources, Mode) -> G) -> Result<G, String> {
-        self.check().map(|program| timed("generate*", |_| String::new(), || generate(&program, self.sources, mode)))
+        let mut program = self.check()?;
+        // Tests and pages go on after the top level, and whoever looks for leaks or at the memory wants to see it freed.
+        if matches!(mode, Mode::Fast | Mode::Quick) && self.tests.is_none() && !self.target.web() {
+            timed("end", |left: &usize| format!("{left} variables"), || amy_checker::end::leave(&mut program, self.sources));
+        }
+        Ok(timed("generate*", |_| String::new(), || generate(&program, self.sources, mode)))
     }
 }
 
@@ -135,6 +152,7 @@ pub struct Loader {
     pub loads: Loads,
     /// The files that became a part of the program, with what they were when they were read.
     embedded: HashMap<PathBuf, (Stamp, &'static Vec<u8>)>,
+    inspector: Option<Source>,
     open: Option<Open>,
     /// Whether to go on after a mistake, and where in the entry file a name could be missing.
     partly: bool,
@@ -147,10 +165,13 @@ impl Loader {
         Loader { open: Some(open), ..Loader::default() }
     }
 
-    /// One that has read what every program with tests needs. Threads that start after this can go on with copies of it.
-    pub fn for_tests() -> Result<Loader, String> {
+    /// One that has read what every program with tests needs, and one of the files if it has no mistake. Threads that start after
+    /// this can go on with copies of it.
+    pub fn for_tests(file: Option<&Path>) -> Result<Loader, String> {
         let mut loader = Loader::default();
         loader.everywhere().and_then(|_| loader.standard("test", Span::default())).map_err(|d| loader.report(&d))?;
+        // Whoever needs a file with a mistake reads it again, and reports it.
+        let _ = file.map(|file| loader.load(file));
         intern::share();
         Ok(loader)
     }
@@ -172,6 +193,14 @@ impl Loader {
         self.add(module, path.parent().unwrap_or(Path::new("")), source, false)
     }
 
+    /// Lets go of a file that `load` or `load_without` returned, unless another one imports it. Whoever loads it again reads it again.
+    pub fn forget(&mut self, file: usize) {
+        if !self.modules.iter().any(|module| module.imports.contains(&file)) {
+            self.loaded.retain(|_, id| *id != Some(file));
+            self.modules[file].module = Arc::default();
+        }
+    }
+
     /// Reads `text` as if it were in the file at `path`. `change` can still change what it means before anything checks it.
     pub fn load_changed(&mut self, path: &Path, text: String, change: impl FnOnce(&mut Module) -> Result<(), Diag>) -> Result<usize, String> {
         let load = |loader: &mut Self| {
@@ -184,9 +213,10 @@ impl Loader {
         load(self).map_err(|d| self.report(&d))
     }
 
-    /// What every program can use.
+    /// What every program can use. In an editor, the program can need more with each letter.
     fn everywhere(&mut self) -> Result<Vec<usize>, Diag> {
-        amy_checker::EVERYWHERE.into_iter().map(|name| self.standard(name, Span::default())).collect()
+        let inspector = self.open.is_some().then_some(amy_checker::INSPECTOR);
+        amy_checker::EVERYWHERE.into_iter().chain(inspector).map(|name| self.standard(name, Span::default())).collect()
     }
 
     pub(crate) fn report(&self, d: &Diag) -> String {
@@ -233,6 +263,12 @@ impl Loader {
         reached
     }
 
+    /// How many bytes the files have that this one imports, without the standard library.
+    pub fn size_of_imports(&self, file: usize) -> u64 {
+        let imported = self.reached([file]).into_iter().filter(|id| *id != file && !self.modules[*id].standard);
+        imported.map(|id| self.modules[id].source.text.len() as u64).sum()
+    }
+
     /// What was read for a program without mistakes. `None` if files are embedded in it: whether they may be depends on more
     /// than what is in them.
     pub fn contents(&self) -> Option<Contents> {
@@ -269,11 +305,20 @@ impl Loader {
         let mut always = self.everywhere()?;
         let tests = if tests { Some(self.standard("test", Span::default())?) } else { None };
         always.extend(tests);
+        // After all others, so that these stay where they are.
+        let inspector = match self.inspector {
+            Some(source) => source,
+            None => {
+                let text = amy_std::module(amy_checker::INSPECTOR, self.target.system).expect("every system has it");
+                self.sources.standard(&standard_key(amy_checker::INSPECTOR).0, text).map_err(|e| Diag::new(Span::default(), e.to_string()))?
+            }
+        };
+        self.inspector = Some(inspector);
         let used: Vec<usize> = self.reached(entries.iter().map(|entry| entry.file).chain(always.iter().copied())).into_iter().collect();
         let place = |id: &usize| used.binary_search(id).expect("it was reached");
         let modules = used.iter().map(|id| Loaded { imports: self.modules[*id].imports.iter().map(place).collect(), ..self.modules[*id].clone() }).collect();
         let entries = entries.iter().map(|entry| Entry { file: place(&entry.file), ..entry.clone() }).collect();
-        Ok(Files { sources: &self.sources, modules, entries, tests: tests.as_ref().map(place), target: self.target })
+        Ok(Files { sources: &self.sources, modules, entries, tests: tests.as_ref().map(place), inspector, target: self.target })
     }
 
     /// Reads what every program can use.

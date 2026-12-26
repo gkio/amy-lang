@@ -1,4 +1,4 @@
-import { serve } from "http";
+import { Response, serve } from "http";
 
 /// About 3 ms of work, for `mixed.py`. The other servers have the same.
 function calculate(): u64 {
@@ -7,4 +7,7 @@ function calculate(): u64 {
   return x >> 1;
 }
 
-try serve(8108, request => request.path() == "/hello" ? { body: "Hello, World!" } : request.path() == "/slow" ? { body: `${calculate()}` } : { body: "Not found", status: 404 });
+try serve(8108, app => {
+  app.get("/hello", () => Response.text("Hello, World!"));
+  app.get("/slow", () => Response.text(`${calculate()}`));
+});

@@ -1,5 +1,5 @@
 //! Loaded files. All of them share one position space, so a `Span` needs no file number.
-use crate::excerpt::{excerpt, Excerpt};
+use crate::excerpt::{Excerpt, Excerpts};
 use crate::look::{self, CYAN, INDENT, MARGIN, RESET};
 use std::fmt;
 use std::io;
@@ -166,8 +166,13 @@ impl Sources {
 
     /// The first line of what is at `span`, as shown in up to `columns` cells.
     pub fn excerpt(&self, span: Span, columns: usize) -> Excerpt {
+        self.next_excerpt(&mut Excerpts::default(), span, columns)
+    }
+
+    /// The same for one of many: `last` is the one before it.
+    pub fn next_excerpt(&self, last: &mut Excerpts, span: Span, columns: usize) -> Excerpt {
         let (line, marked, _) = self.first_line(span);
-        excerpt(line, marked, columns)
+        last.show(line, marked, columns)
     }
 
     /// What is wrong and where, for a screen of that many columns.

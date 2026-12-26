@@ -10,6 +10,9 @@ pink of the `y` in the logo.
 | <img alt="Amy raises a mug of beer" src="cheers.webp" height="160"><br>`cheers`, for AmyBrew | <img alt="Amy drinks from a mug of beer" src="sip.webp" height="160"><br>`sip`, for AmyBrew | <img alt="Amy with a blue helmet holds a thumb up" src="build.webp" height="160"><br>`build`, for AmyBuild |
 | <img alt="Amy stacks blue bricks" src="stack.webp" height="160"><br>`stack`, for AmyBuild | <img alt="Amy holds a pencil as tall as she is" src="pencil.webp" height="160"><br>`pencil`, for Amy Edit | <img alt="Amy listens with a stethoscope" src="stethoscope.webp" height="160"><br>`stethoscope`, for System Status |
 | <img alt="Amy plays the electric guitar, sewn as a patch" src="rocker.webp" height="160"><br>`rocker` | <img alt="Amy in a leather jacket winks, on a round patch of denim" src="rocker-patch.webp" height="160"><br>`rocker-patch` | <img alt="Amy holds a green shovel" src="shovel.webp" height="160"><br>`shovel`, for amyrm |
+| <img alt="Amy combs a tangled pair of curly braces" src="comb.webp" height="160"><br>`comb`, for AmyFormat | <img alt="Amy rolls a lint roller over her chest and winks" src="roller.webp" height="160"><br>`roller`, for AmyLint | <img alt="Amy brings a parcel, with a mail bag on her side" src="satchel.webp" height="160"><br>`satchel`, for AmyAdd |
+| <img alt="Amy rides on a toy locomotive" src="train.webp" height="160"><br>`train`, for AmyRepo | <img alt="Amy holds a stick that forks into two branches" src="branch.webp" height="160"><br>`branch`, for AmyGit | <img alt="Amy listens to an old telephone" src="telephone.webp" height="160"><br>`telephone`, for AmyCalls |
+| <img alt="Amy with goggles looks at a bubbling flask" src="flask.webp" height="160"><br>`flask`, for AmyTest | <img alt="Amy serves a tray with a silver cover" src="cloche.webp" height="160"><br>`cloche`, for servers | <img alt="Amy carries an open toolbox" src="toolbox.webp" height="160"><br>`toolbox`, for the one command |
 
 ## Reference
 
@@ -31,7 +34,7 @@ The third face is also a file of its own, `think`.
 
 ## Drawing a new one
 
-The pictures were made with ChatGPT, and `shovel` with Codex. For a tool of its own, such as the formatter, Amy gets **one** object and **one** new colour.
+The first pictures were made with ChatGPT, those from `shovel` on with Codex. For a tool of its own, Amy gets **one** object and **one** new colour.
 Everything else stays. Attach both reference pictures and send this, with the two lines in brackets filled in:
 
 ```text
@@ -60,6 +63,15 @@ What the tools have so far:
 | Amy Edit, `pencil` | a pencil as tall as she is | violet `#7C5CFF`, only on the pencil | sitting, both paws around it like a lance, face "determined" with a small smile |
 | System Status, `stethoscope` | a stethoscope | blue `#2E95FF`, only on it | standing, the round piece held out, the other paw on her hip, face "thinking" |
 | amyrm, `shovel` | a shovel, almost as tall as she is | green `#2FB344`, only on the shovel, the shaft darker | standing, one paw around the shaft, the other on her hip, face "happy" |
+| AmyFormat, `comb` | a large comb | teal `#12B886`, only on the comb | standing, combing a tangled pair of dark brown curly braces, face "determined" |
+| AmyLint, `roller` | a lint roller with white fluff on it | lime `#B5D916`, only on the roller | standing, rolling it over her chest, the other paw on her hip, winking |
+| AmyAdd, `satchel` | a mail bag with parcels | cyan `#06B6D4`, only on the bag and the ribbon | walking, holding out a parcel, face "happy" |
+| AmyRepo, `train` | a toy locomotive with one wagon | orange `#FF7A1A`, only on the train | sitting on it, one paw raised, open happy mouth |
+| AmyGit, `branch` | a stick that forks into two, as a branch does | red `#E5261F`, only on the stick | standing, both paws around it, face "happy" |
+| AmyCalls, `telephone` | an old telephone with a curly cord | navy `#1E3A8A`, only on the telephone | standing, the receiver at her ear, face "thinking" |
+| AmyTest, `flask` | a round flask and goggles | magenta `#C026D3`, only in the flask and on the goggles | standing, looking at the flask, surprised and happy |
+| Servers, `cloche` | a tray with a dome cover, since a server serves | silver grey `#9AA7B8`, only on the tray and the cover | standing like a waiter, the tray high beside her, eyes closed |
+| The one command, `toolbox` | an open toolbox | dark green `#14613A`, only on the box and the handles in it | standing, the box in one paw, a thumb up with the other |
 
 If something is wrong, change one thing at a time: "Change only the comb. Keep everything else the same."
 

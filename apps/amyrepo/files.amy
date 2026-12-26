@@ -5,7 +5,9 @@ import { FolderEntry, exists, fileInfo, readFile, readFolder } from "fs"
 import { Mutex } from "shared"
 import { Group } from "tasks"
 import { Glob, readGlob } from "./glob"
+import { parseJson } from "./json"
 import { stampOf } from "./stamp"
+import { named, turboNames } from "./turbo"
 
 /// What somebody asked for: files of the list, by their numbers, and whole paths of others. Whoever keeps an answer that was
 /// made from it has to know when one of these changes.
@@ -98,14 +100,17 @@ struct Rule {
 }
 
 /// The rules of one folder. `above` is the folder around it that has some, or -1.
-struct Rules { base: string, list: Rule[], above: i64 }
+/// `wanted`: these count although Git leaves them out.
+struct Rules { base: string, list: Rule[], above: i64, wanted: Glob[] = [] }
 
 struct Job { path: string, rules: i64, to: Sender<Listing> }
 /// What is in a folder. If it was `known` before, without what is ignored.
-export struct Listing { path: string, rules: i64, stamp: i64, names: i64, files: string[], folders: string[], ignores: string[], error: string, known: bool = false }
+export struct Listing { path: string, rules: i64, stamp: i64, names: i64, files: string[], folders: string[], ignores: string[], error: string, known: bool = false, turbo: string = "" }
 
 /// Files that say what Git and Nx leave out. They decide what is in the list.
-export const ignoreFiles = [".gitignore", ".nxignore"]
+const ignoreFiles = [".gitignore", ".nxignore"]
+/// With those of Turborepo, which name files that count although Git leaves them out.
+export const ruleFiles = [".gitignore", ".nxignore", "turbo.json", "turbo.jsonc"]
 
 /// Never looked into, whatever Git says.
 const never = [".git", "node_modules"]
@@ -138,6 +143,7 @@ export function listFiles(root: string, since: i64, before: Before, mut unread: 
     // Those in `before` with their rules, and how many others are being read.
     const known: [i64, i64][] = []
     let open = 0
+    let isTurbo = false
     if (before.place("") >= 0) known.push([before.place(""), rules.length - 1])
     else { open = 1; group.task(own => list(root, since, own), { path: "", rules: rules.length - 1, to: listings.sender() } as Job) }
     while (open > 0 || known.length > 0) {
@@ -156,10 +162,20 @@ export function listFiles(root: string, since: i64, before: Before, mut unread: 
         rules.push({ base: listing.path, list: own, above: last })
         last = rules.length - 1
       }
+      // The root comes first.
+      if (listing.path == "") isTurbo = !listing.files.includes("nx.json")
+      if (isTurbo && listing.turbo != "") {
+        let wanted: Glob[] = []
+        // If it is no JSON, somebody else says so.
+        try { wanted = named(parseJson(listing.turbo)).map(one => readGlob(one)) } catch { }
+        for (const name of turboNames) if (listing.files.includes(name)) asked.push(listing.path == "" ? name.clone() : `${listing.path}/${name}`)
+        rules.push({ base: listing.path, list: [], above: last, wanted })
+        last = rules.length - 1
+      }
       const front = listing.path == "" ? "" : `${listing.path}/`
       for (const name of listing.files) {
         const path = `${front}${name}`
-        if (listing.known || !isIgnored(rules, last, path, name, false)) all.push(path)
+        if (listing.known || !isIgnored(rules, last, path, name, false) || isWanted(rules, last, path)) all.push(path)
       }
       for (const name of listing.folders) {
         const path = `${front}${name}`
@@ -182,6 +198,7 @@ export function listFiles(root: string, since: i64, before: Before, mut unread: 
 function again(root: string, old: Listing, rules: i64): Listing {
   const listing: Listing = { path: old.path, rules, stamp: old.stamp, names: old.names, files: old.files.map(one => one), folders: old.folders.map(one => one), ignores: [], error: "", known: true }
   for (const name of ignoreFiles) if (old.files.includes(name)) { try { listing.ignores.push(readFile(old.path == "" ? `${root}/${name}` : `${root}/${old.path}/${name}`)) } catch { } }
+  for (const name of turboNames) if (old.files.includes(name)) { try { listing.turbo = readFile(old.path == "" ? `${root}/${name}` : `${root}/${old.path}/${name}`) } catch { } }
   return listing
 }
 
@@ -208,6 +225,7 @@ function list(root: string, since: i64, own job: Job) {
       else listing.files.push(entry.name)
     }
     for (const name of ignoreFiles) if (listing.files.includes(name)) listing.ignores.push(readFile(`${folder}/${name}`))
+    for (const name of turboNames) if (listing.files.includes(name)) listing.turbo = readFile(`${folder}/${name}`)
   } catch (e) { listing.error = e.message }
   // It can only fail when nobody waits any more.
   try { job.to.send(listing) } catch { }
@@ -256,6 +274,23 @@ function addRules(text: string, list: Rule[]) {
     if (name && slash != null) pattern = pattern.slice(3, pattern.length)
     list.push({ glob: readGlob(pattern), back, folders, name })
   }
+}
+
+/// Whether somebody named a file that Git leaves out. A pattern is about a package, and nobody knows yet which folders are some, so it
+/// can begin in any of them.
+function isWanted(rules: Rules[], from: i64, path: string): bool {
+  for (let at = from; at >= 0; at = rules[at].above) {
+    if (rules[at].wanted.length == 0) continue
+    let start = rules[at].base == "" ? 0 : rules[at].base.length + 1
+    while (true) {
+      const inner = path.slice(start, path.length)
+      if (rules[at].wanted.some(one => one.fits(inner))) return true
+      const next = path.indexOf("/", start)
+      if (next == null) break
+      start = next + 1
+    }
+  }
+  return false
 }
 
 /// The last line that fits decides, and the ignore file that is closest.

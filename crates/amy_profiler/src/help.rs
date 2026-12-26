@@ -406,7 +406,7 @@ pub const PHASES: &[Step] = &[
     Step {
         experiment: "compare its runs with 2: each more is one more thing that the compiler had to find out first",
         hypothesis: "the program needs several rounds, since functions imply things about others",
-        ..step("round of checking", "check", "check everything once; what one round finds out can need another")
+        ..step("round of checking", "check", "check everything once, the functions of the program first; if these show something new, the round ends there and another one starts")
     },
     Step {
         hypothesis: "generic functions are checked once for each type they are used with",
@@ -416,6 +416,7 @@ pub const PHASES: &[Step] = &[
     step("join", "check", "make one loop of array calls that follow each other"),
     step("again", "", "make a loop of each function that calls itself last"),
     step("stack", "", "find short arrays that need no memory of their own"),
+    step("end", "", "leave out what would only free memory at the end of the program"),
     step("generate", "", "make LLVM IR"),
     step("generate a function", "generate", "make the LLVM IR of one function, for one set of types"),
     step("look up", "", "find out whether `amy run` has this program already"),

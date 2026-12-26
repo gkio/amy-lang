@@ -413,7 +413,7 @@ fn completion_offers_members() {
     completes(&format!("{SHAPE}function f(s: Shape) {{ if (s instanceof Square) {{ s.$0 }} }}"), &["side"]);
     // The fields only when it is known which one it is.
     let mut others = offers(&format!("{SHAPE}function f(s: Shape) {{ s.$0 }}"));
-    others.retain(|offer| !["toString", "equals", "hash"].iter().any(|all| offer["label"] == *all));
+    others.retain(|offer| !["toString", "equals", "hash", "clone"].iter().any(|all| offer["label"] == *all));
     assert!(others.is_empty(), "{others:?}");
     let both = "struct A { x: i64\n get(): i64 { return 1 }\n own_() {} }\nstruct B { y: i64\n get(): i64 { return 2 } }\ntype AB = A | B\n";
     completes(&format!("{both}function f(v: AB) {{ v.$0 }}"), &["get"]);

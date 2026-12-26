@@ -10,6 +10,7 @@ import { areCompatible, desugared, mergeTarget, withoutSpreads } from "./merge"
 import { folderOf, joined, nameOf } from "./path"
 import { Level, Problem, Source } from "./problem"
 import { Settings } from "./config"
+import { ROOT, Turbo, TurboFile, turboNames, variablesFor } from "./turbo"
 
 export struct Target { name: string, config: Json }
 
@@ -45,6 +46,8 @@ export struct Workspace {
   /// The projects by their roots and by their names.
   roots: Map<string, i64>
   names: Map<string, i64>
+  /// `turbo.json` says how tasks go together, and not `nx.json`.
+  isTurbo: bool
   /// For each executor that was asked about, whether it ends.
   servers: Map<string, bool>
 
@@ -86,15 +89,17 @@ const harmless = [
 /// Fails only if there is no workspace at `root`, or if one of its own files cannot be read as JSON.
 export function readWorkspace(own files: Files, unread: string[]): Workspace throws {
   const manager = managerOf(files)
+  const isTurbo = turboIn(files, ".") != "" && !files.has("nx.json")
   let ws: Workspace = {
     files, settings: { type: Type.Object }, sources: [], projects: [], problems: [], links: [], manager,
-    roots: new Map(), names: new Map(), servers: new Map()
+    roots: new Map(), names: new Map(), servers: new Map(), isTurbo
   }
   for (const one of unread) ws.problems.push({ level: Level.Open, code: "UNREADABLE", message: `cannot read the folder ${one}` })
   if (ws.files.exists("nx.json")) ws.settings = try readSettings(mut ws, "nx.json")
   checkSettings(mut ws)
 
   const drafts = try collectDrafts(mut ws)
+  if (ws.isTurbo) try addTurbo(mut ws, drafts)
   infer(mut ws, drafts)
   for (const draft of drafts) finish(mut ws, draft)
   ws.projects.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : a.root < b.root ? -1 : 1)
@@ -288,6 +293,50 @@ function fromPackage(ws: Workspace, root: string, path: string, json: Json): Dra
     try { draft.written.push({ name: "nx-release-publish", config: parseJson("{\"executor\":\"@nx/js:release-publish\",\"dependsOn\":[\"^nx-release-publish\"],\"options\":{}}", json.from as i64, true) }) } catch { }
   }
   return draft
+}
+
+// ---- Turborepo ----
+
+/// The path of the settings that Turborepo has in a folder, or "".
+export function turboIn(files: Files, folder: string): string {
+  for (const name of turboNames) if (files.has(joined(folder, name))) return joined(folder, name)
+  return ""
+}
+
+/// Gives each package the tasks of `turbo.json`. Those that it has no script for do nothing, and still lead to what they wait for.
+function addTurbo(mut ws: Workspace, drafts: Draft[]) throws {
+  const top = turboIn(ws.files, ".")
+  const files: TurboFile[] = [{ package: ROOT, folder: ".", path: top, json: try readSettings(mut ws, top) }]
+  for (const draft of drafts) {
+    const path = draft.root == "." ? "" : turboIn(ws.files, draft.root)
+    if (path != "") files.push({ package: draft.keys.textAt("name"), folder: draft.root, path, json: try readSettings(mut ws, path) })
+  }
+  const turbo = Turbo.of(files)
+  for (const { message, file, value } of turbo.doubts) ws.problems.push({ level: Level.Open, code: "UNKNOWN_SETTING", message, file, line: lineAt(ws, value) })
+  ws.settings.set("concurrency", { type: Type.Text, text: turbo.concurrency() })
+  if (turbo.hasRoot()) {
+    if (!drafts.some(one => one.root == ".")) {
+      const json = try readSettings(mut ws, "package.json")
+      drafts.push(fromPackage(ws, ".", "package.json", json))
+    }
+    for (const draft of drafts) if (draft.root == ".") draft.keys.set("name", { type: Type.Text, text: ROOT })
+  }
+  for (const draft of drafts) {
+    let variables: string[] = []
+    try { variables = variablesFor(parseJson(ws.files.read(joined(draft.root, "package.json")))) } catch { }
+    const tasks = turbo.tasksOf(draft.keys.textAt("name"), draft.root, variables)
+    // A script that `turbo.json` does not name is only for those who call it.
+    while (draft.written.some(one => !tasks.some(task => task.name == one.name))) {
+      const at = draft.written.findIndex(one => !tasks.some(task => task.name == one.name)) ?? 0
+      draft.written.swap(at, draft.written.length - 1)
+      draft.written.pop()
+    }
+    for (const { name, config } of tasks) {
+      const at = draft.written.findIndex(one => one.name == name)
+      if (at == null) { draft.written.push({ name, config: copyOf(config) }); continue }
+      for (let i = 0; i < config.keys.length; i++) draft.written[at].config.set(config.keys[i], copyOf(config.items[i]))
+    }
+  }
 }
 
 // ---- Targets ----

@@ -1,62 +1,109 @@
 //! AmyRepo: which projects a workspace has, what they need, what a change reaches, and which tasks that means. It reads the
-//! settings of npm, pnpm, yarn, bun and Nx as they are, runs nothing of the repository and writes nothing into it.
+//! settings of npm, pnpm, yarn, bun and Nx as they are. Only `run` without `--dry-run` runs something of the repository, and AmyRepo
+//! itself writes nothing into it.
 
-import { exists, readFile, writeOutput } from "fs"
+import { exists, readFile, writeFile, writeOutput } from "fs"
 import { args, quit } from "process"
-import { currentFolder } from "../amybrew/unix"
-import { realPath } from "../amyshrink/host"
+import { currentFolder, environment } from "../amybrew/unix"
+import { holdSignals, processors, realPath, run } from "../amyshrink/host"
 import { Cause, Reached, affectedProjects, affectedTasks, toRun } from "./affected"
-import { cacheFolder } from "./cache"
+import { cacheFolder, makeFolders } from "./cache"
 import { Changes } from "./changes"
 import { parseJson } from "./json"
 import { Opened, openPicture } from "./open"
+import { Filter, copyOf, filterIn } from "./filter"
+import { graphPage } from "./page"
 import { folderOf } from "./path"
 import { Part, Picture } from "./picture"
 import { Level } from "./problem"
 import { affectedProjectsJson, columns, problemText, projectWhy, projectsJson, taskWhy, tasksJson } from "./report"
-import { Tasks, circleIn, clashesIn, idOf, inOrder, tasksFor } from "./tasks"
+import { prune } from "./prune"
+import { serveResults } from "./serve"
+import { realTime } from "./stamp"
+import { Tasks, circleIn, clashesIn, idOf, inOrder, only, tasksFor } from "./tasks"
 import { changesIn } from "./tracked"
+import { Store, bytesOf, sizeText } from "./store"
+import { Asked, planFor, runTasks } from "./work"
+import { Plain, timeText } from "./plain"
+import { Remote } from "./remote"
+import { Screen } from "./screen"
+import { View, holdResizes } from "./execute"
+import { Terminal, isTerminal } from "terminal"
+
+extern function isatty(file: i32): i32
+extern function ioctl(file: i32, what: u64, ...): i32
 
 const USAGE = `usage: amyrepo projects [--json]                       what the workspace has
-       amyrepo graph [--json]                          who needs whom, and where that is written
-       amyrepo run TARGET[,TARGET]... --dry-run        which tasks that means, in which order
+       amyrepo graph [--json | --open [--affected]]    who needs whom, and where that is written, or as a page in the browser
+       amyrepo run TARGET[,TARGET]...                  runs these tasks and those before them, but not what is done already
+       amyrepo watch TARGET[,TARGET]...                the same, and again whenever files change, until you stop it
        amyrepo affected [--target TARGET[,TARGET]...]  what a change reaches, and why
        amyrepo why PROJECT:TASK                        why a task would run, and what for
+       amyrepo prune PROJECT... [--docker] [--out out] a copy with only these and what they need, also of the lockfile
+       amyrepo cache [clean]                           what is kept of earlier runs, or forget it
+       amyrepo serve [--port 7171] [--address A]       keep results for a team, for whoever knows AMYREPO_TOKEN
   --base REF       compare with the last commit that is also in REF (main, or defaultBase in nx.json)
   --head REF       up to this commit, instead of the files as they are now
+  --affected       only what a change since --base reaches
+  --filter F       only these: NAME, ./FOLDER, [REF] for what changed since then, NAME... with all it needs, ...NAME with all that
+                   need it, ^ for these without NAME itself, and ! for all but these. Several count together
   --projects LIST  only these: names, folders, tag:NAME, with * and ! for all but these
   --configuration NAME
+  --dry-run        only say which tasks that means, in which order
+  --force          run also what is done already
+  --screen         show the run on the whole screen, as it is usual for tasks that never end
+  --lines          show only lines, also for these
+  --bail           after something failed, start nothing more
+  --parallel N     so many at the same time, instead of one for each processor
   --root FOLDER    the workspace, if it is not the one around this folder
   --json           for programs
+  -- ARGS          for the commands of the tasks that were asked for
 It ends with 0, with 1 if the workspace or the plan has a mistake, and with 2 if it was called in a wrong way.`
 
-struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false }
+struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false, force: bool = false, screen: bool = false, lines: bool = false, filters: Filter[] = [], rest: string[] = [], isAffected: bool = false, isDocker: bool = false, isOpen: bool = false, out: string = "out", bail: bool = false, address: string = "127.0.0.1", port: i64 = 7171, parallel: i64 = 0 }
 
 function read(words: string[]): Call | null {
   if (words.length == 0) return null
   let call: Call = { command: words[0] }
   for (let i = 1; i < words.length; i++) {
     let word = words[i]
+    if (word == "--") { for (let k = i + 1; k < words.length; k++) call.rest.push(words[k].clone()); break }
     let value = ""
     const equal = word.startsWith("--") ? word.indexOf("=") : null
     if (equal != null) { value = word.slice(equal + 1, word.length).clone(); word = word.slice(0, equal) }
     if (word == "--json") { call.json = true; continue }
     if (word == "--dry-run") { call.dry = true; continue }
+    if (word == "--force") { call.force = true; continue }
+    if (word == "--screen") { call.screen = true; continue }
+    if (word == "--lines") { call.lines = true; continue }
+    if (word == "--affected") { call.isAffected = true; continue }
+    if (word == "--open") { call.isOpen = true; continue }
+    if (word == "--docker") { call.isDocker = true; continue }
+    if (word == "--bail") { call.bail = true; continue }
     if (!word.startsWith("-")) { call.words.push(word.clone()); continue }
     if (equal == null) { i++; if (i == words.length) return null; value = words[i].clone() }
     switch (word) {
       case "--base": call.base = value
       case "--head": call.head = value
       case "--root": call.root = value
+      case "--filter": case "-F": { const filter = filterIn(value); if (filter == null) return null; call.filters.push(filter) }
+      case "--out": { if (value == "" || value.startsWith("/") || value.split("/").includes("..")) return null; call.out = value }
+      case "--address": call.address = value
+      case "--port": { const port = parseInt(value) ?? -1; if (port < 0 || port > 65535) return null; call.port = port }
       case "--configuration": call.configuration = value
+      case "--parallel": { const count = parseInt(value) ?? 0; if (count < 1 || count > 1000) return null; call.parallel = count }
       case "--target": case "--targets": case "-t": for (const one of value.split(",")) if (one != "") call.targets.push(one.clone())
       case "--projects": case "-p": for (const one of value.split(",")) if (one != "") call.projects.push(one.clone())
       default: return null
     }
   }
-  const count = call.command == "run" || call.command == "why" ? 1 : 0
-  if (!["projects", "graph", "run", "affected", "why"].includes(call.command) || call.words.length != count) return null
-  if (call.command == "run") for (const one of call.words[0].split(",")) if (one != "") call.targets.push(one.clone())
+  if (call.command == "watch" && call.isAffected || call.rest.length > 0 && call.command != "run" && call.command != "watch") return null
+  if (call.command == "prune") return call.words.length > 0 ? call : null
+  if (call.command == "serve") return call.words.length == 0 ? call : null
+  if (call.command == "cache") return call.words.length == 0 || call.words.length == 1 && call.words[0] == "clean" ? call : null
+  const count = call.command == "run" || call.command == "watch" || call.command == "why" ? 1 : 0
+  if (!["projects", "graph", "run", "watch", "affected", "why"].includes(call.command) || call.words.length != count) return null
+  if (call.command == "run" || call.command == "watch") for (const one of call.words[0].split(",")) if (one != "") call.targets.push(one.clone())
   return call
 }
 
@@ -99,6 +146,15 @@ function changesFor(opened: Opened, call: Call): Changes throws {
   return changes
 }
 
+/// The projects with files that are not as they were, or all if nobody knows.
+function changedSince(opened: Opened, base: string, head: string): string[] throws {
+  const ws = opened.picture
+  const changes = try changesIn(opened, base, head)
+  const isIn = ws.all().map(_ => changes.unknown != "")
+  for (const { path } of changes.list) { const owner = ws.owner(path); if (owner >= 0) isIn[owner] = true }
+  return ws.all().filter(i => isIn[i]).map(i => ws.name(i).clone())
+}
+
 /// Says what is wrong with a plan. Returns whether it can run.
 function check(ws: Picture, tasks: Tasks): bool {
   for (const [at, name] of tasks.lost) printError(`note: ${idOf(ws, tasks.list[at])} should run after ${name}, and there is no such task`)
@@ -113,17 +169,36 @@ function check(ws: Picture, tasks: Tasks): bool {
 
 function files(count: i64): string { return count == 1 ? "1 file" : `${count} files` }
 
-function main(call: Call): i32 throws {
+function main(own call: Call): i32 throws {
+  if (call.command == "cache") { results(call); return 0 }
+  if (call.command == "serve") {
+    const token = environment("AMYREPO_TOKEN") ?? ""
+    if (token.length < 16) fail("AMYREPO_TOKEN has to be a secret of at least 16 letters, which everybody needs who uses this cache", 2)
+    const folder = environment("AMYREPO_SERVED") ?? (cacheFolder() == "" ? "" : `${cacheFolder()}/served`)
+    if (folder == "") fail("AMYREPO_SERVED has to name a folder for the results", 2)
+    try serveResults(folder, token, call.address, call.port, largest(), port => print(`AmyRepo keeps results at port ${port}`))
+    return 0
+  }
   const root = call.root == "" ? rootAround(currentFolder()) : realPath(call.root)
   if (root == null) fail(call.root == "" ? "there is no workspace here: no nx.json, pnpm-workspace.yaml or package.json" : `there is no folder ${call.root}`)
+  // Before the first thread starts, so that all of them do.
+  if ((call.command == "run" || call.command == "watch") && !call.dry) { holdSignals(); holdResizes() }
   const opened = try openPicture(root, cacheFolder())
+  for (const problem of opened.picture.problems) printError(problemText(problem))
+  let isFine = !opened.picture.problems.some(one => one.level == Level.Error)
+  for (mut filter of call.filters) if (filter.since != "") filter.changed = try changedSince(opened, filter.since, call.head)
+  if (call.command == "run" || call.command == "watch") return try goOn(opened, call, isFine)
   const { picture: ws } = opened
-  for (const problem of ws.problems) printError(problemText(problem))
-  let isFine = !ws.problems.some(one => one.level == Level.Error)
   switch (call.command) {
     case "projects": say(call.json ? projectsJson(ws, false) : projectsText(ws))
-    case "graph": say(call.json ? projectsJson(ws, true) : graphText(ws))
-    case "run": isFine = plan(ws, call) && isFine
+    case "graph": if (call.isOpen) try openGraph(opened, call); else say(call.json ? projectsJson(ws, true) : graphText(ws))
+    case "prune": {
+      const names: string[] = []
+      for (const one of call.words) for (const name of one.split(",")) if (name != "") names.push(name.clone())
+      const { projects, files: count, note } = try prune(ws, names, call.out, call.isDocker)
+      say(`${projects.join(", ")}: ${files(count)} in ${call.out}`)
+      if (note != "") printError(`note: ${note}`)
+    }
     case "affected": isFine = (call.targets.length == 0 ? try listProjects(opened, call) : try listTasks(opened, call)) && isFine
     default: try explain(opened, call)
   }
@@ -142,6 +217,20 @@ function projectsText(ws: Picture): string {
   return columns(rows)
 }
 
+/// Shows the graph in the browser.
+function openGraph(opened: Opened, call: Call) throws {
+  const ws = opened.picture
+  const folder = cacheFolder()
+  if (folder == "") throw new Error("there is no folder for the page", "NO_CACHE")
+  const page = graphPage(ws, call.isAffected ? affectedProjects(ws, try changesFor(opened, call)) : [])
+  const path = `${folder}/graph.html`
+  makeFolders(folder)
+  try writeFile(path, page)
+  say(path)
+  const browser = environment("BROWSER") ?? (exists("/usr/bin/open") ? "open" : "xdg-open")
+  if (browser != "none") try run([browser, path])
+}
+
 function graphText(ws: Picture): string {
   const rows: [string, string][] = []
   for (let i = 0; i < ws.projects(); i++) {
@@ -155,19 +244,119 @@ function graphText(ws: Picture): string {
   return columns(rows)
 }
 
+function askedIn(call: Call): Asked { return { projects: call.projects.map(one => one), targets: call.targets.map(one => one), configuration: call.configuration, cache: cacheFolder(), filters: call.filters.map(one => copyOf(one)) } }
 function wantedTasks(ws: Picture, call: Call): Tasks {
-  const tasks = tasksFor(ws, chosen(ws, call.projects), call.targets, call.configuration)
+  const tasks = planFor(ws, askedIn(call))
   if (tasks.list.length == 0) fail(`no project has a target ${call.targets.join(" or ")}`)
   return tasks
 }
 
-function plan(ws: Picture, call: Call): bool {
-  if (!call.dry) fail("it can only say what would run so far: add --dry-run", 2)
-  const tasks = wantedTasks(ws, call)
+/// With `--affected`, only those that a change reaches and what they need.
+function tasksIn(opened: Opened, call: Call): Tasks throws {
+  const tasks = wantedTasks(opened.picture, call)
+  if (!call.isAffected) return tasks
+  const reached = affectedTasks(opened.picture, tasks, try changesFor(opened, call))
+  const runs = toRun(tasks, reached.whys)
+  return only(tasks, runs)
+}
+
+function plan(opened: Opened, call: Call): bool throws {
+  const ws = opened.picture
+  const tasks = try tasksIn(opened, call)
   const isFine = check(ws, tasks)
   if (call.json) say(tasksJson(ws, tasks, tasks.list.map(_ => true), null, null))
   else say(columns(inOrder(tasks).map(at => [idOf(ws, tasks.list[at]), tasks.list[at].needs.length == 0 ? "" : `after ${tasks.list[at].needs.map(need => idOf(ws, tasks.list[need.to])).join(", ")}`] as [string, string])))
   return isFine
+}
+
+function resultsFolder(): string { return cacheFolder() == "" ? "" : `${cacheFolder()}/results` }
+/// How much results may take on the disk.
+function largest(): i64 { const own = bytesOf(environment("AMYREPO_CACHE_SIZE") ?? ""); return own > 0 ? own : 10 << 30 }
+
+/// What is kept of earlier runs, or without it.
+function results(call: Call) {
+  const store = Store.at(resultsFolder())
+  if (store.folder == "") { say("there is no folder to keep results in"); return }
+  if (call.words.length == 1) {
+    const [count, bytes] = store.size()
+    store.tidy(-1)
+    say(`removed ${count} results, ${sizeText(bytes)}`)
+    return
+  }
+  const [count, bytes] = store.size()
+  say(`${count} results, ${sizeText(bytes)} of at most ${sizeText(largest())}\n${store.folder}`)
+}
+
+/// Two calls with the same name mean the same tasks, as long as nothing changes.
+function nameOf(call: Call): string {
+  if (call.isAffected || call.filters.some(one => one.since != "")) return ""
+  const filters = call.filters.map(one => `${one.isNot}${one.isFolder}${one.hasNeeds}${one.hasUsers}${one.isWithoutSelf}${one.pattern}`)
+  return `${call.targets.join(",")} ${call.projects.join(",")} ${call.configuration}${filters.length + call.rest.length == 0 ? "" : ` ${JSON.stringify(filters)} ${JSON.stringify(call.rest)}`}`
+}
+
+/// Runs it once, or again and again: if the plan is another one after a change, it begins anew.
+function goOn(own first: Opened, call: Call, isFine: bool): i32 throws {
+  if (call.dry) { const isGood = try plan(first, call); first.save(); return isGood && isFine ? 0 : 1 }
+  let opened = first
+  while (true) {
+    const root = opened.picture.root.clone()
+    const [isGood, isOther] = try work(opened, call)
+    if (!isOther) return isGood && isFine ? 0 : 1
+    printError("the plan is another one now, so it starts again")
+    opened = try openPicture(root, cacheFolder())
+    for (const problem of opened.picture.problems) printError(problemText(problem))
+  }
+}
+
+/// Runs what is not done, and says what came of it. Services get the whole screen if there is one. The second is true if the plan changed meanwhile.
+function work(own opened: Opened, call: Call): [bool, bool] throws {
+  const tasks = try tasksIn(opened, call)
+  if (!check(opened.picture, tasks)) { opened.save(); return [false, false] }
+  opened.save()
+  const wantsScreen = call.screen || !call.lines && tasks.list.some(task => task.continuous && task.wanted)
+  if (wantsScreen && isTerminal()) { let view = try Screen.open(); return try runWith(opened, call, tasks, mut view) }
+  const [columns, rows] = sizeOfOutput()
+  let view = new Plain(columns, rows)
+  return try runWith(opened, call, tasks, mut view)
+}
+function runWith<V extends View>(own opened: Opened, call: Call, own tasks: Tasks, mut view: V): [bool, bool] throws {
+  const start = realTime()
+  const store = resultsFolder()
+  // Tasks that packages have no script for only lead to others.
+  let all = 0
+  for (const task of tasks.list) if (opened.picture.textAt(opened.picture.config(task.target), "executor") != "nx:noop") all++
+  const hasServices = tasks.list.some(task => task.continuous && task.wanted)
+  const slots = slotsFor(opened.picture, call)
+  const isWatched = call.command == "watch"
+  const { failed, ran, left, restored, isStopped, note, isOther } = try runTasks(opened, tasks, { name: nameOf(call), force: call.force, slots, listens: true, store, remote: Remote.find(), asked: isWatched ? askedIn(call) : null, words: call.rest.map(one => one), bail: call.bail }, mut view)
+  if (isOther) return [true, true]
+  if (isWatched) { if (note != "") printError(`note: ${note}`); return [true, false] }
+  const parts = [`${all} ${all == 1 ? "task" : "tasks"}`]
+  if (ran > 0) parts.push(`${ran} ran`)
+  if (restored > 0) parts.push(`${restored} restored`)
+  if (all - ran - left - restored > 0) parts.push(`${all - ran - left - restored} done already`)
+  if (left > 0) parts.push(isStopped ? `${left} not started` : `${left} left out behind ${failed.length == 1 ? "it" : "them"}`)
+  say(`${parts.join(", ")}, ${timeText((realTime() - start) / 1000000)}`)
+  if (note != "") printError(`note: ${note}`)
+  if (ran > 0) Store.at(store).tidySometimes(largest())
+  // There is no other way to end a service.
+  if (isStopped && !hasServices) fail("stopped. What is done stays done", 130)
+  if (failed.length > 0) printError(`error: failed: ${failed.join(", ")}`)
+  return [failed.length == 0, false]
+}
+/// As many as the call or `turbo.json` says, or one for each processor.
+function slotsFor(ws: Picture, call: Call): i64 {
+  if (call.parallel > 0) return call.parallel
+  const written = ws.textAt(ws.settings(), "concurrency")
+  const count = parseInt(written.endsWith("%") ? written.slice(0, written.length - 1) : written) ?? 0
+  const slots = written.endsWith("%") ? count * processors() / 100 : count
+  return count <= 0 ? processors() : slots < 1 ? 1 : slots
+}
+/// Columns and rows, or 0 and 0 if nobody looks at a terminal.
+function sizeOfOutput(): [i64, i64] {
+  let size: u16[4]
+  unsafe { if (isatty(1) == 0 || ioctl(1, exists("/proc/self") ? 0x5413 : 0x40087468, __address(size[0])) != 0) return [0, 0] }
+  return [size[1] as i64, size[0] as i64]
 }
 
 function listProjects(opened: Opened, call: Call): bool throws {

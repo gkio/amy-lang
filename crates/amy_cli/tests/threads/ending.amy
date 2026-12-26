@@ -1,0 +1,50 @@
+// One task calls `quit` while blocks of the others end. Prints "done" and nothing else if all is well.
+import { atEnd } from "cleanup";
+import { sleep } from "clock";
+import { quit } from "process";
+import { Atomic } from "shared";
+import { Group } from "tasks";
+
+extern function amy_pointer(number: i64): Ptr<Counts>;
+
+struct Counts { begun: Atomic<i64>, over: Atomic<i64>, ending: Atomic<i64> }
+/// `counts` is an address. It stays valid, since `quit` frees nothing.
+struct Item { counts: i64, times: Atomic<i64> }
+
+function count(item: Item) {
+  unsafe {
+    const counts = amy_pointer(item.counts);
+    counts[0].begun.add(1);
+    // Long enough for a thread whose block ends now to free `item`, which it may not.
+    if (counts[0].ending.load() == 1) sleep(1);
+    if (item.times.add(1) != 0) print("an action ran twice");
+    counts[0].over.add(1);
+  }
+}
+
+const counts: Counts = { begun: new Atomic<i64>(0), over: new Atomic<i64>(0), ending: new Atomic<i64>(0) };
+let address = 0;
+unsafe { address = __address(counts) as i64; }
+const oldest = atEnd(address, address => {
+  unsafe {
+    const counts = amy_pointer(address);
+    const begun = counts[0].begun.load();
+    if (counts[0].over.load() != begun) print("an action was still under way");
+    sleep(2);
+    if (counts[0].begun.load() != begun) print("an action began after the older ones");
+  }
+  print("done");
+});
+const group = new Group();
+for (let i = 0; i < 8; i++) {
+  group.run(() => {
+    for (let k = 0; k < 300; k++) {
+      // Before it has something to do itself, so that it begins with what belongs to another thread.
+      if (i == 5 && k == 40) { counts.ending.store(1); quit(0); }
+      const a = atEnd({ counts: address, times: new Atomic<i64>(0) } as Item, item => { count(item); });
+      const b = atEnd({ counts: address, times: new Atomic<i64>(0) } as Item, item => { count(item); });
+      if (k % 3 == 0) a.run();
+      if (k % 5 == 0) b.disarm();
+    }
+  });
+}

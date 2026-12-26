@@ -1,0 +1,56 @@
+// An empty array stands in for one that is only borrowed, and can still be a new one.
+struct Item { name: string }
+struct Box { items: Item[] | null }
+function count(box: Box): i64 { return (box.items ?? []).length }
+function names(box: Box): string { let all = ""; for (const item of box.items ?? []) all += item.name; return all }
+function first(box: Box, wants: bool): string { const items = box.items ?? []; const some = wants ? items : []; return some.length > 0 ? some[0].name : "-" }
+function take(own items: Item[] | null): Item[] { return items ?? [] }
+function grid(rows: i64[][] | null): i64 { let n = 0; for (const row of rows ?? []) for (const x of row) n += x; return n }
+const full: Box = { items: [{ name: "a" }, { name: "b" }] }
+const none: Box = { items: null }
+print([count(full), count(none)]); print([names(full), names(none)]); print([first(full, true), first(full, false), first(none, true)])
+let taken = take(null); taken.push({ name: "new" }); print(taken.length)
+let again = take([{ name: "x" }]); again.push({ name: "y" }); print(again.length)
+print([grid([[1, 2], [3]]), grid(null)])
+const names2 = ["p", "q"]; const pick = names2.length > 5 ? names2 : []; print(pick.length)
+let mine = names2.length > 1 ? ["m"] : []; mine.push("n"); print(mine)
+//= [2, 0]
+//= [ab, ]
+//= [a, -, -]
+//= 1
+//= 2
+//= [6, 0]
+//= 0
+//= [m, n]
+
+// Beside a new value, it is one as well.
+function find(n: i64): string[] | null { return n > 0 ? ["a", "b"] : null }
+function size(xs: string[]): i64 { return xs.length }
+function add(mut xs: string[]): i64 { xs.push("new"); return xs.length }
+function name(n: i64): string | null { return n > 0 ? "text" : null }
+struct Case { items: string[] | null, all: string[] }
+function show(box: Case, wants: bool): string {
+  return `${size(box.items ?? [])} ${(box.items ?? []).join("+")} ${size(wants ? box.all : [])} ${(wants ? box.all : []).join("+")} ${size(box.items ?? box.all)}`
+}
+print((find(1) ?? []).join(" ") + (find(0) ?? []).join(" ") + "|")
+print([size(find(0) ?? []), size(find(1) ?? []), (find(1) ?? []).length])
+for (const x of find(1) ?? []) print(x)
+print(show({ items: ["x"], all: ["y", "z"] }, true))
+print(show({ items: null, all: ["y", "z"] }, false))
+print((name(0) ?? "other").length + (name(1) ?? "other").length)
+let made = find(0) ?? []
+print(add(mut made))
+const lists = new Map<string, string[]>()
+lists.set("k", ["v"])
+print([size(lists.get("k") ?? []), size(lists.get("none") ?? [])])
+print((find(0) ?? find(1) ?? []).join(","))
+//= a b|
+//= [0, 2, 2]
+//= a
+//= b
+//= 1 x 2 y+z 1
+//= 0  0  2
+//= 9
+//= 1
+//= [1, 0]
+//= a,b

@@ -4,7 +4,7 @@
 
 import { Settings, missing, textual, truth, unknown } from "./config"
 import { Files } from "./files"
-import { Globs, readGlob } from "./glob"
+import { Globs, readGlob, readGlobIn } from "./glob"
 import { Json, Type, copyOf, parseJson, quote } from "./json"
 import { between, folderOf, isIn, joined, nameOf } from "./path"
 import { Level, Problem, Source } from "./problem"
@@ -400,8 +400,9 @@ function ignoredBy(config: Json, path: string, mut finds: Finds): Globs {
     if (one.type != Type.Text || one.text.startsWith("!")) continue
     const folder = folderOf(path)
     const pattern = one.text.startsWith("/") ? one.text.slice(1, one.text.length) : one.text.includes("/") && !one.text.endsWith("/") || one.text.startsWith("**/") ? one.text : `**/${one.text}`
-    globs.yes.push(readGlob(folder == "." ? pattern : `${folder}/${pattern}`))
-    globs.yes.push(readGlob(`${folder == "." ? "" : `${folder}/`}${pattern}${pattern.endsWith("/") ? "" : "/"}**`))
+    globs.yes.push(folder == "." ? readGlob(pattern) : readGlobIn(`{}/${pattern}`, "{}", folder))
+    const inside = `${pattern}${pattern.endsWith("/") ? "" : "/"}**`
+    globs.yes.push(folder == "." ? readGlob(inside) : readGlobIn(`{}/${inside}`, "{}", folder))
   }
   return globs
 }

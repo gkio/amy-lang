@@ -39,7 +39,7 @@ function work(mut report: Report, options: Options, number: i64, until: i64) thr
   for (const stream of media.streams) if (fateOf(media, stream) == Fate.Extra) report.notes.push(`left out: track ${stream.index}, ${extraName(stream)}`)
 
   // Beside the result, because a file can only be renamed on the same disk.
-  const slash = lastSlash(report.target)
+  const slash = report.target.lastIndexOf("/")
   const folder = `${slash == null ? "." : report.target.slice(0, slash == 0 ? 1 : slash)}/.amyshrink-${processNumber()}-${number}`
   const cleanup = atEnd(folder.clone(), folder => removeFolder(folder))
   try makeFolder(folder)
@@ -74,11 +74,6 @@ function work(mut report: Report, options: Options, number: i64, until: i64) thr
   for (const candidate of candidates) if (least == 0 || candidate.size < least) least = candidate.size
   report.after = least
   report.why = candidates.length == 0 ? "nothing worked" : least >= limit ? "it is as small as it gets without losing something" : "no result was good enough"
-}
-
-function lastSlash(path: string): i64 | null {
-  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") return i
-  return null
 }
 
 

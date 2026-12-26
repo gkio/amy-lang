@@ -135,7 +135,35 @@ function dropped(senders: i64) throws {
   group.task(texts => { try { for (let i = 0; i < 3; i++) try texts.receive(); } catch (error) { print(error.message); } }, texts);
 }
 
+struct Pair { name: string, parts: i64[], sum: i64 }
+
+/// Fails for every third number, after a wait.
+function wait(n: i64): i64 throws { try sleep(n % 2); if (n % 3 == 2) throw new Error(`no ${n}`, "THIRD"); return n; }
+function pairOf(n: i64): Pair throws { const parts = [n, try wait(0), n + 1]; return { name: `the pair of ${n}, a long name`, parts, sum: n * (try wait(3)) }; }
+function change(mut pair: Pair, by: i64) throws { for (mut part of pair.parts) { part += try wait(by); pair.sum += part; } }
+
+/// Waits with half of a value calculated, in loops, in structs that are returned or borrowed, and before errors. The compiler moves
+/// all of that out of the way at each wait. Returns what the same steps make without a wait.
+function halfway(first: i64): string throws {
+  let text = "";
+  for (let i = first; i < first + 4; i++) {
+    const seen = i * 100 + (try wait(i % 2)) * 10 + (i % 2 == 0 ? try wait(3) : 1);
+    let error = "fine";
+    try { text += `${seen}:${try wait(i)},`; } catch (failed) { error = failed.message; }
+    let pair = try pairOf(i);
+    try { const group = new Group(); try group.limit(60000); try change(mut pair, 1); } catch (failed) { error = failed.message; }
+    text += `${error}/${pair.name.length}/${pair.parts[1]}/${pair.sum};`;
+  }
+  return text;
+}
+
 const rounds = parseInt(args()[0]) ?? 1;
+{
+  // Here, the top level runs it with a stack, and the tasks run it without one.
+  const right = [try halfway(0), try halfway(3)];
+  const group = new Group();
+  for (let i = 0; i < 40; i++) try group.task(() => { if (try halfway(i % 2 * 3) != right[i % 2]) print("a task remembers something else"); });
+}
 for (let round = 0; round < rounds; round++) {
   for (const room of [0, 1, 3, 100]) try pass(1 + round % 9, 20, room);
   for (const alone of [true, false]) try pingPong(100, round % 2, alone);

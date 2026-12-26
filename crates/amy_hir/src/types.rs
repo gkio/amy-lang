@@ -152,7 +152,7 @@ impl Types {
             return *t;
         }
         let t = Ty(self.infos.len() as u32);
-        let (mut depth, mut open) = (0, matches!(kind, T::Var(_)));
+        let (mut depth, mut open) = (0, false);
         for part in kind.parts() {
             let part = &self.infos[part.0 as usize];
             depth = depth.max(part.depth + 1);
@@ -226,7 +226,10 @@ impl Types {
 
     pub fn var(&mut self, int: bool) -> Ty {
         self.vars.push(Var { bound: None, int });
-        self.add(T::Var(self.vars.len() - 1))
+        // Nobody looks for it by its kind, so it does not have to be in the index. Most types are such variables.
+        let t = Ty(self.infos.len() as u32);
+        self.infos.push(Info { kind: T::Var(self.vars.len() - 1), depth: 0, open: true });
+        t
     }
 
     /// The outermost shape of `t`, looking through solved variables.

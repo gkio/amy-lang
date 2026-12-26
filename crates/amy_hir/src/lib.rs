@@ -16,6 +16,9 @@ pub struct E {
     pub span: Span,
 }
 
+/// A program is mostly made of these, so each byte more shows in the memory of the compiler.
+const _: () = assert!(size_of::<E>() == 64);
+
 /// `Local`, `Field`, `Index`, `Member` and `Deref` are places. Using a place as a value copies
 /// it, or moves it when its type owns memory; `Borrow` takes its address instead.
 #[derive(Clone)]
@@ -83,8 +86,9 @@ pub enum K {
     /// Statements followed by a value.
     Seq(Vec<E>, B),
     Return(Option<B>),
-    Break,
-    Continue,
+    /// The number says how many loops further out the one is that this leaves or goes on with.
+    Break(usize),
+    Continue(usize),
     /// Runs the function from its start, once its parameters have new values. See `again.rs` in `amy_checker`.
     Again,
     /// Leaves with the error in the local.
@@ -97,9 +101,16 @@ pub enum K {
 }
 
 #[derive(Clone)]
+pub struct Pending {
+    pub decl: usize,
+    pub targs: Vec<Ty>,
+}
+
+#[derive(Clone)]
 pub enum Callee {
-    /// A generic call whose type arguments may still contain variables.
-    Pending { decl: usize, targs: Vec<Ty> },
+    /// A generic call whose type arguments may still contain variables. In a box, since only few are there at a time, and this
+    /// would make every `E` larger.
+    Pending(Box<Pending>),
     /// Index into `Program::functions`.
     Fn(usize),
     /// Index into `Program::externs`.
@@ -127,6 +138,8 @@ pub enum Intrinsic {
     /// Fills an empty place, dropping nothing.
     Write,
     Drop,
+    /// Ends a variable without freeing what is in it.
+    Forget,
     Address,
     /// Keeps the enclosing function out of its callers.
     NoInline,
@@ -141,8 +154,12 @@ pub enum Intrinsic {
     Code,
     /// The same, if having the address is no reason to expect other threads.
     CodeHere,
+    /// The address of what runs a light task without a stack of its own, or null if it needs one. See `tasks.rs` in `amy_codegen`.
+    Flat,
     /// Whether the program can start threads. What it asks for is left out of all others.
     Threaded,
+    /// Whether this runs on a stack of its own, and not as a part of a light task without one.
+    Stack,
 }
 
 #[derive(Clone, Copy)]
@@ -185,7 +202,7 @@ macro_rules! children {
     ($e:expr, $f:expr, $iter:ident) => {
         match $e {
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Str(_) | K::Bytes(_) | K::Null | K::Void | K::Local(_) | K::Code(..) | K::Table(_) | K::Constant(_)
-            | K::Let(_, None) | K::Return(None) | K::Break | K::Continue | K::Again | K::Throw(_) => {}
+            | K::Let(_, None) | K::Return(None) | K::Break(_) | K::Continue(_) | K::Again | K::Throw(_) => {}
             K::Field(a, _) | K::Member(a, _) | K::Deref(a) | K::Borrow(a, _) | K::Un(_, a) | K::Cast(a) | K::IsNull(a)
             | K::IsMember(a, _) | K::Choice(_, a) | K::Keep(_, a) | K::Drop(a) | K::Free(a) | K::Let(_, Some(a)) | K::Return(Some(a)) => $f(a),
             K::Index(a, b) | K::View(a, b) | K::Bin(_, a, b) | K::Assign(a, b) | K::Replace(a, b) | K::OpAssign(_, a, b)

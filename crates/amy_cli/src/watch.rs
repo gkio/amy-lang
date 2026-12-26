@@ -5,6 +5,7 @@ use amy_common::stack::on_big_stack;
 use amy_driver::Input;
 use amy_driver::cache::Programs;
 use amy_driver::loader::{Loads, Stamp};
+use amy_native::Translation;
 use crate::compile;
 use crate::events::Events;
 use std::convert::Infallible;
@@ -88,21 +89,26 @@ pub fn watch(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String
     while STOP.load(SeqCst) == 0 {
         let mut loads = Loads::new();
         own &= !changed(&amy);
-        let compiled = if own { on_big_stack(|| amy_driver::compile_for_memory(Input::File(file), mode, &mut loads)) } else { compile(file, mode, &mut loads) };
+        let mut translation = Translation::default();
+        let compiled = if own {
+            on_big_stack(|| amy_driver::compile_for_memory(Input::File(file), mode, &mut loads, |ir| translation.add(ir)))
+        } else {
+            compile(file, mode, &mut loads).map(Some)
+        };
         // Perhaps the compiler read a file that someone was writing.
         if changed(&loads) {
             continue;
         }
         let program = match compiled {
-            Ok(compiled) if own => match amy_native::pack(&compiled) {
-                Ok(packed) => programs.pass(&packed),
-                Err(_) => {
+            Ok(compiled) if own => match compiled.map(|compiled| amy_native::pack(translation, &compiled)) {
+                Some(Ok(packed)) => programs.pass(&packed),
+                _ => {
                     // Not to be tried again after each change, since most likely that stays so.
                     own = false;
                     continue;
                 }
             },
-            compiled => compiled.and_then(|compiled| programs.program(&compiled)),
+            compiled => compiled.and_then(|compiled| programs.program(&compiled.expect("only `amy_native` can say no"))),
         };
         if program.is_err() {
             std::thread::sleep(SETTLED);

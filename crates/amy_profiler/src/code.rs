@@ -6,6 +6,7 @@
 use amy_driver::cache;
 use serde_json::{Value, json};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 const BEGIN: &str = "-- Begin function ";
@@ -62,6 +63,9 @@ struct Reader<'a> {
     prefix: &'a str,
     /// What is at the labels that only this file knows. Their names are numbers, so they say nothing.
     constants: HashMap<&'a str, Vec<&'a str>>,
+    /// What stands for a constant, by how far it is followed. On x86-64, each entry of a table of jumps names the table itself:
+    /// written out each time, one with 100 entries would have 100 million lines.
+    digests: RefCell<HashMap<(&'a str, usize), u64>>,
 }
 
 /// How far constants that name others are followed.
@@ -71,7 +75,7 @@ impl<'a> Reader<'a> {
     fn of(text: &'a str) -> Reader<'a> {
         let marker = text.lines().find_map(|line| line.split_once(BEGIN)).map_or("", |(before, _)| before);
         let comment = marker.split_whitespace().last().unwrap_or("#");
-        let mut reader = Reader { comment, prefix: if text.contains(".subsections_via_symbols") { "_" } else { "" }, constants: HashMap::new() };
+        let mut reader = Reader { comment, prefix: if text.contains(".subsections_via_symbols") { "_" } else { "" }, constants: HashMap::new(), digests: RefCell::default() };
         let mut at = None;
         for line in text.lines() {
             match reader.line(line) {
@@ -124,16 +128,28 @@ impl<'a> Reader<'a> {
                 // The number of the function, and then that of the block. Others have only one, which is of the whole file.
                 all.push_str("block ");
                 all.push_str(symbol.rsplit_once('_').map_or("", |(_, block)| block));
-            } else if let Some(content) = self.constants.get(symbol).filter(|_| deep > 0) {
-                all.push('{');
-                content.iter().for_each(|line| self.add(line, deep - 1, all));
-                all.push('}');
+            } else if let Some((name, content)) = self.constants.get_key_value(symbol) {
+                all.push_str("constant ");
+                if deep > 0 {
+                    all.push_str(&self.digest(name, content, deep - 1).to_string());
+                }
             } else {
                 all.push_str(&without_numbers(symbol));
             }
             all.push_str(how);
         }
         all.push('\n');
+    }
+
+    fn digest(&self, name: &'a str, content: &[&str], deep: usize) -> u64 {
+        if let Some(known) = self.digests.borrow().get(&(name, deep)) {
+            return *known;
+        }
+        let mut all = String::new();
+        content.iter().for_each(|line| self.add(line, deep, &mut all));
+        let digest = cache::hash(&all);
+        self.digests.borrow_mut().insert((name, deep), digest);
+        digest
     }
 
     /// The function that an instruction calls, or goes to without coming back, if it says which.
@@ -368,6 +384,17 @@ mod tests {
         // What it reads is not the same any more.
         let other = old.compare(&Code::read(&program(12, "two")));
         assert!(other.same == 1 && other.changed[0].name == "work.cold" && other.data);
+    }
+
+    #[test]
+    fn tables_that_name_themselves() {
+        let program = |n: usize, last: usize| {
+            let entries: String = (0..8).map(|entry| format!("\t.long\t.LBB{n}_{}-.LJTI{n}_0\n", if entry == 7 { last } else { entry })).collect();
+            Code::read(&file(&[("pick:1", &format!("\tjmpq\t*.LJTI{n}_0(,%rax,8)\n"))], &format!(".LJTI{n}_0:\n{entries}")))
+        };
+        let old = program(12, 7);
+        assert!(old.compare(&program(345, 7)).none());
+        assert!(!old.compare(&program(12, 3)).none());
     }
 
     #[test]

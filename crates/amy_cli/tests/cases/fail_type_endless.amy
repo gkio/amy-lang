@@ -1,0 +1,12 @@
+// Types without end that are found together, or after another mistake in the same type. Once, these overflowed the stack of the compiler.
+struct Both { first: Both, second: Holds<string> }
+type Second = Second | string;
+struct Holds<T> { second: Second }
+function both(x: Both[]): i64 { return x.length; }
+struct Bad { a: Missing }
+struct Loop<T> { next: Loop<i64>, bad: Bad[] }
+function loop(x: Loop<string>[]): i64 { return x.length; }
+//! 2: `Both` contains itself, so it would have infinite size
+//! 5: `Both` contains itself, so it would have infinite size
+//! 6: unknown type `Missing`
+//! 8: `Loop<i64>` contains itself, so it would have infinite size

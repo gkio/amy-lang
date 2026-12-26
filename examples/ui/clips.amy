@@ -11,7 +11,7 @@ let moment = 0.0
 let saved = clips.clone()
 let past: Clip[][] = []
 
-function remove() { clips.removeWhere(clip => clip.id == chosen) }
+function remove() { clips.keep(clip => clip.id != chosen) }
 function undo() { const last = past.pop(); if (last != null) { clips = last; saved = clips.clone() } }
 function cut() {
   for (let i = clips.length - 1; i >= 0; i--) {

@@ -1,0 +1,24 @@
+//! Puts a text where others can paste it.
+
+import { exists } from "fs"
+import { environment } from "../amybrew/unix"
+import { answerOf } from "./program"
+
+/// Returns what the terminal has to be told, or "" if it is done. On another computer, only the terminal knows where the person sits. Linux has no place
+/// for such texts that belongs to nobody, and its terminals know what to do.
+export function copied(text: string): string {
+  const isFar = environment("SSH_CONNECTION") != null
+  if (!isFar && exists("/usr/bin/pbcopy")) { try { const [_, status] = try answerOf(["/usr/bin/pbcopy"], text); if (status == 0) return "" } catch { } }
+  return `\x1b]52;c;${base64(text)}\x07`
+}
+
+function base64(text: string): string {
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  let out = ""
+  for (let i = 0; i < text.length; i += 3) {
+    const left = text.length - i
+    const all = text[i] as i64 << 16 | (left > 1 ? text[i + 1] as i64 : 0) << 8 | (left > 2 ? text[i + 2] as i64 : 0)
+    for (let k = 0; k < 4; k++) { const at = all >> 18 - k * 6 & 63; out += k <= left ? letters.slice(at, at + 1) : "=" }
+  }
+  return out
+}

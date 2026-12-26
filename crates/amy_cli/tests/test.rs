@@ -424,11 +424,14 @@ export function open(): Store {
 #[test]
 fn a_file_that_only_fails_next_to_others_passes() {
     let project = Project::new("killed");
+    // On a crowded computer, only a lot to read gets a helper. The block at the end keeps each file in one piece.
+    let much = "// something to read\n".repeat(8000);
     for name in ["a", "b"] {
-        project.tests(&format!("{name}.test.amy"), "test(\"calculates\", t => { let s = 1; for (let i = 0; i < 100000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) })");
+        project.tests(&format!("{name}.test.amy"), &format!("{much}test(\"calculates\", t => {{ let s = 1; for (let i = 0; i < 400000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) }})\n{{ }}"));
     }
     // The first process runs `a`, and its helper `b`, which it has to be doing when it is killed. On a busy computer it needs longer
-    // to begin, but `b` takes many times as long as that. If it had not begun, all passes without a word.
+    // to begin, and on a fast one `b` is over after a second, so this tries several times. If it had not begun, or was over, all passes
+    // without a word. `b` cannot say that it has begun: whatever others could notice never runs next to them.
     let killed_after = |time: u64| {
         let mut running = project.command(&["test"]).stdout(Stdio::piped()).spawn().unwrap();
         let helper = loop {
@@ -449,7 +452,7 @@ fn a_file_that_only_fails_next_to_others_passes() {
         assert!(output.status.success() && out.contains("\n  2 passed   2 total"), "{out}");
         out.contains("b.test.amy\n    It failed next to other files, but passes alone")
     };
-    assert!([100, 500, 2500].into_iter().any(killed_after), "nothing says that a file failed");
+    assert!([100, 300, 600, 100, 300, 600].into_iter().any(killed_after), "nothing says that a file failed");
 }
 
 /// Several threads compile a big file, each a part of it. Nobody can tell. A block at the end keeps the same file in one piece.
@@ -481,6 +484,8 @@ function fails(n: i64): i64 { if (n > 3) throw new Error(`${n} is too much`); re
         assert_eq!(parts.2, Some(status), "{name}");
     };
     check("values", &format!("{values}{many}"), &["make first\nmake bob 2\nin 0 first bob 2 yes\n", "in 89 first bob 2 yes\n", "drop bob 2\ndrop first\n", "  90 passed   90 total"], 0);
+    let kept = "const kept: Loud = { name: \"kept\" }\nconst all: Loud[] = [{ name: \"one\" }]\n";
+    check("constants with a drop", &format!("{values}{kept}{many}"), &["in 89 first bob 2 yes\n", "drop one\ndrop kept\n", "  90 passed   90 total"], 0);
     check("nothing shared", &many.replace("${first.name} ${last.name} ${maybe ?? \"no\"}", "").replace("seed", "2").replace("names", "[\"ann\", \"bob 2\"]"), &["  90 passed   90 total"], 0);
     check("a failure", &format!("{values}{many}{}{many}", "test(\"wrong\", t => t.is(seed, 3))\n"), &["  180 passed   1 failed   181 total", "Expected   3\n    Actual     2\n"], 1);
     check("the end", &format!("{values}{many}test(\"ends\", t => quit(0))\n{many}"), &["1 file incomplete", "in 89 "], 1);
@@ -646,6 +651,32 @@ test(\"counts without a list\", t => {
         let ran = project.run(args);
         assert!(ran.out.contains(injected) && ran.status == Some(1), "{args:?}\n{}", ran.out);
     }
+}
+
+/// What the documentation says about memory: in place, borrowed, or only the result.
+#[test]
+fn the_library_allocates_at_most_the_result() {
+    let project = Project::new("budget_library");
+    project.tests(
+        "a.test.amy",
+        "const long = \"a text that is too long to be stored in place, \".repeat(3)
+let words = [\"b\".repeat(30), \"a\", \"c\".repeat(40)]
+test(\"nothing\", t => t.within({ allocations: 0 }, () => {
+  t.ok(long.lastIndexOf(\"place\") == 134 && long.slice(100).length == 41)
+  for (const c of long.characters()) if (c == \"é\") t.ok(false)
+  t.is((-1234.565).toFixed(2), \"-1234.57\"); t.is((255).toString(16), \"ff\")
+  words.keep(word => word != \"a\"); words.reverse(); words.insert(1, words.remove(0)); words.truncate(5)
+}))
+test(\"one\", t => {
+  t.within({ allocations: 1 }, () => long.replace(\"text\", \"line of text\").length)
+  t.within({ allocations: 1 }, () => long.padStart(200, \"-\").length)
+  t.within({ allocations: 1 }, () => long.toUpperCase().length)
+  t.within({ allocations: 1 }, () => (0.1).toFixed(50).length)
+  t.within({ allocations: 1 }, () => [1, 2].concat([3, 4, 5]).length)
+})",
+    );
+    let ran = project.run(&["test"]);
+    assert_eq!((ran.out, ran.status), ("  ✔ nothing\n  ✔ one\n\n  2 passed   2 total   TIME\n".into(), Some(0)));
 }
 
 /// A borrowed value that may be missing is passed on as it is, so showing it makes nothing but the text.

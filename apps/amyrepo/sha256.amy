@@ -1,0 +1,105 @@
+//! SHA-256, and with it a proof that a text comes from somebody who knows a secret (HMAC). For results that others put into a shared place: the numbers
+//! of `hash.amy` are fast, and nothing against somebody who wants two texts with the same one. Pure.
+
+const rounds: u32[] = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+]
+
+export struct Sha256 {
+  _state: u32[8]
+  _block: u8[64]
+  _length: i64 = 0
+
+  static new(): Sha256 {
+    let state: u32[8]
+    const start: u32[] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    for (let i = 0; i < 8; i++) state[i] = start[i]
+    let block: u8[64]
+    return { _state: state, _block: block }
+  }
+
+  mut add(text: string) { this.addBytes(text.bytes()) }
+  mut addBytes(bytes: u8[]) {
+    for (const byte of bytes) {
+      this._block[this._length % 64] = byte
+      this._length++
+      if (this._length % 64 == 0) this._mix()
+    }
+  }
+
+  /// 32 bytes. Nothing can be added afterwards.
+  mut end(): u8[] {
+    const bits = this._length * 8
+    this.addBytes([0x80])
+    while (this._length % 64 != 56) this.addBytes([0])
+    const size: u8[] = []
+    for (let i = 56; i >= 0; i -= 8) size.push((bits >> i) as u8)
+    this.addBytes(size)
+    const all: u8[] = []
+    for (let i = 0; i < 8; i++) for (const shift of [24 as u32, 16, 8, 0]) all.push((this._state[i] >> shift) as u8)
+    return all
+  }
+
+  mut _mix() {
+    let words: u32[64]
+    for (let i = 0; i < 16; i++) words[i] = this._block[i * 4] as u32 << 24 | this._block[i * 4 + 1] as u32 << 16 | this._block[i * 4 + 2] as u32 << 8 | this._block[i * 4 + 3] as u32
+    for (let i = 16; i < 64; i++) {
+      const a = words[i - 15]
+      const b = words[i - 2]
+      words[i] = words[i - 16] + ((a >> 7 | a << 25) ^ (a >> 18 | a << 14) ^ a >> 3) + words[i - 7] + ((b >> 17 | b << 15) ^ (b >> 19 | b << 13) ^ b >> 10)
+    }
+    let a = this._state[0]
+    let b = this._state[1]
+    let c = this._state[2]
+    let d = this._state[3]
+    let e = this._state[4]
+    let f = this._state[5]
+    let g = this._state[6]
+    let h = this._state[7]
+    for (let i = 0; i < 64; i++) {
+      const one = h + ((e >> 6 | e << 26) ^ (e >> 11 | e << 21) ^ (e >> 25 | e << 7)) + (e & f ^ ~e & g) + rounds[i] + words[i]
+      const two = ((a >> 2 | a << 30) ^ (a >> 13 | a << 19) ^ (a >> 22 | a << 10)) + (a & b ^ a & c ^ b & c)
+      h = g
+      g = f
+      f = e
+      e = d + one
+      d = c
+      c = b
+      b = a
+      a = one + two
+    }
+    this._state[0] += a; this._state[1] += b; this._state[2] += c; this._state[3] += d; this._state[4] += e; this._state[5] += f; this._state[6] += g; this._state[7] += h
+  }
+}
+
+/// The proof for all `parts`, in 64 letters. Where one part ends counts as well.
+export function proofOf(secret: string, parts: string[]): string {
+  let key: u8[] = secret.bytes().map(byte => byte)
+  if (key.length > 64) { let short = new Sha256(); short.add(secret); key = short.end() }
+  while (key.length < 64) key.push(0)
+  let inner = new Sha256()
+  inner.addBytes(key.map(byte => byte ^ 0x36))
+  for (const part of parts) { if (parts.length > 1) inner.add(`${part.length}:`); inner.add(part) }
+  let outer = new Sha256()
+  outer.addBytes(key.map(byte => byte ^ 0x5c))
+  outer.addBytes(inner.end())
+  return hexOf(outer.end())
+}
+
+const digits = "0123456789abcdef"
+export function hexOf(bytes: u8[]): string {
+  let text = ""
+  for (const byte of bytes) { const high = (byte >> 4) as i64; const low = (byte & 15) as i64; text += digits.slice(high, high + 1); text += digits.slice(low, low + 1) }
+  return text
+}
+
+/// Takes as long wherever two texts of the same length begin to differ, so that nobody can find out a secret by the time.
+export function isSameSecret(a: string, b: string): bool {
+  if (a.length != b.length) return false
+  let other: u8 = 0
+  for (let i = 0; i < a.length; i++) other |= a[i] ^ b[i]
+  return other == 0
+}

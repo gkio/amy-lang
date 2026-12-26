@@ -3,6 +3,7 @@
 //! Generic code is checked once per set of type arguments, with those types known. That keeps
 //! one pass for generic and plain code, and every type in the output is concrete.
 pub mod again;
+pub mod end;
 mod ask;
 mod body;
 mod call;
@@ -33,7 +34,7 @@ mod update;
 mod whole;
 
 use amy_ast::*;
-use amy_hir::{Binding, Callee, Function, Local, E, K, L, SPECIAL_NAMES};
+use amy_hir::{Binding, Callee, Function, Local, Pending, E, K, L, SPECIAL_NAMES};
 use amy_ast::intern::{Map, Name, Set};
 use amy_common::pool::{Id, List};
 use amy_common::phases::{recording, timed};
@@ -54,6 +55,7 @@ use group::Work;
 use join::Maker;
 use std::collections::hash_map;
 use std::ops::Range;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -78,6 +80,9 @@ const MAX_LEAVES: usize = 1 << 12;
 
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
+
+/// The module that shows a value without a `format`. Only a program that prints one needs it, and an editor.
+pub const INSPECTOR: &str = "log";
 
 /// The functions of `std/core/memory.web.amy`, which only programs for the web have, and what they stand for: functions of C, and a table.
 const INSTEAD_OF_C: [(&str, &str); 10] = [
@@ -301,20 +306,27 @@ impl Entry {
 }
 
 /// Checks a program whose first modules are those in `EVERYWHERE`, and that runs `entries`. `tests` is the module that has to
-/// hear when a file got to its end, if there is one.
+/// hear when a file got to its end, if there is one. `inspector` reads the module `INSPECTOR`, if it turns out to be missing.
 ///
 /// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
-/// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
-pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
+/// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows. The functions of
+/// the program come first each time, since it shows in them: `own_first` ends as soon as they are done if there is something new.
+pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>, inspector: impl Fn() -> Loaded) -> Result<Program, Vec<Diag>> {
+    let late = OnceCell::new();
+    let all = || modules.iter().chain(late.get());
     let mut implied = Set::default();
     let (mut copied, mut spared) = (Map::default(), Map::default());
     let (mut c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mut mains) = timed("round of checking*", round, || {
-            let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
+            let mut c = Checker::new(all().collect(), sources, implied.clone());
             let (needed, mains) = c.run(entries, tests);
             (c, needed, mains)
         });
+        if c.needs_inspector && late.get().is_none() {
+            late.get_or_init(&inspector);
+            continue;
+        }
         let outcome = c.outcome(&mut spared);
         copied.extend(std::mem::take(&mut c.copied));
         match outcome {
@@ -327,9 +339,9 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         }
     };
     // The standard library starts threads only with functions that it passes on, and `starts_threads` knows about those.
-    let own = |e: &Extern| !modules[e.module].standard && e.name.text() == "pthread_create";
+    let own = |e: &Extern| !c.modules[e.module].standard && e.name.text() == "pthread_create";
     let starts_threads = c.starts_threads || c.externs.iter().any(own);
-    let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
+    let libraries = all().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
     let instead = std::mem::take(&mut c.instead);
@@ -383,6 +395,8 @@ struct Checker<'a> {
     extends: Vec<Group<&'a Extend>>,
     /// The names of all methods that are generators.
     generators: Set<Name>,
+    /// Whether a value without a `format` is printed, and `INSPECTOR` is not there.
+    needs_inspector: bool,
     /// How the body of the last loop over a generator can be left.
     jumped: Option<iterate::Jump>,
     shapes: Shapes,
@@ -414,6 +428,8 @@ struct Checker<'a> {
     copied: Map<Span, Why>,
     /// Where `text.split(separator)[i]` is, which borrows that part of the text.
     parts: Vec<Span>,
+    /// Whether the last attempt ended before everything was checked.
+    ended_early: bool,
     /// The texts that are not copied because a function should leave them alone.
     spared: Vec<Spared>,
     /// Types that `complete` is done with.
@@ -617,8 +633,8 @@ struct Frame {
     locals: Vec<Local>,
     /// Visible locals, innermost last; blocks truncate it on exit.
     visible: Vec<L>,
-    /// For each enclosing loop, whether a `break` leaves it.
-    loops: Vec<bool>,
+    /// For each enclosing loop, whether a `break` leaves it. Nothing for a `for...in`, of which no loop is left.
+    loops: Vec<Option<bool>>,
     in_unsafe: bool,
     /// If the caller changes what this function returns a borrow of: how many parameters it has.
     lends: Option<usize>,
@@ -730,6 +746,7 @@ impl<'a> Checker<'a> {
             spend: None,
             extends: Vec::new(),
             generators: Set::default(),
+            needs_inspector: false,
             jumped: None,
             shapes: Shapes::default(),
             externs: Vec::new(),
@@ -751,6 +768,7 @@ impl<'a> Checker<'a> {
             found: Set::default(),
             copied: Map::default(),
             parts: Vec::new(),
+            ended_early: false,
             spared: Vec::new(),
             completed: Vec::new(),
             starts_threads: false,
@@ -794,11 +812,80 @@ impl<'a> Checker<'a> {
                 Err(e) => self.errors.push(e),
             }
         }
-        self.functions(&mut next);
-        self.look_at_unused();
-        self.functions(&mut next);
+        for unused in [false, true] {
+            if unused {
+                self.look_at_unused();
+            }
+            self.ended_early = !self.own_first(&mut next);
+            if self.ended_early {
+                return mains;
+            }
+        }
         self.definitions();
         mains
+    }
+
+    /// Checks the instances from `next` on, but always the functions of the program before those of the library. What is implied shows
+    /// in them, and then all is checked again, so it ends as soon as they are done. Returns whether everything was checked.
+    fn own_first(&mut self, next: &mut usize) -> bool {
+        let (mut own, mut copied) = (*next, Vec::new());
+        loop {
+            while own < self.instances.len() && self.endless.is_none() {
+                if let State::Unchecked(decl, _) = self.instances[own].state && !self.modules[self.decls[decl].module].standard {
+                    self.function(own);
+                }
+                own += 1;
+            }
+            // Whoever asks about a file in an editor only asks once.
+            if self.question.is_none() && self.endless.is_none() {
+                if let Some(first) = self.copy_alone(&mut copied) {
+                    own = first;
+                    continue;
+                }
+                self.found.extend(copied.drain(..));
+                if !self.found.is_empty() {
+                    return false;
+                }
+            }
+            while *next < self.instances.len() && !matches!(self.instances[*next].state, State::Unchecked(..)) {
+                *next += 1;
+            }
+            if *next == self.instances.len() || self.endless.is_some() {
+                return true;
+            }
+            self.function(*next);
+        }
+    }
+
+    /// If nothing was found but texts that have to be copied, only the functions around them can need more. So these are checked again right
+    /// away, before all of them are. Moves what was found to `copied`, and returns the first of those functions, or `None` if there is more to it.
+    fn copy_alone(&mut self, copied: &mut Vec<Implied>) -> Option<usize> {
+        if self.found.is_empty() {
+            return None;
+        }
+        let mut around = Set::default();
+        for implied in &self.found {
+            let Implied::Copied(at) = implied else { return None };
+            let holds = |decl: &Decl| {
+                let module: &Loaded = self.modules[decl.module];
+                let body = decl.func.body.map(|body| &module.module.ast.stmts[body]);
+                !module.standard && matches!(body, Some([first, .., last] | [first @ last]) if first.span.lo <= at.lo && at.hi <= last.span.hi)
+            };
+            let before = around.len();
+            around.extend(self.decls.iter().enumerate().filter(|(_, decl)| holds(decl)).map(|(id, _)| id));
+            // At the top level, or in the default of a parameter.
+            if around.len() == before {
+                return None;
+            }
+        }
+        let again: Vec<_> = self.instance_ids.iter().filter(|((decl, _), id)| around.contains(decl) && matches!(self.instances[**id].state, State::Done(_) | State::Failed)).map(|((decl, targs), id)| (*id, *decl, targs.clone())).collect();
+        let first = again.iter().map(|(id, ..)| *id).min()?;
+        for (id, decl, targs) in again {
+            self.instances[id].state = State::Unchecked(decl, targs);
+        }
+        copied.extend(self.found.iter().copied());
+        self.implied.extend(self.found.drain());
+        Some(first)
     }
 
     /// What the check came to: all mistakes. Fails with what turned out to be implied and was not known before. `spared` has
@@ -1229,9 +1316,12 @@ impl<'a> Checker<'a> {
         self.finish(None, Vec::new(), node(K::Block(code), ty, Span::default()))
     }
 
-    /// Whether a parameter that was declared there is a variable of the top level: it has the place of the function that uses it.
+    /// Whether a parameter that was declared there is a variable of the top level, see `share` in the parser.
     fn is_of_top_level(&self, declared: Span) -> bool {
-        self.checking.and_then(|id| self.instances[id].decl).is_some_and(|decl| self.decls[decl].func.shared > 0 && self.decls[decl].func.span == declared)
+        self.checking.and_then(|id| self.instances[id].decl).is_some_and(|decl| {
+            let func = &self.decls[decl].func;
+            func.params[..func.shared].iter().any(|p| p.span == declared)
+        })
     }
 
     /// A statement of the current file that is outside of functions.
@@ -1498,8 +1588,16 @@ impl<'a> Checker<'a> {
         let targs: Vec<_> = targs.iter().map(|t| self.types.resolve(*t)).collect();
         for (i, t) in targs.iter().enumerate() {
             if self.types.has_vars(*t) {
-                let (param, name) = (self.tparams(decl)[i], self.decls[decl].func.name);
-                return err(span, format!("cannot infer `{param}`; write it out, as in `{name}<...>(...)`"));
+                let (param, Decl { func, owner, .. }) = (self.tparams(decl)[i], self.decls[decl]);
+                let how = match owner {
+                    Owner::Struct(ARRAY) => "give the array a type, as in `const xs: i64[] = []`".into(),
+                    // Those of a struct have no place in the call of its method.
+                    Owner::Struct(id) if func.tparams.iter().all(|own| own.name != param) => {
+                        format!("say what the result is, as in `const name: {}<...> = ...`", self.structs[id].decl.name)
+                    }
+                    _ => format!("write it out, as in `{}<...>(...)`", func.name),
+                };
+                return err(span, format!("cannot infer `{param}`; {how}"));
             }
         }
         let Decl { func, owner, module, .. } = self.decls[decl];
@@ -1570,6 +1668,9 @@ impl<'a> Checker<'a> {
         stop_early(e);
         e.ty = self.types.resolve(e.ty);
         self.complete(e.ty, e.span)?;
+        if matches!(&e.k, K::Items(items) if items.is_empty()) && self.types.has_vars(e.ty) {
+            return err(e.span, "nothing says what is in this array; give it a type, as in `const xs: i64[] = []`");
+        }
         if let K::Constant(id) = e.k {
             e.k = self.constant_as(id, e.ty)?;
             return Ok(());
@@ -1591,8 +1692,9 @@ impl<'a> Checker<'a> {
             self.complete(*ty, e.span)?;
         }
         if let K::Call(callee, args) = &mut e.k
-            && let Callee::Pending { decl, targs } = callee
+            && let Callee::Pending(pending) = callee
         {
+            let Pending { decl, targs } = &mut **pending;
             if let Some((test, run)) = self.test && *decl == test {
                 *callee = Callee::Fn(run);
                 args.extend(self.test_code(args[1].ty, args[1].span)?);
@@ -1802,7 +1904,61 @@ impl<'a> Checker<'a> {
         if self.completed.get(t.index()) == Some(&true) {
             return Ok(());
         }
-        let (mut found, mut next, mut new) = (vec![t], 0, Vec::new());
+        let (mut found, mut new) = (vec![t], Vec::new());
+        let recorded = self.record(&mut found, &mut new, span);
+        // A lone type is either plain or was checked when it was first recorded.
+        if found.len() == 1 {
+            return recorded;
+        }
+        let circles = self.contain_themselves(&found);
+        let recursive: Vec<_> = found.iter().filter(|t| matches!(self.types.kind(**t), T::Struct(..)) && circles.contains(t)).copied().collect();
+        if recorded.is_ok() && let Some(t) = recursive.iter().find(|t| self.types.borrows(**t)) {
+            return err(span, format!("`{}` contains itself, which takes memory of its own, and a `ref struct` has none", self.show(*t)));
+        }
+        self.shapes.recursive.extend(recursive);
+        // In the order found, so a cycle is reported on the type that led into it.
+        let infinite = if circles.is_empty() { circles } else { self.contain_themselves(&found) };
+        let infinite: Vec<_> = found.iter().filter(|t| infinite.contains(t)).copied().collect();
+        self.shapes.endless.extend(&infinite);
+        // Only now, since what is recorded stays so, and whatever holds it has to find out that it has no end.
+        recorded?;
+        // What it is made of is recorded all the same, so whatever holds one finds it here.
+        let mut seen = Set::default();
+        let inside = |t: &&Ty| found.iter().any(|of| of == *t || self.contains_once(*of, **t, &mut seen));
+        if let Some(t) = infinite.first().or_else(|| self.shapes.endless.iter().find(inside)) {
+            let at = match self.types.kind(*t) {
+                T::Struct(id, args) if args.is_empty() => self.structs[*id].decl.span,
+                T::Union(id, args) if args.is_empty() => self.unions[*id].0.span,
+                _ => span,
+            };
+            return err(at, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
+        }
+        let too_large = |t: &&Ty| matches!(self.types.kind(**t), T::Fixed(..)) && layout::size(&self.types, &self.shapes, **t) > MAX_FIXED;
+        if let Some(t) = found.iter().find(too_large) {
+            // A light task has four times as much stack.
+            return err(span, format!("{} takes more than 64 KiB, too much for a stack; use an array with `[]`", self.show(*t)));
+        }
+        for t in found {
+            self.shapes.settle(t, &self.types);
+            // What a closure uses is not known before the function around it is done.
+            if !matches!(self.types.kind(t), T::Closure(..)) {
+                if self.completed.len() <= t.index() {
+                    self.completed.resize(t.index() + 1, false);
+                }
+                self.completed[t.index()] = true;
+            }
+        }
+        for t in new {
+            if let T::Struct(id, targs) = self.types.kind(t).clone() {
+                self.check_defaults(id, &targs)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Records what each type in `found` is made of, and adds that to `found` as well. `new` gets those that were not recorded yet.
+    fn record(&mut self, found: &mut Vec<Ty>, new: &mut Vec<Ty>, span: Span) -> Res<()> {
+        let mut next = 0;
         while let Some(&t) = found.get(next) {
             next += 1;
             if self.shapes.fields.contains_key(&t) {
@@ -1870,50 +2026,6 @@ impl<'a> Checker<'a> {
             }
             new.push(t);
         }
-        // A lone type is either plain or was checked when it was first recorded.
-        if found.len() == 1 {
-            return Ok(());
-        }
-        let mut seen = Set::default();
-        let is_recursive = |t: &&Ty| matches!(self.types.kind(**t), T::Struct(..)) && self.contains_once(**t, **t, &mut seen);
-        let recursive: Vec<_> = found.iter().filter(is_recursive).copied().collect();
-        if let Some(t) = recursive.iter().find(|t| self.types.borrows(**t)) {
-            return err(span, format!("`{}` contains itself, which takes memory of its own, and a `ref struct` has none", self.show(*t)));
-        }
-        self.shapes.recursive.extend(recursive);
-        // In the order found, so a cycle is reported on the type that led into it.
-        let infinite = found.iter().find(|t| self.contains_once(**t, **t, &mut seen)).copied();
-        self.shapes.endless.extend(infinite);
-        // What it is made of is recorded all the same, so whatever holds one finds it here.
-        let inside = |t: &&Ty| found.iter().any(|of| of == *t || self.contains_once(*of, **t, &mut seen));
-        if let Some(t) = self.shapes.endless.iter().find(inside) {
-            let at = match self.types.kind(*t) {
-                T::Struct(id, args) if args.is_empty() => self.structs[*id].decl.span,
-                T::Union(id, args) if args.is_empty() => self.unions[*id].0.span,
-                _ => span,
-            };
-            return err(at, format!("`{}` contains itself, so it would have infinite size", self.show(*t)));
-        }
-        let too_large = |t: &&Ty| matches!(self.types.kind(**t), T::Fixed(..)) && layout::size(&self.types, &self.shapes, **t) > MAX_FIXED;
-        if let Some(t) = found.iter().find(too_large) {
-            // A light task has four times as much stack.
-            return err(span, format!("{} takes more than 64 KiB, too much for a stack; use an array with `[]`", self.show(*t)));
-        }
-        for t in found {
-            self.shapes.settle(t, &self.types);
-            // What a closure uses is not known before the function around it is done.
-            if !matches!(self.types.kind(t), T::Closure(..)) {
-                if self.completed.len() <= t.index() {
-                    self.completed.resize(t.index() + 1, false);
-                }
-                self.completed[t.index()] = true;
-            }
-        }
-        for t in new {
-            if let T::Struct(id, targs) = self.types.kind(t).clone() {
-                self.check_defaults(id, &targs)?;
-            }
-        }
         Ok(())
     }
 
@@ -1929,6 +2041,58 @@ impl<'a> Checker<'a> {
             return err(span, format!("nothing can hold a value of type `{}`, because there is none", self.show(t)));
         }
         Ok(())
+    }
+
+    /// Which of these types, and of all that they store, store a value of their own type other than in a box. One walk finds all of them, as
+    /// Tarjan did for the circles of a graph. It leaves out what is complete, since that only stores what is complete too.
+    fn contain_themselves(&self, types: &[Ty]) -> Set<Ty> {
+        /// What `low` is for a type whose circle is complete.
+        const DONE: usize = usize::MAX;
+        // After a mistake, something complete can store what is not.
+        let is_done = |t: Ty| self.errors.is_empty() && self.completed.get(t.index()) == Some(&true);
+        let mut circles = Set::default();
+        // `low` has for each type, in the order they were met, the first one that it is known to lead back to.
+        let (mut met, mut low, mut open, mut path) = (Map::default(), Vec::new(), Vec::new(), Vec::new());
+        for root in types {
+            let mut next = Some(*root).filter(|t| !met.contains_key(t) && !is_done(*t));
+            loop {
+                if let Some(t) = next.take() {
+                    met.insert(t, low.len());
+                    path.push((t, low.len(), open.len(), self.shapes.fields.get(&t).map_or(&[][..], |fields| fields), self.types.is_choice(t)));
+                    low.push(low.len());
+                    open.push(t);
+                }
+                let Some((t, at, first, fields, choice)) = path.last_mut() else { break };
+                if let Some(((_, field), rest)) = fields.split_first() {
+                    *fields = rest;
+                    if is_done(*field) || (*choice && self.shapes.recursive.contains(field)) {
+                        continue;
+                    }
+                    if field == t {
+                        circles.insert(*t);
+                    }
+                    match met.get(field) {
+                        Some(other) => low[*at] = low[*at].min(low[*other]),
+                        None => next = Some(*field),
+                    }
+                    continue;
+                }
+                let (at, first) = (*at, *first);
+                path.pop();
+                if low[at] == at {
+                    if open.len() - first > 1 {
+                        circles.extend(&open[first..]);
+                    }
+                    for t in open.drain(first..) {
+                        low[met[&t]] = DONE;
+                    }
+                }
+                if let Some((_, parent, ..)) = path.last() {
+                    low[*parent] = low[*parent].min(low[at]);
+                }
+            }
+        }
+        circles
     }
 
     /// Whether a value of type `outer` stores a value of type `inner`, other than in a box.

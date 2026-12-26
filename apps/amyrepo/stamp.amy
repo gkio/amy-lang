@@ -3,6 +3,16 @@
 
 import { FileInfo } from "fs"
 
+extern function clock_gettime(which: i32, to: Ptr<i64>): i32
+
+/// Nanoseconds since 1970. In whole seconds, all that changed within the last one would look too young to be trusted.
+export function realTime(): i64 {
+  let time: i64[2]
+  // CLOCK_REALTIME is 0 everywhere.
+  unsafe { clock_gettime(0, __address(time[0])) }
+  return time[0] * 1000000000 + time[1]
+}
+
 /// The stamp of a file that nobody may trust, because it can change again without another date.
 export const YOUNG = 0
 /// The stamp of what is not there.

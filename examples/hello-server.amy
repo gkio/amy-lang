@@ -1,10 +1,8 @@
 import { Response, serve } from "http"
 
-try serve(8080, request => {
-  if (request.match("GET /") != null) return { body: "Hello from Amy\n" }
-  const greeting = request.match("GET /hello/:name")
-  if (greeting != null) return Response.json({ hello: greeting.get("name") } as Greeting)
-  return { body: `There is no ${request.path()}\n`, status: 404 }
-}, { listening: port => print(`http://127.0.0.1:${port}`) })
-
 struct Greeting { hello: string }
+
+try serve(8080, app => {
+  app.get("/", () => Response.text("Hello from Amy\n"))
+  app.get("/hello/:name", request => Response.json({ hello: request.param("name") } as Greeting))
+}, { listening: port => print(`http://127.0.0.1:${port}`) })

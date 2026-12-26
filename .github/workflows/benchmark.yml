@@ -15,6 +15,9 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}
+env:
+  # Else a job that is lost does not say how far it got.
+  PYTHONUNBUFFERED: 1
 jobs:
   last:
     # Not for a pull request from the main branch of a fork.
@@ -40,7 +43,7 @@ jobs:
             echo "before=$before" >> "$GITHUB_OUTPUT"
             echo "now=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           fi
-  # Runs the compilers of others, so it cannot write to the repository.
+  # Other languages are measured once in a while on a Mac, by `run.sh`, and not here.
   measure:
     needs: last
     if: needs.last.outputs.before
@@ -53,27 +56,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/setup-go@v6
-        with:
-          go-version: 1.26.4
-          cache: false
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.5.0
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
       - run: sudo apt-get update && sudo apt-get install -y valgrind
-      - name: Install hyperfine and Blood
-        run: |
-          get() {
-            curl -sSfL --retry 3 -o "$RUNNER_TEMP/$1" "https://github.com/$2/$1"
-            echo "$3  $RUNNER_TEMP/$1" | sha256sum -c
-          }
-          get hyperfine_2.0.0_amd64.deb sharkdp/hyperfine/releases/download/v2.0.0 880ba127c51c7b9debde2d830fe27dedbfc92cf2885edd44f7dfbe2152f72afe
-          get blood-0.0.22-linux-x86_64.tar.gz anomalyco/blood/releases/download/v0.0.22 f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
-          sudo dpkg -i "$RUNNER_TEMP/hyperfine_2.0.0_amd64.deb"
-          mkdir -p target/blood && tar -xzf "$RUNNER_TEMP/blood-0.0.22-linux-x86_64.tar.gz" -C target/blood
       - run: python3 benchmarks/compare_test.py && python3 benchmarks/instructions_test.py
       - run: python3 benchmarks/compare.py "$BEFORE"
         env:
@@ -137,8 +120,8 @@ jobs:
         uses: actions/deploy-pages@v5
   publish:
     needs: [last, measure, snapshot]
-    # Also without a snapshot, which the next run can still make.
-    if: ${{ !cancelled() && needs.measure.result == 'success' }}
+    # One of the two is enough: the next run can still make the other.
+    if: ${{ !cancelled() && (needs.measure.result == 'success' || needs.snapshot.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -147,7 +130,8 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: main
-      - uses: actions/download-artifact@v8
+      - if: needs.measure.result == 'success'
+        uses: actions/download-artifact@v8
         with:
           name: page
       - if: needs.snapshot.result == 'success'
@@ -157,6 +141,7 @@ jobs:
           path: benchmarks/snapshots/x86_64
       - env:
           NOW: ${{ needs.last.outputs.now }}
+          MEASURED: ${{ needs.measure.result == 'success' }}
         run: |
           # The next run compares with what the page says, so nothing gets lost.
           if [ "$(git rev-parse HEAD)" != "$NOW" ]; then echo "main has gone on"; exit; fi
@@ -164,5 +149,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add benchmarks/COMPARE.md docs/images/compare*.svg
           if [ -d benchmarks/snapshots/x86_64 ]; then git add benchmarks/snapshots/x86_64; fi
-          git commit -m "$(sed -n '1s/^# //p' benchmarks/COMPARE.md)"
+          if git diff --cached --quiet; then echo "nothing is new"; exit; fi
+          if [ "$MEASURED" = true ]; then title=$(sed -n '1s/^# //p' benchmarks/COMPARE.md); else title="Keep what ${NOW:0:7} costs"; fi
+          git commit -m "$title"
           git push

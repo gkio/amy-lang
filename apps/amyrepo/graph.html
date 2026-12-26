@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Projects</title>
+<style>
+:root { --back: #fff; --side: #f6f6f7; --line: #dcdce0; --text: #1b1b1f; --soft: #6b6b76; --mark: #2f6fed; --on: #e6eefd; --hot: #c2570c; color-scheme: light dark }
+@media (prefers-color-scheme: dark) { :root { --back: #161618; --side: #1d1d20; --line: #34343a; --text: #ececf0; --soft: #9a9aa6; --mark: #7aa7ff; --on: #24314d; --hot: #ff9d5c } }
+* { box-sizing: border-box; margin: 0 }
+body { height: 100vh; display: grid; grid-template: 48px 1fr 72px / 280px 1fr; background: var(--back); color: var(--text); font: 13px/20px ui-sans-serif, system-ui, sans-serif }
+header { grid-column: 1 / 3; display: grid; grid-template-columns: 280px 1fr auto; align-items: center; border-bottom: 1px solid var(--line) }
+header > * { padding: 0 16px }
+input { width: 248px; height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--back); color: inherit; font: inherit }
+input:focus-visible, button:focus-visible { outline: 2px solid var(--mark); outline-offset: -1px }
+#title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#count { color: var(--soft); font-variant-numeric: tabular-nums }
+nav { overflow: auto; background: var(--side); border-right: 1px solid var(--line); padding: 8px 0 }
+button { font: inherit; color: inherit; background: none; border: 0; text-align: left; cursor: pointer }
+nav button { display: grid; grid-template-columns: 8px 1fr 32px 32px; column-gap: 8px; width: 100%; height: 28px; align-items: center; padding: 0 16px }
+nav button:hover { background: var(--line) }
+nav button[aria-current=true] { background: var(--on) }
+nav span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+nav .n { text-align: right; color: var(--soft); font-variant-numeric: tabular-nums }
+.dot { width: 8px; height: 8px; border-radius: 4px }
+.plain .dot { display: none }
+.plain nav button { grid-template-columns: 1fr 32px 32px }
+.plain #all button { grid-template-columns: 1fr }
+.changed .dot { background: var(--hot) }
+.reached .dot { box-shadow: inset 0 0 0 2px var(--hot) }
+main { overflow: auto; position: relative }
+#all { position: relative }
+svg { position: absolute; inset: 0; pointer-events: none }
+path { fill: none; stroke: var(--line); stroke-width: 1.5 }
+path.on { stroke: var(--mark) }
+#all h2 { position: absolute; top: 16px; width: 200px; font-size: 13px; font-weight: 400; color: var(--soft) }
+#all button { position: absolute; width: 200px; height: 28px; display: grid; grid-template-columns: 8px 1fr; column-gap: 8px; align-items: center; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--back) }
+#all button span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+#all button.on { border-color: var(--mark) }
+#all button.self { background: var(--on); border-color: var(--mark) }
+#all.some button:not(.on), #all.some path:not(.on) { opacity: .3 }
+footer { grid-column: 1 / 3; border-top: 1px solid var(--line); padding: 8px 16px; overflow: auto; white-space: pre-line; color: var(--soft) }
+</style>
+<header><div style="padding-left:16px"><input id="find" type="search" placeholder="Find a project" aria-label="Find a project" autofocus></div><div id="title"></div><div id="count"></div></header>
+<nav id="list" aria-label="Projects"></nav>
+<main><div id="all"></div></main>
+<footer id="why"></footer>
+<script type="application/json" id="data">/*DATA*/</script>
+<script>
+const data = JSON.parse(document.getElementById('data').textContent)
+const $ = id => document.getElementById(id)
+const { projects, changed = [], reached = [] } = data
+const at = new Map(projects.map((one, i) => [one.name, i]))
+const edges = []
+projects.forEach((one, from) => one.needs.forEach(need => { const to = at.get(need.project); if (to !== undefined) edges.push({ from, to, need }) }))
+const needs = projects.map(() => []), users = projects.map(() => [])
+for (const edge of edges) { needs[edge.from].push(edge); users[edge.to].push(edge) }
+const state = new Map([...reached.map(name => [name, 'reached']), ...changed.map(name => [name, 'changed'])])
+document.body.classList.toggle('plain', state.size === 0)
+const WIDTH = 200, GAP = 96, ROW = 36, TOP = 48, LEFT = 16
+
+const make = (tag, text, name) => { const one = document.createElement(tag); if (text !== undefined) one.textContent = text; if (name) one.className = name; return one }
+const placeOf = need => need.file ? need.file + (need.line > 0 ? ':' + need.line : '') : 'nobody wrote it down in one place'
+
+/// How far away all are that `next` leads to.
+function distances(start, next) {
+  const far = new Map([[start, 0]])
+  for (const one of far.keys()) for (const other of next(one)) if (!far.has(other)) far.set(other, far.get(one) + 1)
+  return far
+}
+/// Whoever needs something is left of it. Circles end where they began.
+function depths() {
+  const depth = projects.map(() => -1), open = new Set()
+  for (let start = 0; start < projects.length; start++) {
+    const stack = [[start, 0]]
+    while (stack.length) {
+      const top = stack[stack.length - 1], [one, k] = top
+      if (k === 0) { if (depth[one] >= 0) { stack.pop(); continue } open.add(one) }
+      if (k < needs[one].length) { top[1]++; const { to } = needs[one][k]; if (depth[to] < 0 && !open.has(to)) stack.push([to, 0]); continue }
+      depth[one] = Math.max(0, ...needs[one].filter(edge => depth[edge.to] >= 0).map(edge => depth[edge.to] + 1))
+      open.delete(one); stack.pop()
+    }
+  }
+  return depth
+}
+const depth = depths(), most = Math.max(0, ...depth)
+
+/// The columns from left to right, and for each project its column.
+function columnsFor(self) {
+  const column = new Map()
+  if (self < 0) projects.forEach((_, i) => column.set(i, most - depth[i]))
+  else {
+    const up = distances(self, i => users[i].map(edge => edge.from)), down = distances(self, i => needs[i].map(edge => edge.to))
+    const left = Math.max(...up.values())
+    for (const [i, far] of down) column.set(i, left + far)
+    for (const [i, far] of up) column.set(i, left - far)
+  }
+  const columns = []
+  for (const [i, k] of [...column].sort((a, b) => projects[a[0]].name.localeCompare(projects[b[0]].name))) (columns[k] ??= []).push(i)
+  // Each one near those that it is connected with, so that fewer lines cross.
+  const row = new Map()
+  const number = () => columns.forEach(list => list.forEach((i, k) => row.set(i, k - list.length / 2)))
+  number()
+  for (let round = 0; round < 4; round++) {
+    for (const list of round % 2 ? [...columns].reverse() : columns) {
+      const middle = new Map(list.map(i => { const near = [...needs[i].map(e => e.to), ...users[i].map(e => e.from)].filter(o => column.has(o) && column.get(o) !== column.get(i)); return [i, near.length ? near.reduce((sum, o) => sum + row.get(o), 0) / near.length : row.get(i)] }))
+      list.sort((a, b) => middle.get(a) - middle.get(b))
+      list.forEach((i, k) => row.set(i, k - list.length / 2))
+    }
+  }
+  return columns
+}
+
+let self = -1, boxes = new Map(), lines = []
+function draw() {
+  const all = $('all'), columns = columnsFor(self)
+  all.replaceChildren(); all.className = ''; boxes = new Map(); lines = []
+  const height = TOP + Math.max(...columns.map(list => list.length)) * ROW + 16, width = LEFT * 2 + columns.length * (WIDTH + GAP) - GAP
+  all.style.cssText = `width:${width}px;height:${height}px`
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('width', width); svg.setAttribute('height', height); all.append(svg)
+  const own = columns.findIndex(list => list.includes(self)), place = new Map()
+  columns.forEach((list, k) => {
+    const x = LEFT + k * (WIDTH + GAP)
+    const far = Math.abs(k - own)
+    const head = make('h2', self < 0 ? `built in step ${most - k + 1}` : k === own ? 'this one' : k < own ? (far === 1 ? 'need it' : `need it, ${far} steps away`) : far === 1 ? 'it needs' : `it needs, ${far} steps away`)
+    head.style.left = x + 'px'; all.append(head)
+    list.forEach((i, r) => {
+      const box = make('button', undefined, state.get(projects[i].name)), y = TOP + r * ROW
+      box.append(make('span', undefined, 'dot'), make('span', projects[i].name)); box.title = projects[i].name
+      box.style.left = x + 'px'; box.style.top = y + 'px'
+      if (i === self) box.classList.add('self')
+      box.onclick = () => choose(i === self ? -1 : i)
+      box.onmouseenter = box.onfocus = () => light(i); box.onmouseleave = box.onblur = () => light(-1)
+      all.append(box); boxes.set(i, box); place.set(i, [x, y + 14])
+    })
+  })
+  for (const edge of edges) {
+    if (!place.has(edge.from) || !place.has(edge.to)) continue
+    const [x1, y1] = place.get(edge.from), [x2, y2] = place.get(edge.to), path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+    const [a, b] = x1 < x2 ? [x1 + WIDTH, x2] : x1 > x2 ? [x1, x2 + WIDTH] : [x1 + WIDTH, x2 + WIDTH], bend = x1 === x2 ? 40 : (b - a) / 2
+    path.setAttribute('d', `M${a} ${y1}C${a + bend} ${y1} ${x1 === x2 ? b + bend : b - bend} ${y2} ${b} ${y2}`)
+    svg.append(path); lines.push([edge, path])
+  }
+}
+/// Marks one, what it needs and what needs it, and says where that is written.
+function light(i) {
+  const near = new Set([i])
+  for (const [{ from, to }, path] of lines) { const on = i >= 0 && (from === i || to === i); path.classList.toggle('on', on); if (on) { near.add(from); near.add(to) } }
+  for (const [one, box] of boxes) box.classList.toggle('on', i >= 0 && near.has(one))
+  $('all').classList.toggle('some', i >= 0)
+  tell(i >= 0 ? i : self)
+}
+function tell(i) {
+  if (i < 0) { $('why').textContent = 'Choose a project to see only what it needs and what needs it. Point at one to see where that is written.' + (state.size ? '\nA full dot has changed, a ring is reached by that.' : ''); return }
+  const { name, root, targets } = projects[i]
+  const parts = self >= 0 && i !== self ? [...needs[i].filter(e => e.to === self), ...needs[self].filter(e => e.to === i)] : needs[i]
+  $('why').textContent = `${name}  in ${root}  with ${Object.keys(targets).join(', ') || 'no tasks'}\n` + parts.map(e => `${projects[e.from].name} needs ${projects[e.to].name}: ${placeOf(e.need)}`).join('\n')
+}
+function choose(i, isBack) {
+  self = i
+  draw(); tell(i); mark()
+  $('title').textContent = i < 0 ? 'All projects' : projects[i].name
+  $('count').textContent = i < 0 ? `${projects.length} projects, ${edges.length} needs` : `needs ${distances(i, k => needs[k].map(e => e.to)).size - 1}, needed by ${distances(i, k => users[k].map(e => e.from)).size - 1}`
+  if (!isBack) history.pushState(null, '', i < 0 ? '#' : '#' + encodeURIComponent(projects[i].name))
+  const box = boxes.get(i), main = document.querySelector('main')
+  if (box) main.scrollTo(box.offsetLeft - main.clientWidth / 2 + WIDTH / 2, box.offsetTop - main.clientHeight / 2); else main.scrollTo(0, 0)
+}
+const order = projects.map((_, i) => i).sort((a, b) => projects[a].name.localeCompare(projects[b].name))
+function list() {
+  const text = $('find').value.trim().toLowerCase()
+  $('list').replaceChildren(...order.filter(i => (projects[i].name + ' ' + projects[i].root).toLowerCase().includes(text)).map(i => {
+    const row = make('button', undefined, state.get(projects[i].name))
+    const down = make('span', needs[i].length, 'n'), up = make('span', users[i].length, 'n')
+    down.title = 'needs'; up.title = 'needed by'; row.title = projects[i].root
+    row.append(make('span', undefined, 'dot'), make('span', projects[i].name), down, up)
+    row.dataset.at = i; row.onclick = () => choose(i === self ? -1 : i)
+    return row
+  }))
+  mark()
+}
+function mark() { for (const row of $('list').children) row.setAttribute('aria-current', Number(row.dataset.at) === self) }
+$('find').oninput = list
+$('find').onkeydown = event => { if (event.key === 'Enter') $('list').firstElementChild?.click() }
+onkeydown = event => { if (event.key === 'Escape') { $('find').value = ''; choose(-1) } }
+const here = () => at.get(decodeURIComponent(location.hash.slice(1))) ?? -1
+onpopstate = () => choose(here(), true)
+list()
+choose(here(), true)
+</script>
+</html>

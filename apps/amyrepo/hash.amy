@@ -1,0 +1,62 @@
+//! Numbers that stand for contents. 0 is never one: it says that something is not known. Pure.
+
+/// Two different words after the same `hash` never give the same number.
+export function mix(hash: u64, word: u64): u64 {
+  const next = (hash ^ word) * 0x9e3779b97f4a7c15
+  const mixed = next ^ next >> 32
+  return mixed == 0 ? 1 : mixed
+}
+
+export function mixText(hash: u64, text: string): u64 {
+  let all = mix(hash, text.length as u64)
+  let word: u64 = 0
+  for (let i = 0; i < text.length; i++) {
+    word = word << 8 | text[i] as u64
+    if (i % 8 == 7) { all = mix(all, word); word = 0 }
+  }
+  return mix(all, word)
+}
+
+/// The number for the content of a file. It is made from the hash that Git would give it, so that it stays the same when the file
+/// is committed: `contentAt` in `index.amy` makes it from Git's index, without the file.
+export function blobStamp(text: string, isExecutable: bool): u64 {
+  const words = sha1(`blob ${text.length}\0${text}`)
+  let hash = mix(text.length as u64, isExecutable ? 1 : 2)
+  for (const one of words) hash = mix(hash, one as u64)
+  return hash
+}
+
+export function sha1(text: string): u32[] {
+  let state: u32[5]
+  state[0] = 0x67452301; state[1] = 0xefcdab89; state[2] = 0x98badcfe; state[3] = 0x10325476; state[4] = 0xc3d2e1f0
+  let words: u32[80]
+  // Behind the text come a bit that is 1, zeros, and how many bits the text has.
+  const blocks = (text.length + 9 + 63) / 64
+  for (let block = 0; block < blocks; block++) {
+    for (let i = 0; i < 16; i++) {
+      const at = block * 64 + i * 4
+      if (at + 4 <= text.length) { words[i] = text[at] as u32 << 24 | text[at + 1] as u32 << 16 | text[at + 2] as u32 << 8 | text[at + 3] as u32; continue }
+      let word: u32 = 0
+      for (let k = at; k < at + 4; k++) word = word << 8 | (k < text.length ? text[k] as u32 : k == text.length ? 0x80 : 0)
+      words[i] = word
+    }
+    if (block == blocks - 1) { words[14] = (text.length >> 29) as u32; words[15] = (text.length << 3) as u32 }
+    for (let i = 16; i < 80; i++) { const word = words[i - 3] ^ words[i - 8] ^ words[i - 14] ^ words[i - 16]; words[i] = word << 1 | word >> 31 }
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    for (let i = 0; i < 80; i++) {
+      const more: u32 = i < 20 ? (b & c | ~b & d) + 0x5a827999 : i < 40 ? (b ^ c ^ d) + 0x6ed9eba1 : i < 60 ? (b & c | b & d | c & d) + 0x8f1bbcdc : (b ^ c ^ d) + 0xca62c1d6
+      const next = (a << 5 | a >> 27) + more + e + words[i]
+      e = d
+      d = c
+      c = b << 30 | b >> 2
+      b = a
+      a = next
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e
+  }
+  return [state[0], state[1], state[2], state[3], state[4]]
+}

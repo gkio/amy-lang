@@ -295,6 +295,13 @@ fn work_runs_on_different_threads() {
     assert!(several.len() < 20, "{several:?}");
 }
 
+/// Blocks end on all threads while one of them ends the program. What `atEnd` was told to do is done once each, and by nobody else
+/// once the end has got to the oldest.
+#[test]
+fn blocks_that_end_with_the_program() {
+    try_schedules("ending", &[]);
+}
+
 /// Shows that the race detector sees what Amy code does. Without this, its silence would mean nothing.
 #[test]
 fn the_race_detector_finds_a_race() {

@@ -1,6 +1,7 @@
 //! What a compiled program knows about its source, to say where it failed. Kept as rows of text, which `std/core.amy`
 //! reads: there is nothing in them that a loader would have to adjust, and only failures look at them.
 use amy_ast::intern::Map;
+use amy_common::excerpt::Excerpts;
 use amy_common::look::MARGIN;
 use amy_common::source::{Source, Sources, Span};
 use std::collections::HashMap;
@@ -91,6 +92,7 @@ impl Places {
     /// - The names of functions that repeat.
     pub fn texts(&self, sources: &Sources) -> [String; 4] {
         let (mut functions, mut calls, mut lines) = (Rows::default(), String::from("\n"), Rows::default());
+        let mut last = Excerpts::default();
         for Call { function, span, points } in &self.calls {
             let position = sources.position(*span);
             let whose = if sources.is_standard(*span) { "library" } else { "program" };
@@ -98,7 +100,7 @@ impl Places {
             calls += &format!("{function}\t{}\t{}", position.row, position.column);
             let mut shown = Vec::new();
             for width in WIDTHS.into_iter().filter(|_| *points) {
-                let excerpt = sources.excerpt(*span, width);
+                let excerpt = sources.next_excerpt(&mut last, *span, width);
                 if shown.last() != Some(&excerpt) {
                     shown.push(excerpt);
                 }

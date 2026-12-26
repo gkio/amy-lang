@@ -95,8 +95,8 @@ def reading_json(page):
     ], 146))
 
 
-def compared(rows, averages, show):
-    """Two versions of Amy, from what became much faster to what became slower, and then next to other languages."""
+def compared(rows, show):
+    """Two versions of Amy, from what became much faster to what became slower."""
     def versions(colors):
         start, long = 184, 350
         for x, color, name in [(start, "amy", "Now"), (start + 58, "other", "Before")]:
@@ -116,13 +116,6 @@ def compared(rows, averages, show):
             yield text(WIDTH, line, row["verdict"], colors["ink" if row["changed"] else "quiet"], 13, weight, "end")
 
     write("compare", 14 + len(rows) * 30, versions)
-    ratios = [("Amy", 1), *((language.title(), ratio) for language, ratio in averages.items())]
-    write("compare-average", 36 + 20 * len(ratios), lambda colors: panel(
-        colors, 0, 0, "Time compared with Amy, on average", ratios, lambda n: f"{n:.2f}×", 44, wide=WIDTH))
-    shown = {"amy": "Amy", **{language: language.title() for language in averages}}
-    panels = [(row["title"], [(name, row["times"][who]) for who, name in shown.items() if who in row["times"]], show, 44, 18) for row in rows]
-    height = 44 + 18 * max(len(bars) for _, bars, *_ in panels)
-    write("compare-languages", (len(panels) + 2) // 3 * height - 14, columns(panels, height))
 
 
 def logo(colors):

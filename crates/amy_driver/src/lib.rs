@@ -37,10 +37,10 @@ pub fn compile_for(target: Target, input: Input<'_>, mode: Mode, loads: &mut Loa
     generated
 }
 
-/// The same for this computer and `amy_native`.
-pub fn compile_for_memory(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
+/// The same for this computer and `amy_native`, which reads the IR in parts and looks for the libraries later. `None` if it does not know something in it.
+pub fn compile_for_memory(input: Input<'_>, mode: Mode, loads: &mut Loads, read: impl FnMut(&str) -> bool) -> Result<Option<Generated>, String> {
     let mut loader = Loader::default();
-    let generated = generate(&mut loader, input, mode, amy_codegen::generate_for_memory);
+    let generated = generate(&mut loader, input, mode, |program, sources, mode| amy_codegen::generate_for_memory(program, sources, mode, |_| true, read));
     loads.append(&mut loader.loads);
     generated
 }
@@ -52,13 +52,13 @@ pub fn compile_noted(input: Input<'_>, mode: Mode) -> Result<(Generated, Option<
     Ok((generated, loader.contents()))
 }
 
-fn generate(loader: &mut Loader, input: Input<'_>, mode: Mode, how: fn(&Program, &Sources, Mode) -> Generated) -> Result<Generated, String> {
+fn generate<G>(loader: &mut Loader, input: Input<'_>, mode: Mode, how: impl FnOnce(&Program, &Sources, Mode) -> G) -> Result<G, String> {
     let entry = match input {
         Input::File(path) => loader.load(Path::new(path))?,
         Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d))?,
     };
     let files = loader.files(&[Entry::whole(entry)], false)?;
-    Ok(how(&files.check()?, files.sources, mode))
+    files.compile(mode, how)
 }
 
 /// The same for a library, from which C can call the `extern` functions that are written in the file and in those it imports.

@@ -24,6 +24,9 @@ compilers = {
     "C++": ["clang++", "-O3", source + ".cpp", "-o"],
     "Zig": ["zig", "build-exe", "-O", "ReleaseFast", source + ".zig", "-femit-bin="],
     "Go": ["go", "build", "-o"],
+    "Nim": ["nim", "c", "-d:release", "--hints:off", f"--nimcache:{out}/nim-cache", "-o:"],
+    "Odin": ["odin", "build", source + ".odin", "-file", "-o:speed", "-out:"],
+    "Crystal": ["crystal", "build", "--release", source + ".cr", "-o"],
     "Swift": ["swiftc", "-O", source + ".swift", "-o"],
     "Mojo": [mojo, "build", source + ".mojo", "-o"],
 }
@@ -32,10 +35,17 @@ programs = {"Amy, `amy run`": [str(root / "target/release/amy"), "run", source +
 for name, command in compilers.items():
     if shutil.which(command[0]):
         program = str(out / name)
-        # Zig wants the output in the same argument, Go before the source.
-        last = [command[-1] + program] if name == "Zig" else [command[-1], program] + ([source + ".go"] if name == "Go" else [])
+        # Some want the output in the same argument, and Go and Nim want it before the source.
+        last = [command[-1] + program] if name in ("Zig", "Odin", "Nim") else [command[-1], program]
+        last += [f"{source}.{name.lower()}"] if name in ("Go", "Nim") else []
         subprocess.run(command[:-1] + last, check=True, cwd=out, capture_output=True)
         programs[name] = [program]
+if shutil.which("blood"):
+    subprocess.run([str(root / "benchmarks/blood.sh"), source + ".blood", str(out / "Blood")], check=True)
+    programs["Blood"] = [str(out / "Blood")]
+if shutil.which("dotnet"):
+    subprocess.run(["dotnet", "build", source + ".cs", "-c", "Release", "-o", str(out / "cs"), "-p:PublishAot=false"], check=True, capture_output=True)
+    programs["C#"] = [str(out / "cs/hello")]
 if shutil.which("javac"):
     subprocess.run(["javac", "-d", str(out), source + ".java"], check=True)
     programs["Java"] = ["java", "-cp", str(out), "hello"]

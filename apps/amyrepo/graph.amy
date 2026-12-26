@@ -5,7 +5,8 @@ import { Json, lineOf, parseJson } from "./json"
 import { folderOf, isIn, joined } from "./path"
 import { EDGE, Part, Picture, Writer, dropped } from "./picture"
 import { Level } from "./problem"
-import { Workspace, fitsProject } from "./workspace"
+import { Workspace, fitsProject, turboIn } from "./workspace"
+import { Files } from "./files"
 
 /// `Import` and `Dynamic` come from a source file, `Package` from a package.json, `Implicit` from a project.json, and
 /// `Settings` from the settings of a tool.
@@ -36,9 +37,14 @@ export struct Fixed { from: i64, to: i64, reason: i64, file: string, line: i64, 
 export struct Alias { start: string, end: string, isExact: bool, targets: string[] }
 
 /// Whether plugins of Nx may look for imports.
-export function readsImports(ws: Workspace): bool { return !isOff(ws, "analyzeSourceFiles") }
-function isOff(ws: Workspace, key: string): bool {
-  const plugins = ws.settings.get("pluginsConfig")
+export function readsImports(ws: Workspace): bool { return !ws.isTurbo && !isOff(ws.settings, "analyzeSourceFiles") }
+/// The same before the workspace is read: then nobody opens a source file for nothing. Turborepo only knows what a package.json says.
+export function mayReadImports(files: Files): bool {
+  if (!files.has("nx.json")) return turboIn(files, ".") == ""
+  try { return !isOff(parseJson(files.read("nx.json")), "analyzeSourceFiles") } catch { return true }
+}
+function isOff(settings: Json, key: string): bool {
+  const plugins = settings.get("pluginsConfig")
   const own = plugins == null ? null : plugins.get("@nx/js")
   return own != null && own.isFalse(key)
 }
@@ -46,13 +52,19 @@ function isOff(ws: Workspace, key: string): bool {
 /// In the order in which they count.
 export function fixedEdges(mut ws: Workspace, aliases: Alias[]): Fixed[] {
   const edges: Fixed[] = []
-  if (!isOff(ws, "analyzePackageJson")) addPackages(mut ws, edges)
+  if (!isOff(ws.settings, "analyzePackageJson")) addPackages(mut ws, edges)
   addLinks(ws, aliases, edges)
   addImplicit(mut ws, edges)
   return edges
 }
 
+const kinds = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+
 function addPackages(mut ws: Workspace, edges: Fixed[]) {
+  // All projects can use what is installed at the top, also if the top is none itself. If it cannot be read, somebody else says so.
+  if (ws.files.has("package.json") && !ws.projects.some(one => one.root == "." && one.package != "")) {
+    try { const text = ws.files.read("package.json"); addOutside(mut ws, ".", "", "package.json", text, parseJson(text)) } catch { }
+  }
   const packages = packagesOf(ws.projects.map(one => one.package))
   for (let i = 0; i < ws.projects.length; i++) {
     if (ws.projects[i].package == "") continue
@@ -60,7 +72,8 @@ function addPackages(mut ws: Workspace, edges: Fixed[]) {
     try {
       const text = ws.files.read(path)
       const json = parseJson(text)
-      for (const key of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+      addOutside(mut ws, ws.projects[i].root, ws.projects[i].name, path, text, json)
+      for (const key of kinds) {
         const list = json.get(key)
         if (list == null) continue
         for (let k = 0; k < list.keys.length; k++) {
@@ -71,6 +84,25 @@ function addPackages(mut ws: Workspace, edges: Fixed[]) {
       }
     } catch (e) { ws.problems.push({ level: Level.Open, code: "BAD_JSON", message: e.message, file: path, project: ws.projects[i].name }) }
   }
+}
+
+/// Says which packages come from a folder or an archive that belongs to no project. No lockfile says when these change.
+function addOutside(mut ws: Workspace, root: string, name: string, file: string, text: string, json: Json) {
+  for (const key of kinds) {
+    const list = json.get(key)
+    if (list == null) continue
+    for (let k = 0; k < list.keys.length; k++) {
+      const spec = list.items[k].text
+      if (!isElsewhere(ws, root, spec)) continue
+      ws.problems.push({ level: Level.Open, code: "OUTSIDE", message: `${list.keys[k]} is from ${spec}, where changes are not seen`, file, line: lineOf(text, list.items[k].at as i64), project: root == "." ? "" : name })
+    }
+  }
+}
+function isElsewhere(ws: Workspace, root: string, spec: string): bool {
+  if (!["file:", "link:", "portal:"].some(one => spec.startsWith(one))) return false
+  const place = joined(root, spec.slice((spec.indexOf(":") ?? 0) + 1, spec.length))
+  if (place.startsWith("/") || place.startsWith("..")) return true
+  return (root == "." || !isIn(root, place)) && !ws.projects.some(one => one.root != "." && isIn(one.root, place))
 }
 
 /// Plugins that a linter loads from the workspace.
@@ -323,9 +355,17 @@ function follow(picture: Picture): i32[] {
 
 // ---- Circles ----
 
-/// The groups that need each other, as Tarjan finds them, without recursion since a chain can be as long as there are projects.
+/// The groups that need each other.
 export function circlesOf(needs: i64[][]): i64[][] {
   const circles: i64[][] = []
+  for (const group of groupsOf(needs)) if (group.length > 1 || needs[group[0]].includes(group[0])) circles.push(group.map(one => one))
+  return circles
+}
+
+/// All, each one in the group of those that it needs and that need it, behind the groups that it needs. As Tarjan finds them, without
+/// recursion since a chain can be as long as there are projects.
+export function groupsOf(needs: i64[][]): i64[][] {
+  const groups: i64[][] = []
   const order: i64[] = []
   const lowest: i64[] = []
   const isOpen: bool[] = []
@@ -359,8 +399,8 @@ export function circlesOf(needs: i64[][]): i64[][] {
         if (one == node) break
       }
       circle.sort((a, b) => a - b)
-      if (circle.length > 1 || needs[node].includes(node)) circles.push(circle)
+      groups.push(circle)
     }
   }
-  return circles
+  return groups
 }

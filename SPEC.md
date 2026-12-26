@@ -66,7 +66,10 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - `n.bits(from, count)` is the number in `count` bits, where `from` 0 is the lowest. If the type of `n` has a sign, the highest of
   these bits is the sign, as in `(n as i8).bits(4, 4)`. `n.withBits(from, count, value)` is `n` with `value` in them, and all other
   bits as they were. Bits that the type does not have are a panic, and so is a value that needs more than `count`.
-- `n.trailingZeros()` on a `u64` is the position of its lowest bit that is 1, counted from 0, as an `i64`. For 0 it is 64.
+- `n.trailingZeros()` is the position of the lowest bit that is 1, counted from 0, as an `i64`. `n.leadingZeros()` is how many zeros are above the
+  highest one. For 0, both are the width of the type.
+- `n.abs()`, `a.min(b)` and `a.max(b)` are for whole numbers, and those of [`"math"`](#math) for `f64`. The smallest number has no size that fits, so
+  `abs` wraps around, as `-n` does.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 - It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
@@ -417,7 +420,8 @@ print(b.length)
 print(a.length)                  // error: `a` no longer has a value here
 ```
 
-A **borrow** lasts from where it is made to the last use of the variable holding it. During that time:
+A **borrow** lasts from where it is made to the last use of the variable holding it, on the way that runs: uses in another arm of an
+`if`, or after an arm that leaves, do not count there. During that time:
 
 - the source of a `const` borrow cannot be changed, moved or freed;
 - the source of a `mut` borrow cannot be used at all.
@@ -641,7 +645,8 @@ print(4.isEven())
 print([1, 2, 3].last())
 ```
 
-A type can be printed and used in templates if it has a method `format(mut out: string)`.
+A method `format(mut out: string)` says how a type is printed and put into templates. Without one, it looks as
+[`inspect`](#standard-library) shows it.
 
 An `extend` for a certain type goes before one for more types, such as `extend<T> T[]`, if it is written first. A method that nobody could
 call, because the type already has one with its name, is an error. That also goes for methods in other files and in the library.
@@ -683,12 +688,15 @@ no such item.
 | --- | --- |
 | `xs.length` | number of items |
 | `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
-| `xs.remove(i)`, `xs.insert(i, x)` | take the item at `i` out and return it, or put one there; the others move up or down |
-| `xs.removeWhere(test)` | drops the items that pass and returns how many, without copying the others |
 | `xs.clone()` | a copy that shares nothing, also of the texts and arrays in its items; every other value has `clone()` too |
 | `xs.at(i)` | the item, or `null`; negative positions count from the end |
-| `xs.slice(from, to)` | borrows a part, without copying |
+| `xs.slice(from, to)`, `xs.slice(from)` | borrows a part, or all from there on, without copying |
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`, also if `from` is past the end; whether there is one. NaN is equal to nothing, so it is never found |
+| `xs.lastIndexOf(x)` | the last place of `x`, or `null` |
+| `xs.insert(i, x)`, `xs.remove(i)` | puts `x` at position `i`, where `xs.length` is the end; takes the item out and returns it. All items after it move, so there is no `shift` |
+| `xs.truncate(n)` | drops all but the first `n` items, and keeps the memory |
+| `xs.reverse()`, `xs.keep(test)` | in place: turns the order round; drops the items for which `test(item, index)` is false. Neither returns anything |
+| `xs.concat(others)` | a new array with copies of the items of both, which have to be strings or plain data |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
 | `xs.fill(x)` | gives every item the value `x`, for numbers and other plain data as fast as memory can be written; strings are copied |
 | `xs.join(separator = ",")` | a string of all items |
@@ -787,19 +795,30 @@ and has two bytes.
 
 | | |
 | --- | --- |
-| `s.slice(from, to)`, `s.bytes()` | borrows a part, or the bytes |
+| `s.slice(from, to)`, `s.slice(from)`, `s.bytes()` | borrows a part, all from there on, or the bytes |
+| `s.characters()` | a [generator](#generators) of the characters, each a borrowed text. What people see as one can be several, such as a flag. Each byte that belongs to no character is a U+FFFD |
 | `s.clear()` | empties it, and keeps the memory for new text |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
 | `s.indexOf(part, from = 0)` | the first place of `part`, or `null`, also if `from` is past the end |
+| `s.lastIndexOf(part)` | the last place of `part`, or `null` |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.split(separator)` | copies of the parts, as a `string[]`. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make neither the array nor the copies |
-| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
+| `s.replace(part, other)`, `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string; `replace` only changes the first `part`, and `part` cannot be empty |
+| `s.padStart(length, fill = " ")`, `s.padEnd(length, fill = " ")` | a new string of at least `length` bytes, with `fill` before or after it as often as needed |
+| `s.toUpperCase()`, `s.toLowerCase()` | a new string. Only the letters from A to Z change, and not `é` |
 
 `parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return
-`null` if there is anything else in it.
+`null` if there is anything else in it. `parseInt(s, radix)` reads another base from 2 to 36, without a `0x` in front.
+`parseUnsigned(s, radix = 10)` returns a `u64`, for numbers that an `i64` has no room for.
+
+`n.toString(radix)` writes a whole number in another base. `x.toFixed(digits = 0)` writes an `f64` with 0 to 100 digits after the point. As
+in JavaScript, it rounds the exact value, and away from 0 in the middle; from 1e21 on, it is the same as `x.toString()`.
 
 ```ts
 const port = parseInt("80x") ?? 8080
+print(`${(255).toString(16)} ${parseInt("ff", 16)}`)                // ff 255
+print(`${(2.5).toFixed()} ${(1.005).toFixed(2)} ${"7".padStart(3, "0")}`)   // 3 1.00 007
+print("a/b/c.TXT".slice("a/b/c.TXT".lastIndexOf(".") ?? 0).toLowerCase())   // .txt
 for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("=") ?? 0))
 ```
 
@@ -939,7 +958,20 @@ print(total(both))                         // 7
 
 ## Control flow
 
-`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript.
+`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript. So do labels, with which
+`break` and `continue` are about a loop further out:
+
+```ts
+search: for (const a of [1, 2, 3]) {
+  for (const b of [1, 2, 3]) {
+    if (b > a) continue search
+    if (a + b == 5) { print(`${a} ${b}`); break search }   // 3 2
+  }
+}
+```
+
+Everything that the loops in between own is freed on the way. Only `while` and `for` can have a label, and an arrow function cannot leave
+a loop around it.
 
 `switch` compares a value with each `case`, or finds out [which type it has](#one-of-several-types). Only the first
 `case` that fits runs, and none after it, so it needs no `break`:
@@ -997,6 +1029,9 @@ function fizz(i: i64): string {
 - `Name { field }` asks for a type and names a field of it, `{ field: pattern }` looks into the field, `[a, b]` into a tuple. A number,
   a text, `null`, a member of an enum or a constant asks for that value. `_` fits everything.
 - A name that starts with a small letter is new and borrows its part. Names of constants keep their meaning.
+- Cases that share code can name parts if each names the same ones, with the same types:
+  `case Circle { color }: case Square { color }: return color`. A name then stands for the part in the case that fits. Nothing in
+  the part can be changed through it, as after `const color = a ? b : c`.
 - The cases are tried in order, but nothing is made or tested twice. With more than four texts, the length decides first which of
   them are compared at all, so 52 keywords take no longer than a few.
 - One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the
@@ -1020,7 +1055,7 @@ function describe<T>(value: T): string {
 ```
 
 The compiler repeats the body for every field, so each can have another type, and nothing is looked up while the program
-runs. For now, `break` and `continue` do not work directly in such a loop.
+runs. For now, `break` and `continue` do not work directly in such a loop, but with a label they can be about a loop around it.
 
 ### Generators
 
@@ -1355,7 +1390,8 @@ Nothing interrupts a task that calculates. Tasks of the other threads go on, but
 keep all others waiting. If something takes long, start it with `group.thread` and join it, which leaves the thread to
 others. `group.run` is not enough for that: if no thread is free, whoever joins calculates.
 
-A light task has a stack of 256 KiB, of which only what it used takes memory: a waiting one needs about 17 KB on macOS and
+A light task that waits needs about 1 KB, if the compiler knows everything that it calls until then. If a function that waits calls itself, or is one that was kept, or if the
+task uses `run` or `parallelMap`, it keeps its stack while it waits: that has 256 KiB, of which only what it used takes memory, about 17 KB on macOS and
 5 KB on Linux. One that needs more than 256 KiB ends the program with [a report](#panics), as with any other thread. So does starting more than the
 system has room for. Linux allows about half as many waiting tasks as `/proc/sys/vm/max_map_count` says, which is 32,000
 or 500,000 on most computers. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library
@@ -1392,12 +1428,12 @@ function ask(port: i64): string throws {
 already, the error comes out instead:
 
 ```ts
-import { serve } from "http"
+import { Response, serve } from "http"
 import { Group, restart } from "tasks"
 
 const group = new Group()
 try group.task(() => try restart(() => {
-  try serve(8080, request => ({ body: "Hello" }))
+  try serve(8080, app => { app.get("/", () => Response.text("Hello")) })
 }))
 ```
 
@@ -1653,7 +1689,7 @@ loaded by the first call of something in them, or when `dlsym` does not find a n
 
 ## Standard library
 
-Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
+Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseUnsigned(text)`, `parseFloat(text)` and
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `appendFile(path, text) throws` adds to the end of a file
@@ -1716,6 +1752,7 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["a","b"]}
 - An error has the code `BAD_JSON` and says where it is: ``line 3, column 7: expected a number, found `x` ``. Numbers have
   to fit: `300` is no `u8`, and `1.5` no `i64`.
 - Objects and arrays can contain each other up to 128 levels deep.
+- If reading fails, the [`drop`](#structs) of a struct only runs for those that were read completely.
 - As in JavaScript, infinity and NaN become `null`, and a member of an enum its number. An enum cannot be read yet, and
   one of several types neither read nor written.
 - A struct with private fields can only be read and written by other code of its file.
@@ -1770,14 +1807,15 @@ and only shown as `…`. It never calls a `format` of the program.
 | `PI`, `E` | |
 | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)` | |
 | `atan2(y, x)` | the angle of a point, from `-PI` to `PI` |
-| `sqrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
-| `exp(x)`, `log(x)` | the natural logarithm |
-| `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)` | |
+| `sqrt(x)`, `cbrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
+| `exp(x)`, `log(x)`, `log2(x)`, `log10(x)` | `log` is the natural logarithm |
+| `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)`, `abs(x)` | `trunc` leaves out what is after the point |
 | `min(a, b)`, `max(a, b)` | |
+| `isNaN(x)` | |
 | `fma(x, y, z)` | `x * y + z`, rounded once instead of twice; nothing else in a program is ever joined like that |
 
 - They are the functions of the C library of the system, so the last digit can differ between systems. `sqrt`, `floor`,
-  `ceil`, `round`, `abs`, `min` and `max` are exact everywhere.
+  `ceil`, `round`, `trunc`, `abs`, `min` and `max` are exact everywhere.
 - `round` moves away from 0 in the middle, as in C, Rust and Go: `round(-2.5)` is -3. In JavaScript it is -2.
 - What has no result is NaN, as in `sqrt(-1.0)`. NaN goes in, NaN comes out, with these exceptions: `pow(x, 0.0)` and
   `pow(1.0, y)` are 1, and `hypot` is infinite if either side is. In JavaScript, `Math.pow(1, NaN)` is NaN.
@@ -2008,26 +2046,38 @@ import { cookie, Response, serve } from "http"
 
 struct User { name: string }
 
-try serve(8080, request => {
-  if (request.match("GET /") != null) return { body: "Hello" }
-  const user = request.match("GET /users/:id")
-  if (user != null) return { body: `User ${user.get("id")}, page ${request.query("page") ?? "1"}` }
-  if (request.match("POST /users") != null) {
+try serve(8080, app => {
+  app.get("/", () => Response.text("Hello"))
+  app.get("/users/:id", request => Response.text(`User ${request.param("id")}, page ${request.query("page") ?? "1"}`))
+  app.post("/users", request => {
     const user: User = try request.json()
     return Response.json(user, 201)
-  }
-  if (request.match("POST /login") != null) return { status: 303, headers: [["location", "/"], cookie("session", "x7")] }
-  return { body: "Not found", status: 404 }
+  })
+  app.post("/login", () => ({ status: 303, headers: [["location", "/"], cookie("session", "x7")] }))
+  app.files("/assets/*", "public")
 })
 ```
 
-`serve(port, handler, options = {})` answers every request with what `handler` returns for it, many at the same time. The options are `address = "127.0.0.1"`
+The function with the routes runs for each request, and the first route that fits answers it. So the order counts, as in Express, and what should stay between requests, such as a
+[`Mutex`](#shared-values), belongs outside of it. If none fits, the client gets 404, or 405 if there is one for another method.
+
+| Routes | |
+| --- | --- |
+| `app.get(path, handler)`, `post`, `put`, `patch`, `delete` | answer this method with what `handler` returns. `get` also answers `HEAD` |
+| `app.all(path, handler)`, `app.on("PROPFIND", path, handler)` | the same for every method, or for any other |
+| `app.files(path, folder)` | sends the files of a folder, see `files` below |
+| `app.use(check)` | runs before what comes after it. If it returns an answer, that is the one, and with `null` it goes on: `app.use(request => request.header("key") == key ? null : { status: 401 })` |
+| `app.header(name, value)` | adds a header to all answers of what comes after it, also to 404 |
+
+In a path, `:id` stands for one part, and `*` at the end for all that is left.
+
+`serve(port, routes, options = {})` answers many requests at the same time. The options are `address = "127.0.0.1"`
 (`"0.0.0.0"` lets other computers connect), `patience = 60000`, `largestBody` (16 MiB) and `listening: port => ...`, which is called once clients can
 connect. Port 0 means any that is free. It fails if it cannot listen there, with `EADDRINUSE` if the port is taken.
 
 | A request has | |
 | --- | --- |
-| `match(pattern)` | `null`, or what stands in the places of the names: `get("id")` for `"GET /users/:id"`, `get("*")` for all behind `"/assets/*"`. Without a method, each fits. `GET` also fits `HEAD` |
+| `param(name)` | what stands in the path for `:name`, without escapes, and `param("*")` for the end. It is a mistake of the program to ask for one that the route does not have |
 | `query(name)`, `form(name)`, `cookie(name)` | the value of a field behind the `?`, of a form in the body, or of a cookie, without escapes, or `null` |
 | `json()` | the body as the type that is wanted. If it does not fit, the client gets 400 with the reason |
 | `header(name)` | the value of a header, or `null` |
@@ -2037,7 +2087,7 @@ connect. Port 0 means any that is free. It fails if it cannot listen there, with
 | An answer is a `Response` | |
 | --- | --- |
 | `{ body, status, type, headers }` | each can be left out. `status` is 200, `type` plain text, `headers` a list as in `[["cache-control", "no-store"]]` |
-| `Response.json(value, status = 200)`, `Response.html(text, status = 200)` | with the type for that |
+| `Response.text(text, status = 200)`, `Response.html(text, status = 200)`, `Response.json(value, status = 200)` | with the type for that |
 | `Response.redirect(to, status = 303)` | sends the client to another address |
 | `Response.file(path)` | a file, read while it is sent. Clients that have it get 304, and those that want a part get only that. Fails if there is none |
 | `files(folder, path)` | the same for a path that a client asks for, or 404. Nothing outside of the folder, no names that start with a dot, and `index.html` for a folder |
@@ -2051,10 +2101,12 @@ connect. Port 0 means any that is free. It fails if it cannot listen there, with
 import { serve } from "http"
 import { sleep } from "tasks"
 
-try serve(8080, (request, mut reply) => {
-  try reply.start({ type: "text/event-stream" })
-  for (let i = 0; i < 10; i++) { try reply.write(`data: ${i}\n\n`); try sleep(1000) }
-  return {}
+try serve(8080, app => {
+  app.get("/events", (request, reply) => {
+    try reply.start({ type: "text/event-stream" })
+    for (let i = 0; i < 10; i++) { try reply.write(`data: ${i}\n\n`); try sleep(1000) }
+    return {}
+  })
 })
 ```
 
@@ -2074,18 +2126,18 @@ answer, with its body as the last piece. If it fails instead, the connection bre
 **One request after the other**, on one thread for all connections, is for programs that keep what they know in ordinary variables. Nobody else gets an answer meanwhile:
 
 ```ts
-import { Server } from "http"
+import { Response, Server } from "http"
 
 let server = try new Server(8080)              // and the address, `"127.0.0.1"` if left out
 let visits = 0
 while (true) {
-  const request = server.next()
-  visits += 1
-  server.respond(request, { body: `Visit ${visits}` })
+  server.answer(app => {
+    app.get("/", () => { visits += 1; return Response.text(`Visit ${visits}`) })
+  })
 }
 ```
 
-`server.port` says which port it is. A request that gets no answer before the next call of `next` is answered with status 500. There are no time limits
+`server.port` says which port it is. `answer` waits for one request and answers it. There are no time limits
 and no pieces, and a file is read as a whole.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. A server

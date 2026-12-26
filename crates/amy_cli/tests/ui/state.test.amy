@@ -14,7 +14,7 @@ function chosenName(): string {
   const clip = clips.find(clip => clip.id == chosen)
   return clip == null ? "nothing" : clip.name
 }
-function remove() { clips.removeWhere(clip => clip.id == chosen); chosen = 0 }
+function remove() { clips.keep(clip => clip.id != chosen); chosen = 0 }
 function toggle() { playing = !playing }
 
 function Panel(title: string, children: () => void) { <section><h2>{title}</h2>{children()}</section> }

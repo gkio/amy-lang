@@ -3,7 +3,7 @@ use super::fail::CANNOT_FAIL;
 use super::{node, Checker, Decl, Group, Item, Owner, COUNTS};
 use std::rc::Rc;
 use amy_ast::*;
-use amy_hir::{Binding, Callee, Intrinsic, E, K};
+use amy_hir::{Binding, Callee, Intrinsic, Pending, E, K};
 use amy_ast::intern::Name;
 use amy_common::pool::{Id, List};
 use amy_common::source::{err, Res, Span};
@@ -16,6 +16,10 @@ pub(super) struct Target {
     pub targs: Vec<Ty>,
     pub receiver: Option<E>,
 }
+
+/// What the standard library calls when a function gets this many arguments instead. A default would have every other call ask
+/// whether it was given, and what the end of a text is depends on the text.
+const WITH_OTHER_COUNT: [(&str, usize, &str); 3] = [("slice", 1, "_sliceFrom"), ("toString", 1, "_toStringWith"), ("parseInt", 2, "parseIntWith")];
 
 /// An argument as written, or one the compiler supplies.
 pub(super) enum Arg {
@@ -260,6 +264,7 @@ impl Checker<'_> {
             "__read" => (Read, false, 1),
             "__write" => (Write, false, 2),
             "__drop" => (Drop, false, 1),
+            "__forget" => (Forget, false, 1),
             "__address" => (Address, false, 1),
             "__view" | "__text" => (Address, false, 2),
             "__noInline" => (NoInline, false, 0),
@@ -267,11 +272,13 @@ impl Checker<'_> {
             "__apart" => (Apart, false, 0),
             "__inline" => (Inline, false, 0),
             "__threaded" => (Threaded, false, 0),
+            "__hasStack" => (Stack, false, 0),
             "__code" => (Code, false, 1),
             "__codeHere" => (CodeHere, false, 1),
+            "__flat" => (Flat, false, 1),
             _ => return err(span, format!("`{name}` is not a function")),
         };
-        if !matches!(kind, Size | NeedsDrop | NoInline | Rare | Apart | Inline | Threaded) && !self.in_unsafe() {
+        if !matches!(kind, Size | NeedsDrop | NoInline | Rare | Apart | Inline | Threaded | Stack) && !self.in_unsafe() {
             return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
         }
         if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
@@ -302,13 +309,13 @@ impl Checker<'_> {
             }
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), ty, span));
         }
-        if kind == Threaded {
-            return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
+        if let Threaded | Stack = kind {
+            return Ok(node(K::Intrinsic(kind, BOOL, Vec::new()), BOOL, span));
         }
         let mut args = args.ids();
-        if let Code | CodeHere = kind {
+        if let Code | CodeHere | Flat = kind {
             let call = self.expr(args.next().unwrap(), None)?;
-            if !matches!(call.k, K::Call(Callee::Pending { .. }, _)) {
+            if !matches!(call.k, K::Call(Callee::Pending(_), _)) {
                 return err(call.span, format!("`{name}` needs a call of a function that cannot fail"));
             }
             let ty = self.types.add(T::Ptr(U8));
@@ -317,6 +324,9 @@ impl Checker<'_> {
         let place = self.expr(args.next().unwrap(), None)?;
         if !place.is_place() {
             return err(place.span, format!("`{name}` needs a place in memory"));
+        }
+        if kind == Forget && !matches!(place.k, K::Local(_)) {
+            return err(place.span, "`__forget` needs a variable");
         }
         let held = place.ty;
         if let (Address, K::Local(l)) = (kind, &place.k) {
@@ -404,6 +414,17 @@ impl Checker<'_> {
             } else {
                 self.types.rollback(before);
             }
+        }
+        // As `inspect` shows it. A tuple and a union have a `format` that asks what they are made of.
+        let shown = match self.types.kind(ty) {
+            T::Struct(id, _) => *id != TUPLE && !self.types.borrows(ty),
+            T::Function(..) | T::Closure(..) | T::Ptr(_) => true,
+            _ => false,
+        };
+        if shown && found.is_none() && private.is_none() && name.text() == "format" {
+            let inspected = self.find(ty, Name::new("_formatShown"), at)?;
+            self.needs_inspector |= inspected.is_none();
+            return Ok(inspected);
         }
         Ok(found.or(private))
     }
@@ -537,8 +558,22 @@ impl Checker<'_> {
         }
     }
 
+    /// The function for this many arguments, see `WITH_OTHER_COUNT`.
+    fn for_count(&mut self, target: Target, given: usize, at: Span) -> Res<Target> {
+        let Decl { func, module, .. } = self.decls[target.decl];
+        let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count == given && *name == func.name.text());
+        let Some((.., other)) = other.filter(|_| self.modules[module].standard) else { return Ok(target) };
+        let Some(ty) = target.receiver.as_ref().map(|receiver| receiver.ty) else {
+            return Ok(Target { decl: self.function_of(module, other), ..target });
+        };
+        Ok(match self.find(ty, Name::new(other), at)? {
+            Some((decl, targs)) => Target { decl, targs, ..target },
+            None => target,
+        })
+    }
+
     pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, mut args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let Target { decl: id, mut targs, receiver } = target;
+        let Target { decl: id, mut targs, receiver } = self.for_count(target, args.len(), span)?;
         let Decl { func, module, .. } = self.decls[id];
         let ast = &self.modules[module].module.ast;
         // The mathematics of the standard library cannot do any harm.
@@ -576,7 +611,8 @@ impl Checker<'_> {
         let mut params = func.params.iter().zip(signature.types.iter().copied());
         // It comes after all defaults, so it does not count.
         let body = if func.generator { params.next_back().and(args.pop()) } else { None };
-        let mut checked = Vec::new();
+        // Most calls stay in the program until all of it is compiled, so they get no room to spare.
+        let mut checked = Vec::with_capacity(signature.types.len().max(args.len()));
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
@@ -591,6 +627,11 @@ impl Checker<'_> {
         let defaults = func.params.iter().filter_map(|p| p.default);
         let least = params.len() - defaults.clone().count();
         if given < least || given > most && !func.variadic {
+            let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count != given && *name == func.name.text());
+            let (least, most) = match other.filter(|_| self.modules[module].standard) {
+                Some((_, count, _)) => (least.min(*count), most.max(*count)),
+                None => (least, most),
+            };
             let (least, most, given) = (least - func.shared, most - func.shared, given - func.shared);
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` {}", func.name, super::takes(want, "argument", given)));
@@ -658,7 +699,7 @@ impl Checker<'_> {
         let fails = self.can_fail(id, &targs);
         let callee = match func.body {
             None if !self.is_abstract(id) => Callee::Extern(self.extern_ids[&id]),
-            _ => Callee::Pending { decl: id, targs },
+            _ => Callee::Pending(Pending { decl: id, targs }.into()),
         };
         let mut call = node(K::Call(callee, checked), ret, span);
         // Reported where it is declared. Only methods run without being called, so functions may have these names.

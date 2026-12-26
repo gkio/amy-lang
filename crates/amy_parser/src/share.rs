@@ -75,6 +75,8 @@ struct Event {
 
 struct Var {
     name: Name,
+    /// Where the program declares it, which is also the place of each parameter for it.
+    span: Span,
     ty: Option<TyExpr>,
 }
 
@@ -86,9 +88,9 @@ pub fn share(module: &mut Module, changes: &dyn Fn(Name) -> bool) -> Result<(), 
     });
     let mut vars = Vec::new();
     for (name, ty, init) in lets {
-        let ExprKind::Ident(name) = module.ast.exprs[name].kind else { continue };
+        let Expr { kind: ExprKind::Ident(name), span } = module.ast.exprs[name] else { continue };
         let ty = ty.map(|ty| module.ast.types[ty]).or_else(|| init.and_then(|init| type_of(module, init)));
-        vars.push(Var { name, ty });
+        vars.push(Var { name, span, ty });
     }
     if vars.is_empty() || module.funcs.is_empty() {
         return Ok(());
@@ -193,7 +195,7 @@ fn rewrite(module: &mut Module, vars: &[Var], events: &[Event], needs: &[Needs],
                     let to = &passed[*func];
                     let (from, params) = match given {
                         Given::Written(arrow) => {
-                            let more: Vec<Param> = to.iter().map(|(var, how)| hidden(&vars[*var], *how, None, span)).collect();
+                            let more: Vec<Param> = to.iter().map(|(var, how)| hidden(&vars[*var], *how, None)).collect();
                             module.ast.arrows[*arrow].params.splice(0..0, more);
                             continue;
                         }
@@ -257,7 +259,7 @@ fn rewrite(module: &mut Module, vars: &[Var], events: &[Event], needs: &[Needs],
                 };
             }
         }
-        let more: Vec<Param> = needs[i].iter().map(|(var, how)| hidden(&vars[*var], *how, Some(types[var]), func.span)).collect();
+        let more: Vec<Param> = needs[i].iter().map(|(var, how)| hidden(&vars[*var], *how, Some(types[var]))).collect();
         func.shared = more.len();
         func.params.splice(0..0, more);
     }
@@ -266,9 +268,9 @@ fn rewrite(module: &mut Module, vars: &[Var], events: &[Event], needs: &[Needs],
 }
 
 /// The parameter for a variable.
-fn hidden(var: &Var, how: How, ty: Option<TyExpr>, span: Span) -> Param {
+fn hidden(var: &Var, how: How, ty: Option<TyExpr>) -> Param {
     let mode = if how.replaced { Mode::Mut } else { Mode::Borrow };
-    Param { name: var.name, mode, ty, default: None, replaced: mode == Mode::Mut, span, at: span }
+    Param { name: var.name, mode, ty, default: None, replaced: mode == Mode::Mut, span: var.span, at: var.span }
 }
 
 fn copied(p: &Param) -> Param {
@@ -310,7 +312,7 @@ enum Shape {
 fn wrap(ast: &mut Ast, vars: &[Var], at: Id<Expr>, shape: Shape, gets: Option<&Needs>, needs: &Needs) {
     let Expr { kind, span } = ast.exprs[at];
     let callee = ast.exprs.add(Expr { kind, span });
-    let mut params: Vec<Param> = gets.into_iter().flatten().map(|(var, how)| hidden(&vars[*var], *how, None, span)).collect();
+    let mut params: Vec<Param> = gets.into_iter().flatten().map(|(var, how)| hidden(&vars[*var], *how, None)).collect();
     let mut args = arguments(ast, vars, needs, span);
     let (modes, returns) = match shape {
         Shape::Type(signature) => {
@@ -444,7 +446,7 @@ impl Walk<'_> {
                 self.declare(pattern);
             }
             StmtKind::Expr(e) | StmtKind::Throw(e) | StmtKind::Return(Some(e)) => self.expr(e),
-            StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Return(None) | StmtKind::Break(_) | StmtKind::Continue(_) => {}
             StmtKind::If(cond, then, other) => {
                 self.expr(cond);
                 self.block(then);

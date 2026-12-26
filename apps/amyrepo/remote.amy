@@ -1,0 +1,163 @@
+//! Results that a team shares: what one of them or the CI has built, nobody else builds again. The place is any server that speaks the protocol of
+//! Turborepo's cache, such as `amyrepo serve` or that of Vercel.
+//!
+//! It is only asked for what is not on this computer, all at once and by one program: `curl` knows HTTPS, proxies and the certificates of the system. If the
+//! server cannot be reached, everything goes on without it.
+
+import { exists, fileInfo, remove, writeFile } from "fs"
+import { environment } from "../amyshrink/host"
+import { answerOf } from "./program"
+import { isSameSecret, proofOf } from "./sha256"
+import { realTime } from "./stamp"
+import { Store } from "./store"
+
+extern function getpid(): i32
+/// Two runs at the same time must not write into the same file.
+function own(): i64 { unsafe { return getpid() as i64 } }
+
+const SIGNED = "amyrepo signed 1 "
+const BATCH = 1 << 28
+/// After a server did not answer, nobody asks it again for so many seconds.
+const REST = 60
+
+export struct Remote {
+  url: string
+  /// `?teamId=…&slug=…`, or "".
+  _query: string
+  _token: string
+  /// Signs all that is sent, and without it nothing is taken that comes. "" for none.
+  _secret: string
+  isReadOnly: bool
+
+  static at(url: string, token: string, secret: string): Remote { return { url, _query: "", _token: token, _secret: secret, isReadOnly: false } }
+
+  /// As the environment says, or nothing. The names of Turborepo count as well, if `TURBO_API` names a server: nobody sends anything to one that was
+  /// never named.
+  static find(): Remote | null {
+    const own = environment("AMYREPO_REMOTE") ?? ""
+    const url = own != "" ? own : environment("TURBO_API") ?? ""
+    const get = (name: string, other: string) => { const value = environment(name) ?? ""; return value != "" ? value : environment(other) ?? "" }
+    const token = get("AMYREPO_TOKEN", "TURBO_TOKEN")
+    if (url == "" || token == "" || !url.startsWith("https://") && !url.startsWith("http://")) return null
+    const team = get("AMYREPO_TEAM", "TURBO_TEAM")
+    const id = environment("TURBO_TEAMID") ?? environment("TURBO_TEAM_ID") ?? ""
+    const query = [id == "" ? "" : `teamId=${encoded(id)}`, team == "" ? "" : `slug=${encoded(team)}`].filter(one => one != "").join("&")
+    return {
+      url: url.endsWith("/") ? url.slice(0, url.length - 1).clone() : url, _query: query == "" ? "" : `?${query}`, _token: token,
+      _secret: get("AMYREPO_SECRET", "TURBO_REMOTE_CACHE_SIGNATURE_KEY"), isReadOnly: environment("AMYREPO_READ_ONLY") == "1" || environment("TURBO_REMOTE_CACHE_READ_ONLY") == "1"
+    }
+  }
+
+  /// Loads results that `store` does not have. Returns what people should know, or "".
+  fetch(mut store: Store, names: string[]): string {
+    if (names.length == 0 || this._rests(store)) return ""
+    const process = own()
+    const path = (name: string) => `${store.folder}/tmp.got.${process}.${name}`
+    let list = ""
+    for (const name of names) list += `url = ${quoted(this._address(name))}\noutput = ${quoted(path(name))}\n`
+    const [answers, problem] = this._ask(store, list)
+    for (const [status, address] of answers) {
+      const name = names.find(one => this._address(one) == address)
+      if (name != null && status == 200) store.take(name, path(name), text => this._opened(name, text))
+    }
+    for (const name of names) if (exists(path(name))) { try { remove(path(name)) } catch { } }
+    return problem
+  }
+
+  /// Sends results that `store` has, and at most `BATCH` bytes of them at once, since all of that is in memory and on the disk meanwhile.
+  send(store: Store, names: string[]): string {
+    if (this.isReadOnly || this._rests(store)) return ""
+    const weights = names.parallelMap(name => store.weight(name))
+    let refused = 0
+    let from = 0
+    while (from < names.length) {
+      let to = from
+      let bytes = 0
+      while (to < names.length && (to == from || bytes + weights[to] <= BATCH)) { bytes += weights[to]; to++ }
+      const [count, problem] = this._sendSome(store, names.slice(from, to))
+      if (problem != "") return problem
+      refused += count
+      from = to
+    }
+    return refused == 0 ? "" : `the shared cache did not take ${refused} of ${names.length} results`
+  }
+  /// How many of them it did not take, and what is wrong with the server.
+  _sendSome(store: Store, names: string[]): [i64, string] {
+    const process = own()
+    const files = names.parallelMap(name => {
+      const path = `${store.folder}/tmp.put.${process}.${name}`
+      const text = store.whole(name)
+      if (text == null) return ""
+      try { writeFile(path, this._secret == "" ? text : `${SIGNED}${proofOf(this._secret, [name, text])}\n${text}`) } catch { return "" }
+      return path
+    })
+    let list = "header = \"Content-Type: application/octet-stream\"\nheader = \"Expect:\"\n"
+    let refused = 0
+    for (let i = 0; i < names.length; i++) {
+      if (files[i] == "") refused++
+      else list += `url = ${quoted(this._address(names[i]))}\nupload-file = ${quoted(files[i])}\noutput = "/dev/null"\n`
+    }
+    if (refused == names.length) return [refused, ""]
+    const [answers, problem] = this._ask(store, list)
+    for (const path of files) if (path != "") { try { remove(path) } catch { } }
+    for (const [status, _] of answers) if (status < 200 || status >= 300) refused++
+    return [refused, problem]
+  }
+
+  _address(name: string): string { return `${this.url}/v8/artifacts/${name}${this._query}` }
+
+  /// What a server sent, if it is signed as it has to be.
+  _opened(name: string, text: string): string | null {
+    const isSigned = text.startsWith(SIGNED) && text.length > SIGNED.length + 65
+    const from = SIGNED.length + 65
+    if (this._secret == "") return isSigned ? text.slice(from, text.length).clone() : text.clone()
+    if (!isSigned) return null
+    const rest = text.slice(from, text.length)
+    return isSameSecret(text.slice(SIGNED.length, from - 1), proofOf(this._secret, [name, rest])) ? rest.clone() : null
+  }
+
+  /// Runs `curl` for all of them. Returns for each one its status and its address, and what is wrong with the server.
+  _ask(store: Store, list: string): [[i64, string][], string] {
+    // It reads this from its input, since all users of a computer see the words of a program.
+    const settings = `silent\nparallel\nparallel-max = 32\nlocation\nfail\nconnect-timeout = 3\nspeed-limit = 1\nspeed-time = 15\nheader = ${quoted(`Authorization: Bearer ${this._token}`)}\nwrite-out = "%{http_code} %{urlnum} %{url}\\n"\n${list}`
+    const all: [i64, string][] = []
+    let text = ""
+    let status = 0
+    try { const [answer, end] = answerOf(["curl", "-q", "--config", "-"], settings); text = answer.clone(); status = end } catch (e) { return [all, `no shared cache: ${e.message}`] }
+    // Somebody pressed Ctrl-C, which says nothing about the server.
+    if (status > 128) return [all, "stopped before the shared cache had everything"]
+    let isDown = true
+    let isRefused = false
+    for (const line of text.split("\n")) {
+      const parts = line.split(" ")
+      if (parts.length != 3) continue
+      const status = parseInt(parts[0]) ?? 0
+      if (status != 0) isDown = false
+      if (status == 401 || status == 403) isRefused = true
+      all.push([status, parts[2].clone()])
+    }
+    if (isRefused) return [all, "the shared cache does not accept the token"]
+    if (!isDown) return [all, ""]
+    try { writeFile(this._mark(store), "") } catch { }
+    return [all, `the shared cache does not answer, so nobody asks it for ${REST} seconds`]
+  }
+  _mark(store: Store): string { return `${store.folder}/unreachable` }
+  _rests(store: Store): bool {
+    const info = fileInfo(this._mark(store))
+    return info != null && realTime() - info.modified < REST * 1000000000
+  }
+}
+
+/// For the settings of `curl`.
+function quoted(text: string): string { return `"${text.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "")}"` }
+
+const digits = "0123456789ABCDEF"
+function encoded(text: string): string {
+  let out = ""
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_" || c == ".") out += text.slice(i, i + 1)
+    else { const high = (c >> 4) as i64; const low = (c & 15) as i64; out += `%${digits.slice(high, high + 1)}${digits.slice(low, low + 1)}` }
+  }
+  return out
+}

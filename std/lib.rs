@@ -14,7 +14,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("fs", include_str!("fs.amy")),
     ("html", include_str!("html.amy")),
     ("http", include_str!("http.amy")),
-    ("http/resting", include_str!("http/resting.amy")),
+    ("http/silence", include_str!("http/silence.amy")),
     ("json", include_str!("json.amy")),
     ("log", include_str!("log.amy")),
     ("math", include_str!("math.amy")),
