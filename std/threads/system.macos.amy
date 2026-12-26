@@ -16,12 +16,13 @@ struct Time { seconds: i64, nanoseconds: i64 }
 
 /// Looks for what threads that wait for the output sleep with. macOS has it since 14.4, and a program that names these
 /// functions itself would not start before that. Whoever waits may be in a handler of a signal, where `dlsym` must not be
-/// called, so this comes before the first thread. -2 is RTLD_DEFAULT.
+/// called, so this comes before the first thread. -1 is RTLD_NEXT, the libraries of this program. RTLD_DEFAULT, all there are,
+/// takes twice as long.
 export function findSleep() {
   unsafe {
     const how = amy_howToSleep();
-    how[1] = dlsym(amy_pointer(-2), "os_sync_wake_by_address_any\0"._bytes._items);
-    if (how[1] != null) how[0] = dlsym(amy_pointer(-2), "os_sync_wait_on_address_with_timeout\0"._bytes._items);
+    how[1] = dlsym(amy_pointer(-1), "os_sync_wake_by_address_any\0"._bytes._items);
+    if (how[1] != null) how[0] = dlsym(amy_pointer(-1), "os_sync_wait_on_address_with_timeout\0"._bytes._items);
   }
 }
 

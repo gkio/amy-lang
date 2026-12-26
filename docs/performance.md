@@ -1067,6 +1067,15 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Numbers** (busy M1 Max, in turns): Fibonacci of 35, one thread, 15 rounds: 160 → 121 ms and 504 → 382 M cycles, Rayon 116 ms and 367. Fibonacci of 27, 31 rounds: one thread 3.36 → 2.61 ms, Rayon 2.55; eight threads
   0.72 → 0.60, Rayon 0.54. Skynet with `group.run`, 21 rounds: one thread 12.6 → 11.0 ms.
 
+### The first `parallelMap` looks for one function in fewer libraries
+
+- **Why:** before the first thread starts, `findSleep` looked for two functions of the system in all libraries there are, which took 17 of the 28 µs that making the pool takes.
+- **Decision:** `RTLD_NEXT` instead of `RTLD_DEFAULT`, which only asks the libraries of the program: 7 µs.
+- **Not taken:** `dlopen` of the one library is as fast, but a program that names `dlopen` loads [`Security` and `CoreFoundation`](#security-and-corefoundation-are-loaded-by-their-first-call-103) at its start.
+- **Where the rest goes:** the system needs about 28 µs for the first thread and 10 to 13 for each other one, of which up to 5 are `mprotect` for the stack. The same in C, seven threads and nothing around the work, is the floor:
+  148 µs when this took 173 (with the random numbers left out as well, see [Tried and dropped](#tried-and-dropped)). Rayon starts its threads before the clock.
+- **Numbers** (busy M1 Max, 80 rounds in turns, eight threads, the first map of 100 items of 1.9 µs): median 152 → 142 µs, least 124 → 119. That is little more than the noise. The 10 µs were measured alone, 100 times.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -1196,6 +1205,8 @@ Do not start again without new facts.
 | Delete files in the order of their inodes, or read each folder into a larger buffer | no gain on APFS: 20,000 files took 1408 ms as they come, 1483 with the buffer, and 2035 with both |
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
+| New threads that start the others, so that the first one goes on with its work | the first `parallelMap` 119.5 µs if the first thread starts all, 137.5 if one new thread does, and 156 if each helps. A new thread only runs 15 to 30 µs after it was made, and those that wait for it lose more than the first one gains |
+| Finding the random numbers of the hashes with the first map instead of with the first thread | 9 µs less, but then a map waits for a thread that prints while nobody reads. `maps_do_not_wait_for_the_output` found it |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
