@@ -1,0 +1,25 @@
+// Groups without tasks that end early, next to many tasks that wait, and then the end of those, which have a group each.
+import { Group, sleep } from "tasks";
+
+const FOREVER = 100000000;
+
+function leave(n: i64): i64 throws {
+  const group = new Group();
+  try group.limit(FOREVER);
+  if (n % 2 == 0) return n;
+  throw new Error("no");
+}
+
+function wait() throws {
+  const group = new Group();
+  try group.task(() => try sleep(FOREVER));
+  try sleep(FOREVER);
+}
+
+try {
+  const others = new Group();
+  for (let i = 0; i < 200; i++) try others.task(() => try wait());
+  try sleep(100);
+  for (let i = 0; i < 100; i++) { try { try leave(i); } catch (e) {} }
+  try others.cancel();
+} catch (e) { print(e.code); }
