@@ -258,6 +258,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (M1 Max, eight threads, in turns, processor time per task): 100,000 tasks that wait at once 20 to 29 → 14 to 16 µs. 5,000 tasks that wait 5 ms, 60 times: 15.2 to 18.8 → 9.2 to 9.6 ms a round (one busy round of 15.4), 30 % fewer instructions.
 - **What it costs:** pages that were given back are freed at the end of the program, by one thread. After 100,000 tasks at once, it takes 0.2 s longer to end. Linux was not measured: there only the opening changed.
 
+### `round` on the web is no call of JavaScript
+
+- **Why:** WebAssembly has no instruction for it, so each `round` left the program and came back. A window rounds about 850 times for a picture of a list, since all edges lie on whole points.
+- **Decision:** add the largest number below a half, with the sign of `x`, and cut off what is behind the point. A half itself would make 1 of 0.49999999999999994.
+- **It was a bug, too:** for `round(x as f64) as f32`, LLVM calls `roundf`, which a page does not have, so the program did not start.
+- **Checked:** 22 million numbers have the same bits as on macOS: halves and their neighbours, whole numbers, 1 to 2^56, 2^50 to 2^54, any 64 bits, 32 bits, zeros, infinite and no number.
+- **Cost:** 45 bytes for an app with a window, with brotli.
+- **Numbers** (M1 Max in use, least of 30 rounds, ns for each in a loop): V8 16.3 → 1.2, JavaScriptCore 6.1 → 1.1. `floor(x + 0.5)` takes as long.
+
 ### Programs for the web are small where it does not cost time ([#54](https://github.com/gkio/amy-lang/issues/54))
 
 - **Why:** a page has to be loaded before it shows anything. The todo app was 220 KB with brotli, and 145 of them were `std/ui`.
