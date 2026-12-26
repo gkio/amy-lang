@@ -430,7 +430,8 @@ Declared with `mut` instead of `const`, it can also give that place another valu
 `row = [7]`.
 
 Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither. That holds wherever
-the choice is only looked at, as in `(short ? a : b).length` and `for (const x of short ? a : b)`. After a borrowed value
+the choice is only looked at, as in `(short ? a : b).length` and `for (const x of short ? a : b)`. Nothing can be changed
+through such a choice, also not the items in that loop; change the one you mean directly. After a borrowed value
 that may be `null`, an empty array can stand in: `const group = groups.get(name) ?? []` borrows what the map has, or an
 empty array that needs no memory. Nothing can be added to it; `groups.getOrInsert(name, [])` gives the one in the map.
 
