@@ -1184,7 +1184,7 @@ Do not start again without new facts.
 | Delete files in the order of their inodes, or read each folder into a larger buffer | no gain on APFS: 20,000 files took 1408 ms as they come, 1483 with the buffer, and 2035 with both |
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
-
+| Let the mixer clear only as much of its room as a block needs | 1 voice with 128 frames 102 → 92 M cycles, but 1.4 % more with 512, which is what macOS and Linux are asked for |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
@@ -1208,6 +1208,9 @@ No need to look again, unless something there has changed.
 | Doing nothing | 12 to 24 µs of processor time in 4 s for sleeping tasks and idle servers |
 | A mutex with 1 to 40 threads | within 2.5 times of the best of Rust and Go |
 | The allocator | no jumps, no page faults between rounds, memory comes back |
+| Trees of small boxes, `benchmarks/expressions` | 169 M cycles, Rust tuned by hand 142. That one has all parts in one array and frees them at once. The same program in Amy takes 146 where Rust takes 145, so what is left is going through the tree to free it |
+| Tables of constants, and structs that leave fields out | the same time as Rust within 2 %, for tables with the same instructions in the loop |
+| Mixing sound | 8 voices with 512 frames 750 ns, Rust 1,000, since the two sides are [added up apart](research/speed.md) |
 | Windows without CSS | 75 ns for each node. A `list` of 100,000 rows costs as much as one of 100 |
 | Many CSS rules | 3,000 cost as much for an event as one |
 | The language server | 21 to 55 ms after a key in files of 3,000 to 12,000 lines without imports. With imports it could be 0.15 to 1.1 s until [this](#the-language-server-keeps-the-imports-of-a-file) |

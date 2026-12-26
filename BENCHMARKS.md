@@ -924,6 +924,9 @@ A counter in C goes up when a block ends, in ns per block, and then the time fro
 `quit` go through, so each needs memory and a place in it. `Drop` in Rust, `defer` in Go and `finally` in JavaScript
 only unwind their own thread. In a program that C calls back, Amy also takes a lock, and it is 23 ns.
 
+The numbers above are from 23 December 2026. On 26 December, next to other programs: one `atEnd` 4.2 ns, 12 in a program with
+threads, and Rust 2.1. Mixing 8 voices with 512 frames takes 750 ns, and 1,000 in Rust.
+
 ### What a feature adds to a program
 
 | | bytes | start to end, ms | million cycles | `amy build`, ms |
