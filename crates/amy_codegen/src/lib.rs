@@ -858,12 +858,12 @@ done:
 ";
 
 /// The frameworks that can wait for the first call of something in them. A program is only trusted with that if all it asks for is
-/// known to be found then as well. These two are C and nothing else, and what is in them is reached by calling it, as Amy has no
+/// known to be found then as well. These are C and nothing else, and what is in them is reached by calling it, as Amy has no
 /// variables of C and no addresses of its functions, or by `dlsym`, see `FIND_BY_NAME`. Whatever else a program names could look for
 /// something in a way that nobody sees here: other libraries, Objective-C, or a function that finds others by their names. Then
 /// everything is loaded at the start. So it is in libraries, whose programs are unknown, and on Intel, where nobody tried it.
 fn can_wait(program: &Program, mode: Mode, kind: Kind) -> &'static [&'static str] {
-    const KNOWN: &[&str] = &["CoreFoundation", "Security"];
+    const KNOWN: &[&str] = &["AudioToolbox", "CoreFoundation", "Security"];
     const BY_NAME: [&str; 11] = ["CFBundle", "CFPlugIn", "NS", "class_", "dlopen", "dyld_", "_dyld_get", "_dyld_image", "_dyld_lookup", "_dyld_register", "objc_"];
     let trusted = |library: &Library| if library.framework { KNOWN.contains(&library.name.text()) } else { library.name.text() == "m" };
     let asks = |external: &Extern| BY_NAME.iter().any(|start| external.name.text().starts_with(start));
