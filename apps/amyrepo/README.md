@@ -242,7 +242,7 @@ There is no daemon. You can delete the cache at any time, and `AMYREPO_CACHE=` w
 | `facts.amy` | what files import, by their content, for all worktrees |
 | `lock.amy`, `locked.amy`, `prune.amy` | which packages each project uses, and a copy with only some projects |
 | `picture.amy`, `pack.amy` | the block of bytes, and how a workspace gets into it |
-| `files.amy`, `glob.amy` | all files that Git would not ignore |
+| `files.amy`, `glob.amy` | all files that Git would not ignore, by `.gitignore`, `.nxignore` and `.git/info/exclude`, with the rules and patterns of [`apps/files`](../files/README.md) |
 | `workspace.amy`, `merge.amy`, `json.amy` | projects and their targets, and where each value is written |
 | `infer.amy`, `config.amy` | targets that plugins of Nx would make, and settings written as code |
 | `graph.amy`, `imports.amy` | who needs whom |

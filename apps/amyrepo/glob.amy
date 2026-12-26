@@ -1,5 +1,5 @@
-//! Patterns for paths as Nx, pnpm and Git write them: `**`, `*`, `?`, `[a-z]`, `{a,b}` and `?(a)`, `*(a)`, `+(a)`, `@(a)`, `!(a)`.
-//! A `*` never goes over a `/`. Pure.
+//! Patterns for paths as Nx, pnpm and Turborepo write them: a plain one is a file or a folder with all in it, and `!` takes away. Pure.
+import { alternatives, fitsPath, isPattern, isSpecial } from "../files/glob"
 
 /// Many patterns as one: a path fits if one without `!` fits and none with `!` does. If all have a `!`, everything else fits.
 export struct Globs {
@@ -31,7 +31,7 @@ export struct Glob {
   fits(path: string): bool {
     if (!path.startsWith(this.start)) return false
     if (this.exact) return path.length == this.start.length || path[this.start.length] == "/"
-    return this.forms.some(form => fitsPath(form, 0, path, this.plain))
+    return this.forms.some(form => fitsPath(form, 0, path, this.plain, { dot: true }))
   }
 }
 
@@ -42,7 +42,9 @@ export function readGlob(text: string): Glob {
   if (!isPattern(pattern)) return { text: text.clone(), start: pattern, forms: [], exact: true }
   let special = 0
   while (!isSpecial(pattern, special)) special++
-  return { text: text.clone(), start: pattern.slice(0, special).clone(), forms: alternatives(pattern), exact: false }
+  // Too many choices: then the braces mean themselves, and nothing fits.
+  const forms = try alternatives(pattern) catch [pattern.clone()]
+  return { text: text.clone(), start: pattern.slice(0, special).clone(), forms, exact: false }
 }
 
 /// `pattern` with a folder in place of the first `mark`. Nothing in the name of the folder is special, such as in `[id]`.
@@ -64,169 +66,4 @@ export function readGlobs(patterns: string[]): Globs {
     else globs.yes.push(readGlob(one))
   }
   return globs
-}
-
-export function isPattern(text: string): bool {
-  for (let i = 0; i < text.length; i++) if (isSpecial(text, i)) return true
-  return false
-}
-
-function isSpecial(text: string, at: i64): bool {
-  const c = text[at]
-  return c == "*" || c == "?" || c == "[" || c == "{" || at + 1 < text.length && text[at + 1] == "(" && (c == "@" || c == "+" || c == "!")
-}
-
-/// `a.{ts,tsx}` as `a.ts` and `a.tsx`.
-// ponytail: each brace multiplies the forms, so `{a,b}` ten times is 1,024. Match them in place if someone writes that.
-export function alternatives(pattern: string): string[] {
-  const open = pattern.indexOf("{")
-  if (open == null) return [pattern.clone()]
-  let depth = 0
-  let from = open + 1
-  const parts: string[] = []
-  for (let i = open; i < pattern.length; i++) {
-    if (pattern[i] == "{") depth++
-    else if (pattern[i] == "}") {
-      depth--
-      if (depth > 0) continue
-      parts.push(pattern.slice(from, i).clone())
-      const all: string[] = []
-      for (const part of parts) for (const one of alternatives(`${pattern.slice(0, open)}${part}${pattern.slice(i + 1, pattern.length)}`)) all.push(one.clone())
-      return all
-    } else if (pattern[i] == "," && depth == 1) {
-      parts.push(pattern.slice(from, i).clone())
-      from = i + 1
-    }
-  }
-  return [pattern.clone()]
-}
-
-function fitsPath(pattern: string, from: i64, path: string, at: i64): bool {
-  let p = from
-  let i = at
-  while (true) {
-    if (p == pattern.length) return i == path.length
-    // `**` as a whole part goes over any number of folders.
-    if (pattern[p] == "*" && p + 1 < pattern.length && pattern[p + 1] == "*" && (p == 0 || pattern[p - 1] == "/")) {
-      let end = p + 2
-      while (end < pattern.length && pattern[end] == "*") end++
-      if (end == pattern.length) return i < path.length || p == 0
-      if (pattern[end] == "/") {
-        // `**/**` says nothing more than `**`.
-        while (pattern.slice(end + 1, pattern.length).startsWith("**/")) end += 3
-        while (true) {
-          if (fitsPath(pattern, end + 1, path, i)) return true
-          const next = path.indexOf("/", i)
-          if (next == null) return false
-          i = next + 1
-        }
-      }
-    }
-    const partEnd = endOfPart(pattern, p)
-    const nameEnd = path.indexOf("/", i) ?? path.length
-    if (!fitsName(pattern.slice(p, partEnd), 0, path.slice(i, nameEnd), 0)) return false
-    if (partEnd == pattern.length) return nameEnd == path.length
-    if (nameEnd == path.length) return false
-    p = partEnd + 1
-    i = nameEnd + 1
-  }
-}
-
-/// Where the next `/` is that is not inside of a group.
-function endOfPart(pattern: string, from: i64): i64 {
-  let depth = 0
-  for (let i = from; i < pattern.length; i++) {
-    if (pattern[i] == "(") depth++
-    else if (pattern[i] == ")") depth--
-    else if (pattern[i] == "/" && depth <= 0) return i
-  }
-  return pattern.length
-}
-
-/// One name against one part of a pattern.
-function fitsName(pattern: string, from: i64, name: string, start: i64): bool {
-  let p = from
-  let at = start
-  while (p < pattern.length) {
-    const c = pattern[p]
-    if (p + 1 < pattern.length && pattern[p + 1] == "(" && (c == "?" || c == "*" || c == "+" || c == "@" || c == "!")) {
-      const close = endOfGroup(pattern, p + 1)
-      if (close >= 0) return fitsGroup(c, choicesOf(pattern.slice(p + 2, close)), pattern, close + 1, name, at)
-    }
-    if (c == "*") {
-      while (p < pattern.length && pattern[p] == "*" && !(p + 1 < pattern.length && pattern[p + 1] == "(")) p++
-      if (p == pattern.length) return true
-      for (let i = at; i <= name.length; i++) if (fitsName(pattern, p, name, i)) return true
-      return false
-    }
-    if (at == name.length) return false
-    if (c == "[") {
-      const end = pattern.indexOf("]", p + 2)
-      if (end != null) {
-        if (!isInClass(pattern.slice(p + 1, end), name[at])) return false
-        p = end + 1
-        at++
-        continue
-      }
-    }
-    if (c == "\\" && p + 1 < pattern.length) p++
-    if (c != "?" && pattern[p] != name[at]) return false
-    p++
-    at++
-  }
-  return at == name.length
-}
-
-function isInClass(set: string, c: u8): bool {
-  const not = set[0] == "!" || set[0] == "^"
-  let holds = false
-  for (let i = not ? 1 : 0; i < set.length; i++) {
-    if (i + 2 < set.length && set[i + 1] == "-") {
-      if (c >= set[i] && c <= set[i + 2]) holds = true
-      i += 2
-    } else if (set[i] == c) holds = true
-  }
-  return holds != not
-}
-
-/// Tries a group such as `+(a|b)` at `at`, and the rest of the pattern behind it.
-function fitsGroup(kind: u8, choices: string[], pattern: string, rest: i64, name: string, at: i64): bool {
-  if (kind == "!") {
-    for (let end = at; end <= name.length; end++) {
-      const part = name.slice(at, end)
-      if (!choices.some(choice => fitsName(choice, 0, part, 0)) && fitsName(pattern, rest, name, end)) return true
-    }
-    return false
-  }
-  if (kind != "@" && kind != "+" && fitsName(pattern, rest, name, at)) return true
-  for (let end = at; end <= name.length; end++) {
-    const part = name.slice(at, end)
-    if (!choices.some(choice => fitsName(choice, 0, part, 0))) continue
-    if (fitsName(pattern, rest, name, end)) return true
-    // Another round has to go on, or it would never end.
-    if ((kind == "*" || kind == "+") && end > at && fitsGroup("*", choices, pattern, rest, name, end)) return true
-  }
-  return false
-}
-
-function endOfGroup(pattern: string, open: i64): i64 {
-  let depth = 0
-  for (let i = open; i < pattern.length; i++) {
-    if (pattern[i] == "(") depth++
-    else if (pattern[i] == ")") { depth--; if (depth == 0) return i }
-  }
-  return -1
-}
-
-function choicesOf(text: string): string[] {
-  const choices: string[] = []
-  let depth = 0
-  let from = 0
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] == "(") depth++
-    else if (text[i] == ")") depth--
-    else if (text[i] == "|" && depth == 0) { choices.push(text.slice(from, i).clone()); from = i + 1 }
-  }
-  choices.push(text.slice(from, text.length).clone())
-  return choices
 }

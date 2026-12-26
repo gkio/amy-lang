@@ -3,7 +3,8 @@
 //! everybody sees, never a guess.
 
 import { Files } from "./files"
-import { Globs, isPattern, readGlob, readGlobs } from "./glob"
+import { isPattern } from "../files/glob"
+import { Globs, readGlob, readGlobs } from "./glob"
 import { Finds, Link, Site, inferTargets, isKnownPlugin } from "./infer"
 import { lineOf } from "../problems/lines"
 import { Json, Type, copyOf, parseJson } from "./json"

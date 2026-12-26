@@ -1,7 +1,8 @@
 //! Which tasks a request means and which have to come before them. A target of a project becomes at most one task in a run, since
 //! the configuration that was asked for decides which one it has. So a task has a number, and nothing is looked up by its name.
 
-import { isPattern, readGlob } from "./glob"
+import { isPattern } from "../files/glob"
+import { readGlob } from "./glob"
 import { Type } from "./json"
 import { Part, Picture } from "./picture"
 

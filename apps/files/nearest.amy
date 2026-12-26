@@ -1,0 +1,33 @@
+//! Finds the settings that count for a file: those in its folder, or in the closest one above.
+import { exists } from "fs"
+import { folderOf } from "../amyrepo/path"
+
+export struct Nearest {
+  /// Names of one kind of settings, such as `.jslint.json` and `jslint.config.json`.
+  names: string[]
+  /// What was found for a folder, so that each is only looked into once.
+  _known: Map<string, string>
+
+  static of(own names: string[]): Nearest { return { names, _known: new Map() } }
+
+  /// The whole path of the settings for what is in `folder`, or "". Fails with `TWO_SETTINGS` if two of the names are in one folder, since nobody could
+  /// say which one counts.
+  mut find(folder: string): string throws {
+    const way: string[] = []
+    let found = ""
+    let at = folder.clone()
+    while (true) {
+      const known = this._known.get(at)
+      if (known != null) { found = known.clone(); break }
+      way.push(at.clone())
+      const here = this.names.filter(name => exists(at == "/" ? `/${name}` : `${at}/${name}`))
+      if (here.length > 1) throw new Error(`${at} has both ${here[0]} and ${here[1]}: keep one of them`, "TWO_SETTINGS")
+      if (here.length == 1) { found = at == "/" ? `/${here[0]}` : `${at}/${here[0]}`; break }
+      if (at == "/" || !at.includes("/")) break
+      at = folderOf(at)
+      if (at == "") at = "/"
+    }
+    for (const one of way) this._known.set(one, found.clone())
+    return found
+  }
+}

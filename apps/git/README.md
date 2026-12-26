@@ -66,7 +66,7 @@ commits of the same date, packs, loose objects and old commit-graphs, and compar
 | --- | --- |
 | `main.amy` | the command |
 | `status.amy`, `show.amy` | what has changed, and how git writes that |
-| `index.amy`, `ignore.amy` | git's index, and the rules of `.gitignore` |
+| `index.amy`, [`../files/ignore.amy`](../files/README.md) | git's index, and the rules of `.gitignore` |
 | `log.amy`, `commit.amy`, `graph.amy`, `queue.amy` | the history, from the commits or from the commit-graph |
 | `objects.amy`, `inflate.amy` | packs and loose objects, and the decoder |
 | `repo.amy`, `system.amy` | settings and branches, and what macOS offers |

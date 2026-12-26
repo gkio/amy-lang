@@ -1,6 +1,6 @@
 //! Finds the file that an import means, as TypeScript does: a path from the file itself, one from the `paths` in
 //! `tsconfig.json`, or a package that is a part of the project.
-import { readFile } from "fs"
+import { exists, readFile } from "fs"
 import { Files, endings } from "./files"
 import { Json, noJson, parseJson } from "./json"
 
@@ -122,7 +122,10 @@ function readPaths(path: string): Table throws {
   }
   const outer = settings.take("extends") ?? noJson()
   if (!outer.text.startsWith(".")) return { folder: folder, patterns: noJson() }
-  return try readPaths(join(folder, outer.text.endsWith(".json") ? outer.text : `${outer.text}.json`))
+  const next = join(folder, outer.text.endsWith(".json") ? outer.text : `${outer.text}.json`)
+  // TypeScript says so as well, and goes on.
+  if (!exists(next)) { printError(`${path} extends ${outer.text}, which is not there`); return { folder: folder, patterns: noJson() } }
+  return try readPaths(next)
 }
 
 /// The path without what follows the last `/`.

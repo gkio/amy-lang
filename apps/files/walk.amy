@@ -1,0 +1,459 @@
+//! Lists the files of a project. Threads take folders from one pile, and add what they find below. Each folder is sorted where it is read, and
+//! they are put together at the end, so the list is the same each time and nobody has to sort all of it.
+import { now, sleepUntil } from "clock"
+import { exists, readFile } from "fs"
+import { Mutex } from "shared"
+import { systemError } from "system"
+import { Group } from "tasks"
+import { folderOf, joined } from "../amyrepo/path"
+import { Kind as Real, System, closeFile, entryAt, entryIn, openMoreFiles, processors, readEntries, realPath, thisSystem } from "../rm/system"
+import { Glob, GlobRules } from "./glob"
+import { Rules, decide, readRules } from "./ignore"
+
+extern function openat(folder: i32, path: Ptr<u8>, flags: i32, ...): i32
+
+export struct Wanted {
+  /// A whole path. Patterns and the paths of the answer start here.
+  folder: string
+  /// Files that fit one of these, or all if there is none. `../shared/**` works too.
+  take: string[] = []
+  /// Files and folders that fit one of these are left out.
+  leave: string[] = []
+  /// Names of ignore files. What a later one says counts more, and all count more than those of Git.
+  ignoreFiles: string[] = []
+  /// `.gitignore` and `.git/info/exclude`. They count from the top of the repository on, and a repository inside has its own.
+  git: bool = true
+  /// Also what is in `node_modules`.
+  packages: bool = false
+  /// Whether `*` in `take` finds names that begin with a dot. Without `take`, these are always found.
+  dot: bool = false
+  /// Upper and lower case are the same, as Git has it on most Macs.
+  fold: bool = false
+  /// Also links, as files, whatever they lead to.
+  links: bool = false
+  /// Links count as what they lead to.
+  follows: bool = false
+}
+
+/// `files` are from `folder` on, in the order of their bytes. `unread` says which folders could not be read, and why.
+export struct Listing { files: string[], unread: string[] }
+
+/// A folder that was read. `path` is from `Walk.base` on. `above` is the next folder around it with rules, or -1.
+struct Folder { path: string, above: i64, rules: Rules[], names: string, items: Item[], error: string }
+/// What is in it. `below` is the number of a folder, or -1 for a file.
+struct Item { start: u32, end: u32, below: i64 }
+/// A folder to read. Its number says where its parent looks for it.
+struct Next { path: string, above: i64, id: i64 }
+
+/// `base` is the top of the repository, and `inside` the way from there to `Wanted.folder`, with a `/` at the end. `names` are those of the ignore files,
+/// the weakest first.
+struct Walk { system: System, base: string, inside: string, names: string[], take: Glob[], leave: Glob[], wanted: Wanted }
+
+const ROOM = 32768
+
+/// Fails if the folder is none, or if a pattern has a mistake (`BAD_GLOB`).
+export function listFiles(own wanted: Wanted): Listing throws {
+  let listing: Listing = { files: [], unread: [] }
+  const walk = try newWalk(wanted)
+  if (entryAt(walk.system, walk.wanted.folder).kind != Real.Folder) throw new Error(`${walk.wanted.folder} is not a folder`, "ENOTDIR")
+  openMoreFiles(walk.system)
+  const starts = startsOf(walk.take)
+  for (const start of starts) {
+    if (!start.startsWith("..")) {
+      if (start == "" || entryAt(walk.system, `${walk.wanted.folder}/${start}`).kind == Real.Folder) readAll(walk, start, mut listing)
+      continue
+    }
+    // What is outside of the folder can be in another repository, with its own rules.
+    const outside = joined(walk.wanted.folder, start)
+    if (entryAt(walk.system, outside).kind != Real.Folder) continue
+    const { git, ignoreFiles, packages, dot, fold, links, follows } = walk.wanted
+    const found = try listFiles({ folder: outside, git, ignoreFiles: ignoreFiles.map(x => x), packages, dot, fold, links, follows })
+    for (const path of found.files) { const whole = `${start}/${path}`; if (isTaken(walk, whole)) listing.files.push(whole) }
+    for (const one of found.unread) listing.unread.push(one)
+  }
+  if (starts.length > 1) listing.files.sort()
+  return listing
+}
+
+function newWalk(own wanted: Wanted): Walk throws {
+  const { dot, fold } = wanted
+  const take: Glob[] = []
+  const leave: Glob[] = []
+  for (const one of wanted.take) take.push(try Glob.of(plain(one), { dot, fold }))
+  for (const one of wanted.leave) leave.push(try Glob.of(plain(one), { dot: true, fold }))
+  const names = wanted.git ? [".gitignore"] : []
+  for (const name of wanted.ignoreFiles) names.push(name)
+  const base = topOf(wanted)
+  const inside = base == wanted.folder ? "" : `${wanted.folder.slice(base == "/" ? 1 : base.length + 1, wanted.folder.length)}/`
+  return { system: thisSystem(), base, inside, names, take, leave, wanted }
+}
+
+/// A pattern without `./` in front. `a/` means what is in it.
+function plain(pattern: string): string {
+  const text = pattern.startsWith("./") ? pattern.slice(2, pattern.length) : pattern
+  return text.endsWith("/") ? `${text}**` : text
+}
+
+/// The top of the repository that the folder is in, or the folder itself.
+function topOf(wanted: Wanted): string {
+  let at = wanted.folder.clone()
+  while (wanted.git || wanted.ignoreFiles.length > 0) {
+    if (exists(`${at}/.git`)) return at
+    if (at == "/" || !at.includes("/")) break
+    at = folderOf(at)
+  }
+  return wanted.folder.clone()
+}
+
+/// Where to begin: folders that hold all that can fit, none inside of another one.
+function startsOf(take: Glob[]): string[] {
+  if (take.length == 0) return [""]
+  const all: string[] = []
+  for (const glob of take) for (const start of glob.starts()) all.push(start)
+  all.sort()
+  const starts: string[] = []
+  for (const start of all) if (!starts.some(one => isInside(start, one))) starts.push(start)
+  return starts
+}
+
+/// Whether `path` is `folder` or in it. Both can begin with `..`, and `../..` is not in `..`.
+function isInside(path: string, folder: string): bool {
+  if (path == folder) return true
+  if (folder == "") return !path.startsWith("..")
+  return path.length > folder.length && path.startsWith(folder) && path[folder.length] == "/" && !path.slice(folder.length + 1, path.length).startsWith("..")
+}
+
+function isTaken(walk: Walk, path: string): bool {
+  if (walk.leave.some(one => one.fits(path))) return false
+  return walk.take.length == 0 || walk.take.some(one => one.fits(path))
+}
+
+// ---- Going down ----
+
+/// What all threads share. `jobs` are folders that nobody has read yet, the last one first, so that few are waiting. `sets` are folders with rules.
+struct Pile { jobs: Next[], sets: Folder[], open: i64, count: i64 }
+/// What one thread has read, with the number of each folder, and copies of the rules it needed, so that it asks for them only once.
+struct Part { ids: i64[] = [], folders: Folder[] = [] }
+
+/// Reads `start`, a folder in `Wanted.folder`, and all below it.
+function readAll(walk: Walk, start: string, mut listing: Listing) {
+  let sets: Folder[] = []
+  const way = `${walk.inside}${start}`
+  const whole = way.endsWith("/") ? way.slice(0, way.length - 1) : way
+  const above = addAbove(walk, whole, mut sets)
+  if (above == null) return
+  const pile = new Mutex({ jobs: [{ path: whole, above, id: 0 }], sets, open: 1, count: 1 } as Pile)
+  const done = new Mutex([] as Part[])
+  {
+    const group = new Group()
+    const most = processors(walk.system)
+    for (let i = 0; i < most && i < MOST; i++) group.thread(() => {
+      // Only what is in a list can be moved into the function of a mutex.
+      let mine = [work(walk, pile)]
+      done.use(all => { const part = mine.pop(); if (part != null) all.push(part) })
+    })
+  }
+  const parts: Part[] = []
+  done.use(all => { while (true) { const part = all.pop(); if (part == null) break; parts.push(part) } })
+  // Where each folder is, by its number.
+  const places: [i64, i64][] = []
+  let total = 0
+  for (const part of parts) total += part.ids.length
+  for (let i = 0; i < total; i++) places.push([0, 0])
+  for (let i = 0; i < parts.length; i++) for (let k = 0; k < parts[i].ids.length; k++) {
+    places[parts[i].ids[k]] = [i, k]
+    if (parts[i].folders[k].error != "") listing.unread.push(parts[i].folders[k].error)
+  }
+  listing.unread.sort()
+  collect(parts, places, walk.inside.length, mut listing.files)
+}
+
+/// On macOS more threads wait for each other in the system: 10 were not faster, and took a third more processor time.
+const MOST = 6
+
+function work(walk: Walk, pile: Mutex<Pile>): Part {
+  let part: Part = {}
+  let known: Folder[] = []
+  // Where the rules with a number are in `known`.
+  const places = new Map<i64, i64>()
+  let room: u8[] = Array.withRoom(ROOM)
+  for (let i = 0; i < ROOM; i++) room.push(0)
+  const mine: Next[] = []
+  while (true) {
+    let isOver = false
+    pile.use(all => {
+      isOver = all.open == 0
+      // A share of what is there, so that the others find something as well.
+      let count = all.jobs.length / 16 + 1
+      while (count > 0) { const next = all.jobs.pop(); if (next == null) break; mine.push(next); count-- }
+    })
+    if (isOver) return part
+    if (mine.length == 0) { sleepUntil(now() + 20000); continue }
+    while (true) {
+      const next = mine.pop()
+      if (next == null) break
+      const above = learn(pile, next.above, places, mut known)
+      let folder = readOne(walk, known, above, next, mut room)
+      let below = 0
+      for (const item of folder.items) if (item.below >= 0) below++
+      pile.use(all => {
+        let inner = folder.above < 0 ? -1 : next.above
+        if (folder.rules.length > 0) {
+          all.sets.push({ path: folder.path, above: inner, rules: folder.rules.map(one => one.copy()), names: "", items: [], error: "" })
+          inner = all.sets.length - 1
+        }
+        const front = folder.path == "" ? "" : `${folder.path}/`
+        for (mut item of folder.items) {
+          if (item.below < 0) continue
+          item.below = all.count
+          all.jobs.push({ path: `${front}${folder.names.slice(item.start as i64, item.end as i64)}`, above: inner, id: all.count })
+          all.count++
+        }
+        all.open += below - 1
+      })
+      folder.rules.clear()
+      part.ids.push(next.id)
+      part.folders.push(folder)
+    }
+  }
+}
+
+/// Copies the rules with this number, and those around them, and returns where they are now.
+function learn(pile: Mutex<Pile>, id: i64, places: Map<i64, i64>, mut known: Folder[]): i64 {
+  if (id < 0) return -1
+  const place = places.get(id)
+  if (place != null) return place
+  let path = ""
+  let around = -1
+  const rules: Rules[] = []
+  pile.use(all => {
+    path = all.sets[id].path.clone()
+    around = all.sets[id].above
+    for (const one of all.sets[id].rules) rules.push(one.copy())
+  })
+  const above = learn(pile, around, places, mut known)
+  known.push({ path, above, rules, names: "", items: [], error: "" })
+  places.set(id, known.length - 1)
+  return known.length - 1
+}
+
+/// Reads the rules of the folders above `path`, and returns the last one with some, or `null` if one of them is left out.
+function addAbove(walk: Walk, path: string, mut folders: Folder[]): i64 | null {
+  let above = -1
+  if (path == "" || walk.names.length == 0) return above
+  let end = 0
+  while (true) {
+    const here = path.slice(0, end)
+    const rules = rulesOf(walk, here)
+    if (rules.length > 0) { folders.push({ path: here, above, rules, names: "", items: [], error: "" }); above = folders.length - 1 }
+    end = path.indexOf("/", end + 1) ?? path.length
+    // Somebody named the folder itself, so only what is in it can be left out.
+    if (end >= walk.inside.length && isLeft(walk, folders, above, [], path.slice(0, end), true)) return null
+    if (end == path.length) return above
+  }
+}
+
+/// One for each name in `walk.names`, and for the top of a repository its `info/exclude` behind them. Nothing if there are none.
+function rulesOf(walk: Walk, path: string): Rules[] {
+  const base = path == "" ? "" : `${path}/`
+  const texts: string[] = []
+  for (const name of walk.names) texts.push(try readFile(`${walk.base}/${base}${name}`) catch "")
+  if (walk.wanted.git && exists(`${walk.base}/${base}.git`)) texts.push(excludesOf(`${walk.base}/${base}.git`))
+  return texts.some(text => text != "") ? texts.map(text => readRules(text, base)) : []
+}
+
+/// The text of `info/exclude`. In another worktree, `.git` is a file that says where the folder is, and that says where the shared one is.
+export function excludesOf(git: string): string {
+  let folder = git.clone()
+  const link = try readFile(git) catch ""
+  if (link.startsWith("gitdir: ")) folder = joined(folderOf(git), link.slice(8, link.length).trim())
+  const shared = try readFile(`${folder}/commondir`) catch ""
+  if (shared != "") folder = joined(folder, shared.trim())
+  return try readFile(`${folder}/info/exclude`) catch ""
+}
+
+/// What the ignore files say: the strongest kind first, and of one kind the closest file. `own` are the rules of the folder it is in, and
+/// `above` those of the folders around it.
+function isLeft(walk: Walk, folders: Folder[], above: i64, own: Rules[], path: string, isFolder: bool): bool {
+  let start = path.length
+  while (start > 0 && path[start - 1] != "/") start--
+  const { fold } = walk.wanted
+  for (let kind = walk.names.length; kind >= 0; kind--) {
+    // The excludes are the weakest, whatever stands behind the names.
+    const which = kind == 0 ? walk.names.length : kind - 1
+    if (which < own.length) { const answer = decide(own[which], path, start, isFolder, fold); if (answer != null) return answer }
+    for (let at = above; at >= 0; at = folders[at].above) {
+      if (which >= folders[at].rules.length) continue
+      const answer = decide(folders[at].rules[which], path, start, isFolder, fold)
+      if (answer != null) return answer
+    }
+  }
+  return false
+}
+
+struct Name { start: u32, end: u32, isFolder: bool }
+
+function readOne(walk: Walk, folders: Folder[], above: i64, next: Next, mut room: u8[]): Folder {
+  const { system, wanted } = walk
+  let folder: Folder = { path: next.path, above, rules: [], names: "", items: [], error: "" }
+  const whole = next.path == "" ? walk.base.clone() : `${walk.base}/${next.path}`
+  const ended = `${whole}\0`
+  let file: i32 = -1
+  unsafe { file = openat(system.here, __address(ended.bytes()[0]), system.onlyFolder | system.closeOnExec) }
+  if (file < 0) { folder.error = systemError("cannot open", whole).message; return folder }
+  const found: Name[] = []
+  let hasRules = false
+  let isTop = false
+  while (true) {
+    // macOS says in the last four bytes whether that was all. Linux does not touch them.
+    for (let i = ROOM - 4; i < ROOM; i++) room[i] = 0
+    const size = readEntries(system, file, mut room, 0)
+    if (size < 0) folder.error = systemError("cannot read", whole).message
+    if (size <= 0) break
+    let at = 0
+    while (at < size) {
+      const kind = room[at + system.kindAt]
+      const name = at + system.nameAt
+      at += room[at + 16] as i64 | room[at + 17] as i64 << 8
+      let end = name
+      while (room[end] != 0) end++
+      unsafe {
+        const text = __text(__address(room[name]), end - name)
+        if (text[0] == ".") {
+          if (text == "." || text == "..") continue
+          if (text == ".git") { isTop = true; continue }
+        }
+        if (walk.names.includes(text)) hasRules = true
+        const is = kindOf(walk, kind, whole, text)
+        if (is == Is.Nothing || is == Is.Folder && !wanted.packages && text == "node_modules") continue
+        found.push({ start: folder.names.length as u32, end: (folder.names.length + end - name) as u32, isFolder: is == Is.Folder })
+        folder.names += text
+      }
+    }
+    if (!system.linux && size < ROOM - 4 && room[ROOM - 4] == 1) break
+  }
+  closeFile(file)
+  // A repository inside of this one has its own rules.
+  if (isTop && wanted.git) folder.above = -1
+  if (hasRules || isTop && wanted.git) folder.rules = rulesOf(walk, next.path)
+  const front = next.path == "" ? "" : `${next.path}/`
+  const names = folder.names
+  found.sort((a, b) => compare(names, a, b))
+  let path = front.clone()
+  for (const { start, end, isFolder } of found) {
+    path = front.clone()
+    path += names.slice(start as i64, end as i64)
+    const mine = path.slice(walk.inside.length, path.length)
+    if (isFolder ? !walk.leave.some(one => one.holds(mine)) && (walk.take.length == 0 || walk.take.some(one => one.reaches(mine))) : isTaken(walk, mine)) {
+      if (!isLeft(walk, folders, folder.above, folder.rules, path, isFolder)) folder.items.push({ start, end, below: isFolder ? 0 : -1 })
+    }
+  }
+  return folder
+}
+
+/// By bytes, a folder as if its name ended with `/`, as in whole paths.
+function compare(names: string, a: Name, b: Name): i64 {
+  const one = names.slice(a.start as i64, a.end as i64)
+  const two = names.slice(b.start as i64, b.end as i64)
+  const shorter = one.length < two.length ? one.length : two.length
+  for (let i = 0; i < shorter; i++) if (one[i] != two[i]) return one[i] as i64 - two[i] as i64
+  const slash: u8 = "/"
+  const left = one.length > shorter ? one[shorter] as i64 : a.isFolder ? slash as i64 : -1
+  const right = two.length > shorter ? two[shorter] as i64 : b.isFolder ? slash as i64 : -1
+  return left - right
+}
+
+enum Is { Nothing, File, Folder }
+
+/// What something in a folder counts as. The numbers are those of `readdir`: 4 is a folder, 8 a file, 10 a link, and 0 if the disk does not say.
+/// Pipes, sockets and devices are nothing.
+function kindOf(walk: Walk, kind: u8, folder: string, name: string): Is {
+  if (kind == 8) return Is.File
+  if (kind == 4) return Is.Folder
+  if (kind != 10 && kind != 0) return Is.Nothing
+  const path = `${folder}/${name}`
+  let isLink = kind == 10
+  if (kind == 0) {
+    const entry = entryIn(walk.system, walk.system.here, path)
+    if (entry.kind == Real.File) return Is.File
+    if (entry.kind == Real.Folder) return Is.Folder
+    isLink = entry.kind == Real.Link
+  }
+  if (!isLink) return Is.Nothing
+  if (!walk.wanted.follows) return walk.wanted.links ? Is.File : Is.Nothing
+  const entry = entryAt(walk.system, path)
+  if (entry.kind == Real.File) return Is.File
+  return entry.kind == Real.Folder && !isCircle(path, folder) ? Is.Folder : Is.Nothing
+}
+
+/// Whether a link leads to a folder that it is in, on the way it was reached.
+function isCircle(link: string, folder: string): bool {
+  const target = realPath(link)
+  let at = folder.clone()
+  while (at.length > 1) {
+    if (realPath(at) == target) return true
+    at = folderOf(at)
+  }
+  return target == "/"
+}
+
+// ---- Putting it together ----
+
+/// All paths, each folder where its name with a `/` behind it stands. As names are in this order, so are the paths, without sorting them.
+function collect(parts: Part[], places: [i64, i64][], cut: i64, mut files: string[]) {
+  let count = 0
+  for (const part of parts) for (const folder of part.folders) count += folder.items.length
+  files.reserve(count)
+  const open: [i64, i64][] = [[0, 0]]
+  while (true) {
+    const next = open.pop()
+    if (next == null) return
+    const [at, from] = next
+    const folder = parts[places[at][0]].folders[places[at][1]]
+    const front = folder.path.length <= cut ? "" : `${folder.path.slice(cut, folder.path.length)}/`
+    for (let i = from; i < folder.items.length; i++) {
+      const { start, end, below } = folder.items[i]
+      if (below >= 0) { open.push([at, i + 1]); open.push([below, 0]); break }
+      files.push(`${front}${folder.names.slice(start as i64, end as i64)}`)
+    }
+  }
+}
+
+// ---- One question ----
+
+/// Says whether a file is left out, without listing all of them: for editors, and for paths that somebody names.
+export struct Ignores {
+  _walk: Walk
+  _folders: Folder[]
+  /// The last folder with rules for each folder that was asked about.
+  _known: Map<string, i64>
+
+  /// Of `wanted`, only what says which files are ignored and `leave` count.
+  static of(own wanted: Wanted): Ignores throws { return { _walk: try newWalk(wanted), _folders: [], _known: new Map() } }
+
+  /// `path` is from `Wanted.folder` on. What is in a folder that is left out is left out too.
+  mut has(path: string, isFolder: bool = false): bool {
+    const all = `${this._walk.inside}${path}`
+    let above = -1
+    let end = 0
+    while (true) {
+      const here = all.slice(0, end)
+      const known = this._known.get(here)
+      if (known != null) above = known
+      else {
+        const rules = rulesOf(this._walk, here)
+        if (here != "" && this._walk.wanted.git && exists(`${this._walk.base}/${here}/.git`)) above = -1
+        if (rules.length > 0) { this._folders.push({ path: here, above, rules, names: "", items: [], error: "" }); above = this._folders.length - 1 }
+        this._known.set(here.clone(), above)
+      }
+      end = all.indexOf("/", end + 1) ?? all.length
+      const isLast = end == all.length
+      if (end > this._walk.inside.length || isLast) {
+        const mine = all.slice(this._walk.inside.length, end)
+        if (this._walk.leave.some(one => isLast && !isFolder ? one.fits(mine) : one.holds(mine))) return true
+        if (isLeft(this._walk, this._folders, above, [], all.slice(0, end), !isLast || isFolder)) return true
+      }
+      if (isLast) return false
+    }
+  }
+}

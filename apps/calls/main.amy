@@ -44,7 +44,7 @@ if (options == null) {
   quit(2)
 }
 const files = new Files()
-try files.add(options.folder, ["node_modules"])
+try files.add(options.folder)
 // The system has them in any order.
 files.sources.sort()
 const parser = new Parser()
