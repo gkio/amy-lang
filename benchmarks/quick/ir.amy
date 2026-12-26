@@ -1,0 +1,105 @@
+//! Whether two texts of LLVM are the same program.
+
+/// One function, constant or note: where it is in the text, and its name, if it has one.
+struct Part { from: i64, to: i64, name: string, kept: bool, used: bool = false }
+
+function isName(c: u8): bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '$' || c == '-' }
+
+/// Where the name ends that begins at `at` with `@`, `!` or `#`, or `at` if none does.
+function nameEnd(text: string, at: i64): i64 {
+  const bytes = text.bytes()
+  let end = at + 1
+  if (end >= bytes.length) return at
+  if (bytes[at] == '@') {
+    if (bytes[end] == '"') return (text.indexOf("\"", end + 1) ?? end) + 1
+    while (end < bytes.length && isName(bytes[end])) end++
+  } else while (end < bytes.length && bytes[end] >= '0' && bytes[end] <= '9') end++
+  return end == at + 1 ? at : end
+}
+
+/// Calls `found` with where each name begins and ends. What is in quotes is no name.
+function names(text: string, from: i64, to: i64, found: (from: i64, to: i64) => void) {
+  const bytes = text.bytes()
+  let at = from
+  while (at < to) {
+    const c = bytes[at]
+    if (c == '"') { at = (text.indexOf("\"", at + 1) ?? to) + 1; continue }
+    if (c == '@' || c == '!' || c == '#') {
+      const end = nameEnd(text, at)
+      if (end > at) { found(at, end); at = end; continue }
+    }
+    at++
+  }
+}
+
+function parts(text: string): Part[] {
+  const all: Part[] = []
+  let at = 0
+  while (at < text.length) {
+    let end = (text.indexOf("\n", at) ?? text.length - 1) + 1
+    const line = text.slice(at, end)
+    if (line.startsWith("define") && !line.trim().endsWith("}")) end = (text.indexOf("\n}\n", at) ?? text.length - 3) + 3
+    const isDefine = line.startsWith("define")
+    if (line.startsWith(";") || line.trim() == "") { at = end; continue }
+    let name = ""
+    let kept = true
+    if (isDefine || line.startsWith("declare")) {
+      const start = line.indexOf("@") ?? 0
+      name = line.slice(start, nameEnd(line, start)).clone()
+      kept = isDefine && !line.includes(" internal ") && !line.includes(" private ")
+    } else if (line.startsWith("@")) {
+      name = line.slice(0, nameEnd(line, 0)).clone()
+      kept = !line.includes(" internal ") && !line.includes(" private ") && !line.includes(" external ")
+    } else if (line.startsWith("!")) {
+      const until = nameEnd(line, 0)
+      if (until > 0) { name = line.slice(0, until).clone(); kept = false }
+    } else if (line.startsWith("attributes #")) {
+      name = line.slice(11, nameEnd(line, 11)).clone()
+      kept = false
+    }
+    all.push({ from: at, to: end, name: name, kept: kept })
+    at = end
+  }
+  return all
+}
+
+/// The same program without what nobody uses, and with a number instead of each name, in the order in which they come. The compiler
+/// counts through all of the library, so that one function more there gives nearly all others another name.
+export function bare(text: string): string {
+  let all = parts(text)
+  let places = new Map<string, i64>()
+  for (let i = 0; i < all.length; i++) if (all[i].name != "") places.set(all[i].name.clone(), i)
+  let next: i64[] = []
+  for (let i = 0; i < all.length; i++) if (all[i].kept) { all[i].used = true; next.push(i) }
+  while (next.length > 0) {
+    const i = next.pop() ?? 0
+    const found: i64[] = []
+    names(text, all[i].from, all[i].to, (from, to) => { const place = places.get(text.slice(from, to)); if (place != null) found.push(place) })
+    for (const place of found) if (!all[place].used) { all[place].used = true; next.push(place) }
+  }
+  let numbers = new Map<string, i64>()
+  let out: string = ""
+  for (const part of all) {
+    if (!part.used) continue
+    let done = part.from
+    names(text, part.from, part.to, (from, to) => {
+      const name = text.slice(from, to)
+      const place = places.get(name)
+      // What other libraries know keeps its name.
+      if (place == null || all[place].kept || text.slice(all[place].from, all[place].to).startsWith("declare")) return
+      out += text.slice(done, from)
+      if (!numbers.has(name)) numbers.set(name.clone(), numbers.size)
+      out += `${text.slice(from, from + 1)}${numbers.get(name) ?? 0}`
+      done = to
+    })
+    out += text.slice(done, part.to)
+  }
+  return out
+}
+
+/// A number for a text, the same in each run.
+export function hash(text: string): string {
+  let h: u64 = 0xcbf29ce484222325
+  for (const c of text.bytes()) h = (h ^ c as u64) * 0x100000001b3
+  return `${h}`
+}

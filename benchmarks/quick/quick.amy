@@ -1,0 +1,194 @@
+// What did a change of Amy cost? Asks the processor of a Mac how many instructions large programs and single operations need, with the
+// compiler from before and with the one from now.
+//
+//   amy run benchmarks/quick/quick.amy                    the last commit, and what is here now
+//   amy run benchmarks/quick/quick.amy BEFORE [AFTER]     two commits, or two compilers
+//
+// With `--compiler`, it also counts what the compiler itself needs. Both are then built as everybody gets them, which takes minutes.
+//
+// Most of the time would go into `clang`. So this first compares what the compilers give to `clang`, without the names: if that is the
+// same, so is the program, and there is nothing to build or to run. What was built and counted once is kept in `target/quick`.
+//
+// So it does not see a change of the options that Amy gives to `clang` or to the linker. Use `benchmarks/snapshot.py` for those.
+//
+// Ends with 30 if something costs more, and with 31 if something prints something else. `benchmarks/snapshot.py` does the same on Linux.
+import { args, quit } from "process"
+import { now } from "clock"
+import { exists, fileInfo, readFile, remove, writeFile } from "fs"
+import { bare, hash } from "./ir"
+import { Ran, run, setting } from "./program"
+
+struct Asked { title: string, source: string, arguments: string[] }
+struct Given { before: string, after: string, root: string, programs: Asked[], compiled: Asked[] }
+/// A source, and one of both compilers.
+struct Pair { source: string, compiler: string, place: string }
+/// The number of what `clang` gets, or "" if the compiler refuses the source.
+struct Made { key: string, size: i64 }
+struct Cost { instructions: i64, memory: i64, size: i64, prints: string }
+/// Something to count, the file where its cost is kept, or "" if it is counted each time, and one for what it prints.
+struct Job { words: string[], kept: string, place: string }
+
+function step(start: i64, what: string) { const tenths = (now() - start) / 100000000; printError(`${tenths / 10}.${tenths % 10} s  ${what}`) }
+
+/// What programs need to be found and started.
+function paths(): string[] {
+  const all: string[] = []
+  for (const name of ["PATH", "HOME", "TMPDIR", "AMY_CLANG"]) { const value = setting(name); if (value != null) all.push(`${name}=${value}`) }
+  return all
+}
+
+/// Runs a program and returns what it prints, or ends this one if it fails.
+function ask(words: string[], to: string): string throws {
+  const ran = run(words, paths(), to)
+  if (ran.status != 0) { printError(`this failed: ${words.join(" ")}`); quit(1) }
+  return try readFile(to)
+}
+
+/// What a program costs: the least, until some in a row find nothing less. Starting it and interruptions cost up to a million
+/// instructions more in some runs. That is much for a short program, which is run more often for that, and nothing for a long one.
+function count(words: string[], same: string, to: string): Cost throws {
+  let least: Ran = { status: 0, instructions: 0, memory: 0 }
+  let first = true
+  let without = 0
+  let prints = ""
+  while (without < (least.instructions > 1000000000 ? 1 : least.instructions > 200000000 ? 4 : 12)) {
+    // Only the first one keeps what it prints.
+    const ran = run(words, [same], first ? to : "/dev/null")
+    if (ran.status != 0) throw new Error(`${words[0]} ended with ${ran.status}`)
+    if (first) prints = hash(try readFile(to))
+    without = !first && ran.instructions * 1000 >= least.instructions * 998 ? without + 1 : 0
+    if (first || ran.instructions < least.instructions) least.instructions = ran.instructions
+    if (first || ran.memory < least.memory) least.memory = ran.memory
+    first = false
+  }
+  try remove(to)
+  return { instructions: least.instructions, memory: least.memory, size: 0, prints: prints }
+}
+
+function percent(before: i64, after: i64): string {
+  const by = after - before
+  const tenths = ((by < 0 ? 0 - by : by) * 2000 + before) / (before * 2)
+  return `${by < 0 ? "-" : "+"}${tenths / 10}.${tenths % 10} %`
+}
+function left(text: string, width: i64): string { return text.length < width ? text + " ".repeat(width - text.length) : `${text} ` }
+function right(text: string, width: i64): string { return text.length < width ? " ".repeat(width - text.length) + text : ` ${text}` }
+
+/// What it costs, from the last time if that is known. The size is that of the program, which is the first word.
+function cost(job: Job, same: string): Cost throws {
+  if (job.kept != "" && exists(job.kept)) return try JSON.parse<Cost>(try readFile(job.kept))
+  let found = try count(job.words, same, job.place)
+  const file = fileInfo(job.words[0])
+  if (file != null) found.size = file.size
+  // What a compiler prints may change.
+  if (job.kept == "") found.prints = ""
+  else try writeFile(job.kept, JSON.stringify(found))
+  return found
+}
+
+/// Prints what changed, and returns how to end. For each title there are two costs: before, and now.
+function show(titles: string[], costs: Cost[], same: i64): i32 {
+  let less = 0
+  let more = 0
+  let other = 0
+  for (let i = 0; i < titles.length; i++) {
+    const title = titles[i]
+    const before = costs[i * 2]
+    const after = costs[i * 2 + 1]
+    if (before.prints != after.prints) { print(`OTHER ${left(title, 34)}prints something else`); other++ }
+    const way = change(before.instructions, after.instructions, 0.01, 500000)
+    if (way > 0) more++
+    if (way < 0) less++
+    let line = ""
+    if (way != 0) line += `${right(millions(before.instructions), 9)} -> ${left(`${millions(after.instructions)} M instructions`, 24)}${right(percent(before.instructions, after.instructions), 9)}`
+    if (change(before.memory, after.memory, 0.25, 3000000) != 0) line += `   memory ${percent(before.memory, after.memory)}`
+    if (change(before.size, after.size, 0.02, 4096) != 0) line += `   size ${percent(before.size, after.size)}`
+    if (line != "") print(`${way > 0 ? "MORE " : way < 0 ? "less " : "     "} ${left(title, 34)}${line}`)
+  }
+  print(`${less} programs cost less, ${more} cost more, ${titles.length - less - more} the same${same > 0 ? `, and ${same} are the same program` : ""}`)
+  return other > 0 ? 31 : more > 0 ? 30 : 0
+}
+/// 1 if it costs more now, -1 if less, else 0. The same program differs by up to 1 % between two runs.
+function change(before: i64, after: i64, share: f64, least: i64): i64 {
+  const by = after - before
+  if ((by < 0 ? 0 - by : by) < least || ((by < 0 ? 0 - by : by) as f64) < before as f64 * share) return 0
+  return by < 0 ? -1 : 1
+}
+function millions(n: i64): string { return `${n / 1000000}.${n / 100000 % 10}` }
+
+function main() throws {
+  const start = now()
+  const answer = `${setting("TMPDIR") ?? "/tmp"}/amy-quick`
+  const words = ["python3", "benchmarks/snapshot.py", "--give"]
+  for (const word of args()) words.push(word.clone())
+  step(start, "builds the compilers, if they are new")
+  const given = try JSON.parse<Given>(try ask(words, answer))
+  const folder = `${given.root}/target/quick`
+  try ask(["mkdir", "-p", folder], answer)
+  const same = `${folder}/same.dylib`
+  if (!exists(same)) try ask(["clang", "-dynamiclib", "-O1", "-o", same, `${given.root}/benchmarks/quick/same.c`], answer)
+  const insert = `DYLD_INSERT_LIBRARIES=${same}`
+  const compilers = [given.before, given.after]
+
+  step(start, "compares what both compilers give to clang")
+  const basics = `${given.root}/benchmarks/basics/basics.amy`
+  const sources = [basics.clone()]
+  for (const one of given.programs) if (!sources.includes(one.source)) sources.push(one.source.clone())
+  const pairs: Pair[] = []
+  for (const compiler of compilers) for (const source of sources) pairs.push({ source: source.clone(), compiler: compiler.clone(), place: `${folder}/ir-${pairs.length}` })
+  const made = pairs.parallelMap(pair => {
+    const ran = run([pair.compiler, "ir", pair.source], paths(), pair.place)
+    const text = ran.status == 0 ? bare(try readFile(pair.place) catch "") : ""
+    try { try remove(pair.place) } catch (e) {}
+    return { key: text == "" ? "" : hash(text), size: text.length } as Made
+  })
+  // Only what changed, each program once, and the largest first, so that none is left at the end that all others wait for.
+  const isChanged = (i: i64) => made[i].key != made[(i + sources.length) % made.length].key
+  const waiting: i64[] = []
+  for (let i = 0; i < pairs.length; i++) if (made[i].key != "" && isChanged(i) && !exists(`${folder}/${made[i].key}`)) waiting.push(i)
+  waiting.sort((a, b) => made[b].size - made[a].size)
+
+  if (waiting.length > 0) step(start, `builds ${waiting.length} programs that are new`)
+  const built = waiting.parallelMap(i => {
+    const to = `${folder}/${made[i].key}`
+    // Under another name until it is whole.
+    const ran = run([pairs[i].compiler, "build", pairs[i].source, "-o", `${to}.new`], paths(), "/dev/null")
+    if (ran.status == 0) run(["mv", `${to}.new`, to], paths(), "/dev/null")
+    return ran.status
+  })
+  for (let i = 0; i < built.length; i++) if (built[i] != 0) { printError(`cannot build ${pairs[waiting[i]].source}`); quit(1) }
+
+  const titles: string[] = []
+  const jobs: Job[] = []
+  let left = 0
+  for (const one of given.programs) {
+    const i = sources.indexOf(one.source) ?? 0
+    if (!isChanged(i)) { left++; continue }
+    if (made[i].key == "" || made[i + sources.length].key == "") { print(`${one.title}: only one of the compilers can build it`); continue }
+    titles.push(one.title.clone())
+    for (const at of [i, i + sources.length]) {
+      const program = [`${folder}/${made[at].key}`]
+      for (const word of one.arguments) program.push(word.clone())
+      jobs.push({ kept: `${folder}/${made[at].key}-${hash(program.join(" "))}.json`, place: `${folder}/out-${jobs.length}`, words: program })
+    }
+  }
+  for (const one of given.compiled) {
+    titles.push(one.title.clone())
+    for (const compiler of compilers) jobs.push({ words: [compiler.clone(), "ir", one.source.clone()], kept: "", place: `${folder}/out-${jobs.length}` })
+  }
+  step(start, `counts ${jobs.length / 2} programs that changed`)
+  const costs = try jobs.parallelMap(job => try cost(job, insert))
+  let code = show(titles, costs, left)
+
+  if (!isChanged(0)) print("the single operations are the same program")
+  else if (made[0].key != "" && made[sources.length].key != "") {
+    step(start, "counts the single operations")
+    const kept = `${folder}/${made[0].key}.basics.json`
+    if (!exists(kept)) try ask([`${folder}/${made[0].key}`, "--save", kept], answer)
+    const ran = run([`${folder}/${made[sources.length].key}`, "--against", kept], paths(), answer)
+    print((try readFile(answer)).trim())
+    if (ran.status != 0 && code == 0) code = 30
+  }
+  step(start, "is done")
+  quit(code)
+}
+try main()

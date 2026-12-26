@@ -1,0 +1,10 @@
+// The page of all snapshots, in a window or in a browser: `amy build --wasm`. It is given them as JSON, by `index.html` or like this:
+//   amy run benchmarks/page/main.amy "$(cat target/page/snapshots.json)"
+import { args } from "process"
+import { window } from "ui"
+import { Snapshot, State, view } from "./view"
+
+const all = try JSON.parse<Snapshot[]>(args()[0])
+const last = all.length - 1
+let state: State = { all: all, before: last > 0 ? last - 1 : 0, after: last }
+try window("What Amy costs", () => view(mut state), { width: 1040, height: 900 })

@@ -90,8 +90,55 @@ jobs:
             benchmarks/COMPARE.md
             docs/images/compare*.svg
           if-no-files-found: error
+  # What each version costs, in a container: see `benchmarks/snapshot.py`.
+  snapshot:
+    needs: last
+    if: needs.last.outputs.before
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.last.outputs.now }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      # 30 says that something got worse, which the page shows.
+      - run: python3 benchmarks/snapshot.py "$BEFORE" HEAD --page | tee "$GITHUB_STEP_SUMMARY" || [ $? = 30 ]
+        shell: bash
+        env:
+          BEFORE: ${{ needs.last.outputs.before }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: snapshots
+          path: benchmarks/snapshots/x86_64
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: target/page
+  # Only if the owner turned on GitHub Pages, with "GitHub Actions" as its source.
+  pages:
+    needs: snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment: github-pages
+    steps:
+      - id: pages
+        run: if gh api "repos/$GITHUB_REPOSITORY/pages" --silent; then echo "on=true" >> "$GITHUB_OUTPUT"; else echo "GitHub Pages is off"; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - if: steps.pages.outputs.on
+        uses: actions/deploy-pages@v5
   publish:
-    needs: [last, measure]
+    needs: [last, measure, snapshot]
+    # Also without a snapshot, which the next run can still make.
+    if: ${{ !cancelled() && needs.measure.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -103,6 +150,11 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: page
+      - if: needs.snapshot.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: snapshots
+          path: benchmarks/snapshots/x86_64
       - env:
           NOW: ${{ needs.last.outputs.now }}
         run: |
@@ -111,5 +163,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add benchmarks/COMPARE.md docs/images/compare*.svg
+          if [ -d benchmarks/snapshots/x86_64 ]; then git add benchmarks/snapshots/x86_64; fi
           git commit -m "$(sed -n '1s/^# //p' benchmarks/COMPARE.md)"
           git push
