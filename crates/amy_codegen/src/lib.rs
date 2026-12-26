@@ -454,6 +454,8 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_look", "define internal i64 @amy_look(ptr %p) alwaysinline ATTRIBUTES {\n  %n = load atomic i64, ptr %p seq_cst, align 8\n  ret i64 %n\n}\n"),
     ("amy_store", "define internal void @amy_store(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  store atomic i64 %n, ptr %p release, align 8\n  ret void\n}\n"),
     ("amy_swap", "define internal i64 @amy_swap(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n seq_cst, align 8\n  ret i64 %old\n}\n"),
+    // Enough for a lock that `amy_store` gives back, and half as long on an M1.
+    ("amy_hold", "define internal i64 @amy_hold(ptr %p, i64 %n) alwaysinline ATTRIBUTES {\n  %old = atomicrmw xchg ptr %p, i64 %n acquire, align 8\n  ret i64 %old\n}\n"),
     ("amy_replace", "define internal i64 @amy_replace(ptr %p, i64 %old, i64 %new) alwaysinline ATTRIBUTES {\n  %pair = cmpxchg ptr %p, i64 %old, i64 %new seq_cst seq_cst, align 8\n  %done = extractvalue { i64, i1 } %pair, 1\n  %n = zext i1 %done to i64\n  ret i64 %n\n}\n"),
     // Whether a thread may sleep because it waits for the output.
     ("amy_sleeping", "@amy.sleeping = internal global i64 0\ndefine internal ptr @amy_sleeping() alwaysinline ATTRIBUTES { ret ptr @amy.sleeping }\n"),
