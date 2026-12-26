@@ -2,6 +2,7 @@
 pub mod abi;
 pub mod debug;
 mod escapes;
+mod flat;
 mod mode;
 pub mod places;
 mod powers;
@@ -1240,6 +1241,9 @@ struct Code {
     small: Vec<(Path, String)>,
     /// Arrays in a loop where the index is known to be in bounds.
     inside: Vec<*const E>,
+    /// Whether the body of the loop has no jumps, and then the condition under which the code in question counts. See `flat.rs`.
+    flat: bool,
+    mask: Option<String>,
     /// The arguments of calls to `push` that need not look for room.
     roomy: Vec<*const E>,
     /// Texts of which the function reads single bytes.
@@ -3104,6 +3108,10 @@ done:
                 let place = self.local(*l);
                 self.write(init, &place)
             }
+            K::Assign(place, value) if let Some(mask) = self.code.mask.clone() && matches!(place.k, K::Local(_)) => {
+                self.change(None, place, value, &mask);
+                String::new()
+            }
             K::Assign(place, value) | K::Replace(place, value) => {
                 // The value is finished before the store, since it may read the place it replaces.
                 let single = self.compares_singly(value);
@@ -3121,8 +3129,18 @@ done:
             K::OpAssign(_, place, _) if self.small(place).is_some() => {
                 let small = self.small(place).expect("just looked").to_string();
                 let count = self.op(format_args!("load i8, ptr {small}"));
-                let count = self.op(format_args!("add i8 {count}, 1"));
+                let count = match self.code.mask.clone() {
+                    Some(mask) => {
+                        let one = self.op(format_args!("zext i1 {mask} to i8"));
+                        self.op(format_args!("add i8 {count}, {one}"))
+                    }
+                    None => self.op(format_args!("add i8 {count}, 1")),
+                };
                 emit!(self, "store i8 {count}, ptr {small}");
+                String::new()
+            }
+            K::OpAssign(op, place, value) if let Some(mask) = self.code.mask.clone() => {
+                self.change(Some(*op), place, value, &mask);
                 String::new()
             }
             K::OpAssign(op, place, value) => {
@@ -3134,6 +3152,7 @@ done:
                 self.note_use(place, &address);
                 String::new()
             }
+            K::If(..) if let Some(mask) = self.code.mask.clone() => self.flat_if(e, &mask),
             K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
             K::Loop { cond, step, body } => {
                 let end = self.name("end");
@@ -3150,10 +3169,26 @@ done:
                 let pushes = counted.as_ref().map(|c| c.pushes(&self.p.names)).unwrap_or_default();
                 let rows = looks_up_rows(body);
                 let lookups = counted.as_ref().filter(|_| rows || !pushes.is_empty()).map(Counted::lookups).unwrap_or_default();
+                // Nobody measured this in a browser yet.
+                let flat = counted.as_ref().filter(|_| !self.p.target.web()).and_then(|c| c.flat(self.p.target.basic));
                 match counted {
                     Some(counted) if !counters.is_empty() => {
                         let slow = self.check_ahead(&counted, &counted.lookups(), &[]);
+                        self.code.flat = flat.is_some();
                         self.count_in_blocks(parts, counter, &counted, &counters, &end);
+                        self.code.flat = false;
+                        self.label(slow);
+                        self.round(parts, counter, &end, true);
+                    }
+                    Some(counted) if let Some(flat) = flat => {
+                        // LLVM can move the checks of what is read in any case out of the loop, but not if that writes something.
+                        let lookups = if rows || flat.writes { counted.lookups() } else { flat.early.clone() };
+                        let slow = self.check_ahead(&counted, &lookups, &[]);
+                        self.code.inside = flat.early.iter().map(|(array, _)| *array as *const E).collect();
+                        self.code.flat = true;
+                        self.round(parts, counter, &end, true);
+                        self.code.flat = false;
+                        self.code.inside.clear();
                         self.label(slow);
                         self.round(parts, counter, &end, true);
                     }
@@ -3202,6 +3237,10 @@ done:
             K::Catch(body, handler) => self.catch(body, handler, e.ty, None),
             K::Again => {
                 self.terminate(format_args!("br label %again"));
+                String::new()
+            }
+            K::Continue if self.code.mask.is_some() => {
+                self.code.mask = Some("false".into());
                 String::new()
             }
             K::Break | K::Continue => {
@@ -3392,7 +3431,9 @@ done:
         emit!(self, "br i1 {more}, label %{run}, label %{end}");
         self.label(run);
         self.count(counter);
+        self.code.mask = self.code.flat.then(|| "true".into());
         self.value(body);
+        self.code.mask = None;
         emit!(self, "br label %{next}");
         self.label(next);
         self.value(step);

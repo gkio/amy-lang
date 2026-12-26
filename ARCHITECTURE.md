@@ -77,7 +77,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_common`** `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
 | `target.rs` | the system and the processor that a program is made for. `Loader` and `Program` have one; nothing after them asks what the compiler itself was built for |
 | `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
-| **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
+| **`amy_codegen`** `lib.rs`, `flat.rs`, `powers.rs` | typed tree to LLVM IR, loops without jumps, and the powers of ten for printing floats |
 | `abi.rs` | how C passes structs on each processor |
 | `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
@@ -205,6 +205,10 @@ only these two kinds of access have one, and a test compares random programs wit
 **A `bool` in an array is a byte for LLVM.** It reads and writes many bytes at once, but single bits one by one, so with `i1`, no loop
 over a `bool[]` could use SIMD. Variables and fields stay `i1`, which means the same bytes in memory. LLVM follows a variable of one
 bit best, and if it saw a byte in a field, `if (man.active) sum += man.pay` would become a jump for each item.
+
+**A loop without jumps where the compiler knows more than LLVM** (`flat.rs`). In `if (on[i]) sum += xs[i]`, LLVM may not read `xs[i]` before it
+knows `on[i]`, so it cannot do several rounds at once. Once the check ahead of the loop holds for `xs`, reading is safe in every round. Then the body
+has no branch at all, and `select` says what is added. Only bodies without calls, `break`, errors and changes to where an array is can become that.
 
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided

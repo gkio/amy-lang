@@ -427,6 +427,43 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Safe because** the one report of the race detector was another mistake, at the end of the program, which [#201](https://github.com/gkio/amy-lang/pull/201) fixed. With that fix, 10,000 schedules
   passed. A model of three tasks in nested groups never hangs in any order of steps, and does if one of the two conditions is wrong.
 
+### Items behind a condition are read in any case
+
+```js
+for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
+```
+
+- **Why:** LLVM may not read `xs[i]` before it knows that the program wants it, since the address could be wrong. So it took one item at a time, with a jump for
+  each. Moving only the read up is not enough: LLVM put it back behind the condition in most loops.
+- **Decision:** if all of the body can run without a jump, it gets none (`flat.rs`): both sides of each condition are worked out, and the condition chooses what is added.
+  That is so for loops that add up, count or find the largest of whole numbers, or write an item in every round, also with `&&`, `||`, `? :`, `else` and
+  `continue`. Before the loop starts, `check_ahead` looks whether all rounds stay inside of the arrays. If not, the loop runs as before, so nothing is
+  read or reported that the program did not ask for.
+- **A limit:** what a round reads and works out in vain is at most 24 bytes, such as two numbers of 64 bits and one step with them. If the condition never holds, the
+  processor foresees that, and then more is slower. Without the limit, 5 million items, 100 million in all, took 224 → 185 with one column, 225 → 224 with two,
+  223 → 255 with three and 224 → 446 with six.
+- **Left as they are:** loops with `break`, `return`, calls, texts, or a division by anything but a power of two. Sums of fractions, since they have to be added up in order:
+  that leaves no SIMD, and each item then waits for the one before, 3.3 times as long if the processor foresees the jumps. Fractions in a condition are fine. On x86-64
+  without `--cpu`, also loops that compare or multiply integers of 64 bits, which SSE2 cannot do. The web, since nobody measured it.
+- **Numbers** (M1 Max in use, M cycles of the whole program for 40 million items, least of 3 runs in turns, half of the items chosen at random):
+
+  | | 10,000 items | 160,000 items |
+  | --- | ---: | ---: |
+  | `if (on[i] != 0) s += xs[i]`, `i64` | 68 → 28 | 372 → 34 |
+  | the same with `i32` | 66 → 19 | 358 → 24 |
+  | `if (on[i] != 0 && k[i] < 500) s += xs[i]` | 372 → 47 | 614 → 55 |
+  | `if (a[i] != 0 && b[i] != 0) n++`, bytes | 315 → 10 | 422 → 17 |
+  | `if (on[i] != 0 && xs[i] > m) m = xs[i]`, `i32` | 64 → 16 | 384 → 24 |
+  | `out[i] = on[i] != 0 ? xs[i] : 0` | 181 → 34 | 434 → 43 |
+
+- **What could have become slower:** 13 kinds of loops whose condition never or always holds are between 4 times faster and 5 % slower. The first loop with 10 million
+  items, far more than the cache holds, 400 million in all, of which 520 M cycles only fill the arrays: 1531 → 761 with 1 % chosen, 4336 → 743 with 50 % and
+  951 → 758 with 99 %. With none chosen, 607 → 592 for 100 million. Loops of 3 to 50 items: from the same to 5 times faster.
+- **Not measured:** x86-64. All loops of the table but the third use SIMD there, and `llvm-mca` expects 0.1 to 2 cycles for an item, where the old ones take 2 to 4 if
+  each jump is foreseen and the item is wanted. If it never is, and the arrays are not in the cache, a server with slow memory may lose.
+- **Who has it:** programs with columns in arrays of their own, and masks. No loop of `std/`, `apps/`, `benchmarks/` and `examples/` is one, so their IR is the same.
+- **Still open:** fields of structs in one array (`if (r.on) s += r.pay`), callbacks such as `xs.map((x, i) => on[i] ? x : 0)`, and stores behind a condition.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -467,7 +504,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | ---: | --- | --- | --- | --- |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
-| 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
@@ -491,18 +527,6 @@ struct Lexer { text: string
 - **Cause:** `findKeys` in `std/ui/css/flow.amy` takes the number of the whole style as part of the key for a layout. A new colour is a new style, so the box and all around it are laid out again. `Styled.like`, a key without colours, exists, but only animations have it.
 - **Size:** 2.0 instead of 9.5 ms for one hover over 4,000 cards, after the fix of the grid.
 - **Fix:** work out `like` for each style from the fields that matter for a layout. If one is left out, a window shows an old layout. So let the compiler or a test list the fields.
-
-### 11. A read behind a condition prevents SIMD
-
-```js
-for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]                          // 7.5 cycles for an item, random `on`
-for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x }          // 0.5
-```
-
-- **Cause:** LLVM may not read `xs[i]` early, because it cannot know that this is safe. Amy knows for loops whose limits it has checked (`Counted::lookups`, `check_ahead` in `amy_codegen`).
-- **Checked on Linux:** 0.091 against 0.013 s with 10,000 items, but only 0.48 against 0.34 with 40,000 on a busy server. Measure again on a quiet computer first.
-- **Fix:** read such items at the start of the round, if nothing in the loop writes to that array. A read must never lead to a panic that the program would not have had.
-- C has the same problem, so this is a chance to get ahead. `filter` on unsorted numbers is related (8.7 against 1.0 cycles without a jump), but two earlier tries with it gained nothing.
 
 ### 12. The compiler: types in layers, and long lines
 
