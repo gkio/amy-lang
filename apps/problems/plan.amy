@@ -1,0 +1,118 @@
+//! How to show problems: what somebody asked for, and what the place where it is read can do.
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function getcwd(into: Ptr<u8>, size: u64): Ptr<u8>
+extern function isatty(file: i32): i32
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+
+/// `Full` is for people, with the code around it. `Lines` has one line for each problem.
+export enum Format { Full, Lines, Json, GitHub }
+
+export struct Plan {
+  format: Format = Format.Full
+  /// So many are shown in full. The last line counts all of them. The other formats always have all.
+  limit: i64 = 100
+  color: bool = false
+  links: bool = false
+  /// Also notes for GitHub, behind what people read.
+  notes: bool = false
+  /// The folder where the command was started. Paths are shown from there.
+  folder: string = ""
+  /// GitHub wants paths from the top of the repository.
+  top: string = ""
+  /// A longer line is cut around its marks.
+  width: i64 = 120
+}
+
+/// "" if it is not set.
+function variable(name: string): string {
+  const key = `${name}\0`
+  const bytes = key.bytes()
+  unsafe {
+    const value = getenv(__address(bytes[0]))
+    return value == null ? "" : __text(value, strlen(value)).clone()
+  }
+}
+
+function currentFolder(): string {
+  let room: u8[4096]
+  unsafe {
+    const at = getcwd(__address(room[0]), 4096)
+    return at == null ? "" : __text(at, strlen(at)).clone()
+  }
+}
+
+/// Without links in it, as the current folder is given. "" stays "".
+function realPath(path: string): string {
+  const whole = `${path}\0`
+  const bytes = whole.bytes()
+  let room: u8[4096]
+  unsafe {
+    const at = realpath(__address(bytes[0]), __address(room[0]))
+    return at == null ? path : __text(at, strlen(at)).clone()
+  }
+}
+
+export function formatOf(name: string): Format | null {
+  switch (name) {
+    case "full": return Format.Full
+    case "lines": return Format.Lines
+    case "json": return Format.Json
+    case "github": return Format.GitHub
+    default: return null
+  }
+}
+
+/// `--color` counts most, then FORCE_COLOR and NO_COLOR as in Node, then whether somebody looks at it.
+export function wantsColor(asked: string, forced: string, refused: string, terminal: string, isTerminal: bool): bool {
+  if (asked == "always") return true
+  if (asked == "never") return false
+  if (forced != "") return forced != "0" && forced != "false"
+  return refused == "" && isTerminal && terminal != "dumb"
+}
+
+/// Terminals that show the text of a link and open it. VS Code is missing on purpose: it finds `file:line:column` by itself and
+/// goes to the line, but not from a link.
+function knowsLinks(): bool {
+  const forced = variable("FORCE_HYPERLINK")
+  if (forced != "") return forced != "0"
+  if (variable("CI") != "" || variable("TMUX") != "") return false
+  if (["iTerm.app", "WezTerm", "ghostty", "WarpTerminal", "zed"].includes(variable("TERM_PROGRAM"))) return true
+  return ["alacritty", "xterm-kitty"].includes(variable("TERM")) || (parseInt(variable("VTE_VERSION")) ?? 0) > 5000
+}
+
+/// `color` is "always", "never" or "auto". `output` is 1 for the standard output, 2 for the one for errors.
+export function planFor(format: Format, color: string = "auto", output: i64 = 1): Plan {
+  let isTerminal = false
+  unsafe { isTerminal = isatty(output as i32) == 1 }
+  const hasColor = wantsColor(color, variable("FORCE_COLOR"), variable("NO_COLOR"), variable("TERM"), isTerminal)
+  const folder = currentFolder()
+  const top = realPath(variable("GITHUB_WORKSPACE"))
+  return {
+    format, color: hasColor, links: hasColor && isTerminal && knowsLinks(), notes: format == Format.Full && variable("GITHUB_ACTIONS") == "true",
+    top: top == "" ? folder.clone() : top, folder
+  }
+}
+
+/// The way from `folder` to `path`. A path that is not whole starts at `from`.
+export function pathFrom(folder: string, from: string, path: string): string {
+  if (!path.startsWith("/") && folder == from) return path.startsWith("./") ? path.slice(2, path.length) : path
+  const whole = path.startsWith("/") ? path.clone() : `${from}/${path}`
+  if (folder == "") return whole
+  const parts = partsOf(whole)
+  const base = partsOf(folder)
+  let same = 0
+  while (same < base.length && same + 1 < parts.length && base[same] == parts[same]) same++
+  // Nothing in common but the disk: the whole path says more than many `..`.
+  if (same == 0 && base.length > 0) return whole
+  return "../".repeat(base.length - same) + parts.slice(same, parts.length).join("/")
+}
+function partsOf(path: string): string[] {
+  const parts: string[] = []
+  for (const part of path.split("/")) {
+    if (part == ".." && parts.length > 0) parts.pop()
+    else if (part != "" && part != "." && part != "..") parts.push(part)
+  }
+  return parts
+}

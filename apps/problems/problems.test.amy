@@ -1,0 +1,89 @@
+import { test, Test } from "test"
+import { Lines, lineOf } from "./lines"
+import { Format, Plan, pathFrom, wantsColor } from "./plan"
+import { Level, Place, Problem } from "./problem"
+import { show } from "./show"
+
+function shown(text: string, problems: Problem[], format: Format, limit: i64 = 100): string {
+  let out = ""
+  const plan: Plan = { format, limit, folder: "/w/app", top: "/w", width: 60 }
+  show(problems, plan, path => path == "gone.ts" ? null : text.clone(), part => { out += part })
+  return out
+}
+
+/// One problem from `start` to `end`, without the line that counts.
+function one(text: string, start: i64, end: i64, own places: Place[] = []): string {
+  const out = shown(text, [{ level: Level.Error, message: "no", file: "a.ts", start, end, label: "here", places }], Format.Full)
+  return out.slice(0, out.indexOf("\n\n") ?? out.length)
+}
+
+function is(t: Test, actual: string, lines: string[]) { t.is(actual, lines.join("\n")) }
+
+const cart = "function sum(items) {\n  let total = 0\n  return items.length\n}\n"
+function unused(): Problem { return { level: Level.Error, code: "unused-variable", message: "`total` is never used", file: "src/cart.ts", start: 28, end: 33, label: "declared here", help: "delete it, or start its name with _" } }
+
+test("code around a problem", t => {
+  is(t, shown(cart, [unused()], Format.Full), [
+    "error unused-variable: `total` is never used", "  ╭─ src/cart.ts:2:7", "1 │ function sum(items) {", "2 │   let total = 0", "  ·       ^^^^^ declared here",
+    "3 │   return items.length", "4 │ }", "  ╰─ help: delete it, or start its name with _", "", "1 error in 1 file", ""
+  ])
+  // Tabs, wide characters, and a family of three that is one picture.
+  is(t, one("\tconst 日本 = \"👨‍👩‍👧\" + x\n", 38, 39), ["error: no", "  ╭─ a.ts:1:22", "1 │     const 日本 = \"👨‍👩‍👧\" + x", "  ·                        ^ here", "  ╵"])
+  // `\r\n`, and a place over several lines with the end of the last one.
+  is(t, one("a\r\nif (x) {\r\n  y\r\n}\r\nb\r\n", 3, 21), ["error: no", "  ╭─ a.ts:2:1", "1 │ a", "2 │ if (x) {", "  · ^^^^^^^^", "3 │   y", "4 │ }", "  · ^ here", "5 │ b", "  ╵"])
+  // Nothing at the end of the file, and a place that is not there any more.
+  is(t, one("a\nb", 3, 3), ["error: no", "  ╭─ a.ts:2:2", "1 │ a", "2 │ b", "  ·  ^ here", "  ╵"])
+  t.is(one("a\nb", 90, 99), one("a\nb", 3, 3))
+  is(t, one("", 0, 0), ["error: no", "  ╭─ a.ts:1:1", "1 │", "  · ^ here", "  ╵"])
+  // What would command the terminal, or hide.
+  is(t, one("x = \"\x1b[31m\u{202e}\u{200b}\"\n", 5, 6), ["error: no", "  ╭─ a.ts:1:6", "1 │ x = \"␛[31m<U+202E><U+200B>\"", "  ·      ^ here", "  ╵"])
+})
+
+test("several marks", t => {
+  is(t, one("foo(bar(baz))\n", 4, 7, [{ file: "a.ts", start: 0, end: 13, label: "outer" }, { file: "a.ts", start: 8, end: 11, label: "arg" }]), [
+    "error: no", "  ╭─ a.ts:1:5", "1 │ foo(bar(baz))", "  · ----^^^------", "  · │   │   │", "  · │   │   arg", "  · │   here", "  · outer", "  ╵"
+  ])
+  // Far away in the same file, and in another one.
+  is(t, one("line\n".repeat(20), 5, 9, [{ file: "a.ts", start: 55, end: 59, label: "far" }, { file: "b.ts", start: 0, end: 4 }, { file: "gone.ts", start: 0, end: 4 }]), [
+    "error: no", "   ╭─ a.ts:2:1", " 1 │ line", " 2 │ line", "   · ^^^^ here", " 3 │ line", " 4 │ line", "   ⋮", "10 │ line", "11 │ line", "12 │ line", "   · ---- far", "13 │ line", "14 │ line",
+    "   ├─ b.ts:1:1", " 1 │ line", "   · ----", " 2 │ line", " 3 │ line", "   ╰─ gone.ts"
+  ])
+})
+
+test("a line of a megabyte is cut around the marks", t => {
+  is(t, one(`${"abc ".repeat(125000)}HERE${" xyz".repeat(125000)}\n`, 500000, 500004, [{ file: "a.ts", start: 2, end: 5, label: "far" }]), [
+    "error: no", "  ╭─ a.ts:1:500001", "1 │ …bc abc abc abc HERE xyz xyz xyz xyz xyz xyz xyz xyz xyz xyz …", "  · -               ^^^^ here", "  · │", "  · far", "  ╵"
+  ])
+})
+
+test("the same order each time, nothing twice, and all are counted", t => {
+  const problems: Problem[] = [
+    { level: Level.Warning, message: "2", file: "b.ts", start: 9, end: 10 }, { level: Level.Note, message: "3", file: "b.ts", start: 12, end: 13 }, { level: Level.Warning, message: "1", file: "a.ts" },
+    { level: Level.Error, message: "0" }, { level: Level.Warning, message: "2", file: "b.ts", start: 9, end: 10 }
+  ]
+  is(t, shown(cart, problems, Format.Lines), ["error: 0", "a.ts: warning: 1", "b.ts:1:10: warning: 2", "b.ts:1:13: note: 3", ""])
+  is(t, shown(cart, problems, Format.Full, 2), ["error: 0", "", "warning: 1", "  ╶─ a.ts", "", "1 error, 2 warnings and 1 note in 2 files, 2 not shown", ""])
+})
+
+test("formats for programs", t => {
+  const text = "// ä😀\nx: y\n"
+  const odd: Problem[] = [{ level: Level.Warning, code: "a:b", message: "50 %\nmore", file: "./a,b.ts", start: 9, end: 13, help: "no", fixes: [{ title: "drop", changes: [{ start: 3, end: 5, text: "" }] }] }]
+  t.is(shown(text, odd, Format.Lines), "a,b.ts:1:6: warning a:b: 50 % more (help: no)\n")
+  // Paths start at the top of the repository, and there are no columns over several lines.
+  t.is(shown(text, odd, Format.GitHub), "::warning file=app/a%2Cb.ts,line=1,endLine=2,title=a%3Ab::app/a,b.ts:1:6: 50 %25%0Amore%0Ahelp: no\n")
+  t.is(shown(cart, [unused()], Format.GitHub), "::error file=app/src/cart.ts,line=2,endLine=2,col=7,endColumn=12,title=unused-variable::app/src/cart.ts:2:7: `total` is never used%0Ahelp: delete it, or start its name with _\n")
+  t.is(shown(text, odd, Format.Json), `{"version":1,"problems":[{"level":"warning","code":"a:b","message":"50 %\\nmore","file":"./a,b.ts","start":{"offset":9,"line":1,"column":6,"byteColumn":10,"utf16Column":7},"end":{"offset":13,"line":2,"column":4,"byteColumn":4,"utf16Column":4},"fixes":[{"title":"drop","changes":[{"text":"","start":{"offset":3,"line":1,"column":4,"byteColumn":4,"utf16Column":4},"end":{"offset":5,"line":1,"column":5,"byteColumn":6,"utf16Column":5}}]}],"help":"no"}],"errors":0,"warnings":1,"notes":0}\n`)
+  t.is(shown(text, [], Format.Json), "{\"version\":1,\"problems\":[],\"errors\":0,\"warnings\":0,\"notes\":0}\n")
+})
+
+test("lines end as in editors", t => {
+  const text = "a\r\nb\rc\nd"
+  t.is(text.bytes().map((_, i) => lineOf(text, i)).join(), "1,1,1,2,2,3,3,4")
+  let lines = Lines.of(text)
+  t.is([7, 0, 3, 5, 2].map(at => lines.position(text, at).line).join(), "4,1,2,3,1")
+})
+
+test("paths and colors", t => {
+  t.is([pathFrom("/w/app", "/w/app", "/w/app/a.ts"), pathFrom("/w", "/w/app", "../b/c.ts"), pathFrom("/w/app", "/w/app", "/w/b/c.ts"), pathFrom("/w", "/w", "/etc/x")].join(), "a.ts,b/c.ts,../b/c.ts,/etc/x")
+  t.is([wantsColor("auto", "", "", "xterm", true), wantsColor("auto", "", "1", "xterm", true), wantsColor("auto", "1", "1", "", false), wantsColor("auto", "0", "", "xterm", true), wantsColor("never", "1", "", "xterm", true), wantsColor("auto", "", "", "dumb", true)].join(), "true,false,true,false,false,false")
+})

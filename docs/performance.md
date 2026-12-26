@@ -1274,6 +1274,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **A screen that waits for its next second** hid news for as long: only one alarm could be set, and a shorter one that came later was dropped. Now the newest one counts. Our own checks pressed a key first, which hid it.
 - **What misled us:** two versions with a cache each and one folder for both. Each one saw that the other had written its outputs, and built everything again.
 
+### Problems are put into text while the ones before are written ([#287](https://github.com/gkio/amy-lang/issues/287))
+
+- **Why:** 100,000 problems with their code are 38 MB of text. All of it at once would be in memory, so parts of 4,096 problems were made by all threads and then written by one, while the others
+  looked for work without finding any: 45 % of the processor time.
+- **Decision:** a task makes the next part while the last one is written. Files get a number in the order of their names, so that sorting compares two numbers and hardly ever paths. A line that is only
+  printable ASCII is found out without a way out of the loop, which looks at many bytes at once, and copied as a whole.
+- **Not taken:** counting lines again for each problem. An index of a file costs little, and is only made for files that are shown.
+- **Cost:** 2.5 MB, since two parts exist at a time.
+- **Numbers:** `full` 40 → 30 ms, `json` 33 → 26 ms, one thread 142 → 127 ms. The renderer of rustc takes 219 ms and codespan 103. What is left is mostly opening files and writing.
+- **Numbers of the module:** in its [README](../apps/problems/README.md#speed).
+
 ### Other work of the same days
 
 | Change | Commit | Result |
