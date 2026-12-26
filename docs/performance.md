@@ -601,6 +601,26 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 500 times through 4,000 parts, in cycles: 29.6 → 13.5 M for parts of 2 bytes, 56.4 → 17.7 M for 18, 197 → 41.8 M for 85, where 4,000,503 allocations became 3. `name.split("/")[2]` and `name.split("@")[0]`, 200,000 times: 56.0 → 5.9 M,
   800,002 → 2 allocations. Parts that are all kept: 77.9 → 47.4 M, half the allocations. A separator of four bytes: 53.9 → 49.3 M. Least of 5 runs each on a busy M1 Max.
 
+### A light task that waits has no stack
+
+- **Why:** each light task had a stack, of which at least a page is used: 16 KB on a Mac. So 10,000 waiting tasks took 178 MB, and getting the page, protecting the end of the stack and giving the memory back took most of the
+  14 to 16 µs of a processor that such a task needed. Tokio takes about 0.3 KB and Go 2.8.
+- **Decision:** the compiler generates each function between a task and its wait once more, as one that returns when it has to wait and goes on there when it is called again (`tasks.rs` and `steps.rs` of `amy_codegen`). What it needs is in a
+  block of exactly the size that this task can need. That is what `async` is in Rust, but nobody writes it. A task that calls itself while it can wait, waits in something that is only known by its address, or gives work away by `run` or
+  `parallelMap` keeps its stack. Groups, time limits, `join`, channels, sockets and `Mutex` need none. `onStack` lends a task a stack for one call.
+- **Not taken:**
+  - *Tasks that share a few stacks and copy what they used* (libco). Two tasks with the same addresses never run at the same time. If one waits in C, or for the other one, both stand still, and only sometimes.
+  - *Coroutines of LLVM as C++ has them.* Fast, and 86 KB more for a program with eleven tasks. But LLVM can move the address of a variable out of a loop with a wait, and then it points into a stack that is gone:
+    [llvm#236815](https://github.com/llvm/llvm-project/issues/236815). A reduced program printed wrong results with Apple's clang 21. No test of ours had noticed.
+  - *Those of Swift* (`retcon`) are right, but copy the whole task for each wait: 420 KB more for the same program. Each version of clang wants them declared in another way.
+  - *Building all functions of a task into one,* which both of these need. Now each is there once for all tasks: 18 KB more.
+- **Cost:** a task goes back into the function that waited through all that called it, a few instructions for each. Programs with light tasks are a few percent larger. A block has room for every variable that somebody has the address of, also those that
+  are not needed at the wait.
+- **Numbers** (busy M1 Max, median of 7 runs in turns, `benchmarks/light`): 10,000 waiting tasks 178 → 17 MB, 0.13 → 0.01 s of a processor, 410 → 53 million instructions. Two tasks that answer each other, for each round, 102 → 75 ns with one thread and
+  103 → 76 with 8. Tasks that wait before they are joined 103 → 75 ns, and with 8 threads 106 → 77. A million tasks that start others, one thread: 166 → 129 ms. Only starting and joining one after the other: 83 → 79 ns with one thread, and
+  no difference that repeats with 8.
+- **Still open:** 1.7 KB for each task is mostly `Worker`, which keeps 384 bytes of distance between threads that a task without places does not need.
+
 ### Light tasks share their work, and leave no trace while they wait
 
 - **Why:** the first `parallelMap` of a light task ran on one thread, since a task had no place where others could take something. Later ones were as fast as elsewhere: the end of the first one made the task offer
@@ -1123,7 +1143,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 ### 15. Memory
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
-- **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls. Silent connections of `serve` do not any more, since they have no task.
+- **A light task that keeps a stack while it waits keeps all that it ever used:** 126 KB instead of 17 after a recursion of 800 calls. Most have none, see [above](#a-light-task-that-waits-has-no-stack), but nothing says which ones do.
 - **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 

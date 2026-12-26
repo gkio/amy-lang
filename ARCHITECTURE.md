@@ -489,9 +489,23 @@ items. If the first item was over within 5 µs, it was in vain, and does not hap
 those that were called look for work. Whoever takes something calls the next thread if there is more, as in Go, so that a
 thread that is busy with a long item does not have to.
 
-**A light task is a stack.** A function that waits needs its variables afterwards, and other tasks may have borrowed them, so they
-must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
-`async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
+**A light task that waits has no stack, if the compiler knows all that it calls.** A function that waits needs its variables afterwards, and
+other tasks may have borrowed them, so they must not move. That rules out stacks that grow by moving, as in Go. So the compiler generates each function
+between the task and `park` of `threads/light` a second time, as one that returns when it has to wait: it leaves what it needs in a frame, and goes on there when it is
+called again. That is what Rust does for `async`, but nobody writes it: which functions these are follows from who calls `park`, and all other callers use the ordinary one.
+`tasks.rs` of `amy_codegen` finds them, and `steps.rs` makes them of their LLVM code.
+
+- *Who runs it.* The first stack of each thread, `root`. When the task waits, all of its functions return to there, so nothing of it is left on that stack.
+- *What is in a frame.* A number for the wait, the values that somebody reads after it, all variables that somebody has the address of, and one frame for whatever it calls.
+  The compiler knows the size, so a task is one small block that never moves.
+- *When a task keeps a stack.* If a function that waits calls itself, or can be between the task and its wait although only its address is known: a function that is kept, one of C,
+  or the end of a value. The same if the task gives work to other threads by `run` or `parallelMap`, since whoever waits for that work does some of it.
+- *A stack for a moment.* `onStack` lends a task one of its thread for a call of something unknown. That takes no lock and no queue. `serve` does so for its handlers.
+- *`__hasStack()`* is false in the functions for such tasks, so a library can leave out there what needs a stack.
+- *Why not LLVM's coroutines.* It has two kinds. Those of C++ can keep the address of a variable that is on a stack which is gone, see
+  [llvm#236815](https://github.com/llvm/llvm-project/issues/236815): a reduced program printed wrong results with Apple's clang 21. Those of Swift copy the task for each wait.
+
+**Other light tasks have a stack each.** Such a task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
 stacks for the next tasks. It gets them from the system 64 at a time, opens 16 at once while no other thread does, and those it does not keep only lose their memory,
 not their addresses. They go to a list from which every thread takes, since a task often ends on another thread than it began on.

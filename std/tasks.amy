@@ -2,13 +2,12 @@
 //! variables. The compiler makes sure of the rest: nothing else uses what a task changes, and nothing changes what a
 //! task uses, until the task is joined or its group is over.
 import {
-  Block, Child, State, Worker, cancelGroup, cancellation, endGroup, failGroup, finishTask, finishTasks, giveBlock, isCancelled, keepError, leaveTask,
+  Block, Child, FLAT, State, Worker, cancelGroup, cancellation, endGroup, failGroup, finishTask, finishTasks, giveBlock, isCancelled, keepError, leaveTask,
   newBlock, noteError, offer, openGroup, shouldStop, startApart, takeBlock, thisWorker, waitFor, wasTaken,
 } from "threads/pool";
 import { limitGroup, sleepLightly, startLight } from "threads/light";
 import { now } from "threads/system";
 
-extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
 
 /// Tasks that are over when the block of the variable that holds this is. If one fails, the others are cancelled, and
 /// its error comes out where the block ends. Leaving the block early, with `return`, `break`, `continue` or an error,
@@ -25,20 +24,30 @@ export struct Group {
   /// Runs a function on one of the threads that share the processors. The last argument becomes the function's own. The
   /// compiler passes a variable for the task as `_place` if this call cannot be in progress twice.
   run<I, R, E>(work: (own input: I) => R throws E, own input: I = 0, _place: Ptr<Block> = null): Task<R, E> throws E {
-    return try start(this._state, work, input, _place, null);
+    const task = try start(this._state, work, input, _place, null);
+    unsafe { offer(this._state[0].worker, task._child); }
+    return task;
   }
 
   /// Runs a function on a thread that it has for itself. This is for work that waits outside of the program, or takes
   /// so long that `run` would keep a processor from other tasks.
   thread<I, R, E>(work: (own input: I) => R throws E, own input: I = 0): Task<R, E> throws E {
-    unsafe { return try start(this._state, work, input, null, __code(startApart(null, null))); }
+    const task = try start(this._state, work, input, null, null);
+    startApart(task._child, null);
+    return task;
   }
 
   /// Runs a function as a light task. A few threads share any number of those, and while one waits, for a socket, a
   /// channel or the clock, its thread goes on with others. It has less stack than a thread, and keeps its thread for as
   /// long as it computes: that is what `run` is for.
   task<I, R, E>(work: (own input: I) => R throws E, own input: I = 0): Task<R, E> throws E {
-    unsafe { return try start(this._state, work, input, null, __code(startLight(null, null))); }
+    unsafe {
+      const flat = __flat(begin(null, work));
+      const task = try start(this._state, work, input, null, flat);
+      task._child[0].at = flat != null ? FLAT : 0;
+      startLight(task._child, null);
+      return task;
+    }
   }
 
   /// Tells all tasks to stop. Unless one has failed for another reason, the block ends with an error that says so.
@@ -129,7 +138,7 @@ export function restart<R, E>(work: () => R throws E, most: i64 = 3, within: i64
   }
 }
 
-function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, own input: I, place: Ptr<Block>, elsewhere: Ptr<u8>): Task<R, E> throws E {
+function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, own input: I, place: Ptr<Block>, flat: Ptr<u8>): Task<R, E> throws E {
   unsafe {
     if (canFail<E>() && isCancelled(group)) throw cancellation();
     const fits = withResult<R>() <= __size<Block>();
@@ -141,7 +150,7 @@ function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, o
     child[0].taker = 0;
     child[0].group = group;
     child[0].state = 0;
-    child[0].code = __code(begin(child, work));
+    child[0].code = flat != null ? flat : __code(begin(child, work));
     child[0].captured = captured;
     child[0].inFrame = inFrame ? 1 : 0;
     if (canFail<E>()) child[0].error = null;
@@ -149,7 +158,6 @@ function start<I, R, E>(group: Ptr<State>, work: (own input: I) => R throws E, o
     memcpy(captured, __address(work) as Ptr<u8>, __size(work));
     __write((__address(captured[padded(__size(work))]) as Ptr<I>)[0], input);
     group[0].open += 1;
-    if (elsewhere != null) amy_call(elsewhere, child as Ptr<u8>, null); else offer(group[0].worker, child);
     return { _child: child };
   }
 }

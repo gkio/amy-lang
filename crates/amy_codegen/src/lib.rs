@@ -6,6 +6,9 @@ mod flat;
 mod mode;
 pub mod places;
 mod powers;
+mod steps;
+mod tasks;
+pub use tasks::{PARKED, PARKS};
 pub mod units;
 mod web;
 
@@ -20,9 +23,11 @@ use amy_hir::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, STR, T, U8, V
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
 use crate::flat::Flat;
+use crate::steps::{Room, Steps, BELOW};
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
 use crate::powers::powers_of_ten;
+use crate::tasks::Tasks;
 use std::fmt::Write;
 /// What the library calls before the program ends because of a panic. This does what is still to be done, once there
 /// was anything. `cleanup/registry.amy` keeps the function for it, in the first field of its `Registry`.
@@ -439,6 +444,9 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
     ("amy_ui", "@amy.ui = internal global ptr null\ndefine internal ptr @amy_ui() alwaysinline ATTRIBUTES { ret ptr @amy.ui }\n"),
+    ("amy_park", "define internal void @amy_park(ptr %code, ptr %me) alwaysinline ATTRIBUTES {\n  call void %code(ptr %me, ptr null)\n  ret void\n}\n"),
+    ("amy_onStack", "define internal void @amy_onStack() alwaysinline ATTRIBUTES {\n  ret void\n}\n"),
+    ("amy_tell", "define internal void @amy_tell(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_try", "define internal ptr @amy_try(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  %error = call ptr %code(ptr %a, ptr %b)\n  ret ptr %error\n}\n"),
     // For what C may do on another thread. Those that change something order everything around them.
@@ -520,6 +528,8 @@ done:
 }
 "),
     ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
+    ("amy_begin", "define internal void @amy_begin(ptr %code, ptr %frame, ptr %task, ptr %captured) alwaysinline ATTRIBUTES {\n  call void %code(ptr %frame, ptr %task, ptr %captured)\n  ret void\n}\n"),
+    ("amy_goOn", "define internal void @amy_goOn(ptr %at) alwaysinline ATTRIBUTES {\n  %frame = load ptr, ptr %at\n  %code = load ptr, ptr %frame\n  call void %code(ptr %at, ptr null, ptr null)\n  ret void\n}\n"),
     ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
     ("amy_relax", RELAX),
     ("amy_light", "@amy.light = internal global ptr null\ndefine internal ptr @amy_light() alwaysinline ATTRIBUTES { ret ptr @amy.light }\n"),
@@ -1001,6 +1011,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let special = SPECIAL_NAMES.iter().filter(|_| !in_memory);
     let change = ["amy_change"].iter().filter(|_| !in_memory);
     let web = program.target.web();
+    // `amy_native` and quick builds would take longer, and a page has other tasks.
+    let tasks = if in_memory || web || mode == Mode::Quick { Tasks::default() } else { Tasks::of(program, sources, &calls, &kept(program)) };
     let mut g = Gen {
         p: program,
         mode,
@@ -1011,6 +1023,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         circles,
         sleeps,
         hands_over: hands_over(program),
+        tasks,
+        steps: Map::default(),
+        starts: Vec::new(),
         places: Places::default(),
         layouts,
         sharing,
@@ -1075,6 +1090,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
                 Wanted::Kept(id) => format!("kept.{id}"),
                 Wanted::Any(ty) => format!("any.{}", ty.0),
                 Wanted::Table(id) => format!("table.{id}"),
+                Wanted::Flat(id) | Wanted::Task(id) => format!("{} without a stack.{id}", program.names[id]),
             };
             timed("generate a function", name, || match id {
                 Wanted::Function(id) => g.function(Some(id), &program.functions[id], &g.symbol(id)),
@@ -1084,6 +1100,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
                 Wanted::Kept(id) => g.kept_function(id),
                 Wanted::Any(_) => unreachable!("only `stops` asks for it"),
                 Wanted::Table(id) => g.table(id),
+                Wanted::Flat(id) => g.function(Some(id), &program.functions[id], &g.flat_symbol(id)),
+                Wanted::Task(id) => g.task(id),
             });
         }
         // Without functions that call themselves, a stack only gets full if it is small. Sanitizers say it themselves, and
@@ -1098,6 +1116,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         g.want(Wanted::Function(id));
         prepare = Some(id);
     }
+    g.finish_tasks();
     if g.called.contains(POWERS) && !web {
         g.powers();
     }
@@ -1221,6 +1240,11 @@ struct Gen<'a> {
     circles: Circles,
     /// Those that lead to `sleep` of `"clock"`.
     sleeps: Set<Wanted>,
+    /// See `tasks.rs`.
+    tasks: Tasks,
+    /// The functions that can wait, and what the light tasks without a stack begin with.
+    steps: Map<usize, Steps>,
+    starts: Vec<usize>,
     places: Places,
     layouts: Map<Ty, Layout>,
     /// Types whose values can be where one of another type was.
@@ -1263,6 +1287,10 @@ enum Wanted {
     Any(Ty),
     /// Index into `Program::tables`.
     Table(usize),
+    /// A function once more, for tasks without a stack: see `tasks.rs`.
+    Flat(usize),
+    /// What runs such a task, whose own function this is.
+    Task(usize),
 }
 
 /// What a function returns.
@@ -1326,6 +1354,8 @@ struct Code {
     homes: Map<usize, String>,
     /// Addresses of boxes that were just taken, and of places in them.
     boxes: Set<String>,
+    /// Whether this is for tasks without a stack.
+    flat: bool,
     /// What every instruction ends with, which says where it comes from. Empty unless someone asked for that.
     at: String,
     /// What to show of the function, if someone observes it.
@@ -1393,8 +1423,10 @@ const BUILT_IN: usize = 64;
 /// Before what a kept function took with it, there are the addresses of what to call and of what drops it.
 const TAKEN: u64 = 16;
 
+type Kept = Map<Ty, Vec<(usize, Ty)>>;
+
 /// The kept functions of each type, with the type of what each took with it.
-fn kept(program: &Program) -> Map<Ty, Vec<(usize, Ty)>> {
+fn kept(program: &Program) -> Kept {
     fn visit(e: &E, found: &mut Map<Ty, Vec<(usize, Ty)>>) {
         if let K::Keep(id, closure) = &e.k {
             found.entry(e.ty).or_default().push((*id, closure.ty));
@@ -2131,6 +2163,55 @@ done:
         symbol
     }
 
+    fn flat_symbol(&self, id: usize) -> String {
+        self.symbol(id).replacen('"', "\"flat ", 1)
+    }
+
+    /// Generates what runs a light task without a stack, and returns its name.
+    fn task_symbol(&self, id: usize) -> String {
+        // Several can begin with the same work, so the number is that of `begin`.
+        let work = self.symbol(self.tasks.work(id));
+        let name = work.trim_matches(['@', '"']);
+        format!("@\"task {}:{id}\"", name.rsplit_once(':').map_or(name, |(name, _)| name))
+    }
+
+    fn task(&mut self, id: usize) {
+        self.want(if self.tasks.is_plain(id) { Wanted::Flat(id) } else { Wanted::Function(id) });
+        self.starts.push(id);
+        [self.p.take_box, self.p.free_box].into_iter().for_each(|id| self.want(Wanted::Function(id)));
+    }
+
+    /// Finishes the functions that can wait: how large the frame of one is depends on those that it calls. Then what runs the tasks.
+    fn finish_tasks(&mut self) {
+        let mut rooms = Map::default();
+        let mut wide = false;
+        for id in std::mem::take(&mut self.starts) {
+            let room = self.tasks.is_plain(id).then(|| self.finish_steps(id, &mut rooms));
+            wide |= room.is_some_and(|room| room.align > 8);
+            let body = if room.is_some() { self.flat_symbol(id) } else { self.symbol(id) };
+            let boxes = [self.p.take_box, self.p.free_box].map(|id| self.symbol(id));
+            let attributes = [self.attributes, &self.frame(Some(Wanted::Function(id)))].concat();
+            self.module.push_str(&tasks::definition(&self.task_symbol(id), &body, room, boxes.each_ref().map(|name| &**name), &attributes));
+        }
+        if wide {
+            self.module.push_str(tasks::MASK);
+        }
+    }
+
+    fn finish_steps(&mut self, id: usize, rooms: &mut Map<usize, Room>) -> Room {
+        if let Some(room) = rooms.get(&id) {
+            return *room;
+        }
+        let below: Vec<usize> = self.tasks.below(id).collect();
+        // What nobody generated, nobody calls.
+        let below = below.into_iter().filter(|id| self.steps.contains_key(id)).collect::<Vec<_>>();
+        let below = below.into_iter().fold(Room::default(), |room, id| room.or(self.finish_steps(id, rooms)));
+        let (code, room) = self.steps[&id].made(below);
+        self.module.push_str(&code);
+        rooms.insert(id, room);
+        room
+    }
+
     /// What a function says about building it into its callers: `NoInline`, `Rare`, `Apart`, `Inline`, or nothing.
     fn wish(&self, id: usize) -> Option<Intrinsic> {
         let mut e = &self.p.functions[id].code;
@@ -2483,7 +2564,8 @@ done:
         let [mut slots, mut body] = [&mut self.code.slots, &mut self.code.body].map(std::mem::take);
         slots.clear();
         body.clear();
-        self.code = Code { id, params: f.params.clone(), exit, returned, block: "entry".into(), slots, body, ..Code::default() };
+        let flat = id.is_some_and(|id| symbol == self.flat_symbol(id));
+        self.code = Code { id, params: f.params.clone(), exit, returned, block: "entry".into(), slots, body, flat, ..Code::default() };
         if self.mode.is_fast() {
             last_calls(&f.code, true, &mut self.code.last);
             // `own.rs` made a borrow of each `__address`.
@@ -2549,7 +2631,6 @@ done:
         if exit == Exit::Error {
             self.exit(f.ret);
         }
-        let params = params.join(", ");
         let Code { returned, slots, body, frame: memory, .. } = &self.code;
         // `cold` spreads: LLVM also gives it to every function that always calls a cold one, and
         // optimises those for size. So only what ends the program may have it, and what is never on a busy way.
@@ -2568,8 +2649,26 @@ done:
             },
         };
         let frame = self.frame(id.map(Wanted::Function));
-        let convention = id.map_or("", |id| self.convention(id));
+        let convention = id.filter(|_| !flat).map_or("", |id| self.convention(id));
         let probes = if *memory > PAGE && !self.p.target.web() { PROBES } else { "" };
+        debug_assert!(steps::understands(body), "{body}");
+        if let Some(id) = id.filter(|_| flat) {
+            // What it was passed goes to its frame, so none of the promises about that hold. Only the type and the name stay.
+            let params = params.join(", ");
+            let mut depth = 0;
+            let apart = params.split(|c| { depth += i32::from(c == '(') - i32::from(c == ')'); c == ',' && depth == 0 });
+            let bare = |param: &str| (param.split(' ').next().unwrap_or(param).to_string(), param.rsplit(' ').next().unwrap_or(param).to_string());
+            let steps = Steps {
+                head: ["\ndefine internal ", returned, " ", symbol].concat(),
+                tail: [" ", inlining, self.attributes, frame, &described].concat(),
+                params: apart.map(str::trim).filter(|param| !param.is_empty()).map(bare).collect(),
+                slots: slots.to_string(),
+                body: body.to_string(),
+            };
+            self.steps.insert(id, steps);
+            return;
+        }
+        let params = params.join(", ");
         self.module.extend(["\ndefine internal", convention, " ", returned, " ", symbol, "(", &params, ") ", inlining, self.attributes, frame, probes, &described, " {\nentry:\n", slots, body, "}\n"]);
     }
 
@@ -3205,6 +3304,7 @@ done:
             K::Intrinsic(Intrinsic::Zero, ..) => "zeroinitializer".into(),
             K::Intrinsic(Intrinsic::Uninit, ..) => "undef".into(),
             K::Intrinsic(Intrinsic::Threaded, ..) => self.threaded().to_string(),
+            K::Intrinsic(Intrinsic::Stack, ..) => (!self.code.flat).to_string(),
             // Whoever takes the address of a function that has a name for C wants C to call it.
             K::Code(id, _) if !self.p.for_c.iter().any(|(_, known)| known == id) => {
                 self.want(Wanted::Function(*id));
@@ -3215,6 +3315,14 @@ done:
                 format!("@forC.{id}")
             }
             K::Keep(id, closure) => self.keep(*id, closure),
+            K::Intrinsic(Intrinsic::Flat, _, code) => {
+                let K::Code(id, _) = code[0].k else { unreachable!("`own.rs` made it") };
+                if !self.tasks.fits(id) {
+                    return "null".into();
+                }
+                self.want(Wanted::Task(id));
+                self.task_symbol(id)
+            }
             K::Intrinsic(Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline, ..) => String::new(),
             K::IsNull(a) => {
                 let a = self.value(a);
@@ -4219,14 +4327,36 @@ done:
         let ret = call.ty;
         let mut values: Vec<_> = args.iter().map(|a| (self.ll(a.ty), self.extension(a.ty), self.passed(a))).collect();
         let (mut tail, mut place, mut convention, mut apart) = ("", String::new(), "", "");
-        let (mut ways, mut result) = (Vec::new(), None);
+        let (mut ways, mut result, mut flat) = (Vec::new(), None, false);
         let (symbol, external, fails) = match callee {
+            Callee::Fn(id) if self.code.flat && self.tasks.is_park(*id) => {
+                let Passed::Whole(me) = &values[0].2 else { unreachable!("a pointer") };
+                self.park(me);
+                return String::new();
+            }
+            Callee::Fn(id) if self.code.flat && self.tasks.is_plain(*id) => {
+                self.want(Wanted::Flat(*id));
+                (_, place) = self.traced(call, *id, args, into);
+                flat = true;
+                (self.flat_symbol(*id), false, self.p.functions[*id].fails)
+            }
             Callee::Fn(id) => {
                 convention = self.convention(*id);
                 self.want(Wanted::Function(*id));
                 (tail, place) = self.traced(call, *id, args, into);
                 apart = if self.stays_apart(*id, args) { " noinline" } else { "" };
                 (self.symbol(*id), false, self.p.functions[*id].fails)
+            }
+            Callee::Extern(id) if self.code.flat && self.p.externs[*id].name.text() == "amy_park" => {
+                let Passed::Whole(me) = &values[1].2 else { unreachable!("a pointer") };
+                self.park(me);
+                return String::new();
+            }
+            Callee::Extern(id) if self.code.flat && self.p.externs[*id].name.text() == "amy_rarely" && matches!(args[0].k, K::Code(id, _) if self.tasks.is_plain(id)) => {
+                let K::Code(id, _) = args[0].k else { unreachable!("seen above") };
+                self.want(Wanted::Flat(id));
+                let symbol = self.flat_symbol(id);
+                return self.step(&symbol, None, values.split_off(1), "void".into(), "");
             }
             Callee::Extern(id) => {
                 let external = &self.p.externs[*id];
@@ -4267,6 +4397,9 @@ done:
             (Some(to), Some(Way::Address)) => format!("{} {to}", self.returned_to(ret)),
             _ => String::new(),
         };
+        if flat {
+            return self.step(&symbol, into, values, self.returned(ret, fails), &place);
+        }
         for (i, (ty, extension, value)) in values.into_iter().enumerate() {
             let before = if list.is_empty() { "" } else { ", " };
             if let Some((of, Some(way))) = ways.get(i) {
@@ -4302,6 +4435,63 @@ done:
         self.made(&[tail, "call", convention, extension, " ", &returned, " ", &symbol, "(", &list, ")", apart, &place])
     }
 
+    /// Calls a function that can wait. If it did, this one returns, and calls it again to go on: see `steps.rs`. That one knows by then
+    /// what it was passed.
+    fn step(&mut self, symbol: &str, into: Option<&str>, values: Vec<(&str, &str, Passed)>, returned: String, place: &str) -> String {
+        let mut all: Vec<(&str, String)> = into.map(|to| ("ptr", to.to_string())).into_iter().collect();
+        for (ty, _, value) in values {
+            match value {
+                Passed::Halves(items, length) => all.extend([("ptr", items), ("i64", length)]),
+                Passed::Whole(view) if ty == VIEW => {
+                    let (items, length) = self.halves(&view);
+                    all.extend([("ptr", items), ("i64", length)]);
+                }
+                Passed::Whole(value) => all.push((ty, value)),
+            }
+        }
+        self.code.names += 1;
+        let n = self.code.names;
+        let before = std::mem::take(&mut self.code.block);
+        emit!(self, "br label %call.{n}");
+        self.label(format!("call.{n}"));
+        let mut list = format!("ptr {BELOW}");
+        for (ty, value) in all {
+            let given = self.op(format_args!("phi {ty} [ {value}, %{before} ], [ poison, %resume.{n} ]"));
+            list.extend([", ", ty, " ", &given]);
+        }
+        let value = if returned == "void" {
+            self.line(&["call void ", symbol, "(", &list, ")", place]);
+            String::new()
+        } else {
+            self.made(&["call ", &returned, " ", symbol, "(", &list, ")", place])
+        };
+        let state = self.op(format_args!("load i32, ptr {BELOW}"));
+        let waits = self.op(format_args!("icmp ne i32 {state}, 0"));
+        emit!(self, "br i1 {waits}, label %away.{n}, label %on.{n}");
+        self.away(n);
+        value
+    }
+
+    /// Waits until somebody goes on with the task `me`.
+    fn park(&mut self, me: &str) {
+        self.code.names += 1;
+        let n = self.code.names;
+        let since = self.debug.is_some().then(|| self.op(format_args!("add i64 0, 0{PARKS}")));
+        emit!(self, "br label %away.{n}");
+        self.away(n);
+        if let Some(since) = since {
+            let since = self.op(format_args!("add i64 {since}, 0{PARKED}"));
+            self.op(format_args!("getelementptr i8, ptr {me}, i64 0{PARKED} {since}"));
+        }
+    }
+
+    fn away(&mut self, n: u32) {
+        self.label(format!("away.{n}"));
+        let nothing = if self.code.returned == "void" { "ret void".into() } else { format!("ret {} poison", self.code.returned) };
+        emit!(self, "{nothing}");
+        self.label(format!("on.{n}"));
+    }
+
     /// Whether a call stays one although LLVM would build the function in, as it does with whatever is called once. The top
     /// level runs once, so outside of its loops that saves nothing, and LLVM takes over ten times as long for a function that is
     /// four times as long (#64). An arrow function has to be built in, or the variables that it uses stay in memory.
@@ -4328,8 +4518,10 @@ done:
     /// With `into`, each side writes its struct there instead of producing an operand.
     fn branch(&mut self, cond: &E, then: &E, other: &E, ty: Ty, into: Option<&str>) -> String {
         // Programs without other threads do not even have what is only for them.
-        if let K::Intrinsic(Intrinsic::Threaded, ..) = cond.k {
-            return self.value_or_write(if self.threaded() { then } else { other }, into);
+        match cond.k {
+            K::Intrinsic(Intrinsic::Threaded, ..) => return self.value_or_write(if self.threaded() { then } else { other }, into),
+            K::Intrinsic(Intrinsic::Stack, ..) => return self.value_or_write(if self.code.flat { other } else { then }, into),
+            _ => {}
         }
         let cond = self.value(cond);
         let [yes, no] = ["then", "else"].map(|l| self.name(l));

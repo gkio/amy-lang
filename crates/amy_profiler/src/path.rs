@@ -1,6 +1,7 @@
 //! Which work decided when a program ended: from its end back to its beginning, always along what was waited for. What is not on
 //! this way can be faster without the program being faster. The runtime notes who waited and who ended that, see `note` there.
 use super::raw::Raw;
+use amy_codegen::{PARKED as AFTER, PARKS};
 use super::without::changed;
 use std::collections::HashMap;
 
@@ -23,9 +24,11 @@ const OVER: u64 = 9;
 const CAME_TO_END: u64 = 10;
 
 /// Where the library for tasks says what happens: the file, the function, what it is, and which argument it is about.
-const MOMENTS: [(&str, &str, u64, u8); 6] = [
+const MOMENTS: [(&str, &str, u64, u8); 10] = [
     ("std/threads/pool.amy", "runTaken", BEGAN, 1), ("std/threads/pool.amy", "finishTask", OVER, 0), ("std/threads/pool.amy", "offer", OFFERED, 1),
     ("std/threads/pool.amy", "startApart", OFFERED, 0), ("std/threads/light.amy", "startLight", OFFERED, 0), ("std/threads/light.amy", "makeReady", MADE_READY, 0),
+    ("std/threads/light.amy", "beginFlat", BEGAN, 1),
+    ("std/threads/light.amy", "askForStack", OFFERED, 0), ("std/threads/light.amy", "runCall", BEGAN, 1), ("std/threads/light.amy", "handBack", MADE_READY, 0),
 ];
 /// The same for functions that return once something is over.
 const WAITS: [(&str, &str, u64, u8); 3] = [("std/threads/light.amy", "park", PARKED, 0), ("std/threads/pool.amy", "waitFor", JOINED, 1), ("std/threads/pool.amy", "waitForOthers", JOINED, 1)];
@@ -45,14 +48,31 @@ pub fn watched(ir: &str, file: impl Fn(usize) -> Option<String>) -> String {
             ("  %path.begin = call i64 @amy_path_now()\n".into(), before_return(&format!("  call void @amy_path_note(i64 {what}, ptr %p{of}, i64 %path.begin)")))
         } else if NEWS.iter().any(|(place, function)| is(place, function)) {
             ("  call void @amy_path_news(i64 1)\n".into(), before_return("  call void @amy_path_news(i64 0)"))
-        } else if is("std/threads/light.amy", "change") {
+        } else if is("std/threads/light.amy", "change") || is("std/threads/light.amy", "goOnAs") {
             ("  call void @amy_path_change(ptr %p0, ptr %p1)\n".into(), body.to_string())
         } else {
-            return format!("{head}{body}");
+            return format!("{head}{}", parked(body));
         };
         format!("{head}{}", body.replacen("entry:\n", &format!("entry:\n{begin}"), 1))
     });
     ir + DECLARED
+}
+
+/// A task without a stack does not wait in a call of `park`, but between two lines of a function that this module says.
+fn parked(body: &str) -> String {
+    let mut whole = String::with_capacity(body.len());
+    for line in body.split_inclusive('\n') {
+        let name = line.trim_start().split(' ').next().unwrap_or_default();
+        if line.contains(PARKS) {
+            whole.push_str(&format!("  {name} = call i64 @amy_path_now()\n"));
+            continue;
+        }
+        whole.push_str(line);
+        if let Some((_, since)) = line.split_once(AFTER).filter(|(_, since)| since.starts_with(' ')) {
+            whole.push_str(&format!("  call void @amy_path_note(i64 {}, ptr {name}, i64 {})\n", PARKED, since[1..].split([',', '\n']).next().unwrap_or_default()));
+        }
+    }
+    whole
 }
 
 /// Of a thread or light task.

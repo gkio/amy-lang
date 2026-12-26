@@ -267,11 +267,13 @@ impl Checker<'_> {
             "__apart" => (Apart, false, 0),
             "__inline" => (Inline, false, 0),
             "__threaded" => (Threaded, false, 0),
+            "__hasStack" => (Stack, false, 0),
             "__code" => (Code, false, 1),
             "__codeHere" => (CodeHere, false, 1),
+            "__flat" => (Flat, false, 1),
             _ => return err(span, format!("`{name}` is not a function")),
         };
-        if !matches!(kind, Size | NeedsDrop | NoInline | Rare | Apart | Inline | Threaded) && !self.in_unsafe() {
+        if !matches!(kind, Size | NeedsDrop | NoInline | Rare | Apart | Inline | Threaded | Stack) && !self.in_unsafe() {
             return err(span, format!("`{name}` is unchecked; call it inside `unsafe {{ }}`"));
         }
         if let ("__view" | "__text", [items, length]) = (name.text(), &args.ids().collect::<Vec<_>>()[..]) {
@@ -302,11 +304,11 @@ impl Checker<'_> {
             }
             return Ok(node(K::Intrinsic(kind, ty, Vec::new()), ty, span));
         }
-        if kind == Threaded {
-            return Ok(node(K::Intrinsic(Threaded, BOOL, Vec::new()), BOOL, span));
+        if let Threaded | Stack = kind {
+            return Ok(node(K::Intrinsic(kind, BOOL, Vec::new()), BOOL, span));
         }
         let mut args = args.ids();
-        if let Code | CodeHere = kind {
+        if let Code | CodeHere | Flat = kind {
             let call = self.expr(args.next().unwrap(), None)?;
             if !matches!(call.k, K::Call(Callee::Pending { .. }, _)) {
                 return err(call.span, format!("`{name}` needs a call of a function that cannot fail"));

@@ -580,6 +580,7 @@ impl Checker<'_> {
         Ok(match (kind, args) {
             (Intrinsic::NeedsDrop, _) => V::Number(Number::Bool(self.shapes.needs_drop(ty))),
             (Intrinsic::Threaded, _) => V::Number(Number::Bool(false)),
+            (Intrinsic::Stack, _) => V::Number(Number::Bool(true)),
             (Intrinsic::NoInline, _) => V::Void,
             (Intrinsic::Size, _) if self.types.is_int(ty) => V::Number(Number::Int(crate::layout::size(&self.types, &self.shapes, ty) as i128)),
             (Intrinsic::Size, _) => return later(span, MEMORY),

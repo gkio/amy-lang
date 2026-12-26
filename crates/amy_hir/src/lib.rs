@@ -141,8 +141,12 @@ pub enum Intrinsic {
     Code,
     /// The same, if having the address is no reason to expect other threads.
     CodeHere,
+    /// The address of what runs a light task without a stack of its own, or null if it needs one. See `tasks.rs` in `amy_codegen`.
+    Flat,
     /// Whether the program can start threads. What it asks for is left out of all others.
     Threaded,
+    /// Whether this runs on a stack of its own, and not as a part of a light task without one.
+    Stack,
 }
 
 #[derive(Clone, Copy)]
