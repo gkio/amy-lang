@@ -86,7 +86,7 @@ export function css(text: string) {
     mut own = (ui.engine.state as Ptr<Dresser>)[0];
     if (own.pass != ui.pass) {
       own.pass = ui.pass;
-      if (own.css.pool.source.length > MOST_TEXT) { own.css = newCss(own.css.dark); own.css.width = -1.0; forget(own); own.motions = {}; own.themed.clear(); own.themes.clear(); }
+      if (own.css.pool.source.length > MOST_TEXT) { own.css = newCss(own.css.dark); own.css.width = -1.0; forget(own); own.motions = {}; own.themed.clear(); own.themes.clear(); own.sheets = -1; }
     }
     if (use(own.css, text, ui.pass)) tell(own);
   }
@@ -496,14 +496,16 @@ function dress(mut own: Dresser, mut ui: Ui) {
 }
 
 /// What `goOn` is for: what turns or moves a box as it is painted, how much of it can be seen, and colors that nothing inside takes over.
-/// Whatever is not here is worked out in full. `background: red` also says that there is no picture, and only painting asks for that.
-const PAINTED = [
+/// Whatever is not here is worked out in full, also what is only painted but goes on to what is inside or changes the order, such as `color`
+/// and `z-index`. `background: red` also says that there is no picture, and only painting asks for that.
+const ALONE = [
   Prop.Transform, Prop.Translate, Prop.Rotate, Prop.Scale, Prop.Opacity,
   Prop.Background, Prop.Images, Prop.ImagePlace, Prop.ImageSize, Prop.ImageRepeat, Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor, Prop.OutlineColor,
 ];
 
 /// Goes on with what the sheets move, for a body that said the same as in the last pass. Returns false if that is not enough, for
-/// example because something came to its end. Then `dress` does all of it, as if this had not been.
+/// example because something came to its end. Then `dress` does all of it, as if this had not been. The last picture before the window
+/// rests is always one of those.
 function goOn(mut own: Dresser, mut ui: Ui): bool {
   // The body can have asked for the next picture as well.
   const lively = ui.lively;
@@ -518,15 +520,15 @@ function goOnWith(mut own: Dresser, mut ui: Ui): bool {
   for (const sheet of own.css.sheets) if (sheet.on) { if (sheet.pass != ui.pass) return false; sheets += 1; }
   if (sheets != own.sheets || own.looks.length != ui.trees[1].nodes.length) return false;
   for (const mover of own.motions.movers) {
-    for (const run of mover.runs) if (!PAINTED.includes(run.prop)) return false;
-    for (const play of mover.plays) for (const prop of play.props) if (!PAINTED.includes(prop) && prop != Prop.AnimationEase) return false;
+    for (const run of mover.runs) if (!ALONE.includes(run.prop)) return false;
+    for (const play of mover.plays) for (const prop of play.props) if (!ALONE.includes(prop) && prop != Prop.AnimationEase) return false;
   }
   begin(own.motions, ui.pass);
   let fits = true;
   for (let k = 0; k < own.motions.movers.length && fits; k++) fits = goOnAt(own, ui, ui.nodeOf(own.motions.movers[k].id));
   // Also if it does not fit: `dress` begins this pass again then, and would take all of them for new ones.
   for (const node of ui.trees[1].nodes) ui.slots.items[node.slot].dressed = ui.pass;
-  if (!fits) return false;
+  if (!fits || !ui.lively) return false;
   own.dressed = ui.pass;
   return true;
 }

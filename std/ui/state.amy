@@ -24,6 +24,8 @@ const BAR = 12.0;
 /// How long the cursor shows and does not show, and how long it blinks, in nanoseconds.
 export const BLINK = 530000000;
 export const BLINKS = 10600000000;
+/// So many nanoseconds after all was worked out, it is again, even if nothing seems to be new.
+const LONGEST = 1000000000;
 
 /// What a window with a sheet asks for. Only `css` knows who does it, so that programs without one do not contain that.
 export enum Job { Place, Height, States, Paint, GoOn, Compare, End }
@@ -45,8 +47,9 @@ export function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
 /// What the body said in the last pass that was worked out in full, while a sheet moves something. If it says the same again, only what moves
 /// is worked out. The rules change nodes and themes, so there is a copy of those from before.
 struct Said {
-  /// The last pass for which this holds, or -1.
+  /// The last pass for which this holds, or -1, and when all of it was worked out.
   pass: i64 = -1
+  at: i64 = 0
   nodes: Node[] = []
   letters: i64 = 0
   /// All that the window has now, and how many of them the body made.
@@ -373,6 +376,7 @@ export function same<T>(a: T[], b: T[]): bool { return a.length == b.length && b
 /// Keeps what the body said, before the rules change it.
 function keepSaid(mut ui: Ui) {
   ui.said.pass = ui.pass;
+  ui.said.at = ui.time;
   ui.said.nodes.clear();
   ui.said.nodes.reserve(ui.trees[1].nodes.length);
   for (const node of ui.trees[1].nodes) ui.said.nodes.push(node);
@@ -387,10 +391,14 @@ function finishSaid(mut ui: Ui) {
   ui.said.around = around(ui);
 }
 
-/// A number for everything that places and looks depend on besides what the body says. Each event counts, whatever it did.
+/// A number for everything that places and looks depend on besides what the body says. Each event counts, whatever it did, such as
+/// a new size or another look of the system. Without an event come: another screen (`scale`), fonts that arrive late (`texts.era`), and what
+/// a program does itself, such as `focus`. Colors, dark mode, the size of letters and whether things fade are in the themes, which `goOn`
+/// compares, and the size of a picture is in its node.
 function around(ui: Ui): i64 {
   const exact = (n: f64): i64 => { unsafe { return (__address(n) as Ptr<i64>)[0]; } };
   let key = join(join(join(exact(ui.width), exact(ui.height)), exact(ui.scale)), ui.still ? 1 : 0);
+  key = join(key, exact(ui.most));
   key = join(join(join(key, ui.counts.events), ui.focus), join(ui.texts.era, ui.texts.items.length));
   for (const node of ui.trees[1].nodes) if (node.scroll) key = join(key, exact(ui.slots.items[node.slot].scroll));
   return key;
@@ -398,13 +406,14 @@ function around(ui: Ui): i64 {
 
 /// If the body said the same as last time, to the byte, then rules, places and texts are the same as well, and only what a sheet moves
 /// goes on. The body itself always runs, since it can show something that nobody told the window about. Returns false if anything else is
-/// new, or may be: then nothing of this counts, and all of it is worked out.
+/// new, or may be: then nothing of this counts, and all of it is worked out. Should something be forgotten here, a window is right again
+/// within a second, and before it rests.
 function goOn(ui: Ptr<Ui>): bool {
   unsafe {
     mut own = ui[0];
     // Of the two trees, the first one is the last that was worked out.
     const [old, now] = [__address(own.trees[0]), __address(own.trees[1])];
-    if (!own.moves || own.said.pass != own.pass - 1 || own.popups.length > 0) return false;
+    if (!own.moves || own.said.pass != own.pass - 1 || own.time - own.said.at >= LONGEST || own.popups.length > 0) return false;
     if (own.leap != 0 || own.leapTo != 0 || own.loose || own.rolled || own.reveal || own.follow) return false;
     if (!same(now[0].nodes, own.said.nodes) || now[0].letters.length != own.said.letters) return false;
     if (own.said.letters > 0 && memcmp(now[0].letters._bytes._items, old[0].letters._bytes._items, own.said.letters) != 0) return false;

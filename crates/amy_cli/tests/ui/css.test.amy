@@ -340,6 +340,11 @@ test("what only turns, moves, fades or changes its color places nothing again, a
   // For each new text, and when something begins to move or to be seen through. If it is all 60, a node may have got bytes at its end
   // that belong to no field, see `Node.rest`.
   t.ok(screen.layouts() - before < 8)
+  // And once a second, in case that something new was forgotten in `around`.
+  const quiet = screen.layouts()
+  for (let i = 0; i < 130; i++) { screen.wait(0.016); screen.show(() => body(59)) }
+  const full = screen.layouts() - quiet
+  t.ok(full > 1 && full < 5)
 })
 
 test("without time nothing moves, and everything is where it ends", t => {
