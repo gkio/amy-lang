@@ -138,6 +138,12 @@ fn light_tasks() {
     try_schedules("light", &["1"]);
 }
 
+/// The `sleep` that cannot fail lets other light tasks go on too, but not in a function that C calls, and nobody ends it early.
+#[test]
+fn pauses_of_light_tasks() {
+    try_schedules("pauses", &[]);
+}
+
 /// One at a time gets into a mutex, also if it waits there, and an atomic counts everything.
 #[test]
 fn shared_values() {

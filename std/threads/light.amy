@@ -34,6 +34,8 @@ extern function amy_arrive(): void;
 /// What a library that watches the program calls a new stack, or, for 0, the one that calls this. Null without one.
 extern function amy_watch(isNew: i64): Ptr<u8>;
 extern function amy_forget(known: Ptr<u8>): void;
+/// Where `sleepOrStay` is, once there are light tasks.
+extern function amy_light(): Ptr<i64>;
 
 const STACK = LIGHT_STACK;
 /// How many stacks a thread gets from the system at once, and how many it keeps ready for the next tasks. It keeps more,
@@ -96,6 +98,8 @@ struct Fiber {
   away: i64
   /// All that the same thread made.
   made: Ptr<Fiber>
+  /// How many calls its task is in that need its thread, as `sleepOrStay` says.
+  stays: i64
 }
 
 /// A thread for light tasks. It alone uses the first part, and the lock protects the second.
@@ -361,6 +365,7 @@ function makeLights(pool: Ptr<Pool>): Ptr<Lights> {
       if (lights[0].most > 1) addWatcher(lights);
       amy_store(__address(lights[0].entry), lights[0].last);
       amy_store(__address(pool[0].lights), lights as i64);
+      amy_store(amy_light(), __code(sleepOrStay(0, 0)) as i64);
     }
     release(pool);
     return lights;
@@ -435,6 +440,7 @@ function unlock(light: Ptr<Light>) { unsafe { releaseShortly(__address(light[0].
 /// Ends the threads. No task is left, so all of them are looking for one or sleep.
 function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) {
   unsafe {
+    amy_store(amy_light(), 0);
     amy_store(__address(lights[0].stopping), 1);
     if (lights[0].watcher != 0) {
       wakePoller(lights[0].events, lights[0].poller);
@@ -490,7 +496,7 @@ function newFiber(light: Ptr<Light>): Ptr<Fiber> {
       if (fiber == null) panic("out of memory");
       __write(fiber[0], {
         worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: nextStack(light), size: STACK, last: 0, known: null }, light: light, next: null,
-        away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>,
+        away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0,
       });
       fiber[0].worker.waits = __address(light[0].lights[0].waits);
       // Until it starts a task, it has no places, and no other thread has to know it.
@@ -1195,6 +1201,26 @@ export function sleepLightly(until: i64): bool {
     const wait = startWait(me);
     endLater(me, lights, wait, until);
     return finishWait(me, wait) == LATE;
+  }
+}
+
+/// What `sleep` of `"clock"` does in a light task: it lets others go on until the time `until`, also if its group is cancelled. With
+/// `more`, it only notes that the task has begun, 1, or ended, -1, something that needs its thread, and sleeps on that until then. That is a
+/// function that C calls, since C may hold a lock that only this thread can give back, and what is done before the program ends.
+/// Go and Java keep the thread in calls from C too.
+function sleepOrStay(until: i64, more: i64) {
+  unsafe {
+    const me = thisWorker();
+    // Null in a thread that C started.
+    if (me == null || me[0].waits == null) return;
+    const stays = __address((me as Ptr<Fiber>)[0].stays);
+    stays[0] += more;
+    if (more != 0 || stays[0] != 0) return;
+    // While it has no group, nobody cancels the wait.
+    const group = me[0].group;
+    me[0].group = null;
+    sleepLightly(until);
+    me[0].group = group;
   }
 }
 

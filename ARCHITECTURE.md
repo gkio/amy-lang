@@ -512,6 +512,9 @@ threads of a program share one list of what addresses are for.
   two events for each request instead of one. A thread that has no others also does not look before it sleeps, since a sleeping one hears at
   once of what is ready. Both together save a web server on one thread a sixth of its processor time. `epoll` only says that
   writing goes on if it did not before, so on Linux both directions are registered together.
+- *`sleep` of `"clock"`* knows nothing of light tasks, or each program that waits would contain them. The compiler puts a call there that is empty
+  in a program without them, and otherwise goes to a function that they leave in `amy.light`. A task counts how many calls from C and
+  actions of `atEnd` it is in, if they can sleep. In these it sleeps on its thread, as in Go and Java: a lock of C belongs to the thread that took it.
 - *`kqueue` without waiting.* `kevent` with a time of 0 sleeps for about 50 µs on macOS. `kevent64` has a flag that means now, and
   takes 0.2 µs.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself

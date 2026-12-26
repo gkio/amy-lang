@@ -37,6 +37,31 @@ done:
 ";
 const NO_CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %length) alwaysinline nounwind { ret void }\n";
 
+/// For `sleep` of `"clock"`: `amy_light` has a function of `threads/light` once there are light tasks. It lets others go on until a
+/// time, or notes that the task stays on its thread. Without light tasks, neither of the two does anything.
+const SLEEP_LIGHTLY: &str = "define internal void @amy_sleepLightly(i64 %until) noinline ATTRIBUTES {
+  %function = load atomic ptr, ptr @amy.light acquire, align 8
+  %none = icmp eq ptr %function, null
+  br i1 %none, label %done, label %some
+some:
+  call void %function(i64 %until, i64 0)
+  br label %done
+done:
+  ret void
+}
+";
+const STAY: &str = "define internal void @amy_stay(i64 %more) noinline ATTRIBUTES {
+  %function = load atomic ptr, ptr @amy.light acquire, align 8
+  %none = icmp eq ptr %function, null
+  br i1 %none, label %done, label %some
+some:
+  call void %function(i64 0, i64 %more)
+  br label %done
+done:
+  ret void
+}
+";
+
 
 /// The LLVM type of a borrowed array or string.
 const VIEW: &str = "{ ptr, i64 }";
@@ -495,6 +520,9 @@ done:
     ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
     ("amy_relax", RELAX),
+    ("amy_light", "@amy.light = internal global ptr null\ndefine internal ptr @amy_light() alwaysinline ATTRIBUTES { ret ptr @amy.light }\n"),
+    ("amy_sleepLightly", "define internal void @amy_sleepLightly(i64 %until) alwaysinline ATTRIBUTES { ret void }\n"),
+    ("amy_stay", "define internal void @amy_stay(i64 %more) alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_mine", MINE),
     ("amy_setMine", SET_MINE),
 ];
@@ -923,7 +951,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let in_memory = kind == Kind::InMemory;
     let layouts = layouts(&program.types, &program.shapes, program.target);
     let sharing = sharing(&program.types, &program.shapes);
-    let (stops, calls, ordinary, circles) = stops(program, sources, mode);
+    let (stops, calls, ordinary, circles, sleeps) = stops(program, sources, mode);
     let attributes = match mode {
         // LLVM would call `strlen` for the loop in the function that stands for it.
         _ if program.target.web() => "nounwind \"no-builtin-strlen\"",
@@ -946,6 +974,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         calls,
         ordinary,
         circles,
+        sleeps,
         hands_over: hands_over(program),
         places: Places::default(),
         layouts,
@@ -1075,6 +1104,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let own = (program.target.linux() || web) && kind == Kind::Program;
             // `amy test` translates programs without `clang`, and knows no assembly.
             let direct = program.target.mac() && program.target.arm && mode != Mode::Quick && !mode.checks();
+            let light = g.called.contains("amy_light") && g.called.contains("amy_sleepLightly");
             let definition = match *name {
                 "amy_relax" if program.target.arm => RELAX_ON_ARM,
                 "amy_canSleep" if program.target.mac() => CAN_SLEEP_ON_MAC,
@@ -1083,6 +1113,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
                 "amy_mine" if own => OWN_MINE,
                 "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
+                "amy_sleepLightly" if light => SLEEP_LIGHTLY,
+                "amy_stay" if light => STAY,
                 _ => definition,
             };
             // LLVM may use the address of such a variable again after a call. A light task can be on another thread by then.
@@ -1150,7 +1182,9 @@ struct Gen<'a> {
     /// Those that do more than report a failure.
     ordinary: Set<Wanted>,
     /// See `circles`.
-    circles: Map<Wanted, usize>,
+    circles: Circles,
+    /// Those that lead to `sleep` of `"clock"`.
+    sleeps: Set<Wanted>,
     places: Places,
     layouts: Map<Ty, Layout>,
     /// Types whose values can be where one of another type was.
@@ -1328,18 +1362,21 @@ fn borrowed(program: &Program, t: Ty) -> Ty {
 
 /// Functions, each with those that it calls or that call it.
 type Calls = Map<Wanted, Vec<Wanted>>;
+/// See `circles`.
+type Circles = Map<Wanted, usize>;
 
 /// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
 /// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
 /// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
-/// more than report a failure. A report does not say where in itself it was. The last are the `circles`: their calls say
-/// where they are as well, in case the stack gets full, but those that lead to them do not.
-fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Calls, Set<Wanted>, Map<Wanted, usize>) {
+/// more than report a failure. A report does not say where in itself it was. Then come the `circles`: their calls say
+/// where they are as well, in case the stack gets full, but those that lead to them do not. The last are those that lead to
+/// `sleep` of `"clock"`.
+fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Calls, Set<Wanted>, Circles, Set<Wanted>) {
     fn visit(e: &E, look: &mut impl FnMut(&E)) {
         look(e);
         e.each(&mut |child| visit(child, look));
     }
-    let (mut stops, mut calls) = (Set::default(), Map::default());
+    let (mut stops, mut calls, mut sleeps) = (Set::default(), Map::default(), Set::default());
     for (id, f) in program.functions.iter().enumerate() {
         let id = Wanted::Function(id);
         let mut called = Vec::new();
@@ -1362,6 +1399,7 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
                 K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
                 K::Call(Callee::Kept, args) => called.push(Wanted::Any(borrowed(program, args[0].ty))),
                 K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
+                K::Call(Callee::Extern(function), _) if program.externs[*function].name.text() == "amy_sleepLightly" => _ = sleeps.insert(id),
                 _ => {}
             }
             // With a budget, an allocation has to say where it is, as a failure does.
@@ -1390,9 +1428,11 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
             callers.entry(*one).or_default().push(*caller);
         }
     }
-    let mut next: Vec<Wanted> = stops.iter().copied().collect();
-    while let Some(id) = next.pop() {
-        next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
+    for found in [&mut stops, &mut sleeps] {
+        let mut next: Vec<Wanted> = found.iter().copied().collect();
+        while let Some(id) = next.pop() {
+            next.extend(callers.get(&id).into_iter().flatten().filter(|caller| found.insert(**caller)));
+        }
     }
     // C starts with some, and what drops a value is not in the code yet.
     let mut next: Vec<Wanted> = program.shapes.drops.values().chain(called_by_c(program)).map(|id| Wanted::Function(*id)).collect();
@@ -1424,13 +1464,13 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
             next.extend(callers.get(&id).into_iter().flatten().filter(|caller| frees(caller)));
         }
     }
-    (stops, calls, ordinary, circles)
+    (stops, calls, ordinary, circles, sleeps)
 }
 
 /// The functions that can call themselves, also by way of others, each with a number for all that call each other. Those
 /// of the standard library that only call each other so often as a number has digits or a list has threads are left out.
 /// This goes through the calls twice, the second time backwards, as Kosaraju's algorithm does.
-fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: &Calls, callers: &Calls) -> Map<Wanted, usize> {
+fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: &Calls, callers: &Calls) -> Circles {
     let ends = [program.panic, program.outside, program.report].map(Wanted::Function);
     let mut left: Set<Wanted> = ordinary.iter().copied().filter(|id| !ends.contains(id)).collect();
     let (mut seen, mut done) = (Set::default(), Vec::new());
@@ -2090,7 +2130,7 @@ done:
 
     /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
     /// expects nothing of what it gets and says what it returns. An arrow function also wants the variables around it,
-    /// of which there are none.
+    /// of which there are none. What C holds can belong to the thread, so a light task that sleeps in here stays on it.
     fn function_for_c(&mut self, id: usize, name: &str, linkage: &str) {
         self.want(Wanted::Function(id));
         let function = self.symbol(id);
@@ -2147,7 +2187,12 @@ done:
             None => format!("  {}call{convention} {ret} {function}({args})\n", if ret == "void" { "" } else { "%result = " }),
         };
         let returned = if ret == "void" { "" } else { " %result" };
-        writeln!(self.module, "define{linkage}{ext} {ret} @{name}({params}) {}{FRAME} {{\n{body}{end}  ret {ret}{returned}\n}}", self.attributes).unwrap();
+        let mut call = end;
+        if self.sleeps.contains(&Wanted::Function(id)) {
+            self.called.insert("amy_stay");
+            call = format!("  call void @amy_stay(i64 1)\n{call}  call void @amy_stay(i64 -1)\n");
+        }
+        writeln!(self.module, "define{linkage}{ext} {ret} @{name}({params}) {}{FRAME} {{\n{body}{call}  ret {ret}{returned}\n}}", self.attributes).unwrap();
     }
 
     /// Whether this is what a function has of the variables around it, and nothing that C passes.
