@@ -749,6 +749,9 @@ cannot be in a key: `NaN` is not even equal to itself, so it would never be foun
 Strings hold UTF-8 text. Lengths and positions count bytes, and `s[i]` is a `u8`. A string is changed
 by appending to it; `+` and templates make a new one.
 
+Nobody checks that it is UTF-8: a string can hold any bytes, such as those of a file, or half a character after a `slice` that cut
+it in two. Only what has to be UTF-8 replaces them: `JSON.stringify` writes U+FFFD for each byte that belongs to no character.
+
 ```ts
 let line = "a"
 line += "b"
