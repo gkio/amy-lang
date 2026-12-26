@@ -444,7 +444,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
     ("amy_ui", "@amy.ui = internal global ptr null\ndefine internal ptr @amy_ui() alwaysinline ATTRIBUTES { ret ptr @amy.ui }\n"),
-    ("amy_park", "define internal void @amy_park(ptr %code, ptr %me) alwaysinline ATTRIBUTES {\n  call void %code(ptr %me, ptr null)\n  ret void\n}\n"),
+    ("amy_letWait", "define internal void @amy_letWait(ptr %code, ptr %me) alwaysinline ATTRIBUTES {\n  call void %code(ptr %me, ptr null)\n  ret void\n}\n"),
     ("amy_onStack", "define internal void @amy_onStack() alwaysinline ATTRIBUTES {\n  ret void\n}\n"),
     ("amy_tell", "define internal void @amy_tell(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_call", "define internal void @amy_call(ptr %code, ptr %a, ptr %b) alwaysinline ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
@@ -4382,7 +4382,7 @@ done:
                 apart = if self.stays_apart(*id, args) { " noinline" } else { "" };
                 (self.symbol(*id), false, self.p.functions[*id].fails)
             }
-            Callee::Extern(id) if self.code.flat && self.p.externs[*id].name.text() == "amy_park" => {
+            Callee::Extern(id) if self.code.flat && self.p.externs[*id].name.text() == "amy_letWait" => {
                 let Passed::Whole(me) = &values[1].2 else { unreachable!("a pointer") };
                 self.park(me);
                 return String::new();

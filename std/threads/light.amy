@@ -28,7 +28,7 @@ extern function amy_relax(): void;
 /// Begins with a task without a stack, or goes on with it, on this stack. Both return when it waits or is over. `frame` says where
 /// the task has what it keeps, and is null when it is over.
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
-extern function amy_park(code: Ptr<u8>, me: Ptr<Worker>): void;
+extern function amy_letWait(code: Ptr<u8>, me: Ptr<Worker>): void;
 extern function amy_begin(code: Ptr<u8>, frame: Ptr<Ptr<u8>>, task: Ptr<Child>, captured: Ptr<u8>): void;
 extern function amy_goOn(frame: Ptr<Ptr<u8>>): void;
 extern function amy_setMine(key: i64, worker: Ptr<Worker>): void;
@@ -824,7 +824,7 @@ export function onStack(work: () => void) {
     const me = thisWorker();
     let call: Call = { code: __code(callWork(null, work)), work: __address(work) as Ptr<u8>, caller: me as Ptr<Fiber> };
     askForStack(__address(call), call.caller[0].light);
-    amy_park(__code(park(null, null)), me);
+    amy_letWait(__code(park(null, null)), me);
   }
 }
 

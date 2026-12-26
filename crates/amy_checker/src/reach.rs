@@ -14,7 +14,7 @@ use amy_hir::{Callee, Function, E, K, SPECIAL_NAMES};
 /// time: threads, since they use all processors by themselves, whatever asks for the time, and fonts. `getenv` is here, since
 /// nothing here changes the environment.
 const HARMLESS: [&str; 28] = [
-    "_exit", "amy_add", "amy_argument", "amy_call", "amy_calls", "amy_cleanUp", "amy_counts", "amy_failure", "amy_frame", "amy_onStack", "amy_output", "amy_park", "amy_places", "amy_tell",
+    "_exit", "amy_add", "amy_argument", "amy_call", "amy_calls", "amy_cleanUp", "amy_counts", "amy_failure", "amy_frame", "amy_letWait", "amy_onStack", "amy_output", "amy_places", "amy_tell",
     "amy_program", "amy_rest", "amy_settings", "amy_share", "amy_shared", "amy_spent", "amy_try", "amy_units", "amy_window", "exit", "getenv",
     "isatty", "pthread_self", "write",
 ];

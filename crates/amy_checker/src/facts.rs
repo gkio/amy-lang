@@ -212,7 +212,7 @@ impl<'p> Look<'p> {
                     _ if external.pure || SPECIAL_NAMES.contains(&name) => {}
                     "malloc" | "calloc" | "realloc" | "aligned_alloc" => self.note(ALLOCATES),
                     _ if MEMORY.contains(&name) || external.module == 0 && INWARD.contains(&name) => self.raw(),
-                    _ if self.node.written || matches!(name, "amy_call" | "amy_tell" | "amy_park") => self.note(UNKNOWN),
+                    _ if self.node.written || matches!(name, "amy_call" | "amy_tell" | "amy_letWait") => self.note(UNKNOWN),
                     _ => self.note(OUTSIDE),
                 }
             }

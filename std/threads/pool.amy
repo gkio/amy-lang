@@ -67,7 +67,7 @@ extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
 /// The same for a function that never waits. A task without a stack cannot use `amy_call`.
 extern function amy_tell(code: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): void;
 /// Has a light task wait by the function `code`. A task without a stack returns instead.
-extern function amy_park(code: Ptr<u8>, me: Ptr<Worker>): void;
+extern function amy_letWait(code: Ptr<u8>, me: Ptr<Worker>): void;
 /// Says that whoever calls this needs a stack.
 extern function amy_onStack(): void;
 
@@ -653,7 +653,7 @@ export function rest(me: Ptr<Worker>) {
     if (me[0].waits != null) {
       // Whoever wakes it does so exactly once, also if that is before it waits.
       release(me[0].pool);
-      amy_park(me[0].waits[0].park, me);
+      amy_letWait(me[0].waits[0].park, me);
       hold(me[0].pool);
       return;
     }
