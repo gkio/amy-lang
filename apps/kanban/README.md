@@ -6,7 +6,7 @@ A board for people and agents. There are no accounts: the address has a key in i
 - **Agents** get the same address. `curl ADDRESS` tells them how to use it and shows all cards.
 - **NEW** is on each card that was added or copied, until somebody opens it.
 
-It is one program of 350 KB that needs 3 MB of memory, and the board is one JSON file with a second one for the latest changes.
+It is one program of 350 KB that needs 3 MB of memory, and the board is one file.
 
 ## Use without a browser
 
@@ -39,10 +39,14 @@ On a server with systemd, copy the program to `/usr/local/bin/amy-kanban`, the k
 **There is no HTTPS.** Whoever can listen on the way sees the key and the cards. Put a server with HTTPS in front if that matters.
 To lock everybody out, write another key into the file and restart.
 
-## Files
+## The file
 
-- `board.json` has the whole board, and `board.lines` one line for each change since that was written. The first change after a start, and one
-  about every 10,000 moves, writes the whole board and empties the lines. **They belong together:** copy both for a backup.
-- **If the program stops at any moment,** no change that was answered is lost, and none is done twice.
+`board.json` has the whole board as JSON, and below it one line for each change since that was written. The first change after a start, and
+one about every 10,000 moves, writes the whole board again, without lines.
+
+- **If the program stops at any moment,** no change that was answered is lost, and none is done twice. Half a line at the end is left out.
 - **If the power fails,** the changes of about the last second can be lost, and nothing older, as far as the disk has what it says it has.
-- An older version of this program does not know the lines. Before you go back to one, start this one and change something once: then all is in `board.json`.
+- **If a line is damaged,** the program does not start and says where. It leaves nothing out silently.
+- **If somebody else changes the file** while the program runs, the next change writes the whole board over it.
+- **Older versions of this program** cannot read the lines. They stop with an error, and leave the file as it is. To go
+  back to one, start this one, change something and stop it: then there are no lines.

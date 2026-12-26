@@ -6,7 +6,7 @@
 
 import { columns, listing } from "./board"
 import { readFields } from "./form"
-import { linesOf, openStore, sync } from "./store"
+import { fileOf, openStore, sync } from "./store"
 import { Channel } from "channels"
 import { embedText, readFile } from "fs"
 import { Request, serve } from "http"
@@ -79,14 +79,14 @@ const shared = new Mutex(try openStore(words[0]))
 const syncs = new Channel<i64>(1)
 const wanted = syncs.sender()
 const waiting = new Atomic(0)
-const lines = linesOf(words[0])
+const file = fileOf(words[0])
 const group = new Group()
 try group.thread(changes => {
   while (true) {
     if (try changes.receive() == null) return
     try sleep(1000)
     waiting.store(0)
-    try { sync(lines) } catch (e) {
+    try { sync(file) } catch (e) {
       printError(e)
       shared.use(store => store.distrustLines())
     }

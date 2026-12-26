@@ -1,5 +1,6 @@
-import { Store, linesOf, openStore } from "./store"
-import { appendFile, readFile, writeFile } from "fs"
+import { readFields } from "./form"
+import { fileOf, openStore, Store } from "./store"
+import { readFile, remove, writeFile } from "fs"
 import { test, Test } from "test"
 
 extern function mkdtemp(path: Ptr<u8>): Ptr<u8>
@@ -10,40 +11,77 @@ function newFolder(): string throws {
   return name.slice(0, name.length - 1)
 }
 
-function add(mut store: Store, title: string) throws {
-  const fields = new Map<string, string>()
-  fields.set("title", title.clone())
-  try store.change("add", fields, 7)
+/// Does all of `asked`, and returns the board as JSON after each.
+function send(mut store: Store, asked: string[]): string[] throws {
+  const boards: string[] = []
+  for (const one of asked) {
+    const space = one.indexOf(" ") ?? one.length
+    let fields = new Map<string, string>()
+    try readFields(one.slice(space, one.length).trim(), mut fields)
+    try store.change(one.slice(0, space), fields, 7)
+    boards.push(JSON.stringify(store.board))
+  }
+  return boards
 }
 
-/// What the next start finds in the folder, wherever the program stopped before.
-function started(t: Test, folder: string, titles: string): Store throws {
-  const store = try openStore(folder)
-  t.is(store.board.cards.map(card => card.title.clone()).join(" "), titles)
-  return store
-}
+function atNextStart(folder: string): string throws { return JSON.stringify((try openStore(folder)).board) }
 
-test("a stop at any moment loses and repeats no change", t => {
+test("wherever the file ends, the board is the one before or after a change", t => {
   const folder = try newFolder()
-  const lines = linesOf(folder)
-  let first = try started(t, folder, "")
-  for (const title of ["a", "b\n", "c"]) try add(mut first, title)
-  const old = try readFile(lines)
-  t.is(old.split("\n").length, 3)
+  let store = try openStore(folder)
+  const boards = try send(mut store, ["add title=a", "add title=b%0A&text=%22%0A%2B1+%C3%BC", "copy id=1&before=1", "move id=2&column=done", "edit id=1&title=c", "seen", "delete id=1"])
+  const text = try readFile(fileOf(folder))
+  let whole = 0
+  let wrong = 0
+  for (let end = text.indexOf("\n") ?? 0; end <= text.length; end++) {
+    if (end > 0 && text[end - 1] == "\n") whole = text.slice(0, end).split("\n").length - 2
+    // Some disks have zeros where nothing was written yet.
+    for (const rest of ["", "\0\0\0"]) {
+      try writeFile(fileOf(folder), text.slice(0, end) + rest)
+      if (try atNextStart(folder) != boards[whole]) wrong++
+    }
+  }
+  t.is(whole, 6)
+  t.is(wrong, 0)
 
-  // In the middle of a line. The next change does not go behind that half.
-  try appendFile(lines, old.slice(0, 40))
-  let second = try started(t, folder, "a b c")
-  try add(mut second, "d")
-  t.is(try readFile(lines), "")
-  try add(mut second, "e")
-  try started(t, folder, "a b c d e")
+  // The next change does not go behind half a line.
+  try writeFile(fileOf(folder), text.slice(0, text.length - 9))
+  let next = try openStore(folder)
+  const after = try send(mut next, ["add title=d", "add title=e"])
+  t.is(try atNextStart(folder), after[1])
+})
 
-  // After the whole board was written, and before its lines were emptied.
-  try writeFile(lines, old)
-  try started(t, folder, "a b c d")
+/// Files like this are in use. If this test fails, `change` or `openStore` does something else than before, and boards get lost:
+/// do not change the text.
+const written = `{"version":2,"next":2,"cards":[{"id":1,"title":"a","text":"","column":"todo","by":"ann","new":true,"changed":1798243144}]}
++18298619971957675886 {"version":3,"now":1798243144,"action":"add","fields":{"title":"b\\n\\"","text":"ü\\n","column":"doing"}}
++6002171851329347170 {"version":4,"now":1798243144,"action":"copy","fields":{"id":"1","before":"1"}}
++13038860742292036634 {"version":5,"now":1798243144,"action":"move","fields":{"id":"2","column":"todo","before":"1"}}
++10270331164351588088 {"version":6,"now":1798243144,"action":"edit","fields":{"id":"1","title":"c","column":"done"}}
++17357034739844121225 {"version":7,"now":1798243144,"action":"seen","fields":{"id":"3"}}
++4231443227034502217 {"version":8,"now":1798243144,"action":"edit","fields":{"id":"3","new":"1","text":"x"}}
++8888619852516291493 {"version":9,"now":1798243144,"action":"seen","fields":{}}
++2492220000444345902 {"version":10,"now":1798243144,"action":"copy","fields":{"id":"2"}}
++76330423429531350 {"version":11,"now":1798243144,"action":"delete","fields":{"id":"3"}}
+`
 
-  // Lines that belong to another board are not left out silently.
-  try writeFile(lines, old.replaceAll("\"version\":", "\"version\":9"))
-  try { openStore(folder); t.is("opened", "refused") } catch (e) { t.ok(e.message.includes("goes on with version 93")) }
+test("reads a file that was written on 26 December 2026", t => {
+  const folder = try newFolder()
+  try writeFile(fileOf(folder), written)
+  t.is(try atNextStart(folder), `{"version":11,"next":5,"cards":[{"id":2,"title":"b \\"","text":"ü\\n","column":"todo","by":"","new":false,"changed":1798243144},{"id":1,"title":"c","text":"","column":"done","by":"ann","new":false,"changed":1798243144},{"id":4,"title":"b \\"","text":"ü\\n","column":"todo","by":"","new":true,"changed":1798243144}]}`)
+})
+
+test("damage is an error, and a file that somebody else changed is written again", t => {
+  const folder = try newFolder()
+  const file = fileOf(folder)
+  let store = try openStore(folder)
+  try send(mut store, ["add title=a", "add title=b", "add title=c"])
+  const text = try readFile(file)
+  try writeFile(file, text.replaceAll("\"b\"", "\"x\""))
+  try { openStore(folder); t.is("opened", "refused") } catch (e) { t.ok(e.message.includes("after version 2 of the board: this is not what was written")) }
+
+  const boards = try send(mut store, ["add title=d", "add title=e"])
+  t.is(try atNextStart(folder), boards[1])
+  try remove(file)
+  t.is((try send(mut store, ["add title=f"]))[0], try atNextStart(folder))
 })
