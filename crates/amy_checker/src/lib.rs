@@ -1859,17 +1859,18 @@ impl<'a> Checker<'a> {
         if found.len() == 1 {
             return Ok(());
         }
-        let is_recursive = |t: &&Ty| matches!(self.types.kind(**t), T::Struct(..)) && self.contains(**t, **t, &mut Vec::new());
+        let mut seen = Set::default();
+        let is_recursive = |t: &&Ty| matches!(self.types.kind(**t), T::Struct(..)) && self.contains_once(**t, **t, &mut seen);
         let recursive: Vec<_> = found.iter().filter(is_recursive).copied().collect();
         if let Some(t) = recursive.iter().find(|t| self.types.borrows(**t)) {
             return err(span, format!("`{}` contains itself, which takes memory of its own, and a `ref struct` has none", self.show(*t)));
         }
         self.shapes.recursive.extend(recursive);
         // In the order found, so a cycle is reported on the type that led into it.
-        let infinite = found.iter().find(|t| self.contains(**t, **t, &mut Vec::new())).copied();
+        let infinite = found.iter().find(|t| self.contains_once(**t, **t, &mut seen)).copied();
         self.shapes.endless.extend(infinite);
         // What it is made of is recorded all the same, so whatever holds one finds it here.
-        let inside = |t: &&Ty| found.iter().any(|of| of == *t || self.contains(*of, **t, &mut Vec::new()));
+        let inside = |t: &&Ty| found.iter().any(|of| of == *t || self.contains_once(*of, **t, &mut seen));
         if let Some(t) = self.shapes.endless.iter().find(inside) {
             let at = match self.types.kind(*t) {
                 T::Struct(id, args) if args.is_empty() => self.structs[*id].decl.span,
@@ -1916,14 +1917,16 @@ impl<'a> Checker<'a> {
     }
 
     /// Whether a value of type `outer` stores a value of type `inner`, other than in a box.
-    fn contains(&self, outer: Ty, inner: Ty, seen: &mut Vec<Ty>) -> bool {
+    fn contains_once(&self, outer: Ty, inner: Ty, seen: &mut Set<Ty>) -> bool {
+        seen.clear();
+        self.contains(outer, inner, seen)
+    }
+
+    fn contains(&self, outer: Ty, inner: Ty, seen: &mut Set<Ty>) -> bool {
         let Some(fields) = self.shapes.fields.get(&outer) else { return false };
         let choice = self.types.is_choice(outer);
         fields.iter().filter(|(_, t)| !choice || !self.shapes.recursive.contains(t)).any(|(_, t)| {
-            *t == inner || (!seen.contains(t) && {
-                seen.push(*t);
-                self.contains(*t, inner, seen)
-            })
+            *t == inner || (seen.insert(*t) && self.contains(*t, inner, seen))
         })
     }
 

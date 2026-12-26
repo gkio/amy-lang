@@ -1,8 +1,9 @@
 name: CI
+# Not for pull requests: all of it takes half an hour, and Macs are rare. For a branch: `gh workflow run CI --ref BRANCH`.
 on:
   push:
     branches: [main]
-  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 # Only the newest state of a branch matters, and Macs are rare. But a run of `main` that has begun is finished, or else none

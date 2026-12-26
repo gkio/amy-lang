@@ -11,8 +11,8 @@
 //! One thread at a time waits for all sockets, the first that has nothing else to do. The others sleep until one wakes
 //! them. If that one is busy, those that have finished something look in between, and otherwise the watcher sees to it.
 import {
-  CANCELLED, Child, Limit, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
-  freeStack, freeStacks, freeWorker, giveBlock, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, startOn, takeBlock, thisWorker,
+  CANCELLED, Child, LATER, Limit, NEVER, OVERDUE, Pool, Space, State, Waits, Worker, amy_add, amy_load, amy_pause, amy_peek, amy_pointer, amy_replace, amy_set, amy_settle, amy_store, amy_swap,
+  freeStack, freeStacks, freeWorker, giveBlock, hide, hold, isCancelled, lendStack, newStack, newStacks, noSpace, openStack, plainWorker, release, rest, runTaken, stackAt, startOn, takeBlock, takeStack, thisWorker,
   usePool, wake, workers,
 } from "threads/pool";
 import { closePoller, doze, ended, newEvents, newPoller, poll, readable, sourceOf, wakePoller, watch, writable } from "threads/poller";
@@ -40,6 +40,9 @@ const STACK = LIGHT_STACK;
 /// but gives their memory back.
 const STACKS = 64;
 const SPARE = 64;
+/// How many of them it opens at once. The system lets no other thread get memory while it opens one, so if each opened its
+/// stacks one by one, all would wait for one another. One thread at a time, with some at once, takes a fifth of the time.
+const AT_ONCE = 16;
 /// How often a task can go on without waiting, although it uses what it could have to wait for, before others get a turn.
 const TURNS = 128;
 /// After so many changes, a thread looks at sockets and the clock, even if tasks are ready all the time. After so many
@@ -212,6 +215,8 @@ struct Lights {
   /// All that sockets ever had, and those that are free. The lock of the pool protects both.
   sources: Ptr<Source>
   free: Ptr<Source>
+  /// 1 while a thread opens stacks.
+  opening: i64
 }
 
 /// One direction of a socket.
@@ -349,7 +354,7 @@ function makeLights(pool: Ptr<Pool>): Ptr<Lights> {
       __write(lights[0], {
         waits: { park: __code(park(null, null)), wake: __code(makeReady(null, null)), cancel: __code(cancelWaits(null, null)), stop: __code(stopLights(null, null)) },
         pool: pool, last: 0, started: 0, most: workers(), waiting: null, entry: 0, looking: 1, sleeping: 0, stopping: 0, watcher: 0, stack: null, worker: plainWorker(pool),
-        poller: -1, events: null, resting: 0, sockets: newPoller(), bell: null, guarded: 0, asked: 0, watches: 0, cancelling: 0, sources: null, free: null,
+        poller: -1, events: null, resting: 0, sockets: newPoller(), bell: null, guarded: 0, asked: 0, watches: 0, cancelling: 0, sources: null, free: null, opening: 0,
       });
       if (lights[0].sockets >= 0) lights[0].bell = newEvents(lights[0].sockets);
       if (lights[0].bell == null || !addLight(lights)) panic("cannot start a thread for light tasks");
@@ -434,7 +439,6 @@ function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) {
     if (lights[0].watcher != 0) {
       wakePoller(lights[0].events, lights[0].poller);
       pthread_join(lights[0].watcher, null);
-      closePoller(lights[0].poller, lights[0].events);
       freeStack(lights[0].stack, STACK);
     }
     for (let light = lastLight(lights); light != null; light = light[0].next) rouse(light, false);
@@ -445,6 +449,8 @@ function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) {
       freeLight(light);
       light = next;
     }
+    // Only now, since a thread that just woke up can still call the watcher.
+    if (lights[0].watcher != 0) closePoller(lights[0].poller, lights[0].events);
     closePoller(lights[0].sockets, lights[0].bell);
     while (lights[0].sources != null) {
       const source = lights[0].sources;
@@ -476,8 +482,10 @@ function freeLight(light: Ptr<Light>) {
 function newFiber(light: Ptr<Light>): Ptr<Fiber> {
   unsafe {
     let fiber = light[0].bare;
-    if (fiber != null) light[0].bare = fiber[0].next;
-    else {
+    if (fiber != null) {
+      light[0].bare = fiber[0].next;
+      takeStack(fiber[0].stack.bottom, STACK);
+    } else {
       fiber = malloc(__size<Fiber>()) as Ptr<Fiber>;
       if (fiber == null) panic("out of memory");
       __write(fiber[0], {
@@ -487,6 +495,8 @@ function newFiber(light: Ptr<Light>): Ptr<Fiber> {
       fiber[0].worker.waits = __address(light[0].lights[0].waits);
       // Until it starts a task, it has no places, and no other thread has to know it.
       fiber[0].worker.places = __address(fiber[0].worker.none);
+      // As the first thread, it only calls others for what takes long.
+      if (fiber[0].worker.gives != NEVER) fiber[0].worker.gives = LATER;
       amy_store(__address(light[0].made), fiber as i64);
     }
     fiber[0].stack.last = 0;
@@ -503,10 +513,15 @@ function nextStack(light: Ptr<Light>): Ptr<u8> {
       light[0].stacks.push(stacks);
       light[0].opened = 0;
     }
-    const stack = openStack(light[0].stacks[light[0].stacks.length - 1], STACK, light[0].opened);
-    if (stack == null) panic(TOO_MANY);
+    const stacks = light[0].stacks[light[0].stacks.length - 1];
+    if (light[0].opened % AT_ONCE == 0) {
+      const opening = __address(light[0].lights[0].opening);
+      holdShortly(opening);
+      for (let i = 0; i < AT_ONCE; i++) if (!openStack(stacks, STACK, light[0].opened + i)) panic(TOO_MANY);
+      releaseShortly(opening);
+    }
     light[0].opened += 1;
-    return stack;
+    return stackAt(stacks, STACK, light[0].opened - 1);
   }
 }
 
@@ -574,6 +589,7 @@ function arrive(me: Ptr<Fiber>) {
 function leave(me: Ptr<Fiber>, other: Ptr<Fiber>) {
   unsafe {
     if (other == me) return;
+    hide(__address(me[0].worker));
     const light = me[0].light;
     // This stack must not wait for another one to be left, since the thread there could wait for this one.
     if (other != null && amy_load(__address(other[0].away)) == 0) light[0].wanted = other;
