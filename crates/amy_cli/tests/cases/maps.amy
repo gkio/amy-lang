@@ -65,6 +65,13 @@ shelf.books.set("Emma", 3)
 print(shelf.books)
 //= {Emma: 3}
 
+// Texts in a map may end like its bracket.
+const braces = new Map<string, string>()
+braces.set("{", "x{")
+braces.set("b", "y")
+print(braces)
+//= {{: x{, b: y}
+
 // Whoever takes out the oldest entry each time does not pass all those that went before, which would take minutes here.
 const queue = new Map<i64, i64>()
 for (let i = 0; i < 1200000; i++) queue.set(i, i)
