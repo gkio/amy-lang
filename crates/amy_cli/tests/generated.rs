@@ -147,6 +147,22 @@ fn long_texts_are_expected_where_bytes_are_read() {
     assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
 }
 
+/// LLVM would not read `xs[i]` before it knows that it is needed, and then goes on item by item with a jump for each. Fractions have
+/// to be added up in order anyway, and a loop that ends early does not read on.
+#[test]
+fn items_behind_a_condition_are_read_without_a_jump() {
+    let ir = |name: &str, item: &str, body: &str| {
+        let code = format!("function chosen(xs: {item}[], on: bool[]): {item} {{\n  let s: {item} = 0\n  for (let i = 0; i < xs.length; i++) {body}\n  return s\n}}\nprint(chosen([1, 2, 3], [true, false, true]))\n");
+        let output = amy().arg("ir").arg(source(name, &code)).output().unwrap();
+        let ir = String::from_utf8(output.stdout).unwrap();
+        let is_it = |f: &&str| f.lines().any(|l| l.starts_with("define ") && l.contains("\"chosen:"));
+        ir.split("\n}\n").find(is_it).expect("the function is there").contains("= select i1 ")
+    };
+    assert!(ir("sum_behind", "i32", "if (on[i]) s += xs[i]"));
+    assert!(!ir("fractions_behind", "f64", "if (on[i]) s += xs[i]"));
+    assert!(!ir("break_behind", "i32", "{ if (on[i]) break; s += xs[i] }"));
+}
+
 /// LLVM takes far longer for one long function than for many short ones, and the top level runs only once. So it calls most
 /// of its functions, but not those in a loop, nor those that get an arrow function.
 #[test]
