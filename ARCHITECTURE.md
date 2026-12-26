@@ -473,6 +473,11 @@ threads of a program share one list of what addresses are for.
 - *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
   They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.
   What comes late, such as news about a socket that is closed by now, finds another number and changes nothing.
+- *What a cancelled group has to wake.* Whoever cancels a group looks at every light task of the program and ends the waits below a
+  cancelled group. With 16,000 tasks that takes 1 ms, so it is left out where another look does it too, or none is needed. If a block
+  ends early and all its tasks are over, only its own thread could wait in it. If a group around it was cancelled, whoever did
+  that ends the waits in both. And limits that run out together need one look for all. So a group of n tasks that have a
+  group each ends with one look instead of n. A list for each group would make every look short, but with one, Skynet took 2 % more instructions.
 - *Where it goes on.* On the thread that woke it, next after the task that runs there. Both use the same data, and often
   the one that woke it waits right after that. If there are more, idle threads take them. So a task can change its thread.
   Its stack may still be in use on the old one for a few instructions, and `away` says when it is not.
