@@ -313,6 +313,25 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
 - **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
 
+### One walk finds all types that contain themselves
+
+- **Why:** a struct that holds a box of its own type, and a type without end, are found by going through what a type stores. The compiler did that once for each type, so types in layers (`struct S2 { a: S1[], b: S1 | null }`) cost the
+  square of their number, or worse.
+- **Decision:** one walk finds all circles, as Tarjan did it, without recursion. It does not go into types that were finished before, since those store only finished ones. After a mistake that need not be so, and it goes into all of them.
+- **Not taken:** the one walk without leaving out what is finished. 512 layers then needed 832 million instructions, twice as many as now, and it still grew with the square, since each struct of a file is finished on its own, and real programs took 0.3 to 1.2 % more
+  instructions.
+- **Bugs that came up:** 3,000 random programs with types that hold each other, given to both compilers, found that the old one overflowed its stack for types without end if another mistake came first, or if two were found at once. Both are
+  noted now, and all are named.
+- **Numbers:** 512 layers 2,274 → 424 million instructions for `amy ir`. 2,048 layers 30,856 → 1,220 million, 16 → 0.15 s. Real programs are the same (3,502 million for AmyRepo), and so is the code for all that are valid.
+
+### A long line is measured once, not for each check in it
+
+- **Why:** an optimized program carries the piece of source that it shows when an index is out of bounds. For each check and each of the widths, the compiler looked whether all of the line is plain ASCII. If it was not, it made a text for
+  each character. So a line with many checks, such as a generated table, cost the square of its length.
+- **Decision:** the last line is kept with where each of its characters starts. The start and the end of a piece are found by halving, and only what is shown is made.
+- **Cost:** 16 bytes for each character of one line, if it has anything but plain ASCII.
+- **Numbers**, `amy ir` with the same result: 8,000 checks in one line 28,209 → 1,508 million instructions, 1.9 → 0.12 s. 2,000 with a few letters of other scripts 132,508 → 683 million, 6.9 → 0.05 s. AmyRepo 0.3 % fewer.
+
 ### A constant is worked out once for each type ([#93](https://github.com/gkio/amy-lang/pull/93))
 
 - **Why:** the value of a constant was put together again at each use, with all constants in it. 32 lines like `const c3 = c2 + c1` took 48 s and 2.3 GB.
@@ -1256,18 +1275,12 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
-| 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` of a small program after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #151 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [`amy tla` with one thread](#16-amy-tla-with-one-thread) | 4.5 times | medium | code |
 
 
-
-### 12. The compiler: types in layers, and long lines
-
-- **Types:** `struct S2 { a: S1[], b: S1 | null }` and so on: `amy ir` takes 0.14 s for 128 layers and 5.0 s for 512. `complete` calls `contains` for each type, which searches a list of all types it has seen. Finding the circles once
-  with Tarjan's algorithm takes about 60 lines, and 512 layers took 1 % of the instructions with it.
 
 ### 13. `amy run` after an edit
 
