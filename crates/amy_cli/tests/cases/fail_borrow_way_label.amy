@@ -1,0 +1,10 @@
+struct Card { title: string }
+const cards: Card[] = [{ title: "a" }]
+const card = cards[0]
+outer: for (let i = 0; i < 3; i++) {
+  for (const n of [1, 2]) {
+    if (n == i) { cards.push({ title: "b" }); continue outer }
+  }
+  print(card.title)
+}
+//! 6: cannot change `cards` here

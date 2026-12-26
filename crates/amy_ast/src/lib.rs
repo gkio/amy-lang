@@ -244,8 +244,9 @@ pub enum StmtKind {
     ForIn { name: Id<Expr>, object: Id<Expr>, body: Block },
     Switch(Id<Expr>, List<Arm>),
     Return(Option<Id<Expr>>),
-    Break,
-    Continue,
+    /// The number says how many loops further out the one is that this leaves or goes on with. It is 0 without a label.
+    Break(usize),
+    Continue(usize),
     Throw(Id<Expr>),
     /// The name is that of the error, if the handler uses it.
     Try { body: Block, name: Option<Id<Expr>>, handler: Block },

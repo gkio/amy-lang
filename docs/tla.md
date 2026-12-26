@@ -178,7 +178,7 @@ unlikely that is, if you run it as above.
 Small integers wrap around as they do in Amy, and `/` rounds towards 0. TLC computes with 32 bits: if a number gets larger, the
 answer is status 2, never a wrong one.
 
-Everything else is refused where it is written: floats, text, `Map`, arrays of a fixed length, structs that contain themselves, functions as values, `throw` and `try`, operations on bits,
+Everything else is refused where it is written: floats, text, `Map`, arrays of a fixed length, structs that contain themselves, functions as values, `throw` and `try`, `break` and `continue` with a label, operations on bits,
 functions of C and all that uses them, such as files, time and printing. Nothing of a model runs outside of `amy tla`, so it can
 do no harm.
 

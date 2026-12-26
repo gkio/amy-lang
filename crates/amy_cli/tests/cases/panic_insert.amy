@@ -1,0 +1,5 @@
+// Behind the end is only room for one more.
+let xs = ["a", "b"]
+xs.insert(2, "c")
+xs.insert(4, "d")
+//! 4: insert out of bounds

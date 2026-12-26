@@ -1,0 +1,8 @@
+struct Card { title: string }
+const cards: Card[] = [{ title: "a" }]
+const card = cards[0]
+while (true) {
+  if (cards.length > 0) { cards.pop(); break }
+}
+print(card.title)
+//! 5: cannot change `cards` here

@@ -25,14 +25,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 | | Rows |
 | --- | --- |
-| pass | 277 |
+| pass | 284 |
 | fixed | 15 |
-| message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 19 |
+| message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 18 |
 | wrong and not fixed | 0 |
 | untested or blocked | 0 |
-| **all** | **311** |
+| **all** | **317** |
 
-281 of the features are there, 17 are missing and 13 are left out on purpose.
+288 of the features are there, 16 are missing and 13 are left out on purpose.
 
 Parts that depend on the computer:
 
@@ -63,7 +63,7 @@ Parts that depend on the computer:
 | V15 | `<<` and `>>` with an amount past the width | modulo the width; `>>` keeps the sign | SPEC Operators | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
 | V16 | `checkedAdd/Sub/Mul` | `null` without room | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
 | V17 | `saturatingAdd/Sub/Mul` | stop at the end of the type | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
-| V18 | `countOnes`, `rotateLeft`, `rotateRight`, `trailingZeros` | as in Rust; 64 for 0 | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
+| V18 | `countOnes`, `rotateLeft`, `rotateRight`, `leadingZeros`, `trailingZeros` | as in Rust; the width of the type for 0 | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
 | V19 | implicit widening | only where every value survives | SPEC Types | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
 | V20 | implicit narrowing | rejected with a hint at `as` | SPEC Types | yes | [fail_mismatch](../crates/amy_cli/tests/cases/fail_mismatch.amy) | pass | - | - | pass | as expected |
 | V21 | `as` between integers | keeps the low bits | SPEC Types | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
@@ -93,6 +93,7 @@ Parts that depend on the computer:
 | V45 | constants made by functions | computed by the compiler, same result as at run time | SPEC Constants made by functions | yes | [constant_functions](../crates/amy_cli/tests/cases/constant_functions.amy), [constants.rs](../crates/amy_cli/tests/constants.rs) | pass | pass | pass | pass | as expected |
 | V46 | `**`, `>>>`, `&&=`, `\|\|=`, `??=`, comma, `typeof`, `void`, `delete` | do not exist | skill "What to write instead" | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | the comma operator, `void` and `delete` too; #51 |
 | V47 | spread in arrays and objects | does not exist | skill "Does not exist" | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| V48 | `abs`, `min`, `max` of whole numbers | as in Rust; `abs` of the smallest wraps around | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy) | pass | pass | pass | pass | as expected |
 
 ### Conditions and control flow
 
@@ -116,14 +117,14 @@ Parts that depend on the computer:
 | C16 | `for..of` over text | not possible; loop over `bytes()` | not documented | left out on purpose | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | pass | as expected |
 | C17 | `for..in` over struct fields | name and value of every field | SPEC Control flow | yes | [for_in](../crates/amy_cli/tests/cases/for_in.amy) | pass | pass | pass | pass | as expected |
 | C18 | `break`, `continue` in `for..in` | rejected for now | SPEC Control flow | missing | [fail_for_in_break](../crates/amy_cli/tests/cases/fail_for_in_break.amy) | pass | - | - | pass | as expected |
-| C19 | `break` and `continue` in nested loops | act on the innermost loop | SPEC Control flow | yes | [audit_control](../crates/amy_cli/tests/cases/audit_control.amy) | pass | pass | pass | pass | as expected |
+| C19 | `break` and `continue` in nested loops | act on the innermost loop, or on the one with the label | SPEC Control flow | yes; labels built with #168 (L13) | [audit_control](../crates/amy_cli/tests/cases/audit_control.amy), [loop_labels](../crates/amy_cli/tests/cases/loop_labels.amy) | pass | pass | pass | pass | as expected |
 | C20 | `continue` in `for (;;)` runs the step | as in JS | not documented (JS) | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
 | C21 | `return` from inside nested loops | leaves the function, frees what it owns | SPEC Control flow | yes | [arrays](../crates/amy_cli/tests/cases/arrays.amy), [partial_moves](../crates/amy_cli/tests/cases/partial_moves.amy) | pass | pass | pass | pass | as expected |
 | C22 | `break` outside a loop | rejected | not documented | yes | [fail_break](../crates/amy_cli/tests/cases/fail_break.amy) | pass | - | - | pass | as expected |
 | C23 | function without `return` on some path | rejected | not documented | yes | [fail_missing_return](../crates/amy_cli/tests/cases/fail_missing_return.amy) | pass | - | - | pass | as expected |
 | C24 | code after `return`, `break`, `throw`, `panic` | allowed or rejected, never run | not documented | yes | [audit_control](../crates/amy_cli/tests/cases/audit_control.amy) | pass | pass | pass | pass | allowed, never runs |
 | C25 | infinite loop without `break` as the last statement | needs no `return` | not documented | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
-| C26 | `do..while`, labels, `var`, `for await`, `with` | do not exist | skill "What to write instead" | left out on purpose | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| C26 | `do..while`, `var`, `for await`, `with` | do not exist | skill "What to write instead" | left out on purpose | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
 
 ### Switch
 
@@ -136,7 +137,7 @@ Parts that depend on the computer:
 | S5 | on a union | narrows in each case | SPEC One of several types | yes | [unions](../crates/amy_cli/tests/cases/unions.amy) | pass | pass | pass | pass | as expected |
 | S6 | on `T \| null` | `case null`; narrowed elsewhere | SPEC Control flow | yes | [patterns](../crates/amy_cli/tests/cases/patterns.amy) | pass | pass | pass | pass | as expected |
 | S7 | on a float, `NaN`, `-0` | by `==`: `NaN` fits nothing | not documented | yes | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy) | pass | pass | pass | pass | as expected |
-| S8 | several `case` with one body | any of them | SPEC Control flow | yes | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy) | pass | pass | pass | pass | as expected |
+| S8 | several `case` with one body | any of them; can name parts if all name the same | SPEC Control flow | yes; names built with #168 (L5) | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy), [patterns_shared](../crates/amy_cli/tests/cases/patterns_shared.amy) | pass | pass | pass | pass | as expected |
 | S9 | `default` in the middle or first | still tried last | not documented | yes | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy) | pass | pass | pass | pass | as expected |
 | S10 | case values that are constants or expressions | compared in order | SPEC Control flow | yes | [patterns](../crates/amy_cli/tests/cases/patterns.amy) | pass | pass | pass | pass | as expected |
 | S11 | patterns: struct, nested, tuple, text, number, `null`, `_` | as described | SPEC Control flow | yes | [patterns](../crates/amy_cli/tests/cases/patterns.amy) | pass | pass | pass | pass | as expected |
@@ -229,8 +230,11 @@ Parts that depend on the computer:
 | T29 | short (≤ 23 bytes) and long texts behave the same | same results | internal | yes | [short_texts](../crates/amy_cli/tests/cases/short_texts.amy), [short_texts_in_loops](../crates/amy_cli/tests/cases/short_texts_in_loops.amy) | pass | pass | pass | pass | as expected |
 | T30 | `parseInt` valid, signs, limits, empty, spaces, overflow, garbage | number or `null` | SPEC Strings | yes | [parse_numbers](../crates/amy_cli/tests/cases/parse_numbers.amy) | pass | pass | pass | pass | as expected |
 | T31 | `parseFloat` valid, exponent, `inf`, `nan`, garbage | number or `null` | SPEC Strings | yes | [parse_numbers](../crates/amy_cli/tests/cases/parse_numbers.amy), [floats.rs](../crates/amy_cli/tests/floats.rs) | pass | pass | pass | pass | as expected |
-| T32 | `charAt`, `charCodeAt`, `padStart`, `toUpperCase`, `lastIndexOf`, `replace`, `concat`, `at`, `substring` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
-| T33 | iterating characters | does not exist | skill "What to write instead" | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| T32 | `charAt`, `charCodeAt`, `concat`, `at`, `substring` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| T33 | iterating characters | `characters()`; U+FFFD for each bad byte | SPEC Strings | yes | [text](../crates/amy_cli/tests/cases/text.amy) | pass | pass | pass | pass | as expected |
+| T34 | `lastIndexOf`, `slice(from)`, `replace`, `padStart`, `padEnd`, `toUpperCase`, `toLowerCase` | as in JS, but counted in bytes, and only ASCII has cases | SPEC Strings | yes | [text](../crates/amy_cli/tests/cases/text.amy), [test.rs](../crates/amy_cli/tests/test.rs) | pass | pass | pass | pass | as expected |
+| T35 | `parseInt` with a radix, `parseUnsigned`, `toString` with a radix | all numbers of an `i64` and a `u64`, or `null` | SPEC Strings | yes | [parse_numbers](../crates/amy_cli/tests/cases/parse_numbers.amy) | pass | pass | pass | pass | as expected |
+| T36 | `toFixed` | the same digits as in JS | SPEC Strings | yes | [floats](../crates/amy_cli/tests/cases/floats.amy) | pass | pass | pass | pass | as expected |
 
 ### Arrays
 
@@ -275,7 +279,9 @@ Parts that depend on the computer:
 | A37 | chains `values().map().filter().take()` | one item at a time | SPEC Chains | yes | [lazy](../crates/amy_cli/tests/cases/lazy.amy), [lazy_steps](../crates/amy_cli/tests/cases/lazy_steps.amy) | pass | pass | pass | pass | as expected |
 | A38 | `take(0)`, `take` negative, more than there is | nothing; all | SPEC Chains | yes | [audit_arrays](../crates/amy_cli/tests/cases/audit_arrays.amy) | pass | pass | pass | pass | as expected |
 | A39 | `parallelMap` empty, one, many, error | order of the items; first error | SPEC Threads | yes | [parallel_map](../crates/amy_cli/tests/cases/parallel_map.amy), [threads.rs](../crates/amy_cli/tests/threads.rs) | pass | pass | pass | pass | as expected |
-| A40 | `concat`, `reverse`, `shift`, `unshift`, `splice`, `flat`, `flatMap`, `lastIndexOf`, `keys`, `entries`, `from` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| A40 | `shift`, `unshift`, `splice`, `flat`, `flatMap`, `keys`, `entries`, `from` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51; `shift` says what to write |
+| A41 | `insert`, `remove`, `truncate`, `reverse`, `keep`, also for items that own memory | in place; panic outside | SPEC Arrays | yes | [array_methods](../crates/amy_cli/tests/cases/array_methods.amy), [panic_insert](../crates/amy_cli/tests/cases/panic_insert.amy), [panic_remove](../crates/amy_cli/tests/cases/panic_remove.amy), [test.rs](../crates/amy_cli/tests/test.rs) | pass | pass | pass | pass | as expected |
+| A42 | `concat`, `lastIndexOf`, `slice(from)` | copies of both; the last place or `null`; borrows | SPEC Arrays | yes | [array_methods](../crates/amy_cli/tests/cases/array_methods.amy) | pass | pass | pass | pass | as expected |
 
 ### Collections and user types
 
@@ -294,7 +300,7 @@ Parts that depend on the computer:
 | M11 | struct: plain ones copy, owning ones move | per SPEC | SPEC Ownership | yes | [ownership](../crates/amy_cli/tests/cases/ownership.amy), [structs](../crates/amy_cli/tests/cases/structs.amy) | pass | pass | pass | pass | as expected |
 | M12 | struct: private `_` fields and methods | only in their file | SPEC Structs | yes | [fail_private_field](../crates/amy_cli/tests/cases/fail_private_field.amy), [fail_private_method](../crates/amy_cli/tests/cases/fail_private_method.amy) | pass | - | - | pass | as expected |
 | M13 | struct: recursive through `T \| null` and arrays | allowed; endless size rejected | SPEC Structs | yes | [recursive](../crates/amy_cli/tests/cases/recursive.amy), [fail_struct_endless](../crates/amy_cli/tests/cases/fail_struct_endless.amy), [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | pass | pass | fixed | Was: as the key of a map or in a fixed array, it crashed the compiler. Rejected now |
-| M14 | struct: printing without `format` | rejected, names `format` or `inspect` | SPEC Structs | yes | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | pass | as expected |
+| M14 | struct: printing without `format` | as `inspect` shows it | SPEC Structs | yes | [print_any](../crates/amy_cli/tests/cases/print_any.amy) | pass | pass | - | pass | as expected |
 | M15 | struct: `format` used by `print`, templates, arrays | the text it makes | SPEC Structs | yes | [structs](../crates/amy_cli/tests/cases/structs.amy), [print_nested](../crates/amy_cli/tests/cases/print_nested.amy) | pass | pass | pass | pass | as expected |
 | M16 | struct: generic, two parameters | per type | SPEC Structs | yes | [generics](../crates/amy_cli/tests/cases/generics.amy) | pass | pass | pass | pass | as expected |
 | M17 | `ref struct` | borrows; cannot be kept | SPEC Structs that borrow | yes | [ref_struct](../crates/amy_cli/tests/cases/ref_struct.amy), [fail_ref_struct_array](../crates/amy_cli/tests/cases/fail_ref_struct_array.amy) | pass | pass | pass | pass | as expected |
@@ -325,7 +331,7 @@ Parts that depend on the computer:
 | O3 | `print` `bool`, `null`, enum, tuple, array, nested array, map | as described | SPEC Printing | yes | [print_nested](../crates/amy_cli/tests/cases/print_nested.amy), [tuples](../crates/amy_cli/tests/cases/tuples.amy), [maps](../crates/amy_cli/tests/cases/maps.amy) | pass | pass | pass | pass | as expected |
 | O4 | interpolation of every type, nested templates, calls that print | values first, then the text | SPEC Strings | yes | [print_template](../crates/amy_cli/tests/cases/print_template.amy), [print_nested](../crates/amy_cli/tests/cases/print_nested.amy) | pass | pass | pass | pass | as expected |
 | O5 | `print` without or with several arguments | rejected, clear message | skill "What to write instead" | yes | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | pass | one value; put several into a template |
-| O6 | `print` of a function, struct without `format`, `void` | rejected at the call | SPEC Printing | yes | [fail_print_items](../crates/amy_cli/tests/cases/fail_print_items.amy), [fail_void_value](../crates/amy_cli/tests/cases/fail_void_value.amy) | pass | - | - | pass | as expected |
+| O6 | `print` of `void` | rejected at the call | SPEC Printing | yes | [fail_void_value](../crates/amy_cli/tests/cases/fail_void_value.amy) | pass | - | - | pass | as expected |
 | O7 | `printError` goes to standard error, unbuffered | nothing on standard output | SPEC Printing | yes | [print.rs](../crates/amy_cli/tests/print.rs) | pass | - | - | pass | as expected |
 | O8 | order of `print` and `printError` into one pipe | order of the calls is not promised; `print` first at the end | SPEC Printing | yes | [print.rs](../crates/amy_cli/tests/print.rs) | pass | - | - | pass | as expected |
 | O9 | exit status 0, 1 (error), 101 (panic), `quit(n)` | as described | SPEC Errors, Panics | yes | [failures.rs](../crates/amy_cli/tests/failures.rs), [cleanup.rs](../crates/amy_cli/tests/cleanup.rs) | pass | - | - | pass | as expected |
@@ -385,7 +391,7 @@ Parts that depend on the computer:
 | R16 | `"net"`, `"http"` | as described | SPEC Connections, Windows | yes | [http.rs](../crates/amy_cli/tests/http.rs), [threads.rs](../crates/amy_cli/tests/threads.rs) | pass | - | - | pass | as expected |
 | R17 | `"fs"`: files, folders, pieces, errors | as described; codes of C | SPEC Standard library | yes | [fs](../crates/amy_cli/tests/cases/fs.amy), [fs_folder](../crates/amy_cli/tests/cases/fs_folder.amy) | pass | pass | pass | pass | as expected |
 | R18 | `"process"`: `args`, `quit` | as described | SPEC Standard library | yes | [eval.rs](../crates/amy_cli/tests/eval.rs), [cleanup.rs](../crates/amy_cli/tests/cleanup.rs) | pass | - | - | pass | as expected |
-| R19 | `JSON.parse`, `JSON.stringify` | as described | SPEC Standard library | yes | [json](../crates/amy_cli/tests/cases/json.amy), [json_errors](../crates/amy_cli/tests/cases/json_errors.amy), [json_spaces](../crates/amy_cli/tests/cases/json_spaces.amy) | pass | pass | pass | pass | as expected |
+| R19 | `JSON.parse`, `JSON.stringify` | as described | SPEC Standard library | yes | [json](../crates/amy_cli/tests/cases/json.amy), [json_errors](../crates/amy_cli/tests/cases/json_errors.amy), [json_spaces](../crates/amy_cli/tests/cases/json_spaces.amy), [json_drop](../crates/amy_cli/tests/cases/json_drop.amy) | pass | pass | pass | pass | as expected |
 | R20 | `JSON` with enums and unions | writing enums only | SPEC Standard library | missing | [fail_json_type](../crates/amy_cli/tests/cases/fail_json_type.amy) | pass | - | - | pass | as expected |
 | R21 | `"math"` | results of C; exact ones exact | SPEC Math | yes | [math](../crates/amy_cli/tests/cases/math.amy), [math_reference](../crates/amy_cli/tests/cases/math_reference.amy) | pass | pass | pass | pass | as expected |
 | R22 | `"clock"` | only goes forward; waits at least so long | SPEC Time | yes | [clock](../crates/amy_cli/tests/cases/clock.amy) | pass | pass | pass | pass | as expected |
@@ -464,54 +470,41 @@ print(user.city?.length ?? 0)                                        // wanted
 const city = user.city; print(city == null ? 0 : city.length)        // today
 ```
 
-**3. `reverse`, `concat`, `lastIndexOf` of arrays and `clone` of a whole one** (A40). Not `shift`: it moves everything, and a queue (`Deque`, #27) does not.
+**3. `clone` of a whole array.**
 
 ```ts
-const both = xs.concat(ys)                                           // wanted
-const both = xs.values().toArray(); for (const y of ys) both.push(y) // today
+const other = xs.clone()                                             // wanted
+const other = xs.map(x => x)                                         // today, and only for text and plain data
 ```
 
-**4. Characters of a text** (T33). `bytes()` is right for formats, not for what people read.
-
-```ts
-for (const c of name.characters()) width += widthOf(c)               // wanted
-for (const b of name.bytes()) if ((b & 192) != 128) count++          // today, and only to count them
-```
-
-**5. `Set<T>`** (M34, planned in #27)
+**4. `Set<T>`** (M34, planned in #27)
 
 ```ts
 const seen = new Set<i64>(); seen.add(x)                             // wanted
 const seen = new Map<i64, bool>(); seen.set(x, true)                 // today
 ```
 
-**6. `toUpperCase`, `toLowerCase`, `padStart`, `lastIndexOf` of texts** (T32). Tables and file names need them; the first two should say that they only change ASCII.
+**5. `break` in `for..in`** (C18). Labels are there since #168.
 
 ```ts
-const extension = path.slice((path.lastIndexOf(".") ?? 0) + 1, path.length).toLowerCase()   // wanted
+for (const key in point) if (point[key] == 0) break                  // wanted
+all: for (const p of [0]) for (const key in point) if (point[key] == 0) break all   // today
 ```
 
-**7. Labels, and `break` in `for..in`** (C18, C26)
-
-```ts
-search: for (const a of xs) for (const b of xs) if (a + b == sum) break search   // wanted
-function firstPair(xs: i64[], sum: i64): string | null { … return `${a} ${b}` … }   // today
-```
-
-**8. A function inside a function that calls itself** (F13, F16)
+**6. A function inside a function that calls itself** (F13, F16)
 
 ```ts
 function visit(root: Node) { let n = 0; const go = (node: Node) => { n++; for (const c of node.children) go(c) }; go(root) }   // wanted
 function go(node: Node, mut n: i64) { … }                            // today, at the top level
 ```
 
-**9. Other names for imports** (R8), once two files export the same name.
+**7. Other names for imports** (R8), once two files export the same name.
 
 ```ts
 import { parse as parseDate } from "./date"                          // wanted
 ```
 
-**10. Reading enums and unions from JSON** (R20)
+**8. Reading enums and unions from JSON** (R20)
 
 ```ts
 const shape: Shape = JSON.parse(text)                                // wanted

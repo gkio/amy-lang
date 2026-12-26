@@ -1,0 +1,39 @@
+// A member that is a `type` or an `enum` itself: a second `switch` on the same name says what it is.
+enum Color { Red, Green }
+type Plain = i64 | bool
+type Value = Plain | string[] | Color
+function show(v: Value | null): string {
+  switch (v) {
+    case null: return "nothing"
+    case string[]: return `${v.length} texts`
+    case Plain:
+      switch (v) {
+        case 0: return "zero"
+        case i64: return `number ${v + 1}`
+        case bool: return v ? "yes" : "no"
+      }
+    case Color:
+      switch (v) { case Color.Red: return "red"
+        case Color.Green: return "green" }
+  }
+}
+print([show(null), show(["a"]), show(0), show(4), show(true), show(Color.Green)])
+type Named = ((x: i64) => string) | string
+type Handler = (x: i64) => string
+type Group = (i64 | null)
+type Texts = (string)[] | i64
+const texts: Texts = ["a"]
+print(texts instanceof i64)
+const f: Handler = x => `${x}`
+print(f(3))
+type Found = (i64) | null
+const found: Found = null
+print(found == null)
+function call(n: Named): string { if (n instanceof string) return n
+  return "a function" }
+print(call("text"))
+//= [nothing, 1 texts, zero, number 5, yes, green]
+//= false
+//= 3
+//= true
+//= text

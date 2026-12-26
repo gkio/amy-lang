@@ -930,6 +930,12 @@ Hardly anybody has one like these yet.
   tests in 100 files stay at 24 ms, a single file at 14. Helpers did not shut themselves in yet then. Since they do: 10.8 → 1.6 s for the 96 files, on a computer with a load of 260 (median of 5, in turns).
 - **Left:** helpers wait until the last file is compiled, also if that is one for `clang`. `amy test --sanitize` still runs one after another.
 
+### An empty array is a value, not a call
+
+- **Before:** `[]` called `Array.withRoom(0)` and kept the result in a hidden variable, so the checker, the ownership pass and `clang` had a call to look through for each one.
+- **Decision:** it is three zeros, as an empty array in a constant was already. So it can also be borrowed where `x ?? []` is only looked at.
+- **Numbers:** instructions of the compiler without `clang`, one run each, M1 Max: AmyBrew 16.77 → 16.55 G, AmyBuild 4.66 → 4.61 G. The machine code of three of five benchmarks is the same, and the other two have the same amount to within 16 instructions.
+
 ### `amy test` holds less at a time ([#217](https://github.com/gkio/amy-lang/issues/217))
 
 - **Why:** 1,000 small tests in 100 files took 65 MiB. Eight threads had 8 MiB each, and nearly all of that was the standard library, which each of them checks and compiles for itself.
@@ -1433,6 +1439,7 @@ No need to look again, unless something there has changed.
 | Bodies of 1 KB to 10 MB over HTTP | `next` within 10 % of C. No delays of 40 ms, and no loss for clients that break off |
 | Doing nothing | 12 to 24 µs of processor time in 4 s for sleeping tasks and idle servers |
 | A mutex with 1 to 40 threads | within 2.5 times of the best of Rust and Go |
+| `toFixed(2)` and `toString(16)` | 13 and 7 ns, where `toString()` of the same `f64` takes 25, and no memory up to 23 bytes |
 | The allocator | no jumps, no page faults between rounds, memory comes back |
 | Trees of small boxes, `benchmarks/expressions` | 169 M cycles, Rust tuned by hand 142. That one has all parts in one array and frees them at once. The same program in Amy takes 146 where Rust takes 145, so what is left is going through the tree to free it |
 | Tables of constants, and structs that leave fields out | the same time as Rust within 2 %, for tables with the same instructions in the loop |
