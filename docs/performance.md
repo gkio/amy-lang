@@ -579,6 +579,13 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** 0.3 to 1.5 % more instructions for the compiler (AmyBrew 11.66 → 11.84 G, AmyShrink 953 → 959 M), and the same memory.
 - **Numbers:** the 4,096 calls: 268.5 MB → 65.5 KB copied, 4,101 → 5 allocations, the same as with `ref string`. Of all programs here, AmyBrew, AmyShrink, Amy Edit and `stats` have such calls, most of them AmyBrew: 387. AmyBuild has none: of its 1,501 hidden copies for 1,500 modules, 1,500 are in a `mut` method that returns `string | null` and new texts too.
 
+### A loop over large items without an owner borrows them
+
+- **Why:** the variable of `for (const m of monsters)` is a copy unless the item has an owner. With items of 488 bytes of which a round reads one number, the copy was nearly all of the work.
+- **Decision:** from 64 bytes on, the round borrows the item (`rows.rs`), but only if its body reads places of it that are known when the program runs, and lends it to nobody who could keep it. The loop borrows the array already, so nothing can change the item meanwhile.
+- **Not taken:** a body with a loop through the item, since LLVM then reads some of it again, which can cost more than the copy, and one that reads the same places each round, where LLVM leaves out the copy by itself.
+- **Numbers:** 40 million rounds over items of 488 bytes: 1,216 → 219 M cycles, 5,052 → 531 M instructions. AmyBuild, AmyShrink, Amy Edit, AmyBrew and Stats have no such loop: the same `amy ir`.
+
 ### Going through the parts of a text makes no array ([#220](https://github.com/gkio/amy-lang/issues/220))
 
 - **Why:** `for (const line of text.split("\n"))` copied each part into an array that ended with the loop, and `text.split(",")[1]` made all parts for one of them. The apps of this repository do the first 60 times, the second 83 times.

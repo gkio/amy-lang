@@ -1,0 +1,70 @@
+// The variable of a loop over large items without an owner borrows them. It stands for the same as a copy, wherever it goes.
+import { Group } from "tasks"
+type Row = i64[16]
+struct Monster { id: i64, bag: i64[12] }
+type Thing = Monster | Row
+function row(first: i64): Row { let made: Row; made[0] = first; return made }
+function monster(id: i64): Monster { let bag: i64[12]; bag[id] = id * 10; return { id, bag } }
+const rows: Row[] = [row(1), row(2), row(3)]
+const monsters: Monster[] = [monster(1), monster(2), monster(3)]
+
+// Returned, stored, and changed as a copy.
+function find(monsters: Monster[], id: i64): Monster | null { for (const m of monsters) if (m.id == id) return m; return null }
+const found = find(monsters, 2)
+print(found == null ? 0 : found.bag[2])
+//= 20
+const others: Monster[] = []
+let last = rows[0]
+for (const m of monsters) { let copy = m; copy.bag[m.id] += 1; others.push(copy); if (m.id == 1) others.push(m) }
+for (const row of rows) { last = row; if (row[0] == 2) break }
+rows[1][0] = 5
+print(`${others.map(m => m.bag[m.id])} ${monsters.map(m => m.bag[m.id])} ${last[0]}`)
+//= [11, 10, 21, 31] [10, 20, 30] 2
+
+// Used by functions that are kept, by others and by tasks.
+const later: (() => i64)[] = []
+for (const m of monsters) later.push(() => m.bag[m.id])
+let sum = 0
+for (const m of monsters) [1, 2].forEach(times => { sum += m.bag[m.id] * times })
+print(`${later.map(f => f())} ${sum}`)
+//= [10, 20, 30] 180
+{
+  const group = new Group()
+  for (const row of rows) { const task = group.run(() => row[0]); print(task.join()) }
+}
+//= 1
+//= 5
+//= 3
+
+// From a generator, a new array, one of a fixed length in a struct, and one of either type.
+function* each(rows: Row[]): Generator<Row> { for (const row of rows) { yield row; yield row } }
+for (const row of each(rows)) print(row[0])
+//= 1
+//= 1
+//= 5
+//= 5
+//= 3
+//= 3
+struct World { rows: Row[2], sum: i64
+  mut add() { for (const row of this.rows) this.sum += row[0] }
+}
+let world: World = { rows: [row(4), row(5)], sum: 0 }
+world.add()
+print(world.sum)
+//= 9
+for (const row of [row(6), row(7)]) print(row[0])
+//= 6
+//= 7
+const things: Thing[] = [monsters[0], rows[0]]
+for (const thing of things) switch (thing) { case Monster: print(thing.bag[1]); break; case Row: print(thing[0]); break }
+//= 10
+//= 1
+
+// Nobody knows who changes memory behind a pointer, so there it is still a copy.
+sum = 0
+unsafe {
+  const all = __address(rows) as Ptr<Row[]>
+  for (const row of all[0]) { all[0][0][0] += 10; all[0][1][0] = 0; sum = sum * 10 + row[0] }
+}
+print(sum)
+//= 103
