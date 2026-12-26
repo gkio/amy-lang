@@ -2,11 +2,11 @@ mod events;
 mod watch;
 
 use amy_bundle::Order;
-use amy_codegen::{Mode, Generated, units};
+use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
 use amy_common::target::Target;
-use amy_driver::{Input, cache, clang, recorded, web};
+use amy_driver::{Input, cache, clang, recorded, units, web};
 use amy_driver::loader::Loads;
 use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -321,14 +321,16 @@ impl<'a> Build<'a> {
             let _ = std::fs::remove_file(&object);
             return linked;
         }
-        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if let Some(units) = self.quick.then(|| units::split(&ir, processors)).flatten() {
+        if self.quick && units::are_worth_it(&ir) {
             // Not next to the program, since nobody would delete them there if a signal ends this.
             let folder = std::env::temp_dir().join(format!("amy-build.{:016x}", RandomState::new().hash_one(())));
             std::fs::create_dir(&folder).map_err(|e| look::error(&format!("cannot create {}: {e}", folder.display())))?;
-            let made = clang::finish_units(self.mode, &units, &mut clang(), &folder.join("unit"), output, &libraries);
+            let made = units::compile(&ir, self.mode, &mut clang(), &folder.join("unit"), output, &libraries);
             let _ = std::fs::remove_dir_all(&folder);
-            return made;
+            // Otherwise it is compiled in one piece, which works or says what is wrong.
+            if made.is_ok() {
+                return Ok(());
+            }
         }
         if !late.is_empty() {
             let made = clang::finish(clang::start(clang().args(more).args(clang::late(&late)), output, &libraries)?, &ir);

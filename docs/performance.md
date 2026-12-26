@@ -681,6 +681,32 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   order from time to time, so the file was not always the same.
 - **Cost:** with `--quick`, AmyBuild needs 1.03 times the cycles, and building takes more memory: 0.3 → 0.7 GB for AmyBuild, 0.8 → 1.2 for AmyBrew.
 - **Numbers** (busy M1 Max, in turns, the least of 3 to 5, AmyBrew once): AmyBrew 73.6 → 25.5 s, AmyBuild 15.5 → 5.3, `amyshrink` 5.3 → 1.3, `jsonfmt` half the time.
+- **Decision:** `units.rs` cuts the IR into modules, and as many `clang` as there are processors compile them. It was up to eight, and is one for about 2,000 lines, 100 at most, since
+  [only what changed is compiled](#after-an-edit-only-the-units-that-changed-are-compiled-40). Small functions are in each unit that calls them, a function with one caller is in
+  the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run` and programs of 16,000 lines of IR or more.
+- **Not taken:** `llvm-split`, which copies nothing: `jsonfmt` needed 2.8 times the cycles. Without our copies it was 1.4 times. The same number of functions for each unit, the largest first, instead of the
+  order of calls: 3 % more. Units for `amy build`: its programs run often.
+- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. A little more processor time, but all at once, and as many processes of 40 to 120 MB as there are processors instead of one of 60 to 260.
+- **Numbers** (empty cache, M1 Max at load 45, the best of 2 in turns): AmyBuild 17.2 → 6.2 s, `usage` 5.3 → 1.2, `amyshrink` 5.7 → 2.4, `calls` 1.8 → 0.8, `jsonfmt` 1.0 → 0.4. `jsonfmt` then needs 0.98 times the cycles, with `--width 80` 1.04 times
+  (41 and 45 runs in turns).
+
+### After an edit, only the units that changed are compiled ([#40](https://github.com/gkio/amy-lang/issues/40))
+
+- **Why:** `amy run` of AmyBuild after a change of one line gave all 330,000 lines of IR to `clang -O3` again: 18 s of processor time. No unit had the same text as before, since functions, texts, loops and the places of calls are numbered from the start of the
+  program, and units ended after a number of lines.
+- **Decision:** the object file of each unit is kept under a hash of its text and of what `clang -###` answers, which is its version and all options that the compiler inside of it gets. In a unit, nothing depends on the rest of the program: a function has a hash
+  of what it does in place of its number, if others have the same name, and what no other unit knows is numbered there. The program is cut before functions whose hash says so. What is about the whole program, such as the text with all places of calls, is in a
+  small last unit. More and smaller units, so that less is compiled: 24 instead of 5 for `calls`, 91 instead of 8 for AmyBuild.
+- **The places of calls** are numbers in the table that LLVM writes. `places.rs` puts those of the program into the object file. So `std/` and the generator know nothing of this, and `amy build` makes the same bytes as before.
+- **Never another program:** clang gets what it would get without the cache, so the program is that of a clean build, byte for byte. Each file ends with a hash of its contents, and one that is damaged or cut off is made again. It gets its name when it is complete, so several
+  builds at once do not matter. If anything goes wrong with units, `clang` gets the whole program. Units that nobody used for five days are deleted, as programs are.
+- **Not taken:** a lookup from the numbers of a unit to those of the program in `std/core.amy`. It changed the reports of all programs a little, also those of `amy build`. Still smaller units: `clang` needs about as long to start as to compile 500 lines.
+- **Cost:** 12 to 17 % more processor time if nothing is kept yet, since small functions are copied into more units, but that ends sooner too. The programs need the same cycles as with the old units (`jsonfmt --width 80` 1.00, `calls` 1.00, AmyBuild 1.01). For AmyBuild, 3 MB more in the
+  cache, and one or two units for each edit next to the whole program, which was kept before too. From another folder, everything is compiled once more.
+- **Numbers** (five usual edits, each from the state before: a comment, a text, a branch in a method, a new function, a new field in a struct; M1 Max at load 110 to 150, in turns, one run each): `calls` 1.4 to 1.9 → 0.2 to 0.5 s, 3.1 to 8.0 times sooner. AmyBuild 5.3 to 10.1 → 1.3 to 2.5 s, 2.1
+  to 6.1 times. The first four changed 1 to 3 units of 24 and 91, the field 6 and 30. AmyBrew after one more line, one run at load 200: 35.8 → 11.3 s.
+- **Still much to compile:** a new field in a struct that is used nearly everywhere, since it is in the code of all that touch it: 19 of 24 units of `calls` (2.3 times sooner) and 34 of 91 of AmyBuild (1.3 times).
+- **Left:** what is not `clang`: reading and checking all files again (AmyBrew 1.3 s of processor time), cutting (0.3), and putting the units together.
 
 ### A long top level calls its functions ([#64](https://github.com/gkio/amy-lang/issues/64))
 
@@ -913,7 +939,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
 | 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
-| 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
+| 13 | [`amy run` of a small program after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #151 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [`amy tla` with one thread](#16-amy-tla-with-one-thread) | 4.5 times | medium | code |
@@ -943,10 +969,9 @@ struct Lexer { text: string
 
 ### 13. `amy run` after an edit
 
-- **Size:** 0.4 s for `jsonfmt` and 0.8 for `calls`, since they are [compiled in units](#a-large-program-is-compiled-in-units-6), but still nearly all of it in `clang -O3`. `amy test` compiles the same programs with Amy's own code generator in 0.04 to 0.1 s. This is [#6](https://github.com/gkio/amy-lang/issues/6) and
+- **Size:** programs of 16,000 lines of IR or more [compile only what changed](#after-an-edit-only-the-units-that-changed-are-compiled-40). Smaller ones still go through `clang -O3` as a whole, up to 0.4 s ([#151](https://github.com/gkio/amy-lang/issues/151)). `amy test` compiles the same programs with Amy's own code generator in 0.04 to 0.1 s. This is [#6](https://github.com/gkio/amy-lang/issues/6) and
   [#40](https://github.com/gkio/amy-lang/issues/40).
 - **Idea:** start with Amy's own code at once and build with `-O3` in the background for the next run. That code can be up to 55 times slower, so a long calculation would suffer the first time.
-- **Next idea:** keep the object file of each unit, so that an edit compiles one of them. For that, names and numbers in the IR may not move when something else changes: today `format:448` and the numbers of calls and texts do.
 - **Tried, not enough:** `clang -O1` (3.8 instead of 7.6 s), and ten parts with `llvm-split` (1.1 s, but then `jsonfmt` needed 2.8 times the cycles).
 
 ### 14. One key in a long text shapes all of it

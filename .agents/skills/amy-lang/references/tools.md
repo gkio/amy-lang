@@ -8,7 +8,7 @@
 | | |
 | --- | --- |
 | `amy -e 'print(2 + 3)' [args]` | runs a line of code; the best way to try something. Imports of files start in the current folder |
-| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()`. It compiles a large program in parts, which can cost it a few percent of its speed, so compare speed with `amy build` |
+| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()`. It compiles a large program in parts, after an edit only those that changed, which can cost it a few percent of its speed, so compare speed with `amy build` |
 | `amy watch file.amy [args]` | runs again after each change; does not end by itself, so start it in the background |
 | `amy test [file or folder]` | runs `*.test.amy` |
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |

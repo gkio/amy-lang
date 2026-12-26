@@ -3,6 +3,8 @@ pub mod cache;
 pub mod clang;
 pub mod recorded;
 pub mod loader;
+mod places;
+pub mod units;
 pub mod web;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod object;
