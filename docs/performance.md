@@ -1232,6 +1232,14 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Cost:** a difference of 2 to 3 % that is real is more often "not clear". The same time.
 - **Numbers:** 200 runs, 14 at a time on 8 processors of a Linux container: equal functions called different 8 → 0 times, not clear 23 → 4, a function that is really slower found 194 → 200 times, and one that does nothing 176 → 200 times.
 
+### `print` writes a long text from where it is
+
+- **Why:** `print` made the whole line first, so it copied a text to put a line break behind it. A file was in memory twice.
+- **Decision:** a text above 64 KB, which was written at once in any case, is written from where it is, and then the line break. Numbers and all other types are not asked.
+- **Not taken:** the same for `` print(`...`) ``, where the text has to be made in any case.
+- **Cost:** two instructions for each short text, and no cycles that can be measured: 29.9 for a line as before. A long line takes two calls of the system instead of one.
+- **Numbers:** a file of 100 MB: 202 → 102 MB, 80.9 → 42.9 M cycles, as `writeOutput`.
+
 ### Zeros in front of a JSON number are no digits
 
 - **Why:** a number of up to 19 digits is made at once, and one with more goes to `strtod`. The zeros of `0.0012…` counted as digits, so small numbers with 17 of their own, as most programs write them, took the slow way.
@@ -1564,7 +1572,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
 - **A light task that keeps a stack while it waits keeps all that it ever used:** 126 KB instead of 17 after a recursion of 800 calls. Most have none, see [above](#a-light-task-that-waits-has-no-stack), but nothing says which ones do.
-- **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
 ### 16. `amy tla` with one thread
 
