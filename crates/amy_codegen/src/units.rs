@@ -624,25 +624,6 @@ fn until(text: &str, stops: &[char]) -> usize {
     text.find(is_end).unwrap_or(text.len())
 }
 
-/// Has the program look into the tables of all units, see `amy_calls` in `lib.rs`.
-fn tell_tables(items: &mut [Item], count: usize) {
-    for item in items {
-        if item.text.starts_with("define internal i64 @amy_units(") {
-            item.text = format!("define internal i64 @amy_units() alwaysinline nounwind {{ ret i64 {count} }}\n").into();
-        } else if item.text.starts_with("define internal ptr @amy_calls(") {
-            let cases: String = (0..count).map(|unit| format!(" i64 {unit}, label %in{unit}")).collect();
-            let answers: String = (0..count).map(|unit| format!("in{unit}:\n  %table{unit} = call ptr @amy_calls.{unit}()\n  ret ptr %table{unit}\n")).collect();
-            item.text = format!("define internal ptr @amy_calls(i64 %unit) noinline nounwind {{\n  switch i64 %unit, label %in0 [{cases} ]\n{answers}}}\n").into();
-        }
-    }
-}
-
-/// The function that returns the table of this unit, and what the others have.
-fn tables(own: usize, count: usize) -> String {
-    let others: String = (0..count).filter(|unit| *unit != own).map(|unit| format!("declare hidden ptr @amy_calls.{unit}()\n")).collect();
-    others + &super::CALLS.replace("internal ptr @amy_calls(i64 %unit)", &format!("hidden ptr @amy_calls.{own}()")).replace("ATTRIBUTES", "nounwind")
-}
-
 #[cfg(test)]
 mod tests {
     #[test]

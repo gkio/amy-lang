@@ -1046,7 +1046,9 @@ impl Pass<'_, '_> {
         let of_split = |l: L| self.locals[l].name.text() == SPLIT || self.parts.contains(&l);
         let from = self.borrows.iter().filter(|(l, loans)| of_split(**l) && loans.iter().any(|own| own.path.overlaps(&loan.path)));
         let places: Vec<_> = from.map(|(l, _)| self.locals[*l].span).collect();
-        places.into_iter().fold(false, |any, place| self.c.imply_copy(Implied::Copied(place), why, at, false) || any)
+        // All of them at once, since each new one takes another round.
+        let new = places.into_iter().filter(|place| self.c.imply_copy(Implied::Copied(*place), why, at, false));
+        new.count() > 0
     }
 
     /// Walks a borrow, which goes to the function in `to` if that is known.
