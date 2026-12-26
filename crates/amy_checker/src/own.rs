@@ -944,6 +944,12 @@ impl Pass<'_, '_> {
 
     /// The same for what `path` names. If a function is to change it, it may be `given` only for the rest of that.
     fn changeable(&mut self, path: &Path, at: Span, action: &str, given: Option<Given>) -> Res<()> {
+        // The next attempt compiles that line as it is written, and only that one says what is wrong. See `update.rs`.
+        let unchanged = self.conflicts(path, |_| true).filter_map(|loan| loan.holder).find(|l| self.locals[*l].name.text() == UNCHANGED);
+        if let Some(l) = unchanged {
+            self.c.imply(Implied::Copied(self.locals[l].span));
+            return Ok(());
+        }
         if action == "change" {
             self.forget(path, at);
             self.note(path, true);
@@ -959,9 +965,8 @@ impl Pass<'_, '_> {
         let why = "what it is a part of can change while it is in use";
         let loans = self.conflicts(path, |_| true).cloned().collect();
         let Some(loan) = self.in_the_way(loans, given, why, at) else { return Ok(()) };
-        // If what borrows is a text, it can have a copy instead. See `update.rs` for the other one that is no mistake.
+        // If what borrows is a text, it can have a copy instead.
         let copied = match loan.holder {
-            Some(l) if self.locals[l].name.text() == UNCHANGED => self.c.imply(Implied::Copied(self.locals[l].span)),
             Some(l) if !self.borrows_text(self.locals[l].ty) => false,
             holder => {
                 let place = holder.map_or(loan.span, |l| self.locals[l].span);
@@ -1366,6 +1371,10 @@ impl Pass<'_, '_> {
             }
             let start = self.started(init);
             self.value(init)?;
+            if binding == Binding::Const && self.locals[l].name.text() == UNCHANGED && let K::Borrow(map, _) = &init.k {
+                // `map.set(...)` as it is written asks for this before its arguments, so the same programs are refused.
+                self.writable(map, "change")?;
+            }
             if binding == Binding::Const {
                 for lent in self.flow.lent.iter_mut().filter(|lent| start == Some(lent.start)) {
                     lent.task = Some(l);

@@ -1,0 +1,8 @@
+// `m.set(k, (m.get(k) ?? 0) + x)` asks whether the map can change before `x` has its value, whatever the compiler makes of it.
+import { Group } from "tasks"
+const m = new Map<string, i64>()
+const group = new Group()
+const sizes = group.run(() => m.size)
+m.set("a", (m.get("a") ?? 0) + sizes.join())
+//! 6: cannot change `m` here
+//! this task can still use it; join it before that, or end the block of its group

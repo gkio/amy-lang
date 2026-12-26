@@ -168,10 +168,12 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Why:** it is how people who know JavaScript count and collect. It looked for the key twice, and copied the whole text at each step.
 - **Decision:** the checker (`update.rs`) makes `m.getOrInsert(k, d) += x` of it, if both maps and both keys are written the same and call nothing, and `d` is a text or a number as
   it stands. `x` comes first, so that nothing is added if it fails. The map is borrowed until then: if `x` changes it, the ownership checker says so and the line stays as it was. So
-  nothing new decides what is safe, as for `t = t + x`.
+  nothing new decides what is safe, as for `t = t + x`, and the same programs are refused, with the same messages.
+- **Checked with** 400 random programs, compared with the compiler before: 7,553 places used it, and all printed the same. Without the borrow, 20 of 40 did not. Trying it by hand had missed
+  a line that compiled and should not have.
 - **Not taken:** `/` and `%`, which can fail after `x` has its value, as in Go. Keys that are put together, as in `` `${a}-${b}` ``, since a function that writes a part could do more, and
   keys written as `{ x, y }`. `const old = m.get(k) ?? d` in the line before: one has to know that nothing uses `old` later, and no program here has exactly that.
-- **Cost:** a text that grows has up to twice the room it needs, as after `+=`. A line whose `x` joins a task that reads the map was refused and compiles now, as it does with `getOrInsert`.
+- **Cost:** a text that grows has up to twice the room it needs, as after `+=`.
 - **Not faster:** a key that is a variable with a struct or an array whose parts have the type of the value, as in `Map<Point, i64>` with whole numbers in `Point`. `getOrInsert` could return a
   part of such a key as far as the types say.
 - **Same as by hand:** all numbers below are those of `getOrInsert(k, d) += x`. Instructions are the least of five runs, bytes come from `--collect memory`.

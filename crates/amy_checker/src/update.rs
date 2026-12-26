@@ -3,7 +3,8 @@
 //! `m[k] = append(m[k], x)`.
 //!
 //! `x` gets its value first, so that nothing is added to the map if it fails. The map is borrowed until then: if `x` changes it,
-//! the ownership checker notes that, and the next attempt leaves the call as it is written.
+//! the ownership checker notes that, and the next attempt leaves the call as it is written. So the same programs are refused, with
+//! the same messages.
 use super::{node, Checker, Implied};
 use amy_ast::intern::Name;
 use amy_ast::{BinOp, Expr, ExprKind, Logic};
@@ -12,7 +13,7 @@ use amy_common::source::{Res, Span};
 use amy_hir::types::{Ty, ARRAY, MAP, STR, T, VOID};
 use amy_hir::{Binding, E, K};
 
-/// The name of the borrow that keeps the map as it is while `x` gets its value.
+/// The name of the borrows that keep the map, and a key that is no text, as they are while `x` gets its value.
 pub(super) const UNCHANGED: &str = "(unchanged)";
 
 impl Checker<'_> {
@@ -80,7 +81,8 @@ impl Checker<'_> {
         } else if key.is_place() && key.ty != STR && matches!(self.types.kind(key.ty), T::Struct(..)) {
             // A copy would hide the mistake if `x` changes it.
             let borrow = self.borrow(key, false);
-            let K::Local(l) = self.keep(borrow, Binding::Fixed, &mut code).k else { unreachable!() };
+            let l = self.declare(Name::new(UNCHANGED), borrow.ty, Binding::Fixed, span);
+            code.push(node(K::Let(l, Some(borrow.into())), VOID, span));
             self.place_of(l, span)
         } else {
             let binding = if key.is_place() { Binding::Const } else { Binding::Let };
