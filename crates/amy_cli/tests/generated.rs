@@ -187,6 +187,16 @@ print(step100(seen, xs, 101))
     assert!(calls.is_sorted_by_key(|call| expected.iter().position(|name| name == call)) && calls.first() == Some(&"step399"), "{report}");
 }
 
+/// The IR of the function `name` in a program, once `clang` has optimized it.
+fn optimized(program: &str, code: &str, name: &str) -> String {
+    let path = source(program, code).with_extension("ll");
+    std::fs::write(&path, amy().arg("ir").arg(path.with_extension("amy")).output().unwrap().stdout).unwrap();
+    let output = Command::new("clang").args(["-O3", "-S", "-emit-llvm", "-o", "-"]).arg(&path).output().unwrap();
+    let ir = String::from_utf8(output.stdout).unwrap();
+    let start = format!("@\"{name}:");
+    ir.split("\n}\n").find(|f| f.lines().any(|l| l.starts_with("define") && l.contains(&start))).expect("it is called").into()
+}
+
 /// LLVM reads and writes many bytes at once, but no bits.
 #[test]
 fn many_bools_are_handled_at_once() {
@@ -194,12 +204,38 @@ fn many_bools_are_handled_at_once() {
 const xs = [true, false]
 invert(xs)
 print(xs)\n";
-    let path = source("bools", code).with_extension("ll");
-    std::fs::write(&path, amy().arg("ir").arg(path.with_extension("amy")).output().unwrap().stdout).unwrap();
-    let output = Command::new("clang").args(["-O3", "-S", "-emit-llvm", "-o", "-"]).arg(&path).output().unwrap();
-    let ir = String::from_utf8(output.stdout).unwrap();
-    let invert = ir.split("\n}\n").find(|f| f.lines().any(|l| l.starts_with("define") && l.contains("@\"invert:"))).expect("it is called");
+    let invert = optimized("bools", code, "invert");
     assert!(invert.contains("store <"), "{invert}");
+}
+
+/// LLVM can only do that if it knows how long the checks of the indexes hold, for which a length must not be negative.
+/// Of a parameter it learns that in another way than of a field.
+#[test]
+fn many_pixels_are_handled_at_once() {
+    let sum = |from: &str| format!("({from}[i * 4] as i64 + {from}[i * 4 + 1] as i64 * 2 + {from}[i * 4 + 2] as i64) >> 2");
+    let code = format!(
+        "import {{ args }} from \"process\"
+function grey(pixels: u8[], mut to: u8[], count: i64) {{ __noInline(); for (let i = 0; i < count; i++) to[i] = ({}) as u8 }}
+struct Picture {{
+  pixels: u8[]
+  shades: u8[]
+  mut shade(count: i64) {{ __noInline(); for (let i = 0; i < count; i++) this.shades[i] = ({}) as u8 }}
+}}
+// Nothing that LLVM could work out.
+let pictures: Picture[] = []
+for (let i = 0; i < args().length; i++) pictures.push({{ pixels: args()[i].bytes().map(x => x), shades: [0] }})
+for (mut picture of pictures) {{
+  picture.shade(args().length)
+  grey(picture.pixels, mut picture.shades, args().length)
+}}
+print(pictures.length)\n",
+        sum("pixels"),
+        sum("this.pixels")
+    );
+    for name in ["grey", "Picture.shade"] {
+        let loops = optimized("pixels", &code, name);
+        assert!(loops.contains("store <"), "{loops}");
+    }
 }
 
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the

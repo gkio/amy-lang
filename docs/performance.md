@@ -22,7 +22,7 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 
 ## In short
 
-- **The loops were fine. The growth was not.** 46 array kernels are within 1.1 times of C with the same checks, except indirect reads (1.36). All large costs were work that was
+- **The loops were fine. The growth was not.** 46 array kernels are within 1.1 times of C with the same checks, except indirect reads (1.36), and later [loops over pixels](#llvm-knows-that-a-length-is-never-negative). All large costs were work that was
   repeated for each step: a copy of a whole text, a walk over all tasks, a layout of all children.
 - **Such a cost hides at small sizes.** 4 levels of boxes were fast and 12 took 285 ms. Measure at three sizes, each four times the last. Four times the input and sixteen times the work is a
   finding, however small the numbers are.
@@ -36,6 +36,7 @@ nothing unless the text says how they were confirmed. "M cycles" is for the whol
 3. **Try bad inputs:** all equal, sorted, reversed, one line of 10 MB, keys that somebody chose, a client that never reads, 10,000 idle connections, one processor.
 4. **Prove the cause** before you fix it: write the fast version by hand, or change one constant in the library, and see the cost go away. Reading the code is no proof.
 5. **Measure the ceiling:** how much is gained if this cost is gone altogether? A compiler without any bounds checks was at most 5 % faster, so no analysis that removes them can be worth more.
+   But look at a ceiling again with other programs: in those, LLVM knew how long the arrays are. Where it does not, [one check](#llvm-knows-that-a-length-is-never-negative) can stop it from handling many items at once.
 6. **Fix one thing.** Then try what the fix could make slower: empty, one item, eleven bytes, nothing that fits.
 7. **Keep it so** with a count, not a time: allocations, copies, boxes laid out (`screen.boxes()`), calls of the system.
 
@@ -417,6 +418,33 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   `out[i] = bytes[i] > 100` 0.41 → 0.03, `f64` 0.68 → 0.35. In Node, 0.66 → 0.03, 0.37 → 0.06 and 0.65 → 0.06 for the first three. The two cases above have the same machine code as
   before, and so have all benchmarks but `sieve`, which takes 19 % less.
 
+### LLVM knows that a length is never negative
+
+- **Why:** `for (let i = 0; i < count; i++) to[i] = grey(from[i * 4], from[i * 4 + 1], from[i * 4 + 2])` took one pixel at a time, 13 times as long as C. If a length may be any
+  number, `i * 4 + 1` may wrap around before a check fails, so LLVM cannot tell how many rounds there will be. In small programs it does not show: there, the function becomes a part of its caller, and
+  LLVM sees how long the arrays are. It takes a function that stays one, with arrays from a list, a struct or a file.
+- **Decision:** in functions with an index like `i * 4`, the length of a parameter has `range(i64 0, -9223372036854775808)`, and the one that an index loads has `!range`, as rustc does for slices. All checks stay, and
+  LLVM does up to 16 items at once until one would fail.
+- **Always true:** an array only grows by what it has memory for, `pop` looks for 0 first, `slice` checks both ends, and the standard library adds what the system read only if that was no error. `__text` asks for it. The array
+  inside of an owned text gets no hint, since a short text has letters where the length would be.
+- **Not elsewhere:** nothing gained without a product in the index, and `sieve` with its `composite[j]` took 5 % longer. All nine programs of `compare.py` have the same IR as before, and so have 336 of the 353 in the
+  repository.
+- **Left out** also in a function that uses `xs[at + 3]` and then an item before it, such as `xs[at]`, or some `xs[at + k]`: [it made blending slower](#tried-and-dropped). So premultiplying, RGB to BGRA and a grey that reads
+  blue first are as before, although they would gain up to 5 times. Written out, blending has the same indexes as they have.
+- **Cost:** one pass over the code of each function. A loop that counts one channel and marks another in the same array went from 100 to 107 M cycles. Usual histograms are the same, or 9 % faster.
+  With `const at = i * 4` and `xs[at + 1]`, no index has a product, so nothing changes.
+- **Numbers** (M1 Max in use, Apple clang 21, 40 million pixels for each, M cycles of the whole program, the least of 7 runs in turns):
+
+  | Loop | Before | After |
+  | --- | --- | --- |
+  | Grey, with arrays as parameters | 136 | 16 |
+  | Grey, as a method with `this.pixels[i * 4]` | 162 | 20 |
+  | Copy 4 bytes for each pixel with an inner loop | 148 | 18 |
+  | Half the size, from pairs | 93 | 11 |
+  | Mix two sounds in place | 151 | 48 |
+  | The brightest pixel | 105 | 39 |
+  | Blend: five forms | 138 to 390 | 138 to 396, with the same instructions |
+
 ### A group that ends early looks for tasks only if some can wait in it ([#99](https://github.com/gkio/amy-lang/pull/99))
 
 - **Why:** a group that ends early looks at every light task of the program. If a group is cancelled in which n tasks have a group each, all n of them did so again.
@@ -561,7 +589,8 @@ Do not start again without new facts.
 
 | Idea | Why not |
 | --- | --- |
-| Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
+| Proofs that remove bounds checks | leaving out all of them gains at most 5 %. The exception, loops over pixels, [needed no proof](#llvm-knows-that-a-length-is-never-negative) |
+| Telling LLVM in every function that a length is not negative | blending two pictures 179 → 335 M cycles, copying what is not clear 160 → 235, `sieve` 566 → 598 with 19 % fewer instructions. In blending, LLVM turns the check of `top[i * 4 + 3]` into `i != length / 4` and no longer sees that it covers `top[i * 4 + k]`. Rust with plain indexes takes 394 as well. `llvm.assume`, a parameter with the highest bit cleared, and `-disable-lftr` lose as well, or most of the gain. An upper limit adds nothing |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
@@ -585,7 +614,7 @@ No need to look again, unless something there has changed.
 
 | Area | Result |
 | --- | --- |
-| Loops over arrays | 46 kernels within 1.1 times of C with the same checks, except `xs[ys[i]]` with 1.36 |
+| Loops over arrays | 46 kernels within 1.1 times of C with the same checks, except `xs[ys[i]]` with 1.36. That was with arrays whose lengths LLVM knew. For others see [pixels](#llvm-knows-that-a-length-is-never-negative) |
 | Closures, generators, methods, interfaces, `reduce`, `some`, `find` | as a `for` loop in C |
 | Maps | 1 million `i64`: hits 224 M cycles, Rust 316, Go 1,167, Bun 721. 10 million entries as fast as Rust, with 286 MiB instead of 546 |
 | `sort` in random order | 0.95 to 1.25 times Rust for structs and texts, 1.5 for `i64` |

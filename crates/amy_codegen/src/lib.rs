@@ -1244,6 +1244,8 @@ struct Code {
     roomy: Vec<*const E>,
     /// Texts of which the function reads single bytes.
     scanned: Vec<Path>,
+    /// Whether LLVM gets to know that lengths are not negative, see `LENGTH`.
+    tells_lengths: bool,
     /// The addresses of each `bool` that is an item of an array, which is read and written as a byte.
     bytes: Set<String>,
     /// The addresses of local variables that are not in a slot of their own.
@@ -1287,6 +1289,15 @@ const UNLIKELY: &str = ", !prof !5";
 const LIKELY: &str = ", !prof !7";
 /// The byte is 0 or 1.
 const BOOLEAN: &str = ", !range !8";
+/// A length is never negative: nothing makes an array larger than its memory, and `__view` and `__text` ask for the same.
+/// Once LLVM knows that, it can tell in which round a loop finds `i * 4 + 1` out of bounds, and do many items at once until
+/// then. Without it, the index might wrap around first.
+///
+/// Not for the array inside of a text: a short text has letters there. And only in functions with an index like `i * 4`, since
+/// others gain nothing, and finding primes took 5 % longer. But not where one `looks_back`.
+const LENGTH: &str = ", !range !9";
+/// The same for a parameter.
+const GIVEN_LENGTH: &str = " range(i64 0, -9223372036854775808)";
 const TAGS: &str = r#"
 !0 = !{!"memory"}
 !1 = !{!"address or length of an array", !0}
@@ -1297,9 +1308,10 @@ const TAGS: &str = r#"
 !6 = !{!"llvm.loop.interleave.count", i32 1}
 !7 = !{!"branch_weights", i32 2000, i32 1}
 !8 = !{i8 0, i8 2}
+!9 = !{i64 0, i64 -9223372036854775808}
 "#;
 /// The number after the last one in `TAGS`.
-const FIRST_LOOP: usize = 9;
+const FIRST_LOOP: usize = 10;
 
 /// How many calls of the top level LLVM may build into it. See `stays_apart`.
 const BUILT_IN: usize = 64;
@@ -1772,6 +1784,46 @@ impl<'a> Counted<'a> {
         let mut simple = true;
         e.each(&mut |child| simple = simple && self.is_simple(child, places, bytes));
         simple
+    }
+}
+
+/// Whether a function uses `xs[at + 3]` and then an item before it, such as `xs[at]`, or some `xs[at + k]`. LLVM leaves out the
+/// second check, since the first one covers it. If it knew more about the length, it would turn the first one into
+/// `i != length / 4` and no longer see that. Blending two pictures then took up to 1.9 times as long.
+///
+/// `seen` has the indexes until here: the array, where it starts and what is added, if that is a constant.
+fn looks_back<'a>(types: &Types, e: &'a E, seen: &mut Vec<(&'a E, &'a E, Option<i128>)>) -> bool {
+    if let K::Index(array, index) = &e.k
+        && types.is_slice(array.ty)
+    {
+        let (start, added) = match &index.k {
+            K::Bin(BinOp::Add, start, added) => (&**start, if let K::Int(added) = added.k { Some(added) } else { None }),
+            _ => (&**index, Some(0)),
+        };
+        let covers = |before: Option<i128>| match (before, added) {
+            (Some(before), Some(added)) => before > added,
+            (Some(known), None) | (None, Some(known)) => known > 0,
+            (None, None) => false,
+        };
+        if seen.iter().any(|(other, from, before)| covers(*before) && same(from, start) && same(other, array)) {
+            return true;
+        }
+        seen.push((array, start, added));
+    }
+    let mut found = false;
+    e.each(&mut |child| found = found || looks_back(types, child, seen));
+    found
+}
+
+/// Whether both are written the same way, from variables and numbers.
+fn same(a: &E, b: &E) -> bool {
+    match (&a.k, &b.k) {
+        (K::Local(a), K::Local(b)) => a == b,
+        (K::Int(a), K::Int(b)) => a == b,
+        (K::Field(a, i), K::Field(b, j)) => i == j && same(a, b),
+        (K::Deref(a), K::Deref(b)) => same(a, b),
+        (K::Bin(one, a, b), K::Bin(other, c, d)) => one == other && same(a, c) && same(b, d),
+        _ => false,
     }
 }
 
@@ -2340,6 +2392,8 @@ done:
             self.code.takes_address = has(&f.code, &|e| matches!(e.k, K::Borrow(..)) && matches!(self.p.types.kind(e.ty), T::Ptr(_)));
             self.code.views = has(&f.code, &|e| matches!(&e.k, K::View(array, _) if matches!(array.k, K::Borrow(..))));
             self.scanned(&f.code);
+            self.code.tells_lengths = has(&f.code, &|e| matches!(&e.k, K::Index(array, index) if self.p.types.is_slice(array.ty) && has(index, &|e| matches!(e.k, K::Bin(BinOp::Mul, ..)))))
+                && !looks_back(&self.p.types, &f.code, &mut Vec::new());
         }
         // The statements of the program itself are not written as a function.
         let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
@@ -2364,7 +2418,7 @@ done:
             let (ty, slot) = (f.locals[*l].ty, numbered("%s", *l));
             if self.ll(ty) == VIEW {
                 // Two parameters, since only a plain pointer can be promised not to alias.
-                params.push(format!("ptr{}{captures} %p{l}, i64 %p{l}.length", self.promises(ty)));
+                params.push(format!("ptr{}{captures} %p{l}, i64{} %p{l}.length", self.promises(ty), self.length(GIVEN_LENGTH)));
                 emit!(self, "store ptr %p{l}, ptr {slot}");
                 let length = self.offset(&slot, 8);
                 emit!(self, "store i64 %p{l}.length, ptr {length}");
@@ -2777,6 +2831,11 @@ done:
     /// Something that only makes a program faster if LLVM optimizes it.
     fn hint(&self, hint: &'static str) -> &'static str {
         if self.mode == Mode::Quick { "" } else { hint }
+    }
+
+    /// What LLVM may rely on about a length, where that helps.
+    fn length(&self, range: &'static str) -> &'static str {
+        if self.code.tells_lengths { range } else { "" }
     }
 
     /// What the ownership rules guarantee about a borrowed parameter, for LLVM to rely on.
@@ -3961,7 +4020,7 @@ done:
         let before = self.code.block.clone();
         self.line(&["br i1 ", &is_long, ", label %", &long, ", label %", &end, self.hint(if is_scanned { LIKELY } else { UNLIKELY })]);
         self.label(long.clone());
-        let (items, length) = self.array_at(address);
+        let (items, length) = self.array_at(address, "");
         self.line(&["br label %", &end]);
         self.label(end);
         let items = self.made(&["phi ptr [ ", address, ", %", &before, " ], [ ", &items, ", %", &long, " ]"]);
@@ -3970,14 +4029,18 @@ done:
 
     /// Where the items of an array or a text are that is at this address, and how many.
     fn items_at(&mut self, array: &E, address: &str) -> (String, String) {
-        if self.is_own_text(array) { self.text_at(address, array) } else { self.array_at(address) }
+        if self.is_own_text(array) {
+            return self.text_at(address, array);
+        }
+        self.array_at(address, self.length(LENGTH))
     }
 
-    fn array_at(&mut self, address: &str) -> (String, String) {
+    /// `known` is what LLVM may rely on about the length.
+    fn array_at(&mut self, address: &str, known: &str) -> (String, String) {
         let header = self.hint(HEADER);
         let items = self.made(&["load ptr, ptr ", address, header]);
         let length = self.offset(address, 8);
-        (items, self.made(&["load i64, ptr ", &length, header]))
+        (items, self.made(&["load i64, ptr ", &length, header, known]))
     }
 
     fn view(&mut self, items: &str, length: &str) -> String {
@@ -4008,7 +4071,7 @@ done:
         let (items, length) = match &e.k {
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let address = self.address(e);
-                self.array_at(&address)
+                self.array_at(&address, "")
             }
             K::Borrow(whole, _) => match &whole.k {
                 K::Str(text) => (self.string(text.text()), text.text().len().to_string()),
