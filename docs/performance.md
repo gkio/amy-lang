@@ -1311,6 +1311,20 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   What was in a row on one baseline could stay where it had only been tried, if the row was measured once more and then found to be placed already ([#180](https://github.com/gkio/amy-lang/pull/180)).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
+### Files are found from one pile of folders
+
+`apps/files` lists what Git would not ignore. Nearly all of the time is the system opening and reading folders, so the design is about asking less, and about not waiting.
+
+- **One pile, the last folder first.** Each thread takes a share of what is there, reads those folders and puts what is below back. It copies the rules of the folders above once and then needs no lock for them.
+- **Each folder is sorted where it is read,** with a folder counting as its name and a `/`. Put together, that is the order of whole paths, so nobody sorts 98,000 of them.
+- **6 threads, not 10.** On macOS more of them only wait for each other in the system: the same time, and 333 to 340 instead of 449 to 468 ms of processor time for VS Code.
+- **One call for a folder instead of two.** macOS says behind the entries whether these were all, as `readdir` knows as well.
+- **The matcher goes back only to the last `*` and the last `**`.** AmyRepo's own one tried all of them again. With the shared one its list of Linux (415 ignore files) takes 116 to 121 ms instead of 565, and 726 to 748 instead of
+  1,224 to 1,234 ms of processor time. VS Code is the same, 71 ms. AmyCalls on VS Code: 1.91 to 1.95 instead of 2.03 to 2.05 s, with 7 % more processor time, since it used one thread before.
+
+Against `rg --files`, which does not sort: 65 to 72 ms and 68 to 70 for VS Code, 109 to 113 and 104 to 111 for Linux. Medians of 9 in turns, three times, M1 Max. Rejected: reading level by level with `parallelMap`. That is less
+code and without locks, but it uses all threads, and was 0 to 7 ms slower.
+
 ### Watching files leaves some free for the rest of the program
 
 - **Why:** on macOS, each watched file is an open one, and a program could have at most 10,240. A larger project used up all of them. Then nothing else could be opened: no file, and no connection. `amybuild dev` did not answer any more, and

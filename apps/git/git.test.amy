@@ -1,4 +1,4 @@
-import { glob, decide, readRules } from "./ignore"
+import { glob, decide, readRules } from "../files/ignore"
 import { Inflater, SPARE } from "./inflate"
 import { test } from "test"
 

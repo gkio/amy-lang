@@ -2,7 +2,7 @@
 //! the files of its chain say, the root first and its own last. Pure.
 
 import { Json, Type, copyOf } from "./json"
-import { isPattern } from "./glob"
+import { isPattern } from "../files/glob"
 import { joined, nameOf } from "./path"
 
 /// The settings of one package, or of the root, which has the name `//`.

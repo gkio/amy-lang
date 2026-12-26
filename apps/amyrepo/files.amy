@@ -4,6 +4,8 @@ import { Channel, Sender } from "channels"
 import { FolderEntry, exists, fileInfo, readFile, readFolder } from "fs"
 import { Mutex } from "shared"
 import { Group } from "tasks"
+import { Rules as GitRules, decide, readRules } from "../files/ignore"
+import { excludesOf } from "../files/walk"
 import { Glob, readGlob } from "./glob"
 import { parseJson } from "./json"
 import { stampOf } from "./stamp"
@@ -89,19 +91,9 @@ export struct Files {
   others(): string[] { return this._asked.use(asked => asked.others.map(one => one)) }
 }
 
-/// One line of an ignore file.
-struct Rule {
-  glob: Glob
-  /// `!`: what an earlier line took away comes back.
-  back: bool
-  folders: bool
-  /// Only the name counts, in whatever folder.
-  name: bool
-}
-
-/// The rules of one folder. `above` is the folder around it that has some, or -1.
-/// `wanted`: these count although Git leaves them out.
-struct Rules { base: string, list: Rule[], above: i64, wanted: Glob[] = [] }
+/// The rules of one folder. `above` is the folder around it that has some, or -1. `outer` is the way from there to the workspace, if it is
+/// around it. `wanted`: these count although Git leaves them out.
+struct Rules { base: string, own: GitRules, above: i64, outer: string = "", wanted: Glob[] = [] }
 
 struct Job { path: string, rules: i64, to: Sender<Listing> }
 /// What is in a folder. If it was `known` before, without what is ignored.
@@ -156,10 +148,8 @@ export function listFiles(root: string, since: i64, before: Before, mut unread: 
       folders.push({ path: listing.path, stamp: listing.stamp, names: listing.names })
       let last = listing.rules
       if (listing.ignores.length > 0) {
-        const own: Rule[] = []
-        for (const text of listing.ignores) addRules(text, own)
         for (const name of ignoreFiles) if (listing.files.includes(name)) asked.push(listing.path == "" ? name.clone() : `${listing.path}/${name}`)
-        rules.push({ base: listing.path, list: own, above: last })
+        rules.push({ base: listing.path, own: readRules(listing.ignores.join("\n"), listing.path == "" ? "" : `${listing.path}/`), above: last })
         last = rules.length - 1
       }
       // The root comes first.
@@ -169,17 +159,17 @@ export function listFiles(root: string, since: i64, before: Before, mut unread: 
         // If it is no JSON, somebody else says so.
         try { wanted = named(parseJson(listing.turbo)).map(one => readGlob(one)) } catch { }
         for (const name of turboNames) if (listing.files.includes(name)) asked.push(listing.path == "" ? name.clone() : `${listing.path}/${name}`)
-        rules.push({ base: listing.path, list: [], above: last, wanted })
+        rules.push({ base: listing.path, own: readRules("", ""), above: last, wanted })
         last = rules.length - 1
       }
       const front = listing.path == "" ? "" : `${listing.path}/`
       for (const name of listing.files) {
         const path = `${front}${name}`
-        if (listing.known || !isIgnored(rules, last, path, name, false) || isWanted(rules, last, path)) all.push(path)
+        if (listing.known || !isIgnored(rules, last, path, name.length, false) || isWanted(rules, last, path)) all.push(path)
       }
       for (const name of listing.folders) {
         const path = `${front}${name}`
-        if (!listing.known && (caches.includes(path) || isIgnored(rules, last, path, name, true))) continue
+        if (!listing.known && (caches.includes(path) || isIgnored(rules, last, path, name.length, true))) continue
         const place = before.place(path)
         if (place >= 0) { known.push([place, last]); continue }
         open++
@@ -245,11 +235,10 @@ function addOuterRules(root: string, rules: Rules[]): string[] {
     seen.push(`${above}/.gitignore`)
     try { texts.push([inner, readFile(`${above}/.gitignore`)]) } catch { }
   }
-  for (let i = texts.length - 1; i >= 0; i--) {
-    const own: Rule[] = []
-    addRules(texts[i][1], own)
-    rules.push({ base: `^${texts[i][0]}`, list: own, above: rules.length - 1 })
-  }
+  seen.push(`${above}/.git/info/exclude`)
+  const excludes = excludesOf(`${above}/.git`)
+  if (excludes != "") rules.push({ base: "", own: readRules(excludes, ""), above: -1, outer: inner == "" ? "" : `${inner}/` })
+  for (let i = texts.length - 1; i >= 0; i--) rules.push({ base: "", own: readRules(texts[i][1], ""), above: rules.length - 1, outer: `${texts[i][0]}/` })
   return seen
 }
 
@@ -257,23 +246,6 @@ export function lastSlash(path: string): i64 {
   let at = path.length - 1
   while (at >= 0 && path[at] != "/") at--
   return at
-}
-
-function addRules(text: string, list: Rule[]) {
-  for (const line of text.split("\n")) {
-    let pattern = line.trimEnd()
-    if (pattern == "" || pattern[0] == "#") continue
-    const back = pattern[0] == "!"
-    if (back || pattern[0] == "\\") pattern = pattern.slice(1, pattern.length)
-    const folders = pattern.endsWith("/")
-    if (folders) pattern = pattern.slice(0, pattern.length - 1)
-    if (pattern == "") continue
-    const slash = pattern.indexOf("/")
-    if (slash == 0) pattern = pattern.slice(1, pattern.length)
-    const name = slash == null || pattern.startsWith("**/") && pattern.indexOf("/", 3) == null
-    if (name && slash != null) pattern = pattern.slice(3, pattern.length)
-    list.push({ glob: readGlob(pattern), back, folders, name })
-  }
 }
 
 /// Whether somebody named a file that Git leaves out. A pattern is about a package, and nobody knows yet which folders are some, so it
@@ -294,21 +266,12 @@ function isWanted(rules: Rules[], from: i64, path: string): bool {
 }
 
 /// The last line that fits decides, and the ignore file that is closest.
-function isIgnored(rules: Rules[], from: i64, path: string, name: string, isFolder: bool): bool {
+function isIgnored(rules: Rules[], from: i64, path: string, size: i64, isFolder: bool): bool {
   let at = from
   while (at >= 0) {
-    const { base, list, above } = rules[at]
-    let inner = ""
-    for (let i = list.length - 1; i >= 0; i--) {
-      const rule = list[i]
-      if (rule.folders && !isFolder) continue
-      if (rule.name) { if (!rule.glob.fits(name)) continue }
-      else {
-        if (inner == "") inner = base == "" ? path.clone() : base[0] == "^" ? `${base.slice(1, base.length)}/${path}` : path.slice(base.length + 1, path.length).clone()
-        if (!rule.glob.fits(inner)) continue
-      }
-      return !rule.back
-    }
+    const { own, above, outer } = rules[at]
+    const answer = outer == "" ? decide(own, path, path.length - size, isFolder, false) : decide(own, `${outer}${path}`, outer.length + path.length - size, isFolder, false)
+    if (answer != null) return answer
     at = above
   }
   return false
