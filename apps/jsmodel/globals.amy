@@ -1,0 +1,32 @@
+//! The names that are there without a declaration, by version of JavaScript and by where a program runs.
+import { embedText } from "fs"
+
+/// Lines such as `es2015: Array Boolean undefined*`. What has a `*` may get another value. Made by `globals.py` from the npm package `globals`.
+const LISTS = embedText("./globals.txt")
+
+/// The names of the lists that there are.
+export function environments(): string[] {
+  const all: string[] = []
+  for (const line of LISTS.split("\n")) { const colon = line.indexOf(": "); if (colon != null) all.push(line.slice(0, colon)) }
+  return all
+}
+
+/// The names of all these together, such as `["es2024", "browser"]`, each with whether it may get another value. Fails with `NO_LIST` for a list that
+/// is not there.
+export function globalsOf(lists: string[]): Map<string, bool> throws {
+  const names = new Map<string, bool>()
+  for (const list of lists) {
+    let isThere = false
+    for (const line of LISTS.split("\n")) {
+      if (!line.startsWith(list) || !line.slice(list.length, line.length).startsWith(": ")) continue
+      isThere = true
+      for (const word of line.slice(list.length + 2, line.length).split(" ")) {
+        const canChange = word.endsWith("*")
+        const name = canChange ? word.slice(0, word.length - 1) : word
+        if (canChange || !names.has(name)) names.set(name.clone(), canChange)
+      }
+    }
+    if (!isThere) throw new Error(`there is no list ${list}, only ${environments().join(", ")}`, "NO_LIST")
+  }
+  return names
+}

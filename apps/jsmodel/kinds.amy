@@ -1,0 +1,49 @@
+//! What scopes, symbols and references are.
+
+/// What opened a scope.
+export enum ScopeKind {
+  Script, Module, Function, Arrow, FunctionName, Block, For, Switch, Catch, Class, Field, StaticBlock, With,
+  // TypeScript
+  Type, FunctionType, Conditional, Mapped, Enum, Namespace
+}
+
+/// Flags of a scope. In an UNCERTAIN one, `eval` or `with` can change what a name means.
+export const STRICT: u8 = 1
+export const UNCERTAIN: u8 = 2
+/// The function of a method.
+export const OF_METHOD: u8 = 4
+
+/// `node` opened it. A scope comes after the one it is in. Its symbols are `symbols[first]` to `symbols[first + count]`. What stands before `body` in a
+/// function does not see what the body declares.
+export struct Scope { node: u32, parent: i32, body: u32, first: u32 = 0, count: u32 = 0, kind: ScopeKind, flags: u8 = 0 }
+
+/// How a symbol is declared. One can be several of these, such as an `interface` and a `function`.
+export const VAR: u16 = 1
+export const LET: u16 = 2
+export const CONST: u16 = 4
+export const PARAMETER: u16 = 8
+export const FUNCTION: u16 = 16
+export const CLASS: u16 = 32
+export const CATCH: u16 = 64
+export const IMPORT: u16 = 128
+/// `interface`, `type`, a type parameter, and the name in a mapped type.
+export const TYPE: u16 = 256
+export const ENUM: u16 = 512
+export const MEMBER: u16 = 1024
+export const NAMESPACE: u16 = 2048
+/// What can be meant where a value, a type, or the front of `A.B` in a type stands.
+export const VALUES: u16 = 3839
+export const TYPES: u16 = 4000
+export const SPACES: u16 = 2688
+
+/// What a use does. `const a = 1` writes `a`, and is an INITIAL one.
+export const READ: u8 = 1
+export const WRITE: u8 = 2
+export const INITIAL: u8 = 4
+/// Where it stands. `export { a }` means both.
+export const AS_VALUE: u8 = 8
+export const AS_TYPE: u8 = 16
+/// The front of `A.B` in a type.
+export const AS_SPACE: u8 = 32
+/// `arguments` of a function. It has no symbol, but is not free either.
+export const ARGUMENTS: u8 = 64

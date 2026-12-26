@@ -1,0 +1,407 @@
+//! Goes down a tree once, without calling itself, and says for each name in which scope it is and what is done with it. Pure.
+import { Token } from "../jsparse/token"
+import {
+  ASYNC, COMPUTED, DIRECTIVE, GENERATOR, GLOBAL, HAS_BODY, HAS_DECLARATION, HAS_INIT, HAS_NAME, HAS_PARAMETER, HAS_VALUE, Kind, LET, MODULE, TYPE as TYPE_ONLY,
+  Tree, VAR as PLAIN_VAR
+} from "../jsparse/tree"
+import { OF_METHOD, STRICT, Scope, ScopeKind, UNCERTAIN } from "./kinds"
+
+// What a part means to the node around it. The first is an expression that is read.
+export const USE: u8 = 0
+/// No variable at all.
+export const SKIP: u8 = 1
+/// It gets another value: `=`, or something like `+=` that reads it too.
+export const WRITTEN: u8 = 2
+export const CHANGE: u8 = 3
+/// A name of a type, and the front of `A.B` there.
+export const TYPE: u8 = 4
+export const SPACE: u8 = 5
+/// `export { a }` can mean a value and a type.
+export const BOTH: u8 = 6
+/// The block of a function, which is no scope of its own, and the function of a method.
+const BODY: u8 = 7
+const METHOD: u8 = 8
+/// From here on, it declares a name. They are in the order of the flags of a symbol, so that `1 << what - FIRST` is that flag.
+export const FIRST: u8 = 9
+const VAR: u8 = 9
+const NEAR: u8 = 10
+const FIXED: u8 = 11
+const PARAMETER: u8 = 12
+const FUNCTION: u8 = 13
+const CLASS: u8 = 14
+const CATCH: u8 = 15
+const IMPORT: u8 = 16
+const NEW_TYPE: u8 = 17
+const ENUM: u8 = 18
+const MEMBER: u8 = 19
+const NAMESPACE: u8 = 20
+export const WHAT: u8 = 31
+/// It has a value where it is declared.
+export const INIT: u8 = 128
+
+/// A name that means something. A `var` is declared further out than `scope`.
+export struct Event { node: u32, scope: u32, what: u8 }
+/// A function in a block of an old script, which can be seen in `scope` as well. `node` is its name.
+export struct Late { scope: u32, node: u32 }
+
+export struct Places {
+  scopes: Scope[] = []
+  /// In the order of the text.
+  events: Event[] = []
+  /// In the order of the scopes.
+  late: Late[] = []
+}
+
+struct Walker {
+  scopes: Scope[] = []
+  events: Event[] = []
+  late: Late[] = []
+  /// For each node its scope and what it means, once the node around it was looked at: `scope << 8 | meaning`, since both are always needed together.
+  places: u32[]
+
+  mut open(kind: ScopeKind, node: i64, parent: i64, flags: u8 = 0): i64 {
+    // Such a file would have hundreds of megabytes.
+    if (this.scopes.length >= 16777215) panic("a file with more than 16 million scopes")
+    const strict = parent < 0 ? 0 as u8 : this.scopes[parent].flags & STRICT
+    this.scopes.push({ node: node as u32, parent: parent as i32, body: 0, kind, flags: flags | strict })
+    return this.scopes.length - 1
+  }
+  mut put(node: i64, scope: i64, meaning: u8) {
+    this.places[node] = (scope << 8 | meaning as i64) as u32
+  }
+  /// All parts are the same.
+  mut putAll(tree: Tree, node: i64, scope: i64, meaning: u8) {
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) this.put(part, scope, meaning)
+  }
+  /// `eval` and `with` can see all that is around them.
+  mut doubt(scope: i64) {
+    let at = scope
+    while (at >= 0 && (this.scopes[at].flags & UNCERTAIN) == 0) {
+      this.scopes[at].flags |= UNCERTAIN
+      at = this.scopes[at].parent as i64
+    }
+  }
+}
+
+/// Where a `var` belongs.
+export function outerScope(scopes: Scope[], scope: i64): i64 {
+  let at = scope
+  while (at > 0) {
+    const { kind, parent } = scopes[at]
+    if (kind == ScopeKind.Function || kind == ScopeKind.Arrow || kind == ScopeKind.StaticBlock || kind == ScopeKind.Field || kind == ScopeKind.Namespace) return at
+    at = parent as i64
+  }
+  return 0
+}
+
+export function placesOf(tree: Tree): Places {
+  const count = tree.nodes.length
+  const places: u32[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) places.push(0)
+  let walker: Walker = { places }
+  const root = tree.root()
+  const isModule = tree.has(root, MODULE)
+  walker.open(isModule ? ScopeKind.Module : ScopeKind.Script, root, -1, isModule || isStrict(tree, root) ? STRICT : 0)
+  for (let node = root; node > 0; node--) visit(tree, node, mut walker)
+  // They came from the end to the start.
+  const last = walker.events.length - 1
+  for (let i = 0; i < walker.events.length / 2; i++) walker.events.swap(i, last - i)
+  walker.late.sort((a, b) => a.scope != b.scope ? a.scope as i64 - b.scope as i64 : a.node as i64 - b.node as i64)
+  return { scopes: walker.scopes, events: walker.events, late: walker.late }
+}
+
+/// `as const` names no type.
+function isConst(tree: Tree, type: i64): bool { return tree.kind(type) == Kind.TypeReference && tree.end(type) - tree.start(type) == 5 && tree.source(type) == "const" }
+
+/// Whether a program or the block of a function begins with "use strict".
+function isStrict(tree: Tree, node: i64): bool {
+  let at = tree.nodes[node].first as i64
+  while (at < node) {
+    if (tree.kind(at) == Kind.ExpressionStatement) {
+      if (!tree.has(at, DIRECTIVE)) return false
+      const text = tree.source(tree.last(at))
+      if (text == "\"use strict\"" || text == "'use strict'") return true
+      at++
+      continue
+    }
+    if (tree.kind(at) != Kind.String && tree.kind(at) != Kind.Hashbang) return false
+    at++
+  }
+  return false
+}
+
+/// Whether a statement declares something that only its block sees.
+function isNear(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Variables: return (tree.flags(node) & 7) != PLAIN_VAR
+    case Kind.Function: case Kind.Class: case Kind.Interface: case Kind.TypeAlias: case Kind.Enum: case Kind.Module: case Kind.ImportEquals: return true
+    default: return false
+  }
+}
+
+/// Says for each part of a node in which scope it is and what it means.
+function visit(tree: Tree, node: i64, mut walker: Walker) {
+  const kind = tree.kind(node)
+  const last = tree.last(node)
+  // Of what has no parts, only names matter. An empty block needs no scope either.
+  if (last == 0 && kind != Kind.Name && kind != Kind.String && kind != Kind.JsxName) return
+  const place = walker.places[node]
+  const scope = (place >> 8) as i64
+  const meaning = (place & 255) as u8
+  const base = meaning & WHAT
+  switch (kind) {
+    case Kind.Name:
+      if (base == SKIP) return
+      walker.events.push({ node: node as u32, scope: scope as u32, what: meaning })
+    case Kind.String:
+      if (base == MEMBER) walker.events.push({ node: node as u32, scope: scope as u32, what: meaning })
+    case Kind.JsxName:
+      // `<div>` is text. Only what does not begin with a small letter is a variable.
+      if (base == SKIP) return
+      const letter = tree.text[tree.start(node)]
+      if (base == USE && letter >= "a" && letter <= "z" || tree.source(node) == "this") return
+      walker.events.push({ node: node as u32, scope: scope as u32, what: USE })
+
+    // ---- Statements ----
+    case Kind.Block:
+      if (base == BODY) { walker.putAll(tree, node, scope, USE); return }
+      let needsScope = false
+      for (let part = last; part != 0 && !needsScope; part = tree.before(node, part)) needsScope = isNear(tree, part)
+      walker.putAll(tree, node, needsScope ? walker.open(ScopeKind.Block, node, scope) : scope, USE)
+    case Kind.For: case Kind.ForIn: case Kind.ForOf:
+      const first = tree.firstPart(node)
+      const isLoop = tree.kind(node) == Kind.For
+      const inner = tree.kind(first) == Kind.Variables && (tree.flags(first) & 7) != PLAIN_VAR && (!isLoop || tree.has(node, HAS_INIT)) ? walker.open(ScopeKind.For, node, scope) : scope
+      walker.putAll(tree, node, inner, USE)
+      if (!isLoop) walker.put(first, inner, tree.kind(first) == Kind.Variables ? USE | INIT : WRITTEN)
+    case Kind.Switch:
+      const first = tree.firstPart(node)
+      walker.putAll(tree, node, last == first ? scope : walker.open(ScopeKind.Switch, node, scope), USE)
+      walker.put(first, scope, USE)
+    case Kind.Catch:
+      const has = tree.has(node, HAS_PARAMETER)
+      const inner = has ? walker.open(ScopeKind.Catch, node, scope) : scope
+      walker.putAll(tree, node, inner, USE)
+      if (has) walker.put(tree.before(node, last), inner, CATCH)
+    case Kind.With:
+      const inner = walker.open(ScopeKind.With, node, scope)
+      walker.doubt(inner)
+      walker.put(last, inner, USE)
+      walker.put(tree.before(node, last), scope, USE)
+    case Kind.Variables:
+      const how = tree.flags(node) & 7
+      walker.putAll(tree, node, scope, (how == PLAIN_VAR ? VAR : how == LET ? NEAR : FIXED) | meaning & INIT)
+    case Kind.Declarator:
+      walker.put(last, scope, USE)
+      const target = tree.has(node, HAS_VALUE) ? tree.before(node, last) : last
+      walker.put(target, scope, tree.has(node, HAS_VALUE) ? meaning | INIT : meaning)
+    case Kind.Labeled:
+      walker.put(last, scope, USE)
+      walker.put(tree.before(node, last), scope, SKIP)
+
+    // ---- Functions and classes ----
+    case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: visitFunction(tree, node, scope, base == METHOD, mut walker)
+    case Kind.Parameter:
+      walker.put(last, scope, meaning)
+      // The decorators of a method's parameters belong to the class.
+      const around = (walker.scopes[scope].flags & OF_METHOD) != 0 ? walker.scopes[scope].parent as i64 : scope
+      for (let part = tree.before(node, last); part != 0; part = tree.before(node, part)) walker.put(part, around, USE)
+    case Kind.Class: case Kind.ClassExpression:
+      const inner = walker.open(ScopeKind.Class, node, scope, STRICT)
+      let isFront = tree.has(node, HAS_NAME)
+      for (let part = last; part != 0; part = tree.before(node, part)) walker.put(part, tree.kind(part) == Kind.Decorator ? scope : inner, USE)
+      if (isFront) {
+        let name = 0
+        for (let part = last; part != 0; part = tree.before(node, part)) if (tree.kind(part) != Kind.Decorator) name = part
+        walker.put(name, tree.kind(node) == Kind.Class ? scope : inner, CLASS)
+      }
+    case Kind.Method: case Kind.Field: case Kind.Accessor:
+      let key = 0
+      const isMethod = tree.kind(node) == Kind.Method
+      const hasValue = isMethod || tree.has(node, HAS_VALUE)
+      for (let part = last; part != 0; part = tree.before(node, part)) {
+        walker.put(part, scope, USE)
+        if (tree.kind(part) != Kind.Decorator && tree.kind(part) != Kind.Modifiers) key = part
+      }
+      if (isMethod) walker.put(last, scope, METHOD)
+      else if (hasValue) walker.put(last, walker.open(ScopeKind.Field, last, scope), USE)
+      if (!tree.has(node, COMPUTED)) walker.put(key, scope, SKIP)
+    case Kind.StaticBlock: walker.putAll(tree, node, walker.open(ScopeKind.StaticBlock, node, scope), USE)
+
+    // ---- Modules ----
+    case Kind.ImportDefault: case Kind.ImportNamespace: walker.put(last, scope, IMPORT)
+    case Kind.ImportSpecifier:
+      walker.putAll(tree, node, scope, SKIP)
+      walker.put(last, scope, IMPORT)
+    case Kind.ExportNamed:
+      if (tree.has(node, HAS_DECLARATION)) { walker.putAll(tree, node, scope, USE); return }
+      let isElsewhere = false
+      for (let part = last; part != 0; part = tree.before(node, part)) if (tree.kind(part) == Kind.String) isElsewhere = true
+      walker.putAll(tree, node, scope, isElsewhere ? SKIP : tree.has(node, TYPE_ONLY) ? TYPE : BOTH)
+    case Kind.ExportSpecifier:
+      walker.putAll(tree, node, scope, SKIP)
+      walker.put(tree.firstPart(node), scope, base != SKIP && tree.has(node, TYPE_ONLY) ? TYPE : base)
+    case Kind.ExportDefault: case Kind.ExportAssignment:
+      let inside = last
+      while (tree.kind(inside) == Kind.Paren) inside = tree.last(inside)
+      walker.put(last, scope, tree.kind(inside) == Kind.Name ? BOTH : USE)
+    case Kind.ExportAll: case Kind.ImportAttribute: case Kind.NamespaceExport: case Kind.Break: case Kind.Continue: walker.putAll(tree, node, scope, SKIP)
+
+    // ---- Expressions and patterns ----
+    case Kind.Assign:
+      walker.put(last, scope, USE)
+      walker.put(tree.before(node, last), scope, tree.flags(node) == Token.Assign as u8 ? WRITTEN : CHANGE)
+    case Kind.Update: walker.put(last, scope, CHANGE)
+    case Kind.Paren: case Kind.NonNull: case Kind.ObjectPattern: case Kind.ArrayPattern: case Kind.Rest: walker.putAll(tree, node, scope, meaning)
+    case Kind.As: case Kind.Satisfies:
+      walker.put(last, scope, isConst(tree, last) ? SKIP : USE)
+      walker.put(tree.before(node, last), scope, meaning)
+    case Kind.TypeAssertion:
+      walker.put(last, scope, meaning)
+      const type = tree.before(node, last)
+      walker.put(type, scope, isConst(tree, type) ? SKIP : USE)
+    case Kind.Default:
+      walker.put(last, scope, USE)
+      walker.put(tree.before(node, last), scope, base >= FIRST ? meaning | INIT : meaning)
+    case Kind.Typed:
+      const hasType = tree.kind(last) == Kind.TypeAnnotation
+      if (hasType) walker.put(last, scope, USE)
+      walker.put(hasType ? tree.before(node, last) : last, scope, meaning)
+    case Kind.Property:
+      walker.put(last, scope, meaning)
+      const key = tree.before(node, last)
+      if (key != 0) walker.put(key, scope, tree.has(node, COMPUTED) ? USE : SKIP)
+    case Kind.Member:
+      walker.put(last, scope, SKIP)
+      const object = tree.before(node, last)
+      // `extends A.B` of an interface.
+      walker.put(object, scope, base == TYPE || base == SPACE ? SPACE : USE)
+    case Kind.Call:
+      walker.putAll(tree, node, scope, USE)
+      const callee = tree.firstPart(node)
+      if (tree.kind(callee) == Kind.Name && tree.end(callee) - tree.start(callee) == 4 && tree.source(callee) == "eval") walker.doubt(scope)
+
+    // ---- JSX ----
+    case Kind.JsxOpening: case Kind.JsxClosing: walker.putAll(tree, node, scope, USE)
+    case Kind.JsxMember:
+      walker.put(last, scope, SKIP)
+      // In front of a dot, small letters are a variable too.
+      walker.put(tree.before(node, last), scope, SPACE)
+    case Kind.JsxNamespaced: walker.putAll(tree, node, scope, SKIP)
+    case Kind.JsxAttribute:
+      walker.putAll(tree, node, scope, USE)
+      walker.put(tree.firstPart(node), scope, SKIP)
+
+    // ---- TypeScript: declarations ----
+    case Kind.Interface: case Kind.TypeAlias:
+      let name = 0
+      let hasParameters = false
+      for (let part = last; part != 0; part = tree.before(node, part)) { name = part; if (tree.kind(part) == Kind.TypeParameters) hasParameters = true }
+      walker.putAll(tree, node, hasParameters ? walker.open(ScopeKind.Type, node, scope) : scope, USE)
+      walker.put(name, scope, NEW_TYPE)
+    case Kind.InterfaceHeritage: case Kind.Implements:
+      walker.putAll(tree, node, scope, USE)
+      walker.put(tree.firstPart(node), scope, TYPE)
+    case Kind.Enum:
+      walker.put(last, walker.open(ScopeKind.Enum, node, scope), USE)
+      walker.put(tree.before(node, last), scope, ENUM)
+    case Kind.EnumMember:
+      walker.putAll(tree, node, scope, USE)
+      const key = tree.firstPart(node)
+      if (!tree.has(node, COMPUTED) || tree.kind(key) == Kind.String) walker.put(key, scope, MEMBER)
+    case Kind.Module:
+      const name = tree.firstPart(node)
+      if (last != name) walker.put(last, walker.open(ScopeKind.Namespace, node, scope), USE)
+      walker.put(name, scope, tree.has(node, GLOBAL) || tree.kind(name) == Kind.String ? SKIP : NAMESPACE)
+    case Kind.ImportEquals:
+      walker.put(last, scope, USE)
+      walker.put(tree.before(node, last), scope, IMPORT)
+
+    // ---- Types ----
+    case Kind.TypeReference:
+      walker.putAll(tree, node, scope, USE)
+      walker.put(tree.firstPart(node), scope, base == SKIP ? SKIP : TYPE)
+    case Kind.QualifiedName:
+      walker.put(last, scope, SKIP)
+      walker.put(tree.before(node, last), scope, base == TYPE ? SPACE : meaning)
+    case Kind.TypeParameter:
+      walker.putAll(tree, node, scope, USE)
+      walker.put(tree.firstPart(node), base == NEW_TYPE ? inferScope(tree, node, scope, walker.scopes) : scope, NEW_TYPE)
+    case Kind.InferType: walker.put(last, scope, NEW_TYPE)
+    case Kind.TupleMember:
+      walker.put(last, scope, USE)
+      walker.put(tree.before(node, last), scope, SKIP)
+    case Kind.FunctionType: case Kind.ConstructorType: case Kind.CallSignature: case Kind.ConstructSignature:
+      putSignature(tree, node, walker.open(ScopeKind.FunctionType, node, scope), 0, mut walker)
+    case Kind.MethodSignature:
+      const key = tree.firstPart(node)
+      putSignature(tree, node, walker.open(ScopeKind.FunctionType, node, scope), key, mut walker)
+      walker.put(key, scope, tree.has(node, COMPUTED) ? USE : SKIP)
+    case Kind.PropertySignature:
+      walker.putAll(tree, node, scope, USE)
+      if (!tree.has(node, COMPUTED)) walker.put(tree.firstPart(node), scope, SKIP)
+    case Kind.IndexSignature:
+      for (let part = last; part != 0; part = tree.before(node, part)) walker.put(part, scope, tree.kind(part) == Kind.TypeAnnotation ? USE : SKIP)
+    case Kind.ConditionalType:
+      const inner = walker.open(ScopeKind.Conditional, node, scope)
+      walker.putAll(tree, node, inner, USE)
+      // What `infer` declares is not there if the answer is no.
+      walker.put(last, scope, USE)
+      walker.scopes[inner].body = tree.before(node, tree.before(node, last)) as u32
+    case Kind.MappedType:
+      const inner = walker.open(ScopeKind.Mapped, node, scope)
+      walker.putAll(tree, node, inner, USE)
+      walker.put(tree.firstPart(node), inner, NEW_TYPE)
+    case Kind.ImportType:
+      for (let part = last; part != 0; part = tree.before(node, part)) walker.put(part, scope, tree.kind(part) == Kind.Name || tree.kind(part) == Kind.QualifiedName ? SKIP : USE)
+    default: walker.putAll(tree, node, scope, USE)
+  }
+}
+
+function visitFunction(tree: Tree, node: i64, scope: i64, isMethod: bool, mut walker: Walker) {
+  const kind = tree.kind(node)
+  const last = tree.last(node)
+  const name = kind != Kind.Arrow && tree.has(node, HAS_NAME) ? tree.firstPart(node) : 0
+  let around = scope
+  if (name != 0 && kind == Kind.FunctionExpression) around = walker.open(ScopeKind.FunctionName, node, scope)
+  const inner = walker.open(kind == Kind.Arrow ? ScopeKind.Arrow : ScopeKind.Function, node, around, isMethod ? OF_METHOD : 0)
+  for (let part = last; part != 0; part = tree.before(node, part)) {
+    const what = tree.kind(part)
+    walker.put(part, inner, what == Kind.TypeAnnotation || what == Kind.TypeParameters ? USE : PARAMETER)
+  }
+  if (name != 0) {
+    walker.put(name, around, FUNCTION)
+    if (kind == Kind.Function && !tree.has(node, ASYNC) && !tree.has(node, GENERATOR) && walker.scopes[scope].kind != ScopeKind.Script && (walker.scopes[scope].flags & STRICT) == 0) {
+      const outer = outerScope(walker.scopes, scope)
+      if (outer != scope) walker.late.push({ scope: outer as u32, node: name as u32 })
+    }
+  }
+  if (tree.has(node, HAS_BODY)) {
+    walker.put(last, inner, BODY)
+    walker.scopes[inner].body = tree.nodes[last].first
+    if (isStrict(tree, last)) walker.scopes[inner].flags |= STRICT
+  } else if (kind == Kind.Arrow) {
+    walker.put(last, inner, USE)
+    walker.scopes[inner].body = tree.nodes[last].first
+  }
+}
+
+function putSignature(tree: Tree, node: i64, scope: i64, key: i64, mut walker: Walker) {
+  for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+    if (part == key) continue
+    const kind = tree.kind(part)
+    walker.put(part, scope, kind == Kind.TypeAnnotation || kind == Kind.TypeParameters ? USE : PARAMETER)
+  }
+}
+
+/// `infer` declares a name for the closest conditional type with it behind `extends`.
+function inferScope(tree: Tree, node: i64, scope: i64, scopes: Scope[]): i64 {
+  let at = scope
+  while (at >= 0) {
+    const { kind, body, parent } = scopes[at]
+    // `body` is the part behind `extends`.
+    if (kind == ScopeKind.Conditional && node <= body as i64 && node >= tree.nodes[body as i64].first as i64) return at
+    at = parent as i64
+  }
+  return scope
+}

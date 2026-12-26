@@ -1,0 +1,36 @@
+//! Prints the scopes (S), symbols (V) and references (R) of each file in a list, for `compare.cjs`.
+import { readFile, writeOutput } from "fs"
+import { args } from "process"
+import { ScopeKind } from "../../apps/jsmodel/kinds"
+import { modelOf } from "../../apps/jsmodel/model"
+import { parse } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { Kind } from "../../apps/jsparse/tree"
+
+let out = ""
+for (const line of (try readFile(args()[0])).trim().split("\n")) {
+  const words = line.split("\t")
+  const path = words[0]
+  const text = try readFile(path)
+  const language = path.endsWith(".d.ts") ? Language.Declarations : path.endsWith(".tsx") ? Language.Tsx : path.endsWith(".ts") ? Language.TypeScript : Language.Jsx
+  const tree = parse(text, language, words[1] == "module" ? Goal.Module : Goal.Script)
+  out += `F\t${path}\n`
+  const problem = tree.problem
+  if (problem != null) { out += `X\t${problem.at}\t${problem.message}\n`; continue }
+  const model = modelOf(tree)
+  for (let i = 0; i < model.scopes.length; i++) {
+    const { node: opener, parent, kind, flags } = model.scopes[i]
+    // Others have no node for parentheses.
+    let node = opener as i64
+    while (kind == ScopeKind.Field && tree.kind(node) == Kind.Paren) node = tree.last(node)
+    out += `S\t${i}\t${kind}\t${parent}\t${tree.start(node)}\t${tree.end(node)}\t${flags}\n`
+  }
+  for (let i = 0; i < model.symbols.length; i++) {
+    const { scope, flags, twin } = model.symbols[i]
+    out += `V\t${i}\t${model.nameOf(i)}\t${scope}\t${flags}\t${twin}\t`
+    for (const node of model.declarationsOf(i)) out += `${tree.start(node as i64)} `
+    out += "\n"
+  }
+  for (const { node, name: _, symbol, scope, flags } of model.references) out += `R\t${tree.start(node as i64)}\t${symbol}\t${scope}\t${flags}\n`
+}
+try writeOutput(out)

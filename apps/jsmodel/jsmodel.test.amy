@@ -1,0 +1,45 @@
+import { test } from "test"
+import { Goal, Language } from "../jsparse/scan"
+import { parse } from "../jsparse/parse"
+import { globalsOf } from "./globals"
+import { ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, READ, UNCERTAIN, WRITE } from "./kinds"
+import { modelOf, parentsOf } from "./model"
+
+/// Each reference with the place of its first declaration, `twin` for a function seen outside of its block, `own` for `arguments` or `-`. Behind it
+/// `r` and `w` for read and written, `v` and `t` for value and type. At the end the names that nobody declares.
+function said(text: string, goal: Goal): string {
+  const tree = parse(text, Language.Tsx, goal)
+  const model = modelOf(tree)
+  let out = ""
+  for (const { node: _, name, symbol, flags } of model.references) {
+    const from = symbol < 0 ? (flags & ARGUMENTS) != 0 ? "own" : "-" : model.symbols[symbol as i64].count == 0 ? "twin" : `${tree.start(model.declarationsOf(symbol as i64)[0] as i64)}`
+    out += `${model.names[name as i64]}:${from}${(flags & READ) != 0 ? "r" : ""}${(flags & WRITE) != 0 ? "w" : ""}${(flags & AS_VALUE) != 0 ? "v" : ""}${(flags & (AS_TYPE | AS_SPACE)) != 0 ? "t" : ""} `
+  }
+  return `${out}| ${model.free(true).join()}`
+}
+
+test("each name finds its declaration", t => {
+  const cases: [string, string][] = [
+    ["let a = 1; { a++; var b = a; let a; [a] = b }", "a:4wv a:33rwv b:22wv a:33rv a:33wv b:22rv | "],
+    ["try { } catch (e) { var e = 1; e }", "e:15wv e:15rv | "],
+    ["function f(a = x, c = arguments) { var x; return () => arguments }", "a:11wv x:-rv c:18wv arguments:ownrv arguments:ownrv | x"],
+    ["{ function g() { } } g(); { let h; { function h() { } } } h()", "g:twinrv h:-rv | h"],
+    ["type Q<T> = T extends (infer U)[] ? U : U; namespace N.M { } let n: N.M; interface N { }", "T:7rt U:29rt U:-rt N:53rt | U"],
+    ["\\u0061 = a; const s = <Shop.Item b={div}><div /></Shop.Item>", "a:-wv a:-rv s:18wv Shop:-rv div:-rv Shop:-rv | a,Shop,div"],
+    ["enum E { \"'b'\", 'b', c = b }", "b:16rv | "],
+    ["enum E { a, 'b', c = a | b } class C { static x = C; [E.a] = this }", "a:9rv b:12rv C:35rv E:5rv | "],
+  ]
+  for (const [text, want] of cases) t.is(said(text, Goal.Script), want)
+  t.is(said("type A = 1; const A = 2; export { A }; export type { A as B }; let v: typeof A", Goal.Module), "A:5wv A:5rvt A:5rt A:5rv | ")
+})
+
+test("questions about a model", t => {
+  const tree = parse("const a = 1; function f() { eval('a'); return a } a", Language.JavaScript, Goal.Script)
+  const model = modelOf(tree)
+  const a = model.find(1, "a")
+  t.is(model.usesIn(a).length, 3)
+  t.is(model.at(model.references[model.usesIn(a)[2] as i64].node as i64), model.usesIn(a)[2] as i64)
+  t.ok(model.scopes.every(scope => (scope.flags & UNCERTAIN) != 0))
+  t.is(parentsOf(tree)[tree.root() - 1] as i64, tree.root())
+  t.is((try globalsOf(["es5", "browser"])).get("window") ?? true, false)
+})

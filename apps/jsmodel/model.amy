@@ -1,0 +1,307 @@
+//! What every name in a file means: which declaration, in which scope, whether it is read or written, and whether it is a value or a type. Pure.
+//!
+//! `places.amy` goes down the tree once and says for each name where it is and what is done with it. Here the names become numbers, those that are declared
+//! become symbols, and each use finds its symbol. All of it is kept in a few flat lists, as in oxc.
+import { unescaped } from "../jsparse/characters"
+import { ESCAPED, Kind, Tree } from "../jsparse/tree"
+import {
+  ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, FUNCTION, INITIAL, SPACES, Scope, ScopeKind, TYPES, VALUES, VAR, WRITE
+} from "./kinds"
+import { Event, FIRST, INIT, Late, WHAT, outerScope, placesOf } from "./places"
+
+/// Its declarations are `declarations[first]` to `declarations[first + count]`, and its uses `usesOf[uses]` to `usesOf[uses + useCount]`. `twin` is what a
+/// function in a block of an old script is outside of that block, or -1. Both need one name.
+export struct Symbol { name: u32, scope: u32, first: u32, count: u32 = 0, uses: u32 = 0, useCount: u32 = 0, twin: i32 = -1, flags: u16 = 0 }
+
+/// `symbol` is -1 if nothing in the file declares it.
+export struct Reference { node: u32, name: u32, scope: u32, symbol: i32, flags: u8 }
+
+export struct Model {
+  /// Each name once, without escapes.
+  names: string[]
+  scopes: Scope[]
+  /// Those of a scope stand together, in the order of the text.
+  symbols: Symbol[]
+  /// Nodes: a Name, or the String of a member in an `enum`.
+  declarations: u32[]
+  /// In the order of the text.
+  references: Reference[]
+  usesOf: u32[]
+
+  nameOf(symbol: i64): ref string { return this.names[this.symbols[symbol].name as i64] }
+  /// The symbols of a scope.
+  symbolsIn(scope: i64): ref Symbol[] { const { first, count } = this.scopes[scope]; return this.symbols.slice(first as i64, (first + count) as i64) }
+  /// The nodes that declare a symbol.
+  declarationsOf(symbol: i64): ref u32[] { const { first, count } = this.symbols[symbol]; return this.declarations.slice(first as i64, (first + count) as i64) }
+  /// The numbers of all references to a symbol, in the order of the text.
+  usesIn(symbol: i64): ref u32[] { const { uses, useCount } = this.symbols[symbol]; return this.usesOf.slice(uses as i64, (uses + useCount) as i64) }
+
+  /// The reference at a node, or -1.
+  at(node: i64): i64 {
+    let low = 0
+    let high = this.references.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if ((this.references[middle].node as i64) < node) low = middle + 1
+      else high = middle
+    }
+    return low < this.references.length && this.references[low].node as i64 == node ? low : -1
+  }
+
+  /// What a name means in a scope, or -1. For tools that add code. `can` is VALUES, TYPES or both.
+  find(scope: i64, name: string, can: u16 = 0xffff): i64 {
+    let at = scope
+    while (at >= 0) {
+      const { first, count, parent } = this.scopes[at]
+      for (let i = first as i64; i < (first + count) as i64; i++) if ((this.symbols[i].flags & can) != 0 && this.nameOf(i) == name) return i
+      at = parent as i64
+    }
+    return -1
+  }
+
+  /// Names that the file uses and does not declare, each once, in the order of the text. Only values, or also types.
+  free(types: bool = false): string[] {
+    const isKnown = this.names.map(_ => false)
+    const free: string[] = []
+    for (const { name, symbol, flags } of this.references) {
+      if (symbol >= 0 || (flags & ARGUMENTS) != 0 || isKnown[name as i64] || !types && (flags & AS_VALUE) == 0) continue
+      isKnown[name as i64] = true
+      free.push(this.names[name as i64])
+    }
+    return free
+  }
+}
+
+/// The node that each node is a part of. The program has 0.
+export function parentsOf(tree: Tree): u32[] {
+  const parents: u32[] = Array.withRoom(tree.nodes.length)
+  for (let i = 0; i < tree.nodes.length; i++) parents.push(0)
+  for (let node = tree.root(); node > 0; node--) {
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) parents[part] = node as u32
+  }
+  return parents
+}
+
+/// The tree has to be one without a problem.
+export function modelOf(tree: Tree): Model {
+  let places = placesOf(tree)
+  let table: Table = { ids: new Map(), names: [], recent: [] }
+  for (let i = 0; i < RECENT; i++) table.recent.push(-1)
+  const names: u32[] = Array.withRoom(places.events.length)
+  for (const { node } of places.events) names.push(table.id(tree, node as i64) as u32)
+  let model: Model = { names: table.names, scopes: places.scopes, symbols: [], declarations: [], references: [], usesOf: [] }
+  declare(places.events, names, places.late, mut model)
+  resolve(tree, places.events, names, mut model)
+  sortUses(mut model)
+  return model
+}
+
+const RECENT = 4096
+
+struct Table {
+  ids: Map<string, i64>
+  names: string[]
+  /// What was looked up last, by a few letters and the length: most names come again soon, and need no hash then.
+  recent: i32[]
+
+  /// The number of the name at a node. `\u0061` and `a` are the same.
+  mut id(tree: Tree, node: i64): i64 {
+    const source = tree.source(node)
+    // The text of a member in an `enum` has quotes.
+    if (tree.kind(node) == Kind.String) return this.add(unescaped(source.slice(1, source.length - 1)))
+    if (tree.kind(node) == Kind.Name && tree.has(node, ESCAPED)) return this.add(unescaped(source))
+    const length = source.length
+    const slot = (length * 37 + source[0] as i64 * 131 + source[length - 1] as i64 * 1031 + source[length / 2] as i64 * 517) & RECENT - 1
+    const maybe = this.recent[slot] as i64
+    if (maybe >= 0 && this.names[maybe] == source) return maybe
+    const id = this.ids.get(source) ?? this.add(source.clone())
+    this.recent[slot] = id as i32
+    return id
+  }
+  mut add(own name: string): i64 {
+    const known = this.ids.get(name)
+    if (known != null) return known
+    this.ids.set(name.clone(), this.names.length)
+    this.names.push(name)
+    return this.names.length - 1
+  }
+}
+
+/// Makes the symbols. The declarations are put together by scope first, which only takes counting. Then a list with the last symbol of each name says
+/// whether a scope has it already, so no pair of scope and name has to be looked up.
+function declare(events: Event[], names: u32[], late: Late[], mut model: Model) {
+  let starts: u32[] = Array.withRoom(model.scopes.length + 1)
+  for (let i = 0; i <= model.scopes.length; i++) starts.push(0)
+  let total = 0
+  // The first of all kinds is `var`.
+  for (const { scope, what } of events) if ((what & WHAT) >= FIRST) {
+    starts[((what & WHAT) == FIRST ? outerScope(model.scopes, scope as i64) : scope as i64) + 1]++
+    total++
+  }
+  for (let i = 1; i < starts.length; i++) starts[i] += starts[i - 1]
+  const order: u32[] = Array.withRoom(total)
+  for (let i = 0; i < total; i++) order.push(0)
+  const next = starts.map(x => x)
+  for (let i = 0; i < events.length; i++) {
+    if ((events[i].what & WHAT) < FIRST) continue
+    const scope = (events[i].what & WHAT) == FIRST ? outerScope(model.scopes, events[i].scope as i64) : events[i].scope as i64
+    order[next[scope] as i64] = i as u32
+    next[scope]++
+  }
+
+  const last: i32[] = model.names.map(_ => -1 as i32)
+  model.symbols.reserve(total + late.length)
+  model.declarations.reserve(total)
+  // The symbol of each declaration in `order`.
+  const symbolOf: i32[] = Array.withRoom(total)
+  let nextLate = 0
+  const twins: [i64, i64][] = []
+  for (let scope = 0; scope < model.scopes.length; scope++) {
+    const first = model.symbols.length
+    model.scopes[scope].first = first as u32
+    for (let i = starts[scope] as i64; i < starts[scope + 1] as i64; i++) {
+      const event = events[order[i] as i64]
+      const name = names[order[i] as i64]
+      let symbol = last[name as i64]
+      if (symbol < first as i32) {
+        symbol = model.symbols.length as i32
+        model.symbols.push({ name, scope: scope as u32, first: 0 })
+        last[name as i64] = symbol
+      }
+      model.symbols[symbol as i64].count++
+      model.symbols[symbol as i64].flags |= (1 << ((event.what & WHAT) - FIRST) as i64) as u16
+      symbolOf.push(symbol)
+    }
+    while (nextLate < late.length && late[nextLate].scope as i64 == scope) {
+      const { node } = late[nextLate]
+      const event = eventAt(events, node)
+      nextLate++
+      const name = names[event]
+      if (isHidden(events, names, order, starts, model.scopes, scope, event)) continue
+      if (last[name as i64] < first as i32) {
+        model.symbols.push({ name, scope: scope as u32, first: 0, flags: VAR })
+        last[name as i64] = (model.symbols.length - 1) as i32
+      } else if ((model.symbols[last[name as i64] as i64].flags & (VAR | FUNCTION)) == 0) continue
+      twins.push([event, last[name as i64] as i64])
+    }
+    model.scopes[scope].count = (model.symbols.length - first) as u32
+  }
+
+  // The declarations of each symbol, in the order of the text.
+  let sum: u32 = 0
+  for (mut symbol of model.symbols) { symbol.first = sum; sum += symbol.count }
+  const places = model.symbols.map(one => one.first)
+  for (let i = 0; i < total; i++) model.declarations.push(0)
+  for (let i = 0; i < total; i++) {
+    const symbol = symbolOf[i] as i64
+    model.declarations[places[symbol] as i64] = events[order[i] as i64].node
+    places[symbol]++
+  }
+  for (const [event, twin] of twins) {
+    const scope = events[event].scope as i64
+    for (let i = starts[scope] as i64; i < starts[scope + 1] as i64; i++) if (order[i] as i64 == event) model.symbols[symbolOf[i] as i64].twin = twin as i32
+  }
+}
+
+/// The event of a node that has one.
+function eventAt(events: Event[], node: u32): i64 {
+  let low = 0
+  let high = events.length
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (events[middle].node < node) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+/// Whether something between the block of a function and `outer` has its name, so that nobody sees it there.
+function isHidden(events: Event[], names: u32[], order: u32[], starts: u32[], scopes: Scope[], outer: i64, event: i64): bool {
+  let scope = scopes[events[event].scope as i64].parent as i64
+  while (scope > outer) {
+    for (let i = starts[scope] as i64; i < starts[scope + 1] as i64; i++) if (names[order[i] as i64] == names[event]) return true
+    scope = scopes[scope].parent as i64
+  }
+  return false
+}
+
+/// Finds the symbol of each use. `current` has what each name means in the scope of the last use, and `hidden` what a symbol hides around it. From one use to
+/// the next, only the scopes between them are left and entered.
+function resolve(tree: Tree, events: Event[], names: u32[], mut model: Model) {
+  const current: i32[] = model.names.map(_ => -1 as i32)
+  const hidden: i32[] = model.symbols.map(_ => -1 as i32)
+  const way: i64[] = []
+  let here = -1
+  const own = (model.names.indexOf("arguments") ?? -1) as u32
+  let total = 0
+  for (const { what } of events) if ((what & WHAT) < FIRST || (what & INIT) != 0) total++
+  model.references.reserve(total)
+  for (let i = 0; i < events.length; i++) {
+    const { node, scope, what } = events[i]
+    const isDeclared = (what & WHAT) >= FIRST
+    if (isDeclared && (what & INIT) == 0) continue
+    if (scope as i64 != here) {
+      let target = scope as i64
+      while (here != target) {
+        if (here > target) {
+          const { first, count, parent } = model.scopes[here]
+          for (let k = first as i64; k < (first + count) as i64; k++) current[model.symbols[k].name as i64] = hidden[k]
+          here = parent as i64
+        } else { way.push(target); target = model.scopes[target].parent as i64 }
+      }
+      while (true) {
+        const inner = way.pop()
+        if (inner == null) break
+        const { first, count } = model.scopes[inner]
+        for (let k = first as i64; k < (first + count) as i64; k++) {
+          const name = model.symbols[k].name as i64
+          hidden[k] = current[name]
+          current[name] = k as i32
+        }
+        here = inner
+      }
+    }
+    const name = names[i]
+    const flags = isDeclared ? WRITE | INITIAL | AS_VALUE : FLAGS[(what & WHAT) as i64]
+    const can = (flags & AS_SPACE) != 0 ? SPACES : (flags & (AS_VALUE | AS_TYPE)) == AS_VALUE ? VALUES : (flags & AS_VALUE) != 0 ? VALUES | TYPES : TYPES
+    let symbol = current[name as i64]
+    while (symbol >= 0) {
+      const { flags: is, scope: inside, first, count } = model.symbols[symbol as i64]
+      if ((is & can) != 0) {
+        const body = model.scopes[inside as i64].body
+        // What the body of a function declares is not there yet in its parameters.
+        if (node >= body || count == 0 || model.declarations[first as i64] < body) break
+      }
+      symbol = hidden[symbol as i64]
+    }
+    // Each function but an arrow has its own, whatever is declared around it.
+    if (name == own && (flags & AS_VALUE) != 0) {
+      const inside = functionAround(model.scopes, scope as i64)
+      if (inside >= 0 && (symbol < 0 || (model.symbols[symbol as i64].scope as i64) < inside)) { model.references.push({ node, name, scope, symbol: -1, flags: flags | ARGUMENTS }); continue }
+    }
+    model.references.push({ node, name, scope, symbol, flags })
+  }
+}
+/// By what is done with a name: see `places.amy`.
+const FLAGS: u8[] = [9, 0, 10, 11, 17, 33, 25]
+
+function functionAround(scopes: Scope[], scope: i64): i64 {
+  let at = scope
+  while (at >= 0 && scopes[at].kind != ScopeKind.Function) at = scopes[at].parent as i64
+  return at
+}
+
+function sortUses(mut model: Model) {
+  for (const { symbol } of model.references) if (symbol >= 0) model.symbols[symbol as i64].useCount++
+  let sum: u32 = 0
+  for (mut symbol of model.symbols) { symbol.uses = sum; sum += symbol.useCount }
+  const next = model.symbols.map(one => one.uses)
+  model.usesOf.reserve(sum as i64)
+  for (let i = 0; i < sum as i64; i++) model.usesOf.push(0)
+  for (let i = 0; i < model.references.length; i++) {
+    const symbol = model.references[i].symbol as i64
+    if (symbol < 0) continue
+    model.usesOf[next[symbol] as i64] = i as u32
+    next[symbol]++
+  }
+}

@@ -1311,6 +1311,20 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   What was in a row on one baseline could stay where it had only been tried, if the row was measured once more and then found to be placed already ([#180](https://github.com/gkio/amy-lang/pull/180)).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
+### Names find their declarations by counting ([#277](https://github.com/gkio/amy-lang/issues/277))
+
+`apps/jsmodel` says what each name of a file means. Numbers are of `typescript.js` with 334,000 names that mean something, best of 20, three times in turns, M1 Max. All of it takes 20.5 ms, Oxc 22.3.
+
+- **One pass from the root down, over the list of nodes from its end.** Each node leaves its parts one number, with the scope and what the part is to it. Nothing calls itself, and what has no parts and is no
+  name ends at once. This is half of the time.
+- **Declarations are put together by scope by counting.** Then one list, with the last symbol of each name, says whether a scope has a name already. No scope has a map, and no pair of scope and name is hashed.
+- **Uses are resolved in the order of the text** with one list of what each name means right now. Each symbol keeps what it hides, so only the scopes between two uses are left and entered. Oxc keeps the unresolved
+  names of each scope and looks them up in the map of each scope around it.
+- **The 4,096 names looked up last** are found by three letters and the length, before anything is hashed: 4 % less time. Exact room for the symbols: another 0.5 to 1 %, and 3.6 MB less at most.
+
+Tried without a gain: not leaving a number at names behind a dot, which mean nothing (the same within 0.5 %). Not tried: a map of our own. The one of the library keeps bits of the hash beside each place already, and its
+random numbers keep it fast for names that somebody chose to be slow.
+
 ### Source maps are read once and joined side by side
 
 `apps/jsprint` keeps a map as one array of marks with 20 bytes each and one of where the lines begin, instead of an array for each line. Numbers are of the map of `typescript.js` with 696,000 marks, best of 12, three times, M1 Max.
