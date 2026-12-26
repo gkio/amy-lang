@@ -564,6 +564,20 @@ Hardly anybody has one like these yet.
   it any more, but only once, as the next process would need it too. A key with 2.9 MB in 200 files: 1,505 → 6 M instructions.
   **Cost:** a process may now hold the imports twice, and 2 MB of other text. It got to 125 instead of 111 MB with these files.
 - **A file with thousands of mistakes** compared each of them with all others, to show those only once that two programs found. A set of them does the same. 2,500 mistakes: 687 → 154 M instructions in the server for a key, 10,000: 9,939 → 618.
+### Large blocks on macOS take each other's place ([#198](https://github.com/gkio/amy-lang/pull/198))
+
+- **Why:** macOS 27 uses a freed block of more than 2 MiB again only for one of exactly the same size, and one that `realloc` made larger never. It keeps the memory of all of them. So a program that read
+  40 files of 1 to 40 MB, one at a time, ended with all 822 MB. Once a block of 4 MiB had grown, each one was given back when it was freed instead, and then nearly all of the time went to asking for the same memory again.
+- **Decision:** arrays and texts from 2 to 64 MiB come from one range of addresses, 64 MiB for each, since addresses that nobody writes to need no memory. So any of them can take the place of any other, and it grows where it is. Those
+  that were freed wait in a list in the `Depot`, by the same rule as empty pages: up to 64 MiB keep their memory, and more only if the program needed again what the system had back. A table says how much of each was ever in use, so the sum is right.
+- **Whose block it is, only its address says** (`largeOf`), when it grows and when it is freed. What is in the range belongs to the list, all else to `malloc`. So no caller can mix them up, whatever size it names. If all 1,023 places are taken, or the
+  system has no such range, `malloc` does it as before.
+- **Not taken:** 64 MiB of addresses from `malloc` for each block, which its size had to tell from others: a block of `calloc` in the wrong place would have corrupted memory. Sizes that are powers of two, each with its own blocks: several of them wait at once
+  then, and what grows is copied, 105 instead of 44 MB for the files. A fixed limit of 64 MiB: 40 arrays of 4 MB that are made anew each round took 1.8 times as long.
+- **As before:** maps, Linux, blocks above 64 MiB, and programs without pages: with `--sanitize`, or with threads in a library or on an Intel Mac.
+- **Cost:** what waits in the list, and 64 GiB of addresses, which tools show as virtual size. A program that cuts 40 files into lines had a footprint of 118 MB and has 144. The limit never falls again, as with pages.
+- **Numbers** (M cycles, medians of 3 in turns on a busy M1 Max; memory is the most that was resident): the files 418 → 280 and 822 → 44 MB; 60 copies of a text of 8 MB 141 → 49; 50 times `filter` over a million numbers 194 → 108;
+  200 times the same on ten threads 983 → 456 and 349 → 113 MB; 60 arrays of 3 to 6 MB from one thread to another 57 → 27 and 194 → 35 MB. Real programs hardly notice: AmyBuild with 16,000 modules takes as long and 596 instead of 572 MB, Sass 76 MB as before.
 
 ### LSP tests reuse their large-stack workers
 

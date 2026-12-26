@@ -141,8 +141,11 @@ impl Programs {
                 break;
             }
         }
+        // Large blocks come from `malloc` as well then, which counts what is taken.
+        let large = self.source.symbol("isLarge");
         let mut kept = changed(ir, |name, head, body| match calls.contains_key(name) || gives.iter().any(|gives| gives == name) {
             true => format!("{head}  ret void\n"),
+            false if name == large => format!("{head}  ret i1 false\n"),
             false => format!("{head}{body}"),
         });
         kept = kept.lines().filter(|line| !line.starts_with("  call void @free(")).flat_map(|line| [line, "\n"]).collect();

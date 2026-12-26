@@ -46,6 +46,7 @@ extern function signal(number: i32, action: Ptr<u8>): Ptr<u8>;
 extern function raise(signal: i32): i32;
 extern function getrlimit(what: i32, limit: Ptr<i64>): i32;
 extern function mprotect(memory: Ptr<u8>, size: i64, access: i32): i32;
+extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, offset: i64): Ptr<u8>;
 extern function pipe(files: Ptr<i32>): i32;
 extern function amy_aside(): Ptr<u8>;
 extern function amy_onMac(): bool;
@@ -834,7 +835,19 @@ struct Depot {
   /// Where the pages begin that were never used, and how many there are.
   fresh: Ptr<Page>
   left: i64
+  /// Where the large blocks begin, and how many there are. The first one holds a `Large` for each. See `takeLarge`.
+  larges: i64
+  made: i64
+  /// Those that nobody uses and that kept their memory, how many bytes that is, and how many more than `LARGE` it may be.
+  large: Ptr<Large>
+  kept: i64
+  moreKept: i64
+  /// Those whose memory the system has back.
+  bareLarge: Ptr<Large>
 }
+
+/// What is known about a large block: the next one that nobody uses, and how many bytes of it may have memory.
+struct Large { next: Ptr<Large>, used: i64 }
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
@@ -848,6 +861,9 @@ const PAGES = 16;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
+/// So many addresses belong to each block of `takeLarge`, and so much memory is kept in those that nobody uses.
+const LARGE = 67108864;
+const MOST_LARGE = 1024;
 
 /// Whether boxes come from pages. Not in programs that check their own use of memory or tell `amy profile` about it.
 extern function amy_hasPages(): bool;
@@ -879,7 +895,10 @@ function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
 /// The same, or null if there is no memory left.
 function tryBox(size: i64): Ptr<u8> {
   unsafe {
-    if (!amy_hasPages() || size > LARGEST_BOX) return malloc(size);
+    if (!amy_hasPages() || size > LARGEST_BOX) {
+      const large = isLarge(size) ? takeLarge(size) : null;
+      return large == null ? malloc(size) : large;
+    }
     const shelves = amy_shelves();
     if (shelves == null) return firstBox(size);
     const page = shelves[shelfOf(size)].page;
@@ -1005,7 +1024,13 @@ function releaseDepot() { unsafe { if (amy_shares()) amy_store(__address(amy_dep
 function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
   unsafe {
     if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
-    return present(realloc(memory, size));
+    const large = largeOf(memory);
+    if (large == null) return present(realloc(memory, size));
+    if (size <= LARGE) { note(large, size); return memory; }
+    const other = present(malloc(size));
+    memcpy(other, memory, large[0].used);
+    keepLarge(large);
+    return other;
   }
 }
 
@@ -1024,8 +1049,81 @@ function resize(memory: Ptr<u8>, room: i64, used: i64, size: i64): Ptr<u8> {
 /// without using it again, unless the program says before that it does not need the contents.
 function release(memory: Ptr<u8>, size: i64) {
   unsafe {
+    const large = largeOf(memory);
+    if (large != null) { keepLarge(large); return; }
     if (size >= LARGE_BLOCK && amy_load(amy_hasGrown()) != 0) amy_giveBack(memory, size);
     free(memory);
+  }
+}
+
+/// macOS 27 uses a freed block of more than 2 MiB again only for one of exactly the same size, and keeps the memory of all others.
+/// So these come from one range of addresses, 64 MiB for each. Any of them can take the place of any other, and grows where it
+/// is. Addresses that nobody writes to need no memory.
+function isLarge(size: i64): bool { unsafe { return amy_onMac() && amy_hasPages() && size > 2097152 && size <= LARGE; } }
+
+/// What is known about a block of `takeLarge`, or null for any other. Only the address decides that. So it does not matter
+/// how a block was made, or which size somebody thinks that it has.
+function largeOf(memory: Ptr<u8>): Ptr<Large> {
+  unsafe {
+    if (!amy_onMac() || !amy_hasPages()) return null;
+    const start = amy_load(__address(amy_depot()[0].larges));
+    const at = (memory as i64) - start;
+    return start == 0 || at < 0 || at >= MOST_LARGE * LARGE ? null : __address((amy_pointer(start) as Ptr<Large>)[at / LARGE]);
+  }
+}
+
+/// The other way round: where the block is that this belongs to.
+function blockOf(large: Ptr<Large>): Ptr<u8> {
+  unsafe {
+    const start = amy_load(__address(amy_depot()[0].larges));
+    return amy_pointer(start + ((large as i64) - start) / __size<Large>() * LARGE);
+  }
+}
+
+function note(large: Ptr<Large>, size: i64) { unsafe { if (large[0].used < size) large[0].used = size; } }
+
+/// Null if all are in use, or if the system has no such range. Then `malloc` has to do.
+function takeLarge(size: i64): Ptr<u8> {
+  __noInline();
+  unsafe {
+    mut depot = holdDepot()[0];
+    if (depot.made == 0) {
+      // To read and write, only for this process, and without a promise that there is memory for all of it.
+      const start = mmap(null, MOST_LARGE * LARGE, 3, 0x1042, -1, 0) as i64;
+      depot.made = start == -1 ? MOST_LARGE : 1;
+      if (start != -1) amy_store(__address(depot.larges), start);
+    }
+    let large = depot.large;
+    if (large != null) { depot.large = large[0].next; depot.kept -= large[0].used; }
+    else if (depot.bareLarge != null) {
+      large = depot.bareLarge;
+      depot.bareLarge = large[0].next;
+      depot.moreKept += large[0].used;
+      large[0].used = 0;
+    }
+    else if (depot.made < MOST_LARGE) { large = __address((amy_pointer(depot.larges) as Ptr<Large>)[depot.made]); depot.made += 1; }
+    releaseDepot();
+    if (large == null) return null;
+    note(large, size);
+    return blockOf(large);
+  }
+}
+
+/// Leaves a large block to the next one. How many keep their memory follows the rule for `FEWEST_SPARES`.
+function keepLarge(large: Ptr<Large>) {
+  __noInline();
+  unsafe {
+    mut depot = holdDepot()[0];
+    const stays = depot.kept + large[0].used <= LARGE + depot.moreKept;
+    if (stays) { large[0].next = depot.large; depot.large = large; depot.kept += large[0].used; }
+    releaseDepot();
+    if (stays) return;
+    // That takes long, so not while others wait.
+    amy_giveBack(blockOf(large), large[0].used);
+    holdDepot();
+    large[0].next = depot.bareLarge;
+    depot.bareLarge = large;
+    releaseDepot();
   }
 }
 
@@ -1160,8 +1258,9 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   if (least < 0 || more > 9223372036854775807 / __size<T>()) stopNow("the array is too large");
   unsafe {
     const old = items as Ptr<u8>;
-    // Memory from a page cannot grow where it is.
-    if (room * size > LARGEST_BOX || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
+    // Memory from a page cannot grow where it is, and what becomes large moves once.
+    const stays = room * size > LARGEST_BOX && (!isLarge(more * size) || largeOf(old) != null);
+    if (stays || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
     const moved = takeBox(more * size);
     if (length > 0) memcpy(moved, old, length * size);
     if (room > 0) freeBox(old, room * size);

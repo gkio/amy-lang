@@ -233,6 +233,10 @@ fn leaves_out_one_cost() {
     let map = of("allocations,growth", "map.amy", "const all = new Map<i64, i64>();\nfor (let i = 0; i < 100000; i++) all.set(i, i);\nprint(all.size);\n");
     assert!(map.values().all(|row| row["verdict"] != "refused"), "{map:?}");
 
+    // Large arrays that grow next to each other do not write into the next one.
+    let arrays = of("allocations", "arrays.amy", "const a: i64[] = Array.withRoom(300000);\nconst b: i64[] = Array.withRoom(300000);\nfor (let i = 0; i < 1000000; i++) { a.push(i); b.push(-i) }\nlet sum = 0;\nfor (let i = 0; i < a.length; i++) sum = sum * 3 + a[i] - b[i];\nprint(sum);\n");
+    assert_ne!(arrays["allocations"]["verdict"], "refused", "{arrays:?}");
+
     // 8 GB in all, of which it holds 8 MB at a time.
     let large = of("frees", "large.amy", "let sum = 0;\nfor (let i = 0; i < 1000; i++) { let xs: i64[] = []; xs.reserve(1 << 20); xs.push(i); sum += xs.length }\nprint(sum);\n");
     assert!(large["frees"]["verdict"] == "refused" && large["frees"]["fact"].as_str().unwrap().contains("4 GB"), "{large:?}");

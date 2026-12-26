@@ -637,6 +637,10 @@ took 14 MiB that way and 11 without. Of more than 256 empty pages, the system ge
 If such a page is needed again after all, one more may stay from then on: a program that frees and takes 50 MB again and again
 spent half of its time on asking for the same memory.
 
+**Large blocks on macOS come from one range of addresses**, 64 MiB for each of 2 MiB or more, because the system uses a freed one
+again only for exactly the same size. Up to 64 MiB of freed ones keep their memory for the next. Whether a block is one of them,
+only its address says. See `largeOf` in `std/core.amy`.
+
 **Each thread has pages of its own**, as in mimalloc, so that no thread waits for another one to get or free a box. Whoever frees
 a box of another thread puts it into a list of that thread, which takes the whole list at once when a page is used up. A list for
 each thread without owners, as in Zig's `SmpAllocator`, would need no such list. But then boxes that one thread makes and

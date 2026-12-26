@@ -295,7 +295,7 @@ take:
 "#;
 /// Where the shelves of a worker are. Plain, since no function is ever continued on another thread. An address has 8 bytes in Amy.
 pub const SHELVES: &str = "
-@amy.depot = internal global <{ [5 x i64], ptr, i32, [2 x i64] }> <{ [5 x i64] zeroinitializer, ptr @amy.shelves, i32 0, [2 x i64] zeroinitializer }>, align 128
+@amy.depot = internal global <{ [5 x i64], ptr, i32, [8 x i64] }> <{ [5 x i64] zeroinitializer, ptr @amy.shelves, i32 0, [8 x i64] zeroinitializer }>, align 128
 @amy.ownShelves = internal thread_local global ptr null
 define internal ptr @amy_shelves() alwaysinline nounwind {
   %shelves = load ptr, ptr @amy.ownShelves
