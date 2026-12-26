@@ -2347,6 +2347,20 @@ done:
         way.parameters(Rules::of(self.p.target), *size, *align)
     }
 
+    /// The types of the parameters in front of `...`, which a call has to repeat. Without what only says how they go.
+    fn fixed(&self, ways: &[(Ty, Option<Way>)], result: &Option<Way>) -> Vec<String> {
+        let mut types = Vec::from_iter(matches!(result, Some(Way::Address)).then(|| "ptr".to_string()));
+        for (t, way) in ways {
+            let Some(way) = way else {
+                types.push(self.ll(*t).to_string());
+                continue;
+            };
+            let passed = self.passed_as(*t, way);
+            types.extend(passed.iter().map(|part| if part.starts_with("ptr") { "ptr" } else { part.trim_end_matches(abi::ALIGNED) }.to_string()));
+        }
+        types
+    }
+
     /// The parameter for the address of a result.
     fn returned_to(&self, t: Ty) -> String {
         let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
@@ -4245,9 +4259,8 @@ done:
                 let (passed, returned) = self.ways(&external.params, ret);
                 ways = external.params.iter().copied().zip(passed).collect();
                 result = returned;
-                let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
                 let name = if !self.late.is_empty() && external.name.text() == "dlsym" { "amy.dlsym" } else { external.name.text() };
-                (if external.variadic { format!("({}, ...) @{name}", fixed.join(", ")) } else { format!("@{name}") }, true, false)
+                (if external.variadic { format!("({}, ...) @{name}", self.fixed(&ways, &result).join(", ")) } else { format!("@{name}") }, true, false)
             }
             Callee::Kept => {
                 let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };

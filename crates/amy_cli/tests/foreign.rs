@@ -59,7 +59,7 @@ fn c_and_amy_agree() {
     let place = Place::new("foreign-agree");
     place.library(1);
     fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/foreign/program.amy"), place.0.join("program.amy")).unwrap();
-    let expected = "0\n4295000061\n1099511728820.375 true\n9 [45, 49, 50, 44, 0, 7]\n[55]\nlast 2\n[2]\nfalse\n[2]\n-128 -56 -10 -2\ntrue false true\n38.75\n";
+    let expected = "0\n4295000061\n1099511728820.375 true\n9 [45, 49, 50, 44, 0, 7]\n[55]\nlast 2\n[2]\nfalse\n[2]\n-128 -56 -10 -2\ntrue false true\n38.75\n1000 2000 2\n3051.75\n";
     std::thread::scope(|scope| {
         for args in [&["run", "program.amy"][..], &["run", "--sanitize", "program.amy"]] {
             let place = &place;

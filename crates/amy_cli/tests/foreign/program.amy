@@ -2,6 +2,11 @@
 // of a register.
 extern library "amytest"
 extern function sum(kinds: Ptr<u8>, ...): f64
+extern struct Point { x: f64, y: f64 }
+extern struct Pair { a: i64, b: i32 }
+extern struct Wide { a: i64, b: i64, c: i64 }
+extern function weigh(p: Point, q: Pair, w: Wide, count: i32, ...): f64
+extern function three(count: i32, ...): Wide
 extern function sum_from_c(cell: Ptr<i64>): f64
 extern function snprintf(to: Ptr<u8>, room: i64, format: Ptr<u8>, ...): i32
 extern function set_visit(visit: ((number: i64, data: Ptr<i64>) => void) | null, data: Ptr<i64>): void
@@ -48,4 +53,7 @@ unsafe {
   print(`${flag(odd, 65535)} ${flag(odd, 65536)} ${flag(a => a == 7, 7)}`)
   const byte = [9 as u8]
   print(many((a, b, c, d, e, f, g, h, i, j, k, l) => { unsafe { return a + b as f32 + c as f32 + d[0] as f32 + e as f32 + f as f32 + g as f32 + h as f32 + i as f32 + j as f32 + k as f32 + l as f32 } }, __address(byte[0])))
+  const wide = three(2 as i32, 1000, 2000)
+  print(`${wide.a} ${wide.b} ${wide.c}`)
+  print(weigh({ x: 1, y: 2 }, { a: 3, b: 4 as i32 }, wide, 2 as i32, 0.5, 0.25))
 }
