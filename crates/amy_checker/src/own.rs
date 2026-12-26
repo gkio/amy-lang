@@ -2090,8 +2090,9 @@ struct Shrinks {
     given: bool,
 }
 
-/// Finds the texts that only ever become a part of what they are, as in `rest = rest.slice(at, rest.length)`. Such a `let`
-/// can borrow like a `const`: what it borrows at first has all that it will ever be, so nothing is copied when it gets shorter.
+/// Finds the texts that only ever become a part of what they are, as in `rest = rest.slice(at, rest.length)`, or that never
+/// change. Such a `let` can borrow like a `const`: what it borrows at first has all that it will ever be, so nothing is copied
+/// when it gets shorter.
 /// A loop that takes a word from the start of a text in each round would copy all that is left of it each time.
 struct Shrinking<'c> {
     types: &'c Types,
@@ -2112,6 +2113,10 @@ impl Shrinking<'_> {
         }
         let mut look = Shrinking { types: &c.types, loops: 0, declared: Map::default(), found: Map::default(), given: Set::default(), others: Set::default() };
         look.at(code);
+        // One that is never changed is a `const` that somebody wrote as `let`. The compiler's own variables stay as they are.
+        for l in look.declared.keys().filter(|l| !locals[**l].name.text().starts_with('(')) {
+            look.found.entry(*l).or_default();
+        }
         look.found.retain(|l, _| is_text(*l) && !look.others.contains(l));
         look.found.iter_mut().for_each(|(l, shrinks)| shrinks.given = look.given.contains(l));
         look.found
