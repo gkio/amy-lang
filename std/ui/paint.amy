@@ -576,8 +576,8 @@ export function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: 
       if (wanted >= 0) turnMarks(painter, ui.trees[1].turns[wanted], node, clip);
     }
     // An `image` fills its node, whatever size that got. Only that: a line has its end in `width`, which can be left of the canvas.
-    if (ui.trees[1].marks[i].kind == MarkKind.Picture && ui.trees[1].marks[i].width < 0.0) { ui.trees[1].marks[i].width = node.width; ui.trees[1].marks[i].height = node.height; }
-    const mark = ui.trees[1].marks[i];
+    let mark = ui.trees[1].marks[i];
+    if (mark.kind == MarkKind.Picture && mark.width < 0.0) { mark.width = node.width; mark.height = node.height; }
     let own: Clip = { left: node.x + mark.clipLeft, top: node.y + mark.clipTop, right: node.x + mark.clipRight, bottom: node.y + mark.clipBottom };
     // The canvas itself is not turned.
     if (wanted < 0) own = { left: max(clip.left, own.left), top: max(clip.top, own.top), right: min(clip.right, own.right), bottom: min(clip.bottom, own.bottom) };
