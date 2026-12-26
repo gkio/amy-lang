@@ -202,7 +202,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
 - `"ui"`: windows with text, buttons and inputs, see [ui.md](ui.md).
 - `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, `t.within(budget, work)` with a `Budget`, see [tools.md](tools.md#tests).
 - `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
-  `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Answer`: see [concurrency.md](concurrency.md).
+  `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Response`, `Reply`, `files`, `cookie`: see [concurrency.md](concurrency.md).
 - `"bench"`: `compare("a", n => ..., "b", n => ...)` for `amy bench`, see [tools.md](tools.md#commands).
 - `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).
 - `"system"`: `systemError("cannot open", path)` makes an `Error` right after a C function has failed, see [unsafe.md](unsafe.md).

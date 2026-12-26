@@ -1,10 +1,10 @@
-import { serve } from "http"
+import { Response, serve } from "http"
 
-let server = try serve(8080)
-print(`http://127.0.0.1:${server.port}`)
+try serve(8080, request => {
+  if (request.match("GET /") != null) return { body: "Hello from Amy\n" }
+  const greeting = request.match("GET /hello/:name")
+  if (greeting != null) return Response.json({ hello: greeting.get("name") } as Greeting)
+  return { body: `There is no ${request.path()}\n`, status: 404 }
+}, { listening: port => print(`http://127.0.0.1:${port}`) })
 
-while (true) {
-  const request = server.next()
-  if (request.path() == "/") server.respond(request, "Hello from Amy\n")
-  else server.respond(request, `There is no ${request.path()}\n`, 404)
-}
+struct Greeting { hello: string }

@@ -1379,8 +1379,7 @@ import { Group, restart } from "tasks"
 
 const group = new Group()
 try group.task(() => try restart(() => {
-  const server = try serve(8080)
-  try server.answer(request => ({ body: "Hello" }))
+  try serve(8080, request => ({ body: "Hello" }))
 }))
 ```
 
@@ -1972,43 +1971,92 @@ Screen readers get the same parts, names and values, and can do the same.
 `"http"`: a server for HTTP/1.1.
 
 ```ts
-import { serve } from "http"
+import { cookie, Response, serve } from "http"
 
-const server = try serve(8080)
-try server.answer(request => {
-  const name = request.header("x-name") ?? "you"
-  if (request.path() == "/hello") return { body: `Hello ${name}` }
+struct User { name: string }
+
+try serve(8080, request => {
+  if (request.match("GET /") != null) return { body: "Hello" }
+  const user = request.match("GET /users/:id")
+  if (user != null) return { body: `User ${user.get("id")}, page ${request.query("page") ?? "1"}` }
+  if (request.match("POST /users") != null) {
+    const user: User = try request.json()
+    return Response.json(user, 201)
+  }
+  if (request.match("POST /login") != null) return { status: 303, headers: [["location", "/"], cookie("session", "x7")] }
   return { body: "Not found", status: 404 }
 })
 ```
 
-| | |
+`serve(port, handler, options = {})` answers every request with what `handler` returns for it, many at the same time. The options are `address = "127.0.0.1"`
+(`"0.0.0.0"` lets other computers connect), `patience = 60000`, `largestBody` (16 MiB) and `listening: port => ...`, which is called once clients can
+connect. Port 0 means any that is free. It fails if it cannot listen there, with `EADDRINUSE` if the port is taken.
+
+| A request has | |
 | --- | --- |
-| `serve(port, address = "127.0.0.1")` | a server; fails if it cannot listen there, with `EADDRINUSE` if the port is taken; `"0.0.0.0"` lets other computers connect |
-| `server.answer(handler, patience = 60000)` | answers every request with what `handler` returns for it, many at the same time |
-| `server.next()` | waits for the next request from any connection |
-| `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
-| `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
-| `request.header(name)` | the value of a header, or `null` |
+| `match(pattern)` | `null`, or what stands in the places of the names: `get("id")` for `"GET /users/:id"`, `get("*")` for all behind `"/assets/*"`. Without a method, each fits. `GET` also fits `HEAD` |
+| `query(name)`, `form(name)`, `cookie(name)` | the value of a field behind the `?`, of a form in the body, or of a cookie, without escapes, or `null` |
+| `json()` | the body as the type that is wanted. If it does not fit, the client gets 400 with the reason |
+| `header(name)` | the value of a header, or `null` |
+| `method()`, `url()`, `path()`, `body()` | borrow parts of the request, as they were sent. `url()` is the path with the query |
+| `address()` | that of the client, or of the server in front |
 
-There are two ways to answer, and a program uses one of them:
+| An answer is a `Response` | |
+| --- | --- |
+| `{ body, status, type, headers }` | each can be left out. `status` is 200, `type` plain text, `headers` a list as in `[["cache-control", "no-store"]]` |
+| `Response.json(value, status = 200)`, `Response.html(text, status = 200)` | with the type for that |
+| `Response.redirect(to, status = 303)` | sends the client to another address |
+| `Response.file(path)` | a file, read while it is sent. Clients that have it get 304, and those that want a part get only that. Fails if there is none |
+| `files(folder, path)` | the same for a path that a client asks for, or 404. Nothing outside of the folder, no names that start with a dot, and `index.html` for a folder |
+| `cookie(name, value, options = {})` | the header that sets a cookie. Scripts cannot read it, unless `httpOnly` is `false`. More options: `maxAge` in seconds, `path`, `secure`, `sameSite = "Lax"` |
 
-- **`answer` serves many requests at the same time.** Each connection has a [light task](#light-tasks), so a handler
-  that waits, for example for another server, keeps nobody else waiting. The rules for tasks hold: handlers can read
-  what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values). A handler returns
-  `body` and, if they are not `200` and plain text, `status` and `type`. If it fails, the error is printed and the
-  answer has the status 500. `answer` goes on until the group of its task is cancelled. Then it finishes the answers that
-  handlers are busy with, and closes the connections. A client has `patience` milliseconds for its next request, or for
-  64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed, so silent ones do not keep others out.
-- **`next` and `respond` handle one request after the other**, on one thread for all connections. The program can keep
-  what it knows in ordinary variables, but nobody else gets an answer meanwhile. A request that gets no answer before
-  the next call of `next` is answered with status 500.
+`encodeURIComponent(text)` and `decodeURIComponent(text)` are those of JavaScript, except that what is no escape stays as it is.
+
+**An answer in pieces** is for what takes long or never ends. The handler takes a second parameter for that:
+
+```ts
+import { serve } from "http"
+import { sleep } from "tasks"
+
+try serve(8080, (request, mut reply) => {
+  try reply.start({ type: "text/event-stream" })
+  for (let i = 0; i < 10; i++) { try reply.write(`data: ${i}\n\n`); try sleep(1000) }
+  return {}
+})
+```
+
+`start` sends all but the rest of the body, and `write` a piece. It waits while the client is too slow, and fails once it is gone. What the handler returns then ends the
+answer, with its body as the last piece. If it fails instead, the connection breaks off, so nobody takes the answer for a complete one.
+
+- Each connection has a [light task](#light-tasks), so a handler that waits, for example for another server, keeps nobody else waiting. The rules for tasks
+  hold: handlers can read what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values).
+- If a handler fails, the error is printed and the answer has the status 500. That also goes for a header with a line break, which would start another one, and for
+  `content-length`, `connection` and the like, which the server writes itself. An error with the code `"BAD_REQUEST"` gives 400 and its message.
+- `serve` goes on until the group of its task is cancelled. Then it finishes the answers that handlers are busy with, and closes the connections.
+- A client has `patience` milliseconds for its next request, or for 64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed,
+  so silent ones do not keep others out.
+
+**One request after the other**, on one thread for all connections, is for programs that keep what they know in ordinary variables. Nobody else gets an answer meanwhile:
+
+```ts
+import { Server } from "http"
+
+let server = try new Server(8080)              // and the address, `"127.0.0.1"` if left out
+let visits = 0
+while (true) {
+  const request = server.next()
+  visits += 1
+  server.respond(request, { body: `Visit ${visits}` })
+}
+```
+
+`server.port` says which port it is. A request that gets no answer before the next call of `next` is answered with status 500. There are no time limits
+and no pieces, and a file is read as a whole.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. A server
 raises the limit of open files as far as the system lets it. If there are too many nevertheless, new connections wait until others end. A client that asks before it sends a large body, with
-`Expect: 100-continue` as `curl` does, is told at once to go on. The server refuses malformed requests, bodies
-over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. `next` has no time limits. There are no other
-headers in answers and no HTTPS yet, so do not put it on the internet without another server in front.
+`Expect: 100-continue` as `curl` does, is told at once to go on. The server refuses malformed requests, bodies that are too long and heads over 64 KiB. Bodies in
+chunks arrive as one. There is no HTTPS, HTTP/2 or compression, and forms with files (`multipart/form-data`) are not taken apart: put another server in front for the first three.
 
 ## Tests
 

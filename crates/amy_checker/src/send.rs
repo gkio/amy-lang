@@ -16,10 +16,10 @@ enum Way {
 }
 use Way::*;
 
-/// What happens to a value of each type argument of `parallelMap`, of `Server.answer`, and of the methods that start a
+/// What happens to a value of each type argument of `parallelMap`, of `serve`, and of the methods that start a
 /// task. The types of functions come last.
 const MAP_WAYS: &[Way] = &[Shared, Moved, Moved, Shared];
-const ANSWER_WAYS: &[Way] = &[Moved, Shared];
+const SERVE_WAYS: &[Way] = &[Moved, Shared];
 const TASK_WAYS: &[Way] = &[Moved, Moved, Moved, Moved];
 
 impl Checker<'_> {
@@ -30,7 +30,7 @@ impl Checker<'_> {
             Some(Work::Starts) => TASK_WAYS,
             _ if !self.modules[module].standard => return Ok(()),
             _ if func.name.text() == "parallelMap" => MAP_WAYS,
-            _ if func.name.text() == "answer" => ANSWER_WAYS,
+            _ if func.name.text() == "serve" => SERVE_WAYS,
             _ if func.name.text() == "atEnd" => TASK_WAYS,
             _ => return Ok(()),
         };
@@ -53,7 +53,7 @@ impl Checker<'_> {
     /// Checks what a function that other threads run uses from around it.
     fn check_captures(&mut self, id: usize, t: Ty, way: Way, ways: &[Way], start: Span) -> Res<()> {
         let fields = self.shapes.fields[&t].clone();
-        let advice = if ways == ANSWER_WAYS { "send what changes through a channel" } else { "return a value and combine the results" };
+        let advice = if ways == SERVE_WAYS { "send what changes through a channel" } else { "return a value and combine the results" };
         for (i, (_, ty)) in fields.iter().enumerate() {
             let (name, changed) = self.closures[id].captured[i];
             if let (Shared, Some(change)) = (way, changed) {

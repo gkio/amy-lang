@@ -9,12 +9,11 @@ import { readFields } from "./form"
 import { fileOf, openStore, sync } from "./store"
 import { Channel } from "channels"
 import { embedText, readFile } from "fs"
-import { Request, serve } from "http"
+import { Response, serve } from "http"
 import { args, quit } from "process"
 import { Atomic, Mutex } from "shared"
 import { Group, sleep } from "tasks"
 
-const HTML = "text/html; charset=utf-8"
 const JSON_TYPE = "application/json"
 const page = embedText("./page.html")
 const login = embedText("./login.html")
@@ -93,21 +92,20 @@ try group.thread(changes => {
   }
 }, syncs)
 
-const server = try serve(port, words.at(2) ?? "127.0.0.1")
-printError(`The board is on port ${server.port}`)
-try server.answer(request => {
+try serve(port, request => {
   const path = request.path()
   const slash = path.indexOf("/", 1) ?? path.length
-  if (!sameKey(path.slice(1, slash), key)) return { body: login, status: path == "/" ? 200 : 404, type: HTML }
+  if (!sameKey(path.slice(1, slash), key)) return Response.html(login, path == "/" ? 200 : 404)
   const action = path.slice(slash < path.length ? slash + 1 : slash, path.length)
 
   if (action == "" || action == "help") {
-    if (action == "" && (request.header("accept") ?? "").includes("text/html")) return { body: page, type: HTML }
+    if (action == "" && (request.header("accept") ?? "").includes("text/html")) return Response.html(page)
     return { body: help(`http://${request.header("host") ?? "localhost"}/${key}`) + shared.use(store => listing(store.board)) }
   }
   let fields = new Map<string, string>()
   try {
-    readFields(request.query(), mut fields)
+    const url = request.url()
+    readFields(url.slice(url.indexOf("?") ?? url.length, url.length), mut fields)
     if (action == "cards") {
       const known = parseInt(fields.get("version") ?? "")
       const all = shared.use(store => store.board.version == known ? "" : JSON.stringify(store.board))
@@ -123,4 +121,4 @@ try server.answer(request => {
     printError(e)
     return { body: `this is changed, but could not be saved: ${e.message}\n`, status: 500 }
   }
-})
+}, { address: (words.at(2) ?? "127.0.0.1").clone(), listening: port => printError(`The board is on port ${port}`) })

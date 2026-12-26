@@ -1,4 +1,4 @@
-//! Connections of `server.answer` that have nothing to say. A light task keeps at least a page of stack while it waits, which is 16 KB
+//! Connections of `serve` that have nothing to say. A light task keeps at least a page of stack while it waits, which is 16 KB
 //! on a Mac, and all that its deepest call ever used. Most connections are silent most of the time, and there can be thousands of
 //! them. So after a while without a request, the task of a connection ends, and all that is left is its socket in a list. When the
 //! client goes on, the connection gets a new task.

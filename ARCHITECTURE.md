@@ -553,12 +553,18 @@ list of what addresses are for.
   orders nothing. A race between two tasks on one thread would be hidden otherwise.
 
 **The web server is written twice only where it waits.** `next` waits for all connections at once and keeps the state of
-each in a list. `answer` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
-answer and refusing what is malformed are the same functions. `answer` sends all answers that are ready together, before it
+each in a list. `serve` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
+answer and refusing what is malformed are the same functions. `serve` sends all answers that are ready together, before it
 waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
 
+- *Why routes are matched in the handler.* A list of routes with a function each, as Express has it, would need functions that are kept. These cannot fail, cannot go
+  to another thread, and take what they use along, so all of them could not share one store. `request.match` needs none of that, and allocates only for what it finds.
+- *Why pieces are written by the handler.* For the same reason: `reply` is lent to it for as long as it runs. Whoever does not want it leaves out the parameter.
+- *Chunks* are checked as they arrive and put together where they are once the last one is there. What is refused in the middle of a body closes the connection, since nobody
+  knows where the next request would begin.
+
 **A silent connection has no task.** A light task that waits keeps at least one page of stack, 16 KB on a Mac, and most connections are silent
-most of the time. So if there are more than 256 and `answer` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
+most of the time. So if there are more than 256 and `serve` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
 the list of `http/resting`. When the client goes on, it gets a new task. With fewer connections, each waits in its task with a time limit.
 
 - *Who notices.* One task looks through all connections each second, from the moment there are more than 256 until there are none. Whether connections may

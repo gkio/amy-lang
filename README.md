@@ -386,16 +386,22 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["admin"]}
 **A web server** is in the library:
 
 ```ts
-import { serve } from "http"
+import { files, Response, serve } from "http"
 
-const server = try serve(8080)
-try server.answer(request => {
-  if (request.path() == "/") return { body: "Hello" }
-  return { body: `There is no ${request.path()}`, status: 404 }
+struct User { name: string, age: i64 }
+
+try serve(8080, request => {
+  if (request.match("GET /") != null) return Response.html("<h1>Hello</h1>")
+  const user = request.match("GET /users/:name")
+  if (user != null) return Response.json({ name: user.get("name").clone(), age: 31 } as User)
+  const asset = request.match("GET /assets/*")
+  if (asset != null) return files("public", asset.get("*"))
+  return { body: "Not found", status: 404 }
 })
 ```
 
-It answers many requests at the same time. One that waits, for a channel or another server, keeps no other waiting.
+It answers many requests at the same time. One that waits, for a channel or another server, keeps no other waiting. JSON, forms, cookies, redirects,
+files and answers in pieces are there too.
 
 **A failure says where it was** and which calls led there, also in an optimized program whose source is gone:
 
@@ -827,7 +833,7 @@ made Amy faster and smaller, what is still slow, and what was tried without a ga
 | **Terminal** | keys, drawing, size | mouse, pasted text, being told of a new size |
 | **Sound** | up to 32 at once, from memory | reading sound files, recording |
 | **C libraries** | structs, functions with any number of arguments, functions for C, linking, making libraries for C | making bindings from headers, and headers for libraries |
-| **Network** | a server for HTTP/1.1 with time limits for clients, connections over TCP | HTTPS, requests to others, IPv6 |
+| **Network** | a server for HTTP/1.1 with routes, JSON, forms, cookies, files, answers in pieces and time limits for clients, connections over TCP | HTTPS, requests to others, IPv6 |
 | **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels, mutexes, atomics, time limits; no data races | |
 | **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |

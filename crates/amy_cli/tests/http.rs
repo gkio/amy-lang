@@ -7,57 +7,69 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ONE_BY_ONE: &str = r#"
-import { serve } from "http";
+import { Request, Server } from "http";
 
-let server = try serve(0);
+let server = try new Server(0);
 print(server.port);
 let running = true;
 while (running) {
   const request = server.next();
   const path = request.path();
-  if (path == "/echo") server.respond(request, request.body());
-  else if (path == "/large") server.respond(request, "0123456789".repeat(3000000));
-  else if (path == "/none") server.respond(request, "ignored", 204);
-  else if (path == "/status") server.respond(request, "ignored".repeat(20000), parseInt(request.query()) ?? 500);
+  if (path == "/echo") server.respond(request, { body: request.body().clone() });
+  else if (path == "/large") server.respond(request, { body: "0123456789".repeat(3000000) });
+  else if (path == "/none") server.respond(request, { body: "ignored", status: 204 });
+  else if (path == "/status") server.respond(request, { body: "ignored".repeat(20000), status: parseInt(after(request)) ?? 500 });
   else if (path == "/silent") continue;
-  else if (path == "/quit") { server.respond(request, "bye"); running = false; }
-  else server.respond(request, `${request.method()} ${path} [${request.query()}] ${request.header("x-Test") ?? "-"}`, 201, "text/html");
+  else if (path == "/quit") { server.respond(request, { body: "bye" }); running = false; }
+  else if (path == "/header") server.respond(request, { headers: [["x-one", "1"], ["x-two", request.query("value") ?? "-"]], type: "" });
+  else server.respond(request, { body: `${request.method()} ${path} [${after(request)}] ${request.header("x-Test") ?? "-"}`, status: 201, type: "text/html" });
 }
+
+/// What was sent behind the `?`.
+function after(request: Request): ref string { const url = request.url(); return url.slice((url.indexOf("?") ?? url.length - 1) + 1, url.length); }
 "#;
 
 const AT_ONCE: &str = r#"
 import { Channel } from "channels";
 import { exists } from "fs";
-import { serve } from "http";
+import { Request, serve } from "http";
 import { Group, sleep } from "tasks";
 
 function run() throws {
-  const server = try serve(0);
-  print(server.port);
   const stops = new Channel<bool>(1);
   const stop = stops.sender();
   const group = new Group();
-  try group.task(own => {
-    try own.answer(request => {
+  try group.task(() => {
+    try serve(0, request => {
       const path = request.path();
       if (path == "/echo") return { body: request.body().clone() };
       if (path == "/large") return { body: "0123456789".repeat(3000000) };
       if (path == "/none") return { body: "ignored", status: 204 };
-      if (path == "/status") return { body: "ignored".repeat(20000), status: parseInt(request.query()) ?? 500 };
+      if (path == "/status") return { body: "ignored".repeat(20000), status: parseInt(after(request)) ?? 500 };
       if (path == "/silent") throw new Error("no answer");
       if (path == "/quit") { try stop.send(true); return { body: "bye" }; }
-      if (path == "/busy") { while (!exists(request.query())) {} return { body: "done" }; }
-      if (path == "/sleep") { try sleep(parseInt(request.query()) ?? 0); return { body: "slept" }; }
-      const text = `${request.method()} ${path} [${request.query()}] ${request.header("x-Test") ?? "-"}`;
+      if (path == "/busy") { while (!exists(after(request))) {} return { body: "done" }; }
+      if (path == "/sleep") { try sleep(parseInt(after(request)) ?? 0); return { body: "slept" }; }
+      if (path == "/header") return { headers: [["x-one", "1"], ["x-two", request.query("value") ?? "-"]], type: "" };
+      const text = `${request.method()} ${path} [${after(request)}] ${request.header("x-Test") ?? "-"}`;
       return { body: text, status: 201, type: "text/html" };
-    });
-  }, server);
+    }, { listening: port => print(port) });
+  });
   try stops.receive();
   try group.cancel();
 }
 
+function after(request: Request): ref string { const url = request.url(); return url.slice((url.indexOf("?") ?? url.length - 1) + 1, url.length); }
+
 try { try run(); } catch (error) { if (error.code != "CANCELLED") throw error; }
 "#;
+
+/// The second one, for clients that have only so many milliseconds.
+fn with_patience(milliseconds: i64) -> String {
+    let usual = "{ listening: port => print(port) }";
+    assert!(AT_ONCE.contains(usual));
+    AT_ONCE.replace(usual, &format!("{{ listening: port => print(port), patience: {milliseconds} }}"))
+}
 
 /// Runs each check with both servers.
 macro_rules! with_both {
@@ -69,6 +81,8 @@ macro_rules! with_both {
 
 with_both! {
     answers_requests
+    takes_bodies_in_chunks
+    writes_headers_and_nothing_that_ends_one
     closes_connections_when_asked
     leaves_out_large_bodies_where_none_belongs
     moves_large_bodies_for_slow_clients
@@ -221,6 +235,44 @@ fn answers_requests(server: Server) {
     server.stop();
 }
 
+/// Programs that do not know how long a body gets send it like this.
+fn takes_bodies_in_chunks(server: Server) {
+    let ask = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n";
+    let mut stream = BufReader::new(server.connect());
+    for byte in format!("{ask}5\r\nh\r\nlo\r\nA;name=value\r\n0123456789\r\n000\r\nX-Sum: 1\r\n\r\n").bytes() {
+        stream.get_mut().write_all(&[byte]).unwrap();
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    assert_eq!(read_answer(&mut stream).1, "h\r\nlo0123456789");
+    // Several at once, with another request behind them, and nothing in the first one.
+    write!(stream.get_mut(), "{ask}0\r\n\r\n{ask}1\r\na\r\n1\r\nb\r\n0\r\n\r\nGET /after HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    for body in ["", "ab", "GET /after [] -"] {
+        assert_eq!(read_answer(&mut stream).1, body);
+    }
+    let body = "0123456789abcdef".repeat(100_000);
+    let sent: String = body.as_bytes().chunks(7001).map(|part| format!("{:x}\r\n{}\r\n", part.len(), String::from_utf8_lossy(part))).collect();
+    write!(stream.get_mut(), "{}", ask.replace("Host", "Expect: 100-continue\r\nHost")).unwrap();
+    assert_eq!(read_answer(&mut stream).0, "HTTP/1.1 100 Continue\r\n\r\n");
+    write!(stream.get_mut(), "{sent}0\r\n\r\n").unwrap();
+    assert!(read_answer(&mut stream).1 == body);
+    // More than fits, in pieces that each would.
+    let much = format!("100000\r\n{}\r\n", "a".repeat(1 << 20)).repeat(17);
+    let mut stream = server.connect();
+    let _ = write!(stream, "{ask}{much}");
+    let mut start = [0; 12];
+    stream.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 413");
+    server.stop();
+}
+
+fn writes_headers_and_nothing_that_ends_one(server: Server) {
+    let text = server.send(b"GET /header?value=a+b%21 HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(text.contains("\r\nx-one: 1\r\nx-two: a b!\r\nContent-Length: 0\r\n"), "{text}");
+    let text = server.send(b"GET /header?value=a%0d%0aSet-Cookie:b HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(text.starts_with("HTTP/1.1 500 ") && !text.contains("Set-Cookie"), "{text}");
+    server.stop();
+}
+
 fn closes_connections_when_asked(server: Server) {
     let ending = "GET /1 HTTP/1.1\r\nHost: x\r\nConnection: Close\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n";
     let text = server.send(ending.as_bytes());
@@ -329,7 +381,18 @@ fn refuses_what_others_could_understand_differently(server: Server) {
         (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\na"),
         (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\na"),
         (413, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999\r\n\r\na"),
-        (501, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+        (501, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n+1\r\na\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1 \r\na\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\na\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;a\nb\r\na\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nab\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000001\r\na\r\n0\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nno header\r\n\r\n"),
+        (413, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\nfffffff\r\na"),
         (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding : x\r\ntransfer-encoding: x\r\n\r\n"),
         (505, "GET / HTTP/2.0\r\nHost: a\r\n\r\n"),
     ];
@@ -401,6 +464,7 @@ fn survives_damaged_requests(server: Server) {
         "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\nConnection: keep-alive, x\r\n\r\nhello world",
         "HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
         "GET /none HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;x\r\nhello\r\n0\r\nA: b\r\n\r\n",
         "GET /large HTTP/1.1\r\nHost: x\r\n\r\n",
     ];
     let pieces = ["\r", "\n", "\r\n", "\r\n\r\n", " ", "\t", ":", "?", "0", "9", "-", ",", "\0", "\u{e9}", "/", "HTTP/1.1", "Content-Length: 3\r\n", "Host: y\r\n"];
@@ -409,7 +473,7 @@ fn survives_damaged_requests(server: Server) {
     // keeps each for half a minute after its end.
     for round in 0..2000 {
         // The large answer takes a while, so it is asked for less often.
-        let kinds = if round % 100 == 0 { 5 } else { 4 };
+        let kinds = if round % 100 == 0 { 6 } else { 5 };
         let mut bytes = Vec::new();
         for _ in 0..1 + below(3) {
             bytes.extend(whole[below(kinds)].bytes());
@@ -447,6 +511,91 @@ fn survives_damaged_requests(server: Server) {
     }
     drop(steady);
     server.stop();
+}
+
+/// What a site needs: routes, JSON, forms, cookies, files, and answers in pieces.
+const SITE: &str = r#"
+import { cookie, files, Response, serve } from "http";
+import { args } from "process";
+import { sleep } from "tasks";
+
+struct User { name: string }
+
+try serve(0, (request, mut reply) => {
+  const user = request.match("GET /users/:id/:part");
+  if (user != null) return Response.json([user.get("id"), user.get("part"), request.query("q") ?? "-", request.cookie("seen") ?? "-", request.address()]);
+  if (request.match("POST /users") != null) { const user: User = try request.json(); return Response.json(user, 201); }
+  if (request.match("POST /form") != null) return { body: request.form("a b") ?? "none", headers: [cookie("seen", "a;b", { maxAge: 60 })] };
+  if (request.match("/away") != null) return Response.redirect("/users/1/a");
+  if (request.match("/pieces") != null) {
+    try reply.start({ type: "text/event-stream" });
+    for (let i = 0; i < 3; i++) { try reply.write(`piece ${i}\n`); try sleep(5); }
+    return { body: "end" };
+  }
+  if (request.match("/breaks") != null) { try reply.write("some"); throw new Error("on purpose"); }
+  const asset = request.match("GET /assets/*");
+  if (asset != null) return files(args()[0], asset.get("*"));
+  return { body: "Not found", status: 404 };
+}, { listening: port => print(port), largestBody: 100 });
+"#;
+
+#[test]
+fn serves_a_site() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("http-site-files");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    let large = "0123456789".repeat(30_000);
+    for (name, text) in [("a.css", "body{}"), ("sub/index.html", "<p>"), (".env", "secret"), ("empty.txt", ""), ("large.bin", &large)] {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    let program = SITE.replace("args()[0]", &format!("{:?}", folder.to_str().unwrap())).replace("import { args } from \"process\";\n", "");
+    let server = Server::start("site", &program);
+    // The first line, the headers and the body of one answer. The connection stays open, so this also shows that each ends where it says.
+    let mut stream = BufReader::new(server.connect());
+    let mut ask = |line: &str, more: &str| {
+        let (headers, body) = more.split_once("\n\n").unwrap_or((more, ""));
+        let headers: String = headers.lines().map(|header| format!("{header}\r\n")).collect();
+        write!(stream.get_mut(), "{line} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        read_answer(&mut stream)
+    };
+    assert_eq!(ask("GET /users/a%2Fb/%C3%A9?q=x+y&q=2", "cookie: a=1; seen=q%3B").1, r#"["a/b","é","x y","q;","127.0.0.1"]"#);
+    for path in ["GET /users/1", "GET /users//a", "GET /users/1/a/", "POST /users/1/a", "GET /users%2F1/a"] {
+        assert!(ask(path, "").0.starts_with("HTTP/1.1 404 "), "{path}");
+    }
+    let (head, body) = ask("POST /users", "\n\n{\"name\":\"Ann\"}");
+    assert!(head.starts_with("HTTP/1.1 201 ") && head.contains("Content-Type: application/json") && body == r#"{"name":"Ann"}"#, "{head}{body}");
+    let (head, body) = ask("POST /users", "\n\n{\"nam\":1}");
+    assert!(head.starts_with("HTTP/1.1 400 ") && body.contains("name"), "{head}{body}");
+    let (head, body) = ask("POST /form", "\n\nx=1&a+b=c%26d");
+    assert!(head.contains("set-cookie: seen=a%3Bb; Path=/; SameSite=Lax; Max-Age=60; HttpOnly\r\n") && body == "c&d", "{head}{body}");
+    let (head, _) = ask("GET /away", "");
+    assert!(head.starts_with("HTTP/1.1 303 ") && head.contains("location: /users/1/a\r\n"), "{head}");
+
+    let (head, body) = ask("GET /assets/a.css", "");
+    assert!(head.contains("Content-Type: text/css") && body == "body{}", "{head}{body}");
+    let tag = head.lines().find_map(|line| line.strip_prefix("etag: ")).unwrap().to_string();
+    assert!(ask("GET /assets/a.css", &format!("If-None-Match: \"other\", {tag}")).0.starts_with("HTTP/1.1 304 "));
+    assert_eq!(ask("GET /assets/sub/", "").1, "<p>");
+    assert!(ask("GET /assets/sub", "").0.contains("location: ./sub/\r\n"));
+    assert_eq!(ask("GET /assets/empty.txt", "").1, "");
+    assert!(ask("GET /assets/large.bin", "").1 == large);
+    for (range, status, body) in [("1-3", 206, "ody"), ("4-", 206, "{}"), ("-2", 206, "{}"), ("2-99", 206, "dy{}"), ("6-", 416, ""), ("3-1", 200, "body{}"), ("a-", 200, "body{}")] {
+        let (head, got) = ask("GET /assets/a.css", &format!("Range: bytes={range}"));
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")) && got == body, "{range}: {head}{got}");
+    }
+    for path in [".env", "../http-site-files/a.css", "%2e%2e/http-site-files/a.css", "sub%2F..%2F.env", "none", "a.css%00", "sub%5C..%5Ca.css"] {
+        assert!(ask(&format!("GET /assets/{path}"), "").0.starts_with("HTTP/1.1 404 "), "{path}");
+    }
+    assert!(ask("POST /users", &format!("\n\n{}", "a".repeat(101))).0.starts_with("HTTP/1.1 413 "));
+
+    let get = |path: &str, version: &str| server.send(format!("GET {path} HTTP/{version}\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes());
+    let text = get("/pieces", "1.1");
+    assert!(text.contains("Transfer-Encoding: chunked") && text.ends_with("\r\n\r\n8\r\npiece 0\n\r\n8\r\npiece 1\n\r\n8\r\npiece 2\n\r\n3\r\nend\r\n0\r\n\r\n"), "{text}");
+    // Who only knows HTTP/1.0 gets them as they are, up to the end of the connection.
+    let text = get("/pieces", "1.0");
+    assert!(!text.contains("chunked") && text.ends_with("\r\n\r\npiece 0\npiece 1\npiece 2\nend"), "{text}");
+    assert!(server.send(b"HEAD /pieces HTTP/1.1\r\nHost: x\r\n\r\n").ends_with("\r\n\r\n"));
+    // No last chunk, so nobody takes this for all.
+    assert!(get("/breaks", "1.1").ends_with("4\r\nsome\r\n"));
 }
 
 #[test]
@@ -525,9 +674,7 @@ fn stops_with_connections_in_every_state() {
 /// Otherwise they would keep all connections that the system allows. Only the client's time counts, not that of the program.
 #[test]
 fn closes_connections_of_silent_clients() {
-    let ends = "return { body: text, status: 201, type: \"text/html\" };\n    }";
-    assert!(AT_ONCE.contains(ends));
-    let server = Server::start("silent", &AT_ONCE.replace(ends, &format!("{ends}, 1000")));
+    let server = Server::start("silent", &with_patience(1000));
     let send = |text: &str| {
         let mut stream = server.connect();
         stream.write_all(text.as_bytes()).unwrap();
@@ -631,8 +778,8 @@ fn idle_connections_keep_no_large_buffers() {
 #[test]
 fn silent_connections_need_no_stack() {
     let deep = "function deep(n: i64): i64 {\n  if (n == 0) return 1;\n  const parts = [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7];\n  return parts[deep(n - 1) % 8] % 8;\n}\n";
-    let ends = "return { body: text, status: 201, type: \"text/html\" };\n    }";
-    let program = AT_ONCE.replace(ends, &format!("if (path == \"/deep\") return {{ body: `${{deep(2400)}}` }};\n      {ends}, 5000"));
+    let first = "const path = request.path();";
+    let program = with_patience(5000).replace(first, &format!("{first}\n      if (path == \"/deep\") return {{ body: `${{deep(2400)}}` }};"));
     let server = Server::start_with("silence", &format!("{deep}{program}"), &[], &[("AMY_WORKERS", "1"), ("FILES", "1024")]);
     allow_many_files();
     let before = server.memory();

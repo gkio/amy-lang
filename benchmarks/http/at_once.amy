@@ -7,5 +7,4 @@ function calculate(): u64 {
   return x >> 1;
 }
 
-const server = try serve(8108);
-try server.answer(request => request.path() == "/hello" ? { body: "Hello, World!" } : request.path() == "/slow" ? { body: `${calculate()}` } : { body: "Not found", status: 404 });
+try serve(8108, request => request.path() == "/hello" ? { body: "Hello, World!" } : request.path() == "/slow" ? { body: `${calculate()}` } : { body: "Not found", status: 404 });

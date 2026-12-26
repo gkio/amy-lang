@@ -406,6 +406,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** `100 Continue` once, if nothing of the body has arrived. Not for HTTP/1.0 and not for a body that is too large, which gets 413 at once.
 - **Numbers:** 1.1 MB 1,006 → 2.3 ms.
 
+### Routes, headers and answers in pieces cost nothing to those who do not use them ([#171](https://github.com/gkio/amy-lang/issues/171))
+
+- **Decision:** `request.match` goes through path and pattern without allocating, and only once they fit a second time for the names. So a handler can try twenty patterns. Each piece of a body in chunks looks only at what is new: with one-byte chunks,
+  reading from the start each time would have been quadratic. The chunks are moved together in the buffer they came in.
+- **Files** are read 64 KiB at a time into the buffer of the connection, and up to 4 KiB of the end go out with the next answer. `sendfile` was not tried.
+- **Cost:** 18 KB more code in a program with a server, and 64 KiB more memory in all, with 1 connection as with 240.
+- **Numbers:** against the version before, in turns on a busy M1 Max: `Server` 31,962 → 31,894 instructions for each request with 64 connections, `serve` 38,369 → 39,120 (+2 %) with the same number of answers per second. Our own code is about 2 % of the
+  samples in both, the rest is the system.
+
 ### A server reads a head once, not for each piece of the body ([#177](https://github.com/gkio/amy-lang/pull/177))
 
 - **Why:** a body arrives in pieces, over a slow connection in many small ones. Both kinds of server read the head again for each, to know whether the request is complete. A head with cookies or tokens is often longer than a piece.
@@ -821,7 +830,7 @@ Hardly anybody has one like these yet.
 
 ### Idle connections let go of large buffers ([#94](https://github.com/gkio/amy-lang/pull/94))
 
-- **Why:** a connection of `server.answer` kept the buffers of its largest request and answer, and each large body was copied behind its head first.
+- **Why:** a connection of `serve` kept the buffers of its largest request and answer, and each large body was copied behind its head first.
 - **Decision:** buffers over 64 KiB go when there is nothing to do. A body over 4 KiB is sent from where it is, with one `writev`. After a request over 64 KiB the
   memory stays for 100 ms more on Linux, in case that the client goes on.
 - **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show,
@@ -833,7 +842,7 @@ Hardly anybody has one like these yet.
 
 ### Of many connections, silent ones have no task
 
-- **Why:** each connection of `server.answer` had a light task that waited for the next request. That keeps at least one page of stack, 16 KB on a Mac, and all that the deepest call of the handler ever used.
+- **Why:** each connection of `serve` had a light task that waited for the next request. That keeps at least one page of stack, 16 KB on a Mac, and all that the deepest call of the handler ever used.
 - **Decision:** if there are more than 256 connections, the task of one ends after 1 to 2 seconds of silence, and only the socket stays, in a list. The system reports when it can be read again, and then it gets a new task. One task looks through
   all connections each second, instead of a time limit for each of them. With fewer, whose tasks take about 5 MB, all is as before.
 - **Rejected:** *resting in every server*: with few connections it saves little, and each request after a pause costs more. *Resting after 0.1 s*, with a time limit for each wait. It saves memory sooner, but a request after such a pause takes twice the processor time, and clients that ask twice a second are common. *Accepting in a light task too*:
@@ -1104,7 +1113,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 ### 15. Memory
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
-- **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls. Silent connections of `server.answer` do not any more, since they have no task.
+- **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls. Silent connections of `serve` do not any more, since they have no task.
 - **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
