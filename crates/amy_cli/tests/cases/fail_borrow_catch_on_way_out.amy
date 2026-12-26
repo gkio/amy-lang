@@ -1,0 +1,11 @@
+struct Card { id: i64, title: string = "" }
+function take(cards: Card[]): i64 throws { cards.pop(); throw new Error("none") }
+function f(cards: Card[], leave: bool): i64 {
+  const card = cards[0]
+  try {
+    if (leave) return take(cards)
+  } catch { print(card.title) }
+  return 0
+}
+print(f([{ id: 0 }], true))
+//! 6: cannot change `cards` here

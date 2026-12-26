@@ -950,6 +950,10 @@ impl Pass<'_, '_> {
                 if name.text() == "this" {
                     return err(e.span, "this method only borrows `this`; declare it `own` to take the value");
                 }
+                // Nobody wrote a parameter there, see `share` in the parser.
+                if self.c.is_of_top_level(self.locals[l].span) {
+                    return err(e.span, format!("`{name}` belongs to the whole program, so a function cannot give it away; copy it with `{name}.clone()`"));
+                }
                 let param = self.borrows.get(&l).is_some_and(|loans| loans.is_empty());
                 let how = if param { "declare the parameter `own`" } else { "declare it with `let`" };
                 err(e.span, format!("`{name}` only borrows its value; {how} to take it over"))
@@ -1161,9 +1165,21 @@ impl Pass<'_, '_> {
         let mut waiting = Vec::new();
         // For each of these loans, the number of its argument.
         let mut given = Vec::new();
-        for (i, arg) in args.iter_mut().enumerate() {
+        for i in 0..args.len() {
             let to = function.map(|function| (function, Way::Passed(i)));
-            if let K::Borrow(..) = arg.k { self.borrow(arg, to)? } else { self.value(arg)? }
+            let (arg, after) = args[i..].split_first_mut().expect("it is one of them");
+            if let K::Borrow(place, true) = &arg.k && stays(place) {
+                // The call starts once all are there, so a number that one after it reads is in nobody's way: `remove(rows, row.id)`.
+                let mut done = Vec::new();
+                after.iter().filter(|arg| !self.lends(arg.ty)).for_each(|arg| locals_in(arg, &mut |l| done.push(l)));
+                self.count(&done, |n| n - 1);
+                self.borrow(arg, to)?;
+                self.count(&done, |n| n + 1);
+            } else if let K::Borrow(..) = arg.k {
+                self.borrow(arg, to)?;
+            } else {
+                self.value(arg)?;
+            }
             if last > Some(i) {
                 saved.extend(self.protect(arg));
             }
@@ -1738,10 +1754,10 @@ impl Pass<'_, '_> {
         // In most places, nothing is borrowed.
         if holders.is_empty() {
             self.learn(yes);
-            self.scope(then, Self::value)?;
+            self.arm(then)?;
             let a = std::mem::replace(&mut self.flow, before);
             self.learn(no);
-            self.scope(other, Self::value)?;
+            self.arm(other)?;
             return self.meet(then, a, other);
         }
         let outer = self.elsewhere.clone();
@@ -1761,18 +1777,31 @@ impl Pass<'_, '_> {
             self.elsewhere.insert(*l, if left.contains(l) { others } else { around + others - rest.after[l] });
         }
         self.learn(yes);
-        self.scope(then, Self::value)?;
+        self.arm(then)?;
         let a = std::mem::replace(&mut self.flow, before);
 
         self.elsewhere.clone_from(&outer);
         let left = self.left_by(other, || rest.jumps);
         self.elsewhere.extend(holders.iter().filter(|l| left.contains(l)).map(|l| (*l, rest.after[l])));
         self.learn(no);
-        let goes_on = matches!(&other.k, K::Block(code) if matches!(&code[..], [E { k: K::If(..), .. }]));
-        self.rest = goes_on.then_some(rest);
-        self.scope(other, Self::value)?;
+        self.rest = is_else_if(other).then_some(rest);
+        self.arm(other)?;
         self.elsewhere = outer;
         self.meet(then, a, other)
+    }
+
+    /// Walks one of two ways. If it always leaves the function, no loop goes on and no expression around it ends, so what these still
+    /// need is in nobody's way there. An error could lead to code that uses it. The ways of an `else if` are asked one by one, so a
+    /// long row of them is not searched again for each.
+    fn arm(&mut self, e: &mut E) -> Res<()> {
+        let stays = e.ty != NEVER || self.busy.is_empty() || !self.catches.is_empty() || is_else_if(e);
+        if stays || !self.loops.is_empty() && jumps(e, 0).is_some() {
+            return self.scope(e, Self::value);
+        }
+        let busy = std::mem::take(&mut self.busy);
+        self.scope(e, Self::value)?;
+        self.busy = busy;
+        Ok(())
     }
 
     /// The locals that hold a borrow and are still used.
@@ -1800,6 +1829,18 @@ impl Pass<'_, '_> {
         let around = if self.loops.is_empty() { None } else { jumps() };
         let around = around.map_or(0, |further| self.loops[self.loops.len() - 1 - further].outer);
         self.owned[around.max(caught)..].to_vec()
+    }
+
+    fn count(&mut self, locals: &[L], change: fn(u32) -> u32) {
+        for l in locals {
+            let n = self.uses.get_mut(l).expect("counted before the walk");
+            *n = change(*n);
+        }
+    }
+
+    /// Whether a value of this type can still use a variable that it was made from.
+    fn lends(&self, t: Ty) -> bool {
+        self.is_borrow(t) || matches!(self.c.types.kind(t), T::Closure(..))
     }
 
     /// Two ways meet: `first`, which ended with the flow `a`, and `second`, which was just walked.
@@ -2373,6 +2414,11 @@ fn locals_in(e: &E, f: &mut dyn FnMut(L)) {
         f(l);
     }
     e.each(&mut |child| locals_in(child, f));
+}
+
+/// Whether what follows an `else` is only another `if`.
+fn is_else_if(e: &E) -> bool {
+    matches!(&e.k, K::Block(code) if matches!(&code[..], [E { k: K::If(..), .. }]))
 }
 
 /// How far out the furthest loop around `e` is that a `break` or `continue` in it is about: 0 for the innermost one. There are

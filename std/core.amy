@@ -288,6 +288,9 @@ export struct String {
       }
       return result;
     }
+    // The result is about as long. Up to `LARGE` it grows where it is, but then it would be there twice while it moves. What is not
+    // used of so much needs no memory.
+    if (this.length > LARGE) result._outside(this.length + this.length / 8);
     let from = 0;
     while (true) {
       const to = this.indexOf(part, from) ?? this.length;
@@ -700,6 +703,8 @@ extend<T> T[] {
     for (let i = 0; i < this.length; i++) kept.push(this[i]._keep());
     return kept;
   }
+  /// A copy that shares nothing with it: also of all texts and arrays in its items.
+  clone(): T[] { return this._keep(); }
 }
 
 extend<T> T | null {
@@ -709,6 +714,7 @@ extend<T> T | null {
   }
   _hash(): u64 { return this == null ? 0 : this._hash(); }
   _keep(): T | null { return this == null ? null : this._keep(); }
+  clone(): T | null { return this._keep(); }
 }
 
 /// Everything else. What the compiler puts here goes through the parts of the type.
@@ -718,6 +724,8 @@ extend<T> T {
   _hash(): u64 { return __hash(this); }
   /// A key for a map to keep.
   _keep(): T { return __keep(this); }
+  /// A copy that shares nothing with it: also of all texts and arrays in its fields.
+  clone(): T { return __keep(this); }
 }
 
 /// How many items are compared at once, or 0 for large ones and texts, where that would be more work. The compiler makes

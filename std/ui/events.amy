@@ -48,6 +48,22 @@ export struct Event {
   time: i64 = 0
 }
 
+/// What `event` is in the code of an element, such as `ondrag={clip.at += event.dx}`.
+export struct Happened {
+  /// Where the pointer is in the element, and how large that is.
+  x: f64 = 0.0
+  y: f64 = 0.0
+  width: f64 = 0.0
+  height: f64 = 0.0
+  /// How far the pointer went since the last time.
+  dx: f64 = 0.0
+  dy: f64 = 0.0
+  shift: bool = false
+  alt: bool = false
+  /// The command key on macOS, and the control key elsewhere.
+  main: bool = false
+}
+
 /// What a window can be told when it opens.
 export struct WindowOptions {
   width: f64 = 480.0
@@ -57,6 +73,8 @@ export struct WindowOptions {
   bar: bool = true
   /// Whether it stays as high as what is in it: it grows and shrinks with that, up to the height of the screen.
   fits: bool = false
+  /// Whether what is behind the window shines through it, softly, wherever the program has no color of its own. Only on macOS.
+  clear: bool = false
   /// How far somebody can make it smaller.
   minWidth: f64 = 200.0
   minHeight: f64 = 100.0

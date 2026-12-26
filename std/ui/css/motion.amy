@@ -5,7 +5,7 @@ import { Prop, covers } from "ui/css/property";
 import { exact, word } from "ui/css/scan";
 import { Css, resolve } from "ui/css/sheet";
 import { CURRENT, Limit, NONE, POINTS, Size, Span, Styled, copyOf } from "ui/css/style";
-import { Ease, Pool, Shade, Step, Sum, Track, TrackKind, Value, What, eased, px, sumOf } from "ui/css/value";
+import { Curve, Ease, Pool, Shade, Step, Sum, Track, TrackKind, Value, What, eased, px, sprung, sumOf } from "ui/css/value";
 import { Ui } from "ui/state";
 import { Theme, opacity } from "ui/theme";
 import { join } from "ui/tree";
@@ -19,6 +19,10 @@ struct Scene { at: f64, style: Styled, props: Prop[] = [] }
 struct Play { name: i64, began: i64, held: i64 = -1, look: i64 = -1, since: i64 = -1, scenes: Scene[] = [], props: Prop[] = [] }
 
 struct Mover {
+  /// Whether it changes more than where things are and how much of them can be seen.
+  paints: bool = false
+  /// Whether it came to its end and stays there, so that only another style can change it.
+  rests: bool = false
   id: i64
   pass: i64
   /// The number of the style that it makes, as long as nothing was forgotten since.
@@ -60,10 +64,15 @@ export struct Motions {
   last: i64 = -1
   pass: i64 = 0
   since: i64 = 0
+  /// The number of the picture, as rooms are used again in the next one.
+  turn: i64 = 0
 }
 
 /// Call it before the styles of a pass are found.
-export function begin(mut own: Motions, pass: i64) { own.last = own.pass; own.pass = pass; }
+export function begin(mut own: Motions) { own.last = own.pass; own.pass += 1; own.turn += 1; }
+
+/// Call it before only what moves gets its next look. All others stay as the last pass left them.
+export function goAlong(mut own: Motions) { own.last = own.pass; own.turn += 1; }
 
 /// Call it when all of them are found: whoever stopped or is gone needs nothing any more.
 export function end(mut own: Motions, mut ui: Ui) {
@@ -86,16 +95,19 @@ export function end(mut own: Motions, mut ui: Ui) {
 
 /// The number of the style that a node shows now, while `at` is the one that it will have in the end. `outer` is the one
 /// around it.
-export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut limits: Limit[], initial: Styled, mut ui: Ui, i: i64, at: i64, outer: i64): i64 {
+///
+/// If it was not there before, it comes from the style `first`, unless that is -1.
+export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut limits: Limit[], initial: Styled, mut ui: Ui, i: i64, at: i64, outer: i64, first: i64 = -1): i64 {
   // The identity of a window is not that of its slot.
   const id = i == 0 ? join(0, 1) : ui.trees[1].nodes[i].id;
   const place = ui.trees[1].nodes[i].slot;
-  const known = ui.slots.items[place].dressed == own.last ? ui.slots.items[place].look : -1;
+  const before = ui.slots.items[place].dressed == own.last ? ui.slots.items[place].look : -1;
+  const known = before < 0 ? first : before;
   ui.slots.items[place].look = at;
   ui.slots.items[place].dressed = own.pass;
   let k = ui.slots.items[place].mover;
-  if (k >= own.movers.length || k >= 0 && (own.movers[k].id != id || known < 0)) k = -1;
-  const kept = own.last >= own.since;
+  if (k >= own.movers.length || k >= 0 && (own.movers[k].id != id || before < 0)) k = -1;
+  const kept = own.last >= own.since || before < 0;
   const changes = styles[at].transitionTime.to > 0;
   if (k < 0 && styles[at].animation.to == 0 && (!changes || known < 0 || known == at && kept)) return at;
 
@@ -107,6 +119,7 @@ export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut 
     ui.slots.items[place].mover = k;
   }
   own.movers[k].pass = own.pass;
+  own.movers[k].rests = false;
   if (ui.still) own.movers[k].runs.clear();
   if (!alike(own.movers[k].goal, styles[at])) {
     if (!ui.still) change(own, css, k, copyOf(styles[at]), now);
@@ -156,12 +169,19 @@ export const PAINTED = [
 ];
 function isPaint(prop: Prop): bool { return PAINTED.includes(prop); }
 
+/// Whether a node is still on its way because of a change.
+export function runs(own: Motions, ui: Ui, node: i64): bool {
+  const k = ui.slots.items[ui.trees[1].nodes[node].slot].mover;
+  return k >= 0 && k < own.movers.length && own.movers[k].id == ui.trees[1].nodes[node].id && own.movers[k].runs.length > 0;
+}
+
 // ---- transition ----
 
 /// Milliseconds since the run began, without its delay.
 function gone(run: Run, now: i64): f64 { return (now - run.began) as f64 / 1000000.0 - run.waits; }
 function shareOf(pool: Pool, run: Run, now: i64): f64 {
   const time = gone(run, now);
+  if (run.ease.curve == Curve.Spring) return time <= 0.0 ? 0.0 : time >= run.lasts ? 1.0 : sprung(run.ease, time / 1000.0);
   return time <= 0.0 ? 0.0 : time >= run.lasts ? 1.0 : eased(pool, run.ease, time / run.lasts);
 }
 
@@ -208,7 +228,17 @@ function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) 
       continue;
     }
     let share = 1.0;
-    if (runs && same(prop, own.movers[k].back, goal)) {
+    let ease: Ease = goal.transitionEase.to == 0 ? css.pool.changes[change(goal.transitionTime)].ease : css.pool.changes[change(goal.transitionEase)].ease;
+    if (ease.curve == Curve.Spring) {
+      // On its way back, a spring first goes on as fast as it is.
+      // ponytail: to somewhere else, it begins without speed. For that, the distance between any two values would have to be a number.
+      if (runs && same(prop, own.movers[k].back, goal)) {
+        const run = own.movers[k].runs[r];
+        const [here, soon] = [shareOf(css.pool, run, now), shareOf(css.pool, run, now + 1000000)];
+        if (abs(here) > 0.01) ease.c = max(-60.0, min((here - soon) * 1000.0 / here, 60.0));
+        take(prop, false, own.movers[k].back, old);
+      } else take(prop, false, own.movers[k].back, from);
+    } else if (runs && same(prop, own.movers[k].back, goal)) {
       const run = own.movers[k].runs[r];
       share = min(max(abs(shareOf(css.pool, run, now)) * run.share + 1.0 - run.share, 0.0), 1.0);
       lasts *= share;
@@ -218,7 +248,6 @@ function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) 
     // Where it is now has to stay as it is until the run is over.
     if (runs) for (mut room of own.movers[k].rooms) room.held = true;
     take(prop, false, own.movers[k].start, from);
-    const ease: Ease = goal.transitionEase.to == 0 ? css.pool.changes[change(goal.transitionTime)].ease : css.pool.changes[change(goal.transitionEase)].ease;
     if (runs) own.movers[k].runs[r] = { prop, began: now, waits, lasts, ease, share };
     else own.movers[k].runs.push({ prop, began: now, waits, lasts, ease, share });
   }
@@ -407,7 +436,7 @@ function between(mut own: Motions, mut pool: Pool, mover: i64, prop: Prop, mut m
     case Prop.Rows: { const list = tracksBetween(own, pool, mover, a.tracks[1], b.tracks[1], t); if (list.from >= 0) { made.tracks[1] = list; return true; } }
     // Something is there as long as it is on its way.
     case Prop.Visibility: { made.visible = t <= 0.0 ? a.visible : t >= 1.0 ? b.visible : true; return a.visible != b.visible; }
-    case Prop.Display: { made.display = a.display == NONE && t > 0.0 || b.display != NONE && t >= 0.5 || t >= 1.0 ? b.display : a.display; return false; }
+    case Prop.Display: { made.inline = b.inline; made.display = a.display == NONE && t > 0.0 || b.display != NONE && t >= 0.5 || t >= 1.0 ? b.display : a.display; return false; }
     default: {}
   }
   if (t < 0.5) take(prop, false, made, a); else take(prop, false, made, b);
@@ -433,7 +462,7 @@ function tint(from: i64, to: i64, t: f64): i64 {
 /// Items for a list with `count` of them: those that the mover had for an earlier picture, those of one that is gone, or
 /// new ones. Each mover looks only at its own, since looking at all of them made the time grow with the square.
 function room(mut own: Motions, mut pool: Pool, mover: i64, kind: i64, count: i64): Span {
-  for (mut each of own.movers[mover].rooms) if (each.kind == kind && each.count == count && each.pass < own.pass && !each.held) { each.pass = own.pass; return { from: each.from, to: each.from + count }; }
+  for (mut each of own.movers[mover].rooms) if (each.kind == kind && each.count == count && each.pass < own.turn && !each.held) { each.pass = own.turn; return { from: each.from, to: each.from + count }; }
   const at = spareFor(own.spare, kind, count);
   let from = own.spare[at].pop() ?? -1;
   const zero = px(0.0);
@@ -444,7 +473,7 @@ function room(mut own: Motions, mut pool: Pool, mover: i64, kind: i64, count: i6
     case TRACKS: { from = pool.tracks.length; for (let i = 0; i < count; i++) pool.tracks.push({ kind: TrackKind.Size, least: zero, most: zero }); }
     default: { from = pool.sums.length; for (let i = 0; i < count; i++) pool.sums.push({}); }
   }
-  own.movers[mover].rooms.push({ kind, from, count, pass: own.pass });
+  own.movers[mover].rooms.push({ kind, from, count, pass: own.turn });
   return { from, to: from + count };
 }
 

@@ -72,6 +72,8 @@ pub fn test(path: Option<&str>, mode: Mode, alone: bool) -> Result<ExitCode, Str
 
 /// With fewer bytes than this, most of the work of a thread is what every program has.
 const LITTLE: u64 = 40 << 10;
+/// How much a thread takes at once, if there is that much for each.
+const PORTION: u64 = 48 << 10;
 
 /// What the threads that compile have done so far.
 struct Builder<'a> {
@@ -178,9 +180,11 @@ impl<'a> Builder<'a> {
                     Err(_) => self.part(&mut loader, file, part, None),
                 }
             }
+            let files: Vec<usize> = units.iter().map(|unit| unit.entry.file).collect();
             for units in together(&loader, units) {
                 self.compile(&mut loader, &units);
             }
+            files.into_iter().for_each(|file| loader.forget(file));
         }
     }
 
@@ -189,10 +193,11 @@ impl<'a> Builder<'a> {
         problem.clone().map_or_else(|| loader.load(path), Err)
     }
 
-    /// The next pieces for a thread: less and less, so that all threads are done at about the same time, but not too `LITTLE`.
+    /// The next pieces for a thread. Most are of one size, since a thread needs memory for the largest, and what every program has is
+    /// compiled again for each. Of very many, the first are larger.
     fn take(&self) -> &'a [Piece] {
         let mut left = self.left.lock().expect("no thread panics");
-        let enough = (size(&left) / (2 * self.threads as u64)).max(self.share.min(LITTLE));
+        let enough = (size(&left) / (4 * self.threads as u64)).max(self.share.min(PORTION));
         let (mut count, mut taken) = (0, 0);
         while count < left.len() && taken < enough {
             taken += left[count].size;

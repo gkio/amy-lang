@@ -5,11 +5,11 @@
 //! in it, and nodes for which everything is the same share one `Styled`.
 import { Css, BLOCKS, BUTTONS, CANVASES, CHECKBOXES, HEADINGS, IMAGES, INPUTS, LISTS, OPTIONS, RADIOS, ROWS, SEPARATORS, SLIDERS, SPLITTERS, Seen, TEXTS, WINDOW, boundTo, filled, inline, judge, newCss, resolve, rulesFor, scopeOf, scopeOfSpan, scopeWith, sweep, use } from "ui/css/sheet";
 import { declare, finish, inherit, resolved, take } from "ui/css/apply";
-import { drawTree } from "ui/css/draw";
+import { drawTree, redraw } from "ui/css/draw";
 import { Flow, NO, carries, has, hides, holderOf, isMoved, outOfFlow, pointsOf } from "ui/css/box";
 import { layOutFlow } from "ui/css/flow";
 import { FIRST, LARGE, SMALL, changed } from "ui/css/letters";
-import { MIDWAY, Motions, PAINTED, begin, colors, end, moved } from "ui/css/motion";
+import { goAlong, MIDWAY, Motions, PAINTED, begin, colors, end, moved, runs } from "ui/css/motion";
 import { Prop } from "ui/css/property";
 import { exact, word } from "ui/css/scan";
 import {
@@ -24,7 +24,7 @@ import { Job, Task, Ui, arrange as placeAll, contains, current, goBack, same } f
 import { Face, Texts } from "ui/text";
 import { Theme, mix, opacity } from "ui/theme";
 import { placeParts } from "ui/layout";
-import { Align, Justify, Node, Pointer, Role, Shape, Turn, join } from "ui/tree";
+import { Align, BUTTON, Clip, Justify, Node, Pointer, Role, Shape, Turn, WORDS, join } from "ui/tree";
 import { atan2, cos, max, min, sin, sqrt, tan } from "math";
 
 /// So much text of sheets and inline styles is kept before everything is read anew. Of computed styles, it is this many
@@ -50,6 +50,8 @@ struct Dresser {
   /// The styles for what is inside of each: those without what moves, unless that is taken over.
   outers: i64[] = []
   spans: i64[] = []
+  /// Which declarations the nodes with `initial` come from: the number of a node, and that of its `span`.
+  firsts: i64[2][] = []
   states: i64[] = []
   reach: f64[] = []
   names: i64[] = []
@@ -114,6 +116,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
     if (task[0].job == Job.GoOn) { task[0].changed = goOn(own, ui[0]); return; }
     if (task[0].job == Job.Compare) { compare(mut own, mut ui[0]); return; }
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
+    if (task[0].job == Job.Repaint) { task[0].changed = redraw(own.flow, own.styles._items, own.looks._items, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (task[0].job == Job.Paint) { drawTree(own.flow, own.styles._items, own.looks._items, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
     own.flow.whole = ui[0].most > 0.0;
@@ -176,15 +179,17 @@ function know(mut own: Dresser, ui: Ui) {
   own.parents.clear();
   own.names.clear();
   own.spans.clear();
+  own.firsts.clear();
   let next = 0;
+  let moves = 0;
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     // The parts of a canvas are only there for the keyboard, and what a list leaves out is not there at all.
     const part = isPart(nodes, i);
     let one: Known = {
-      type: i == 0 ? WINDOW : part || isFiller(nodes, i) ? 0 : typeOf(node), container: NORMAL, classFrom: own.names.length, end: node.end, color: node.color, size: node.size, bold: node.bold, mono: node.mono,
+      type: i == 0 ? WINDOW : part || isFiller(nodes, i) || node.tag == WORDS ? 0 : typeOf(node), tag: node.tag, container: NORMAL, classFrom: own.names.length, end: node.end, color: node.color, size: node.size, bold: node.bold, mono: node.mono,
       lastWidth: ui.slots.items[node.slot].width, lastHeight: ui.slots.items[node.slot].height,
-      state: ui.slots.items[node.slot].state | (node.disabled && (node.focusable || !nodes[node.parent].disabled) ? DISABLED : 0) | (node.checked ? (node.role == Role.Input ? PLACEHOLDER : CHECKED) : 0) | (node.end == i + 1 ? EMPTY : 0),
+      state: ui.slots.items[node.slot].state | (node.disabled && (node.focusable || !nodes[node.parent].disabled) ? DISABLED : 0) | (node.checked ? (node.role == Role.Input ? PLACEHOLDER : CHECKED) : 0) | (node.end == i + 1 && (node.shape != Shape.Text || node.from == node.to || node.role == Role.Input) ? EMPTY : 0),
     };
     let span = -1;
     while (next < ui.trees[1].named.length && ui.trees[1].named[next].node <= i) {
@@ -196,6 +201,26 @@ function know(mut own: Dresser, ui: Ui) {
       addNames(own, letters, named.classFrom, named.classTo);
       if (named.idTo > named.idFrom) one.id = exact(letters.slice(named.idFrom, named.idTo));
       if (named.cssTo > named.cssFrom) span = inline(own.css, letters.slice(named.cssFrom, named.cssTo));
+    }
+    // What moves it comes after its own style.
+    if (moves < ui.trees[1].moves.length && ui.trees[1].moves[moves].node == i) {
+      const [moving, state] = [ui.trees[1].moves[moves], ui.slots.items[node.slot].state];
+      moves += 1;
+      const letters = ui.trees[1].letters;
+      let text = span < 0 ? "" : letters.slice(ui.trees[1].named[next - 1].cssFrom, ui.trees[1].named[next - 1].cssTo).clone();
+      const and = (mut text: string, part: i64[2]) => { if (part[1] > part[0]) { text += "; "; text += letters.slice(part[0], part[1]); } };
+      if (moving.first[1] > moving.first[0]) {
+        let first = text.clone();
+        and(mut first, moving.first);
+        own.firsts.push([i, inline(own.css, first)]);
+      }
+      if (moving.gone) { and(mut text, moving.last); text += "; pointer-events: none"; }
+      else {
+        if (moving.over[1] > moving.over[0]) { own.css.asksState |= HOVER; if ((state & HOVER) != 0) and(mut text, moving.over); }
+        if (moving.focus[1] > moving.focus[0]) { own.css.asksState |= FOCUS; if ((state & FOCUS) != 0) and(mut text, moving.focus); }
+        if (moving.down[1] > moving.down[0]) { own.css.asksState |= ACTIVE; if ((state & ACTIVE) != 0) and(mut text, moving.down); }
+      }
+      span = inline(own.css, text);
     }
     one.classTo = own.names.length;
     own.spans.push(span);
@@ -209,20 +234,20 @@ function know(mut own: Dresser, ui: Ui) {
     own.known[i].before = before;
     // Of a list, the rows say themselves which one they are.
     if (nodes[node.parent].role != Role.List) own.known[i].place = count;
-    if (own.css.asksPlace) for (let other = before; other >= 0; other = own.known[other].before) if (own.known[other].type == one.type) { own.known[i].placeOfType = own.known[other].placeOfType + 1; break; }
+    if (own.css.asksPlace) for (let other = before; other >= 0; other = own.known[other].before) if (own.known[other].type == one.type && own.known[other].tag == one.tag) { own.known[i].placeOfType = own.known[other].placeOfType + 1; break; }
   }
   for (let i = nodes.length - 1; i > 0; i--) {
     if (own.known[i].type == 0) continue;
     const outer = nodes[nodes[i].parent];
     if (outer.role != Role.List) own.known[i].after = own.known[nodes[i].parent].children - 1 - own.known[i].place;
-    if (own.css.asksEnd) for (let other = own.known[i].before; other >= 0; other = own.known[other].before) if (own.known[other].type == own.known[i].type) { own.known[other].afterOfType = own.known[i].afterOfType + 1; break; }
+    if (own.css.asksEnd) for (let other = own.known[i].before; other >= 0; other = own.known[other].before) if (own.known[other].type == own.known[i].type && own.known[other].tag == own.known[i].tag) { own.known[other].afterOfType = own.known[i].afterOfType + 1; break; }
     if (own.known[i].after == 0) own.known[i].state |= LAST;
     if (own.known[i].afterOfType == 0) own.known[i].state |= LAST_OF_TYPE;
   }
   // One number for all of that, as far as the sheets ask for it.
   for (let i = 0; i < nodes.length; i++) {
     const one = own.known[i];
-    let key = join(join(i == 0 ? 0 : own.known[nodes[i].parent].key, one.type), one.id);
+    let key = join(join(i == 0 ? 0 : own.known[nodes[i].parent].key, one.tag == 0 ? one.type : join(one.type, one.tag as i64)), one.id);
     for (let k = one.classFrom; k < one.classTo; k++) key = join(key, own.names[k]);
     key = join(key, one.state & own.css.asksState);
     if (own.css.asksPlace) key = join(join(key, one.place), one.placeOfType);
@@ -366,12 +391,11 @@ function usualOf(own: Dresser, nodes: Node[], i: i64, outer: Styled): Styled {
   if (node.minWidth > 0.0) made.least[0] = points(node.minWidth);
   if (node.minHeight > 0.0) made.least[1] = points(node.minHeight);
   if (node.scroll) made.overflow = [HIDDEN, AUTO];
-  made.grow = -1.0;
-  made.shrink = -1.0;
+  if (node.tag == 0) { made.grow = -1.0; made.shrink = -1.0; }
   if (node.grow >= 0.0) { made.grow = node.grow; made.basis = points(0.0); }
-  if (node.role == Role.Button) made.textAlign = word("center");
+  if (node.role == Role.Button && (node.tag == 0 || node.tag == BUTTON)) made.textAlign = word("center");
   else if (outer.native && node.shape == Shape.Text && (outer.items[1] == AT_CENTER || outer.items[1] == AT_END)) made.textAlign = outer.items[1] == AT_CENTER ? word("center") : word("end");
-  if (node.shape == Shape.Text || node.shape == Shape.Canvas) return made;
+  if (node.shape == Shape.Text || node.shape == Shape.Canvas || node.tag != 0 && node.tag != BUTTON) return made;
   made.native = true;
   made.display = FLEX;
   made.direction = node.shape == Shape.Row ? ROW : COLUMN;
@@ -414,7 +438,7 @@ function fieldsOf(own: Dresser, nodes: Node[], i: i64, theme: i64): i64 {
   const node = nodes[i];
   const known = own.known[i];
   const above = i == 0 ? known : own.known[node.parent];
-  let key = join(node.shape as i64 * 64 + node.role as i64, node.given);
+  let key = join(node.shape as i64 * 64 + node.role as i64 + (node.tag == 0 ? 0 : node.tag == BUTTON ? 1024 : 2048), node.given);
   key = join(key, (node.align as i64) | (node.justify as i64 << 3) | (node.wrap ? 64 : 0) | (node.scroll ? 128 : 0) | (node.disabled ? 256 : 0) | (known.bold != above.bold ? 512 : 0) | (known.mono != above.mono ? 1024 : 0)
     | (known.bold ? 2048 : 0) | (known.mono ? 4096 : 0) | (known.color == above.color ? 8192 : 0) | (known.size == above.size ? 16384 : 0) | (i > 0 && node.theme != nodes[node.parent].theme ? 32768 : 0));
   if (isPart(nodes, i)) return join(join(join(key, node.color), numberOf(known.size) << 32 | numberOf(above.size)), theme);
@@ -424,11 +448,34 @@ function fieldsOf(own: Dresser, nodes: Node[], i: i64, theme: i64): i64 {
   return join(join(join(key, node.color), numberOf(known.size) << 32 | numberOf(above.size)), theme);
 }
 
+/// The number of the style that a node has with these rules and declarations.
+function styleFor(mut own: Dresser, mut ui: Ui, i: i64, around: i64, found: i64, span: i64, scope: i64): i64 {
+  const parent = ui.trees[1].nodes[i].parent;
+  const key = join(join(join(join(i == 0 ? -1 : join(around, own.styles[around].heirs), found), span), scope), fieldsOf(own, ui.trees[1].nodes, i, own.keys[ui.trees[1].nodes[i].theme]));
+  const known = own.made.get(key);
+  if (known != null) return known;
+  const outer = copyOf(i == 0 ? own.initial : own.styles[around]);
+  const alone = own.css.found[found].disabled && ui.trees[1].nodes[i].disabled;
+  if (alone) { ui.trees[1].nodes[i].color &= 0xffffff; own.known[i].color = own.known[parent].color; if (ui.trees[1].nodes[i].background >= 0) ui.trees[1].nodes[i].background &= 0xffffff; if (ui.trees[1].nodes[i].border >= 0) ui.trees[1].nodes[i].border &= 0xffffff; }
+  const usual = usualOf(own, ui.trees[1].nodes, i, outer);
+  let made = copyOf(usual);
+  made.names = scope;
+  putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, true);
+  putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, false);
+  settle(made, usual, outer, ui.trees[1].nodes[i], ui.themes[ui.trees[1].nodes[i].theme], own.limits);
+  made.face = faceOf(own.css, ui.texts, made);
+  const at = own.styles.length;
+  own.forms.push(formOf(made, own.initial));
+  own.styles.push(made);
+  own.made.set(key, at);
+  return at;
+}
+
 /// Computes the style of every node, or finds one that is the same.
 function dress(mut own: Dresser, mut ui: Ui) {
   const theme = ui.themes[0];
   const still = ui.still || theme.fades <= 0.0;
-  begin(own.motions, ui.pass);
+  begin(own.motions);
   if (own.css.width != ui.width || own.css.height != ui.height || own.css.scale != ui.scale || own.css.dark != theme.dark || own.css.still != still || own.css.rootSize != theme.size) {
     own.css.width = ui.width;
     own.css.height = ui.height;
@@ -451,12 +498,20 @@ function dress(mut own: Dresser, mut ui: Ui) {
   own.keys.clear();
   for (let i = 0; i < ui.themes.length; i++) own.keys.push(keyOf(ui.themes[i]));
   const first = scopeOfTheme(own, 0, theme);
+  let nextFirst = 0;
   for (let i = 0; i < ui.trees[1].nodes.length; i++) {
     const parent = ui.trees[1].nodes[i].parent;
     unsafe {
       const seen: Seen = { nodes: own.known._items, names: own.names._items, parents: own.parents._items };
       const found = rulesFor(own.css, seen, i);
       const span = own.spans[i];
+      // Whoever is new comes from another style, which is worked out like its own.
+      let start = -1;
+      let begins = false;
+      if (nextFirst < own.firsts.length && own.firsts[nextFirst][0] == i) {
+        begins = ui.slots.items[ui.trees[1].nodes[i].slot].dressed != own.motions.last;
+        nextFirst += 1;
+      }
       // The names that are known here, and the theme that they make.
       const around = i == 0 ? -1 : own.outers[parent];
       let scope = i == 0 ? first : own.styles[around].names;
@@ -465,26 +520,10 @@ function dress(mut own: Dresser, mut ui: Ui) {
       if (own.css.found[found].custom) scope = scopeOf(own.css, scope, found);
       if (span >= 0) scope = scopeOfSpan(own.css, scope, span);
       if (scope != before) retheme(own, ui, i, scope);
-      const key = join(join(join(join(i == 0 ? -1 : join(around, own.styles[around].heirs), found), span), scope), fieldsOf(own, ui.trees[1].nodes, i, own.keys[ui.trees[1].nodes[i].theme]));
-      let at = own.made.get(key) ?? -1;
-      if (at < 0) {
-        const outer = copyOf(i == 0 ? own.initial : own.styles[around]);
-        const alone = own.css.found[found].disabled && ui.trees[1].nodes[i].disabled;
-        if (alone) { ui.trees[1].nodes[i].color &= 0xffffff; own.known[i].color = own.known[parent].color; if (ui.trees[1].nodes[i].background >= 0) ui.trees[1].nodes[i].background &= 0xffffff; if (ui.trees[1].nodes[i].border >= 0) ui.trees[1].nodes[i].border &= 0xffffff; }
-        const usual = usualOf(own, ui.trees[1].nodes, i, outer);
-        let made = copyOf(usual);
-        made.names = scope;
-        putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, true);
-        putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, false);
-        settle(made, usual, outer, ui.trees[1].nodes[i], ui.themes[ui.trees[1].nodes[i].theme], own.limits);
-        made.face = faceOf(own.css, ui.texts, made);
-        at = own.styles.length;
-        own.forms.push(formOf(made, own.initial));
-        own.styles.push(made);
-        own.made.set(key, at);
-      }
+      if (begins) start = styleFor(own, ui, i, around, found, own.firsts[nextFirst - 1][1], scope);
+      const at = styleFor(own, ui, i, around, found, span, scope);
       // ponytail: the body runs for each picture while something moves. With a `wear` that can be undone, only this would.
-      const now = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, at, i == 0 ? -1 : around);
+      const now = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, at, i == 0 ? -1 : around, start);
       own.fits.push(now == at ? at : fitOf(own, at, now));
       own.looks.push(now);
       own.outers.push(own.styles[now].heirs == 0 ? at : now);
@@ -495,6 +534,7 @@ function dress(mut own: Dresser, mut ui: Ui) {
     wear(own, ui, i);
   }
   end(own.motions, ui);
+  for (let i = 0; i < ui.leavings.items.length; i++) ui.leavings.items[i].runs = runs(own.motions, ui, ui.nodeOf(ui.leavings.items[i].id));
   ui.moves = ui.lively;
   ui.lively = ui.lively || lively;
   own.sheets = 0;
@@ -542,6 +582,9 @@ const ALONE = [
   Prop.Background, Prop.Images, Prop.ImagePlace, Prop.ImageSize, Prop.ImageRepeat, Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor, Prop.OutlineColor,
 ];
 
+/// What only changes numbers of a turn, but no box. Opacity is looked at itself, since it often stands still.
+const TURNS = [Prop.Transform, Prop.Translate, Prop.Rotate, Prop.Scale, Prop.Opacity];
+
 /// Goes on with what the sheets move, for a body that said the same as in the last pass. Returns false if that is not enough, for
 /// example because something came to its end. Then `dress` does all of it, as if this had not been. The last picture before the window
 /// rests is always one of those.
@@ -558,32 +601,41 @@ function goOnWith(mut own: Dresser, mut ui: Ui): bool {
   let sheets = 0;
   for (const sheet of own.css.sheets) if (sheet.on) { if (sheet.pass != ui.pass) return false; sheets += 1; }
   if (sheets != own.sheets || own.looks.length != ui.trees[1].nodes.length) return false;
-  for (const mover of own.motions.movers) {
-    for (const run of mover.runs) if (!ALONE.includes(run.prop)) return false;
-    for (const play of mover.plays) for (const prop of play.props) if (!ALONE.includes(prop) && prop != Prop.AnimationEase) return false;
+  for (mut mover of own.motions.movers) {
+    if (mover.rests) continue;
+    mover.paints = false;
+    for (const run of mover.runs) { if (!ALONE.includes(run.prop)) return false; if (!TURNS.includes(run.prop)) mover.paints = true; }
+    for (const play of mover.plays) for (const prop of play.props) {
+      if (!ALONE.includes(prop) && prop != Prop.AnimationEase) return false;
+      if (!TURNS.includes(prop) && prop != Prop.AnimationEase) mover.paints = true;
+    }
   }
-  begin(own.motions, ui.pass);
-  let fits = true;
-  for (let k = 0; k < own.motions.movers.length && fits; k++) fits = goOnAt(own, ui, ui.nodeOf(own.motions.movers[k].id));
-  const went = fits && ui.lively;
-  if (went) { own.dressed = ui.pass; allDressed(own, ui); } else unbegin(own, ui);
-  return went;
+  goAlong(own.motions);
+  let any = false;
+  for (let k = 0; k < own.motions.movers.length; k++) {
+    if (own.motions.movers[k].rests) continue;
+    ui.lively = false;
+    if (!goOnAt(own, ui, ui.nodeOf(own.motions.movers[k].id), own.motions.movers[k].paints)) return false;
+    own.motions.movers[k].rests = !ui.lively;
+    any = any || ui.lively;
+  }
+  ui.lively = any;
+  if (!any) return false;
+  own.dressed = ui.pass;
+  // What is around a turn comes before it.
+  for (let t = 0; t < ui.turns.length; t++) {
+    const old = ui.turns[t];
+    const clip = ui.trees[1].clips[old.inside];
+    ui.turns[t] = turnOf(own, ui, old.node, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: clip.left, top: clip.top, right: clip.right, bottom: clip.bottom, up: old.up, inside: old.inside });
+  }
+  return true;
 }
 
-/// `moved` only marks what it is asked for.
-function allDressed(own: Dresser, mut ui: Ui) { for (const node of ui.trees[1].nodes) ui.slots.items[node.slot].dressed = own.motions.pass; }
-
-/// Makes a pass that has begun as if it had not, before `dress` does it. Otherwise that would come after itself, and take the numbers of
-/// styles that it has just forgotten for those of the last pass.
-function unbegin(mut own: Dresser, mut ui: Ui) {
-  own.motions.pass = own.motions.last;
-  allDressed(own, ui);
-}
-
-function goOnAt(mut own: Dresser, mut ui: Ui, i: i64): bool {
+function goOnAt(mut own: Dresser, mut ui: Ui, i: i64, paints: bool): bool {
   // The window has another identity than its slot, and parts of a canvas do not know their style.
   if (i <= 0 || own.known[i].type == 0) return false;
   const [turns, layered] = [isMoved(own.styles[own.looks[i]]), isLayer(own.styles[own.looks[i]])];
+  const opacity = own.styles[own.looks[i]].opacity;
   const at = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, ui.slots.items[ui.trees[1].nodes[i].slot].look, own.outers[ui.trees[1].nodes[i].parent]);
   // Each style has a form at the same number, also one that only begins to move here.
   if (at == own.forms.length) own.forms.push(copyOf(own.forms[ui.slots.items[ui.trees[1].nodes[i].slot].look]));
@@ -600,19 +652,13 @@ function goOnAt(mut own: Dresser, mut ui: Ui, i: i64): bool {
     node.pressed = -1;
   }
   if (node.borderWidth > 0.0) node.border = made.borders[1];
-  const end = node.end;
-  if (turns) for (let k = i; k < end; k++) {
-    // Whatever is turned in it as well has a turn of its own.
-    const t = ui.turned[k];
-    const old = ui.turns[t];
-    if (k == i || t != ui.turned[ui.trees[1].nodes[k].parent]) ui.turns[t] = turnOf(own, ui, k, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: old.left, top: old.top, right: old.right, bottom: old.bottom, up: old.up });
-  }
+  if (paints || made.opacity != opacity) ui.alters.push(i);
   return true;
 }
 
 /// For tests: works out in full what only went on, and stops the program if a node has another place or is painted in another way then.
 function compare(mut own: Dresser, mut ui: Ui) {
-  const [slots, counts, moving] = [ui.slots.items.map(slot => slot), ui.counts, ui.moving];
+  const [slots, counts, moving, alone] = [ui.slots.items.map(slot => slot), ui.counts, ui.moving, ui.alone];
   // What fades in the slots goes on with each picture, so it is put back.
   const draw = (own: Dresser, mut ui: Ui): Painter => {
     let painter = newPainter();
@@ -624,7 +670,6 @@ function compare(mut own: Dresser, mut ui: Ui) {
   const short = draw(own, mut ui);
   const [order, turned] = [ui.order.map(i => i), ui.turned.map(i => i)];
   goBack(ui);
-  unbegin(own, ui);
   own.dressed = -1;
   placeAll(ui);
   const full = draw(own, mut ui);
@@ -634,6 +679,7 @@ function compare(mut own: Dresser, mut ui: Ui) {
   if (!same(short.quads, full.quads) || !same(short.numbers, full.numbers)) panic("something that moves went on, and then looked different than if all was worked out");
   ui.counts = counts;
   ui.moving = moving;
+  ui.alone = alone;
 }
 
 /// Gives a node and all that is in it the theme that the names in this scope make.
@@ -866,7 +912,7 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
 function turn(own: Dresser, mut ui: Ui, i: i64, clip: i64): i64 {
   if (ui.turned.length == 0) for (let k = 0; k <= i; k++) ui.turned.push(-1);
   const outer = ui.trees[1].clips[clip];
-  ui.turns.push(turnOf(own, ui, i, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up: ui.turned[i] }));
+  ui.turns.push(turnOf(own, ui, i, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up: ui.turned[i], inside: clip }));
   ui.turned[i] = ui.turns.length - 1;
   ui.trees[1].clips.push({ left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 });
   return ui.trees[1].clips.length - 1;
@@ -878,11 +924,25 @@ function turnOf(own: Dresser, ui: Ui, i: i64, outer: Turn): Turn {
   const [x, y] = [node.x + orNone(pointsOf(own.flow, style.origin[0], node.width)), node.y + orNone(pointsOf(own.flow, style.origin[1], node.height))];
   let made = outer.up >= 0 ? ui.turns[outer.up] : outer;
   made.up = outer.up;
+  made.inside = outer.inside;
+  made.node = i;
+  if (outer.up >= 0) cutBy(made, ui.trees[1].clips[outer.inside]);
   made = after(made, 1.0, 0.0, 0.0, 1.0, x + orNone(pointsOf(own.flow, style.move[0], node.width)), y + orNone(pointsOf(own.flow, style.move[1], node.height)));
   if (style.turn != 0.0) made = rotated(made, style.turn);
   made = after(made, style.scale[0], 0.0, 0.0, style.scale[1], 0.0, 0.0);
   made = through(own, made, style.transform.from, style.transform.to, style.fontSize, node.width, node.height);
   return after(made, 1.0, 0.0, 0.0, 1.0, -x, -y);
+}
+/// What clips a turn is counted like the turn around it, which `turn` still is.
+/// ponytail: around something at an angle, this is the upright box around that. Exact edges there need a mask that is turned.
+function cutBy(mut turn: Turn, clip: Clip) {
+  if (clip.right >= 1.0e6) return;
+  const [topX, topY, sideX, sideY] = [turn.a * (clip.right - clip.left), turn.b * (clip.right - clip.left), turn.c * (clip.bottom - clip.top), turn.d * (clip.bottom - clip.top)];
+  const [x, y] = [turn.a * clip.left + turn.c * clip.top + turn.e, turn.b * clip.left + turn.d * clip.top + turn.f];
+  turn.left = max(turn.left, x + min(topX, 0.0) + min(sideX, 0.0));
+  turn.top = max(turn.top, y + min(topY, 0.0) + min(sideY, 0.0));
+  turn.right = min(turn.right, x + max(topX, 0.0) + max(sideX, 0.0));
+  turn.bottom = min(turn.bottom, y + max(topY, 0.0) + max(sideY, 0.0));
 }
 const TO_ARC = 0.017453292519943295;
 

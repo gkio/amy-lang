@@ -1,0 +1,6 @@
+struct Card { id: i64, title: string = "" }
+function clear(mut cards: Card[], card: Card) { cards = []; print(card.title) }
+let cards: Card[] = [{ id: 0 }]
+mut card = cards[0]
+clear(mut cards, card)
+//! 5: cannot use `cards` here

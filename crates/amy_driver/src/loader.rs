@@ -7,7 +7,7 @@ use amy_common::look;
 use amy_common::phases::timed;
 use amy_common::source::{Diag, Source, Sources, Span};
 use amy_common::target::Target;
-use amy_parser::{lex, parse};
+use amy_parser::{lex, parse, share};
 use crate::cache::hash;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata};
@@ -15,6 +15,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The files a program was read from, or should have been, each as it was right before that.
@@ -192,6 +193,14 @@ impl Loader {
         self.add(module, path.parent().unwrap_or(Path::new("")), source, false)
     }
 
+    /// Lets go of a file that `load` or `load_without` returned, unless another one imports it. Whoever loads it again reads it again.
+    pub fn forget(&mut self, file: usize) {
+        if !self.modules.iter().any(|module| module.imports.contains(&file)) {
+            self.loaded.retain(|_, id| *id != Some(file));
+            self.modules[file].module = Arc::default();
+        }
+    }
+
     /// Reads `text` as if it were in the file at `path`. `change` can still change what it means before anything checks it.
     pub fn load_changed(&mut self, path: &Path, text: String, change: impl FnOnce(&mut Module) -> Result<(), Diag>) -> Result<usize, String> {
         let load = |loader: &mut Self| {
@@ -361,6 +370,11 @@ impl Loader {
         {
             return Some(Err(d));
         }
+        if let Err(d) = share::share(&mut module, &|name| self.changes(name))
+            && partly.is_none()
+        {
+            return Some(Err(d));
+        }
         let folder = path.parent().unwrap_or(Path::new(""));
         let named = module.imports.iter().map(|import| match (file_of(import, folder), import.path.text()) {
             (Some(path), _) => *self.loaded.get(self.keys.get(&path)?)?,
@@ -468,8 +482,17 @@ impl Loader {
         for name in unnamed(&module, source.text, standard, self.open.is_some()) {
             imports.push(self.standard(name, Span::default())?);
         }
+        if !standard {
+            share::share(&mut module, &|name| self.changes(name)).or_else(|d| if self.partly { Ok(()) } else { Err(d) })?;
+        }
         self.modules.push(Loaded { module: module.into(), imports, source, standard });
         Ok(self.modules.len() - 1)
+    }
+
+    /// Whether a method with this name says that it changes what it is called on, in any file so far.
+    fn changes(&self, name: Name) -> bool {
+        let is = |func: &amy_ast::Func| func.name == name && func.params.first().is_some_and(|this| this.mode == amy_ast::Mode::Mut);
+        self.modules.iter().any(|loaded| loaded.module.structs.iter().flat_map(|s| &s.methods).chain(loaded.module.extends.iter().flat_map(|e| &e.methods)).any(is))
     }
 
     /// Puts the contents of files in place of `embedText("./page.html")` and `embedBytes("./logo.png")` in a file of `folder`.

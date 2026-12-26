@@ -16,9 +16,10 @@
 //! Whatever needs to be recognized, such as the button that has the keyboard, is known by the place in the source, the
 //! blocks around it, and its number if a place is used several times. In lists that change, give each item a `key`.
 import { Event, What } from "ui/events";
+import { appear, control, disable, nameFor, pale } from "ui/controls";
 import { hold } from "ui/image";
 import { eventOf, labelOf, namesOf } from "ui/keys";
-import { Ui, add, amy_ui, arrange, asks, begins, close, current, edit, focusOn, keepError, name, newUi, open, pointerOf, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
+import { Ui, add, amy_ui, arrange, asks, begins, carryOn, close, current, edit, focusOn, keepError, name, newUi, open, pointerOf, popUp, say, settle, takeHit, themeOf, top, update, wantedHeight, wheelFrom } from "ui/state";
 import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawApart, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
@@ -123,6 +124,24 @@ export function tray<E>(title: string, body: (open: bool) => Sign throws E, opti
 export function closeWindow() { unsafe { current("closeWindow")[0].closed = true; } }
 
 /// Runs the body again for the next picture, as often as the screen shows one. Say it as long as something moves.
+/// Whether something is pressed or dragged right now. What people change bit by bit is over when it is not:
+/// `if (!held() && clips != saved) { past.push(saved); saved = clips.clone() }` is all that taking back needs.
+export function held(): bool { unsafe { return current("held")[0].held != 0; } }
+
+/// How many seconds went by since the last picture: `{if (playing) moment += tick()}`. While it is asked for, there is one picture after
+/// the other. The first time says 0, and so does the second time for the same picture.
+export function tick(place: string = __caller): f64 {
+  unsafe {
+    mut ui = current("tick")[0];
+    ui.lively = true;
+    const id = join(top(ui).seed, place._hash() as i64);
+    if (ui.tickOf != id || ui.time - ui.tickAt > 1000000000) { ui.tickOf = id; ui.tickAt = ui.time; }
+    const seconds = (ui.time - ui.tickAt) as f64 / 1000000000.0;
+    ui.tickAt = ui.time;
+    return seconds;
+  }
+}
+
 export function animate() { unsafe { current("animate")[0].lively = true; } }
 
 /// Whether the system said that this changed, and true at first: `if (changed(Change.Power)) battery = read()`. The body runs again by itself
@@ -370,19 +389,6 @@ function applyStyle(mut ui: Ui, node: i64, style: Style) {
   ui.trees[0].nodes[node].given = givenBy(style);
 }
 
-/// Keeps the names that the rules of a sheet ask for.
-function appear(mut ui: Ui, id: i64, slot: i64) { if (ui.slots.items[slot].since == ui.pass) focusOn(ui, id, false); }
-function nameFor(mut ui: Ui, node: i64, classes: string, id: string, css: string) {
-  mut tree = ui.trees[0];
-  const from = tree.letters.length;
-  tree.letters.push(classes);
-  const idFrom = tree.letters.length;
-  tree.letters.push(id);
-  const cssFrom = tree.letters.length;
-  tree.letters.push(css);
-  tree.named.push({ node, classFrom: from, classTo: idFrom, idFrom, idTo: cssFrom, cssFrom, cssTo: tree.letters.length });
-}
-
 /// Which fields say something, as "ui/css/engine" wants to know it.
 function givenBy(style: Style): i64 {
   const all = style.padding != null;
@@ -393,18 +399,6 @@ function givenBy(style: Style): i64 {
     | (style.mono != null ? 1048576 : 0) | (style.pointer != Pointer.Auto ? 2097152 : 0);
 }
 
-/// It is still there, but paler, and nobody can use it.
-function disable(mut ui: Ui, node: i64) {
-  mut own = ui.trees[0].nodes[node];
-  // The color of what it is in is pale already.
-  if (!own.disabled) own.color = fade(own.color, 0.45);
-  own.disabled = true;
-  pale(own);
-}
-function pale(mut own: Node) {
-  if (own.background >= 0) own.background = fade(own.background, 0.6);
-  if (own.border >= 0) own.border = fade(own.border, 0.6);
-}
 
 // ---- text and controls ----
 
@@ -444,29 +438,11 @@ export function button(label: string, look: Look | null = null, place: string = 
   }
 }
 
-/// The look that all controls begin with.
-function control(mut ui: Ui, node: i64) {
-  const theme = themeOf(ui);
-  mut own = ui.trees[0].nodes[node];
-  own.left = theme.padding;
-  own.right = theme.padding;
-  own.top = theme.paddingY;
-  own.bottom = theme.paddingY;
-  own.background = theme.surface;
-  own.hover = mix(theme.surface, theme.text, theme.dark ? 0.09 : 0.05);
-  own.pressed = mix(theme.surface, theme.text, theme.dark ? 0.18 : 0.12);
-  own.border = theme.border;
-  own.borderWidth = theme.borderWidth;
-  own.radius = theme.radius;
-  own.focusable = true;
-  if (own.disabled) pale(own);
-}
-
 /// Something that can be on or off. Changes `value`, and returns whether it did just now.
 export function checkbox(label: string, mut value: bool, look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("checkbox")[0];
-    const node = tick(ui, Role.Checkbox, label, value, look, place);
+    const node = marked(ui, Role.Checkbox, label, value, look, place);
     if (!takeHit(ui, node)) return false;
     value = !value;
     ui.trees[0].nodes[node].checked = value;
@@ -478,7 +454,7 @@ export function checkbox(label: string, mut value: bool, look: Look | null = nul
 export function radio<T>(label: string, mut value: T, choice: T, look: Look | null = null, place: string = __caller): bool {
   unsafe {
     mut ui = current("radio")[0];
-    const node = tick(ui, Role.Radio, label, value == choice, look, place);
+    const node = marked(ui, Role.Radio, label, value == choice, look, place);
     ui.trees[0].nodes[node].value = __address(value) as i64 as f64;
     if (!takeHit(ui, node) || value == choice) return false;
     value = choice;
@@ -486,7 +462,7 @@ export function radio<T>(label: string, mut value: T, choice: T, look: Look | nu
   }
 }
 
-function tick(mut ui: Ui, role: Role, label: string, checked: bool, look: Look | null, place: string): i64 {
+function marked(mut ui: Ui, role: Role, label: string, checked: bool, look: Look | null, place: string): i64 {
   const theme = themeOf(ui);
   const node = add(ui, Shape.Text, role, place);
   mut own = ui.trees[0].nodes[node];
@@ -1297,6 +1273,10 @@ export struct Screen {
     }
   }
 
+  /// Shows the next picture as a window does it while only a style sheet moves something. Returns false if the window has to be
+  /// described for that, which `show` does.
+  mut carryOn(): bool { unsafe { return carryOn(__address(this._ui)); } }
+
   /// Draws what is on the screen with the graphics processor and the fonts of this computer, without a window.
   /// `scale` is 2 for screens with small points.
   mut photo(scale: f64 = 1.0): Photo throws {
@@ -1305,7 +1285,7 @@ export struct Screen {
       const kit = this._kit == null ? try openKit() : this._kit;
       if (this._kit == null) useFonts(ui, kit);
       ui[0].scale = scale;
-      arrange(ui[0]);
+      if (this._kit == null) arrange(ui[0]);
       paint(ui[0], kit[0].painter);
       const width = (ui[0].width * scale) as i64;
       const height = (ui[0].height * scale) as i64;
@@ -1414,6 +1394,8 @@ export struct Screen {
 
   /// How often the body ran.
   passes(): i64 { return this._ui.counts.passes; }
+  /// How many pictures were the one before with a few changes.
+  repaints(): i64 { return this._ui.counts.repaints; }
 
   /// How many boxes were laid out with a style sheet. One counts again whenever it is tried with another size.
   boxes(): i64 { return this._ui.counts.boxes; }

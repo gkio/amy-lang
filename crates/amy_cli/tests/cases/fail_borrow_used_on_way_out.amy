@@ -1,0 +1,8 @@
+struct Card { id: i64, title: string = "" }
+function f(cards: Card[], leave: bool): i64 {
+  const card = cards[0]
+  if (leave) { cards.pop(); return card.id }
+  return 0
+}
+print(f([{ id: 0 }], true))
+//! 4: cannot change `cards` here

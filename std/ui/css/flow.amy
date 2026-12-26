@@ -9,9 +9,10 @@ import {
 } from "ui/css/box";
 import { gridBox } from "ui/css/grid";
 import { AT_AUTO, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, BLOCK, COLUMN, COLUMN_REVERSE, CONTENTS, FILL, FLEX, GRID, LEAST, MOST, NONE, NOWRAP, NO_SIZE, POINTS, PRE, ROW_REVERSE, SAFE, Styled, WRAP_REVERSE } from "ui/css/style";
+import { word } from "ui/css/scan";
 import { TrackKind } from "ui/css/value";
 import { NO_LIMIT } from "ui/text";
-import { Role, Shape, join } from "ui/tree";
+import { BREAK, BUTTON, Role, Shape, join } from "ui/tree";
 import { ceil, max, min } from "math";
 
 /// `boxOf` for other modules.
@@ -155,7 +156,7 @@ function leaf(mut flow: Flow, node: i64, ask: Ask): Got {
   if (nodeOf(flow, node).shape == Shape.Text) {
     // The label of a control is in the middle, and so is that of a box that says so.
     const left = y - f.inset[1] - f.inset[3] - content[1];
-    const middle = nodeOf(flow, node).focusable && !nodeOf(flow, node).wrap || nodeOf(flow, node).role == Role.Button || own.display == FLEX && (own.items[1] & 31) == AT_CENTER || own.display == GRID && (own.items[1] & 31) == AT_CENTER;
+    const middle = nodeOf(flow, node).focusable && !nodeOf(flow, node).wrap || isLabel(flow, node) || own.display == FLEX && (own.items[1] & 31) == AT_CENTER || own.display == GRID && (own.items[1] & 31) == AT_CENTER;
     if (middle && left > 0.0) top += left / 2.0;
   }
   if (ask.place) { flow.work[node].leaf = true; flow.work[node].edges = [f.inset[0], top, f.inset[2], f.inset[3]]; }
@@ -707,8 +708,21 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
   if (!has(width)) {
     const room = roomLess(ask.room[0], f.sum[0]);
     let most = 0.0;
+    // How long the line is so far.
+    let [line, piece, last] = [0.0, 0.0, -1];
     for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
       if (outOfFlow(styleOf(flow.styles, flow.looks, child))) continue;
+      if (isInline(flow, child)) {
+        const alone = wideInLine(flow, child, [NO, NO], room == TIGHT ? TIGHT : WIDE);
+        piece = last < 0 || canBreak(flow, last, child) ? alone : piece + alone;
+        line = room == TIGHT ? piece : line + alone + (last >= 0 && nodeOf(flow, last).spaced == 1 ? spaceIn(flow, node) : 0.0);
+        most = max(most, limited(room) ? min(line, max(room, piece)) : line);
+        last = child;
+        if (nodeOf(flow, child).tag == BREAK) { line = 0.0; last = -1; }
+        continue;
+      }
+      line = 0.0;
+      last = -1;
       const g = frameOf(flow, child, base, true);
       const margin = sidesOf(flow, styleOf(flow.styles, flow.looks, child).margin, limited(room) ? room : NO);
       const sum = margin[0] + margin[2];
@@ -736,6 +750,18 @@ function blockBox(mut flow: Flow, node: i64, ask: Ask): Got {
   let allThrough = true;
   let baseline = NO;
   for (let child = flow.work[node].first; child >= 0; child = flow.work[child].next) {
+    if (isInline(flow, child)) {
+      const offset = atStart && joins[0] ? 0.0 : joint(active);
+      const lines = inLines(flow, node, child, parent, inner, f.inset[0], y + offset, own.textAlign, back, ask.place);
+      if (!has(baseline)) baseline = lines.baseline;
+      y += offset + lines.height;
+      active = {};
+      absoluteY = y;
+      atStart = false;
+      allThrough = false;
+      if (lines.next < 0) break;
+      child = lines.next;
+    }
     if (outOfFlow(styleOf(flow.styles, flow.looks, child))) {
       if (ask.place) {
         const style = styleOf(flow.styles, flow.looks, child);
@@ -827,7 +853,116 @@ function sameFlow(flow: Flow, node: i64): bool {
 /// Controls are as wide as their label, even in a block.
 function fitsText(flow: Flow, node: i64): bool {
   const own = nodeOf(flow, node);
-  return own.shape == Shape.Text && own.role != Role.Text && own.role != Role.Heading;
+  return own.shape == Shape.Text && own.role != Role.Text && own.role != Role.Heading && (own.role != Role.Button || isLabel(flow, node));
+}
+/// Whether it is a button, and not only an element that somebody can press.
+function isLabel(flow: Flow, node: i64): bool {
+  const own = nodeOf(flow, node);
+  return own.role == Role.Button && (own.tag == 0 || own.tag == BUTTON);
+}
+
+// ---- lines ----
+
+/// Whether it stands in a line with what is beside it.
+function isInline(flow: Flow, node: i64): bool {
+  const own = styleOf(flow.styles, flow.looks, node);
+  return own.inline && !outOfFlow(own);
+}
+
+/// How wide a box in a line is, with its margin, for so much room.
+function wideInLine(mut flow: Flow, child: i64, base: f64[2], room: f64): f64 {
+  const g = frameOf(flow, child, base, true);
+  const margin = sidesOf(flow, styleOf(flow.styles, flow.looks, child).margin, has(base[0]) ? base[0] : NO);
+  const sum = margin[0] + margin[2];
+  const size: f64[2] = [clamp(g.size[0], g.least[0], g.most[0]), clamp(g.size[1], g.least[1], g.most[1])];
+  const wide = has(size[0]) ? size[0] : measure(flow, child, size, base, [roomLess(room, sum), WIDE], true, 0, false);
+  return max(wide, g.sum[0]) + sum;
+}
+
+/// How wide a space is in the letters of a node.
+function spaceIn(mut flow: Flow, node: i64): f64 {
+  const style = styleOf(flow.styles, flow.looks, node);
+  unsafe {
+    const at = flow.texts[0].find(" ", style.fontSize, style.weight >= 600.0, style.mono, NO_LIMIT, style.face, false);
+    return ceil(flow.texts[0].items[at].width);
+  }
+}
+function endsInSpace(flow: Flow, node: i64): bool {
+  const own = nodeOf(flow, node);
+  unsafe { return own.shape == Shape.Text && own.to > own.from && flow.letters[0][own.to - 1] == 32; }
+}
+/// Whether a line can end between two that follow each other: where there is a space, and beside what is a box and no text.
+function canBreak(flow: Flow, before: i64, after: i64): bool {
+  if (nodeOf(flow, before).spaced == 1 || endsInSpace(flow, before)) return true;
+  return styleOf(flow.styles, flow.looks, before).display != BLOCK || styleOf(flow.styles, flow.looks, after).display != BLOCK;
+}
+
+/// What stands in lines from one child on: how high all lines are, where the first of them has its letters, and the child after them.
+struct Lines { height: f64, baseline: f64, next: i64 }
+
+/// Puts children that are `inline` next to each other, as many as there is room for in each line, with their letters on one height.
+///
+/// ponytail: each of them stays in one piece. A text that goes on behind another one has a node for each word, see `words` in "html".
+function inLines(mut flow: Flow, node: i64, first: i64, parent: f64[2], inner: f64, x: f64, y: f64, align: i64, back: bool, place: bool): Lines {
+  let [child, top, baseline] = [first, y, NO];
+  const space = spaceIn(flow, node);
+  while (child >= 0 && (isInline(flow, child) || outOfFlow(styleOf(flow.styles, flow.looks, child)))) {
+    // As many as fit.
+    let [end, used, last] = [child, 0.0, -1];
+    // The last place where the line can end, and how long it is up to there.
+    let [cut, short] = [-1, 0.0];
+    while (end >= 0) {
+      if (outOfFlow(styleOf(flow.styles, flow.looks, end))) { end = flow.work[end].next; continue; }
+      if (!isInline(flow, end)) break;
+      if (last >= 0 && canBreak(flow, last, end)) { cut = end; short = used; }
+      const wide = wideInLine(flow, end, parent, inner) + (last >= 0 && nodeOf(flow, last).spaced == 1 ? space : 0.0);
+      // A space at the end of a line needs no room.
+      if (cut >= 0 && used + wide - (endsInSpace(flow, end) ? space : 0.0) > inner + 0.0001) { end = cut; used = short; break; }
+      used += wide;
+      last = end;
+      end = flow.work[end].next;
+      if (nodeOf(flow, last).tag == BREAK) break;
+    }
+    // How high the line is above and below the letters.
+    let [above, below] = [0.0, 0.0];
+    for (let i = child; i != end; i = flow.work[i].next) {
+      if (outOfFlow(styleOf(flow.styles, flow.looks, i))) continue;
+      const margin = sidesOf(flow, styleOf(flow.styles, flow.looks, i).margin, inner);
+      const got = boxInLine(flow, i, parent, inner, false);
+      const base = has(got.baseline) ? got.baseline + margin[1] : got.size[1] + margin[1] + margin[3];
+      above = max(above, base);
+      below = max(below, got.size[1] + margin[1] + margin[3] - base);
+    }
+    if (!has(baseline)) baseline = top + above;
+    if (place) {
+      const spare = max(inner - used, 0.0);
+      const [right, center] = [align == word("right") || align == word("end"), align == word("center")];
+      let at = center ? spare / 2.0 : right != (back && align != word("right") && align != word("left")) ? spare : 0.0;
+      for (let i = child; i != end; i = flow.work[i].next) {
+        const style = styleOf(flow.styles, flow.looks, i);
+        if (outOfFlow(style)) { leaveAt(flow, i, [x + at, top, x + inner, top], AT_START, AT_START); continue; }
+        const margin = sidesOf(flow, style.margin, inner);
+        const got = boxInLine(flow, i, parent, inner, true);
+        const base = has(got.baseline) ? got.baseline + margin[1] : got.size[1] + margin[1] + margin[3];
+        const shift = shiftOf(flow, i, parent, back);
+        const wide = got.size[0] + margin[0] + margin[2];
+        putAt(flow, i, (back ? x + inner - at - wide : x + at) + margin[0] + shift[0], top + above - base + margin[1] + shift[1], got.size);
+        at += wide + (nodeOf(flow, i).spaced == 1 ? space : 0.0);
+      }
+    }
+    top += above + below;
+    child = end;
+  }
+  return { height: top - y, baseline, next: child };
+}
+
+function boxInLine(mut flow: Flow, child: i64, parent: f64[2], inner: f64, place: bool): Got {
+  const g = frameOf(flow, child, parent, true);
+  const margin = sidesOf(flow, styleOf(flow.styles, flow.looks, child).margin, inner);
+  let size = g.size;
+  if (!has(size[0])) size[0] = measure(flow, child, [NO, clamp(size[1], g.least[1], g.most[1])], parent, [max(inner - margin[0] - margin[2], 0.0), WIDE], true, 0, false);
+  for (let i = 0; i < 2; i++) size[i] = clamp(size[i], g.least[i], g.most[i]);
+  return boxOf(flow, child, { known: size, parent, room: [max(inner - margin[0] - margin[2], 0.0), WIDE], own: true, place, joins: [false, false] });
 }
 
 // ---- absolute ----
@@ -1063,6 +1198,7 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
       const like = styleOf(flow.styles, flow.looks, i).like;
       let key = join(join(era, like < 0 ? flow.looks[i] : like), node.shape as i64 << 8 | node.role as i64 << 2 | (node.focusable ? 2 : 0) | (node.wrap ? 1 : 0));
       if (node.shape == Shape.Text) key = join(key, flow.letters[0].slice(node.from, node.to)._hash() as i64);
+      if (node.tag != 0) key = join(key, node.tag as i64 << 1 | node.spaced);
       if (node.opened < 1.0) key = join(key, (node.opened * 1000000.0) as i64);
       flow.keys.push(key);
     }

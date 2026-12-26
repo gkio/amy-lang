@@ -1,0 +1,167 @@
+//! Elements with `exit` stay a little after nobody describes them any more. Before the layout, this puts them back to where they were.
+//! It knows nothing about windows: `Leavings` lies in each, and only does something once an element has an `exit`.
+import { Moving, Named, Node, Role, Slots, Tree } from "ui/tree";
+
+/// One that goes, with all that is in it. Its numbers count from its own first node and letter.
+struct Leaving {
+  id: i64
+  /// What is around it, and what came before it in there, or 0.
+  parent: i64
+  before: i64
+  nodes: Node[]
+  letters: string
+  named: Named[]
+  moves: Moving[]
+  /// Whether it still moves.
+  runs: bool = true
+}
+
+/// Where one of them goes in the new tree.
+struct Spot { at: i64, parent: i64, which: i64 }
+
+export struct Leavings {
+  items: Leaving[] = []
+  /// The last tree as it was described, if something in it has an `exit`.
+  nodes: Node[] = []
+  letters: string = ""
+  named: Named[] = []
+  moves: Moving[] = []
+
+  /// Looks who is gone since the last tree, and puts them into this one.
+  mut join(mut tree: Tree, mut slots: Slots, pass: i64) {
+    // Whoever came back is itself again, and goes on from where it is.
+    for (let i = this.items.length - 1; i >= 0; i--) if (isThere(slots, this.items[i].id, pass) || !isThere(slots, this.items[i].parent, pass)) this._forget(i);
+    let end = 0;
+    for (let i = 0; i < this.moves.length; i++) {
+      const [node, exits] = [this.moves[i].node, this.moves[i].last[1] > this.moves[i].last[0]];
+      if (!exits || node < end || node == 0) continue;
+      const own = this.nodes[node];
+      if (slots.find(own.id) < 0 || isThere(slots, own.id, pass) || !isThere(slots, this.nodes[own.parent].id, pass)) continue;
+      end = own.end;
+      this._keep(node, slots, pass);
+    }
+    this._remember(tree);
+    if (this.items.length > 0) this._put(mut tree, mut slots, pass);
+  }
+
+  /// Forgets those that arrived, and returns whether there were any.
+  mut done(): bool {
+    const count = this.items.length;
+    for (let i = count - 1; i >= 0; i--) if (!this.items[i].runs) this._forget(i);
+    return this.items.length < count;
+  }
+
+  mut _forget(which: i64) {
+    for (let i = which; i + 1 < this.items.length; i++) this.items.swap(i, i + 1);
+    this.items.pop();
+  }
+
+  mut _remember(tree: Tree) {
+    this.nodes.clear();
+    this.letters.clear();
+    this.named.clear();
+    this.moves.clear();
+    let exits = false;
+    for (const each of tree.moves) if (each.last[1] > each.last[0]) exits = true;
+    if (!exits) return;
+    this.nodes.reserve(tree.nodes.length);
+    for (const node of tree.nodes) this.nodes.push(node);
+    this.letters.push(tree.letters);
+    for (const each of tree.named) this.named.push(each);
+    for (const each of tree.moves) this.moves.push(each);
+  }
+
+  mut _keep(node: i64, slots: Slots, pass: i64) {
+    const own = this.nodes[node];
+    let before = 0;
+    for (let i = own.parent + 1; i < node; i = this.nodes[i].end) if (isThere(slots, this.nodes[i].id, pass) || this.items.some(each => each.id == this.nodes[i].id)) before = this.nodes[i].id;
+    let made: Leaving = { id: own.id, parent: this.nodes[own.parent].id, before, nodes: [], letters: this.letters.clone(), named: [], moves: [] };
+    for (let i = node; i < own.end; i++) {
+      let copy = this.nodes[i];
+      copy.parent -= node;
+      copy.focusable = false;
+      // ponytail: what was drawn on a canvas and written into a field is gone at once.
+      copy.marksFrom = 0;
+      copy.marksTo = 0;
+      if (copy.role == Role.Input) copy.role = Role.Text;
+      made.nodes.push(copy);
+    }
+    for (const each of this.named) if (each.node >= node && each.node < own.end) { let copy = each; copy.node -= node; made.named.push(copy); }
+    for (const each of this.moves) if (each.node >= node && each.node < own.end) { let copy = each; copy.node -= node; copy.gone = each.node == node; made.moves.push(copy); }
+    this.items.push(made);
+  }
+
+  mut _put(mut tree: Tree, mut slots: Slots, pass: i64) {
+    let spots: Spot[] = [];
+    for (let i = 0; i < this.items.length; i++) {
+      const parent = nodeOf(slots, this.items[i].parent);
+      let at = parent + 1;
+      let which = i;
+      // Behind another one that goes, it has the same spot as that.
+      while (which >= 0) {
+        const before = this.items[which].before;
+        if (before == 0) break;
+        if (isThere(slots, before, pass)) { const node = nodeOf(slots, before); if (tree.nodes[node].parent == parent) at = tree.nodes[node].end; break; }
+        which = this.items.findIndex(each => each.id == before) ?? -1;
+      }
+      spots.push({ at, parent, which: i });
+    }
+    // Of several in one spot, the ones in the innermost block come first.
+    spots.sort((a, b) => a.at != b.at ? a.at - b.at : a.parent != b.parent ? b.parent - a.parent : a.which - b.which);
+    let made: Node[] = [];
+    let named: Named[] = [];
+    let moves: Moving[] = [];
+    let places: i64[] = [];
+    let [next, name, move] = [0, 0, 0];
+    for (let i = 0; i <= tree.nodes.length; i++) {
+      while (next < spots.length && spots[next].at == i) {
+        const gone = this.items[spots[next].which];
+        const [first, letters, outer] = [made.length, tree.letters.length, places[spots[next].parent]];
+        tree.letters.push(gone.letters);
+        for (let k = 0; k < gone.nodes.length; k++) {
+          let node = gone.nodes[k];
+          node.slot = slots.find(node.id);
+          if (node.slot < 0) node.slot = slots.take(node.id, 0, pass);
+          slots.items[node.slot].pass = pass;
+          node.parent = k == 0 ? outer : node.parent + first;
+          node.theme = tree.nodes[spots[next].parent].theme;
+          node.from += letters;
+          node.to += letters;
+          if (node.nameTo > node.nameFrom) { node.nameFrom += letters; node.nameTo += letters; }
+          made.push(node);
+        }
+        for (const each of gone.named) {
+          named.push({
+            node: each.node + first, classFrom: each.classFrom + letters, classTo: each.classTo + letters, idFrom: each.idFrom + letters, idTo: each.idTo + letters,
+            cssFrom: each.cssFrom + letters, cssTo: each.cssTo + letters, place: each.place, after: each.after,
+          });
+        }
+        for (const each of gone.moves) {
+          moves.push({ node: each.node + first, first: shifted(each.first, letters), last: shifted(each.last, letters), over: shifted(each.over, letters), down: shifted(each.down, letters), focus: shifted(each.focus, letters), gone: each.gone });
+        }
+        next += 1;
+      }
+      if (i == tree.nodes.length) break;
+      let node = tree.nodes[i];
+      places.push(made.length);
+      if (node.parent >= 0) node.parent = places[node.parent];
+      while (name < tree.named.length && tree.named[name].node <= i) { let copy = tree.named[name]; copy.node = made.length; named.push(copy); name += 1; }
+      while (move < tree.moves.length && tree.moves[move].node <= i) { let copy = tree.moves[move]; copy.node = made.length; moves.push(copy); move += 1; }
+      made.push(node);
+    }
+    for (let i = 0; i < made.length; i++) { made[i].end = i + 1; slots.items[made[i].slot].node = i; }
+    for (let i = made.length - 1; i > 0; i--) if (made[made[i].parent].end < made[i].end) made[made[i].parent].end = made[i].end;
+    tree.nodes = made;
+    tree.named = named;
+    tree.moves = moves;
+  }
+}
+
+function isThere(slots: Slots, id: i64, pass: i64): bool {
+  // The window has another identity than its slot.
+  if (id == 1) return true;
+  const at = slots.find(id);
+  return at >= 0 && slots.items[at].pass == pass;
+}
+function nodeOf(slots: Slots, id: i64): i64 { return id == 1 ? 0 : slots.items[slots.find(id)].node; }
+function shifted(span: i64[2], by: i64): i64[2] { return [span[0] + by, span[1] + by]; }

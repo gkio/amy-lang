@@ -80,6 +80,15 @@ Ten causes explain nearly all findings. Look for them first.
 
 Each says why, what was decided, what was not taken, and what it costs. The pull request has all measurements.
 
+### The space between two tags is a mark, and no node
+
+- **Why:** a list of 1,000 rows with tags took 1.27 ms for each pass, and 0.95 with functions. The body had 6,000 nodes instead of 4,000: each line end between two tags is a space in HTML, and was a text of its own.
+- **Decision:** the element before it notes that a space follows, and only a layout with lines looks at that. Lines also end only where there is a space now, so a full stop stays with its word.
+- **Not taken:** to leave out spaces with a line end, as JSX does. Two buttons below each other in the source would touch.
+- **Numbers:** 300 passes, in turns, on an M1 Max: 3.31 G instructions with tags and 3.52 G with functions, 0.27 and 0.29 s, 14.8 MB each.
+- **What it costs:** programs without tags need 3 % more instructions than before, in the same time and memory, and compiling a program with a window 5 % more. Others compile to the same code.
+
+
 ### AmyGit looks at each folder once, and unpacks commits before it knows their order
 
 - **Why:** of 1.05 s for `git status` with 50,000 files, 0.97 were one thread that walked through all folders for new files, after others had asked about each tracked file. `git log --oneline` unpacks one commit after the other.
@@ -475,7 +484,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   the size of the window, its scale and themes, each event, the focus, what is scrolled, the sheets, and what is under the pointer. Only the properties in `ALONE` in `std/ui/css/engine.amy` count, which nothing but painting asks for.
   Whatever is not named there is worked out in full, as is the picture in which something begins, ends, or becomes a layer of its own.
 - **Not taken: not to run the body either.** That took 6.5 times fewer instructions instead of 2.4. But a body may show the time or how far a download is, and nobody has to tell the window about that. Such a text would have stopped,
-  and nothing in the library could have noticed.
+  and nothing in the library could have noticed. A middle way came later, see [below](#a-picture-is-the-last-one-with-a-few-new-numbers).
 - **A mistake does not stay:** once a second, one picture is worked out in full, and so is the last one before the window rests. If something is forgotten in `goOn`, old places can stay for a second, and not until the next event.
   Tried with an input that was left out on purpose: right again after at most 0.96 s. This costs 1 %.
 - **A machine compares:** with `AMY_UI_CHECK=1`, each such picture is worked out in full as well, and the program stops if a node, the order or anything painted differs.
@@ -484,6 +493,20 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **The price:** while something moves, a copy of all nodes, which is 400 bytes for each. Two nodes can only be compared by their bytes if none is left over at the end, so `Node.rest` fills it.
 - **Numbers:** a spinner of 16 points, for each picture: with 106 nodes 0.40 → 0.23 million instructions, 1,606 nodes 4.65 → 1.99, 6,406 nodes 18.2 → 7.5. With 1,606 nodes 5.1 → 2.2 % of a processor. Half of what is left
   is the body, and most of the rest is painting.
+
+### A picture is the last one with a few new numbers
+
+- **Why:** a video editor with 3,866 elements and about 150 that move ([benchmarks/editor](../benchmarks/editor)) took 2,351 M instructions a second. The profiler led to four causes, one behind the other:
+  1. **Nothing was ever "the same".** What only moves goes on alone if the nodes are the same to the byte. But a new `bool` at the end of `Node` left seven bytes that belong to no field, and `Mark` always had some. So 480 of 480 pictures were laid out.
+     Now all bytes are still compared at once, and only where they differ, the fields decide (`begin` in `std/ui/state.amy`). No new field can bring this back.
+  2. **The body ran for each picture.** While only sheets move things, it runs 20 times a second now, so the time in a text does not stop. Each picture has it if anything called `animate` or `spring`, or if there is an event (`carryOn`).
+  3. **All quads were made again.** A quad knows its turn by a place in the numbers of the painter, so if only turns change, ten numbers for each are new and all quads stay. What fades or changes its color is drawn again into its old place (`redraw` in `std/ui/css/draw.amy`).
+     If that does not fit, or something comes into sight, all of it is drawn.
+  4. **Turns were worked out once for each thing around them, by walking all nodes**, and what had come to its end long ago was still asked each time.
+- **Checked:** points of pictures made in this way and from nothing are the same, in `photo.test.amy` and for the editor. `AMY_UI_CHECK=1` compares as before.
+- **The price:** 56 bytes for each node in the painter. A body that shows something new without saying so, while a sheet moves something else, is up to 50 ms late.
+- **Numbers** (real window, 120 pictures a second, busy M1 Max): 2,351 → 331 M instructions and 336 → 137 ms of processor time in each second. 480 pictures now take 3 layouts.
+- **Left:** the graphics processor, 225 to 370 ms a second. A window that shows nothing but moves takes 92, shadows about 50, glows 23. Most of the rest is one large shader for all kinds of quads, on large areas above each other.
 
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 
@@ -939,6 +962,14 @@ Hardly anybody has one like these yet.
 - **Numbers** (M cycles, medians of 3 in turns on a busy M1 Max; memory is the most that was resident): the files 418 → 280 and 822 → 44 MB; 60 copies of a text of 8 MB 141 → 49; 50 times `filter` over a million numbers 194 → 108;
   200 times the same on ten threads 983 → 456 and 349 → 113 MB; 60 arrays of 3 to 6 MB from one thread to another 57 → 27 and 194 → 35 MB. Real programs hardly notice: AmyBuild with 16,000 modules takes as long and 596 instead of 572 MB, Sass 76 MB as before.
 
+### `replaceAll` of a very large text makes its result once
+
+- **Why:** the `text` benchmark needs 242 MiB. Its text has 95 and the result of `replaceAll` 96, so 191 are the floor. The result doubled as it grew, and while it moved out of the [range for large blocks](#large-blocks-on-macos-take-each-others-place-198), it was there twice.
+- **Decision:** for a text above `LARGE` (64 MiB), `replaceAll` first makes room for its length and an eighth more. What is not used of so much needs no memory. Smaller results grow where they are.
+- **Not taken:** the same from 4 MiB on: 3 % more cycles for texts of 5 and 50 MB. Giving each freed block above 64 MiB back to macOS: the footprint of the benchmark falls to 192 MiB, but a loop that makes arrays of 100 MB takes 745 instead of 288 M cycles.
+- **Numbers** (M1 Max, medians of 9 in turns): `replaceAll` alone 241 → 192 MiB and 123 → 104 M cycles. The whole benchmark stays at 242 MiB, with 231 → 208 M cycles, as the freed result stays with the process, and the array of 2.6 million words
+  (60 MiB) moves once, from a block of 48 MiB that is kept for the next one. 5 and 50 MB: as before. Not measured on Linux.
+
 ### `amy test` runs files side by side that nothing outside notices
 
 - **Why:** one process ran all files, one after another, whatever they did. The other processors only compiled.
@@ -992,6 +1023,31 @@ Hardly anybody has one like these yet.
   `amy ir`, resident: AmyBrew 169 → 136, AmyBuild 70 → 55, `calls` 17.7 → 13.8, with 2 to 2.5 % fewer instructions. The IR of all 436 programs in `apps`, `benchmarks` and `examples` is the same.
 - **Not measured:** Linux, where large pages can hide a part of this.
 - **Left:** each thread still checks the standard library for itself, about 2 MiB. Bun needs 20 MiB for the 1,000 tests, on one core.
+
+### `amy test` keeps less of each test
+
+- **Why:** 10,000 tests in 100 files took 107 MiB. That is not the standard library any more: each of the eight threads takes about 600 tests at once, and held 9 MiB when they were checked, 11 KB for each test.
+- **Decision**, from the largest part to the smallest:
+  - **No second copy of a function whose callee cannot lend its text.** The compiler keeps each function that asks another one for a text as it was before the ownership pass, in case that one can [lend it](#a-method-that-returns-a-text-lends-it-to-who-only-looks-at-it). It is not checked yet at that point. But if
+    a `return` in it is a template or a sum, it never can, and the syntax tree says so. Most tests that call `label(n)` or the like were kept twice.
+  - **What an arrow function needs until it is finished is in a box.** It made each entry of the list of arrow functions 688 bytes large, for as long as the program was checked.
+  - **A test file is let go of once it is compiled**, unless another file imports it. A thread kept all that it had parsed until the end, 0.7 MB for each of its portions.
+  - **Most portions have the same size, 48 KB.** They began with 72 and ended with 40, and the largest decides how much a thread needs. There are also fewer of them now, and for each the standard library is checked again.
+- **Not taken:** portions of 40 KB from the start: 3 MiB less than with 48, but 4.6 % more instructions than before. Freeing the code of each function once it is generated. 1 MB less is in use at the peak of a thread, but these are small blocks and the generator asks for large ones, so all of them together took 1 MiB more from the system. Large blocks that grow where they are, each with
+  4 MB of addresses for itself, so that any can become any other: 1 MiB less for 0.6 % more instructions and 120 lines. Letting the compiling process forget machine code that it has placed: the number would fall, but the process that runs the tests still has the same pages.
+- **Numbers** (M1 Max, 8 threads, other programs running, in turns, medians of 15), all processes, 10,000 tests in 100 files:
+
+| | Resident | Footprint | M instructions |
+| --- | ---: | ---: | ---: |
+| before | 111.1 | 107.5 | 4,816 |
+| no second copy | 103.0 | 99.4 | 4,751 |
+| boxes for arrow functions | 98.0 | 94.5 | 4,746 |
+| test files let go of | 92.3 | 88.8 | 4,742 |
+| portions of 48 KB | 87.6 | 84.1 | 4,582 |
+
+  The time fell from 85 to 79 ms (medians of 41). 1,000 tests, resident: 31.0 → 28.9 in one file and 32.7 → 30.1 in 100, with 1 % fewer instructions. 1 test: as before. The IR of all 460 programs in `apps`, `benchmarks` and `examples` is the same.
+- **Not measured:** Linux.
+- **Left:** Bun needs 54 MiB. Each of the eight threads still has about 8: 2 for the standard library, 4 for the checked code and types of its tests, where no part is larger than 0.6, and 2 that are free but have the wrong size. The process that runs the tests has 13.
 
 ### LSP tests reuse their large-stack workers
 
@@ -1423,6 +1479,8 @@ Do not start again without new facts.
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
+| Leaving out the report of failures where only LLVM sees that none can happen | 60 % of the code of a program with one line, and LLVM drops it at once: cut out by hand, `clang` takes 65 instead of 71 ms of processor time, and the same for `text` and Kanban |
+| Calling the linker of the system without `clang` | of 40 ms, `ld` alone takes 27. `clang` has to start anyway for the code, so at most 13 of the 136 ms of the smallest `amy build` are left, for knowing all of its arguments ourselves |
 | Each `bool` in a struct as a byte | `if (man.active) sum += man.pay` took ten times as long, since LLVM then read the other fields only behind a check |
 | An exact wake-up for the lock of the output | each `print` in a program with threads was 30 % slower. Nobody sleeps longer than 0.1 s instead |
 | `pthread_mutex_t` for the output | a full stack needs that lock in the handler of a signal, where it must not be used |
