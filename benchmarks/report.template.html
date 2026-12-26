@@ -19,6 +19,11 @@
   * { box-sizing: border-box; margin: 0; }
   body { background: var(--page); color: var(--text); font: 15px/1.5 system-ui, sans-serif; padding: 40px 24px 80px; }
   main { max-width: 1040px; margin: auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 48px; }
+  nav { max-width: 1040px; margin: 0 auto 32px; display: flex; gap: 20px; font-size: 13px; }
+  nav[hidden] { display: none; }
+  nav a { color: var(--quiet); text-decoration: none; }
+  nav a:hover { color: var(--text); }
+  nav [aria-current] { color: var(--text); font-weight: 600; }
   h1 { font-size: 32px; line-height: 1.2; letter-spacing: -0.02em; text-wrap: balance; }
   h2 { font-size: 20px; line-height: 1.3; }
   h3 { font-size: 15px; }
@@ -73,11 +78,15 @@
   #tip { position: fixed; z-index: 2; pointer-events: none; background: var(--text); color: var(--page); border-radius: 8px; padding: 8px 12px; font-size: 13px; white-space: pre-line; max-width: 300px; }
   #tip::first-line { font-weight: 600; }
 </style>
+<nav hidden><a href="./">Each version</a><a aria-current="page">Other languages</a><a href="https://github.com/gkio/amy-lang">Source</a></nav>
 <main id="page"></main>
 <div id="tip" hidden></div>
 <script type="application/json" id="data">DATA</script>
 <script>
 const data = JSON.parse(document.getElementById("data").textContent)
+// On the site it has a neighbour, and nothing new to wait for.
+const published = !["", "localhost", "127.0.0.1"].includes(location.hostname)
+document.querySelector("nav").hidden = !published
 
 // The other files call some languages by other names.
 const LANGUAGES = {
@@ -319,7 +328,7 @@ function render() {
   document.getElementById("page").replaceChildren(
     el("header", {}, el("h1", {}, "How fast is Amy?"),
       el("p", { class: "verdict" }, verdict()),
-      el("p", {}, `Measured ${new Date(data.time * 1000).toLocaleString("en", { dateStyle: "long", timeStyle: "short", hour12: false })}. This page loads itself again every 30 seconds, so new results appear by themselves.`)),
+      el("p", {}, `Measured ${new Date(data.time * 1000).toLocaleString("en", { dateStyle: "long", timeStyle: "short", hour12: false })}.${published ? "" : " This page loads itself again every 30 seconds, so new results appear by themselves."}`)),
     el("div", { class: "picker" }, choices("Compare Amy with", LANGUAGES, "language")),
     tiles(),
     section(`Amy and ${name}, program by program`, "The longer the blue bar, the further ahead Amy is. Red bars are programs where Amy is behind.", duel()),
@@ -335,6 +344,6 @@ function render() {
 }
 
 render()
-setTimeout(() => location.reload(), 30000)
+if (!published) setTimeout(() => location.reload(), 30000)
 </script>
 </html>

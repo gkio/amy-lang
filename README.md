@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <i>Shorter is better. Measured on an Apple M1 Max, the Rust server with hyper; <a href="BENCHMARKS.md">how it was done</a>.</i>
+  <i>Shorter is better. Measured on an Apple M1 Max, the Rust server with hyper; <a href="BENCHMARKS.md">how it was done</a>, and <a href="https://gkio.github.io/amy-lang/">what each version costs</a>.</i>
 </p>
 
 ```ts

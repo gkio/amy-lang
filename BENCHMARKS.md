@@ -32,7 +32,9 @@ Linux, so run it on both.
 `benchmarks/snapshot.py` answers "what did my change cost" the same way on every computer: it builds the version before and the one that is
 here in a new Linux container, compiles all `examples` and `apps` with both, and compares cycles, instructions, memory and size of 31 programs and the instructions of 101 single operations.
 It needs only Docker and Python. Each version is measured once and then kept. `--page` makes a page of all of them, in `target/page`,
-which is [a program in Amy](benchmarks/page/view.amy) itself: `python3 -m http.server -d target/page` shows it.
+which is [a program in Amy](benchmarks/page/view.amy) itself: `python3 -m http.server -d target/page` shows it. GitHub publishes it after
+each merge that changed the compiler or the library: [gkio.github.io/amy-lang](https://gkio.github.io/amy-lang/), with
+[the other languages](https://gkio.github.io/amy-lang/languages.html) next to it.
 
 On a Mac there is a quick answer first, from [a program in Amy](benchmarks/quick/quick.amy):
 
