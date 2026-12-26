@@ -910,12 +910,14 @@ Hardly anybody has one like these yet.
 - **Decision**, from the largest part to the smallest:
   - **No second copy of a function whose callee cannot lend its text.** The compiler keeps each function that asks another one for a text as it was before the ownership pass, in case that one can [lend it](#a-method-that-returns-a-text-lends-it-to-who-only-looks-at-it). It is not checked yet at that point. But if
     a `return` in it is a template or a sum, it never can, and the syntax tree says so. Most tests that call `label(n)` or the like were kept twice.
+  - **What an arrow function needs until it is finished is in a box.** It made each entry of the list of arrow functions 688 bytes large, for as long as the program was checked.
 - **Numbers** (M1 Max, 8 threads, other programs running, in turns, medians of 15), all processes, 10,000 tests in 100 files:
 
 | | Resident | Footprint | M instructions |
 | --- | ---: | ---: | ---: |
 | before | 111.1 | 107.5 | 4,816 |
 | no second copy | 103.0 | 99.4 | 4,751 |
+| boxes for arrow functions | 98.0 | 94.5 | 4,746 |
 
   1,000 tests in one file: 31.0 → 28.9 resident, 594 → 586 M instructions. The IR of all 460 programs in `apps`, `benchmarks` and `examples` is the same.
 

@@ -36,8 +36,9 @@ pub(super) struct Closure {
     pub copied: Vec<(usize, Span)>,
     /// What it relies on for them, after checks around it.
     pub needs: Vec<(usize, Need)>,
-    /// What is left to finish: the parameters, the state of the checker, and the code.
-    unfinished: Option<(Vec<L>, Frame, E)>,
+    /// What is left to finish: the parameters, the state of the checker, and the code. In a box, since most of the many arrow
+    /// functions of a program are finished.
+    unfinished: Option<Box<(Vec<L>, Frame, E)>>,
 }
 
 /// A function type as written, `(x: T) => U`.
@@ -369,7 +370,7 @@ impl Checker<'_> {
         }
         let end = code.ty;
         all.push(code);
-        self.closures.last_mut().unwrap().unfinished = Some((params, inner, node(K::Block(all), end, span)));
+        self.closures.last_mut().unwrap().unfinished = Some(Box::new((params, inner, node(K::Block(all), end, span))));
         Ok(node(K::Closure(borrows), ty, span))
     }
 
@@ -470,7 +471,8 @@ impl Checker<'_> {
     pub(super) fn finish_closure(&mut self, ty: Ty, captures: &mut [E]) -> Res<()> {
         let T::Closure(id, _) = *self.types.kind(ty) else { unreachable!("a closure has a type of its own") };
         // One that uses nothing can be there twice: under its name, and where that is kept.
-        let Some((params, mut frame, mut code)) = self.closures[id].unfinished.take() else { return Ok(()) };
+        let Some(unfinished) = self.closures[id].unfinished.take() else { return Ok(()) };
+        let (params, mut frame, mut code) = *unfinished;
         let K::Block(start) = &mut code.k else { unreachable!("it takes the captured variables apart first") };
         let how = self.closures[id].signature.how;
         let mut fields = Vec::new();
