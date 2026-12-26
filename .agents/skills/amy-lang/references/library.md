@@ -51,11 +51,14 @@ Positions and lengths are bytes. What borrows costs nothing; a text that you sto
 | | |
 | --- | --- |
 | `s.length`, `s[i]: u8`, `s.bytes()` | `bytes()` borrows them as `u8[]` |
-| `s.slice(from, to)` | borrows; both are needed, `0 <= from <= to <= length`, otherwise the program stops |
-| `s.indexOf(part, from = 0): i64 \| null`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
+| `s.slice(from, to)`, `s.slice(from)` | borrows; `0 <= from <= to <= length`, otherwise the program stops |
+| `s.characters()` | for a loop or a [chain](language.md#newer-parts): each character as a borrowed text. A flag or a letter with an accent can be several. Bad bytes give U+FFFD |
+| `s.indexOf(part, from = 0): i64 \| null`, `s.lastIndexOf(part)`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrow; without spaces, tabs and line ends, also `\r` |
 | `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make no array and copy nothing |
-| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; there is no `replace` |
+| `s.replace(part, other)`, `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; `replace` changes the first one. `$&` means nothing special |
+| `s.padStart(length, fill = " ")`, `s.padEnd(length, fill = " ")` | new text with at least so many bytes, so `é` counts as two |
+| `s.toUpperCase()`, `s.toLowerCase()` | new text; only a to z change |
 | `s += other`, `s.push(other)`, `s.clear()` | change a `let` |
 
 ## Maps
@@ -260,16 +263,6 @@ function seed(): u64 {
   return n
 }
 
-function upperCase(text: string): string {              // only a to z
-  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-  let out = ""
-  for (let i = 0; i < text.length; i++) {
-    const at = text[i] as i64 - 97
-    out += at >= 0 && at < 26 ? letters.slice(at, at + 1) : text.slice(i, i + 1)
-  }
-  return out
-}
-
 /// `toFixed`, for at least one digit.
 function fixed(x: f64, digits: i64): string {
   let scale = 1
@@ -282,10 +275,9 @@ function fixed(x: f64, digits: i64): string {
 
 let random: Random = { state: seed() }
 print(random.below(6) < 6 && unixTime() > 1700000000 && environment("NO_SUCH_NAME") == null)     // true
-print(`${upperCase("héllo")} ${fixed(3.14159, 2)} ${fixed(-0.5, 1)}`)                            // HéLLO 3.14 -0.5
+print(`${fixed(3.14159, 2)} ${fixed(-0.5, 1)}`)                                                  // 3.14 -0.5
 ```
 
-- A set is a `Map<string, bool>`. A queue is an array and an index of its first item. `padStart` is
-  `" ".repeat(width - text.length) + text`, where a number below 0 gives an empty text.
+- A set is a `Map<string, bool>`. A queue is an array and an index of its first item.
 - Regular expressions: go through the bytes with an index, or use `indexOf` and `split`.
 - Starting programs, dates, sockets by name, TLS: call C, see [unsafe.md](unsafe.md), or do that part outside of Amy.

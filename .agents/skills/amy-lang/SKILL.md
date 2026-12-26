@@ -36,8 +36,8 @@ does not exist.**
 | `a?.b` | `if (a != null) print(a.b)`. `a.b != null && a.b.c == 1` works until something may change `a`; for `xs[i].b` and `f().b`, first `const b = xs[i].b` |
 | `3 / 2.0`, `n * 1.5` with an integer `n` | `n as f64 * 1.5`; no number converts to a float by itself, except a literal: `const x: f64 = 3` |
 | `[...xs, x]`, `{ ...o }`, `const { a = 1 } = o` | no spread, and no defaults in patterns: `push`, name the fields. `const { a, b } = o` and `const [a, b] = pair` work |
-| `for (const c of text)`, `text[i]` as text | `text[i]` is a byte (`u8`); one character of ASCII text is `text.slice(i, i + 1)` |
-| `s.slice(1)`, `s.slice(-2)`, `s.slice(0, 99)` | both ends are needed and have to be inside: `s.slice(1, s.length)`; otherwise the program stops |
+| `for (const c of text)`, `text[i]` as text | `for (const c of text.characters())`; `text[i]` is a byte (`u8`), and one character of ASCII text is `text.slice(i, i + 1)` |
+| `s.slice(-2)`, `s.slice(0, 99)` | both ends have to be inside: `s.slice(s.length - 2)`; otherwise the program stops |
 | `xs.indexOf(x) === -1`, `s.indexOf(x) < 0` | `indexOf` returns `null` if there is none: `xs.indexOf(x) == null` |
 | `xs.sort()` as a value, `xs.sort()` for numbers | sorts in place, returns nothing: `xs.sort((a, b) => a - b)`; only `string[]` needs no function |
 | `m.get(k).push(x)`, `m[k]`, `m.keys()` | keep an index, see [below](#ownership); `m.get(k)`; `for (const [k, v] of m)` |
@@ -125,7 +125,7 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 ## Does not exist
 
 - **In the language**: spread, `finally`, classes, closures that change what they keep, `Shape[]` for an interface, printing a struct without a `format` method (`inspect(value)` from `"log"` shows any value).
-- **In the library**: sets (use `Map<string, bool>`), regular expressions, upper and lower case, `toFixed`, random numbers,
+- **In the library**: sets (use `Map<string, bool>`), regular expressions, upper and lower case beyond ASCII, `toFixed`, random numbers,
   time of day, environment variables, starting other programs, HTTP requests to others, HTTPS, appending to files.
   [library.md](references/library.md#not-there) has short replacements for most of these.
 - **As a tool**: formatter, package manager, Windows.

@@ -3354,3 +3354,114 @@ function hex(mut out: string, n: u64, least: i64) {
   const digit = (n & 15) as i64;
   out.push("0123456789abcdef".slice(digit, digit + 1));
 }
+
+// ---- more for texts ----
+
+extend string {
+  /// What `slice` with only a start calls.
+  _sliceFrom(from: i64): ref string { return this.slice(from, this.length); }
+
+  /// Where `part` last starts, or `null` if it is not there.
+  lastIndexOf(part: string): i64 | null {
+    if (part.length > this.length) return null;
+    // Compares a number for each place with that of `part`, which the next place only changes a little: the method of Rabin
+    // and Karp, as in Go. So it reads every byte twice at most, and needs no memory.
+    let wanted: u64 = 0;
+    let found: u64 = 0;
+    let highest: u64 = 1;
+    let at = this.length - part.length;
+    unsafe {
+      const bytes = this._bytes._items;
+      for (let i = part.length - 1; i >= 0; i--) {
+        wanted = wanted * MANY + part[i];
+        found = found * MANY + bytes[at + i];
+        highest *= MANY;
+      }
+      while (found != wanted || !sameBytes(__address(bytes[at]), part._bytes._items, part.length)) {
+        if (at == 0) return null;
+        at--;
+        found = found * MANY + bytes[at] - highest * bytes[at + part.length];
+      }
+    }
+    return at;
+  }
+
+  /// A copy with the first `part` exchanged for `other`.
+  replace(part: string, other: string): string {
+    if (part.length == 0) panic("cannot replace an empty string");
+    const at = this.indexOf(part);
+    if (at == null) return this.clone();
+    const rest = this.slice(at + part.length, this.length);
+    let result = "";
+    unsafe {
+      const to = result._add(at + other.length + rest.length);
+      copyBytes(to, this._bytes._items, at);
+      copyBytes(__address(to[at]), other._bytes._items, other.length);
+      copyBytes(__address(to[at + other.length]), rest._bytes._items, rest.length);
+    }
+    return result;
+  }
+
+  /// A copy with `fill` before it, as often as it takes to have `length` bytes. One that is long enough is only copied.
+  padStart(length: i64, fill: string = " "): string {
+    const more = missing(this, length, fill);
+    let result = "";
+    unsafe {
+      const to = result._add(more + this.length);
+      repeatInto(to, fill, more);
+      copyBytes(__address(to[more]), this._bytes._items, this.length);
+    }
+    return result;
+  }
+
+  /// The same with `fill` after it.
+  padEnd(length: i64, fill: string = " "): string {
+    const more = missing(this, length, fill);
+    let result = "";
+    unsafe {
+      const to = result._add(this.length + more);
+      copyBytes(to, this._bytes._items, this.length);
+      repeatInto(__address(to[this.length]), fill, more);
+    }
+    return result;
+  }
+
+  /// A copy with A to Z instead of a to z. All other characters stay as they are, also those such as `é`.
+  toUpperCase(): string { return withOtherCase(this, "a"); }
+
+  /// The same the other way round.
+  toLowerCase(): string { return withOtherCase(this, "A"); }
+
+  /// The characters one after the other, without copying them. What people see as one can be several, such as a flag. Each byte
+  /// that belongs to no character is a U+FFFD.
+  *characters(): Generator<string> {
+    let next = 0;
+    while (next < this.length) {
+      const from = next;
+      const size = this[from] < 128 ? 1 : character(this, from) & 7;
+      next += size > 0 ? size : 1;
+      yield size > 0 ? this.slice(from, next) : "\u{fffd}";
+    }
+  }
+}
+
+/// A prime number, so that few parts of a text get the same one in `lastIndexOf`.
+const MANY = 16777619;
+
+function missing(text: string, length: i64, fill: string): i64 { return length > text.length && fill.length > 0 ? length - text.length : 0; }
+
+/// Writes `count` bytes: those of `text` again and again.
+function repeatInto(to: Ptr<u8>, text: string, count: i64) {
+  unsafe { for (let i = 0; i < count; i++) to[i] = i < text.length ? text._bytes._items[i] : to[i - text.length]; }
+}
+
+/// Changes the 26 letters from `first` on. The two cases of one differ in a single bit.
+function withOtherCase(text: string, first: u8): string {
+  let result = "";
+  unsafe {
+    const to = result._add(text.length);
+    const bytes = text._bytes._items;
+    for (let i = 0; i < text.length; i++) to[i] = bytes[i] ^ ((bytes[i] - first < 26) as u8) << 5;
+  }
+  return result;
+}

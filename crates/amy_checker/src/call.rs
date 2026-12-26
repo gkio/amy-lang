@@ -17,6 +17,10 @@ pub(super) struct Target {
     pub receiver: Option<E>,
 }
 
+/// What the standard library calls when a function gets this many arguments instead. A default would have every other call ask
+/// whether it was given, and what the end of a text is depends on the text.
+const WITH_OTHER_COUNT: [(&str, usize, &str); 1] = [("slice", 1, "_sliceFrom")];
+
 /// An argument as written, or one the compiler supplies.
 pub(super) enum Arg {
     Written(Id<Expr>),
@@ -537,8 +541,20 @@ impl Checker<'_> {
         }
     }
 
+    /// The function for this many arguments, see `WITH_OTHER_COUNT`.
+    fn for_count(&mut self, target: Target, given: usize, at: Span) -> Res<Target> {
+        let Decl { func, module, .. } = self.decls[target.decl];
+        let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count == given && *name == func.name.text());
+        let Some((.., other)) = other.filter(|_| self.modules[module].standard) else { return Ok(target) };
+        let Some(ty) = target.receiver.as_ref().map(|receiver| receiver.ty) else { return Ok(target) };
+        Ok(match self.find(ty, Name::new(other), at)? {
+            Some((decl, targs)) => Target { decl, targs, ..target },
+            None => target,
+        })
+    }
+
     pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, mut args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let Target { decl: id, mut targs, receiver } = target;
+        let Target { decl: id, mut targs, receiver } = self.for_count(target, args.len(), span)?;
         let Decl { func, module, .. } = self.decls[id];
         let ast = &self.modules[module].module.ast;
         // The mathematics of the standard library cannot do any harm.
@@ -588,6 +604,11 @@ impl Checker<'_> {
         let defaults = func.params.iter().filter_map(|p| p.default);
         let least = params.len() - defaults.clone().count();
         if given < least || given > most && !func.variadic {
+            let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count != given && *name == func.name.text());
+            let (least, most) = match other.filter(|_| self.modules[module].standard) {
+                Some((_, count, _)) => (least.min(*count), most.max(*count)),
+                None => (least, most),
+            };
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` {}", func.name, super::takes(want, "argument", given)));
         }

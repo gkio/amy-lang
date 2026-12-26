@@ -25,14 +25,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 | | Rows |
 | --- | --- |
-| pass | 277 |
+| pass | 279 |
 | fixed | 15 |
-| message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 19 |
+| message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 18 |
 | wrong and not fixed | 0 |
 | untested or blocked | 0 |
-| **all** | **311** |
+| **all** | **312** |
 
-281 of the features are there, 17 are missing and 13 are left out on purpose.
+283 of the features are there, 16 are missing and 13 are left out on purpose.
 
 Parts that depend on the computer:
 
@@ -229,8 +229,9 @@ Parts that depend on the computer:
 | T29 | short (≤ 23 bytes) and long texts behave the same | same results | internal | yes | [short_texts](../crates/amy_cli/tests/cases/short_texts.amy), [short_texts_in_loops](../crates/amy_cli/tests/cases/short_texts_in_loops.amy) | pass | pass | pass | pass | as expected |
 | T30 | `parseInt` valid, signs, limits, empty, spaces, overflow, garbage | number or `null` | SPEC Strings | yes | [parse_numbers](../crates/amy_cli/tests/cases/parse_numbers.amy) | pass | pass | pass | pass | as expected |
 | T31 | `parseFloat` valid, exponent, `inf`, `nan`, garbage | number or `null` | SPEC Strings | yes | [parse_numbers](../crates/amy_cli/tests/cases/parse_numbers.amy), [floats.rs](../crates/amy_cli/tests/floats.rs) | pass | pass | pass | pass | as expected |
-| T32 | `charAt`, `charCodeAt`, `padStart`, `toUpperCase`, `lastIndexOf`, `replace`, `concat`, `at`, `substring` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
-| T33 | iterating characters | does not exist | skill "What to write instead" | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| T32 | `charAt`, `charCodeAt`, `concat`, `at`, `substring` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| T33 | iterating characters | `characters()`; U+FFFD for each bad byte | SPEC Strings | yes | [text](../crates/amy_cli/tests/cases/text.amy) | pass | pass | pass | pass | as expected |
+| T34 | `lastIndexOf`, `slice(from)`, `replace`, `padStart`, `padEnd`, `toUpperCase`, `toLowerCase` | as in JS, but counted in bytes, and only ASCII has cases | SPEC Strings | yes | [text](../crates/amy_cli/tests/cases/text.amy), [test.rs](../crates/amy_cli/tests/test.rs) | pass | pass | pass | pass | as expected |
 
 ### Arrays
 
@@ -471,47 +472,34 @@ const both = xs.concat(ys)                                           // wanted
 const both = xs.values().toArray(); for (const y of ys) both.push(y) // today
 ```
 
-**4. Characters of a text** (T33). `bytes()` is right for formats, not for what people read.
-
-```ts
-for (const c of name.characters()) width += widthOf(c)               // wanted
-for (const b of name.bytes()) if ((b & 192) != 128) count++          // today, and only to count them
-```
-
-**5. `Set<T>`** (M34, planned in #27)
+**4. `Set<T>`** (M34, planned in #27)
 
 ```ts
 const seen = new Set<i64>(); seen.add(x)                             // wanted
 const seen = new Map<i64, bool>(); seen.set(x, true)                 // today
 ```
 
-**6. `toUpperCase`, `toLowerCase`, `padStart`, `lastIndexOf` of texts** (T32). Tables and file names need them; the first two should say that they only change ASCII.
-
-```ts
-const extension = path.slice((path.lastIndexOf(".") ?? 0) + 1, path.length).toLowerCase()   // wanted
-```
-
-**7. `break` in `for..in`** (C18). Labels are there since #168.
+**5. `break` in `for..in`** (C18). Labels are there since #168.
 
 ```ts
 for (const key in point) if (point[key] == 0) break                  // wanted
 all: for (const p of [0]) for (const key in point) if (point[key] == 0) break all   // today
 ```
 
-**8. A function inside a function that calls itself** (F13, F16)
+**6. A function inside a function that calls itself** (F13, F16)
 
 ```ts
 function visit(root: Node) { let n = 0; const go = (node: Node) => { n++; for (const c of node.children) go(c) }; go(root) }   // wanted
 function go(node: Node, mut n: i64) { … }                            // today, at the top level
 ```
 
-**9. Other names for imports** (R8), once two files export the same name.
+**7. Other names for imports** (R8), once two files export the same name.
 
 ```ts
 import { parse as parseDate } from "./date"                          // wanted
 ```
 
-**10. Reading enums and unions from JSON** (R20)
+**8. Reading enums and unions from JSON** (R20)
 
 ```ts
 const shape: Shape = JSON.parse(text)                                // wanted

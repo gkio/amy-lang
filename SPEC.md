@@ -770,19 +770,25 @@ and has two bytes.
 
 | | |
 | --- | --- |
-| `s.slice(from, to)`, `s.bytes()` | borrows a part, or the bytes |
+| `s.slice(from, to)`, `s.slice(from)`, `s.bytes()` | borrows a part, all from there on, or the bytes |
+| `s.characters()` | a [generator](#generators) of the characters, each a borrowed text. What people see as one can be several, such as a flag. Each byte that belongs to no character is a U+FFFD |
 | `s.clear()` | empties it, and keeps the memory for new text |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
 | `s.indexOf(part, from = 0)` | the first place of `part`, or `null`, also if `from` is past the end |
+| `s.lastIndexOf(part)` | the last place of `part`, or `null` |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.split(separator)` | copies of the parts, as a `string[]`. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make neither the array nor the copies |
-| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
+| `s.replace(part, other)`, `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string; `replace` only changes the first `part`, and `part` cannot be empty |
+| `s.padStart(length, fill = " ")`, `s.padEnd(length, fill = " ")` | a new string of at least `length` bytes, with `fill` before or after it as often as needed |
+| `s.toUpperCase()`, `s.toLowerCase()` | a new string. Only the letters from A to Z change, and not `é` |
 
 `parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return
 `null` if there is anything else in it.
 
 ```ts
 const port = parseInt("80x") ?? 8080
+print("7".padStart(3, "0"))        // 007
+print("a/b/c.TXT".slice("a/b/c.TXT".lastIndexOf(".") ?? 0).toLowerCase())   // .txt
 for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("=") ?? 0))
 ```
 

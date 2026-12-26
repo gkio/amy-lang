@@ -81,3 +81,27 @@ const list = ["a"]
 list.push(list.at(0) ?? list[0])
 print(`${again} ${list}`)
 //= {k: v, j: v} [a, a]
+
+// What JavaScript has too, checked against Node. Only that it counts UTF-16 there, and bytes here.
+print(`${line.lastIndexOf(",")} ${line.lastIndexOf(",,")} ${line.lastIndexOf("one")} ${line.lastIndexOf("four")} ${line.lastIndexOf("")} ${"".lastIndexOf("a")}`);
+//= 9 8 0 null 15 null
+print(`${"aaaa".lastIndexOf("aa")} ${("ab".repeat(50) + "ba").lastIndexOf("ab")} ${("ab" + "ba".repeat(50)).lastIndexOf("aa")}`);
+//= 2 98 null
+print(`${line.slice(9)}|${line.slice(line.length)}|${"a longer text, which is borrowed".slice(3).slice(2)}`);
+//= ,three||ger text, which is borrowed
+print(`${"a-b-c".replace("-", "+++")} ${"abc".replace("x", "y")} ${"abab".replace("ab", "")} ${"ab".replace("b", "$&")}`);
+//= a+++b-c abc ab a$&
+print(`[${"7".padStart(3)}][${"7".padEnd(3)}][${"7".padStart(6, "abc")}][${"7".padEnd(6, "abc")}][${"long".padStart(3)}][${"a".padStart(3, "")}][${"é".padStart(3, "0")}]`);
+//= [  7][7  ][abcab7][7abcab][long][a][0é]
+print(`${"Straße, Éa @[{Zz".toUpperCase()} ${"Straße, Éa @[{Zz".toLowerCase()}`);
+//= STRAßE, ÉA @[{ZZ straße, Éa @[{zz
+
+const mixed = "aé€😀e\u{301}";
+for (const c of mixed.characters()) if (c.length > 2) print(c);
+//= €
+//= 😀
+print(mixed.characters().map(c => c.length).toArray());
+//= [1, 2, 3, 4, 1, 2]
+// Each byte that belongs to no character, as in JSON.
+print(mixed.slice(2, 8).characters().toArray());
+//= [�, €, �, �]
