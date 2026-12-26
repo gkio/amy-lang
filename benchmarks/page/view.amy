@@ -1,0 +1,287 @@
+//! What each version of Amy costs: two of them next to each other, and one program over all of them. `main.amy` shows it.
+import { abs, round } from "math"
+import { Align, Pen, block, button, canvas, copy, css, fade, option, popup, row, text, theme } from "ui"
+
+/// What one program costs in one version. `source` is another one if the program itself changed.
+export struct Cost { name: string, source: string, cycles: f64, instructions: f64, memory: f64, size: f64, ms: f64 }
+export struct Snapshot { commit: string, title: string, date: string, system: string, tried: i64, failed: string[], programs: Cost[] }
+export struct State { all: Snapshot[], before: i64 = 0, after: i64 = 0, metric: i64 = 0, chosen: string = "", open: i64 = 0, same: bool = false }
+
+/// Less of it than `share`, or than `least`, is no change. `fewer` is what a program needs that got better.
+struct Metric { name: string, fewer: string, unit: string, scale: f64, share: f64, least: f64, about: string }
+const METRICS: Metric[] = [
+  { name: "Cycles", fewer: "fewer cycles", unit: "M", scale: 1000000.0, share: 0.005, least: 50000.0, about: "Estimated from instructions and from data that is not in a cache. The closest to time that is the same in each run." },
+  { name: "Instructions", fewer: "fewer instructions", unit: "M", scale: 1000000.0, share: 0.005, least: 50000.0, about: "How many instructions the program runs. Nearly the same in each run." },
+  { name: "Memory", fewer: "less memory", unit: "MB", scale: 1024.0, share: 0.05, least: 512.0, about: "The most memory that the program has at once." },
+  { name: "Size", fewer: "less room", unit: "KB", scale: 1024.0, share: 0.02, least: 4096.0, about: "How large the finished program is. For the compiler, its own size." },
+  { name: "Time", fewer: "less time", unit: "ms", scale: 1.0, share: 0.15, least: 2.0, about: "Only a hint: a container shares its computer, so nothing is judged by it." },
+]
+
+/// One line of the table. `change` is 0.1 for a tenth more, and `kind` is 1 if that is worse, -1 if it is better.
+struct Line { name: string, old: f64, now: f64, change: f64, kind: i64 }
+
+function valueOf(cost: Cost, metric: i64): f64 {
+  if (metric == 0) return cost.cycles
+  if (metric == 1) return cost.instructions
+  if (metric == 2) return cost.memory
+  if (metric == 3) return cost.size
+  return cost.ms
+}
+
+function linesOf(state: State, place: i64): Line[] {
+  const metric = METRICS[place]
+  let lines: Line[] = []
+  for (const now of state.all[state.after].programs) {
+    for (const old of state.all[state.before].programs) {
+      if (old.name != now.name || old.source != now.source) continue
+      const a = valueOf(old, place)
+      const b = valueOf(now, place)
+      if (a <= 0.0) continue
+      const far = b > a ? b - a : a - b
+      const least = a * metric.share > metric.least ? a * metric.share : metric.least
+      lines.push({ name: now.name, old: a, now: b, change: b / a - 1.0, kind: far < least ? 0 : b > a ? 1 : -1 })
+    }
+  }
+  // The largest change first, and what stayed the same by its name.
+  lines.sort((a, b) => a.kind != 0 && b.kind != 0 ? (abs(a.change) > abs(b.change) ? -1 : 1) : a.kind != 0 ? -1 : b.kind != 0 ? 1 : a.name < b.name ? -1 : 1)
+  return lines
+}
+function countOf(lines: Line[], kind: i64): i64 { let count = 0; for (const line of lines) if (line.kind == kind) count++; return count }
+
+function better(): i64 { return theme().dark ? 0x338ced : 0x257de0 }
+const WORSE = 0xdc3c3d
+
+/// With commas between thousands, and one digit behind the point below 100.
+function show(value: f64, metric: Metric): string {
+  const tenths = round(value / metric.scale * 10.0) as i64
+  if (tenths < 1000) return `${tenths / 10}.${tenths % 10} ${metric.unit}`
+  const whole = `${(tenths + 5) / 10}`
+  return whole.length > 3 ? `${whole.slice(0, whole.length - 3)},${whole.slice(whole.length - 3, whole.length)} ${metric.unit}` : `${whole} ${metric.unit}`
+}
+function percent(change: f64): string {
+  const tenths = round(abs(change) * 1000.0) as i64
+  return `${change > 0.0 ? "+" : "−"}${tenths / 10}.${tenths % 10} %`
+}
+
+function short(words: string, most: i64): string { return words.length > most ? `${words.slice(0, most)}…` : words.clone() }
+
+/// A button that opens a list of versions, and what the chosen one changed.
+function version(label: string, id: i64, mut state: State) {
+  const place = id == 1 ? state.before : state.after
+  block({ gap: 4, grow: 1.0, minWidth: 260 }) {
+    text(label, { size: 12, color: theme().muted })
+    block {
+      if (button(`${state.all[place].commit}  ${state.all[place].date.slice(0, 10)}  ▾`, { mono: true, size: 12 })) state.open = state.open == id ? 0 : id
+      if (state.open == id && popup(null, () => {
+        for (let i = state.all.length - 1; i >= 0; i--) {
+          const one = state.all[i]
+          if (option(one.commit, i == place, () => {
+            text(one.commit, { mono: true, size: 12 })
+            text(one.date.slice(0, 10), { size: 12, color: theme().muted })
+            text(short(one.title, 60), { size: 12 })
+          })) { if (id == 1) state.before = i; else state.after = i; state.open = 0 }
+        }
+      })) state.open = 0
+    }
+    text(short(state.all[place].title, 62), { size: 12, color: theme().muted })
+  }
+}
+
+/// What got better and worse in one metric. A press shows its programs.
+function tile(place: i64, mut state: State) {
+  const lines = linesOf(state, place)
+  const less = countOf(lines, -1)
+  const more = countOf(lines, 1)
+  const chosen = place == state.metric
+  block({ grow: 1.0, minWidth: 150 }) {
+    canvas((pen: Pen) => {
+      const name = METRICS[place].name
+      if (pen.part(`${name}: ${less} less, ${more} more`, 0, 0, pen.width, pen.height, chosen) || pen.pressed) state.metric = place
+      pen.box(0, 0, pen.width, pen.height, { color: pen.over && !chosen ? theme().field : theme().surface, radius: 10, border: chosen ? better() : theme().border, thick: chosen ? 2 : 1 })
+      pen.text(name, 14, 12, { color: chosen ? theme().text : theme().muted, size: 13, bold: chosen })
+      const count = (x: f64, number: i64, word: string, color: i64): f64 => {
+        const ink = number == 0 ? theme().muted : theme().text
+        pen.box(x, 45, 8, 8, { color: number == 0 ? theme().border : color, radius: 4 })
+        pen.text(`${number}`, x + 14.0, 38, { color: ink, size: 16, bold: true })
+        const after = x + 18.0 + pen.widthOf(`${number}`, { size: 16, bold: true })
+        pen.text(word, after, 41, { color: theme().muted, size: 12 })
+        return after + pen.widthOf(word, { size: 12 }) + 12.0
+      }
+      const next = count(14, less, "less", better())
+      count(next, more, "more", WORSE)
+      pen.passWheel()
+    }, { height: 72 }, METRICS[place].name)
+  }
+}
+
+/// As much of a text as there is room for.
+function fit(pen: Pen, words: string, room: f64): string {
+  if (pen.widthOf(words, { size: 13 }) <= room) return words.clone()
+  let most = words.length
+  while (most > 1 && pen.widthOf(`${words.slice(0, most)}…`, { size: 13 }) > room) most--
+  return `${words.slice(0, most)}…`
+}
+
+const HIGH = 30.0
+
+/// All programs on one grid: the name, a bar to the left if it costs less and to the right if it costs more, and the numbers.
+function table(lines: Line[], mut state: State) {
+  const metric = METRICS[state.metric]
+  canvas((pen: Pen) => {
+    const wide = pen.width > 720.0
+    const right = pen.width - 12.0
+    const names = wide ? 230.0 : 170.0
+    // From the right: the change, now, before.
+    const numbers = wide ? 270.0 : 86.0
+    const from = names + 12.0
+    const to = right - numbers
+    const middle = (from + to) / 2.0
+    const reach = (to - from) / 2.0
+    let most = 0.02
+    for (const line of lines) if (line.kind != 0 && abs(line.change) > most) most = abs(line.change)
+    const quiet = theme().muted
+    const end = (words: string, x: f64, y: f64, color: i64, bold: bool) => { pen.text(words, x - pen.widthOf(words, { size: 13, bold: bold }), y, { color: color, size: 13, bold: bold }) }
+    pen.text("Program", 12, 8, { color: quiet, size: 11 })
+    const more = wide ? "costs more →" : "more"
+    pen.text(wide ? "← costs less" : "less", from, 8, { color: quiet, size: 11 })
+    pen.text(more, to - pen.widthOf(more, { size: 11 }), 8, { color: quiet, size: 11 })
+    const titles = ["Before", "After", "Change"]
+    for (let i = wide ? 0 : 2; i < 3; i++) {
+      const x = right - (2 - i) as f64 * 92.0
+      pen.text(titles[i], x - pen.widthOf(titles[i], { size: 11 }), 8, { color: quiet, size: 11 })
+    }
+    pen.line(0, HIGH - 0.5, pen.width, HIGH - 0.5, { color: theme().border })
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]
+      const y = HIGH + i as f64 * HIGH
+      const over = pen.over && pen.y >= y && pen.y < y + HIGH
+      if (line.name == state.chosen) pen.box(0, y, pen.width, HIGH, { color: theme().surface, radius: 6 })
+      else if (over) pen.box(0, y, pen.width, HIGH, { color: theme().field, radius: 6 })
+      if (pen.part(`${line.name}, ${line.kind == 0 ? "the same" : percent(line.change)}`, 0, y, pen.width, HIGH, line.name == state.chosen) || over && pen.pressed) state.chosen = line.name.clone()
+      pen.box(from, y, middle - from, HIGH, { color: fade(better(), 0.05) })
+      pen.box(middle, y, to - middle, HIGH, { color: fade(WORSE, 0.05) })
+      const ink = line.kind == 0 ? theme().muted : theme().text
+      pen.text(fit(pen, line.name, names - 12.0), 12, y + 7.0, { color: ink, size: 13 })
+      if (line.kind != 0) {
+        const share = abs(line.change) / most
+        const length = share * (reach - 4.0) < 3.0 ? 3.0 : share * (reach - 4.0)
+        pen.box(line.change > 0.0 ? middle : middle - length, y + 10.0, length, 12, { color: line.kind > 0 ? WORSE : better(), radius: 3 })
+      }
+      if (wide) {
+        end(show(line.old, metric), right - 184.0, y + 7.0, theme().muted, false)
+        end(show(line.now, metric), right - 92.0, y + 7.0, ink, false)
+      }
+      end(line.kind == 0 ? "same" : percent(line.change), right, y + 7.0, ink, line.kind != 0)
+    }
+    pen.line(middle, HIGH, middle, pen.height, { color: theme().border })
+    pen.passWheel()
+  }, { height: HIGH * (lines.length + 1) as f64 }, "Programs")
+}
+
+/// One program over all versions in which it was the same program.
+function history(state: State) {
+  const metric = METRICS[state.metric]
+  let source = ""
+  for (const cost of state.all[state.after].programs) if (cost.name == state.chosen) source = cost.source.clone()
+  let points: f64[] = []
+  let places: i64[] = []
+  for (let i = 0; i < state.all.length; i++) {
+    for (const cost of state.all[i].programs) if (cost.name == state.chosen && cost.source == source) { points.push(valueOf(cost, state.metric)); places.push(i) }
+  }
+  block({ padding: 16, gap: 8, background: theme().surface, border: theme().border, radius: 10 }) {
+    row({ align: Align.Center }) {
+      text(state.chosen, { bold: true })
+      text(`${metric.name} in each version, counted from 0`, { size: 12, color: theme().muted })
+    }
+    canvas((pen: Pen) => {
+      let most = 0.0
+      for (const point of points) if (point > most) most = point
+      // The first point begins where the title does.
+      const left = 4.0
+      const right = pen.width - 84.0
+      const top = 26.0
+      const bottom = pen.height - 24.0
+      const step = points.length > 1 ? (right - left) / (points.length - 1) as f64 : 0.0
+      for (let i = 0; i < 3; i++) { const y = top + (bottom - top) * i as f64 / 2.0; pen.line(0, y, right, y, { color: theme().border }) }
+      const xOf = (i: i64) => left + step * i as f64
+      const yOf = (i: i64) => bottom - points[i] / most * (bottom - top)
+      let near = -1
+      if (pen.over && points.length > 0) { near = step > 0.0 ? ((pen.x - left) / step + 0.5) as i64 : 0; if (near < 0) near = 0; if (near >= points.length) near = points.length - 1 }
+      if (near >= 0) pen.line(xOf(near), top, xOf(near), bottom, { color: theme().muted })
+      for (let i = 1; i < points.length; i++) pen.line(xOf(i - 1), yOf(i - 1), xOf(i), yOf(i), { color: better(), thick: 2 })
+      for (let i = 0; i < points.length; i++) {
+        const large = i == near ? 6.0 : 4.0
+        pen.box(xOf(i) - large - 2.0, yOf(i) - large - 2.0, large * 2.0 + 4.0, large * 2.0 + 4.0, { color: theme().surface, radius: large + 2.0 })
+        pen.box(xOf(i) - large, yOf(i) - large, large * 2.0, large * 2.0, { color: better(), radius: large })
+        const commit = state.all[places[i]].commit
+        const wide = pen.widthOf(commit, { size: 11, mono: true })
+        if (points.length < 9 || i == 0 || i == points.length - 1 || i == near) pen.text(commit, i == 0 ? 0.0 : i == points.length - 1 ? right - wide : xOf(i) - wide / 2.0, bottom + 8.0, { color: i == near ? theme().text : theme().muted, size: 11, mono: true })
+      }
+      const last = points.length - 1
+      if (last >= 0 && yOf(last) - top > 20.0) pen.text(show(most, metric), right + 12.0, top - 7.0, { color: theme().muted, size: 11 })
+      if (last >= 0) pen.text(show(points[last], metric), right + 12.0, yOf(last) - 8.0, { color: theme().text, size: 13, bold: true })
+      if (near >= 0) {
+        const one = state.all[places[near]]
+        pen.text(`${show(points[near], metric)}   ${one.date.slice(0, 10)}   ${one.title}`, 0, 2, { color: theme().text, size: 12 })
+      }
+      pen.passWheel()
+    }, { height: 170 }, `History of ${state.chosen}`)
+  }
+}
+
+/// No average: a program that was written for something that got faster would count as much as any other.
+function sentence(less: i64, more: i64, fewer: string): string {
+  if (less + more == 0) return "Every program needs the same."
+  if (less == 0) return more == 1 ? `1 program does not need ${fewer}, but more.` : `${more} programs do not need ${fewer}, but more.`
+  return `${less == 1 ? "1 program needs" : `${less} programs need`} ${fewer}, ${more == 0 ? "none" : `${more}`} more.`
+}
+
+/// What does not compile any more, else that everything still does.
+function smoke(state: State) {
+  const now = state.all[state.after]
+  let broken: string[] = []
+  for (const name of now.failed) if (!state.all[state.before].failed.includes(name)) broken.push(name.clone())
+  if (broken.length == 0) text(`${now.tried - now.failed.length} examples and apps compile, and none stopped doing so.`, { color: theme().muted })
+  else text(`No longer ${broken.length == 1 ? "compiles" : "compile"}: ${broken.join(", ")}.`, { bold: true, color: WORSE })
+}
+
+/// What to type to get the same numbers. A click copies it.
+function repeat(state: State) {
+  const after = state.all[state.after].commit == "now" ? "" : ` ${state.all[state.after].commit}`
+  const command = `benchmarks/snapshot.py ${state.all[state.before].commit}${after}`
+  row({ align: Align.Center }) {
+    text("Measure it yourself:", { size: 12, color: theme().muted })
+    if (button(command, { mono: true, size: 12 })) copy(command)
+  }
+}
+
+export function view(mut state: State) {
+  const lines = linesOf(state, state.metric)
+  const less = countOf(lines, -1)
+  const more = countOf(lines, 1)
+  const same = lines.length - less - more
+  if (state.chosen == "" && lines.length > 0) state.chosen = lines[0].name.clone()
+  css(".page { width: 100%; max-width: 1100px; margin: 0 auto }")
+  block({ gap: 24, class: "page" }) {
+    block({ gap: 6 }) {
+      text("WHAT AMY COSTS", { size: 12, bold: true, color: better() })
+      text(sentence(less, more, METRICS[state.metric].fewer), { size: 30, bold: true })
+      text(`${lines.length} programs and single operations with two versions of Amy, each built and measured in a new ${state.all[state.after].system} container.`, { color: theme().muted })
+      smoke(state)
+    }
+    row({ gap: 12 }) {
+      version("Before", 1, mut state)
+      version("After", 2, mut state)
+    }
+    block({ gap: 10 }) {
+      row({ gap: 12 }) { for (let i = 0; i < METRICS.length; i++) tile(i, mut state) }
+      text(METRICS[state.metric].about, { size: 12, color: theme().muted })
+    }
+    block({ gap: 10 }) {
+      table(state.same || same == lines.length ? lines : lines.slice(0, less + more), mut state)
+      if (same > 0 && same < lines.length) row { if (button(state.same ? "Hide what stayed the same" : `Show ${same} that stayed the same`, { size: 12 })) state.same = !state.same }
+    }
+    history(state)
+    repeat(state)
+  }
+}

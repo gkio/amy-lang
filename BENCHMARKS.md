@@ -29,6 +29,26 @@ both to the page. The change that made reading JSON slower in [#16](https://gith
 Mac: +14 % for `citm_catalog` there and nothing on
 Linux, so run it on both.
 
+`benchmarks/snapshot.py` answers "what did my change cost" the same way on every computer: it builds the version before and the one that is
+here in a new Linux container, compiles all `examples` and `apps` with both, and compares cycles, instructions, memory and size of 31 programs and the instructions of 101 single operations.
+It needs only Docker and Python. Each version is measured once and then kept. `--page` makes a page of all of them, in `target/page`,
+which is [a program in Amy](benchmarks/page/view.amy) itself: `python3 -m http.server -d target/page` shows it.
+
+On a Mac there is a quick answer first, from [a program in Amy](benchmarks/quick/quick.amy):
+
+```sh
+amy run benchmarks/quick/quick.amy                   # the last commit, and what is here now
+amy run benchmarks/quick/quick.amy abc1234 def5678   # two commits, or two compilers
+```
+
+It asks the processor how many instructions 29 programs and [101 single operations](benchmarks/basics/basics.amy) need, which also works on a busy
+computer: five runs with a load of 130 to 190 on ten processors gave the same answer. Nearly all of the time used to go into `clang` (30 of 32 s),
+so it first compares what both compilers give to `clang`, without names and what nobody uses. After a change of one line in sorting, 27 of the 29
+programs were the same and needed nothing more. That took 21 s of processor time in all, 11 of them to build Amy. On a Mac with little else
+to do, two versions with 7 commits between them took 20 s, and 1 s when asked again.
+
+[`benchmarks/CHECKLIST.md`](benchmarks/CHECKLIST.md) lists what is measured, what is missing, and what our own issues taught.
+
 ## Rules
 
 - The same algorithm in every language, written the way it normally would be there. Where an expert would write it
