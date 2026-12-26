@@ -1,8 +1,10 @@
 //! Parses many texts in one process, for conform.py: `batch <file>`. The file has for each text a line with its language,
 //! its goal, the form of the tree and the number of bytes, and then the text. For each, this prints `ok` with the number of
-//! bytes of the JSON behind it, or `error` with the place and the message. With `-parse` behind the form, it leaves out `check`.
+//! bytes of the JSON behind it, or `error` with the place and the message. With `-parse` behind the form, it leaves out `check` and what `apps/jsmodel` finds.
 import { readFile } from "fs"
 import { args } from "process"
+import { mistakes } from "../../apps/jsmodel/mistakes"
+import { modelOf } from "../../apps/jsmodel/model"
 import { check } from "../../apps/jsparse/check"
 import { toJson } from "../../apps/jsparse/estree"
 import { parseAgain } from "../../apps/jsparse/parse"
@@ -27,6 +29,10 @@ while (at < all.length) {
   if (problem != null) { print(`error ${problem.at} ${problem.message}`); continue }
   const mistake = words[2].endsWith("-parse") ? null : check(tree, languages[parseInt(words[0]) ?? 0])
   if (mistake != null) { print(`error ${mistake.at} ${mistake.message}`); continue }
+  if (!words[2].endsWith("-parse")) {
+    const wrong = mistakes(tree, modelOf(tree), "", (parseInt(words[0]) ?? 0) >= 2)
+    if (wrong.length > 0) { print(`error ${wrong[0].start} ${wrong[0].message}`); continue }
+  }
   if (words[2] == "none") { print(`ok 0\n`); continue }
   try {
     const json = toJson(tree, words[2].startsWith("ts"), words[2].startsWith("js"))

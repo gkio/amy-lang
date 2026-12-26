@@ -1322,6 +1322,9 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   names of each scope and looks them up in the map of each scope around it.
 - **The 4,096 names looked up last** are found by three letters and the length, before anything is hashed: 4 % less time. Exact room for the symbols: another 0.5 to 1 %, and 3.6 MB less at most.
 
+- **Names that are declared twice cost 1 ms of 21** ([#293](https://github.com/gkio/amy-lang/issues/293)). While uses are resolved, the list of what each name means shows at each `var` in a block whether something is
+  between it and its function. In one scope, only names with several declarations are looked at again. No scope is searched for a name.
+
 Tried without a gain: not leaving a number at names behind a dot, which mean nothing (the same within 0.5 %). Not tried: a map of our own. The one of the library keeps bits of the hash beside each place already, and its
 random numbers keep it fast for names that somebody chose to be slow.
 

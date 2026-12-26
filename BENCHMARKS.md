@@ -674,7 +674,7 @@ its first file, Amy is ahead by 26 %. The times for whole projects are from an e
 of Test262, parsing alone refuses 2,711 with Amy, 2,798 with SWC Next, 2,931 with Yuku, 2,909 with Oxc and 3,121 with SWC. With
 [`check`](apps/jsparse/README.md#what-is-wrong) behind it, Amy refuses 4,584, or 4,602 if it is told which of them are modules, and needs
 1.5 to 1.7 times as long: 21.00 ms for `typescript.js`. The second passes of the others were not measured; they also find names that are declared
-twice, which `check` does not.
+twice, which here is the work of [`jsmodel`](apps/jsmodel/README.md#mistakes): with it, Amy refuses all 4,802.
 
 **The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,311 of 10,315 of TypeScript's own tests are the same as those of
 Acorn and TypeScript-ESLint. In [the other four](benchmarks/jsparse/README.md#what-is-not-the-same), the expected tree is wrong.

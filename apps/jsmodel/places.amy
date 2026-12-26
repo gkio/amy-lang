@@ -83,15 +83,16 @@ struct Walker {
   }
 }
 
+/// Whether a `var` belongs to such a scope, and does not go further out.
+export function keepsVar(kind: ScopeKind): bool {
+  return kind == ScopeKind.Function || kind == ScopeKind.Arrow || kind == ScopeKind.StaticBlock || kind == ScopeKind.Field || kind == ScopeKind.Namespace
+}
+
 /// Where a `var` belongs.
 export function outerScope(scopes: Scope[], scope: i64): i64 {
   let at = scope
-  while (at > 0) {
-    const { kind, parent } = scopes[at]
-    if (kind == ScopeKind.Function || kind == ScopeKind.Arrow || kind == ScopeKind.StaticBlock || kind == ScopeKind.Field || kind == ScopeKind.Namespace) return at
-    at = parent as i64
-  }
-  return 0
+  while (at > 0 && !keepsVar(scopes[at].kind)) at = scopes[at].parent as i64
+  return at
 }
 
 export function placesOf(tree: Tree): Places {
@@ -113,6 +114,13 @@ export function placesOf(tree: Tree): Places {
 /// `as const` names no type.
 function isConst(tree: Tree, type: i64): bool { return tree.kind(type) == Kind.TypeReference && tree.end(type) - tree.start(type) == 5 && tree.source(type) == "const" }
 
+/// Whether a `var` in its block can have the name that `catch` declares. In `catch ({ a })` it cannot.
+export function isPlainCatch(tree: Tree, node: i64): bool {
+  let parameter = tree.before(node, tree.last(node))
+  if (tree.kind(parameter) == Kind.Typed) parameter = tree.firstPart(parameter)
+  return tree.kind(parameter) == Kind.Name
+}
+
 /// Whether a program or the block of a function begins with "use strict".
 function isStrict(tree: Tree, node: i64): bool {
   let at = tree.nodes[node].first as i64
@@ -132,8 +140,10 @@ function isStrict(tree: Tree, node: i64): bool {
 
 /// Whether a statement declares something that only its block sees.
 function isNear(tree: Tree, node: i64): bool {
-  switch (tree.kind(node)) {
-    case Kind.Variables: return (tree.flags(node) & 7) != PLAIN_VAR
+  let inside = node
+  while (tree.kind(inside) == Kind.Labeled) inside = tree.last(inside)
+  switch (tree.kind(inside)) {
+    case Kind.Variables: return (tree.flags(inside) & 7) != PLAIN_VAR
     case Kind.Function: case Kind.Class: case Kind.Interface: case Kind.TypeAlias: case Kind.Enum: case Kind.Module: case Kind.ImportEquals: return true
     default: return false
   }
@@ -168,6 +178,9 @@ function visit(tree: Tree, node: i64, mut walker: Walker) {
       let needsScope = false
       for (let part = last; part != 0 && !needsScope; part = tree.before(node, part)) needsScope = isNear(tree, part)
       walker.putAll(tree, node, needsScope ? walker.open(ScopeKind.Block, node, scope) : scope, USE)
+    case Kind.If:
+      // `if (a) function f() {}` of old scripts means `if (a) { function f() {} }`.
+      for (let part = last; part != 0; part = tree.before(node, part)) walker.put(part, tree.kind(part) == Kind.Function ? walker.open(ScopeKind.Block, part, scope) : scope, USE)
     case Kind.For: case Kind.ForIn: case Kind.ForOf:
       const first = tree.firstPart(node)
       const isLoop = tree.kind(node) == Kind.For
