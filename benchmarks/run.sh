@@ -76,10 +76,12 @@ for name; do
     [ -f $input ] || python3 benchmarks/$name/input.py > $input
   fi
   build $name > $out/$name.versions
-  expected=$($out/$name-rust $input)
+  $out/$name-rust $input > $out/expected
   set --
   while read -r language command; do
-    [ "$($command $input)" = "$expected" ] || { echo "$command prints something else"; exit 1; }
+    # Through a file, since Node loses some of `lines` now and then if a shell reads it.
+    $command $input > $out/printed
+    [ "$(cat $out/printed)" = "$(cat $out/expected)" ] || { echo "$command prints something else"; exit 1; }
     set -- "$@" --command-name "$language" "$command $input"
   done < $out/$name.versions
   hyperfine --shell=none --output pipe --warmup 1 --runs "${RUNS:-10}" --export-json $results/$name.json "$@" > /dev/null 2>&1
