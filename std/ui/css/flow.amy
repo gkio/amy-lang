@@ -5,10 +5,10 @@
 //! A box is asked how large it is for some known sizes and some room, often several times, and in the end where its
 //! children go. Whatever comes in pairs is an array: 0 is across, and 1 is down.
 import {
-  answers, asked, both, Ask, BY_HEIGHT, BY_LOW, BY_ROOM, Call, Flow, Frame, Got, Item, Joint, MEMOS, MOST_MEMOS, NO, TIGHT, WIDE, Work, baselineOf, clamp, edgeOf, fallback, frameOf, gaps, has, hides, isScroller, leaveAt, limited, lower, meantBy, nodeOf, offsetOf, or, orZero, outOfFlow, pointsOf, putAt, raise, roomLess, selfOf, shaped, shiftOf, sidesOf, sized, styleOf,
+  answers, asked, both, Ask, BY_HEIGHT, BY_LOW, BY_ROOM, Call, Flow, Frame, Got, Item, Joint, MEMOS, MOST_MEMOS, NO, TIGHT, WIDE, Work, baselineOf, clamp, edgeOf, fallback, frameOf, gaps, has, hides, holderOf, isScroller, leaveAt, limited, lower, meantBy, nodeOf, offsetOf, or, orZero, outOfFlow, pointsOf, putAt, raise, roomLess, selfOf, shaped, shiftOf, sidesOf, sized, styleOf,
 } from "ui/css/box";
 import { gridBox } from "ui/css/grid";
-import { AT_AUTO, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, BLOCK, COLUMN, COLUMN_REVERSE, CONTENTS, FILL, FIXED, FLEX, GRID, LEAST, MOST, NONE, NOWRAP, NO_SIZE, POINTS, PRE, ROW_REVERSE, SAFE, STATIC, Styled, WRAP_REVERSE } from "ui/css/style";
+import { AT_AUTO, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, BLOCK, COLUMN, COLUMN_REVERSE, CONTENTS, FILL, FLEX, GRID, LEAST, MOST, NONE, NOWRAP, NO_SIZE, POINTS, PRE, ROW_REVERSE, SAFE, Styled, WRAP_REVERSE } from "ui/css/style";
 import { TrackKind } from "ui/css/value";
 import { NO_LIMIT } from "ui/text";
 import { Role, Shape, join } from "ui/tree";
@@ -995,12 +995,9 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
   for (let i = 1; i < count; i++) {
     const own = styleOf(flow.styles, flow.looks, i);
     if (flow.work[i].up < 0 || !outOfFlow(own) || own.display == NONE) continue;
-    let box = flow.work[i].up;
+    const box = holderOf(flow, i);
     let corner: f64[2] = [0.0, 0.0];
-    while (box > 0 && (own.position == FIXED ? !styleOf(flow.styles, flow.looks, box).moved : !holds(styleOf(flow.styles, flow.looks, box)))) {
-      corner = [corner[0] - flow.work[box].at[0], corner[1] - flow.work[box].at[1]];
-      box = flow.work[box].up;
-    }
+    for (let up = flow.work[i].up; up != box; up = flow.work[up].up) corner = [corner[0] - flow.work[up].at[0], corner[1] - flow.work[up].at[1]];
     const outer = styleOf(flow.styles, flow.looks, box);
     const line = outer.border;
     const size = flow.work[box].size;
@@ -1031,11 +1028,6 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
   }
   return got.size[1];
 }
-
-/// Whether `fixed` counts from this box too. Ask the whole style.
-export function carries(own: Styled): bool { return own.transform.to > own.transform.from || own.turn != 0.0 || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.filter.to > own.filter.from; }
-/// Whether `absolute` counts from this box.
-function holds(own: Styled): bool { return own.position != STATIC || own.moved; }
 
 function prepare(mut flow: Flow, count: i64) {
   flow.asked = 0;

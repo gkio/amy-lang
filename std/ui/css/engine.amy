@@ -6,8 +6,8 @@
 import { Css, BLOCKS, BUTTONS, CANVASES, CHECKBOXES, HEADINGS, IMAGES, INPUTS, LISTS, OPTIONS, RADIOS, ROWS, SEPARATORS, SLIDERS, SPLITTERS, Seen, TEXTS, WINDOW, boundTo, filled, inline, judge, newCss, resolve, rulesFor, scopeOf, scopeOfSpan, scopeWith, sweep, use } from "ui/css/sheet";
 import { declare, finish, inherit, resolved, take } from "ui/css/apply";
 import { drawTree } from "ui/css/draw";
-import { Flow, NO, has, hides, outOfFlow, pointsOf } from "ui/css/box";
-import { carries, layOutFlow } from "ui/css/flow";
+import { Flow, NO, carries, has, hides, holderOf, isMoved, outOfFlow, pointsOf } from "ui/css/box";
+import { layOutFlow } from "ui/css/flow";
 import { FIRST, LARGE, SMALL, changed } from "ui/css/letters";
 import { MIDWAY, Motions, PAINTED, begin, colors, end, moved } from "ui/css/motion";
 import { Prop } from "ui/css/property";
@@ -671,14 +671,6 @@ function check(mut own: Dresser, count: i64, width: f64, height: f64) {
   }
 }
 
-/// The box that something `absolute` or `fixed` is placed in.
-function holderOf(own: Dresser, i: i64): i64 {
-  const style = own.styles[own.looks[i]];
-  let box = own.flow.work[i].up;
-  while (box > 0 && (style.position == FIXED || own.styles[own.looks[box]].position == STATIC)) box = own.flow.work[box].up;
-  return box;
-}
-
 /// Turns the places in parents into places in the window, with everything that is scrolled.
 function findPlaces(mut own: Dresser, mut ui: Ui) {
   const count = ui.trees[1].nodes.length;
@@ -725,12 +717,13 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
       y = ui.trees[1].nodes[box].y + work.at[1];
       clip = own.states[box];
       if (outOfFlow(style)) {
-        // It moves only with what scrolls around the box that it is placed in.
-        const holder = holderOf(own, i);
+        // It moves only with what scrolls around the box that it is placed in, so its place is counted from there.
+        const holder = holderOf(own.flow, i);
         clip = own.states[holder];
-        if (style.position == FIXED) { clip = 0; y += scrolled(ui, 0); }
-        while (box != holder) { y += scrolled(ui, box); box = own.flow.work[box].up; }
-        y -= scrolled(ui, holder);
+        x = ui.trees[1].nodes[holder].x + work.at[0];
+        y = ui.trees[1].nodes[holder].y + work.at[1];
+        for (; box != holder; box = own.flow.work[box].up) { x += own.flow.work[box].at[0]; y += own.flow.work[box].at[1]; }
+        if (style.position == FIXED && holder == 0) clip = 0; else y -= scrolled(ui, holder);
       } else y -= scrolled(ui, box);
       if (style.position == STICKY) y = stuck(own, ui, i, y);
     }
@@ -861,7 +854,6 @@ function stuck(own: Dresser, ui: Ui, i: i64, y: f64): f64 {
 
 // ---- what is above what ----
 
-function isMoved(own: Styled): bool { return own.transform.to > own.transform.from || own.turn != 0.0 || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.move[0].part != 0.0 || own.move[1].part != 0.0 || own.scale[0] != 1.0 || own.scale[1] != 1.0; }
 /// Whether everything in it is between the same two layers of the window.
 function isLayer(own: Styled): bool { return own.layered || own.opacity < 1.0 || own.position == FIXED || own.position == STICKY || isMoved(own); }
 function isRaised(own: Styled): bool { return own.position != STATIC || isLayer(own); }

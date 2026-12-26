@@ -1,5 +1,5 @@
 //! What all kinds of boxes need to find their places: sizes, room, and edges. See "ui/css/flow".
-import { ABSOLUTE, AT_AROUND, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_EVENLY, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, CLIP, FILL, FIT, FIXED, LEAST, LIMITS, Limit, MOST, POINTS, RELATIVE, SAFE, Size, Styled, VISIBLE } from "ui/css/style";
+import { ABSOLUTE, AT_AROUND, AT_BASELINE, AT_BETWEEN, AT_CENTER, AT_END, AT_EVENLY, AT_FLEX_END, AT_FLEX_START, AT_LEFT, AT_NORMAL, AT_RIGHT, AT_SELF_END, AT_SELF_START, AT_START, AT_STRETCH, CLIP, FILL, FIT, FIXED, LEAST, LIMITS, Limit, MOST, POINTS, RELATIVE, SAFE, STATIC, Size, Styled, VISIBLE } from "ui/css/style";
 import { Css } from "ui/css/sheet";
 import { Texts } from "ui/text";
 import { Node, Slot, Tree } from "ui/tree";
@@ -220,6 +220,24 @@ export function meantBy(size: Size, stretch: f64): Meant {
 export function isScroller(own: Styled): bool { return hides(own.overflow[0]) || hides(own.overflow[1]); }
 export function hides(overflow: i64): bool { return overflow != VISIBLE && overflow != CLIP; }
 export function outOfFlow(own: Styled): bool { return own.position == ABSOLUTE || own.position == FIXED; }
+/// Whether a box is seen elsewhere than where the layout puts it, or turned, or in another size.
+export function isMoved(own: Styled): bool {
+  return own.transform.to > own.transform.from || own.turn != 0.0 || own.scale[0] != 1.0 || own.scale[1] != 1.0
+    || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.move[0].part != 0.0 || own.move[1].part != 0.0;
+}
+/// Whether `absolute` and `fixed` count from this box, wherever it is itself. Ask the whole style: the layout only gets the answer, as `moved`.
+export function carries(own: Styled): bool { return isMoved(own) || own.filter.to > own.filter.from; }
+/// The box that something `absolute` or `fixed` counts from. It is also the one that cuts it off, and with which it scrolls.
+export function holderOf(flow: Flow, i: i64): i64 {
+  const fixed = styleOf(flow.styles, flow.looks, i).position == FIXED;
+  let box = flow.work[i].up;
+  while (box > 0) {
+    const own = styleOf(flow.styles, flow.looks, box);
+    if (own.moved || !fixed && own.position != STATIC) break;
+    box = flow.work[box].up;
+  }
+  return box;
+}
 
 /// `self-start` and `left` in terms of the container.
 export function selfOf(at: i64, own: Styled, parent: Styled, across: bool): i64 {

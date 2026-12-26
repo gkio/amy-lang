@@ -187,6 +187,24 @@ test("the pointer meets what is turned where it can be seen", t => {
   t.is(state.count, 1)
 })
 
+test("what is absolute or fixed counts from the box around it that is moved, and scrolls with that one only", t => {
+  const seen = (how: string, place: string): string => {
+    let screen = new Screen(600, 600)
+    const body = (): void => {
+      css(`window { padding: 0 } .box { width: 100px; height: 100px; overflow: hidden auto; ${how} } .long { height: 300px; flex: none } .in { position: ${place}; right: 0; bottom: 0; width: 20px; height: 20px }`)
+      block("box") { block("long"); text("x", "in") }
+    }
+    screen.show(body)
+    const before = screen.place("x")
+    screen.moveTo(50.0, 50.0)
+    screen.turnWheel(30.0)
+    screen.show(body)
+    return `${before.x} ${before.y} ${screen.place("x").y}`
+  }
+  for (const how of ["transform: scale(1.5)", "scale: 1.5", "scale: 1 2", "rotate: 10deg", "translate: 5px", "translate: 50%", "filter: blur(1px)"]) t.is([how, seen(how, "absolute"), seen(how, "fixed")], [how, "80 80 50", "80 80 50"])
+  t.is([seen("", "absolute"), seen("", "fixed"), seen("position: relative", "absolute"), seen("position: relative", "fixed")], ["580 580 580", "580 580 580", "80 80 50", "580 580 580"])
+})
+
 test("rows of less than 1fr are as high as in a browser", t => {
   // Asked of Chrome: 75 and in it 56.25, and 50 and in it twice 12.5.
   let screen = new Screen(400, 300)
