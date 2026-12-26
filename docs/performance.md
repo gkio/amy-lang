@@ -437,6 +437,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and 394 after 400. A server that gets 160,000 connections, 50 at
   a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
 
+### JSON is checked for UTF-8 once, when it is finished ([#61](https://github.com/gkio/amy-lang/issues/61))
+
+- **Why:** a `string` can hold any bytes, and JSON may not. This costs time and is no gain: without it, other programs refuse what Amy writes.
+- **Decision:** the writer collects the bits of all texts while it copies them. Only if one is not ASCII, or a text needed an escape, it goes over the finished JSON, 64 bytes at once, and
+  looks closer only at blocks that are not ASCII. A first look finds all that may be wrong, and the exact one runs only there. Zig and Go check each text when they write it, too.
+- **Rejected:** checking each text on its own, and scanning JSON whose texts are ASCII (+19 % cycles for a small object). A `string` that is always UTF-8 would cost nothing here, but `slice` up to 4 times
+  as much, and it would change programs.
+- **Cost** (cycles, Linux x86-64 with SSE2, middle of nine runs in turns): canada the same, citm_catalog +9 %, twitter, much of which is Japanese, +38 %, a small object +4 %, the same in Russian +21 %. Long
+  Russian texts take 2.2 times as long: the check takes 0.9 cycles for a byte there, as much as writing it.
+- **Still open:** moving bytes by a table, as simdjson does, needs fewer instructions. ARM always can, x86-64 only from SSSE3 on.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
