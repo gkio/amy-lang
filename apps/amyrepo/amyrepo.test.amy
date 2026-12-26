@@ -1,6 +1,7 @@
 import { remove, writeFile } from "fs"
 import { test } from "test"
-import { isPattern, readGlob, readGlobs } from "./glob"
+import { Sha256, hexOf, proofOf } from "./sha256"
+import { isPattern, readGlob, readGlobIn, readGlobs } from "./glob"
 import { reasons } from "./graph"
 import { parseJson, plain } from "./json"
 import { openPicture } from "./open"
@@ -26,6 +27,12 @@ test("patterns fit as in Nx", t => {
   t.ok(readGlobs(["!a/**"]).fits("b/x"))
   t.ok(!readGlobs(["**/*", "!a/**"]).fits("a/x"))
   t.ok(!isPattern("a/b(c).ts"))
+  // The name of a folder is no pattern.
+  const folders: [string, string][] = [["{r}/src/**/*", "a/[id]/src/x"], ["{r}/dist", "a/[id]/dist/x"], ["out/{r}/*.js", "out/a/[id]/x.js"]]
+  for (const [pattern, path] of folders) {
+    t.ok(readGlobIn(pattern, "{r}", "a/[id]").fits(path))
+    t.ok(!readGlobIn(pattern, "{r}", "a/[id]").fits(path.replaceAll("[id]", "i")))
+  }
 })
 
 test("JSON keeps where a value stands, and reads what people write", t => {
@@ -58,4 +65,13 @@ test("a project needs another for the first reason that is found", t => {
   found.sort()
   t.is(found.join("\n"), "shop button: import apps/shop/index.ts:2\nshop theme: package.json apps/shop/package.json:2")
   for (const [path, _] of files) try remove(`${root}/${path}`)
+})
+
+test("SHA-256 and its proofs are those of the standard", t => {
+  const sum = (text: string): string => { let hash = new Sha256(); hash.add(text); return hexOf(hash.end()) }
+  t.is(sum("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  // One block is not enough for its length.
+  t.is(sum("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+  // RFC 4231, test 2.
+  t.is(proofOf("Jefe", ["what do ya want for nothing?"]), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
 })

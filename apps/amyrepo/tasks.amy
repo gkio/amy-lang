@@ -79,6 +79,14 @@ function take(ws: Picture, mut tasks: Tasks, project: i64, target: i64, asked: s
 function expand(ws: Picture, mut tasks: Tasks, at: i64, configuration: string, mut seen: i64[]) {
   const project = tasks.list[at].project
   const config = ws.config(tasks.list[at].target)
+  // What Turborepo starts together with it, without an order.
+  for (const beside of ws.textsAt(config, "with")) {
+    const cut = beside.indexOf("#")
+    const other = cut == null ? project : ws.project(beside.slice(0, cut))
+    const target = other < 0 ? -1 : ws.target(other, cut == null ? beside : beside.slice(cut + 1, beside.length))
+    if (target >= 0) take(ws, mut tasks, other, target, configuration, tasks.list[at].wanted)
+    else tasks.lost.push([at, beside.clone()])
+  }
   const list = ws.get(config, "dependsOn")
   if (list < 0) return
   const reads = readsOutputs(ws, config)
@@ -191,7 +199,7 @@ export function outputsOf(ws: Picture, project: i64, target: i64, configuration:
 }
 
 /// An option of a target, from its configuration first, or -1.
-function option(ws: Picture, config: i64, configuration: string, key: string): i64 {
+export function option(ws: Picture, config: i64, configuration: string, key: string): i64 {
   if (configuration != "") {
     const value = ws.get(ws.get(ws.get(config, "configurations"), configuration), key)
     if (value >= 0) return value
@@ -200,7 +208,7 @@ function option(ws: Picture, config: i64, configuration: string, key: string): i
 }
 
 /// A path without its `{…}`, or nothing if one of them has no value: then the task does not write there.
-function filledIn(ws: Picture, text: string, project: i64, config: i64, configuration: string): string | null {
+export function filledIn(ws: Picture, text: string, project: i64, config: i64, configuration: string): string | null {
   let out = ""
   let at = 0
   while (at < text.length) {

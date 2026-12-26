@@ -1,0 +1,117 @@
+//! What a task means as a command: a script of a package.json, or what `nx:run-commands` has in its options. Other programs of Nx
+//! are named as not known, and never guessed at.
+
+import { parseJson } from "./json"
+import { joined } from "./path"
+import { Picture } from "./picture"
+import { Type } from "./json"
+import { Task, filledIn, option } from "./tasks"
+
+export struct Command {
+  /// For a shell, or "" if there is nothing to run.
+  text: string = ""
+  folder: string = ""
+  /// `NAME=value`.
+  variables: string[] = []
+  /// If it is `isStrict`, it gets only these of the variables around it, and those that everybody needs (`strictly`).
+  seen: string[] = []
+  isStrict: bool = false
+  /// How much of its output people want to see: `full`, `errors-only`, `none` and so on, or "".
+  logs: string = ""
+  /// Why it cannot run here, or "".
+  problem: string = ""
+}
+
+const understood = ["command", "commands", "cwd", "parallel", "env", "color", "readyWhen"]
+
+export function commandOf(ws: Picture, task: Task): Command {
+  const config = ws.config(task.target)
+  let command = commandIn(ws, task, config)
+  command.isStrict = ws.get(config, "environment") >= 0
+  command.seen = ws.textsAt(config, "environment")
+  command.logs = ws.textAt(config, "outputLogs").clone()
+  return command
+}
+/// What a service says once others can use it. None if nobody knows that.
+export function signsOf(ws: Picture, task: Task): string[] {
+  const config = ws.config(task.target)
+  const place = option(ws, config, task.configuration, "readyWhen")
+  if (place < 0) return ws.textsAt(config, "readyWhen")
+  if (ws.type(place) == Type.Text) return [ws.value(place).clone()]
+  const all: string[] = []
+  for (let one = ws.first(place); one >= 0; one = ws.next(place, one)) if (ws.type(one) == Type.Text) all.push(ws.value(one).clone())
+  return all
+}
+function commandIn(ws: Picture, task: Task, config: i64): Command {
+  switch (ws.textAt(config, "executor")) {
+    case "nx:noop": return {}
+    case "nx:run-script": return scriptOf(ws, task, config)
+    case "nx:run-commands": return commandsOf(ws, task, config)
+    default: return { problem: `nobody knows ${ws.textAt(config, "executor")} here` }
+  }
+}
+
+/// With what stands before and behind it, `prebuild` and `postbuild`, and the variables that npm, pnpm and Bun set.
+function scriptOf(ws: Picture, task: Task, config: i64): Command {
+  const options = ws.get(config, "options")
+  for (let one = ws.first(options); one >= 0; one = ws.next(options, one)) if (ws.key(one) != "script") return { problem: `nobody knows the option ${ws.key(one)} here` }
+  const name = ws.textAt(options, "script")
+  const folder = joined(ws.root, ws.folder(task.project))
+  const parts: string[] = []
+  const variables: string[] = [`npm_lifecycle_event=${name}`, "npm_command=run-script", `npm_package_json=${folder}/package.json`]
+  try {
+    const json = parseJson(ws.read(joined(ws.folder(task.project), "package.json")))
+    const scripts = json.get("scripts")
+    if (scripts == null || !scripts.has(name)) return { problem: `there is no script ${name}` }
+    for (const one of [`pre${name}`, name.clone(), `post${name}`]) if (scripts.textAt(one) != "") parts.push(scripts.textAt(one).clone())
+    variables.push(`npm_lifecycle_script=${scripts.textAt(name)}`)
+    for (const key of ["name", "version"]) if (json.textAt(key) != "") variables.push(`npm_package_${key}=${json.textAt(key)}`)
+  } catch (e) { return { problem: e.message } }
+  return { text: together(parts), folder, variables }
+}
+
+function commandsOf(ws: Picture, task: Task, config: i64): Command {
+  const get = (key: string) => option(ws, config, task.configuration, key)
+  const problem = unknownIn(ws, ws.get(config, "options")) ?? unknownIn(ws, ws.get(ws.get(config, "configurations"), task.configuration))
+  if (problem != null) return { problem }
+  const parts: string[] = []
+  const list = get("commands")
+  for (let one = ws.first(list); one >= 0; one = ws.next(list, one)) parts.push(ws.type(one) == Type.Text ? ws.value(one).clone() : ws.textAt(one, "command").clone())
+  if (list < 0) parts.push(ws.value(get("command")).clone())
+  if (parts.length > 1 && ws.value(get("parallel")) != "false") return { problem: "it has several commands that run side by side" }
+  const commands: string[] = []
+  for (const part of parts) {
+    const text = filledIn(ws, part.replaceAll("{workspaceRoot}", ws.root), task.project, config, task.configuration)
+    if (text == null || text == "") return { problem: `nobody can fill in ${part}` }
+    commands.push(text)
+  }
+  const cwd = filledIn(ws, ws.value(get("cwd")), task.project, config, task.configuration)
+  if (cwd == null) return { problem: `nobody can fill in ${ws.value(get("cwd"))}` }
+  const variables: string[] = []
+  const environment = get("env")
+  for (let one = ws.first(environment); one >= 0; one = ws.next(environment, one)) variables.push(`${ws.key(one)}=${ws.value(one)}`)
+  return { text: together(commands), folder: joined(ws.root, cwd), variables }
+}
+function unknownIn(ws: Picture, options: i64): string | null {
+  for (let one = ws.first(options); one >= 0; one = ws.next(options, one)) if (!understood.includes(ws.key(one))) return `nobody knows the option ${ws.key(one)} here`
+  return null
+}
+
+/// Each in a shell of its own, so that a `cd` or `exit` in one is over with it.
+function together(parts: string[]): string { return parts.length == 1 ? parts[0].clone() : parts.map(part => `(${part}\n)`).join(" && ") }
+
+/// Words that a shell would do itself, although some of them are programs as well.
+const own = ["alias", "bg", "break", "case", "cd", "command", "continue", "do", "done", "echo", "elif", "else", "esac", "eval", "exec", "exit", "export", "false", "fg", "fi", "for", "function", "getopts",
+  "hash", "if", "in", "jobs", "kill", "local", "printf", "pwd", "read", "readonly", "return", "select", "set", "shift", "source", "test", "then", "time", "times", "trap", "true", "type", "typeset", "ulimit",
+  "umask", "unalias", "unset", "until", "wait", "while"]
+
+/// The words of a command that needs no shell, or none if only a shell can tell what it means.
+export function plainWords(text: string): string[] {
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    const isPlain = c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == " " || c == "-" || c == "_" || c == "." || c == "/" || c == ":" || c == "," || c == "@" || c == "+" || c == "=" || c == "%"
+    if (!isPlain) return []
+  }
+  const words = text.split(" ").filter(word => word != "")
+  return words.length == 0 || words[0].includes("=") || own.includes(words[0]) ? [] : words
+}

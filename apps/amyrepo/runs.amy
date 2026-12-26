@@ -1,0 +1,230 @@
+//! Which tasks are done. For each one that succeeded, the number of what it depended on (`keys.amy`), how long it took, and the dates
+//! of all that it wrote. A task whose number is the same, and whose files are as it left them, does not have to run.
+//!
+//! Most runs change nothing at all. So what was asked for is kept as well, with one number for the dates of all files: if both are
+//! the same, nobody has to work out what any task depends on.
+
+import { fileInfo, readFile, readFolder } from "fs"
+import { embedText } from "fs"
+import { sleep } from "clock"
+import { keepFile } from "./cache"
+import { hashOf } from "./facts"
+import { mix, mixText } from "./hash"
+import { contentOf, mixVariable } from "./keys"
+import { Listed, Look, Opened, lookAll } from "./open"
+import { Written, patternsOf, writtenIn } from "./outputs"
+import { Part, Picture } from "./picture"
+import { YOUNG, realTime, stampOf } from "./stamp"
+import { Task } from "./tasks"
+
+/// What is kept is only good for the code that made it.
+export const RULES = hashOf([
+  embedText("./runs.amy"), embedText("./keys.amy"), embedText("./hash.amy"), embedText("./inputs.amy"), embedText("./tasks.amy"), embedText("./execute.amy"), embedText("./command.amy"), embedText("./program.amy"),
+  embedText("./index.amy"), embedText("./stamp.amy"), embedText("./glob.amy"), embedText("./picture.amy"), embedText("./graph.amy"), embedText("./workspace.amy"), embedText("./infer.amy"),
+  embedText("./outputs.amy"), embedText("./turbo.amy"), embedText("./variables.amy"), embedText("./store.amy")
+])
+const END = "~end\n"
+/// So many different requests are remembered.
+const CALLS = 16
+/// So many bytes are read sooner than waited for.
+const LITTLE = 4000000
+
+/// A task that ran. If it failed, or nobody can tell what it depends on, `key` is 0 and only the time counts.
+/// `contents` is empty, unless some files had just been written: their dates say nothing yet (`YOUNG`), so what is in them counts.
+export struct Done { key: u64, ms: i64, paths: string[], stamps: i64[], contents: u64[] = [] }
+/// Something that was asked for, and the number for all files when all of it was done.
+struct Asked { call: u64, files: u64 }
+
+export struct Runs {
+  _calls: Asked[] = []
+  /// The variables that count for any task.
+  names: string[] = []
+  _done: Map<string, Done>
+  /// More is known about what is there than on disk.
+  isNew: bool = false
+
+  static empty(): Runs { return { _done: new Map() } }
+
+  done(id: string): ref Done | null { return this._done.get(id) }
+  mut put(id: string, own done: Done) { this._done.set(id.clone(), done) }
+
+  /// `news` has places among the paths of a task, each with its date.
+  mut settle(id: string, news: i64[]) {
+    const old = this._done.get(id)
+    if (old == null) return
+    let stamps = old.stamps.map(one => one)
+    for (let i = 0; i < news.length; i += 2) stamps[news[i]] = news[i + 1]
+    const fresh: Done = { key: old.key, ms: old.ms, paths: old.paths.map(one => one), stamps, contents: old.contents.map(one => one) }
+    this.put(id, fresh)
+    this.isNew = true
+  }
+
+  /// A request together with the variables that count.
+  numberOf(call: string): u64 {
+    let hash = mixText(9, call)
+    for (const name of this.names) hash = mixVariable(hash, name)
+    return hash
+  }
+  knows(call: string, files: u64): bool {
+    const number = this.numberOf(call)
+    return files != 0 && this._calls.some(one => one.call == number && one.files == files)
+  }
+  mut learn(call: string, files: u64) {
+    const number = this.numberOf(call)
+    const calls: Asked[] = [{ call: number, files }]
+    for (const one of this._calls) if (one.call != number && calls.length < CALLS) calls.push({ call: one.call, files: one.files })
+    this._calls = calls
+  }
+}
+
+/// One number for the dates of all files, folders and other places of a picture. 0 if one of them is too young to be trusted.
+export function numberOf(look: Look, since: i64): u64 {
+  let hash: u64 = 11
+  for (let i = 0; i < look.count(); i++) {
+    const stamp = stampOf(look.info(i), since)
+    if (stamp == YOUNG) return 0
+    hash = mix(hash, stamp as u64)
+  }
+  return hash
+}
+
+// ---- What tasks wrote ----
+
+/// For each task what it wrote. Nothing for one where that cannot be told.
+export function allWritten(ws: Picture, tasks: Task[]): (Written | null)[] {
+  return tasks.parallelMap(task => {
+    const patterns = patternsOf(ws, task)
+    if (patterns == null) return null
+    return writtenIn(ws.root, patterns)
+  })
+}
+
+/// The same with dates.
+export function datesOf(ws: Picture, lists: (Written | null)[]): (Done | null)[] {
+  const files: string[] = []
+  for (const list of lists) if (list != null) for (const path of list.paths) files.push(path.clone())
+  const listed: Listed = { files }
+  let time = realTime()
+  let look = lookAll(ws.root, listed)
+  // The last tasks have just written them, so their dates cannot be trusted yet. Reading them is faster than waiting for that, unless
+  // it is much.
+  let contents = youngIn(ws.root, listed.files, look, time)
+  if (contents == null) { sleep(25); time = realTime(); look = lookAll(ws.root, listed); contents = [] }
+  const all: (Done | null)[] = []
+  let at = 0
+  for (const list of lists) {
+    if (list == null) { all.push(null); continue }
+    let done: Done = { key: 0, ms: 0, paths: [], stamps: [] }
+    let isKnown = true
+    for (const path of list.paths) {
+      const stamp = stampOf(look.info(at), time)
+      if (contents.length > 0) done.contents.push(contents[at])
+      if (stamp == YOUNG && contents.length == 0) isKnown = false
+      done.paths.push(path.clone())
+      done.stamps.push(stamp)
+      at++
+    }
+    if (isKnown) all.push(done)
+    else all.push(null)
+  }
+  return all
+}
+
+/// What is in the files whose dates say nothing yet, and 0 for the others. Empty if there are none, and nothing if that is too much to read
+/// or cannot be read.
+function youngIn(root: string, files: string[], look: Look, since: i64): u64[] | null {
+  const young: i64[] = []
+  let size = 0
+  for (let i = 0; i < files.length; i++) {
+    const info = look.info(i)
+    if (info == null || stampOf(info, since) != YOUNG) continue
+    young.push(i)
+    size += info.size
+  }
+  if (young.length == 0) return []
+  if (size > LITTLE) return null
+  const read = young.parallelMap(at => insideOf(`${root}/${files[at]}`))
+  if (read.includes(0)) return null
+  let contents: u64[] = files.map(_ => 0)
+  for (let i = 0; i < young.length; i++) contents[young[i]] = read[i]
+  return contents
+}
+/// A number for what is in a file, or for the names in a folder. 0 if nobody can tell.
+function insideOf(path: string): u64 {
+  try {
+    const names = readFolder(path).map(entry => `${entry.isFolder ? "/" : ""}${entry.name}`)
+    names.sort()
+    let hash: u64 = 13
+    for (const name of names) hash = mixText(hash, name)
+    return hash
+  } catch { return contentOf(path) }
+}
+
+/// For each task whether it succeeded, and all that it wrote is still as it left it. What was young then gets its date now.
+export function areWhole(root: string, mut runs: Runs, ids: string[]): bool[] {
+  const files: string[] = []
+  for (const id of ids) { const done = runs.done(id); if (done != null) for (const path of done.paths) files.push(path.clone()) }
+  const listed: Listed = { files }
+  const time = realTime()
+  const look = lookAll(root, listed)
+  let at = 0
+  const whole: bool[] = []
+  for (const id of ids) {
+    const done = runs.done(id)
+    if (done == null) { whole.push(false); continue }
+    let isSame = done.key != 0
+    const news: i64[] = []
+    for (let i = 0; i < done.stamps.length; i++) {
+      const stamp = done.stamps[i]
+      if (stamp != YOUNG) { if (!look.same(at, stamp)) isSame = false }
+      else if (!isSame || insideOf(`${root}/${done.paths[i]}`) != done.contents[i]) isSame = false
+      else { const now = stampOf(look.info(at), time); if (now != YOUNG) { news.push(i); news.push(now) } }
+      at++
+    }
+    if (isSame && news.length > 0) runs.settle(id, news)
+    whole.push(isSame)
+  }
+  return whole
+}
+
+// ---- Keeping ----
+
+/// One line for each thing, and its parts with tabs between them.
+export function runsAt(file: string): Runs {
+  let runs = Runs.empty()
+  if (file == "") return runs
+  let text = ""
+  try { text = readFile(file) } catch { return runs }
+  // The last line says that nothing is missing.
+  if (!text.startsWith(`${RULES}\n`) || !text.endsWith(END)) return runs
+  let id = ""
+  let done: Done = { key: 0, ms: 0, paths: [], stamps: [] }
+  for (const line of text.split("\n")) {
+    if (line.length < 2 || line[1] != " ") continue
+    const parts = line.slice(2, line.length).split("\t")
+    const number = parseInt(parts[0]) ?? 0
+    if (line[0] == "v") runs.names.push(parts[0].clone())
+    else if (line[0] == "c") runs._calls.push({ call: number as u64, files: (parseInt(parts[1]) ?? 0) as u64 })
+    else if (line[0] == "p") { done.stamps.push(number); done.paths.push(parts[1].clone()); done.contents.push(0) }
+    else if (line[0] == "y") { done.stamps.push(YOUNG); done.paths.push(parts[1].clone()); done.contents.push(number as u64) }
+    else if (line[0] == "t") {
+      if (id != "") runs.put(id, done)
+      done = { key: number as u64, ms: parseInt(parts[1]) ?? 0, paths: [], stamps: [] }
+      id = parts[2].clone()
+    }
+  }
+  if (id != "") runs.put(id, done)
+  return runs
+}
+
+export function keepRuns(file: string, runs: Runs) {
+  let text = `${RULES}\n`
+  for (const name of runs.names) text += `v ${name}\n`
+  for (const { call, files } of runs._calls) text += `c ${call as i64}\t${files as i64}\n`
+  for (const [id, done] of runs._done) {
+    if (id.includes("\t") || id.includes("\n")) continue
+    text += `t ${done.key as i64}\t${done.ms}\t${id}\n`
+    for (let i = 0; i < done.paths.length; i++) text += done.stamps[i] == YOUNG ? `y ${done.contents[i] as i64}\t${done.paths[i]}\n` : `p ${done.stamps[i]}\t${done.paths[i]}\n`
+  }
+  keepFile(file, `${text}${END}`)
+}

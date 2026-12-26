@@ -1,0 +1,245 @@
+//! Shows a run on the whole screen: all tasks on the left, and on the right what the chosen one says, as its own terminal would show it. Keys choose
+//! another one, start it again or type into it.
+//!
+//!     1 running, 3 of 4 done   │ web:dev  runs
+//!     ● web:dev                │ VITE ready in 120 ms
+//!     ✓ ui:build        1.2 s  │ Local: http://localhost:5173
+//!     ↑↓ choose  ↵ type  r restart  f wide  pgup pgdn scroll  q quit
+
+import { Terminal } from "terminal"
+import { End, Item, Order, Result, Wants } from "./execute"
+import { timeText, toRight } from "./plain"
+import { realTime } from "./stamp"
+import { Pane, columnsOf, fitted } from "./vt"
+
+export enum State { Waits, Runs, Good, Bad, Restored }
+/// A task, with what it wrote.
+export struct Shown { id: string, isService: bool, state: State = State.Waits, since: i64 = 0, ms: i64 = 0, status: i64 = 0, pane: Pane }
+
+const TIME = 8
+/// Between two pictures, in milliseconds.
+const FRAME = 16
+
+/// All that the screen shows. Pure.
+export struct Board {
+  columns: i64
+  rows: i64
+  list: Shown[] = []
+  chosen: i64 = 0
+  /// The first one in the list that is on the screen.
+  first: i64 = 0
+  /// How many lines above the last ones.
+  up: i64 = 0
+  isOnly: bool = false
+  isTyping: bool = false
+  isEnding: bool = false
+
+  /// How wide the names are. The list never takes more than a third.
+  _names(): i64 {
+    let width = 12
+    for (const one of this.list) if (columnsOf(one.id) > width) width = columnsOf(one.id)
+    const most = this.columns / 3 - TIME - 4
+    return width < most ? width : most
+  }
+  hasList(): bool { return !this.isOnly && this._names() >= 8 }
+  /// Columns and rows for what a task says.
+  room(): [i64, i64] {
+    const columns = this.hasList() ? this.columns - this._names() - TIME - 6 : this.columns
+    return [columns < 1 ? 1 : columns, this.rows - 2 < 1 ? 1 : this.rows - 2]
+  }
+
+  mut choose(at: i64) {
+    if (this.list.length == 0) return
+    this.chosen = at < 0 ? 0 : at >= this.list.length ? this.list.length - 1 : at
+    this.up = 0
+    const height = this.room()[1]
+    if (this.chosen < this.first) this.first = this.chosen
+    if (this.chosen >= this.first + height) this.first = this.chosen - height + 1
+  }
+  mut scroll(by: i64) {
+    const most = this.list[this.chosen].pane.above()
+    this.up = this.up + by < 0 ? 0 : this.up + by > most ? most : this.up + by
+  }
+  mut resize(columns: i64, rows: i64) {
+    this.columns = columns
+    this.rows = rows
+    this._fit()
+  }
+  mut _fit() {
+    const [columns, rows] = this.room()
+    for (mut one of this.list) one.pane.resize(columns, rows)
+    this.choose(this.chosen)
+  }
+
+  /// All rows, each exactly as wide as the screen.
+  draw(now: i64): string[] {
+    const [columns, height] = this.room()
+    const has = this.hasList()
+    const names = this._names()
+    const one = this.list[this.chosen]
+    const rows: string[] = []
+    const running = count(this.list, State.Runs)
+    const left = this.columns - columns - 3
+    const line = (list: string, text: string) => { rows.push(has ? `${list} \x1b[2m│\x1b[0m ${text}` : text) }
+    const above = this.up == 0 ? "" : `  ${this.up} lines up`
+    line(`\x1b[1m${fitted(` ${running} running, ${this.list.length - running - count(this.list, State.Waits)} of ${this.list.length} done`, left)}\x1b[0m`, `\x1b[1m${cut(`${one.id}  ${stateText(one)}${above}`, columns)}\x1b[0m`)
+    const texts = one.pane.show(columns, height, this.up)
+    for (let i = 0; i < height; i++) {
+      const at = this.first + i
+      line(at < this.list.length ? rowText(this.list[at], names, now, at == this.chosen) : " ".repeat(left), texts[i])
+    }
+    const help = this.isEnding ? "ending all, once more to end them at once" : this.isTyping ? `all keys go to ${one.id}, ctrl-z comes back` : "↑↓ choose  ↵ type  r restart  f wide  pgup pgdn scroll  q quit"
+    rows.push(`\x1b[2m${cut(` ${help}`, this.columns)}\x1b[0m`)
+    return rows
+  }
+}
+
+/// The same as `fitted`, with a sign that something is missing.
+function cut(text: string, columns: i64): string { return columnsOf(text) <= columns || columns < 1 ? fitted(text, columns) : `${fitted(text, columns - 1)}…` }
+
+function count(list: Shown[], state: State): i64 { let all = 0; for (const one of list) if (one.state == state) all++; return all }
+
+function stateText(one: Shown): string {
+  switch (one.state) {
+    case State.Waits: return "waits"
+    case State.Runs: return "runs"
+    case State.Good: return one.isService ? "ended" : "done"
+    case State.Restored: return "restored"
+    case State.Bad: return `failed with ${one.status}`
+  }
+}
+
+/// A mark, the name and the time, each in its own column.
+function rowText(one: Shown, names: i64, now: i64, isChosen: bool): string {
+  const time = one.state == State.Runs && !one.isService ? timeText((now - one.since) / 1000000 / 1000 * 1000) : (one.state == State.Good || one.state == State.Bad) && !one.isService ? timeText(one.ms) : ""
+  const [mark, color] = markOf(one)
+  const text = `${cut(one.id, names)}  ${time == "0 ms" && one.state == State.Runs ? " ".repeat(TIME - 1) : toRight(time, TIME - 1)}`
+  return `\x1b[${color}m${mark}\x1b[0m ${isChosen ? `\x1b[7m${text}\x1b[0m` : text}`
+}
+function markOf(one: Shown): [string, i64] {
+  switch (one.state) {
+    case State.Waits: return ["·", 2]
+    case State.Runs: return one.isService ? ["●", 32] : ["▸", 33]
+    case State.Good: return ["✓", 32]
+    case State.Restored: return ["✓", 36]
+    case State.Bad: return ["✗", 31]
+  }
+}
+
+export struct Screen {
+  board: Board
+  _terminal: Terminal
+  /// The rows as they are on the screen.
+  _last: string[] = []
+  _isNew: bool = true
+  _drawn: i64 = 0
+  /// What people should read when the screen is gone.
+  _after: string = ""
+  _ids: string[] = []
+
+  static open(): Screen throws {
+    const terminal = try Terminal.open()
+    const { columns, rows } = terminal.size()
+    return { board: { columns, rows }, _terminal: terminal }
+  }
+
+  mut plan(items: Item[]) {
+    // Those that others wait for come first in a plan. Whoever looks at a screen wants the services.
+    for (const wants of [true, false]) for (const item of items) if (item.isService == wants && !item.isEmpty) this.board.list.push({ id: item.id.clone(), isService: item.isService, pane: new Pane(1, 1) })
+    this._ids = items.map(item => item.id)
+    this.board._fit()
+    this._isNew = true
+  }
+  mut restored(id: string, output: string, logs: string) {
+    const [columns, rows] = this.board.room()
+    let pane = new Pane(columns, rows)
+    // A program would have had a terminal that goes to the start of the line by itself.
+    pane.feed(output.replaceAll("\n", "\r\n"))
+    this.board.list.push({ id: id.clone(), isService: false, state: State.Restored, pane })
+    this.board._fit()
+  }
+  _place(at: i64): i64 { return this.board.list.findIndex(one => one.id == this._ids[at]) ?? 0 }
+
+  mut say(text: string) { this._after += text.endsWith("\n") ? text : `${text}\n` }
+  mut finish() { this._terminal.close(); if (this._after != "") print(this._after.slice(0, this._after.length - 1)) }
+
+  isLive(): bool { return true }
+  room(): [i64, i64] { return this.board.room() }
+  mut started(at: i64) {
+    const place = this._place(at)
+    this.board.list[place].state = State.Runs
+    this.board.list[place].since = realTime()
+    this._isNew = true
+  }
+  mut said(at: i64, text: string): string {
+    const place = this._place(at)
+    const before = this.board.list[place].pane.above()
+    const answer = this.board.list[place].pane.feed(text)
+    // Whoever reads further up keeps the same lines before their eyes.
+    if (place == this.board.chosen) { if (this.board.up > 0) this.board.scroll(this.board.list[place].pane.above() - before); this._isNew = true }
+    return answer
+  }
+  mut ended(result: Result) {
+    const { at, end, status, ms, output } = result
+    const place = this._place(at)
+    this.board.list[place].state = end == End.Bad ? State.Bad : State.Good
+    this.board.list[place].ms = ms
+    this.board.list[place].status = status
+    if (end == End.Bad && !this.board.list[place].isService) this.say(`failed ${this._ids[at]}  ${timeText(ms)}, ended with ${status}\n${output}`)
+    this._isNew = true
+  }
+  mut resized() {
+    const { columns, rows } = this._terminal.size()
+    this.board.resize(columns, rows)
+    this._last = []
+    this._isNew = true
+  }
+  /// While a service is on the screen, or something failed, somebody wants to read it.
+  stays(): bool { return this.board.list.some(one => one.isService || one.state == State.Bad) }
+
+  mut pressed(text: string): Order[] {
+    const orders: Order[] = []
+    this._isNew = true
+    const at = this._ids.indexOf(this.board.list[this.board.chosen].id) ?? 0
+    if (this.board.isTyping) {
+      const end = text.indexOf("\x1a")
+      if (end == null) return [{ what: Wants.Type, at, text: text.clone() }]
+      this.board.isTyping = false
+      if (end > 0) orders.push({ what: Wants.Type, at, text: text.slice(0, end).clone() })
+      return orders
+    }
+    const page = this.board.room()[1]
+    const { chosen } = this.board
+    if (text == "\x1b[A" || text == "\x1bOA" || text == "k") this.board.choose(chosen - 1)
+    else if (text == "\x1b[B" || text == "\x1bOB" || text == "j") this.board.choose(chosen + 1)
+    else if (text == "\x1b[5~") this.board.scroll(page - 1)
+    else if (text == "\x1b[6~") this.board.scroll(1 - page)
+    else if (text == "g") this.board.scroll(1 << 30)
+    else if (text == "G") this.board.scroll(-(1 << 30))
+    else if (text == "\r" || text == "i") this.board.isTyping = this.board.list[chosen].state == State.Runs
+    else if (text == "f") { this.board.isOnly = !this.board.isOnly; this.board._fit(); this._last = [] }
+    else if (text == "r") orders.push({ what: Wants.Restart, at })
+    else if (text == "q" || text == "\x03") { this.board.isEnding = true; orders.push({ what: Wants.Stop }) }
+    return orders
+  }
+
+  mut look(): i64 {
+    const now = realTime()
+    // Only the time of what ends one day goes on by itself.
+    const second = this.board.list.some(one => one.state == State.Runs && !one.isService) ? 1000 - (now - this._drawn) / 1000000 : 0
+    if (!this._isNew && second > 0) return second
+    if (!this._isNew && !this.board.list.some(one => one.state == State.Runs && !one.isService)) return 0
+    const wait = FRAME - (now - this._drawn) / 1000000
+    if (wait > 0) return wait
+    this._drawn = now
+    this._isNew = false
+    const rows = this.board.draw(now)
+    // All at once, for terminals that know how to do that.
+    this._terminal.write("\x1b[?2026h")
+    for (let i = 0; i < rows.length; i++) if (i >= this._last.length || this._last[i] != rows[i]) { this._terminal.moveTo(0, i); this._terminal.write(rows[i]) }
+    this._terminal.write("\x1b[?2026l")
+    this._terminal.flush()
+    this._last = rows
+    return this.board.list.some(one => one.state == State.Runs && !one.isService) ? 1000 : 0
+  }
+}

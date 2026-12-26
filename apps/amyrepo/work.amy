@@ -1,0 +1,199 @@
+//! Runs the tasks of a plan that are not done. What is known of earlier runs is looked at first, from the cheapest question to the
+//! dearest: whether anything changed at all, whether what a task depends on did, and only then the task itself.
+
+import { sleep } from "clock"
+import { Command, commandOf, signsOf } from "./command"
+import { End, Item, Ran, Step, View, runAll } from "./execute"
+import { Keys, contentOf, contentsOf, keysOf } from "./keys"
+import { Look, Opened, lookAll } from "./open"
+import { Part } from "./picture"
+import { isShared, patternsOf } from "./outputs"
+import { Runs, allWritten, areWhole, datesOf, keepRuns, numberOf, runsAt } from "./runs"
+import { Remote } from "./remote"
+import { Kept, Store } from "./store"
+import { YOUNG, mixed, realTime, stampOf } from "./stamp"
+import { Task, Tasks, idOf } from "./tasks"
+
+/// `name` stands for what was asked for. `store` is where results are kept, or "" for nowhere (`store.amy`), and
+/// `remote` where others have theirs.
+/// `listens`: a signal ends it (`runAll`).
+export struct Wish { name: string, force: bool, slots: i64, listens: bool = false, store: string = "", remote: Remote | null = null }
+/// `left`: how many did not run since something before them failed. `restored`: how many were done before, somewhere or some time else.
+/// `note` is what people should know of the shared cache.
+export struct Outcome { failed: string[], ran: i64, left: i64, restored: i64 = 0, isStopped: bool = false, note: string = "" }
+
+/// `view` shows what happens. Fails if a task cannot run here at all, before anything runs.
+export function runTasks<V extends View>(opened: Opened, tasks: Tasks, wish: Wish, mut view: V): Outcome throws {
+  const ws = opened.picture
+  const file = opened.runsPath()
+  let runs = runsAt(file)
+  const ids = tasks.list.map(task => idOf(ws, task))
+  // A picture that was just made has only the dates of files, and not of the other places.
+  const isWhole = opened.look.count() == ws.count(Part.Paths) + ws.count(Part.Folders) + ws.count(Part.Probes)
+  const whole = wish.force ? ids.map(_ => false) : areWhole(ws.root, mut runs, ids)
+  if (!whole.includes(false) && isWhole && runs.knows(wish.name, numberOf(opened.look, opened.since))) {
+    if (runs.isNew) keepRuns(file, runs)
+    return { failed: [], ran: 0, left: 0 }
+  }
+
+  const contents = contentsOf(ws, opened.look)
+  let keys = Keys.of(ws, contents.map(one => one))
+  let numbers = keysOf(ws, tasks, mut keys)
+  const isDone = ids.map((id, i) => { const done = runs.done(id); return whole[i] && numbers[i] != 0 && done != null && done.key == numbers[i] })
+
+  // Every number is known by now, also of what others wait for. So all that is there comes back at once, in any order.
+  let store = Store.at(wish.store)
+  const wanted: string[] = []
+  if (!wish.force) for (let i = 0; i < ids.length; i++) if (!isDone[i] && numbers[i] != 0) wanted.push(store.nameOf(ids[i], numbers[i]))
+  store.find(wanted)
+  const { remote } = wish
+  let note = ""
+  if (remote != null && store.folder != "") {
+    const problem = remote.fetch(mut store, wanted.filter(name => !store.has(name)))
+    if (problem != "") note = problem
+  }
+  const kept: (Kept | null)[] = tasks.list.parallelMap((task, i) => {
+    if (isDone[i] || wish.force || numbers[i] == 0 || store.folder == "") return null
+    const name = store.nameOf(ids[i], numbers[i])
+    if (!store.has(name)) return null
+    const patterns = patternsOf(ws, task)
+    return patterns == null ? null : store.bring(ws, name, ids[i], patterns, isShared(ws, task, patterns))
+  })
+  const back: i64[] = []
+  for (let i = 0; i < ids.length; i++) if (kept[i] != null) back.push(i)
+
+  const steps: Step[] = []
+  // For each task its step, and for each step its task.
+  const places: i64[] = []
+  const of: i64[] = []
+  const problems: string[] = []
+  // Each one reads its package.json.
+  const commands = tasks.list.parallelMap((task, i) => isDone[i] || kept[i] != null ? {} as Command : commandOf(ws, task))
+  for (let i = 0; i < ids.length; i++) {
+    if (isDone[i] || kept[i] != null) { places.push(-1); continue }
+    const { text, folder, variables, seen, isStrict, logs, problem } = commands[i]
+    const command: Command = { text: text.clone(), folder: folder.clone(), variables: variables.map(one => one), seen: seen.map(one => one), isStrict, logs: logs.clone(), problem: problem.clone() }
+    if (command.problem != "") problems.push(`${ids[i]}: ${command.problem}`)
+    const old = runs.done(ids[i])
+    places.push(steps.length)
+    of.push(i)
+    const { parallel, continuous, wanted: isWanted } = tasks.list[i]
+    steps.push({ command, needs: [], ms: old == null ? 0 : old.ms, isAlone: !parallel, isService: continuous, isWanted, signs: continuous ? signsOf(ws, tasks.list[i]) : [] })
+  }
+  for (let k = 0; k < of.length; k++) for (const { to, service, ready } of tasks.list[of[k]].needs) {
+    if (places[to] < 0) continue
+    if (!service) steps[k].needs.push(places[to])
+    else if (!ready) steps[k].starts.push(places[to])
+    else if (steps[places[to]].signs.length > 0) steps[k].readies.push(places[to])
+    else problems.push(`${ids[of[k]]}: nobody can tell when ${ids[to]} is ready`)
+  }
+  if (problems.length > 0) throw new Error(`cannot run ${problems.slice(0, problems.length > 5 ? 5 : problems.length).join(", ")}${problems.length > 5 ? ` and ${problems.length - 5} more` : ""}`, "UNKNOWN_TASK")
+  view.plan(steps.map((step, k) => { return { id: ids[of[k]].clone(), isService: step.isService, logs: step.command.logs.clone(), isEmpty: step.command.text == "" } as Item }))
+  for (const i of back) {
+    const one = kept[i]
+    if (one != null) view.restored(ids[i], one.log, ws.textAt(ws.config(tasks.list[i].target), "outputLogs"))
+  }
+
+  let isKept = steps.map(_ => false)
+  let isAll = true
+  let isBackKept = false
+  // What others do not have yet.
+  let news: string[] = []
+  // Keeps what is done by now and was not kept yet.
+  const record = (so: Ran) => {
+    const { ends, times, outputs } = so
+    // What was changed while tasks ran is not what they have seen, or nobody knows. So whatever depends on it is not done.
+    if (hasYoung(opened.look, contents.length, opened.since) && realTime() - opened.since < 25000000) sleep(25)
+    const since = realTime()
+    const look = lookAll(ws.root, ws)
+    let isSame = true
+    let sure = contents.map(one => one)
+    for (let i = 0; i < sure.length; i++) {
+      if (isAsBefore(opened.look, look, i, opened.since)) continue
+      // It was so young that its date said nothing yet. By now it does, and what is in it is still what was looked at.
+      if (isSettled(opened.look, look, i, since) && contentOf(`${ws.root}/${ws.text(Part.Paths, i)}`) == contents[i]) continue
+      sure[i] = 0
+      isSame = false
+    }
+    if (!isSame) { keys = Keys.of(ws, sure); numbers = keysOf(ws, tasks, mut keys) }
+    // Tasks whose outputs are right now, with their step or -1.
+    const good: [i64, i64][] = []
+    for (let k = 0; k < ends.length; k++) {
+      if (ends[k] == End.Left || isKept[k] || steps[k].isService) continue
+      isKept[k] = true
+      if (ends[k] == End.Good && numbers[of[k]] != 0) good.push([of[k], k])
+      // What is known of it from before is about files that it has just written again.
+      else runs.put(ids[of[k]], { key: 0, ms: times[k], paths: [], stamps: [] })
+    }
+    if (!isBackKept) for (const i of back) if (numbers[i] != 0) good.push([i, -1])
+    isBackKept = true
+    const written = allWritten(ws, good.map(one => taskOf(tasks.list[one[0]])))
+    const dates = datesOf(ws, written)
+    for (let i = 0; i < good.length; i++) {
+      const [at, step] = good[i]
+      const one = kept[at]
+      const ms = step >= 0 ? times[step] : one == null ? 0 : one.ms
+      const done = dates[i]
+      if (done == null) { runs.put(ids[at], { key: 0, ms, paths: [], stamps: [] }); isAll = false; continue }
+      runs.put(ids[at], { key: numbers[at], ms, paths: done.paths.map(one => one), stamps: done.stamps.map(one => one), contents: done.contents.map(one => one) })
+    }
+    if (store.folder != "") {
+      const names = good.map(one => store.nameOf(ids[one[0]], numbers[one[0]]))
+      const small = good.parallelMap((one, i) => {
+        const [at, step] = one
+        const files = written[i]
+        if (step < 0 || files == null || steps[step].command.text == "") return ""
+        return store.keep(ws.root, names[i], ids[at], times[step], outputs[step], files)
+      })
+      const all: [string, string][] = []
+      for (let i = 0; i < small.length; i++) if (small[i] != "") all.push([names[i].clone(), small[i].clone()])
+      store.add(all)
+      if (remote != null) for (let i = 0; i < good.length; i++) if (good[i][1] >= 0 && steps[good[i][1]].command.text != "") news.push(names[i].clone())
+    }
+    for (const name of keys.names) if (!runs.names.includes(name)) runs.names.push(name.clone())
+    if (isAll && !ends.includes(End.Left) && !ends.includes(End.Bad) && !numbers.includes(0)) runs.learn(wish.name, numberOf(look, since))
+    keepRuns(file, runs)
+  }
+
+  let finite = 0
+  for (const step of steps) if (!step.isService) finite++
+  const so: Ran = steps.length == 0 ? { ends: [], times: [], outputs: [], isStopped: false } : try runAll(ws.root, steps, wish.slots < finite ? wish.slots : finite, wish.listens, mut view, so => record(so))
+  view.finish()
+  record(so)
+  // Sending can take a while. So nobody sees a screen that stands still, and whoever stops it now loses nothing.
+  if (remote != null && news.length > 0) {
+    store.find(news)
+    const problem = remote.send(store, news)
+    if (problem != "") note = problem
+  }
+  const { ends, isStopped } = so
+  const failed: string[] = []
+  let ran = 0
+  let left = 0
+  for (let k = 0; k < ends.length; k++) {
+    if (ends[k] == End.Left) left++
+    // A package without such a script has nothing to run.
+    else if (steps[k].command.text != "") ran++
+    if (ends[k] == End.Bad) failed.push(ids[of[k]].clone())
+  }
+  return { failed, ran, left, restored: back.length, isStopped, note }
+}
+
+function isAsBefore(before: Look, after: Look, file: i64, since: i64): bool {
+  const stamp = stampOf(before.info(file), since)
+  return stamp != YOUNG && after.same(file, stamp)
+}
+
+function hasYoung(look: Look, files: i64, since: i64): bool {
+  for (let i = 0; i < files; i++) if (stampOf(look.info(i), since) == YOUNG) return true
+  return false
+}
+function isSettled(before: Look, after: Look, file: i64, since: i64): bool {
+  const info = before.info(file)
+  return info != null && after.same(file, mixed(info)) && stampOf(info, since) != YOUNG
+}
+
+/// Only what it takes to find what it wrote.
+function taskOf(task: Task): Task {
+  return { project: task.project, target: task.target, configuration: task.configuration.clone(), outputs: task.outputs.map(one => one), cache: task.cache, parallel: task.parallel, continuous: task.continuous, wanted: task.wanted }
+}

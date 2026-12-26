@@ -1,0 +1,51 @@
+//! The variables of the environment: which ones a task gets, and which ones count for what it makes.
+
+import { exists } from "fs"
+
+extern function dlsym(handle: i64, name: Ptr<u8>): Ptr<Ptr<Ptr<u8>>>
+extern function strlen(text: Ptr<u8>): i64
+
+/// What every task gets in a workspace of Turborepo, whatever its settings say.
+const always = [
+  "HOME", "USER", "TZ", "LANG", "SHELL", "PWD", "XDG_DATA_*", "XDG_RUNTIME_DIR", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "CI", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_USE_SYSTEM_CA", "COREPACK_*",
+  "LD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "LIBPATH", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "COLORTERM", "FORCE_COLOR", "NO_COLOR", "TERM", "TERM_PROGRAM", "DISPLAY", "TMP", "TEMP", "TMPDIR", "VSCODE_*",
+  "ELECTRON_RUN_AS_NODE", "DOCKER_*", "BUILDKIT_*", "COMPOSE_*", "JB_IDE_*", "JB_INTERPRETER", "_JETBRAINS_TEST_RUNNER_RUN_SCOPE_TYPE", "TURBO_*", "VERCEL", "VERCEL_*", "NEXT_*", "USE_OUTPUT_FOR_EDGE_FUNCTIONS",
+  "NOW_BUILDER", "VC_MICROFRONTENDS_CONFIG_FILE_NAME", "GITHUB_*", "RUNNER_*", "AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_FEDERATED_TOKEN_FILE", "__NIXOS_*", "NIX_*", "PATH", "PNPM_HOME",
+  "pnpm_config_verify_deps_before_run", "NPM_CONFIG_STORE_DIR", "NPM_ID_TOKEN"
+]
+
+/// All variables of this program, as `NAME=value` with a zero behind it.
+export function environmentLines(): string[] {
+  const lines: string[] = []
+  const name = "environ\0"
+  unsafe {
+    // RTLD_DEFAULT, which is another number on Linux.
+    const all = dlsym(exists("/proc/self") ? 0 : -2, __address(name.bytes()[0]))
+    if (all == null) return lines
+    for (let i = 0; all[0][i] != null; i++) lines.push(`${__text(all[0][i], strlen(all[0][i]))}\0`)
+  }
+  return lines
+}
+
+export function nameIn(line: string): ref string { return line.slice(0, line.indexOf("=") ?? line.length) }
+
+/// `FOO*` fits all names that begin so. A `*` can stand anywhere.
+export function fitsVariable(pattern: string, name: string): bool {
+  const star = pattern.indexOf("*")
+  if (star == null) return pattern == name
+  if (!name.startsWith(pattern.slice(0, star))) return false
+  const rest = pattern.slice(star + 1, pattern.length)
+  if (rest == "") return true
+  for (let i = star; i <= name.length; i++) if (fitsVariable(rest, name.slice(i, name.length))) return true
+  return false
+}
+
+/// Whether patterns let a name in: one fits, and none with a `!` does.
+export function letsIn(patterns: string[], name: string): bool {
+  return patterns.some(one => !one.startsWith("!") && fitsVariable(one, name)) && !patterns.some(one => one.startsWith("!") && fitsVariable(one.slice(1, one.length), name))
+}
+
+/// The lines that a task gets which names all others that it wants.
+export function strictly(lines: string[], patterns: string[]): string[] {
+  return lines.filter(line => always.some(one => fitsVariable(one, nameIn(line))) || letsIn(patterns, nameIn(line)))
+}

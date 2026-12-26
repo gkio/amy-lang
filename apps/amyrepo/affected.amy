@@ -51,7 +51,7 @@ struct Facts {
   all: Why = {}
 }
 
-const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
+export const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
 const packageKeys = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions", "pnpm", "packageManager", "engines", "catalog", "catalogs", "patchedDependencies"]
 
 function factsOf(ws: Picture, changes: Changes): Facts {
@@ -196,7 +196,7 @@ function sharedIn(inputs: Inputs, place: i64, list: Change[]): Why {
 }
 
 /// What is not known about a project, or with "" about the workspace.
-function openAbout(ws: Picture, project: string): string {
+export function openAbout(ws: Picture, project: string): string {
   const problem = ws.problems.find(one => one.level == Level.Open && one.project == project)
   return problem == null ? "" : problem.message.clone()
 }
