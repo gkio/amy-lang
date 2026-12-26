@@ -1119,6 +1119,14 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and 394 after 400. A server that gets 160,000 connections, 50 at
   a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
 
+### Zeros in front of a JSON number are no digits
+
+- **Why:** a number of up to 19 digits is made at once, and one with more goes to `strtod`. The zeros of `0.0012…` counted as digits, so small numbers with 17 of their own, as most programs write them, took the slow way.
+- **Decision:** the zeros are counted only where a number would be too long, in the function that calls `strtod` otherwise. So the usual way stays as it was.
+- **Rejected:** counting them in front and going on in the usual way. The reader then kept less in registers, and usual numbers took 11 to 18 % more instructions.
+- **Numbers**, median of 9 in turns for each number read: `0.00` and 17 digits 131 → 50 cycles, 636 → 280 instructions. 16 digits 197 instructions and 38 cycles, three and three 199 and 46, both as before. 400,000 random numbers are the same
+  as with `strtod`.
+
 ### JSON is checked for UTF-8 once, when it is finished ([#61](https://github.com/gkio/amy-lang/issues/61))
 
 - **Why:** a `string` can hold any bytes, and JSON may not. This costs time and is no gain: without it, other programs refuse what Amy writes.
@@ -1353,7 +1361,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 - **The main thread and a light task** need 12,000 cycles for a question and its answer, two light tasks 360, Go 930. It is the price of waking a system thread, C needs as long. Put the asking side into a `group.task`.
 - **Inserting into the middle of an array** by hand is 4 to 5 times slower than `memmove`. There is no `insert` in the library.
 - **JSON objects whose fields come in another order** than in the struct: 1.3 times slower with 10 fields, 4 with 50, 9 with 200.
-- **JSON floats below 0.01 with 17 digits** take 41 instead of 12 ns, since `number` counts the zeros in front.
 - **`log.info` with 200 KB** in one message takes 3.2 times as long as C, because it looks at each byte.
 - **A number that changes inside of a `css()` text** of 300 rules costs 90 times an inline `css`. More than 2,000 nodes with an inline style of their own: 2.6 times the instructions.
 

@@ -496,20 +496,32 @@ struct Reader {
         const size = exponent.count < 19 ? exponent.value as i64 : 1 << 32;
         power += sign == "-" ? -size : size;
       }
-      if (count > 19 || power < -290 || power > 288) return this.far(start);
+      if (count > 19 || power < -290 || power > 288) return this.far(start, digits, count, power);
       const size = float(digits, power);
       return negative ? -size : size;
     }
   }
 
-  /// The number from `start` to here, with more digits or a larger exponent than `float` takes.
-  far(start: i64): f64 {
+  /// The number from `start` to here, which has more digits or a larger exponent than `float` takes, at first sight.
+  far(start: i64, digits: u64, count: i64, power: i64): f64 {
     __noInline();
     unsafe {
+      const end = this.place();
+      // Zeros in front, as in 0.00123, are no digits that `float` has to take.
+      let left = count;
+      for (let i = start; i < end; i++) {
+        const byte = this.whole[i];
+        if (byte == "0") left -= 1;
+        else if (byte != "." && byte != "-") break;
+      }
+      if (left <= 19 && power >= -290 && power <= 288) {
+        const size = float(digits, power);
+        return this.whole[start] == "-" ? -size : size;
+      }
       // C stops at the byte after it. If there is none, it needs a zero.
-      if (this.place() < this.length) return strtod(__address(this.whole[start]), null);
-      const digits = __text(__address(this.whole[start]), this.place() - start) + "\0";
-      return strtod(digits._bytes._items, null);
+      if (end < this.length) return strtod(__address(this.whole[start]), null);
+      const text = __text(__address(this.whole[start]), end - start) + "\0";
+      return strtod(text._bytes._items, null);
     }
   }
 
