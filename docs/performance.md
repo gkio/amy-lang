@@ -1122,11 +1122,12 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 ### `amy bench` does not call equal functions different ([#48](https://github.com/gkio/amy-lang/issues/48))
 
 - **Why:** on a busy computer without counters for cycles, one of two equal functions was "3.2 % more (+1.9 % to +4.2 %, 95 % sure)". CI failed for it now and then.
-- **Decision:** two things. All of the interval has to be beyond the threshold of 2 %, [as in Criterion](https://github.com/bheisler/criterion.rs/blob/master/src/report.rs), and not only its middle. And the size of a batch comes from the
-  fastest of five: before, one that the system interrupted made all 101 too short.
+- **Decision:** three things. All of the interval has to be beyond the threshold of 2 %, [as in Criterion](https://github.com/bheisler/criterion.rs/blob/master/src/report.rs), and not only its middle. And the size of a batch comes from the
+  fastest of five: before, one that the system interrupted made all 101 too short. And the batch a tenth from the fastest has to differ as well: other programs only make a batch slower, and they can meet one of two equal functions in
+  most of its batches. The same batch says whether a function does nothing.
 - **Rejected:** judging the differences within the pairs. No wrong answer either, but 250 of 400 were not clear, since a pair is spoiled if one of its two batches is.
 - **Cost:** a difference of 2 to 3 % that is real is more often "not clear". The same time.
-- **Numbers:** 400 runs, 14 at a time on 8 processors of a Linux container: equal functions called different 10 → 0 times, not clear 45 → 13, a function that is really slower found 389 → 400 times.
+- **Numbers:** 200 runs, 14 at a time on 8 processors of a Linux container: equal functions called different 8 → 0 times, not clear 23 → 4, a function that is really slower found 194 → 200 times, and one that does nothing 176 → 200 times.
 
 ### Zeros in front of a JSON number are no digits
 
