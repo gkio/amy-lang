@@ -10,6 +10,9 @@ use crate::lex::{is_number_type, Tok, Token, Tokens};
 /// Bounds recursion so hostile input is a diagnostic, not a stack overflow.
 const MAX_DEPTH: u32 = 200;
 
+/// How many `else if` can follow each other. Everything after the parser calls itself for each of them.
+const MAX_LINKS: u32 = 10_000;
+
 /// How many tokens after a mistake may belong to the same statement.
 const MAX_REST: usize = 1000;
 
@@ -26,7 +29,7 @@ pub fn parse_partly(tokens: &Tokens) -> Module {
 }
 
 fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
-    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, links: 0, returns_value: false, fails: false, generator: false, case: None, loops: Vec::new(), ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.part(|p| p.item(&mut m))?;
@@ -42,6 +45,8 @@ struct Parser<'a> {
     cut: bool,
     pos: usize,
     depth: u32,
+    /// How many `else if` this is in.
+    links: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
     /// Whether this is in a `function*`, and not in an arrow function in there.
@@ -50,6 +55,8 @@ struct Parser<'a> {
     fails: bool,
     /// In a `case` and not in a loop within it, how many blocks are open there.
     case: Option<usize>,
+    /// The loops around this in the same function, innermost last, with their labels.
+    loops: Vec<Option<Name>>,
     ast: Ast,
 }
 
@@ -205,11 +212,12 @@ impl Parser<'_> {
     /// Parses a statement, or something else that others follow. If it goes wrong, goes on with those.
     fn part<T>(&mut self, parse: impl FnOnce(&mut Self) -> Res<T>) -> Res<Option<T>> {
         let (start, case) = (self.pos, self.case);
+        let loops = if self.partly { self.loops.clone() } else { Vec::new() };
         let part = parse(self);
         if !self.partly || (part.is_ok() && !self.cut) {
             return part.map(Some);
         }
-        (self.cut, self.case) = (false, case);
+        (self.cut, self.case, self.loops) = (false, case, loops);
         self.pos = self.rest(start).unwrap_or_else(|| {
             let ends = |t: &Token| t.nl || matches!(t.tok, Tok::Sym(Semi | LBrace | RBrace) | Tok::Eof);
             let after = self.pos.max(start + 1).min(self.tokens.list.len() - 1);
@@ -537,8 +545,16 @@ impl Parser<'_> {
             if self.is(Null) {
                 self.mistake(self.span(), format!("`null` cannot be part of a `type`; write `{name} | null` where there may be none"))?;
             }
-            // One type alone is another name for it, which can be that of a function: `type Handler = (x: i64) => i64`.
-            members.push(if members.is_empty() && self.is(LParen) { self.ty()? } else { self.ty_postfix()? });
+            let (lo, is_group) = (self.span(), members.is_empty() && self.is(LParen));
+            let ty = self.ty_postfix()?;
+            // One type alone is another name for it, and in brackets it can be one that may be null: `type Found = (User) | null`.
+            if is_group && self.is(Pipe) && self.next_is(Null) {
+                self.bump();
+                self.bump();
+                members.push(self.wrap_ty(lo, ty, TyKind::Null));
+                break;
+            }
+            members.push(ty);
             if !self.eat(Pipe) {
                 break;
             }
@@ -914,6 +930,17 @@ impl Parser<'_> {
         Ok(self.ast.stmts.add_list(vec![stmt]))
     }
 
+    /// An `if` right after `else`. Nobody sees that as nested, so it has a limit of its own.
+    fn else_if(&mut self) -> Res<Block> {
+        if self.links == MAX_LINKS {
+            return err(self.span(), format!("there are more than {MAX_LINKS} `else if` in a row"));
+        }
+        self.links += 1;
+        let stmt = self.stmt();
+        self.links -= 1;
+        Ok(self.ast.stmts.add_list(vec![stmt?]))
+    }
+
     fn condition(&mut self) -> Res<Id<Expr>> {
         self.expect(LParen)?;
         let e = self.expr_id()?;
@@ -941,6 +968,17 @@ impl Parser<'_> {
     }
 
     fn stmt_kind(&mut self) -> Res<StmtKind> {
+        if let Tok::Ident(label) = self.peek()
+            && self.next_is(Colon)
+            && let Tok::Sym(While | For) = self.at(2).tok
+        {
+            if self.loops.contains(&Some(label)) {
+                self.mistake(self.span(), format!("a loop around this one has the label `{label}` already"))?;
+            }
+            self.bump();
+            self.bump();
+            return self.loop_(Some(label));
+        }
         let Tok::Sym(sym) = self.peek() else { return self.simple_stmt() };
         match sym {
             Semi => {
@@ -952,18 +990,10 @@ impl Parser<'_> {
                 self.bump();
                 let cond = self.condition()?;
                 let then = self.body()?;
-                let other = if self.eat(Else) { self.body()? } else { List::default() };
+                let other = if self.eat(Else) { if self.is(If) { self.else_if()? } else { self.body()? } } else { List::default() };
                 Ok(StmtKind::If(cond, then, other))
             }
-            While => {
-                self.bump();
-                let cond = self.condition()?;
-                Ok(StmtKind::While(cond, self.loop_body()?))
-            }
-            For => {
-                self.bump();
-                self.for_loop()
-            }
+            While | For => self.loop_(None),
             Switch => {
                 self.bump();
                 let subject = self.condition()?;
@@ -1000,6 +1030,34 @@ impl Parser<'_> {
             }
             _ => self.simple_stmt(),
         }
+    }
+
+    fn loop_(&mut self, label: Option<Name>) -> Res<StmtKind> {
+        self.loops.push(label);
+        let kind = if self.eat(While) {
+            let cond = self.condition()?;
+            StmtKind::While(cond, self.loop_body()?)
+        } else {
+            self.expect(For)?;
+            self.for_loop()?
+        };
+        self.loops.pop();
+        Ok(kind)
+    }
+
+    /// The label after a `break` or `continue`, if there is one: how many loops further out that loop is.
+    fn target(&mut self) -> Res<Option<usize>> {
+        let Tok::Ident(label) = self.peek() else { return Ok(None) };
+        if self.at(0).nl {
+            return Ok(None);
+        }
+        let span = self.span();
+        self.bump();
+        let further = self.loops.iter().rev().position(|other| *other == Some(label));
+        if further.is_none() {
+            self.mistake(span, format!("no loop around this in the same function has the label `{label}`"))?;
+        }
+        Ok(Some(further.unwrap_or(0)))
     }
 
     /// One or more `case ...:` or `default:`, and the statements up to the next one.
@@ -1117,12 +1175,13 @@ impl Parser<'_> {
             self.mistake(span, "`yield` can only be in a `function*` itself, and not in a function in there")?;
             kind
         } else if self.eat(Break) {
-            if let Some(open) = self.case {
-                return self.break_case(open);
+            match (self.target()?, self.case) {
+                (Some(further), _) => StmtKind::Break(further),
+                (None, Some(open)) => return self.break_case(open),
+                (None, None) => StmtKind::Break(0),
             }
-            StmtKind::Break
         } else if self.eat(Continue) {
-            StmtKind::Continue
+            StmtKind::Continue(self.target()?.unwrap_or(0))
         } else if self.eat(Throw) {
             self.fails = true;
             StmtKind::Throw(self.expr_id()?)
@@ -1408,7 +1467,7 @@ impl Parser<'_> {
 
     fn arrow_body(&mut self, lo: Span, params: Vec<Param>, ret: Option<TyExpr>, follows: bool) -> Res<Expr> {
         // What happens in here belongs to the arrow, not to the function around it.
-        let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
+        let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take(), std::mem::take(&mut self.loops));
         let generator = std::mem::take(&mut self.generator);
         let body = if self.is(LBrace) {
             self.block()?
@@ -1419,7 +1478,7 @@ impl Parser<'_> {
             self.ast.stmts.add_list(vec![Stmt { kind, span: value.span }])
         };
         let returns_value = self.returns_value;
-        (self.returns_value, self.fails, self.case) = outer;
+        (self.returns_value, self.fails, self.case, self.loops) = outer;
         self.generator = generator;
         let arrow = self.ast.arrows.add(amy_ast::Arrow { params, ret, body, returns_value, follows });
         Ok(self.node(lo, ExprKind::Arrow(arrow)))

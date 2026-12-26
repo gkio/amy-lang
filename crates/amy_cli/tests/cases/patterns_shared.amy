@@ -1,0 +1,65 @@
+// Cases that share their code name the same parts, and a name stands for the part in the one that fits.
+struct Circle { color: string, radius: f64, tags: string[] }
+struct Square { tags: string[], color: string, side: f64 }
+struct Empty {}
+type Shape = Circle | Square | Empty
+function circle(color: string): Circle { return { color: color.clone(), radius: 1.5, tags: ["round"] } }
+function square(color: string): Square { return { color: color.clone(), side: 2.0, tags: ["flat", "even"] } }
+
+function color(shape: Shape): string {
+  switch (shape) {
+    case Circle { color }: case Square { color }: return color
+    case Empty: return "none"
+  }
+}
+print(`${color(circle("red"))} ${color(square("blue"))} ${color({} as Empty)}`)
+//= red blue none
+
+// They can be all there is, and what they name can be of any type. It is only borrowed.
+type Full = Circle | Square
+function describe(shape: Full): string {
+  switch (shape) {
+    case Circle { radius: size, tags, color }:
+    case Square { side: size, color, tags }: {
+      let all = `${size} ${color}`
+      for (const tag of tags) all += ` ${tag}`
+      return all
+    }
+  }
+}
+print(describe(circle("red")))
+print(describe(square("blue")))
+//= 1.5 red round
+//= 2 blue flat even
+
+// Conditions run once each and in order, and the first case that fits decides.
+function ask(n: i64, mut asked: i64): bool { asked += 1; return n > 1 }
+function first(pair: [i64, i64]): string {
+  let asked = 0
+  switch (pair) {
+    case [0, n] if (ask(n, mut asked)): case [n, 0] if (ask(n, mut asked)): case [_, n] if (n == 7): return `${n} ${asked}`
+    default: return `none ${asked}`
+  }
+}
+print(first([0, 5])); print(first([5, 0])); print(first([0, 0])); print(first([1, 7]))
+//= 5 1
+//= 5 1
+//= none 2
+//= 7 0
+
+// In a loop, each round starts anew.
+struct Leaf { value: i64 }
+struct Node { left: Tree, right: Tree }
+type Tree = Leaf | Node
+function leaf(value: i64): Tree { return { value } as Leaf }
+const trees: Node[] = [{ left: leaf(1), right: { left: leaf(2), right: leaf(3) } as Node }, { left: { left: leaf(4), right: leaf(5) } as Node, right: leaf(6) }, { left: leaf(7), right: leaf(8) }]
+for (const tree of trees) {
+  switch (tree) {
+    case { left: Leaf { value }, right: Node { right: rest } }: case { left: Node { left: rest }, right: Leaf { value } }:
+      print(`${value} ${rest instanceof Leaf ? rest.value : 0}`)
+    default: print("others")
+  }
+}
+//= 1 3
+//= 6 4
+//= others

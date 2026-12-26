@@ -192,7 +192,7 @@ impl Joiner<'_> {
         visit(body, &mut |e| match &e.k {
             K::Index(array, at) if is_whole(array) && matches!(at.k, K::Local(l) if l == counter) => items += 1,
             K::Return(_) => stops = true,
-            K::Loop { .. } | K::Break | K::Continue => plain = false,
+            K::Loop { .. } | K::Break(_) | K::Continue(_) => plain = false,
             _ => {}
         });
         let mut lengths = 0;

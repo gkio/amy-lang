@@ -1,0 +1,163 @@
+// `break` and `continue` with the label of a loop further out leave the loops in between, and each value in them is freed once.
+struct Guard { name: string, mut drop() { print(`- ${this.name}`) } }
+function guard(name: string): Guard { return { name: name.clone() } }
+function use(own guard: Guard) { print(`use ${guard.name}`) }
+
+search: for (const a of [1, 2, 3]) {
+  const outer = guard(`outer ${a}`)
+  for (let b = 1; b < 4; b++) {
+    const inner = guard(`inner ${a} ${b}`)
+    if (b == 2 && a == 1) continue search
+    if (a == 2) break search
+    print(`${a} ${b}`)
+  }
+}
+//= 1 1
+//= - inner 1 1
+//= - inner 1 2
+//= - outer 1
+//= - inner 2 1
+//= - outer 2
+
+// What only one of the ways moves is dropped on the others, whichever loop they leave.
+function moves(way: i64) {
+  const kept = guard(`kept ${way}`)
+  outer: while (true) {
+    let round = 0
+    while (true) {
+      if (way == 1) { use(kept); break outer }
+      if (way == 2) break outer
+      round++
+      if (round == 2) break
+    }
+    print("inner is over")
+    break
+  }
+  print("after")
+}
+moves(1); moves(2); moves(3)
+//= use kept 1
+//= - kept 1
+//= after
+//= - kept 2
+//= after
+//= inner is over
+//= - kept 3
+//= after
+
+// `continue` runs the step of its own loop, which can fill again what a round moved.
+function refills() {
+  let next = guard("first")
+  outer: for (let i = 0; i < 3; next = guard(`next ${i}`)) {
+    i++
+    for (const x of [1, 2]) {
+      if (i == 1 && x == 2) { use(next); continue outer }
+      if (i == 2) continue outer
+    }
+  }
+  print(next.name)
+}
+refills()
+//= use first
+//= - first
+//= - next 1
+//= - next 2
+//= next 3
+//= - next 3
+
+// Without a `break` of its own, the inner loop never ends, so nothing after it is needed.
+function find(rows: i64[][], wanted: i64): string {
+  let y = 0
+  let found = ""
+  rows: while (y < rows.length) {
+    let x = 0
+    while (true) {
+      if (x == rows[y].length) { y++; continue rows }
+      switch (rows[y][x]) {
+        case 0: break rows
+        case 9: { y++; continue rows }
+        default: if (rows[y][x] == wanted) { found = `${x} ${y}`; break rows }
+      }
+      x++
+    }
+  }
+  return found
+}
+print(`${find([[1, 2], [9, 5], [3, 5]], 5)}, ${find([[1], [0, 5]], 5)}.`)
+//= 1 2, .
+
+// What is known of a variable holds only if every way out says so.
+function known(text: string | null): i64 {
+  let rest = text
+  outer: while (rest != null) {
+    for (const least of [9, 3]) if (rest.length > least) break outer
+    rest = null
+  }
+  return rest == null ? -1 : rest.length
+}
+print(`${known("long text")} ${known("a")} ${known(null)}`)
+//= 9 -1 -1
+
+// The body of a loop over a generator is a function, so its loops are left one after the other.
+function* count(name: string, n: i64): Generator<i64> {
+  const own = guard(name)
+  for (let i = 0; i < n; i++) yield i
+}
+rows: for (const y of [0, 1, 2]) {
+  for (const x of count(`row ${y}`, 5)) {
+    const cell = guard(`cell ${x} ${y}`)
+    if (y == 0 && x == 1) continue rows
+    if (y == 1) break rows
+  }
+}
+//= - cell 0 0
+//= - cell 1 0
+//= - row 0
+//= - cell 0 1
+//= - row 1
+outer: for (const a of count("a", 3)) {
+  for (const b of count("b", 3)) {
+    for (const c of count("c", 3)) {
+      if (a == 0 && c == 1) continue outer
+      if (a == 1) break outer
+      print(`${a} ${b} ${c}`)
+    }
+  }
+}
+//= 0 0 0
+//= - c
+//= - b
+//= - c
+//= - b
+//= - a
+
+// A `for...in` in between is no loop once it is compiled.
+struct Point { x: i64, y: i64 }
+const points: Point[] = [{ x: 1, y: 2 }, { x: 0, y: 3 }, { x: 4, y: 0 }]
+points: for (const p of points) {
+  for (const key in p) {
+    if (p[key] == 0) continue points
+    if (p[key] == 4) break points
+  }
+  print(`${p.x} ${p.y}`)
+}
+//= 1 2
+
+// Labels are no variables, and two loops can have the same one, if none is in the other.
+const again = 1
+again: for (const x of [1, 2]) { while (true) { if (x == again) continue again; break again } }
+again: while (true) { for (const x of [5]) { print(x); break again } }
+//= 5
+
+// Constants are worked out with them as well.
+function firstPair(sum: i64): i64 {
+  let found = 0
+  a: for (let a = 1; a < 9; a++) for (let b = 1; b < 9; b++) {
+    if (b > a) continue a
+    if (a + b == sum) { found = a * 10 + b; break a }
+  }
+  return found
+}
+const PAIR = firstPair(7)
+print(PAIR)
+//= 43

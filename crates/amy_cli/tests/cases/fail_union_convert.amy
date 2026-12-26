@@ -13,11 +13,9 @@ function f3() { const a: Flat = { side: 1.0 } }
 function f4() { const a: Real = 1 }
 function f5() { const a: Few = { a: 1 } }
 function f6() { print(circle() < circle()) }
-function f7() { print(circle()) }
 //! 10: expected Shape, found string
 //! 11: nothing in Shape has exactly these fields
 //! 12: this could be Square or Tile; say which, as in `{ ... } as Square`
 //! 13: this could become f64 or f32; say which, as in `... as f64`
 //! 14: `b` is missing
 //! 15: this can be Circle or Square
-//! 16: this can be Circle or Square

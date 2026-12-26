@@ -55,6 +55,7 @@ use group::Work;
 use join::Maker;
 use std::collections::hash_map;
 use std::ops::Range;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -79,6 +80,9 @@ const MAX_LEAVES: usize = 1 << 12;
 
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
+
+/// The module that shows a value without a `format`. Only a program that prints one needs it, and an editor.
+pub const INSPECTOR: &str = "log";
 
 /// The functions of `std/core/memory.web.amy`, which only programs for the web have, and what they stand for: functions of C, and a table.
 const INSTEAD_OF_C: [(&str, &str); 10] = [
@@ -302,21 +306,27 @@ impl Entry {
 }
 
 /// Checks a program whose first modules are those in `EVERYWHERE`, and that runs `entries`. `tests` is the module that has to
-/// hear when a file got to its end, if there is one.
+/// hear when a file got to its end, if there is one. `inspector` reads the module `INSPECTOR`, if it turns out to be missing.
 ///
 /// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows. The functions of
 /// the program come first each time, since it shows in them: `own_first` ends as soon as they are done if there is something new.
-pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
+pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>, inspector: impl Fn() -> Loaded) -> Result<Program, Vec<Diag>> {
+    let late = OnceCell::new();
+    let all = || modules.iter().chain(late.get());
     let mut implied = Set::default();
     let (mut copied, mut spared) = (Map::default(), Map::default());
     let (mut c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mut mains) = timed("round of checking*", round, || {
-            let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
+            let mut c = Checker::new(all().collect(), sources, implied.clone());
             let (needed, mains) = c.run(entries, tests);
             (c, needed, mains)
         });
+        if c.needs_inspector && late.get().is_none() {
+            late.get_or_init(&inspector);
+            continue;
+        }
         let outcome = c.outcome(&mut spared);
         copied.extend(std::mem::take(&mut c.copied));
         match outcome {
@@ -329,9 +339,9 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         }
     };
     // The standard library starts threads only with functions that it passes on, and `starts_threads` knows about those.
-    let own = |e: &Extern| !modules[e.module].standard && e.name.text() == "pthread_create";
+    let own = |e: &Extern| !c.modules[e.module].standard && e.name.text() == "pthread_create";
     let starts_threads = c.starts_threads || c.externs.iter().any(own);
-    let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
+    let libraries = all().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
     let instead = std::mem::take(&mut c.instead);
@@ -385,6 +395,8 @@ struct Checker<'a> {
     extends: Vec<Group<&'a Extend>>,
     /// The names of all methods that are generators.
     generators: Set<Name>,
+    /// Whether a value without a `format` is printed, and `INSPECTOR` is not there.
+    needs_inspector: bool,
     /// How the body of the last loop over a generator can be left.
     jumped: Option<iterate::Jump>,
     shapes: Shapes,
@@ -621,8 +633,8 @@ struct Frame {
     locals: Vec<Local>,
     /// Visible locals, innermost last; blocks truncate it on exit.
     visible: Vec<L>,
-    /// For each enclosing loop, whether a `break` leaves it.
-    loops: Vec<bool>,
+    /// For each enclosing loop, whether a `break` leaves it. Nothing for a `for...in`, of which no loop is left.
+    loops: Vec<Option<bool>>,
     in_unsafe: bool,
     /// If the caller changes what this function returns a borrow of: how many parameters it has.
     lends: Option<usize>,
@@ -734,6 +746,7 @@ impl<'a> Checker<'a> {
             spend: None,
             extends: Vec::new(),
             generators: Set::default(),
+            needs_inspector: false,
             jumped: None,
             shapes: Shapes::default(),
             externs: Vec::new(),
@@ -1567,8 +1580,16 @@ impl<'a> Checker<'a> {
         let targs: Vec<_> = targs.iter().map(|t| self.types.resolve(*t)).collect();
         for (i, t) in targs.iter().enumerate() {
             if self.types.has_vars(*t) {
-                let (param, name) = (self.tparams(decl)[i], self.decls[decl].func.name);
-                return err(span, format!("cannot infer `{param}`; write it out, as in `{name}<...>(...)`"));
+                let (param, Decl { func, owner, .. }) = (self.tparams(decl)[i], self.decls[decl]);
+                let how = match owner {
+                    Owner::Struct(ARRAY) => "give the array a type, as in `const xs: i64[] = []`".into(),
+                    // Those of a struct have no place in the call of its method.
+                    Owner::Struct(id) if func.tparams.iter().all(|own| own.name != param) => {
+                        format!("say what the result is, as in `const name: {}<...> = ...`", self.structs[id].decl.name)
+                    }
+                    _ => format!("write it out, as in `{}<...>(...)`", func.name),
+                };
+                return err(span, format!("cannot infer `{param}`; {how}"));
             }
         }
         let Decl { func, owner, module, .. } = self.decls[decl];
@@ -1639,6 +1660,9 @@ impl<'a> Checker<'a> {
         stop_early(e);
         e.ty = self.types.resolve(e.ty);
         self.complete(e.ty, e.span)?;
+        if matches!(&e.k, K::Items(items) if items.is_empty()) && self.types.has_vars(e.ty) {
+            return err(e.span, "nothing says what is in this array; give it a type, as in `const xs: i64[] = []`");
+        }
         if let K::Constant(id) = e.k {
             e.k = self.constant_as(id, e.ty)?;
             return Ok(());
