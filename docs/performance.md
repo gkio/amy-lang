@@ -904,6 +904,21 @@ Hardly anybody has one like these yet.
 - **Not measured:** Linux, where large pages can hide a part of this.
 - **Left:** each thread still checks the standard library for itself, about 2 MiB. Bun needs 20 MiB for the 1,000 tests, on one core.
 
+### `amy test` keeps less of each test
+
+- **Why:** 10,000 tests in 100 files took 107 MiB. That is not the standard library any more: each of the eight threads takes about 600 tests at once, and held 9 MiB when they were checked, 11 KB for each test.
+- **Decision**, from the largest part to the smallest:
+  - **No second copy of a function whose callee cannot lend its text.** The compiler keeps each function that asks another one for a text as it was before the ownership pass, in case that one can [lend it](#a-method-that-returns-a-text-lends-it-to-who-only-looks-at-it). It is not checked yet at that point. But if
+    a `return` in it is a template or a sum, it never can, and the syntax tree says so. Most tests that call `label(n)` or the like were kept twice.
+- **Numbers** (M1 Max, 8 threads, other programs running, in turns, medians of 15), all processes, 10,000 tests in 100 files:
+
+| | Resident | Footprint | M instructions |
+| --- | ---: | ---: | ---: |
+| before | 111.1 | 107.5 | 4,816 |
+| no second copy | 103.0 | 99.4 | 4,751 |
+
+  1,000 tests in one file: 31.0 → 28.9 resident, 594 → 586 M instructions. The IR of all 460 programs in `apps`, `benchmarks` and `examples` is the same.
+
 ### LSP tests reuse their large-stack workers
 
 - **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.
