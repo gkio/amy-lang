@@ -22,6 +22,7 @@ mod own;
 mod pattern;
 mod part;
 pub mod reach;
+mod rows;
 mod send;
 pub mod stack;
 mod iterate;
@@ -1545,6 +1546,7 @@ impl<'a> Checker<'a> {
         let checked = self.complete(ret, code.span).and_then(|()| self.resolve(&mut code));
         self.go_on(checked, ())?;
         self.note_written(decl, &params, ret, &locals, &code);
+        self.borrow_items(&mut locals, &mut code);
         // Who owns what does not change what anything is.
         let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(decl, &params, locals, &mut code))? };
         Ok(Function { params, ret, locals, code, fails: false, repeats: false })
