@@ -12,3 +12,10 @@ print(total([{ side: 2.0 } as Square]))
 const both: Either[] = [{ radius: 1.0 }, { side: 2.0 }]
 print(total(both))
 //= 7
+// It calls itself, and is a loop in the end.
+function times<T extends Shape>(shape: T, count: i64, sum: f64): f64 {
+  if (count == 0) return sum
+  return times(shape, count - 1, sum + shape.area())
+}
+print(times({ radius: 2.0 } as Circle, 3, 0.0))
+//= 36

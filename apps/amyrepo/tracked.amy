@@ -1,0 +1,182 @@
+//! What is different from a commit, without asking Git about every file. Its index has the size and the dates that each file had
+//! when it was last the same, and the dates of now are known already. So Git is only asked for what they leave open, and what
+//! differs between two commits, or between a commit and the index, is kept until one of them is another one.
+//!
+//! Whatever is unusual about the repository is left to Git: `null` means that somebody has to ask it everything.
+
+import { FileInfo, fileInfo, readFile } from "fs"
+import { keepFile } from "./cache"
+import { Change, Changes, Kind, changesOf, git, inOrder, listOf } from "./changes"
+import { Answer, Place, State, compare, endOf, firstLine, nextOf, placeOf, stateOf } from "./index"
+import { Look, Opened } from "./open"
+import { Part, Picture } from "./picture"
+
+/// More open questions than this, and asking for everything is as fast.
+const MANY = 500
+const VERSION = "amyrepo changes 1"
+
+function isCommit(text: string): bool {
+  if (text.length != 40) return false
+  for (let i = 0; i < 40; i++) if (!(text[i] >= "0" && text[i] <= "9" || text[i] >= "a" && text[i] <= "f")) return false
+  return true
+}
+
+/// The commit of a name, with what is behind it as in `main~2`. "" if only Git can tell.
+function commitOf(place: Place, name: string): string {
+  let end = 0
+  while (end < name.length && name[end] != "~" && name[end] != "^" && name[end] != "@" && name[end] != ":") end++
+  const front = name.slice(0, end)
+  const rest = name.slice(end, name.length)
+  for (let i = 0; i < rest.length; i++) if (rest[i] != "~" && rest[i] != "^" && !(rest[i] >= "0" && rest[i] <= "9")) return ""
+  if (isCommit(front)) return name.clone()
+  if (front == "" || front.includes("..")) return ""
+  // In the order in which Git looks. If more than one fits, Git warns, and takes the first as well.
+  for (const start of ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/"]) {
+    // Only names in capitals stand outside of `refs`.
+    if (start == "" && front != "HEAD" && !front.startsWith("refs/")) continue
+    let found = refAt(place, `${start}${front}`)
+    for (let i = 0; i < 5 && found.startsWith("ref: "); i++) found = refAt(place, found.slice(5, found.length).clone())
+    if (isCommit(found)) return `${found}${rest}`
+    if (found != "") return ""
+  }
+  return ""
+}
+function refAt(place: Place, name: string): string {
+  if (name == "HEAD") return firstLine(`${place.own}/HEAD`)
+  const loose = firstLine(`${place.shared}/${name}`)
+  if (loose != "") return loose
+  try {
+    for (const line of readFile(`${place.shared}/packed-refs`).split("\n")) if (line.length == 41 + name.length && line.endsWith(name) && line[40] == " ") return line.slice(0, 40).clone()
+  } catch { }
+  return ""
+}
+
+/// What was found out for two commits and an index: the last commit that both have, and what is different from there on.
+export struct Known { base: string, list: Change[] }
+
+/// The same as `changesOf`, with what is known already.
+export function changesIn(opened: Opened, base: string, head: string): Changes throws {
+  let known: Known | null = null
+  // Whatever is wrong, Git says it better when it is asked in the plain way.
+  try { known = trackedChanges(opened.picture, opened.look, base, head, opened.changesPath()) } catch { }
+  if (known == null) return try changesOf(opened.picture.root, base, head)
+  let list = known.list
+  inOrder(mut list)
+  return { root: opened.picture.root.clone(), base: known.base, head: head.clone(), list }
+}
+
+/// Compares the last commit that `base` and `head` have both with `head`, or with the files as they are now if it is "".
+/// Returns the commit too. `file` is where the answer is kept, or "".
+export function trackedChanges(ws: Picture, look: Look, base: string, head: string, file: string): Known | null throws {
+  const place = placeOf(ws.root)
+  if (place == null) return null
+  const from = commitOf(place, base)
+  const to = commitOf(place, head == "" ? "HEAD" : head)
+  if (from == "" || to == "") return null
+  const prefix = ws.root == place.top ? "" : `${ws.root.slice(place.top == "/" ? 1 : place.top.length + 1, ws.root.length)}/`
+  let index = ""
+  let state: State = { entries: 0, content: 0, isUsual: true }
+  if (head == "") {
+    try { index = readFile(`${place.own}/index`) } catch { return null }
+    state = stateOf(index)
+    if (!state.isUsual) return null
+  }
+  // A clone without its whole history can get more of it.
+  if (fileInfo(`${place.shared}/shallow`) != null) return null
+  const key = `${VERSION} ${from} ${to} ${head == ""} ${state.content} ${ws.root}`
+  const old = knownAt(file, key)
+  let known: Known = { base: "", list: [] }
+  if (old != null) known = old
+  else {
+    const start = from == to && isCommit(from) ? from.clone() : try git(ws.root, ["merge-base", "--end-of-options", from, to]).trim().clone()
+    if (!isCommit(start)) return null
+    const words = ["diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z"]
+    if (head == "") words.push("--cached")
+    for (const one of ["--end-of-options", start]) words.push(one)
+    if (head != "") words.push(to)
+    known = { base: start, list: listOf(try git(ws.root, words)) }
+    keep(file, key, known)
+  }
+  if (head != "") return known
+  return try withFiles(ws, look, index, state, fileInfo(`${place.own}/index`), prefix, known)
+}
+
+// ---- The files as they are now ----
+
+/// `known` up to the index, and from there to the files as they are now.
+function withFiles(ws: Picture, look: Look, index: string, state: State, info: FileInfo | null, prefix: string, known: Known): Known | null throws {
+  if (info == null) return null
+  const written = info.modified
+  const files = ws.count(Part.Paths)
+  // Other than in the index, which can be different from the commit already.
+  const changed: Change[] = []
+  const open: string[] = []
+  const fresh: string[] = []
+  let file = 0
+  let at = 12
+  for (let i = 0; i < state.entries; i++) {
+    const end = endOf(index, at)
+    const whole = index.slice(at + 62, end)
+    const entry = at
+    at = nextOf(at, end)
+    if (!whole.startsWith(prefix)) continue
+    const path = whole.slice(prefix.length, whole.length)
+    while (file < files && ws.text(Part.Paths, file) < path) { fresh.push(ws.text(Part.Paths, file)); file++ }
+    let now: FileInfo | null = null
+    if (file < files && ws.text(Part.Paths, file) == path) { now = look.info(file); file++ }
+    // Git has it, and the workspace leaves it out, or it is gone.
+    else now = fileInfo(`${ws.root}/${path}`)
+    if (now == null) { changed.push({ path: path.clone(), kind: Kind.Deleted }); continue }
+    const answer = compare(index, entry, now, written)
+    if (answer == Answer.Other) changed.push({ path: path.clone(), kind: Kind.Changed })
+    else if (answer == Answer.Open) open.push(path)
+    if (open.length > MANY) return null
+  }
+  while (file < files) { fresh.push(ws.text(Part.Paths, file)); file++ }
+  if (fresh.length > MANY) return null
+
+  // Something that is other than in the index can be the same as in the commit again. Only Git can tell.
+  for (let i = changed.length - 1; i >= 0; i--) {
+    if (known.list.findIndex(one => one.path == changed[i].path) == null) continue
+    open.push(changed[i].path)
+    changed.swap(i, changed.length - 1)
+    changed.pop()
+  }
+  const asks: string[][] = []
+  if (open.length > 0) asks.push(asked(["--literal-pathspecs", "diff", "--name-status", "--no-renames", "--no-ext-diff", "--relative", "-z", known.base, "--"], open))
+  // They are new, unless something that only Git knows of tells it to ignore them.
+  if (fresh.length > 0) asks.push(asked(["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--"], fresh))
+  const texts = asks.parallelMap(words => { try { return [git(ws.root, words), ""] } catch (e) { return ["", e.message] } })
+  for (const one of texts) if (one[1] != "") throw new Error(`cannot compare with Git: ${one[1]}`, "NO_GIT")
+  const list: Change[] = []
+  for (const one of known.list) if (!open.includes(one.path)) list.push({ path: one.path, kind: one.kind })
+  for (const one of changed) list.push({ path: one.path, kind: one.kind })
+  if (open.length > 0) for (const one of listOf(texts[0][0])) list.push({ path: one.path, kind: one.kind })
+  if (fresh.length > 0) for (const path of texts[texts.length - 1][0].split("\0")) if (path != "") list.push({ path: path.clone(), kind: Kind.Added })
+  return { base: known.base, list }
+}
+function asked(words: string[], paths: string[]): string[] {
+  const all = words.map(one => one)
+  for (const path of paths) all.push(path)
+  return all
+}
+
+// ---- Keeping ----
+
+/// `key`, the commit, and then two parts for each change. A zero is behind each.
+function knownAt(file: string, key: string): Known | null {
+  if (file == "") return null
+  let text = ""
+  try { text = readFile(file) } catch { return null }
+  // The last part says that nothing is missing.
+  if (!text.startsWith(`${key}\0`) || !text.endsWith("\0end\0")) return null
+  const parts = text.split("\0")
+  const list: Change[] = []
+  for (let i = 2; i + 2 < parts.length; i += 2) list.push({ kind: parts[i] == "0" ? Kind.Added : parts[i] == "1" ? Kind.Changed : Kind.Deleted, path: parts[i + 1].clone() })
+  return { base: parts[1].clone(), list }
+}
+function keep(file: string, key: string, known: Known) {
+  let text = `${key}\0${known.base}\0`
+  for (const { path, kind } of known.list) text += `${kind as i64}\0${path}\0`
+  keepFile(file, `${text}end\0`)
+}

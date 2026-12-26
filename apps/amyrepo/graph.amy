@@ -1,10 +1,9 @@
-//! Which project needs which, and why: for each pair, the first place that says so.
+//! Which project needs which, and why: for each pair, the first place that says so. What settings say is worked out once and stays
+//! until one of them changes. What source files say is kept for each file, so that one that changed is all that is read again.
 
-import { readFile } from "fs"
-import { Tree } from "../jsparse/tree"
-import { Imports, importsOf, isSource } from "./imports"
-import { lineOf, parseJson } from "./json"
+import { Json, lineOf, parseJson } from "./json"
 import { folderOf, isIn, joined } from "./path"
+import { EDGE, Part, Picture, Writer, dropped } from "./picture"
 import { Level } from "./problem"
 import { Workspace, fitsProject } from "./workspace"
 
@@ -13,161 +12,48 @@ import { Workspace, fitsProject } from "./workspace"
 export enum Reason { Import, Dynamic, Package, Implicit, Settings }
 export const reasons = ["import", "dynamic import", "package.json", "implicitDependencies", "settings"]
 
-export struct Edge { to: i64, reason: Reason, file: string, line: i64, spec: string }
+/// Texts that have a number, each one once.
+export struct Texts {
+  list: string[] = []
+  _places: Map<string, i64>
 
-export struct Graph {
-  /// For each project what it needs, in the order of their numbers.
-  needs: Edge[][]
-  /// For each project who needs it.
-  users: i64[][]
-  /// Projects that need each other in a circle. Those that stand alone are left out.
-  circles: i64[][]
+  static empty(): Texts { return { _places: new Map() } }
+  mut id(text: string): i64 {
+    const old = this._places.get(text)
+    if (old != null) return old
+    this.list.push(text)
+    this._places.set(text.clone(), this.list.length - 1)
+    return this.list.length - 1
+  }
 }
+
+// ---- What settings say ----
+
+/// An edge, or that there is none if the reason is `dropped`.
+export struct Fixed { from: i64, to: i64, reason: i64, file: string, line: i64, spec: string }
 
 /// `paths` of the tsconfig at the top: `["@acme/ui", "libs/ui/src/index.ts"]`.
-struct Alias { start: string, end: string, isExact: bool, targets: string[] }
+export struct Alias { start: string, end: string, isExact: bool, targets: string[] }
 
-struct Resolver { aliases: Alias[], base: string, packages: Map<string, i64> }
-
-/// Files that one thread takes at a time.
-const CHUNK = 32
-
-export function connect(mut ws: Workspace): Graph {
-  let graph: Graph = { needs: [], users: [], circles: [] }
-  for (const _ of ws.projects) { graph.needs.push([]); graph.users.push([]) }
-  const resolver = newResolver(mut ws)
+/// Whether plugins of Nx may look for imports.
+export function readsImports(ws: Workspace): bool { return !isOff(ws, "analyzeSourceFiles") }
+function isOff(ws: Workspace, key: string): bool {
   const plugins = ws.settings.get("pluginsConfig")
   const own = plugins == null ? null : plugins.get("@nx/js")
-  const readsFiles = own == null || !own.isFalse("analyzeSourceFiles")
-  const readsPackages = own == null || !own.isFalse("analyzePackageJson")
-  if (readsFiles) addImports(mut ws, resolver, mut graph)
-  if (readsPackages) addPackages(mut ws, resolver, mut graph)
-  addLinks(ws, resolver, mut graph)
-  addImplicit(mut ws, mut graph)
-  for (mut list of graph.needs) list.sort((a, b) => a.to - b.to)
-  for (let i = 0; i < graph.needs.length; i++) for (const edge of graph.needs[i]) graph.users[edge.to].push(i)
-  graph.circles = circlesOf(graph.needs.map(list => list.map(edge => edge.to)))
-  return graph
+  return own != null && own.isFalse(key)
 }
 
-function addEdge(mut graph: Graph, from: i64, own edge: Edge) {
-  // ponytail: looks through the list. Few projects need more than some hundred others; a set per project if one does.
-  if (from != edge.to && !graph.needs[from].some(one => one.to == edge.to)) graph.needs[from].push(edge)
+/// In the order in which they count.
+export function fixedEdges(mut ws: Workspace, aliases: Alias[]): Fixed[] {
+  const edges: Fixed[] = []
+  if (!isOff(ws, "analyzePackageJson")) addPackages(mut ws, edges)
+  addLinks(ws, aliases, edges)
+  addImplicit(mut ws, edges)
+  return edges
 }
 
-// ---- Source files ----
-
-struct Chunk { from: i64, to: i64 }
-
-function addImports(mut ws: Workspace, resolver: Resolver, mut graph: Graph) {
-  const paths: string[] = []
-  const owners: i64[] = []
-  for (const path of ws.files.all) {
-    if (!isSource(path)) continue
-    const owner = ws.owner(path)
-    if (owner < 0) continue
-    paths.push(path)
-    owners.push(owner)
-  }
-  const chunks: Chunk[] = []
-  for (let at = 0; at < paths.length; at += CHUNK) chunks.push({ from: at, to: at + CHUNK < paths.length ? at + CHUNK : paths.length })
-  const root = ws.files.root
-  const results = chunks.parallelMap(chunk => scan(root, paths, chunk))
-  let at = 0
-  for (const result of results) {
-    for (const found of result) {
-      const path = paths[at]
-      const owner = owners[at]
-      at++
-      if (found.error != "") ws.problems.push({ level: Level.Open, code: "UNREADABLE", message: `what it imports is not known: ${found.error}`, file: path, line: found.line, project: ws.projects[owner].name })
-      for (const one of found.list) {
-        const to = resolver.find(ws, path, one.spec)
-        if (to >= 0 && to != owner) addEdge(mut graph, owner, { to, reason: one.dynamic ? Reason.Dynamic : Reason.Import, file: path, line: one.line, spec: one.spec })
-      }
-    }
-  }
-}
-
-function scan(root: string, paths: string[], chunk: Chunk): Imports[] {
-  const all: Imports[] = []
-  let tree: Tree = { text: "", nodes: [], long: [], comments: [], problem: null }
-  for (let i = chunk.from; i < chunk.to; i++) {
-    let text = ""
-    let error = ""
-    try { text = readFile(`${root}/${paths[i]}`) } catch (e) { error = e.message }
-    if (error != "") all.push({ error })
-    else all.push(importsOf(paths[i], text, mut tree))
-  }
-  return all
-}
-
-extend Resolver {
-  /// The project that `spec` means in the file `from`, or -1 for a package from elsewhere.
-  find(ws: Workspace, from: string, spec: string): i64 {
-    if (spec.startsWith(".") && (spec.length == 1 || spec[1] == "/" || spec[1] == ".")) {
-      const path = joined(folderOf(from), spec)
-      return path.startsWith("..") ? -1 : this.allowed(ws, from, ws.owner(path))
-    }
-    let best = -1
-    for (let i = 0; i < this.aliases.length; i++) {
-      const alias = this.aliases[i]
-      if (alias.isExact) { if (alias.start == spec) { best = i; break } }
-      else if (spec.length >= alias.start.length + alias.end.length && spec.startsWith(alias.start) && spec.endsWith(alias.end) && (best < 0 || alias.start.length > this.aliases[best].start.length)) best = i
-    }
-    if (best >= 0) {
-      const alias = this.aliases[best]
-      const middle = alias.isExact ? "" : spec.slice(alias.start.length, spec.length - alias.end.length)
-      for (const target of alias.targets) {
-        const path = joined(this.base, target.replaceAll("*", middle))
-        if (path.startsWith("..") || path.startsWith("node_modules/")) continue
-        const owner = this.allowed(ws, from, ws.owner(path))
-        if (owner >= 0) return owner
-      }
-    }
-    // `@acme/ui/button` is a part of `@acme/ui`.
-    let end = spec.length
-    while (end > 0) {
-      const to = this.packages.get(spec.slice(0, end))
-      if (to != null) return to
-      end--
-      while (end > 0 && spec[end] != "/") end--
-    }
-    return -1
-  }
-
-  /// Everything belongs to a project at the top, so needing that would say nothing.
-  allowed(ws: Workspace, from: string, owner: i64): i64 {
-    return owner >= 0 && ws.projects[owner].root == "." && ws.owner(from) != owner ? -1 : owner
-  }
-}
-
-function newResolver(mut ws: Workspace): Resolver {
-  let resolver: Resolver = { aliases: [], base: ".", packages: new Map() }
-  for (let i = 0; i < ws.projects.length; i++) if (ws.projects[i].package != "") resolver.packages.set(ws.projects[i].package, i)
-  const path = ws.files.has("tsconfig.base.json") ? "tsconfig.base.json" : "tsconfig.json"
-  if (!ws.files.has(path)) return resolver
-  try {
-    const json = parseJson(ws.files.read(path))
-    const options = json.get("compilerOptions")
-    if (options == null) return resolver
-    if (options.textAt("baseUrl") != "") resolver.base = joined(".", options.textAt("baseUrl"))
-    const paths = options.get("paths")
-    if (paths == null) return resolver
-    for (let i = 0; i < paths.keys.length; i++) {
-      const key = paths.keys[i]
-      const star = key.indexOf("*")
-      resolver.aliases.push({
-        start: star == null ? key : key.slice(0, star).clone(), end: star == null ? "" : key.slice(star + 1, key.length).clone(), isExact: star == null,
-        targets: paths.textsAt(key).map(one => one.replaceAll("${configDir}/", ""))
-      })
-    }
-  } catch (e) { ws.problems.push({ level: Level.Open, code: "BAD_JSON", message: e.message, file: path }) }
-  return resolver
-}
-
-// ---- Settings ----
-
-function addPackages(mut ws: Workspace, resolver: Resolver, mut graph: Graph) {
+function addPackages(mut ws: Workspace, edges: Fixed[]) {
+  const packages = packagesOf(ws.projects.map(one => one.package))
   for (let i = 0; i < ws.projects.length; i++) {
     if (ws.projects[i].package == "") continue
     const path = joined(ws.projects[i].root, "package.json")
@@ -178,9 +64,9 @@ function addPackages(mut ws: Workspace, resolver: Resolver, mut graph: Graph) {
         const list = json.get(key)
         if (list == null) continue
         for (let k = 0; k < list.keys.length; k++) {
-          const to = resolver.packages.get(list.keys[k])
+          const to = packages.get(list.keys[k])
           // The version is not compared: if it is another one from the registry, this is one edge too many, never one too few.
-          if (to != null) addEdge(mut graph, i, { to, reason: Reason.Package, file: path, line: lineOf(text, list.items[k].at as i64), spec: `${list.keys[k]}@${list.items[k].text}` })
+          if (to != null) edges.push({ from: i, to, reason: Reason.Package as i64, file: path, line: lineOf(text, list.items[k].at as i64), spec: `${list.keys[k]}@${list.items[k].text}` })
         }
       }
     } catch (e) { ws.problems.push({ level: Level.Open, code: "BAD_JSON", message: e.message, file: path, project: ws.projects[i].name }) }
@@ -188,18 +74,19 @@ function addPackages(mut ws: Workspace, resolver: Resolver, mut graph: Graph) {
 }
 
 /// Plugins that a linter loads from the workspace.
-function addLinks(ws: Workspace, resolver: Resolver, mut graph: Graph) {
+function addLinks(ws: Workspace, aliases: Alias[], edges: Fixed[]) {
+  const packages = packagesOf(ws.projects.map(one => one.package))
   for (const link of ws.links) {
-    const to = resolver.find(ws, link.file, link.spec)
+    const to = projectOf(ws, aliases, packages, link.file, link.spec)
     if (to < 0) continue
     for (let i = 0; i < ws.projects.length; i++) {
       const project = ws.projects[i]
-      if (isIn(link.folder, project.root) && project.targets.some(target => target.config.textAt("executor") == "@nx/oxlint:lint")) addEdge(mut graph, i, { to, reason: Reason.Settings, file: link.file, line: 0, spec: link.spec })
+      if (isIn(link.folder, project.root) && project.targets.some(target => target.config.textAt("executor") == "@nx/oxlint:lint")) edges.push({ from: i, to, reason: Reason.Settings as i64, file: link.file, line: 0, spec: link.spec })
     }
   }
 }
 
-function addImplicit(mut ws: Workspace, mut graph: Graph) {
+function addImplicit(mut ws: Workspace, edges: Fixed[]) {
   for (let i = 0; i < ws.projects.length; i++) {
     const project = ws.projects[i]
     if (project.implicit.length == 0) continue
@@ -212,13 +99,226 @@ function addImplicit(mut ws: Workspace, mut graph: Graph) {
         const other = ws.projects[to]
         if (to == i || !fitsProject(wanted, other.name, other.root, other.tags)) continue
         hits++
-        if (!not) { addEdge(mut graph, i, { to, reason: Reason.Implicit, file, line: 0, spec: pattern }); continue }
-        const at = graph.needs[i].findIndex(edge => edge.to == to)
-        if (at != null) { graph.needs[i].swap(at, graph.needs[i].length - 1); graph.needs[i].pop() }
+        edges.push({ from: i, to, reason: not ? dropped : Reason.Implicit as i64, file, line: 0, spec: pattern })
       }
       if (hits == 0) ws.problems.push({ level: Level.Error, code: "NO_PROJECT", message: `implicitDependencies names ${pattern}, and there is no such project`, file, project: project.name })
     }
   }
+}
+
+// ---- What an import means ----
+
+/// What the tsconfig at the top says about imports.
+export function aliasesOf(mut ws: Workspace): Alias[] {
+  const aliases: Alias[] = []
+  const path = ws.files.has("tsconfig.base.json") ? "tsconfig.base.json" : "tsconfig.json"
+  if (!ws.files.has(path)) return aliases
+  try {
+    const json = parseJson(ws.files.read(path))
+    const options = json.get("compilerOptions")
+    const paths = options == null ? null : options.get("paths")
+    if (options == null || paths == null) return aliases
+    const base = options.textAt("baseUrl") == "" ? "." : joined(".", options.textAt("baseUrl"))
+    for (let i = 0; i < paths.keys.length; i++) {
+      const key = paths.keys[i]
+      const star = key.indexOf("*")
+      aliases.push({
+        start: star == null ? key : key.slice(0, star).clone(), end: star == null ? "" : key.slice(star + 1, key.length).clone(), isExact: star == null,
+        targets: paths.textsAt(key).map(one => joined(base, one.replaceAll("${configDir}/", "")))
+      })
+    }
+  } catch (e) { ws.problems.push({ level: Level.Open, code: "BAD_JSON", message: e.message, file: path }) }
+  return aliases
+}
+
+/// The number of the project for the name of each package.
+function packagesOf(names: string[]): Map<string, i64> {
+  let packages = new Map<string, i64>()
+  for (let i = 0; i < names.length; i++) if (names[i] != "") packages.set(names[i], i)
+  return packages
+}
+
+/// Who knows which project a path belongs to.
+interface Owners {
+  owner(path: string): i64
+  /// Whether this is the project of the whole workspace. Everything belongs to that, so needing it would say nothing.
+  isTop(project: i64): bool
+}
+extend Workspace { isTop(project: i64): bool { return this.projects[project].root == "." } }
+extend Picture { isTop(project: i64): bool { return this.folder(project) == "." } }
+
+/// The project that `spec` means in the file `from`, or -1 for a package from elsewhere.
+function projectOf<T extends Owners>(owners: T, aliases: Alias[], packages: Map<string, i64>, from: string, spec: string): i64 {
+  if (isRelative(spec)) {
+    const path = joined(folderOf(from), spec)
+    return path.startsWith("..") ? -1 : allowed(owners, owners.owner(from), owners.owner(path))
+  }
+  return namedProject(owners, aliases, packages, owners.owner(from), spec)
+}
+
+function isRelative(spec: string): bool { return spec.startsWith(".") && (spec.length == 1 || spec[1] == "/" || spec[1] == ".") }
+function allowed<T extends Owners>(owners: T, from: i64, to: i64): i64 { return to >= 0 && from != to && owners.isTop(to) ? -1 : to }
+
+function namedProject<T extends Owners>(owners: T, aliases: Alias[], packages: Map<string, i64>, from: i64, spec: string): i64 {
+  let best = -1
+  for (let i = 0; i < aliases.length; i++) {
+    const alias = aliases[i]
+    if (alias.isExact) { if (alias.start == spec) { best = i; break } }
+    else if (spec.length >= alias.start.length + alias.end.length && spec.startsWith(alias.start) && spec.endsWith(alias.end) && (best < 0 || alias.start.length > aliases[best].start.length)) best = i
+  }
+  if (best >= 0) {
+    const alias = aliases[best]
+    const middle = alias.isExact ? "" : spec.slice(alias.start.length, spec.length - alias.end.length)
+    for (const target of alias.targets) {
+      const path = joined(".", target.replaceAll("*", middle))
+      if (path.startsWith("..") || path.startsWith("node_modules/")) continue
+      const owner = allowed(owners, from, owners.owner(path))
+      if (owner >= 0) return owner
+    }
+  }
+  // `@acme/ui/button` is a part of `@acme/ui`.
+  let end = spec.length
+  while (end > 0) {
+    const to = packages.get(spec.slice(0, end))
+    if (to != null) return to
+    end--
+    while (end > 0 && spec[end] != "/") end--
+  }
+  return -1
+}
+
+// ---- All together ----
+
+/// Of an import that nobody has followed yet.
+export const OPEN = -2
+/// How many numbers an import has: its line, times two and one more if it is `import()`, its spec, and its project.
+export const IMPORT = 3
+
+/// The bytes of a picture with a graph: follows the imports that are `OPEN`, and puts everything together.
+export function connected(picture: Picture, version: u64): string {
+  const count = picture.projects()
+  const imports = follow(picture)
+  // The source files of each project, in the order of their paths.
+  const files = picture.count(Part.Paths)
+  let starts: i64[] = []
+  for (let i = 0; i <= count; i++) starts.push(0)
+  // What files outside of all projects import is only kept for the day when they get one.
+  const counts = (file: i64) => picture.int(Part.ImportsOf, file) >= 0 && picture.int(Part.Owners, file) >= 0
+  for (let i = 0; i < files; i++) if (counts(i)) starts[picture.int(Part.Owners, i) + 1] += 1
+  for (let i = 0; i < count; i++) starts[i + 1] += starts[i]
+  let sources: i64[] = []
+  for (let i = 0; i < starts[count]; i++) sources.push(0)
+  let next = starts.map(one => one)
+  for (let i = 0; i < files; i++) if (counts(i)) { const owner = picture.int(Part.Owners, i); sources[next[owner]] = i; next[owner] += 1 }
+
+  const edgesOf: i32[] = [0]
+  let edges: i32[] = []
+  // For each project where it is among the edges of the one that is being looked at, if `seen` says that one.
+  let seen: i64[] = Array.withRoom(count)
+  let place: i64[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) { seen.push(-1); place.push(0) }
+  let own: i64[] = []
+  for (let i = 0; i < count; i++) {
+    own.clear()
+    for (let k = starts[i]; k < starts[i + 1]; k++) {
+      const file = sources[k]
+      const from = picture.int(Part.ImportsOf, file)
+      for (let one = 0; one < picture.int(Part.Imports, from); one++) {
+        const at = from + 1 + one * IMPORT
+        const to = imports[at + 2] as i64
+        if (to < 0 || to == i || seen[to] == i) continue
+        seen[to] = i
+        place[to] = own.length
+        const line = imports[at] as i64
+        for (const number of [to, ((line & 1) == 1 ? Reason.Dynamic : Reason.Import) as i64, file, line >> 1, imports[at + 1] as i64]) own.push(number)
+      }
+    }
+    for (let k = picture.int(Part.FixedOf, i) * EDGE; k < picture.int(Part.FixedOf, i + 1) * EDGE; k += EDGE) {
+      const to = picture.int(Part.Fixed, k)
+      const isDropped = picture.int(Part.Fixed, k + 1) == dropped
+      if (to == i || isDropped != (seen[to] == i)) continue
+      if (isDropped) { own[place[to]] = -1; seen[to] = -1; continue }
+      seen[to] = i
+      place[to] = own.length
+      for (let part = 0; part < EDGE; part++) own.push(picture.int(Part.Fixed, k + part))
+    }
+    const order: i64[] = []
+    for (let k = 0; k < own.length; k += EDGE) if (own[k] >= 0) order.push(k)
+    order.sort((a, b) => own[a] - own[b])
+    for (const k of order) for (let part = 0; part < EDGE; part++) edges.push(own[k + part] as i32)
+    edgesOf.push((edges.length / EDGE) as i32)
+  }
+
+  // The same edges from the other side.
+  let usersOf: i32[] = []
+  for (let i = 0; i <= count; i++) usersOf.push(0)
+  for (let k = 0; k < edges.length; k += EDGE) usersOf[edges[k] as i64 + 1] += 1
+  for (let i = 0; i < count; i++) usersOf[i + 1] += usersOf[i]
+  let users: i32[] = []
+  for (let i = 0; i < edges.length / EDGE; i++) users.push(0)
+  next = usersOf.map(one => one as i64)
+  const needs: i64[][] = []
+  for (let i = 0; i < count; i++) {
+    const list: i64[] = []
+    for (let k = edgesOf[i] as i64 * EDGE; k < edgesOf[i + 1] as i64 * EDGE; k += EDGE) {
+      const to = edges[k] as i64
+      list.push(to)
+      users[next[to]] = i as i32
+      next[to] += 1
+    }
+    needs.push(list)
+  }
+  const circlesOf_: i32[] = [0]
+  const circles: i32[] = []
+  for (const circle of circlesOf(needs)) { for (const one of circle) circles.push(one as i32); circlesOf_.push(circles.length as i32) }
+
+  let writer = new Writer()
+  writer.same(picture, Part.Imports)
+  writer.ints(Part.Imports, imports)
+  writer.same(picture, Part.EdgesOf)
+  writer.ints(Part.EdgesOf, edgesOf)
+  writer.ints(Part.Edges, edges)
+  writer.ints(Part.UsersOf, usersOf)
+  writer.ints(Part.Users, users)
+  writer.ints(Part.CirclesOf, circlesOf_)
+  writer.ints(Part.Circles, circles)
+  return writer.done(version)
+}
+
+/// The imports with the project that each one means.
+function follow(picture: Picture): i32[] {
+  let imports: i32[] = Array.withRoom(picture.count(Part.Imports))
+  for (let i = 0; i < picture.count(Part.Imports); i++) imports.push(picture.int(Part.Imports, i) as i32)
+  const aliases: Alias[] = []
+  for (let i = 0; i + 3 < picture.count(Part.Aliases); i += 4) {
+    const targets: string[] = []
+    for (const one of picture.text(Part.Aliases, i + 3).split("\n")) if (one != "") targets.push(one.clone())
+    aliases.push({ start: picture.text(Part.Aliases, i).clone(), end: picture.text(Part.Aliases, i + 1).clone(), isExact: picture.text(Part.Aliases, i + 2) == "1", targets })
+  }
+  let packages = new Map<string, i64>()
+  for (let i = 0; i < picture.projects(); i++) if (picture.text(Part.Packages, i) != "") packages.set(picture.text(Part.Packages, i).clone(), i)
+  // Outside of the project at the top, a name means the same everywhere.
+  let known: i64[] = Array.withRoom(picture.count(Part.Specs))
+  for (let i = 0; i < picture.count(Part.Specs); i++) known.push(OPEN)
+  for (let file = 0; file < picture.count(Part.Paths); file++) {
+    const from = picture.int(Part.ImportsOf, file)
+    if (from < 0 || picture.int(Part.Owners, file) < 0) continue
+    for (let one = 0; one < imports[from] as i64; one++) {
+      const at = from + 1 + one * IMPORT
+      if (imports[at + 2] as i64 != OPEN) continue
+      const owner = picture.int(Part.Owners, file)
+      const id = imports[at + 1] as i64
+      const spec = picture.text(Part.Specs, id)
+      let to = known[id]
+      if (isRelative(spec)) to = projectOf(picture, aliases, packages, picture.text(Part.Paths, file), spec)
+      else if (to == OPEN || picture.isTop(owner)) {
+        to = namedProject(picture, aliases, packages, owner, spec)
+        if (!picture.isTop(owner)) known[id] = to
+      }
+      imports[at + 2] = to as i32
+    }
+  }
+  return imports
 }
 
 // ---- Circles ----

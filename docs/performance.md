@@ -975,6 +975,29 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Why:** The collision check compared each public file with all earlier public files, even though their paths are distinct.
 - **Decision:** Check only the prefix of outputs that were generated before the public directory walk. Generated files still win on matching paths.
 - **Measured:** Full build with 10,000 public files: 397 to 117 ms on Linux x86-64 and 1,112 to 917 ms on Apple Silicon. Eight alternating measured runs after two warm-ups. Four fixtures emitted identical files, including generated files that collide with public files at the root and in a subdirectory.
+### AmyRepo opens a workspace by its dates ([#118](https://github.com/gkio/amy-lang/issues/118))
+
+- **Why:** every run read all settings and source files again and made the same graph. 97 % of a run was the system: opening a file costs macOS ten times as much as telling its date, and with more than
+  three or four threads they only wait for each other. No change of the code around it could have helped.
+- **Decision:** all that is known is one block of bytes, with numbers and texts where commands read them, so there is nothing to unpack. The next run asks for the dates of all files and folders once, on four
+  threads. Then it reads only source files that changed, and puts the graph together again only if they import something else. If names or settings changed, the projects are made again from texts that are in the block.
+- **Git is asked last.** Its index has the dates as well, so both are compared here. Three processes that took 80 ms became none, or one for the files that a date cannot decide. What is
+  unusual, such as submodules or another version of the index, goes the old way.
+- **Not taken:** a daemon, since a run without one is near the floor. One call for all dates in a folder (`getattrlistbulk`) took two to three times as long as one `lstat` for each file, since each folder has to be opened. A table with one bit
+  for each pair of projects instead of lists of edges: 12 MB and 3 ms to make for 10,000 projects, and lists answer in 3 µs (`benchmarks/amyrepo/closure.amy`).
+- **A new worktree** has other files with the same content. Git's index has a hash of each content, and says with its dates whether a file still has it. So what a file imports is kept by hash, size and kind of
+  file, for all worktrees of a repository. The size is part of it because Git can write another text than it hashed, with other line ends or for Git LFS.
+- **Not taken for the first run:** reading sources out of Git's packs, one mapped file instead of thousands. Unpacking costs more than opening: with 4 threads on Linux, the sources of Nx took 79 instead of 28 ms and those of Vite 13 instead of 11.
+  Only Babel with its 19,650 tiny files gained, 50 instead of 85. No tool we read finds imports that no package.json names without opening every file once.
+- **What misled us:** a folder gets another date when a program puts a new file in the place of an old one, as Git and many editors do. So it also counts whether the names are the same. And a test of what is kept proves
+  nothing if all files are younger than the moment in which a date can be trusted: it has to set the clock.
+- **Cost:** 190 bytes on disk for each file, and the first run is as slow as before.
+- **Numbers:** 1,000 projects with 9,034 files, medians in turns: `projects` 136 → 15 ms, `affected` 207 → 17 ms, with a new file 49 ms, and 22 → 7 MB. 10,000 projects with 90,259 files: 1,374 → 113 ms and 2,172 → 113 ms. The dates alone
+  take 7 and 95 ms in C.
+  In a new worktree, 16 runs in turns on a very busy Mac: 244 → 145 ms, and 479 → 269 ms of processor time.
+- **On Linux the costs are elsewhere:** 5,000 files are open and read in 18 ms with 4 threads, and a first run needs 330 M instructions of its own against 280 M of the system, with no function above 3 %. A new worktree takes 1,247 → 883 M cycles, and too little
+  of that shows in the time of a shared server. There the same work took 534 to 3,489 ms of processor time, so count instructions (`perf stat`) and not time.
+- **Still open:** `readFile` asks for the size with two `lseek` for each file, where one `fstat` would do.
 
 ### Other work of the same days
 
@@ -1082,6 +1105,8 @@ Do not start again without new facts.
 | --- | --- |
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 %. The exception, loops over pixels, [needed no proof](#llvm-knows-that-a-length-is-never-negative) |
 | Telling LLVM in every function that a length is not negative | blending two pictures 179 → 335 M cycles, copying what is not clear 160 → 235, `sieve` 566 → 598 with 19 % fewer instructions. In blending, LLVM turns the check of `top[i * 4 + 3]` into `i != length / 4` and no longer sees that it covers `top[i * 4 + k]`. Rust with plain indexes takes 394 as well. `llvm.assume`, a parameter with the highest bit cleared, and `-disable-lftr` lose as well, or most of the gain. An upper limit adds nothing |
+| Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
+| Opening files by a short path, `openat` or `chdir`, or with ten threads instead of four | 5,000 files take 46 to 51 ms either way |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |

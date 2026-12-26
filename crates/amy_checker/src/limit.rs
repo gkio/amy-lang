@@ -64,6 +64,7 @@ impl<'a> Checker<'a> {
         self.lenders.written.retain(|(of, _)| !matches!(of, Of::Instance(id) if *id >= first));
         self.instance_ids.retain(|_, id| *id < first);
         self.works.retain(|id, _| *id < first);
+        self.recursive.retain(|id| *id < first);
         self.shapes.drops.retain(|_, id| *id < first);
     }
 

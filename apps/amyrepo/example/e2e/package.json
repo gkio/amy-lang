@@ -1,0 +1,9 @@
+{
+  "name": "e2e",
+  "private": true,
+  "scripts": { "test": "node src/open.js" },
+  "nx": {
+    "implicitDependencies": ["shop"],
+    "targets": { "test": { "dependsOn": [{ "target": "dev", "projects": "shop", "waitFor": "ready" }] } }
+  }
+}

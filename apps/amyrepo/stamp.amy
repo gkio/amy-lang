@@ -1,0 +1,31 @@
+//! Whether a file is still the same, without opening it: one number from its size and its dates. No program can set the date
+//! of the last change of any kind, so a file that was put back with its old date is seen as well.
+
+import { FileInfo } from "fs"
+
+/// The stamp of a file that nobody may trust, because it can change again without another date.
+export const YOUNG = 0
+/// The stamp of what is not there.
+export const ABSENT = 1
+
+/// A change within the same tick of the clock leaves the date as it is. Most systems count in nanoseconds or some
+/// milliseconds, and some in whole seconds.
+const TICK = 20000000
+const COARSE = 2000000000
+
+/// `since` is a time in nanoseconds since 1970, from before the file is read.
+export function stampOf(info: FileInfo | null, since: i64): i64 {
+  if (info == null) return ABSENT
+  if (since - info.changed < (info.changed % 1000000000 == 0 ? COARSE : TICK)) return YOUNG
+  return mixed(info)
+}
+
+/// The same without a look at the clock. A stamp that was kept is never `YOUNG`'s, so it can be compared with this one.
+export function mixed(info: FileInfo): i64 {
+  let hash = info.size as u64
+  for (const more of [info.modified, info.changed]) {
+    hash = (hash ^ more as u64) * 0x9e3779b97f4a7c15
+    hash ^= hash >> 32
+  }
+  return hash as i64 | 2
+}

@@ -30,8 +30,8 @@ const DEPTH = 60
 export struct Settings {
   /// The whole path of the workspace. Nx reads settings with this as the current folder.
   root: string
-  /// The files that were read, below the root.
-  read: string[] = []
+  /// The files that were read or looked for, below the root.
+  asked: string[] = []
   _modules: Module[] = []
   _scopes: Scope[] = []
   _functions: Function[] = []
@@ -59,8 +59,8 @@ export struct Settings {
   mut _load(path: string): i64 {
     for (let i = 0; i < this._modules.length; i++) if (this._modules[i].path == path) return i
     let text = ""
+    this.asked.push(path)
     try { text = readFile(`${this.root}/${path}`) } catch { return -1 }
-    this.read.push(path)
     const tree = parse(text, path.endsWith(".tsx") ? Language.Tsx : path.endsWith("ts") ? Language.TypeScript : Language.Jsx, Goal.Either)
     if (tree.problem != null) return -1
     const module = this._modules.length
@@ -73,7 +73,7 @@ export struct Settings {
   }
 
   /// The file that `spec` means in the file `from`, or "".
-  _find(from: string, spec: string): string {
+  mut _find(from: string, spec: string): string {
     if (!spec.startsWith(".") && !spec.startsWith("/")) return ""
     const path = spec.startsWith("/") ? between(this.root, spec) : joined(folderOf(from), spec)
     if (path.startsWith("..")) return ""
@@ -81,6 +81,7 @@ export struct Settings {
     for (const end of [".js", ".mjs", ".cjs"]) if (path.endsWith(end)) stem = path.slice(0, path.length - end.length).clone()
     for (const end of ["", ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".json", "/index.ts", "/index.js"]) {
       const file = end == "" ? path : `${stem}${end}`
+      this.asked.push(file)
       // A folder opens as well, but nothing can be read from it.
       try { readFile(`${this.root}/${file}`); return file } catch { }
     }
@@ -109,7 +110,7 @@ export struct Settings {
     const path = this._find(this._modules[module].path, spec)
     if (path == "" || this._depth > DEPTH) return unknown()
     if (path.endsWith(".json")) {
-      try { const json = parseJson(readFile(`${this.root}/${path}`)); this.read.push(path); return name == "default" ? json : this._field(json, name) } catch { return unknown() }
+      try { const json = parseJson(readFile(`${this.root}/${path}`)); return name == "default" ? json : this._field(json, name) } catch { return unknown() }
     }
     const other = this._load(path)
     if (other < 0 || name == "*") return unknown()
