@@ -99,7 +99,8 @@ print(numbers.length)
 | | |
 | --- | --- |
 | `embedText(path): string`, `embedBytes(path): u8[]` | a file that becomes a part of the program while compiling: `const page = embedText("./page.html")`. The path is written out, begins with `./` or `../`, and stays inside of the project (the folder with `.git`). Bytes are borrowed: `.clone()` to keep or change them |
-| `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file: for data that matters, write another one and [rename](#not-there) it |
+| `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file |
+| `replaceFile(path, text) throws` | for data that matters: the file, which has to exist, has all of the old content or all of the new one, also after a crash. Its rights and links to it stay. Waits for the disk, so it takes some milliseconds |
 | `appendFile(path, text) throws` | adds to the end of a file, or creates it. If the program stops in the middle, a part of the text is there: end each line with `\n`, and leave out a last one without it |
 | `copyFile(from, to) throws` | the same as reading and writing the whole file, without having it in memory. On the disk of a Mac, a new copy of a large file shares the content and takes no time or room |
 | `exists(path): bool`, `remove(path) throws` | |

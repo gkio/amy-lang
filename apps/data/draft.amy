@@ -1,0 +1,255 @@
+//! What a file should have after all changes: its own values where nothing changes, and new ones. Pure.
+import { WITH_COMMENTS, readJson } from "./json"
+import { Data, Kind, Step } from "./tree"
+import { Lines } from "../problems/lines"
+
+/// A value. One of the file has its `node`, and `entries` only if something in it changes.
+export struct Draft {
+  node: i64 = 0
+  kind: Kind
+  text: string = ""
+  isOpen: bool = false
+  entries: Entry[] = []
+}
+/// An item of a list, or a key with its value. `keyNode` and `old` are what stands in the file, or 0.
+export struct Entry {
+  key: string = ""
+  keyNode: i64 = 0
+  old: i64 = 0
+  isRenamed: bool = false
+  value: Draft
+}
+
+/// Where a new key goes: behind another one, at its place in the alphabet, or at the end.
+export struct Where { behind: string = "", isSorted: bool = false }
+
+export enum What { Set, Insert, Remove, Rename }
+export struct Action {
+  what: What
+  /// One value for `Set` and `Insert`. It is taken out.
+  values: Draft[] = []
+  name: string = ""
+  where: Where = {}
+  /// Whether there was something to do.
+  isDone: bool = false
+}
+
+export function original(data: Data, node: i64): Draft { return { node, kind: data.nodes[node].kind } }
+export function textDraft(text: string): Draft { return { kind: Kind.Text, text } }
+
+/// A new value from JSON.
+export function draftOf(json: string): Draft throws {
+  const data = readJson(json.clone(), WITH_COMMENTS)
+  if (data.mistakes.length > 0) throw new Error(`the new value is no JSON: ${data.said()}`, "BAD_JSON")
+  return copied(data, data.root())
+}
+function copied(data: Data, node: i64): Draft {
+  const kind = data.kind(node)
+  const draft: Draft = { kind, text: data.text(node), isOpen: true }
+  if (kind == Kind.List) for (const item of data.items(node)) draft.entries.push({ value: copied(data, item) })
+  for (const { key, value } of data.pairs(node)) draft.entries.push({ key: data.text(key), value: copied(data, value) })
+  return draft
+}
+
+/// Lists what is in a value of the file.
+export function open(data: Data, mut draft: Draft): void {
+  if (draft.isOpen) return
+  draft.isOpen = true
+  if (draft.kind == Kind.List) for (const item of data.items(draft.node)) draft.entries.push({ old: item, value: original(data, item) })
+  if (draft.kind == Kind.Object) for (const { key, value } of data.pairs(draft.node)) draft.entries.push({ key: data.text(key), keyNode: key, old: value, value: original(data, value) })
+}
+
+export function placeOf(data: Data, node: i64): string {
+  let lines = Lines.of(data.text)
+  const { line, column } = lines.position(data.text, data.start(node))
+  return `line ${line}, column ${column}`
+}
+
+/// Changing a value that others have as well would change all of them. `isWhole` if it goes away with all that is in it.
+export function checkShared(data: Data, node: i64, isWhole: bool): void throws {
+  if (node == 0 || data.marks.length == 0) return
+  const behind = isWhole ? data.next(node) : node + 1
+  for (let i = 1; i < data.nodes.length; i++) {
+    const { kind, link } = data.nodes[i]
+    if (kind != Kind.Alias || (link as i64) < node || link as i64 >= behind || i >= node && i < behind) continue
+    throw new Error(`the value at ${placeOf(data, link as i64)} is also used at ${placeOf(data, i)}, so both would change`, "SHARED")
+  }
+}
+
+/// Whether a value of the file is the same as a new one. The order of keys does not count.
+function isSame(data: Data, node: i64, draft: Draft): bool {
+  if (draft.node != 0) return draft.node == node && !draft.isOpen
+  const kind = data.kind(node)
+  if (kind != draft.kind) return false
+  if (kind == Kind.List) {
+    const items = data.items(node)
+    if (items.length != draft.entries.length) return false
+    for (let i = 0; i < items.length; i++) if (!isSame(data, items[i], draft.entries[i].value)) return false
+    return true
+  }
+  if (kind == Kind.Object) {
+    if (data.pairs(node).length != draft.entries.length) return false
+    for (const { key, value } of draft.entries) {
+      const own = data.get(node, key)
+      if (own == 0 || !isSame(data, own, value)) return false
+    }
+    return true
+  }
+  // YAML also has `True` and `TRUE`.
+  if (kind == Kind.Bool) return data.isTrue(node) == (draft.text == "true")
+  return kind == Kind.Null || data.text(node) == draft.text
+}
+function isEqual(data: Data, old: Draft, new_: Draft): bool { return old.node != 0 && !old.isOpen && isSame(data, old.node, new_) }
+
+/// Puts a new value in the place of an old one, and keeps all of the old one that is the same.
+function merge(data: Data, mut old: Draft, own new_: Draft): void throws {
+  if (isEqual(data, old, new_)) return
+  if (old.kind != new_.kind || old.kind != Kind.List && old.kind != Kind.Object) {
+    try checkShared(data, old.node, true)
+    old = new_
+    return
+  }
+  try checkShared(data, old.node, false)
+  open(data, mut old)
+  let next = new_
+  if (old.kind == Kind.Object) {
+    for (let i = old.entries.length - 1; i >= 0; i--) {
+      if (next.entries.some(one => one.key == old.entries[i].key)) continue
+      try checkShared(data, old.entries[i].old, true)
+      try checkShared(data, old.entries[i].keyNode, true)
+      takeAt(mut old.entries, i)
+    }
+    for (let count = next.entries.length; count > 0; count--) {
+      let one = takeAt(mut next.entries, 0)
+      const at = old.entries.findIndex(other => other.key == one.key)
+      if (at == null) old.entries.push(one)
+      else try merge(data, mut old.entries[at].value, one.value)
+    }
+    return
+  }
+  // What is the same at the start and at the end stays as it is. In between, one goes on top of the other.
+  let start = 0
+  while (start < old.entries.length && start < next.entries.length && isEqual(data, old.entries[start].value, next.entries[start].value)) start++
+  let same = 0
+  while (old.entries.length - same > start && next.entries.length - same > start
+    && isEqual(data, old.entries[old.entries.length - 1 - same].value, next.entries[next.entries.length - 1 - same].value)) same++
+  while (old.entries.length > next.entries.length) {
+    const at = old.entries.length - same - 1
+    try checkShared(data, old.entries[at].old, true)
+    takeAt(mut old.entries, at)
+  }
+  const end = next.entries.length - same
+  for (let at = start; at < end; at++) {
+    let one = takeAt(mut next.entries, start)
+    if (at < old.entries.length - same) try merge(data, mut old.entries[at].value, one.value)
+    else insertAt(mut old.entries, at, one)
+  }
+}
+
+export function takeAt(mut entries: Entry[], at: i64): Entry {
+  for (let i = at; i + 1 < entries.length; i++) entries.swap(i, i + 1)
+  return entries.pop() ?? panic("there is no such entry")
+}
+export function insertAt(mut entries: Entry[], at: i64, own entry: Entry): void {
+  entries.push(entry)
+  for (let i = entries.length - 1; i > at; i--) entries.swap(i, i - 1)
+}
+
+export function said(path: Step[]): string {
+  return path.map(step => { switch (step) { case string: return step.clone(); case i64: return `${step}` } }).join(" › ")
+}
+function noPlace(path: Step[], why: string): Error { return new Error(`${said(path)}: ${why}`, "NO_PLACE") }
+
+/// Does something at the end of a path. Objects that are missing on the way are made.
+export function change(data: Data, mut draft: Draft, path: Step[], depth: i64, mut action: Action): void throws {
+  if (depth == path.length) {
+    if (action.what != What.Set) throw noPlace(path, "this is the whole file")
+    const value = action.values.pop() ?? { kind: Kind.Null }
+    try merge(data, mut draft, value)
+    action.isDone = true
+    return
+  }
+  const isLast = depth == path.length - 1
+  if (draft.kind == Kind.Alias) {
+    const target = data.real(draft.node)
+    throw new Error(`the value at ${placeOf(data, draft.node)} is the one from ${placeOf(data, target)}, so both would change`, "SHARED")
+  }
+  const adds = action.what == What.Set || action.what == What.Insert
+  // An empty document, or a key without a value.
+  if (draft.kind == Kind.Null && adds) { try checkShared(data, draft.node, true); draft = { kind: Kind.Object, isOpen: true } }
+  const step = path[depth]
+  switch (step) {
+    case string: {
+      if (draft.kind != Kind.Object) throw noPlace(path, draft.kind == Kind.List ? "a list has numbers and no keys" : "this is no object")
+      const key = step
+      let at = -1
+      open(data, mut draft)
+      // The last one counts.
+      for (let i = 0; i < draft.entries.length; i++) if (draft.entries[i].key == key && (draft.entries[i].keyNode == 0 || isWord(data, draft.entries[i].keyNode))) at = i
+      if (at < 0) {
+        if (!adds) return
+        if (isLast && action.what == What.Insert) throw noPlace(path, "only a list can get something in between")
+        try checkShared(data, draft.node, false)
+        const place = isLast ? whereFor(draft.entries, key, action.where) : draft.entries.length
+        insertAt(mut draft.entries, place, { key, value: { kind: Kind.Null, isOpen: true } })
+        at = place
+        if (isLast) {
+          draft.entries[at].value = action.values.pop() ?? { kind: Kind.Null }
+          action.isDone = true
+          return
+        }
+      }
+      if (isLast && action.what == What.Remove) {
+        try checkShared(data, draft.node, false)
+        try checkShared(data, draft.entries[at].old, true)
+        try checkShared(data, draft.entries[at].keyNode, true)
+        takeAt(mut draft.entries, at)
+        action.isDone = true
+        return
+      }
+      if (isLast && action.what == What.Rename) {
+        if (action.name == key) return
+        if (draft.entries.some(one => one.key == action.name)) throw noPlace(path, `there is a \`${action.name}\` already`)
+        try checkShared(data, draft.node, false)
+        try checkShared(data, draft.entries[at].keyNode, true)
+        draft.entries[at].key = action.name.clone()
+        draft.entries[at].isRenamed = true
+        action.isDone = true
+        return
+      }
+      try checkShared(data, draft.node, false)
+      try change(data, mut draft.entries[at].value, path, depth + 1, mut action)
+    }
+    case i64: {
+      if (draft.kind != Kind.List) throw noPlace(path, draft.kind == Kind.Object ? "an object has keys and no numbers" : "this is no list")
+      const at = step
+      open(data, mut draft)
+      const count = draft.entries.length
+      if (at < 0 || at > count || at == count && !(isLast && adds)) {
+        if (!adds) return
+        throw noPlace(path, `the list has only ${count}`)
+      }
+      try checkShared(data, draft.node, false)
+      if (isLast && action.what == What.Rename) throw noPlace(path, "only keys have names")
+      if (isLast && (action.what == What.Insert || at == count)) {
+        insertAt(mut draft.entries, at, { value: action.values.pop() ?? { kind: Kind.Null } })
+        action.isDone = true
+        return
+      }
+      if (isLast && action.what == What.Remove) {
+        try checkShared(data, draft.entries[at].old, true)
+        takeAt(mut draft.entries, at)
+        action.isDone = true
+        return
+      }
+      try change(data, mut draft.entries[at].value, path, depth + 1, mut action)
+    }
+  }
+}
+function isWord(data: Data, node: i64): bool { return data.kind(node) != Kind.List && data.kind(node) != Kind.Object }
+
+function whereFor(entries: Entry[], key: string, where: Where): i64 {
+  if (where.behind != "") for (let i = 0; i < entries.length; i++) if (entries[i].key == where.behind) return i + 1
+  if (where.isSorted) for (let i = 0; i < entries.length; i++) if (entries[i].key > key) return i
+  return entries.length
+}

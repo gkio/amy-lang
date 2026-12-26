@@ -1346,6 +1346,8 @@ random numbers keep it fast for names that somebody chose to be slow.
 - **AmyRepo and AmyCalls** take as long as before, AmyBrew reads JSON 15 % faster.
 - **Without a gain:** a copy of the last bytes with zeros behind it, so that nobody asks whether the text has ended (4 %, and gone with the places), reading YAML through a pointer (nothing), and one text for all escapes alone (3 %).
 - **Still open:** sonic-rs reads texts full of escapes in 3.4 ms. We check the escapes when the places are found and read them again later.
+- **Changing one value reads the file twice and is still faster than `JSON.parse` with `JSON.stringify`** (11 against 32 ms for 6.8 MB). All changes become a list of small replacements, and the text between them is copied in one piece. Half of the time
+  is the check: the result is read again and compared. The reader takes the new text over and gives it back, instead of getting a copy: peak 51.0 to 44.2 MB, copied bytes 20.5 to 13.7 MB, time the same.
 
 ### Code is written without spaces 64 bytes at once ([#278](https://github.com/gkio/amy-lang/issues/278))
 

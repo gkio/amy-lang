@@ -1,4 +1,4 @@
-import { appendFile, copyFile, exists, fileInfo, watchFiles, openFile, readFile, remove, writeFile } from "fs"
+import { appendFile, copyFile, exists, fileInfo, watchFiles, openFile, readFile, remove, replaceFile, writeFile } from "fs"
 const path = "/tmp/amy-fs-case.txt";
 
 try writeFile(path, "one\ntwo\n");
@@ -127,6 +127,39 @@ write("/tmp/amy-no-such-folder/file");
 //= ENOENT: cannot open /tmp/amy-fs-case.txt: No such file or directory
 //= ENOENT: cannot delete /tmp/amy-fs-case.txt: No such file or directory
 //= ENOENT: cannot create /tmp/amy-no-such-folder/file: No such file or directory
+
+// Replaced as a whole, through a link, and it can still be run. Nothing else is left in the folder.
+extern function chmod(path: Ptr<u8>, rights: i32): i32
+extern function access(path: Ptr<u8>, rights: i32): i32
+extern function mkdir(path: Ptr<u8>, rights: i32): i32
+extern function rmdir(path: Ptr<u8>): i32
+extern function symlink(to: Ptr<u8>, path: Ptr<u8>): i32
+function replace(folder: string): void throws {
+  const file = `${folder}/file\0`
+  const link = `${folder}/link\0`
+  const plain = file.slice(0, file.length - 1)
+  const linked = link.slice(0, link.length - 1)
+  unsafe {
+    const place = `${folder}\0`
+    mkdir(__address(place.bytes()[0]), 0o777)
+    try writeFile(plain, "old and long")
+    chmod(__address(file.bytes()[0]), 0o755)
+    symlink(__address(file.bytes()[0]), __address(link.bytes()[0]))
+    try replaceFile(linked, "new")
+    print(`${try readFile(plain)} ${access(__address(file.bytes()[0]), 1)}`)
+    try writeFile(linked, "through")
+    print(try readFile(plain))
+    try remove(linked)
+    try remove(plain)
+    print(rmdir(__address(place.bytes()[0])))
+  }
+  try { replaceFile(plain, "x") } catch (e) { print(`${e.code}: ${e}`) }
+}
+try replace("/tmp/amy-fs-replace")
+//= new 0
+//= through
+//= 0
+//= ENOENT: cannot open /tmp/amy-fs-replace/file: No such file or directory
 
 // Neither a directory nor a path C would cut short.
 read("/tmp");

@@ -1,7 +1,7 @@
 //! Files.
 import { systemError } from "system";
 import { lastError, forgetError } from "system/errors";
-import { appending, cloneFile, kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, endWatch, takeEvents } from "fs/system";
+import { appending, cloneFile, kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, endWatch, takeEvents, rightsOf } from "fs/system";
 
 extern function open(path: Ptr<u8>, flags: i32, ...): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
@@ -17,6 +17,11 @@ extern function opendir(path: Ptr<u8>): Ptr<u8>;
 extern function readdir(folder: Ptr<u8>): Ptr<u8>;
 extern function closedir(folder: Ptr<u8>): i32;
 extern function strlen(text: Ptr<u8>): i64;
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>;
+extern function mkstemp(path: Ptr<u8>): i32;
+extern function fchmod(file: i32, rights: i32): i32;
+extern function fsync(file: i32): i32;
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32;
 
 /// The content of a file. Text is expected to be UTF-8, but this is not checked.
 export function readFile(path: string): string throws {
@@ -114,6 +119,29 @@ export function writeFile(path: string, text: string) throws {
     let file: File = { _number: creat(name._bytes._items, 0o666), _path: "" };
     if (file._number < 0) throw systemError("cannot create", path);
     try writeTo(mut file, path, text);
+  }
+}
+
+/// Gives a file that exists another content. Whoever reads it meanwhile gets all of the old one or all of the new one, also if
+/// the program or the computer stops in between. Its rights stay, and a link still leads to the same file.
+export function replaceFile(path: string, text: string) throws {
+  const name = try cText(path);
+  unsafe {
+    let room: u8[4096] = __uninit();
+    const whole = realpath(name._bytes._items, __address(room[0]));
+    if (whole == null) throw systemError("cannot open", path);
+    const rights = rightsOf(whole);
+    if (rights < 0) throw systemError("cannot open", path);
+    // In the same folder, since a file can only be renamed on its disk.
+    let made = __text(whole, strlen(whole)).clone();
+    made.push(".XXXXXX\0");
+    let file: File = { _number: mkstemp(made._bytes._items), _path: "" };
+    if (file._number < 0) throw systemError("cannot create a file beside", path);
+    if (!writeAll(file._number, text._bytes) || fchmod(file._number, rights) != 0 || fsync(file._number) != 0 || file._close() != 0 || rename(made._bytes._items, whole) != 0) {
+      const error = systemError("cannot replace", path);
+      unlink(made._bytes._items);
+      throw error;
+    }
   }
 }
 

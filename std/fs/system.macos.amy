@@ -8,6 +8,12 @@ export const sizeAt = 12;
 /// O_WRONLY | O_CREAT | O_APPEND.
 export const appending: i32 = 0x209;
 
+/// Who may read, write and run a file, or -1 if there is none.
+export function rightsOf(path: Ptr<u8>): i32 {
+  let found: i64[32];
+  unsafe { return stat(path, __address(found[0])) == 0 ? (found[0] >> 32 & 0o7777) as i32 : -1; }
+}
+
 // ---- copying ----
 
 extern function stat(path: Ptr<u8>, to: Ptr<i64>): i32;

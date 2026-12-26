@@ -237,16 +237,16 @@ export struct Data {
 
   /// The name behind `&`, or "".
   anchor(node: i64): ref string {
-    const at = this._mark(node)
+    const at = this.markOf(node)
     return at < 0 || this.marks[at].anchor == 0 && this.marks[at].anchorEnd == 0 ? "" : this.text.slice(this.marks[at].anchor as i64 + 1, this.marks[at].anchorEnd as i64)
   }
   /// The whole name of a tag, such as `tag:yaml.org,2002:str` for `!!str`, or "".
   tag(node: i64): ref string {
-    const at = this._mark(node)
+    const at = this.markOf(node)
     return at < 0 ? "" : this.marks[at].full
   }
   /// Its place in `marks`, or -1.
-  _mark(node: i64): i64 {
+  markOf(node: i64): i64 {
     if (!this.nodes[node].isMarked) return -1
     let low = 0
     let high = this.marks.length

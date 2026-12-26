@@ -1,0 +1,134 @@
+//! Changes files in many ways and checks each result: `edits yaml|json FILE...`. For each value: setting it to itself gives the same bytes, and setting a text to
+//! another changes only the lines of that value. Then keys and items are added and removed, at last many at once. `Edit.done` compares all values itself.
+import { readFile } from "fs"
+import { args } from "process"
+import { WITH_COMMENTS } from "../../apps/data/json"
+import { Data, Kind, Step } from "../../apps/data/tree"
+import { Edit } from "../../apps/data/edit"
+
+struct Counts { same: i64 = 0, changed: i64 = 0, added: i64 = 0, removed: i64 = 0, many: i64 = 0, shared: i64 = 0, refused: i64 = 0 }
+
+function copied(path: Step[]): Step[] {
+  let all: Step[] = []
+  for (const step of path) switch (step) { case string: all.push(step.clone()); case i64: all.push(step + 0) }
+  return all
+}
+
+/// The ways to all values that can be named: through keys that are there once, and not through an alias.
+function paths(data: Data, node: i64, path: Step[], mut all: Step[][], mut nodes: i64[]): void {
+  if (all.length > 400) return
+  if (path.length > 0) { all.push(copied(path)); nodes.push(node) }
+  if (data.isAlias(node) || path.length > 40) return
+  const items = data.items(node)
+  for (let i = 0; i < items.length; i++) { let next = copied(path); next.push(i); paths(data, items[i], next, mut all, mut nodes) }
+  for (const { key, value } of data.pairs(node)) {
+    const kind = data.kind(key)
+    if (kind == Kind.List || kind == Kind.Object || data.get(node, data.text(key)) != value) continue
+    let next = copied(path)
+    next.push(data.text(key).clone())
+    paths(data, value, next, mut all, mut nodes)
+  }
+}
+
+function json(data: Data, node: i64, mut out: string): void {
+  switch (data.kind(node)) {
+    case Kind.List: { out += "["; const items = data.items(node); for (let i = 0; i < items.length; i++) { if (i > 0) out += ","; json(data, items[i], mut out) }; out += "]" }
+    case Kind.Object: { out += "{"; const pairs = data.pairs(node); for (let i = 0; i < pairs.length; i++) { if (i > 0) out += ","; out += JSON.stringify(data.text(pairs[i].key)); out += ":"; json(data, pairs[i].value, mut out) }; out += "}" }
+    case Kind.Text: out += JSON.stringify(data.text(node))
+    case Kind.Null: out += "null"
+    case Kind.Bool: out += data.isTrue(node) ? "true" : "false"
+    default: out += data.text(node)
+  }
+}
+
+function open(text: string, isYaml: bool): Edit throws { return isYaml ? try Edit.yaml(text.clone()) : try Edit.json(text.clone(), WITH_COMMENTS) }
+
+/// What is different in the lines around the change has to be what belongs to the value.
+function onlyIn(data: Data, node: i64, new_: string): bool {
+  const old = data.text
+  let start = data.start(node)
+  while (start > 0 && old[start - 1] != "\n") start--
+  // A value can stand behind its key in the line above.
+  if (start > 0) { start--; while (start > 0 && old[start - 1] != "\n") start-- }
+  const end = old.indexOf("\n", data.end(node)) ?? old.length
+  const rest = old.length - end
+  return new_.length >= start + rest && new_.slice(0, start) == old.slice(0, start) && new_.slice(new_.length - rest, new_.length) == old.slice(end, old.length)
+}
+
+const words = args()
+const isYaml = words[0] == "yaml"
+let counts: Counts = {}
+let shown = 0
+function fail(path: string, what: string, step: Step[], message: string, mut counts: Counts, mut shown: i64): void {
+  if (message.includes("so both would change")) { counts.shared++; return }
+  counts.refused++
+  shown++
+  if (shown <= 60) print(`${path} ${what} ${step.map(one => `${one}`).join(".")}: ${message}`)
+}
+for (const path of words.slice(1, words.length)) {
+  const text = try readFile(path)
+  if (text.length > 60000) continue
+  try {
+    const first = open(text, isYaml)
+    const { data } = first.writer
+    if (data.root() == 0) continue
+    let all: Step[][] = []
+    let nodes: i64[] = []
+    paths(data, data.root(), [], mut all, mut nodes)
+    const step = all.length / 40 + 1
+    for (let i = 0; i < all.length; i += step) {
+      const node = nodes[i]
+      const kind = data.kind(node)
+      // Only YAML has numbers such as `0x1f`.
+      if (data.source(node).includes("0x") || data.source(node).includes("0o")) continue
+      try {
+        let edit = open(text, isYaml)
+        let own = ""
+        json(data, node, mut own)
+        // Objects with a key twice, or with a key that is no text, cannot be said in JSON.
+        try edit.put(all[i], own)
+        if (try edit.done() == text) counts.same++
+        else if (kind != Kind.Object && kind != Kind.List) fail(path, "itself", all[i], "other bytes", mut counts, mut shown)
+      } catch (e) { fail(path, "itself", all[i], e.message, mut counts, mut shown) }
+      if (kind == Kind.Text) try {
+        let edit = open(text, isYaml)
+        try edit.set(all[i], "a new: text")
+        const new_ = try edit.done()
+        if (onlyIn(data, node, new_)) counts.changed++
+        else fail(path, "another", all[i], "other lines changed", mut counts, mut shown)
+      } catch (e) { fail(path, "another", all[i], e.message, mut counts, mut shown) }
+      if (kind == Kind.Object || kind == Kind.List) try {
+        let edit = open(text, isYaml)
+        let inside = copied(all[i])
+        const new_ = "{\"x\": [1, \"a\\nb\"]}"
+        if (kind == Kind.List) { inside.push(0); try edit.insert(inside, new_) }
+        else { inside.push("a new key"); try edit.put(inside, new_) }
+        try edit.done()
+        counts.added++
+      } catch (e) { fail(path, "add", all[i], e.message, mut counts, mut shown) }
+      try {
+        let edit = open(text, isYaml)
+        try edit.remove(all[i])
+        try edit.done()
+        counts.removed++
+      } catch (e) { fail(path, "remove", all[i], e.message, mut counts, mut shown) }
+    }
+    // Many at once, each time others. A place that an earlier change took away is no mistake.
+    for (let round = 0; round < 12; round++) {
+      let edit = open(text, isYaml)
+      let said = ""
+      for (let i = round; i < all.length; i += 1 + (i * 7 + round * 13) % (all.length / 6 + 2)) {
+        let inside = copied(all[i])
+        try { switch ((i + round) % 5) {
+          case 0: { try edit.remove(inside); said += ` -${i}` }
+          case 1: { try edit.set(inside, "x: y"); said += ` =${i}` }
+          case 2: { inside.push("new"); try edit.put(inside, "{\"k\": [1, {}]}"); said += ` +${i}` }
+          case 3: { try edit.insert(inside, "\"i\""); said += ` <${i}` }
+          default: { try edit.rename(inside, `other ${i}`); said += ` ~${i}` }
+        } } catch (e) { }
+      }
+      try { edit.done(); counts.many++ } catch (e) { fail(path, "many", [said], e.message, mut counts, mut shown) }
+    }
+  } catch (e) { }
+}
+print(`${counts.same} same, ${counts.changed} changed, ${counts.added} added, ${counts.removed} removed, ${counts.many} with many, ${counts.shared} shared, ${counts.refused} refused`)

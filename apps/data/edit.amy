@@ -1,0 +1,670 @@
+//! Changes values of a JSON or YAML file and leaves the rest as it was: comments, order, indent, quotes and line ends. All changes are collected first and
+//! written in one go. The result is read again, and nobody gets it if it does not have exactly the wanted values. Pure.
+import { Action, Draft, Entry, What, Where, change, draftOf, original, placeOf, textDraft } from "./draft"
+import { Allow, readJson } from "./json"
+import { Data, Kind, Step, Style } from "./tree"
+import { kindOfPlain, readYaml } from "./yaml"
+
+export struct Edit {
+  writer: Writer
+  allow: Allow
+  root: Draft
+
+  /// Both fail if the file has a mistake.
+  static json(own text: string, allow: Allow = {}): Edit throws {
+    const data = readJson(text, allow)
+    if (data.mistakes.length > 0) throw new Error(data.said(), "BAD_JSON")
+    const root = original(data, data.root())
+    return { writer: Writer.of(data, false), allow, root }
+  }
+  static yaml(own text: string): Edit throws {
+    const data = readYaml(text)
+    if (data.mistakes.length > 0) throw new Error(data.said(), "BAD_YAML")
+    const root = original(data, data.root())
+    return { writer: Writer.of(data, true), allow: {}, root }
+  }
+
+  /// Gives a key or an item a text. A new key goes to the end, or to its place in `where`. Objects that are missing on the way are made, and the item behind
+  /// the last one makes a list longer.
+  mut set(path: Step[], text: string, own where: Where = {}): void throws { try this._do(path, { what: What.Set, values: [textDraft(text)], where }) }
+  /// The same with any value, as JSON. What it has in common with the old one stays as it is, with its comments.
+  mut put(path: Step[], json: string, own where: Where = {}): void throws { try this._do(path, { what: What.Set, values: [try draftOf(json)], where }) }
+  /// Puts a value, as JSON, into a list in front of the item at the end of the path.
+  mut insert(path: Step[], json: string): void throws { try this._do(path, { what: What.Insert, values: [try draftOf(json)] }) }
+  /// Returns whether it was there.
+  mut remove(path: Step[]): bool throws { return try this._do(path, { what: What.Remove }) }
+  mut rename(path: Step[], name: string): bool throws { return try this._do(path, { what: What.Rename, name }) }
+
+  mut _do(path: Step[], own action: Action): bool throws {
+    let one = action
+    try change(this.writer.data, mut this.root, path, 0, mut one)
+    return one.isDone
+  }
+
+  /// The new text. Fails with `NOT_POSSIBLE` if the change cannot be written into this file.
+  mut done(): string throws {
+    this.writer.patches = []
+    this.writer.first = 0
+    this.writer.document(this.root)
+    const text = try this.writer.text()
+    const { data, isYaml, first } = this.writer
+    if (text == data.text) return text
+    let new_ = isYaml ? readYaml(text) : readJson(text, this.allow)
+    if (new_.mistakes.length > 0 || new_.roots.length != (data.roots.length == 0 ? 1 : data.roots.length) || !fits(data, this.root, new_, new_.root())) throw notPossible(data, first)
+    for (let i = 1; i < data.roots.length; i++) if (!isCopy(data, data.roots[i], new_, new_.roots[i])) throw notPossible(data, first)
+    return new_.text
+  }
+}
+
+function notPossible(data: Data, node: i64): Error {
+  return new Error(`${node > 0 && node < data.nodes.length ? `${placeOf(data, node)}: ` : ""}this change cannot be written here without changing something else`, "NOT_POSSIBLE")
+}
+
+// ---- Whether the new file is right ----
+
+function fits(data: Data, draft: Draft, new_: Data, node: i64): bool {
+  if (draft.node != 0 && !draft.isOpen) return isCopy(data, draft.node, new_, node)
+  if (new_.isAlias(node) || new_.kind(node) != draft.kind) return false
+  if (draft.kind == Kind.List) {
+    const items = new_.items(node)
+    if (items.length != draft.entries.length) return false
+    for (let i = 0; i < items.length; i++) if (!fits(data, draft.entries[i].value, new_, items[i])) return false
+    return true
+  }
+  if (draft.kind == Kind.Object) {
+    const pairs = new_.pairs(node)
+    if (pairs.length != draft.entries.length) return false
+    for (let i = 0; i < pairs.length; i++) {
+      const { key, keyNode, isRenamed, value } = draft.entries[i]
+      if (keyNode != 0 && !isRenamed ? !isCopy(data, keyNode, new_, pairs[i].key) : new_.kind(pairs[i].key) != Kind.Text || new_.text(pairs[i].key) != key) return false
+      if (!fits(data, value, new_, pairs[i].value)) return false
+    }
+    return true
+  }
+  return draft.kind == Kind.Null || new_.text(node) == draft.text
+}
+/// Whether a value has come over with all that is in it. Both lists of nodes have the same order, so nothing has to call itself.
+function isCopy(data: Data, node: i64, new_: Data, to: i64): bool {
+  const count = data.next(node) - node
+  if (new_.next(to) - to != count) return false
+  for (let i = 0; i < count; i++) {
+    const { kind, style, link } = data.nodes[node + i]
+    const { kind: newKind, style: newStyle, link: newLink } = new_.nodes[to + i]
+    if (kind != newKind || style != newStyle) return false
+    if (kind == Kind.List || kind == Kind.Object) { if (link as i64 - node != newLink as i64 - to) return false }
+    else if (kind == Kind.Alias ? data.source(node + i) != new_.source(to + i) : data.text(node + i) != new_.text(to + i)) return false
+    if (data.anchor(node + i) != new_.anchor(to + i) || data.tag(node + i) != new_.tag(to + i)) return false
+  }
+  return true
+}
+
+// ---- Writing ----
+
+struct Patch { start: i64, end: i64, text: string }
+/// A part of a list or an object: where it begins, with `- ` or its key, where its value ends, and the comma behind it, or -1.
+struct Unit { begin: i64, end: i64, comma: i64, key: i64, value: i64, kept: i64 }
+
+struct Writer {
+  data: Data
+  isYaml: bool
+  patches: Patch[] = []
+  /// The first value that changes, for messages.
+  first: i64 = 0
+  /// Where the first line starts: behind a byte order mark.
+  top: i64 = 0
+  newLine: string = "\n"
+  /// What one step of indent is, and how far a list is behind its key.
+  step: string = "  "
+  listStep: i64 = 0
+  /// The quotes that most texts have.
+  quote: Style = Style.Single
+  /// How JSON writes a colon, and whether it has lines.
+  colon: string = ": "
+  isMulti: bool = false
+
+  static of(own from: Data, isYaml: bool): Writer {
+    let writer: Writer = { data: from, isYaml }
+    const { data } = writer
+    const { text } = data
+    if (text.startsWith("\u{feff}")) writer.top = 3
+    const first = text.indexOf("\n")
+    if (first != null && first > 0 && text[first - 1] == "\r") writer.newLine = "\r\n"
+    let doubles = 0
+    let singles = 0
+    let hasStep = false
+    let hasList = false
+    let around: i64[] = []
+    for (let node = 1; node < data.nodes.length; node++) {
+      const { kind, style } = data.nodes[node]
+      if (style == Style.Double) doubles++
+      if (style == Style.Single) singles++
+      while (around.length > 0 && data.behind(around[around.length - 1]) <= node) around.pop()
+      if (kind != Kind.List && kind != Kind.Object) continue
+      if (style == Style.Block && around.length > 0) {
+        const outer = around[around.length - 1]
+        const isInObject = data.nodes[outer].kind == Kind.Object && data.nodes[outer].style == Style.Block
+        const distance = writer.column(data.start(node)) - writer.column(data.start(outer))
+        if (isInObject && kind == Kind.Object && !hasStep && distance > 0) { hasStep = true; writer.step = " ".repeat(distance) }
+        if (isInObject && kind == Kind.List && !hasList && distance >= 0) { hasList = true; writer.listStep = distance }
+      }
+      around.push(node)
+    }
+    if (doubles > singles) writer.quote = Style.Double
+    if (!hasList) writer.listStep = writer.step.length
+    if (!isYaml && data.root() != 0) {
+      const units = writer.units(data.root())
+      if (units.length > 0 && writer.isFirst(units[0].begin)) { writer.isMulti = true; if (writer.space(units[0].begin) != "") writer.step = writer.space(units[0].begin) }
+      for (const { key, value } of units) if (key != 0) { writer.colon = text.slice(data.end(key), data.start(value)).clone(); break }
+      if (writer.colon.trim() != ":") writer.colon = ": "
+    }
+    return writer
+  }
+
+  mut patch(start: i64, end: i64, text: string): void { this.patches.push({ start, end, text }) }
+  text(): string throws {
+    let order = this.patches.map((_, i) => i)
+    // Those at the same place stay in their order, and what is put in comes before what goes away.
+    order.sort((a, b) => this.patches[a].start != this.patches[b].start ? this.patches[a].start - this.patches[b].start : a - b)
+    let out = ""
+    let at = 0
+    for (const i of order) {
+      const { start, end, text } = this.patches[i]
+      if (start < at) throw notPossible(this.data, this.first)
+      out += this.data.text.slice(at, start)
+      out += text
+      at = end
+    }
+    out += this.data.text.slice(at, this.data.text.length)
+    return out
+  }
+
+  // ---- Places ----
+
+  lineStart(at: i64): i64 {
+    let start = at
+    while (start > 0 && this.data.text[start - 1] != "\n") start--
+    return start < this.top ? this.top : start
+  }
+  /// In front of the line break.
+  lineEnd(at: i64): i64 {
+    const end = this.data.text.indexOf("\n", at) ?? this.data.text.length
+    return end > at && this.data.text[end - 1] == "\r" ? end - 1 : end
+  }
+  /// The end of the line above the one that starts here.
+  endAbove(start: i64): i64 { return start > 1 && this.data.text[start - 2] == "\r" ? start - 2 : start - 1 }
+  /// Behind the line break.
+  nextLine(at: i64): i64 { const end = this.data.text.indexOf("\n", at); return end == null ? this.data.text.length : end + 1 }
+  column(at: i64): i64 { return at - this.lineStart(at) }
+  /// The spaces that a line begins with.
+  space(at: i64): string {
+    const start = this.lineStart(at)
+    return this.data.text.slice(start, this.overSpace(start)).clone()
+  }
+  overSpace(at: i64): i64 {
+    let to = at
+    while (to < this.data.text.length && (this.data.text[to] == " " || this.data.text[to] == "\t")) to++
+    return to
+  }
+  /// Whether only spaces are in front of it in its line.
+  isFirst(at: i64): bool { return this.overSpace(this.lineStart(at)) >= at }
+  isComment(at: i64): bool {
+    if (at >= this.data.text.length) return false
+    return this.isYaml ? this.data.text[at] == "#" : this.data.text[at] == "/" && at + 1 < this.data.text.length && (this.data.text[at + 1] == "/" || this.data.text[at + 1] == "*")
+  }
+  /// Behind a comment that starts here.
+  overComment(at: i64): i64 {
+    if (this.isYaml || this.data.text[at + 1] == "/") return this.lineEnd(at)
+    const end = this.data.text.indexOf("*/", at + 2)
+    return end == null ? this.data.text.length : end + 2
+  }
+  /// Goes over spaces, line breaks and comments.
+  overGap(at: i64): i64 {
+    let to = at
+    while (to < this.data.text.length) {
+      const byte = this.data.text[to]
+      if (byte == " " || byte == "\t" || byte == "\n" || byte == "\r") to++
+      else if (this.isComment(to)) to = this.overComment(to)
+      else break
+    }
+    return to
+  }
+  /// The end of the line if only a comment comes until there, or -1.
+  tail(at: i64): i64 {
+    let to = this.overSpace(at)
+    while (this.isComment(to)) to = this.overSpace(this.overComment(to))
+    return to == this.data.text.length || to == this.lineEnd(to) ? to : -1
+  }
+  isBlank(start: i64): bool { return this.overSpace(start) == this.lineEnd(start) }
+
+  units(node: i64): Unit[] {
+    const units: Unit[] = []
+    const { data } = this
+    const { kind, style } = data.nodes[node]
+    // A comma behind a pair without brackets belongs to the list around it.
+    const isFlow = style == Style.Flow
+    let at = data.start(node) + (isFlow ? 1 : 0)
+    for (let part = node + 1; part < data.behind(node);) {
+      const key = kind == Kind.Object ? part : 0
+      const value = kind == Kind.Object ? data.next(part) : part
+      const begin = this.overGap(at)
+      const end = data.end(value) > data.end(part) ? data.end(value) : data.end(part)
+      let comma = -1
+      if (isFlow) { const next = this.overGap(end); if (next < data.text.length && data.text[next] == ",") comma = next }
+      units.push({ begin, end, comma, key, value, kept: -1 })
+      at = comma >= 0 ? comma + 1 : end
+      part = data.next(value)
+    }
+    return units
+  }
+  /// The start of the comments right above a line, which belong to it. They do not go further than `floor`.
+  above(begin: i64, floor: i64): i64 {
+    let start = this.lineStart(begin)
+    while (start > this.top) {
+      const line = this.lineStart(start - 1)
+      if (line < floor || !this.isComment(this.overSpace(line)) || this.tail(line) < 0 || line == start) break
+      start = line
+    }
+    return start
+  }
+  /// The end of the last line of a part. Comments that are further in than it belong to it.
+  below(unit: Unit, column: i64): i64 {
+    let end = this.tail(unit.end)
+    if (end < 0) return unit.end
+    while (end < this.data.text.length) {
+      const next = this.nextLine(end)
+      const sign = this.overSpace(next)
+      if (!this.isComment(sign) || sign - next <= column) break
+      end = this.lineEnd(next)
+    }
+    return end
+  }
+
+  // ---- What changes ----
+
+  mut document(root: Draft): void {
+    if (root.node != 0) { if (root.isOpen) this.collection(root, -1); return }
+    const old = this.data.root()
+    if (root.kind == Kind.Null && !root.isOpen) return
+    if (old == 0) {
+      const text = this.data.text.clone()
+      this.patch(text.length, text.length, `${text != "" && !text.endsWith("\n") && !text.endsWith("\u{feff}") ? this.newLine : ""}${this.root(root)}${this.newLine}`)
+    } else if (this.data.style(old) == Style.Empty) this.patch(this.data.start(old), this.data.start(old), `${this.newLine}${this.root(root)}`)
+    else this.patch(this.data.start(old), this.data.end(old), this.isYaml ? this.root(root) : this.flowText(root, "", this.isMulti, Style.Empty))
+  }
+  root(root: Draft): string {
+    const text = this.blockValue(root, -this.step.length, false, Style.Empty)
+    return text.startsWith(this.newLine) ? text.slice(this.newLine.length, text.length).clone() : text.trimStart().clone()
+  }
+
+  mut collection(draft: Draft, sign: i64): void {
+    if (this.data.style(draft.node) == Style.Block) this.block(draft, sign)
+    else this.flow(draft)
+  }
+  /// Says for each part which entry it is now.
+  match(draft: Draft, mut units: Unit[]): void {
+    let next = 0
+    for (let i = 0; i < draft.entries.length; i++) {
+      if (draft.entries[i].old == 0) continue
+      while (next < units.length && units[next].value != draft.entries[i].old) next++
+      if (next < units.length) { units[next].kept = i; next++ }
+    }
+  }
+  mut note(node: i64): void { if (this.first == 0) this.first = node }
+
+  mut flow(draft: Draft): void {
+    const { node, kind, entries } = draft
+    let units = this.units(node)
+    this.match(draft, mut units)
+    const isPair = this.data.style(node) == Style.Pair
+    const start = this.data.start(node) + (isPair ? 0 : 1)
+    const end = this.data.end(node) - (isPair ? 0 : 1)
+    const count = entries.length
+    // `[a: b]` has room for one key only, so it gets the brackets it stands for.
+    const isWrapped = isPair && (count != 1 || entries[0].old == 0)
+    if (isWrapped) this.patch(start, start, "{")
+    const keyStyle = this.keyStyle(units)
+    const textStyle = this.textStyle(units)
+    if (count == 0) {
+      if (units.length > 0) { this.note(node); this.patch(start, end, isWrapped ? "}" : "") }
+      return
+    }
+    if (units.length == 0) {
+      this.note(node)
+      const outer = this.space(start)
+      const isLong = this.isMulti
+      const parts = entries.map(one => this.flowEntry(kind, one, isLong ? outer + this.step : "", isLong, keyStyle, textStyle))
+      const isEmpty = this.data.text.slice(start, end).trim() == ""
+      const pad = this.isYaml && kind == Kind.Object ? " " : ""
+      const text = isLong ? `${this.newLine}${outer}${this.step}${parts.join(`,${this.newLine}${outer}${this.step}`)}${isEmpty ? `${this.newLine}${outer}` : ""}` : `${pad}${parts.join(", ")}${pad}`
+      this.patch(start, isEmpty ? end : start, text)
+      return
+    }
+    // At the same place, first comes a value, then its comma, and then what is new behind it.
+    for (const { kept, key, value, end: to } of units) {
+      if (kept < 0) continue
+      const entry = entries[kept]
+      this.renamed(entry, key)
+      if (entry.value.node != 0) { if (entry.value.isOpen) this.collection(entry.value, -1); continue }
+      this.note(value)
+      const text = this.flowText(entry.value, this.space(this.data.start(value)), this.isMulti && !this.isYaml, this.data.style(value))
+      if (this.data.style(value) != Style.Empty) this.patch(this.valueStart(value, entry.value), to, text)
+      else if (key == 0) this.patch(to, to, text)
+      else this.patch(to, to, this.data.text.slice(this.data.end(key), to).includes(":") ? ` ${text}` : `: ${text}`)
+    }
+    const hasLast = units[units.length - 1].comma >= 0
+    for (const { end: to, comma, kept } of units) {
+      if (kept < 0) continue
+      const isNeeded = kept < count - 1 || hasLast
+      if (isNeeded && comma < 0) this.patch(to, to, ",")
+      if (!isNeeded && comma >= 0) this.patch(comma, comma + 1, "")
+    }
+
+    // What is new.
+    const isLong = this.isFirst(units[0].begin)
+    const inner = isLong ? this.space(units[0].begin) : ""
+    let gap = " "
+    if (units.length > 1 && !this.data.text.slice(units[0].comma + 1, units[1].begin).includes("\n")) gap = this.data.text.slice(units[0].comma + 1, units[1].begin).clone()
+    else if (!this.isYaml && !this.isMulti) gap = this.colon == ":" ? "" : " "
+    let anchor = -1
+    for (let i = 0; i < count; i++) {
+      if (entries[i].old != 0) { anchor = units.findIndex(unit => unit.kept == i) ?? -1; continue }
+      this.note(anchor < 0 ? node : units[anchor].value)
+      const text = `${this.flowEntry(kind, entries[i], inner, isLong, keyStyle, textStyle)}${i < count - 1 || hasLast ? "," : ""}`
+      if (anchor >= 0) {
+        const { end: to, comma } = units[anchor]
+        const place = comma >= 0 ? comma + 1 : to
+        const line = this.tail(place)
+        if (isLong && line >= 0) this.patch(line, line, `${this.newLine}${inner}${text}`)
+        else this.patch(place, place, `${gap}${text}`)
+      } else if (isLong) { const line = this.above(units[0].begin, start); this.patch(line, line, `${inner}${text}${this.newLine}`) }
+      else this.patch(units[0].begin, units[0].begin, `${text}${i < count - 1 ? gap : ""}`)
+    }
+
+    // What is gone.
+    let last = units.length
+    while (last > 0 && units[last - 1].kept < 0) last--
+    let done = 0
+    for (let i = 0; i < units.length; i++) {
+      const { begin, end: to, comma, kept, value } = units[i]
+      if (kept >= 0) continue
+      this.note(value)
+      const behind = comma >= 0 ? comma + 1 : to
+      const before = i == 0 ? start : units[i - 1].comma >= 0 ? units[i - 1].comma + 1 : units[i - 1].end
+      const line = this.isFirst(begin) ? this.tail(behind) : -1
+      let from = line >= 0 ? this.above(begin, before) : i < last ? begin : i == 0 ? begin : before
+      const till = line >= 0 ? this.nextLine(line) : i < last ? units[i + 1].begin : behind
+      if (from < done) from = done
+      if (till > from) this.patch(from, till, "")
+      done = till
+    }
+    if (isWrapped) this.patch(end, end, "}")
+  }
+
+  /// `sign` is the place of the colon or `-` in front of it, or -1.
+  mut block(draft: Draft, sign: i64): void {
+    const { node, kind, entries } = draft
+    let units = this.units(node)
+    this.match(draft, mut units)
+    const { text } = this.data
+    const column = this.column(units[0].begin)
+    const inner = " ".repeat(column)
+    const count = entries.length
+    const lastEnd = units[units.length - 1].end
+    const keyStyle = this.keyStyle(units)
+    const textStyle = this.textStyle(units)
+    if (count == 0) {
+      this.note(node)
+      const empty = kind == Kind.List ? "[]" : "{}"
+      if (sign < 0) { this.patch(units[0].begin, lastEnd, empty); return }
+      const mark = this.data.markOf(node)
+      let from = sign + 1
+      if (mark >= 0) for (const end of [this.data.marks[mark].anchorEnd as i64, this.data.marks[mark].tagEnd as i64]) if (end > from) from = end
+      const line = this.tail(from)
+      this.patch(from, line < 0 ? lastEnd : from, ` ${empty}`)
+      if (line >= 0) this.patch(line, this.below(units[units.length - 1], column), "")
+      return
+    }
+    for (const unit of units) {
+      if (unit.kept < 0) continue
+      const entry = entries[unit.kept]
+      this.renamed(entry, unit.key)
+      if (entry.value.node != 0) { if (entry.value.isOpen) this.collection(entry.value, unit.key == 0 ? unit.begin : this.overGap(this.data.end(unit.key))) }
+      else this.blockChange(entry, unit, column)
+    }
+
+    const firstKept = units.findIndex(unit => unit.kept >= 0) ?? -1
+    const isOwnLine = this.isFirst(units[0].begin)
+    // Many files have an empty line between all parts at the top.
+    let isLoose = units.length > 1
+    for (let i = 1; i < units.length; i++) { const line = this.above(units[i].begin, units[i - 1].end); if (line == this.top || !this.isBlank(this.lineStart(line - 1))) isLoose = false }
+    const between = isLoose ? this.newLine : ""
+
+    if (firstKept < 0) {
+      this.note(units[0].value)
+      const parts = entries.map(entry => this.blockEntry(kind, entry, column, keyStyle, textStyle)).join(`${this.newLine}${between}${inner}`)
+      const start = isOwnLine ? this.above(units[0].begin, 0) : units[0].begin
+      this.patch(start, this.below(units[units.length - 1], column), `${isOwnLine ? inner : ""}${parts}`)
+      return
+    }
+
+    let anchor = -1
+    for (let i = 0; i < count; i++) {
+      if (entries[i].old != 0) { anchor = units.findIndex(unit => unit.kept == i) ?? -1; continue }
+      this.note(anchor < 0 ? node : units[anchor].value)
+      const part = this.blockEntry(kind, entries[i], column, keyStyle, textStyle)
+      if (anchor >= 0) {
+        const line = this.below(units[anchor], column)
+        // Another empty line would become a part of a text that keeps all of them.
+        this.patch(line, line, `${this.newLine}${this.keepsLines(units[anchor].value) ? "" : between}${inner}${part}`)
+      }
+      else if (isOwnLine) {
+        const line = this.above(units[0].begin, 0)
+        if (line == this.top) this.patch(line, line, `${inner}${part}${this.newLine}${between}`)
+        else this.patch(this.endAbove(line), this.endAbove(line), `${this.newLine}${inner}${part}${between}`)
+      }
+      else this.patch(units[0].begin, units[0].begin, `${part}${i < count - 1 ? `${this.newLine}${inner}` : ""}`)
+    }
+
+    // Those in front of the first one that stays go together, with the empty lines below them.
+    if (firstKept > 0) {
+      this.note(units[0].value)
+      const start = this.above(units[0].begin, 0)
+      const line = this.overBlank(this.below(units[firstKept - 1], column))
+      // The line break in front of lines goes and the one behind them stays, since something new can follow there.
+      if (!isOwnLine) this.patch(units[0].begin, this.overSpace(this.above(units[firstKept].begin, units[firstKept - 1].end)), "")
+      else if (start == this.top) this.patch(start, this.nextLine(line), "")
+      else this.patch(this.endAbove(start), line, "")
+    }
+    let last = units.length
+    while (units[last - 1].kept < 0) last--
+    for (let i = firstKept; i < units.length; i++) {
+      if (units[i].kept >= 0) continue
+      this.note(units[i].value)
+      const floor = units[i - 1].end
+      let start = this.above(units[i].begin, floor)
+      let line = this.below(units[i], column)
+      const next = this.nextLine(line)
+      // The empty lines above it go as well, unless they still part what is above from what is below.
+      if (i >= last || next < text.length && this.isBlank(next)) while (this.lineStart(start - 1) > floor && this.isBlank(this.lineStart(start - 1))) start = this.lineStart(start - 1)
+      // Those that are left are a part of a text that keeps them, and those below would be as well.
+      const isKept = this.isBlank(this.lineStart(start - 1))
+      if (isKept) line = this.overBlank(line)
+      if (isKept && this.endAbove(start) <= floor) this.patch(start, this.nextLine(line), "")
+      else this.patch(this.endAbove(start), line, "")
+    }
+  }
+  /// Whether a value ends with a text such as `|+`, to which all empty lines below it belong.
+  keepsLines(value: i64): bool {
+    const last = this.data.next(value) - 1
+    const style = this.data.style(last)
+    if (style != Style.Literal && style != Style.Folded) return false
+    const source = this.data.source(last)
+    return source.slice(0, source.indexOf("\n") ?? source.length).includes("+")
+  }
+  /// The end of the last empty line below the one that ends here.
+  overBlank(line: i64): i64 {
+    let end = line
+    for (let next = this.nextLine(line); next < this.data.text.length && this.isBlank(next); next = this.nextLine(next)) end = this.lineEnd(next)
+    return end
+  }
+  /// Another value behind a key or a `-`.
+  mut blockChange(entry: Entry, unit: Unit, column: i64): void {
+    const { value, key, begin } = unit
+    this.note(value)
+    const sign = key == 0 ? begin : this.overGap(this.data.end(key))
+    const old = this.data.style(value)
+    const made = this.blockValue(entry.value, column, key == 0, old)
+    const start = this.valueStart(value, entry.value)
+    if (key != 0 && (sign >= this.data.text.length || this.data.text[sign] != ":")) {
+      // `? key` has no colon yet, which gets a line of its own.
+      const line = this.tail(unit.end)
+      this.patch(line, line, `${this.newLine}${" ".repeat(column)}:${made}`)
+      return
+    }
+    const cut = made.indexOf(this.newLine) ?? made.length
+    let head = made.slice(0, cut).clone()
+    // A value keeps its distance and what stands in front of it, but not a line of its own if it was or is one for each part.
+    const isBlock = old == Style.Block || head == ""
+    const isInLine = this.lineStart(start) == this.lineStart(sign)
+    const isMarked = this.data.nodes[value].isMarked
+    const from = isMarked || !isBlock || isInLine && head != "" ? start : sign + 1
+    if (from > sign + 1 && head.startsWith(" ") && (this.data.text[from - 1] == " " || this.data.text[from - 1] == "\n")) head = head.slice(1, head.length).clone()
+    const end = this.data.end(value)
+    const line = this.tail(end)
+    // The other lines come behind a comment that stands in this one.
+    this.patch(from, end, line < 0 ? `${head}${made.slice(cut, made.length)}` : head)
+    if (cut < made.length && line >= 0) this.patch(line, line, made.slice(cut, made.length))
+  }
+  /// Where an old value starts. Its tag counts as a part of it, unless one text takes the place of another.
+  valueStart(node: i64, new_: Draft): i64 {
+    const at = this.data.markOf(node)
+    if (at < 0 || this.data.marks[at].tagEnd == 0 || new_.kind == Kind.Text && this.data.kind(node) == Kind.Text) return this.data.start(node)
+    const { anchor, anchorEnd, tag } = this.data.marks[at]
+    return (anchorEnd != 0 && anchor < tag ? anchor : tag) as i64
+  }
+  mut renamed(entry: Entry, key: i64): void {
+    if (!entry.isRenamed || key == 0) return
+    this.note(key)
+    const start = this.valueStart(key, textDraft(entry.key))
+    const isBehindSign = this.data.style(key) == Style.Empty && start > 0 && this.data.text[start - 1] != " "
+    this.patch(start, this.data.end(key), (isBehindSign ? " " : "") + this.word(entry.key, this.data.style(key), true, true))
+  }
+
+  // ---- New text ----
+
+  /// The quotes that all other keys or texts have, or `Empty` if some have none.
+  keyStyle(units: Unit[]): Style {
+    let found = Style.Empty
+    for (const { key } of units) {
+      if (key == 0) continue
+      const style = this.data.style(key)
+      if (style != Style.Double && style != Style.Single) return Style.Empty
+      if (found == Style.Empty) found = style
+    }
+    return found
+  }
+  textStyle(units: Unit[]): Style {
+    let found = Style.Empty
+    for (const { value } of units) {
+      if (this.data.kind(value) != Kind.Text || this.data.isAlias(value)) continue
+      const style = this.data.style(value)
+      if (style != Style.Double && style != Style.Single) return Style.Empty
+      if (found == Style.Empty) found = style
+    }
+    return found
+  }
+
+  /// A text as it can stand there, with quotes if it needs some, or if `like` has them.
+  word(text: string, like: Style, inFlow: bool, isKey: bool): string {
+    if (!this.isYaml) return JSON.stringify(text)
+    if (like != Style.Double && like != Style.Single && isPlain(text, inFlow || isKey)) return text.clone()
+    const wanted = like == Style.Double || like == Style.Single ? like : this.quote
+    if (wanted == Style.Double || text.bytes().some(byte => byte < " " || byte == 127)) return JSON.stringify(text)
+    return `'${text.replaceAll("'", "''")}'`
+  }
+  scalar(draft: Draft, like: Style, inFlow: bool): string { return draft.kind == Kind.Text ? this.word(draft.text, like, inFlow, false) : draft.kind == Kind.Null ? "null" : draft.text.clone() }
+
+  flowEntry(kind: Kind, entry: Entry, indent: string, isLong: bool, keyStyle: Style, textStyle: Style): string {
+    const value = this.flowText(entry.value, indent, isLong && !this.isYaml, textStyle)
+    return kind == Kind.Object ? `${this.word(entry.key, keyStyle, true, true)}${this.isYaml ? ": " : this.colon}${value}` : value
+  }
+  /// A value in brackets, with a line for each part if `isLong`. `indent` is that of the line it stands in.
+  flowText(draft: Draft, indent: string, isLong: bool, like: Style): string {
+    if (draft.kind != Kind.List && draft.kind != Kind.Object) return this.scalar(draft, like, true)
+    const isObject = draft.kind == Kind.Object
+    if (draft.entries.length == 0) return isObject ? "{}" : "[]"
+    const inner = isLong ? indent + this.step : indent
+    const parts = draft.entries.map(one => this.flowEntry(draft.kind, one, inner, isLong, Style.Empty, Style.Empty))
+    const pad = this.isYaml && isObject ? " " : ""
+    const body = isLong ? `${this.newLine}${inner}${parts.join(`,${this.newLine}${inner}`)}${this.newLine}${indent}` : `${pad}${parts.join(!this.isYaml && this.colon == ":" ? "," : ", ")}${pad}`
+    return isObject ? `{${body}}` : `[${body}]`
+  }
+
+  blockEntry(kind: Kind, entry: Entry, column: i64, keyStyle: Style, textStyle: Style): string {
+    if (kind == Kind.List) return `-${this.blockValue(entry.value, column, true, textStyle)}`
+    return `${this.word(entry.key, keyStyle, false, true)}:${this.blockValue(entry.value, column, false, textStyle)}`
+  }
+  /// What comes behind a colon or a `-` in this column, with the space or line break in front.
+  blockValue(draft: Draft, column: i64, isItem: bool, like: Style): string {
+    const { kind, text, entries } = draft
+    const inner = column + (isItem ? 2 : kind == Kind.List ? this.listStep : this.step.length)
+    if (kind == Kind.List || kind == Kind.Object) {
+      if (entries.length == 0) return kind == Kind.List ? " []" : " {}"
+      const at = column < 0 ? 0 : inner
+      let out = ""
+      for (let i = 0; i < entries.length; i++) {
+        out += isItem && i == 0 ? " " : `${this.newLine}${" ".repeat(at)}`
+        out += this.blockEntry(kind, entries[i], at, Style.Empty, Style.Empty)
+      }
+      return out
+    }
+    const isLines = kind == Kind.Text && like != Style.Double && text.includes("\n") && text[0] != " " && text[0] != "\n" && text[0] != "\t" && !text.bytes().some(byte => byte < " " && byte != "\n" && byte != "\t")
+    if (!isLines) return ` ${this.scalar(draft, like, false)}`
+    const space = " ".repeat(column < 0 ? this.step.length : column + this.step.length)
+    const isEnded = text.endsWith("\n")
+    let out = isEnded ? text.endsWith("\n\n") ? " |+" : " |" : " |-"
+    for (const line of (isEnded ? text.slice(0, text.length - 1) : text).split("\n")) {
+      out += this.newLine
+      if (line != "") { out += space; out += line }
+    }
+    return out
+  }
+}
+
+/// Whether a text can stand in YAML without quotes and is still a text, also for readers of version 1.1.
+export function isPlain(text: string, inFlow: bool): bool {
+  if (text == "" || kindOfPlain(text) != Kind.Text) return false
+  const first = text[0]
+  const last = text[text.length - 1]
+  if (first == " " || last == " " || last == ":" || ",[]{}#&*!|>'\"%@`=".includes(text.slice(0, 1))) return false
+  if ((first == "-" || first == "?" || first == ":") && (text.length == 1 || text[1] == " " || inFlow && ",[]{}".includes(text.slice(1, 2)))) return false
+  if (text.startsWith("---") || text.startsWith("...") || text == "<<") return false
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte < " " || byte == 127) return false
+    if (byte == ":" && (text[i + 1] == " " || inFlow && ",[]{}".includes(text.slice(i + 1, i + 2)))) return false
+    if (byte == "#" && text[i - 1] == " ") return false
+    if (inFlow && (byte == "," || byte == "[" || byte == "]" || byte == "{" || byte == "}")) return false
+  }
+  if (first >= "0" && first <= "9" || first == "-" || first == "+" || first == ".") return !isOldNumber(text)
+  // One for each way to write them.
+  const isOneCase = text.bytes().every(byte => byte >= "a" && byte <= "z") || text.bytes().every((byte, i) => byte >= "A" && byte <= "Z" || i > 0 && byte >= "a" && byte <= "z")
+  if (text.length > 3 || !isOneCase) return true
+  const small = text.bytes().map(byte => byte | 32)
+  for (const word of ["y", "n", "yes", "no", "on", "off"]) if (small == word.bytes().map(byte => byte)) return false
+  return true
+}
+/// Version 1.1 also has numbers such as `1_000`, `12:30:45` and `0b11`, and dates.
+function isOldNumber(text: string): bool {
+  if (text.startsWith("0b")) return true
+  let hasSign = false
+  let dashes = 0
+  for (let i = text[0] == "-" || text[0] == "+" ? 1 : 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte == "_" || byte == ":") hasSign = true
+    else if (byte == "-") dashes++
+    else if (byte == "T" || byte == "t" || byte == " " || byte == "Z") { if (dashes == 2) return true; return false }
+    else if (byte != "." && (byte < "0" || byte > "9")) return false
+  }
+  return hasSign || dashes == 2
+}
