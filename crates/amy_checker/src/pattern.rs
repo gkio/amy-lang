@@ -61,7 +61,10 @@ pub(super) struct Fit {
 
 impl Checker<'_> {
     /// Whether cases have to be looked at together to tell what is left.
-    pub(super) fn looks_inside(&self, case: &Case, subject: Ty) -> bool {
+    pub(super) fn looks_inside(&mut self, case: &Case, subject: Ty) -> bool {
+        if self.types.is_union(self.present(subject)) && self.is_value(&case.label) {
+            return true;
+        }
         let has_parts = matches!(self.types.kind(subject), T::Struct(TUPLE, _) | T::Fixed(..));
         case.guard.is_some() || matches!(case.label, Label::Of(..) | Label::Object(..) | Label::Tuple(..)) || has_parts && self.is_tuple(&case.label)
     }
@@ -230,12 +233,32 @@ impl Checker<'_> {
                 let inside = self.fit(member, &Label::Object(parts, span), true, fit)?;
                 Ok(Shape::Tag(tag, inside.into()))
             }
+            Label::Value(id) if self.types.is_union(self.present(place.ty)) && self.is_value(label) => {
+                // The value is one of a member, so the others are not looked at.
+                let value = self.expr(id, Some(place.ty))?;
+                let (at, union) = (value.span, self.present(place.ty));
+                let Some(i) = self.fields(union)?.iter().position(|(_, member)| *member == value.ty) else {
+                    fit.tests.push(self.operate(BinOp::Eq, place, value, at)?);
+                    return Ok(Shape::Value(None));
+                };
+                fit.tests.push(self.has_tag(place.clone(), i + 1, at)?);
+                let whole = if self.types.nullable(place.ty).is_some() { self.member(place, 0)? } else { place };
+                let member = self.member(whole, i)?;
+                let shape = self.shape_of(&value);
+                fit.tests.push(self.operate(BinOp::Eq, member, value, at)?);
+                Ok(Shape::Tag(i + 1, shape.into()))
+            }
             Label::Type(_) | Label::Value(_) => {
                 let (shape, test, _) = self.simple(place.clone(), place, label)?;
                 fit.tests.push(test);
                 Ok(shape)
             }
         }
+    }
+
+    /// Whether a label is a value other than `null`, not a type.
+    fn is_value(&mut self, label: &Label) -> bool {
+        matches!(label, Label::Value(id) if !matches!(self.ast().exprs[*id].kind, ExprKind::Null)) && self.label_type(label).is_none()
     }
 
     fn fit_name(&mut self, place: E, name: Id<Expr>, fit: &mut Fit) -> Res<Shape> {
@@ -323,7 +346,9 @@ impl Checker<'_> {
                 let types = [&[self.tagged(t, tag)?], types_after].concat();
                 if let Some(mut found) = self.gap(rows, &types, wanted, tables)? {
                     let name = self.tag_names(t, &[tag])?.remove(0);
-                    found[0] = if found[0] == "_" { name } else { format!("{name} {}", found[0]) };
+                    // `C.B` says of which enum it is.
+                    let says_all = matches!(self.types.kind(types[0]), T::Enum(_) | T::Bool);
+                    found[0] = if found[0] == "_" { name } else if says_all { std::mem::take(&mut found[0]) } else { format!("{name} {}", found[0]) };
                     return Ok(Some(found));
                 }
             }
@@ -339,6 +364,8 @@ impl Checker<'_> {
                 Shape::Parts(parts) => [&parts[..], &row[1..]].concat(),
                 _ => [&vec![Shape::Any; fields.len()][..], &row[1..]].concat(),
             };
+            // One that is compared with the whole says nothing about its parts.
+            let rows: Vec<_> = rows.into_iter().filter(|row| !matches!(row[0], Shape::Value(_))).collect();
             let fields_types: Vec<Ty> = fields.iter().map(|(_, ty)| self.types.head(*ty)).collect();
             let types = [&fields_types[..], types_after].concat();
             let Some(mut found) = self.gap(rows.iter().map(spread).collect(), &types, spread(&wanted), tables)? else { return Ok(None) };

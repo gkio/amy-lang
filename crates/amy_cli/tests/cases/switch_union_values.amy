@@ -1,0 +1,59 @@
+// A value in a `case` is one of a member of the union, and says nothing about the other members.
+enum Color { Red, Green }
+struct Point { x: i64, name: string }
+type Any = Point | Color | bool | string | f64
+const KNOWN = "known"
+
+function say(a: Any | null, other: string): string {
+  switch (a) {
+    case Color.Red: return "red"
+    case true: return "yes"
+    case "x": case KNOWN: return "a word"
+    case other: return "the other"
+    case 1.5: return "number"
+    case Point { x: 1 }: return "one"
+    case null: return "nothing"
+    case Point { name }: return name
+    case Color.Green: return "green"
+    case false: return "no"
+    case string: return `text ${a}`
+    case f64: return `float ${a}`
+  }
+}
+const all: (Any | null)[] = [Color.Red, Color.Green, true, false, "x", "known", "o", "z", 1.5, 2.5, null, { x: 1, name: "n" }, { x: 2, name: "two" }]
+for (const a of all) print(say(a, "o"))
+
+type Small = u8 | string
+function small(s: Small): i64 {
+  switch (s) { case 0: return 100
+    case "": return 200
+    case u8: return s as i64
+    case string: return s.length }
+}
+print([small(0), small(7), small(""), small("abc")])
+
+// Also as a part of something else, and with a condition.
+type Value = string | i64
+struct Entry { key: string, value: Value }
+function entry(e: Entry): string {
+  switch (e) { case { value: "a" }: return "a"
+    case { key: "k", value: 5 }: return "five"
+    case { value: string }: return "text"
+    case { key }: return key }
+}
+print([entry({ key: "k", value: "a" }), entry({ key: "k", value: 5 }), entry({ key: "j", value: 5 }), entry({ key: "k", value: "b" })])
+//= red
+//= green
+//= yes
+//= no
+//= a word
+//= a word
+//= the other
+//= text z
+//= number
+//= float 2.5
+//= nothing
+//= one
+//= two
+//= [100, 7, 200, 3]
+//= [a, five, j, text]

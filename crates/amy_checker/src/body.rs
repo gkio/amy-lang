@@ -1031,20 +1031,25 @@ impl Checker<'_> {
                     }
                     _ => {
                         let value = self.expr(id, Some(place.ty))?;
-                        let shape = match value.k {
-                            K::Int(i) if matches!(self.types.kind(value.ty), T::Enum(_)) => tagged(i as usize + 1),
-                            K::Bool(b) => tagged(b as usize + 1),
-                            K::Int(n) => Shape::Value(Some(Plain::Int(n))),
-                            K::Float(n) => Shape::Value(Some(Plain::Float(n))),
-                            K::Str(text) => Shape::Value(Some(Plain::Text(text))),
-                            _ => Shape::Value(None),
-                        };
-                        (shape, self.operate(BinOp::Eq, place, value, span)?, span)
+                        (self.shape_of(&value), self.operate(BinOp::Eq, place, value, span)?, span)
                     }
                 }
             }
             _ => unreachable!("only a pattern"),
         })
+    }
+
+    /// What a `case` with this value asks for.
+    pub(super) fn shape_of(&self, value: &E) -> Shape {
+        let tagged = |tag| Shape::Tag(tag, Shape::Any.into());
+        match value.k {
+            K::Int(i) if matches!(self.types.kind(value.ty), T::Enum(_)) => tagged(i as usize + 1),
+            K::Bool(b) => tagged(b as usize + 1),
+            K::Int(n) => Shape::Value(Some(Plain::Int(n))),
+            K::Float(n) => Shape::Value(Some(Plain::Float(n))),
+            K::Str(text) => Shape::Value(Some(Plain::Text(text))),
+            _ => Shape::Value(None),
+        }
     }
 
     /// Whether a label is a list of what to ask of the parts of a tuple.
