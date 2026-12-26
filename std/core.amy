@@ -2480,9 +2480,32 @@ function wakeNext() {
 
 /// Writes a value and a line break to standard output.
 export function print<T>(value: T) {
+  if (value._printLong()) return;
   let line = takeLine();
   value.format(mut line);
   printLine(line);
+}
+
+extend string {
+  /// Prints a text that is too long to be kept from where it is, without a copy. Returns whether this was one.
+  _printLong(): bool {
+    if (this.length <= 65536) return false;
+    printLong(this);
+    return true;
+  }
+}
+extend<T> T { _printLong(): bool { return false; } }
+
+function printLong(text: string) {
+  __noInline();
+  unsafe {
+    if (__threaded()) holdOutput();
+    mut output = amy_output()[0];
+    writeOutput();
+    if (!output.lost && !(writeAll(1, text._bytes) && writeAll(1, "\n"._bytes))) output.lost = true;
+    if (output.lost) stopNow(LOST);
+    if (__threaded()) releaseOutput();
+  }
 }
 
 /// Writes a value and a line break to standard error at once, and before that everything that was printed.
