@@ -379,6 +379,27 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** `-Oz` for all of it, which is no smaller than this but makes loops of the program slow; `String(x)` of the browser for fractions, since every engine would need a check that it writes them as Amy does.
 - **Numbers:** 220 to 170 KB. Scrolling through 10,000 tasks takes 2.3 to 2.6 ms of work for each picture before and after, in turns, at 60 pictures a second.
 
+### A long word is measured in parts in a page
+
+- **Why:** a browser only says how wide a text is, so `wordOf` in `std/web/window.js` measured for each letter of a word all that is before it, too. A word ends at a space. So a paragraph in Chinese or Japanese, a long address, base64
+  or JSON without spaces is one word, and each key in it measured the square of its length.
+- **Decision:** from 32 letters on, go on with the last four, wherever both sides are ASCII, Chinese, Japanese, Korean or an emoji. Four letters are enough for `ffi` and for letters that move closer together. Words of up to 32 letters get the same bytes as before.
+- **More precise than before:** browsers add up widths with 32 bits, so 4,000 Chinese letters together are 1.4 points off from what each says alone. In parts it is 0.005.
+- **The known words have two generations.** At 20,000 all were forgotten, so a text with more different ones measured all of them again at each key. Now a new map begins after 10,000, and what is still used moves over.
+- **Not taken:** two generations of 20,000, which take 41 instead of 20 MiB at the peak. With 10,000 it is 22, and as fast.
+- **Checked:** 3,168 texts in twelve kinds of writing and twelve fonts with ligatures or without: the same letters, and each as wide as before to 0.0012 points and at the same place to 0.05.
+- **Still open:** scripts whose letters are joined, such as Arabic and Thai, and long words in Greek or Cyrillic are measured as before. A key in a Chinese paragraph still asks the browser once for each letter, only for short texts.
+- **Numbers** (WebKit without a window on an M1 Max in use, median of six keys):
+
+| One key in an input with | Before, ms | After, ms | Letters measured |
+| --- | ---: | ---: | ---: |
+| 250 Chinese letters | 9 | 4 | 32,525 → 4,669 |
+| 1,000 | 65 | 13 | 505,192 → 18,760 |
+| 4,000 | 856 | 18 | 8,020,039 → 74,570 |
+| base64, 1,000 | 251 | 12 | 505,012 → 18,582 |
+| 160,000 letters with more than 20,000 different words | 165 | 16 | 1,520,816 → 73 |
+| 4,000 letters of usual words | 2 to 5 | 2 to 9 | 60 → 60 |
+
 ### An unchanged program starts without being parsed ([#92](https://github.com/gkio/amy-lang/pull/92))
 
 - **Why:** the kept program is named after a hash of its LLVM IR. So `amy run` had to read, parse, check and generate everything, only to find out that nothing had changed.

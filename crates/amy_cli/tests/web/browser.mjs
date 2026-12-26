@@ -65,8 +65,9 @@ async function open(site) {
   await send('Page.enable')
   const size = (width, height) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false })
   await size(900, 640)
-  // Counts the pictures that the page asks for.
-  await send('Page.addScriptToEvaluateOnNewDocument', { source: 'window.asked = 0; const real = requestAnimationFrame; window.requestAnimationFrame = (then) => { asked++; return real(then) }' })
+  // Counts the pictures that the page asks for, and the letters that it measures.
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: `window.asked = 0; const real = requestAnimationFrame; window.requestAnimationFrame = (then) => { asked++; return real(then) }
+    window.measured = 0; const pen = OffscreenCanvasRenderingContext2D.prototype, measure = pen.measureText; pen.measureText = function (text) { measured += text.length; return measure.call(this, text) }` })
   await send('Page.navigate', { url: site })
   return { send, run, size, printed }
 }
@@ -132,6 +133,30 @@ async function soon(what, expected, said = 'not what was expected') {
   const asked = await run('asked')
   await sleep(1000)
   assert.equal(await run('asked'), asked, 'pictures at rest')
+  assert.deepEqual(printed, [])
+}
+
+// ---- long texts ----
+{
+  const { send, run, printed } = await open(await serve(todo))
+  const input = `[...document.querySelectorAll('[role=textbox]')][0]`
+  await soon(() => run(`!!${input}`), true, `nothing opened: ${printed.join('\n')}`)
+  const [x, y] = await run(`(() => { const b = ${input}.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2] })()`)
+  for (const type of ['mousePressed', 'mouseReleased']) await send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+  await soon(() => run('document.activeElement.tagName'), 'TEXTAREA')
+  /** How many letters are measured until a text that was typed is shown. */
+  const measured = async (text) => {
+    await run('measured = 0')
+    await send('Input.insertText', { text })
+    await soon(async () => await run('measured') > 0, true)
+    await sleep(500)
+    return run('measured')
+  }
+  // A word without spaces, as all of a paragraph in Chinese is. Measured from its start for each letter, it would be two million.
+  assert.ok(await measured('水'.repeat(2000)) < 100000, 'a long word is measured again and again')
+  // More different words than are kept, and then one more letter.
+  await measured(` ${[...Array(21000).keys()].join(' ')} `)
+  assert.ok(await measured('x') < 1000, 'words that are still shown are measured again')
   assert.deepEqual(printed, [])
 }
 
