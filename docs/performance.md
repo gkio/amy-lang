@@ -401,7 +401,9 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** 64 MiB of addresses from `malloc` for each block, which its size had to tell from others: a block of `calloc` in the wrong place would have corrupted memory. Sizes that are powers of two, each with its own blocks: several of them wait at once
   then, and what grows is copied, 105 instead of 44 MB for the files. A fixed limit of 64 MiB: 40 arrays of 4 MB that are made anew each round took 1.8 times as long.
 - **As before:** maps, Linux, blocks above 64 MiB, and programs without pages: with `--sanitize`, or with threads in a library or on an Intel Mac.
-NUMBERS
+- **Cost:** what waits in the list, and 64 GiB of addresses, which tools show as virtual size. A program that cuts 40 files into lines had a footprint of 118 MB and has 144. The limit never falls again, as with pages.
+- **Numbers** (M cycles, medians of 3 in turns on a busy M1 Max; memory is the most that was resident): the files 418 → 280 and 822 → 44 MB; 60 copies of a text of 8 MB 141 → 49; 50 times `filter` over a million numbers 194 → 108;
+  200 times the same on ten threads 983 → 456 and 349 → 113 MB; 60 arrays of 3 to 6 MB from one thread to another 57 → 27 and 194 → 35 MB. Real programs hardly notice: AmyBuild with 16,000 modules takes as long and 596 instead of 572 MB, Sass 76 MB as before.
 
 ### LSP tests reuse their large-stack workers
 
