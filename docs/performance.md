@@ -829,6 +829,17 @@ Hardly anybody has one like these yet.
 - **What it costs:** a request after 2 to 3 seconds of silence takes 57 to 65 → 81 to 116 µs of a processor if there are more than 256 clients, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes up to 0.3 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
   of `patience` later than before, at most about 2 s, never earlier. A server is 34 KB larger. If `patience` is less than 0.8 s, nothing rests.
 - **Not measured:** Linux. A page is 4 KB there, so it should be about 8 KB for each connection with a small handler.
+### Comparing with what can be `null` copies nothing
+
+- **Why:** in `file.folder == name`, where only `folder` can be `null`, both sides had to have the same type first. So `name` became a `string | null`, which owns its text: a copy, freed right after the comparison.
+- **Decision:** a function for each order, `sameOrNull` and `sameAsOrNull` in `core.amy`, asks for `null` and then compares as usual. Both sides are arguments that it only looks at, so the rules about owners are those of any call.
+  It is used if both sides are the same type but for the `null`, and that type has something to free. Structs and arrays work the same way. Before, these did not
+  compile there if the one that cannot be `null` belonged to something.
+- **Not taken:** lending a text to the new `string | null`. That needs new rules about owners, and the parameters of [#221](https://github.com/gkio/amy-lang/issues/221) need them, not this. A union (`entry.key == name` with `string | i64`) still copies, and so
+  does the text in `file.tag == { name }`.
+- **Cost:** none found. Numbers have no owner and take the way they took, so programs without such a line keep their machine code.
+- **Numbers** (M1 Max, 5 rounds in turns, median cycles for each comparison): `file.folder == folder` over 10,000 files 35.8 → 4.0 (172 → 20 instructions), as fast as with `file.folder != null &&`
+  in front. Names of up to 23 bytes 6.9 → 1.9, `issue.owner != issue.title` 32.6 → 5.0.
 
 ### Each `bool` of an array is a byte ([#98](https://github.com/gkio/amy-lang/pull/98), [#164](https://github.com/gkio/amy-lang/issues/164))
 
@@ -1088,6 +1099,11 @@ Do not start again without new facts.
 | Let idle connections go of buffers over 16 KiB | 9 % more instructions for uploads of 20 KB. 64 KiB costs nothing there |
 | Aligning all functions and loops to 64 bytes | hides chance, but `sieve` and `sort` are 5 % slower on Intel |
 | [CodSpeed](https://codspeed.io/docs/instruments/index)'s Valgrind, which weighs each instruction by what it costs on a Zen 4, instead of the misses that every Valgrind counts | For 12 programs that became 5 % faster or slower, the estimate was off by 33 % with instructions alone, 19 % with misses and 17 % with weights too, for 3 to 5 times the work of counting instructions, where misses take twice, and one more thing to install. Reading `twitter` became 10 % faster: misses said 13 %, weights said nothing. Wrong guesses at branches improved nothing either |
+| Compare texts of 17 to 32 bytes without `memcmp` | up to 2.3 times faster there, but 12 or 40 bytes get 1.2 to 1.4 times slower, since `sameText` is no longer built into loops |
+| Look up JSON fields in another order by a hash | at most 1.6 times fewer instructions for wide objects, 5 to 16 % more for usual ones |
+| Read more than 19 digits in `parseFloat` faster | twice as fast there, but 17 digits, which is what programs write, 14 % slower |
+| Let threads without work stop after a time instead of a number of rounds | nothing left to gain with the stands of [#176](https://github.com/gkio/amy-lang/pull/176) |
+| Keep the value next to the index in `if (xs[j] < xs[least]) least = j` | selection sort 516 → 192 ms by hand, but the compiler would have to know this one pattern; C from Apple's clang is as slow (553 ms), so people write it by hand |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.

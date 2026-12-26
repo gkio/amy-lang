@@ -32,3 +32,32 @@ struct Tree { left: Tree | null, value: i64, right: Tree | null }
 function tree(depth: i64): Tree | null { return depth == 0 ? null : { left: tree(depth - 1), value: depth, right: tree(depth - 1) } }
 print(`${tree(5) == tree(5)} ${tree(5) == tree(4)}`)
 //= true false
+// One side can be null, the other one has an owner and stays where it is. Both run once, from left to right.
+struct Page { title: string | null, name: string, first: Named | null, main: Named, words: string[] | null, tags: string[] }
+function text(n: i64): string { print(`text ${n}`); return `text ${n} needs memory of its own` }
+function maybe(n: i64): string | null { print(`maybe ${n}`); return n < 0 ? null : `text ${n} needs memory of its own` }
+function named(at: Point | null): Named { return { name: "one", at, tags: ["x", "y"] } }
+function mixed(p: Page) {
+  print(`${p.title == p.name} ${p.name != p.title} ${p.title == "one"} ${p.first == p.main} ${p.main != p.first} ${p.words == p.tags} ${p.tags != p.words}`)
+}
+mixed({ title: "one", name: "one", first: named(a), main: named(a), words: ["x"], tags: ["x"] })
+//= true false true true false true false
+mixed({ title: "two", name: "one", first: named(null), main: named(a), words: ["x"], tags: ["y"] })
+//= false true false false true false true
+mixed({ title: null, name: "", first: null, main: named(a), words: null, tags: [] })
+//= false true false false true false true
+print(`${maybe(1) == text(1)} ${text(2) == maybe(2)} ${maybe(-3) == text(3)} ${text(4) != maybe(5)}`)
+//= maybe 1
+//= text 1
+//= text 2
+//= maybe 2
+//= maybe -3
+//= text 3
+//= text 4
+//= maybe 5
+//= true true false true
+function change(mut name: string): string | null { const old = name; name = "changed, and this needs memory as well"; return old }
+let name = text(6)
+//= text 6
+print(`${name == change(mut name)} ${change(mut name) == name}`)
+//= true true
