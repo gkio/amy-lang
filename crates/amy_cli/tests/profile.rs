@@ -124,6 +124,16 @@ fn counts_exactly() {
     assert_eq!((runs("iterations", "spin"), runs("calls", "spin"), runs("calls", "heavy"), runs("calls", "light")), (30_000_000, 2, 1, 1));
 }
 
+/// Leaving a group without tasks looks at none, and one look is enough for a group with others inside. When each of these 300
+/// groups looked at every task, that was almost 39,000 calls, and now it is less than 5,000.
+#[test]
+fn leaving_groups_does_not_look_at_every_task() {
+    let amy = Profiler::new("leaving");
+    let run = amy.run(&["--collect", "counts", "tests/profile/leaving.amy"]);
+    let looks = sum(&amy.rows(&run, "counts").into_iter().filter(|row| row["what"] == "calls" && row["function"] == "isCancelled").collect::<Vec<_>>(), "runs");
+    assert!((400..10_000).contains(&looks), "{looks}");
+}
+
 #[test]
 fn tells_turnover_from_what_is_held() {
     let amy = Profiler::new("memory");
