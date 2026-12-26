@@ -104,6 +104,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 550 sheets on one thread, with reading them: 14 ms, grass (Rust) 60, native Dart Sass 262. Without reading 3.2 ms, so that is where any further gain would be.
 - **No gain in time:** exact room for the list of nodes. It saved 5 % of the allocated bytes.
 
+### AmyBuild copies `public` without having it in memory
+
+- **Why:** `amybuild build` read all files of `public` before it wrote the first one. So 500 MB of videos took 508 MB of memory, and each byte went through the program twice.
+- **Decision:** `copyFile` in `"fs"`. On the disk of a Mac, a new file shares the content of the old one (`clonefile`), and nothing is read or written. Everywhere else it reads and writes a megabyte at a time. AmyBuild remembers where a
+  file is, and copies it when it writes the result.
+- **The old way in every doubt:** a clone also takes over rights, dates, flags and notes of macOS. So only a file with the usual rights and without flags is cloned, the notes are removed and the date is now. If there is a file already, if it
+  is on another disk, or if the disk cannot do it, the content is written.
+- **Not taken:** clones of small files. One takes 0.2 ms at any size, which is as much as writing half a megabyte, and with 3,000 small files on many threads the build took twice as long. So they begin at a megabyte, and AmyBuild
+  still reads files below 64 KB at once. Pieces of 64 KB, as `File.read` gives them, took up to 1.4 times as long to write as the whole file. `FICLONE` on Linux: only btrfs, XFS and few others have it.
+- **Numbers** (M1 Max at load 200, old and new in turns, the least of 4 runs, `public` with 500 MB in 100 files): into a new folder 0.15 → 0.02 s and 508 → 5 MB, over the last result 0.14 → 0.06 s and 508 → 32 MB. 300 files of 400 KB:
+  0.10 → 0.05 s and 128 → 16 MB. 3,000 files of 2 KB: the same. All files are the same, and so are their rights.
+
 ### Sass CLI indexes discovered import paths
 
 - **Why:** Looking up an import scanned the list of every source file seen so far.

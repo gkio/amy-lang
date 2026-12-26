@@ -6,6 +6,40 @@ export const nameAt = 21;
 export const modifiedAt = 6;
 export const sizeAt = 12;
 
+// ---- copying ----
+
+extern function stat(path: Ptr<u8>, to: Ptr<i64>): i32;
+extern function clonefile(from: Ptr<u8>, to: Ptr<u8>, flags: u32): i32;
+extern function utimes(path: Ptr<u8>, times: Ptr<i64>): i32;
+extern function unlink(path: Ptr<u8>): i32;
+extern function listxattr(path: Ptr<u8>, names: Ptr<u8>, size: i64, options: i32): i64;
+extern function removexattr(path: Ptr<u8>, name: Ptr<u8>, options: i32): i32;
+extern function strlen(text: Ptr<u8>): i64;
+
+/// Makes a new file that shares what is in another one until somebody changes either, so nothing is read or written. It then is
+/// as if it was written now. False if the disk cannot do that, if there is something at `to`, if anything is unusual about `from`,
+/// or if it has less than a megabyte: writing that is as fast, and twice as fast if many threads do it.
+export function cloneFile(from: Ptr<u8>, to: Ptr<u8>): bool {
+  let found: i64[32];
+  let names: u8[4096];
+  unsafe {
+    if (stat(from, __address(found[0])) != 0 || found[sizeAt] < 1 << 20) return false;
+    // A clone gets the rights of the original. So this has to be a file, and no folder, with those that new files usually have.
+    if ((found[0] >> 32 & 0xffff) != 0o100644) return false;
+    // It also gets the flags, such as that nobody can change it, or that iCloud has the content.
+    if (found[14] >> 32 != 0) return false;
+    // 2 is CLONE_NOOWNERCOPY.
+    if (clonefile(from, to, 2) != 0) return false;
+    // What macOS notes about a file, such as where it was loaded from, is only true for the original. It keeps some of its own on
+    // every file, which nobody can remove.
+    const size = listxattr(to, __address(names[0]), 4096, 0);
+    for (let at = 0; at < size; at += strlen(__address(names[at])) + 1) removexattr(to, __address(names[at]), 0);
+    if (size >= 0 && utimes(to, null) == 0) return true;
+    unlink(to);
+    return false;
+  }
+}
+
 // ---- watching, with kqueue ----
 
 extern function kqueue(): i32;

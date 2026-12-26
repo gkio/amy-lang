@@ -1,4 +1,4 @@
-import { exists, fileInfo, watchFiles, openFile, readFile, remove, writeFile } from "fs"
+import { copyFile, exists, fileInfo, watchFiles, openFile, readFile, remove, writeFile } from "fs"
 const path = "/tmp/amy-fs-case.txt";
 
 try writeFile(path, "one\ntwo\n");
@@ -51,6 +51,31 @@ print((try readFile(path)) == text);
   print(fileInfo("/tmp/amy-fs-case\0.txt") == null);
 }
 //= 262144 true true
+//= true
+
+// A copy is a file of its own, with nothing there before and over another file, and over itself it stays what it is. It is so
+// large that a Mac shares the content, and that it takes more than one piece.
+{
+  const [from, to] = ["/tmp/amy-fs-from.txt", "/tmp/amy-fs-to.txt"];
+  const large = text.repeat(5);
+  try writeFile(from, large);
+  try { remove(to); } catch {}
+  try copyFile(from, to);
+  print((try readFile(to)) == large);
+  try writeFile(to, `${large}longer`);
+  print((try readFile(from)) == large);
+  try copyFile(from, to);
+  print((try readFile(to)) == large);
+  try copyFile(to, to);
+  try { copyFile("/tmp/amy-no-such-file", to); } catch (e) { print(`${e.code}: ${e}`); }
+  print((try readFile(to)) == large);
+  try remove(from);
+  try remove(to);
+}
+//= true
+//= true
+//= true
+//= ENOENT: cannot open /tmp/amy-no-such-file: No such file or directory
 //= true
 
 // The system says that a watched file changed, and nothing while it does not.
