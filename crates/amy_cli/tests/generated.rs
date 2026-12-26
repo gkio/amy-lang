@@ -168,7 +168,7 @@ fn a_long_top_level_calls_its_functions() {
     assert!(!arrows.is_empty() && !arrows.contains(&true), "{main}");
 }
 
-/// `amy run` cuts a program of this size into units. It still computes the same, and a report has the calls of all units.
+/// `amy run` and `amy build --quick` cut a program of this size into units. It still computes the same, and a report has the calls of all units.
 #[test]
 fn a_program_can_be_in_units() {
     let xs: Vec<i64> = (0..400).map(|i| i * 7).collect();
@@ -195,13 +195,20 @@ print(step0(seen, xs, 0))
 print(seen.all.join(\", \"))
 print(step100(seen, xs, 101))
 ";
-    let output = amy().arg("run").arg(source("units", &code)).output().unwrap();
-    let report = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{total}\n{}\n", all.join(", ")), "{report}");
-    let calls: Vec<&str> = report.lines().filter_map(|line| line.trim().strip_prefix("at ")?.split(' ').next()).collect();
-    let expected: Vec<String> = (100..400).rev().map(|i| format!("step{i}")).chain(["main".to_string()]).collect();
-    assert!(calls.len() > 10 && calls.iter().all(|call| expected.iter().any(|name| name == call)), "{report}");
-    assert!(calls.is_sorted_by_key(|call| expected.iter().position(|name| name == call)) && calls.first() == Some(&"step399"), "{report}");
+    let path = source("units", &code);
+    let program = path.with_extension("");
+    assert!(amy().args(["build", "--quick"]).arg(&path).arg("-o").arg(&program).status().unwrap().success());
+    let mut run = amy();
+    run.arg("run").arg(&path);
+    for mut command in [run, Command::new(program)] {
+        let output = command.output().unwrap();
+        let report = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{total}\n{}\n", all.join(", ")), "{report}");
+        let calls: Vec<&str> = report.lines().filter_map(|line| line.trim().strip_prefix("at ")?.split(' ').next()).collect();
+        let expected: Vec<String> = (100..400).rev().map(|i| format!("step{i}")).chain(["main".to_string()]).collect();
+        assert!(calls.len() > 10 && calls.iter().all(|call| expected.iter().any(|name| name == call)), "{report}");
+        assert!(calls.is_sorted_by_key(|call| expected.iter().position(|name| name == call)) && calls.first() == Some(&"step399"), "{report}");
+    }
 }
 
 /// LLVM reads and writes many bytes at once, but no bits.

@@ -123,9 +123,10 @@ pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
     end(clang, written)
 }
 
-/// Compiles the units of a program at the same time, each into a file next to `output`, and has `linker` make `output` of them.
-pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, output: &Path, libraries: &[String]) -> Result<(), String> {
-    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", output.display()).into()).collect();
+/// Compiles the units of a program at the same time, and has `linker` make `output` of them. `place` is where their files go, without
+/// the end of the name.
+pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, place: &Path, output: &Path, libraries: &[String]) -> Result<(), String> {
+    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", place.display()).into()).collect();
     let started: Vec<_> = objects.iter().map(|object| start(command(mode).arg("-c"), object, &[])).collect();
     // It reads everything before it starts to work, so none of them waits for long.
     let given = started.into_iter().zip(units).map(|(clang, unit)| {

@@ -130,7 +130,7 @@ its `main`, as `tcc -run` and LLVM's JITLink do. If nothing was compiled, that i
 have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
 
-**`run` compiles a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
+**`run` and `build --quick` compile a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
 change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
 are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
 to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
@@ -138,7 +138,7 @@ their code. A function with one caller is in the unit of that caller, and variab
 how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
 table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
 about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
-module, since its programs are compiled once and run often.
+module unless it is asked for `--quick`, since its programs are compiled once and run often.
 
 **`watch` compiles without optimizing, and without `clang` where it can.** Someone who has just saved a file waits for the result. So `amy_native`
 makes the program, as for tests (see below), and writes it into a file as if it was at address 0, with a list of where addresses

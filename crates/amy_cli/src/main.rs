@@ -2,7 +2,7 @@ mod events;
 mod watch;
 
 use amy_bundle::Order;
-use amy_codegen::{Mode, Generated};
+use amy_codegen::{Mode, Generated, units};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
 use amy_common::target::Target;
@@ -14,6 +14,7 @@ use amy_driver::object;
 use std::convert::Infallible;
 use std::ffi::{CString, OsString};
 use std::fmt::Display;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -30,6 +31,8 @@ const USAGE: &str = "usage:
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
   amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
+  amy build --quick <file.amy>     the same, on several processors. A large program is there two to four times sooner,
+                                   but can be a few percent slower, so leave it out for what others get
   amy build --wasm <file.amy>      make a folder with a web page that runs the program, for any web server
   amy run --wasm <file.amy>        run it as WebAssembly in Node, which has no windows
   amy record <file.amy> [args...]  run, and keep what the program does often. `amy record --more` adds to it
@@ -194,6 +197,8 @@ struct Build<'a> {
     cpu: Option<&'a str>,
     target: Target,
     recorded: bool,
+    /// In units, see `units.rs`.
+    quick: bool,
     kind: Kind,
     identity: Option<&'a str>,
     profile: Option<&'a str>,
@@ -210,7 +215,7 @@ enum Kind {
 impl<'a> Build<'a> {
     /// Options come first, in any order.
     fn read(mut args: &[&'a str], mode: Mode) -> Result<Build<'a>, String> {
-        let mut build = Build { file: "", output: None, mode, cpu: None, target: Target::HERE, recorded: false, kind: Kind::Program, identity: None, profile: None };
+        let mut build = Build { file: "", output: None, mode, cpu: None, target: Target::HERE, recorded: false, quick: false, kind: Kind::Program, identity: None, profile: None };
         while let [option, rest @ ..] = args
             && option.starts_with("--")
         {
@@ -223,6 +228,7 @@ impl<'a> Build<'a> {
                 Some(("--notarize", name)) => { build.profile = Some(name); continue }
                 None if *option == "--wasm" => { build.target = Target::WEB; continue }
                 None if *option == "--recorded" => { build.recorded = true; continue }
+                None if *option == "--quick" => { build.quick = true; continue }
                 None if *option == "--library" => Kind::Library,
                 None if *option == "--app" => Kind::App,
                 None if *option == "--dmg" => Kind::Disk,
@@ -242,6 +248,9 @@ impl<'a> Build<'a> {
         };
         if build.target != Target::HERE && (build.kind != Kind::Program || build.recorded) {
             return Err("`--target` is for programs, without `--library`, `--app`, `--dmg` and `--recorded`".into());
+        }
+        if build.quick && (build.target != Target::HERE || build.kind != Kind::Program || mode != Mode::Fast || build.cpu.is_some() || build.recorded) {
+            return Err("`--quick` is for programs of this computer, without any other option".into());
         }
         if build.target.web() && (mode != Mode::Fast || build.cpu.is_some()) {
             return Err("programs for the web are built without `--sanitize` and `--cpu`".into());
@@ -301,6 +310,15 @@ impl<'a> Build<'a> {
             let linked = made.and_then(|()| clang::link_with_zig(self.target, &object, output, &libraries));
             let _ = std::fs::remove_file(&object);
             return linked;
+        }
+        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if let Some(units) = self.quick.then(|| units::split(&ir, processors)).flatten() {
+            // Not next to the program, since nobody would delete them there if a signal ends this.
+            let folder = std::env::temp_dir().join(format!("amy-build.{:016x}", RandomState::new().hash_one(())));
+            std::fs::create_dir(&folder).map_err(|e| look::error(&format!("cannot create {}: {e}", folder.display())))?;
+            let made = clang::finish_units(self.mode, &units, &mut clang(), &folder.join("unit"), output, &libraries);
+            let _ = std::fs::remove_dir_all(&folder);
+            return made;
         }
         if !late.is_empty() {
             let made = clang::finish(clang::start(clang().args(more).args(clang::late(&late)), output, &libraries)?, &ir);
