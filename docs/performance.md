@@ -1514,6 +1514,20 @@ Oxc needs 8.4 ms for its simpler graph, in a pass that it makes anyway. Not take
 Against `rg --files`, which does not sort: 65 to 72 ms and 68 to 70 for VS Code, 109 to 113 and 104 to 111 for Linux. Medians of 9 in turns, three times, M1 Max. Rejected: reading level by level with `parallelMap`. That is less
 code and without locks, but it uses all threads, and was 0 to 7 ms slower.
 
+### What was found out once is read without a lock
+
+`apps/resolve` finds the file that an import means. Nearly all of it is asking the disk, and most questions come again: 24,428 imports of Nx lead to the same folders and `package.json` files.
+
+- **One question for each path.** `lstat` for a file whose folder is known says at once whether it is there and whether it is a link. Its real path comes from that of the folder, so nobody calls `realpath`.
+- **`Cache` instead of a map in a mutex.** Reading takes no lock and writes nothing, and only adding holds a lock, one of 32, for a moment. `get` takes 7 ns, and 16 with 8 threads. With a mutex around the maps, threads waited for each
+  other most of the time: the types of Nx took 129 ms with 8 threads, and 39 with `Cache`, both on a busy computer.
+- **References of a `tsconfig.json` are looked up by folder.** Nx has 248, and each file was compared with the list of each.
+
+Against oxc-resolver the first run takes 0.70 to 0.85 of the time, and a quarter to a half of it for Nx. Repeating takes 0.1 to 0.5. The table is in `apps/resolve/README.md`. AmyCalls follows imports with it: the same time as before within what repeats,
+and 11 to 15 MB more memory, for 25 more uses in Vite and 289 in Nx.
+
+Rejected: reading a whole folder after some questions about it. Counted, that would save a sixth of the questions for Playwright and nothing for Vite and Nx. Also keeping the answers for paths: 34 MB more for VS Code, and only repeats got faster.
+
 ### Watching files leaves some free for the rest of the program
 
 - **Why:** on macOS, each watched file is an open one, and a program could have at most 10,240. A larger project used up all of them. Then nothing else could be opened: no file, and no connection. `amybuild dev` did not answer any more, and
