@@ -585,6 +585,11 @@ Do not start again without new facts.
 | Let idle connections go of buffers over 16 KiB | 9 % more instructions for uploads of 20 KB. 64 KiB costs nothing there |
 | Aligning all functions and loops to 64 bytes | hides chance, but `sieve` and `sort` are 5 % slower on Intel |
 | [CodSpeed](https://codspeed.io/docs/instruments/index)'s Valgrind, which weighs each instruction by what it costs on a Zen 4, instead of the misses that every Valgrind counts | For 12 programs that became 5 % faster or slower, the estimate was off by 33 % with instructions alone, 19 % with misses and 17 % with weights too, for 3 to 5 times the work of counting instructions, where misses take twice, and one more thing to install. Reading `twitter` became 10 % faster: misses said 13 %, weights said nothing. Wrong guesses at branches improved nothing either |
+| Compare texts of 17 to 32 bytes without `memcmp` | up to 2.3 times faster there, but 12 or 40 bytes get 1.2 to 1.4 times slower, since `sameText` is no longer built into loops |
+| Look up JSON fields in another order by a hash | at most 1.6 times fewer instructions for wide objects, 5 to 16 % more for usual ones |
+| Read more than 19 digits in `parseFloat` faster | twice as fast there, but 17 digits, which is what programs write, 14 % slower |
+| Let threads without work stop after a time instead of a number of rounds | nothing left to gain with the stands of [#176](https://github.com/gkio/amy-lang/pull/176) |
+| Keep the value next to the index in `if (xs[j] < xs[least]) least = j` | selection sort 516 → 192 ms by hand, but the compiler would have to know this one pattern; C from Apple's clang is as slow (553 ms), so people write it by hand |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
