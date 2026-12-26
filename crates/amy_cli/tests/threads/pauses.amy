@@ -1,0 +1,66 @@
+// `sleep` of `"clock"` in light tasks: others go on meanwhile, except in calls that need their thread, and nobody ends it early.
+import { atEnd } from "cleanup";
+import { now, sleep } from "clock";
+import { Atomic } from "shared";
+import { Group } from "tasks";
+
+/// Something to sort. `holder` is the thread that is in a call which needs it, or 0.
+struct Item { holder: Ptr<Atomic<i64>> }
+
+extern function pthread_self(): i64;
+extern function amy_pointer(number: i64): Ptr<Atomic<i64>>;
+extern function qsort(items: Ptr<Item>, count: i64, size: i64, compare: (a: Ptr<Item>, b: Ptr<Item>) => i32): void;
+
+const MANY = 8;
+
+function hold(holder: Ptr<Atomic<i64>>) {
+  unsafe {
+    const thread = pthread_self();
+    holder[0].store(thread);
+    sleep(3);
+    if (pthread_self() != thread) print("a call that needs its thread went on with another one");
+    holder[0].store(0);
+  }
+}
+
+/// Each task waits until all have begun. With one thread, they only do so if the others let them.
+function wait(begun: Atomic<i64>) {
+  begun.add(1);
+  for (let i = 0; i < 1000 && begun.load() < MANY; i++) sleep(1);
+  if (begun.load() < MANY) print("a task that slept kept others from beginning");
+}
+
+function together() {
+  const begun = new Atomic(0);
+  const holder = new Atomic(0);
+  const group = new Group();
+  for (let i = 0; i < MANY; i++) {
+    group.task(() => {
+      wait(begun);
+      unsafe {
+        const item: Item = { holder: __address(holder) };
+        const items = [item, item];
+        if (i == 0) { qsort(__address(items[0]), 2, 8, (a, b) => { unsafe { hold(a[0].holder); } return 0; }); return; }
+        // It may have to do this while the program ends, and then no other task may go on here.
+        if (i == 1) { sleep(20); const last = atEnd(item.holder as i64, address => { unsafe { hold(amy_pointer(address)); } }); return; }
+        for (let k = 0; k < 30; k++) {
+          if (holder.load() == pthread_self()) print("a task went on in the middle of a call that needs the thread");
+          sleep(1);
+        }
+      }
+    });
+  }
+}
+
+function cancelled() {
+  try {
+    const group = new Group();
+    for (let i = 0; i < 4; i++) group.task(() => { const start = now(); sleep(20); if (now() - start < 20000000) print("ended early"); });
+    sleep(5);
+    try group.cancel();
+  } catch (e) { if (e.code != "CANCELLED") print(e.message); }
+}
+
+together();
+cancelled();
+print("done");

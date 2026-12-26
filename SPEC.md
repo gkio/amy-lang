@@ -1325,7 +1325,11 @@ or from the top level, where it keeps the thread waiting. These let others go on
 - `read`, `write` and `accept` of a connection
 - `send` and `receive` of a channel
 - `join`, and the end of a group
-- `sleep(milliseconds)` from `"tasks"`
+- `sleep(milliseconds)` from `"tasks"`, and `sleep` and `sleepUntil` from [`"clock"`](#time)
+
+The two kinds of `sleep` differ in what happens if the group is cancelled: the one from `"tasks"` ends with an error, so it needs a `try`. The
+one from `"clock"` cannot fail and waits to the end. It keeps the thread in a function that C has called, since C may hold a lock that only
+this thread can give back, and in what [`atEnd`](#panics) does.
 
 Everything else keeps the thread: calculating, `readFile`, C functions, and `print` if nobody reads what was printed.
 Nothing interrupts a task that calculates. Tasks of the other threads go on, but as many such tasks as there are threads
@@ -1816,7 +1820,8 @@ for (let frame = 0; frame < 3; frame++) {
 ```
 
 The system can wake a program up later than it asked for, and does so by up to a few milliseconds if the computer is busy.
-Neither uses the processor while it waits.
+Neither uses the processor while it waits. In a [light task](#light-tasks), both let others go on meanwhile. The thread may be busy with
+one of them when the time is over, so what has to be on time to the millisecond belongs into a `group.thread`.
 
 ### Terminal
 
@@ -2124,6 +2129,7 @@ it in Node. Programs do and print the same as elsewhere, with these differences:
   `Cross-Origin-Embedder-Policy: require-corp`. Without them, tasks run one after the other, each when somebody waits for it, with the same results.
 - **A task that waits keeps its thread.** If all threads are busy, one that waits for a task, a channel, a `Mutex` or the time runs another task meanwhile, and goes on after that
   one. So tasks that wait for each other in turns need a thread each, and `group.thread` does not make one more. If none can go on, the program ends with "all tasks wait for one another".
+  With `sleep` from `"clock"`, the thread runs nothing else.
 - `sleep` lets the page go on if the browser can put a program aside (Chrome 137, Firefox 153, Safari 27 and later). In older ones it keeps the page busy.
 - Calls can be nested less deep: 6,000 to 15,000 times, as the browser decides how large the stack is.
 - Panics and errors nobody caught say what happened, but not where.

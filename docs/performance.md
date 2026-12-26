@@ -530,6 +530,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** on a busy M1 Max: the first `parallelMap` of a task, 3,200 items of 40 µs: 123 to 158 → 27 to 34 ms. 16,000 waiting tasks that each used `group.run` once, then 3 s of nothing: 0.33 to 0.52 → 0.08 to 0.11 s of
   processor time, and 325 → 287 MB, because a task begins with 32 places instead of 256.
 
+### `sleep` of `"clock"` lets other light tasks go on ([#211](https://github.com/gkio/amy-lang/issues/211))
+
+- **Why:** there are two functions with that name. The one of `"clock"` held up the system thread and all light tasks on it, and is the easier one to end up with, since it needs no `try`. With ten threads, ten requests that
+  slept stopped a server.
+- **Decision:** in a light task it waits as the one of `"tasks"` does, but without a group meanwhile, as a `Mutex` does it, so nobody ends it early. `"clock"` calls a function of the compiler, which is empty unless the
+  program has light tasks, so all others have the same machine code as before.
+- **It still keeps the thread** in functions that C calls and in what `atEnd` does. A lock that C holds belongs to the thread, and so does the list of what is left to do. Only functions for C that lead to `sleep` note that. A
+  note in each made `qsort` with a short comparison take 1.75 times the cycles.
+- **Not taken:** the same for the web, where a task that waits runs others on top of itself, and might have to wait for them.
+- **Cost:** 1.8 KB of code in programs with both. On macOS a light task wakes up about a tenth of the time too late, 1.0 instead of 0.05 ms for 10 ms, as with `sleep` of `"tasks"`: the exact timer costs an open file for each wait.
+- **Numbers** on a busy M1 Max: 1,000 tasks that sleep 100 ms 10.07 → 0.26 s. A server with 40 requests that sleep 500 ms each: the last one is done after 2,015 → 521 ms, and other requests meanwhile take
+  488 → 1.3 ms (median), and 13 ms at most.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every

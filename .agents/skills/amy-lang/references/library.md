@@ -151,7 +151,7 @@ through the set ones 24 times if one of 1,000 is, but slower if half of them are
 ## `"clock"`
 
 `now()` is nanoseconds since some moment, for measuring: `(now() - start) / 1000000` are milliseconds. `sleep(ms)` and
-`sleepUntil(time)` wait and keep the thread; in tasks, use `sleep` from `"tasks"`.
+`sleepUntil(time)` wait. In light tasks they let others go on, but a cancelled group does not end them: `sleep` from `"tasks"` does.
 
 ## `"terminal"`
 
