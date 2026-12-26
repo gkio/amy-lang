@@ -143,8 +143,7 @@ is a web server, and `dungeon.amy` is a game for the terminal. Larger programs a
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
 [`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyShrink](apps/amyshrink/README.md)
 makes videos smaller at top quality and measures every frame of the result. [`kanban`](apps/kanban/README.md) is a board for people
-and agents: a web server without accounts, where the address is the key. [`amyrm`](apps/rm/README.md) deletes folders: the names
-are free at once, the space follows in the background, and `--bury` keeps what you may want back.
+and agents: a web server without accounts, where the address is the key.
 
 ### AmyBuild
 
@@ -180,6 +179,19 @@ amybrew install ripgrep
   <source media="(prefers-color-scheme: dark)" srcset="apps/amybrew/images/speed-dark.svg">
   <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
 </picture>
+
+### amyrm
+
+<img align="right" alt="Amy holds a green shovel" src="assets/mascot/shovel.webp" width="128" height="150">
+
+[amyrm](apps/rm/README.md) deletes folders without the wait: with 50,000 files you can go on after 9 ms instead of 4.2 s. The space
+follows in the background, and `--bury` keeps what you may want back. It needs a Mac with Apple silicon, but not Amy:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/gkio/amy-lang/main/apps/rm/install.sh | sh
+amyrm node_modules
+amyrm --bury old-project && amyrm --undo
+```
 
 ### Amy Equalizer
 

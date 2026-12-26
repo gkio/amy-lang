@@ -1,9 +1,36 @@
-# amyrm
+<p align="center">
+  <img alt="Amy, a Jack Russell with a pink bandana, holds a green shovel as tall as she is" src="../../assets/mascot/shovel.webp" height="230">
+</p>
 
-Deletes files and folders, written in Amy. The names are free at once, and the space follows in the background. For macOS and Linux.
+<h1 align="center">amyrm</h1>
+
+<p align="center">
+  Deletes folders without the wait: 50,000 files, and you can go on after 9 milliseconds.<br>
+  The space follows in the background, and <code>--bury</code> keeps what you may want back.
+</p>
+
+## Install
 
 ```sh
-amy build apps/rm/main.amy -o amyrm
+curl -fsSL https://raw.githubusercontent.com/gkio/amy-lang/main/apps/rm/install.sh | sh
+```
+
+You need a Mac with Apple silicon and macOS 15 or later. The [script](install.sh) checks the download and puts one file into `~/.local/bin`, or
+into the folder that `AMYRM_BIN` names. It does not change `rm`. To get rid of it, delete that file.
+
+On Linux, or to build it yourself, with this repository and Rust:
+
+```sh
+cargo build --release
+target/release/amy build apps/rm/main.amy -o ~/.local/bin/amyrm
+```
+
+> [!NOTE]
+> **This is an early version**, and what it deletes without `--bury` is gone. It is tested on macOS and Linux.
+
+## Use
+
+```sh
 amyrm node_modules                   # returns at once, a second process deletes what was in there
 amyrm --wait node_modules            # returns when the space is free too, with several threads
 amyrm --bury old-project             # keeps it, on the same disk
@@ -14,6 +41,9 @@ amyrm --empty                        # deletes that for good
 
 `-r`, `-R`, `-f` and `-rf` are accepted, so `amyrm -rf node_modules` works too. The exit status is 0 if all is gone or on its way, 1 if
 something could not be deleted, and 2 if the command is wrong or a path is refused. Then nothing was touched.
+
+While the background works, the folder is still next to its old place, as `.amyrm-…`. Git can see it there, so wait for a moment before
+`git add -A`.
 
 ## How fast it is
 
@@ -56,6 +86,8 @@ folder is also looked up in the list of users if `HOME` cannot be trusted. A lin
 `/` behind its name.
 
 ## Not the same as rm
+
+So do not make `rm` an alias for it: scripts may use what it does not have.
 
 - It deletes folders without `-r`, and it never asks.
 - Other options, such as `-i` or `-v`, are errors. Nothing is deleted then.
