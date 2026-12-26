@@ -5,7 +5,7 @@ import { Settings } from "./settings"
 import { sha256, sha256OfText } from "./verify"
 import { curl, greeting, mayFallBack, mirrored } from "./mirrors"
 import { small } from "./spelling"
-import { ended, start, wait, isRunning, makeFolders, makeLink, nameOf, processId, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
+import { cleanUp, ended, start, wait, isRunning, makeFolders, makeLink, nameOf, processId, removeFile, renamePath, entryAt, linkTarget, Kind } from "./unix"
 
 /// `sum` is the SHA-256 that it has to have, or "" if nobody knows it: then it is loaded each time. `name` is how brew calls the
 /// file, and `link` the short name for it, or "". `words` are for curl, if the server wants to hear more than the address.
@@ -49,24 +49,21 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
   }
   if (missing.length > 0) {
     // What is left of an interrupted download goes on where it was. If that does not work out, it starts again.
-    const status = try load(settings, missing.map(i => copyOfDownload(downloads[i])), true, live, watch)
+    let ends = downloads.map(one => ({} as End))
+    try bring(settings, downloads, missing, true, live, watch, mut ends)
     const rest: i64[] = []
-    for (const i of missing) if (downloads[i].sum == "" ? status != 0 : !isRight(settings, downloads[i])) rest.push(i)
+    for (const i of missing) if (downloads[i].sum == "" ? isBroken(ends[i]) : !isRight(settings, downloads[i])) rest.push(i)
     for (const i of rest) if (exists(partOf(downloads[i].path(settings)))) try removeFile(partOf(downloads[i].path(settings)))
-    const again = rest.length == 0 ? 0 : try load(settings, rest.map(i => copyOfDownload(downloads[i])), !mayFallBack(), live, watch)
+    if (rest.length > 0) try bring(settings, downloads, rest, !mayFallBack(), live, watch, mut ends)
     for (const i of missing) {
       const one = downloads[i]
       const part = partOf(one.path(settings))
-      if (one.sum == "" && again != 0 && rest.length > 1) {
-        // Without a sum only curl knows whether it is all here, and it speaks of all of them together.
-        if (exists(part)) try removeFile(part)
-        if (try load(settings, [copyOfDownload(one)], !mayFallBack(), live, watch) != 0) wrong[i] = "Download failed."
-      } else if (one.sum == "" && again != 0 || !exists(part)) wrong[i] = "Download failed."
+      if (one.sum == "" && isBroken(ends[i]) || !exists(part)) wrong[i] = "Download failed."
       if (wrong[i] != "") { wrong[i] += `\n     URL: ${one.url}`; continue }
       const sum = one.sum == "" ? "" : try sha256(part)
       if (sum != one.sum) {
         try removeFile(part)
-        wrong[i] = `SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}\n     URL: ${one.url}`
+        wrong[i] = isBroken(ends[i]) ? `Download failed.\n     URL: ${one.url}` : `SHA-256 mismatch\nExpected: ${one.sum}\n  Actual: ${sum}\n     URL: ${one.url}`
         continue
       }
       try renamePath(part, one.path(settings))
@@ -75,6 +72,57 @@ export function fetchAll(settings: Settings, downloads: Download[], live: bool =
   for (let i = 0; i < downloads.length; i++) if (wrong[i] == "" && downloads[i].link != "") try shorten(settings, downloads[i])
   return wrong
 }
+
+/// How curl says that a download ended: its number for the error, the answer of the server, how many bytes came, how many the server
+/// had named, and how many seconds it wants to be left alone.
+struct End { code: i64 = 0, answer: i64 = 0, came: i64 = 0, named: i64 = 0, pause: i64 = 0 }
+
+/// With `--retry`, curl 8.14 forgets an error that it does not try again (curl/curl b42776b4f4). Then too few bytes came, or no answer.
+/// 416 only says that there is nothing after what is here.
+function isBroken(end: End): bool { return end.code != 0 || end.answer == 0 || end.answer != 416 && end.came < end.named }
+
+/// Whether the same can work a little later: a name was not found, the time was up, the connection broke, or the server is busy.
+function mayPass(end: End): bool {
+  return [5, 6, 16, 18, 28, 52, 56, 92].includes(end.code) || end.code == 22 && [408, 429, 500, 502, 503, 504].includes(end.answer)
+}
+
+/// How often a download goes on. A server that only sends a few bytes each time must not keep us for ever.
+const TURNS = 100
+
+/// Loads those of `which`, all at the same time. Where a connection broke, the next one goes on, as long as that brings something. The
+/// sum says at the end whether it fits together. One without a sum is never put together: it is only asked for again if nothing is here.
+function bring(settings: Settings, downloads: Download[], which: i64[], mirrors: bool, live: bool, watch: () => void, mut ends: End[]) throws {
+  const sizes = downloads.map(one => 0)
+  for (const i of which) sizes[i] = loaded(settings, downloads[i])
+  // How often in a row nothing came. Where curl has tried again itself, that is enough if nothing came at all.
+  const idle = downloads.map(one => one.sum == "" ? 0 : 3)
+  let open = which.map(i => i)
+  try load(settings, downloads, open, mirrors, false, live, watch, mut ends)
+  for (let turn = 0; turn < TURNS; turn++) {
+    const next: i64[] = []
+    let pause = 0
+    for (const i of open) {
+      if (!isBroken(ends[i])) continue
+      const size = entryAt(partOf(downloads[i].path(settings))).size
+      if (downloads[i].sum == "" && size > 0) continue
+      const grew = size > sizes[i]
+      sizes[i] = size
+      if (grew) idle[i] = 0
+      else {
+        if (idle[i] == 3 || !mayPass(ends[i])) continue
+        pause = larger(pause, larger(1 << idle[i], ends[i].pause))
+        idle[i]++
+      }
+      next.push(i)
+    }
+    if (next.length == 0) return
+    for (let i = 0; i < pause * 50; i++) { if (live) watch(); sleep(20) }
+    open = next
+    try load(settings, downloads, open, mirrors, true, live, watch, mut ends)
+  }
+}
+
+function larger(a: i64, b: i64): i64 { return a > b ? a : b }
 
 /// Brew takes files that end like this for unfinished ones, and deletes old ones. Each program has its own, so that two that load the
 /// same do not write into one file.
@@ -130,35 +178,45 @@ export function announced(settings: Settings, one: Download): i64 {
 
 function headOf(path: string): string { return `${path}.${processId()}.amybrew.head.incomplete` }
 
-/// With `mirrors`, the places that the user has set are asked instead of Homebrew.
-function load(settings: Settings, downloads: Download[], mirrors: bool, live: bool, watch: () => void): i64 throws {
+/// Asks for those of `which`, and says in `ends` how that went. With `mirrors`, the places that the user has set are asked instead of
+/// Homebrew. `quiet` is for a turn that goes on: what curl says about it would be in the middle of what is shown.
+function load(settings: Settings, downloads: Download[], which: i64[], mirrors: bool, quiet: bool, live: bool, watch: () => void, mut ends: End[]) throws {
   // One process for all, so that they share connections.
   const words = curl()
   for (const word of ["--parallel", "--parallel-max", "16"]) words.push(word)
   const first = words.length
-  const head = headOf(downloads[0].path(settings))
-  for (const one of downloads) {
+  const head = headOf(downloads[which[0]].path(settings))
+  const said = `${settings.cache}/downloads/${sha256OfText(downloads[which[0]].url)}.${processId()}.amybrew.said.incomplete`
+  for (const i of which) {
+    const one = downloads[i]
     if (words.length > first) words.push("--next")
     const asked = mirrors ? mirrored(one.url, one.name) : one.url.clone()
     // An address without encryption is only good if it is known what has to come.
     const ways = one.sum != "" && asked.startsWith("http:") ? "=http,https" : "=https"
-    for (const word of ["--fail", "--location", "--globoff", "--proto", ways, "--silent", "--show-error", "--retry", "3", "--connect-timeout", "15", "--continue-at", "-"]) words.push(word)
+    // Where only curl knows whether all of it is here, it must not forget an error.
+    const retries = quiet || one.sum == "" ? "0" : "3"
+    for (const word of ["--fail", "--location", "--globoff", "--proto", ways, "--silent", "--show-error", "--retry", retries, "--connect-timeout", "15", "--continue-at", "-"]) words.push(word)
+    if (quiet) words.push("--no-show-error")
+    for (const word of ["--write-out", `${i} %{exitcode} %{http_code} %{size_download} 0%header{content-length} 0%header{retry-after}\\n`]) words.push(word)
     for (const word of greeting(one.url, asked)) words.push(word)
-    if (live && downloads.length == 1) for (const word of ["--dump-header", head]) words.push(word)
+    if (live && which.length == 1) for (const word of ["--dump-header", head]) words.push(word)
     for (const word of one.words) words.push(word)
     for (const word of ["--output", partOf(one.path(settings)), asked]) words.push(word)
   }
-  const id = try start(words)
-  if (!live) return wait(id)
-  while (true) {
-    const status = ended(id)
-    watch()
-    if (status != null) {
-      if (downloads.length == 1 && exists(head)) try removeFile(head)
-      return status
-    }
-    sleep(20)
+  const id = try start(words, said)
+  let status: i64 | null = live ? ended(id) : wait(id)
+  while (status == null) { watch(); sleep(20); status = ended(id) }
+  if (live) watch()
+  // If curl does not say how one ended, its status has to do.
+  for (const i of which) ends[i] = { code: status, answer: 200 }
+  let lines = ""
+  try { lines = readFile(said) } catch (e) { }
+  for (const line of lines.split("\n")) {
+    const numbers = line.split(" ").map(word => parseInt(word) ?? 0)
+    if (numbers.length > 5) ends[numbers[0]] = { code: numbers[1], answer: numbers[2], came: numbers[3], named: numbers[4], pause: numbers[5] }
   }
+  cleanUp(said)
+  cleanUp(head)
 }
 
 /// The short name in the cache. Without it brew takes the file for something that nobody uses, and deletes it.

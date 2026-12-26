@@ -352,6 +352,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** `/usr/bin/env HOME=...` in front of each program, as brew does it. One more program to start took 1.3 ms for each step, 14 % of a short one. `start` gives the variables to `posix_spawn` instead.
 - **Numbers:** 200 steps, before the home folder and after both: 47,663 → 35,663 allocations, 7.4 → 7.8 MB allocated, a peak of 11.4 → 13.6 KB, and the same time (1.83 and 1.85 s, ordinary builds in turns).
 
+### A download goes on where its connection broke ([#55](https://github.com/gkio/amy-lang/issues/55))
+
+- **Why:** AmyBrew deleted what it had when a connection broke, tried once more from zero, and then gave up. A file that is longer than a connection lasts never came.
+- **Decision:** the first request is the same as before. Only after a break the next one asks for the rest, as long as each one brings something, and at most 100 times. If the sum is wrong in the end, or the server cannot send a part, the
+  file is loaded from zero once more, as before.
+- **A wrong result on the way:** a broken download without a sum was taken for whole. With `--retry`, curl 8.14 forgets the error, and with several files its status is only that of the last one. Now curl says for each file how it ended, and
+  has no `--retry` where its word is all there is.
+- **Numbers:** 50 MB over connections that break after 15 MB: 30 MB loaded and failed → 50 MB loaded and here. Without a break, the same requests as before.
+- **Not taken:** going on without a sum. Nobody would see that the file on the server is another one by now, so these start again from zero, once. Adding up the sum again after each break: the cost grows with the square of the breaks. Giving
+  up on a connection that is silent for a minute: a server that thinks for longer worked before.
+
 ### JSON escapes do not depend on where they are
 
 - **Why:** `JSON.stringify` loaded 16 bytes, used the first of them that needs an escape, and loaded the next 16 behind it. So each step waited for the one before, at every quote and line break in source code, logs or HTML.
