@@ -933,18 +933,21 @@ function tellTime(light: Ptr<Light>): bool {
     if (amy_peek(__address(light[0].first)) == 0) return false;
     const time = now();
     let any = false;
+    let overdue = false;
     while (true) {
       lock(light);
       const due = light[0].first != 0 && light[0].first <= time;
       const moment: Moment = due ? takeMoment(light, 0) : { at: 0, worker: null, wait: 0 };
       // The group cannot end before the lock is free.
-      const overdue = due && moment.wait == 0 && passLimit(moment.worker as Ptr<State>);
+      if (due && moment.wait == 0 && passLimit(moment.worker as Ptr<State>)) overdue = true;
       unlock(light);
-      if (!due) return any;
+      if (!due) break;
       any = true;
       if (moment.wait != 0) endWait(moment.worker, moment.wait, LATE);
-      else if (overdue) cancelWaits(light[0].lights, null);
     }
+    // Once for all of them, since it looks at every task.
+    if (overdue) cancelWaits(light[0].lights, null);
+    return any;
   }
 }
 
