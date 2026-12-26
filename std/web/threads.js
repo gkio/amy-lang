@@ -24,6 +24,8 @@ function connectThreads(page, write, most = globalThis.navigator?.hardwareConcur
   const slice = time => time < 0 ? 50 : Math.min(time, 50);
   const env = {
     amy_processors: () => 1 + helpers.length,
+    // Only the others say so.
+    amy_ready() {},
     write(file, at, size) { lines.write(file, page.bytes(at, size)); return size; },
     amy_parkAt: page.park(async (at, seen, time) => {
       const { value } = Atomics.waitAsync?.(words(), at >>> 2, seen, slice(time)) ?? { value: new Promise(done => setTimeout(done, 1)) };
@@ -145,6 +147,7 @@ export async function help({ module, memory, shared, mine, origin }, post) {
     write(file, at, size) { write(file, page.bytes(at, size).slice()); return size; },
     exit(status) { throw new Ended(status); },
     ui_wake() { post({ wake: true }); },
+    amy_ready() { post({ ready: true }); },
     // Each worker has a clock of its own.
     amy_now: () => performance.now() + performance.timeOrigin - origin,
     amy_mayPark: () => 0,
@@ -153,7 +156,6 @@ export async function help({ module, memory, shared, mine, origin }, post) {
   const { exports } = await WebAssembly.instantiate(module, { env });
   page.connect(exports);
   exports.__wasm_init_tls(mine);
-  post({ ready: true });
   try { exports.amy_serve(); } catch (error) {
     if (!(error instanceof Ended)) write(2, encoder.encode(`error ${explain(error)}\n`));
     // The first one decides, as elsewhere.
