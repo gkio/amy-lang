@@ -162,9 +162,9 @@ function leave(me: Ptr<Worker>, range: Ptr<Range>, inVain: bool) {
 }
 
 /// Whether there is nothing to take from this thread, although it should have something for others. They take the last
-/// task last. `top` would not do: if two take tasks at once, it can stay behind.
+/// task last. `top` would not do: if two take tasks at once, it can stay behind. Less than 0 is `NOWHERE`.
 function hasNone(me: Ptr<Worker>): bool {
-  unsafe { return me[0].gives != NEVER && amy_peek(__address(me[0].places[(me[0].end - 1) & me[0].mask])) == 0; }
+  unsafe { return me[0].gives != NEVER && amy_peek(__address(me[0].places[(me[0].end - 1) & me[0].mask])) <= 0; }
 }
 
 /// Makes tasks of what this thread would come to last, until there is something for everyone.

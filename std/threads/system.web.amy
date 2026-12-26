@@ -15,4 +15,5 @@ export function processors(): i64 { unsafe { return amy_processors() as i64; } }
 export function hasThreads(): bool { return false; }
 export function ownMemory(): i32 { return 0; }
 export function lendPages(memory: Ptr<u8>, size: i64) {}
+export function takePages(memory: Ptr<u8>, size: i64) {}
 export function isFirstThread(): bool { return true; }
