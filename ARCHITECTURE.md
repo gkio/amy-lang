@@ -129,16 +129,15 @@ its `main`, as `tcc -run` and LLVM's JITLink do. If nothing was compiled, that i
 have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
 
-**`run` and `build` compile a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
+**`run` and `build --quick` compile a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
 change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
 are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
 to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
 their code. A function with one caller is in the unit of that caller, and variables that only one unit uses stay unknown to the others. That is
 how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
 table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
-about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). For `build`, the
-number of units does not depend on the computer, so that others get the same file. It keeps one module with `--cpu`, `--recorded`, `--library`, `--app`, `--dmg`,
-`--target`, `--sanitize` and `AMY_UNITS=1`, and `amy profile` always does.
+about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
+module unless it is asked for `--quick`, since its programs are compiled once and run often.
 
 **`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
 `crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so

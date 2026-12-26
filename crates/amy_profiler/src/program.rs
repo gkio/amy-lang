@@ -129,8 +129,7 @@ impl Made {
         let failed = |e: std::io::Error| Failure::tool(format!("cannot write {}: {e}", listener.display()));
         write_command(&listener, LISTENER).map_err(failed)?;
         let output = near("out");
-        // In one unit, since it only listens to one clang.
-        let said = Command::new(amy).arg("build").arg(program).arg("-o").arg(&output).env("AMY_CLANG", &listener).env("AMY_UNITS", "1").stdin(Stdio::null()).output();
+        let said = Command::new(amy).arg("build").arg(program).arg("-o").arg(&output).env("AMY_CLANG", &listener).stdin(Stdio::null()).output();
         let said = said.map_err(|e| Failure::usage(format!("cannot run {amy}: {e}")))?;
         let heard = (fs::read_to_string(near("ll")), fs::read_to_string(near("arguments")));
         for file in [listener.clone(), near("ll"), near("arguments"), output] {
@@ -159,8 +158,8 @@ impl Made {
         Ok(Made { code: Code::read(&text), ir, flags, libraries, text })
     }
 
-    /// Makes an executable. With another `seed`, the code is at other places; 0 is as `amy build` makes it in one unit, but for the
-    /// order in which the linker of macOS puts functions.
+    /// Makes an executable. With another `seed`, the code is at other places; 0 is as `amy build` makes it, but for the order in
+    /// which the linker of macOS puts functions.
     pub fn link(&self, seed: u64, to: &Path) -> Result<(), Failure> {
         let mut clang = command(&self.flags);
         clang.args(["-Wno-unused-command-line-argument", "-x", "assembler", "-", "-o"]).arg(to).args(&self.libraries);

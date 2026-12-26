@@ -375,24 +375,23 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 
 - **Why:** one `clang` uses one processor. `amy run` of AmyBuild took 17 s after an edit on a busy M1 Max, nearly all of it there.
 - **Decision:** `units.rs` cuts the IR into up to eight modules, and as many `clang` compile them. Small functions are in each unit that calls them, a function with one caller is in
-  the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run` and programs of 16,000 lines of IR or more. `amy build` does it from 100,000 lines on, see
-  [below](#amy-build-compiles-the-largest-programs-in-units-too-6).
+  the unit of that caller, and a variable that only one unit uses stays its own. Only for `amy run`, `amy build --quick` and programs of 16,000 lines of IR or more.
 - **Not taken:** `llvm-split`, which copies nothing: `jsonfmt` needed 2.8 times the cycles. Without our copies it was 1.4 times. The same number of functions for each unit, the largest first, instead of the
-  order of calls: 3 % more. Sixteen units: no sooner, since one function of AmyBuild has 7,400 lines.
-- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `AMY_UNITS=1 amy build`. The same processor time, but all at once, and up to eight processes of 40 to 120 MB instead of one of 60 to 260.
+  order of calls: 3 % more. Sixteen units: no sooner, since one function of AmyBuild has 7,400 lines. Units for each `amy build`: its programs run often.
+- **Cost:** the program under `amy run` needs 0 to 4 % more cycles, so compare speed with `amy build`. The same processor time, but all at once, and up to eight processes of 40 to 120 MB instead of one of 60 to 260.
 - **Numbers** (empty cache, M1 Max at load 45, the best of 2 in turns): AmyBuild 17.2 → 6.2 s, `usage` 5.3 → 1.2, `amyshrink` 5.7 → 2.4, `calls` 1.8 → 0.8, `jsonfmt` 1.0 → 0.4. `jsonfmt` then needs 0.98 times the cycles, with `--width 80` 1.04 times
   (41 and 45 runs in turns).
 
-### `amy build` compiles the largest programs in units too ([#6](https://github.com/gkio/amy-lang/issues/6))
+### `amy build --quick` uses units as well ([#6](https://github.com/gkio/amy-lang/issues/6))
 
-- **Why:** `amy build` of AmyBrew spent over a minute in one `clang`, on one processor, and AmyBuild 15 s.
-- **Decision:** the same units from 100,000 lines of IR on, where one `clang` needs about 5 s. Their number does not depend on the computer, so that the same source gives the same file. Smaller programs, and those with `--cpu`,
-  `--recorded`, `--library`, `--app`, `--dmg`, `--target` or `--sanitize`, stay in one module, and so does everything in `amy profile`. `AMY_UNITS=1` asks for one, `AMY_UNITS=8` for up to eight in a smaller program.
-- **Not taken:** ThinLTO over the same units. The programs were no faster than without (`jsonfmt` 1.01 and 1.01 times the cycles of one module, with `--width 80` 1.03 and 1.03, `jsparse` 1.02 and 1.03), it took 20 to 60 % more processor
-  time and 1.2 to 2.3 times as long as units alone, and Apple's linker put the tables of calls in another order from time to time, so the file was not always the same. Copies of all functions in each unit, of those up to 50, 200 or 400 lines,
-  or copies that each unit has for itself: none of them makes up for the 3 %, which come from what LLVM only finds out about a function if it sees all calls.
-- **Cost:** 1 to 3 % more cycles for these programs (AmyBuild 1.02 to 1.03), and more memory while building: 0.3 → 0.7 GB for AmyBuild, 0.8 → 1.2 for AmyBrew.
-- **Numbers** (busy M1 Max, in turns, the least of 3, AmyBrew once): AmyBrew 73.6 → 25.5 s, AmyBuild 15.5 → 5.3, `amyshrink` 5.3 → 1.3. The same or a little less processor time.
+- **Why:** `amy build` of AmyBrew spends over a minute in one `clang`, on one processor, and AmyBuild 15 s.
+- **Decision:** `--quick` uses the [units](#a-large-program-is-compiled-in-units-6) of `amy run`. Without it, a program is the same to the byte as before.
+- **Not taken:** units for each `amy build`, since the 1 to 3 % could not be closed: copies of functions up to 50, 200 or 400 lines, of all functions, or copies that each unit has for itself left `jsonfmt --width 80` at 1.03 to 1.08 times the instructions
+  and `jsparse` at 1.05 to 1.14 (100 lines: 1.03 and 1.06). They come from what LLVM only finds out about a function if it sees all calls.
+- **ThinLTO over the same units:** no faster programs (`jsonfmt` 1.01 times the cycles, as with units alone), 20 to 60 % more processor time, 1.2 to 2.3 times as long as units alone, and Apple's linker put the tables of calls in another
+  order from time to time, so the file was not always the same.
+- **Cost:** with `--quick`, AmyBuild needs 1.03 times the cycles, and building takes more memory: 0.3 → 0.7 GB for AmyBuild, 0.8 → 1.2 for AmyBrew.
+- **Numbers** (busy M1 Max, in turns, the least of 3 to 5, AmyBrew once): AmyBrew 73.6 → 25.5 s, AmyBuild 15.5 → 5.3, `amyshrink` 5.3 → 1.3, `jsonfmt` half the time.
 
 ### A long top level calls its functions ([#64](https://github.com/gkio/amy-lang/issues/64))
 

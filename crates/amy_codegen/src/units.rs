@@ -37,9 +37,9 @@ enum Kind {
     Variable,
 }
 
-/// The units of a program that is large enough, at most `most`. The first one has `main`.
-pub fn split(ir: &str, most: usize) -> Option<Vec<Unit<'_>>> {
-    let count = (ir.lines().count() / LINES).min(MOST).min(most);
+/// The units of a program that is large enough, at most `processors`. The first one has `main`.
+pub fn split(ir: &str, processors: usize) -> Option<Vec<Unit<'_>>> {
+    let count = (ir.lines().count() / LINES).min(MOST).min(processors);
     (count > 1).then(|| cut(ir, count))
 }
 

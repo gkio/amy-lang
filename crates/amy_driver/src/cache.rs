@@ -84,9 +84,10 @@ impl Programs {
     }
 
     /// Compiles into `unfinished`. A large program is cut into units, which is several times faster but costs it a few
-    /// percent of its speed. So `amy profile` does without.
+    /// percent of its speed. So `amy build` only does it with `--quick`, and `amy profile` never.
     fn compile(&mut self, ir: &str) -> Result<(), String> {
-        if let Some(units) = (self.mode == Mode::Fast).then(|| units::split(ir, clang::processors())).flatten() {
+        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if let Some(units) = (self.mode == Mode::Fast).then(|| units::split(ir, processors)).flatten() {
             self.close();
             let mut linker = if self.in_memory() { clang::merge() } else { self.clang() };
             return clang::finish_units(self.mode, &units, &mut linker, &self.unfinished, &self.unfinished, &self.libraries);

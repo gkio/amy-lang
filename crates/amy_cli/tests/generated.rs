@@ -151,8 +151,7 @@ fn a_long_top_level_calls_its_functions() {
     assert!(!arrows.is_empty() && !arrows.contains(&true), "{main}");
 }
 
-/// A program of this size is cut into units. It still computes the same, a report has the calls of all units, and building it
-/// again makes the same file.
+/// `amy run` and `amy build --quick` cut a program of this size into units. It still computes the same, and a report has the calls of all units.
 #[test]
 fn a_program_can_be_in_units() {
     let xs: Vec<i64> = (0..400).map(|i| i * 7).collect();
@@ -181,17 +180,10 @@ print(step100(seen, xs, 101))
 ";
     let path = source("units", &code);
     let program = path.with_extension("");
-    // `amy build` only does so by itself with much more than this.
-    let build = || {
-        assert!(amy().env("AMY_UNITS", "8").arg("build").arg(&path).arg("-o").arg(&program).status().unwrap().success());
-        std::fs::read(&program).unwrap()
-    };
-    let built = build();
-    assert!(built.windows(11).any(|name| name == b"amy_calls.1"), "it has one table of calls, so it is not in units");
-    assert!(built == build(), "it differs when it is built again");
+    assert!(amy().args(["build", "--quick"]).arg(&path).arg("-o").arg(&program).status().unwrap().success());
     let mut run = amy();
     run.arg("run").arg(&path);
-    for mut command in [run, Command::new(&program)] {
+    for mut command in [run, Command::new(program)] {
         let output = command.output().unwrap();
         let report = String::from_utf8(output.stderr).unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{total}\n{}\n", all.join(", ")), "{report}");
