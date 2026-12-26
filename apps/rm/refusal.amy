@@ -1,0 +1,47 @@
+//! Which paths amyrm does not touch. Deciding this changes nothing and asks nobody, so each line of it can be tested without
+//! a program that deletes.
+
+/// Which file or folder something is, whatever path leads there.
+export struct Place { device: u64, inode: u64 }
+
+/// What is at a path: a link itself, never what it leads to.
+export struct Thing {
+  at: Place
+  isFolder: bool
+  /// It is on another disk than the folder that it is in.
+  mounted: bool
+}
+
+/// What nobody means to delete.
+export struct Guarded {
+  root: Place
+  /// The home folders of the user, each with all that it is in.
+  homes: Place[]
+  /// The current folder and all that it is in.
+  current: Place[]
+}
+
+/// Why a path is not deleted, or `null` if it can be. `thing` is `null` if there is nothing. The places decide, not only the
+/// text, so another way to write the same path changes nothing.
+export function refusal(path: string, thing: Thing | null, guarded: Guarded): string | null {
+  if (path == "") return "the path is empty"
+  const [_, name] = splitPath(path)
+  if (name == "") return "it is the whole disk"
+  if (name == "." || name == "..") return "the path ends with . or .."
+  if (thing == null || !thing.isFolder) return null
+  if (thing.at == guarded.root) return "it is the whole disk"
+  if (guarded.homes.includes(thing.at)) return "it is a home folder, or contains one"
+  if (guarded.current.includes(thing.at)) return "it is the current folder, or contains it"
+  if (thing.mounted) return "another disk is mounted there"
+  return null
+}
+
+/// The folder that a path is in, to open it, and the name in there. `/` behind the name does not count: `link/` is the link.
+/// The name is empty if there are only `/`.
+export function splitPath(path: string): [string, string] {
+  let end = path.length
+  while (end > 0 && path[end - 1] == "/") end--
+  let start = end
+  while (start > 0 && path[start - 1] != "/") start--
+  return [start == 0 ? "." : path.slice(0, start), path.slice(start, end)]
+}

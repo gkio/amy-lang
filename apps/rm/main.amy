@@ -1,0 +1,129 @@
+//! Deletes files and folders:
+//!
+//!   amyrm PATH...           the names are free when it returns, and the space follows
+//!   amyrm --wait PATH...    returns when the space is free too
+//!   amyrm --bury PATH...    keeps them, and `amyrm --undo` brings back what the last command took
+//!   amyrm --buried          lists what is buried
+//!   amyrm --empty           deletes that for good
+//!
+//! README.md says what it refuses and what happens when something goes wrong.
+import { args, quit } from "process"
+import { deleteBehind, deleteRecords, moveAway } from "./behind"
+import { bury, letGo, list, undo } from "./bury"
+import { closeRecord, forget, read, Record, stateFolder } from "./journal"
+import { Action, Options, readOptions } from "./options"
+import { System, thisSystem } from "./system"
+import { contain, examine, shown, Target } from "./target"
+import { isLargeOrFolder, removeAll, removeFew, Result, Voice } from "./tree"
+
+const USAGE = `usage: amyrm [-rf] [--wait] <path>...    the names are free at once, the space follows. With --wait, both
+       amyrm --bury <path>...            keeps them, on the same disk
+       amyrm --undo                      brings back what the last --bury took
+       amyrm --buried | --empty          lists what is buried, or deletes it for good`
+
+function printResults(results: Result[]): i64 {
+  let failed = 0
+  for (const result of results) {
+    failed += result.failed
+    for (const line of result.lines) printError(`amyrm: ${line}`)
+  }
+  return failed
+}
+
+function countFailed(results: Result[]): i64 { return results.reduce((sum, result) => sum + result.failed, 0) }
+
+/// Records of an earlier start that somebody still has to work on. What could not be deleted then is told now, once.
+function unfinished(system: System, state: string): Record[] {
+  const records: Record[] = []
+  let found = read(system, state, "deleting")
+  while (true) {
+    const record = found.pop()
+    if (record == null) return records
+    if (record.failures.length == 0) { records.push(record); continue }
+    for (const line of record.failures) printError(`amyrm: an earlier command could not delete ${line}`)
+    forget(state, "deleting", record.id)
+    closeRecord(record)
+  }
+}
+
+/// Deletes the paths. Whether all of them are gone, or on their way.
+function deletePaths(system: System, state: string | null, own targets: Target[], own records: Record[], options: Options): bool {
+  const few = targets.length == 0 ? [] : options.wait ? null : removeFew(system, targets)
+  let left: Target[] = []
+  if (few == null) left = targets
+  if (state != null) {
+    if (!options.wait) {
+      let away: Target[] = []
+      const here: Target[] = []
+      while (true) {
+        const target = left.pop()
+        if (target == null) break
+        // A small file is gone sooner than renamed.
+        if (isLargeOrFolder(target)) away.push(target); else here.push(target)
+      }
+      left = here
+      if (away.length > 0) {
+        let [record, others] = moveAway(system, state, away)
+        while (true) { const target = others.pop(); if (target == null) break; left.push(target) }
+        if (record != null) records.push(record)
+      }
+    }
+    // This comes before the first thread, since a process that has any cannot be doubled.
+    if (records.length > 0 && !deleteBehind(system, state, records)) deleteRecords(system, state, records)
+  }
+  if (few != null) return printResults(few) == 0
+  return left.length == 0 || countFailed(removeAll(system, left, Voice.Now)) == 0
+}
+
+function wrong(error: Error): never {
+  printError(`amyrm: ${error.message}`)
+  printError(USAGE)
+  quit(2)
+}
+
+const words = args()
+let options: Options = { action: Action.Help, paths: [], wait: false, force: false }
+try { options = readOptions(words) } catch (e) { wrong(e) }
+if (options.action == Action.Help) { print(USAGE); quit(0) }
+
+const system = thisSystem()
+let { targets, missing, refused } = examine(system, options.paths)
+if (refused.length > 0) {
+  for (const line of refused) printError(`amyrm: ${line}`)
+  printError("amyrm: nothing was deleted")
+  quit(2)
+}
+let status: i32 = 0
+if (!options.force) for (const path of missing) { printError(`amyrm: ${shown(path)}: No such file or directory`); status = 1 }
+
+const state = stateFolder(system)
+if (state == null && options.action != Action.Delete) { printError("amyrm: there is no home folder to note in what is buried"); quit(1) }
+const folder = state ?? ""
+// What is noted there would go with it, and nobody could find the things again.
+if (state != null && contain(system, targets, folder)) {
+  if (options.action == Action.Bury) { printError(`amyrm: ${shown(folder)} is in there, which has to stay to bring something back\namyrm: nothing was buried`); quit(2) }
+  options.wait = true
+}
+if (options.action == Action.Empty) letGo(system, folder)
+let records = state == null ? [] : unfinished(system, folder)
+if (options.action == Action.Empty && options.wait) {
+  if (deleteRecords(system, folder, records) > 0) { status = 1; unfinished(system, folder) }
+  quit(status)
+}
+if (options.action == Action.Delete) {
+  if (!deletePaths(system, state, targets, records, options)) status = 1
+  quit(status)
+}
+if (records.length > 0) deleteBehind(system, folder, records)
+switch (options.action) {
+  case Action.Bury: for (const problem of bury(system, folder, targets)) { printError(`amyrm: ${problem}`); status = 1 }
+  case Action.Undo: {
+    const { restored, problems } = undo(system, folder)
+    for (const line of restored) print(line)
+    for (const line of problems) { printError(`amyrm: ${line}`); status = 1 }
+    if (restored.length + problems.length == 0) { printError("amyrm: nothing is buried"); status = 1 }
+  }
+  case Action.List: for (const line of list(system, folder)) print(line)
+  default: { }
+}
+quit(status)

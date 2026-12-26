@@ -143,7 +143,8 @@ is a web server, and `dungeon.amy` is a game for the terminal. Larger programs a
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
 [`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyShrink](apps/amyshrink/README.md)
 makes videos smaller at top quality and measures every frame of the result. [`kanban`](apps/kanban/README.md) is a board for people
-and agents: a web server without accounts, where the address is the key.
+and agents: a web server without accounts, where the address is the key. [`amyrm`](apps/rm/README.md) deletes folders: the names
+are free at once, the space follows in the background, and `--bury` keeps what you may want back.
 
 ### AmyBuild
 

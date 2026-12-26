@@ -1,0 +1,554 @@
+//! Deletes folders with all that is in them, on several threads.
+//!
+//! Nothing here uses a whole path. Each folder is opened from the open one above it, never through a link, and what is in it is
+//! deleted from there. So whoever swaps a folder for a link meanwhile leads nobody out of the tree, and it can be as deep as it likes.
+//!
+//! The unit of work is what one read of a folder gives, up to 16 KB of names. While one thread deletes these, another one can read on,
+//! which shares a very large folder in the same way as many small ones. Nobody waits for the folders in a folder: who ends the last
+//! thing in it deletes it, and goes on with the one above.
+import { Channel, Sender } from "channels"
+import { Mutex } from "shared"
+import { Group } from "tasks"
+import { Place } from "./refusal"
+import {
+  closeFile, entryHere, entryIn, entryOfFile, environment, Found, isMounted, Kind, nameHere, openAbove, openIn, openMoreFiles, openPath,
+  processors, readAgain, readEntries, reason, removeFolderIn, System, unlinkHere, unlinkIn,
+} from "./system"
+import { shown, Target } from "./target"
+
+/// Deleting this many entries takes about as long as leaving the work to another process.
+const FEW = 24
+/// One thread alone deletes about this many before others help.
+const ALONE = 100
+/// A file from this size on also takes that long: 7 ms for each GB.
+const LARGE = 67108864
+
+/// What became of a target.
+export struct Result {
+  /// How many things could not be deleted. If there are none, all is gone.
+  failed: i64
+  /// The first of them, each with the reason.
+  lines: string[]
+}
+
+/// When to say what could not be deleted.
+export enum Voice { Now, Never }
+
+/// More than this gain nothing on APFS, since they wait for each other in the kernel.
+const THREADS = 4
+
+/// `AMY_WORKERS`, or as many as are useful here.
+function threadCount(system: System): i64 {
+  const wanted = parseInt(environment("AMY_WORKERS") ?? "")
+  if (wanted != null) return wanted < 1 ? 1 : wanted > 64 ? 64 : wanted
+  const there = processors(system)
+  return there < THREADS ? there : THREADS
+}
+
+/// Deletes all targets, and returns when all is gone that can go.
+export function removeAll(system: System, targets: Target[], voice: Voice): Result[] {
+  const plan = new Mutex(planFor(system, targets, openMoreFiles(system)))
+  // Threads cost more than they save in a small folder. With little room a part of a folder is small too, so this ends soon.
+  const first: Worker = { system, voice, few: -1, gone: 0, room: rooms(4096) }
+  while (first.gone < ALONE) {
+    const job = plan.use(plan => plan.take())
+    if (job.what == What.None) return plan.use(plan => plan.close())
+    first.run(plan, job)
+  }
+  {
+    const group = new Group()
+    for (let i = 1; i < threadCount(system); i++) group.thread(() => work(system, plan, voice))
+    work(system, plan, voice)
+  }
+  return plan.use(plan => plan.close())
+}
+
+/// Deletes the targets if that is a matter of a few entries, and says so. Otherwise it stops early, and some of them may be gone.
+export function removeFew(system: System, targets: Target[]): Result[] | null {
+  const plan = new Mutex(planFor(system, targets, 256))
+  const worker: Worker = { system, voice: Voice.Never, few: FEW, gone: 0, room: rooms(4096) }
+  while (true) {
+    const job = plan.use(plan => plan.take())
+    if (job.what == What.None) break
+    if (!worker.run(plan, job)) { plan.use(plan => plan.close()); return null }
+  }
+  return plan.use(plan => plan.close())
+}
+
+/// Whether deleting it takes so long that somebody would notice, or may do so.
+export function isLargeOrFolder(target: Target): bool { return target.isFolder || target.size >= LARGE }
+
+function rooms(size: i64): u8[] {
+  const room: u8[] = Array.withRoom(size)
+  for (let i = 0; i < size; i++) room.push(0)
+  return room
+}
+
+// ---- What is still to do ----
+
+/// Something with a name that nobody has begun with.
+struct Item {
+  name: string
+  /// Which one it has to be. The inode is 0 if it may be any.
+  at: Place
+  isFolder: bool
+  target: i64
+}
+
+/// An open folder. The first ones are those that the targets are in, and are only there to delete from.
+struct Folder {
+  name: string
+  /// Its index in `folders`, -1 for the first ones.
+  above: i64
+  target: i64
+  /// -1 while it is closed, see `rest`.
+  file: i32
+  at: Place
+  /// What has to end before the folder itself can go: reading it, the parts of it that were read, and the folders in it.
+  left: i64
+  /// How many threads use `file` now.
+  users: i64
+  /// How many of the folders in it are open.
+  below: i64
+  /// Something in it cannot be deleted, so it stays too.
+  stays: bool
+  /// Folders in it that nobody has begun with.
+  waiting: Item[]
+  /// Nobody is reading it, and there may be more to read.
+  unread: bool
+  /// It was read to its end.
+  read: bool
+  /// Whether it is in `ready`.
+  queued: bool
+  /// How much was deleted since it was read from the beginning, and how often it was.
+  gone: i64
+  rounds: i64
+}
+
+enum What { Open, Read, None }
+struct Job { what: What, folder: i64, file: i32, item: Item }
+
+/// What is needed to delete a folder in which nothing is left.
+struct End { name: string, file: i32, stays: bool, readAgain: bool, above: i64, aboveFile: i32, aboveAt: Place }
+
+struct Plan {
+  folders: Folder[]
+  /// Indexes of `folders` that can be used again.
+  free: i64[]
+  /// Folders with something to do. The newest is taken first, so few are open at a time.
+  ready: i64[]
+  /// Targets that are not done.
+  active: i64
+  results: Result[]
+  paths: string[]
+  /// How many folders are open, and from how many on those in between are closed.
+  open: i64
+  most: i64
+  /// One bell for each thread that waits for work.
+  asleep: Sender<bool>[]
+
+  mut take(): Job {
+    while (this.ready.length > 0) {
+      const at = this.ready[this.ready.length - 1]
+      mut folder = this.folders[at]
+      if (folder.file >= 0) {
+        const item = folder.waiting.pop()
+        if (item != null) { folder.users += 1; return { what: What.Open, folder: at, file: folder.file, item } }
+        if (folder.unread) { folder.unread = false; folder.users += 1; return { what: What.Read, folder: at, file: folder.file, item: noItem() } }
+      }
+      // Either there is nothing left to begin with, or it comes back when it is opened again.
+      folder.queued = false
+      this.ready.pop()
+    }
+    return { what: What.None, folder: -1, file: -1, item: noItem() }
+  }
+
+  /// Whether the thread of this bell should wait. Then it is taken. If not, there is something to do, or nothing will come.
+  mut waits(mut bell: Sender<bool>[]): bool {
+    if (this.active == 0 || this.ready.length > 0) return false
+    const mine = bell.pop()
+    if (mine != null) this.asleep.push(mine)
+    return true
+  }
+
+  /// The bells of as many threads as there is work for.
+  mut wake(many: i64): Sender<bool>[] {
+    const bells: Sender<bool>[] = []
+    while (bells.length < many) {
+      const bell = this.asleep.pop()
+      if (bell == null) break
+      bells.push(bell)
+    }
+    return bells
+  }
+
+  mut queue(at: i64) {
+    if (this.folders[at].queued) return
+    this.folders[at].queued = true
+    this.ready.push(at)
+  }
+
+  /// A folder was opened. It begins with one thread that reads it, the caller.
+  mut add(name: string, target: i64, above: i64, file: i32, at: Place): i64 {
+    const folder: Folder = {
+      name: name.clone(), above, target, file, at, left: 1, users: 1, below: 0, stays: false, waiting: [], unread: false, read: false,
+      queued: false, gone: 0, rounds: 0,
+    }
+    const free = this.free.pop()
+    const index = free ?? this.folders.length
+    if (free == null) this.folders.push(folder); else this.folders[free] = folder
+    this.folders[above].below += 1
+    this.folders[above].users -= 1
+    this.open += 1
+    this.rest(above)
+    return index
+  }
+
+  /// Closes a folder in which only the folders wait that are open themselves, if too many are open. The last of these opens it again.
+  mut rest(at: i64) {
+    mut folder = this.folders[at]
+    if (this.open <= this.most || folder.above < 0 || folder.users > 0 || folder.below == 0 || !folder.read || folder.file < 0) return
+    closeFile(folder.file)
+    folder.file = -1
+    this.open -= 1
+  }
+
+  /// A part of a folder was read, and maybe all of it. Takes the folders that were in it.
+  mut found(at: i64, mut items: Item[], end: bool): Sender<bool>[] {
+    mut folder = this.folders[at]
+    const more = items.length + (end ? 0 : 1)
+    folder.read = end
+    folder.unread = !end
+    folder.left += more
+    // From the end, so that they are begun with in the order in which they were read.
+    while (true) {
+      const item = items.pop()
+      if (item == null) break
+      folder.waiting.push(item)
+    }
+    if (more == 0) return []
+    this.queue(at)
+    return this.wake(more)
+  }
+
+  /// Something in a folder is done. What to do next if it was the last thing.
+  mut leave(at: i64, gone: i64, stays: bool): End | null {
+    mut folder = this.folders[at]
+    folder.users -= 1
+    folder.left -= 1
+    folder.gone += gone
+    if (stays) folder.stays = true
+    if (folder.left > 0) { this.rest(at); return null }
+    return this.end(at)
+  }
+
+  mut end(at: i64): End {
+    const folder = this.folders[at]
+    const { name, file, stays, above } = folder
+    // Not for ever, since somebody else may put new files there all the time.
+    const readAgain = folder.gone > 0 && folder.rounds < 100
+    const end: End = { name, file, stays, readAgain, above, aboveFile: this.folders[above].file, aboveAt: this.folders[above].at }
+    if (end.aboveFile >= 0) this.folders[above].users += 1
+    return end
+  }
+
+  /// The folder above was closed, and here it is again, or not if `file` is -1. What to use, and what can be closed.
+  mut opened(at: i64, file: i32): [i32, i32, Sender<bool>[]] {
+    mut folder = this.folders[at]
+    let spare: i32 = -1
+    if (folder.file >= 0) spare = file
+    else if (file >= 0) { folder.file = file; this.open += 1 }
+    else {
+      // Somebody has moved this part of the tree away, so what waits in there can no longer be reached.
+      folder.stays = true
+      folder.left -= folder.waiting.length
+      folder.waiting.clear()
+    }
+    folder.users += 1
+    const use = folder.file
+    const more = use >= 0 ? folder.waiting.length : 0
+    if (more > 0) this.queue(at)
+    return [use, spare, this.wake(more)]
+  }
+
+  /// A folder is gone, or stays for good. Its file is closed. The one above is next if this was the last thing in it.
+  mut ended(at: i64, stays: bool): [End | null, Sender<bool>[]] {
+    const above = this.folders[at].above
+    const target = this.folders[at].target
+    if (this.folders[at].file >= 0) this.open -= 1
+    this.folders[at].file = -1
+    this.free.push(at)
+    this.folders[above].below -= 1
+    if (this.folders[above].above < 0) { this.folders[above].users -= 1; return [null, this.done()] }
+    return [this.leave(above, stays ? 0 : 1, stays), []]
+  }
+
+  /// Something appeared in a folder, or its system has left out names while others were deleted. Read it again.
+  mut again(at: i64): Sender<bool>[] {
+    mut folder = this.folders[at]
+    folder.left = 1
+    folder.gone = 0
+    folder.rounds += 1
+    folder.read = false
+    folder.unread = true
+    this.folders[folder.above].users -= 1
+    this.queue(at)
+    return this.wake(1)
+  }
+
+  /// One target less. All threads may go home after the last one.
+  mut done(): Sender<bool>[] {
+    this.active -= 1
+    return this.active == 0 ? this.wake(this.asleep.length) : []
+  }
+
+  /// The path of something in a folder, for people, or of the folder itself if the name is ".".
+  path(at: i64, name: string): string {
+    let path = name == "." ? this.folders[at].name.clone() : name.clone()
+    let index = name == "." ? this.folders[at].above : at
+    while (this.folders[index].above >= 0) { path = `${this.folders[index].name}/${path}`; index = this.folders[index].above }
+    return path
+  }
+
+  /// Notes that something could not be deleted, and returns a line about it.
+  mut fail(target: i64, at: i64, name: string, why: string): string {
+    // The first name is that of the target, which the user may have written with folders in front.
+    const inside = this.path(at, name)
+    const line = `${shown(`${this.paths[target]}${inside.slice(inside.indexOf("/") ?? inside.length, inside.length)}`)}: ${why}`
+    if (this.results[target].failed < FEW) this.results[target].lines.push(line.clone())
+    this.results[target].failed += 1
+    return line
+  }
+
+  /// Closes all that is open, and says what became of the targets.
+  mut close(): Result[] {
+    for (mut folder of this.folders) if (folder.file >= 0) { closeFile(folder.file); folder.file = -1 }
+    return this.results.map(result => ({ failed: result.failed, lines: result.lines.map(line => line) } as Result))
+  }
+}
+
+function noItem(): Item { return { name: "", at: { device: 0, inode: 0 }, isFolder: false, target: -1 } }
+
+function planFor(system: System, targets: Target[], files: i64): Plan {
+  let plan: Plan = { folders: [], free: [], ready: [], active: targets.length, results: [], paths: [], open: 0, most: files > 128 ? files - 64 : files / 4, asleep: [] }
+  const places = new Map<string, i64>()
+  for (const target of targets) {
+    plan.results.push({ failed: 0, lines: [] })
+    let end = target.path.length
+    while (end > 1 && target.path[end - 1] == "/") end--
+    plan.paths.push(target.path.slice(0, end).clone())
+  }
+  // From the last one, since what comes last is taken first.
+  for (let i = targets.length - 1; i >= 0; i--) {
+    const target = targets[i]
+    let at = places.get(target.folder) ?? -1
+    if (at < 0) {
+      at = plan.folders.length
+      places.set(target.folder.clone(), at)
+      const file = openPath(system, target.folder)
+      const entry = entryOfFile(system, file)
+      plan.folders.push({
+        name: "", above: -1, target: -1, file, at: { device: entry.device, inode: entry.inode }, left: 1, users: 0, below: 0, stays: false,
+        waiting: [], unread: false, read: true, queued: false, gone: 0, rounds: 0,
+      })
+    }
+    if (plan.folders[at].file < 0 || plan.folders[at].at != target.above) {
+      plan.fail(i, at, target.name, "the folder that it is in has changed")
+      plan.active -= 1
+      continue
+    }
+    plan.folders[at].waiting.push({ name: target.name.clone(), at: target.at, isFolder: target.isFolder, target: i })
+    plan.queue(at)
+  }
+  return plan
+}
+
+// ---- Doing it ----
+
+function work(system: System, plan: Mutex<Plan>, voice: Voice) {
+  const worker: Worker = { system, voice, few: -1, gone: 0, room: rooms(16384) }
+  let bell = new Channel<bool>(1)
+  while (true) {
+    const job = plan.use(plan => plan.take())
+    if (job.what != What.None) { worker.run(plan, job); continue }
+    let mine = [bell.sender()]
+    if (plan.use(plan => plan.waits(mut mine))) { try { bell.receive() } catch { return } }
+    else if (plan.use(plan => plan.active) == 0) return
+  }
+}
+
+function ring(own bells: Sender<bool>[]) {
+  // It has room for one, and each is rung once.
+  for (const bell of bells) { try { bell.send(true) } catch { } }
+}
+
+struct Worker {
+  system: System
+  voice: Voice
+  /// How many more entries it may delete, or -1 for any number.
+  few: i64
+  /// How many files it has deleted.
+  gone: i64
+  room: u8[]
+
+  /// False if that would be too many.
+  mut run(plan: Mutex<Plan>, own job: Job): bool {
+    if (job.what == What.Read) return this.read(plan, job.folder, job.file)
+    return this.open(plan, job)
+  }
+
+  /// Whether it may delete one more entry.
+  mut may(): bool {
+    if (this.few < 0) return true
+    this.few -= 1
+    return this.few >= 0
+  }
+
+  fail(plan: Mutex<Plan>, target: i64, at: i64, name: string, why: string) {
+    const line = plan.use(plan => plan.fail(target, at, name, why))
+    if (this.voice == Voice.Now) printError(`amyrm: ${line}`)
+  }
+
+  mut open(plan: Mutex<Plan>, own job: Job): bool {
+    const { folder: above, file: from, item } = job
+    const { name, target } = item
+    const isTarget = item.at.inode != 0
+    if (!item.isFolder) {
+      if (this.few >= 0 && isLarge(this.system, from, name)) return false
+      if (!this.may()) return false
+      const entry = entryIn(this.system, from, name)
+      if (entry.kind != Kind.None) {
+        if (!isAt(item.at, { device: entry.device, inode: entry.inode })) this.fail(plan, target, above, name, "something else has this name now")
+        else if (!unlinkIn(from, name)) { const error = reason(); if (error.code != "ENOENT") this.fail(plan, target, above, name, error.message) }
+      }
+      this.skip(plan, above, false)
+      return true
+    }
+    if (!this.may()) return false
+    const file = openIn(this.system, from, name)
+    if (file < 0) {
+      const error = reason()
+      const stays = error.code != "ENOENT" && !this.removeOther(plan, above, from, item, error)
+      this.skip(plan, above, stays)
+      return true
+    }
+    const entry = entryOfFile(this.system, file)
+    const at: Place = { device: entry.device, inode: entry.inode }
+    if (!isAt(item.at, at)) {
+      closeFile(file)
+      this.fail(plan, target, above, name, isTarget ? "something else has this name now" : "another disk is mounted there")
+      this.skip(plan, above, true)
+      return true
+    }
+    const index = plan.use(plan => plan.add(name, target, above, file, at))
+    return this.read(plan, index, file)
+  }
+
+  /// What was a folder a moment ago cannot be opened as one. Whether it is gone.
+  mut removeOther(plan: Mutex<Plan>, above: i64, from: i32, item: Item, error: Error): bool {
+    const isTarget = item.at.inode != 0
+    // It is a link or a file by now. One that the user has named has to be what it was.
+    if ((error.code == "ENOTDIR" || error.code == "ELOOP") && !isTarget && unlinkIn(from, item.name)) return true
+    // Nobody may look into it, but if it is empty, it can go.
+    if (error.code == "EACCES" && removeFolderIn(this.system, from, item.name)) return true
+    const why = isMounted(this.system, from, item.name) ? "another disk is mounted there" : error.message.clone()
+    this.fail(plan, item.target, above, item.name, why)
+    return false
+  }
+
+  /// Something in a folder is done that was not opened.
+  mut skip(plan: Mutex<Plan>, above: i64, stays: bool) {
+    const isPlace = plan.use(plan => plan.folders[above].above < 0)
+    if (isPlace) { ring(plan.use(plan => { plan.folders[above].users -= 1; return plan.done() })); return }
+    this.finish(plan, above, plan.use(plan => plan.leave(above, stays ? 0 : 1, stays)))
+  }
+
+  /// Reads a part of a folder and deletes what is in it, but for the folders. The first thing that others get to know are these.
+  mut read(plan: Mutex<Plan>, at: i64, file: i32): bool {
+    let size = 0
+    let end = false
+    let stays = false
+    const target = plan.use(plan => plan.folders[at].target)
+    const device = plan.use(plan => plan.folders[at].at.device)
+    // A small folder is complete after two calls, and the second one says so. No name needs more than 1,048 bytes.
+    while (!end && this.room.length - size >= 1048) {
+      const count = readEntries(this.system, file, mut this.room, size)
+      if (count < 0) { this.fail(plan, target, at, ".", reason().message); stays = true }
+      if (count <= 0) end = true
+      else size += count
+    }
+    let items: Item[] = []
+    for (let i = 0; i < size;) {
+      const [found, name, next] = entryHere(this.system, this.room, i)
+      if (found == Found.Unknown) this.room[i + this.system.kindAt] = entryIn(this.system, file, nameHere(this.room, name)).kind == Kind.Folder ? 4 : 8
+      if (entryHere(this.system, this.room, i)[0] == Found.Folder) items.push({ name: nameHere(this.room, name), at: { device, inode: 0 }, isFolder: true, target })
+      i = next
+    }
+    ring(plan.use(plan => plan.found(at, mut items, end)))
+    let gone = 0
+    for (let i = 0; i < size;) {
+      const [found, name, next] = entryHere(this.system, this.room, i)
+      i = next
+      if (found != Found.Other) continue
+      if (this.few >= 0 && isLarge(this.system, file, nameHere(this.room, name)) || !this.may()) return false
+      if (unlinkHere(file, this.room, name)) { gone++; continue }
+      const error = reason()
+      if (error.code == "ENOENT") continue
+      // Somebody has put a folder there since the names were read. It is found when they are read again.
+      if (entryIn(this.system, file, nameHere(this.room, name)).kind == Kind.Folder) { gone++; continue }
+      this.fail(plan, target, at, nameHere(this.room, name), error.message)
+      stays = true
+    }
+    this.gone += gone
+    this.finish(plan, at, plan.use(plan => plan.leave(at, gone, stays)))
+    return true
+  }
+
+  /// Deletes a folder in which nothing is left, and then those above it for which it was the last thing.
+  mut finish(plan: Mutex<Plan>, at: i64, own first: End | null) {
+    let index = at
+    let next = first
+    while (next != null) {
+      const end = next
+      let above = end.aboveFile
+      if (above < 0) {
+        // It was closed to have fewer open. What is above an open folder is certain, but it has to be the same as before.
+        let file = end.file < 0 ? -1 as i32 : openAbove(this.system, end.file)
+        const entry = entryOfFile(this.system, file)
+        if (file >= 0 && !isAt(end.aboveAt, { device: entry.device, inode: entry.inode })) { closeFile(file); file = -1 }
+        if (file < 0 && end.file >= 0) {
+          const target = plan.use(plan => plan.folders[index].target)
+          this.fail(plan, target, end.above, ".", "somebody has moved it meanwhile")
+        }
+        let [use, spare, bells] = plan.use(plan => plan.opened(end.above, file))
+        ring(bells)
+        if (spare >= 0) closeFile(spare)
+        above = use
+      }
+      let stays = end.stays || above < 0
+      if (!stays && !removeFolderIn(this.system, above, end.name)) {
+        const error = reason()
+        if ((error.code == "ENOTEMPTY" || error.code == "EEXIST") && end.readAgain) {
+          readAgain(end.file)
+          ring(plan.use(plan => plan.again(index)))
+          return
+        }
+        if (error.code != "ENOENT") {
+          const target = plan.use(plan => plan.folders[index].target)
+          this.fail(plan, target, end.above, end.name, error.message)
+          stays = true
+        }
+      }
+      if (end.file >= 0) closeFile(end.file)
+      let [after, bells] = plan.use(plan => plan.ended(index, stays))
+      ring(bells)
+      index = end.above
+      next = after
+    }
+  }
+}
+
+/// Whether a file takes so long to delete that somebody would notice.
+function isLarge(system: System, folder: i32, name: string): bool { return entryIn(system, folder, name).size >= LARGE }
+
+function isAt(wanted: Place, found: Place): bool { return wanted.device == found.device && (wanted.inode == 0 || wanted.inode == found.inode) }

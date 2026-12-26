@@ -1,0 +1,127 @@
+//! Keeps things instead of deleting them, and brings them back.
+import { buriedFolder, find, forget, nameBuried, nameNear, read, Record, Thing, write } from "./journal"
+import {
+  closeFile, dateOf, entryIn, entryOfFile, makeFolders, moveFile, openPath, reason, renameIn, System,
+} from "./system"
+import { shown, Target } from "./target"
+
+const BURIED = "buried"
+
+/// Moves the targets into the folder for buried things, or if that is on another disk or not allowed, only gives them another name where
+/// they are. Nothing is ever copied. Returns a line for each that stays where it was.
+export function bury(system: System, state: string, targets: Target[]): string[] {
+  const problems: string[] = []
+  const things: Thing[] = []
+  const movable: i64[] = []
+  for (let i = 0; i < targets.length; i++) {
+    const real = targets[i].realFolder
+    if (real == null) { problems.push(`${shown(targets[i].path)}: its path is too long to bring it back later`); continue }
+    things.push({ at: targets[i].at, folder: real.clone(), name: targets[i].name.clone() })
+    movable.push(i)
+  }
+  if (movable.length == 0) return problems
+  makeFolders(system, buriedFolder(state))
+  const record = write(system, state, BURIED, things)
+  if (record == null) { problems.push(`${shown(state)}: cannot note there what is buried, so nothing is`); return problems }
+  const grave = openPath(system, buriedFolder(state))
+  let done = 0
+  for (let i = 0; i < movable.length; i++) {
+    const target = targets[movable[i]]
+    const why = move(system, target, record, i, grave)
+    if (why == null) done++; else problems.push(`${shown(target.path)}: ${why}`)
+  }
+  if (done == 0) forget(state, BURIED, record.id)
+  if (grave >= 0) closeFile(grave)
+  closeFile(record.file)
+  return problems
+}
+
+function move(system: System, target: Target, record: Record, index: i64, grave: i32): string | null {
+  const folder = openPath(system, target.folder)
+  if (folder < 0) return reason().message
+  const above = entryOfFile(system, folder)
+  let why: string | null = null
+  if (above.device != target.above.device || above.inode != target.above.inode) why = "the folder that it is in has changed"
+  else {
+    let to = grave
+    let name = nameBuried(record.id, index)
+    let moved = grave >= 0 && renameIn(system, folder, target.name, grave, name)
+    if (!moved) { to = folder; name = nameNear(record.id, index); moved = renameIn(system, folder, target.name, folder, name) }
+    if (!moved) why = reason().message
+    else {
+      const entry = entryIn(system, to, name)
+      if (entry.device != target.at.device || entry.inode != target.at.inode) {
+        renameIn(system, to, name, folder, target.name)
+        why = "something else has this name now"
+      }
+    }
+  }
+  closeFile(folder)
+  return why
+}
+
+export struct Undone { restored: string[], problems: string[] }
+
+/// Brings back all that the last `bury` took. What cannot come back stays buried.
+export function undo(system: System, state: string): Undone {
+  const result: Undone = { restored: [], problems: [] }
+  const records = read(system, state, BURIED)
+  while (true) {
+    const record = records.pop()
+    if (record == null) return result
+    let kept = false
+    for (let i = 0; i < record.things.length; i++) {
+      const target = find(system, state, record, i)
+      if (target == null) continue
+      const thing = record.things[i]
+      const name = bringBack(system, target, thing)
+      if (name != null) result.restored.push(`${shown(pathOf(thing.folder, name))}${name == thing.name ? "" : `, since ${shown(thing.name)} is there again`}`)
+      else { kept = true; result.problems.push(`${shown(pathOf(thing.folder, thing.name))}: cannot come back, and is still in ${shown(target.path)}`) }
+    }
+    if (!kept) forget(state, BURIED, record.id)
+    closeFile(record.file)
+    // One of which nothing is left is no step to undo.
+    if (result.restored.length + result.problems.length > 0) return result
+  }
+}
+
+/// The name that it got, which is another one if somebody has the old one by now, or `null` if it did not work.
+function bringBack(system: System, target: Target, thing: Thing): string | null {
+  const from = openPath(system, target.folder)
+  const to = openPath(system, thing.folder)
+  let name = thing.name.clone()
+  let back = false
+  if (from >= 0 && to >= 0) for (let i = 1; i < 1000; i++) {
+    back = renameIn(system, from, target.name, to, name)
+    if (back || reason().code != "EEXIST") break
+    name = `${thing.name}.restored${i == 1 ? "" : `-${i}`}`
+  }
+  if (from >= 0) closeFile(from)
+  if (to >= 0) closeFile(to)
+  return back ? name : null
+}
+
+function pathOf(folder: string, name: string): string { return folder.endsWith("/") ? `${folder}${name}` : `${folder}/${name}` }
+
+/// A line for each thing that is buried, the newest first.
+export function list(system: System, state: string): string[] {
+  const lines: string[] = []
+  const records = read(system, state, BURIED)
+  for (let r = records.length - 1; r >= 0; r--) {
+    const record = records[r]
+    for (let i = 0; i < record.things.length; i++) {
+      if (find(system, state, record, i) != null) lines.push(`${dateOf(record.time)}  ${shown(pathOf(record.things[i].folder, record.things[i].name))}`)
+    }
+    closeFile(record.file)
+  }
+  return lines
+}
+
+/// Lets go of all that is buried. It becomes something that is still to be deleted, by changing nothing but where its record is.
+export function letGo(system: System, state: string) {
+  if (!makeFolders(system, `${state}/deleting`)) return
+  for (const record of read(system, state, BURIED)) {
+    moveFile(`${state}/${BURIED}/${record.id}`, `${state}/deleting/${record.id}`)
+    closeFile(record.file)
+  }
+}

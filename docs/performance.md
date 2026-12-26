@@ -440,6 +440,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   Russian texts take 2.2 times as long: the check takes 0.9 cycles for a byte there, as much as writing it.
 - **Still open:** moving bytes by a table, as simdjson does, needs fewer instructions. ARM always can, x86-64 only from SSSE3 on.
 
+### Folders are renamed first, and deleted by several threads behind ([#206](https://github.com/gkio/amy-lang/issues/206))
+
+- **Why:** `rm -rf` of 50,000 files takes 4.2 s, and nearly all of it is the kernel changing folders. No program can do that much faster, but nobody has to wait for it.
+- **Decision:** `amyrm` renames the folder, and a second process deletes it. The unit of work for a thread is what one read of a folder gives, not a folder, so one huge
+  folder is shared too. A folder counts what is left in it, and who deletes the last of that removes it, so nobody waits. The first 100 files need no threads.
+- **Rejected:** a unit for each folder. The C program that does so has one thread for 20,000 files in one folder, and needs 1,652 ms there instead of 1,138. Buffers of 64 KB: the same time as
+  16 KB, and more memory.
+- **Numbers** (M1 Max, load 3, 10 rounds in turns, before = `/bin/rm -rf`): 50,000 files return after 4,176 → 8.5 ms, and the space is free after 3,777. With `--wait` 10,000 files take
+  948 → 565 ms, 50,000 take 4,176 → 3,691, where C needs 3,498. The processor works 1.5 to 3 times as long. One file takes 2.8 → 4.1 ms. [All results](../benchmarks/rm/RESULTS.md).
+- **Watch out:** the same comparison gave 2.8 times for 50,000 files at a load of 115, and 1.1 at 3. Four threads get more of a busy computer than one, which is no merit of the program.
+- **Still open:** `--wait` was meant to be twice as fast for 50,000 files. On APFS it is not. Linux is not measured.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -576,6 +588,10 @@ Do not start again without new facts.
 | Aligning all functions and loops to 64 bytes | hides chance, but `sieve` and `sort` are 5 % slower on Intel |
 | [CodSpeed](https://codspeed.io/docs/instruments/index)'s Valgrind, which weighs each instruction by what it costs on a Zen 4, instead of the misses that every Valgrind counts | For 12 programs that became 5 % faster or slower, the estimate was off by 33 % with instructions alone, 19 % with misses and 17 % with weights too, for 3 to 5 times the work of counting instructions, where misses take twice, and one more thing to install. Reading `twitter` became 10 % faster: misses said 13 %, weights said nothing. Wrong guesses at branches improved nothing either |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
+| Delete folders with more than 4 threads on APFS | the kernel lets one at a time change a disk's folders for most of the work. 10,000 files took 559 ms with 4 threads and 911 with 8, for 2.3 times the processor time |
+| Delete files in the order of their inodes, or read each folder into a larger buffer | no gain on APFS: 20,000 files took 1408 ms as they come, 1483 with the buffer, and 2035 with both |
+| `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
+| Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
