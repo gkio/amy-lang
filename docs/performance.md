@@ -91,6 +91,22 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **No gain:** in the decoder, tables of 9 or 11 bits instead of 10, no index checks while making them, and sorting codes without a branch. Making tables is 40 % of the time for texts of 700 bytes, and stays that.
 - **Numbers:** in the [README of the app](../apps/git/README.md).
 
+### `amygit status -uno` asks from the current folder, not from an open one
+
+- **Why:** it took 12 % longer than git and 15 % more time in the kernel, for the same 50,001 questions on half as many threads. All threads named the files from one open folder (`fstatat(root, path)`). For that,
+  macOS looks up the descriptor and takes and gives back a reference to that folder, each time under its lock ([`nameiat`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c)), so ten
+  threads wait for one another. An open folder for each thread does not help, since the lock belongs to the folder and not to the descriptor. Git goes to the worktree and uses `lstat`.
+- **Decision:** go to the worktree as git does, and back at the end, since the real git may have to run from where we were. The rest of `status` names its files the same way.
+- **Floor:** a C program with nothing but these questions, 10 threads, medians in turns: from an open folder 62.8 ms (311 in the kernel), the same with one for each thread 61.2 (303), from the current folder 49.5 (236).
+- **Not taken:** `pthread_fchdir_np`, a current folder for each thread: 49.6, and it is no public function. 6, 8 or 20 threads: 54.9, 50.3 and 49.9 ms. As many parts as threads, as git has them, instead of 384 files each: 52.9. Opening each
+  folder and asking for bare names, or `getattrlistbulk`: 76 and 48 % more time in the kernel than `lstat`.
+- **Also fixed:** a relative `core.excludesfile` starts at the worktree, also when `status` runs in a folder of it.
+- **Numbers:** 180 rounds in turns, git 67.1 ms: 79.9 → 61.4 ms, in the kernel 292 → 229 ms. Plain `status` opens only folders, of which there are few: the same.
+- **Also for `-uno`:** folders are only put together for those who look for new files. 408 rounds in turns: 1.2 ms less of 56.6, and the peak of live memory 7.4 → 6.4 MB. And a path goes to macOS
+  as it is in the index, where git writes a zero behind it: 58,200 → 8,204 allocations and 2 ms less processor time outside of the kernel, which is too little to see in the time.
+- **No gain that repeats:** parts of 48 or 120 files instead of 384: 0.8 ms more and 0.9 less in 322 rounds.
+- **All together** in 314 rounds: git 60.6 ms, before 69.9, now 53.0. In the kernel 314, 344 and 257 ms. About 4 ms are left to the C program.
+
 ### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** for each `import()`, two tables say which modules it needs and which are there already. With a byte for each module they were the largest memory of a build with thousands of `import()`s, and
@@ -312,6 +328,25 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Why:** The completion pass searched an ever-growing list on each revisit.
 - **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
 - **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
+
+### One walk finds all types that contain themselves
+
+- **Why:** a struct that holds a box of its own type, and a type without end, are found by going through what a type stores. The compiler did that once for each type, so types in layers (`struct S2 { a: S1[], b: S1 | null }`) cost the
+  square of their number, or worse.
+- **Decision:** one walk finds all circles, as Tarjan did it, without recursion. It does not go into types that were finished before, since those store only finished ones. After a mistake that need not be so, and it goes into all of them.
+- **Not taken:** the one walk without leaving out what is finished. 512 layers then needed 832 million instructions, twice as many as now, and it still grew with the square, since each struct of a file is finished on its own, and real programs took 0.3 to 1.2 % more
+  instructions.
+- **Bugs that came up:** 3,000 random programs with types that hold each other, given to both compilers, found that the old one overflowed its stack for types without end if another mistake came first, or if two were found at once. Both are
+  noted now, and all are named.
+- **Numbers:** 512 layers 2,274 → 424 million instructions for `amy ir`. 2,048 layers 30,856 → 1,220 million, 16 → 0.15 s. Real programs are the same (3,502 million for AmyRepo), and so is the code for all that are valid.
+
+### A long line is measured once, not for each check in it
+
+- **Why:** an optimized program carries the piece of source that it shows when an index is out of bounds. For each check and each of the widths, the compiler looked whether all of the line is plain ASCII. If it was not, it made a text for
+  each character. So a line with many checks, such as a generated table, cost the square of its length.
+- **Decision:** the last line is kept with where each of its characters starts. The start and the end of a piece are found by halving, and only what is shown is made.
+- **Cost:** 16 bytes for each character of one line, if it has anything but plain ASCII.
+- **Numbers**, `amy ir` with the same result: 8,000 checks in one line 28,209 → 1,508 million instructions, 1.9 → 0.12 s. 2,000 with a few letters of other scripts 132,508 → 683 million, 6.9 → 0.05 s. AmyRepo 0.3 % fewer.
 
 ### A constant is worked out once for each type ([#93](https://github.com/gkio/amy-lang/pull/93))
 
@@ -1261,18 +1296,12 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
-| 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` of a small program after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #151 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [`amy tla` with one thread](#16-amy-tla-with-one-thread) | 4.5 times | medium | code |
 
 
-
-### 12. The compiler: types in layers, and long lines
-
-- **Types:** `struct S2 { a: S1[], b: S1 | null }` and so on: `amy ir` takes 0.14 s for 128 layers and 5.0 s for 512. `complete` calls `contains` for each type, which searches a list of all types it has seen. Finding the circles once
-  with Tarjan's algorithm takes about 60 lines, and 512 layers took 1 % of the instructions with it.
 
 ### 13. `amy run` after an edit
 
@@ -1317,7 +1346,7 @@ Do not start again without new facts.
 | Telling LLVM in every function that a length is not negative | blending two pictures 179 → 335 M cycles, copying what is not clear 160 → 235, `sieve` 566 → 598 with 19 % fewer instructions. In blending, LLVM turns the check of `top[i * 4 + 3]` into `i != length / 4` and no longer sees that it covers `top[i * 4 + k]`. Rust with plain indexes takes 394 as well. `llvm.assume`, a parameter with the highest bit cleared, and `-disable-lftr` lose as well, or most of the gain. An upper limit adds nothing |
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
 | Opening files by a short path, `openat` or `chdir`, or with ten threads instead of four | 5,000 files take 46 to 51 ms either way |
-| Asking for dates by a short path: `fstatat`, `chdir` or `getattrlistat` | 120,000 places take 95 ms with four threads by whole paths, and 129, 100 and 128 ms so |
+| Asking for dates by a short path: `fstatat`, `chdir` or `getattrlistat` | 120,000 places take 95 ms with four threads by whole paths, and 129, 100 and 128 ms so. With `fstatat`, all threads [wait for one lock](#amygit-status--uno-asks-from-the-current-folder-not-from-an-open-one) |
 | Asking FSEvents which files changed since the last run | it [loses changes](#amyrepo-runs-tasks-and-mostly-does-not-118), also with a file that is written last |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
@@ -1341,6 +1370,7 @@ Do not start again without new facts.
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
 | Let the mixer clear only as much of its room as a block needs | 1 voice with 128 frames 102 → 92 M cycles, but 1.4 % more with 512, which is what macOS and Linux are asked for |
+| An inbox for light tasks that other threads start, instead of the lock of the thread that takes them: a chain by atomic exchange, or a list that is swapped as a whole | starting 300,000 tasks took 22 → 27 and 36 ms with one thread, 30 → 41 and 39 with 4, 31 → 39 and 37 with 8 (median of 31), though the best runs of the chain were faster. The profile shows a line at the lock, but that only holds back who starts tasks. Without it, more tasks are there at the same time, and the memory takes the time |
 | New threads that start the others, so that the first one goes on with its work | the first `parallelMap` 119.5 µs if the first thread starts all, 137.5 if one new thread does, and 156 if each helps. A new thread only runs 15 to 30 µs after it was made, and those that wait for it lose more than the first one gains |
 | Finding the random numbers of the hashes with the first map instead of with the first thread | 9 µs less, but then a map waits for a thread that prints while nobody reads. `maps_do_not_wait_for_the_output` found it |
 
