@@ -106,6 +106,32 @@ func maps[K comparable](name string, keys, others []K, n int64) {
 	})
 }
 
+func freshKeys(keys []string, n int64) {
+	times := int64(1)
+	if n < 1000 {
+		times = 100000 / n
+	} else if n < 100000 {
+		times = 20
+	}
+	m, starts, length := map[string]int64{}, []int{}, 0
+	for i, k := range keys {
+		m[k] = int64(i)
+		starts = append(starts, length)
+		length += len(k)
+	}
+	starts = append(starts, length)
+	all := strings.Join(keys, "")
+	measure(fmt.Sprintf("text find new %d", n), n*times, func() {}, func() (sum int64) {
+		for t := int64(0); t < times; t++ {
+			for i := int64(0); i < n; i++ {
+				at := (i*7919 + 13) % n
+				sum += m[all[starts[at]:starts[at+1]]]
+			}
+		}
+		return
+	})
+}
+
 func mapped[T, U any](xs []T, change func(T) U) []U {
 	out := make([]U, len(xs))
 	for i, x := range xs {
@@ -146,7 +172,9 @@ func main() {
 		maps("number", keys, others, n)
 		return
 	} else if what == "texts" {
-		maps("text", mapped(keys, text("key")), mapped(others, text("key")), n)
+		texts := mapped(keys, text("key"))
+		maps("text", texts, mapped(others, text("key")), n)
+		freshKeys(texts, n)
 		return
 	}
 	var fresh []int64

@@ -286,6 +286,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | 100,000 | 16.2 | 12.3 | 12.0 |
 | 1,000,000 | 20.2 | 15.2 | 14.1 |
 
+### Deleting from a small map asks for no memory again and again
+
+- **Why:** a map with ten texts took 13.9 ns for each entry that was deleted, more than Bun. The numbers that say which entries are gone grew in steps, and at a quarter of its entries the map was built again, for a handful of them.
+- **Decision:** these numbers get their room at once (`_coverAll`), and a map that never held more than 16 entries is not built again for being too empty. A loop passes deleted entries in one step anyway.
+  `_coverAll` is a function of its own, so that `_mark`, which each `delete` runs, stays short.
+- **Numbers:** M1 Max in use, the least of several in turns, ns for an entry. Ten texts, deleted from 10,000 maps: 13.7 → 11.0 with the first change, and 7.6 with both. In `benchmarks/collections`, ten numbers: 9.5 → 4.8.
+- **Cost:** in the same benchmark, deleting 10,000 numbers looked 4 to 10 % slower in most rounds, but no slower in a program of its own, and with the same number of instructions. Two other ways to
+  reserve the room did not change that, not even one that does nothing for large maps, so it probably is where the code lies in memory. That is not proven.
+- **Not a gap:** finding texts. Bun was ahead by up to a fifth only because it keeps the hash in the text object and the benchmark looked up the same objects again. With texts that were just made, it takes 5 to 11 times as long as Amy.
+
 ### Maps do not wait for the output (5ad7c9e, tests in [#91](https://github.com/gkio/amy-lang/pull/91))
 
 - **Why:** each map that grew took the lock of the output, only to see whether the random numbers of the hashes were there. 8 threads that made maps were as slow as one.
