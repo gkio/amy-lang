@@ -118,8 +118,7 @@ impl Source {
 impl Made {
     fn here(program: &str) -> Result<Made, Failure> {
         let generated = amy_common::stack::on_big_stack(|| amy_driver::compile(amy_driver::Input::File(program), Mode::Fast, &mut Vec::new())).map_err(|report| Failure::new(Kind::Build, report))?;
-        // As `amy build` does it, which is what `by` hears.
-        let flags = clang::command(Mode::Fast).args(clang::late(&generated.late)).get_args().map(OsString::from).collect();
+        let flags = clang::command(Mode::Fast).get_args().map(OsString::from).collect();
         Made::of(generated.ir, flags, clang::link_arguments(&generated.libraries).into_iter().map(OsString::from).collect())
     }
 

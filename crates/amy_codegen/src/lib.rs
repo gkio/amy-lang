@@ -799,8 +799,8 @@ const POWERS: &str = "amy_powersOfTen";
 /// The same for the table of [`escapes`].
 const ESCAPED: &str = "amy_escaped";
 
-/// `dlsym` for programs whose frameworks are loaded by the first call of a function in them. What is only looked for by its name,
-/// such as a constant, would not be there before that.
+/// `dlsym` for programs whose frameworks wait for the first call. What is only looked for by its name, such as a constant, would not
+/// be there before that.
 const FIND_BY_NAME: &str = "
 define internal ptr @amy.dlsym(ptr %library, ptr %name) noinline nounwind {
   %found = call ptr @dlsym(ptr %library, ptr %name)
@@ -815,9 +815,19 @@ done:
 }
 ";
 
-/// Where the system has a framework. What is seen there is a link to a file that only `dlopen` finds.
-fn place_of_framework(library: &Library) -> String {
-    format!("/System/Library/Frameworks/{0}.framework/{0}", library.name)
+/// The frameworks that can wait for the first call of something in them. A program is only trusted with that if all it asks for is
+/// known to be found then as well. These two are C and nothing else, and what is in them is reached by calling it, as Amy has no
+/// variables of C and no addresses of its functions, or by `dlsym`, see `FIND_BY_NAME`. Whatever else a program names could look for
+/// something in a way that nobody sees here: other libraries, Objective-C, or a function that finds others by their names. Then
+/// everything is loaded at the start. So it is in libraries, whose programs are unknown, and on Intel, where nobody tried it.
+fn can_wait(program: &Program, mode: Mode, kind: Kind) -> &'static [&'static str] {
+    const KNOWN: &[&str] = &["CoreFoundation", "Security"];
+    const BY_NAME: [&str; 11] = ["CFBundle", "CFPlugIn", "NS", "class_", "dlopen", "dyld_", "_dyld_get", "_dyld_image", "_dyld_lookup", "_dyld_register", "objc_"];
+    let trusted = |library: &Library| if library.framework { KNOWN.contains(&library.name.text()) } else { library.name.text() == "m" };
+    let asks = |external: &Extern| BY_NAME.iter().any(|start| external.name.text().starts_with(start));
+    let fits = kind == Kind::Program && program.target.mac() && program.target.arm && !mode.checks();
+    let known = fits && program.libraries.iter().flatten().all(trusted) && !program.externs.iter().any(asks);
+    if known && program.libraries.iter().flatten().any(|library| library.framework) { KNOWN } else { &[] }
 }
 
 /// What counts as an allocation or a copy for the budget of a test: the number that `spend` in `std/test.amy` has for it.
@@ -891,7 +901,7 @@ pub struct Generated {
     pub ir: String,
     /// By name, such as "z" for libz.
     pub libraries: Vec<String>,
-    /// Those of them that are frameworks which `clang` can have loaded by the first call. See `clang::late`.
+    /// Those of them that are frameworks which the first call can load. See `clang::late`.
     pub late: Vec<String>,
     /// For a program in memory, the calls that a failure can come from.
     pub places: Vec<u8>,
@@ -979,7 +989,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).copied().chain(web::names().filter(|_| web)).map(|name| name.to_string()).collect(),
         asked: Set::default(),
         called: Set::default(),
-        late: program.target.mac() && !in_memory && !mode.checks() && program.libraries.iter().flatten().any(|library| library.framework),
+        late: can_wait(program, mode, kind),
         stored: Map::default(),
         known: Set::default(),
         wanted: Vec::new(),
@@ -1188,8 +1198,8 @@ struct Gen<'a> {
     /// The files whose `extern` functions are called, and the names of these functions.
     asked: Set<usize>,
     called: Set<&'static str>,
-    /// Whether frameworks may wait for the first call, see `libraries`.
-    late: bool,
+    /// See `can_wait`.
+    late: &'static [&'static str],
     /// Functions called so far, and those among them still to be generated.
     known: Set<Wanted>,
     wanted: Vec<Wanted>,
@@ -2097,10 +2107,7 @@ done:
     }
 
     /// The names of the libraries of the files that use theirs, each once, and what has the linker of macOS look for them
-    /// without being told by whoever starts it. One that needs another has to come before it. Then the frameworks that can wait
-    /// for the first call of something in them.
-    ///
-    /// Not those of programs with Objective-C or a library of someone else: these ask for classes by name, which nobody sees here.
+    /// without being told by whoever starts it. One that needs another has to come before it. Then those of them that can wait.
     fn libraries(&mut self) -> (Vec<String>, Vec<String>) {
         let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
         let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
@@ -2114,23 +2121,20 @@ done:
                 writeln!(self.module, "!{} = !{{!\"{option}{}\"}}", first + i, library.name).unwrap();
             }
         }
-        let names = |libraries: Vec<Library>| libraries.iter().map(|library| library.name.to_string()).collect::<Vec<_>>();
-        let plain = once.iter().all(|library| library.framework || library.name.text() == "m") && !self.called.iter().any(|name| name.starts_with("objc_"));
-        // Where a framework of someone else is, only the linker finds out.
-        let waits = |library: &Library| self.late && plain && library.framework && std::fs::symlink_metadata(place_of_framework(library)).is_ok();
-        let late: Vec<Library> = once.iter().copied().filter(waits).collect();
-        if self.late && self.called.contains("dlsym") {
+        let names: Vec<_> = once.iter().map(|library| library.name.to_string()).collect();
+        let late: Vec<_> = names.iter().filter(|name| self.late.contains(&name.as_str())).cloned().collect();
+        if !self.late.is_empty() && self.called.contains("dlsym") {
             let mut load = String::new();
-            for library in &late {
-                let place = place_of_framework(library);
-                writeln!(self.module, "@amy.framework.{} = private unnamed_addr constant [{} x i8] c\"{place}\\00\"", library.name, place.len() + 1).unwrap();
+            for name in &late {
+                let place = format!("/System/Library/Frameworks/{name}.framework/{name}");
+                writeln!(self.module, "@amy.framework.{name} = private unnamed_addr constant [{} x i8] c\"{place}\\00\"", place.len() + 1).unwrap();
                 // 2 is RTLD_NOW.
-                writeln!(load, "  call ptr @dlopen(ptr @amy.framework.{}, i32 2)", library.name).unwrap();
+                writeln!(load, "  call ptr @dlopen(ptr @amy.framework.{name}, i32 2)").unwrap();
             }
             self.declare("dlopen", "ptr @dlopen(ptr, i32)");
             self.module.push_str(&FIND_BY_NAME.replace("LOAD", &load));
         }
-        (names(once), names(late))
+        (names, late)
     }
 
     /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
@@ -4109,7 +4113,7 @@ done:
                 ways = external.params.iter().copied().zip(passed).collect();
                 result = returned;
                 let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
-                let name = if self.late && external.name.text() == "dlsym" { "amy.dlsym" } else { external.name.text() };
+                let name = if !self.late.is_empty() && external.name.text() == "dlsym" { "amy.dlsym" } else { external.name.text() };
                 (if external.variadic { format!("({}, ...) @{name}", fixed.join(", ")) } else { format!("@{name}") }, true, false)
             }
             Callee::Kept => {

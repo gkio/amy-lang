@@ -10,8 +10,7 @@ extern function CC_SHA512_Final(to: Ptr<u8>, digest: Ptr<u8>): i32
 extern function CC_SHA256_Init(digest: Ptr<u8>): i32
 extern function CC_SHA256_Update(digest: Ptr<u8>, data: Ptr<u8>, size: u32): i32
 extern function CC_SHA256_Final(to: Ptr<u8>, digest: Ptr<u8>): i32
-extern function dlopen(path: Ptr<u8>, mode: i32): Ptr<u8>
-extern function dlsym(library: Ptr<u8>, name: Ptr<u8>): Ptr<Ptr<u8>>
+extern function dlsym(library: i64, name: Ptr<u8>): Ptr<Ptr<u8>>
 extern function CFDataCreate(allocator: Ptr<u8>, bytes: Ptr<u8>, size: i64): Ptr<u8>
 extern function CFDictionaryCreate(allocator: Ptr<u8>, keys: Ptr<Ptr<u8>>, values: Ptr<Ptr<u8>>, count: i64, forKeys: Ptr<u8>, forValues: Ptr<u8>): Ptr<u8>
 extern function CFRelease(object: Ptr<u8>): void
@@ -59,8 +58,8 @@ export function isSigned(head: string, signature: string, payload: Mapped, from:
 
 /// A variable of a framework. The name ends with a zero byte.
 export function address(name: string): Ptr<Ptr<u8>> {
-  // This program with all that is linked to it. 2 is RTLD_NOW.
-  unsafe { return dlsym(dlopen(null, 2), __address(name.bytes()[0])) }
+  // In all that is linked to this program: -2 is RTLD_DEFAULT. With `dlopen` in here, each start would load the frameworks.
+  unsafe { return dlsym(-2, __address(name.bytes()[0])) }
 }
 export function constant(name: string): Ptr<u8> { unsafe { return address(name)[0] } }
 

@@ -300,9 +300,14 @@ impl<'a> Build<'a> {
             let _ = std::fs::remove_file(&object);
             return linked;
         }
-        let made = clang::finish(clang::start(clang().args(more).args(clang::late(&late)), output, &libraries)?, &ir);
-        // Where the linker cannot do that, the frameworks are loaded at the start.
-        if made.is_ok() || late.is_empty() { made } else { clang::finish(clang::start(clang().args(more), output, &libraries)?, &ir) }
+        if !late.is_empty() {
+            let made = clang::finish(clang::start(clang().args(more).args(clang::late(&late)), output, &libraries)?, &ir);
+            if made.is_ok() && clang::loads_late(output) {
+                return Ok(());
+            }
+            // An older linker, or a program for an older macOS. Then the frameworks are loaded at the start.
+        }
+        clang::finish(clang::start(clang().args(more), output, &libraries)?, &ir)
     }
 }
 

@@ -557,14 +557,14 @@ rest.
 which both the linker and `object.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
 that the program can call are named, so `import` alone makes no program larger or slower to start.
 
-**A framework waits for its first call.** Loading `Security` takes longer than everything else in the start of a small program. So
-`amy build` has the linker put a check in front of each such call (`-delay_framework`, works from macOS 15 on, before that it loads
-at the start). Three things need care. The linker makes these checks only if clang passes the option: in the object file it marks the
-framework and forgets them, and the first call runs into a library that was never prepared. A constant found with `dlsym` is not there
-yet, so if a name is missing, `@amy.dlsym` loads the frameworks and asks again. And classes of Objective-C are found by name in too
-many ways, so programs that use it, which are all those with windows, or C code of someone else load everything at the start as before.
-`amy run`, `amy test` and `amy profile run` still do as well. If linking fails, `amy build` tries again without: linkers before Xcode 16 do not
-know the option.
+**`Security` and `CoreFoundation` wait for the first call.** Loading them takes longer than everything else in the start of a small
+program. So `amy build` has the linker put a check in front of each such call (`-delay_framework`). The system still looks at the start
+whether they and all that is called in them are there, so what is missing is reported as before. A constant found with `dlsym` is not
+ready yet, so if a name is missing, `@amy.dlsym` loads both and asks again.
+Every doubt means loading at the start, with the same code as without all this: `can_wait` trusts a program only if it names no other
+library, no Objective-C and no function that finds things by their names. `clang::loads_late` then reads the finished program. Without the
+checks, or for a macOS before 15, it is built again the usual way. The linker needs the option from clang: if the object file says it, the
+framework is marked, but there are no checks, and the first call runs into a library that was never prepared.
 
 **The device never waits for the program.** Sounds reach the mixer through a ring with one writer and one reader, without a
 lock. The thread of the device takes no memory, frees none and prints nothing. The samples of a sound stay until the

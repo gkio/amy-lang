@@ -418,13 +418,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   `out[i] = bytes[i] > 100` 0.41 → 0.03, `f64` 0.68 → 0.35. In Node, 0.66 → 0.03, 0.37 → 0.06 and 0.65 → 0.06 for the first three. The two cases above have the same machine code as
   before, and so have all benchmarks but `sieve`, which takes 19 % less.
 
-### A framework is loaded by its first call ([#103](https://github.com/gkio/amy-lang/issues/103))
+### `Security` and `CoreFoundation` are loaded by their first call ([#103](https://github.com/gkio/amy-lang/issues/103))
 
 - **Why:** a program that names a framework of macOS loaded it at each start, with some 280 libraries that it needs, also if it never called it. For AmyBrew that was half of the start.
 - **Decision:** `amy build` passes `-delay_framework` to clang, so the linker puts a check in front of each call. `dlsym` finds constants as before: if a name is missing, the frameworks are loaded and it is asked again.
-  Programs that use Objective-C, such as all with windows, or a library of someone else load everything at the start, since they look for classes by name.
-- **Not taken:** `-lazy_framework` saves another half a millisecond, but only in programs built for macOS 27, and AmyBrew is built for 15. The option in the module, next to `-framework`: the linker takes it, but makes no checks, and the first call crashes.
-- **Cost:** a program that does call them starts slower, since loading them later is more work: 14.4 → 17.0 M cycles, 6.9 → 7.2 ms. If linking fails, it is done twice. `amy run` and `amy profile run` load them at the start as before.
+  Every doubt means loading at the start, with the same code as before: another library, Objective-C, a function that finds things by name (`dlopen`, `CFBundle…`), Intel, a macOS before 15, or a
+  linker that did not write the checks, which `amy build` looks for in the finished program. Of 602 programs in the repository, none got other code. AmyBrew qualifies since it asks `dlsym` without `dlopen`.
+- **Not taken:** `-lazy_framework` saves another half a millisecond, but only in programs built for macOS 27, and AmyBrew is built for 15. The option in the module, next to `-framework`: the linker takes it, but makes no checks, and the first call crashes. All frameworks of the system: only AmyBrew gains, and it needs these two.
+- **Cost:** a program that does call them starts slower, since loading them later is more work: 14.4 → 17.0 M cycles, 6.9 → 7.2 ms. Where the linker cannot do it, such a program is built twice. `amy run` and `amy profile run` load them at the start as before.
 - **Numbers:** least of 40 starts in turns on a busy M1 Max with macOS 27, cycles least of 7:
 
 | | Time | Cycles | Memory |
