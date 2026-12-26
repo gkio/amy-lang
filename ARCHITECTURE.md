@@ -490,8 +490,9 @@ must not move. That rules out stacks that grow by moving, as in Go. Turning such
 `async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
 stacks for the next tasks. It gets them from the system 64 at a time, opens 16 at once while no other thread does, and those it does not keep only lose their memory,
-not their addresses. Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all
-threads of a program share one list of what addresses are for.
+not their addresses. They go to a list from which every thread takes, since a task often ends on another thread than it began on.
+Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all threads of a program share one
+list of what addresses are for.
 
 - *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
   They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.

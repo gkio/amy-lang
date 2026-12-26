@@ -144,6 +144,14 @@ fn pauses_of_light_tasks() {
     try_schedules("pauses", &[]);
 }
 
+/// Threads share the stacks they are done with, so there are not more and more of them.
+#[test]
+fn stacks_of_light_tasks() {
+    try_schedules("stacks", &["2"]);
+    let output = run(&build("stacks", &[]), &["40"], 4, 1).unwrap();
+    assert!(output.status.success() && output.stdout == b"done\n", "{output:?}");
+}
+
 /// One at a time gets into a mutex, also if it waits there, and an atomic counts everything.
 #[test]
 fn shared_values() {

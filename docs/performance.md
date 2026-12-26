@@ -872,6 +872,15 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   worked in random programs, but each needs a reason of its own why it is right.
 - **Still open:** fields of structs in one array (`if (r.on) s += r.pay`), callbacks such as `xs.map((x, i) => on[i] ? x : 0)`, loops that do not start at 0, and stores
   behind a condition.
+### Threads share the stacks they are done with
+
+- **Why:** each thread had its own list of stacks without a task. A task often ends on another thread than it began on, so one thread made new stacks for ever while others kept more and more. None is freed before
+  the program ends, and whoever cancels looks at all of them.
+- **Decision:** one list for all threads, with a short lock. A thread asks it only if none of its own 64 is left, and gives to it only if it has 64.
+- **Not taken:** moving 32 at a time, as Go does (`gfput` and `gfget` in `runtime/proc.go`). Giving back the memory of a stack is a call of the system and costs far more than the lock.
+- **Cost:** if 8,000 tasks that do nothing end at once, again and again, each takes 5.6 → 6.0 µs of processor time with 4 threads and 6.1 → 6.3 with 10, but 8 and 14 % fewer instructions.
+- **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and 394 after 400. A server that gets 160,000 connections, 50 at
+  a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
 
 ### JSON is checked for UTF-8 once, when it is finished ([#61](https://github.com/gkio/amy-lang/issues/61))
 

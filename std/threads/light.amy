@@ -110,10 +110,9 @@ struct Light {
   events: Ptr<i64>
   /// The task to begin with now.
   task: Ptr<Child>
-  /// Fibers without a task, how many of them there are, and those whose stack has no memory either.
+  /// Fibers without a task, and how many of them there are.
   spare: Ptr<Fiber>
   spares: i64
-  bare: Ptr<Fiber>
   /// Where its stacks are, `STACKS` at each place, and how many of the last ones it has opened.
   stacks: Ptr<u8>[]
   opened: i64
@@ -221,6 +220,10 @@ struct Lights {
   free: Ptr<Source>
   /// 1 while a thread opens stacks.
   opening: i64
+  /// Fibers without a task whose stack has no memory either, and a lock for them. All threads share these: a task often ends
+  /// on another thread than it began on, so one of them would make new ones for ever while others keep more and more.
+  bare: i64
+  baring: i64
 }
 
 /// One direction of a socket.
@@ -358,7 +361,7 @@ function makeLights(pool: Ptr<Pool>): Ptr<Lights> {
       __write(lights[0], {
         waits: { park: __code(park(null, null)), wake: __code(makeReady(null, null)), cancel: __code(cancelWaits(null, null)), stop: __code(stopLights(null, null)) },
         pool: pool, last: 0, started: 0, most: workers(), waiting: null, entry: 0, looking: 1, sleeping: 0, stopping: 0, watcher: 0, stack: null, worker: plainWorker(pool),
-        poller: -1, events: null, resting: 0, sockets: newPoller(), bell: null, guarded: 0, asked: 0, watches: 0, cancelling: 0, sources: null, free: null, opening: 0,
+        poller: -1, events: null, resting: 0, sockets: newPoller(), bell: null, guarded: 0, asked: 0, watches: 0, cancelling: 0, sources: null, free: null, opening: 0, bare: 0, baring: 0,
       });
       if (lights[0].sockets >= 0) lights[0].bell = newEvents(lights[0].sockets);
       if (lights[0].bell == null || !addLight(lights)) panic("cannot start a thread for light tasks");
@@ -396,11 +399,12 @@ function addLight(lights: Ptr<Lights>): bool {
     const light = malloc(__size<Light>()) as Ptr<Light>;
     if (light == null) panic("out of memory");
     __write(light[0], {
-      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, bare: null, stacks: [], opened: STACKS, wanted: null, left: null, gone: null,
+      lights: lights, poller: poller, events: events, task: null, spare: null, spares: 0, stacks: [], opened: STACKS, wanted: null, left: null, gone: null,
       root: null, round: 0, rounds: 0, turns: TURNS, kept: false, victim: null, looking: true, patient: true, thread: 0, next: lastLight(lights), gap: noSpace(), made: 0, soon: 0,
       changes: 0, seen: -1, looked: 0, noted: -1, lock: 0, ready: 0, fresh: 0, readyLast: null, tasks: [], oldest: 0, taken: [], asleep: AWAKE, called: false, times: [], first: 0, gap2: noSpace(),
     });
-    const root = newFiber(light);
+    // Not one that another thread is done with: it still names that thread until `change`, and `freeLight` expects this one in `made`.
+    const root = makeFiber(light);
     light[0].root = root;
     if (!startOn(root[0].stack.bottom, withoutAside(STACK), __address(light[0].thread), __code(beginThread(null)), root as Ptr<u8>)) {
       amy_set(__address(lights[0].started), lights[0].most);
@@ -485,27 +489,42 @@ function freeLight(light: Ptr<Light>) {
 
 // ---- stacks ----
 
+/// One that some thread has no more use for, or a new one.
 function newFiber(light: Ptr<Light>): Ptr<Fiber> {
   unsafe {
-    let fiber = light[0].bare;
-    if (fiber != null) {
-      light[0].bare = fiber[0].next;
-      takeStack(fiber[0].stack.bottom, STACK);
-    } else {
-      fiber = malloc(__size<Fiber>()) as Ptr<Fiber>;
-      if (fiber == null) panic("out of memory");
-      __write(fiber[0], {
-        worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: nextStack(light), size: STACK, last: 0, known: null }, light: light, next: null,
-        away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0,
-      });
-      fiber[0].worker.waits = __address(light[0].lights[0].waits);
-      // Until it starts a task, it has no places, and no other thread has to know it.
-      fiber[0].worker.places = __address(fiber[0].worker.none);
-      // As the first thread, it only calls others for what takes long.
-      if (fiber[0].worker.gives != NEVER) fiber[0].worker.gives = LATER;
-      amy_store(__address(light[0].made), fiber as i64);
-    }
+    const fiber = takeBare(light[0].lights);
+    if (fiber == null) return makeFiber(light);
+    takeStack(fiber[0].stack.bottom, STACK);
     fiber[0].stack.last = 0;
+    return fiber;
+  }
+}
+
+function takeBare(lights: Ptr<Lights>): Ptr<Fiber> {
+  unsafe {
+    if (amy_peek(__address(lights[0].bare)) == 0) return null;
+    holdShortly(__address(lights[0].baring));
+    const fiber = amy_pointer(lights[0].bare) as Ptr<Fiber>;
+    if (fiber != null) amy_set(__address(lights[0].bare), fiber[0].next as i64);
+    releaseShortly(__address(lights[0].baring));
+    return fiber;
+  }
+}
+
+function makeFiber(light: Ptr<Light>): Ptr<Fiber> {
+  unsafe {
+    const fiber = malloc(__size<Fiber>()) as Ptr<Fiber>;
+    if (fiber == null) panic("out of memory");
+    __write(fiber[0], {
+      worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: nextStack(light), size: STACK, last: 0, known: null }, light: light, next: null,
+      away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0,
+    });
+    fiber[0].worker.waits = __address(light[0].lights[0].waits);
+    // Until it starts a task, it has no places, and no other thread has to know it.
+    fiber[0].worker.places = __address(fiber[0].worker.none);
+    // As the first thread, it only calls others for what takes long.
+    if (fiber[0].worker.gives != NEVER) fiber[0].worker.gives = LATER;
+    amy_store(__address(light[0].made), fiber as i64);
     return fiber;
   }
 }
@@ -611,8 +630,11 @@ function bury(light: Ptr<Light>) {
     amy_forget(gone[0].stack.known);
     gone[0].stack.known = null;
     lendStack(gone[0].stack.bottom, STACK);
-    gone[0].next = light[0].bare;
-    light[0].bare = gone;
+    const lights = light[0].lights;
+    holdShortly(__address(lights[0].baring));
+    gone[0].next = amy_pointer(lights[0].bare) as Ptr<Fiber>;
+    amy_set(__address(lights[0].bare), gone as i64);
+    releaseShortly(__address(lights[0].baring));
   }
 }
 
