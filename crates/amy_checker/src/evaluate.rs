@@ -613,6 +613,7 @@ impl Checker<'_> {
                 self.drop_value(m, &place, ty, span)?;
                 V::Void
             }
+            (Intrinsic::Forget, _) => V::Void,
             (Intrinsic::Address, [place]) => V::Place(self.place(m, place)?),
             _ => return later(span, KEPT),
         })

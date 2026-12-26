@@ -1,0 +1,92 @@
+// The `drop` of a struct only runs for one that was read completely. All else that was read is freed too, which `--sanitize` checks.
+struct File { name: string, fd: i32
+  // Without a name, this would end the program.
+  mut drop() { print(`close ${this.fd} ${60 / this.name.length}`) }
+}
+struct Pair { first: File, tags: string[], second: File }
+struct Folder { name: string, files: File[], inner: Folder | null
+  mut drop() { print(`leave ${this.name}`) }
+}
+
+function read<T>(text: string) {
+  try { const value = try JSON.parse<T>(text); print("read"); } catch (error) { print(error.message) }
+}
+const long = "a name that needs memory of its own"
+const a = `{"name":"a","fd":1}`
+const b = `{"fd":2,"name":"${long}"}`
+
+read<File>("{}")
+read<File>(`{"fd":7}`)
+read<File>(`{"name":"${long}","fd":"x"}`)
+read<File>(`${a} 1`)
+read<File>(b)
+//= line 1, column 1: `name` is missing in this object
+//= line 1, column 1: `name` is missing in this object
+//= line 1, column 52: expected a whole number, found `"`
+//= close 1 60
+//= line 1, column 21: expected nothing more, found `1`
+//= read
+//= close 2 1
+
+print("arrays, maps and null")
+read<File[]>(`[${a},${b},{"name":"${long}"}]`)
+read<File[]>(`[${a} ${b}]`)
+read<File[]>(`[${a}]`)
+read<Map<string, File>>(`{"x":${a},"${long}":${b},"y":{"name":5}}`)
+read<Map<string, File>>(`{"x":${a},"x":${b}}`)
+read<File | null>(`{"fd":3}`)
+read<(File | null)[]>(`[null,${a},{"name":""}]`)
+//= arrays, maps and null
+//= close 1 60
+//= close 2 1
+//= line 1, column 76: `fd` is missing in this object
+//= close 1 60
+//= line 1, column 22: expected `,` or `]`, found `{`
+//= read
+//= close 1 60
+//= close 1 60
+//= close 2 1
+//= line 1, column 130: expected a text in double quotes, found `5`
+//= close 1 60
+//= read
+//= close 2 1
+//= line 1, column 1: `name` is missing in this object
+//= close 1 60
+//= line 1, column 27: `fd` is missing in this object
+
+print("in others")
+read<Pair>(`{"first":${a},"tags":["${long}","${long}",3]}`)
+read<Pair>(`{"tags":["${long}"],"second":${b}}`)
+read<Pair>(`{"first":${a},"first":${b},"first":{}}`)
+read<Pair>(`{"first":${a},"tags":[],"second":${b}}`)
+read<Folder>(`{"name":"top","files":[${a}],"inner":{"name":"in","files":[${b}],"inner":{"name":"${long}"}}}`)
+read<Folder>(`{"name":"top","inner":{"name":"in","files":[${b}]},"files":5}`)
+read<[File, string, File]>(`[${a},"${long}",{"name":"${long}"}]`)
+read<[File, string]>(`[${a}]`)
+read<[File, string]>(`[${a},"${long}",1]`)
+read<[File, string]>(`[${a},"${long}"]`)
+//= in others
+//= close 1 60
+//= line 1, column 114: expected a text in double quotes, found `3`
+//= close 2 1
+//= line 1, column 1: `first` is missing in this object
+//= close 1 60
+//= close 2 1
+//= line 1, column 100: `name` is missing in this object
+//= read
+//= close 1 60
+//= close 2 1
+//= close 2 1
+//= close 1 60
+//= line 1, column 138: `files` is missing in this object
+//= leave in
+//= close 2 1
+//= line 1, column 109: expected an array, found `5`
+//= close 1 60
+//= line 1, column 60: `fd` is missing in this object
+//= close 1 60
+//= line 1, column 22: part 1 is missing in this array
+//= close 1 60
+//= line 1, column 60: this array has too many parts
+//= read
+//= close 1 60

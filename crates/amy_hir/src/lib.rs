@@ -128,6 +128,8 @@ pub enum Intrinsic {
     /// Fills an empty place, dropping nothing.
     Write,
     Drop,
+    /// Ends a variable without freeing what is in it.
+    Forget,
     Address,
     /// Keeps the enclosing function out of its callers.
     NoInline,

@@ -25,6 +25,11 @@ export struct JSON {
     unsafe {
       let ending: u8[160] = __uninit();
       let json = Reader.new(text, __address(ending[0]));
+      if (__hasDrop<T>()) {
+        const value = try readWhole<T>(mut json);
+        try json.end();
+        return value;
+      }
       let value: T = __zero();
       try value._readJson(mut json);
       try json.end();
@@ -898,6 +903,28 @@ struct Seen {
 
 // `_readJson` fills in a value whose memory is all zeros. That is a value already, if an empty one, so nothing special
 // has to happen when an error leaves it half done.
+//
+// Only a `drop` that somebody wrote would notice: it runs for values that were read completely, and not for one that never was.
+// Where a type has one, `__hasDrop` is true, and an error leaves nothing in `this` that has to be freed. The compiler leaves
+// out what is for these types everywhere else, with the `try` around it.
+
+/// Reads a value that contains a `drop`, or a part of something that does.
+function readWhole<T>(mut json: Reader): T throws {
+  unsafe {
+    let value: T = __zero();
+    try { try value._readJson(mut json); } catch (error) {
+      if (__hasDrop<T>()) __forget(value);
+      throw error;
+    }
+    return value;
+  }
+}
+
+/// Reads a field or a part of a tuple in place of the one that is there, if there `isOne`.
+function readPart<T>(mut place: T, isOne: bool, mut json: Reader) throws {
+  const value = try readWhole<T>(mut json);
+  unsafe { if (isOne) __drop(place); __write(place, value); }
+}
 
 extend bool {
   mut _readJson(mut json: Reader) throws {
@@ -958,7 +985,8 @@ extend string {
 extend<T> T | null {
   mut _readJson(mut json: Reader) throws {
     if (try json.next() == "n" && json.word("null")) return;
-    unsafe {
+    if (__hasDrop<T>()) this = try readWhole<T>(mut json);
+    else unsafe {
       let value: T = __zero();
       try value._readJson(mut json);
       this = value;
@@ -971,7 +999,11 @@ extend<T> T | null {
 extend<T> T[] {
   mut _readJson(mut json: Reader) throws {
     let open = try json.open("[", "]", "an array");
-    unsafe {
+    if (__hasDrop<T>()) {
+      let items: T[] = [];
+      while (open) { items.push(try readWhole<T>(mut json)); open = try json.another("]"); }
+      this = items;
+    } else unsafe {
       while (open) {
         this.push(__zero());
         try this._items[this.length - 1]._readJson(mut json);
@@ -994,7 +1026,15 @@ extend<T> T[] {
 extend<V> Map<string, V> {
   mut _readJson(mut json: Reader) throws {
     let open = try json.open("{", "}", "an object");
-    while (open) {
+    if (__hasDrop<V>()) {
+      let items = new Map<string, V>();
+      while (open) {
+        const key = try json.key();
+        items.set(key, try readWhole<V>(mut json));
+        open = try json.another("}");
+      }
+      this = items;
+    } else while (open) {
       const key = try json.key();
       unsafe {
         let value: V = __zero();
@@ -1022,43 +1062,53 @@ extend<V> Map<string, V> {
 extend<T> T {
   mut _readJson(mut json: Reader) throws {
     let seen: Seen = { a: 0, b: 0, c: 0, d: 0 };
-    try json.next();
-    const first = json.place();
-    let open = try json.open("{", "}", "an object");
-    // The field whose key was read already, or -1.
-    let known = -1;
-    while (open) {
-      let found = false;
+    try {
+      try json.next();
+      const first = json.place();
+      let open = try json.open("{", "}", "an object");
+      // The field whose key was read already, or -1.
+      let known = -1;
+      while (open) {
+        let found = false;
+        let i = 0;
+        for (const key in this) {
+          if (open && (known < 0 ? json.takes("\"" + key + "\":") : known == i)) {
+            known = -1;
+            found = true;
+            if (__hasDrop<T>()) {
+              try readPart(mut this[key], seen.has(i), mut json);
+              seen.add(i);
+            } else {
+              if (seen.add(i)) unsafe { this[key] = __zero(); }
+              try this[key]._readJson(mut json);
+            }
+            open = try json.another("}");
+          }
+          i++;
+        }
+        if (found) continue;
+        // An unknown key, or one written in an unusual way.
+        const start = json.place();
+        const isUnknown = try json.skipKey();
+        if (!isUnknown) {
+          json.back(start);
+          const name = try json.key();
+          i = 0;
+          for (const key in this) { if (name == key) known = i; i++; }
+        }
+        if (known < 0) { try json.skip(); open = try json.another("}"); }
+      }
       let i = 0;
       for (const key in this) {
-        if (open && (known < 0 ? json.takes("\"" + key + "\":") : known == i)) {
-          known = -1;
-          found = true;
-          if (seen.add(i)) unsafe { this[key] = __zero(); }
-          try this[key]._readJson(mut json);
-          open = try json.another("}");
+        if (!seen.has(i) && this[key]._needed()) {
+          json.back(first);
+          throw json.error("`" + key + "` is missing in this object");
         }
         i++;
       }
-      if (found) continue;
-      // An unknown key, or one written in an unusual way.
-      const start = json.place();
-      const isUnknown = try json.skipKey();
-      if (!isUnknown) {
-        json.back(start);
-        const name = try json.key();
-        i = 0;
-        for (const key in this) { if (name == key) known = i; i++; }
-      }
-      if (known < 0) { try json.skip(); open = try json.another("}"); }
-    }
-    let i = 0;
-    for (const key in this) {
-      if (!seen.has(i) && this[key]._needed()) {
-        json.back(first);
-        throw json.error("`" + key + "` is missing in this object");
-      }
-      i++;
+    } catch (error) {
+      if (__hasDrop<T>()) this._dropSeen(seen);
+      throw error;
     }
   }
 
@@ -1072,15 +1122,36 @@ extend<T> T {
     out.finish(start, "{", "}");
   }
 
+  /// Frees the fields that were read when an error ends the rest.
+  mut _dropSeen(seen: Seen) {
+    let i = 0;
+    for (const key in this) { if (seen.has(i)) unsafe { __drop(this[key]); } i++; }
+  }
+
   mut _readTuple(mut json: Reader) throws {
     let open = try json.open("[", "]", "an array");
-    for (const part in this) {
-      if (!open) throw json.error("part " + part + " is missing in this array");
-      unsafe { this[part] = __zero(); }
-      try this[part]._readJson(mut json);
-      open = try json.another("]");
+    if (__hasDrop<T>()) {
+      let seen: Seen = { a: 0, b: 0, c: 0, d: 0 };
+      let i = 0;
+      try {
+        for (const part in this) {
+          if (!open) throw json.error("part " + part + " is missing in this array");
+          try readPart(mut this[part], false, mut json);
+          seen.add(i);
+          i++;
+          open = try json.another("]");
+        }
+        if (open) throw json.error("this array has too many parts");
+      } catch (error) { this._dropSeen(seen); throw error; }
+    } else {
+      for (const part in this) {
+        if (!open) throw json.error("part " + part + " is missing in this array");
+        unsafe { this[part] = __zero(); }
+        try this[part]._readJson(mut json);
+        open = try json.another("]");
+      }
+      if (open) throw json.error("this array has too many parts");
     }
-    if (open) throw json.error("this array has too many parts");
   }
 
   _writeTuple(mut out: Writer) {

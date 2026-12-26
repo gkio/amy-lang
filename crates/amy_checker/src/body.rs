@@ -126,6 +126,7 @@ impl Checker<'_> {
                 self.f.in_unsafe = outer;
                 block?
             }
+            StmtKind::If(cond, then, other) if let Some(holds) = self.asks_for_drop(cond)? => self.block(if holds { then } else { other }, span)?,
             StmtKind::If(cond, then, other) => {
                 let (cond, yes, no) = self.test(cond)?;
                 self.f.known = yes;
@@ -156,6 +157,7 @@ impl Checker<'_> {
             StmtKind::Break(further) => self.leave_loop(false, further, span)?,
             StmtKind::Continue(further) => self.leave_loop(true, further, span)?,
             StmtKind::Throw(value) => self.throw(value, span)?,
+            StmtKind::Try { body, name, handler } if self.only_passes_on(name, handler)? => self.block(body, span)?,
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             StmtKind::ForIn { name, object, body } => self.for_in(name, object, body, span)?,

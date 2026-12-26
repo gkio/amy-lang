@@ -1322,6 +1322,9 @@ impl Pass<'_, '_> {
             if let (Intrinsic::Write | Intrinsic::Drop | Intrinsic::Address, Some(path)) = (kind, Path::of(place, self.c)) {
                 self.forget(&path, place.span);
             }
+            if kind == Intrinsic::Forget && self.needs_drop(place.ty) {
+                self.take(place, true)?;
+            }
         }
         if let Some(value) = args.get_mut(1) {
             self.value(value)?;
@@ -1335,6 +1338,7 @@ impl Pass<'_, '_> {
             Intrinsic::Read => next().k,
             Intrinsic::Write => K::Assign(next(), next()),
             Intrinsic::Drop => self.drop_(*next()).k,
+            Intrinsic::Forget => K::Void,
             Intrinsic::Address => K::Borrow(next(), true),
         };
         Ok(())

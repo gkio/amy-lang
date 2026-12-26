@@ -264,6 +264,7 @@ impl Checker<'_> {
             "__read" => (Read, false, 1),
             "__write" => (Write, false, 2),
             "__drop" => (Drop, false, 1),
+            "__forget" => (Forget, false, 1),
             "__address" => (Address, false, 1),
             "__view" | "__text" => (Address, false, 2),
             "__noInline" => (NoInline, false, 0),
@@ -321,6 +322,9 @@ impl Checker<'_> {
         let place = self.expr(args.next().unwrap(), None)?;
         if !place.is_place() {
             return err(place.span, format!("`{name}` needs a place in memory"));
+        }
+        if kind == Forget && !matches!(place.k, K::Local(_)) {
+            return err(place.span, "`__forget` needs a variable");
         }
         let held = place.ty;
         if let (Address, K::Local(l)) = (kind, &place.k) {

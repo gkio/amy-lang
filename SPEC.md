@@ -1734,6 +1734,7 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["a","b"]}
 - An error has the code `BAD_JSON` and says where it is: ``line 3, column 7: expected a number, found `x` ``. Numbers have
   to fit: `300` is no `u8`, and `1.5` no `i64`.
 - Objects and arrays can contain each other up to 128 levels deep.
+- If reading fails, the [`drop`](#structs) of a struct only runs for those that were read completely.
 - As in JavaScript, infinity and NaN become `null`, and a member of an enum its number. An enum cannot be read yet, and
   one of several types neither read nor written.
 - A struct with private fields can only be read and written by other code of its file.
