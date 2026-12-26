@@ -1493,8 +1493,16 @@ impl<'a> Checker<'a> {
         let targs: Vec<_> = targs.iter().map(|t| self.types.resolve(*t)).collect();
         for (i, t) in targs.iter().enumerate() {
             if self.types.has_vars(*t) {
-                let (param, name) = (self.tparams(decl)[i], self.decls[decl].func.name);
-                return err(span, format!("cannot infer `{param}`; write it out, as in `{name}<...>(...)`"));
+                let (param, Decl { func, owner, .. }) = (self.tparams(decl)[i], self.decls[decl]);
+                let how = match owner {
+                    Owner::Struct(ARRAY) => "give the array a type, as in `const xs: i64[] = []`".into(),
+                    // Those of a struct have no place in the call of its method.
+                    Owner::Struct(id) if func.tparams.iter().all(|own| own.name != param) => {
+                        format!("say what the result is, as in `const name: {}<...> = ...`", self.structs[id].decl.name)
+                    }
+                    _ => format!("write it out, as in `{}<...>(...)`", func.name),
+                };
+                return err(span, format!("cannot infer `{param}`; {how}"));
             }
         }
         let Decl { func, owner, module, .. } = self.decls[decl];
@@ -1565,6 +1573,9 @@ impl<'a> Checker<'a> {
         stop_early(e);
         e.ty = self.types.resolve(e.ty);
         self.complete(e.ty, e.span)?;
+        if matches!(&e.k, K::Items(items) if items.is_empty()) && self.types.has_vars(e.ty) {
+            return err(e.span, "nothing says what is in this array; give it a type, as in `const xs: i64[] = []`");
+        }
         if let K::Constant(id) = e.k {
             e.k = self.constant_as(id, e.ty)?;
             return Ok(());

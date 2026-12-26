@@ -1375,7 +1375,7 @@ impl Checker<'_> {
     }
 
     /// Puts a value that is always the same in a table without a name.
-    fn in_table(&mut self, value: E) -> E {
+    pub(super) fn in_table(&mut self, value: E) -> E {
         let (ty, span) = (value.ty, value.span);
         self.tables.push(value);
         let borrow = self.types.add(T::Ref(ty));
@@ -1632,7 +1632,7 @@ impl Checker<'_> {
             })?);
         }
         let ty = self.types.array(item);
-        if self.f.constant {
+        if self.f.constant || values.is_empty() {
             return Ok(node(K::Items(values), ty, span));
         }
         let mut code = Vec::new();

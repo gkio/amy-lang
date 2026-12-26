@@ -72,3 +72,12 @@ while (from <= text.length) {
 }
 print(words);
 //= 2
+
+// What a choice looked at is over once the text is copied out of it.
+const again = new Map<string, string>()
+again.set("k", "v")
+again.set("j", again.get("k") ?? "")
+const list = ["a"]
+list.push(list.at(0) ?? list[0])
+print(`${again} ${list}`)
+//= {k: v, j: v} [a, a]

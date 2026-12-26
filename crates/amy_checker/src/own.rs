@@ -866,7 +866,8 @@ impl Pass<'_, '_> {
         // the chosen one over to look at it would leave its variable without it.
         if self.needs_drop(e.ty) && self.names_places(e) {
             let (ty, span) = (e.ty, e.span);
-            let chosen = std::mem::replace(e, node(K::Void, ty, span));
+            let mut chosen = std::mem::replace(e, node(K::Void, ty, span));
+            self.lend_empty(&mut chosen);
             let borrow = node(K::Borrow(chosen.into(), false), self.c.types.add(T::Ref(ty)), span);
             *e = node(K::Deref(borrow.into()), ty, span);
             return self.steps(e);
@@ -963,8 +964,12 @@ impl Pass<'_, '_> {
     }
 
     fn conflicts(&self, path: &Path, sort: fn(&Loan) -> bool) -> impl Iterator<Item = &Loan> {
-        let in_use = |l| self.uses.get(&l).is_some_and(|n| *n > self.elsewhere.get(&l).copied().unwrap_or(0)) || self.busy.contains(&l);
-        self.loans.iter().filter(move |loan| sort(loan) && loan.path.overlaps(path) && loan.holder.is_none_or(in_use))
+        self.loans.iter().filter(move |loan| sort(loan) && loan.path.overlaps(path) && self.in_use(loan))
+    }
+
+    /// Whether something can still use what this borrows.
+    fn in_use(&self, loan: &Loan) -> bool {
+        loan.holder.is_none_or(|l| self.uses.get(&l).is_some_and(|n| *n > self.elsewhere.get(&l).copied().unwrap_or(0)) || self.busy.contains(&l))
     }
 
     /// The first of these borrows that really is in the way of a change at `at`. If a function makes it, texts that it leaves
@@ -1078,6 +1083,10 @@ impl Pass<'_, '_> {
             self.keep(place);
             return Ok(());
         }
+        let names_places = self.names_places(place);
+        if names_places && !exclusive {
+            self.lend_empty(place);
+        }
         if matches!(place.k, K::If(..)) && !is_new(place) {
             // Borrow whichever side is chosen, rather than move it out to borrow the copy.
             let K::If(cond, a, b) = std::mem::replace(&mut place.k, K::Void) else { unreachable!() };
@@ -1088,7 +1097,7 @@ impl Pass<'_, '_> {
             e.k = K::If(cond, a, b);
             return self.branch(e);
         }
-        if matches!(&place.k, K::Seq(_, result) if !result.is_place() && lasts(result)) {
+        if matches!(&place.k, K::Seq(_, result) if !result.is_place() && lasts(result) && (names_places || self.is_text(place.ty))) {
             // Likewise for `a ?? b`, which first evaluates `a`.
             let K::Seq(code, result) = std::mem::replace(&mut place.k, K::Void) else { unreachable!() };
             let span = result.span;
@@ -1177,7 +1186,7 @@ impl Pass<'_, '_> {
         // An exclusive borrow after another borrow was refused above; this is the other order.
         for i in outer..self.loans.len() {
             let a = &self.loans[i];
-            let later: Vec<Loan> = self.loans[i + 1..].iter().filter(|b| a.exclusive && a.path.overlaps(&b.path)).cloned().collect();
+            let later: Vec<Loan> = self.loans[i + 1..].iter().filter(|b| a.exclusive && a.path.overlaps(&b.path) && self.in_use(b)).cloned().collect();
             if later.is_empty() {
                 continue;
             }
@@ -1454,7 +1463,8 @@ impl Pass<'_, '_> {
             let borrows = binding == Binding::Const || shrinks.is_some_and(|shrinks| (!shrinks.given || self.is_lent(init)) && !self.is_raw(init));
             if borrows && self.names_places(init) && self.needs_drop(ty) && !copied {
                 let span = init.span;
-                let place = std::mem::replace(&mut **init, node(K::Void, VOID, span));
+                let mut place = std::mem::replace(&mut **init, node(K::Void, VOID, span));
+                self.lend_empty(&mut place);
                 self.locals[l].ty = self.c.types.add(T::Ref(ty));
                 **init = node(K::Borrow(place.into(), false), self.locals[l].ty, span);
             }
@@ -1581,6 +1591,20 @@ impl Pass<'_, '_> {
                 matches!(&stmt.k, K::Let(l, Some(init)) if !self.needs_drop(self.locals[*l].ty) || self.names_places(init))
             }),
             _ => e.is_place(),
+        }
+    }
+
+    /// An empty array needs no memory: the program has one for good, as it has its texts. So it can be borrowed like the other
+    /// values of a choice.
+    fn lend_empty(&mut self, choice: &mut E) {
+        match &mut choice.k {
+            K::If(_, a, b) => [a, b].into_iter().for_each(|way| self.lend_empty(way)),
+            K::Seq(_, result) => self.lend_empty(result),
+            K::Items(items) if items.is_empty() => {
+                let empty = std::mem::replace(choice, node(K::Void, VOID, choice.span));
+                *choice = self.c.in_table(empty);
+            }
+            _ => {}
         }
     }
 
@@ -2078,7 +2102,9 @@ impl Pass<'_, '_> {
                 around.lent.push(lent.clone());
             }
         }
-        for (l, at) in &self.flow.kept {
+        // What a round declares, the next one has anew.
+        let outside = &self.owned[..around.outer];
+        for (l, at) in self.flow.kept.iter().filter(|(l, _)| outside.contains(l)) {
             if !around.kept.iter().any(|(m, _)| m == l) {
                 around.kept.push((*l, *at));
             }
@@ -2330,6 +2356,8 @@ fn lasts(e: &E) -> bool {
     match &e.k {
         K::If(_, a, b) => lasts(a) && lasts(b),
         K::Str(_) => true,
+        // See `lend_empty`.
+        K::Items(items) => items.is_empty(),
         _ => e.is_place(),
     }
 }

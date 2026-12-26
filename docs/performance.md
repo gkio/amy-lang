@@ -830,6 +830,12 @@ Hardly anybody has one like these yet.
   tests in 100 files stay at 24 ms, a single file at 14. Helpers did not shut themselves in yet then. Since they do: 10.8 → 1.6 s for the 96 files, on a computer with a load of 260 (median of 5, in turns).
 - **Left:** helpers wait until the last file is compiled, also if that is one for `clang`. `amy test --sanitize` still runs one after another.
 
+### An empty array is a value, not a call
+
+- **Before:** `[]` called `Array.withRoom(0)` and kept the result in a hidden variable, so the checker, the ownership pass and `clang` had a call to look through for each one.
+- **Decision:** it is three zeros, as an empty array in a constant was already. So it can also be borrowed where `x ?? []` is only looked at.
+- **Numbers:** instructions of the compiler without `clang`, one run each, M1 Max: AmyBrew 16.77 → 16.55 G, AmyBuild 4.66 → 4.61 G. The machine code of three of five benchmarks is the same, and the other two have the same amount to within 16 instructions.
+
 ### LSP tests reuse their large-stack workers
 
 - **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.
