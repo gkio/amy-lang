@@ -392,6 +392,16 @@ define internal i32 @getentropy(ptr %to, i64 %size) nounwind {
   ret i32 0
 }
 
+; Away from 0 in the middle, as in C. What is added is the largest number below a half: with a half, 0.49999999999999994 would become 1.
+declare double @llvm.trunc.f64(double)
+declare double @llvm.copysign.f64(double, double)
+define internal double @round(double %x) nounwind {
+  %half = call double @llvm.copysign.f64(double 0x3FDFFFFFFFFFFFFF, double %x)
+  %more = fadd double %x, %half
+  %whole = call double @llvm.trunc.f64(double %more)
+  ret double %whole
+}
+
 ; There is no instruction for the upper half of a product, and LLVM would call `__multi3` of C for it. LLVM 22 also sees that
 ; this here is one, and would call `__multi3` again, which calls this. So one part goes where LLVM does not look.
 define internal i64 @amy_highHalf(i64 %a, i64 %b) nounwind {
@@ -446,6 +456,6 @@ pub fn library(instead: &[(&str, String)], threads: bool) -> String {
 
 /// The names of all of them, which nothing else may declare.
 pub fn names() -> impl Iterator<Item = &'static str> {
-    let own = ["amy_heap", "amy_heapStart", "amy_morePages", "amy_copy", "memcpy", "memmove", "memset", "write", "_exit", "exit", "getentropy", "amy_highHalf"];
+    let own = ["amy_heap", "amy_heapStart", "amy_morePages", "amy_copy", "memcpy", "memmove", "memset", "write", "_exit", "exit", "getentropy", "round", "amy_highHalf"];
     own.into_iter().chain(ANSWERS.iter().map(|(name, ..)| *name)).chain(PROTOTYPES.iter().map(|(name, ..)| *name))
 }

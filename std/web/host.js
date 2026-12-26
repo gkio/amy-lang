@@ -154,12 +154,10 @@ function toConsole() {
   };
 }
 
-/// The functions of numbers that WebAssembly has no instruction for. As in C, 1 to the power of anything is 1, and `round` goes
-/// away from 0.
+/// The functions of numbers that WebAssembly has no instruction for. As in C, 1 to the power of anything is 1.
 const numbers = {
   ...Object.fromEntries(["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "hypot", "cbrt"].map(name => [name, Math[name]])),
   pow: (x, y) => x === 1 || x === -1 && Math.abs(y) === Infinity ? 1 : x ** y,
-  round: x => Math.abs(x) < 4503599627370496 ? Math.sign(x) * Math.floor(Math.abs(x) + (Math.abs(x) === 0.49999999999999994 ? 0 : 0.5)) || x * 0 : x,
   fmod: (x, y) => x % y,
   fma,
 };
