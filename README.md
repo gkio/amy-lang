@@ -185,10 +185,10 @@ amybrew install ripgrep
 <img align="right" alt="Amy holds a green shovel" src="assets/mascot/shovel.webp" width="128" height="150">
 
 [amyrm](apps/rm/README.md) deletes folders without the wait: with 50,000 files you can go on after 9 ms instead of 4.2 s. The space
-follows in the background, and `--bury` keeps what you may want back. It needs a Mac with Apple silicon, but not Amy:
+follows in the background, and `--bury` keeps what you may want back:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/gkio/amy-lang/main/apps/rm/install.sh | sh
+target/release/amy build apps/rm/main.amy -o ~/.local/bin/amyrm
 amyrm node_modules
 amyrm --bury old-project && amyrm --undo
 ```
