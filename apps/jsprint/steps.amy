@@ -1,0 +1,37 @@
+//! Puts the maps of several steps together, such as those of the plugins that a file went through. Pure.
+import { nameOf } from "../amyrepo/path"
+import { SourceMap, joinedMap } from "./map"
+
+/// What a plugin made of a text. `map` is `null` if it changed the text and did not say how.
+export struct Step { plugin: string, map: SourceMap | null }
+
+/// From the text of the last step to the files that somebody wrote. `path` is the file that went through. A step without a map breaks the chain: nothing is
+/// known then, and the plugin is added to `broken` if it is not there yet, so that a build with many files says it once.
+export function chained(own steps: Step[], path: string, mut broken: string[]): SourceMap {
+  let isBroken = false
+  for (const { plugin, map } of steps) {
+    if (map != null) continue
+    isBroken = true
+    if (!broken.includes(plugin)) broken.push(plugin)
+  }
+  // Nothing at all, since what later steps add themselves would look as if somebody wrote it.
+  if (isBroken) return SourceMap.empty()
+  for (let i = 0; i < steps.length / 2; i++) steps.swap(i, steps.length - 1 - i)
+  let maps: SourceMap[] = []
+  while (true) {
+    const step = steps.pop()
+    if (step == null) break
+    let next = step.map
+    if (next == null) break
+    if (maps.length == 0) { maps.push(next); continue }
+    // Another source than the text of the step before is a file that the plugin read itself.
+    const which = next.sources.map(source => next.sources.length == 1 || source == path || nameOf(source) == nameOf(path) ? 0 : -1)
+    maps = [joinedMap(next, maps, which)]
+  }
+  return maps.pop() ?? SourceMap.empty()
+}
+
+/// `SOURCEMAP_BROKEN`, as Rollup calls it.
+export function brokenText(plugin: string): string {
+  return `the plugin ${plugin} changes files and returns no source map, so places in them lead nowhere`
+}

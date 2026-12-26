@@ -1,0 +1,88 @@
+//! Where the map of a text is: in the text itself, or in a file beside it.
+import { readFile } from "fs"
+import { folderOf, joined } from "../amyrepo/path"
+import { SourceMap, readMap } from "./map"
+
+const MARK = "sourceMappingURL="
+
+/// What the last `//# sourceMappingURL=` or `/*# sourceMappingURL= */` says, or "".
+export function addressOf(text: string): string {
+  let address = ""
+  let at = text.indexOf(MARK)
+  while (at != null) {
+    const start = at + MARK.length
+    const isOne = at >= 4 && ["//# ", "//@ ", "/*# ", "/*@ "].includes(text.slice(at - 4, at))
+    let end = start
+    // With a quote it is code that writes such a line.
+    while (end < text.length && text[end] > " " && text[end] != "\"" && text[end] != "'" && text[end] != "`" && !(text[end] == "*" && end + 1 < text.length && text[end + 1] == "/")) end++
+    if (isOne && end > start && (end == text.length || text[end] <= " " || text[end] == "*")) address = text.slice(start, end)
+    at = text.indexOf(MARK, end)
+  }
+  return address
+}
+
+/// The map of a text that is at `path`. `null` if it names none, or one in the network, which nobody loads. Fails with `BAD_MAP` if it is not there or wrong.
+export function mapFor(text: string, path: string): SourceMap | null throws {
+  const address = addressOf(text)
+  if (address == "") return null
+  if (address.startsWith("data:")) {
+    const comma = address.indexOf(",")
+    if (comma == null) throw new Error(`${path}: its source map has no text`, "BAD_MAP")
+    const isBase64 = address.slice(0, comma).endsWith(";base64")
+    const inside = address.slice(comma + 1, address.length)
+    return try readMap(isBase64 ? try fromBase64(inside, path) : unescaped(inside), path)
+  }
+  if (address.startsWith("//") || address.includes("://") && !address.startsWith("file://")) return null
+  const whole = joined(folderOf(path), pathOf(address))
+  let found = ""
+  try { found = readFile(whole) } catch (e) { throw new Error(`${path}: its source map ${e.message}`, "BAD_MAP") }
+  return try readMap(found, whole)
+}
+
+/// The path in `file://` and in addresses without a scheme.
+export function pathOf(address: string): string {
+  const text = address.startsWith("file://") ? address.slice(7, address.length) : address
+  return unescaped(text.slice(0, text.indexOf("?") ?? text.length))
+}
+
+/// `%20` as a space. What is no such thing stays.
+function unescaped(text: string): string {
+  if (text.indexOf("%") == null) return text.clone()
+  const bytes: u8[] = Array.withRoom(text.length)
+  for (let i = 0; i < text.length; i++) {
+    const high = i + 2 < text.length && text[i] == "%" ? hexOf(text[i + 1]) : -1
+    const low = high >= 0 ? hexOf(text[i + 2]) : -1
+    if (low < 0) { bytes.push(text[i]); continue }
+    bytes.push((high * 16 + low) as u8)
+    i += 2
+  }
+  return textOf(bytes)
+}
+function hexOf(c: u8): i64 {
+  if (c >= "0" && c <= "9") return c as i64 - 48
+  const small = c | 32
+  return small >= "a" && small <= "f" ? small as i64 - 87 : -1
+}
+
+function fromBase64(text: string, path: string): string throws {
+  const values: u8[] = []
+  for (let i = 0; i < 256; i++) values.push(255)
+  const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+  for (let i = 0; i < 64; i++) values[digits[i] as i64] = i as u8
+  const bytes: u8[] = Array.withRoom(text.length / 4 * 3 + 3)
+  let bits = 0
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] == "=") break
+    const value = values[text[i] as i64]
+    if (value == 255) throw new Error(`${path}: its source map is no base64`, "BAD_MAP")
+    bits = (bits << 6 | value as i64) & 0xffffff
+    count += 6
+    if (count >= 8) { count -= 8; bytes.push((bits >> count & 255) as u8) }
+  }
+  return textOf(bytes)
+}
+function textOf(bytes: u8[]): string {
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
