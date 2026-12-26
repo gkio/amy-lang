@@ -2,8 +2,7 @@
 //! the program for each request, see `App`.
 //!
 //! With `serve`, each connection has a light task, and the program answers many requests at the same time. A connection
-//! has buffers of its own, and lets go of large ones when it has nothing to do. If there are many, those that are silent for longer
-//! have no task either: see `http/resting`.
+//! needs about 4 KB while its client is silent: its task only has buffers and a stack while there is a request, see `attend`.
 //!
 //! With a `Server`, one thread serves all connections: `answer` waits until some have sent something and answers their
 //! requests one by one. Idle connections have no buffers. The server
@@ -12,11 +11,12 @@
 
 import { Channel } from "channels";
 import { File as Content, exists, fileInfo } from "fs";
-import { Resting, Tired, bellOf, exchange, resting, tell } from "http/resting";
+import { onStack } from "threads/light";
+import { Late, Silence, silence, tell } from "http/silence";
 import { Watcher, linger, neverWait, socketOptions, soon, watcher } from "http/system";
 import { Listener, Socket, listen } from "net";
 import { File, openEar } from "net/sockets";
-import { Atomic, Mutex } from "shared";
+import { Mutex } from "shared";
 import { Group, sleep } from "tasks";
 import { poll, sourceOf } from "threads/poller";
 import { systemError } from "system";
@@ -46,11 +46,8 @@ function leastPart(): i64 { return 1 << 16; }
 /// Up to this size, the body of an answer is copied behind its head. Larger ones are sent from where they are, unless more requests
 /// have arrived already: then answers up to `leastPart` are sent together.
 function largestCopy(): i64 { return 1 << 12; }
-/// How many milliseconds are between two looks at who is silent. Whoever is at two of them has no task until the next request, which then
-/// takes about 0.04 ms more of a processor. So this is long for those who ask again and again, but short next to `patience`. If that is less than
-/// `leastPause` allows, no connection rests.
-function pauseOf(patience: i64): i64 { return patience / 16 < 1000 ? patience / 16 : 1000; }
-function leastPause(): i64 { return 50; }
+/// How many milliseconds are between two looks at who is silent. So much later than `patience` can a connection be closed.
+function pauseOf(patience: i64): i64 { return patience < 160 ? 10 : patience / 16; }
 
 // ---- requests ----
 
@@ -942,25 +939,16 @@ export function serve<E>(port: i64, routes: (mut app: App) => void throws E, own
   let ear = try listen(port, options.address);
   const listening = options.listening;
   if (listening != null) listening(ear.port);
-  const all = resting(pauseOf(patience) >= leastPause());
-  const rests = all.queue >= 0;
-  const queue = all.queue;
-  const events = all.events;
-  const clients = new Mutex(all);
-  // 1 while there are so many that silent ones should rest. It only changes while `clients` is locked: whoever sees a 1 is looked after.
-  const crowded = new Atomic<i64>(0);
+  const clients = new Mutex(silence());
   const starts = new Channel<bool>(1);
   const start = starts.sender();
   const group = new Group();
-  if (rests) {
-    group.task(own => { lookAfter(own, clients, crowded, patience); }, starts);
-    group.task(() => { wakeUp(queue, events, clients, crowded, routes, patience, largestBody); });
-  }
+  group.task(own => { lookAfter(own, clients, patience); }, starts);
   while (true) {
     const socket = try nextClient(mut ear);
-    const first = clients.use(all => { const first = all.enter(socket); if (all.crowded()) crowded.store(1); return first; });
+    const first = clients.use(all => all.enter(socket));
     if (first) try start.send(true);
-    group.task(own => { talk(own, clients, crowded, routes, patience, largestBody); }, socket);
+    group.task(own => { attend(own, clients, routes, patience, largestBody); }, socket);
   }
 }
 
@@ -1060,70 +1048,50 @@ function nextClient(mut ear: Listener): Socket throws {
   }
 }
 
-/// Answers the requests of one connection, until it has nothing more to say for now. When it breaks, or the server ends, nobody is
-/// left to tell.
-function talk<E>(own socket: Socket, clients: Mutex<Resting>, crowded: Atomic<i64>, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64) {
-  const number = socket._file.number;
-  let here: Socket | null = socket;
-  let canRest = true;
-  try {
-    while (here != null) {
-      const silent = try answerAll(mut here, routes, patience, largestBody, crowded, canRest);
-      if (!silent) break;
-      clients.use(all => { all.rest(mut here); });
-      // If it is still here, it waits as if there was no list.
-      canRest = false;
-    }
-  } catch (gone) {}
-  if (here != null) clients.use(all => { all.leave(number); });
-}
-
-/// Gives connections that rest a task again when their clients go on.
-function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, crowded: Atomic<i64>, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64) {
+/// Exchanges two values without copying them.
+function exchange<T>(mut a: T, mut b: T) {
   unsafe {
-    const news = amy_pointer(events) as Ptr<i64>;
-    const group = new Group();
-    let ready: Socket[] = [];
-    let bell = bellOf(queue);
-    let seen = bell.count();
-    while (bell.wait(seen)) {
-      seen = bell.count();
-      while (true) {
-        const count = poll(queue, news, 0);
-        if (count == 0) break;
-        clients.use(all => { for (let i = 0; i < count; i++) all.take(sourceOf(news, i), mut ready); });
-        while (true) {
-          const socket = ready.pop();
-          if (socket == null) break;
-          group.task(own => { talk(own, clients, crowded, routes, patience, largestBody); }, socket);
-        }
-      }
-    }
-    // The server ends. These do not wait for the answers that handlers are busy with.
-    clients.use(all => { all.end(mut ready); });
-    while (ready.length > 0) ready.pop();
+    let kept = __read(a);
+    __write(a, __read(b));
+    __write(b, kept);
   }
 }
 
-/// Looks for connections that are silent: whoever has a task can rest, and whoever rests for too long is closed.
-function lookAfter(own starts: Channel<bool>, clients: Mutex<Resting>, crowded: Atomic<i64>, patience: i64) {
-  let late: Socket[] = [];
-  let tired: Tired[] = [];
+/// The date for the head of an answer, and the second that it is for.
+struct Today { second: i64, text: string }
+
+/// Looks after one connection until it is over. A task that waits for a request has no stack. Only the handlers get one, since nobody
+/// knows what they call. When the connection breaks, or the server ends, nobody is left to tell.
+function attend<E>(own socket: Socket, clients: Mutex<Silence>, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64) {
+  let open = true;
+  let today: Today = { second: 0, text: "" };
   try {
-    if (try starts.receive() == null) return;
-    while (true) {
-      const some = clients.use(all => {
-        const some = all.look(patience, mut late, mut tired);
-        crowded.store(all.crowded() ? 1 : 0);
-        return some;
+    while (open) {
+      let text = "";
+      const count = try socket._readSoon(mut text);
+      // The client is gone, or was silent for too long.
+      if (count <= 0) break;
+      onStack(() => {
+        try { open = try answerAll(mut socket, mut text, mut today, routes, patience, largestBody); } catch (gone) { open = false; }
       });
-      while (late.length > 0) late.pop();
-      while (true) {
-        const next = tired.pop();
-        if (next == null) break;
-        tell(next);
+    }
+  } catch (gone) {}
+  clients.use(all => { all.leave(socket._file.number); });
+}
+
+/// Ends the waits of connections that are silent for too long.
+function lookAfter(own starts: Channel<bool>, clients: Mutex<Silence>, patience: i64) {
+  let late: Late[] = [];
+  try {
+    while (try starts.receive() != null) {
+      while (clients.use(all => all.look(patience, mut late))) {
+        while (true) {
+          const next = late.pop();
+          if (next == null) break;
+          tell(next);
+        }
+        try sleep(pauseOf(patience));
       }
-      if (some) try sleep(pauseOf(patience)); else { const more = try starts.receive(); if (more == null) return; }
     }
   } catch (end) {}
 }
@@ -1165,10 +1133,11 @@ function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
 
 /// Returns true if the client has nothing to say for now, which only happens if there are many and `canRest`, and false if the
 /// connection is over.
-function answerAll<E>(mut socket: Socket, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64, crowded: Atomic<i64>, canRest: bool): bool throws {
+function answerAll<E>(mut socket: Socket, mut said: string, mut today: Today, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64): bool throws {
   let app = newApp(socket._file.number, patience);
+  exchange(mut app._request._text, mut said);
+  exchange(mut app._reply._date, mut today.text);
   unsafe { app._reply._socket = __address(socket) as i64; }
-  let second = 0;
   let large = false;
   while (true) {
     app._request._head = readHead(app._request._text.slice(app._request._start, app._request._text.length), largestBody);
@@ -1183,12 +1152,12 @@ function answerAll<E>(mut socket: Socket, routes: (mut app: App) => void throws 
         empty(mut app._reply._out);
         if (large) app._request._text._clear();
         if (large && soon() > 0 && comesSoon(mut socket, mut app._request._text)) app._request._head = readHead(app._request._text, largestBody); else empty(mut app._request._text);
-        if (canRest && crowded.load() != 0 && app._request._text.length == 0) {
+        if (app._request._text.length == 0) {
           app._request._start = 0;
-          // Without a time limit: somebody looks after those that are silent.
-          const count = try socket._readSoon(mut app._request._text);
-          if (count <= 0) return count < 0;
-          continue;
+          const count = try socket._readNow(mut app._request._text);
+          if (count > 0) continue;
+          exchange(mut app._reply._date, mut today.text);
+          return count < 0;
         }
       }
       else if (app._request._start > 0) app._request._text = app._request._text.slice(app._request._start, app._request._text.length).clone();
@@ -1200,7 +1169,7 @@ function answerAll<E>(mut socket: Socket, routes: (mut app: App) => void throws 
     if (status == 200) joinChunks(mut app._request._text, app._request._start, mut app._request._head);
     unsafe {
       const now = time(null);
-      if (now != second) { second = now; app._reply._date = dateText(now); }
+      if (now != today.second) { today.second = now; app._reply._date = dateText(now); }
     }
     const isHead = status == 200 && app._request.method() == "HEAD";
     app._reply._old = app._request._head.old;

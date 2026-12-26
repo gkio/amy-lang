@@ -870,18 +870,18 @@ Hardly anybody has one like these yet.
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
 
-### Of many connections, silent ones have no task
+### A connection has a stack only while there is a request
 
-- **Why:** each connection of `serve` had a light task that waited for the next request. That keeps at least one page of stack, 16 KB on a Mac, and all that the deepest call of the handler ever used.
-- **Decision:** if there are more than 256 connections, the task of one ends after 1 to 2 seconds of silence, and only the socket stays, in a list. The system reports when it can be read again, and then it gets a new task. One task looks through
-  all connections each second, instead of a time limit for each of them. With fewer, whose tasks take about 5 MB, all is as before.
-- **Rejected:** *resting in every server*: with few connections it saves little, and each request after a pause costs more. *Resting after 0.1 s*, with a time limit for each wait. It saves memory sooner, but a request after such a pause takes twice the processor time, and clients that ask twice a second are common. *Accepting in a light task too*:
-  not needed for this.
-- **Numbers** (M1 Max, busy, one to three runs each, both with [shared stacks](#threads-share-the-stacks-they-are-done-with)): 16,000 idle connections 322 → 32 to 45 MB of footprint (`ps` still counts pages that were given back on a Mac), 8,000 that came one after another 162 → 10 to 13. 300 whose handler used 190 KB of stack 59 → 20. Requests one after
-  another, with a pause of 1 ms, and with new connections need the same instructions within 3 %.
-- **What it costs:** a request after 2 to 3 seconds of silence takes 57 to 65 → 81 to 116 µs of a processor if there are more than 256 clients, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes up to 0.3 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
-  of `patience` later than before, at most about 2 s, never earlier. A server is 34 KB larger. If `patience` is less than 0.8 s, nothing rests.
-- **Not measured:** Linux. A page is 4 KB there, so it should be about 8 KB for each connection with a small handler.
+- **Why:** each connection of `serve` had a light task that waited for the next request, with a stack: 16 KB on a Mac, and all that the deepest call of the handler ever used. An earlier version put connections into a list after 1 to 2 seconds of silence,
+  but only if there were more than 256. So 300 connections took 20 KB each, and Bun needs 9.
+- **Decision:** the task that waits for a client needs [no stack](#a-light-task-that-waits-has-no-stack). `onStack` lends it one of the same thread for the handlers, until all requests that have arrived are answered. The list, its queue of the system, and the
+  task that gave out new tasks are gone. One task still looks for those that are silent for longer than `patience`.
+- **Not taken:** *a light task for each request*, which the connection joins. That is simple, but it goes through a queue and a lock, and often to another thread: 20 → 26 µs of a processor for each request with 8 threads. *Making the date for each stay
+  on a stack*: 2,000 instructions more for each request, so it stays with the connection.
+- **Cost:** a connection can be closed up to a sixteenth of `patience` late, 4 s for the usual 60, where it was 2. As long as there is a connection, the server wakes up as often, also if there are only few.
+- **Numbers** (busy M1 Max, median of 5 runs in turns, a handler that returns a short text): 300 idle connections 20.3 → 2.6 KB each, 6,000 connections 15.0 → 2.2, and after 3 s of silence 5.0 → 2.2. Processor time for each request: one thread 10.3 → 10.1 µs,
+  8 threads 20.6 → 20.1, and with 512 connections 21.2 → 20.9. The most memory with 512 busy ones: 12.7 → 5.1 MB.
+- **Earlier numbers** for the list, with 16,000 idle connections: 322 → 32 to 45 MB.
 
 ### Comparing with what can be `null` copies nothing
 

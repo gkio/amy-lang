@@ -578,18 +578,13 @@ waits for more requests. A connection begins with room for 2 KiB, which doubles 
 - *Chunks* are checked as they arrive and put together where they are once the last one is there. What is refused in the middle of a body closes the connection, since nobody
   knows where the next request would begin.
 
-**A silent connection has no task.** A light task that waits keeps at least one page of stack, 16 KB on a Mac, and most connections are silent
-most of the time. So if there are more than 256 and `serve` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
-the list of `http/resting`. When the client goes on, it gets a new task. With fewer connections, each waits in its task with a time limit.
+**A connection has a stack only while there is a request.** Its task waits for the client without one, since the compiler knows all that happens until then. A handler can call
+anything, so `attend` borrows a stack of its thread for it with `onStack`, answers all requests that are there, and gives it back. An idle connection takes 2 to 4 KB that way, from the
+first moment on.
 
-- *Who notices.* One task looks through all connections each second, from the moment there are more than 256 until there are none. Whether connections may
-  rest only changes under the lock that also says whether somebody looks, so none ever waits without a time limit and without somebody who looks.
-  If one is in the same wait as the last time, that wait
+- *Who ends silence.* One task looks through all connections, sixteen times within `patience`, as long as there are any. If one is in the same wait for longer than that, the wait
   is ended with `LATE`. A time limit for each connection would cost something for each request, and one that runs out looks at every light task of the program.
-- *Why no request is lost.* The socket is put into the list first and then registered in a second `kqueue` or `epoll`, which reports it once, also if
-  something had arrived before. The first queue has that one as one more file. A connection that is found wrongly gets a task, hears nothing, and rests again.
-- *Without it.* If the system has no more files or cannot watch a socket, the connection keeps its task and waits with a time limit. The same if
-  `patience` is less than 0.8 seconds.
+- *What stays with the connection* are its socket and the text of the date. All else is made for each stay on a stack.
 
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to

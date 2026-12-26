@@ -137,6 +137,31 @@ export struct Socket {
     }
   }
 
+  /// The same without a wait: returns less than 0 if nothing has arrived.
+  mut _readNow(mut text: string): i64 throws {
+    unsafe {
+      const side = __address(this._source[0].read);
+      while (true) {
+        const seen = signalsOf(side);
+        if (seen == this._empty && !isOver(this._source)) return -1;
+        text._outside(this._room);
+        mut bytes = text._bytes;
+        const room = bytes._room - bytes.length;
+        const count = recv(this._file.number as i32, __address(bytes._items[bytes.length]), room, 0);
+        if (count >= 0) {
+          if (count < room) this._empty = seen; else if (this._room < 65536) this._room *= 2;
+          bytes.length += count;
+          return count;
+        }
+        const why = lastError();
+        if (why == 4) continue;
+        if (!mustWait(why)) throw systemError("cannot read from", "a connection");
+        this._empty = seen;
+        return -1;
+      }
+    }
+  }
+
   /// Sends all of `text`, and waits while the other side is too slow to take it.
   mut write(text: string) throws {
     unsafe {
