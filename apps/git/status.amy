@@ -1,0 +1,513 @@
+//! What has changed, as `git status` says it.
+//!
+//! Git asks about each tracked file first, and then goes through all folders to find new ones. Here the index says at once
+//! which folders there are, all threads share these, and one look at a folder answers both. Ignore rules are only read
+//! where something new was found. This happens in steps that change nothing they share, so no thread waits for another one.
+import { exists, readFile } from "fs"
+import { Rules, decide, readRules } from "./ignore"
+import { Folder, Index, LINK, readIndex } from "./index"
+import { Reader, Store, Type, openStore } from "./objects"
+import { Repo, readHead, small } from "./repo"
+import { About, Kind, Listing, Name, askAbout, environment, handOver, hashFile, hashLink, nameAt, openFolder } from "./system"
+
+export enum Untracked { None, Normal, All }
+
+/// `x` is what differs between the last commit and the index, `y` between the index and the file: a space, or a letter.
+export struct Change { path: string, x: string, y: string }
+
+export struct Status { changes: Change[], untracked: string[] }
+
+/// Something in a folder that the index does not know.
+struct New { folder: i64, name: string, isFolder: bool }
+
+/// What one thread has found in some folders.
+struct Part {
+  modified: i64[] = []
+  retyped: i64[] = []
+  deleted: i64[] = []
+  news: New[] = []
+  /// Folders with a `.gitignore`, and whether there is a `.gitattributes`.
+  rules: i64[] = []
+  attributes: bool = false
+  /// Files whose content had to be read, and one of them has a carriage return.
+  isRead: bool = false
+  returns: bool = false
+  /// Why only git can answer.
+  doubt: string = ""
+}
+
+struct Look { root: i32, fold: bool, modes: bool, composed: bool, converts: bool, untracked: Untracked }
+
+export function readStatus(repo: Repo, untracked: Untracked): Status throws {
+  const index = try readIndex(`${repo.folder}/index`)
+  const look: Look = {
+    root: openFolder(repo.root), fold: try repo.isSet("core.ignorecase", false), modes: try repo.isSet("core.filemode", true),
+    composed: try repo.isSet("core.precomposeunicode", false), converts: try mayConvert(repo, index), untracked,
+  }
+  if (look.root < 0) throw handOver("the worktree cannot be opened")
+  const parts = lookAround(index, look)
+  let isRead = false
+  let attributes = false
+  for (const part of parts) {
+    if (part.doubt != "") throw handOver(part.doubt)
+    if (part.returns && look.converts) throw handOver("line ends that git converts")
+    isRead = isRead || part.isRead
+    attributes = attributes || part.attributes
+  }
+  if (try isRead && attributes && (!look.converts || hasFilters(repo, index))) throw handOver("attributes of files")
+
+  const letters = new Map<i64, string>()
+  for (const part of parts) {
+    for (const entry of part.modified) letters.set(entry, "M")
+    for (const entry of part.retyped) letters.set(entry, "T")
+    for (const entry of part.deleted) letters.set(entry, "D")
+  }
+  const staged = try compareWithHead(repo, index)
+  const status: Status = { changes: [], untracked: try findUntracked(repo, index, look, parts) }
+  for (const [entry, y] of letters) status.changes.push({ path: index.path(entry).clone(), x: staged.letters.get(entry) ?? " ", y: y.clone() })
+  for (const [entry, x] of staged.letters) if (!letters.has(entry)) status.changes.push({ path: index.path(entry).clone(), x: x.clone(), y: " " })
+  for (const path of staged.deleted) status.changes.push({ path: path.clone(), x: "D", y: " " })
+  status.changes.sort((a, b) => a.path < b.path ? -1 : a.path == b.path ? 0 : 1)
+  status.untracked.sort()
+  return status
+}
+
+// ---- What is in the folders ----
+
+/// Folders that one thread takes at once.
+const SHARE = 24
+
+function lookAround(index: Index, look: Look): Part[] {
+  const starts: i64[] = []
+  if (look.untracked == Untracked.None) {
+    // Nothing new to find, so a question for each file costs less than all about its folder.
+    const share = SHARE * 16
+    for (let i = 0; i < index.starts.length; i += share) starts.push(i)
+    return starts.parallelMap(start => {
+      let part: Part = {}
+      for (let i = start; i < index.starts.length && i < start + share; i++) {
+        const about = askAbout(look.root, index.path(i))
+        if (about == null || about.kind == Kind.Folder) part.deleted.push(i)
+        else compare(index, i, look, about, mut part)
+      }
+      return part
+    })
+  }
+  for (let i = 0; i < index.folders.length; i += SHARE) starts.push(i)
+  return starts.parallelMap(start => {
+    let part: Part = {}
+    let listing = new Listing()
+    const end = start + SHARE < index.folders.length ? start + SHARE : index.folders.length
+    try { for (let i = start; i < end; i++) try lookInto(index, i, look, mut listing, mut part) } catch (e) { part.doubt = e.message.clone() }
+    return part
+  })
+}
+
+function lookInto(index: Index, number: i64, look: Look, mut listing: Listing, mut part: Part) throws {
+  const folder = index.folders[number]
+  const path = folder.length == 0 ? "" : index.folderPath(folder)
+  const first = folder.firstFile
+  const seen: bool[] = Array.withRoom(folder.fileCount)
+  for (let i = 0; i < folder.fileCount; i++) seen.push(false)
+  if (try listing.open(look.root, path)) {
+    while (try listing.next()) {
+      const name = listing.name()
+      const kind = listing.kind()
+      if (name == ".git" || look.fold && name.length == 4 && small(name) == ".git") continue
+      if (kind == Kind.File && name[0] == ".") {
+        if (name == ".gitignore") part.rules.push(number)
+        if (name == ".gitattributes") part.attributes = true
+      }
+      if (kind == Kind.Folder) {
+        if (findFolder(index, folder, name) >= 0) continue
+        if (look.fold && folder.folders.some(i => isAlike(index.folderName(index.folders[i]), name))) continue
+        // A folder in the place of a file: git says only that the file is gone, unless it shall name all files.
+        if (look.untracked == Untracked.Normal && findFile(index, folder, name) >= 0) continue
+      } else {
+        let place = findFile(index, folder, name)
+        if (place < 0 && look.fold && look.untracked != Untracked.None) place = findAlike(index, folder, name)
+        if (place >= 0) {
+          seen[place] = true
+          compare(index, index.files[first + place], look, listing.about(), mut part)
+          continue
+        }
+        if (kind == Kind.Other) continue
+      }
+      if (look.untracked == Untracked.None) continue
+      if (look.composed && isTakenApart(name)) throw handOver("names with accents of their own")
+      part.news.push({ folder: number, name: name.clone(), isFolder: kind == Kind.Folder })
+    }
+  }
+  for (let i = 0; i < folder.fileCount; i++) if (!seen[i]) part.deleted.push(index.files[first + i])
+}
+
+/// Where a file is among those of a folder, or -1.
+function findFile(index: Index, folder: Folder, name: string): i64 {
+  let low = 0
+  let high = folder.fileCount
+  while (low < high) {
+    const middle = (low + high) / 2
+    const here = index.fileName(folder, index.files[folder.firstFile + middle])
+    if (here == name) return middle
+    if (here < name) low = middle + 1
+    else high = middle
+  }
+  return -1
+}
+
+/// The number of a folder in a folder, or -1. They are in order as if their names ended with `/`.
+function findFolder(index: Index, folder: Folder, name: string): i64 {
+  let low = 0
+  let high = folder.folders.length
+  while (low < high) {
+    const middle = (low + high) / 2
+    const here = index.folderName(index.folders[folder.folders[middle]])
+    if (here == name) return folder.folders[middle]
+    if (isBefore(here, name)) low = middle + 1
+    else high = middle
+  }
+  return -1
+}
+
+/// Whether `a/` comes before `b/`.
+function isBefore(a: string, b: string): bool {
+  const shorter = a.length < b.length ? a.length : b.length
+  for (let i = 0; i < shorter; i++) if (a[i] != b[i]) return a[i] < b[i]
+  if (a.length == b.length) return false
+  return a.length < b.length ? "/" < b.slice(shorter, shorter + 1) : a.slice(shorter, shorter + 1) < "/"
+}
+
+function findAlike(index: Index, folder: Folder, name: string): i64 {
+  for (let i = 0; i < folder.fileCount; i++) if (isAlike(index.fileName(folder, index.files[folder.firstFile + i]), name)) return i
+  return -1
+}
+function isAlike(a: string, b: string): bool {
+  if (a.length != b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] != b[i] && ((a[i] ^ b[i]) != 32 || (a[i] | 32) < "a" || (a[i] | 32) > "z")) return false
+  return true
+}
+
+/// Whether a letter and its accent are two characters, U+0300 to U+036F. macOS lets both forms be, and git joins them.
+function isTakenApart(name: string): bool {
+  for (const c of name.bytes()) if (c == 0xcc || c == 0xcd) return true
+  return false
+}
+
+/// Compares a file with what the index remembers of it, and reads it only if that leaves a doubt.
+function compare(index: Index, entry: i64, look: Look, about: About, mut part: Part) {
+  const isLink = (index.number(entry, 24) & 0xf000) == LINK
+  const kind = about.kind
+  if (kind == Kind.Other || isLink != (kind == Kind.Link)) { part.retyped.push(entry); return }
+  if (!isLink && look.modes && ((index.number(entry, 24) ^ about.mode) & 0o100) != 0) { part.modified.push(entry); return }
+  const size = index.number(entry, 36)
+  const sameSize = size == (about.size & 0xffffffff)
+  const same = sameSize && index.number(entry, 8) == (about.modified & 0xffffffff) && index.number(entry, 0) == (about.changed & 0xffffffff)
+    && isTime(index.number(entry, 12), about.modifiedRest) && isTime(index.number(entry, 4), about.changedRest)
+    && index.number(entry, 20) == about.inode && index.number(entry, 28) == about.owner && index.number(entry, 32) == about.group
+  // A file that was written at the moment of the index, or later, can have changed without another time. Size 0 is also
+  // what git writes to say that it does not know.
+  if (same && size != 0 && about.modified * 1000000000 + about.modifiedRest < index.written) return
+  if (!sameSize && size != 0 && !(look.converts && !isLink)) { part.modified.push(entry); part.isRead = true; return }
+  const path = index.path(entry)
+  if (isLink) {
+    const name = hashLink(look.root, path)
+    if (name == null || name != index.name(entry)) part.modified.push(entry)
+    return
+  }
+  part.isRead = true
+  const blob = hashFile(look.root, path, about.size)
+  if (blob == null) { part.doubt = "a file that changes"; return }
+  part.returns = part.returns || blob.returns
+  if (blob.name != index.name(entry)) part.modified.push(entry)
+}
+
+/// Some programs write no fractions of seconds into the index.
+function isTime(kept: i64, now: i64): bool { return kept == now || kept == 0 }
+
+// ---- Attributes ----
+
+function mayConvert(repo: Repo, index: Index): bool throws {
+  const auto = small(repo.setting("core.autocrlf") ?? "false")
+  if (auto != "false" && auto != "0" && auto != "no" && auto != "off") return true
+  if (exists(`${repo.shared}/info/attributes`) || exists(attributesPath(repo))) return true
+  for (let i = 0; i < index.starts.length; i++) if (index.path(i).endsWith(".gitattributes")) return true
+  return false
+}
+
+function attributesPath(repo: Repo): string { return userPath(repo.setting("core.attributesfile"), "attributes") }
+
+function userPath(given: string | null, name: string): string {
+  const home = environment("HOME") ?? ""
+  if (given == null) return `${environment("XDG_CONFIG_HOME") ?? `${home}/.config`}/git/${name}`
+  return given.startsWith("~/") ? `${home}/${given.slice(2, given.length)}` : given.clone()
+}
+
+/// Whether attributes ask for more than other line ends, which only matter to files that have a carriage return.
+function hasFilters(repo: Repo, index: Index): bool throws {
+  const paths = [`${repo.shared}/info/attributes`, attributesPath(repo)]
+  for (let i = 0; i < index.starts.length; i++) if (index.path(i).endsWith(".gitattributes")) paths.push(`${repo.root}/${index.path(i)}`)
+  for (const path of paths) {
+    if (!exists(path)) continue
+    const text = try readFile(path)
+    if (text.includes("filter") || text.includes("ident") || text.includes("working-tree-encoding")) return true
+  }
+  return false
+}
+
+// ---- What is new ----
+
+/// The rules for something in a folder, the weakest first. `all` says that the folder itself is left out.
+struct Chain { all: bool, rules: Rules[] }
+
+function findUntracked(repo: Repo, index: Index, look: Look, parts: Part[]): string[] throws {
+  const news: New[] = []
+  const hasRules = new Map<i64, bool>()
+  for (const part of parts) {
+    for (const one of part.news) news.push({ folder: one.folder, name: one.name.clone(), isFolder: one.isFolder })
+    for (const folder of part.rules) hasRules.set(folder, true)
+  }
+  if (news.length == 0) return []
+  const general: Rules[] = []
+  for (const path of [userPath(repo.setting("core.excludesfile"), "ignore"), `${repo.shared}/info/exclude`]) if (exists(path)) general.push(readRules(try readFile(path), ""))
+
+  // Only the folders with something new, and those that they are in.
+  const chains = new Map<i64, Chain>()
+  for (const one of news) if (!chains.has(one.folder)) {
+    const way: i64[] = []
+    for (let i = one.folder; i >= 0; i = index.folders[i].parent) way.push(i)
+    const chain: Chain = { all: false, rules: general.map(rules => copy(rules)) }
+    for (let i = way.length - 1; i >= 0; i--) {
+      const folder = index.folders[way[i]]
+      const path = folder.length == 0 ? "" : index.folderPath(folder)
+      if (path != "" && isOut(chain.rules, path, true, look.fold)) { chain.all = true; break }
+      if (hasRules.has(way[i])) chain.rules.push(readRules(try readFile(`${repo.root}/${path}/.gitignore`), path == "" ? "" : `${path}/`))
+    }
+    chains.set(one.folder, chain)
+  }
+
+  const found = try news.parallelMap(one => {
+    const chain = chains.get(one.folder)
+    const out: string[] = []
+    if (chain == null || chain.all) return out
+    const folder = index.folders[one.folder]
+    const path = folder.length == 0 ? one.name.clone() : `${index.folderPath(folder)}/${one.name}`
+    if (isOut(chain.rules, path, one.isFolder, look.fold)) return out
+    if (!one.isFolder) out.push(path)
+    else {
+      const rules = chain.rules.map(rules => copy(rules))
+      const has = try lookForNew(path, repo.root, look, rules, out)
+      if (has && look.untracked == Untracked.Normal) { out.clear(); out.push(`${path}/`) }
+    }
+    return out
+  })
+  const all: string[] = []
+  for (const some of found) for (const path of some) all.push(path)
+  return all
+}
+
+function copy(rules: Rules): Rules { return rules.copy() }
+
+/// Whether the rules leave a path out. Those that are nearer to it count more.
+function isOut(rules: Rules[], path: string, isFolder: bool, fold: bool): bool {
+  let nameStart = 0
+  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") { nameStart = i + 1; break }
+  for (let i = rules.length - 1; i >= 0; i--) {
+    const answer = decide(rules[i], path, nameStart, isFolder, fold)
+    if (answer != null) return answer
+  }
+  return false
+}
+
+/// Whether there is a file in a new folder that is not left out. With `Untracked.All`, adds all of them to `out`.
+function lookForNew(path: string, root: string, look: Look, rules: Rules[], out: string[]): bool throws {
+  if (try isRepository(`${root}/${path}`)) { out.push(`${path}/`); return true }
+  let listing = new Listing()
+  if (try !listing.open(look.root, path)) return false
+  const files: string[] = []
+  const folders: string[] = []
+  let hasRules = false
+  while (try listing.next()) {
+    const name = listing.name()
+    const kind = listing.kind()
+    if (name == ".git" || look.fold && name.length == 4 && small(name) == ".git") continue
+    if (look.composed && look.untracked == Untracked.All && isTakenApart(name)) throw handOver("names with accents of their own")
+    if (kind == Kind.File && name == ".gitignore") hasRules = true
+    if (kind == Kind.Folder) folders.push(name.clone())
+    else if (kind != Kind.Other) files.push(name.clone())
+  }
+  listing.close()
+  if (hasRules) rules.push(readRules(try readFile(`${root}/${path}/.gitignore`), `${path}/`))
+  let has = false
+  for (const name of files) {
+    const file = `${path}/${name}`
+    if (isOut(rules, file, false, look.fold)) continue
+    has = true
+    if (look.untracked == Untracked.Normal) break
+    out.push(file)
+  }
+  if (!has || look.untracked == Untracked.All) for (const name of folders) {
+    const folder = `${path}/${name}`
+    if (isOut(rules, folder, true, look.fold)) continue
+    if (try lookForNew(folder, root, look, rules, out)) has = true
+    if (has && look.untracked == Untracked.Normal) break
+  }
+  if (hasRules) rules.pop()
+  return has
+}
+
+/// A repository in a folder is one thing for the one around it.
+function isRepository(path: string): bool throws {
+  const git = `${path}/.git`
+  if (!exists(git)) return false
+  if (exists(`${git}/HEAD`)) return exists(`${git}/objects`) && exists(`${git}/refs`) || exists(`${git}/commondir`)
+  const text = try readFile(git) catch ""
+  return text.startsWith("gitdir: ")
+}
+
+// ---- What is staged ----
+
+struct Staged { letters: Map<i64, string>, deleted: string[] }
+
+function compareWithHead(repo: Repo, index: Index): Staged throws {
+  const staged: Staged = { letters: new Map(), deleted: [] }
+  const head = try readHead(repo)
+  if (head.commit == null) {
+    for (let i = 0; i < index.starts.length; i++) staged.letters.set(i, "A")
+    return staged
+  }
+  const store = try openStore(`${repo.shared}/objects`)
+  let reader = new Reader()
+  const commit = try reader.read(store, head.commit)
+  const text = commit.bytes.text()
+  if (commit.type != Type.Commit || !text.startsWith("tree ") || text.length < 46) throw new Error("HEAD is no commit")
+  const tree = parseTree(text)
+  if (tree == null) throw new Error("HEAD is no commit")
+  // The index knows the names of the trees that it was made from, so most of them need not be read.
+  const known = try knownTrees(index)
+  try compareTree(store, mut reader, index, known, tree, "", 0, index.starts.length, staged)
+  if (staged.deleted.length > 0) for (const [_, letter] of staged.letters) if (letter == "A") throw handOver("files that may be renamed")
+  return staged
+}
+
+function parseTree(text: string): Name | null {
+  const digits = text.slice(5, 45)
+  const bytes: u8[20] = pairs(digits)
+  unsafe { return nameAt(__address(bytes[0]), 0) }
+}
+function pairs(digits: string): u8[20] {
+  let bytes: u8[20]
+  for (let i = 0; i < 40; i++) {
+    const c = digits[i]
+    bytes[i / 2] = bytes[i / 2] << 4 | (c >= "a" ? c - "a" + 10 : c - "0") & 15
+  }
+  return bytes
+}
+
+/// The `TREE` extension: for each folder whose entries are unchanged, the name of its tree.
+function knownTrees(index: Index): Map<string, Name> throws {
+  const known = new Map<string, Name>()
+  let at = index.tree
+  const paths: string[] = []
+  const left: i64[] = []
+  const bytes = index.text.bytes()
+  while (at < index.treeEnd) {
+    const nameEnd = index.text.indexOf("\0", at) ?? index.treeEnd
+    const space = index.text.indexOf(" ", nameEnd) ?? index.treeEnd
+    const line = index.text.indexOf("\n", nameEnd) ?? index.treeEnd
+    if (space > line || line >= index.treeEnd) throw handOver("a broken index")
+    const count = parseInt(index.text.slice(nameEnd + 1, space)) ?? -1
+    const inner = parseInt(index.text.slice(space + 1, line)) ?? 0
+    while (left.length > 0 && left[left.length - 1] == 0) { left.pop(); paths.pop() }
+    const name = index.text.slice(at, nameEnd)
+    const path = paths.length == 0 ? "" : `${paths[paths.length - 1]}${name}/`
+    if (left.length > 0) left[left.length - 1] -= 1
+    at = line + 1
+    if (count >= 0) {
+      if (at + 20 > index.treeEnd) throw handOver("a broken index")
+      unsafe { known.set(path, nameAt(__address(bytes[at]), 0)) }
+      at += 20
+    }
+    paths.push(path)
+    left.push(inner)
+  }
+  return known
+}
+
+/// Compares a tree with the entries from `from` to `to`, whose paths all start with `path`. Both are in the same order.
+function compareTree(store: Store, mut reader: Reader, index: Index, known: Map<string, Name>, tree: Name, path: string, from: i64, to: i64, staged: Staged) throws {
+  const same = known.get(path)
+  if (same != null && same == tree) return
+  const found = try reader.read(store, tree)
+  if (found.type != Type.Tree) throw new Error(`object ${tree} is no tree`)
+  const text = found.bytes.text()
+  let at = 0
+  let entry = from
+  while (at < text.length) {
+    const space = text.indexOf(" ", at)
+    const end = text.indexOf("\0", at)
+    if (space == null || end == null || space > end || end + 21 > text.length) throw new Error(`object ${tree} is broken`)
+    const mode = text.slice(at, space)
+    const name = text.slice(space + 1, end)
+    let blob: Name = { a: 0, b: 0, c: 0 }
+    unsafe { blob = nameAt(__address(text.bytes()[end + 1]), 0) }
+    at = end + 21
+    if (mode == "40000") {
+      const inner = `${path}${name}/`
+      while (entry < to && index.path(entry) < inner) { staged.letters.set(entry, "A"); entry += 1 }
+      const last = endOf(index, inner, entry, to)
+      if (last == entry) try addDeleted(store, mut reader, blob, inner, staged)
+      else try compareTree(store, mut reader, index, known, blob, inner, entry, last, staged)
+      entry = last
+      continue
+    }
+    if (mode == "160000") throw handOver("submodules")
+    const whole = `${path}${name}`
+    while (entry < to && index.path(entry) < whole) { staged.letters.set(entry, "A"); entry += 1 }
+    if (entry == to || index.path(entry) != whole) { staged.deleted.push(whole); continue }
+    const now = index.number(entry, 24)
+    const before = modeOf(mode)
+    if ((before & 0xf000) != (now & 0xf000)) staged.letters.set(entry, "T")
+    else if (before != now || blob != index.name(entry)) staged.letters.set(entry, "M")
+    entry += 1
+  }
+  while (entry < to) { staged.letters.set(entry, "A"); entry += 1 }
+}
+
+/// Old versions of git wrote more modes than these two and the one for links.
+function modeOf(digits: string): i64 {
+  let mode = 0
+  for (const c of digits.bytes()) mode = mode * 8 + (c - "0") as i64
+  return (mode & 0xf000) == LINK ? LINK : (mode & 0o100) != 0 ? 0o100755 : 0o100644
+}
+
+/// Where the entries end that start with `path`, by steps that double.
+function endOf(index: Index, path: string, from: i64, to: i64): i64 {
+  let step = 1
+  let low = from
+  while (low + step <= to && index.path(low + step - 1).startsWith(path)) { low += step; step *= 2 }
+  let high = low + step < to ? low + step : to
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (index.path(middle).startsWith(path)) low = middle + 1
+    else high = middle
+  }
+  return low
+}
+
+function addDeleted(store: Store, mut reader: Reader, tree: Name, path: string, staged: Staged) throws {
+  const found = try reader.read(store, tree)
+  const text = found.bytes.text()
+  let at = 0
+  while (at < text.length) {
+    const space = text.indexOf(" ", at)
+    const end = text.indexOf("\0", at)
+    if (space == null || end == null || end + 21 > text.length) throw new Error(`object ${tree} is broken`)
+    const name = `${path}${text.slice(space + 1, end)}`
+    if (text.slice(at, space) == "40000") {
+      let inner: Name = { a: 0, b: 0, c: 0 }
+      unsafe { inner = nameAt(__address(text.bytes()[end + 1]), 0) }
+      try addDeleted(store, mut reader, inner, `${name}/`, staged)
+    } else staged.deleted.push(name)
+    at = end + 21
+  }
+}

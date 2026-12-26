@@ -1,0 +1,151 @@
+//! Git's index: which files are tracked, and what they looked like when somebody last checked.
+//!
+//! Its text stays as it is, and only the places where entries start are noted. The entries are in the order of their paths,
+//! so one walk over them finds all folders as well.
+import { FileInfo, fileInfo, readFile } from "fs"
+import { Name, bigFour, handOver, nameAt } from "./system"
+
+export const LINK = 0xa000
+const PLAIN = 0x8000
+
+export struct Index {
+  text: string
+  starts: i64[]
+  /// When the index was written.
+  written: i64
+  /// The paths of the folders that have something tracked in them. The root is the first, and each comes after the one that it is in.
+  folders: Folder[]
+  /// The entries, folder by folder, each in the order of its names.
+  files: i64[]
+  /// Where the `TREE` extension starts and ends, or 0.
+  tree: i64
+  treeEnd: i64
+
+  path(entry: i64): ref string { return this.text.slice(this.starts[entry] + 62, this.starts[entry] + 62 + this.pathLength(entry)) }
+  pathLength(entry: i64): i64 {
+    const at = this.starts[entry]
+    const length = ((this.text[at + 60] & 15) as i64 << 8) | this.text[at + 61] as i64
+    return length < 4095 ? length : (this.text.indexOf("\0", at + 62) ?? this.text.length) - at - 62
+  }
+  /// The last part of the path of an entry of `folder`.
+  fileName(folder: Folder, entry: i64): ref string {
+    const path = this.path(entry)
+    return path.slice(folder.length == 0 ? 0 : folder.length + 1, path.length)
+  }
+  folderPath(folder: Folder): ref string { return this.path(folder.entry).slice(0, folder.length) }
+  folderName(folder: Folder): ref string { return this.path(folder.entry).slice(folder.nameStart, folder.length) }
+
+  /// The numbers of an entry: 0 and 4 changed, 8 and 12 modified, 20 inode, 24 mode, 28 owner, 32 group, 36 size.
+  number(entry: i64, field: i64): i64 {
+    const bytes = this.text.bytes()
+    unsafe { return bigFour(__address(bytes[this.starts[entry]]), field) }
+  }
+  name(entry: i64): Name {
+    const bytes = this.text.bytes()
+    unsafe { return nameAt(__address(bytes[this.starts[entry]]), 40) }
+  }
+}
+
+/// A folder's path is the first `length` bytes of the path of `entry`.
+export struct Folder {
+  entry: i64
+  length: i64
+  nameStart: i64
+  parent: i64
+  /// Its entries in `files`, and its folders in `Index.folders`, which `next` chains in the order of their names.
+  firstFile: i64 = 0
+  fileCount: i64 = 0
+  folders: i64[] = []
+}
+
+export function readIndex(path: string): Index throws {
+  const info: FileInfo | null = fileInfo(path)
+  if (info == null) return { text: "", starts: [], written: 0, folders: [{ entry: -1, length: 0, nameStart: 0, parent: -1 }], files: [], tree: 0, treeEnd: 0 }
+  let index: Index = { text: try readFile(path), starts: [], written: info.modified, folders: [], files: [], tree: 0, treeEnd: 0 }
+  try index.findEntries()
+  index.findFolders()
+  return index
+}
+
+extend Index {
+  mut findEntries() throws {
+    const bytes = this.text.bytes()
+    const end = bytes.length - 20
+    if (end < 12 || !this.text.startsWith("DIRC")) throw new Error("the index is broken")
+    let count = 0
+    unsafe {
+      const version = bigFour(__address(bytes[0]), 4)
+      if (version != 2 && version != 3) throw handOver(`index of version ${version}`)
+      count = bigFour(__address(bytes[0]), 8)
+    }
+    this.starts = Array.withRoom(count)
+    let at = 12
+    for (let i = 0; i < count; i++) {
+      if (at + 70 > end) throw new Error("the index is broken")
+      const flags = bytes[at + 60]
+      // Assumed as unchanged, more flags, or a conflict.
+      if ((flags & 0xf0) != 0) throw handOver("entries of the index with flags")
+      const type = bytes[at + 26] as i64 << 8 & 0xf000
+      if (type != PLAIN && type != LINK) throw handOver("submodules")
+      this.starts.push(at)
+      let length = (flags & 15) as i64 << 8 | bytes[at + 61] as i64
+      if (length == 4095) length = (this.text.indexOf("\0", at + 62) ?? end) - at - 62
+      at += (62 + length + 8) & ~7
+    }
+    while (at + 8 <= end) {
+      let size = 0
+      unsafe { size = bigFour(__address(bytes[at]), 4) }
+      if (size > end - at - 8) throw new Error("the index is broken")
+      const kind = this.text.slice(at, at + 4)
+      if (kind == "TREE") {
+        this.tree = at + 8
+        this.treeEnd = at + 8 + size
+      }
+      // Those that start with a small letter change what the entries mean.
+      if (kind[0] >= "a") throw handOver(`index with ${kind}`)
+      at += 8 + size
+    }
+  }
+
+  mut findFolders() {
+    const owners: i64[] = Array.withRoom(this.starts.length)
+    const folders: Folder[] = [{ entry: 0, length: 0, nameStart: 0, parent: -1 }]
+    // The folder of the entry before, whose parents are those that are open.
+    let open = 0
+    for (let i = 0; i < this.starts.length; i++) {
+      const path = this.path(i)
+      while (!isIn(path, this.path(folders[open].entry), folders[open].length)) open = folders[open].parent
+      let from = folders[open].length == 0 ? 0 : folders[open].length + 1
+      while (true) {
+        const slash = path.indexOf("/", from)
+        if (slash == null) break
+        const next = folders.length
+        folders.push({ entry: i, length: slash, nameStart: from, parent: open })
+        folders[open].folders.push(next)
+        open = next
+        from = slash + 1
+      }
+      owners.push(open)
+      folders[open].fileCount += 1
+    }
+    let first = 0
+    const next: i64[] = Array.withRoom(folders.length)
+    for (const folder of folders) {
+      folder.firstFile = first
+      next.push(first)
+      first += folder.fileCount
+    }
+    const files: i64[] = Array.withRoom(owners.length)
+    for (const _ of owners) files.push(0)
+    for (let i = 0; i < owners.length; i++) {
+      files[next[owners[i]]] = i
+      next[owners[i]] += 1
+    }
+    this.folders = folders
+    this.files = files
+  }
+}
+
+function isIn(path: string, other: string, length: i64): bool {
+  return length == 0 || path.length > length && path[length] == "/" && path.slice(0, length) == other.slice(0, length)
+}

@@ -1,0 +1,168 @@
+//! The history of a commit, as `git log --oneline` and `git rev-list` print it.
+//!
+//! The order depends on the dates and parents of all commits, so finding it is a job for one thread. Unpacking them is what
+//! takes the time, and packs have commits next to each other at the start. So all threads unpack those first, and write
+//! the line of each as well. What is not there when it is needed, such as a commit in a file of its own, is read then.
+import { readFolder, writeOutput } from "fs"
+import { Batch, Lines, Shape, addCommit, newBatch } from "./commit"
+import { openGraph, walkGraph } from "./graph"
+import { Reader, Store, Type } from "./objects"
+import { Queue } from "./queue"
+import { NO_NAME, Name, isLess, parseName as nameFrom } from "./system"
+
+
+/// Commits that one thread takes at once.
+const SHARE = 512
+/// For so few commits, waking the others takes longer than reading them.
+const FEW = 1000
+
+struct Walk {
+  batches: Batch[]
+  /// Where the commit with an id is, as its batch times `SHARE` plus its place and 1, or 0.
+  places: u32[]
+  seen: u8[]
+}
+
+/// Prints the commits that lead to `start`, at most `limit` if that is not -1. Returns how many there are.
+export function printLog(store: Store, start: Name, shape: Shape, limit: i64, useGraph: bool): i64 throws {
+  if (useGraph && shape != Shape.OneLine) {
+    const graph = try openGraph(store)
+    if (graph != null) return try walkGraph(store, graph, start, shape == Shape.Name, limit)
+  }
+  const loose = try shape == Shape.OneLine ? looseNames(store) : []
+  const lines: Lines = { shape, least: shape == Shape.OneLine ? shortest(store) : 40, loose }
+  let walk: Walk = { batches: [], places: [], seen: [] }
+  const total = store.count()
+  if (limit < 0 || limit > FEW) walk.batches = try unpackAhead(store, lines)
+  walk.places = Array.withRoom(total)
+  walk.seen = Array.withRoom(total)
+  for (let i = 0; i < total; i++) { walk.places.push(0); walk.seen.push(0) }
+  for (let b = 0; b < walk.batches.length; b++) {
+    const batch = walk.batches[b]
+    for (let i = 0; i < batch.ids.length; i++) walk.places[batch.ids[i]] = (b * SHARE + i + 1) as u32
+  }
+  // Commits that no pack has get the numbers behind those of the packs.
+  const others = new Map<Name, i64>()
+  const names: Name[] = []
+  let reader = new Reader()
+  walk.batches.push(newBatch())
+
+  let queue = new Queue()
+  let out = ""
+  let count = 0
+  const first = idOf(store, start, others, names, mut walk)
+  try load(store, first, names, lines, mut reader, mut walk)
+  walk.seen[first] = 1
+  queue.add(0, first)
+  while (count != limit) {
+    const id = queue.take()
+    if (id == null) break
+    const place = walk.places[id] as i64 - 1
+    const at = place % SHARE
+    const parents: i64[] = []
+    const strangers: Name[] = []
+    {
+      const batch = walk.batches[place / SHARE]
+      for (let i = at == 0 ? 0 : batch.parentEnds[at - 1]; i < batch.parentEnds[at]; i++) {
+        const parent = batch.parents[i]
+        parents.push(parent)
+        strangers.push(parent < 0 ? batch.strangers[-1 - parent] : NO_NAME)
+      }
+      if (shape != Shape.Count) out += batch.text.slice(at == 0 ? 0 : batch.textEnds[at - 1], batch.textEnds[at])
+    }
+    for (let i = 0; i < parents.length; i++) if (parents[i] < 0) parents[i] = idOf(store, strangers[i], others, names, mut walk)
+    count += 1
+    for (const parent of parents) {
+      if (walk.seen[parent] != 0) continue
+      walk.seen[parent] = 1
+      if (walk.places[parent] == 0) try load(store, parent, names, lines, mut reader, mut walk)
+      const found = walk.places[parent] as i64 - 1
+      queue.add(walk.batches[found / SHARE].dates[found % SHARE], parent)
+    }
+    if (out.length > 1 << 18) { try writeOutput(out); out.clear() }
+  }
+  if (out != "") try writeOutput(out)
+  return count
+}
+
+/// The number of a commit: its place in the pack that has it, or a new one.
+function idOf(store: Store, name: Name, others: Map<Name, i64>, names: Name[], mut walk: Walk): i64 {
+  const id = store.idOf(name)
+  if (id >= 0) return id
+  const known = others.get(name)
+  if (known != null) return known
+  const next = walk.places.length
+  others.set(name, next)
+  names.push(name)
+  walk.places.push(0)
+  walk.seen.push(0)
+  return next
+}
+
+function load(store: Store, id: i64, names: Name[], lines: Lines, mut reader: Reader, mut walk: Walk) throws {
+  if (walk.places[id] != 0) return
+  if (walk.batches[walk.batches.length - 1].ids.length == SHARE) walk.batches.push(newBatch())
+  const last = walk.batches.length - 1
+  const total = store.count()
+  const name = id < total ? store.nameOf(id) : names[id - total]
+  const found = try reader.read(store, name)
+  if (found.type != Type.Commit) throw new Error(`object ${name} is no commit`)
+  try addCommit(store, lines, id, name, found.bytes.text(), mut walk.batches[last])
+  walk.places[id] = (last * SHARE + walk.batches[last].ids.length) as u32
+}
+
+/// Unpacks the commits at the start of each pack on all processors.
+function unpackAhead(store: Store, lines: Lines): Batch[] throws {
+  const all: Batch[] = []
+  for (let p = 0; p < store.packs.length; p++) {
+    const order = try store.orderOf(p)
+    // Where the commits end. If they are not all at the start, this finds some place, and the rest is read later.
+    let low = 0
+    let high = store.packs[p].count
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (store.kindAt(p, order.at(middle)) == Type.Commit) low = middle + 1
+      else high = middle
+    }
+    const starts: i64[] = []
+    for (let i = 0; i < low; i += SHARE) starts.push(i)
+    const batches = try starts.parallelMap(start => {
+      let batch = newBatch()
+      let reader = new Reader()
+      for (let i = start; i < low && i < start + SHARE; i++) {
+        const at = order.at(i)
+        const found = try reader.readAt(store, p, at)
+        if (found.type == Type.Commit) try addCommit(store, lines, store.packs[p].first + at, store.nameOf(store.packs[p].first + at), found.bytes.text(), mut batch)
+      }
+      return batch
+    })
+    while (batches.length > 0) { const batch = batches.pop(); if (batch != null) all.push(batch) }
+  }
+  return all
+}
+
+/// How many digits git shows at least: as many as make it unlikely that two objects share them.
+function shortest(store: Store): i64 {
+  let bits = 0
+  for (let n = store.count(); n > 0; n >>= 1) bits += 1
+  const digits = (bits + 1) / 2
+  return digits < 7 ? 7 : digits
+}
+
+/// The names of all objects that have a file of their own, in order.
+function looseNames(store: Store): Name[] throws {
+  const folders: string[] = []
+  for (const folder of store.folders) for (const entry of try readFolder(folder)) if (entry.name.length == 2) folders.push(`${folder}/${entry.name}`)
+  const found = try folders.parallelMap(folder => {
+    const names: Name[] = []
+    for (const entry of try readFolder(folder)) {
+      const name = nameFrom(`${folder.slice(folder.length - 2, folder.length)}${entry.name}`)
+      if (name != null) names.push(name)
+    }
+    return names
+  })
+  const all: Name[] = []
+  for (const names of found) for (const name of names) all.push(name)
+  all.sort((a, b) => isLess(a, b) ? -1 : a == b ? 0 : 1)
+  return all
+}

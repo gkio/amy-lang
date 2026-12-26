@@ -1,0 +1,401 @@
+//! Unpacks what zlib packed (RFC 1950 and 1951), for texts that are in memory as a whole and whose size is known.
+//!
+//! That is what git has, and it saves most of what zlib does: there is no state to keep between calls, no window, and
+//! nothing is copied twice. 64 bits are read at once, and one look into a table gives a letter, or a length with the bits
+//! that belong to it. The layout of the tables is an idea from libdeflate.
+
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+
+/// How many bytes behind the end of the result can be written to as well. The caller needs room for them.
+export const SPARE = 64
+
+// An entry of a table, from the lowest bit: 8 bits say how many bits it takes with those that follow its code, 4 how long
+// the code alone is, then one of these, and from bit 16 on the letter, the length, the distance or the place of a table.
+const LETTER: u32 = 0x8000
+const TABLE: u32 = 0x4000
+const END: u32 = 0x2000
+
+const LETTER_BITS = 10
+const DISTANCE_BITS = 8
+/// Room for the tables with all that can follow them, for 288 and 32 codes of up to 15 bits.
+const LETTER_ROOM = 2400
+const DISTANCE_ROOM = 420
+
+const lengthBase: i64[] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258, 0, 0]
+const lengthMore: i64[] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0, 0, 0]
+const distanceBase: i64[] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577, 0, 0]
+const distanceMore: i64[] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 0, 0]
+const order: i64[] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+const letterEntries = makeLetters()
+const distanceEntries = makeDistances()
+
+function makeLetters(): u32[288] {
+  let all: u32[288]
+  for (let i = 0; i < 256; i++) all[i] = LETTER | (i as u32) << 16
+  all[256] = END
+  for (let i = 0; i < 31; i++) all[257 + i] = (lengthBase[i] as u32) << 16 | lengthMore[i] as u32
+  return all
+}
+function makeDistances(): u32[32] {
+  let all: u32[32]
+  for (let i = 0; i < 32; i++) all[i] = (distanceBase[i] as u32) << 16 | distanceMore[i] as u32
+  return all
+}
+
+/// The tables. One for each thread, used again for each text.
+export struct Inflater {
+  _letters: Ptr<u32>
+  _distances: Ptr<u32>
+  /// Whether the tables are those that the format fixes, which small texts share.
+  _fixed: bool = false
+
+  static new(): Inflater {
+    unsafe {
+      const room = malloc((LETTER_ROOM + DISTANCE_ROOM) * 4) as Ptr<u32>
+      if (room == null) panic("out of memory")
+      return { _letters: room, _distances: __address(room[LETTER_ROOM]) }
+    }
+  }
+  mut drop() { unsafe { free(this._letters as Ptr<u8>) } }
+
+  /// Unpacks `from` into `to`, which has room for `size` bytes and `SPARE` more. Returns how many bytes there were, -1 if
+  /// something is wrong with them, or -2 if there are more than `size`.
+  mut unpack(from: Ptr<u8>, fromSize: i64, to: Ptr<u8>, size: i64): i64 {
+    unsafe {
+      // Packed with DEFLATE, no dictionary, and a check of these two bytes.
+      if (fromSize < 6 || (from[0] & 15) != 8 || (from[1] & 32) != 0 || (from[0] as i64 * 256 + from[1] as i64) % 31 != 0) return -1
+      let at = 2
+      let bits: u64 = 0
+      let count: u64 = 0
+      let out = 0
+      let last = false
+      while (!last) {
+        // At least 56 bits, as below.
+        if (at + 8 <= fromSize) { bits |= load(from, at) << count; at += ((63 - count) >> 3) as i64; count |= 56 }
+        else while (count < 56) { if (at < fromSize) bits |= from[at] as u64 << count; at += 1; count += 8 }
+        last = (bits & 1) != 0
+        const kind = bits >> 1 & 3
+        bits >>= 3
+        count -= 3
+        if (kind == 0) {
+          // Not packed: the bytes start at the next whole one.
+          bits >>= count & 7
+          count -= count & 7
+          at -= (count >> 3) as i64
+          bits = 0
+          count = 0
+          if (at + 4 > fromSize) return -1
+          const length = from[at] as i64 | from[at + 1] as i64 << 8
+          if (length != (~(from[at + 2] as i64 | from[at + 3] as i64 << 8) & 0xffff)) return -1
+          at += 4
+          if (length > fromSize - at) return -1
+          if (length > size - out) return -2
+          memcpy(__address(to[out]), __address(from[at]), length)
+          at += length
+          out += length
+          continue
+        }
+        if (kind == 3) return -1
+        if (kind == 1) this._useFixed()
+        else {
+          this._fixed = false
+          const letters = (bits & 31) as i64 + 257
+          const distances = (bits >> 5 & 31) as i64 + 1
+          const given = (bits >> 10 & 15) as i64 + 4
+          bits >>= 14
+          count -= 14
+          if (letters > 286 || distances > 30) return -1
+          let lengths: u8[384] = __uninit()
+          let small: u8[19]
+          for (let i = 0; i < given; i++) {
+            if (count < 3) { while (count < 56) { if (at < fromSize) bits |= from[at] as u64 << count; at += 1; count += 8 } }
+            small[order[i]] = (bits & 7) as u8
+            bits >>= 3
+            count -= 3
+          }
+          let first: u32[128] = __uninit()
+          if (!makeTable(__address(small[0]), 19, null, 7, __address(first[0]), 128)) return -1
+          let i = 0
+          while (i < letters + distances) {
+            if (at + 8 <= fromSize) { bits |= load(from, at) << count; at += ((63 - count) >> 3) as i64; count |= 56 }
+            else while (count < 56) { if (at < fromSize) bits |= from[at] as u64 << count; at += 1; count += 8 }
+            // Four of them take 28 bits, or one takes up to 14.
+            const entry = first[(bits & 127) as i64]
+            const what = (entry >> 16) as i64
+            const taken = (entry & 255) as u64
+            if (taken == 0) return -1
+            bits >>= taken
+            count -= taken
+            if (what < 16) { lengths[i] = what as u8; i += 1; continue }
+            let repeat = 0
+            let value: u8 = 0
+            if (what == 16) {
+              if (i == 0) return -1
+              value = lengths[i - 1]
+              repeat = 3 + (bits & 3) as i64
+              bits >>= 2
+              count -= 2
+            } else if (what == 17) { repeat = 3 + (bits & 7) as i64; bits >>= 3; count -= 3 }
+            else { repeat = 11 + (bits & 127) as i64; bits >>= 7; count -= 7 }
+            if (i + repeat > letters + distances) return -1
+            memset(__address(lengths[i]), value as i32, repeat)
+            i += repeat
+          }
+          if (lengths[256] == 0) return -1
+          if (!makeTable(__address(lengths[0]), letters, __address(letterEntries[0]), LETTER_BITS, this._letters, LETTER_ROOM)) return -1
+          if (!makeTable(__address(lengths[letters]), distances, __address(distanceEntries[0]), DISTANCE_BITS, this._distances, DISTANCE_ROOM)) return -1
+        }
+        const letters = this._letters
+        const distances = this._distances
+        while (true) {
+          if (at + 8 <= fromSize) { bits |= load(from, at) << count; at += ((63 - count) >> 3) as i64; count |= 56 }
+          else {
+            // Behind the end there are zeros. A text that uses them is cut off.
+            while (count < 56) { if (at < fromSize) bits |= from[at] as u64 << count; at += 1; count += 8 }
+            if (at > fromSize + 16) return -1
+          }
+          let entry = letters[(bits & (1 << LETTER_BITS) - 1) as i64]
+          if ((entry & LETTER) != 0) {
+            // Up to three letters from what was read: 45 of 56 bits.
+            if (out + 3 > size) {
+              if (out >= size) return -2
+              bits >>= (entry & 255) as u64
+              count -= (entry & 255) as u64
+              to[out] = (entry >> 16) as u8
+              out += 1
+              continue
+            }
+            bits >>= (entry & 255) as u64
+            count -= (entry & 255) as u64
+            to[out] = (entry >> 16) as u8
+            out += 1
+            entry = letters[(bits & (1 << LETTER_BITS) - 1) as i64]
+            if ((entry & LETTER) != 0) {
+              bits >>= (entry & 255) as u64
+              count -= (entry & 255) as u64
+              to[out] = (entry >> 16) as u8
+              out += 1
+              entry = letters[(bits & (1 << LETTER_BITS) - 1) as i64]
+              if ((entry & LETTER) != 0) {
+                bits >>= (entry & 255) as u64
+                count -= (entry & 255) as u64
+                to[out] = (entry >> 16) as u8
+                out += 1
+                continue
+              }
+            }
+            // A length and a distance need up to 48 bits.
+            if (count < 48) continue
+          }
+          if ((entry & TABLE) != 0) {
+            const inner = (entry >> 8 & 15) as u64
+            bits >>= LETTER_BITS as u64
+            count -= LETTER_BITS as u64
+            entry = letters[(entry >> 16) as i64 + (bits & ((1 as u64) << inner) - 1) as i64]
+            if ((entry & LETTER) != 0) {
+              if (out >= size) return -2
+              bits >>= (entry & 255) as u64
+              count -= (entry & 255) as u64
+              to[out] = (entry >> 16) as u8
+              out += 1
+              continue
+            }
+          }
+          const taken = (entry & 255) as u64
+          if (taken == 0) return -1
+          if ((entry & END) != 0) { bits >>= taken; count -= taken; break }
+          const length = (entry >> 16) as i64 + ((bits & ((1 as u64) << taken) - 1) >> (entry >> 8 & 15) as u64) as i64
+          bits >>= taken
+          count -= taken
+          let far = distances[(bits & (1 << DISTANCE_BITS) - 1) as i64]
+          if ((far & TABLE) != 0) {
+            const inner = (far >> 8 & 15) as u64
+            bits >>= DISTANCE_BITS as u64
+            count -= DISTANCE_BITS as u64
+            far = distances[(far >> 16) as i64 + (bits & ((1 as u64) << inner) - 1) as i64]
+          }
+          const used = (far & 255) as u64
+          if (used == 0) return -1
+          const distance = (far >> 16) as i64 + ((bits & ((1 as u64) << used) - 1) >> (far >> 8 & 15) as u64) as i64
+          bits >>= used
+          count -= used
+          if (distance > out || length < 3 || distance == 0) return -1
+          if (length > size - out) return -2
+          copyBack(__address(to[out]), distance, length)
+          out += length
+        }
+      }
+      // What was read too far goes back, and four bytes check the whole.
+      at -= (count >> 3) as i64
+      if (at + 4 > fromSize) return -1
+      const sum = from[at] as u32 << 24 | from[at + 1] as u32 << 16 | from[at + 2] as u32 << 8 | from[at + 3] as u32
+      return sum == adler(to, out) ? out : -1
+    }
+  }
+
+  mut _useFixed() {
+    if (this._fixed) return
+    let lengths: u8[288]
+    for (let i = 0; i < 288; i++) lengths[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8
+    let same: u8[32]
+    for (let i = 0; i < 32; i++) same[i] = 5
+    unsafe {
+      makeTable(__address(lengths[0]), 288, __address(letterEntries[0]), LETTER_BITS, this._letters, LETTER_ROOM)
+      makeTable(__address(same[0]), 32, __address(distanceEntries[0]), DISTANCE_BITS, this._distances, DISTANCE_ROOM)
+    }
+    this._fixed = true
+  }
+}
+
+function load(from: Ptr<u8>, at: i64): u64 {
+  let eight: u64 = 0
+  unsafe { memcpy(__address(eight) as Ptr<u8>, __address(from[at]), 8) }
+  return eight
+}
+
+/// Repeats what is `distance` bytes before `to`. Writes up to 31 bytes more than `length`.
+function copyBack(to: Ptr<u8>, distance: i64, length: i64) {
+  unsafe {
+    if (distance >= 16) {
+      let at = 0
+      while (true) {
+        memcpy(__address(to[at]), __address(to[at - distance]), 16)
+        at += 16
+        if (at >= length) return
+      }
+    }
+    if (distance == 1) { memset(to, to[-1] as i32, length); return }
+    if (distance >= 8) {
+      let at = 0
+      while (true) {
+        memcpy(__address(to[at]), __address(to[at - distance]), 8)
+        at += 8
+        if (at >= length) return
+      }
+    }
+    for (let i = 0; i < length; i++) to[i] = to[i - distance]
+  }
+}
+
+/// Makes the table for codes with these lengths. `entries` says what each means, or `null` if it means its own number.
+/// Codes are read from their first bit on, which is the lowest here, so they count with their bits turned round. Returns
+/// false if there are more codes than fit, or fewer, except for a single one.
+function makeTable(lengths: Ptr<u8>, count: i64, entries: Ptr<u32>, tableBits: i64, table: Ptr<u32>, room: i64): bool {
+  unsafe {
+    let many: i64[16]
+    for (let i = 0; i < count; i++) many[lengths[i] as i64] += 1
+    let starts: i64[17]
+    let used = 0
+    for (let n = 1; n < 16; n++) {
+      starts[n + 1] = starts[n] + many[n]
+      used = used * 2 + many[n]
+    }
+    const codes = count - many[0]
+    let sorted: u16[320] = __uninit()
+    for (let i = 0; i < count; i++) {
+      const length = lengths[i] as i64
+      if (length == 0) continue
+      sorted[starts[length]] = i as u16
+      starts[length] += 1
+    }
+    if (used != 1 << 15) {
+      // A text with one distance, or none, has a table that is not full.
+      if (used > 1 << 15 || codes > 1) return false
+      const entry = codes == 0 ? 0 as u32 : entryOf(entries, sorted[0] as i64, 1)
+      for (let i = 0; i < 1 << tableBits; i++) table[i] = (i & 1) == 0 ? entry : 0
+      return codes == 0 || many[1] == 1
+    }
+    let code = 0
+    let length = 1
+    while (many[length] == 0) length += 1
+    let left = many[length]
+    let size = 1 << length
+    let next = 0
+    // Short codes. The table doubles whenever the codes get longer, so each place is written once.
+    while (length <= tableBits) {
+      table[code] = entryOf(entries, sorted[next] as i64, length)
+      next += 1
+      if (next == codes) {
+        for (; length < tableBits; length++) { memcpy(__address(table[size]) as Ptr<u8>, table as Ptr<u8>, size * 4); size *= 2 }
+        return true
+      }
+      code = following(code, length)
+      left -= 1
+      while (left == 0) {
+        length += 1
+        if (length <= tableBits) { memcpy(__address(table[size]) as Ptr<u8>, table as Ptr<u8>, size * 4); size *= 2 }
+        left = many[length]
+      }
+    }
+    // Long ones share an entry that leads to a table of their own.
+    const mask = (1 << tableBits) - 1
+    let end = 1 << tableBits
+    let start = 0
+    let shared = -1
+    while (true) {
+      if ((code & mask) != shared) {
+        shared = code & mask
+        start = end
+        let inner = length - tableBits
+        let filled = left
+        while (filled < 1 << inner) { inner += 1; filled = filled * 2 + many[tableBits + inner] }
+        end = start + (1 << inner)
+        if (end > room) return false
+        table[shared] = TABLE | (start as u32) << 16 | (inner as u32) << 8 | tableBits as u32
+      }
+      const entry = entryOf(entries, sorted[next] as i64, length - tableBits)
+      for (let i = start + (code >> tableBits); i < end; i += 1 << (length - tableBits)) table[i] = entry
+      next += 1
+      if (next == codes) return true
+      code = following(code, length)
+      left -= 1
+      while (left == 0) { length += 1; left = many[length] }
+    }
+    return false
+  }
+}
+
+/// The code after this one, with its bits turned round.
+function following(code: i64, length: i64): i64 {
+  let bit = 1 << (length - 1)
+  while ((code & bit) != 0) bit >>= 1
+  return code & (bit - 1) | bit
+}
+
+/// Adds the length of the code to what an entry says.
+function entryOf(entries: Ptr<u32>, i: i64, length: i64): u32 {
+  if (entries == null) return (i as u32) << 16 | (length as u32) << 8 | length as u32
+  unsafe { return entries[i] + ((length as u32) << 8 | length as u32) }
+}
+
+/// The check at the end of zlib's texts. The largest number of steps whose sums fit into 32 bits is 5552.
+function adler(bytes: Ptr<u8>, size: i64): u32 {
+  let a: u32 = 1
+  let b: u32 = 0
+  let at = 0
+  unsafe {
+    while (at < size) {
+      const end = size - at < 5552 ? size : at + 5552
+      // 16 at a time: `b` gets each byte as often as there are steps left.
+      for (; at + 16 <= end; at += 16) {
+        let sum: u32 = 0
+        let weighted: u32 = 0
+        for (let i = 0; i < 16; i++) {
+          const byte = bytes[at + i] as u32
+          sum += byte
+          weighted += byte * (16 - i) as u32
+        }
+        b += a * 16 + weighted
+        a += sum
+      }
+      for (; at < end; at++) { a += bytes[at] as u32; b += a }
+      a %= 65521
+      b %= 65521
+    }
+  }
+  return b << 16 | a
+}

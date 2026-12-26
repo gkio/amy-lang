@@ -1,0 +1,132 @@
+//! How `git status` writes what it found.
+import { exists } from "fs"
+import { Repo, readHead, readRef } from "./repo"
+import { Status, Untracked } from "./status"
+import { handOver } from "./system"
+
+export enum Format { Long, Short, Porcelain, Zeros }
+
+export struct Style { format: Format, colors: bool, quoted: bool, prefix: string }
+
+/// Two letters and a path in each line.
+export function inLetters(status: Status, style: Style): string {
+  let out = ""
+  for (const change of status.changes) {
+    out += change.x == " " ? " " : painted(change.x, "32", style)
+    out += change.y == " " ? " " : painted(change.y, "31", style)
+    out += " "
+    if (style.format == Format.Zeros) out += `${change.path}\0`
+    else out += `${shown(change.path, style, true)}\n`
+  }
+  for (const path of status.untracked) {
+    out += `${painted("??", "31", style)} `
+    if (style.format == Format.Zeros) out += `${path}\0`
+    else out += `${shown(path, style, true)}\n`
+  }
+  return out
+}
+
+function painted(text: string, color: string, style: Style): string { return style.colors ? `\u{1b}[${color}m${text}\u{1b}[m` : text.clone() }
+
+/// The branch, and how it compares with the one that it follows. What needs a look at the history is for git.
+export function describeHead(repo: Repo): string throws {
+  for (const file of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer"]) {
+    if (exists(`${repo.folder}/${file}`)) throw handOver(`${file} in .git`)
+  }
+  const head = try readHead(repo)
+  if (head.branch == null) throw handOver("no branch")
+  if (!head.branch.startsWith("refs/heads/")) throw handOver("a branch elsewhere")
+  const branch = head.branch.slice(11, head.branch.length)
+  let out = `On branch ${branch}\n`
+  if (head.commit == null) return `${out}\nNo commits yet\n\n`
+  const remote = repo.setting(`branch.${branch}.remote`)
+  const merge = repo.setting(`branch.${branch}.merge`)
+  if (remote == null || merge == null) return out
+  if (!merge.startsWith("refs/heads/") || remote == ".") throw handOver("a branch that follows another one here")
+  const theirs = merge.slice(11, merge.length)
+  // Only the two rules that `git clone` writes.
+  const rule = repo.setting(`remote.${remote}.fetch`) ?? ""
+  if (rule != `+refs/heads/*:refs/remotes/${remote}/*` && rule != `+refs/heads/${theirs}:refs/remotes/${remote}/${theirs}`) throw handOver(`remote.${remote}.fetch`)
+  const other = try readRef(repo, `refs/remotes/${remote}/${theirs}`)
+  if (other == null || other != head.commit) throw handOver("a branch that differs from the one it follows")
+  return `${out}Your branch is up to date with '${remote}/${theirs}'.\n\n`
+}
+
+/// The rest of what git says to people.
+export function inWords(status: Status, untracked: Untracked, style: Style, isFirst: bool): string {
+  let staged = ""
+  let changed = ""
+  let hasDeleted = false
+  for (const change of status.changes) {
+    const path = shown(change.path, style, false)
+    if (change.x != " ") staged += `\t${painted(`${label(change.x)}${path}`, "32", style)}\n`
+    if (change.y != " ") changed += `\t${painted(`${label(change.y)}${path}`, "31", style)}\n`
+    hasDeleted = hasDeleted || change.y == "D"
+  }
+  let out = ""
+  if (staged != "") {
+    out += "Changes to be committed:\n"
+    out += isFirst ? "  (use \"git rm --cached <file>...\" to unstage)\n" : "  (use \"git restore --staged <file>...\" to unstage)\n"
+    out += `${staged}\n`
+  }
+  if (changed != "") {
+    out += "Changes not staged for commit:\n"
+    out += `  (use "git add${hasDeleted ? "/rm" : ""} <file>..." to update what will be committed)\n`
+    out += `  (use "git restore <file>..." to discard changes in working directory)\n${changed}\n`
+  }
+  if (status.untracked.length > 0) {
+    out += "Untracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n"
+    for (const path of status.untracked) out += `\t${painted(shown(path, style, false), "31", style)}\n`
+    out += "\n"
+  }
+  if (staged != "") {
+    if (untracked == Untracked.None) out += "Untracked files not listed (use -u option to show untracked files)\n"
+  } else if (changed != "") out += "no changes added to commit (use \"git add\" and/or \"git commit -a\")\n"
+  else if (status.untracked.length > 0) out += "nothing added to commit but untracked files present (use \"git add\" to track)\n"
+  else if (isFirst) out += "nothing to commit (create/copy files and use \"git add\" to track)\n"
+  else if (untracked == Untracked.None) out += "nothing to commit (use -u to show untracked files)\n"
+  else out += "nothing to commit, working tree clean\n"
+  return out
+}
+
+function label(letter: string): string {
+  switch (letter) {
+    case "A": return "new file:   "
+    case "D": return "deleted:    "
+    case "T": return "typechange: "
+    default: return "modified:   "
+  }
+}
+
+/// A path as git writes it, from the current folder on, and in quotes if it has something special in it.
+function shown(path: string, style: Style, quoteSpaces: bool): string {
+  const from = style.prefix == "" ? path.clone() : relative(path, style.prefix)
+  let plain = true
+  let spaces = false
+  for (const c of from.bytes()) {
+    if (c == " ") spaces = true
+    else if (c < " " || c == "\"" || c == "\\" || c == 127 || c > 127 && style.quoted) { plain = false; break }
+  }
+  if (plain && !(spaces && quoteSpaces)) return from
+  let out = "\""
+  for (let i = 0; i < from.length; i++) {
+    const c = from[i]
+    if (c == "\"" || c == "\\") { out += "\\"; out += from.slice(i, i + 1) }
+    else if (c >= 7 && c <= 13) { out += "\\"; out += "abtnvfr".slice(c as i64 - 7, c as i64 - 6) }
+    else if (c < " " || c == 127 || c > 127 && style.quoted) out += `\\${c >> 6}${c >> 3 & 7}${c & 7}`
+    else out += from.slice(i, i + 1)
+  }
+  return `${out}"`
+}
+
+/// `path` as it is written in the folder `prefix`, which ends with `/`.
+function relative(path: string, prefix: string): string {
+  let shared = 0
+  for (let i = 0; i < prefix.length && i < path.length && prefix[i] == path[i]; i++) if (path[i] == "/") shared = i + 1
+  // We are in a folder that has the name of this path.
+  if (path.length < prefix.length && prefix[path.length] == "/" && prefix.startsWith(path)) shared = path.length + 1
+  let up = 0
+  for (let i = shared; i < prefix.length; i++) if (prefix[i] == "/") up += 1
+  const rest = `${"../".repeat(up)}${shared > path.length ? "" : path.slice(shared, path.length)}`
+  return rest == "" ? "./" : rest
+}
