@@ -98,7 +98,7 @@ impl Server {
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         // With room for few connections, so that a test can use them up. For more than 40, the server has to ask the system.
         let mut limited = Command::new("sh");
-        limited.args(["-c", "ulimit -n 128; ulimit -Sn 40; exec \"$0\""]).arg(&binary);
+        limited.args(["-c", "ulimit -n ${FILES:-128}; ulimit -Sn 40; exec \"$0\""]).arg(&binary);
         let mut process = limited.envs(settings.iter().copied()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(process.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
@@ -626,41 +626,57 @@ fn idle_connections_keep_no_large_buffers() {
     server.stop();
 }
 
-/// Most connections say nothing most of the time. After a while they have no task any more, so the next ones use the same stacks again,
-/// of which the handler needs 190 KB here. That changes nothing for the clients: some go on, some leave, and some take too long.
+/// If there are many connections, those that say nothing for a while have no task any more. So the next ones use the same stacks again, of
+/// which the handler needs 190 KB here. That changes nothing for the clients: some go on, some leave, and some take too long.
 #[test]
 fn silent_connections_need_no_stack() {
     let deep = "function deep(n: i64): i64 {\n  if (n == 0) return 1;\n  const parts = [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7];\n  return parts[deep(n - 1) % 8] % 8;\n}\n";
     let ends = "return { body: text, status: 201, type: \"text/html\" };\n    }";
-    let program = AT_ONCE.replace(ends, &format!("if (path == \"/deep\") return {{ body: `${{deep(2400)}}` }};\n      {ends}, 4000"));
-    let server = Server::start_with("silence", &format!("{deep}{program}"), &[], &[("AMY_WORKERS", "1")]);
+    let program = AT_ONCE.replace(ends, &format!("if (path == \"/deep\") return {{ body: `${{deep(2400)}}` }};\n      {ends}, 5000"));
+    let server = Server::start_with("silence", &format!("{deep}{program}"), &[], &[("AMY_WORKERS", "1"), ("FILES", "1024")]);
+    allow_many_files();
     let before = server.memory();
-    let ask = |stream: &mut BufReader<TcpStream>| {
-        stream.get_mut().write_all(b"GET /deep HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        assert_eq!(read_answer(stream).1.len(), 1);
+    let ask = |stream: &mut BufReader<TcpStream>, path: &str| {
+        write!(stream.get_mut(), "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        read_answer(stream);
     };
-    let mut silent = Vec::new();
+    // More than 256, or all keep their tasks.
+    let mut streams: Vec<_> = (0..300).map(|_| BufReader::new(server.connect())).collect();
+    streams.iter_mut().for_each(|stream| ask(stream, "/"));
+    std::thread::sleep(Duration::from_millis(1000));
     let mut start = Instant::now();
-    for _ in 0..3 {
+    for some in streams.chunks_mut(100) {
         start = Instant::now();
-        let mut streams: Vec<_> = (0..30).map(|_| BufReader::new(server.connect())).collect();
-        streams.iter_mut().for_each(ask);
-        silent.push(streams);
+        some.iter_mut().for_each(|stream| ask(stream, "/deep"));
         std::thread::sleep(Duration::from_millis(1000));
     }
-    // 30 stacks are 6 MB, and 90 would be 18.
+    // 100 deep stacks are 20 MB, and 300 would be 59.
     let grown = server.memory().saturating_sub(before);
-    assert!(grown < 11_000, "{grown} KB for 90 connections that say nothing");
+    assert!(grown < 40_000, "{grown} KB for 300 connections that say nothing");
 
-    let mut streams = silent.pop().unwrap();
-    let mut late = streams.split_off(20);
-    drop(streams.split_off(10));
-    streams.iter_mut().for_each(ask);
+    let mut late = streams.split_off(260);
+    drop(streams.split_off(230));
+    streams[200..].iter_mut().for_each(|stream| ask(stream, "/deep"));
     for stream in &mut late {
         assert_eq!(stream.read(&mut [0]).unwrap(), 0, "a silent connection gets something");
     }
-    assert!((4000..18_000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+    assert!((5000..20_000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
     server.stop();
+}
+
+/// On a Mac, a program may only open 256 files until it asks for more.
+fn allow_many_files() {
+    unsafe extern "C" {
+        fn getrlimit(what: i32, limit: *mut [u64; 2]) -> i32;
+        fn setrlimit(what: i32, limit: *const [u64; 2]) -> i32;
+    }
+    let files = if cfg!(target_os = "macos") { 8 } else { 7 };
+    let mut limit = [0; 2];
+    unsafe {
+        getrlimit(files, &mut limit);
+        limit[0] = limit[0].max(limit[1].min(1024));
+        setrlimit(files, &limit);
+    }
 }
 
 /// With `next`, all connections share a buffer, and a few bytes can ask for a lot.

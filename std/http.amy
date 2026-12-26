@@ -6,15 +6,15 @@
 //! rest of an answer.
 //!
 //! With `answer`, each connection has a light task, and the program answers many requests at the same time. A connection
-//! has buffers of its own, and lets go of large ones when it has nothing to do. One that is silent for longer has no task either:
-//! see `http/resting`.
+//! has buffers of its own, and lets go of large ones when it has nothing to do. If there are many, those that are silent for longer
+//! have no task either: see `http/resting`.
 
 import { Channel } from "channels";
 import { Resting, Tired, bellOf, exchange, resting, tell } from "http/resting";
 import { Watcher, watcher } from "http/system";
 import { Listener, Socket, watched } from "net";
 import { File, openEar } from "net/sockets";
-import { Mutex } from "shared";
+import { Atomic, Mutex } from "shared";
 import { Group, sleep } from "tasks";
 import { poll, sourceOf } from "threads/poller";
 import { amy_pointer, shouldStop } from "threads/pool";
@@ -300,18 +300,20 @@ export struct Server {
     const queue = all.queue;
     const events = all.events;
     const clients = new Mutex(all);
+    // 1 while there are so many that silent ones should rest. It only changes while `clients` is locked: whoever sees a 1 is looked after.
+    const crowded = new Atomic<i64>(0);
     const starts = new Channel<bool>(1);
     const start = starts.sender();
     const group = new Group();
     if (rests) {
-      group.task(own => { lookAfter(own, clients, patience); }, starts);
-      group.task(() => { wakeUp(queue, events, clients, handler, patience); });
+      group.task(own => { lookAfter(own, clients, crowded, patience); }, starts);
+      group.task(() => { wakeUp(queue, events, clients, crowded, handler, patience); });
     }
     while (true) {
       const socket = try nextClient(mut ear);
-      const first = clients.use(all => all.enter(socket));
-      if (first && rests) try start.send(true);
-      group.task(own => { talk(own, clients, handler, patience, rests); }, socket);
+      const first = clients.use(all => { const first = all.enter(socket); if (all.crowded()) crowded.store(1); return first; });
+      if (first) try start.send(true);
+      group.task(own => { talk(own, clients, crowded, handler, patience); }, socket);
     }
   }
 
@@ -496,13 +498,13 @@ function nextClient(mut ear: Listener): Socket throws {
 
 /// Answers the requests of one connection, until it has nothing more to say for now. When it breaks, or the server ends, nobody is
 /// left to tell.
-function talk<E>(own socket: Socket, clients: Mutex<Resting>, handler: (request: Request) => Answer throws E, patience: i64, rests: bool) {
+function talk<E>(own socket: Socket, clients: Mutex<Resting>, crowded: Atomic<i64>, handler: (request: Request) => Answer throws E, patience: i64) {
   const number = socket._file.number;
   let here: Socket | null = socket;
-  let canRest = rests;
+  let canRest = true;
   try {
     while (here != null) {
-      const silent = try answerAll(mut here, handler, patience, canRest);
+      const silent = try answerAll(mut here, handler, patience, crowded, canRest);
       if (!silent) break;
       clients.use(all => { all.rest(mut here); });
       // If it is still here, it waits as if there was no list.
@@ -513,7 +515,7 @@ function talk<E>(own socket: Socket, clients: Mutex<Resting>, handler: (request:
 }
 
 /// Gives connections that rest a task again when their clients go on.
-function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, handler: (request: Request) => Answer throws E, patience: i64) {
+function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, crowded: Atomic<i64>, handler: (request: Request) => Answer throws E, patience: i64) {
   unsafe {
     const news = amy_pointer(events) as Ptr<i64>;
     const group = new Group();
@@ -529,7 +531,7 @@ function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, handler: (r
         while (true) {
           const socket = ready.pop();
           if (socket == null) break;
-          group.task(own => { talk(own, clients, handler, patience, true); }, socket);
+          group.task(own => { talk(own, clients, crowded, handler, patience); }, socket);
         }
       }
     }
@@ -540,12 +542,17 @@ function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, handler: (r
 }
 
 /// Looks for connections that are silent: whoever has a task can rest, and whoever rests for too long is closed.
-function lookAfter(own starts: Channel<bool>, clients: Mutex<Resting>, patience: i64) {
+function lookAfter(own starts: Channel<bool>, clients: Mutex<Resting>, crowded: Atomic<i64>, patience: i64) {
   let late: Socket[] = [];
   let tired: Tired[] = [];
   try {
+    if (try starts.receive() == null) return;
     while (true) {
-      const some = clients.use(all => all.look(patience, mut late, mut tired));
+      const some = clients.use(all => {
+        const some = all.look(patience, mut late, mut tired);
+        crowded.store(all.crowded() ? 1 : 0);
+        return some;
+      });
       while (late.length > 0) late.pop();
       while (true) {
         const next = tired.pop();
@@ -590,8 +597,9 @@ function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
   }
 }
 
-/// Returns true if the client has nothing to say for now, which only happens if `canRest`, and false if the connection is over.
-function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64, canRest: bool): bool throws {
+/// Returns true if the client has nothing to say for now, which only happens if there are many and `canRest`, and false if the
+/// connection is over.
+function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64, crowded: Atomic<i64>, canRest: bool): bool throws {
   let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0 };
   let answers = "";
   let second = 0;
@@ -610,7 +618,7 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
         empty(mut answers);
         if (large) request._text._clear();
         if (large && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
-        if (canRest && request._text.length == 0) {
+        if (canRest && crowded.load() != 0 && request._text.length == 0) {
           request._start = 0;
           // Without a time limit: somebody looks after those that are silent.
           const count = try socket._readSoon(mut request._text);

@@ -405,16 +405,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
 
-### A silent connection has no task
+### Of many connections, silent ones have no task
 
 - **Why:** each connection of `server.answer` had a light task that waited for the next request. That keeps at least one page of stack, 16 KB on a Mac, and all that the deepest call of the handler ever used.
-- **Decision:** after 1 to 2 seconds of silence the task ends, and only the socket stays, in a list. The system reports when it can be read again, and then it gets a new task. One task looks through
-  all connections each second, instead of a time limit for each of them.
-- **Rejected:** *resting after 0.1 s*, with a time limit for each wait. It saves memory sooner, but a request after such a pause takes twice the processor time, and clients that ask twice a second are common. *Accepting in a light task too*:
+- **Decision:** if there are more than 256 connections, the task of one ends after 1 to 2 seconds of silence, and only the socket stays, in a list. The system reports when it can be read again, and then it gets a new task. One task looks through
+  all connections each second, instead of a time limit for each of them. With fewer, whose tasks take about 5 MB, all is as before.
+- **Rejected:** *resting in every server*: with few connections it saves little, and each request after a pause costs more. *Resting after 0.1 s*, with a time limit for each wait. It saves memory sooner, but a request after such a pause takes twice the processor time, and clients that ask twice a second are common. *Accepting in a light task too*:
   not needed for this.
-- **Numbers** (M1 Max, busy, one to three runs each, both with [shared stacks](#threads-share-the-stacks-they-are-done-with)): 16,000 idle connections 322 → 40 to 45 MB, 8,000 that came one after another 162 → 10 to 13. 300 whose handler used 190 KB of stack 59 → 20. Requests one after
+- **Numbers** (M1 Max, busy, one to three runs each, both with [shared stacks](#threads-share-the-stacks-they-are-done-with)): 16,000 idle connections 322 → 32 to 45 MB of footprint (`ps` still counts pages that were given back on a Mac), 8,000 that came one after another 162 → 10 to 13. 300 whose handler used 190 KB of stack 59 → 20. Requests one after
   another, with a pause of 1 ms, and with new connections need the same instructions within 3 %.
-- **What it costs:** a request after 2 to 3 seconds of silence takes 57 → 81 to 95 µs of a processor, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes 0.07 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
+- **What it costs:** a request after 2 to 3 seconds of silence takes 57 to 65 → 81 to 116 µs of a processor if there are more than 256 clients, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes up to 0.3 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
   of `patience` later than before, at most about 2 s, never earlier. A server is 34 KB larger. If `patience` is less than 0.8 s, nothing rests.
 - **Not measured:** Linux. A page is 4 KB there, so it should be about 8 KB for each connection with a small handler.
 

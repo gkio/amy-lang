@@ -524,10 +524,12 @@ answer and refusing what is malformed are the same functions. `answer` sends all
 waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
 
 **A silent connection has no task.** A light task that waits keeps at least one page of stack, 16 KB on a Mac, and most connections are silent
-most of the time. So when `answer` has heard nothing for 1 to 2 seconds, the task of the connection ends, and its socket goes into the list of
-`http/resting`. When the client goes on, it gets a new task.
+most of the time. So if there are more than 256 and `answer` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
+the list of `http/resting`. When the client goes on, it gets a new task. With fewer connections, each waits in its task with a time limit.
 
-- *Who notices.* One task looks through all connections each second, as long as there are any. If one is in the same wait as the last time, that wait
+- *Who notices.* One task looks through all connections each second, from the moment there are more than 256 until there are none. Whether connections may
+  rest only changes under the lock that also says whether somebody looks, so none ever waits without a time limit and without somebody who looks.
+  If one is in the same wait as the last time, that wait
   is ended with `LATE`. A time limit for each connection would cost something for each request, and one that runs out looks at every light task of the program.
 - *Why no request is lost.* The socket is put into the list first and then registered in a second `kqueue` or `epoll`, which reports it once, also if
   something had arrived before. The first queue has that one as one more file. A connection that is found wrongly gets a task, hears nothing, and rests again.

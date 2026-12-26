@@ -1983,7 +1983,7 @@ try server.answer(request => {
 
 There are two ways to answer, and a program uses one of them:
 
-- **`answer` serves many requests at the same time.** Each connection that is not silent has a [light task](#light-tasks), so a handler
+- **`answer` serves many requests at the same time.** Each connection has a [light task](#light-tasks), so a handler
   that waits, for example for another server, keeps nobody else waiting. The rules for tasks hold: handlers can read
   what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values). A handler returns
   `body` and, if they are not `200` and plain text, `status` and `type`. If it fails, the error is printed and the
