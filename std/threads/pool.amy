@@ -1033,15 +1033,15 @@ export function runTaken(me: Ptr<Worker>, child: Ptr<Child>) {
     me[0].group = group;
     amy_call(child[0].code, child as Ptr<u8>, child[0].captured);
     me[0].group = before;
-    tellOver(group, owner);
+    tellOver(group, owner, 1);
   }
 }
 
-/// Tells the thread that a group belongs to that a task is over which ran elsewhere.
-export function tellOver(group: Ptr<State>, owner: Ptr<Worker>) {
+/// Tells the thread that a group belongs to that so many tasks are over which ran elsewhere.
+export function tellOver(group: Ptr<State>, owner: Ptr<Worker>, count: i64) {
   unsafe {
     amy_pause();
-    if (amy_add(__address(group[0].over), 1) == -1) amy_rarely(__code(wakeFor(null, null)), owner as Ptr<u8>, null);
+    if (amy_add(__address(group[0].over), count) == -count) amy_rarely(__code(wakeFor(null, null)), owner as Ptr<u8>, null);
   }
 }
 
@@ -1183,7 +1183,7 @@ export function waitForOthers(me: Ptr<Worker>, group: Ptr<State>) {
       if (me[0].waits == null) flush();
       amy_pause();
       hold(me[0].pool);
-      // The last one sees that the number was -1.
+      // Whoever tells of the last ones sees that the number was as many less than 0.
       if (amy_add(__address(group[0].over), -group[0].open) != group[0].open) rest(me);
       release(me[0].pool);
       break;
@@ -1291,10 +1291,12 @@ export function finishTask(child: Ptr<Child>): bool {
       child[0].state = OVER;
       return left;
     }
-    const owner = child[0].group[0].worker;
+    // From then on, the task can be gone, but not its group, which has not been told. Its memory is only read if somebody waits, since
+    // the thread that starts tasks changes it all the time.
+    const group = child[0].group;
     amy_pause();
     const before = amy_swap(__address(child[0].state), OVER);
-    if (before == AWAITED) amy_rarely(__code(wakeFor(null, null)), owner as Ptr<u8>, null);
+    if (before == AWAITED) amy_rarely(__code(wakeFor(null, null)), group[0].worker as Ptr<u8>, null);
     return before == LEFT;
   }
 }

@@ -111,6 +111,8 @@ struct Fiber {
   frame: Ptr<u8>
   group: Ptr<State>
   owner: Ptr<Worker>
+  /// How many tasks of the group are over that it has not been told of.
+  untold: i64
   /// How much is left of its turn after `onStack`, or 0.
   turns: i64
 }
@@ -542,7 +544,7 @@ function makeFiber(light: Ptr<Light>, stack: Ptr<u8>): Ptr<Fiber> {
     if (fiber == null) panic("out of memory");
     __write(fiber[0], {
       worker: plainWorker(light[0].lights[0].pool), stack: { used: 0, bottom: stack, size: STACK, last: 0, known: null }, light: light, next: null,
-      away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0, flat: stack == null, frame: null, group: null, owner: null, turns: 0,
+      away: 1, made: amy_pointer(light[0].made) as Ptr<Fiber>, stays: 0, flat: stack == null, frame: null, group: null, owner: null, untold: 0, turns: 0,
     });
     fiber[0].worker.waits = __address(light[0].lights[0].waits);
     // Until it starts a task, it has no places, and no other thread has to know it.
@@ -718,8 +720,13 @@ function runFlat(root: Ptr<Fiber>, fiber: Ptr<Fiber>) {
         return;
       }
       fiber[0].worker.group = null;
-      tellOver(fiber[0].group, fiber[0].owner);
+      fiber[0].untold += 1;
       const next = pick(light, fiber);
+      // As long as another task of the group follows, the group is not over, also if that one waits. To tell it of each would have
+      // two processors take the same memory from each other all the time.
+      if (next == fiber && light[0].task[0].group == fiber[0].group) continue;
+      tellOver(fiber[0].group, fiber[0].owner, fiber[0].untold);
+      fiber[0].untold = 0;
       if (next == fiber) continue;
       goOnAs(fiber, root);
       light[0].wanted = next;
@@ -732,8 +739,7 @@ function runFlat(root: Ptr<Fiber>, fiber: Ptr<Fiber>) {
 function beginFlat(fiber: Ptr<Fiber>, task: Ptr<Child>) {
   unsafe {
     const group = task[0].group;
-    fiber[0].group = group;
-    fiber[0].owner = group[0].worker;
+    if (fiber[0].untold == 0) { fiber[0].group = group; fiber[0].owner = group[0].worker; }
     fiber[0].worker.group = group;
     amy_store(__address(task[0].taker), fiber as i64);
     amy_begin(task[0].code, __address(fiber[0].frame), task, task[0].captured);

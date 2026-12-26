@@ -699,6 +699,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 500 times through 4,000 parts, in cycles: 29.6 → 13.5 M for parts of 2 bytes, 56.4 → 17.7 M for 18, 197 → 41.8 M for 85, where 4,000,503 allocations became 3. `name.split("/")[2]` and `name.split("@")[0]`, 200,000 times: 56.0 → 5.9 M,
   800,002 → 2 allocations. Parts that are all kept: 77.9 → 47.4 M, half the allocations. A separator of four bytes: 53.9 → 49.3 M. Least of 5 runs each on a busy M1 Max.
 
+### A thread tells a group once of all its light tasks that are over
+
+- **Why:** the thread that starts tasks counts them in the group, and those that run them counted there which are over. So the processors took the same memory from each other for every task. How often depended on where the group was on the stack: the same
+  program took 77 or 114 ns for a task, with a pattern of 64 bytes, by the length of its own name.
+- **Decision:** as long as the next task of a thread belongs to the same group, that group cannot be over, so the thread only notes that one more is. It tells the group before it goes on with something else. If that next task waits, the note goes along with it. `finishTask`
+  reads the group only if somebody waits.
+- **Rejected:** space between the two numbers, since each group would take 128 to 256 bytes more, also in every request and light task that has one. Getting the memory of the next tasks early (`prefetch`, 2 to 16 tasks ahead): it seemed to be 29 % faster, but so was a
+  copy of the old program with a longer name.
+- **Cost:** 8 bytes for each light task without a stack. A group hears that it is over after its thread has looked for the next task, not before.
+- **Numbers**, median of 25 runs in random order, each with the stack somewhere else, on a busy M1 Max: starting a task and waiting for it 93.7 → 77.7 ns with one thread, 148 → 112 with four, 136 → 118 with eight. Skynet with eight threads 38.0 → 27.7 ms, with one
+  the same. `ping`, `many` with one thread and `echo` the same. Bun takes 59 ns to start one.
+- **To measure this again,** give each run an environment variable of another length. Otherwise the length of a path decides.
+
 ### A light task that waits has no stack
 
 - **Why:** each light task had a stack, of which at least a page is used: 16 KB on a Mac. So 10,000 waiting tasks took 178 MB, and getting the page, protecting the end of the stack and giving the memory back took most of the
