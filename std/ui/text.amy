@@ -41,7 +41,8 @@ export struct Paragraph {
   breaker: Breaker = {}
 }
 
-/// What a system made of a text to end its lines anywhere. Making it is what takes long, so it stays for other widths.
+/// What a system made of a text to end its lines anywhere. Making it is what takes long, so it stays for other widths. Nobody
+/// else frees `own` or keeps it: it goes when this does, and this is a part of its paragraph.
 export struct Breaker {
   own: Ptr<u8> = null
   /// How long the text is as the system counts.

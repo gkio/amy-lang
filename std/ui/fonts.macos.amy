@@ -162,16 +162,17 @@ export function shape(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
     const look = lookFor(fonts, wanted);
     paragraph.lineHeight = fonts.looks[look].lineHeight;
     paragraph.baseline = fonts.looks[look].baseline;
+    countBytes(fonts, wanted[0].text, wanted[0].length);
     let once: Breaker = {};
     const breaker = wanted[0].breaker == null ? __address(once) : wanted[0].breaker;
-    if (breaker[0].own == null) breaker[0] = breakerOf(wanted, fonts.looks[look].attributes);
+    // One that is not as long as this text was made of another one, so it cannot say anything about it.
+    if (breaker[0].own == null || breaker[0].length != fonts.bytes.length - 1) breaker[0] = breakerOf(wanted, fonts.looks[look].attributes);
     const typesetter = breaker[0].own;
     const count = breaker[0].length;
     if (count == 0) {
       paragraph.lines.push({ from: 0, to: 0, first: 0, last: 0, width: 0.0 });
       return;
     }
-    countBytes(fonts, wanted[0].text, wanted[0].length);
     let from = 0;
     while (from < count) {
       // It also ends lines where the text does.
