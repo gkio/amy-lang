@@ -45,7 +45,7 @@ does not exist.**
 | `parseInt("80x")` is `80` | it is `null`, as for all text that is not only a number |
 | `async`, `await`, `Promise.all` | plain calls; `parallelMap`, `Group` and channels, see [concurrency.md](references/concurrency.md) |
 | `throw "text"`, `try { }` around anything, `finally` | `throw new Error(message, code)`; `try` only where something can fail; no `finally` |
-| `Math.max`, `Math.floor`, `process.argv` | `import { max, floor } from "math"` for `f64`; `import { args, quit } from "process"` |
+| `Math.max`, `Math.floor`, `process.argv` | `import { max, floor } from "math"` for `f64`, `a.max(b)` for whole numbers; `import { args, quit } from "process"` |
 | a function inside a function, `function` as a value | `const add = (x: i64) => { sum += x }`; it cannot call itself |
 | `let i = 0, j = 0`, `x = i++`, `a ** b`, `>>>`, `var`, `do` | one variable each, `i++` only as a statement; the others do not exist |
 | `import x from`, `import * as`, `a as b`, `"./file.amy"` | `import { a } from "./file"`, only this form and without the ending |

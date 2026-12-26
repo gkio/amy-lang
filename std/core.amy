@@ -3672,3 +3672,24 @@ extend<T> T[] {
     return all;
   }
 }
+
+// ---- more for whole numbers ----
+
+extend<Integer> Integer {
+  /// The size without the sign. The smallest number has none that fits, and stays as it is.
+  abs(): Integer { return this < 0 ? 0 - this : this; }
+  min(other: Integer): Integer { return other < this ? other : this; }
+  max(other: Integer): Integer { return other > this ? other : this; }
+
+  /// How many zero bits are to the left of the highest bit that is 1. All that the type has for 0.
+  leadingZeros(): i64 {
+    const size = __size<Integer>();
+    if (size == 8) return leadingZeros(this as u64);
+    return leadingZeros(size == 1 ? this as u8 as u64 : size == 2 ? this as u16 as u64 : this as u32 as u64) - 64 + size * 8;
+  }
+  /// How many are to the right of the lowest one.
+  trailingZeros(): i64 {
+    const size = __size<Integer>();
+    return trailingZeros(size == 8 ? this as u64 : this as u64 | (1 as u64) << (size * 8) as u64);
+  }
+}

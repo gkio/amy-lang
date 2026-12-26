@@ -25,14 +25,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 | | Rows |
 | --- | --- |
-| pass | 283 |
+| pass | 284 |
 | fixed | 15 |
 | message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 18 |
 | wrong and not fixed | 0 |
 | untested or blocked | 0 |
-| **all** | **316** |
+| **all** | **317** |
 
-287 of the features are there, 16 are missing and 13 are left out on purpose.
+288 of the features are there, 16 are missing and 13 are left out on purpose.
 
 Parts that depend on the computer:
 
@@ -63,7 +63,7 @@ Parts that depend on the computer:
 | V15 | `<<` and `>>` with an amount past the width | modulo the width; `>>` keeps the sign | SPEC Operators | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
 | V16 | `checkedAdd/Sub/Mul` | `null` without room | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
 | V17 | `saturatingAdd/Sub/Mul` | stop at the end of the type | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
-| V18 | `countOnes`, `rotateLeft`, `rotateRight`, `trailingZeros` | as in Rust; 64 for 0 | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
+| V18 | `countOnes`, `rotateLeft`, `rotateRight`, `leadingZeros`, `trailingZeros` | as in Rust; the width of the type for 0 | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy), [integers.rs](../crates/amy_cli/tests/integers.rs) | pass | pass | pass | pass | as expected |
 | V19 | implicit widening | only where every value survives | SPEC Types | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
 | V20 | implicit narrowing | rejected with a hint at `as` | SPEC Types | yes | [fail_mismatch](../crates/amy_cli/tests/cases/fail_mismatch.amy) | pass | - | - | pass | as expected |
 | V21 | `as` between integers | keeps the low bits | SPEC Types | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
@@ -93,6 +93,7 @@ Parts that depend on the computer:
 | V45 | constants made by functions | computed by the compiler, same result as at run time | SPEC Constants made by functions | yes | [constant_functions](../crates/amy_cli/tests/cases/constant_functions.amy), [constants.rs](../crates/amy_cli/tests/constants.rs) | pass | pass | pass | pass | as expected |
 | V46 | `**`, `>>>`, `&&=`, `\|\|=`, `??=`, comma, `typeof`, `void`, `delete` | do not exist | skill "What to write instead" | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | the comma operator, `void` and `delete` too; #51 |
 | V47 | spread in arrays and objects | does not exist | skill "Does not exist" | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| V48 | `abs`, `min`, `max` of whole numbers | as in Rust; `abs` of the smallest wraps around | SPEC Operators | yes | [integers](../crates/amy_cli/tests/cases/integers.amy) | pass | pass | pass | pass | as expected |
 
 ### Conditions and control flow
 

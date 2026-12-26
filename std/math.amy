@@ -45,3 +45,13 @@ export function abs(x: f64): f64 { return fabs(x); }
 export function min(a: f64, b: f64): f64 { return amy_minimum(a, b); }
 /// The larger of two.
 export function max(a: f64, b: f64): f64 { return amy_maximum(a, b); }
+
+/// The power of 2, or of 10, that `x` is.
+export extern function log2(x: f64): f64;
+export extern function log10(x: f64): f64;
+/// The number that gives `x` if it is multiplied by itself twice, also for one below 0.
+export extern function cbrt(x: f64): f64;
+/// The number without what is after the point: 2.7 becomes 2 and -2.7 becomes -2.
+export extern function trunc(x: f64): f64;
+/// The only way to ask, as NaN is not equal to itself.
+export function isNaN(x: f64): bool { return x != x; }

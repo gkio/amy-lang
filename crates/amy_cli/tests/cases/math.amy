@@ -1,4 +1,4 @@
-import { E, PI, abs, acos, asin, atan, atan2, ceil, cos, exp, floor, hypot, log, max, min, pow, round, sin, sqrt, tan } from "math"
+import { E, PI, abs, acos, asin, atan, atan2, cbrt, ceil, cos, exp, floor, hypot, isNaN, log, log10, log2, max, min, pow, round, sin, sqrt, tan, trunc } from "math"
 
 const nan = 0.0 / 0.0
 const inf = 1.0 / 0.0
@@ -41,6 +41,11 @@ print(all([abs(-1.5), abs(-0.0), abs(-inf), min(1.0, 2.0), min(2.0, -inf), max(1
 //= 1.5 0 Infinity 1 -Infinity 2 Infinity
 print(all([min(0.0, -0.0), min(-0.0, 0.0), max(0.0, -0.0), max(-0.0, 0.0), min(nan, 1.0), min(1.0, nan), max(nan, 1.0), max(1.0, nan)]))
 //= -0 -0 0 0 NaN NaN NaN NaN
+
+print(all([log2(1024.0), log2(0.125), log2(0.0), log10(1000.0), log10(-1.0), round(cbrt(27.0) * 1000.0) / 1000.0, cbrt(-8.0), cbrt(-0.0)]))
+//= 10 -3 -Infinity 3 NaN 3 -2 -0
+print(all([trunc(2.7), trunc(-2.7), trunc(-0.5), trunc(inf), trunc(nan)]) + ` ${isNaN(nan)} ${isNaN(inf)}`)
+//= 2 -2 -0 Infinity NaN true false
 
 // They can be passed on like any other function, in one of its own.
 print([1.0, 4.0, 9.0].map(x => sqrt(x)))

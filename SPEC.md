@@ -66,7 +66,10 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - `n.bits(from, count)` is the number in `count` bits, where `from` 0 is the lowest. If the type of `n` has a sign, the highest of
   these bits is the sign, as in `(n as i8).bits(4, 4)`. `n.withBits(from, count, value)` is `n` with `value` in them, and all other
   bits as they were. Bits that the type does not have are a panic, and so is a value that needs more than `count`.
-- `n.trailingZeros()` on a `u64` is the position of its lowest bit that is 1, counted from 0, as an `i64`. For 0 it is 64.
+- `n.trailingZeros()` is the position of the lowest bit that is 1, counted from 0, as an `i64`. `n.leadingZeros()` is how many zeros are above the
+  highest one. For 0, both are the width of the type.
+- `n.abs()`, `a.min(b)` and `a.max(b)` are for whole numbers, and those of [`"math"`](#math) for `f64`. The smallest number has no size that fits, so
+  `abs` wraps around, as `-n` does.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 - It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
@@ -1785,14 +1788,15 @@ and only shown as `…`. It never calls a `format` of the program.
 | `PI`, `E` | |
 | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)` | |
 | `atan2(y, x)` | the angle of a point, from `-PI` to `PI` |
-| `sqrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
-| `exp(x)`, `log(x)` | the natural logarithm |
-| `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)` | |
+| `sqrt(x)`, `cbrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
+| `exp(x)`, `log(x)`, `log2(x)`, `log10(x)` | `log` is the natural logarithm |
+| `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)`, `abs(x)` | `trunc` leaves out what is after the point |
 | `min(a, b)`, `max(a, b)` | |
+| `isNaN(x)` | |
 | `fma(x, y, z)` | `x * y + z`, rounded once instead of twice; nothing else in a program is ever joined like that |
 
 - They are the functions of the C library of the system, so the last digit can differ between systems. `sqrt`, `floor`,
-  `ceil`, `round`, `abs`, `min` and `max` are exact everywhere.
+  `ceil`, `round`, `trunc`, `abs`, `min` and `max` are exact everywhere.
 - `round` moves away from 0 in the middle, as in C, Rust and Go: `round(-2.5)` is -3. In JavaScript it is -2.
 - What has no result is NaN, as in `sqrt(-1.0)`. NaN goes in, NaN comes out, with these exceptions: `pow(x, 0.0)` and
   `pow(1.0, y)` are 1, and `hypot` is infinite if either side is. In JavaScript, `Math.pow(1, NaN)` is NaN.
