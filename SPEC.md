@@ -783,11 +783,16 @@ and has two bytes.
 | `s.toUpperCase()`, `s.toLowerCase()` | a new string. Only the letters from A to Z change, and not `é` |
 
 `parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return
-`null` if there is anything else in it.
+`null` if there is anything else in it. `parseInt(s, radix)` reads another base from 2 to 36, without a `0x` in front.
+`parseUnsigned(s, radix = 10)` returns a `u64`, for numbers that an `i64` has no room for.
+
+`n.toString(radix)` writes a whole number in another base. `x.toFixed(digits = 0)` writes an `f64` with 0 to 100 digits after the point. As
+in JavaScript, it rounds the exact value, and away from 0 in the middle; from 1e21 on, it is the same as `x.toString()`.
 
 ```ts
 const port = parseInt("80x") ?? 8080
-print("7".padStart(3, "0"))        // 007
+print(`${(255).toString(16)} ${parseInt("ff", 16)}`)                // ff 255
+print(`${(2.5).toFixed()} ${(1.005).toFixed(2)} ${"7".padStart(3, "0")}`)   // 3 1.00 007
 print("a/b/c.TXT".slice("a/b/c.TXT".lastIndexOf(".") ?? 0).toLowerCase())   // .txt
 for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("=") ?? 0))
 ```
@@ -1658,7 +1663,7 @@ loaded by the first call of something in them, or when `dlsym` does not find a n
 
 ## Standard library
 
-Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
+Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseUnsigned(text)`, `parseFloat(text)` and
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `appendFile(path, text) throws` adds to the end of a file

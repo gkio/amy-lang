@@ -19,7 +19,7 @@ pub(super) struct Target {
 
 /// What the standard library calls when a function gets this many arguments instead. A default would have every other call ask
 /// whether it was given, and what the end of a text is depends on the text.
-const WITH_OTHER_COUNT: [(&str, usize, &str); 1] = [("slice", 1, "_sliceFrom")];
+const WITH_OTHER_COUNT: [(&str, usize, &str); 3] = [("slice", 1, "_sliceFrom"), ("toString", 1, "_toStringWith"), ("parseInt", 2, "parseIntWith")];
 
 /// An argument as written, or one the compiler supplies.
 pub(super) enum Arg {
@@ -546,7 +546,9 @@ impl Checker<'_> {
         let Decl { func, module, .. } = self.decls[target.decl];
         let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count == given && *name == func.name.text());
         let Some((.., other)) = other.filter(|_| self.modules[module].standard) else { return Ok(target) };
-        let Some(ty) = target.receiver.as_ref().map(|receiver| receiver.ty) else { return Ok(target) };
+        let Some(ty) = target.receiver.as_ref().map(|receiver| receiver.ty) else {
+            return Ok(Target { decl: self.function_of(module, other), ..target });
+        };
         Ok(match self.find(ty, Name::new(other), at)? {
             Some((decl, targs)) => Target { decl, targs, ..target },
             None => target,

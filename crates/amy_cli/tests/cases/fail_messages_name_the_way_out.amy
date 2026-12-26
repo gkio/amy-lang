@@ -16,8 +16,8 @@ function fixed() {
 //! 14: an array of a fixed length has no `push`
 function members() { for (const k in Color) print(k) }
 //! 17: `Color` is an enum, and `for...in` goes through the fields of a struct
-function count() { print(parseInt("ff", 16)) }
-//! 19: `parseInt` takes 1 argument, but 2 were given
+function count() { print(parseFloat("ff", 16)) }
+//! 19: `parseFloat` takes 1 argument, but 2 were given
 function numbers() { for (const e of [1].entries()) print(e) }
 //! 21: i64[] has no method `entries`
 chain()

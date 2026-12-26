@@ -1197,6 +1197,7 @@ No need to look again, unless something there has changed.
 | Bodies of 1 KB to 10 MB over HTTP | `next` within 10 % of C. No delays of 40 ms, and no loss for clients that break off |
 | Doing nothing | 12 to 24 µs of processor time in 4 s for sleeping tasks and idle servers |
 | A mutex with 1 to 40 threads | within 2.5 times of the best of Rust and Go |
+| `toFixed(2)` and `toString(16)` | 13 and 7 ns, where `toString()` of the same `f64` takes 25, and no memory up to 23 bytes |
 | The allocator | no jumps, no page faults between rounds, memory comes back |
 | Windows without CSS | 75 ns for each node. A `list` of 100,000 rows costs as much as one of 100 |
 | Many CSS rules | 3,000 cost as much for an event as one |

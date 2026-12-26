@@ -12,8 +12,10 @@ This is all there is. A name in quotes is a module: `import { readFile } from "f
 | --- | --- |
 | `print(value)` | one value and a line break, to standard output. Numbers, text, `bool`, `null`, arrays, maps, and structs that have `format` |
 | `printError(value)` | the same to standard error |
-| `parseInt(text)`, `parseFloat(text)` | `i64 \| null` and `f64 \| null`; `null` if there is anything else in the text, also spaces or `0x` |
-| `value.toString()` | what `print` would write |
+| `parseInt(text, radix = 10)`, `parseFloat(text)` | `i64 \| null` and `f64 \| null`; `null` if there is anything else in the text, also spaces or `0x` |
+| `parseUnsigned(text, radix = 10)` | `u64 \| null`: for all numbers of a `u64`, without a `-` |
+| `value.toString()` | what `print` would write. `n.toString(16)` for a whole number in base 2 to 36, with small letters |
+| `x.toFixed(digits = 0)` | an `f64` with this many digits after the point, rounded as in JavaScript; `(n as f64).toFixed(1)` for a whole number |
 | `panic(message)` | ends the program with status 101 |
 | `new Error(message, code = "")` | has `.message` and `.code` |
 
@@ -263,19 +265,8 @@ function seed(): u64 {
   return n
 }
 
-/// `toFixed`, for at least one digit.
-function fixed(x: f64, digits: i64): string {
-  let scale = 1
-  for (let i = 0; i < digits; i++) scale *= 10
-  const n = (x * scale as f64 + (x < 0.0 ? -0.5 : 0.5)) as i64
-  const size = n < 0 ? -n : n
-  const rest = (size % scale + scale).toString()
-  return `${n < 0 ? "-" : ""}${size / scale}.${rest.slice(1, rest.length)}`
-}
-
 let random: Random = { state: seed() }
 print(random.below(6) < 6 && unixTime() > 1700000000 && environment("NO_SUCH_NAME") == null)     // true
-print(`${fixed(3.14159, 2)} ${fixed(-0.5, 1)}`)                                                  // 3.14 -0.5
 ```
 
 - A set is a `Map<string, bool>`. A queue is an array and an index of its first item.

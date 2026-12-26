@@ -2270,7 +2270,7 @@ function transferLimit(): i64 { return 1 << 30; }
 
 // ---- turning text into numbers ----
 
-/// The number written in `text`, or `null` if that is anything but a whole number that fits.
+/// The number written in `text`, or `null` if that is anything but a whole number that fits. `parseInt("ff", 16)` reads other bases.
 export function parseInt(text: string): i64 | null {
   const from = text.startsWith("-") || text.startsWith("+") ? 1 : 0;
   if (from == text.length) return null;
@@ -3464,4 +3464,138 @@ function withOtherCase(text: string, first: u8): string {
     for (let i = 0; i < text.length; i++) to[i] = bytes[i] ^ ((bytes[i] - first < 26) as u8) << 5;
   }
   return result;
+}
+
+// ---- more for numbers as text ----
+
+extend<Integer> Integer {
+  /// What `toString` with a radix calls: the digits in base 2 to 36, with small letters after 9.
+  _toStringWith(radix: i64): string {
+    checkRadix(radix);
+    const negative = this < 0;
+    let rest = negative ? 0 - (this as i64 as u64) : this as u64;
+    // One place for each bit, and the sign.
+    let digits: u8[65];
+    let from = 65;
+    while (rest > 0 || from == 65) {
+      const digit = (rest % radix as u64) as u8;
+      rest /= radix as u64;
+      from--;
+      digits[from] = digit < 10 ? digit + 48 : digit + 87;
+    }
+    if (negative) { from--; digits[from] = "-"; }
+    let out = "";
+    unsafe { copyBytes(out._add(65 - from), __address(digits[from]), 65 - from); }
+    return out;
+  }
+}
+
+function checkRadix(radix: i64) { if (radix < 2 || radix > 36) panic(`a radix is from 2 to 36, and not ${radix}`); }
+
+/// What `parseInt` with a radix calls.
+function parseIntWith(text: string, radix: i64): i64 | null {
+  const negative = text.startsWith("-");
+  const size = digitsFrom(text, negative || text.startsWith("+") ? 1 : 0, radix);
+  // There is one more negative number than there are positive ones.
+  if (size == null || size > (negative ? 9223372036854775808 : 9223372036854775807)) return null;
+  return negative ? -(size as i64) : size as i64;
+}
+
+/// The number without a sign written in `text`, or `null` if that is anything else or does not fit in a `u64`.
+export function parseUnsigned(text: string, radix: i64 = 10): u64 | null { return digitsFrom(text, text.startsWith("+") ? 1 : 0, radix); }
+
+function digitsFrom(text: string, from: i64, radix: i64): u64 | null {
+  checkRadix(radix);
+  if (from == text.length) return null;
+  const most = ~(0 as u64) / radix as u64;
+  let n: u64 = 0;
+  for (let i = from; i < text.length; i++) {
+    const byte = text[i];
+    // Letters of both cases, and more than any radix for all else.
+    const letter = (byte | 32) - 97;
+    const digit = byte - 48 < 10 ? byte - 48 : letter < 26 ? letter + 10 : 255;
+    if (digit >= radix || n > most) return null;
+    n = n * radix as u64 + digit;
+    if (n < digit) return null;
+  }
+  return n;
+}
+
+extend f64 {
+  /// The number with this many digits after the point, up to 100, as JavaScript writes it: rounded once, from the exact value, and
+  /// away from 0 in the middle. Like there, 1.005 has 1.00, since it is a little less. From 1e21 on, the same as `toString`.
+  toFixed(digits: i64 = 0): string {
+    if (digits < 0 || digits > 100) panic(`toFixed writes 0 to 100 digits, and not ${digits}`);
+    let size = this < 0.0 ? -this : this;
+    if (!(size < 1e21)) return this.toString();
+    let bits: u64 = 0;
+    unsafe { bits = (__address(size) as Ptr<u64>)[0] & ~(1 << 63); }
+    const exponent = (bits >> 52) as i64;
+    const fraction = exponent == 0 ? bits : bits & (1 << 52) - 1 | 1 << 52;
+    // The number is `fraction` divided by two to the power of `places`.
+    const places = exponent == 0 ? 1074 : 1075 - exponent;
+
+    let whole = places <= 0 ? fraction << -places as u64 : places < 64 ? fraction >> places as u64 : 0;
+    let after: u8[100];
+    let before: u8[40];
+    let out = "";
+    unsafe {
+      if (places > 0) whole += fractionInto(__address(after[0]), digits, fraction, places);
+      else for (let i = 0; i < digits; i++) after[i] = 48;
+      const start = __address(before[0]);
+      const length = places < -11 ? writeHuge(start, fraction, -places) : writeWhole(start, whole);
+      const sign = this < 0.0 ? 1 : 0;
+      const to = out._add(sign + length + (digits > 0 ? 1 + digits : 0));
+      to[0] = "-";
+      copyBytes(__address(to[sign]), start, length);
+      if (digits > 0) {
+        to[sign + length] = ".";
+        copyBytes(__address(to[sign + length + 1]), __address(after[0]), digits);
+      }
+    }
+    return out;
+  }
+}
+extend f32 { toFixed(digits: i64 = 0): string { return (this as f64).toFixed(digits); } }
+
+/// Writes the first `digits` of what `fraction` / 2^`places` has after the point, rounded. Returns 1 if that makes one more
+/// before the point, and 0 otherwise.
+function fractionInto(to: Ptr<u8>, digits: i64, fraction: u64, places: i64): u64 {
+  // All of it, the highest bits last. What is before the point does not fit, and is gone. Times ten, the next digit does not fit.
+  let words: u64[17];
+  const count = (places + 63) / 64;
+  const shift = count * 64 - places;
+  words[0] = fraction << shift as u64;
+  if (count > 1 && shift > 0) words[1] = fraction >> (64 - shift) as u64;
+  for (let i = 0; i < digits; i++) {
+    let digit: u64 = 0;
+    for (let k = 0; k < count; k++) {
+      const product = words[k] * 10 + digit;
+      unsafe { digit = amy_highHalf(words[k], 10) + (product < digit ? 1 : 0); }
+      words[k] = product;
+    }
+    unsafe { to[i] = digit as u8 + 48; }
+  }
+  if (words[count - 1] >> 63 == 0) return 0;
+  unsafe {
+    for (let i = digits - 1; i >= 0; i--) {
+      if (to[i] < 57) { to[i] += 1; return 0; }
+      to[i] = 48;
+    }
+  }
+  return 1;
+}
+
+/// Writes `fraction` * 2^`places`, which is more than a `u64` has room for, but less than 1e21.
+function writeHuge(to: Ptr<u8>, fraction: u64, places: i64): i64 {
+  // Divided by 10^17, but without the twos that both have.
+  const part = (762939453125 as u64) << (17 - places) as u64;
+  const length = writeWhole(to, fraction / part);
+  unsafe {
+    // A 1 in front keeps the zeros. Then the digit that was there comes back.
+    const last = to[length - 1];
+    writeWhole(__address(to[length - 1]), 100000000000000000 + (fraction % part << places as u64));
+    to[length - 1] = last;
+  }
+  return length + 17;
 }

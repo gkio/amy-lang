@@ -25,14 +25,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 | | Rows |
 | --- | --- |
-| pass | 279 |
+| pass | 281 |
 | fixed | 15 |
 | message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 18 |
 | wrong and not fixed | 0 |
 | untested or blocked | 0 |
-| **all** | **312** |
+| **all** | **314** |
 
-283 of the features are there, 16 are missing and 13 are left out on purpose.
+285 of the features are there, 16 are missing and 13 are left out on purpose.
 
 Parts that depend on the computer:
 
@@ -232,6 +232,8 @@ Parts that depend on the computer:
 | T32 | `charAt`, `charCodeAt`, `concat`, `at`, `substring` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
 | T33 | iterating characters | `characters()`; U+FFFD for each bad byte | SPEC Strings | yes | [text](../crates/amy_cli/tests/cases/text.amy) | pass | pass | pass | pass | as expected |
 | T34 | `lastIndexOf`, `slice(from)`, `replace`, `padStart`, `padEnd`, `toUpperCase`, `toLowerCase` | as in JS, but counted in bytes, and only ASCII has cases | SPEC Strings | yes | [text](../crates/amy_cli/tests/cases/text.amy), [test.rs](../crates/amy_cli/tests/test.rs) | pass | pass | pass | pass | as expected |
+| T35 | `parseInt` with a radix, `parseUnsigned`, `toString` with a radix | all numbers of an `i64` and a `u64`, or `null` | SPEC Strings | yes | [parse_numbers](../crates/amy_cli/tests/cases/parse_numbers.amy) | pass | pass | pass | pass | as expected |
+| T36 | `toFixed` | the same digits as in JS | SPEC Strings | yes | [floats](../crates/amy_cli/tests/cases/floats.amy) | pass | pass | pass | pass | as expected |
 
 ### Arrays
 
