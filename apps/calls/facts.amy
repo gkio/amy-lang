@@ -68,8 +68,3 @@ export struct Facts {
     return { names: new Names(), files: [], definitions: [], references: [], imports: [], exports: [] }
   }
 }
-
-extend<T> T[] {
-  /// Forgets the items after the first `length`.
-  mut cut(length: i64) { while (this.length > length) this.pop() }
-}

@@ -25,14 +25,14 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 | | Rows |
 | --- | --- |
-| pass | 281 |
+| pass | 283 |
 | fixed | 15 |
 | message unclear ([#51](https://github.com/gkio/amy-lang/issues/51)) | 18 |
 | wrong and not fixed | 0 |
 | untested or blocked | 0 |
-| **all** | **314** |
+| **all** | **316** |
 
-285 of the features are there, 16 are missing and 13 are left out on purpose.
+287 of the features are there, 16 are missing and 13 are left out on purpose.
 
 Parts that depend on the computer:
 
@@ -278,7 +278,9 @@ Parts that depend on the computer:
 | A37 | chains `values().map().filter().take()` | one item at a time | SPEC Chains | yes | [lazy](../crates/amy_cli/tests/cases/lazy.amy), [lazy_steps](../crates/amy_cli/tests/cases/lazy_steps.amy) | pass | pass | pass | pass | as expected |
 | A38 | `take(0)`, `take` negative, more than there is | nothing; all | SPEC Chains | yes | [audit_arrays](../crates/amy_cli/tests/cases/audit_arrays.amy) | pass | pass | pass | pass | as expected |
 | A39 | `parallelMap` empty, one, many, error | order of the items; first error | SPEC Threads | yes | [parallel_map](../crates/amy_cli/tests/cases/parallel_map.amy), [threads.rs](../crates/amy_cli/tests/threads.rs) | pass | pass | pass | pass | as expected |
-| A40 | `concat`, `reverse`, `shift`, `unshift`, `splice`, `flat`, `flatMap`, `lastIndexOf`, `keys`, `entries`, `from` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| A40 | `shift`, `unshift`, `splice`, `flat`, `flatMap`, `keys`, `entries`, `from` | do not exist; clear message | skill library.md | missing | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51; `shift` says what to write |
+| A41 | `insert`, `remove`, `truncate`, `reverse`, `keep`, also for items that own memory | in place; panic outside | SPEC Arrays | yes | [array_methods](../crates/amy_cli/tests/cases/array_methods.amy), [panic_insert](../crates/amy_cli/tests/cases/panic_insert.amy), [panic_remove](../crates/amy_cli/tests/cases/panic_remove.amy), [test.rs](../crates/amy_cli/tests/test.rs) | pass | pass | pass | pass | as expected |
+| A42 | `concat`, `lastIndexOf`, `slice(from)` | copies of both; the last place or `null`; borrows | SPEC Arrays | yes | [array_methods](../crates/amy_cli/tests/cases/array_methods.amy) | pass | pass | pass | pass | as expected |
 
 ### Collections and user types
 
@@ -467,11 +469,11 @@ print(user.city?.length ?? 0)                                        // wanted
 const city = user.city; print(city == null ? 0 : city.length)        // today
 ```
 
-**3. `reverse`, `concat`, `lastIndexOf` of arrays and `clone` of a whole one** (A40). Not `shift`: it moves everything, and a queue (`Deque`, #27) does not.
+**3. `clone` of a whole array.**
 
 ```ts
-const both = xs.concat(ys)                                           // wanted
-const both = xs.values().toArray(); for (const y of ys) both.push(y) // today
+const other = xs.clone()                                             // wanted
+const other = xs.map(x => x)                                         // today, and only for text and plain data
 ```
 
 **4. `Set<T>`** (M34, planned in #27)

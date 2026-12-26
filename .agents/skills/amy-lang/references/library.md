@@ -29,14 +29,19 @@ Very large and small ones look as in JavaScript: `1e+21`, `1e-7`. `parseFloat` r
 | | |
 | --- | --- |
 | `xs.length` | cannot be assigned |
-| `xs.push(x)`, `xs.pop(): T \| null` | at the end; there is no `shift`, `unshift`, `splice`, `concat` or `reverse` |
+| `xs.push(x)`, `xs.pop(): T \| null` | at the end |
+| `xs.insert(i, x)`, `xs.remove(i): T` | anywhere; all items after it move, and it stops the program if there is no such place. There is no `shift`: count up the index of the first item instead, or `xs.remove(0)` if there are few. No `unshift` and `splice` either |
+| `xs.truncate(n)` | drops all but the first `n`, and keeps the memory |
 | `xs.at(i): T \| null` | borrows; `-1` is the last one |
-| `xs.slice(from, to)` | borrows a part, both numbers from 0 to `length`; copy it with `.map(x => x)` |
-| `xs.indexOf(x, from = 0): i64 \| null`, `xs.includes(x)` | for types that have `==` |
+| `xs.slice(from, to)`, `xs.slice(from)` | borrows a part, both numbers from 0 to `length`; copy it with `.map(x => x)` |
+| `xs.indexOf(x, from = 0): i64 \| null`, `xs.lastIndexOf(x)`, `xs.includes(x)` | for types that have `==` |
 | `xs.find(test)`, `xs.findIndex(test)` | the item, borrowed, or `null`; its index or `null` |
 | `xs.some(test)`, `xs.every(test)` | |
 | `xs.map((x, i) => ...)`, `xs.forEach((x, i) => ...)` | |
 | `xs.filter((x, i) => ...)` | copies, so only for text and types without memory of their own |
+| `xs.keep((x, i) => ...)` | the same in place, for all types: drops the others, returns nothing |
+| `xs.concat(others): T[]` | a new array with copies of both, as with `filter` |
+| `xs.reverse()` | in place, returns nothing |
 | `xs.reduce((sum, x, i) => ..., start)` | `start` is needed |
 | `xs.sort((a, b) => ...)` | in place and stable, returns nothing; the result is a number below 0 if `a` comes first. `string[]` can do without a function. For `u8[]` and other unsigned items write `a as i64 - b as i64` |
 | `xs.join(separator = ",")` | |

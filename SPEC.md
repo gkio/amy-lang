@@ -670,8 +670,13 @@ no such item.
 | `xs.length` | number of items |
 | `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
 | `xs.at(i)` | the item, or `null`; negative positions count from the end |
-| `xs.slice(from, to)` | borrows a part, without copying |
+| `xs.slice(from, to)`, `xs.slice(from)` | borrows a part, or all from there on, without copying |
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`, also if `from` is past the end; whether there is one. NaN is equal to nothing, so it is never found |
+| `xs.lastIndexOf(x)` | the last place of `x`, or `null` |
+| `xs.insert(i, x)`, `xs.remove(i)` | puts `x` at position `i`, where `xs.length` is the end; takes the item out and returns it. All items after it move, so there is no `shift` |
+| `xs.truncate(n)` | drops all but the first `n` items, and keeps the memory |
+| `xs.reverse()`, `xs.keep(test)` | in place: turns the order round; drops the items for which `test(item, index)` is false. Neither returns anything |
+| `xs.concat(others)` | a new array with copies of the items of both, which have to be strings or plain data |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
 | `xs.fill(x)` | gives every item the value `x`, for numbers and other plain data as fast as memory can be written; strings are copied |
 | `xs.join(separator = ",")` | a string of all items |

@@ -650,6 +650,32 @@ test(\"counts without a list\", t => {
     }
 }
 
+/// What the documentation says about memory: in place, borrowed, or only the result.
+#[test]
+fn the_library_allocates_at_most_the_result() {
+    let project = Project::new("budget_library");
+    project.tests(
+        "a.test.amy",
+        "const long = \"a text that is too long to be stored in place, \".repeat(3)
+let words = [\"b\".repeat(30), \"a\", \"c\".repeat(40)]
+test(\"nothing\", t => t.within({ allocations: 0 }, () => {
+  t.ok(long.lastIndexOf(\"place\") == 134 && long.slice(100).length == 41)
+  for (const c of long.characters()) if (c == \"é\") t.ok(false)
+  t.is((-1234.565).toFixed(2), \"-1234.57\"); t.is((255).toString(16), \"ff\")
+  words.keep(word => word != \"a\"); words.reverse(); words.insert(1, words.remove(0)); words.truncate(5)
+}))
+test(\"one\", t => {
+  t.within({ allocations: 1 }, () => long.replace(\"text\", \"line of text\").length)
+  t.within({ allocations: 1 }, () => long.padStart(200, \"-\").length)
+  t.within({ allocations: 1 }, () => long.toUpperCase().length)
+  t.within({ allocations: 1 }, () => (0.1).toFixed(50).length)
+  t.within({ allocations: 1 }, () => [1, 2].concat([3, 4, 5]).length)
+})",
+    );
+    let ran = project.run(&["test"]);
+    assert_eq!((ran.out, ran.status), ("  ✔ nothing\n  ✔ one\n\n  2 passed   2 total   TIME\n".into(), Some(0)));
+}
+
 /// A borrowed value that may be missing is passed on as it is, so showing it makes nothing but the text.
 #[test]
 fn showing_what_is_borrowed_and_may_be_missing_allocates_nothing() {

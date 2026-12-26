@@ -95,7 +95,7 @@ export struct Array<T> {
     return this[at];
   }
 
-  /// The items from `from` up to but not including `to`.
+  /// The items from `from` up to but not including `to`, or all from there on without it.
   slice(from: i64, to: i64): ref T[] {
     if (from < 0 || from > to || to > this.length) panic("slice out of bounds");
     unsafe { return __view(__address(this._items[from]), to - from); }
@@ -3364,6 +3364,7 @@ extend string {
   /// Where `part` last starts, or `null` if it is not there.
   lastIndexOf(part: string): i64 | null {
     if (part.length > this.length) return null;
+    if (part.length == 1) return this._bytes.lastIndexOf(part[0]);
     // Compares a number for each place with that of `part`, which the next place only changes a little: the method of Rabin
     // and Karp, as in Go. So it reads every byte twice at most, and needs no memory.
     let wanted: u64 = 0;
@@ -3598,4 +3599,76 @@ function writeHuge(to: Ptr<u8>, fraction: u64, places: i64): i64 {
     to[length - 1] = last;
   }
   return length + 17;
+}
+
+// ---- more for arrays ----
+
+extend<T> T[] {
+  /// What `slice` with only a start calls.
+  _sliceFrom(from: i64): ref T[] { return this.slice(from, this.length); }
+
+  /// Puts `item` at position `i`, which can also be the end. All items from there on move.
+  mut insert(i: i64, own item: T) {
+    if (i < 0 || i > this.length) panic("insert out of bounds");
+    if (this.length >= this._room) this._grow(this.length + 1);
+    unsafe {
+      const at = __address(this._items[i]);
+      memmove(__address(at[1]) as Ptr<u8>, at as Ptr<u8>, (this.length - i) * __size<T>());
+      __write(at[0], item);
+    }
+    this.length += 1;
+  }
+
+  /// Takes out the item at position `i` and returns it. All items after it move.
+  mut remove(i: i64): T {
+    if (i as u64 >= this.length as u64) outside(i, this.length, false);
+    this.length -= 1;
+    unsafe {
+      const at = __address(this._items[i]);
+      let item = __read(at[0]);
+      memmove(at as Ptr<u8>, __address(at[1]) as Ptr<u8>, (this.length - i) * __size<T>());
+      return item;
+    }
+  }
+
+  /// Drops the items after the first `length`, if there are more. The memory stays for new ones.
+  mut truncate(length: i64) {
+    if (length < 0) panic("truncate out of bounds");
+    const before = this.length;
+    if (length >= before) return;
+    this.length = length;
+    unsafe { if (__needsDrop<T>()) for (let i = length; i < before; i++) __drop(this._items[i]); }
+  }
+
+  /// Turns the order round, in place.
+  mut reverse() { turnRound(this._items, 0, this.length); }
+
+  /// Drops the items that do not pass the test, in place. The others keep their order.
+  mut keep(test: (item: T, index: i64) => bool) {
+    let kept = 0;
+    unsafe {
+      const items = this._items;
+      for (let i = 0; i < this.length; i++) {
+        if (!test(items[i], i)) { __drop(items[i]); continue; }
+        if (kept < i) __write(items[kept], __read(items[i]));
+        kept++;
+      }
+    }
+    this.length = kept;
+  }
+
+  /// Where the last item equal to `item` is, or `null`.
+  lastIndexOf(item: T): i64 | null {
+    for (let i = this.length - 1; i >= 0; i--) unsafe { if (this._items[i] == item) return i; }
+    return null;
+  }
+
+  /// A new array with copies of these items and then of the `others`. They have to be strings or plain data.
+  concat(others: T[]): T[] {
+    let all: T[] = [];
+    all.reserve(this.length + others.length);
+    for (let i = 0; i < this.length; i++) all.push(this[i]);
+    for (let i = 0; i < others.length; i++) all.push(others[i]);
+    return all;
+  }
 }

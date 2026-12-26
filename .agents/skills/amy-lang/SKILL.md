@@ -39,6 +39,7 @@ does not exist.**
 | `for (const c of text)`, `text[i]` as text | `for (const c of text.characters())`; `text[i]` is a byte (`u8`), and one character of ASCII text is `text.slice(i, i + 1)` |
 | `s.slice(-2)`, `s.slice(0, 99)` | both ends have to be inside: `s.slice(s.length - 2)`; otherwise the program stops |
 | `xs.indexOf(x) === -1`, `s.indexOf(x) < 0` | `indexOf` returns `null` if there is none: `xs.indexOf(x) == null` |
+| `xs.shift()` | an index of the first item that counts up, or `xs.remove(0)` if there are few |
 | `xs.sort()` as a value, `xs.sort()` for numbers | sorts in place, returns nothing: `xs.sort((a, b) => a - b)`; only `string[]` needs no function |
 | `m.get(k).push(x)`, `m[k]`, `m.keys()` | keep an index, see [below](#ownership); `m.get(k)`; `for (const [k, v] of m)` |
 | `parseInt("80x")` is `80` | it is `null`, as for all text that is not only a number |
