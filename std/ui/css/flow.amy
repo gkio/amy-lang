@@ -996,7 +996,7 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
     if (flow.work[i].up < 0 || !outOfFlow(own) || own.display == NONE) continue;
     let box = flow.work[i].up;
     let corner: f64[2] = [0.0, 0.0];
-    while (box > 0 && (own.position == FIXED ? !isMoved(styleOf(flow.styles, flow.looks, box)) : !holds(styleOf(flow.styles, flow.looks, box)))) {
+    while (box > 0 && (own.position == FIXED ? !styleOf(flow.styles, flow.looks, box).moved : !holds(styleOf(flow.styles, flow.looks, box)))) {
       corner = [corner[0] - flow.work[box].at[0], corner[1] - flow.work[box].at[1]];
       box = flow.work[box].up;
     }
@@ -1031,9 +1031,10 @@ export function layOutFlow(mut flow: Flow, count: i64, width: f64, height: f64):
   return got.size[1];
 }
 
-function isMoved(own: Styled): bool { return own.transform.to > own.transform.from || own.turn != 0.0 || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.filter.to > own.filter.from; }
+/// Whether `fixed` counts from this box too. Ask the whole style.
+export function carries(own: Styled): bool { return own.transform.to > own.transform.from || own.turn != 0.0 || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.filter.to > own.filter.from; }
 /// Whether `absolute` counts from this box.
-function holds(own: Styled): bool { return own.position != STATIC || isMoved(own); }
+function holds(own: Styled): bool { return own.position != STATIC || own.moved; }
 
 function prepare(mut flow: Flow, count: i64) {
   flow.asked = 0;

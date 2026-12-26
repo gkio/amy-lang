@@ -103,6 +103,7 @@ export struct Flow {
   slots: Ptr<Slot>
   /// Which of the styles each node has.
   looks: Ptr<i64>
+  /// Without what is only painted, see `formOf` in "ui/css/engine". Answers are kept when that changes, so nothing here leads to it.
   styles: Ptr<Styled>
   texts: Ptr<Texts>
   letters: Ptr<string>

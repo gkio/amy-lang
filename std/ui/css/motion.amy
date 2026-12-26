@@ -109,7 +109,6 @@ export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut 
   if (own.movers[k].runs.length == 0 && styles[at].animation.from == styles[at].animation.to) return at;
 
   let made = copyOf(styles[at]);
-  made.like = at;
   let any = false;
   // Animations first: a change that somebody caused is above them.
   for (let n = styles[at].animation.from; n < styles[at].animation.to; n++) if (perform(own, css, ui, made, k, at, n, now)) any = true;
@@ -136,22 +135,19 @@ export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut 
 /// Tells the layout and what is inside that they have to look at this style again.
 function note(mut made: Styled, prop: Prop, key: i64) {
   const all = join(key, prop as i64);
-  // Below 0 would say that nothing moves.
   if (!isPaint(prop)) made.like = join(made.like, all) & 0x7fffffffffffffff;
   if (isInherited(prop)) made.heirs = join(made.heirs, all);
 }
 
-/// Whether a property changes nothing about where things are.
-function isPaint(prop: Prop): bool {
-  switch (prop) {
-    case Prop.ZIndex: case Prop.BorderTopColor: case Prop.BorderRightColor: case Prop.BorderBottomColor: case Prop.BorderLeftColor: case Prop.CornerTopLeft: case Prop.CornerTopRight:
-    case Prop.CornerBottomRight: case Prop.CornerBottomLeft: case Prop.Color: case Prop.Background: case Prop.Images: case Prop.ImagePlace: case Prop.ImageSize: case Prop.ImageRepeat:
-    case Prop.Shadow: case Prop.Opacity: case Prop.Transform: case Prop.Translate: case Prop.Rotate: case Prop.Scale: case Prop.Origin: case Prop.OutlineWidth: case Prop.OutlineStyle:
-    case Prop.OutlineColor: case Prop.OutlineOffset: case Prop.Filter: case Prop.Backdrop: case Prop.Cursor: case Prop.Events: case Prop.Accent: case Prop.Caret: case Prop.Lines:
-    case Prop.LineColor: case Prop.LineStyle: case Prop.LineThick: case Prop.LineOffset: case Prop.TextShadow: return true;
-    default: return false;
-  }
-}
+/// The properties that change nothing about where things are. The layout does not get to see them.
+export const PAINTED = [
+  Prop.ZIndex, Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor, Prop.CornerTopLeft, Prop.CornerTopRight,
+  Prop.CornerBottomRight, Prop.CornerBottomLeft, Prop.Color, Prop.Background, Prop.Images, Prop.ImagePlace, Prop.ImageSize, Prop.ImageRepeat,
+  Prop.Shadow, Prop.Opacity, Prop.Transform, Prop.Translate, Prop.Rotate, Prop.Scale, Prop.Origin, Prop.OutlineWidth, Prop.OutlineStyle,
+  Prop.OutlineColor, Prop.OutlineOffset, Prop.Filter, Prop.Backdrop, Prop.Cursor, Prop.Events, Prop.Accent, Prop.Caret, Prop.Lines, Prop.LineColor,
+  Prop.LineStyle, Prop.LineThick, Prop.LineOffset, Prop.TextShadow,
+];
+function isPaint(prop: Prop): bool { return PAINTED.includes(prop); }
 
 // ---- transition ----
 

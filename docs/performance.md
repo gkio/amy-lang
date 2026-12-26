@@ -344,6 +344,21 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
+### The layout does not get to see what is only painted ([#181](https://github.com/gkio/amy-lang/pull/181))
+
+- **Why:** the answers of a layout are kept as long as the key of a box is the same, and the number of its style was a part of that. Another color is another style, so a hover laid out the box, all that is around it, and
+  because styles depend on the one around them, all that is in it.
+- **Decision:** the layout gets a copy of each style in which all that is only painted is taken out (`formOf` in `std/ui/css/engine.amy`), and the key is a hash of that copy. So a style cannot make a kept answer wrong unnoticed:
+  what is not in the key, the layout does not know. `PAINTED` in `motion.amy` says what is taken out, for animations too. A new field stays in, and a wrong entry in the list shows at once, since that property then does nothing.
+  What `min()` makes is found again instead of added, else an equal style would have another hash.
+- **Not taken:** only a hash without these fields, while the layout reads the whole style. It costs no memory, but whoever reads one of the fields later gets a window that sometimes shows an old layout. And finding the styles of
+  what is inside by what they can inherit, instead of by the style around them: that has to know which rules say `inherit` or `var()`, and saved less than 1 %.
+- **Cost:** a second copy of each style that is kept, of which there are at most 256 and two for each node. Usual windows need up to 1 MB more, and one in which 400 cards get a new size in each picture 29 instead of 21 MB.
+  A resize takes 0.6 % more instructions, 400 cards that all turn or move 1 %.
+- **Numbers:** instructions for one picture of 400 cards with 1,605 nodes: hover of a card 6.87 → 4.43 M, of the box around all of them 17.9 → 4.44 M, with 6,407 → 0 boxes laid out. With 6,405 nodes 27.3 → 17.7 and 71.5 → 17.7 M.
+- **Needs** the fix for rows on one baseline from [#180](https://github.com/gkio/amy-lang/pull/180): the more answers are kept, the more often that bug showed.
+- **Still open:** the rest is the body that runs again, and the walk over all nodes for their styles and places.
+
 ### Light tasks share their work, and leave no trace while they wait
 
 - **Why:** the first `parallelMap` of a light task ran on one thread, since a task had no place where others could take something. Later ones were as fast as elsewhere: the end of the first one made the task offer
@@ -537,7 +552,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
-| 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
@@ -557,11 +571,6 @@ struct Lexer { text: string
 - **Fix:** if each `return` gives a part of a parameter, make a second version that returns a borrow, for callers that only read. `Implied::Lent` does that for other functions.
 - **Until then:** write `ref string`. Texts of up to 23 bytes need no memory, so it only matters for longer ones.
 
-### 8. A hover that only changes a colour lays out again
-
-- **Cause:** `findKeys` in `std/ui/css/flow.amy` takes the number of the whole style as part of the key for a layout. A new colour is a new style, so the box and all around it are laid out again. `Styled.like`, a key without colours, exists, but only animations have it.
-- **Size:** 2.0 instead of 9.5 ms for one hover over 4,000 cards, after the fix of the grid.
-- **Fix:** work out `like` for each style from the fields that matter for a layout. If one is left out, a window shows an old layout. So let the compiler or a test list the fields.
 
 ### 11. A read behind a condition prevents SIMD
 

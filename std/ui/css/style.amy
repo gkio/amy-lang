@@ -70,6 +70,18 @@ export struct Size { points: f64 = 0.0, part: f64 = 0.0, by: i64 = 0 }
 /// With `loose`, `low` counts alone as long as nobody knows what a percentage in `high` is of.
 export struct Limit { low: Size, high: Size, less: bool = false, loose: bool = false }
 
+/// A size that stands for a limit. One that is there already is used again, so that styles that differ only in what is painted
+/// have the same sizes.
+/// ponytail: looks at the last ones only, since each style can have limits of its own.
+export function sizeWithin(mut limits: Limit[], limit: Limit): Size {
+  const alike = (a: Size, b: Size): bool => a.points == b.points && a.part == b.part && a.by == b.by;
+  let at = limits.length - 1;
+  const end = limits.length - 64;
+  while (at >= 0 && at >= end && !(alike(limits[at].low, limit.low) && alike(limits[at].high, limit.high) && limits[at].less == limit.less && limits[at].loose == limit.loose)) at -= 1;
+  if (at < 0 || at < end) { limits.push(limit); at = limits.length - 1; }
+  return { part: 1.0, by: LIMITS + at };
+}
+
 /// A part of one of the lists in the sheet, or nothing.
 export struct Span { from: i64 = 0, to: i64 = 0 }
 
@@ -200,10 +212,12 @@ export struct Styled {
   animation: Span
   playing: Span[6]
   paused: bool = false
-  /// While something moves: a number that changes with what the layout has to know, or -1 for its own, and one that
-  /// changes with what is taken over by everything inside.
+  /// While something moves: a number that changes with what the layout has to know, and one that changes with what is taken
+  /// over by everything inside. For the layout, `like` is a number for all of the style, and `moved` says whether `fixed`
+  /// counts from here.
   like: i64 = -1
   heirs: i64 = 0
+  moved: bool = false
 
   // Whether `@container` asks for its size.
   container: i64
