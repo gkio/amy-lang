@@ -448,11 +448,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   unusual, such as submodules or another version of the index, goes the old way.
 - **Not taken:** a daemon, since a run without one is near the floor. One call for all dates in a folder (`getattrlistbulk`) took two to three times as long as one `lstat` for each file, since each folder has to be opened. A table with one bit
   for each pair of projects instead of lists of edges: 12 MB and 3 ms to make for 10,000 projects, and lists answer in 3 µs (`benchmarks/amyrepo/closure.amy`).
+- **A new worktree** has other files with the same content. Git's index has a hash of each content, and says with its dates whether a file still has it. So what a file imports is kept by hash, size and kind of
+  file, for all worktrees of a repository. The size is part of it because Git can write another text than it hashed, with other line ends or for Git LFS.
+- **Not taken for the first run:** reading sources out of Git's packs, one mapped file instead of thousands. Unpacking costs more than opening: with 4 threads on Linux, the sources of Nx took 79 instead of 28 ms and those of Vite 13 instead of 11.
+  Only Babel with its 19,650 tiny files gained, 50 instead of 85. No tool we read finds imports that no package.json names without opening every file once.
 - **What misled us:** a folder gets another date when a program puts a new file in the place of an old one, as Git and many editors do. So it also counts whether the names are the same. And a test of what is kept proves
   nothing if all files are younger than the moment in which a date can be trusted: it has to set the clock.
 - **Cost:** 190 bytes on disk for each file, and the first run is as slow as before.
 - **Numbers:** 1,000 projects with 9,034 files, medians in turns: `projects` 136 → 15 ms, `affected` 207 → 17 ms, with a new file 49 ms, and 22 → 7 MB. 10,000 projects with 90,259 files: 1,374 → 113 ms and 2,172 → 113 ms. The dates alone
   take 7 and 95 ms in C.
+  In a new worktree, 16 runs in turns on a very busy Mac: 244 → 145 ms, and 479 → 269 ms of processor time.
+- **On Linux the costs are elsewhere:** 5,000 files are open and read in 18 ms with 4 threads, and a first run needs 330 M instructions of its own against 280 M of the system, with no function above 3 %. A new worktree takes 1,247 → 883 M cycles, and too little
+  of that shows in the time of a shared server. There the same work took 534 to 3,489 ms of processor time, so count instructions (`perf stat`) and not time.
+- **Still open:** `readFile` asks for the size with two `lseek` for each file, where one `fstat` would do.
 
 ### Other work of the same days
 

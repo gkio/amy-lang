@@ -7,41 +7,13 @@
 import { FileInfo, fileInfo, readFile } from "fs"
 import { keepFile } from "./cache"
 import { Change, Changes, Kind, changesOf, git, inOrder, listOf } from "./changes"
+import { Answer, Place, State, compare, endOf, firstLine, nextOf, placeOf, stateOf } from "./index"
 import { Look, Opened } from "./open"
-import { folderOf, joined } from "./path"
 import { Part, Picture } from "./picture"
 
 /// More open questions than this, and asking for everything is as fast.
 const MANY = 500
 const VERSION = "amyrepo changes 1"
-
-/// Where Git has its files: those of this worktree, and those that all worktrees share.
-struct Place { own: string, shared: string, top: string }
-
-function placeOf(root: string): Place | null {
-  let top = root.clone()
-  while (true) {
-    const path = `${top}/.git`
-    if (fileInfo(`${path}/HEAD`) != null) return { own: path, shared: path, top }
-    if (fileInfo(path) != null) {
-      // A worktree has a file that says where its folder is.
-      const text = firstLine(path)
-      if (!text.startsWith("gitdir: ")) return null
-      const own = joined(top, text.slice(8, text.length))
-      const shared = firstLine(`${own}/commondir`)
-      return { own, shared: shared == "" ? own : joined(own, shared), top }
-    }
-    if (top == "/" || top == ".") return null
-    top = folderOf(top)
-  }
-}
-
-function firstLine(path: string): string {
-  try {
-    const text = readFile(path)
-    return text.slice(0, text.indexOf("\n") ?? text.length).trim().clone()
-  } catch { return "" }
-}
 
 function isCommit(text: string): bool {
   if (text.length != 40) return false
@@ -129,68 +101,7 @@ export function trackedChanges(ws: Picture, look: Look, base: string, head: stri
   return try withFiles(ws, look, index, state, fileInfo(`${place.own}/index`), prefix, known)
 }
 
-// ---- The index ----
-
-/// `content` stands for the names and contents, without the dates.
-struct State { entries: i64, content: u64, isUsual: bool }
-
-function word(bytes: string, at: i64): i64 { return bytes[at] as i64 << 24 | bytes[at + 1] as i64 << 16 | bytes[at + 2] as i64 << 8 | bytes[at + 3] as i64 }
-
-/// One file in the index begins at a place and has 62 bytes before its name. They fill up to a number that 8 divides.
-function endOf(index: string, at: i64): i64 {
-  let size = word(index, at + 60) >> 16 & 0xfff
-  if (size == 0xfff) { while (at + 62 + size < index.length && index[at + 62 + size] != 0) size++ }
-  return at + 62 + size
-}
-function nextOf(at: i64, end: i64): i64 { return at + (end - at + 8) / 8 * 8 }
-
-/// Goes over the whole index. It is unusual if it has something that is no plain file of version 2, or if other files have a part
-/// of it.
-function stateOf(index: string): State {
-  const none: State = { entries: 0, content: 0, isUsual: false }
-  if (index.length < 32 || !index.startsWith("DIRC") || word(index, 4) != 2) return none
-  const count = word(index, 8)
-  let hash: u64 = 14695981039346656037
-  let at = 12
-  for (let i = 0; i < count; i++) {
-    if (at + 62 > index.length - 20) return none
-    const mode = word(index, at + 24) >> 12
-    const flags = word(index, at + 60) >> 16
-    // Submodules, files that are being merged, and those that Git was told not to look at.
-    if (mode == 14 || (flags & 0xb000) != 0) return none
-    const end = endOf(index, at)
-    if (end >= index.length) return none
-    unsafe {
-      // Its mode, the hash of its content, and its name with the zeros behind it.
-      hash = (hash ^ word(index, at + 24) as u64) * 1099511628211
-      const next = nextOf(at, end)
-      for (let k = at + 40; k < next; k += 8) {
-        hash = (hash ^ (__address(index.bytes()[k]) as Ptr<u64>)[0]) * 0x9e3779b97f4a7c15
-        hash ^= hash >> 32
-      }
-    }
-    at = nextOf(at, end)
-  }
-  // Behind it come more parts, each with a name and its size. Those that begin with a small letter have to be understood.
-  while (at + 28 <= index.length) {
-    if (index[at] >= "a") return none
-    at += 8 + word(index, at + 4)
-  }
-  return { entries: count, content: hash, isUsual: true }
-}
-
-/// Whether a file is surely the same as in the index, surely another one, or nobody can tell without reading it.
-enum Answer { Same, Other, Open }
-
-function compare(index: string, at: i64, info: FileInfo, written: i64): Answer {
-  const size = word(index, at + 36)
-  // Git writes the size 0 if a file changed so close to the index that its date says nothing.
-  if (info.size != size && size != 0) return Answer.Other
-  const isSame = info.size == size && isTime(index, at, info.changed) && isTime(index, at + 8, info.modified)
-  // Changed again in the same moment, and with the same size.
-  return isSame && info.modified < written ? Answer.Same : Answer.Open
-}
-function isTime(index: string, at: i64, time: i64): bool { return time / 1000000000 == word(index, at) && time % 1000000000 == word(index, at + 4) }
+// ---- The files as they are now ----
 
 /// `known` up to the index, and from there to the files as they are now.
 function withFiles(ws: Picture, look: Look, index: string, state: State, info: FileInfo | null, prefix: string, known: Known): Known | null throws {

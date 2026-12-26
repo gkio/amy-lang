@@ -6,6 +6,7 @@
 //! - A folder has another date and still the same names, as when a program puts a new file in the place of an old one: so do these.
 //! - A file is new or gone, or settings changed: the projects are made again. What is in other folders and settings is known, and
 //!   what other source files import as well.
+//! - Nobody has been here, or a branch changed many files: what they import may be known from another worktree (`facts.amy`).
 //!
 //! Nothing here asks a daemon, or trusts one.
 
@@ -16,6 +17,7 @@ import { Group } from "tasks"
 import { unixTime } from "../amybrew/unix"
 import { Tree } from "../jsparse/tree"
 import { keepFile } from "./cache"
+import { Facts, factsFor, hashOf, keepFacts } from "./facts"
 import { Before, Files, ignoreFiles, listFiles, namesOf } from "./files"
 import { IMPORT, OPEN, Texts, aliasesOf, connected, fixedEdges } from "./graph"
 import { Imports, importsOf, isSource } from "./imports"
@@ -28,15 +30,10 @@ import { Workspace, readWorkspace } from "./workspace"
 /// A picture is only good for the rules that made it. So a change of one of these files makes all older ones worthless, and
 /// nobody has to think of a number.
 const RULES = hashOf([
-  embedText("./config.amy"), embedText("./files.amy"), embedText("./glob.amy"), embedText("./graph.amy"), embedText("./imports.amy"), embedText("./infer.amy"),
+  embedText("./config.amy"), embedText("./facts.amy"), embedText("./files.amy"), embedText("./glob.amy"), embedText("./graph.amy"), embedText("./imports.amy"), embedText("./index.amy"), embedText("./infer.amy"),
   embedText("./json.amy"), embedText("./merge.amy"), embedText("./open.amy"), embedText("./pack.amy"), embedText("./path.amy"), embedText("./picture.amy"), embedText("./stamp.amy"),
   embedText("./workspace.amy"), embedText("../jsparse/parse.amy"), embedText("../jsparse/scan.amy"), embedText("../jsparse/tree.amy"), embedText("../amybrew/json.amy")
 ])
-function hashOf(texts: string[]): u64 {
-  let hash: u64 = 14695981039346656037
-  for (const text of texts) for (let i = 0; i < text.length; i++) hash = (hash ^ text[i] as u64) * 1099511628211
-  return hash
-}
 
 /// The picture, the dates of its files as they are now, and what to do once the answer is out.
 export struct Opened {
@@ -47,9 +44,15 @@ export struct Opened {
   /// So many source files were read.
   read: i64
   _path: string
+  _cache: string
+  /// Enough was read that other worktrees should hear of it.
+  _isWorthKnowing: bool
 
   /// Keeps the picture for the next run.
-  save() { if (this.isNew) keepFile(this._path, this.picture.bytes) }
+  save() {
+    if (this.isNew) keepFile(this._path, this.picture.bytes)
+    if (this._isWorthKnowing) keepFacts(this.picture, this._cache, this.look)
+  }
   /// Where to keep what Git said about it, or "".
   changesPath(): string { return this._path == "" ? "" : `${this._path}.changes` }
 }
@@ -67,13 +70,15 @@ export function openPicture(root: string, cache: string, now: i64 = 0): Opened t
       const look = lookAt(old)
       const changed = changedIn(old, look)
       if (!changed.isOther) {
-        if (changed.sources.length == 0 && changed.folders.length == 0) return { picture: old, look, isNew: false, read: 0, _path: path }
-        return { picture: refreshed(old, look, changed, since), look, isNew: true, read: changed.sources.length, _path: path }
+        if (changed.sources.length == 0 && changed.folders.length == 0) return { picture: old, look, isNew: false, read: 0, _path: path, _cache: cache.clone(), _isWorthKnowing: false }
+        let fresh = refreshed(old, cache, look, changed, since)
+        const read = fresh.read
+        return { picture: fresh.picture, look, isNew: true, read, _path: path, _cache: cache.clone(), _isWorthKnowing: read >= MANY }
       }
-      return try made(root, since, old, look, path)
+      return try made(root, cache, since, old, look, path)
     }
   }
-  return try made(root, since, null, { _numbers: [] }, path)
+  return try made(root, cache, since, null, { _numbers: [] }, path)
 }
 
 // ---- The dates of all files ----
@@ -204,6 +209,8 @@ function stampsOf(look: Look, from: i64, to: i64, since: i64): i64[] {
 
 /// So many files that one thread reads at a time.
 const CHUNK = 32
+/// From so many files on it is worth to look whether another worktree knows them.
+const MANY = 64
 /// How many threads open files at once. The system does not get faster with more.
 const OPENERS = 4
 
@@ -220,16 +227,38 @@ function scan(root: string, paths: string[]): Imports[] {
   return all
 }
 
-/// The picture after some source files changed, and no name.
-function refreshed(old: Picture, look: Look, changed: Changed, since: i64): Picture {
+function pick(place: i64, known: Imports[], scanned: Imports[][]): ref Imports {
+  if (place >= 0) return known[place]
+  return scanned[(-1 - place) / CHUNK][(-1 - place) % CHUNK]
+}
+
+/// The picture after some source files changed, and no name. `read` of them had to be opened.
+struct Refreshed { picture: Picture, read: i64 }
+function refreshed(old: Picture, cache: string, look: Look, changed: Changed, since: i64): Refreshed {
   const { sources, folders } = changed
-  const paths = sources.map(at => old.text(Part.Paths, at).clone())
+  // Those that another worktree knows, and the paths of the others, which have to be read. `places` has the number in one of the two,
+  // and for the second one -1 minus the number.
+  const known: Imports[] = []
+  const paths: string[] = []
+  const places: i64[] = []
+  let facts = Facts.none()
+  if (sources.length >= MANY) {
+    const files: string[] = []
+    for (let i = 0; i < old.count(Part.Paths); i++) files.push(old.text(Part.Paths, i).clone())
+    facts = factsFor(old.root, cache, files, look)
+  }
+  for (const at of sources) {
+    let one = facts.of(at)
+    if (one != null) { places.push(known.length); known.push(one) }
+    else { places.push(-1 - paths.length); paths.push(old.text(Part.Paths, at).clone()) }
+  }
   const chunks: i64[] = []
   for (let i = 0; i < paths.length; i += CHUNK) chunks.push(i)
   // One list for each chunk.
-  const found = chunks.parallelMap(at => scan(old.root, paths.slice(at, at + CHUNK < paths.length ? at + CHUNK : paths.length)))
+  const scanned = chunks.parallelMap(at => scan(old.root, paths.slice(at, at + CHUNK < paths.length ? at + CHUNK : paths.length)))
+  const read = paths.length
   let isSame = true
-  for (let i = 0; i < sources.length && isSame; i++) isSame = saysTheSame(old, sources[i], found[i / CHUNK][i % CHUNK])
+  for (let i = 0; i < sources.length && isSame; i++) isSame = saysTheSame(old, sources[i], pick(places[i], known, scanned))
   let stamps: i64[] = Array.withRoom(old.count(Part.Stamps))
   for (let i = 0; i < old.count(Part.Stamps); i++) stamps.push(old.long(Part.Stamps, i))
   for (const at of sources) stamps[at] = stampOf(look.info(at), since)
@@ -241,7 +270,7 @@ function refreshed(old: Picture, look: Look, changed: Changed, since: i64): Pict
   writer.longs(Part.Stamps, stamps)
   writer.same(old, Part.FolderStamps)
   writer.longs(Part.FolderStamps, folderStamps)
-  if (isSame) { writer.rest(old); return Picture.of(writer.done(RULES)) }
+  if (isSame) { writer.rest(old); return { picture: Picture.of(writer.done(RULES)), read } }
 
   let specs = Texts.empty()
   for (let i = 0; i < old.count(Part.Specs); i++) specs.id(old.text(Part.Specs, i))
@@ -249,19 +278,19 @@ function refreshed(old: Picture, look: Look, changed: Changed, since: i64): Pict
   let next = 0
   for (let i = 0; i < old.count(Part.Paths); i++) {
     said.of.push(-1)
-    if (next < sources.length && sources[next] == i) { said.add(i, paths[next], found[next / CHUNK][next % CHUNK], mut specs); next++; continue }
+    if (next < sources.length && sources[next] == i) { said.add(i, old.text(Part.Paths, i), pick(places[next], known, scanned), mut specs); next++; continue }
     const from = old.int(Part.ImportsOf, i)
     if (from < 0) continue
     said.of[i] = said.list.length as i32
     for (let k = from; k <= from + old.int(Part.Imports, from) * IMPORT; k++) said.list.push(old.int(Part.Imports, k) as i32)
   }
   for (let i = 0; i + 2 < old.count(Part.Unreadable); i += 3) {
-    if (paths.includes(old.text(Part.Unreadable, i))) continue
+    if (sources.some(at => old.text(Part.Paths, at) == old.text(Part.Unreadable, i))) continue
     for (let k = 0; k < 3; k++) said.unreadable.push(old.text(Part.Unreadable, i + k))
   }
   writer.same(old, Part.ImportsOf)
   putSaid(mut writer, said, specs)
-  return Picture.of(connected(Picture.of(writer.done(RULES)), RULES))
+  return { picture: Picture.of(connected(Picture.of(writer.done(RULES)), RULES)), read }
 }
 
 function saysTheSame(old: Picture, file: i64, found: Imports): bool {
@@ -343,7 +372,7 @@ function hasSameRules(old: Picture, files: Files): bool {
 }
 
 /// Makes the picture. What files that did not change say is taken from the old one, if there is any. `seen` are its dates.
-function made(root: string, since: i64, old: Picture | null, seen: Look, path: string): Opened throws {
+function made(root: string, cache: string, since: i64, old: Picture | null, seen: Look, path: string): Opened throws {
   let unread: string[] = []
   let files = try listFiles(root, since, old == null ? Before.empty() : beforeOf(old, seen, since), mut unread)
   if (old != null && !hasSameRules(old, files)) { unread = []; files = try listFiles(root, since, Before.empty(), mut unread) }
@@ -360,7 +389,7 @@ function made(root: string, since: i64, old: Picture | null, seen: Look, path: s
   let specs = Texts.empty()
   let said: Said = { of: files.all.map(_ => -1 as i32) }
   const pieces: Piece[] = []
-  let read = 0
+  const unknown: i64[] = []
   let place = 0
   let kept: Kept = { ids: [] }
   if (old != null) for (let i = 0; i < old.count(Part.Specs); i++) kept.ids.push(-1)
@@ -371,10 +400,17 @@ function made(root: string, since: i64, old: Picture | null, seen: Look, path: s
       while (place < old.count(Part.Paths) && old.text(Part.Paths, place) < file) place++
       if (place < old.count(Part.Paths) && old.text(Part.Paths, place) == file && kept.take(old, place, look, i, mut said, mut specs)) continue
     }
+    unknown.push(i)
+  }
+  const facts = old == null || unknown.length >= MANY ? factsFor(root, cache, files.all, look) : Facts.none()
+  let read = 0
+  for (const at of unknown) {
+    const known = facts.of(at)
+    if (known != null) { said.add(at, files.all[at], known, mut specs); continue }
     if (pieces.length == 0 || pieces[pieces.length - 1].files.length == CHUNK) pieces.push({ files: [], paths: [] })
     read++
-    pieces[pieces.length - 1].files.push(i)
-    pieces[pieces.length - 1].paths.push(file)
+    pieces[pieces.length - 1].files.push(at)
+    pieces[pieces.length - 1].paths.push(files.all[at])
   }
   // Settings first, all at once, since the projects are made from them one after the other.
   const settings = files.all.filter(file => (file.endsWith("package.json") || file.endsWith("project.json")) && files.kept(file) == null)
@@ -417,7 +453,7 @@ function made(root: string, since: i64, old: Picture | null, seen: Look, path: s
   const aliases = aliasesOf(mut ws)
   const edges = fixedEdges(mut ws, aliases)
   const bytes = packed(ws, aliases, edges, stampsOf(look, 0, ws.files.all.length, since), others(ws, since), said, specs).done(RULES)
-  return { picture: Picture.of(connected(Picture.of(bytes), RULES)), look, isNew: true, read, _path: path.clone() }
+  return { picture: Picture.of(connected(Picture.of(bytes), RULES)), look, isNew: true, read, _path: path.clone(), _cache: cache.clone(), _isWorthKnowing: read >= MANY || old == null && read > 0 }
 }
 
 /// What was looked for outside of the list, as it is now.

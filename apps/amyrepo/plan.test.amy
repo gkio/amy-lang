@@ -209,3 +209,20 @@ test("the index of Git gives the same changes as asking Git", t => {
   t.is(asked, 120)
   try run(["rm", "-rf", root, `${root}-cache`])
 })
+
+test("a new worktree opens only what no other one had", t => {
+  const root = try makeExample("facts")
+  const [two, cache] = [`${root}-two`, `${root}-cache`]
+  const first = try openPicture(root, cache)
+  first.save()
+  try git(root, ["worktree", "add", "-q", two])
+  // Something else in one file, with the size that it had, and a file that Git does not know.
+  const main = `${two}/apps/admin/src/main.ts`
+  try writeFile(main, (try readFile(main)).replaceAll("@example/ui", "@example/no"))
+  try writeFile(`${two}/apps/admin/src/new.ts`, "import '@example/api'\n")
+  const second = try openPicture(two, cache)
+  // Git trusts no date from the moment in which it wrote its index, so there can be some more.
+  t.ok(second.read >= 2 && second.read < first.read)
+  t.is(projectsJson(second.picture, true), projectsJson((try openPicture(two, "")).picture, true))
+  try run(["rm", "-rf", root, two, cache])
+})
