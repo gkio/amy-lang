@@ -3,6 +3,7 @@
 //! Generic code is checked once per set of type arguments, with those types known. That keeps
 //! one pass for generic and plain code, and every type in the output is concrete.
 pub mod again;
+pub mod end;
 mod ask;
 mod body;
 mod call;
