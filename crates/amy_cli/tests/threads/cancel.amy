@@ -1,0 +1,104 @@
+// Trees of groups of which some part is cancelled, in many schedules: everyone below wakes up, and nobody else does.
+import { args } from "process";
+import { Channel } from "channels";
+import { Atomic, Mutex } from "shared";
+import { Group, sleep } from "tasks";
+
+const FOREVER = 100000000;
+
+/// Waits for what never comes, in one of several ways.
+function wait(way: i64) throws {
+  if (way % 3 == 0) try sleep(FOREVER);
+  if (way % 3 == 1) { let never = new Channel<i64>(0); const kept = never.sender(); try never.receive(); try kept.send(1); }
+  if (way % 3 == 2) { let full = new Channel<string>(0); const out = full.sender(); try out.send("a text that nobody takes"); try full.receive(); }
+}
+
+/// A group without tasks around one that has some.
+function pass() throws {
+  const around = new Group();
+  const inner = new Group();
+  try (try inner.task(() => try sleep(0))).join();
+}
+
+/// Tasks for the shared threads that nobody else has begun with, while this one goes on for a little.
+function spread(depth: i64, seed: i64) throws {
+  const group = new Group();
+  for (let i = 0; i < 4; i++) try group.run(() => try grow(0, seed + i));
+  try sleep(0);
+  try grow(depth - 1, seed * 7 + 5);
+}
+
+/// A tree of groups with tasks of all kinds. All leaves wait forever, and so do some that have tasks.
+function grow(depth: i64, seed: i64) throws {
+  if (depth == 0) {
+    try { try wait(seed); } catch (e) { if (e.code != "CANCELLED") print(e.message); throw e; }
+    print("a wait ended by itself");
+    return;
+  }
+  try pass();
+  const group = new Group();
+  if (seed % 5 == 0) try group.limit(FOREVER);
+  try group.task(() => try grow(depth - 1, seed * 7 + 1));
+  if (seed % 4 == 0) try group.thread(() => try grow(depth - 1, seed * 7 + 2));
+  try group.run(() => try grow(depth - 1, seed * 7 + 3));
+  // Whoever joins this takes other tasks of the thread that has it, and waits in them.
+  if (seed % 6 == 0) try (try group.run(() => try spread(depth, seed))).join();
+  const second = new Group();
+  try second.task(() => try grow(depth - 1, seed * 7 + 4));
+  if (seed % 2 == 0) try wait(seed + 1);
+}
+
+/// Ends such a tree in all ways, also while it still grows.
+function end(way: i64, depth: i64, seed: i64) {
+  let said = "none";
+  try {
+    const group = new Group();
+    if (way == 0) try group.limit(seed % 3);
+    try group.task(() => try grow(depth, seed));
+    try group.task(() => try grow(depth, seed + 1));
+    if (way == 0) try wait(seed);
+    if (seed % 3 > 0) try sleep(seed % 3 - 1);
+    if (way == 1) try group.cancel();
+    if (way == 2) { try group.task(() => { throw new Error("mine", "MINE"); }); try wait(seed); }
+    if (way == 3) throw new Error("mine", "MINE");
+    if (way == 4) return;
+  } catch (e) { said = e.code.clone(); }
+  const right = way == 0 ? "TIMEOUT" : way == 1 ? "CANCELLED" : "MINE";
+  if (said != right) print(`way ${way}, seed ${seed}: ${said}`);
+}
+
+/// Groups that have nothing to cancel, left at the moment when their time is over. The wait inside ends once.
+function leaves(n: i64): i64 throws {
+  const group = new Group();
+  try group.limit(n % 2);
+  if (n % 3 == 0) try sleep(n % 2);
+  if (n % 5 > 0) return n;
+  throw new Error("mine", "MINE");
+}
+
+/// Nobody cancels these.
+function others(done: Atomic<i64>) throws {
+  while (done.load() == 0) {
+    const group = new Group();
+    const a = try group.task(() => { try sleep(0); return 1; });
+    try sleep(0);
+    if (try a.join() != 1) print("wrong");
+  }
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+const done = new Atomic(0);
+const shared = new Mutex<i64>(0);
+{
+  const group = new Group();
+  group.task(() => { try { try others(done); } catch (e) { print(`somebody else was cancelled: ${e.message}`); } });
+  for (let i = 0; i < 4; i++) group.task(() => {
+    for (let k = 0; k < rounds * 20; k++) {
+      try { if (try leaves(k) != k) print("wrong number"); } catch (e) { if (e.code != "MINE" && e.code != "TIMEOUT") print(e.message); }
+      shared.use(n => { n += 1; });
+    }
+  });
+  for (let round = 0; round < rounds; round++) for (let way = 0; way < 5; way++) end(way, 1 + round % 3, round * 5 + way);
+  done.add(1);
+}
+print("done");
