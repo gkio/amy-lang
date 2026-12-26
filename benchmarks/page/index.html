@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="What each version of the language Amy costs: cycles, instructions, memory and size of the same programs, before and after.">
+<link rel="icon" href="data:,">
+<title>What Amy costs</title>
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden }
+  canvas { display: block; width: 100%; height: 100% }
+  p { position: absolute; inset: 16px; font: 14px/1.5 system-ui, sans-serif }
+</style>
+<canvas></canvas>
+<p hidden></p>
+<script type="module">
+  // The page is `main.amy`, compiled to WebAssembly. It gets the numbers as its argument, so new ones need no new program.
+  import { start } from "./main.js";
+  const say = document.querySelector("p");
+  try {
+    const answer = await fetch("snapshots.json");
+    if (!answer.ok) throw new Error(`snapshots.json: ${answer.status}`);
+    await start("main.wasm", { canvas: document.querySelector("canvas"), args: [await answer.text()], title: text => { document.title = text; } });
+  } catch (error) {
+    say.textContent = `This page needs WebAssembly and WebGL 2. The numbers are also in snapshots.json. ${error}`;
+    say.hidden = false;
+  }
+</script>
+</html>

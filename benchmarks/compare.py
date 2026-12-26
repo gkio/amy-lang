@@ -32,6 +32,9 @@ OTHER_RUNS = 3
 THRESHOLD = 0.005
 # How to ask for the version of the other languages.
 LANGUAGES = {"bun": "bun --version", "rust": "rustc --version", "blood": "blood --version", "go": "go version", "zig": "zig version"}
+# How to build a compiler that makes the same programs, but is itself built in 11 instead of 94 seconds of processor time after a change of
+# one line. Not for measuring the compiler. Given like this, since earlier versions do not know this profile.
+FAST = [part for setting in ('inherits="release"', "lto=false", "codegen-units=256", "opt-level=1", "incremental=true") for part in ("--config", f"profile.fast.{setting}")]
 COMPILER = ["crates", "std", "Cargo.toml", "Cargo.lock", ":!crates/*/tests/*"]
 root = Path(__file__).resolve().parents[1]
 out = root / "target/compare"
@@ -54,22 +57,22 @@ def versions(given):
     return git("rev-parse", "--short", f"{before}^{{commit}}"), now
 
 
-def build_now():
-    run("cargo", "build", "--release", "--quiet")
-    return root / "target/release/amy"
+def build_now(profile="release"):
+    run("cargo", "build", "--profile", profile, *(FAST if profile == "fast" else []), "--quiet")
+    return root / f"target/{profile}/amy"
 
 
-def build_before(commit):
+def build_before(commit, profile="release"):
     """Builds an earlier compiler once and keeps it."""
-    compiler = out / "compilers" / commit
+    compiler = out / "compilers" / (commit if profile == "release" else f"{commit}-{profile}")
     if not compiler.exists():
         # Not inside this folder, where cargo would take it for a part of this workspace.
         with tempfile.TemporaryDirectory() as source:
             # `-m` makes the files new. With the time of the commit, cargo would take them for those of an earlier build.
             run("tar", "-x", "-m", "-C", source, input=run("git", "archive", commit))
-            run("cargo", "build", "--release", "--quiet", "--locked", "--target-dir", out / "cargo", cwd=source)
+            run("cargo", "build", "--profile", profile, *(FAST if profile == "fast" else []), "--quiet", "--locked", "--target-dir", out / "cargo", cwd=source)
         compiler.parent.mkdir(exist_ok=True)
-        shutil.copy(out / "cargo/release/amy", compiler)
+        shutil.copy(out / f"cargo/{profile}/amy", compiler)
     return compiler
 
 

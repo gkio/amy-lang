@@ -411,8 +411,10 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 
 - **Why:** a connection of `server.answer` kept the buffers of its largest request and answer, and each large body was copied behind its head first.
 - **Decision:** buffers over 64 KiB go when there is nothing to do. A body over 4 KiB is sent from where it is, with one `writev`. After a request over 64 KiB the
-  memory stays for 100 ms more, in case that the client goes on.
-- **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show.
+  memory stays for 100 ms more on Linux, in case that the client goes on.
+- **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show,
+  and there the 100 ms did harm: 40 connections that sent 2 MB each, one after the other, had their memory at the same time, and `malloc` kept 85 MB after they let go
+  ([#208](https://github.com/gkio/amy-lang/issues/208)). So a Mac lets go at once.
   Also rejected: room for all of `Content-Length` at once, since then 60 bytes make the server ask for 16 MB.
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
