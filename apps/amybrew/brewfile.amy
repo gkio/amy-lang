@@ -3,6 +3,7 @@
 //! To brew it is a Ruby program that can do anything. Nearly all of them only have such lines, with or without a condition, and these
 //! are what is read here. Everything else is an error with its line, as a guess could install the wrong things.
 
+import { lineOf } from "../problems/lines"
 import { small } from "./spelling"
 
 /// `appdir: "/Apps"`. What is inside of `args: { }` is called `args.appdir`. Symbols such as `:changed` are text here.
@@ -47,7 +48,7 @@ export function readBrewfile(text: string): Entry[] throws {
 }
 
 function mistake(text: string, at: i64, reason: string): Error {
-  return new Error(`Invalid Brewfile: line ${text.slice(0, at).split("\n").length}: ${reason}`, "BREWFILE")
+  return new Error(`Invalid Brewfile: line ${lineOf(text, at)}: ${reason}`, "BREWFILE")
 }
 
 function isLetter(c: u8): bool { return c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "_" }

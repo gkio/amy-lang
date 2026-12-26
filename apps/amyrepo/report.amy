@@ -1,12 +1,15 @@
 //! What a plan looks like: lines for people, and JSON for programs. Fields are only ever added to the JSON, and `version` changes
 //! if one gets another meaning.
 
+import { Format, planFor as howTo } from "../problems/plan"
+import { Level as Severity, Problem as Report } from "../problems/problem"
+import { readFromDisk, show } from "../problems/show"
 import { Cause, Reached, Why, again } from "./affected"
 import { Changes, Kind } from "./changes"
 import { reasons } from "./graph"
 import { quote } from "./json"
 import { Part, Picture } from "./picture"
-import { Level, Problem } from "./problem"
+import { Level } from "./problem"
 import { Tasks, circleIn, clashesIn, idOf, inOrder } from "./tasks"
 
 const kinds = ["added", "changed", "deleted"]
@@ -28,10 +31,18 @@ export function columns(rows: [string, string][]): string {
   return out
 }
 
-export function problemText(problem: Problem): string {
-  const place = problem.file == "" ? "" : problem.line > 0 ? ` (${problem.file}:${problem.line})` : ` (${problem.file})`
-  const front = problem.level == Level.Error ? "error" : problem.level == Level.Open ? "not known" : "note"
-  return `${front}${problem.project == "" ? "" : ` in ${problem.project}`}: ${problem.message}${place}`
+/// Shows what is not as it should be, on the output for errors, and only looks into files if there is something.
+export function showProblems(ws: Picture, format: Format) {
+  if (ws.problems.length == 0) return
+  const plan = howTo(format, "auto", 2)
+  const problems: Report[] = []
+  for (const { level, code, message, file, line, project } of ws.problems) {
+    problems.push({
+      level: level == Level.Error ? Severity.Error : level == Level.Open ? Severity.Warning : Severity.Note, code,
+      message: project == "" ? message : `${project}: ${message}`, file: file == "" ? "" : `${ws.root}/${file}`, line
+    })
+  }
+  show(problems, plan, path => readFromDisk(path), part => printError(part.slice(0, part.length - 1)))
 }
 
 function changeText(changes: Changes, at: i64): string {

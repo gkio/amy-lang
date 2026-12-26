@@ -2,6 +2,7 @@
 //! comes from. So after three layers were merged, everything can still say who set it.
 
 import { plainEnd, unescaped } from "../amybrew/json"
+import { lineOf } from "../problems/lines"
 
 /// `Unknown` is a value that only running code of the repository could tell.
 export enum Type { Null, Bool, Number, Text, List, Object, Unknown }
@@ -181,13 +182,6 @@ struct Reader {
 
 function isWord(c: u8): bool {
   return c >= "0" && c <= "9" || c >= "a" && c <= "z" || c == "-" || c == "+" || c == "." || c == "E"
-}
-
-/// Which line a byte is in, from 1.
-export function lineOf(text: string, at: i64): i64 {
-  let line = 1
-  for (let i = 0; i < at && i < text.length; i++) if (text[i] == "\n") line++
-  return line
 }
 
 export function quote(text: string, mut out: string) {

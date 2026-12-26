@@ -1,0 +1,34 @@
+//! The files that the problems of one file talk about. Read once, and gone when all of these are shown.
+import { Lines, Position } from "./lines"
+import { Problem } from "./problem"
+
+/// `isThere` is false if nobody could read it. Then only its name is shown.
+export struct Sheet { file: string, text: string, lines: Lines, isThere: bool }
+export struct Sheets { list: Sheet[] = [] }
+
+export type Read = (path: string) => string | null
+
+/// Where a file is in `sheets.list`.
+export function sheetOf(mut sheets: Sheets, file: string, read: (path: string) => string | null): i64 {
+  for (let i = 0; i < sheets.list.length; i++) if (sheets.list[i].file == file) return i
+  const text = file == "" ? null : read(file)
+  if (text == null) sheets.list.push({ file, text: "", lines: Lines.of(""), isThere: false })
+  else {
+    const lines = Lines.of(text)
+    sheets.list.push({ file, text, lines, isThere: true })
+  }
+  return sheets.list.length - 1
+}
+
+/// The bytes that a problem is about, or null if it is about the whole file. A line without a place counts from its first letter on.
+export function rangeOf(sheet: Sheet, problem: Problem): [i64, i64] | null {
+  if (!sheet.isThere) return null
+  if (problem.start >= 0) return [problem.start, problem.end < problem.start ? problem.start : problem.end]
+  if (problem.line < 1 || problem.line > sheet.lines.starts.length) return null
+  let start = sheet.lines.starts[problem.line - 1] as i64
+  const end = sheet.lines.endOf(sheet.text, problem.line - 1)
+  while (start < end && (sheet.text[start] == " " || sheet.text[start] == "\t")) start++
+  return [start, end]
+}
+
+export function positionIn(mut sheet: Sheet, at: i64): Position { return sheet.lines.position(sheet.text, at) }

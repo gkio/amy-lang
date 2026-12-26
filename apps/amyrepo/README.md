@@ -79,6 +79,8 @@ target/release/amy build apps/amyrepo/main.amy -o ~/.local/bin/amyrepo
 - `--parallel 4` runs so many tasks at the same time, instead of one for each processor. `--force` runs also what is done.
 - `--screen` shows any run on the whole screen, and `--lines` shows only lines, also for tasks that never end.
 - `--json` is for programs. Fields are only ever added, and `version` changes if one gets another meaning.
+- What is wrong in a workspace is shown with the line that says it, on the output for errors. `--problems lines` has one line for each, `json` and `github` are for programs, see
+  [problems](../problems/README.md#formats). In GitHub Actions, notes in the pull request come by themselves.
 - It ends with 0, with 1 if a task failed, or if the workspace or the plan has a mistake, such as tasks that wait for each other, with 2 if it was called
   in a wrong way, and with 130 if somebody stopped it.
 
