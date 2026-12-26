@@ -4,7 +4,7 @@ import { INHERIT, INITIAL, Prop, REVERT, Said, UNSET } from "ui/css/property";
 import { Css, resolve } from "ui/css/sheet";
 import { word } from "ui/css/scan";
 import {
-  AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE, NO_OFFSET, sizeWithin } from "ui/css/style";
+  AT_AUTO, AUTO, BLOCK, CLIP, CURRENT, FILL, FIT, FLEX, GRID, HIDDEN, INLINE, LEAST, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE, NO_OFFSET, sizeWithin } from "ui/css/style";
 import { Theme } from "ui/theme";
 import { max, min } from "math";
 
@@ -149,7 +149,9 @@ export function put(css: Css, mut limits: Limit[], said: Said, mut own: Styled, 
   const em = own.fontSize;
   switch (prop) {
     case Prop.Display: {
-      own.display = value.n;
+      const [line, box, flex, grid] = [value.n == INLINE, value.n == word("inline-block"), value.n == word("inline-flex"), value.n == word("inline-grid")];
+      own.inline = line || box || flex || grid;
+      own.display = line ? BLOCK : box ? word("flow-root") : flex ? FLEX : grid ? GRID : value.n;
       // Whoever says it means what a browser does then, and not what the function would do with what is in it.
       if (own.native && value.n != NONE) {
         own.native = false;
@@ -277,7 +279,7 @@ export function declare(mut css: Css, mut limits: Limit[], initial: Styled, mut 
 /// Copies one property from another node.
 export function take(prop: Prop, flips: bool, mut own: Styled, from: Styled) {
   switch (prop) {
-    case Prop.Display: own.display = from.display;
+    case Prop.Display: { own.display = from.display; own.inline = from.inline; }
     case Prop.Position: own.position = from.position;
     case Prop.Flips: own.flips = from.flips;
     case Prop.Top: case Prop.Right: case Prop.Bottom: case Prop.Left: { const i = side(prop, Prop.Top, flips); own.inset[i] = from.inset[i]; }
@@ -399,7 +401,10 @@ export function finish(mut own: Styled) {
 function systemColor(theme: Theme, color: i64): i64 {
   switch (SYSTEM - color) {
     case 0: case 13: return theme.background;
-    case 1: case 6: case 9: case 14: case 15: return theme.text;
+    case 1: case 6: case 9: return theme.text;
+    // The same in light and dark, as in a browser.
+    case 14: return 0xffff00;
+    case 15: return 0x000000;
     case 2: case 3: case 4: case 10: case 12: case 17: return theme.accent;
     case 5: return theme.surface;
     case 7: return theme.border;

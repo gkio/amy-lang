@@ -7,7 +7,7 @@ use amy_common::look;
 use amy_common::phases::timed;
 use amy_common::source::{Diag, Source, Sources, Span};
 use amy_common::target::Target;
-use amy_parser::{lex, parse};
+use amy_parser::{lex, parse, share};
 use crate::cache::hash;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, Metadata};
@@ -325,6 +325,11 @@ impl Loader {
         {
             return Some(Err(d));
         }
+        if let Err(d) = share::share(&mut module, &|name| self.changes(name))
+            && partly.is_none()
+        {
+            return Some(Err(d));
+        }
         let folder = path.parent().unwrap_or(Path::new(""));
         let named = module.imports.iter().map(|import| match (file_of(import, folder), import.path.text()) {
             (Some(path), _) => *self.loaded.get(self.keys.get(&path)?)?,
@@ -432,8 +437,17 @@ impl Loader {
         for name in unnamed(&module, source.text, standard, self.open.is_some()) {
             imports.push(self.standard(name, Span::default())?);
         }
+        if !standard {
+            share::share(&mut module, &|name| self.changes(name)).or_else(|d| if self.partly { Ok(()) } else { Err(d) })?;
+        }
         self.modules.push(Loaded { module: module.into(), imports, source, standard });
         Ok(self.modules.len() - 1)
+    }
+
+    /// Whether a method with this name says that it changes what it is called on, in any file so far.
+    fn changes(&self, name: Name) -> bool {
+        let is = |func: &amy_ast::Func| func.name == name && func.params.first().is_some_and(|this| this.mode == amy_ast::Mode::Mut);
+        self.modules.iter().any(|loaded| loaded.module.structs.iter().flat_map(|s| &s.methods).chain(loaded.module.extends.iter().flat_map(|e| &e.methods)).any(is))
     }
 
     /// Puts the contents of files in place of `embedText("./page.html")` and `embedBytes("./logo.png")` in a file of `folder`.

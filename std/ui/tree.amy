@@ -1,5 +1,6 @@
 //! What a window shows, as a list of nodes: each comes before what is in it, and says where that ends. The body of a
 //! window describes all of it anew whenever something happened. What has to stay is in slots, which are found by identity.
+import { word } from "ui/css/scan";
 import { Pixels, letGo } from "ui/image";
 
 export enum Shape { Column, Row, Text, Canvas }
@@ -16,6 +17,17 @@ export enum Justify { Start, Center, End, Between }
 
 /// What the pointer looks like. With `Auto`, it is a hand over whatever can be pressed or pulled, a line over an input, and an arrow otherwise.
 export enum Pointer { Auto, Arrow, Hand, Text, Cross, Sideways, UpDown }
+
+/// The number of an element of HTML: `li`, `h1` and so on. Sheets find it by that.
+export function tagOf(name: string): i32 { return shorten(word(name)); }
+export function shorten(name: i64): i32 { return (name & 0x7fffffff) as i32; }
+export const BODY = tagOf("body");
+export const BUTTON = tagOf("button");
+export const LABEL = tagOf("label");
+export const FORM = tagOf("form");
+export const BREAK = tagOf("br");
+/// Text beside elements. No sheet can ask for it.
+export const WORDS = tagOf("#text");
 
 export struct Node {
   id: i64 = 0
@@ -106,6 +118,9 @@ export struct Node {
   /// Whether it is directly in a `key`, and whether it was not there before.
   keyed: bool = false
   fresh: bool = false
+  /// Whether a space follows, if something else is in a line with it. As a node, each space between two tags would cost as much as a text.
+  /// 1 or 0: a `bool` would leave bytes that belong to no field, and those make comparing slower.
+  spaced: i64 = 0
   /// How much of it can be seen while it comes in.
   seenShare: f64 = 1.0
   /// How far it is open, from 0 to 1: it is as high as this part of what is in it. See `fold`.
@@ -113,9 +128,9 @@ export struct Node {
   /// Of what is in it, for one that scrolls.
   content: f64 = 0.0
   paragraph: i64 = -1
-  /// Nothing. It fills the end of a node, so that two with the same fields are the same to the byte, as `goOn` compares them. If a new
-  /// field changes that, this has to become smaller, larger or go.
-  rest: i32 = 0
+  /// Which element of HTML it is, see `tagOf`, or 0 for what a function of "ui" made. It also fills the end of a node, so that two with
+  /// the same fields are the same to the byte, as `goOn` compares them. If a new field changes that, there has to be one that is nothing.
+  tag: i32 = 0
   clip: i64 = 0
 }
 
@@ -124,8 +139,9 @@ export struct Clip { left: f64, top: f64, right: f64, bottom: f64 }
 
 /// Something that was drawn on a canvas. Its place counts from the corner of that.
 /// How a node and all that is in it is turned and moved: x becomes `a * x + c * y + e`, and y `b * x + d * y + f`. The
-/// clip is that of what is around it, and `up` is the turn around it, or -1.
-export struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, left: f64, top: f64, right: f64, bottom: f64, up: i64 = -1 }
+/// clip is that of what is around it, on the screen, `up` is the turn around it, or -1, and `inside` the number of the clip
+/// around it, which counts like that turn. `node` is what it turns.
+export struct Turn { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, left: f64, top: f64, right: f64, bottom: f64, up: i64 = -1, inside: i64 = 0, node: i64 = -1 }
 
 export struct Mark {
   kind: MarkKind
@@ -161,6 +177,8 @@ export struct Mark {
 /// A `Curve` has its heights in the points of the tree, from `from` to `to`, and those of its other edge right behind them if
 /// `picture` is 1. `height` is the color of the line, `color` and `border` those of the area above and below the base, `u` the
 /// base, `v` how much of the area is left there, and `uWidth` how wide the ends fade.
+/// A mark with this color has that of its node, which a sheet can say.
+export const OWN = -2;
 export enum MarkKind { Box, Line, Text, Picture, Curve }
 
 /// What only the rules of a sheet ask for: names, as parts of the text of the tree, and which row of a list it is.
@@ -174,6 +192,19 @@ export struct Named {
   cssTo: i64 = 0
   place: i64 = -1
   after: i64 = 0
+}
+
+/// What moves an element, as in Motion. All are declarations, as parts of the text of the tree: how it is before it comes and once it
+/// goes, and how it is under the pointer, while it is pressed, and with the keyboard.
+export struct Moving {
+  node: i64
+  first: i64[2]
+  last: i64[2]
+  over: i64[2]
+  down: i64[2]
+  focus: i64[2]
+  /// Whether it goes: nobody describes it any more, see "ui/leaving".
+  gone: bool = false
 }
 
 /// What 0 and 1 stand for in the `value` of a slider.
@@ -191,6 +222,7 @@ export struct Tree {
   /// The pictures that its marks show. The tree holds them, since the program may drop them right after.
   pictures: Ptr<Pixels>[] = []
   named: Named[] = []
+  moves: Moving[] = []
   limits: Limits[] = []
 
   mut clear() {
@@ -200,6 +232,7 @@ export struct Tree {
     this.points.clear();
     this.turns.clear();
     this.named.clear();
+    this.moves.clear();
     this.limits.clear();
     for (const picture of this.pictures) letGo(picture);
     this.pictures.clear();
@@ -277,6 +310,8 @@ export function join(a: i64, b: i64): i64 {
 /// number if there are several: the third row of a loop. `key` puts something else in place of that number.
 export struct Slots {
   items: Slot[] = []
+  /// How many passes right before this one ended before they were through. What they did not get to was there all the same.
+  cut: i64 = 0
   places: Map<i64, i64>
 
   /// Finds the slot of what is described next, or makes one.
@@ -293,7 +328,7 @@ export struct Slots {
       const at = found;
       mut slot = this.items[at];
       if (slot.pass != pass) {
-        if (slot.pass < pass - 1) slot.since = pass;
+        if (slot.pass < pass - 1 - this.cut) slot.since = pass;
         slot.pass = pass;
         slot.count = 0;
         return at;

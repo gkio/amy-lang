@@ -99,6 +99,8 @@ export struct Styled {
 
   // Where it is.
   display: i64
+  /// Whether it stands in a line with what is beside it: `inline`, `inline-block` and so on.
+  inline: bool = false
   position: i64
   inset: Size[4]
   /// Whether something `absolute` goes to the other side of its box, above or below, if there is more room to be seen.
@@ -249,6 +251,8 @@ export function plain(): Styled {
 /// What decides which rules are for a node, one for each node of a tree.
 export struct Known {
   type: i64 = 0
+  /// Which element of HTML it is, or 0.
+  tag: i32 = 0
   id: i64 = 0
   classFrom: i64 = 0
   classTo: i64 = 0

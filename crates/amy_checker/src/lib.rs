@@ -575,7 +575,7 @@ fn did_you_mean(name: &str, mut names: Vec<String>) -> String {
     let near = |other: &&String| (distance(&name.to_lowercase(), &other.to_lowercase()), other.len());
     match names.iter().min_by_key(near) {
         Some(best) if near(&best).0 <= if name.len() < 8 { 1 } else { 2 } => format!("; did you mean `{best}`?"),
-        Some(_) if (2..=10).contains(&names.len()) => format!("; it has {}", names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")),
+        Some(_) if (2..=11).contains(&names.len()) => format!("; it has {}", names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")),
         _ => String::new(),
     }
 }
@@ -1229,6 +1229,11 @@ impl<'a> Checker<'a> {
         self.finish(None, Vec::new(), node(K::Block(code), ty, Span::default()))
     }
 
+    /// Whether a parameter that was declared there is a variable of the top level: it has the place of the function that uses it.
+    fn is_of_top_level(&self, declared: Span) -> bool {
+        self.checking.and_then(|id| self.instances[id].decl).is_some_and(|decl| self.decls[decl].func.shared > 0 && self.decls[decl].func.span == declared)
+    }
+
     /// A statement of the current file that is outside of functions.
     fn top_level(&mut self, stmt: &Stmt) -> Res<E> {
         let outer = self.f.visible.len();
@@ -1298,7 +1303,7 @@ impl<'a> Checker<'a> {
             }
             Err(mut e) => {
                 if !env.is_empty() && !env.iter().all(|(_, t)| self.types.is_abstract(*t)) {
-                    let named = env.iter().filter(|(n, _)| n.text() != FUNCTION);
+                    let named = env.iter().filter(|(n, _)| n.text() != FUNCTION && !n.text().starts_with(amy_ast::symbol::TYPE_OF));
                     let with: Vec<_> = named.map(|(n, t)| format!("{n} = {}", self.show(*t))).collect();
                     let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
                     e.msg += &format!(" (in `{}`{with})", self.name(decl));

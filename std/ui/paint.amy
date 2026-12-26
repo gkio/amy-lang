@@ -5,7 +5,7 @@ import { Job, Ui, barPlace, barSize, rowHeight, scrolls, serve } from "ui/state"
 import { GlyphWanted, Paragraph, Picture, amy_draw } from "ui/text";
 import { Theme, fade, mix } from "ui/theme";
 import { Pixels } from "ui/image";
-import { Clip, Mark, MarkKind, Node, Role, Shape, Turn } from "ui/tree";
+import { Clip, Mark, MarkKind, Node, Role, Shape, Turn, OWN } from "ui/tree";
 
 extern function amy_call as amy_renew(code: Ptr<u8>, gpu: Ptr<u8>, painter: Ptr<Painter>): void;
 extern function amy_call as amy_load(code: Ptr<u8>, gpu: Ptr<u8>, wanted: Ptr<PictureWanted>): void;
@@ -53,6 +53,12 @@ export struct Spot { x: i64, y: i64, width: i64, height: i64, left: i64, top: i6
 /// other in rows. If a texture is full, a new one begins, twice as large if a single picture of the window filled it.
 struct Shelf { size: i64, x: i64 = 0, y: i64 = 0, high: i64 = 0 }
 
+/// What everything in a node has in common: how much of it can be seen, the round corners around it, and how it is turned.
+export struct Veil { share: f64, mask: i64, turn: i64 }
+
+/// Which quads and numbers of a picture belong to a node, from and to.
+export struct Drawn { quads: i64, quadsTo: i64, numbers: i64, numbersTo: i64 }
+
 export struct Painter {
   quads: Quad[] = []
   batches: Batch[] = []
@@ -61,6 +67,17 @@ export struct Painter {
   /// What was drawn last, to notice that nothing changed.
   before: Quad[] = []
   numbersBefore: f32[] = []
+  /// What each node has of the picture, if all of it was drawn by "ui/css/draw", where the numbers of each turn are, and what a turn
+  /// alone keeps out of sight. So the next picture can be this one with a few changes.
+  whole: bool = false
+  veils: Veil[] = []
+  inner: i64[] = []
+  drawns: Drawn[] = []
+  turnsAt: i64[] = []
+  out: i64[] = []
+  /// The turns that brought something into sight since the last layout. All in them is drawn then, so that this need not happen again
+  /// with the next digit of a clock.
+  keeps: bool[] = []
   /// For all quads from now on: how much of them can be seen, the round corners around them, and how they are turned.
   share: f64 = 1.0
   /// The same for what comes in just now.
@@ -91,6 +108,24 @@ export function newPainter(): Painter {
 /// Paints the last tree. Returns whether anything looks different than before.
 export function paint(mut ui: Ui, mut painter: Painter): bool {
   ui.counts.paints += 1;
+  // What only a sheet moved changes a few numbers of the last picture. A cursor blinks without asking anybody.
+  const focus = ui.focus == 0 ? -1 : ui.nodeOf(ui.focus);
+  const writes = focus >= 0 && (ui.trees[1].nodes[focus].role == Role.Input || ui.trees[1].nodes[focus].role == Role.Writer);
+  const alone = ui.alone && painter.whole && !ui.moving && !writes && ui.glides.items.length == 0 && painter.scale == ui.scale;
+  ui.alone = false;
+  if (!alone) painter.keeps.clear();
+  if (alone) unsafe {
+    painter.full = false;
+    if (serve(ui.engine, __address(ui), { job: Job.Repaint, painter: __address(painter) as Ptr<u8> }).changed && !painter.full) {
+      ui.alters.clear();
+      ui.stale = false;
+      ui.counts.repaints += 1;
+      painter.before.clear();
+      return true;
+    }
+  }
+  ui.alters.clear();
+  painter.whole = false;
   const shifts = ui.glides.items.length > 0 && ui.glides.shift(ui.trees[1].nodes, ui.slots, ui.elapsed() / 1000.0);
   if (painter.scale != ui.scale) { painter.scale = ui.scale; restart(painter); }
   for (let i = 0; i < 4; i++) {
@@ -585,7 +620,7 @@ export function paintMarks(mut ui: Ui, mut painter: Painter, node: Node, outer: 
     const y = node.y + mark.y;
     if (own.left >= own.right || own.top >= own.bottom) continue;
     if (mark.kind == MarkKind.Curve) { curve(painter, ui.trees[1].points, mark, x, node.y, own); continue; }
-    if (mark.kind == MarkKind.Line) { line(painter, x, y, node.x + mark.width, node.y + mark.height, mark.size, mark.color, own); continue; }
+    if (mark.kind == MarkKind.Line) { line(painter, x, y, node.x + mark.width, node.y + mark.height, mark.size, mark.color == OWN ? node.color : mark.color, own); continue; }
     if (x >= own.right || y >= own.bottom || mark.kind != MarkKind.Text && (x + mark.width <= own.left || y + mark.height <= own.top)) continue;
     if (mark.kind == MarkKind.Box) box(painter, x, y, mark.width, mark.height, { color: mark.color, border: mark.border, thick: mark.border < 0 ? 0.0 : mark.size, radius: mark.radius }, own);
     else if (mark.kind == MarkKind.Text) {

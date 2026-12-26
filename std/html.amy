@@ -1,0 +1,425 @@
+//! What the elements of HTML become: `<li class="row">Milk</li>` is `write("li", "Milk", class: "row")`. Nobody has to import this. A
+//! file with a tag in it has it by itself, under names that no program can write.
+//!
+//! An element is a node of "ui" like any other, so functions of both can be in each other. It differs in its look: that comes from
+//! `DEFAULTS`, as in a browser, and not from the theme. Only controls look like those of "ui".
+import { Pen, Style, canvas, checkbox, image, input, radio, slider } from "ui";
+import { readPicture } from "ui/pictures";
+import { appear, control, disable, nameFor } from "ui/controls";
+import { css } from "ui/css/engine";
+import { Happened } from "ui/events";
+import { Ui, add, asks, close as closeNode, current, name, open, say, takeHit, takePull, takeSubmit, themeOf, top } from "ui/state";
+import { Align, BODY, BUTTON, Justify, LABEL, MarkKind, OWN, Role, Shape, Tree, WORDS, join, tagOf } from "ui/tree";
+import { min } from "math";
+export { shortcut, window } from "ui";
+
+/// What a browser does with elements that no sheet says anything about: https://html.spec.whatwg.org/multipage/rendering.html
+/// Every other rule counts more than one in a layer.
+const DEFAULTS = `@layer html {
+h1 { font-size: 2em; margin: 0.67em 0 } h2 { font-size: 1.5em; margin: 0.83em 0 } h3 { font-size: 1.17em; margin: 1em 0 }
+h4 { margin: 1.33em 0 } h5 { font-size: 0.83em; margin: 1.67em 0 } h6 { font-size: 0.67em; margin: 2.33em 0 }
+h1, h2, h3, h4, h5, h6, b, strong, th { font-weight: bold }
+p, ul, ol, menu, dl, pre { margin: 1em 0 } blockquote, figure { margin: 1em 40px } dd { margin-left: 40px }
+ul, ol, menu { padding-left: 40px } ul ul, ul ol, ol ul, ol ol { margin: 0 }
+a, abbr, b, bdi, bdo, br, cite, code, data, del, dfn, em, i, ins, kbd, label, mark, output, q, s, samp, small, span, strong, sub, sup, time, u, var { display: inline }
+button, input, select, textarea, img, svg, meter, progress, canvas { display: inline-block }
+i, em, cite, var, dfn, address { font-style: italic } u, ins { text-decoration: underline } s, del { text-decoration: line-through }
+small { font-size: 0.83em } sub, sup { font-size: 0.75em } code, kbd, samp, pre { font-family: monospace } pre { white-space: pre }
+mark { background: Mark; color: MarkText } a { color: LinkText; text-decoration: underline; cursor: pointer }
+hr { margin: 0.5em 0; border-top: 1px solid ButtonBorder } fieldset { margin: 0 2px; padding: 0.35em 0.75em 0.625em; border: 2px solid ButtonBorder }
+center { text-align: center }
+}`;
+
+const A = tagOf("a");
+const SUMMARY = tagOf("summary");
+const HEADINGS = [tagOf("h1"), tagOf("h2"), tagOf("h3"), tagOf("h4"), tagOf("h5"), tagOf("h6")];
+
+/// Adds an element, and says which node it is.
+function make(mut ui: Ui, tag: i32, shape: Shape, class: string, id: string, style: string, place: string): i64 {
+  begin(ui);
+  const role = tag == BUTTON || tag == A || tag == SUMMARY ? Role.Button : HEADINGS.includes(tag) ? Role.Heading : shape == Shape.Text ? Role.Text : Role.None;
+  const node = add(ui, tag == BUTTON && shape == Shape.Column ? Shape.Row : shape, role, place);
+  const gap = themeOf(ui).gap;
+  mut own = ui.trees[0].nodes[node];
+  own.tag = tag;
+  if (tag == BUTTON) {
+    own.gap = gap;
+    own.wrap = false;
+    own.align = Align.Center;
+    own.justify = Justify.Center;
+    own.lean = 0.5;
+  } else if (role == Role.Button) own.focusable = true;
+  if (tag == BUTTON) control(ui, node);
+  if (class != "" || id != "" || style != "") nameFor(ui, node, class, id, style);
+  return node;
+}
+
+/// Once in each pass: the look of all elements. If one is the first in the window, the window is its `<body>`.
+function begin(mut ui: Ui) {
+  if (ui.tagged == ui.pass) return;
+  ui.tagged = ui.pass;
+  css(DEFAULTS);
+  if (ui.trees[0].nodes.length == 1) ui.trees[0].nodes[0].tag = BODY;
+}
+
+function last(ui: Ui): i64 { return ui.trees[0].nodes.length - 1; }
+
+// ---- elements ----
+
+/// Opens an element. What comes until `close` is in it.
+export function tag(name: string, class: string = "", id: string = "", style: string = "", place: string = __caller) {
+  unsafe {
+    mut ui = current("tag")[0];
+    open(ui, make(ui, tagOf(name), Shape.Column, class, id, style, place));
+  }
+}
+
+/// An element with nothing but text in it.
+export function write(name: string, content: string, class: string = "", id: string = "", style: string = "", place: string = __caller) {
+  unsafe {
+    mut ui = current("write")[0];
+    say(ui, make(ui, tagOf(name), Shape.Text, class, id, style, place), content);
+  }
+}
+
+/// Text beside elements. With `flows` it is in a line with them, and each word can begin the next line.
+export function words(content: string, flows: bool = false, place: string = __caller) {
+  unsafe {
+    mut ui = current("words")[0];
+    begin(ui);
+    let from = 0;
+    if (flows && content.length > 0 && content[0] == 32) {
+      from = 1;
+      // To the element that ended right before this.
+      let before = last(ui);
+      while (before > 0 && ui.trees[0].nodes[before].parent != top(ui).node) before = ui.trees[0].nodes[before].parent;
+      if (before > 0) ui.trees[0].nodes[before].spaced = 1;
+    }
+    while (from < content.length) {
+      let to = content.length;
+      if (flows) {
+        to = from;
+        while (to < content.length && content[to] != 32) to += 1;
+        while (to < content.length && content[to] == 32) to += 1;
+      }
+      const node = add(ui, Shape.Text, Role.Text, place);
+      ui.trees[0].nodes[node].tag = WORDS;
+      if (flows) nameFor(ui, node, "", "", "display: inline; white-space: pre");
+      say(ui, node, content.slice(from, to));
+      from = to;
+    }
+  }
+}
+
+export function close() { unsafe { closeNamed(current("close")[0]); } }
+/// Ends the element that is open. What can be pressed has the name of all text in it, and so has the field in a `<label>`.
+function closeNamed(mut ui: Ui): i64 {
+  const node = top(ui).node;
+  closeNode(ui);
+  const own = ui.trees[0].nodes[node];
+  if (own.tag == LABEL) {
+    for (let i = node + 1; i < ui.trees[0].nodes.length; i++) if (ui.trees[0].nodes[i].focusable) { nameAs(ui, i, node); break; }
+  } else if (own.role == Role.Button) nameAs(ui, node, node);
+  return node;
+}
+function nameAs(mut ui: Ui, node: i64, all: i64) {
+  const own = ui.trees[0].nodes[node];
+  if (own.nameTo > own.nameFrom || own.role != Role.Input && own.to > own.from) return;
+  let text = "";
+  for (let i = all + 1; i < ui.trees[0].nodes.length; i++) {
+    const part = ui.trees[0].nodes[i];
+    if (i != node && part.role == Role.Text) text.push(ui.trees[0].letters.slice(part.from, part.to));
+    if (part.spaced == 1) text.push(" ");
+  }
+  name(ui, node, text.trim());
+}
+
+/// The class, id and style of the window itself.
+export function body(class: string = "", id: string = "", style: string = "") {
+  unsafe {
+    mut ui = current("body")[0];
+    begin(ui);
+    if (last(ui) == 0) nameFor(ui, 0, class, id, style);
+  }
+}
+
+/// Counts for the elements up to the next `out`: which one this is, whatever comes before it.
+export function row<K>(key: K) {
+  unsafe {
+    mut ui = current("key")[0];
+    const outer = top(ui);
+    const seed = join(join(outer.keys, 7), key._hash() as i64);
+    ui.opens.push({ node: outer.node, seed, keys: seed, keyed: true, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
+  }
+}
+/// The same for a function with elements in it, so that two calls of it are different.
+export function within(place: string = __caller) { unsafe { scope(current("within")[0], place); } }
+function scope(mut ui: Ui, place: string) {
+  {
+    const outer = top(ui);
+    const seed = join(join(outer.seed, 11), place._hash() as i64);
+    ui.opens.push({ node: outer.node, seed, keys: seed, keyed: outer.keyed, size: outer.size, bold: outer.bold, mono: outer.mono, color: outer.color, theme: outer.theme });
+  }
+}
+export function out() { unsafe { current("out")[0].opens.pop(); } }
+
+/// Ends so many elements, because the code leaves them.
+export function ends(count: i64) {
+  unsafe {
+    mut ui = current("ends")[0];
+    for (let i = 0; i < count; i++) closeNode(ui);
+  }
+}
+/// The same after what `on...` said. The window is described again, so what comes after this in the function can be left out.
+export function leave(count: i64) {
+  unsafe {
+    mut ui = current("leave")[0];
+    for (let i = 0; i < count; i++) closeNode(ui);
+    ui.cut = true;
+    ui.again = true;
+  }
+}
+
+/// All attributes that most elements do not have.
+export function more(
+  disabled: bool = false, autofocus: bool = false, hidden: bool = false, keys: string = "", title: string = "", alt: string = "", aria_label: string = "",
+  layout: bool = false, type: string = "", name: string = "", lang: string = "", role: string = "", href: string = "", data: string = "",
+) {
+  unsafe {
+    mut ui = current("more")[0];
+    const node = last(ui);
+    const [id, slot] = [ui.trees[0].nodes[node].id, ui.trees[0].nodes[node].slot];
+    const label = aria_label != "" ? aria_label : alt != "" ? alt : title;
+    if (label != "") nameNode(ui, node, label);
+    if (layout) { ui.trees[0].nodes[node].keyed = true; ui.glides.used = true; }
+    if (hidden) nameFor(ui, node, "", "", "display: none !important");
+    if (autofocus) appear(ui, id, slot);
+    if (disabled) disable(ui, node);
+    else if (keys != "" && ui.pressed && asks(ui, id, keys, true)) ui.hit = id;
+  }
+}
+function nameNode(mut ui: Ui, node: i64, text: string) { name(ui, node, text); }
+
+/// The rules of a `<style>`.
+export function sheet(text: string) {
+  unsafe { begin(current("style")[0]); }
+  css(text);
+}
+
+// ---- what happens ----
+
+/// Whether the last element was pressed.
+export function hit(): bool { unsafe { mut ui = current("onclick")[0]; return pressed(ui, last(ui)); } }
+/// The same for the one that is open, which ends here.
+export function closeHit(): bool {
+  unsafe {
+    mut ui = current("onclick")[0];
+    const node = closeNamed(ui);
+    const hit = pressed(ui, node);
+    nameAs(ui, node, node);
+    return hit;
+  }
+}
+/// Any element can be pressed if something happens then, also with the keyboard.
+function pressed(mut ui: Ui, node: i64): bool {
+  touchable(ui, node);
+  return takeHit(ui, node);
+}
+function touchable(mut ui: Ui, node: i64) {
+  mut own = ui.trees[0].nodes[node];
+  if (own.role == Role.None || own.role == Role.Text || own.role == Role.Heading) { own.role = Role.Button; own.focusable = true; }
+}
+/// Whether the form that is open is sent, and ends it.
+export function closeSubmit(): bool {
+  unsafe {
+    mut ui = current("onsubmit")[0];
+    const node = top(ui).node;
+    closeNode(ui);
+    return takeSubmit(ui, node);
+  }
+}
+
+/// These are about the element that is open, or else the one that was added last.
+export function twice(isOpen: bool = false): bool {
+  unsafe {
+    mut ui = current("ondblclick")[0];
+    const node = isOpen ? top(ui).node : last(ui);
+    touchable(ui, node);
+    return ui.clicks == 2 && takeHit(ui, node);
+  }
+}
+/// Whether the pointer did this with it: 1 pressed it, 2 began to drag it, 4 dragged it on, 8 let it go.
+export function pulled(what: i64, isOpen: bool = false): bool {
+  unsafe {
+    mut ui = current("ondrag")[0];
+    const node = isOpen ? top(ui).node : last(ui);
+    touchable(ui, node);
+    return takePull(ui, node, what);
+  }
+}
+/// What `event` is.
+export function happened(): Happened { unsafe { return current("event")[0].happened; } }
+export function came(isOpen: bool = false): bool {
+  unsafe {
+    mut ui = current("onappear")[0];
+    if (ui.slots.items[ui.trees[0].nodes[isOpen ? top(ui).node : last(ui)].slot].since != ui.pass) return false;
+    ui.again = true;
+    return true;
+  }
+}
+export function focused(isOpen: bool = false): bool { return turned(1, true, isOpen); }
+export function blurred(isOpen: bool = false): bool { return turned(2, false, isOpen); }
+/// Whether the keyboard came or went since the last time. Each of both questions keeps its own answer in `bit`.
+function turned(bit: i64, wanted: bool, isOpen: bool): bool {
+  unsafe {
+    mut ui = current("onfocus")[0];
+    const node = ui.trees[0].nodes[isOpen ? top(ui).node : last(ui)];
+    mut slot = ui.slots.items[node.slot];
+    const before = slot.seen > 0 && (slot.seen & bit) != 0;
+    const now = ui.focus == node.id;
+    if (before == now) return false;
+    slot.seen = (slot.seen < 0 ? 0 : slot.seen) ^ bit;
+    if (now != wanted) return false;
+    ui.again = true;
+    return true;
+  }
+}
+
+// ---- pictures ----
+
+const IMG = tagOf("img");
+const SVG = tagOf("svg");
+
+/// `<img src="face.png">`: a file, counted from the folder in which the program runs. Without `width` and `height`, it is as large as it is.
+export function picture(src: string, alt: string = "", width: f64 = -1.0, height: f64 = -1.0, class: string = "", id: string = "", style: string = "", place: string = __caller) {
+  ready(place);
+  unsafe {
+    mut ui = current("img")[0];
+    let at = 0;
+    while (at < ui.loaded.length && ui.loaded[at].path != src) at += 1;
+    if (at == ui.loaded.length) {
+      ui.loaded.push({ path: src.clone(), picture: readPicture(src) });
+      if (ui.loaded[at].picture == null) printError(`<img>: there is no picture in \`${src}\``);
+    }
+    const found = ui.loaded[at].picture;
+    if (found == null) { write("span", alt, class, id, style); ui.opens.pop(); return; }
+    image(found, alt, { class, id, css: style });
+    mut own = ui.trees[0].nodes[last(ui)];
+    if (width >= 0.0) own.givenWidth = width;
+    if (height >= 0.0) own.givenHeight = height;
+  }
+  dressed(IMG, "");
+}
+
+/// `<svg>`: its lines from place to place, which the compiler worked out. A place far to the left lifts the pen.
+export function drawing(points: f64[], wide: f64, high: f64, thick: f64, left: f64 = 0.0, top: f64 = 0.0, width: f64 = -1.0, height: f64 = -1.0, class: string = "", id: string = "", style: string = "", place: string = __caller) {
+  ready(place);
+  canvas((pen: Pen) => {
+    // As large as fits, in the middle.
+    const scale = min(pen.width / wide, pen.height / high);
+    const [x, y] = [(pen.width - wide * scale) / 2.0 - left * scale, (pen.height - high * scale) / 2.0 - top * scale];
+    for (let i = 2; i + 1 < points.length; i += 2) {
+      if (points[i] < -1.0e8 || points[i - 2] < -1.0e8) continue;
+      pen._mark({ kind: MarkKind.Line, x: x + points[i - 2] * scale, y: y + points[i - 1] * scale, width: x + points[i] * scale, height: y + points[i + 1] * scale, color: OWN, size: thick * scale });
+    }
+  }, { class, id, css: style });
+  unsafe {
+    mut ui = current("svg")[0];
+    mut own = ui.trees[0].nodes[last(ui)];
+    own.role = Role.Image;
+    own.givenWidth = width >= 0.0 ? width : wide;
+    own.givenHeight = height >= 0.0 ? height : high;
+  }
+  dressed(SVG, "");
+}
+
+// ---- fields ----
+
+/// A function of "ui" makes the field. It is known by the place of the tag.
+function ready(place: string) {
+  unsafe {
+    mut ui = current("input")[0];
+    begin(ui);
+    scope(ui, place);
+  }
+}
+/// Makes an element of what is there now.
+function dressed(tag: i32, label: string) {
+  unsafe {
+    mut ui = current("input")[0];
+    ui.opens.pop();
+    mut own = ui.trees[0].nodes[last(ui)];
+    own.tag = tag;
+    // What it is for is beside it, so it is only as wide as its box.
+    if (own.role == Role.Checkbox || own.role == Role.Radio) { own.left = own.size * 1.1; own.right = 0.0; }
+    if (label != "") name(ui, last(ui), label);
+  }
+}
+const INPUT = tagOf("input");
+const TEXTAREA = tagOf("textarea");
+
+export function field(mut value: string, placeholder: string = "", class: string = "", id: string = "", style: string = "", rows: f64 = 1.0, disabled: bool = false, autofocus: bool = false, aria_label: string = "", name: string = "", place: string = __caller): bool {
+  ready(place);
+  const changed = input(mut value, placeholder, { class, id, css: style, lines: rows as i64, disabled, autofocus });
+  dressed(rows > 1.0 ? TEXTAREA : INPUT, aria_label);
+  return changed;
+}
+
+export function check(mut checked: bool, class: string = "", id: string = "", style: string = "", disabled: bool = false, aria_label: string = "", name: string = "", place: string = __caller): bool {
+  ready(place);
+  const changed = checkbox("", mut checked, { class, id, css: style, disabled });
+  dressed(INPUT, aria_label);
+  return changed;
+}
+
+/// One choice of several: `<input type="radio" group={mut size} value="large">`.
+export function pick<T>(mut group: T, value: T, class: string = "", id: string = "", style: string = "", disabled: bool = false, aria_label: string = "", name: string = "", place: string = __caller): bool {
+  ready(place);
+  const changed = radio("", mut group, value, { class, id, css: style, disabled });
+  dressed(INPUT, aria_label);
+  return changed;
+}
+
+export function range(mut value: f64, min: f64 = 0.0, max: f64 = 100.0, step: f64 = 1.0, class: string = "", id: string = "", style: string = "", disabled: bool = false, aria_label: string = "", name: string = "", place: string = __caller): bool {
+  ready(place);
+  const changed = slider("", mut value, { class, id, css: style, disabled, from: min, to: max, step });
+  dressed(INPUT, aria_label);
+  return changed;
+}
+
+// ---- motion ----
+
+/// What moves the last element, or the one that is open if nothing is in it. All of it is CSS: what it goes to, what it comes from, what
+/// it goes to once nobody describes it any more, and how it is under the pointer, while pressed and with the keyboard.
+///
+/// Without a `transition`, all of that goes with a spring.
+export function motion(initial: string = "", animate: string = "", exit: string = "", transition: string = "", hover: string = "", tap: string = "", focus: string = "") {
+  unsafe {
+    mut ui = current("animate")[0];
+    const node = last(ui);
+    mut tree = ui.trees[0];
+    // The declarations of the element end with what it goes to.
+    const count = tree.named.length;
+    let from = tree.letters.length;
+    const known = count > 0 && tree.named[count - 1].node == node;
+    if (known) { const old = tree.letters.slice(tree.named[count - 1].cssFrom, tree.named[count - 1].cssTo).clone(); tree.letters.push(old); tree.letters.push("; "); }
+    else tree.named.push({ node, cssFrom: from });
+    tree.letters.push("transition: ");
+    tree.letters.push(transition == "" ? "all spring()" : transition);
+    if (animate != "") { tree.letters.push("; "); tree.letters.push(animate); }
+    mut named = tree.named[tree.named.length - 1];
+    named.cssFrom = from;
+    named.cssTo = tree.letters.length;
+    if (initial == "" && exit == "" && hover == "" && tap == "" && focus == "") return;
+    const first = part(mut tree, initial);
+    const gone = part(mut tree, exit);
+    const over = part(mut tree, hover);
+    const down = part(mut tree, tap);
+    tree.moves.push({ node, first, last: gone, over, down, focus: part(mut tree, focus) });
+  }
+}
+function part(mut tree: Tree, text: string): i64[2] {
+  const from = tree.letters.length;
+  tree.letters.push(text);
+  return [from, tree.letters.length];
+}

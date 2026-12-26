@@ -232,7 +232,7 @@ impl Checker<'_> {
     fn operands(&self, kind: ExprKind) -> Vec<Id<Expr>> {
         let ast = self.ast();
         match kind {
-            ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Is(a, _) | ExprKind::Member(a, _) | ExprKind::Generic(a, _) | ExprKind::Mut(a) | ExprKind::Try(a, None) => vec![a],
+            ExprKind::Unary(_, a) | ExprKind::Cast(a, _) | ExprKind::Is(a, _) | ExprKind::Member(a, _) | ExprKind::Generic(a, _) | ExprKind::Mut(a) | ExprKind::Named(_, a) | ExprKind::Try(a, None) => vec![a],
             ExprKind::Binary(_, a, b) | ExprKind::Logic(_, a, b) | ExprKind::Assign(_, a, b) | ExprKind::Index(a, b) | ExprKind::Try(a, Some(b)) => vec![a, b],
             ExprKind::Cond(a, b, c) => vec![a, b, c],
             ExprKind::Template(list) | ExprKind::Array(list) | ExprKind::New(_, list) => list.ids().collect(),
@@ -549,7 +549,11 @@ impl Checker<'_> {
         if self.modules[self.module].standard {
             return String::new();
         }
-        let names = self.members(ty).into_iter().map(|offer| offer.name.to_string()).filter(|other| !other.starts_with('_')).collect();
+        let mut names: Vec<String> = self.members(ty).into_iter().map(|offer| offer.name.to_string()).filter(|other| !other.starts_with('_')).collect();
+        // It says so itself that a function cannot be copied.
+        if matches!(self.types.kind(ty), T::Function(..)) {
+            names.retain(|other| other != "clone");
+        }
         super::did_you_mean(name.text(), names)
     }
 

@@ -1,0 +1,51 @@
+struct Card { id: i64, title: string = "" }
+function add(cards: Card[], own card: Card): i64 { cards.push(card); return cards.length }
+function remove(cards: Card[], id: i64) {
+  for (let i = 0; i < cards.length; i++) if (cards[i].id == id) { cards.swap(i, cards.length - 1); cards.pop(); return }
+}
+
+// A way that returns never comes to what is used after it.
+function early(cards: Card[], leave: bool): i64 {
+  const card = cards[0]
+  if (leave) return add(cards, { id: 1 })
+  return card.id
+}
+print(`${early([{ id: 7 }], true)} ${early([{ id: 7 }], false)}`)
+//= 2 7
+
+// Nor to the next round of a loop. The number is read before the call starts.
+function press(cards: Card[], at: i64) {
+  for (mut card of cards) {
+    card.title += "!"
+    if (card.id == at) { remove(cards, card.id); return }
+    print(card.title)
+  }
+}
+{
+  let cards: Card[] = [{ id: 1, title: "a" }, { id: 2, title: "b" }, { id: 3, title: "c" }]
+  press(cards, 2)
+  for (const card of cards) print(`${card.id} ${card.title}`)
+}
+//= a!
+//= 1 a!
+//= 3 c
+
+// Each way on its own, also one in another.
+function each(cards: Card[], what: string): i64 {
+  const card = cards[0]
+  switch (what) {
+    case "add": return add(cards, { id: 1 })
+    case "clear": { cards.pop(); return cards.length }
+  }
+  if (what != "") {
+    if (what == "twice") { add(cards, { id: 1 }); return add(cards, { id: 2 }) }
+    return card.id
+  }
+  return card.title.length
+}
+for (const what of ["add", "clear", "twice", "x", ""]) print(each([{ id: 7, title: "abcd" }], what))
+//= 2
+//= 0
+//= 3
+//= 7
+//= 4

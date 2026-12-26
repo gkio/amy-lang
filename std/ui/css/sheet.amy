@@ -7,7 +7,7 @@ import {
   ACTIVE, CHECKED, DISABLED, EMPTY, FOCUS, FOCUS_VISIBLE, FOCUS_WITHIN, HOVER, LAST, LAST_OF_TYPE, NONE, NORMAL, PLACEHOLDER, Known,
 } from "ui/css/style";
 import { CLOSE, COMMA, Pool, Value, What, done, length, mark, name, number, peek, says, spaces, sumOf, systemColors } from "ui/css/value";
-import { join } from "ui/tree";
+import { join, shorten } from "ui/tree";
 import { max, min } from "math";
 
 /// The kinds of nodes, as bits. A selector says which of them it is for.
@@ -36,7 +36,7 @@ enum Ask { State, Anchor,  First, FirstOfType, Nth, NthOfType, NthLast, NthLastO
 /// Something that has to be so besides type, id and classes. `from` to `to` are other selectors, for `:is` and the like.
 struct Test { ask: Ask, a: i64 = 0, b: i64 = 0, from: i64 = 0, to: i64 = 0 }
 /// What is said about one node, such as `button.primary:hover`. `link` is what is between it and the part to its left.
-struct Part { link: i64 = 0, types: i64 = ALL, id: i64 = 0, classFrom: i64 = 0, classTo: i64 = 0, testFrom: i64 = 0, testTo: i64 = 0 }
+struct Part { link: i64 = 0, types: i64 = ALL, tag: i32 = 0, id: i64 = 0, classFrom: i64 = 0, classTo: i64 = 0, testFrom: i64 = 0, testTo: i64 = 0 }
 /// Its parts, from the right to the left. `weight` says which of two rules counts.
 struct Selector { from: i64, to: i64, weight: i64, rule: i64 = -1, last: i64 = 0 }
 
@@ -104,6 +104,10 @@ export struct Css {
   boxWidth: f64 = -1.0
   boxHeight: f64 = -1.0
 }
+
+/// Names that only functions have. All others are elements.
+const FUNCTIONS = [word("window"), word("block"), word("row"), word("text"), word("heading"), word("checkbox"), word("radio"), word("slider"), word("list"), word("separator"), word("splitter")];
+function isFunction(name: i64): bool { return FUNCTIONS.includes(name); }
 
 export function newCss(dark: bool): Css {
   let types = new Map<i64, i64>();
@@ -478,6 +482,7 @@ function selector(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: 
     if (named && link == 0) return null;
     // One part: everything up to the next space or link.
     let types = ALL;
+    let tag: i32 = 0;
     let id = 0;
     let classes: i64[] = [];
     let tests: Test[] = [];
@@ -487,6 +492,7 @@ function selector(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: 
       if (token.kind == Kind.Name && at == start) {
         const type = css.types.get(token.name);
         types = type ?? 0;
+        tag = isFunction(token.name) ? 0 : shorten(token.name);
         weight += 1;
         at += 1;
         continue;
@@ -529,7 +535,7 @@ function selector(mut css: Css, from: i64, end: i64, parentFrom: i64, parentTo: 
     for (const name of classes) css.classes.push(name);
     const testFrom = css.tests.length;
     for (const test of tests) css.tests.push(test);
-    parts.push({ link, types, id, classFrom, classTo: css.classes.length, testFrom, testTo: css.tests.length });
+    parts.push({ link, types, tag, id, classFrom, classTo: css.classes.length, testFrom, testTo: css.tests.length });
     if (link == NEXT || link == LATER) css.asksBefore = true;
     link = 0;
   }
@@ -658,7 +664,10 @@ function index(mut css: Css) {
     if (part.id != 0) hang(css, join(part.id, 1), i);
     else if (part.classTo > part.classFrom) hang(css, join(css.classes[part.classTo - 1], 2), i);
     else if (part.types == ALL) hang(css, 0, i);
-    else for (let bit = 1; bit <= ALL; bit <<= 1) if ((part.types & bit) != 0) hang(css, bit, i);
+    else {
+      if (part.tag != 0) hang(css, join(part.tag as i64, 3), i);
+      for (let bit = 1; bit <= ALL; bit <<= 1) if ((part.types & bit) != 0) hang(css, bit, i);
+    }
   }
 }
 function hang(mut css: Css, key: i64, selector: i64) {
@@ -681,6 +690,7 @@ export function rulesFor(mut css: Css, seen: Seen, at: i64): i64 {
     let list: i64[] = [];
     collect(css, seen, at, 0, list);
     collect(css, seen, at, own.type, list);
+    if (own.tag != 0) collect(css, seen, at, join(own.tag as i64, 3), list);
     if (own.id != 0) collect(css, seen, at, join(own.id, 1), list);
     for (let i = own.classFrom; i < own.classTo; i++) collect(css, seen, at, join(seen.names[i], 2), list);
     const rank = (i: i64): i64 => css.rules[css.selectors[i].rule].layer;
@@ -774,7 +784,9 @@ function restFits(css: Css, seen: Seen, at: i64, part: i64, end: i64): bool {
 function partFits(css: Css, seen: Seen, at: i64, part: Part): bool {
   unsafe {
     const own = seen.nodes[at];
-    if ((part.types & own.type) == 0 || part.id != 0 && part.id != own.id) return false;
+    // An element of HTML has its own name. A sheet can still say `text` or `block` for what the functions of "ui" make.
+    if (own.tag != 0 && part.tag != 0 ? own.tag != part.tag : (part.types & own.type) == 0) return false;
+    if (part.id != 0 && part.id != own.id) return false;
     for (let i = part.classFrom; i < part.classTo; i++) {
       let found = false;
       for (let j = own.classFrom; j < own.classTo; j++) if (seen.names[j] == css.classes[i]) found = true;

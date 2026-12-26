@@ -71,10 +71,11 @@ const weapons: Weapon[] = [{ name: "knife", damage: 8 }, { name: "bow", damage: 
 let hits = 0
 
 function strongest(): i64 { return weapons.reduce((most, w) => w.damage > most ? w.damage : most, 0) }
-function hit() { hits += 1 }     // error: `hits` is not defined here: it is no constant
+function hit() { hits += 1 }     // a `let` at the top level is for all functions of the file
 ```
 
-Pass such a value as a parameter, or put it into a struct with methods.
+Its functions pass such a variable on by themselves, so nothing else changes: a list cannot change while a loop goes through it. Other files and methods do
+not see it: pass it as a parameter there.
 
 ## Functions
 
@@ -169,8 +170,8 @@ const all: Team[] = [teams[0]]                         // error: cannot be moved
 ```
 
 **To empty a field of something you only borrow**, move its items with `pop()`, or give the whole struct another value.
-**To remove an item**, `swap` it with the last and `pop()`, or build a new array. `filter` works for text and plain data
-only; for other structs, loop and `push` a copy.
+**To remove an item**, `xs.remove(i)` or `xs.removeWhere(x => x.done)`. `filter` makes a new array, and works for text and plain data
+only.
 
 ## Structs
 

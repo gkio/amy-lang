@@ -747,6 +747,14 @@ system like macOS, with the same four files, and `std/web/window.js` is what the
 - *Size.* People wait for each byte, so functions of `std/ui` are compiled to be small there, which saves a fifth of the todo app, and the program's own to be fast. The table of the
   powers of ten that printing fractions needs is worked out when it is first used.
 
+**There are no global variables.** `share.rs` gives each function that uses a `let` of the top level one more parameter for it, and passes that on in each call, before anything is
+checked. Functions that are given others hand them the variables too. So the ownership pass sees all of it, and nothing after the parser knows of it.
+
+**Tags are calls.** `markup.rs` splits them into tokens, `element.rs` turns them into calls of `std/html.amy` under names that no program can write, and the checker sorts named arguments, so
+there is no second tree and nothing is compared. A handler follows its element as `if (hit()) { ...; leave(n); return }`: the pass ends there, marked as `cut`, and the next one describes everything.
+So a handler can remove the item that its loop is at. `css/motion.amy` moves elements, also with springs, and `leaving.amy` puts those with an `exit` back into the tree before the
+layout until they are where they go. A window without them pays one comparison.
+
 **Windows are described anew after each event.** `std/ui` is written in Amy, down to the calls of the system. `state.amy`
 runs the body of the window, which fills a flat list of nodes, and compares nothing: a pass over the settings panel takes
 3.5 µs on an M1 Max (`benchmarks/ui/pass.amy`), of 8,300 between two pictures at 120 Hz. `layout.amy` gives each node a place in four walks over the list,

@@ -88,6 +88,28 @@ export struct Array<T> {
     unsafe { return __read(this._items[this.length]); }
   }
 
+  /// Takes out the item at `i` and returns it. Those behind it move up.
+  mut remove(i: i64): T {
+    if (i < 0 || i >= this.length) panic("remove out of bounds");
+    this.length -= 1;
+    unsafe {
+      let item = __read(this._items[i]);
+      memmove(__address(this._items[i]) as Ptr<u8>, __address(this._items[i + 1]) as Ptr<u8>, (this.length - i) * __size<T>());
+      return item;
+    }
+  }
+
+  /// Puts `item` at `i`, which can also be right after the last one. Those from there on move down.
+  mut insert(i: i64, own item: T) {
+    if (i < 0 || i > this.length) panic("insert out of bounds");
+    if (this.length >= this._room) this._grow(this.length + 1);
+    unsafe {
+      memmove(__address(this._items[i + 1]) as Ptr<u8>, __address(this._items[i]) as Ptr<u8>, (this.length - i) * __size<T>());
+      __write(this._items[i], item);
+    }
+    this.length += 1;
+  }
+
   /// The item at `i`, or `null` if there is none. Negative positions count from the end.
   at(i: i64): ref T | null {
     const at = i < 0 ? this.length + i : i;
@@ -693,6 +715,8 @@ extend<T> T[] {
     for (let i = 0; i < this.length; i++) kept.push(this[i]._keep());
     return kept;
   }
+  /// A copy that shares nothing with it: also of all texts and arrays in its items.
+  clone(): T[] { return this._keep(); }
 }
 
 extend<T> T | null {
@@ -702,6 +726,7 @@ extend<T> T | null {
   }
   _hash(): u64 { return this == null ? 0 : this._hash(); }
   _keep(): T | null { return this == null ? null : this._keep(); }
+  clone(): T | null { return this._keep(); }
 }
 
 /// Everything else. What the compiler puts here goes through the parts of the type.
@@ -711,6 +736,8 @@ extend<T> T {
   _hash(): u64 { return __hash(this); }
   /// A key for a map to keep.
   _keep(): T { return __keep(this); }
+  /// A copy that shares nothing with it: also of all texts and arrays in its fields.
+  clone(): T { return __keep(this); }
 }
 
 /// How many items are compared at once, or 0 for large ones and texts, where that would be more work. The compiler makes
@@ -1541,6 +1568,19 @@ extend<T> T[] {
     let passed: T[] = [];
     for (let i = 0; i < this.length; i++) if (test(this[i], i)) passed.push(this[i]);
     return passed;
+  }
+
+  /// Drops the items that pass the test, and returns how many. The others keep their order, and nothing is copied.
+  mut removeWhere(test: (item: T) => bool): i64 {
+    let kept = 0;
+    for (let i = 0; i < this.length; i++) {
+      if (test(this[i])) continue;
+      if (kept < i) this.swap(kept, i);
+      kept += 1;
+    }
+    const gone = this.length - kept;
+    while (this.length > kept) this.pop();
+    return gone;
   }
 
   /// Puts copies of `value` in the place of all items. Neither the length nor the memory of the array changes. The

@@ -80,6 +80,15 @@ Ten causes explain nearly all findings. Look for them first.
 
 Each says why, what was decided, what was not taken, and what it costs. The pull request has all measurements.
 
+### The space between two tags is a mark, and no node
+
+- **Why:** a list of 1,000 rows with tags took 1.27 ms for each pass, and 0.95 with functions. The body had 6,000 nodes instead of 4,000: each line end between two tags is a space in HTML, and was a text of its own.
+- **Decision:** the element before it notes that a space follows, and only a layout with lines looks at that. Lines also end only where there is a space now, so a full stop stays with its word.
+- **Not taken:** to leave out spaces with a line end, as JSX does. Two buttons below each other in the source would touch.
+- **Numbers:** 300 passes, in turns, on an M1 Max: 3.31 G instructions with tags and 3.52 G with functions, 0.27 and 0.29 s, 14.8 MB each.
+- **What it costs:** programs without tags need 3 % more instructions than before, in the same time and memory, and compiling a program with a window 5 % more. Others compile to the same code.
+
+
 ### AmyGit looks at each folder once, and unpacks commits before it knows their order
 
 - **Why:** of 1.05 s for `git status` with 50,000 files, 0.97 were one thread that walked through all folders for new files, after others had asked about each tracked file. `git log --oneline` unpacks one commit after the other.
@@ -390,7 +399,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   the size of the window, its scale and themes, each event, the focus, what is scrolled, the sheets, and what is under the pointer. Only the properties in `ALONE` in `std/ui/css/engine.amy` count, which nothing but painting asks for.
   Whatever is not named there is worked out in full, as is the picture in which something begins, ends, or becomes a layer of its own.
 - **Not taken: not to run the body either.** That took 6.5 times fewer instructions instead of 2.4. But a body may show the time or how far a download is, and nobody has to tell the window about that. Such a text would have stopped,
-  and nothing in the library could have noticed.
+  and nothing in the library could have noticed. A middle way came later, see [below](#a-picture-is-the-last-one-with-a-few-new-numbers).
 - **A mistake does not stay:** once a second, one picture is worked out in full, and so is the last one before the window rests. If something is forgotten in `goOn`, old places can stay for a second, and not until the next event.
   Tried with an input that was left out on purpose: right again after at most 0.96 s. This costs 1 %.
 - **A machine compares:** with `AMY_UI_CHECK=1`, each such picture is worked out in full as well, and the program stops if a node, the order or anything painted differs.
@@ -399,6 +408,20 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **The price:** while something moves, a copy of all nodes, which is 400 bytes for each. Two nodes can only be compared by their bytes if none is left over at the end, so `Node.rest` fills it.
 - **Numbers:** a spinner of 16 points, for each picture: with 106 nodes 0.40 → 0.23 million instructions, 1,606 nodes 4.65 → 1.99, 6,406 nodes 18.2 → 7.5. With 1,606 nodes 5.1 → 2.2 % of a processor. Half of what is left
   is the body, and most of the rest is painting.
+
+### A picture is the last one with a few new numbers
+
+- **Why:** a video editor with 3,866 elements and about 150 that move ([benchmarks/editor](../benchmarks/editor)) took 2,351 M instructions a second. The profiler led to four causes, one behind the other:
+  1. **Nothing was ever "the same".** What only moves goes on alone if the nodes are the same to the byte. But a new `bool` at the end of `Node` left seven bytes that belong to no field, and `Mark` always had some. So 480 of 480 pictures were laid out.
+     Now all bytes are still compared at once, and only where they differ, the fields decide (`begin` in `std/ui/state.amy`). No new field can bring this back.
+  2. **The body ran for each picture.** While only sheets move things, it runs 20 times a second now, so the time in a text does not stop. Each picture has it if anything called `animate` or `spring`, or if there is an event (`carryOn`).
+  3. **All quads were made again.** A quad knows its turn by a place in the numbers of the painter, so if only turns change, ten numbers for each are new and all quads stay. What fades or changes its color is drawn again into its old place (`redraw` in `std/ui/css/draw.amy`).
+     If that does not fit, or something comes into sight, all of it is drawn.
+  4. **Turns were worked out once for each thing around them, by walking all nodes**, and what had come to its end long ago was still asked each time.
+- **Checked:** points of pictures made in this way and from nothing are the same, in `photo.test.amy` and for the editor. `AMY_UI_CHECK=1` compares as before.
+- **The price:** 56 bytes for each node in the painter. A body that shows something new without saying so, while a sheet moves something else, is up to 50 ms late.
+- **Numbers** (real window, 120 pictures a second, busy M1 Max): 2,351 → 331 M instructions and 336 → 137 ms of processor time in each second. 480 pictures now take 3 layouts.
+- **Left:** the graphics processor, 225 to 370 ms a second. A window that shows nothing but moves takes 92, shadows about 50, glows 23. Most of the rest is one large shader for all kinds of quads, on large areas above each other.
 
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 

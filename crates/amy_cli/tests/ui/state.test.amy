@@ -1,0 +1,85 @@
+import { Key, Screen, tick } from "ui"
+import { test } from "test"
+
+struct Clip { id: i64, at: f64, name: string }
+
+let clips: Clip[] = [{ id: 1, at: 0.0, name: "Sky" }, { id: 2, at: 50.0, name: "Sea" }]
+let chosen = 0
+let playing = false
+let moment = 0.0
+let undone = 0
+let log = ""
+
+function chosenName(): string {
+  const clip = clips.find(clip => clip.id == chosen)
+  return clip == null ? "nothing" : clip.name
+}
+function remove() { clips.removeWhere(clip => clip.id == chosen); chosen = 0 }
+function toggle() { playing = !playing }
+
+function Panel(title: string, children: () => void) { <section><h2>{title}</h2>{children()}</section> }
+function Strip(i: i64) {
+  <div class="clip" style="left: {clips[i].at}px" onclick={chosen = clips[i].id} ondragstart={log += "start "}
+    ondrag={clips[i].at += event.dx} ondragend={log += "end "}>{clips[i].name}</div>
+}
+function Editor() {
+  if (playing) moment += tick()
+  <Panel title="Clips">
+    {for (let i = 0; i < clips.length; i++) <Strip key={clips[i].id} i={i}/>}
+    <p>{chosenName()} at {moment}</p>
+    <button shortcut="backspace" onclick={remove()}>Delete</button>
+  </Panel>
+  <button shortcut="space" onclick={toggle}>{playing ? "Pause" : "Play"}</button>
+  <div class="ruler" onpointerdown={moment = event.x / event.width}>Ruler</div>
+  <style>.clip { position: absolute; top: 100px; width: 40px; height: 20px } .ruler { width: 200px; height: 20px }</style>
+}
+
+test("functions share the variables of the top level, also through components with children", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => Editor())
+  t.ok(screen.has("nothing at 0"))
+  screen.click("Sea")
+  screen.show(() => Editor())
+  t.ok(screen.has("Sea at 0"))
+  screen.type(Key.Backspace)
+  screen.show(() => Editor())
+  t.ok(!screen.has("Sea"))
+  t.is(clips.length, 1)
+})
+
+test("what is dragged follows the pointer, and is not pressed", t => {
+  let screen = new Screen(400, 300)
+  screen.show(() => Editor())
+  const from = screen.place("Sky")
+  screen.moveTo(from.x + 5.0, from.y + 5.0)
+  screen.press()
+  screen.moveTo(from.x + 6.0, from.y + 5.0)
+  screen.show(() => Editor())
+  t.is(clips[0].at, 0.0)
+  screen.moveTo(from.x + 25.0, from.y + 5.0)
+  screen.show(() => Editor())
+  screen.moveTo(from.x + 35.0, from.y + 9.0)
+  screen.release()
+  screen.show(() => Editor())
+  t.is(clips[0].at, 30.0)
+  t.is(screen.place("Sky").x, from.x + 30.0)
+  t.is(log, "start end ")
+  t.is(chosen, 0)
+  screen.click("Ruler")
+  screen.show(() => Editor())
+  t.is(moment, 0.5)
+})
+
+test("time only goes by while it is asked for", t => {
+  let screen = new Screen(400, 300)
+  screen.wait(0.0)
+  screen.show(() => Editor())
+  screen.wait(1.0)
+  screen.keys("space")
+  screen.show(() => Editor())
+  t.ok(playing)
+  const before = moment
+  screen.wait(0.25)
+  screen.show(() => Editor())
+  t.is(moment, before + 0.25)
+})

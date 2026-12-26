@@ -120,6 +120,8 @@ pub struct Func {
     pub tparams: Vec<TypeParam>,
     /// Methods carry `this` as their first parameter.
     pub params: Vec<Param>,
+    /// How many of the first ones are variables of the top level that its body uses. Nobody wrote them.
+    pub shared: usize,
     pub ret: Option<TyExpr>,
     /// Absent for `extern` functions that are written in C.
     pub body: Option<Block>,
@@ -363,6 +365,8 @@ pub enum ExprKind {
     New(Id<TyExpr>, List<Expr>),
     /// `mut x`; only ever an argument.
     Mut(Id<Expr>),
+    /// The argument for the parameter with this name, as an attribute of an element is one: `<Card title="Sound">`.
+    Named(Name, Id<Expr>),
     /// `try a`: if something in `a` fails, the error leaves the function. `try a catch b` is `b` then.
     Try(Id<Expr>, Option<Id<Expr>>),
 }

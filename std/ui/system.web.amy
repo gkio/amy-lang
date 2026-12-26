@@ -8,7 +8,7 @@ import { Change, Event, Key, What, WindowOptions } from "ui/events";
 import { Fonts, closeFonts, draw, forgetFonts, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, drawInto, forgetPictures, load, nameOf, openShown, put, renew } from "ui/gpu";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, newUi, pointerOf, reaches, rowHeight, scrolls, settle, update, writes } from "ui/state";
+import { Ui, carryOn, newUi, pointerOf, reaches, rowHeight, scrolls, settle, update, writes } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
 import { Pointer, Role, Shape } from "ui/tree";
 import { max } from "math";
@@ -118,7 +118,7 @@ function step(mut window: Window, picture: bool) {
       ui[0].before = window.runs ? ui[0].time : now - 8333333;
       ui[0].time = now;
       if (window.due >= 0 && now >= window.due) { ui[0].stale = true; ui[0].again = ui[0].again || window.asks; }
-      if (picture && ui[0].lively) ui[0].again = true;
+      if (picture && ui[0].lively && !carryOn(ui)) ui[0].again = true;
     }
     update(ui);
     exchange(window);

@@ -1,0 +1,4 @@
+//! Files with pictures cannot be read here yet, see https://github.com/gkio/amy-lang/issues/135.
+import { Image } from "ui/image";
+
+export function readPicture(path: string): Image | null { return null; }

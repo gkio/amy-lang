@@ -1,0 +1,178 @@
+//! Tags: what they show, what happens when something is pressed, how text and elements share lines, and how they move.
+import { test } from "test"
+import { Key, Screen } from "ui"
+
+struct Todo { id: i64, title: string, done: bool = false }
+struct App { todos: Todo[], text: string = "", next: i64 = 3, log: string = "" }
+
+function remove(todos: Todo[], id: i64) {
+  let at = 0
+  while (todos[at].id != id) at++
+  for (; at + 1 < todos.length; at++) todos.swap(at, at + 1)
+  todos.pop()
+}
+
+function Card(title: string, children: () => void) {
+  <section class="card"><h2>{title}</h2>{children()}</section>
+}
+
+function Todos(mut app: App) {
+  <Card title="Todos">
+    <form onsubmit={app.todos.push({ id: app.next, title: app.text.clone() }); app.next++; app.text = ""}>
+      <input value={mut app.text} placeholder="What next?">
+      <button disabled={app.text == ""}>Add</button>
+    </form>
+    <ul>
+      {for (mut todo of app.todos)
+        <li key={todo.id} onappear={app.log += `+${todo.id}`}>
+          <label><input type="checkbox" checked={mut todo.done}> {todo.title}</label>
+          <button onclick={remove(app.todos, todo.id)}>Delete {todo.title}</button>
+        </li>}
+    </ul>
+    {if (app.todos.length == 0) <p>Nothing to do.</p> else <p>{app.todos.length} left &amp; {app.todos.some(todo => todo.done) ? "some" : "none"} done</p>}
+  </Card>
+}
+
+test("a list with a form: add with Enter, tick by its label, delete in the middle of the loop", t => {
+  let app: App = { todos: [{ id: 1, title: "Milk" }, { id: 2, title: "Bread" }] }
+  let screen = new Screen(420, 500)
+  const show = (mut screen: Screen, mut app: App) => screen.show(() => Todos(mut app))
+  show(mut screen, mut app)
+  t.ok(screen.has("2 left & none done"))
+
+  // The second one is the text of the label, not the box.
+  screen.click("Bread", 1)
+  show(mut screen, mut app)
+  t.ok(app.todos[1].done && screen.has("2 left & some done"))
+
+  screen.click("Delete Milk")
+  show(mut screen, mut app)
+  t.ok(!screen.has("Milk") && screen.has("Bread"))
+
+  screen.click("What next?")
+  show(mut screen, mut app)
+  screen.type(Key.Enter)
+  show(mut screen, mut app)
+  t.is(app.todos.length, 1)
+  screen.write("Eggs")
+  screen.type(Key.Enter)
+  show(mut screen, mut app)
+  t.is(app.todos[1].title, "Eggs")
+  t.is(app.text, "")
+
+  // Whoever stays does not appear again, although the pass in which something was pressed ends early.
+  t.is(app.log, "+1+2+3")
+  for (const title of ["Eggs", "Bread"]) { screen.click(`Delete ${title}`); show(mut screen, mut app) }
+  t.ok(screen.has("Nothing to do."))
+})
+
+function Box(mut said: string) { <div onclick={said += "1"} ondblclick={said += "2"}>a <b>box</b></div> }
+
+test("any element can be pressed, and a double click is one of its own", t => {
+  let said = ""
+  let screen = new Screen(300, 100)
+  screen.show(() => Box(mut said))
+  const box = screen.place("a box")
+  screen.moveTo(box.x + 5.0, box.y + 5.0)
+  for (const clicks of [1, 2]) {
+    screen.press(clicks)
+    screen.release()
+    screen.show(() => Box(mut said))
+  }
+  t.is(said, "12")
+})
+
+test("text and elements share lines, and a line only ends where there is a space", t => {
+  let screen = new Screen(200, 400)
+  screen.show(() => {
+    <p style="width: 100px; margin: 0">One two <b>three</b>, <i>four</i>.</p>
+    <p style="margin: 0; text-align: right">a<br><b>b</b></p>
+  })
+  const [one, three, comma, four, stop] = [screen.place("One "), screen.place("three"), screen.place(", "), screen.place("four"), screen.place(".")]
+  t.ok(three.y > one.y)
+  t.is(comma.y, three.y)
+  t.is(comma.x, three.x + three.width)
+  t.is(stop.x, four.x + four.width)
+  const [a, b] = [screen.place("a"), screen.place("b")]
+  t.ok(b.y > a.y)
+  t.is(a.x + a.width, 184.0)
+  t.is(b.x + b.width, 184.0)
+})
+
+test("rules find elements by their own names, and count more than what a browser would do", t => {
+  let screen = new Screen(300, 300)
+  screen.show(() => {
+    <style>span { width: 30px; display: block } li > b { display: block; width: 40px } h1 { margin: 0 }</style>
+    <h1>Title</h1>
+    <ul style="margin: 0"><li><b>bold</b><i>italic</i></li></ul>
+    <span>span</span><em>em</em>
+  })
+  t.is(screen.place("Title").y, 16.0)
+  t.is(screen.place("bold").width, 40.0)
+  t.is(screen.place("span").width, 30.0)
+  t.ok(screen.place("italic").y > screen.place("bold").y && screen.place("em").width != 30.0)
+})
+
+test("elements come from `initial`, go to `exit` at their old place, and turn around on the way", t => {
+  let open = false
+  let screen = new Screen(300, 300)
+  const show = (mut screen: Screen, open: bool, seconds: f64) => {
+    screen.wait(seconds)
+    screen.show(() => {
+      <p>before</p>
+      {if (open) <p initial={{ width: 0 }} animate={{ width: 100 }} exit={{ width: 0 }}>Hello</p>}
+      <button style="width: 50px" while-hover={{ width: 80 }}>after</button>
+    })
+  }
+  show(mut screen, false, 0.1)
+  const rest = screen.place("after").y
+  show(mut screen, true, 0.1)
+  t.is(screen.place("Hello").width, 0.0)
+  // A spring goes a little too far, and comes back.
+  let most = 0.0
+  for (let i = 0; i < 40; i++) { show(mut screen, true, 0.05); if (screen.place("Hello").width > most) most = screen.place("Hello").width }
+  t.ok(most > 100.5 && most < 110.0)
+  t.is(screen.place("Hello").width, 100.0)
+
+  show(mut screen, false, 0.05)
+  show(mut screen, false, 0.15)
+  const halfway = screen.place("Hello").width
+  t.ok(halfway > 10.0 && halfway < 90.0)
+  t.ok(screen.place("Hello").y > screen.place("before").y && screen.place("after").y > rest)
+  // Back again: it goes on from there.
+  show(mut screen, true, 0.0)
+  t.is(screen.place("Hello").width, halfway)
+  show(mut screen, true, 3.0)
+  t.is(screen.place("Hello").width, 100.0)
+
+  show(mut screen, false, 0.1)
+  show(mut screen, false, 3.0)
+  t.ok(!screen.has("Hello"))
+  t.is(screen.place("after").y, rest)
+
+  const button = screen.place("after")
+  screen.moveTo(button.x + 5.0, button.y + 5.0)
+  show(mut screen, false, 0.0)
+  show(mut screen, false, 3.0)
+  t.is(screen.place("after").width, 80.0)
+})
+
+test("what a sheet moves in tags is painted again, but not laid out again", t => {
+  let screen = new Screen(300, 200)
+  const show = (mut screen: Screen) => screen.show(() => {
+    <main>{for (let i = 0; i < 40; i++) <p><b>{i}</b> of <i class="moves">40</i> <svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 8h12v4"/></svg></p>}</main>
+    <style>.moves { animation: go 2s infinite alternate } @keyframes go { from { transform: translateX(0) } to { transform: translateX(9px) } }</style>
+  })
+  show(mut screen)
+  screen.wait(0.1)
+  show(mut screen)
+  const before = screen.layouts()
+  for (let i = 0; i < 40; i++) { screen.wait(0.01); show(mut screen) }
+  t.ok(screen.layouts() - before < 5)
+  // For a moment, it needs no body either. That still runs often enough to show the time.
+  const runs = screen.passes()
+  let alone = 0
+  for (let i = 0; i < 40; i++) { screen.wait(0.01); if (screen.carryOn()) alone++; else show(mut screen) }
+  t.is(screen.passes() - runs, 40 - alone)
+  t.ok(alone >= 30 && alone <= 34)
+})

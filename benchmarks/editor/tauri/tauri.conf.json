@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "editor-tauri",
+  "version": "1.0.0",
+  "identifier": "dev.amy.benchmark.editor",
+  "build": { "frontendDist": "../web" },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [],
+    "security": { "csp": null }
+  },
+  "bundle": { "active": false }
+}

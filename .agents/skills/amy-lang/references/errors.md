@@ -74,7 +74,7 @@ first message, run again. `...` stands for a name or a type here.
 | `` the function changes this argument; pass it as `mut` `` | `f(mut x)` |
 | `` `f` changes `x`, and others can call it, so it has to say so`` | exported functions and methods: `mut x: T`, or `mut method()` |
 | `` cannot change `x`; declare it with `let` `` | for a parameter: `let y = x`, or `mut x: T` if the caller should see it |
-| `` `x` is not defined here: it is no constant`` | functions do not see variables of the top level: pass it |
+| `` `x` is not defined here: it is no constant`` | functions see each `let` of the top level, but no `const` that is worked out when the program runs: say `let`, or pass it |
 | `` `f` calls itself, so it needs an explicit return type`` | add it. An arrow function cannot call itself: use `function` |
 | `... must return ... on every path` | a `return` at the end, or `panic("...")` where it cannot come |
 | `` `slice` takes 2 arguments, but 1 was given`` | `s.slice(from, s.length)` |

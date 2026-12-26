@@ -103,8 +103,9 @@ channels, and structs or types that contain one of them or a `string`: these hav
 | look at a part | `const row = grid[0]` borrows it; changing `row` changes `grid` |
 | have a value of your own | `let b = a` moves it, and `a` is gone |
 | return a part without copying | `: ref string[]` as the type of the result |
-| copy an array | `xs.map(x => x)` for numbers and text, `xs.map(x => copy(x))` with your own `copy` for structs |
-| take something out of an array | `pop()`, or `swap(i, xs.length - 1)` and then `pop()` |
+| copy anything | `x.clone()`: arrays, structs and texts, with all that is in them |
+| share state between functions | a `let` at the top level of the file, which its functions can use and change |
+| take something out of an array | `xs.remove(i)`, `xs.removeWhere(x => x.done)` or `pop()`; `xs.insert(i, x)` puts one in |
 | change a value in a map | `m.getOrInsert(key, 0) += 1`, or change what `m.get(key)` returned |
 
 While a borrow is still used later, its source cannot be changed:
@@ -137,6 +138,7 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 | [language.md](references/language.md) | before the first larger program, and for unions, `null`, closures, generics, methods, errors |
 | [library.md](references/library.md) | before you call anything not shown here: strings, arrays, maps, JSON, files, log, math, time, terminal, sound |
 | [ui.md](references/ui.md) | for desktop programs with a window |
+| [html.md](references/html.md) | for windows written with tags, as in HTML, and for motion |
 | [concurrency.md](references/concurrency.md) | for threads, tasks, channels, TCP, and any web server |
 | [errors.md](references/errors.md) | when a message of the compiler or a stopped program does not explain itself |
 | [tools.md](references/tools.md) | for tests, checking every state with `amy tla`, the profiler, `--sanitize`, `build`, editors and scripts that call `amy` |

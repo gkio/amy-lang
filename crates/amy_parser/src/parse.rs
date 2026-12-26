@@ -26,31 +26,42 @@ pub fn parse_partly(tokens: &Tokens) -> Module {
 }
 
 fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
-    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, tagged: None, in_function: false, has_result: false, open: 0, open_in_loop: None, shows: Vec::new(), ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.part(|p| p.item(&mut m))?;
     }
+    p.library_of_tags(&mut m);
     m.ast = p.ast;
     Ok(m)
 }
 
-struct Parser<'a> {
-    tokens: &'a Tokens,
+pub(crate) struct Parser<'a> {
+    pub(crate) tokens: &'a Tokens,
     /// Whether to go on after a mistake, and whether there was one in this statement. Then its tokens end here.
     partly: bool,
-    cut: bool,
-    pos: usize,
+    pub(crate) cut: bool,
+    pub(crate) pos: usize,
     depth: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
     /// Whether this is in a `function*`, and not in an arrow function in there.
-    generator: bool,
+    pub(crate) generator: bool,
     /// Set by a `throw` or `try` in the function being parsed that no `catch` handles.
-    fails: bool,
+    pub(crate) fails: bool,
     /// In a `case` and not in a loop within it, how many blocks are open there.
     case: Option<usize>,
-    ast: Ast,
+    /// Where the first tag of the file is.
+    pub(crate) tagged: Option<Span>,
+    /// Whether this is in any function, and whether that one says that it returns a value.
+    pub(crate) in_function: bool,
+    pub(crate) has_result: bool,
+    /// How many elements are open in this function, and how many of them around the innermost loop.
+    pub(crate) open: usize,
+    pub(crate) open_in_loop: Option<usize>,
+    /// The parameters that are functions, such as `children`.
+    pub(crate) shows: Vec<Name>,
+    pub(crate) ast: Ast,
 }
 
 #[derive(Clone, Copy)]
@@ -113,31 +124,35 @@ fn describe(t: Tok) -> String {
         Tok::TypeArgs => "`<`".into(),
         Tok::HoleOpen => "`${`".into(),
         Tok::HoleClose => "`}`".into(),
+        Tok::TagOpen(name) => format!("`<{name}>`"),
+        Tok::Attr(name) => format!("`{name}`"),
+        Tok::TagEnd => "`>`".into(),
+        Tok::TagClose(name) => format!("`</{name}>`"),
         Tok::Eof => "end of input".into(),
     }
 }
 
 impl Parser<'_> {
-    fn at(&self, ahead: usize) -> Token {
+    pub(crate) fn at(&self, ahead: usize) -> Token {
         let list = &self.tokens.list;
         let token = list[(self.pos + ahead).min(list.len() - 1)];
         if self.cut { Token { tok: Tok::Eof, ..token } } else { token }
     }
 
-    fn peek(&self) -> Tok {
+    pub(crate) fn peek(&self) -> Tok {
         self.at(0).tok
     }
 
-    fn span(&self) -> Span {
+    pub(crate) fn span(&self) -> Span {
         self.at(0).span
     }
 
     /// From `lo` to the end of the last consumed token.
-    fn since(&self, lo: Span) -> Span {
+    pub(crate) fn since(&self, lo: Span) -> Span {
         Span { lo: lo.lo, hi: self.tokens.list[self.pos.saturating_sub(1)].span.hi.max(lo.hi) }
     }
 
-    fn bump(&mut self) {
+    pub(crate) fn bump(&mut self) {
         if !self.cut {
             self.pos = (self.pos + 1).min(self.tokens.list.len() - 1);
         }
@@ -147,7 +162,7 @@ impl Parser<'_> {
         self.peek() == Tok::Sym(sym)
     }
 
-    fn next_is(&self, sym: Sym) -> bool {
+    pub(crate) fn next_is(&self, sym: Sym) -> bool {
         self.at(1).tok == Tok::Sym(sym)
     }
 
@@ -156,7 +171,7 @@ impl Parser<'_> {
     }
 
     /// Whether the cursor is on a contextual keyword such as `mut`, which is a plain name elsewhere.
-    fn is_word(&self, word: &str) -> bool {
+    pub(crate) fn is_word(&self, word: &str) -> bool {
         matches!(self.peek(), Tok::Ident(n) if n.text() == word)
     }
 
@@ -189,7 +204,7 @@ impl Parser<'_> {
         if self.eat(sym) { Ok(()) } else { self.unexpected(&format!("`{}`", sym.text())) }
     }
 
-    fn unexpected(&mut self, wanted: &str) -> Res<()> {
+    pub(crate) fn unexpected(&mut self, wanted: &str) -> Res<()> {
         if !self.partly {
             return err(self.span(), format!("expected {wanted}, found {}", describe(self.peek())));
         }
@@ -198,12 +213,12 @@ impl Parser<'_> {
     }
 
     /// Something that can be parsed, but not be meant.
-    fn mistake(&self, span: Span, msg: impl Into<String>) -> Res<()> {
+    pub(crate) fn mistake(&self, span: Span, msg: impl Into<String>) -> Res<()> {
         if self.partly { Ok(()) } else { err(span, msg) }
     }
 
     /// Parses a statement, or something else that others follow. If it goes wrong, goes on with those.
-    fn part<T>(&mut self, parse: impl FnOnce(&mut Self) -> Res<T>) -> Res<Option<T>> {
+    pub(crate) fn part<T>(&mut self, parse: impl FnOnce(&mut Self) -> Res<T>) -> Res<Option<T>> {
         let (start, case) = (self.pos, self.case);
         let part = parse(self);
         if !self.partly || (part.is_ok() && !self.cut) {
@@ -230,7 +245,8 @@ impl Parser<'_> {
                 Tok::Sym(LBracket) => open.push(Tok::Sym(RBracket)),
                 Tok::Sym(LBrace) => open.push(Tok::Sym(RBrace)),
                 Tok::HoleOpen => open.push(Tok::HoleClose),
-                close @ (Tok::Sym(RParen | RBracket | RBrace) | Tok::HoleClose) if open.pop() != Some(close) => return None,
+                Tok::TagOpen(name) => open.push(Tok::TagClose(name)),
+                close @ (Tok::Sym(RParen | RBracket | RBrace) | Tok::HoleClose | Tok::TagClose(_)) if open.pop() != Some(close) => return None,
                 _ => {}
             }
             if i >= self.pos && open.is_empty() {
@@ -241,7 +257,7 @@ impl Parser<'_> {
     }
 
     /// Whether a block ends here even though nothing closes it.
-    fn is_over(&self) -> bool {
+    pub(crate) fn is_over(&self) -> bool {
         self.peek() == Tok::Eof || self.partly && self.starts_item(self.at(0))
     }
 
@@ -255,7 +271,7 @@ impl Parser<'_> {
         Ok((self.ident()?, span))
     }
 
-    fn name_id(&mut self) -> Res<Id<Expr>> {
+    pub(crate) fn name_id(&mut self) -> Res<Id<Expr>> {
         let span = self.span();
         let kind = ExprKind::Ident(self.ident()?);
         Ok(self.ast.exprs.add(Expr { kind, span }))
@@ -296,14 +312,14 @@ impl Parser<'_> {
 
     /// Whether the statement ends here without needing a `;`.
     fn at_boundary(&self) -> bool {
-        self.is(RBrace) || self.at(0).nl || self.peek() == Tok::Eof
+        self.is(RBrace) || self.at(0).nl || matches!(self.peek(), Tok::HoleClose | Tok::TagOpen(_) | Tok::Eof)
     }
 
     fn end_statement(&mut self) -> Res<()> {
         if self.eat(Semi) || self.at_boundary() { Ok(()) } else { self.unexpected("`;` or a new line") }
     }
 
-    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
+    pub(crate) fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Res<T>) -> Res<T> {
         if self.depth == MAX_DEPTH {
             return err(self.span(), "code is nested too deeply");
         }
@@ -662,7 +678,10 @@ impl Parser<'_> {
         (self.returns_value, self.fails) = (false, false);
         let before = self.ast.changed.len();
         let outer = std::mem::replace(&mut self.generator, generator);
+        let around = self.enter_function(ret.as_ref());
+        self.shows = params.iter().filter(|p| p.takes_function()).map(|p| p.name).collect();
         let mut body = if has_body { Some(self.block()?) } else { None };
+        self.leave_function(around);
         self.generator = outer;
         for p in &mut params {
             p.replaced = foreign && !for_c || self.ast.changed[before..].iter().any(|(_, name)| *name == p.name);
@@ -690,7 +709,24 @@ impl Parser<'_> {
             body = Some(self.ast.stmts.add_list(stmts));
             (ret, self.returns_value) = (Some(bool), true);
         }
-        Ok(Func { name, symbol: name, tparams, params, ret, body, for_c, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
+        Ok(Func { name, symbol: name, tparams, params, shared: 0, ret, body, for_c, variadic: dots.is_some(), returns_value: self.returns_value, fails: self.fails || throws, error, generator, exported, span })
+    }
+
+    /// Elements that are open around a function are not its own. Returns what `leave_function` puts back.
+    fn enter_function(&mut self, ret: Option<&TyExpr>) -> (bool, bool, usize, Option<usize>) {
+        let result = ret.is_some_and(|ret| !matches!(ret.kind, TyKind::Name(name, _) if name.text() == "void"));
+        let around = (self.in_function, self.has_result, self.open, self.open_in_loop);
+        (self.in_function, self.has_result, self.open, self.open_in_loop) = (true, result, 0, None);
+        around
+    }
+
+    fn leave_function(&mut self, around: (bool, bool, usize, Option<usize>)) {
+        (self.in_function, self.has_result, self.open, self.open_in_loop) = around;
+    }
+
+    /// `break` or `continue`, which leaves the elements that are open in the loop.
+    fn leaving_round(&mut self, kind: StmtKind) -> StmtKind {
+        self.leaving(self.open - self.open_in_loop.unwrap_or(self.open), kind, self.tokens.list[self.pos - 1].span)
     }
 
     fn return_bool(&mut self, value: bool, span: Span) -> Stmt {
@@ -899,9 +935,9 @@ impl Parser<'_> {
 
     /// The body of `while` or `for`, where `break` leaves the loop and not a `case` around it.
     fn loop_body(&mut self) -> Res<Block> {
-        let outer = self.case.take();
+        let outer = (self.case.take(), self.open_in_loop.replace(self.open));
         let body = self.body()?;
-        self.case = outer;
+        (self.case, self.open_in_loop) = outer;
         Ok(body)
     }
 
@@ -934,13 +970,16 @@ impl Parser<'_> {
         }
     }
 
-    fn stmt(&mut self) -> Res<Stmt> {
+    pub(crate) fn stmt(&mut self) -> Res<Stmt> {
         let lo = self.span();
         let kind = self.stmt_kind()?;
         Ok(Stmt { kind, span: self.since(lo) })
     }
 
     fn stmt_kind(&mut self) -> Res<StmtKind> {
+        if let Tok::TagOpen(_) = self.peek() {
+            return self.element_stmt();
+        }
         let Tok::Sym(sym) = self.peek() else { return self.simple_stmt() };
         match sym {
             Semi => {
@@ -1099,16 +1138,23 @@ impl Parser<'_> {
         let kind = if let Some(bind) = self.bind() {
             self.binding(bind)?
         } else if self.eat(Return) {
+            // `return <p>...</p>` shows it, and then there is nothing more to do.
+            if !self.at(0).nl && let Some(shown) = self.elements()? {
+                let end = self.leaving(self.open, StmtKind::Return(None), shown.span);
+                let stmts = self.ast.stmts.add_list(vec![shown, Stmt { kind: end, span: shown.span }]);
+                return Ok(StmtKind::Block(stmts));
+            }
             if self.is(Semi) || self.at_boundary() {
                 let at = self.tokens.list[self.pos - 1].span;
-                if self.generator { self.return_bool(true, at).kind } else { StmtKind::Return(None) }
+                let kind = if self.generator { self.return_bool(true, at).kind } else { StmtKind::Return(None) };
+                self.leaving(self.open, kind, at)
             } else {
                 let value = self.expr_id()?;
                 if self.generator {
                     self.mistake(self.ast.exprs[value].span, "a `function*` hands out its values with `yield`; `return` only ends it")?;
                 }
                 self.returns_value = true;
-                StmtKind::Return(Some(value))
+                self.leaving(self.open, StmtKind::Return(Some(value)), self.ast.exprs[value].span)
             }
         } else if self.generator && self.is_word("yield") {
             self.yield_()?
@@ -1120,9 +1166,9 @@ impl Parser<'_> {
             if let Some(open) = self.case {
                 return self.break_case(open);
             }
-            StmtKind::Break
+            self.leaving_round(StmtKind::Break)
         } else if self.eat(Continue) {
-            StmtKind::Continue
+            self.leaving_round(StmtKind::Continue)
         } else if self.eat(Throw) {
             self.fails = true;
             StmtKind::Throw(self.expr_id()?)
@@ -1283,7 +1329,7 @@ impl Parser<'_> {
         self.ast.changed.push((end, name));
     }
 
-    fn node(&self, lo: Span, kind: ExprKind) -> Expr {
+    pub(crate) fn node(&self, lo: Span, kind: ExprKind) -> Expr {
         Expr { kind, span: self.since(lo) }
     }
 
@@ -1301,7 +1347,7 @@ impl Parser<'_> {
         Ok(self.ast.exprs.add_list(items))
     }
 
-    fn expr(&mut self) -> Res<Expr> {
+    pub(crate) fn expr(&mut self) -> Res<Expr> {
         self.nested(Self::assignment)
     }
 
@@ -1375,7 +1421,7 @@ impl Parser<'_> {
     }
 
     /// `x => ...`, `(a, b) => ...` or `(a): T => ...`.
-    fn at_arrow(&self) -> bool {
+    pub(crate) fn at_arrow(&self) -> bool {
         match self.peek() {
             Tok::Ident(_) => self.next_is(Arrow),
             Tok::Sym(LParen) => match self.after_group(LParen, RParen) {
@@ -1407,17 +1453,42 @@ impl Parser<'_> {
     }
 
     fn arrow_body(&mut self, lo: Span, params: Vec<Param>, ret: Option<TyExpr>, follows: bool) -> Res<Expr> {
+        self.arrow_of(lo, params, ret, follows, |p| {
+            if p.is(LBrace) {
+                return p.block();
+            }
+            if let Some(shown) = p.elements()? {
+                return Ok(p.ast.stmts.add_list(vec![shown]));
+            }
+            let value = p.expr()?;
+            p.returns_value = true;
+            let kind = StmtKind::Return(Some(p.add(value)));
+            Ok(p.ast.stmts.add_list(vec![Stmt { kind, span: value.span }]))
+        })
+    }
+
+    /// An element in place of a value, also in parentheses.
+    fn elements(&mut self) -> Res<Option<Stmt>> {
+        let wrapped = self.is(LParen) && matches!(self.at(1).tok, Tok::TagOpen(_));
+        if wrapped {
+            self.bump();
+        } else if !matches!(self.peek(), Tok::TagOpen(_)) {
+            return Ok(None);
+        }
+        let shown = self.stmt()?;
+        if wrapped {
+            self.expect(RParen)?;
+        }
+        Ok(Some(shown))
+    }
+
+    pub(crate) fn arrow_of(&mut self, lo: Span, params: Vec<Param>, ret: Option<TyExpr>, follows: bool, body: impl FnOnce(&mut Self) -> Res<Block>) -> Res<Expr> {
         // What happens in here belongs to the arrow, not to the function around it.
         let outer = (std::mem::take(&mut self.returns_value), self.fails, self.case.take());
         let generator = std::mem::take(&mut self.generator);
-        let body = if self.is(LBrace) {
-            self.block()?
-        } else {
-            let value = self.expr()?;
-            self.returns_value = true;
-            let kind = StmtKind::Return(Some(self.add(value)));
-            self.ast.stmts.add_list(vec![Stmt { kind, span: value.span }])
-        };
+        let around = self.enter_function(ret.as_ref());
+        let body = body(self)?;
+        self.leave_function(around);
         let returns_value = self.returns_value;
         (self.returns_value, self.fails, self.case) = outer;
         self.generator = generator;
@@ -1513,16 +1584,21 @@ impl Parser<'_> {
 
     /// Call arguments, after the opening parenthesis.
     fn args(&mut self) -> Res<List<Expr>> {
-        let args = self.list(RParen, |p| {
-            let lo = p.span();
-            if !((p.next_is_ident() || p.next_is(This)) && p.eat_word("mut")) {
-                return p.expr();
-            }
-            let place = p.expr_id()?;
-            p.changes(place);
-            Ok(p.node(lo, ExprKind::Mut(place)))
-        })?;
+        let args = self.list(RParen, Self::argument)?;
         Ok(self.ast.exprs.add_list(args))
+    }
+
+    pub(crate) fn argument(&mut self) -> Res<Expr> {
+        let lo = self.span();
+        if let Tok::TagOpen(_) = self.peek() {
+            return self.element_value();
+        }
+        if !((self.next_is_ident() || self.next_is(This)) && self.eat_word("mut")) {
+            return self.expr();
+        }
+        let place = self.expr_id()?;
+        self.changes(place);
+        Ok(self.node(lo, ExprKind::Mut(place)))
     }
 
     fn postfix(&mut self) -> Res<Expr> {
@@ -1608,6 +1684,9 @@ impl Parser<'_> {
             }
             _ => {
                 self.pos = before;
+                if let Tok::TagOpen(name) = self.peek() {
+                    return err(self.span(), format!("an element is no value; write `{{if (...) <{name}>...</{name}>}}`, or `{{for (const x of xs) <{name}>...</{name}>}}` for several"));
+                }
                 self.unexpected("an expression")?;
                 ExprKind::Missing
             }
@@ -1623,7 +1702,7 @@ impl Parser<'_> {
         Ok((name, self.add(value)))
     }
 
-    fn template(&mut self) -> Res<ExprKind> {
+    pub(crate) fn template(&mut self) -> Res<ExprKind> {
         let mut parts = Vec::new();
         loop {
             let lo = self.span();

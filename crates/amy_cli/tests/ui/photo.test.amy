@@ -90,6 +90,54 @@ test("a sheet paints gradients, edges, shadows, and what is turned, transparent 
   }
 })
 
+test("what moves in a box that moves is cut off by that, and a rule for what is empty leaves texts alone", t => {
+  let screen = new Screen(200, 120)
+  screen.show(() => {
+    css("window { padding: 0 } .out { position: absolute; left: 20px; top: 20px; width: 60px; height: 40px; overflow: hidden; transform: translateX(10px) } .in { width: 60px; height: 40px; background: #2266cc; transform: scale(3) } .no:empty { display: none }")
+    block({ class: "out" }) { block({ class: "in" }) {} }
+    text("here", { class: "no" })
+  })
+  t.ok(`${screen}`.includes("here"))
+  try {
+    const photo = screen.photo(1.0)
+    t.is(color(photo, 60, 40), 0x2266cc)
+    for (const [x, y] of [[28, 40], [92, 40], [60, 18], [60, 62]] as [i64, i64][]) t.is(color(photo, x, y), color(photo, 190, 110))
+  } catch (error) {
+    t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+  }
+})
+
+test("a picture made out of the last one is the same as one from nothing", t => {
+  const show = (mut screen: Screen) => screen.show(() => {
+    css(`window { padding: 0 } .all { animation: far 2s linear infinite alternate } .turns { width: 40px; height: 20px; background: linear-gradient(red, blue); border: 2px dashed green; animation: turn 1s linear infinite }
+      .fades { width: 60px; height: 20px; border-radius: 5px; background: #2266cc; box-shadow: 0 2px 6px black; animation: fade 1s infinite alternate } .comes { position: absolute; top: 90px; left: -80px; width: 60px; height: 20px; background: orange; animation: come 1s linear infinite }
+      @keyframes far { to { transform: translateX(30px) } } @keyframes turn { to { transform: rotate(360deg) } } @keyframes fade { to { opacity: .2 } } @keyframes come { to { transform: translateX(200px) } }`)
+    block({ class: "all" }) { block({ class: "turns" }) {}; block({ class: "fades" }) { text("here") } }
+    block({ class: "comes" }) {}
+  })
+  let screen = new Screen(200, 120)
+  try {
+    screen.real()
+    show(mut screen)
+    screen.wait(0.3)
+    show(mut screen)
+    let made = screen.photo(2.0)
+    for (let i = 0; i < 24; i++) {
+      screen.wait(0.02)
+      if (!screen.carryOn()) show(mut screen)
+      made = screen.photo(2.0)
+      if (i % 4 != 3) continue
+      // An event has all of the same moment drawn again.
+      screen.moveTo(190.0 + (i % 8) as f64, 5.0)
+      show(mut screen)
+      t.ok(made.points == screen.photo(2.0).points)
+    }
+    t.ok(screen.repaints() > 6)
+  } catch (error) {
+    t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+  }
+})
+
 test("a box of 0% is not seen", t => {
   let screen = new Screen(100, 60)
   screen.show(() => {

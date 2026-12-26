@@ -79,6 +79,7 @@ impl Checker<'_> {
             parts: Set::default(),
             uses: Map::default(),
             busy: Vec::new(),
+            leaving: Vec::new(),
             groups: Vec::new(),
             block: 0,
             changed: Vec::new(),
@@ -168,6 +169,8 @@ struct Pass<'c, 'a> {
     /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
     /// local is ahead.
     busy: Vec<L>,
+    /// The ways being walked that always return, the innermost last: nothing after them matters there.
+    leaving: Vec<Leaving>,
     /// The groups so far, and how many locals were in scope outside of the block of each.
     groups: Vec<(L, usize)>,
     /// How many locals were in scope outside of the innermost block.
@@ -185,6 +188,15 @@ struct Pass<'c, 'a> {
     ahead: Vec<(Path, Span)>,
     /// Texts that can borrow although they are not `const`. See `Shrinking`.
     shrinking: Map<L, Shrinks>,
+}
+
+/// A way through the function that ends with a `return`.
+#[derive(Clone)]
+struct Leaving {
+    /// How many uses of each local are still ahead on it.
+    uses: Map<L, u32>,
+    /// How many of the `busy` locals are so because of what is around it, which it never comes back to.
+    busy: usize,
 }
 
 /// What is known at one point of the function.
@@ -585,7 +597,7 @@ impl Pass<'_, '_> {
                 args[1] = room;
             }
             None => {
-                locals_in(text, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
+                locals_in(text, &mut |l| self.count_down(l));
                 code.remove(1);
             }
         }
@@ -705,8 +717,7 @@ impl Pass<'_, '_> {
 
     fn steps(&mut self, e: &mut E) -> Res<()> {
         if let K::Local(l) = e.k {
-            let uses = self.uses.get_mut(&l).expect("counted before the walk");
-            *uses = uses.checked_sub(1).expect("every use is walked once");
+            self.count_down(l);
         }
         match &mut e.k {
             // A `const` that turned out to borrow, or an outer variable; its uses were checked as if it held the
@@ -932,6 +943,10 @@ impl Pass<'_, '_> {
                 if name.text() == "this" {
                     return err(e.span, "this method only borrows `this`; declare it `own` to take the value");
                 }
+                // Nobody wrote a parameter there, see `share` in the parser.
+                if self.c.is_of_top_level(self.locals[l].span) {
+                    return err(e.span, format!("`{name}` belongs to the whole program, so a function cannot give it away; copy it with `{name}.clone()`"));
+                }
                 let param = self.borrows.get(&l).is_some_and(|loans| loans.is_empty());
                 let how = if param { "declare the parameter `own`" } else { "declare it with `let`" };
                 err(e.span, format!("`{name}` only borrows its value; {how} to take it over"))
@@ -946,7 +961,8 @@ impl Pass<'_, '_> {
     }
 
     fn conflicts(&self, path: &Path, sort: fn(&Loan) -> bool) -> impl Iterator<Item = &Loan> {
-        let in_use = |l| self.uses.get(&l).is_some_and(|n| *n > 0) || self.busy.contains(&l);
+        let (uses, around) = self.leaving.last().map_or((&self.uses, 0), |way| (&way.uses, way.busy));
+        let in_use = move |l| uses.get(&l).is_some_and(|n| *n > 0) || self.busy[around..].contains(&l);
         self.loans.iter().filter(move |loan| sort(loan) && loan.path.overlaps(path) && loan.holder.is_none_or(in_use))
     }
 
@@ -1135,9 +1151,21 @@ impl Pass<'_, '_> {
         let mut waiting = Vec::new();
         // For each of these loans, the number of its argument.
         let mut given = Vec::new();
-        for (i, arg) in args.iter_mut().enumerate() {
+        for i in 0..args.len() {
             let to = function.map(|function| (function, Way::Passed(i)));
-            if let K::Borrow(..) = arg.k { self.borrow(arg, to)? } else { self.value(arg)? }
+            let (arg, after) = args[i..].split_first_mut().expect("it is one of them");
+            if let K::Borrow(place, true) = &arg.k && stays(place) {
+                // The call starts once all are there, so a number that one after it reads is in nobody's way: `remove(rows, row.id)`.
+                let mut done = Vec::new();
+                after.iter().filter(|arg| !self.lends(arg.ty)).for_each(|arg| locals_in(arg, &mut |l| done.push(l)));
+                self.count(&done, |n| n - 1);
+                self.borrow(arg, to)?;
+                self.count(&done, |n| n + 1);
+            } else if let K::Borrow(..) = arg.k {
+                self.borrow(arg, to)?;
+            } else {
+                self.value(arg)?;
+            }
             if last > Some(i) {
                 saved.extend(self.protect(arg));
             }
@@ -1282,7 +1310,7 @@ impl Pass<'_, '_> {
             let K::Call(Callee::Fn(function), unused) = &args[0].k else { unreachable!("the checker made sure of it") };
             // Nothing evaluates these, so they are no uses.
             for arg in unused {
-                locals_in(arg, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
+                locals_in(arg, &mut |l| self.count_down(l));
             }
             e.k = K::Code(*function, kind == Intrinsic::Code);
             self.c.starts_threads |= kind == Intrinsic::Code;
@@ -1429,7 +1457,8 @@ impl Pass<'_, '_> {
             if let Some(Shrinks { in_loop: true, given: false }) = shrinks && !copied && !self.names_places(init) {
                 // A new text stays whole, in a variable of its own, for as long as parts of it are used.
                 let (mut whole, name) = self.save(init);
-                self.uses.insert(self.locals.len() - 1, 1);
+                let l = self.locals.len() - 1;
+                self.leaving.iter_mut().map(|way| &mut way.uses).chain([&mut self.uses]).for_each(|uses| { uses.insert(l, 1); });
                 self.statement(&mut whole)?;
                 outer = self.owned.len();
                 (save, **init) = (Some(whole), name);
@@ -1688,11 +1717,46 @@ impl Pass<'_, '_> {
         self.scope(cond, Self::value)?;
         let before = self.flow.clone();
         self.learn(yes);
-        self.scope(then, Self::value)?;
+        self.way(then, true)?;
         let a = std::mem::replace(&mut self.flow, before);
         self.learn(no);
-        self.scope(other, Self::value)?;
+        // Not again for each of many `else if`, which are all in the first one.
+        let first = self.leaving.is_empty();
+        self.way(other, first)?;
         self.meet(then, a, other)
+    }
+
+    /// Walks one of two ways. If it always returns, what is used after it, or in the next round of a loop, is in nobody's way there.
+    /// An error could still lead to a `catch` that uses it.
+    fn way(&mut self, e: &mut E, alone: bool) -> Res<()> {
+        if !alone || !self.catches.is_empty() || !returns(e) {
+            return self.scope(e, Self::value);
+        }
+        let mut uses = Map::default();
+        locals_in(e, &mut |l| *uses.entry(l).or_default() += 1);
+        self.leaving.push(Leaving { uses, busy: self.busy.len() });
+        self.scope(e, Self::value)?;
+        self.leaving.pop();
+        Ok(())
+    }
+
+    /// One use of `l` is not ahead any more.
+    fn count_down(&mut self, l: L) {
+        self.count(&[l], |n| n.checked_sub(1).expect("every use is walked once"));
+    }
+
+    fn count(&mut self, locals: &[L], change: fn(u32) -> u32) {
+        for uses in self.leaving.iter_mut().map(|way| &mut way.uses).chain([&mut self.uses]) {
+            for l in locals {
+                let n = uses.get_mut(l).expect("counted before the walk");
+                *n = change(*n);
+            }
+        }
+    }
+
+    /// Whether a value of this type can still use a variable that it was made from.
+    fn lends(&self, t: Ty) -> bool {
+        self.is_borrow(t) || matches!(self.c.types.kind(t), T::Closure(..))
     }
 
     /// Two ways meet: `first`, which ended with the flow `a`, and `second`, which was just walked.
@@ -1841,6 +1905,7 @@ impl Pass<'_, '_> {
                 parts: self.parts.clone(),
                 uses: self.uses.clone(),
                 busy: self.busy.clone(),
+                leaving: self.leaving.clone(),
                 groups: self.groups.clone(),
                 block: self.block,
                 changed: self.changed.clone(),
@@ -2233,6 +2298,17 @@ fn lasts(e: &E) -> bool {
         K::If(_, a, b) => lasts(a) && lasts(b),
         K::Str(_) => true,
         _ => e.is_place(),
+    }
+}
+
+/// Whether nothing after `e` in the function is reached from it.
+fn returns(e: &E) -> bool {
+    match &e.k {
+        K::Return(_) => true,
+        K::Block(code) => code.iter().any(returns),
+        K::Seq(code, last) => code.iter().any(returns) || returns(last),
+        K::If(_, a, b) => returns(a) && returns(b),
+        _ => false,
     }
 }
 

@@ -1,0 +1,62 @@
+//! Clips to drag, cut and delete: `amy run examples/ui/clips.amy`. State on top, then what people can do, then what they see.
+import { held, shortcut, tick } from "ui"
+
+struct Clip { id: i64, name: string, at: f64, width: f64 }
+
+let clips: Clip[] = [{ id: 1, name: "Sky", at: 0.0, width: 160.0 }, { id: 2, name: "Sea", at: 180.0, width: 220.0 }]
+let ids = 2
+let chosen = 0
+let playing = false
+let moment = 0.0
+let saved = clips.clone()
+let past: Clip[][] = []
+
+function remove() { clips.removeWhere(clip => clip.id == chosen) }
+function undo() { const last = past.pop(); if (last != null) { clips = last; saved = clips.clone() } }
+function cut() {
+  for (let i = clips.length - 1; i >= 0; i--) {
+    const left = moment - clips[i].at
+    if (left <= 0.0 || left >= clips[i].width) continue
+    ids++
+    clips.push({ id: ids, name: clips[i].name.clone(), at: moment, width: clips[i].width - left })
+    clips[i].width = left
+  }
+}
+
+function Strip(i: i64) {
+  <div class="clip {clips[i].id == chosen ? "chosen" : ""}" style="left: {clips[i].at}px; width: {clips[i].width}px"
+    onpointerdown={chosen = clips[i].id} ondrag={clips[i].at += event.dx}>{clips[i].name}</div>
+}
+
+function App() {
+  if (playing) { moment += tick() * 60.0; if (moment > 560.0) moment = 0.0 }
+  if (shortcut("left")) moment -= 5.0
+  if (shortcut("right")) moment += 5.0
+  // Whatever changed can be taken back, once nothing is held any more.
+  if (!held() && clips != saved) { past.push(saved.clone()); saved = clips.clone() }
+
+  <nav>
+    <button shortcut="space" onclick={playing = !playing}>{playing ? "Pause" : "Play"}</button>
+    <button shortcut="s" onclick={cut}>Cut</button>
+    <button shortcut="backspace" onclick={remove}>Delete</button>
+    <button shortcut="main+z" onclick={undo}>Undo</button>
+  </nav>
+  <div class="ruler" onpointerdown={moment = event.x} ondrag={moment = event.x}>Press or drag here</div>
+  <div class="lane">
+    {for (let i = 0; i < clips.length; i++) <Strip key={clips[i].id} i={i}/>}
+    <i class="needle" style="left: {moment}px"></i>
+  </div>
+}
+
+<html width={620} height={220}>
+  <title>Clips</title>
+  <App/>
+  <style>
+    nav { display: flex; gap: 8px }
+    .ruler { width: 560px; height: 24px; margin-top: 12px; background: #8884; border-radius: 6px; padding-left: 8px }
+    .lane { position: relative; width: 560px; height: 70px; margin-top: 8px }
+    .clip { position: absolute; top: 5px; height: 60px; padding: 6px; border-radius: 8px; background: #2563eb; color: white; cursor: grab }
+    .chosen { background: #7c3aed }
+    .needle { position: absolute; top: 0; width: 2px; height: 70px; background: #ef4444 }
+  </style>
+</html>

@@ -9,7 +9,7 @@ import { Fonts, closeFonts, draw, newFonts, shape } from "ui/fonts";
 import { Gpu, closeGpu, connect, drawInto, load, nameOf, openGpu, put, renew } from "ui/gpu";
 import { Range, Rect, Size, classOf, closePool, constant, finishClass, follows, getFloat, getNumber, getPoint, getRect, isTrue, isTrue1, make, method, newClass, openPool, release, retain, selector, send, send1, send2, send3, send4, sendFloat, sendNumber, sendRect, sendSize, textFor, textOf } from "ui/objc";
 import { Painter, newPainter, paint } from "ui/paint";
-import { Ui, find, newUi, pointerOf, reaches, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
+import { Ui, carryOn, find, newUi, pointerOf, reaches, rowHeight, settle, update, wantedHeight, writes } from "ui/state";
 import { dark, highContrast, light } from "ui/theme";
 import { Pointer, Role, Shape } from "ui/tree";
 import { ceil, max, min } from "math";
@@ -77,6 +77,7 @@ export struct Window {
   /// Without it, the content goes up to the edge, and the window is pulled by whatever is there.
   bar: bool = true
   /// Whether it belongs to a sign in the menu bar, and is put away right now: see `tray.macos.amy`.
+  clear: bool = false
   panel: bool = false
   hidden: bool = false
   parts: Map<i64, Ptr<u8>>
@@ -209,7 +210,8 @@ export function open(window: Ptr<Window>, title: string, options: WindowOptions)
     object_setInstanceVariable(own.view, "amy\0"._bytes._items, window as Ptr<u8>);
     own.layer = make("CAMetalLayer\0");
     connect(own.gpu, own.layer);
-    sendNumber(own.layer, "setOpaque:\0", 1);
+    own.clear = options.clear;
+    sendNumber(own.layer, "setOpaque:\0", own.clear ? 0 : 1);
     // A picture that comes late stays at the upper left, instead of being stretched. The view counts from the top, and so everything
     // is upside down for its layer.
     send1(own.layer, "setContentsGravity:\0", constant("kCAGravityBottomLeft\0"));
@@ -219,7 +221,18 @@ export function open(window: Ptr<Window>, title: string, options: WindowOptions)
     const area = trackPointer(send(classOf("NSTrackingArea\0"), "alloc\0"), selector("initWithRect:options:owner:userInfo:\0"), { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, 551, own.view, null);
     send1(own.view, "addTrackingArea:\0", area);
     release(area);
-    send1(own.window, "setContentView:\0", own.view);
+    if (own.clear) {
+      // The system blurs what is behind: the material of the area under a page, always as if the window was in front.
+      const glass = sendRect(send(classOf("NSVisualEffectView\0"), "alloc\0"), "initWithFrame:\0", 0.0, 0.0, own.ui.width, high);
+      sendNumber(glass, "setMaterial:\0", 21);
+      sendNumber(glass, "setState:\0", 1);
+      sendNumber(own.view, "setAutoresizingMask:\0", 18);
+      send1(glass, "addSubview:\0", own.view);
+      send1(own.window, "setContentView:\0", glass);
+      release(glass);
+      sendNumber(own.window, "setOpaque:\0", 0);
+      send1(own.window, "setBackgroundColor:\0", send(classOf("NSColor\0"), "clearColor\0"));
+    } else send1(own.window, "setContentView:\0", own.view);
     send1(own.window, "setDelegate:\0", own.view);
     send1(send(classOf("NSApplication\0"), "sharedApplication\0"), "setDelegate:\0", own.view);
     send1(own.window, "makeFirstResponder:\0", own.view);
@@ -327,7 +340,7 @@ function step(window: Ptr<Window>) {
     ui[0].time = now;
     const passes = ui[0].counts.passes;
     // What nobody sees does not move.
-    if (ui[0].lively && (!own.shown || (getNumber(own.window, "occlusionState\0") & 2) != 0)) ui[0].again = true;
+    if (ui[0].lively && (!own.shown || (getNumber(own.window, "occlusionState\0") & 2) != 0) && !carryOn(ui)) ui[0].again = true;
     update(ui);
     exchange(own);
     if (ui[0].error != null || ui[0].closed) return;
@@ -403,7 +416,7 @@ export function show(window: Ptr<Window>) {
     sendSize(own.layer, "setDrawableSize:\0", max(own.ui.width * scale, 1.0), max(own.ui.height * scale, 1.0));
     const drawable = send(own.layer, "nextDrawable\0");
     if (drawable == null) { own.ui.stale = true; own.painter.before.clear(); return; }
-    const work = drawInto(own.gpu, own.painter, send(drawable, "texture\0"), own.ui.width * scale, own.ui.height * scale, own.ui.themes[0].background);
+    const work = drawInto(own.gpu, own.painter, send(drawable, "texture\0"), own.ui.width * scale, own.ui.height * scale, own.ui.themes[0].background, own.clear);
     if (own.resizing) {
       // The picture is shown in the same moment as the new frame.
       send(work, "commit\0");
@@ -426,7 +439,7 @@ export function show(window: Ptr<Window>) {
 function shadeTitle(mut window: Window) {
   const color = window.ui.themes[0].background;
   // That of a panel has round corners, which the picture has.
-  if (window.behind != color && !window.panel) {
+  if (window.behind != color && !window.panel && !window.clear) {
     window.behind = color;
     const part = (by: i64): f64 => (color >> by & 255) as f64 / 255.0;
     send1(window.window, "setBackgroundColor:\0", sendRect(classOf("NSColor\0"), "colorWithSRGBRed:green:blue:alpha:\0", part(16), part(8), part(0), 1.0));

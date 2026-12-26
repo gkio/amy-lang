@@ -1,0 +1,66 @@
+//! A todo list written with tags, CSS and springs: `amy run examples/ui/tags.amy`.
+
+struct Todo { id: i64, title: string, done: bool = false }
+struct State { todos: Todo[], draft: string = "", next: i64 = 4 }
+
+function add(state: State) {
+  if (state.draft.trim() == "") return
+  state.todos.push({ id: state.next, title: state.draft.trim().clone() })
+  state.next++
+  state.draft = ""
+}
+
+function remove(state: State, id: i64) {
+  let kept = 0
+  for (let i = 0; i < state.todos.length; i++) if (state.todos[i].id != id) { state.todos.swap(kept, i); kept++ }
+  state.todos.pop()
+}
+
+function App(state: State) {
+  let left = 0
+  for (const todo of state.todos) if (!todo.done) left++
+
+  <header>
+    <h1>Today</h1>
+    <p>{left == 0 ? "Everything is done." : `${left} to go`}</p>
+  </header>
+  <form onsubmit={add(state)}>
+    <input value={mut state.draft} placeholder="What needs to be done?" autofocus>
+    <button class="main" disabled={state.draft.trim() == ""} while-tap={{ scale: 0.95 }}>Add</button>
+  </form>
+  {if (state.todos.length > 0)
+    <ul>
+      {for (mut todo of state.todos)
+        <li key={todo.id} class={todo.done ? "done" : ""}
+            initial={{ opacity: 0, y: -12 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, x: 60 }}
+            transition={{ type: "spring", stiffness: 420, damping: 30 }}>
+          <label><input type="checkbox" checked={mut todo.done}> <span>{todo.title}</span></label>
+          <button class="quiet" aria-label="Delete {todo.title}" while-hover={{ scale: 1.15 }} while-tap={{ scale: 0.85 }} onclick={remove(state, todo.id)}>×</button>
+        </li>}
+    </ul>
+  else
+    <p class="empty" initial={{ opacity: 0, scale: 0.9 }} animate={{ opacity: 1, scale: 1 }}>Nothing left. Enjoy the day.</p>}
+
+  <style>
+    body { padding: 28px; font-size: 14px }
+    header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 16px }
+    h1 { margin: 0; font-size: 24px } header p { margin: 0; color: GrayText }
+    form { display: flex; gap: 8px; margin-bottom: 16px }
+    form input { flex: 1; height: 36px } button { height: 36px; border-radius: 10px }
+    .main { width: 64px; background: LinkText; color: white; border-color: LinkText }
+    .main:disabled { opacity: .5 }
+    ul { margin: 0; padding: 0 }
+    li { display: flex; align-items: center; justify-content: space-between; height: 48px; margin-bottom: 8px; padding: 0 6px 0 14px; border-radius: 12px; background: ButtonFace; border: 1px solid ButtonBorder }
+    label { flex: 1; display: flex; align-items: center; gap: 10px; height: 48px }
+    label span { transition: color .2s } .done span { color: GrayText; text-decoration: line-through }
+    .quiet { width: 36px; padding: 0; border: 0; background: transparent; font-size: 18px; color: GrayText }
+    .empty { text-align: center; color: GrayText; margin-top: 48px }
+  </style>
+}
+
+const state: State = { todos: [{ id: 1, title: "Write windows with tags" }, { id: 2, title: "Style them with CSS", done: true }, { id: 3, title: "Move them with springs" }] }
+
+<html width={440} height={420}>
+  <title>Today</title>
+  <App state={state} />
+</html>

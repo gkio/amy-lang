@@ -144,7 +144,8 @@ fn skill_names_the_library() {
     let mut missing = Vec::new();
     for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../std")).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_none_or(|e| e != "amy") {
+        // Nobody imports what tags become, and `html.md` describes the tags instead.
+        if path.extension().is_none_or(|e| e != "amy") || path.ends_with("html.amy") {
             continue;
         }
         // Whether the line is in a struct that others can use, or in `extend`.

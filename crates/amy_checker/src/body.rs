@@ -1800,6 +1800,7 @@ impl Checker<'_> {
             ExprKind::Try(a, None) => self.attempt(a, hint, span)?,
             ExprKind::Try(a, Some(b)) => self.attempt_or(a, b, hint, span)?,
             ExprKind::Mut(_) => return err(span, "`mut` marks an argument; it has no meaning here"),
+            ExprKind::Named(name, _) => return err(span, format!("there is no parameter `{name}`; what a variable holds can only be called with `()`")),
             ExprKind::Arrow(_) => {
                 let wanted = self.only(part, |types, t| matches!(types.kind(t), T::Function(..)));
                 self.kept_function(id, wanted)?

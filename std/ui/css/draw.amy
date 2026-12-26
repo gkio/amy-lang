@@ -9,7 +9,7 @@ import { lineHeightOf } from "ui/css/flow";
 import { word } from "ui/css/scan";
 import { AUTO, CURRENT, HIDDEN, NONE, NO_OFFSET, NO_SIZE, POINTS, SOLID, Styled, VISIBLE, copyOf } from "ui/css/style";
 import { ImageKind, Picture, Shade, Stop, Value, What } from "ui/css/value";
-import { Look, NOTHING, Painter, box, bytes, colorNow, giveOf, isCut, letters, line, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
+import { Drawn, Look, NOTHING, Painter, Veil, box, bytes, colorNow, giveOf, isCut, letters, line, paintInput, paintMarks, paintSlider, paintTick, push, ring, shadow } from "ui/paint";
 import { Ui } from "ui/state";
 import { NO_LIMIT, Paragraph } from "ui/text";
 import { Theme } from "ui/theme";
@@ -20,9 +20,6 @@ export const FRAME = 6;
 export const GRADIENT = 7;
 export const SHADE = 8;
 const TO_ARC = 0.017453292519943295;
-
-/// What everything in a node has in common: how much of it can be seen, the round corners around it, and how it is turned.
-struct Veil { share: f64, mask: i64, turn: i64 }
 
 /// A box in points of the screen, with two radii for each corner: across and down, from the upper left one clockwise.
 struct Shell { left: f64, top: f64, right: f64, bottom: f64, across: f64[4], down: f64[4], round: bool, same: bool }
@@ -98,76 +95,149 @@ function quad(mut painter: Painter, shell: Shell, clip: Clip, kind: i64, color: 
 
 export function drawTree(flow: Flow, styles: Ptr<Styled>, looks: Ptr<i64>, mut ui: Ui, mut painter: Painter) {
   const count = ui.trees[1].nodes.length;
-  let veils: Veil[] = [];
-  veils.reserve(count);
+  painter.veils.clear();
+  painter.inner.clear();
+  painter.drawns.clear();
+  painter.turnsAt.clear();
+  painter.out.clear();
   // Zero is for quads that need no numbers.
   painter.numbers.push(0.0 as f32);
-  let turns: i64[] = [];
   for (const turn of ui.turns) {
-    const scale = painter.scale;
-    turns.push(painter.numbers.length);
-    for (const each of [turn.a, turn.b, turn.c, turn.d, turn.e * scale, turn.f * scale, turn.left * scale, turn.top * scale, turn.right * scale, turn.bottom * scale]) add(painter, each);
+    painter.turnsAt.push(painter.numbers.length);
+    for (const each of numbersOf(turn, painter.scale)) add(painter, each);
     // The round corners around it, once they are known.
     add(painter, 0.0);
   }
   for (let i = 0; i < count; i++) {
     const node = ui.trees[1].nodes[i];
-    const outer: Veil = i == 0 ? { share: 1.0, mask: 0, turn: 0 } : veils[node.parent];
+    const outer: Veil = i == 0 ? { share: 1.0, mask: 0, turn: 0 } : painter.veils[node.parent];
     const style = styleOf(styles, looks, i);
     let veil = outer;
     if (i > 0 && ui.trees[1].nodes[node.parent].shape != Shape.Canvas) veil.share *= style.opacity;
     const turned = ui.turned.length > 0 ? ui.turned[i] : -1;
-    if (turned >= 0 && turns[turned] != outer.turn) {
-      veil.turn = turns[turned];
-      painter.numbers[turns[turned] + 10] = outer.mask as f32;
+    if (turned >= 0 && painter.turnsAt[turned] != outer.turn) {
+      veil.turn = painter.turnsAt[turned];
+      painter.numbers[painter.turnsAt[turned] + 10] = outer.mask as f32;
       veil.mask = 0;
     }
-    veils.push(veil);
+    painter.veils.push(veil);
   }
   // A mask is for what is in a node, so it needs to be known before those, but not for the node itself.
-  let inner: i64[] = [];
   for (let i = 0; i < count; i++) {
     const node = ui.trees[1].nodes[i];
-    const parent = i == 0 ? 0 : inner[node.parent];
-    const fresh = i > 0 && veils[i].turn != veils[node.parent].turn;
+    const parent = i == 0 ? 0 : painter.inner[node.parent];
+    const fresh = i > 0 && painter.veils[i].turn != painter.veils[node.parent].turn;
     if (i > 0) {
-      if (fresh) { if (parent > 0) painter.numbers[veils[i].turn + 10] = parent as f32; veils[i].mask = 0; } else veils[i].mask = parent;
+      if (fresh) { if (parent > 0) painter.numbers[painter.veils[i].turn + 10] = parent as f32; painter.veils[i].mask = 0; } else painter.veils[i].mask = parent;
     }
     const style = styleOf(styles, looks, i);
-    const own = veils[i].mask;
+    const own = painter.veils[i].mask;
     const cuts = style.overflow[0] != VISIBLE || style.overflow[1] != VISIBLE || node.role == Role.Image;
-    if (!cuts || !node.seen && node.width == 0.0) { inner.push(own); continue; }
+    if (!cuts || !node.seen && node.width == 0.0) { painter.inner.push(own); continue; }
     const shell = shellOf(flow, node, style, painter.scale);
-    if (!shell.round) { inner.push(own); continue; }
+    if (!shell.round) { painter.inner.push(own); continue; }
     const line = style.border;
     const scale = painter.scale;
-    inner.push(painter.numbers.length);
+    painter.inner.push(painter.numbers.length);
     addShell(painter, grown(shell, -line[0] * scale, -line[1] * scale, -line[2] * scale, -line[3] * scale));
     add(painter, own as f64);
   }
   const sorted = ui.order.length > 0;
+  for (let i = 0; i < count; i++) painter.drawns.push({ quads: 0, quadsTo: 0, numbers: 0, numbersTo: 0 });
   for (let k = 0; k < count; k++) {
     const i = sorted ? ui.order[k] : k;
-    const node = ui.trees[1].nodes[i];
-    if (!node.seen || veils[i].share <= 0.0) continue;
-    const clip = ui.trees[1].clips[node.clip];
-    const style = styleOf(styles, looks, i);
-    const more = reachOf(flow, style, node);
-    const [left, top] = [node.x - more, node.y - more];
-    if (left >= clip.right || top >= clip.bottom) continue;
-    const turned = veils[i].turn != 0;
-    if (turned || node.x + node.width + more <= clip.left || node.y + node.height + more <= clip.top) {
-      const [right, bottom] = endOf(ui, style, node);
-      if (right + more <= clip.left || bottom + more <= clip.top || turned && isOut(ui.turns[ui.turned[i]], left, top, right + more - left, bottom + more - top)) continue;
-    }
-    painter.share = veils[i].share;
-    painter.mask = veils[i].mask;
-    painter.turn = veils[i].turn;
-    drawNode(flow, ui, painter, node, i, style, clip, inner[i]);
+    const [quads, numbers] = [painter.quads.length, painter.numbers.length];
+    if (!drawAt(flow, styles, looks, ui, painter, i)) painter.out.push(i);
+    painter.drawns[i] = { quads, quadsTo: painter.quads.length, numbers, numbersTo: painter.numbers.length };
   }
   painter.share = 1.0;
   painter.mask = 0;
   painter.turn = 0;
+  painter.whole = true;
+}
+
+function numbersOf(turn: Turn, scale: f64): f64[10] {
+  return [turn.a, turn.b, turn.c, turn.d, turn.e * scale, turn.f * scale, turn.left * scale, turn.top * scale, turn.right * scale, turn.bottom * scale];
+}
+
+/// Draws a node, if any of it can be seen. Returns false if only its turn keeps it out of sight.
+function drawAt(flow: Flow, styles: Ptr<Styled>, looks: Ptr<i64>, mut ui: Ui, mut painter: Painter, i: i64): bool {
+  const node = ui.trees[1].nodes[i];
+  const veil = painter.veils[i];
+  if (!node.seen || veil.share <= 0.0) return true;
+  const clip = ui.trees[1].clips[node.clip];
+  const style = styleOf(styles, looks, i);
+  const more = reachOf(flow, style, node);
+  const [left, top] = [node.x - more, node.y - more];
+  if (left >= clip.right || top >= clip.bottom) return true;
+  const turned = veil.turn != 0;
+  if (turned || node.x + node.width + more <= clip.left || node.y + node.height + more <= clip.top) {
+    const [right, bottom] = endOf(ui, style, node);
+    if (right + more <= clip.left || bottom + more <= clip.top) return true;
+    if (turned && !(ui.turned[i] < painter.keeps.length && painter.keeps[ui.turned[i]]) && isOut(ui.turns[ui.turned[i]], left, top, right + more - left, bottom + more - top)) return false;
+  }
+  painter.share = veil.share;
+  painter.mask = veil.mask;
+  painter.turn = veil.turn;
+  drawNode(flow, ui, painter, node, i, style, clip, painter.inner[i]);
+  return true;
+}
+
+/// Makes the next picture out of the last one, if a sheet moved something and nothing else is new: all quads stay, and find the new
+/// numbers of their turn by its place. Only what looks different itself is drawn again, in the same place. Returns false if it does not
+/// fit there, or if something comes into sight. Then all of it has to be drawn.
+export function redraw(flow: Flow, styles: Ptr<Styled>, looks: Ptr<i64>, mut ui: Ui, mut painter: Painter): bool {
+  if (ui.turns.length != painter.turnsAt.length || ui.trees[1].nodes.length != painter.drawns.length) return false;
+  for (let t = 0; t < ui.turns.length; t++) {
+    const from = painter.turnsAt[t];
+    const all = numbersOf(ui.turns[t], painter.scale);
+    for (let n = 0; n < 10; n++) painter.numbers[from + n] = all[n] as f32;
+  }
+  let comes = false;
+  for (const i of painter.out) {
+    const node = ui.trees[1].nodes[i];
+    const style = styleOf(styles, looks, i);
+    const more = reachOf(flow, style, node);
+    const [right, bottom] = endOf(ui, style, node);
+    if (!isOut(ui.turns[ui.turned[i]], node.x - more, node.y - more, right - node.x + more * 2.0, bottom - node.y + more * 2.0)) {
+      while (painter.keeps.length < ui.turns.length) painter.keeps.push(false);
+      painter.keeps[ui.turned[i]] = true;
+      comes = true;
+    }
+  }
+  if (comes) return false;
+  const [quads, numbers, batches] = [painter.quads.length, painter.numbers.length, painter.batches.length];
+  if (batches == 0) return false;
+  const batch = painter.batches[batches - 1];
+  let fits = true;
+  for (let a = 0; a < ui.alters.length && fits; a++) {
+    const first = ui.alters[a];
+    for (let i = first; i < ui.trees[1].nodes[first].end && fits; i++) {
+      const parent = ui.trees[1].nodes[i].parent;
+      const style = styleOf(styles, looks, i);
+      painter.veils[i].share = ui.trees[1].nodes[parent].shape == Shape.Canvas ? painter.veils[parent].share : painter.veils[parent].share * style.opacity;
+      const drawn = painter.drawns[i];
+      // Behind the end at first, as it only then shows how much it is.
+      const here = drawAt(flow, styles, looks, ui, painter, i);
+      fits = (here || drawn.quads == drawn.quadsTo) && painter.quads.length - quads == drawn.quadsTo - drawn.quads && painter.numbers.length - numbers == drawn.numbersTo - drawn.numbers;
+      if (fits) {
+        for (let q = quads; q < painter.quads.length; q++) {
+          let quad = painter.quads[q];
+          if (quad.a as i64 >= numbers) quad.a = (quad.a as i64 - numbers + drawn.numbers) as i32;
+          painter.quads[drawn.quads + q - quads] = quad;
+        }
+        for (let n = numbers; n < painter.numbers.length; n++) painter.numbers[drawn.numbers + n - numbers] = painter.numbers[n];
+      }
+      while (painter.quads.length > quads) painter.quads.pop();
+      while (painter.numbers.length > numbers) painter.numbers.pop();
+      while (painter.batches.length > batches) painter.batches.pop();
+      painter.batches[batches - 1] = batch;
+    }
+  }
+  painter.share = 1.0;
+  painter.mask = 0;
+  painter.turn = 0;
+  return fits;
 }
 
 /// Whether nothing of a box can be seen once it is turned. The clip of a turned node has no edges, so only this leaves it out.

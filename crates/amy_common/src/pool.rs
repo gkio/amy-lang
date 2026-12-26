@@ -8,6 +8,11 @@ use std::ops::{Index, IndexMut};
 pub struct Id<T>(NonZeroU32, PhantomData<fn() -> T>);
 
 impl<T> Id<T> {
+    /// Which one it is of all in its pool.
+    pub fn index(self) -> usize {
+        self.0.get() as usize - 1
+    }
+
     fn at(index: usize) -> Self {
         Id(NonZeroU32::new(index as u32 + 1).unwrap(), PhantomData)
     }

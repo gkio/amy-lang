@@ -2,6 +2,7 @@
 import { Light, Space, Way, colorOf, circular, hex, into, lightOf, mixIn, partsIn } from "ui/css/color";
 import { Kind, Token, exact, word } from "ui/css/scan";
 import { AUTO, CURRENT, NONE } from "ui/css/style";
+import { Spring, chase } from "ui/motion";
 import { abs, acos, asin, atan, atan2, cos, exp, floor, log, max, min, pow, sin, sqrt, tan } from "math";
 
 export enum What { Word, Number, Px, Part, Em, Rem, Vw, Vh, Vmin, Vmax, Sum, Fr, Angle, Time, Color, List }
@@ -32,7 +33,8 @@ export struct Shade { x: Value, y: Value, blur: Value, spread: Value, color: i64
 /// One function of `transform` or `filter`.
 export struct Step { name: i64, count: i64, a: Value, b: Value, c: Value, d: Value, e: Value, f: Value }
 
-export enum Curve { Straight, Bezier, Steps, Points }
+/// A `Spring` has its pace in `a`, how calm it is in `b`, and the speed that it begins with in `c`, see `chase` in "ui/motion".
+export enum Curve { Straight, Bezier, Steps, Points, Spring }
 export struct Ease { curve: Curve, a: f64 = 0.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 0.0, from: i64 = 0, to: i64 = 0 }
 export struct Change { name: i64, lasts: f64 = 0.0, waits: f64 = 0.0, ease: Ease }
 export struct Motion { name: i64 = 0, lasts: f64 = 0.0, waits: f64 = 0.0, ease: Ease, count: f64 = 1.0, direction: i64 = 0, fill: i64 = 0, paused: bool = false }
@@ -887,6 +889,25 @@ export function ease(mut pool: Pool): Ease | null {
     return null;
   }
   const from = pool.at;
+  if (calls(pool, word("spring"))) {
+    // As in Motion: a time and how much it bounces, or what a real spring has.
+    let [stiffness, damping, mass, lasts, bounce, real] = [100.0, 10.0, 1.0, 0.5, 0.2, false];
+    while (!mark(pool, CLOSE)) {
+      const what = name(pool);
+      let n = number(pool);
+      if (n == null) { const t = time(pool); if (t != null) n = t / 1000.0; }
+      if (what == 0 || n == null) { pool.at = from; return null; }
+      if (what == word("stiffness")) { stiffness = max(n, 0.01); real = true; }
+      else if (what == word("damping")) { damping = max(n, 0.0); real = true; }
+      else if (what == word("mass")) { mass = max(n, 0.01); real = true; }
+      else if (what == word("duration")) lasts = max(n, 0.01);
+      else if (what == word("bounce")) bounce = max(0.0, min(n, 1.0));
+      else { pool.at = from; return null; }
+    }
+    const pace = real ? sqrt(stiffness / mass) : 6.283185307179586 / lasts;
+    const calm = real ? damping / (2.0 * sqrt(stiffness * mass)) : 1.0 - bounce;
+    return { curve: Curve.Spring, a: pace, b: max(0.05, min(calm, 1.0)) };
+  }
   if (calls(pool, word("cubic-bezier"))) {
     let four = [0.0, 0.0, 0.0, 0.0];
     for (let i = 0; i < 4; i++) {
@@ -943,9 +964,19 @@ function percent(mut pool: Pool): f64 | null {
   return peek(pool).kind == Kind.Percent ? share(pool) : null;
 }
 
+/// After how many seconds a spring rests, as far as anybody can see.
+export function restsAfter(ease: Ease): f64 { return ease.b >= 1.0 ? 9.2 / ease.a : 6.9 / (ease.b * ease.a); }
+/// How far a spring is after so many seconds. It goes beyond 1 and comes back.
+export function sprung(ease: Ease, seconds: f64): f64 {
+  let spring: Spring = { at: 0.0, speed: ease.c };
+  chase(mut spring, 1.0, seconds, ease.a, ease.b, 0.0);
+  return spring.at;
+}
+
 /// How far something is after `t` of its time, both from 0 to 1.
 export function eased(pool: Pool, ease: Ease, t: f64): f64 {
   if (ease.curve == Curve.Straight) return t;
+  if (ease.curve == Curve.Spring) return t >= 1.0 ? 1.0 : sprung(ease, t * restsAfter(ease));
   if (ease.curve == Curve.Steps) {
     const count = ease.a;
     if (ease.b == 3.0) return count <= 1.0 ? 0.0 : min(floor(t * count) / (count - 1.0), 1.0);

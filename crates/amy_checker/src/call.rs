@@ -581,6 +581,9 @@ impl Checker<'_> {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
         }
+        if args.iter().any(|arg| matches!(arg, Arg::Written(arg) if matches!(self.ast().exprs[*arg].kind, ExprKind::Named(..)))) {
+            args = self.by_name(func, ast, checked.len(), args, self.modules[self.decls[id].module].standard, span)?;
+        }
         self.place_block(func, checked.len(), &mut args)?;
         // The places of calls come last, and the compiler fills them in.
         let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(name) if name.text() == amy_ast::symbol::CALLER));
@@ -588,6 +591,7 @@ impl Checker<'_> {
         let defaults = func.params.iter().filter_map(|p| p.default);
         let least = params.len() - defaults.clone().count();
         if given < least || given > most && !func.variadic {
+            let (least, most, given) = (least - func.shared, most - func.shared, given - func.shared);
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` {}", func.name, super::takes(want, "argument", given)));
         }
@@ -667,6 +671,34 @@ impl Checker<'_> {
             T::Ref(inner) => node(K::Deref(call.into()), inner, span),
             _ => call,
         })
+    }
+
+    /// Puts arguments that say which parameter they are for in the order of those. `before` says how many are there already.
+    fn by_name(&self, func: &Func, defaults: &Ast, before: usize, args: Vec<Arg>, is_tag: bool, span: Span) -> Res<Vec<Arg>> {
+        let ast = self.ast();
+        let (named, mut sorted): (Vec<_>, Vec<_>) = args.into_iter().partition(|arg| matches!(arg, Arg::Written(arg) if matches!(ast.exprs[*arg].kind, ExprKind::Named(..))));
+        let mut named: Vec<_> = named.into_iter().map(|arg| {
+            let Arg::Written(arg) = arg else { unreachable!("only these have names") };
+            let ExprKind::Named(name, value) = ast.exprs[arg].kind else { unreachable!("just asked") };
+            (name, value, ast.exprs[arg].span)
+        }).collect();
+        for param in &func.params[(before + sorted.len()).min(func.params.len())..] {
+            if let Some(at) = named.iter().position(|(name, ..)| *name == param.name) {
+                sorted.push(Arg::Written(named.remove(at).1));
+            } else if let Some(value) = param.default {
+                if !matches!(defaults.exprs[value].kind, ExprKind::Ident(name) if name.text() == amy_ast::symbol::CALLER) {
+                    sorted.push(Arg::Default(value));
+                }
+            } else {
+                return err(span, format!("`{}` needs `{}`", func.name, param.name));
+            }
+        }
+        match named.first() {
+            // The program did not write the function, but a tag.
+            Some((name, _, at)) if is_tag => err(*at, format!("there is no attribute `{}` here", name.text().replace('_', "-"))),
+            Some((name, _, at)) => err(*at, format!("`{}` has no `{name}`", func.name)),
+            None => Ok(sorted),
+        }
     }
 
     /// Moves a block that was written after the call to where the function wants it: `row({ gap: 4 }) { ... }` is

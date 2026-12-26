@@ -446,7 +446,7 @@ function finish(mut gpu: Gpu, turn: i64) {
 }
 
 /// Draws all quads into a texture, and returns the work, which has to be committed.
-export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width: f64, height: f64, color: i64): Ptr<u8> {
+export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width: f64, height: f64, color: i64, clear: bool = false): Ptr<u8> {
   unsafe {
     gpu.turn = (gpu.turn + 1) % AHEAD;
     const turn = gpu.turn;
@@ -472,7 +472,8 @@ export function drawInto(mut gpu: Gpu, painter: Painter, texture: Ptr<u8>, width
     // Clears before, and stores after.
     sendNumber(target, "setLoadAction:\0", 2);
     sendNumber(target, "setStoreAction:\0", 1);
-    sendRect(target, "setClearColor:\0", ((color >> 16) & 255) as f64 / 255.0, ((color >> 8) & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, 1.0);
+    if (clear) sendRect(target, "setClearColor:\0", 0.0, 0.0, 0.0, 0.0);
+    else sendRect(target, "setClearColor:\0", ((color >> 16) & 255) as f64 / 255.0, ((color >> 8) & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, 1.0);
     const encoder = send1(work, "renderCommandEncoderWithDescriptor:\0", pass);
     if (size > 0) {
       send1(encoder, "setRenderPipelineState:\0", gpu.pipeline);

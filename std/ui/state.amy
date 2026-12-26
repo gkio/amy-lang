@@ -3,12 +3,14 @@
 //! tests can do everything that people do.
 import { Editor, Move } from "ui/edit";
 import { Glides } from "ui/glide";
-import { Event, Key, Sign, What } from "ui/events";
+import { Event, Happened, Key, Sign, What } from "ui/events";
 import { Chord } from "ui/keys";
 import { heightFor, layOut } from "ui/layout";
 import { Texts } from "ui/text";
 import { Theme, light } from "ui/theme";
-import { Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, Turn, join } from "ui/tree";
+import { Image } from "ui/image";
+import { Leavings } from "ui/leaving";
+import { BUTTON, FORM, LABEL, Node, Open, Pointer, Role, Shape, Slot, Slots, Tree, Turn, join } from "ui/tree";
 import { ceil, max, min } from "math";
 
 /// Where the window is that is being described, or null.
@@ -28,7 +30,7 @@ export const BLINKS = 10600000000;
 const LONGEST = 1000000000;
 
 /// What a window with a sheet asks for. Only `css` knows who does it, so that programs without one do not contain that.
-export enum Job { Place, Height, States, Paint, GoOn, Compare, End }
+export enum Job { Place, Height, States, Paint, GoOn, Compare, Repaint, End }
 export struct Task { job: Job, width: f64 = 0.0, height: f64 = 0.0, changed: bool = false, painter: Ptr<u8> = null }
 export struct Engine {
   code: Ptr<u8> = null
@@ -60,7 +62,10 @@ struct Said {
 }
 
 /// How often things happened, for measuring.
-export struct Counts { passes: i64 = 0, layouts: i64 = 0, boxes: i64 = 0, paints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
+export struct Counts { passes: i64 = 0, layouts: i64 = 0, boxes: i64 = 0, paints: i64 = 0, repaints: i64 = 0, frames: i64 = 0, events: i64 = 0 }
+
+/// ponytail: they stay as long as the window. A program with thousands of them needs a limit.
+export struct Loaded { path: string, picture: Image | null }
 
 export struct Ui {
   /// The one that is being described, and the one that the window shows.
@@ -71,6 +76,10 @@ export struct Ui {
   /// The look that a window begins with.
   given: Theme
   opens: Open[] = []
+  /// The elements that nobody describes any more, but that still move away.
+  leavings: Leavings = {}
+  /// The pictures that `<img>` read, by the names of their files.
+  loaded: Loaded[] = []
   editors: Editor[] = []
   /// The function that describes the window, with what it captured.
   code: Ptr<u8> = null
@@ -104,12 +113,22 @@ export struct Ui {
   pass: i64 = 0
   /// Whether it has to be described again, painted, and painted again soon because something moves.
   again: bool = true
+  /// Whether the body returned right after something was pressed, so that this pass did not describe everything. See `leave` in "html".
+  cut: bool = false
+  /// The last pass in which there was an element of HTML.
+  tagged: i64 = -1
   stale: bool = true
   moving: bool = false
   /// Set while the body runs, which can open a dialog with events of its own.
   busy: bool = false
   /// Whether the body wants to run again for the next picture.
   lively: bool = false
+  /// Whether that was so before the sheets had their say, and when it ran last.
+  asks: bool = false
+  /// Whether sheets moved something and nothing else is new since the last picture, and the nodes that look different then.
+  alone: bool = false
+  alters: i64[] = []
+  ranAt: i64 = 0
   /// Whether a sheet moves something, and what the body said then.
   moves: bool = false
   said: Said = {}
@@ -144,9 +163,23 @@ export struct Ui {
   byKey: bool = false
   /// What was pressed: the next pass tells whoever it is.
   hit: i64 = 0
+  /// How often in a row that was pressed.
+  clicks: i64 = 0
   /// What happened to the canvas or slider under the pointer in this pass.
   touched: i64 = 0
   touch: Event
+  /// The elements that want to know what the pointer does while it holds them, by what they said last. What it did since, as bits,
+  /// with the place, and whether it went far enough to be more than a press.
+  pullable: i64[] = []
+  pulled: i64 = 0
+  pulls: bool = false
+  letGo: i64 = 0
+  pressX: f64 = 0.0
+  pressY: f64 = 0.0
+  happened: Happened = {}
+  /// Who asked for the time that went by, and when.
+  tickOf: i64 = 0
+  tickAt: i64 = 0
   /// When a canvas last gave the wheel away.
   passedAt: i64 = -1000000000000
   /// A key that no control had a use for, and what becomes of it. `pressed` while the body is asked.
@@ -196,6 +229,38 @@ export struct Ui {
   touchedAt: i64 = 0
   glides: Glides
   counts: Counts
+}
+
+/// What the pointer did with an element that can be dragged, as bits: several can wait to be told.
+const PRESSED = 1;
+const BEGAN = 2;
+const WENT = 4;
+const ENDED = 8;
+/// So far, a press can go and still be one.
+const SLACK = 3.0;
+
+function wantsPulls(ui: Ui, id: i64): bool { return ui.pullable.includes(id); }
+
+/// Notes where the pointer is in an element.
+function noteAt(mut ui: Ui, id: i64, event: Event) {
+  const node = ui.nodeOf(id);
+  if (node < 0) return;
+  const own = ui.trees[1].nodes[node];
+  const before = ui.happened;
+  ui.happened = {
+    x: event.x - own.x, y: event.y - own.y, width: own.width, height: own.height, dx: before.dx, dy: before.dy, shift: event.shift, alt: event.alt,
+    main: ui.apple ? event.command : event.control,
+  };
+}
+
+/// Whether the pointer did this with an element since the last time, and says that it wants to know.
+export function takePull(mut ui: Ui, node: i64, bit: i64): bool {
+  const id = ui.trees[0].nodes[node].id;
+  if (!ui.pullable.includes(id)) ui.pullable.push(id);
+  if (ui.held != id && ui.letGo != id || (ui.pulled & bit) == 0 || ui.trees[0].nodes[node].disabled) return false;
+  ui.pulled = ui.pulled & ~bit;
+  ui.again = true;
+  return true;
 }
 
 export function newUi(shape: Ptr<u8>): Ui {
@@ -292,16 +357,24 @@ function describe(ui: Ptr<Ui>) {
     });
     own.slots.items[own.trees[0].nodes[0].slot].node = 0;
     own.opens.clear();
+    // The first pass that is through says who wants it.
+    if (!own.cut) own.pullable.clear();
+    own.cut = false;
     open(own, 0);
     const outer = amy_ui()[0];
     amy_ui()[0] = ui;
     own.busy = true;
     amy_describe(own.code, ui, own.body);
     own.busy = false;
+    own.asks = own.lively;
+    own.ranAt = own.time;
     amy_ui()[0] = outer;
-    close(own);
+    while (own.opens.length > 0) close(own);
+    own.slots.cut = own.cut ? own.slots.cut + 1 : 0;
+    if (own.cut) own.news = own.news | own.fresh;
     // Whoever this was for is gone.
     own.hit = 0;
+    if (!own.cut) { own.pulled = 0; own.letGo = 0; own.happened.dx = 0.0; own.happened.dy = 0.0; }
     own.typed.clear();
     own.touched = 0;
     // What was above the question is told as well.
@@ -335,7 +408,10 @@ export function settle(ui: Ptr<Ui>) {
       if (own.moves) keepSaid(own);
       // Right before the nodes get their texts: the numbers of those that go can stand for others then.
       own.texts.prune();
+      if (own.trees[1].moves.length > 0 || own.leavings.moves.length > 0 || own.leavings.items.length > 0) own.leavings.join(mut own.trees[1], mut own.slots, own.pass);
       arrange(own);
+      // Without them, everything has another place.
+      if (own.leavings.done()) continue;
       if (own.leap != 0) { endLeap(own); continue; }
       if (own.leapTo != 0) {
         // The list goes on to describe the row that has the keyboard.
@@ -366,11 +442,17 @@ export function settle(ui: Ptr<Ui>) {
 
 // ---- what only moves ----
 
-/// Whether the first items of two lists are the same to the byte. New fields count as well then. Bytes at the end of a struct that
-/// belong to no field can differ, which only means that more is worked out than needed. A node has none, see `Node.rest`.
+/// Whether the first items of two lists are the same. New fields count as well then. All bytes at once is the quick way, and nearly
+/// always the answer. But some structs have bytes that belong to no field, and hold anything: only the fields say whether those differ.
 function begin<T>(a: T[], b: T[], count: i64): bool {
-  unsafe { return count == 0 || memcmp(a._items as Ptr<u8>, b._items as Ptr<u8>, count * __size<T>()) == 0; }
+  unsafe {
+    const size = __size<T>();
+    if (count == 0 || memcmp(a._items as Ptr<u8>, b._items as Ptr<u8>, count * size) == 0) return true;
+    for (let i = 0; i < count; i++) if (memcmp(__address(a[i]) as Ptr<u8>, __address(b[i]) as Ptr<u8>, size) != 0 && !alike(a[i], b[i])) return false;
+    return true;
+  }
 }
+function alike<T>(a: T, b: T): bool { return __same(a, b); }
 export function same<T>(a: T[], b: T[]): bool { return a.length == b.length && begin(a, b, a.length); }
 
 /// Keeps what the body said, before the rules change it.
@@ -422,11 +504,43 @@ function goOn(ui: Ptr<Ui>): bool {
     if (own.themes.length != own.said.given || !begin(own.themes, own.said.themes, own.said.given)) return false;
     own.trees.swap(0, 1);
     for (let i = own.said.given; i < own.said.themes.length; i++) own.themes.push(own.said.themes[i]);
-    if (around(own) != own.said.around || !serve(own.engine, ui, { job: Job.GoOn }).changed) { goBack(own); return false; }
+    if (around(own) != own.said.around || !goAlong(ui)) { goBack(own); return false; }
     own.said.pass = own.pass;
-    own.over = own.inside() ? find(own, own.x, own.y) : 0;
     if (own.checks) serve(own.engine, ui, { job: Job.Compare });
     return true;
+  }
+}
+
+/// Lets the sheets move what they do. If that is all that is new, the next picture is the last one with a few changes.
+function goAlong(ui: Ptr<Ui>): bool {
+  unsafe {
+    mut own = ui[0];
+    const quiet = own.alone || !own.stale;
+    own.alone = false;
+    if (!serve(own.engine, ui, { job: Job.GoOn }).changed) return false;
+    const over = own.inside() ? find(own, own.x, own.y) : 0;
+    own.alone = quiet && over == own.over;
+    own.over = over;
+    own.stale = true;
+    return true;
+  }
+}
+
+/// How long only the sheets can move things until the body runs again, in nanoseconds. It may show the time, or how far something is,
+/// and nobody has to tell the window about that.
+const ALONE = 50000000;
+
+/// The next picture while only the sheets move something: without the body, whose nodes still stand as they were. Returns false if that
+/// is not enough. Then the window has to be described, as if this had not been. Whoever wants each picture says so with `animate`.
+export function carryOn(ui: Ptr<Ui>): bool {
+  unsafe {
+    mut own = ui[0];
+    if (!own.moves || own.asks || own.again || own.events.length > 0 || own.busy || own.said.pass != own.pass || own.popups.length > 0) return false;
+    if (own.time - own.ranAt >= ALONE || own.time - own.said.at >= LONGEST || own.pressed || own.chord.steps.length > 0 || around(own) != own.said.around) return false;
+    own.lively = false;
+    if (!goAlong(ui)) { own.lively = true; return false; }
+    if (own.checks) serve(own.engine, ui, { job: Job.Compare });
+    return !restate(ui);
   }
 }
 
@@ -445,6 +559,7 @@ function glide(mut ui: Ui) {
 /// Finds a place for everything in the last tree.
 export function arrange(mut ui: Ui) {
   ui.counts.layouts += 1;
+  ui.alone = false;
   place(ui);
   if (ui.popups.length > 0) movePopups(ui);
   keepFocus(ui);
@@ -570,6 +685,7 @@ export function update(ui: Ptr<Ui>) {
       at += 1;
       own.counts.events += 1;
       if (accept(own, event) || restate(ui)) settle(ui);
+      own.alone = false;
     }
     own.events.clear();
   }
@@ -671,7 +787,11 @@ export function find(ui: Ui, x: f64, y: f64): i64 {
   const nodes = ui.trees[1].nodes;
   const top = topAt(ui, x, y);
   if (!reaches(ui, top)) return 0;
-  for (let at = top; at > 0; at = nodes[at].parent) if (takes(nodes[at].role)) return nodes[at].disabled ? 0 : nodes[at].id;
+  for (let at = top; at > 0; at = nodes[at].parent) {
+    if (takes(nodes[at].role)) return nodes[at].disabled ? 0 : nodes[at].id;
+    // A `<label>` stands for the control in it.
+    if (nodes[at].tag == LABEL) for (let i = at + 1; i < nodes[at].end; i++) if (takes(nodes[i].role)) return nodes[i].disabled ? 0 : nodes[i].id;
+  }
   // The line of a splitter, which has nothing in it, can also be caught a little beside it, on the part that comes after it.
   for (let at = top; at > 0; at = nodes[at].parent) if (nodes[at - 1].handle && acts(nodes[at - 1]) && contains(ui, at - 1, x, y)) return nodes[at - 1].id;
   return 0;
@@ -736,6 +856,17 @@ function movePointer(mut ui: Ui, own event: Event): bool {
     clickText(ui, node, event);
     return showCursor(ui);
   }
+  if (wantsPulls(ui, ui.held)) {
+    const [x, y] = [event.x - ui.pressX, event.y - ui.pressY];
+    if (!ui.pulls && x * x + y * y < SLACK * SLACK) return false;
+    // What it went until now counts too, so that nothing stays behind the pointer.
+    ui.happened.dx += ui.pulls ? event.dx : x;
+    ui.happened.dy += ui.pulls ? event.dy : y;
+    ui.pulled = ui.pulled | (ui.pulls ? WENT : BEGAN | WENT);
+    ui.pulls = true;
+    noteAt(ui, ui.held, event);
+    return true;
+  }
   return tell(ui, ui.held, event);
 }
 
@@ -775,7 +906,7 @@ function pressPointer(mut ui: Ui, own event: Event): bool {
     return tell(ui, id, event);
   }
   if (event.button != 0 && (event.button != 1 || role != Role.Input)) return false;
-  if (event.button == 0) ui.held = id;
+  if (event.button == 0) { ui.held = id; ui.clicks = event.clicks; }
   if (role == Role.Input) {
     focusOn(ui, id, false);
     if (ui.trees[1].nodes[node].disabled) return false;
@@ -783,6 +914,17 @@ function pressPointer(mut ui: Ui, own event: Event): bool {
     return true;
   }
   if (role == Role.Option || role == Role.Slider) focusOn(ui, id, false);
+  ui.happened = {};
+  noteAt(ui, id, event);
+  ui.pulls = false;
+  ui.pressX = event.x;
+  ui.pressY = event.y;
+  if (wantsPulls(ui, id)) {
+    // Whoever types somewhere is done with it, and keys are for the window again.
+    focusOn(ui, 0, false);
+    ui.pulled = PRESSED;
+    return true;
+  }
   return tell(ui, id, event);
 }
 
@@ -800,6 +942,13 @@ function releasePointer(mut ui: Ui, own event: Event): bool {
   const node = ui.nodeOf(id);
   if (node < 0 || bar) return false;
   if (touches(ui.trees[1].nodes[node].role)) return tell(ui, id, event);
+  if (ui.pulls && wantsPulls(ui, id)) {
+    ui.pulls = false;
+    ui.pulled = ui.pulled | ENDED;
+    ui.letGo = id;
+    noteAt(ui, id, event);
+    return true;
+  }
   // Whoever leaves a button before letting go does not want it any more.
   if (over != id || event.button != 0 || ui.trees[1].nodes[node].role == Role.Input) return false;
   ui.hit = id;
@@ -1053,6 +1202,30 @@ function nextFocus(mut ui: Ui, back: bool): bool {
   return true;
 }
 
+/// The `<form>` that a node is in, or -1.
+function formOf(nodes: Node[], node: i64): i64 {
+  let at = nodes[node].parent;
+  while (at >= 0 && nodes[at].tag != FORM) at = nodes[at].parent;
+  return at;
+}
+
+/// Whether the form that begins at `node` is sent: with Enter in one of its fields, or with a `<button>` that does nothing else. It is
+/// not if the first of its buttons is disabled.
+export function takeSubmit(mut ui: Ui, node: i64): bool {
+  if (ui.hit == 0) return false;
+  let [found, sends, asked] = [false, true, false];
+  for (let i = node + 1; i < ui.trees[0].nodes.length; i++) {
+    const own = ui.trees[0].nodes[i];
+    if (own.tag == BUTTON && !asked) { asked = true; sends = !own.disabled; }
+    if (own.id == ui.hit && !own.disabled && (own.role == Role.Input || own.tag == BUTTON)) found = true;
+  }
+  if (!found) return false;
+  ui.hit = 0;
+  if (!sends) return false;
+  ui.again = true;
+  return true;
+}
+
 function pressKey(mut ui: Ui, own event: Event): bool {
   // What repeats is no second key.
   if (ui.chord.waits(ui.time) && event.repeated) return false;
@@ -1075,9 +1248,11 @@ function pressKey(mut ui: Ui, own event: Event): bool {
     ui.touchedAt = ui.time;
     // Nobody else gets the keys that mean something for text, wherever in the body they are asked for.
     if (pressText(ui, node, event)) return true;
+    if (event.key == Key.Enter && plain && !event.repeated && formOf(ui.trees[1].nodes, node) >= 0) { ui.hit = ui.focus; return true; }
   } else if (node >= 0 && plain && !event.repeated && (event.key == Key.Space || event.key == Key.Enter && role != Role.Checkbox && role != Role.Radio) && acts(ui.trees[1].nodes[node]) && !touches(role) && !(event.key == Key.Space && role == Role.Option && ui.sought != "" && ui.time - ui.soughtAt < WORD)) {
     ui.showFocus = true;
     ui.stale = true;
+    ui.clicks = 1;
     if (event.key == Key.Enter) { ui.hit = ui.focus; return true; }
     // As for the pointer, letting go counts.
     ui.held = ui.focus;

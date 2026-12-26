@@ -190,7 +190,19 @@ print(square(3))                               // 9
 
 If only the statements after it use a `const`, it is made when the program runs, and `const now = clock()` is fine there.
 
-Any other variable outside of functions belongs to the statements around it, and functions cannot see it.
+A `let` outside of functions belongs to the statements around it, and **the functions of the same file can use and change it**:
+
+```ts
+let count = 0
+function add() { count++ }
+add()
+print(count)   // 1
+```
+
+The compiler passes it along with each call, so it is no global variable: what holds for a borrowed or `mut` parameter holds here as well. A
+list cannot change while somebody goes through it, and a function cannot give the variable away: `past.push(clips.clone())`. A
+function that is given another one, as in `card(() => add())`, hands it the variables too. Methods and other files do not see them.
+Any other `const`, whose value is only known when the program runs, cannot be used by functions.
 
 ## Functions
 
@@ -409,6 +421,9 @@ A **borrow** lasts from where it is made to the last use of the variable holding
 
 - the source of a `const` borrow cannot be changed, moved or freed;
 - the source of a `mut` borrow cannot be used at all.
+
+A branch that always returns is a way of its own: what comes after it does not count there. So a loop can remove the item it borrows, if it
+returns right after: `if (gone) { remove(todos, todo.id); return }`.
 
 ```ts
 let grid = [[1, 2], [3, 4]]
@@ -668,6 +683,9 @@ no such item.
 | --- | --- |
 | `xs.length` | number of items |
 | `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
+| `xs.remove(i)`, `xs.insert(i, x)` | take the item at `i` out and return it, or put one there; the others move up or down |
+| `xs.removeWhere(test)` | drops the items that pass and returns how many, without copying the others |
+| `xs.clone()` | a copy that shares nothing, also of the texts and arrays in its items; every other value has `clone()` too |
 | `xs.at(i)` | the item, or `null`; negative positions count from the end |
 | `xs.slice(from, to)` | borrows a part, without copying |
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`, also if `from` is past the end; whether there is one. NaN is equal to nothing, so it is never found |
@@ -1909,7 +1927,22 @@ gets a number and returns a result.
 
 ### Windows
 
-`"ui"` shows windows that a graphics processor draws:
+They can be written with tags, as in HTML. Between tags is HTML, between `{ }` is Amy, and nothing is imported:
+
+```ts
+let count = 0
+
+<html>
+  <title>Counter</title>
+  <button onclick={count++} while-tap={{ scale: 0.95 }}>Pressed {count} times</button>
+</html>
+```
+
+A `<` starts a tag where a statement can start, or after `=>`, `return` and `{` in a tag, where no comparison can be. Each element becomes a call of a
+function in `std/html.amy`, and `<Card title="Sound">` one of `Card`, with attributes as arguments by name. [html.md](.agents/skills/amy-lang/references/html.md)
+has all of it, and what is still missing.
+
+`"ui"` has the functions below that, and shows windows that a graphics processor draws:
 
 ```ts
 import { button, row, text, window } from "ui"

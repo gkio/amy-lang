@@ -1,0 +1,24 @@
+// Functions use and change what is declared at the top level, also through functions that are passed.
+let count = 0
+let names: string[] = []
+let title = "old"
+function add() { count++; names.push("n") }
+function twice(run: () => void) { run(); run() }
+function both(run: () => void) { twice(run); add() }
+function rename(text: string) { title = text.clone() }
+function total(): i64 { return count + names.length }
+add()
+twice(add)
+both(() => { count += 10 })
+rename("new")
+print(total())
+//= 28
+print(title)
+//= new
+// A parameter with the same name is another one.
+function own(count: i64): i64 { return count + 1 }
+print(own(1))
+//= 2
+for (let i = 0; i < 2; i++) twice(() => { names.push(`${i}`) })
+print(names.join())
+//= n,n,n,n,0,0,1,1
