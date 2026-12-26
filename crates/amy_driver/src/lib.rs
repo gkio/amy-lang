@@ -12,7 +12,6 @@ pub mod object;
 use amy_checker::{Entry, Program};
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
-use amy_common::phases::timed;
 use amy_common::source::Sources;
 use amy_common::target::Target;
 use crate::loader::{Contents, Loader, Loads};
@@ -59,12 +58,7 @@ fn generate<G>(loader: &mut Loader, input: Input<'_>, mode: Mode, how: impl FnOn
         Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d))?,
     };
     let files = loader.files(&[Entry::whole(entry)], false)?;
-    let mut program = files.check()?;
-    // A page goes on after that, and whoever looks for leaks or at the memory wants to see it freed.
-    if matches!(mode, Mode::Fast | Mode::Quick) && !program.target.web() {
-        timed("end", |left: &usize| format!("{left} variables"), || amy_checker::end::leave(&mut program, files.sources));
-    }
-    Ok(how(&program, files.sources, mode))
+    files.compile(mode, how)
 }
 
 /// The same for a library, from which C can call the `extern` functions that are written in the file and in those it imports.

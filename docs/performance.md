@@ -329,6 +329,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
 - **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
 
+### What a program leaves unsaid is looked for in its own functions first
+
+- **Why:** whether a function changes a parameter, or a text needs a copy, only shows while the code is checked. Then all of it was checked again, with the library: 9,304 functions for a program of AmyRepo that needs 146, in four rounds.
+  A small program with one text to copy checked its 381 functions twice, nearly all of them from the library, where nothing ever shows.
+- **Decision:** each round checks the functions of the program first, also those that only turn up while the library is checked, and ends there if something new came up. If that is nothing but texts to copy, only the functions around these
+  are checked again right away. The last round still checks everything with all that is known, so nothing depends on the shortcuts being complete.
+- **Not taken:** keeping the results of the last round for functions that nothing changed for. It would save up to another two thirds, but each question of the checker about something unsaid would have to be noted, also those behind its caches.
+- **Cost:** none found. What is spared and what a function changes is only decided after a complete round, or texts would be copied for functions that nobody looked into yet.
+- **Numbers**, million instructions of `amy ir`: `affected.amy` of AmyRepo 3,494 → 2,281, AmyKanban 802 → 643, AmyGit 938 → 803, `light.amy` 575 → 463, `log.amy` 275 → 212, `hello` the same. Of 1,308 programs in this repository, 1,307 get the same
+  code. The other one copies one text less.
+
 ### One walk finds all types that contain themselves
 
 - **Why:** a struct that holds a box of its own type, and a type without end, are found by going through what a type stores. The compiler did that once for each type, so types in layers (`struct S2 { a: S1[], b: S1 | null }`) cost the
@@ -1114,6 +1125,14 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and 394 after 400. A server that gets 160,000 connections, 50 at
   a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
 
+### Zeros in front of a JSON number are no digits
+
+- **Why:** a number of up to 19 digits is made at once, and one with more goes to `strtod`. The zeros of `0.0012…` counted as digits, so small numbers with 17 of their own, as most programs write them, took the slow way.
+- **Decision:** the zeros are counted only where a number would be too long, in the function that calls `strtod` otherwise. So the usual way stays as it was.
+- **Rejected:** counting them in front and going on in the usual way. The reader then kept less in registers, and usual numbers took 11 to 18 % more instructions.
+- **Numbers**, median of 9 in turns for each number read: `0.00` and 17 digits 131 → 50 cycles, 636 → 280 instructions. 16 digits 197 instructions and 38 cycles, three and three 199 and 46, both as before. 400,000 random numbers are the same
+  as with `strtod`.
+
 ### JSON is checked for UTF-8 once, when it is finished ([#61](https://github.com/gkio/amy-lang/issues/61))
 
 - **Why:** a `string` can hold any bytes, and JSON may not. This costs time and is no gain: without it, other programs refuse what Amy writes.
@@ -1348,7 +1367,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 - **The main thread and a light task** need 12,000 cycles for a question and its answer, two light tasks 360, Go 930. It is the price of waking a system thread, C needs as long. Put the asking side into a `group.task`.
 - **Inserting into the middle of an array** by hand is 4 to 5 times slower than `memmove`. There is no `insert` in the library.
 - **JSON objects whose fields come in another order** than in the struct: 1.3 times slower with 10 fields, 4 with 50, 9 with 200.
-- **JSON floats below 0.01 with 17 digits** take 41 instead of 12 ns, since `number` counts the zeros in front.
 - **`log.info` with 200 KB** in one message takes 3.2 times as long as C, because it looks at each byte.
 - **A number that changes inside of a `css()` text** of 300 rules costs 90 times an inline `css`. More than 2,000 nodes with an inline style of their own: 2.6 times the instructions.
 

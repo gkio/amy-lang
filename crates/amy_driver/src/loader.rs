@@ -84,7 +84,12 @@ impl Files<'_> {
 
     /// Makes LLVM IR, or the full error report. `generate` is one of the functions of `amy_codegen`.
     pub fn compile<G>(&self, mode: Mode, generate: impl FnOnce(&Program, &Sources, Mode) -> G) -> Result<G, String> {
-        self.check().map(|program| timed("generate*", |_| String::new(), || generate(&program, self.sources, mode)))
+        let mut program = self.check()?;
+        // Tests and pages go on after the top level, and whoever looks for leaks or at the memory wants to see it freed.
+        if matches!(mode, Mode::Fast | Mode::Quick) && self.tests.is_none() && !self.target.web() {
+            timed("end", |left: &usize| format!("{left} variables"), || amy_checker::end::leave(&mut program, self.sources));
+        }
+        Ok(timed("generate*", |_| String::new(), || generate(&program, self.sources, mode)))
     }
 }
 

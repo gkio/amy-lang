@@ -309,7 +309,8 @@ impl Entry {
 /// hear when a file got to its end, if there is one. `inspector` reads the module `INSPECTOR`, if it turns out to be missing.
 ///
 /// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
-/// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
+/// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows. The functions of
+/// the program come first each time, since it shows in them: `own_first` ends as soon as they are done if there is something new.
 pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>, inspector: impl Fn() -> Loaded) -> Result<Program, Vec<Diag>> {
     let late = OnceCell::new();
     let all = || modules.iter().chain(late.get());
@@ -427,6 +428,8 @@ struct Checker<'a> {
     copied: Map<Span, Why>,
     /// Where `text.split(separator)[i]` is, which borrows that part of the text.
     parts: Vec<Span>,
+    /// Whether the last attempt ended before everything was checked.
+    ended_early: bool,
     /// The texts that are not copied because a function should leave them alone.
     spared: Vec<Spared>,
     /// Types that `complete` is done with.
@@ -765,6 +768,7 @@ impl<'a> Checker<'a> {
             found: Set::default(),
             copied: Map::default(),
             parts: Vec::new(),
+            ended_early: false,
             spared: Vec::new(),
             completed: Vec::new(),
             starts_threads: false,
@@ -808,11 +812,80 @@ impl<'a> Checker<'a> {
                 Err(e) => self.errors.push(e),
             }
         }
-        self.functions(&mut next);
-        self.look_at_unused();
-        self.functions(&mut next);
+        for unused in [false, true] {
+            if unused {
+                self.look_at_unused();
+            }
+            self.ended_early = !self.own_first(&mut next);
+            if self.ended_early {
+                return mains;
+            }
+        }
         self.definitions();
         mains
+    }
+
+    /// Checks the instances from `next` on, but always the functions of the program before those of the library. What is implied shows
+    /// in them, and then all is checked again, so it ends as soon as they are done. Returns whether everything was checked.
+    fn own_first(&mut self, next: &mut usize) -> bool {
+        let (mut own, mut copied) = (*next, Vec::new());
+        loop {
+            while own < self.instances.len() && self.endless.is_none() {
+                if let State::Unchecked(decl, _) = self.instances[own].state && !self.modules[self.decls[decl].module].standard {
+                    self.function(own);
+                }
+                own += 1;
+            }
+            // Whoever asks about a file in an editor only asks once.
+            if self.question.is_none() && self.endless.is_none() {
+                if let Some(first) = self.copy_alone(&mut copied) {
+                    own = first;
+                    continue;
+                }
+                self.found.extend(copied.drain(..));
+                if !self.found.is_empty() {
+                    return false;
+                }
+            }
+            while *next < self.instances.len() && !matches!(self.instances[*next].state, State::Unchecked(..)) {
+                *next += 1;
+            }
+            if *next == self.instances.len() || self.endless.is_some() {
+                return true;
+            }
+            self.function(*next);
+        }
+    }
+
+    /// If nothing was found but texts that have to be copied, only the functions around them can need more. So these are checked again right
+    /// away, before all of them are. Moves what was found to `copied`, and returns the first of those functions, or `None` if there is more to it.
+    fn copy_alone(&mut self, copied: &mut Vec<Implied>) -> Option<usize> {
+        if self.found.is_empty() {
+            return None;
+        }
+        let mut around = Set::default();
+        for implied in &self.found {
+            let Implied::Copied(at) = implied else { return None };
+            let holds = |decl: &Decl| {
+                let module: &Loaded = self.modules[decl.module];
+                let body = decl.func.body.map(|body| &module.module.ast.stmts[body]);
+                !module.standard && matches!(body, Some([first, .., last] | [first @ last]) if first.span.lo <= at.lo && at.hi <= last.span.hi)
+            };
+            let before = around.len();
+            around.extend(self.decls.iter().enumerate().filter(|(_, decl)| holds(decl)).map(|(id, _)| id));
+            // At the top level, or in the default of a parameter.
+            if around.len() == before {
+                return None;
+            }
+        }
+        let again: Vec<_> = self.instance_ids.iter().filter(|((decl, _), id)| around.contains(decl) && matches!(self.instances[**id].state, State::Done(_) | State::Failed)).map(|((decl, targs), id)| (*id, *decl, targs.clone())).collect();
+        let first = again.iter().map(|(id, ..)| *id).min()?;
+        for (id, decl, targs) in again {
+            self.instances[id].state = State::Unchecked(decl, targs);
+        }
+        copied.extend(self.found.iter().copied());
+        self.implied.extend(self.found.drain());
+        Some(first)
     }
 
     /// What the check came to: all mistakes. Fails with what turned out to be implied and was not known before. `spared` has

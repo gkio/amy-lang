@@ -63,3 +63,7 @@ for (let i = 0; i < 70; i++) {
 // JSON has no such numbers.
 print(JSON.stringify([1.0 / 0.0, 0.0 / 0.0, 1e21, 0.000001]))
 //= [null,null,1e+21,0.000001]
+// Zeros in front are no digits that count: 17 after them, 19, and then more than fit.
+const tiny: f64[] = try JSON.parse("[0.0012345678901234567, -0.0001234567890123456789, 0.00012345678901234567890123, 0.00000000000000000000000]")
+print(JSON.stringify(tiny))
+//= [0.0012345678901234567,-0.00012345678901234567,0.00012345678901234567,0]
