@@ -1,7 +1,7 @@
 //! Files.
 import { systemError } from "system";
 import { lastError, forgetError } from "system/errors";
-import { appending, cloneFile, kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, endWatch, takeEvents, rightsOf } from "fs/system";
+import { appending, cloneFile, kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, endWatch, takeEvents, modeOf } from "fs/system";
 
 extern function open(path: Ptr<u8>, flags: i32, ...): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
@@ -21,6 +21,7 @@ extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>;
 extern function mkstemp(path: Ptr<u8>): i32;
 extern function fchmod(file: i32, rights: i32): i32;
 extern function fsync(file: i32): i32;
+extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64;
 extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32;
 
 /// The content of a file. Text is expected to be UTF-8, but this is not checked.
@@ -130,14 +131,14 @@ export function replaceFile(path: string, text: string) throws {
     let room: u8[4096] = __uninit();
     const whole = realpath(name._bytes._items, __address(room[0]));
     if (whole == null) throw systemError("cannot open", path);
-    const rights = rightsOf(whole);
-    if (rights < 0) throw systemError("cannot open", path);
+    const mode = modeOf(whole, false);
+    if (mode < 0) throw systemError("cannot open", path);
     // In the same folder, since a file can only be renamed on its disk.
     let made = __text(whole, strlen(whole)).clone();
     made.push(".XXXXXX\0");
     let file: File = { _number: mkstemp(made._bytes._items), _path: "" };
     if (file._number < 0) throw systemError("cannot create a file beside", path);
-    if (!writeAll(file._number, text._bytes) || fchmod(file._number, rights) != 0 || fsync(file._number) != 0 || file._close() != 0 || rename(made._bytes._items, whole) != 0) {
+    if (!writeAll(file._number, text._bytes) || fchmod(file._number, mode & 0o7777) != 0 || fsync(file._number) != 0 || file._close() != 0 || rename(made._bytes._items, whole) != 0) {
       const error = systemError("cannot replace", path);
       unlink(made._bytes._items);
       throw error;
@@ -210,6 +211,48 @@ export function exists(path: string): bool {
 /// other, and npm gives all files the same one. No program can set `changed`: when the content, the name, the owner or the
 /// date was last changed. Whoever keeps what is in a file has to compare all three.
 export struct FileInfo { size: i64, modified: i64, changed: i64 }
+
+export enum FileKind { File, Folder, Link, Other }
+
+/// What is at a path, or `null` if there is nothing. A link is not followed: it is a `Link`, also if it leads nowhere. This is the
+/// cheapest question there is, about a microsecond.
+export function fileKind(path: string): FileKind | null {
+  unsafe {
+    let name: u8[4096] = __uninit();
+    if (!fits(path, mut name)) return null;
+    const mode = modeOf(__address(name[0]), true);
+    if (mode < 0) return null;
+    // The same numbers on all systems.
+    switch (mode >> 12 & 15) {
+      case 8: return FileKind.File;
+      case 4: return FileKind.Folder;
+      case 10: return FileKind.Link;
+      default: return FileKind.Other;
+    }
+  }
+}
+
+/// Where a link leads, as it is written in it: often from the folder that has the link. `null` if there is no link.
+export function readLink(path: string): string | null {
+  unsafe {
+    let name: u8[4096] = __uninit();
+    let to: u8[4096] = __uninit();
+    if (!fits(path, mut name)) return null;
+    const size = readlink(__address(name[0]), __address(to[0]), 4096);
+    return size < 0 ? null : __text(__address(to[0]), size).clone();
+  }
+}
+
+/// Puts the path for C into `name`, without memory of its own. No system takes a longer one.
+function fits(path: string, mut name: u8[4096]): bool {
+  if (path.length >= 4096) return false;
+  for (let i = 0; i < path.length; i++) {
+    if (path[i] == 0) return false;
+    name[i] = path[i];
+  }
+  name[path.length] = 0;
+  return true;
+}
 
 /// What the system knows of a file, without opening it. `null` if there is none.
 export function fileInfo(path: string): FileInfo | null {

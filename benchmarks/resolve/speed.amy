@@ -1,0 +1,65 @@
+//! Resolves a list of imports: `speed LIST browser|node|types|nodetypes THREADS TIMES [print]`. A line of the list is `file TAB i|r TAB name`.
+//! `cold` starts with nothing known, `warm` asks again.
+import { now } from "clock"
+import { readFile } from "fs"
+import { args } from "process"
+import { Atomic } from "shared"
+import { Group } from "tasks"
+import { Answer, Found, Resolver, Way, forBrowser, forNode } from "../../apps/resolve/resolve"
+import { TypeRules } from "../../apps/resolve/types"
+
+struct Import { file: string, way: Way, name: string }
+
+const words = args()
+const mode = words[1].clone()
+const list: Import[] = []
+for (const line of (try readFile(words[0])).split("\n")) {
+  const parts = line.split("\t")
+  if (parts.length >= 3) list.push({ file: parts[0].clone(), way: parts[1] == "r" ? Way.Require : Way.Import, name: parts[2].clone() })
+}
+const threads = parseInt(words[2]) ?? 1
+const times = parseInt(words[3]) ?? 1
+
+function find(resolver: Resolver, mode: string, one: Import): Found {
+  return mode.endsWith("types") ? resolver.types(one.file, one.name, one.way, { isNode: mode == "nodetypes" } as TypeRules) : resolver.find(one.file, one.name, one.way)
+}
+
+function all(resolver: Resolver, mode: string, list: Import[], threads: i64): i64 throws {
+  const found = new Atomic(0)
+  if (threads == 1) { for (const one of list) if (find(resolver, mode, one).answer != Answer.Missing) found.add(1) }
+  else {
+    const next = new Atomic(0)
+    const group = new Group()
+    for (let i = 0; i < threads; i++) group.thread(() => {
+      let count = 0
+      while (true) {
+        const from = next.add(32)
+        if (from >= list.length) break
+        for (let k = from; k < from + 32 && k < list.length; k++) if (find(resolver, mode, list[k]).answer != Answer.Missing) count++
+      }
+      found.add(count)
+    })
+  }
+  return found.load()
+}
+
+let cold = 1 << 60
+let warm = 1 << 60
+let found = 0
+for (let i = 0; i < times; i++) {
+  const start = now()
+  const resolver = new Resolver(mode == "node" ? forNode() : forBrowser())
+  found = try all(resolver, mode, list, threads)
+  const between = now()
+  try all(resolver, mode, list, threads)
+  if (between - start < cold) cold = between - start
+  if (now() - between < warm) warm = now() - between
+}
+printError(`amy ${mode} ${threads} threads: cold ${cold / 1000} us, warm ${warm / 1000} us, ${found} of ${list.length} found`)
+if (words.length > 4) {
+  const resolver = new Resolver(mode == "node" ? forNode() : forBrowser())
+  for (const { file, name, way } of list) {
+    const one = find(resolver, mode, { file: file.clone(), name: name.clone(), way })
+    print(`${file}\t${way == Way.Require ? "r" : "i"}\t${name}\t${one.answer == Answer.Missing ? `! ${one.reason as i64} ${one.path}` : one.answer == Answer.Empty ? "@empty" : one.path}\t${resolver.owner(file).path}`)
+  }
+}

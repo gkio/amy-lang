@@ -1,7 +1,7 @@
 //! Values that several tasks use and change. Only whoever has its turn gets to see what a `Mutex` protects, and an
-//! `Atomic` has a number that each task changes in one step.
+//! `Atomic` has a number that each task changes in one step. A `Cache` keeps what was found out, for all of them to read.
 import { now } from "threads/system";
-import { amy_load, amy_peek, amy_replace, amy_store, amy_add, amy_swap, amy_pause, usePool, Worker } from "threads/pool";
+import { amy_load, amy_peek, amy_replace, amy_store, amy_add, amy_swap, amy_pause, amy_pointer, usePool, Worker } from "threads/pool";
 import { DONE, claim, finishWait, holdShortly, noteMutex, releaseShortly, resume, startWait, takeTurn, waitShortly } from "threads/light";
 
 /// Like `amy_load`, and all threads agree on the order of everything that was changed or read this way.
@@ -193,4 +193,152 @@ extend Atomic<i64> {
   add(more: i64): i64 { unsafe { return amy_add(this._number, more); } }
   /// Stores a number and returns the one from before.
   exchange(value: i64): i64 { unsafe { return amy_swap(this._number, value); } }
+}
+
+/// What was found out once and stays as it is, for all tasks:
+///
+///     const sizes = new Cache<string, i64>();
+///     paths.parallelMap(path => sizes.get(path) ?? sizes.add(path, sizeOf(path)));
+///
+/// `get` takes no lock and writes nothing, so any number of threads can read at once, also the same value. What `get` and
+/// `add` return is a borrow, as with a map. It stays good, since only `deleteIf` removes something, and that needs the
+/// cache for itself.
+export struct Cache<K, V> {
+  _parts: Ptr<CachePart>
+
+  static new(): Cache<K, V> {
+    // The first map that gets a key finds the random numbers that all hashes depend on.
+    let first = new Map<i64, bool>();
+    first.set(0, true);
+    unsafe {
+      const parts = calloc(PARTS, __size<CachePart>()) as Ptr<CachePart>;
+      if (parts == null) panic("out of memory");
+      return { _parts: parts };
+    }
+  }
+
+  /// The value of `key`, or `null` if nobody has added it yet.
+  get(key: K): ref V | null {
+    unsafe {
+      const hash = key._hash();
+      const found = this._find(hash, key);
+      if (found == null) return null;
+      return found[0].value;
+    }
+  }
+
+  /// Adds a value and returns the one that is there now. If another task was faster, that is its value: both found out the same.
+  add(key: K, own value: V): ref V {
+    unsafe {
+      const hash = key._hash();
+      const mine = malloc(__size<CacheEntry<K, V>>()) as Ptr<CacheEntry<K, V>>;
+      if (mine == null) panic("out of memory");
+      __write(mine[0], { hash: hash, key: key._keep(), value: value });
+      const part = __address(this._parts[hash as i64 & PARTS - 1]);
+      holdShortly(__address(part[0].lock));
+      const other = this._find(hash, key);
+      if (other == null) place(part, hash, mine as i64);
+      releaseShortly(__address(part[0].lock));
+      if (other == null) return mine[0].value;
+      __drop(mine[0]);
+      free(mine as Ptr<u8>);
+      return other[0].value;
+    }
+  }
+
+  /// Removes everything that `isGone` says yes to.
+  mut deleteIf(isGone: (key: K, value: V) => bool) {
+    unsafe {
+      for (let i = 0; i < PARTS; i++) {
+        const part = __address(this._parts[i]);
+        const old = amy_pointer(part[0].table) as Ptr<i64>;
+        if (old == null) continue;
+        part[0].table = 0;
+        part[0].count = 0;
+        for (let at = 0; at <= old[0]; at++) {
+          const entry = amy_pointer(old[FIRST + at]) as Ptr<CacheEntry<K, V>>;
+          if (entry == null) continue;
+          if (isGone(entry[0].key, entry[0].value)) { __drop(entry[0]); free(entry as Ptr<u8>); }
+          else place(part, entry[0].hash, entry as i64);
+        }
+        freeTables(old);
+      }
+    }
+  }
+
+  _find(hash: u64, key: K): Ptr<CacheEntry<K, V>> {
+    unsafe {
+      const table = amy_pointer(amy_load(__address(this._parts[hash as i64 & PARTS - 1].table))) as Ptr<i64>;
+      if (table == null) return null;
+      let at = (hash >> 32) as i64 & table[0];
+      while (true) {
+        const entry = amy_pointer(amy_load(__address(table[FIRST + at]))) as Ptr<CacheEntry<K, V>>;
+        if (entry == null) return null;
+        if (entry[0].hash == hash && entry[0].key == key) return entry;
+        at = at + 1 & table[0];
+      }
+    }
+  }
+
+  mut drop() {
+    unsafe {
+      for (let i = 0; i < PARTS; i++) {
+        const table = amy_pointer(this._parts[i].table) as Ptr<i64>;
+        if (table == null) continue;
+        for (let at = 0; at <= table[0]; at++) {
+          const entry = amy_pointer(table[FIRST + at]) as Ptr<CacheEntry<K, V>>;
+          if (entry == null) continue;
+          __drop(entry[0]);
+          free(entry as Ptr<u8>);
+        }
+        freeTables(table);
+      }
+      free(this._parts as Ptr<u8>);
+    }
+  }
+}
+
+struct CacheEntry<K, V> { hash: u64, key: K, value: V }
+
+/// Each has a lock for those who add. They are far enough apart that a processor does not have to give one away for another.
+/// `table` is the address of numbers: its size minus one, the address of the smaller one from before, and then the addresses of
+/// the entries. An empty place is 0. Somebody can still read in the smaller ones, so they stay until nobody uses the cache.
+struct CachePart { lock: i64, table: i64, count: i64, apart: i64[13] }
+const PARTS = 32;
+const FIRST = 2;
+
+/// Puts an entry into a table that has room, and only then lets others see it.
+function place(part: Ptr<CachePart>, hash: u64, entry: i64) {
+  unsafe {
+    let table = amy_pointer(part[0].table) as Ptr<i64>;
+    if (table == null || part[0].count * 2 > table[0]) {
+      const size = table == null ? 8 : (table[0] + 1) * 2;
+      const larger = calloc(size + FIRST, 8) as Ptr<i64>;
+      if (larger == null) panic("out of memory");
+      larger[0] = size - 1;
+      larger[1] = part[0].table;
+      if (table != null) for (let at = 0; at <= table[0]; at++) if (table[FIRST + at] != 0) put(larger, (amy_pointer(table[FIRST + at]) as Ptr<u64>)[0], table[FIRST + at]);
+      amy_store(__address(part[0].table), larger as i64);
+      table = larger;
+    }
+    put(table, hash, entry);
+    part[0].count += 1;
+  }
+}
+function put(table: Ptr<i64>, hash: u64, entry: i64) {
+  unsafe {
+    let at = (hash >> 32) as i64 & table[0];
+    while (table[FIRST + at] != 0) at = at + 1 & table[0];
+    amy_store(__address(table[FIRST + at]), entry);
+  }
+}
+function freeTables(table: Ptr<i64>) {
+  unsafe {
+    let next = table;
+    while (next != null) {
+      const before = amy_pointer(next[1]) as Ptr<i64>;
+      free(next as Ptr<u8>);
+      next = before;
+    }
+  }
 }

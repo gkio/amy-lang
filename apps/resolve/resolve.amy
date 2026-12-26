@@ -1,0 +1,405 @@
+//! Which file a name in an import means, for browsers, Node and bundlers, and why there is none.
+import { Cache } from "shared"
+import { Configs, Owner, noOwner } from "./config"
+import { Disk, There } from "./disk"
+import { Fit, Match, decoded, isInside } from "./package"
+import { folderOf, joined } from "./paths"
+
+/// How a file asks. `Style` is `@import` in a style sheet.
+export enum Way { Import, Require, Style }
+
+export enum Answer {
+  File,
+  /// A part of Node or Bun. `path` is its name with `node:` or `bun:`.
+  Builtin,
+  /// Left out on purpose: `"browser": { "fs": false }`.
+  Empty,
+  /// An address such as `https://…`. `path` is all of it.
+  Address,
+  Missing
+}
+
+/// Why nothing was found.
+export enum Reason { None, NoPackage, NotExported, NoCondition, NotImported, NoFile, IsFolder, BadPackage, BadTarget, BadName, YarnPnp }
+
+/// `path` has no links in it, and `query` is what stood behind the name, such as `?url`. If it is missing, `path` is what decided that: a file that is not there or a `package.json`.
+export struct Found { answer: Answer, path: string, reason: Reason = Reason.None, query: string = "" }
+
+export struct Alias { from: string, to: string }
+
+export struct Options {
+  /// Names that hold in `exports` and `imports`. `import`, `require` or `style` is added by how a file asks, and `default` always holds.
+  conditions: string[] = []
+  /// What can stand behind a name, in this order.
+  endings: string[] = []
+  /// The fields of a `package.json` that name its main file. `require` can have an order of its own.
+  fields: string[] = []
+  requireFields: string[] = []
+  /// `import` takes only whole names of files, as in Node.
+  isExact: bool = false
+  /// The field `browser` holds, and packages come before what Node has itself.
+  isBrowser: bool = false
+  /// `./a.js` can be `a.ts`.
+  isTyped: bool = false
+  /// `auto` finds the `tsconfig.json` of each file. Else it is the path of one for all, or nothing.
+  tsconfig: string = ""
+  /// A name, or the start of one up to a `/`, stands for another one.
+  alias: Alias[] = []
+  /// Packages that all files get from the same place: `node_modules` in `root`.
+  dedupe: string[] = []
+  root: string = ""
+  keepsLinks: bool = false
+  /// Folders of packages of the project itself. Their names count also if they are in no `node_modules`.
+  packages: string[] = []
+  /// All files there are, as whole paths. Then the system is never asked where something is. None is the real disk.
+  files: string[] = []
+}
+
+/// What Node itself does.
+export function forNode(): Options { return { conditions: ["node", "module-sync"], endings: [".js", ".json", ".node"], fields: ["main"], isExact: true } }
+/// What bundlers do for a browser.
+export function forBrowser(mode: string = "development"): Options {
+  return {
+    conditions: ["browser", "module", mode.clone()], endings: [".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"],
+    fields: ["browser", "module", "main"], requireFields: ["browser", "main", "module"], isBrowser: true, isTyped: true, tsconfig: "auto"
+  }
+}
+
+const NODE = ["assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram", "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib"]
+const PARTS = ["assert/strict", "dns/promises", "fs/promises", "inspector/promises", "path/posix", "path/win32", "readline/promises", "stream/consumers", "stream/promises", "stream/web", "timers/promises", "util/types"]
+/// Whether Node or Bun has this itself.
+export function isBuiltin(name: string): bool { return name.startsWith("node:") || name.startsWith("bun:") || name == "bun" || (name.includes("/") ? PARTS : NODE).includes(name) }
+
+/// What one search looked at. Nothing is written down unless somebody wants to know.
+export struct Notes {
+  isOn: bool = false
+  /// Files that were read, and paths with nothing there. If one of these changes, so can the answer.
+  read: string[] = []
+  missing: string[] = []
+  reason: Reason = Reason.None
+  /// The file or package that decided, and the place in its `package.json`.
+  at: string = ""
+  node: i64 = 0
+}
+
+export struct Resolver {
+  options: Options
+  disk: Disk
+  configs: Configs
+  _answers: Cache<string, Found>
+  /// Of `types.amy`.
+  typeAnswers: Cache<string, Found>
+  _own: Map<string, string>
+
+  static new(own given: Options): Resolver {
+    let options = given
+    const disk = new Disk(options.keepsLinks, options.files)
+    // The disk has them now.
+    options.files = []
+    const own = new Map<string, string>()
+    for (const folder of options.packages) { const name = disk.package(folder, one => one.text("name")) ?? ""; if (name != "") own.set(name, folder.clone()) }
+    const configs = new Configs(options.tsconfig == "auto" ? "" : options.tsconfig)
+    return { options, disk, configs, _answers: new Cache(), typeAnswers: new Cache(), _own: own }
+  }
+
+  /// The file that `name` means in `file`, which is a whole path. Many threads can ask at once.
+  find(file: string, name: string, way: Way): Found {
+    const folder = folderOf(file)
+    const config = this.owner(file)
+    let notes: Notes = {}
+    if (isPath(name)) return this._split(folder, config, name, way, mut notes)
+    const key = `${way as i64}${config.number} ${folder}\n${name}`
+    const known = this._answers.see(key, copyOf)
+    if (known != null) return known
+    const found = this._split(folder, config, name, way, mut notes)
+    this._answers.add(key, copyOf(found))
+    return found
+  }
+  /// The same search again, with all it looks at. It uses what is known, so it hardly asks the disk.
+  trace(file: string, name: string, way: Way): Notes {
+    let notes: Notes = { isOn: true }
+    const config = this.owner(file)
+    for (const path of this.configs.read(config)) notes.read.push(path.clone())
+    this._split(folderOf(file), config, name, way, mut notes)
+    return notes
+  }
+  /// The folder of a package of the project, or nothing.
+  ownPackage(name: string): string { return (this._own.get(name) ?? "").clone() }
+
+  /// These files or folders are new, gone or different.
+  mut forget(paths: string[]): void {
+    this.disk.forget(paths)
+    if (paths.some(path => path.endsWith(".json"))) this.configs.forget()
+    this._answers.deleteIf((_, _2) => true)
+    this.typeAnswers.deleteIf((_, _2) => true)
+  }
+
+  owner(file: string): Owner { return this.options.tsconfig == "" ? noOwner() : this.configs.of(this.disk, file) }
+
+  /// Without what follows a `?`. That of a `#` can be a part of the name of a file as well.
+  _split(folder: string, config: Owner, name: string, way: Way, mut notes: Notes): Found {
+    const { isExact } = this.options
+    if (isExact && way == Way.Require) return this._search(folder, config, name, way, 0, mut notes)
+    // In Node a path is an address, and the name of a package is not.
+    const isPlain = isExact && !name.startsWith(".") && !name.startsWith("/")
+    let question = isPlain ? null : name.indexOf("?")
+    if (isExact && !isPlain) { const sharp = name.indexOf("#"); if (sharp != null && (question == null || sharp < question)) question = sharp }
+    if (question != null && question > 0) return withQuery(this._search(folder, config, name.slice(0, question), way, 0, mut notes), name.slice(question, name.length))
+    const found = this._search(folder, config, name, way, 0, mut notes)
+    const sharp = found.answer == Answer.Missing && !isExact ? name.indexOf("#", 1) : null
+    if (sharp == null) return found
+    let others: Notes = { isOn: notes.isOn }
+    const other = this._search(folder, config, name.slice(0, sharp), way, 0, mut others)
+    return other.answer == Answer.Missing ? found : withQuery(other, name.slice(sharp, name.length))
+  }
+
+  _search(folder: string, config: Owner, name: string, way: Way, depth: i64, mut notes: Notes): Found {
+    const { options } = this
+    // An alias or a package can lead to itself.
+    if (name == "" || depth > 16) return missing(Reason.BadName, name, mut notes)
+    for (const { from, to } of options.alias) if (name.startsWith(from) && (name.length == from.length || name[from.length] == "/") && !name.startsWith(to)) return this._search(folder, config, `${to}${name.slice(from.length, name.length)}`, way, depth + 1, mut notes)
+    if (isPath(name)) {
+      const isStrict = options.isExact && way == Way.Import
+      if (isStrict && (name.includes("%2F") || name.includes("%2f") || name.includes("%5C") || name.includes("%5c"))) return missing(Reason.BadName, name, mut notes)
+      const path = joined(folder, isStrict ? decoded(name) : name)
+      const isFolder = name.endsWith("/") || name == "." || name == ".." || name.endsWith("/.") || name.endsWith("/..")
+      if (options.isBrowser) { const other = this._replaced(path, mut notes); if (other != null) return other }
+      const found = this._file(path, isFolder, way, mut notes)
+      if (found != "") return this._redirected(found, mut notes)
+      if (config.hasRoots) for (const other of this.configs.siblings(config, path)) {
+        const found = this._file(other, isFolder, way, mut notes)
+        if (found != "") return this._redirected(found, mut notes)
+      }
+      return missing(notes.reason, notes.at, mut notes)
+    }
+    if (name.startsWith("node:") || name.startsWith("bun:")) return { answer: Answer.Builtin, path: name.clone() }
+    // Those of `paths` that lead nowhere do not count.
+    if (config.hasPlaces) for (const { path } of this.configs.places(config, name)) {
+      const found = this._file(path, false, way, mut notes)
+      if (found != "") return this._redirected(found, mut notes)
+    }
+    if (name.startsWith("#")) return this._imported(folder, config, name, way, depth, mut notes)
+    const colon = name.indexOf(":")
+    if (colon != null && colon > 1) return name.startsWith("file://") ? this._search(folder, config, decoded(name.slice(7, name.length)), way, depth + 1, mut notes) : { answer: Answer.Address, path: name.clone() }
+    if (options.isBrowser) {
+      const home = this.disk.home(folder)
+      const instead = home == "" ? null : this.disk.package(home, one => { const to = one.instead(name); return to == null ? "\n" : to })
+      if (instead == "") return { answer: Answer.Empty, path: "" }
+      if (instead != null && instead != "\n" && instead != name) return this._search(home, config, instead, way, depth + 1, mut notes)
+    } else if (way != Way.Style && isBuiltin(name)) return { answer: Answer.Builtin, path: name == "bun" ? "bun" : `node:${name}` }
+    const found = this._packaged(folder, config, name, way, mut notes)
+    if (found.answer != Answer.Missing) return found
+    if (options.isBrowser && way != Way.Style && isBuiltin(name)) return { answer: Answer.Builtin, path: name == "bun" ? "bun" : `node:${name}` }
+    if (way == Way.Style) {
+      const { reason, at, node } = notes
+      const beside = this._file(joined(folder, name), false, way, mut notes)
+      if (beside != "") return { answer: Answer.File, path: beside }
+      notes.reason = reason
+      notes.at = at.clone()
+      notes.node = node
+    }
+    return found
+  }
+
+  // ---- Files ----
+
+  _is(path: string, mut notes: Notes): bool {
+    const isThere = this.disk.kind(path) == There.File
+    if (!isThere && notes.isOn) notes.missing.push(path.clone())
+    return isThere
+  }
+
+  /// The file at a path without its links, or nothing: as it is, with an ending, or the main one of a folder.
+  _file(path: string, isFolder: bool, way: Way, mut notes: Notes): string {
+    const { options, disk } = this
+    const { kind, real } = disk.at(path)
+    if (kind == There.File && !isFolder) return real == "" ? path.clone() : real
+    if (kind != There.File && notes.isOn) notes.missing.push(path.clone())
+    notes.reason = kind == There.Folder ? Reason.IsFolder : Reason.NoFile
+    notes.at = path.clone()
+    if (options.isExact && way == Way.Import) return ""
+    if (!isFolder && disk.kind(folderOf(path)) == There.Folder) {
+      if (way == Way.Style) { if (this._is(`${path}.css`, mut notes)) return disk.real(`${path}.css`) }
+      else {
+        // TypeScript wants the name that the file will have.
+        if (kind == There.Nothing && options.isTyped) { const typed = this._typed(path, mut notes); if (typed != "") return typed }
+        for (const ending of options.endings) if (this._is(`${path}${ending}`, mut notes)) return disk.real(`${path}${ending}`)
+      }
+    }
+    if (kind != There.Folder) return ""
+    const main = this._main(real == "" ? path : real, way, mut notes)
+    if (main == "") { notes.reason = Reason.IsFolder; notes.at = path.clone() }
+    return main
+  }
+  _typed(path: string, mut notes: Notes): string {
+    const dot = path.length - (path.endsWith(".js") ? 3 : path.endsWith(".jsx") || path.endsWith(".mjs") || path.endsWith(".cjs") ? 4 : 0)
+    if (dot == path.length) return ""
+    const letter = path[dot + 1]
+    for (const ending of letter == "m" ? [".mts"] : letter == "c" ? [".cts"] : path.endsWith("x") ? [".tsx"] : [".ts", ".tsx"]) {
+      const other = `${path.slice(0, dot)}${ending}`
+      if (this._is(other, mut notes)) return this.disk.real(other)
+    }
+    return ""
+  }
+  /// The file that stands for a whole folder.
+  _main(folder: string, way: Way, mut notes: Notes): string {
+    const { options, disk } = this
+    const fields = way == Way.Style ? ["style", "main"] : (way == Way.Require && options.requireFields.length > 0 ? options.requireFields : options.fields).map(one => one.clone())
+    const names = disk.package(folder, one => fields.map(field => one.text(field)).filter(name => name != "")) ?? []
+    this._noted(folder, mut notes)
+    for (const name of names) {
+      const path = joined(folder, name)
+      if (path == folder) continue
+      const found = this._loose(path, way, mut notes)
+      if (found != "") return found
+    }
+    return way == Way.Style ? "" : this._index(folder, mut notes)
+  }
+  /// What `main` names needs no ending, also in Node.
+  _loose(path: string, way: Way, mut notes: Notes): string {
+    if (this._is(path, mut notes)) return this.disk.real(path)
+    if (this.options.isTyped) { const typed = this._typed(path, mut notes); if (typed != "") return typed }
+    for (const ending of way == Way.Style ? [".css"] : this.options.endings.map(one => one.clone())) if (this._is(`${path}${ending}`, mut notes)) return this.disk.real(`${path}${ending}`)
+    return this.disk.kind(path) == There.Folder ? this._index(path, mut notes) : ""
+  }
+  _index(folder: string, mut notes: Notes): string {
+    for (const ending of this.options.endings) if (this._is(`${folder}/index${ending}`, mut notes)) return this.disk.real(`${folder}/index${ending}`)
+    return ""
+  }
+  _noted(folder: string, mut notes: Notes): void {
+    if (!notes.isOn) return
+    const path = `${folder}/package.json`
+    if (this.disk.kind(path) != There.File) notes.missing.push(path)
+    else if (!notes.read.includes(path)) notes.read.push(path)
+  }
+
+  // ---- Packages ----
+
+  _conditions(config: Owner, way: Way): string[] {
+    const all = this.options.conditions.map(one => one.clone())
+    if (config.hasConditions) for (const one of this.configs.conditions(config)) all.push(one.clone())
+    all.push(way == Way.Import ? "import" : way == Way.Require ? "require" : "style")
+    return all
+  }
+
+  _packaged(folder: string, config: Owner, spec: string, way: Way, mut notes: Notes): Found {
+    const { options, disk } = this
+    let slash = spec.indexOf("/")
+    if (spec.startsWith("@") && slash != null) slash = spec.indexOf("/", slash + 1)
+    const name = spec.slice(0, slash ?? spec.length)
+    if (name.startsWith(".") || name.includes("\\") || name.includes("%") || name.startsWith("@") && !name.includes("/")) return missing(Reason.BadName, spec, mut notes)
+    const part = `.${spec.slice(slash ?? spec.length, spec.length)}`
+    // A package can use its own name.
+    const home = disk.home(folder)
+    if (home != "") {
+      this._noted(home, mut notes)
+      if (disk.package(home, one => one.exports != 0 && one.name != 0 && one.file.text(one.name) == name) ?? false) return this._inside(home, config, part, way, mut notes)
+    }
+    let at = options.root != "" && options.dedupe.includes(name) ? options.root.clone() : folder.clone()
+    let last: Found = { answer: Answer.Missing, path: "" }
+    while (true) {
+      const modules = `${at}/node_modules`
+      if (!at.endsWith("/node_modules")) {
+        if (disk.kind(modules) == There.Folder) {
+          const { kind, real } = disk.at(`${modules}/${name}`)
+          if (kind == There.Folder) {
+            const own = real == "" ? `${modules}/${name}` : real
+            const found = this._inside(own, config, part, way, mut notes)
+            // Only a package without `exports` can have the rest of it further up. With them it is the right one, even if its file is not built yet.
+            if (found.answer != Answer.Missing || options.isExact && way == Way.Import || (disk.package(own, one => one.exports != 0 || one.problem != "") ?? false)) return found
+            last = found
+          } else if (notes.isOn) notes.missing.push(`${modules}/${name}`)
+        } else if (notes.isOn) notes.missing.push(modules)
+      }
+      if (at == "") break
+      at = folderOf(at).clone()
+    }
+    if (last.path != "") return last
+    const own = this.ownPackage(name)
+    if (own != "") return this._inside(own, config, part, way, mut notes)
+    const plan = this._pnp(folder)
+    return plan == "" ? missing(Reason.NoPackage, name, mut notes) : missing(Reason.YarnPnp, plan, mut notes)
+  }
+  /// The plan of Yarn PnP, which has no `node_modules`.
+  _pnp(folder: string): string {
+    for (let at = folder.clone(); at != ""; at = folderOf(at).clone()) if (this.disk.kind(`${at}/package.json`) == There.File) for (const name of [".pnp.cjs", ".pnp.data.json"]) if (this.disk.kind(`${at}/${name}`) == There.File) return `${at}/${name}`
+    return ""
+  }
+
+  /// `part` is `.` or `./more`.
+  _inside(folder: string, config: Owner, part: string, way: Way, mut notes: Notes): Found {
+    const { options, disk } = this
+    this._noted(folder, mut notes)
+    const conditions = this._conditions(config, way)
+    const file = `${folder}/package.json`
+    const hit = disk.package(folder, one => one.problem != "" ? { fit: Fit.Mixed, node: -1 } as Match : one.exports == 0 ? { fit: Fit.Nothing, node: -1 } : one.exported(part, conditions, !options.isExact))
+    if (hit != null && hit.fit == Fit.Mixed) { notes.node = hit.node; return missing(Reason.BadPackage, file, mut notes) }
+    if (hit != null && hit.node >= 0) return this._target(hit, file, way, mut notes)
+    let found = ""
+    if (part == ".") {
+      found = this._main(folder, way, mut notes)
+      if (found == "") return missing(Reason.IsFolder, folder, mut notes)
+    } else found = this._file(joined(folder, part), part.endsWith("/"), way, mut notes)
+    return found == "" ? missing(notes.reason, notes.at, mut notes) : this._redirected(found, mut notes)
+  }
+  /// The file that `exports` or `imports` names has to be there as it is written.
+  _target(hit: Match, file: string, way: Way, mut notes: Notes): Found {
+    notes.node = hit.node
+    switch (hit.fit) {
+      case Fit.Found: {
+        const { to } = hit
+        if (this._is(to, mut notes)) return this._redirected(this.disk.real(to), mut notes)
+        const typed = this.options.isTyped ? this._typed(to, mut notes) : ""
+        if (typed != "") return this._redirected(typed, mut notes)
+        return missing(this.disk.kind(to) == There.Folder ? Reason.IsFolder : Reason.NoFile, to, mut notes)
+      }
+      case Fit.NoCondition: return missing(Reason.NoCondition, file, mut notes)
+      case Fit.BadTarget: return missing(Reason.BadTarget, file, mut notes)
+      case Fit.Mixed: return missing(Reason.BadPackage, file, mut notes)
+      default: return missing(Reason.NotExported, file, mut notes)
+    }
+  }
+
+  _imported(folder: string, config: Owner, name: string, way: Way, depth: i64, mut notes: Notes): Found {
+    const { options, disk } = this
+    const home = disk.home(folder)
+    if (home == "") return missing(Reason.NotImported, "", mut notes)
+    this._noted(home, mut notes)
+    const file = `${home}/package.json`
+    const conditions = this._conditions(config, way)
+    const hit = disk.package(home, one => one.problem != "" ? { fit: Fit.Mixed, node: -1 } as Match : one.imports == 0 ? { fit: Fit.Nothing } : one.imported(name, conditions, !options.isExact)) ?? { fit: Fit.Nothing } as Match
+    if (hit.fit == Fit.Nothing || hit.fit == Fit.Closed) { notes.node = hit.node; return missing(Reason.NotImported, file, mut notes) }
+    if (hit.fit != Fit.Found || hit.to.startsWith("/")) return this._target(hit, file, way, mut notes)
+    return this._search(home, config, hit.to, way, depth + 1, mut notes)
+  }
+
+  _redirected(file: string, mut notes: Notes): Found {
+    const other = this.options.isBrowser ? this._replaced(file, mut notes) : null
+    return other ?? { answer: Answer.File, path: file.clone() }
+  }
+  /// What `browser` puts in the place of a file, which does not have to be there itself.
+  _replaced(file: string, mut notes: Notes): Found | null {
+    const home = this.disk.home(folderOf(file))
+    if (home == "" || !file.startsWith(home)) return null
+    const instead = this.disk.package(home, one => one.browser == 0 ? "\n" : one.instead(`.${file.slice(home.length, file.length)}`) ?? "\n")
+    if (instead == null || instead == "\n") return null
+    if (instead == "") return { answer: Answer.Empty, path: "" }
+    const other = this._file(joined(home, instead), false, Way.Import, mut notes)
+    return other == "" ? null : { answer: Answer.File, path: other }
+  }
+}
+
+/// These are not kept: finding them again from what is known takes as long as looking them up, and most are only asked for once.
+export function isPath(name: string): bool { return name.startsWith("/") || name == "." || name == ".." || name.startsWith("./") || name.startsWith("../") }
+export function copyOf(found: Found): Found { return { answer: found.answer, path: found.path.clone(), reason: found.reason, query: found.query.clone() } }
+function withQuery(own found: Found, query: string): Found {
+  let one = found
+  one.query = query.clone()
+  return one
+}
+function missing(reason: Reason, path: string, mut notes: Notes): Found {
+  const at = path.clone()
+  notes.reason = reason
+  notes.at = at.clone()
+  return { answer: Answer.Missing, path: at, reason }
+}

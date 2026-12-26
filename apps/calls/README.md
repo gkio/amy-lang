@@ -31,10 +31,10 @@ prints every use in the project as `file:line:column -> file:line:column`.
 
 | File | |
 | --- | --- |
-| `files.amy`, `json.amy` | the files of the project, without what `.gitignore` and `.git/info/exclude` leave out, found by [`apps/files`](../files/README.md) |
+| `files.amy` | the files of the project, without what `.gitignore` and `.git/info/exclude` leave out, found by [`apps/files`](../files/README.md), and which of them an import means, by [`apps/resolve`](../resolve/README.md) |
 | `scan.amy`, `names.amy` | splits a file into tokens; every name becomes a number |
 | `parse.amy` | reads the whole syntax of JavaScript, TypeScript and JSX once, and notes who is declared where and who uses whom (`facts.amy`); there is no syntax tree |
-| `modules.amy`, `links.amy` | follows imports through `tsconfig.json`, packages of the workspace and files that pass exports on |
+| `links.amy` | connects the files, also through those that pass exports on |
 | `tree.amy` | prints the tree |
 
 ## Is it right?

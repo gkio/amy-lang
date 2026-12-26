@@ -1,30 +1,59 @@
 //! Finds the files of a project.
 import { listFiles } from "../files/walk"
+import { Resolver, Way, forBrowser } from "../resolve/resolve"
+import { TypeRules } from "../resolve/types"
 import { realPath } from "../rm/system"
 
 export struct Files {
   /// JavaScript and TypeScript.
   sources: string[]
-  /// Every `tsconfig.json` and `package.json`.
+  /// Whole paths of `.json` files. Some of them say what the names in imports mean.
   settings: string[]
-  packages: string[]
+  /// The folder as it was given, and as a whole path.
+  folder: string
+  whole: string
 
-  static new(): Files { return { sources: [], settings: [], packages: [] } }
+  static new(): Files { return { sources: [], settings: [], folder: "", whole: "" } }
 
   /// Adds everything in a folder that Git would not leave out, but nothing that begins with a dot. A folder that cannot be read is reported.
   mut add(folder: string) throws {
     const take = endings().map(ending => `**/*${ending}`)
-    take.push("**/{tsconfig,package}.json")
-    const { files, unread } = try listFiles({ folder: realPath(folder) ?? folder.clone(), take })
+    take.push("**/*.json")
+    this.folder = folder.clone()
+    this.whole = realPath(folder) ?? folder.clone()
+    const { files, unread } = try listFiles({ folder: this.whole, take })
     for (const one of unread) printError(one)
     for (const file of files) {
-      const path = `${folder}/${file}`
-      if (path.endsWith("/tsconfig.json")) this.settings.push(path)
-      else if (path.endsWith("/package.json")) this.packages.push(path)
-      else this.sources.push(path)
+      if (file.endsWith(".json")) this.settings.push(`${this.whole}/${file}`)
+      else this.sources.push(`${folder}/${file}`)
     }
   }
 }
+
+/// Says which file of the project an import means. Files from elsewhere do not count, so nobody has to ask the system for them.
+export struct Modules {
+  _files: Files
+  _numbers: Map<string, i64>
+  _resolver: Resolver
+
+  static new(own files: Files): Modules {
+    const numbers = new Map<string, i64>()
+    const all: string[] = []
+    for (let i = 0; i < files.sources.length; i++) { const path = wholeOf(files, files.sources[i]); all.push(path.clone()); numbers.set(path, i) }
+    const packages: string[] = []
+    for (const path of files.settings) { all.push(path.clone()); if (path.endsWith("/package.json")) packages.push(path.slice(0, path.length - 13).clone()) }
+    let options = forBrowser()
+    options.files = all
+    options.packages = packages
+    return { _files: files, _numbers: numbers, _resolver: new Resolver(options) }
+  }
+
+  /// The number of the file that `source` means in the file at `path`.
+  find(path: string, source: string): i64 | null {
+    return this._numbers.get(this._resolver.types(wholeOf(this._files, path), source, Way.Import, { takesAll: true }).path)
+  }
+}
+function wholeOf(files: Files, path: string): string { return `${files.whole}${path.slice(files.folder.length, path.length)}` }
 
 /// The endings of source files. If several files differ only in it, the last one counts.
 export function endings(): string[] {

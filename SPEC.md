@@ -1468,7 +1468,26 @@ print(done.load())                             // 3
 | `exchange(value)` | stores a number and returns the one from before |
 
 All tasks see all changes of all atomics in the same order. In JavaScript, `Atomics` does this for shared arrays, which nothing
-protects otherwise. A constant that functions use cannot be either of the two, since it is made while compiling: pass it to them.
+protects otherwise.
+
+A `Cache` keeps what was found out once and stays as it is, for all tasks to read:
+
+```ts
+import { Cache } from "shared"
+
+const lengths = new Cache<string, i64>()
+print(["one", "three", "one"].parallelMap(word => lengths.get(word) ?? lengths.add(word, word.length)))   // [3, 5, 3]
+```
+
+| | |
+| --- | --- |
+| `get(key)` | the value, or `null`. Takes no lock and writes nothing, so many threads can read the same value at once |
+| `add(key, value)` | adds a value and returns the one that is there: that of another task if it was faster |
+| `deleteIf((key, value) => ...)` | removes those it says `true` for. Needs a `let`, and nobody may still use a value |
+
+`get` and `add` return borrows, as those of a map do. Unlike a mutex, `run` and `parallelMap` can use a cache.
+
+A constant that functions use cannot be any of the three, since it is made while compiling: pass it to them.
 
 ### Connections
 
@@ -1640,7 +1659,7 @@ Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parse
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `appendFile(path, text) throws` adds to the end of a file
-or creates it, `copyFile(from, to) throws`, `replaceFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
+or creates it, `copyFile(from, to) throws`, `replaceFile(path, text) throws`, `fileKind(path): FileKind | null`, `readLink(path): string | null`, `remove(path) throws`, `exists(path): bool`,
 `fileInfo(path): FileInfo | null` says how long a file is (`size`, in bytes) and when it was last changed (`modified`,
 nanoseconds since 1970) without opening it. Programs can set that date to any other. `changed` is when anything about the file
 was last changed, which none can set: who keeps what is in a file compares all three. `watchFiles(): FileWatcher throws` has the system say when files change.
@@ -2045,7 +2064,7 @@ answer, with its body as the last piece. If it fails instead, the connection bre
 `"NO_BODY"`, which ends the answer as it should unless the handler catches it.
 
 - Each connection has a [light task](#light-tasks), so a handler that waits, for example for another server, keeps nobody else waiting. The rules for tasks
-  hold: handlers can read what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values).
+  hold: handlers can read what is around them but not change it, unless it is in a [`Mutex`, an `Atomic` or a `Cache`](#shared-values).
 - If a handler fails, the error is printed and the answer has the status 500. That also goes for a header with a line break, which would start another one, and for
   `content-length`, `connection` and the like, which the server writes itself. An error with the code `"BAD_REQUEST"` gives 400 and its message.
 - `serve` goes on until the group of its task is cancelled. Then it waits for the handlers that are busy, sends of their answers what the clients take at once, and closes the

@@ -105,6 +105,7 @@ print(numbers.length)
 | `copyFile(from, to) throws` | the same as reading and writing the whole file, without having it in memory. On the disk of a Mac, a new copy of a large file shares the content and takes no time or room |
 | `exists(path): bool`, `remove(path) throws` | |
 | `fileInfo(path): FileInfo \| null` | `info.size` in bytes and `info.modified`, nanoseconds since 1970, without opening the file; `null` if there is none. `info.changed` is a date that no program can set: a cache of what is in files compares all three, since npm gives all files the same `modified` |
+| `fileKind(path): FileKind \| null`, `readLink(path): string \| null` | whether there is a `File`, a `Folder` or a `Link`, without following it: the cheapest question about a path. `readLink` says where one leads |
 | `watchFiles(): FileWatcher throws` | `watcher.add(path): i64` for a file and `addFolder(path)` for a folder give a number, or -1 if the system refuses or, on macOS, too few files would be left to open (from about 60,000 on): look at those yourself now and then; `const signal = watcher.signal()` gives a `ChangeSignal`, then `signal.wait(ms, mut changed: i64[]): bool` waits for a change and puts those numbers into `changed`; `add` again after a change |
 | `readFolder(path): FolderEntry[] throws` | `entry.name` without the folder, `entry.isFolder`; sort them yourself |
 
@@ -202,7 +203,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
 
 - `"ui"`: windows with text, buttons and inputs, see [ui.md](ui.md).
 - `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, `t.within(budget, work)` with a `Budget`, see [tools.md](tools.md#tests).
-- `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
+- `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`, `Cache`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
   `Socket`, `watched`; `"http"`: `serve`, `App`, `Server`, `Request`, `Response`, `Reply`, `files`, `cookie`: see [concurrency.md](concurrency.md).
 - `"bench"`: `compare("a", n => ..., "b", n => ...)` for `amy bench`, see [tools.md](tools.md#commands).
 - `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).

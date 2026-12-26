@@ -10,11 +10,12 @@ export const appending: i32 = 0x441;
 
 extern function statx(folder: i32, path: Ptr<u8>, flags: i32, wanted: u32, to: Ptr<u16>): i32;
 
-/// Who may read, write and run a file, or -1 if there is none. `stat` has this in another place on each processor, `statx` has not.
-export function rightsOf(path: Ptr<u8>): i32 {
+/// The kind of a file and its rights, as `stat` has them, or -1 if there is none. A link is followed, unless it is asked about itself.
+/// `stat` has this in another place on each processor, `statx` has not.
+export function modeOf(path: Ptr<u8>, itself: bool): i32 {
   let found: u16[128];
-  // -100 is the folder the program is in, and 2 asks for the rights.
-  unsafe { return statx(-100, path, 0, 2, __address(found[0])) == 0 ? (found[14] & 0o7777) as i32 : -1; }
+  // -100 is the folder the program is in, 0x100 does not follow a link, and 3 asks for the kind and the rights.
+  unsafe { return statx(-100, path, itself ? 0x100 : 0, 3, __address(found[0])) == 0 ? found[14] as i32 : -1; }
 }
 
 extern function getrlimit(kind: i32, limit: Ptr<i64>): i32;

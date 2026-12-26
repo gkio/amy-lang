@@ -1,0 +1,406 @@
+//! Which `tsconfig.json` belongs to a file and what it says about names, by the rules of TypeScript.
+import { readFile } from "fs"
+import { Atomic, Cache } from "shared"
+import { WITH_COMMENTS, readJson } from "../data/json"
+import { Data, Kind } from "../data/tree"
+import { Disk, There } from "./disk"
+import { Fit } from "./package"
+import { folderOf, joined, nameOf } from "./paths"
+import { Rule, Target, ruleOf, targetsOf, textsOf } from "./rules"
+
+/// A pattern of `include` or `exclude`: the folder or file without any star, and the parts behind it.
+struct Pattern { front: string, parts: string[] }
+
+struct Config {
+  path: string
+  number: i64
+  files: string[] = []
+  include: Pattern[] = []
+  exclude: Pattern[] = []
+  hasFiles: bool = false
+  hasInclude: bool = false
+  hasExclude: bool = false
+  /// Where the compiler writes, which counts as excluded.
+  outside: Pattern[] = []
+  rules: Rule[] = []
+  base: string = ""
+  roots: string[] = []
+  output: Output = {}
+  /// Folders with types, if it names them.
+  typeRoots: string[] = []
+  conditions: string[] = []
+  /// The files of those it refers to.
+  references: string[] = []
+  /// All other `compilerOptions` that are a text, a number or true or false, as they are written.
+  names: string[] = []
+  values: string[] = []
+  /// All files it comes from, itself first, and what is wrong with them.
+  read: string[] = []
+  problems: string[] = []
+}
+
+/// One and all that it refers to, also through others, the closest first. `byFront` has those that have something in a folder.
+struct Family { all: string[], byFront: Map<string, i64[]> }
+
+/// Where the compiler takes files from, if that is sure, and where it writes scripts and types to.
+export struct Output { from: string = "", scripts: string = "", types: string = "" }
+
+/// The one of a file. Number 0 is none. Most have nothing to say about names, and then nobody has to ask them.
+export struct Owner { path: string, number: i64, hasPlaces: bool, hasRoots: bool, hasConditions: bool, hasOutput: bool, hasTypes: bool }
+
+export struct Configs {
+  /// One for all files, or nothing.
+  fixed: string
+  _all: Cache<string, Config>
+  /// The closest one for each folder, or nothing.
+  _closest: Cache<string, string>
+  _files: Cache<string, Owner>
+  _families: Cache<string, Family>
+  _next: Atomic<i64>
+  _turns: Atomic<i64>
+
+  static new(fixed: string): Configs { return { fixed: fixed.clone(), _all: new Cache(), _closest: new Cache(), _files: new Cache(), _families: new Cache(), _next: new Atomic(1), _turns: new Atomic(0) } }
+
+  /// The one for a file. What is in `node_modules` has none.
+  of(disk: Disk, file: string): Owner {
+    const known = this._files.see(file, copyOf)
+    if (known != null) return known
+    const path = file.includes("/node_modules/") ? "" : this._search(disk, file)
+    const found = this._all.see(path, one => ({ path: one.path.clone(), number: one.number, hasPlaces: one.rules.length > 0 || one.base != "", hasRoots: one.roots.length > 0, hasConditions: one.conditions.length > 0, hasOutput: one.output.scripts != "" || one.output.types != "", hasTypes: one.typeRoots.length > 0 } as Owner)) ?? noOwner()
+    this._files.add(file, copyOf(found))
+    return found
+  }
+
+  /// Where `paths` and `baseUrl` lead for a name, the best first.
+  places(owner: Owner, name: string): Target[] { return this._all.see(owner.path, one => placesIn(one, name)) ?? [] }
+  /// The same file in the other folders of `rootDirs`.
+  siblings(owner: Owner, path: string): string[] { return this._all.see(owner.path, one => siblingsIn(one.roots, path)) ?? [] }
+  conditions(owner: Owner): string[] { return this._all.see(owner.path, one => one.conditions.map(name => name.clone())) ?? [] }
+  output(owner: Owner): Output { return this._all.see(owner.path, one => ({ from: one.output.from.clone(), scripts: one.output.scripts.clone(), types: one.output.types.clone() } as Output)) ?? {} }
+  typeRoots(owner: Owner): string[] { return this._all.see(owner.path, one => one.typeRoots.map(path => path.clone())) ?? [] }
+  /// The files that one comes from.
+  read(owner: Owner): string[] { return this._all.see(owner.path, one => one.read.map(path => path.clone())) ?? [] }
+  problems(owner: Owner): string[] { return this._all.see(owner.path, one => one.problems.map(text => text.clone())) ?? [] }
+  /// One of its `compilerOptions` as it is written, without quotes, or nothing.
+  option(owner: Owner, name: string): string {
+    return this._all.see(owner.path, one => { const at = one.names.findIndex(other => other == name); return at == null ? "" : one.values[at].clone() }) ?? ""
+  }
+
+  mut forget(): void {
+    this._all.deleteIf((_, _2) => true)
+    this._closest.deleteIf((_, _2) => true)
+    this._files.deleteIf((_, _2) => true)
+    this._families.deleteIf((_, _2) => true)
+  }
+
+  // ---- Which one ----
+
+  _search(disk: Disk, file: string): string {
+    if (this.fixed != "") {
+      this._load(disk, this.fixed)
+      const part = this._owner(disk, this.fixed, file, false)
+      return part == "" ? this.fixed.clone() : part
+    }
+    const first = this._above(disk, folderOf(file))
+    let at = first.clone()
+    while (at != "") {
+      const found = this._owner(disk, at, file, false)
+      if (found != "") return found
+      at = this._above(disk, folderOf(folderOf(at)))
+    }
+    if (first == "") return ""
+    // None has it, but one would if it were TypeScript, such as `App.vue`.
+    const near = this._owner(disk, first, file, true)
+    return near == "" ? first : near
+  }
+
+  /// The closest one in a folder or above.
+  _above(disk: Disk, folder: string): string {
+    const old = this._closest.see(folder, path => path.clone())
+    if (old != null) return old
+    let found = ""
+    for (const name of ["tsconfig.json", "jsconfig.json"]) if (found == "" && disk.kind(`${folder}/${name}`) == There.File) found = `${folder}/${name}`
+    if (found == "" && folder != "") found = this._above(disk, folderOf(folder))
+    this._closest.add(folder, found.clone())
+    return found
+  }
+
+  /// The one that has the file: this one or one of those it refers to, but the one it refers to first.
+  _owner(disk: Disk, from: string, file: string, isLoose: bool): string {
+    this._load(disk, from)
+    let at = from.clone()
+    let isKnown = false
+    // Projects can refer to each other in a circle.
+    for (let i = 0; i < 16; i++) {
+      if ((this._all.see(at, one => one.references.length) ?? 0) == 0) return isKnown || this._has(at, file, isLoose) ? at : ""
+      if (!isKnown) {
+        const near = this._candidates(disk, at, file)
+        const first = near.find(one => this._has(one, file, isLoose))
+        if (first == null) return ""
+        if (first != at) { at = first.clone(); isKnown = true; continue }
+      }
+      const parts = this._parts(at)
+      const next = parts.find(part => { this._load(disk, part); return this._has(part, file, isLoose) })
+      if (next == null) return at
+      at = next.clone()
+      isKnown = true
+    }
+    return at
+  }
+  _parts(path: string): string[] { return this._all.see(path, one => one.references.map(part => part.clone())) ?? [] }
+
+  /// Those among all that one refers to, also through others, that could have a file. There can be hundreds, so they are kept by their folders.
+  _candidates(disk: Disk, from: string, file: string): string[] {
+    if (!(this._families.see(from, _ => true) ?? false)) this._families.add(from, this._family(disk, from))
+    return this._families.see(from, family => {
+      let numbers: i64[] = []
+      let end = file.length
+      while (true) {
+        for (const number of family.byFront.get(file.slice(0, end)) ?? []) if (!numbers.includes(number)) numbers.push(number + 0)
+        if (end == 0) break
+        end = folderOf(file.slice(0, end)).length
+      }
+      numbers.sort((a, b) => a - b)
+      return numbers.map(number => family.all[number].clone())
+    }) ?? []
+  }
+  _family(disk: Disk, from: string): Family {
+    const all = [from.clone()]
+    const known = new Map<string, bool>()
+    known.set(from.clone(), true)
+    let start = 0
+    while (start < all.length) {
+      const end = all.length
+      // All threads need the same files at first. Each one begins at another place, so they share the reading.
+      const turn = this._turns.add(1) * 5 % 8 * (end - start) / 8
+      for (let i = 0; i < end - start; i++) this._load(disk, all[start + (i + turn) % (end - start)])
+      for (let i = start; i < end; i++) for (const part of this._parts(all[i])) {
+        if (known.has(part)) continue
+        known.set(part.clone(), true)
+        all.push(part.clone())
+      }
+      start = end
+    }
+    const byFront = new Map<string, i64[]>()
+    for (let i = 0; i < all.length; i++) for (const front of this._all.see(all[i], frontsOf) ?? []) byFront.getOrInsert(front.clone(), []).push(i)
+    return { all, byFront }
+  }
+  _has(path: string, file: string, isLoose: bool): bool { return this._all.see(path, one => lists(one, file, isLoose)) ?? false }
+
+  /// Reads one if nobody did. Two threads can do this at once, and then the first one stays.
+  _load(disk: Disk, path: string): void {
+    if (this._all.see(path, _ => true) ?? false) return
+    let config: Config = { path: path.clone(), number: this._next.add(1) }
+    fill(disk, path, folderOf(path), [], mut config)
+    this._all.add(path, config)
+  }
+}
+
+export function noOwner(): Owner { return { path: "", number: 0, hasPlaces: false, hasRoots: false, hasConditions: false, hasOutput: false, hasTypes: false } }
+function copyOf(one: Owner): Owner { return { path: one.path.clone(), number: one.number, hasPlaces: one.hasPlaces, hasRoots: one.hasRoots, hasConditions: one.hasConditions, hasOutput: one.hasOutput, hasTypes: one.hasTypes } }
+
+// ---- Reading ----
+
+/// Reads a file over what it extends. `leaf` is the folder of the one that all this is for.
+function fill(disk: Disk, path: string, leaf: string, above: string[], mut config: Config): void {
+  if (above.includes(path)) { config.problems.push(`${path} extends itself`); return }
+  config.read.push(path.clone())
+  let text = ""
+  try { text = readFile(path) } catch { config.problems.push(`${path} cannot be read`); return }
+  const data = readJson(text.startsWith("\u{feff}") ? text.slice(3, text.length).clone() : text, WITH_COMMENTS)
+  if (data.mistakes.length > 0) config.problems.push(`${path}, ${data.said()}`)
+  const root = data.root()
+  const folder = folderOf(path)
+  const extended = data.get(root, "extends")
+  const chain = above.map(one => one.clone())
+  chain.push(path.clone())
+  for (const name of data.kind(extended) == Kind.Text ? [data.text(extended).clone()] : textsOf(data, extended)) {
+    const file = extendedFile(disk, folder, name)
+    if (file == "") config.problems.push(`${path} extends ${name}, which is not there`)
+    else fill(disk, file, leaf, chain, mut config)
+  }
+  const files = data.get(root, "files")
+  if (files != 0) { config.hasFiles = true; config.files = textsOf(data, files).map(one => at(folder, leaf, one)) }
+  const include = data.get(root, "include")
+  if (include != 0) { config.hasInclude = true; config.include = patternsOf(data, include, folder, leaf) }
+  const exclude = data.get(root, "exclude")
+  if (exclude != 0) { config.hasExclude = true; config.exclude = patternsOf(data, exclude, folder, leaf) }
+  if (above.length == 0) for (const one of data.items(data.get(root, "references"))) {
+    const to = data.text(data.get(one, "path"))
+    if (to == "") continue
+    const path = at(folder, leaf, to)
+    const file = disk.kind(path) == There.Folder ? `${path}/tsconfig.json` : path
+    if (disk.kind(file) == There.File) config.references.push(file)
+    else config.problems.push(`it refers to ${path}, which is not there`)
+  }
+  const options = data.get(root, "compilerOptions")
+  const base = data.get(options, "baseUrl")
+  if (data.text(base) != "") config.base = at(folder, leaf, data.text(base))
+  const roots = data.get(options, "rootDirs")
+  if (roots != 0) config.roots = textsOf(data, roots).map(one => at(folder, leaf, one))
+  const typeRoots = data.get(options, "typeRoots")
+  if (typeRoots != 0) config.typeRoots = textsOf(data, typeRoots).map(one => at(folder, leaf, one))
+  const conditions = data.get(options, "customConditions")
+  if (conditions != 0) config.conditions = textsOf(data, conditions)
+  for (const { key, value } of data.pairs(options)) {
+    const kind = data.kind(value)
+    if (kind == Kind.List || kind == Kind.Object) continue
+    const name = data.text(key)
+    if (name == "outDir" || name == "declarationDir") config.outside.push(patternOf(at(folder, leaf, data.text(value))))
+    if (name == "outDir") config.output.scripts = at(folder, leaf, data.text(value))
+    if (name == "declarationDir") config.output.types = at(folder, leaf, data.text(value))
+    if (name == "rootDir") config.output.from = at(folder, leaf, data.text(value))
+    if (name == "composite" && data.isTrue(value) && config.output.from == "") config.output.from = leaf.clone()
+    const old = config.names.findIndex(one => one == name)
+    if (old != null) config.values[old] = data.text(value).clone()
+    else { config.names.push(name.clone()); config.values.push(data.text(value).clone()) }
+  }
+  const paths = data.get(options, "paths")
+  if (data.kind(paths) != Kind.Object) return
+  config.rules = []
+  const from = config.base == "" ? folder.clone() : config.base.clone()
+  for (const { key, value } of data.pairs(paths)) config.rules.push(ruleOf(data.text(key), textsOf(data, value).map(one => at(from, leaf, one))))
+}
+
+/// A path of a config. `${configDir}` is the folder of the one that extends all others.
+function at(folder: string, leaf: string, path: string): string { return path.startsWith("${configDir}") ? joined(leaf, `.${path.slice(12, path.length)}`) : joined(folder, path) }
+
+function patternsOf(data: Data, list: i64, folder: string, leaf: string): Pattern[] { return textsOf(data, list).map(one => patternOf(at(folder, leaf, one))) }
+/// A name without a dot or a star is a folder with all that is in it.
+function patternOf(path: string): Pattern {
+  let front = ""
+  let parts: string[] = []
+  for (const part of path.split("/")) {
+    if (part == "" || part == "**" && parts.length > 0 && parts[parts.length - 1] == "**") continue
+    if (parts.length == 0 && !hasStar(part)) { front += "/"; front += part }
+    else parts.push(part.clone())
+  }
+  const last = parts.length == 0 ? nameOf(front) : parts[parts.length - 1]
+  if (!last.includes(".") && !hasStar(last)) { parts.push("**"); parts.push("*") }
+  return { front, parts }
+}
+function hasStar(text: string): bool { return text.includes("*") || text.includes("?") }
+
+/// The file that `extends` means: a path, or something in a package.
+function extendedFile(disk: Disk, folder: string, name: string): string {
+  if (name.startsWith(".") || name.startsWith("/")) return firstFile(disk, joined(folder, name))
+  let end = name.indexOf("/")
+  if (name.startsWith("@") && end != null) end = name.indexOf("/", end + 1)
+  const package_ = name.slice(0, end ?? name.length)
+  const part = `.${name.slice(end ?? name.length, name.length)}`
+  let at = folder.clone()
+  while (true) {
+    const place = `${at}/node_modules/${package_}`
+    if (disk.kind(place) == There.Folder) {
+      const home = disk.real(place)
+      const to = disk.package(home, one => {
+        if (one.exports != 0) { const { fit, to } = one.exported(part, ["require", "types", "node", "import"], false); return fit == Fit.Found ? to : "" }
+        return part == "." && one.text("tsconfig") != "" ? joined(home, one.text("tsconfig")) : ""
+      }) ?? ""
+      const found = firstFile(disk, to != "" ? to : joined(home, part))
+      if (found != "") return found
+    }
+    if (at == "") return ""
+    at = folderOf(at).clone()
+  }
+}
+function firstFile(disk: Disk, path: string): string {
+  if (disk.kind(path) == There.File) return disk.real(path)
+  if (disk.kind(`${path}.json`) == There.File) return disk.real(`${path}.json`)
+  return disk.kind(`${path}/tsconfig.json`) == There.File ? disk.real(`${path}/tsconfig.json`) : ""
+}
+
+// ---- Asking ----
+
+function placesIn(config: Config, name: string): Target[] {
+  const places = targetsOf(config.rules, name)
+  if (config.base != "") places.push({ path: joined(config.base, name), isWhole: false })
+  return places
+}
+
+function siblingsIn(roots: string[], path: string): string[] {
+  let best = ""
+  for (const root of roots) if (root.length > best.length && path.startsWith(root) && path[root.length] == "/") best = root.clone()
+  return best == "" ? [] : roots.filter(root => root != best).map(root => `${root}${path.slice(best.length, path.length)}`)
+}
+
+/// The folders and files that a config has something of.
+function frontsOf(config: Config): string[] {
+  const fronts = config.files.map(file => file.clone())
+  if (config.hasInclude) for (const { front } of config.include) fronts.push(front.clone())
+  else if (!config.hasFiles) fronts.push(folderOf(config.path).clone())
+  return fronts
+}
+
+/// Whether a config has this file. `isLoose` does not mind what kind of file it is.
+function lists(config: Config, file: string, isLoose: bool): bool {
+  if (config.files.includes(file)) return true
+  if (config.hasFiles && !config.hasInclude) return false
+  const isScript = [".js", ".jsx", ".mjs", ".cjs"].some(end => file.endsWith(end))
+  const isTyped = [".ts", ".tsx", ".mts", ".cts"].some(end => file.endsWith(end))
+  const isWanted = isLoose || isTyped || isScript && isJavaScriptIn(config)
+  if (!isWanted && isScript) return false
+  const use_ = isLoose ? Use.Loose : Use.Include
+  const isIncluded = config.hasInclude
+    // Another kind of file has to be named.
+    ? config.include.some(one => (isWanted || one.parts.length == 0 || !one.parts[one.parts.length - 1].endsWith("*")) && has(one, file, use_))
+    : isWanted && has({ front: folderOf(config.path).clone(), parts: ["**", "*"] }, file, use_)
+  return isIncluded && !(config.hasExclude ? config.exclude : config.outside).some(one => has(one, file, Use.Exclude))
+}
+function has(pattern: Pattern, file: string, use_: Use): bool {
+  const { front, parts } = pattern
+  if (!file.startsWith(front)) return false
+  if (file.length == front.length) return parts.length == 0
+  if (file[front.length] != "/") return false
+  if (parts.length == 0) return use_ == Use.Exclude
+  // Most end here: the name is another one.
+  const last = parts[parts.length - 1]
+  return (use_ == Use.Exclude || last == "*" || fitsName(last, 0, nameOf(file), 0)) && fits(parts, 0, file, front.length + 1, use_)
+}
+function isJavaScriptIn(config: Config): bool {
+  const at = config.names.findIndex(one => one == "allowJs") ?? config.names.findIndex(one => one == "checkJs")
+  return at == null ? config.path.endsWith("jsconfig.json") : config.values[at] == "true"
+}
+
+/// `Include` leaves out hidden folders and packages, unless they are named. `Exclude` also has all that is in a folder.
+enum Use { Include, Loose, Exclude }
+
+function fits(pattern: string[], from: i64, path: string, start: i64, use_: Use): bool {
+  let part = from
+  let at = start
+  while (true) {
+    if (at > path.length) { while (part < pattern.length && pattern[part] == "**") part++; return part == pattern.length }
+    if (part == pattern.length) return use_ == Use.Exclude
+    const end = path.indexOf("/", at) ?? path.length
+    const name = path.slice(at, end)
+    const wanted = pattern[part]
+    if (wanted == "**") {
+      if (fits(pattern, part + 1, path, at, use_)) return true
+      if (use_ == Use.Include && (name.startsWith(".") || isPackages(name))) return false
+      at = end + 1
+      continue
+    }
+    if (!hasStar(wanted)) { if (wanted != name) return false }
+    else {
+      if (use_ == Use.Include && (isPackages(name) || name.startsWith(".") && !wanted.startsWith("."))) return false
+      if (wanted != "*" && !fitsName(wanted, 0, name, 0)) return false
+      if (use_ == Use.Include && end == path.length && name.endsWith(".min.js") && !wanted.includes(".min.")) return false
+    }
+    at = end + 1
+    part++
+  }
+}
+function isPackages(name: string): bool { return name == "node_modules" || name == "bower_components" || name == "jspm_packages" }
+function fitsName(pattern: string, from: i64, name: string, start: i64): bool {
+  let at = start
+  for (let i = from; i < pattern.length; i++) {
+    if (pattern[i] == "*") {
+      if (i == pattern.length - 1) return true
+      for (let to = at; to <= name.length; to++) if (fitsName(pattern, i + 1, name, to)) return true
+      return false
+    }
+    if (at >= name.length || pattern[i] != "?" && pattern[i] != name[at]) return false
+    at++
+  }
+  return at == name.length
+}

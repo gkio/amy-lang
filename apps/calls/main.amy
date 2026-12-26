@@ -8,9 +8,8 @@
 import { readFile } from "fs"
 import { args, quit } from "process"
 import { Kind } from "./facts"
-import { Files } from "./files"
+import { Files, Modules } from "./files"
 import { link } from "./links"
-import { Modules } from "./modules"
 import { Parser } from "./parse"
 import { Tree } from "./tree"
 
@@ -52,7 +51,7 @@ for (const path of files.sources) {
   const line = parser.file(path, try readFile(path))
   if (line != null) printError(`${path}:${line} is not understood, and what follows is left out`)
 }
-const targets = link(parser.facts, try new Modules(files))
+const targets = link(parser.facts, new Modules(files))
 const tree = new Tree(parser.facts, targets, options.folder, options.users, options.depth)
 if (options.list) try listUses(tree)
 else try showNamed(tree, options.name)
