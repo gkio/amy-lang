@@ -9,6 +9,7 @@
 //! copied and everything else moves in. It can be called through any number of borrows at once, so it cannot change them.
 use super::call::{Arg, Target};
 use super::follow::Root;
+use super::lend::Of;
 use super::own::{numbered, Need, Part};
 use super::{node, Checker, Frame, Instance, Item, State};
 use amy_ast::{Arrow, Expr, ExprKind, Mode, Param, Signature, TyExpr, TyKind};
@@ -496,6 +497,7 @@ impl Checker<'_> {
         let function = self.finish(None, params, code);
         self.f = outer;
         let function = Function { fails: self.closures[id].fails, ..function? };
+        self.name_written(Of::Instance(self.closures[id].function));
         // Each captured variable was declared in this order.
         let captured: Vec<L> = (0..function.locals.len()).filter(|l| [Binding::Captured, Binding::Taken].contains(&function.locals[*l].binding)).collect();
         let used = std::mem::take(&mut self.used);

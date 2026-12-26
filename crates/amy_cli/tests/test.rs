@@ -612,6 +612,17 @@ test(\"a small map that becomes empty keeps its memory\", t => {
   use()
   t.within({ allocations: 0 }, use)
 })
+interface Titled { title(): string }
+struct Doc { text: string, hint: string | null
+  source(): string { return this.text }
+  title(): string { return this.hint ?? this.source() }
+}
+function lengthOf<T extends Titled>(it: T): i64 { return it.title().length }
+test(\"a method that returns a text lends it to who only looks at it\", t => {
+  const doc: Doc = { text: word(0), hint: null }
+  t.within({ allocations: 0, copies: 0 }, () => { const text = doc.source(); t.is(text.length + lengthOf(doc), 70) })
+  t.within({ allocations: 1, copies: 1 }, () => { let text = doc.title(); t.is(text.length, 35) })
+})
 ",
     );
     let ran = project.run(&["test"]);

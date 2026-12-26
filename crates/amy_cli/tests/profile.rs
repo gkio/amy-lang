@@ -220,7 +220,7 @@ fn leaves_out_one_cost() {
         said["costs"].as_array().unwrap_or_else(|| panic!("{said}")).iter().map(|row| (row["cost"].as_str().unwrap().to_string(), row.clone())).collect::<HashMap<_, _>>()
     };
     // Nearly all it does is to copy.
-    let copies = of("copies", "copies.amy", "function again(text: string): string { return text }\nconst all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = again(all); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
+    let copies = of("copies", "copies.amy", "const all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = all.clone(); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
     assert!(copies["copies"]["verdict"] == "found" && copies["copies"]["share"].as_f64() > Some(0.2), "{copies:?}");
 
     // The original changes after it was copied, so the copy has to be one. What a `drop` of the program does has to stay.

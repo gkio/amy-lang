@@ -422,6 +422,21 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   `amybrew/recipe.amy` 2,409 → 346 M and 376 → 30 ms (M1 Max, least of 7 in turns on a busy computer). Same mistakes in all of them.
 - **Still open:** nine of the 11 others start from nothing at each key as before, `amybuild/project.amy` with 3 G instructions. A generic function, or one that takes a function, is only checked for those who call it, so what it leaves
   unsaid only turns out with the file that is edited. If no import calls it, nothing that is kept depends on it, and only that file would have to be checked again.
+### A method that returns a text lends it to who only looks at it
+
+- **Why:** `source(): string { return this.text }` gave each caller a text of its own, so `lexer.source().length` copied all of it. 4,096 calls on 64 KB copied 269 MB, and it grew with the square of the input.
+- **Decision:** if all that a function returns is a part of what it only reads, `lend.rs` makes a second version of it, which returns a borrow as if it said `: ref string`. Calls that only look at the result, or give it a name, get that one, also through interfaces, `?:`, `??`, `switch`
+  and other such functions.
+- **Never a new mistake:** this is a step of its own after the whole program was found to be right. Functions with such calls go through the ownership pass once more, now with the calls that lend. Where the owner of the text changes, moves or ends while the text
+  is in use, that call goes to the version that copies.
+- **The step decides nothing about safety:** it only turns `return x` into `return &x` and a call into `*call`, which is what the check of the types makes of `: ref string`, and the ownership pass decides, as for a program that somebody wrote like that. If the
+  new code changes more than the old one, or an arrow function uses other parts of what is around it, the old one stays.
+- **Not taken:** only one version, which always lends, with a copy where a caller keeps the text. It is shorter, but the program is then checked as if it said `ref string`, and one of the cases was refused. Making the second version while the program is checked was
+  no good either: that checks functions in another order, and two that call each other then needed a type that they had not needed before.
+- **Copies as before:** functions with a `mut` parameter, with a literal of more than 23 bytes among the results (it needs no memory now, and a copy of it would), with raw pointers, or that can fail, all calls in a function that starts tasks or handles errors, `string | null`, arrow functions, functions that call each other in a circle, and the library, which says
+  `ref string` itself. So does `const text = this.source()` if anything in `this` changes while `text` is in use, where `const text = this.text` needs no copy.
+- **Cost:** 0.3 to 1.5 % more instructions for the compiler (AmyBrew 11.66 → 11.84 G, AmyShrink 953 → 959 M), and the same memory.
+- **Numbers:** the 4,096 calls: 268.5 MB → 65.5 KB copied, 4,101 → 5 allocations, the same as with `ref string`. Of all programs here, AmyBrew, AmyShrink, Amy Edit and `stats` have such calls, most of them AmyBrew: 387. AmyBuild has none: of its 1,501 hidden copies for 1,500 modules, 1,500 are in a `mut` method that returns `string | null` and new texts too.
 
 ### Light tasks share their work, and leave no trace while they wait
 
@@ -686,6 +701,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
 | 7 | [A method that returns a text copies it](#7-a-method-that-returns-a-text-copies-it) | quadratic, 1,000 times at 256 KB | medium | run |
+| 8 | [A hover that only changes a colour](#8-a-hover-that-only-changes-a-colour-lays-out-again) | 4.7 times | medium | code |
 | 11 | [Reads behind a condition](#11-a-read-behind-a-condition-prevents-simd) | 4 to 110 times, C has it too | medium | run, unclear |
 | 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #6 |
@@ -705,6 +721,11 @@ struct Lexer { text: string
 - **Fix:** if each `return` gives a part of a parameter, make a second version that returns a borrow, for callers that only read. `Implied::Lent` does that for other functions.
 - **Until then:** write `ref string`. Texts of up to 23 bytes need no memory, so it only matters for longer ones.
 
+### 8. A hover that only changes a colour lays out again
+
+- **Cause:** `findKeys` in `std/ui/css/flow.amy` takes the number of the whole style as part of the key for a layout. A new colour is a new style, so the box and all around it are laid out again. `Styled.like`, a key without colours, exists, but only animations have it.
+- **Size:** 2.0 instead of 9.5 ms for one hover over 4,000 cards, after the fix of the grid.
+- **Fix:** work out `like` for each style from the fields that matter for a layout. If one is left out, a window shows an old layout. So let the compiler or a test list the fields.
 
 ### 11. A read behind a condition prevents SIMD
 

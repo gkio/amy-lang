@@ -41,6 +41,7 @@ impl Kept {
     /// Starts with the modules in `EVERYWHERE`.
     pub fn new(library: &'static [Loaded], sources: &'static Sources) -> Kept {
         let mut c = Checker::new(Vec::new(), sources, Set::default());
+        c.only_mistakes = true;
         let library = c.settled(library).expect("the library is right");
         Kept { imports: c.mark(), library, c }
     }

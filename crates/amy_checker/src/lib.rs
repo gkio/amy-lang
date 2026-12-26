@@ -25,6 +25,7 @@ mod send;
 pub mod stack;
 mod iterate;
 pub mod layout;
+mod lend;
 mod limit;
 mod whole;
 
@@ -42,6 +43,7 @@ pub use keep::Kept;
 use ask::Question;
 use closure::{Closure, FnType, Outer, Use};
 use change::Spared;
+use lend::{Lenders, Of};
 use own::Used;
 use fail::CANNOT_FAIL;
 use whole::Need;
@@ -303,7 +305,7 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
     let (mut copied, mut spared) = (Map::default(), Map::default());
     let (mut c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
-        let (mut c, needed, mains) = timed("round of checking*", round, || {
+        let (mut c, needed, mut mains) = timed("round of checking*", round, || {
             let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
             let (needed, mains) = c.run(entries, tests);
             (c, needed, mains)
@@ -311,7 +313,10 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         let outcome = c.outcome(&mut spared);
         copied.extend(std::mem::take(&mut c.copied));
         match outcome {
-            Ok(errors) if errors.is_empty() => break (c, needed, mains),
+            Ok(errors) if errors.is_empty() => {
+                timed("lend texts", |_| String::new(), || c.lend_texts(&mut mains));
+                break (c, needed, mains);
+            }
             Ok(errors) => return Err(errors),
             Err(found) => implied.extend(found),
         }
@@ -387,6 +392,9 @@ struct Checker<'a> {
     works: Map<usize, Work>,
     /// Those with a call of themselves.
     recursive: Set<usize>,
+    lenders: Lenders,
+    /// Whether nobody asks for a program, only for what is wrong with it.
+    only_mistakes: bool,
     f: Frame,
     /// The `user` of the function being checked, and its instance.
     user: Span,
@@ -725,6 +733,8 @@ impl<'a> Checker<'a> {
             used: Used::default(),
             works: Map::default(),
             recursive: Set::default(),
+            lenders: Lenders::default(),
+            only_mistakes: false,
             f: Frame::new(VOID),
             user: Span::default(),
             checking: None,
@@ -769,7 +779,10 @@ impl<'a> Checker<'a> {
         let mut mains = Vec::new();
         for entry in entries {
             match self.main(entry, tests) {
-                Ok(main) => mains.push(main),
+                Ok(main) => {
+                    self.name_written(Of::Main(mains.len()));
+                    mains.push(main);
+                }
                 Err(e) => self.errors.push(e),
             }
         }
@@ -1271,7 +1284,10 @@ impl<'a> Checker<'a> {
         let checked = timed("check a function", |_| name, || self.within(self.decls[decl].module, env.clone(), |c| c.function_body(decl)));
         (self.f, self.user, self.checking) = caller;
         self.instances[id].state = match checked {
-            Ok(function) => State::Done(Box::new(function)),
+            Ok(function) => {
+                self.name_written(Of::Instance(id));
+                State::Done(Box::new(function))
+            }
             Err(mut e) => {
                 if !env.is_empty() && !env.iter().all(|(_, t)| self.types.is_abstract(*t)) {
                     let named = env.iter().filter(|(n, _)| n.text() != FUNCTION);
@@ -1520,6 +1536,7 @@ impl<'a> Checker<'a> {
         let ret = self.types.resolve(self.f.ret);
         let checked = self.complete(ret, code.span).and_then(|()| self.resolve(&mut code));
         self.go_on(checked, ())?;
+        self.note_written(decl, &params, ret, &locals, &code);
         // Who owns what does not change what anything is.
         let locals = if self.question.is_some() { locals } else { timed("own", |_| String::new(), || self.own(decl, &params, locals, &mut code))? };
         Ok(Function { params, ret, locals, code, fails: false, repeats: false })

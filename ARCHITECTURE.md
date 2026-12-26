@@ -71,6 +71,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `own/confirm.rs` | whether a checked field is still what the check said, wherever `follow.rs` relied on it |
 | `change.rs` | which part of a struct a function changes, so that a text in another part needs no copy |
+| `lend.rs` | versions of functions that lend the text they return, for callers that only look at it |
 | `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
@@ -248,6 +249,13 @@ only ever becomes a part of itself, `own.rs` lets it borrow as a `const` does (`
 that it will ever be, so nothing new has to be checked. Whoever gets it to keep gets a copy of what is left. A new text, as in
 `let rest = read()`, stays whole in a variable of its own until `rest` ends, but only if `rest` gets shorter in a loop and nobody
 gets it to keep: otherwise one copy is cheaper. Where the borrow is in the way of anything, the variable owns its text as before.
+
+**A function that returns a part of what it reads has two versions.** `source(): string { return this.text }` promises a text of its own,
+so it copies. For callers that only look at the result, `lend.rs` makes a version that returns a borrow. That is a step of its own, after the
+whole program was found to be right, so it cannot be the reason for a mistake. Functions with such calls go through the ownership pass once
+more, as they were before it: what the call returns is a borrow of all its arguments, like any other. Whatever that is in the way of
+gets the version that copies, in that call only. `lend.rs` never decides that something is safe. It only turns `return x` into `return &x` and
+a call into `*call`, as the check of the types does for `: ref string`, so a mistake in it gives a program that the ownership pass refuses.
 
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with

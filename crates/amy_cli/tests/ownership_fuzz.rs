@@ -1624,6 +1624,7 @@ fn on_page(it: &str, rng: &mut Rng, depth: usize) -> String {
 /// A function that names texts of a page and uses them after something was done to it.
 fn read_page(id: usize, rng: &mut Rng) -> String {
     let places = [
+        "p.source()§", "p.known()§", "p.picked(n)§", "named(p.notes)§",
         "p.text§", "p.text§", "p.title§", "p.note.name§", "p.names[0]§", "p.notes[0].name§", "p.text.slice(1, p.text.length - 1)§", "(p.hint ?? p.text)§",
         "(n % 2 == 0 ? p.title : p.names[0])§", "p.shown()§", "longer(p.text, p.note.name)§",
     ];
@@ -1654,10 +1655,14 @@ struct Note { name: string, size: i64
 struct Page { title: string, text: string, hint: string | null, note: Note, names: string[], notes: Note[], at: i64
   shown(): ref string { return this.text; }
   noted(): ref Note { return this.note; }
+  source(): string { return this.text; }
+  known(): string { return this.hint ?? this.note.name; }
+  picked(n: i64): string { return n % 2 == 0 ? this.names[0] : this.source(); }
   mut moved(): string { const old = this.title; this.title = fresh(old.length); return old; }
 "#;
 const AROUND_PAGES: &str = r#"
 function fresh(n: i64): string { return n % 2 == 0 ? `in ${n % 10}` : `a text with number ${n} that is too long to be stored in place`; }
+function named(notes: Note[]): string { for (const note of notes) if (note.size % 3 > 0) return note.name; return "none"; }
 function newNote(n: i64): Note { return { name: fresh(n), size: n }; }
 function newPage(n: i64): Page { return { title: fresh(n / 2), text: fresh(n), hint: n % 3 == 0 ? null : fresh(n / 4), note: newNote(n / 8), names: [fresh(n), fresh(n + 1)], notes: [newNote(n + 1)], at: n }; }
 function replaced(mut p: Page, n: i64) { p = newPage(n); }

@@ -36,6 +36,7 @@ pub(super) struct Spared {
 /// A part of something, as a function gets it.
 type Part = ((usize, Way), Vec<Step>);
 
+#[derive(PartialEq)]
 struct Change {
     path: Path,
     /// The function that it is passed on to. Without one, it counts as changed.
@@ -56,6 +57,12 @@ impl Checker<'_> {
                 spared.entry(place).or_insert(why);
             }
         }
+    }
+
+    /// Whether the code of `after` changes only what that of `before` does too, which is another version of the same function.
+    pub(super) fn changes_no_more(&self, before: &Function, after: &Function) -> bool {
+        let before = Look::at(self, before);
+        Look::at(self, after).iter().all(|change| before.contains(change))
     }
 
     /// Has the text named at `place` copied from the next attempt on.

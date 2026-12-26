@@ -1,0 +1,156 @@
+// A method that returns a part of `this` lends it to callers that only look at it. Here, that part changes, moves or ends in another
+// way each time, and what was returned stays as it was. Run sanitized, a text that should have been a copy is memory that was freed.
+// Each of these has a function of its own, since one that nothing can be lent in copies all of them.
+import { Group } from "tasks";
+interface Titled { title(): string }
+struct Note { name: string
+  title(): string { return this.name; }
+}
+struct Page { text: string, hint: string | null, note: Note, notes: Note[], byName: Map<string, string>, at: i64
+  source(): string { return this.text; }
+  title(): string { return this.source(); }
+  known(): string { return this.hint ?? this.title(); }
+  either(a: string, b: string): string { return this.at > 0 ? a : b; }
+  deep(n: i64): string { return n == 0 ? this.text : this.deep(n - 1); }
+  named(name: string): string { for (const note of this.notes) if (note.name != name) return note.name; return "none"; }
+  found(name: string): string { return this.byName.get(name) ?? this.note.title(); }
+  kind(): string { switch (this.at) { case 0: return this.text; case 1: return this.note.name; default: return "many"; } }
+  mut skip(): i64 { this.at += 1; return this.at; }
+  mut reset(): i64 { this.text = long("reset"); return this.at; }
+  mut next(): string { this.at += 1; return this.text; }
+}
+function long(name: string): string { return `${name}, and long enough to need memory of its own`; }
+function page(text: string): Page {
+  const byName = new Map<string, string>();
+  byName.set("a", text);
+  return { text, hint: text, note: { name: text }, notes: [{ name: text }], byName, at: 0 };
+}
+function titleOf<T extends Titled>(it: T): string { return it.title(); }
+function same(text: string): string { return text; }
+function both(text: string, n: i64): string { return `${text} ${n}`; }
+function change(mut page: Page, text: string): string { page.text = long("changed"); return `${text} ${page.text.length}`; }
+function take(own page: Page): i64 { return page.text.length; }
+function use(start: string, work: (mut p: Page) => void) { let p = page(start); work(mut p); }
+
+function run(start: string) {
+  use(start, p => { const text = p.source(); p.reset(); print(text); });
+  use(start, p => { const text = p.title(); p.text = "x".clone(); print(text); });
+  use(start, p => { const text = p.known(); p.hint = null; print(text); });
+  use(start, p => { const text = p.source(); p = page("other"); print(text); });
+  use(start, p => { const part = p.source().slice(0, 4); p.reset(); print(part); });
+  use(start, p => { const name = p.named("x"); p.notes.clear(); p.notes.push({ name: "other" }); print(name); });
+  use(start, p => { const name = p.found("a"); p.byName.set("a", long("set")); print(name); });
+  use(start, p => { const name = p.found("b"); p.note = { name: "none" }; print(name); });
+  use(start, p => { const text = p.kind(); p.reset(); print(`${text} ${p.kind()}`); });
+  use(start, p => { const text = p.deep(3); p.reset(); print(text); });
+  use(start, p => { const text = p.next(); p.reset(); print(text); });
+  use(start, p => { const text = same(p.text); p.reset(); print(text); });
+  use(start, p => { const text = same(p.text); p.skip(); print(text); });
+  use(start, p => { const text = same(same(p.source())); p.reset(); print(text); });
+  use(start, p => { const text = titleOf(p); p.reset(); print(text); });
+  use(start, p => { const text = p.at == 0 ? p.source() : p.note.title(); p.reset(); print(text); });
+  use(start, p => { const text = p.source(); const drop = () => { p.text = long("arrow"); }; drop(); print(text); });
+  use(start, p => { const text = p.source(); const kept: (() => i64)[] = [() => text.length]; p.reset(); print(kept[0]()); });
+  use(start, p => { let text = p.source(); text += "!"; p.text += "?"; print(text + p.source()); });
+  use(start, p => { print(both(p.source(), p.reset())); });
+  use(start, p => { print(change(mut p, p.source())); });
+  use(start, p => { print(`${p.source()} ${p.reset()} ${p.source()}`); });
+  use(start, p => { print(p.source()[p.reset()]); });
+  use(start, p => { print(p.either(p.source(), same(p.text)).length + p.reset()); });
+  use(start, p => { p.text = p.source(); p.text += p.source(); p.text = `${p.source()}${p.source()}`; print(p.source()); });
+  use(start, p => { for (const word of p.source().split(" ")) { p.text = word; print(p.source()); } });
+  use(start, p => { let last = ""; for (let i = 0; i < 3; i++) { const text = p.source(); if (i > 0) p.reset(); last = text; } print(last); });
+  use(start, p => { switch (p.source()) { case "own": print("own"); default: { p.reset(); print(p.source()); } } });
+  print(ended(start) + endedLater(start) + given(page(start)));
+  print(moved(start));
+  print(inTasks(page(start)));
+}
+
+function ended(start: string): string { const p = page(start); return p.source(); }
+function endedLater(start: string): string { const text = page(start).source(); return text; }
+function given(own p: Page): string { return p.source(); }
+function moved(start: string): string { const p = page(start); const text = p.source(); const n = take(p); return `${text} ${n}`; }
+
+// A task can go on while the text changes, and after the block of a variable has ended.
+function inTasks(own page: Page): i64 {
+  let p = page;
+  const group = new Group();
+  const text = p.source();
+  const task = group.run(() => text.length);
+  p.reset();
+  return task.join();
+}
+
+run("short");
+run(long("long"));
+//= short
+//= short
+//= short
+//= short
+//= shor
+//= short
+//= short
+//= short
+//= short reset, and long enough to need memory of its own
+//= short
+//= short
+//= short
+//= short
+//= short
+//= short
+//= short
+//= short
+//= 5
+//= short!short?
+//= short 0
+//= short 50
+//= short 0 reset, and long enough to need memory of its own
+//= 115
+//= 5
+//= shortshortshortshort
+//= short
+//= reset, and long enough to need memory of its own
+//= reset, and long enough to need memory of its own
+//= shortshortshort
+//= short 5
+//= 5
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own reset, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= long, and long enough to need memory of its own
+//= 47
+//= long, and long enough to need memory of its own!long, and long enough to need memory of its own?
+//= long, and long enough to need memory of its own 0
+//= long, and long enough to need memory of its own 50
+//= long, and long enough to need memory of its own 0 reset, and long enough to need memory of its own
+//= 108
+//= 47
+//= long, and long enough to need memory of its ownlong, and long enough to need memory of its ownlong, and long enough to need memory of its ownlong, and long enough to need memory of its own
+//= long,
+//= and
+//= long
+//= enough
+//= to
+//= need
+//= memory
+//= of
+//= its
+//= own
+//= reset, and long enough to need memory of its own
+//= reset, and long enough to need memory of its own
+//= long, and long enough to need memory of its ownlong, and long enough to need memory of its ownlong, and long enough to need memory of its own
+//= long, and long enough to need memory of its own 47
+//= 47
