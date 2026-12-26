@@ -1,0 +1,123 @@
+//! A place for results that a team shares, for everybody who has its token. It speaks the protocol of Turborepo's cache, so that Turborepo itself can use it
+//! as well. Results are files in a folder, and nothing here looks into them.
+//!
+//! It knows no HTTPS: put a server in front that does, before anybody uses it from another network.
+
+import { fileInfo, readFile, readFolder, remove, writeFile } from "fs"
+import { App, Request, Response, serve } from "http"
+import { Atomic } from "shared"
+import { makeFolders } from "./cache"
+import { parseJson } from "./json"
+import { isSameSecret } from "./sha256"
+
+extern function getpid(): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function utimes(path: Ptr<u8>, times: Ptr<i64>): i32
+
+/// So many bytes one result can have, with what stands before its files (`store.amy`).
+const LARGEST = (1 << 29) + (1 << 24)
+/// After so many new bytes, it looks whether there are too many.
+const SOME = 1 << 28
+
+struct Place { folder: string, token: string, limit: i64, added: Atomic<i64>, count: Atomic<i64> }
+
+/// Serves until somebody ends the program. `limit` is how many bytes all results may have together.
+export function serveResults(folder: string, token: string, address: string, port: i64, limit: i64, own listening: (port: i64) => void) throws {
+  makeFolders(folder)
+  const place: Place = { folder: folder.clone(), token: token.clone(), limit, added: new Atomic(0), count: new Atomic(0) }
+  tidy(place)
+  try serve(port, (mut app: App) => answer(place, mut app), { address: address.clone(), largestBody: LARGEST, listening })
+}
+
+function answer(place: Place, mut app: App) {
+  app.get("/health", _ => { return { body: "fine\n" } })
+  // Whoever has no token learns nothing, not even what there is.
+  app.use(request => isSameSecret(request.header("authorization") ?? "", `Bearer ${place.token}`) ? null : { status: 401, body: "the token is wrong or missing\n" })
+  app.get("/v8/artifacts/status", _ => { return { type: "application/json", body: "{\"status\":\"enabled\"}" } })
+  app.post("/v8/artifacts/events", _ => { return {} })
+  app.post("/v8/artifacts", request => known(place, request.body()))
+  app.put("/v8/artifacts/:name", request => try keep(place, request.param("name"), request))
+  app.get("/v8/artifacts/:name", request => found(place, request.param("name")))
+}
+
+/// A name becomes a part of a path, so nothing else can be in it.
+function isName(name: string): bool {
+  if (name.length < 8 || name.length > 128) return false
+  return name.bytes().every(c => c >= "0" && c <= "9" || c >= "a" && c <= "z" || c >= "A" && c <= "Z")
+}
+
+function keep(place: Place, name: string, request: Request): Response throws {
+  if (!isName(name)) return { status: 400, body: "this is no name for a result\n" }
+  const path = `${place.folder}/${name}`
+  let own = ""
+  unsafe { own = `${place.folder}/new.${getpid()}.${place.count.add(1)}` }
+  // How long the task took and the proof of whoever sent it go back as they came, in lines before the rest.
+  const notes = `${line(request.header("x-artifact-duration") ?? "")}\n${line(request.header("x-artifact-tag") ?? "")}\n`
+  try writeFile(own, `${notes}${request.body()}`)
+  const from = `${own}\0`
+  const to = `${path}\0`
+  unsafe { if (rename(__address(from.bytes()[0]), __address(to.bytes()[0])) != 0) { try remove(own); throw new Error("cannot keep a result", "DISK") } }
+  const size = request.body().length
+  const before = place.added.add(size)
+  if ((before + size) / SOME != before / SOME) tidy(place)
+  return Response.json({ urls: [`/v8/artifacts/${name}`] } as Kept, 202)
+}
+struct Kept { urls: string[] }
+function line(text: string): string { return text.replaceAll("\n", " ") }
+
+function found(place: Place, name: string): Response {
+  if (!isName(name)) return { status: 400, body: "this is no name for a result\n" }
+  const path = `${place.folder}/${name}`
+  let text = ""
+  try { text = readFile(path) } catch { return { status: 404 } }
+  const [duration, tag, from] = notesIn(text)
+  const headers: [string, string][] = [["x-artifact-duration", duration]]
+  if (tag != "") headers.push(["x-artifact-tag", tag])
+  const used = `${path}\0`
+  // What nobody used for the longest time goes first.
+  unsafe { utimes(__address(used.bytes()[0]), null) }
+  return { type: "application/octet-stream", headers, body: text.slice(from, text.length).clone() }
+}
+/// The two notes, and where the result itself begins.
+function notesIn(text: string): [string, string, i64] {
+  const first = text.indexOf("\n") ?? 0
+  const second = text.indexOf("\n", first + 1) ?? first
+  const duration = text.slice(0, first)
+  return [parseInt(duration) == null ? "0" : duration.clone(), text.slice(first + 1 > second ? second : first + 1, second).clone(), second + 1 > text.length ? text.length : second + 1]
+}
+
+/// Which of many results there are: `{"hashes":["a","b"]}`.
+function known(place: Place, body: string): Response {
+  let out = "{"
+  let names: string[] = []
+  try { names = parseJson(body).textsAt("hashes") } catch { return { status: 400, body: "this is no JSON\n" } }
+  for (const name of names) {
+    if (!isName(name)) continue
+    let value = "null"
+    const info = fileInfo(`${place.folder}/${name}`)
+    if (info != null) { const [duration, tag, from] = notesIn(try readFile(`${place.folder}/${name}`) catch ""); value = `{"size":${info.size - from},"taskDurationMs":${duration}${tag == "" ? "" : `,"tag":${JSON.stringify(tag)}`}}` }
+    out += `${out == "{" ? "" : ","}"${name}":${value}`
+  }
+  return { type: "application/json", body: `${out}}` }
+}
+
+struct Old { name: string, size: i64, used: i64 }
+/// Removes what nobody used for the longest time, until the rest is small enough.
+function tidy(place: Place) {
+  const all: Old[] = []
+  let bytes = 0
+  try {
+    for (const { name, isFolder } of readFolder(place.folder)) {
+      const info = fileInfo(`${place.folder}/${name}`)
+      if (isFolder || info == null || !isName(name)) continue
+      all.push({ name: name.clone(), size: info.size, used: info.modified })
+      bytes += info.size
+    }
+  } catch { return }
+  all.sort((a, b) => a.used - b.used)
+  for (const { name, size } of all) {
+    if (bytes <= place.limit) return
+    try { remove(`${place.folder}/${name}`) } catch { }
+    bytes -= size
+  }
+}

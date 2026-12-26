@@ -1,0 +1,279 @@
+//! Tasks that run for real, in a workspace that is made for it. A task that is left out although it had to run is the worst that can
+//! happen here, so all that was written is compared with what has to be in it.
+
+import { readFile, remove, writeFile } from "fs"
+import { Channel } from "channels"
+import { Group } from "tasks"
+import { test } from "test"
+import { environment } from "../amyshrink/host"
+import { run } from "../amyshrink/host"
+import { makeFolders } from "./cache"
+import { openPicture } from "./open"
+import { folderOf } from "./path"
+import { Plain } from "./plain"
+import { Remote } from "./remote"
+import { serveResults } from "./serve"
+import { tasksFor } from "./tasks"
+import { Item, Order, Ran, Result } from "./execute"
+import { Asked, Outcome, planFor, runTasks } from "./work"
+
+extern function getpid(): i32
+extern function setenv(name: Ptr<u8>, value: Ptr<u8>, over: i32): i32
+
+const SETTINGS = "{\"targetDefaults\":{\"build\":{\"dependsOn\":[\"^build\"],\"inputs\":[\"default\",\"^default\",{\"env\":\"AMYREPO_TEST\"}],\"outputs\":[\"{projectRoot}/dist\"],\"cache\":true}}}"
+
+function put(root: string, path: string, text: string) throws {
+  makeFolders(folderOf(`${root}/${path}`))
+  try writeFile(`${root}/${path}`, text)
+}
+function git(root: string, words: string[]) throws {
+  const all = ["git", "-C", root, "-c", "user.name=x", "-c", "user.email=x@localhost", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"]
+  for (const word of words) all.push(word)
+  try run(all)
+}
+/// `needs` is the project that it needs, or "". The build puts its own files behind each other, then what it needs, and a variable.
+function addProject(root: string, name: string, needs: string, more: string = "") throws {
+  const other = needs == "" ? "" : ` ../${needs}/dist/out`
+  try put(root, `libs/${name}/package.json`, `{"name":"${name}","scripts":{"build":"mkdir -p dist && cat src/*.txt${other} > dist/out && if [ -x src/a.txt ]; then echo x >> dist/out; fi && echo $AMYREPO_TEST >> dist/out${more}"},"dependencies":{${needs == "" ? "" : `"${needs}":"*"`}}}`)
+  try put(root, `libs/${name}/src/a.txt`, `${name}\n`)
+}
+function start(name: string): string throws {
+  let root = ""
+  unsafe { root = `/tmp/amyrepo-work-${getpid()}-${name}` }
+  try put(root, "nx.json", SETTINGS)
+  try put(root, "package.json", "{\"name\":\"all\",\"private\":true,\"workspaces\":[\"libs/*\"]}")
+  try put(root, ".gitignore", "dist\n")
+  return root
+}
+function build(root: string, store: string = "", own remote: Remote | null = null): Outcome throws {
+  const opened = try openPicture(root, `${root}-cache`)
+  const all: i64[] = []
+  for (let i = 0; i < opened.picture.projects(); i++) all.push(i)
+  let quiet = new Plain(0, 0, true)
+  const tasks = tasksFor(opened.picture, all, ["build"])
+  opened.save()
+  return try runTasks(opened, tasks, { name: "build", force: false, slots: 4, store, remote }, mut quiet)
+}
+function textAt(path: string): string { try { return readFile(path) } catch { return "" } }
+
+/// What the build of a project has to write, from the files as they are now.
+function rightFor(root: string, name: string, needs: string, isExecutable: bool): string {
+  return `${textAt(`${root}/libs/${name}/src/a.txt`)}${textAt(`${root}/libs/${name}/src/b.txt`)}${needs}${isExecutable ? "x\n" : ""}${environment("AMYREPO_TEST") ?? ""}\n`
+}
+
+test("after any change, all that tasks wrote is right, and nothing runs twice", t => {
+  const root = try start("edits")
+  try addProject(root, "one", "")
+  try addProject(root, "two", "one")
+  try addProject(root, "three", "two")
+  try addProject(root, "four", "")
+  try git(root, ["init", "-q"])
+  try git(root, ["add", "-A"])
+  try git(root, ["commit", "-q", "-m", "x"])
+  const names = ["one", "two", "three", "four"]
+  let isExecutable = names.map(_ => false)
+  let seed = 5
+  let ran = 0
+  for (let turn = 0; turn < 30; turn++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    const which = seed / 1024 % 4
+    const at = `${root}/libs/${names[which]}`
+    const kind = turn == 0 ? 9 : seed / 65536 % 9
+    switch (kind) {
+      // As long as before, or another length.
+      case 0: case 1: try writeFile(`${at}/src/a.txt`, `${names[which].slice(0, 2)}${turn % 10}\n`)
+      case 2: try writeFile(`${at}/src/a.txt`, `${names[which]}\n`)
+      case 3: { if (textAt(`${at}/src/b.txt`) == "") try writeFile(`${at}/src/b.txt`, "b\n"); else try remove(`${at}/src/b.txt`) }
+      case 4: { isExecutable[which] = !isExecutable[which]; try run(["chmod", isExecutable[which] ? "755" : "644", `${at}/src/a.txt`]) }
+      // What it wrote is changed or gone.
+      case 5: try writeFile(`${at}/dist/out`, textAt(`${at}/dist/out`).replaceAll("o", "0"))
+      case 6: try run(["rm", "-r", `${at}/dist`])
+      case 7: { const [name, value] = ["AMYREPO_TEST\0", `${turn % 3}\0`]; unsafe { setenv(__address(name.bytes()[0]), __address(value.bytes()[0]), 1) } }
+      case 8: { try git(root, ["add", "-A"]); try git(root, ["commit", "-q", "--allow-empty", "-m", "x"]) }
+      default: { }
+    }
+    const first = try build(root)
+    const again = try build(root)
+    ran += first.ran
+    const one = rightFor(root, "one", "", isExecutable[0])
+    const two = rightFor(root, "two", one, isExecutable[1])
+    const right = [one.clone(), two.clone(), rightFor(root, "three", two, isExecutable[2]), rightFor(root, "four", "", isExecutable[3])]
+    const found = names.map(name => textAt(`${root}/libs/${name}/dist/out`))
+    // One difference is enough: those after it say nothing new.
+    if (found.join("|") != right.join("|") || first.failed.length > 0 || again.ran != 0 || kind == 8 && first.ran != 0) {
+      t.is(`${turn}, ${kind} in ${names[which]}: ${found.join("|")}, ${first.failed.length} failed, ${first.ran} and then ${again.ran} ran`, `${right.join("|")}, 0 failed, and then 0 ran`)
+      break
+    }
+  }
+  // All of them each time would be 120.
+  t.ok(ran > 30 && ran < 75)
+  try run(["rm", "-rf", root, `${root}-cache`])
+})
+
+test("what changes out of sight is never done", t => {
+  // A package from outside of the workspace, for one project and for all, and a folder whose name looks like a pattern.
+  for (const isTop of [false, true]) {
+    const root = try start(isTop ? "top" : "outside")
+    try addProject(root, "one", "")
+    const uses = "\"dependencies\":{\"x\":\"file:"
+    if (isTop) try put(root, "package.json", `{"name":"all","workspaces":["libs/*"],${uses}../x"}}`)
+    else try put(root, "libs/one/package.json", textAt(`${root}/libs/one/package.json`).replaceAll("\"dependencies\":{", `${uses}../../../x"`))
+    try build(root)
+    t.is((try build(root)).ran, 1)
+    try run(["rm", "-rf", root, `${root}-cache`])
+  }
+  const root = try start("name")
+  try put(root, "nx.json", SETTINGS.replaceAll("\"default\",", "\"{workspaceRoot}/{projectRoot}/src/**/*\","))
+  try addProject(root, "[id]", "")
+  try build(root)
+  t.is((try build(root)).ran, 0)
+  try put(root, "libs/[id]/src/a.txt", "other\n")
+  t.is((try build(root)).ran, 1)
+  try run(["rm", "-rf", root, `${root}-cache`])
+})
+
+test("a task that failed, and one whose files change while it runs, are never done", t => {
+  const root = try start("undone")
+  try addProject(root, "one", "", " && echo more >> src/a.txt")
+  try addProject(root, "two", "", "; exit 3")
+  try addProject(root, "three", "two")
+  for (let i = 0; i < 2; i++) {
+    const outcome = try build(root)
+    t.is(`${outcome.failed.join()} ${outcome.ran} ${outcome.left}`, "two:build 2 1")
+  }
+  try run(["rm", "-rf", root, `${root}-cache`])
+})
+
+test("what was built once comes back as it was, also elsewhere, and a damaged result does not", t => {
+  const root = try start("store")
+  const store = `${root}-results`
+  // One that writes little, and one that writes much, leaves something out, and has a file to run.
+  try addProject(root, "one", "")
+  try put(root, "nx.json", SETTINGS.replaceAll("dist\"]", "dist/**\",\"!{projectRoot}/dist/cache/**\"]"))
+  try addProject(root, "two", "one", " && mkdir -p dist/cache dist/sub && echo c > dist/cache/c && for i in 1 2 3 4 5 6; do cp dist/out dist/sub/$i; done && chmod +x dist/sub/1 && ln -s sub/2 dist/link")
+  try git(root, ["init", "-q"])
+  const value = environment("AMYREPO_TEST") ?? ""
+  const first = `one\n${value}\n`
+  const right = `two\n${first}${value}\n`
+  t.is(try build(root, store), { failed: [], ran: 2, left: 0 } as Outcome)
+  try put(root, "libs/one/src/a.txt", "changed\n")
+  t.is((try build(root, store)).ran, 2)
+  try put(root, "libs/one/dist/stale", "x")
+  try put(root, "libs/one/src/a.txt", "one\n")
+  t.is(try build(root, store), { failed: [], ran: 0, left: 0, restored: 2 } as Outcome)
+  t.is([textAt(`${root}/libs/one/dist/out`), textAt(`${root}/libs/one/dist/stale`)], [first, ""])
+  t.is(["out", "sub/6", "link"].map(name => textAt(`${root}/libs/two/dist/${name}`)), [right, right, right])
+  t.is((try build(root, store)).restored, 0)
+
+  // The same files in another folder.
+  const other = `${root}-other`
+  try run(["cp", "-R", root, other])
+  try run(["rm", "-rf", `${other}/libs/one/dist`, `${other}/libs/two/dist`])
+  t.is((try build(other, store)).restored, 2)
+  t.is(textAt(`${other}/libs/two/dist/link`), right)
+  try run(["test", "-x", `${other}/libs/two/dist/sub/1`])
+
+  // Nobody trusts a result that names another place, or that is cut off.
+  try run(["rm", "-rf", `${root}/libs/one/dist`])
+  try writeFile(`${store}/small`, (try readFile(`${store}/small`)).replaceAll("libs/one/dist/out", "libs/one/../../out"))
+  t.is((try build(root, store)).restored, 0)
+  t.is([textAt(`${root}/libs/one/dist/out`), textAt(`${root}/out`)], [first, ""])
+  for (const path of [root, other, store, `${root}-cache`, `${other}-cache`]) try run(["rm", "-rf", path])
+})
+
+test("a service runs as long as a task needs it, and what was built before it is known at once", t => {
+  const root = try start("service")
+  try put(root, "nx.json", "{\"targetDefaults\":{\"build\":{\"cache\":true,\"outputs\":[\"{projectRoot}/dist\"]}}}")
+  const targets = "{\"prepare\":{\"command\":\"mkdir -p libs/one/dist && echo x >> libs/one/dist/out\",\"cache\":true,\"outputs\":[\"{projectRoot}/dist\"]},\"serve\":{\"continuous\":true,\"dependsOn\":[\"prepare\"],\"readyWhen\":\"is up\",\"command\":\"echo $$ > pid; sleep 0.2; echo it is up; exec sleep 60\"},\"build\":{\"command\":\"kill -0 $(cat pid) && cat libs/one/dist/out > seen\",\"cache\":false,\"dependsOn\":[{\"target\":\"serve\",\"waitFor\":\"ready\"}]}}"
+  try put(root, "libs/one/package.json", `{"name":"one","nx":{"targets":${targets}}}`)
+  try put(root, ".gitignore", "dist\npid\nseen\n")
+  for (const _ of [1, 2]) {
+    const { failed, left } = try build(root)
+    t.is([failed.length, left], [0, 0])
+    // It ran once, and its service is gone.
+    t.is(textAt(`${root}/seen`), "x\n")
+    t.ok(!(try isAlive(textAt(`${root}/pid`).trim()) catch false))
+  }
+  for (const path of [root, `${root}-cache`]) try run(["rm", "-rf", path])
+})
+function isAlive(id: string): bool throws { try run(["kill", "-0", id]); return true }
+
+test("what one computer built, another one gets, but only from somebody who knows the secret", t => {
+  const root = try start("shared")
+  try addProject(root, "one", "")
+  try addProject(root, "two", "one", " && for i in 1 2 3 4 5 6; do cp dist/out dist/$i; done")
+  try git(root, ["init", "-q"])
+  const ports = new Channel<i64>(1)
+  const sender = ports.sender()
+  const answers: Outcome[] = []
+  try {
+    const group = new Group()
+    group.task(own => try serveResults(`${root}-served`, "token", "127.0.0.1", 0, 1 << 30, port => { try { own.send(port) } catch { } }), sender)
+    const url = `http://127.0.0.1:${try ports.receive() ?? 0}`
+    // Each time as if it were another computer, that has nothing of its own.
+    for (const [name, secret] of [["a", "right"], ["b", "right"], ["c", "wrong"]] as [string, string][]) {
+      try run(["rm", "-rf", `${root}/libs/one/dist`, `${root}/libs/two/dist`, `${root}-cache`])
+      answers.push(try build(root, `${root}-results-${name}`, Remote.at(url, "token", secret)))
+      t.is(textAt(`${root}/libs/two/dist/6`), rightFor(root, "two", rightFor(root, "one", "", false), false))
+    }
+    try group.cancel()
+  } catch (e) { if (e.code != "CANCELLED") throw e }
+  t.is(answers.map(one => one.restored), [0, 2, 0])
+  t.is(answers.map(one => one.note), ["", "", ""])
+  for (const path of ["", "-cache", "-served", "-results-a", "-results-b", "-results-c"]) try run(["rm", "-rf", `${root}${path}`])
+})
+
+/// Changes a file whenever all is done, and looks at what became of the change before.
+struct Editor {
+  root: string
+  round: i64 = 0
+  ids: string[] = []
+  ran: string[] = []
+  seen: string[] = []
+  mut plan(items: Item[]) { this.ids = items.map(item => item.id.clone()) }
+  mut restored(id: string, output: string, logs: string) { }
+  isLive(): bool { return false }
+  room(): [i64, i64] { return [0, 0] }
+  mut started(at: i64) { }
+  mut said(at: i64, text: string): string { return "" }
+  mut ended(result: Result) { this.ran.push(this.ids[result.at].clone()) }
+  mut pressed(text: string): Order[] { return [] }
+  mut resized() { }
+  mut look(): i64 { return 0 }
+  stays(): bool { return false }
+  mut rested(so: Ran) {
+    this.ran.sort()
+    this.seen.push(`${this.ran.join(" ")}: ${textAt(`${this.root}/libs/two/dist/out`).trim().replaceAll("\n", " ")}`)
+    this.ran = []
+    this.round++
+    const one = `${this.root}/libs/one`
+    try {
+      if (this.round == 1) try writeFile(`${one}/src/a.txt`, "changed\n")
+      else if (this.round == 2) try writeFile(`${one}/src/b.txt`, "new\n")
+      else if (this.round == 3) try remove(`${one}/src/a.txt`)
+      else try writeFile(`${one}/package.json`, "{\"name\":\"one\",\"scripts\":{\"build\":\"true\"}}")
+    } catch { }
+  }
+  mut finish() { }
+}
+
+test("while it watches, each change runs again what depends on it, and another plan ends it", t => {
+  const root = try start("watch")
+  try addProject(root, "one", "")
+  try addProject(root, "two", "one")
+  try addProject(root, "four", "")
+  try git(root, ["init", "-q"])
+  try git(root, ["add", "-A"])
+  const opened = try openPicture(root, `${root}-cache`)
+  const asked = { projects: [], targets: ["build"], configuration: "", cache: `${root}-cache` } as Asked
+  const tasks = planFor(opened.picture, asked)
+  opened.save()
+  // Another test can have set it.
+  const [name, value] = ["AMYREPO_TEST\0", "\0"]
+  unsafe { setenv(__address(name.bytes()[0]), __address(value.bytes()[0]), 1) }
+  let editor: Editor = { root }
+  const { isOther } = try runTasks(opened, tasks, { name: "build", force: false, slots: 4, asked }, mut editor)
+  t.is(editor.seen.join("\n"), "four:build one:build two:build: two one\none:build two:build: two changed\none:build two:build: two changed new\none:build two:build: two new")
+  t.ok(isOther)
+  try run(["rm", "-rf", root, `${root}-cache`])
+})

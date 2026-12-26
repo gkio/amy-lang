@@ -13,43 +13,22 @@
   Both have functions and loops at multiples of 64 bytes, so that code which only moved does not count as a change.</i>
 </p>
 
-## Against Bun, Rust, Blood, Go and Zig
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../docs/images/compare-average-dark.svg">
-    <img alt="Bars with how long each language takes, where Amy is 1: Bun 4.18, Rust 2.67, Blood 1.99, Go 3.25 and Zig 1.93. The table below has the same numbers." src="../docs/images/compare-average-light.svg">
-  </picture>
-</p>
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../docs/images/compare-languages-dark.svg">
-    <img alt="Bars with the time of each program in Amy and in Bun, Rust, Blood, Go and Zig. The table below has the same numbers." src="../docs/images/compare-languages-light.svg">
-  </picture>
-</p>
-
-<p align="center">
-  <i>Shorter is better, and each program has its own scale. This is Amy as <code>amy build</code> makes it.<br>
-  Bun 1.5.0, Rust 1.101.0, Blood 0.0.22, Go 1.26.4 and Zig 0.17.1 ran 3 times each.<br>
-  The average is a geometric mean of these programs and not a general ranking.
-  <a href="../BENCHMARKS.md#rules">Not every language does the same checks.</a></i>
-</p>
+How it compares with Rust, C++, Zig, Nim, Go and others is measured once in a while: [the page](https://gkio.github.io/amy-lang/languages.html).
 
 <details>
 <summary>The same numbers as a table</summary>
 
-| | Before | Now | | Amy | Bun | Rust | Blood | Go | Zig |
-| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Building 3 million texts | 58.8 ms | 58.2 ms | no clear change | 58.1 ms | 426 ms | 205 ms | 133 ms | 298 ms | 224 ms |
-| Finding primes | 160 ms | 158 ms | same | 159 ms | 294 ms | 183 ms | 177 ms | 188 ms | 249 ms |
-| Counting words | 49.7 ms | 49.4 ms | no clear change | 49.2 ms | 230 ms | 178 ms | 167 ms | 208 ms | 174 ms |
-| Multiplying matrices | 65.4 ms | 65.2 ms | same | 67.1 ms | 246 ms | 375 ms | 501 ms | 351 ms | 238 ms |
-| Sorting numbers | 384 ms | 385 ms | same | 390 ms | 626 ms | 381 ms | 415 ms | 447 ms | 414 ms |
-| Searching and replacing | 138 ms | 138 ms | no clear change | 137 ms | 232 ms | 326 ms | 142 ms | 234 ms | 506 ms |
-| Arithmetic | 97.6 ms | 98.2 ms | no clear change | 98.4 ms | 410 ms | 98.7 ms | 158 ms | 179 ms | 98.9 ms |
-| Calling functions | 78.4 ms | 79.5 ms | no clear change | 76.1 ms | 189 ms | 80.7 ms | 136 ms | 143 ms | 76.6 ms |
-| Printing 2 million lines | 35.5 ms | 36.2 ms | no clear change | 35.7 ms | 2114 ms | 1205 ms | 85.4 ms | 1582 ms | 44.2 ms |
+| | Before | Now | |
+| --- | ---: | ---: | --- |
+| Building 3 million texts | 58.8 ms | 58.2 ms | no clear change |
+| Finding primes | 160 ms | 158 ms | same |
+| Counting words | 49.7 ms | 49.4 ms | no clear change |
+| Multiplying matrices | 65.4 ms | 65.2 ms | same |
+| Sorting numbers | 384 ms | 385 ms | same |
+| Searching and replacing | 138 ms | 138 ms | no clear change |
+| Arithmetic | 97.6 ms | 98.2 ms | no clear change |
+| Calling functions | 78.4 ms | 79.5 ms | no clear change |
+| Printing 2 million lines | 35.5 ms | 36.2 ms | no clear change |
 
 </details>
 

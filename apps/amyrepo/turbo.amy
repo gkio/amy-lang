@@ -1,0 +1,281 @@
+//! What `turbo.json` says, in the words of Nx: then everything else here needs to know only one of them. Each task of a package gets what
+//! the files of its chain say, the root first and its own last. Pure.
+
+import { Json, Type, copyOf } from "./json"
+import { isPattern } from "./glob"
+import { joined, nameOf } from "./path"
+
+/// The settings of one package, or of the root, which has the name `//`.
+export struct TurboFile { package: string, folder: string, path: string, json: Json }
+
+/// A task of a package. `config` has all but what it runs.
+export struct TurboTask { name: string, config: Json }
+
+/// Something in one of the files that nobody understands here.
+export struct Doubt { message: string, file: string, value: Json }
+
+export const ROOT = "//"
+export const turboNames = ["turbo.json", "turbo.jsonc"]
+
+const EXTENDS = "$TURBO_EXTENDS$"
+const DEFAULT = "$TURBO_DEFAULT$"
+const FROM_ROOT = "$TURBO_ROOT$/"
+
+/// Keys at the top that say nothing about what a task reads, writes or waits for.
+const harmless = [
+  "$schema", "tasks", "pipeline", "extends", "globalDependencies", "globalEnv", "globalPassThroughEnv", "ui", "noUpdateNotifier", "agentGuidance", "concurrency", "dangerouslyDisablePackageManagerCheck",
+  "cacheDir", "cacheMaxAge", "cacheMaxSize", "daemon", "envMode", "futureFlags", "remoteCache", "tags", "boundaries", "experimentalObservability", "global", "_comment"
+]
+const understood = [
+  "extends", "description", "tags", "dependsOn", "env", "passThroughEnv", "outputs", "cache", "inputs", "outputLogs", "persistent", "interactive", "interruptible", "with"
+]
+
+/// Variables that a framework puts into what it builds, as Turborepo knows them. `all`: a package has to use all of these. `hosts`: it also asks
+/// where it runs.
+struct Framework { all: bool, uses: string[], variables: string[], hosts: bool = false }
+const hosts = ["NITRO_*", "SERVER_*", "AWS_APP_ID", "INPUT_AZURE_STATIC_WEB_APPS_API_TOKEN", "CLEAVR", "CF_PAGES", "FIREBASE_APP_HOSTING", "NETLIFY", "STORMKIT", "NOW_BUILDER", "ZEABUR", "RENDER"]
+const frameworks: Framework[] = [
+  { all: true, uses: ["blitz"], variables: ["NEXT_PUBLIC_*"] }, { all: true, uses: ["next"], variables: ["NEXT_PUBLIC_*", "NEXT_DEPLOYMENT_ID", "VERCEL_DEPLOYMENT_ID"] },
+  { all: true, uses: ["astro"], variables: ["PUBLIC_*"] }, { all: false, uses: ["react-scripts", "react-dev-utils"], variables: ["REACT_APP_*"] },
+  { all: true, uses: ["expo"], variables: ["EXPO_PUBLIC_*"] }, { all: true, uses: ["gatsby"], variables: ["GATSBY_*"] },
+  { all: false, uses: ["nitropack", "nitropack-nightly", "nitro", "nitro-nightly"], variables: ["NITRO_*"], hosts: true },
+  { all: false, uses: ["nuxt", "nuxt-edge", "nuxt3", "nuxt3-edge"], variables: ["NUXT_*", "LAUNCH_EDITOR"], hosts: true },
+  { all: true, uses: ["@redwoodjs/core"], variables: ["REDWOOD_ENV_*"] }, { all: false, uses: ["@remix-run/dev", "@remix-run/react", "@remix-run/serve"], variables: ["REMIX_*"] },
+  { all: true, uses: ["@sanity/cli"], variables: ["SANITY_STUDIO_*"] }, { all: true, uses: ["solid-js", "solid-start"], variables: ["VITE_*"] },
+  { all: true, uses: ["@sveltejs/kit"], variables: ["VITE_*", "PUBLIC_*"] }, { all: true, uses: ["vite"], variables: ["VITE_*"] }, { all: true, uses: ["@vue/cli-service"], variables: ["VUE_APP_*", "LAUNCH_EDITOR"] }
+]
+
+/// The variables that the frameworks of a package read. `json` is its package.json.
+export function variablesFor(json: Json): string[] {
+  const found: string[] = []
+  const has = (name: string) => ["dependencies", "devDependencies"].some(key => { const list = json.get(key); return list != null && list.has(name) })
+  for (const { all, uses, variables, hosts: asks } of frameworks) {
+    if (all ? uses.every(one => has(one)) : uses.some(one => has(one))) {
+      for (const one of variables) if (!found.includes(one)) found.push(one)
+      if (asks) for (const one of hosts) if (!found.includes(one)) found.push(one)
+    }
+  }
+  return found
+}
+
+export struct Turbo {
+  /// The root is the first one.
+  files: TurboFile[]
+  doubts: Doubt[] = []
+  _dependencies: string[] = []
+  _env: string[] = []
+  _pass: string[] = []
+  _isStrict: bool = true
+
+  static of(own files: TurboFile[]): Turbo {
+    let turbo: Turbo = { files }
+    const root = turbo.files[0].json
+    const global = root.get("global")
+    const at = (old: string, now: string) => { const list = root.textsAt(old); if (global != null) for (const one of global.textsAt(now)) list.push(one); return list }
+    turbo._dependencies = at("globalDependencies", "inputs")
+    turbo._env = at("globalEnv", "env")
+    turbo._pass = at("globalPassThroughEnv", "passThroughEnv")
+    turbo._isStrict = root.textAt("envMode") != "loose" && !(global != null && global.textAt("envMode") == "loose")
+    const doubts: Doubt[] = []
+    for (const { path, json } of turbo.files) {
+      for (let i = 0; i < json.keys.length; i++) if (!harmless.includes(json.keys[i])) doubts.push({ message: `AmyRepo does not know what \`${json.keys[i]}\` does`, file: path, value: copyOf(json.items[i]) })
+      for (const list of ["tasks", "pipeline"]) {
+        const tasks = json.get(list)
+        if (tasks == null) continue
+        for (const task of tasks.items) for (let i = 0; i < task.keys.length; i++) if (!understood.includes(task.keys[i])) doubts.push({ message: `AmyRepo does not know what \`${task.keys[i]}\` does`, file: path, value: copyOf(task.items[i]) })
+      }
+    }
+    for (const { message, file, value } of doubts) turbo.doubts.push({ message, file, value: copyOf(value) })
+    return turbo
+  }
+
+  /// How many tasks may run at once: a number, a part of the processors such as `50%`, or "".
+  concurrency(): string {
+    const global = this.files[0].json.get("global")
+    const own = this.files[0].json.textAt("concurrency")
+    return own != "" || global == null ? own.trim().clone() : global.textAt("concurrency").trim().clone()
+  }
+
+  /// Whether the root itself has tasks, which only `//#name` gives it.
+  hasRoot(): bool { const tasks = tasksIn(this.files[0].json); return tasks != null && tasks.keys.some(key => key.startsWith(`${ROOT}#`)) }
+
+  /// The files that count for a package, from the one that all are based on to its own.
+  _chain(package: string): i64[] {
+    const chain: i64[] = []
+    this._follow(package, chain, 0)
+    if (chain.length == 0) chain.push(0)
+    return chain
+  }
+  _follow(package: string, chain: i64[], depth: i64) {
+    const at = this.files.findIndex(one => one.package == package) ?? -1
+    if (at < 0 || chain.includes(at) || depth > 20) return
+    if (at > 0) {
+      this._follow(ROOT, chain, depth + 1)
+      for (const other of this.files[at].json.textsAt("extends")) if (other != package) this._follow(other, chain, depth + 1)
+    }
+    if (!chain.includes(at)) chain.push(at)
+  }
+
+  /// The tasks of a package, also those that it has no script for: they still lead to others. `variables` are those of its frameworks.
+  tasksOf(package: string, folder: string, variables: string[]): TurboTask[] {
+    const all: TurboTask[] = []
+    const chain = package == ROOT ? [0] : this._chain(package)
+    const names: string[] = []
+    for (const at of chain) {
+      const tasks = tasksIn(this.files[at].json)
+      if (tasks == null) continue
+      for (const key of tasks.keys) {
+        const cut = key.indexOf("#")
+        const name = cut == null ? key : withoutTool(key.slice(0, cut)) == package ? key.slice(cut + 1, key.length) : ""
+        if (package == ROOT && cut == null) continue
+        if (name != "" && !names.includes(name)) names.push(name)
+      }
+    }
+    for (const name of names) {
+      let made: Json = { type: Type.Unknown }
+      for (const at of chain) {
+        const tasks = tasksIn(this.files[at].json)
+        if (tasks == null) continue
+        // One for this package alone takes the place of the one for all.
+        const keys = [`${package}#${name}`, `javascript:${package}#${name}`]
+        if (package != ROOT) keys.push(name)
+        const entry = tasks.get(keys.find(key => tasks.has(key)) ?? "")
+        if (entry == null) continue
+        if (entry.isFalse("extends")) {
+          made = { type: Type.Unknown }
+          if (entry.keys.length == 1) continue
+        }
+        made = layered(made, entry)
+      }
+      if (made.type != Type.Unknown) all.push({ name: name.clone(), config: this._translated(made, folder, variables) })
+    }
+    return all
+  }
+
+  /// One task in the words of Nx.
+  _translated(task: Json, folder: string, variables: string[]): Json {
+    const { from, at } = task
+    const text = (value: string): Json => { return { type: Type.Text, text: value, from, at } }
+    const list = (): Json => { return { type: Type.List, from, at } }
+    let config: Json = { type: Type.Object, from, at }
+    config.set("cache", { type: Type.Bool, text: task.isFalse("cache") ? "false" : "true", from, at })
+    if (task.isTrue("persistent")) config.set("continuous", { type: Type.Bool, text: "true", from, at })
+    if (task.isTrue("interactive")) config.set("interactive", { type: Type.Bool, text: "true", from, at })
+    if (task.textAt("outputLogs") != "") config.set("outputLogs", text(task.textAt("outputLogs")))
+
+    const env = this._env.map(one => one)
+    for (const one of variables) env.push(one)
+    for (const one of task.textsAt("env")) env.push(one)
+    const needs = list()
+    for (const one of task.textsAt("dependsOn")) {
+      const cut = one.indexOf("#")
+      // An old way to name a variable.
+      if (one.startsWith("$")) env.push(one.slice(1, one.length))
+      else if (cut == null) needs.items.push(text(one))
+      else {
+        let need: Json = { type: Type.Object, from, at }
+        const projects = list()
+        projects.items.push(text(withoutTool(one.slice(0, cut))))
+        need.set("projects", projects)
+        need.set("target", text(one.slice(cut + 1, one.length)))
+        needs.items.push(need)
+      }
+    }
+    config.set("dependsOn", needs)
+
+    const inputs = list()
+    const globs = task.textsAt("inputs")
+    const written = task.get("inputs")
+    if (globs.length == 0 && (written == null || written.items.length == 0) || globs.every(one => one.startsWith("!"))) globs.push(DEFAULT)
+    for (const one of globs) for (const path of placesOf(one, folder)) inputs.items.push(text(path))
+    // One that is no text is new, and nobody knows it here.
+    if (written != null) for (const one of written.items) if (one.type != Type.Text) inputs.items.push(copyOf(one))
+    // Nobody can leave this one out.
+    inputs.items.push(text("{projectRoot}/package.json"))
+    for (const one of this._dependencies) for (const path of placesOf(one.startsWith("!") ? `!${FROM_ROOT}${one.slice(1, one.length)}` : `${FROM_ROOT}${one}`, folder)) inputs.items.push(text(path))
+    for (const one of env) {
+      let variable: Json = { type: Type.Object, from, at }
+      variable.set("env", text(one))
+      inputs.items.push(variable)
+    }
+    config.set("inputs", inputs)
+
+    const outputs = list()
+    for (const one of task.textsAt("outputs")) for (const path of placesOf(one, folder)) outputs.items.push(text(path))
+    config.set("outputs", outputs)
+
+    const beside = list()
+    for (const one of task.textsAt("with")) beside.items.push(text(one))
+    if (beside.items.length > 0) config.set("with", beside)
+    if (this._isStrict) {
+      const seen = list()
+      for (const one of env) seen.items.push(text(one))
+      for (const one of this._pass) seen.items.push(text(one))
+      for (const one of task.textsAt("passThroughEnv")) seen.items.push(text(one))
+      config.set("environment", seen)
+    }
+    return config
+  }
+}
+
+function tasksIn(json: Json): ref Json | null { return json.get(json.has("tasks") ? "tasks" : "pipeline") }
+
+/// `web` for `javascript:web`.
+function withoutTool(name: string): string { return name.startsWith("javascript:") ? name.slice(11, name.length).clone() : name.clone() }
+
+/// `upper` on top of `lower`. A list takes the place of the one below, unless it says that it only adds to it.
+function layered(lower: Json, upper: Json): Json {
+  let all: Json = lower.type == Type.Unknown ? { type: Type.Object } : copyOf(lower)
+  all.from = upper.from
+  all.at = upper.at
+  for (let i = 0; i < upper.keys.length; i++) {
+    const key = upper.keys[i]
+    if (key == "extends") continue
+    const item = upper.items[i]
+    if (item.type != Type.List || !item.items.some(one => one.text == EXTENDS)) { all.set(key, copyOf(item)); continue }
+    const list: Json = { type: Type.List, from: item.from, at: item.at }
+    const below = lower.get(key)
+    if (below != null) for (const one of below.items) list.items.push(copyOf(one))
+    // Below that, nothing means all files.
+    if (key == "inputs" && list.items.length == 0) list.items.push({ type: Type.Text, text: DEFAULT, from: item.from, at: item.at })
+    for (const one of item.items) if (one.text != EXTENDS) list.items.push(copyOf(one))
+    all.set(key, list)
+  }
+  return all
+}
+
+/// A pattern of Turborepo in the words of Nx. If its last part has a `*`, that can also be a folder with all that is in it.
+export function placesOf(pattern: string, folder: string): string[] {
+  const not = pattern.startsWith("!") ? "!" : ""
+  let path = pattern.slice(not.length, pattern.length)
+  if (path == DEFAULT) return [`${not}{projectRoot}/**/*`]
+  const isFromRoot = path.startsWith(FROM_ROOT)
+  if (isFromRoot) path = path.slice(FROM_ROOT.length, path.length)
+  let front = isFromRoot ? "{workspaceRoot}/" : "{projectRoot}/"
+  let whole = path.clone()
+  if (!isFromRoot && path.startsWith("../")) { front = "{workspaceRoot}/"; whole = joined(folder, path) }
+  else if (path.startsWith("./") || path.includes("/../") || path.includes("/./")) whole = joined(".", path)
+  if (path.endsWith("/") && !whole.endsWith("/")) whole += "/"
+  const last = nameOf(whole)
+  const places = [`${not}${front}${whole}`]
+  if (last != "" && !last.startsWith("**") && isPattern(last)) places.push(`${not}${front}${whole}/**`)
+  return places
+}
+
+/// The patterns that a file names itself, without those that mean everything: Turborepo looks at these files also if Git ignores them, such as
+/// `.env*`.
+export function named(json: Json): string[] {
+  const all: string[] = []
+  const take = (text: string) => {
+    if (text.startsWith("!") || text == DEFAULT || text == EXTENDS) return
+    let path = text.startsWith(FROM_ROOT) ? text.slice(FROM_ROOT.length, text.length) : text
+    while (path.startsWith("../") || path.startsWith("./")) path = path.slice((path.indexOf("/") ?? 0) + 1, path.length)
+    if (!path.split("/").every(part => part == "" || part.startsWith("*")) && !all.includes(path)) all.push(path)
+  }
+  for (const one of json.textsAt("globalDependencies")) take(one)
+  const global = json.get("global")
+  if (global != null) for (const one of global.textsAt("inputs")) take(one)
+  const tasks = tasksIn(json)
+  if (tasks != null) for (const task of tasks.items) for (const one of task.textsAt("inputs")) take(one)
+  return all
+}

@@ -23,7 +23,8 @@ CASES = [("start", 300000, "ns each"), ("ping", 300000, "ns there and back"), ("
 amy = os.environ.get("AMY", str(root / "target/release/amy"))
 subprocess.run([amy, "build", str(here / "light.amy"), "-o", str(out / "amy")], check=True)
 subprocess.run(["cargo", "build", "--release", "--quiet", "--manifest-path", str(here / "rust/Cargo.toml"), "--target-dir", str(out / "rust")], check=True)
-subprocess.run(["go", "build", "-o", str(out / "go"), str(here / "go/main.go")], check=True)
+if shutil.which("go"):
+    subprocess.run(["go", "build", "-o", str(out / "go"), str(here / "go/main.go")], check=True)
 programs = {"Amy": [str(out / "amy")], "Tokio": [str(out / "rust/release/light")], "Go": [str(out / "go")], "Bun": ["bun", str(here / "light.mjs")],
             "Node.js": ["node", str(here / "light.mjs")]}
 programs = {p: command for p, command in programs.items() if shutil.which(command[0])}

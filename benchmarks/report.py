@@ -9,8 +9,8 @@ from pathlib import Path
 import pictures
 from pictures import BENCHMARKS
 
-NAMES = {"amy": "**Amy**", "rust": "Rust", "rust-tuned": "Rust, tuned by hand", "cpp": "C++", "zig": "Zig, unchecked", "zig-safe": "Zig, checked", "go": "Go",
-         "swift": "Swift", "mojo": "Mojo", "java": "Java", "bun": "JavaScript, Bun", "node": "JavaScript, Node"}
+NAMES = {"amy": "**Amy**", "rust": "Rust", "rust-tuned": "Rust, tuned by hand", "cpp": "C++", "zig": "Zig, unchecked", "zig-safe": "Zig, checked", "nim": "Nim", "odin": "Odin",
+         "blood": "Blood", "crystal": "Crystal", "go": "Go", "swift": "Swift", "mojo": "Mojo", "java": "Java", "cs": "C#", "bun": "JavaScript, Bun", "node": "JavaScript, Node"}
 here = Path(__file__).parent
 
 

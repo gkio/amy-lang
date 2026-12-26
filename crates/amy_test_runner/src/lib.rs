@@ -19,9 +19,10 @@ mod run;
 use amy_checker::{reach, Entry};
 use amy_codegen::Mode;
 use amy_common::look;
-use amy_common::stack::STACK;
+use amy_common::stack::{STACK, on_big_stack};
 use amy_driver::cache::Programs;
 use amy_driver::loader::Loader;
+use amy_native::Translation;
 use amy_system::{heap, memory};
 use find::Found;
 use orders::{Order, Orders, Tests, FIRST};
@@ -33,6 +34,7 @@ use std::ffi::CString;
 use std::io::{Error, PipeWriter, Write};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Instant;
@@ -68,6 +70,9 @@ pub fn test(path: Option<&str>, mode: Mode, alone: bool) -> Result<ExitCode, Str
 
 // ---- compiling ----
 
+/// With fewer bytes than this, most of the work of a thread is what every program has.
+const LITTLE: u64 = 40 << 10;
+
 /// What the threads that compile have done so far.
 struct Builder<'a> {
     found: &'a [Found],
@@ -101,13 +106,28 @@ struct Unit {
     entry: Entry,
 }
 
+/// The file that says how much all of them import. The parts of a single one are large enough in any case.
+fn largest(found: &[Found]) -> Option<&Path> {
+    let files = found.iter().filter(|file| found.len() > 1 && file.problem.is_none());
+    files.max_by_key(|file| file.size).map(|file| &*file.path)
+}
+
+/// How many threads have enough to do, if all files import as much as the largest one, which `loader` has read. A small file can
+/// be the test of a large program.
+fn worthwhile(found: &[Found], loader: &mut Loader) -> usize {
+    let Some(largest) = largest(found) else { return usize::MAX };
+    let imported = loader.load(largest).map_or(0, |id| loader.size_of_imports(id));
+    let all: u64 = found.iter().map(|file| file.size + imported).sum();
+    all.div_ceil(LITTLE).max(1) as usize
+}
+
 fn size(pieces: &[Piece]) -> u64 {
     pieces.iter().map(|piece| piece.size).sum()
 }
 
 impl<'a> Builder<'a> {
-    fn new(found: &'a [Found], pieces: &'a [Piece], processors: usize, mode: Mode, loader: Loader, orders: Option<&'a Orders>, wake: Option<PipeWriter>) -> Builder<'a> {
-        let threads = processors.min(pieces.len());
+    fn new(found: &'a [Found], pieces: &'a [Piece], processors: usize, mode: Mode, mut loader: Loader, orders: Option<&'a Orders>, wake: Option<PipeWriter>) -> Builder<'a> {
+        let threads = processors.min(pieces.len()).min(worthwhile(found, &mut loader));
         let starts = pieces.iter().enumerate().filter(|(_, piece)| piece.part == 0);
         let files = starts.map(|(start, piece)| File { start, left: piece.of, parts: Vec::new(), built: None }).collect();
         Builder {
@@ -169,10 +189,8 @@ impl<'a> Builder<'a> {
         problem.clone().map_or_else(|| loader.load(path), Err)
     }
 
-    /// The next pieces for a thread: less and less, so that all threads are done at about the same time, but not so little
-    /// that most of the work is what every program has.
+    /// The next pieces for a thread: less and less, so that all threads are done at about the same time, but not too `LITTLE`.
     fn take(&self) -> &'a [Piece] {
-        const LITTLE: u64 = 40 << 10;
         let mut left = self.left.lock().expect("no thread panics");
         let enough = (size(&left) / (2 * self.threads as u64)).max(self.share.min(LITTLE));
         let (mut count, mut taken) = (0, 0);
@@ -254,14 +272,15 @@ impl<'a> Builder<'a> {
                 let replaced = [&orders::FUNCTIONS[..], &[("write", log::write as *const ()), ("writev", log::write_all as *const ())]].concat();
                 // Nobody asks if there is only one file.
                 let inward = if self.found.len() > 1 { reach::inward(&program) } else { vec![false; units.len()] };
-                let generated = amy_codegen::generate_for_memory(&program, sources, self.mode);
-                let made = amy_native::compile(&generated, &replaced, &orders.room);
+                let mut translation = Translation::default();
+                let generated = amy_codegen::generate_for_memory(&program, sources, self.mode, amy_native::is_known, |ir| translation.add(ir));
+                let made = generated.map(|generated| amy_native::place(translation, &generated, &replaced, &orders.room));
                 if self.left.lock().expect("no thread panics").is_empty() {
                     // As above.
                     std::mem::forget(program);
                 }
                 match made {
-                    Ok(program) => {
+                    Some(Ok(program)) => {
                         let order = |number: usize| Order { program: program.place, main: program.mains[number], logs, inward: inward[number] };
                         let (whole, parts): (Vec<_>, Vec<_>) = units.iter().enumerate().partition(|(_, unit)| unit.entry.is_whole());
                         for (number, unit) in &whole {
@@ -275,7 +294,7 @@ impl<'a> Builder<'a> {
                         return;
                     }
                     // Something that only `clang` can do.
-                    Err(_) => None,
+                    _ => None,
                 }
             }
             Err(problem) => Some(problem),
@@ -357,7 +376,12 @@ fn run_all(found: &[Found], mode: Mode, alone: bool, start: Instant) -> std::io:
         // SAFETY: this is still the only thread.
         unsafe { processes.start(FIRST, 0, Some(news), || wake = None)? };
     }
-    let builder = Builder::new(found, &pieces, processors, mode, Loader::for_tests().map_err(Error::other)?, orders.as_ref(), wake);
+    let loader = on_big_stack(|| {
+        let loader = Loader::for_tests(largest(found));
+        heap::leave();
+        loader
+    });
+    let builder = Builder::new(found, &pieces, processors, mode, loader.map_err(Error::other)?, orders.as_ref(), wake);
     std::thread::scope(|scope| {
         // It ends with this, so that nothing goes on if something fails here.
         let mut processes = processes;

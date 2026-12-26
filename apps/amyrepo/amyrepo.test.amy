@@ -1,6 +1,9 @@
-import { remove, writeFile } from "fs"
+import { writeFile } from "fs"
 import { test } from "test"
-import { isPattern, readGlob, readGlobs } from "./glob"
+import { run } from "../amyshrink/host"
+import { Member, lockFor, readLock } from "./lock"
+import { Sha256, hexOf, proofOf } from "./sha256"
+import { isPattern, readGlob, readGlobIn, readGlobs } from "./glob"
 import { reasons } from "./graph"
 import { parseJson, plain } from "./json"
 import { openPicture } from "./open"
@@ -26,6 +29,12 @@ test("patterns fit as in Nx", t => {
   t.ok(readGlobs(["!a/**"]).fits("b/x"))
   t.ok(!readGlobs(["**/*", "!a/**"]).fits("a/x"))
   t.ok(!isPattern("a/b(c).ts"))
+  // The name of a folder is no pattern.
+  const folders: [string, string][] = [["{r}/src/**/*", "a/[id]/src/x"], ["{r}/dist", "a/[id]/dist/x"], ["out/{r}/*.js", "out/a/[id]/x.js"]]
+  for (const [pattern, path] of folders) {
+    t.ok(readGlobIn(pattern, "{r}", "a/[id]").fits(path))
+    t.ok(!readGlobIn(pattern, "{r}", "a/[id]").fits(path.replaceAll("[id]", "i")))
+  }
 })
 
 test("JSON keeps where a value stands, and reads what people write", t => {
@@ -57,5 +66,44 @@ test("a project needs another for the first reason that is found", t => {
   }
   found.sort()
   t.is(found.join("\n"), "shop button: import apps/shop/index.ts:2\nshop theme: package.json apps/shop/package.json:2")
-  for (const [path, _] of files) try remove(`${root}/${path}`)
+  try run(["rm", "-rf", root])
+})
+
+test("SHA-256 and its proofs are those of the standard", t => {
+  const sum = (text: string): string => { let hash = new Sha256(); hash.add(text); return hexOf(hash.end()) }
+  t.is(sum("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  // One block is not enough for its length.
+  t.is(sum("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+  // RFC 4231, test 2.
+  t.is(proofOf("Jefe", ["what do ya want for nothing?"]), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+})
+
+// `a` uses x, and x uses y. `b` uses z. The top uses t. `Y` and `T` stand for the contents of y and t.
+const locks: [string, string][] = [
+  ["package-lock.json", "{\"lockfileVersion\":3,\"packages\":{\"\":{\"dependencies\":{\"t\":\"1\"}},\"libs/a\":{\"dependencies\":{\"x\":\"1\"}},\"libs/b\":{\"dependencies\":{\"z\":\"1\"}},\"node_modules/t\":{\"integrity\":\"T\"},\"node_modules/x\":{\"dependencies\":{\"y\":\"1\"}},\"node_modules/y\":{\"integrity\":\"other\"},\"node_modules/x/node_modules/y\":{\"integrity\":\"Y\"},\"node_modules/z\":{\"integrity\":\"Z\"}}}"],
+  ["pnpm-lock.yaml", "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    devDependencies:\n      t:\n        specifier: ^1\n        version: 1.0.0\n  libs/a:\n    dependencies:\n      x:\n        specifier: ^1\n        version: 1.0.0(z@1.0.0)\n  libs/b:\n    dependencies:\n      z:\n        specifier: ^1\n        version: 1.0.0\n\npackages:\n\n  t@1.0.0:\n    resolution: {integrity: T}\n  x@1.0.0:\n    resolution: {integrity: X}\n  '@s/y@1.0.0':\n    resolution: {integrity: Y}\n  z@1.0.0:\n    resolution: {integrity: Z}\n\nsnapshots:\n\n  t@1.0.0: {}\n  x@1.0.0(z@1.0.0):\n    dependencies:\n      '@s/y': 1.0.0\n  '@s/y@1.0.0': {}\n  z@1.0.0: {}\n"],
+  ["pnpm-lock.yaml", "---\nlockfileVersion: '9.0'\n---\n{\"lockfileVersion\":\"13.0\",\"projects\":{\".\":{\"dependencies\":{\"t\":{\"version\":\"1\"}}},\"libs/a\":{\"name\":\"a\",\"dependencies\":{\"x\":{\"version\":\"1\"}}},\"libs/b\":{\"dependencies\":{\"z\":{\"version\":\"1\"}}}},\"packages\":{\"t@1\":{\"integrity\":\"T\"},\"x@1\":{\"snapshots\":[{\"peerDependencies\":{\"y\":{\"version\":\"1\"}}}]},\"y@1\":{\"integrity\":\"Y\"},\"z@1\":{}}}"],
+  ["bun.lock", "{\"lockfileVersion\":1,\"workspaces\":{\"\":{\"dependencies\":{\"t\":\"1\"}},\"libs/a\":{\"name\":\"@s/a\",\"dependencies\":{\"x\":\"1\"}},\"libs/b\":{\"name\":\"b\",\"dependencies\":{\"z\":\"1\"}}},\"packages\":{\"@s/a/x\":[\"x@1\",\"\",{\"dependencies\":{\"y\":\"1\"}},\"X\"],\"t\":[\"t@1\",\"\",{},\"T\"],\"x\":[\"x@2\",\"\",{},\"other\"],\"y\":[\"y@1\",\"\",{},\"Y\"],\"z\":[\"z@1\",\"\",{},\"Z\"],},}"],
+  ["yarn.lock", "# yarn lockfile v1\n\n\nt@^1:\n  version \"1.0.0\"\n  integrity T\n\nx@^1, \"x@^1.0\":\n  version \"1.0.0\"\n  dependencies:\n    \"@s/y\" \"^1 || ^2\"\n\n\"@s/y@^1 || ^2\":\n  version \"1.0.0\"\n  integrity Y\n\nz@^1:\n  version \"1.0.0\"\n"],
+  ["yarn.lock", "__metadata:\n  version: 8\n\n\"a@workspace:libs/a\":\n  version: 0.0.0-use.local\n  resolution: \"a@workspace:libs/a\"\n  dependencies:\n    x: \"npm:^1\"\n\n\"b@workspace:libs/b\":\n  resolution: \"b@workspace:libs/b\"\n  dependencies:\n    z: \"npm:^1\"\n\n\"t@npm:^1\":\n  checksum: T\n\n\"top@workspace:.\":\n  resolution: \"top@workspace:.\"\n  dependencies:\n    t: \"npm:^1\"\n\n\"x@npm:^1\":\n  version: 1.0.0\n  dependencies:\n    y: \"catalog:\"\n\n\"y@npm:^3\":\n  checksum: Y\n\n\"z@npm:^1\":\n  version: 1.0.0\n"]
+]
+
+test("another version of a package is for those who use it, in each kind of lockfile", t => {
+  const members: Member[] = [{ folder: ".", name: "top", needs: [["t", "^1"]] }, { folder: "libs/a", name: "a", needs: [["x", "^1"]] }, { folder: "libs/b", name: "b", needs: [["z", "^1"]] }]
+  for (const [name, text] of locks) {
+    const old = readLock(name, text, members)
+    // What comes back as one text, so that a mistake shows for which file it is.
+    const after = (changed: string): string => {
+      const next = readLock(name, changed, members)
+      return `${name} ${old == null || next == null ? "unread" : `${old.rest == next.rest} ${["libs/a", "libs/b"].map(folder => next.of(folder) == 0 ? "unknown" : old.of(folder) == next.of(folder) ? "same" : "other")}`}`
+    }
+    t.is(after(text), `${name} true [same, same]`)
+    t.is(after(text.replaceAll("Y", "N")), `${name} true [other, same]`)
+    // The tools at the top are for all.
+    t.is(after(text.replaceAll("T", "N")), `${name} false [same, same]`)
+    // For `a` alone, it is as before, and what only `b` used is gone.
+    const some = lockFor(name, text, name == "yarn.lock" ? [{ folder: ".", name: "top", needs: [["t", "^1"]] }, { folder: "libs/a", name: "a", needs: [["x", "^1"]] }] : [], ["libs/a"]) ?? ""
+    const own = readLock(name, some, members)
+    t.is(`${name} ${old != null && own != null && old.rest == own.rest && old.of("libs/a") == own.of("libs/a")} ${some.includes("Z") || some.includes("libs/b")}`, `${name} true false`)
+  }
 })

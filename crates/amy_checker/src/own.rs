@@ -1304,14 +1304,15 @@ impl Pass<'_, '_> {
     fn intrinsic(&mut self, e: &mut E) -> Res<()> {
         let K::Intrinsic(kind, ty, args) = &mut e.k else { unreachable!() };
         let (kind, ty, mut args) = (*kind, *ty, std::mem::take(args));
-        if let Intrinsic::Code | Intrinsic::CodeHere = kind {
+        if let Intrinsic::Code | Intrinsic::CodeHere | Intrinsic::Flat = kind {
             let K::Call(Callee::Fn(function), unused) = &args[0].k else { unreachable!("the checker made sure of it") };
             // Nothing evaluates these, so they are no uses.
             for arg in unused {
                 locals_in(arg, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
             }
-            e.k = K::Code(*function, kind == Intrinsic::Code);
-            self.c.starts_threads |= kind == Intrinsic::Code;
+            let code = K::Code(*function, kind != Intrinsic::CodeHere);
+            self.c.starts_threads |= kind != Intrinsic::CodeHere;
+            e.k = if kind == Intrinsic::Flat { K::Intrinsic(kind, ty, vec![E { k: code, ty, span: e.span }]) } else { code };
             return Ok(());
         }
         if kind == Intrinsic::Uninit && self.needs_drop(ty) {
@@ -1332,8 +1333,8 @@ impl Pass<'_, '_> {
         let mut args = args.into_iter().map(Box::new);
         let mut next = || args.next().expect("the checker counts arguments");
         e.k = match kind {
-            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline | Intrinsic::Zero | Intrinsic::Uninit | Intrinsic::Threaded => K::Intrinsic(kind, ty, Vec::new()),
-            Intrinsic::Code | Intrinsic::CodeHere => unreachable!("handled above"),
+            Intrinsic::Size | Intrinsic::NoInline | Intrinsic::Rare | Intrinsic::Apart | Intrinsic::Inline | Intrinsic::Zero | Intrinsic::Uninit | Intrinsic::Threaded | Intrinsic::Stack => K::Intrinsic(kind, ty, Vec::new()),
+            Intrinsic::Code | Intrinsic::CodeHere | Intrinsic::Flat => unreachable!("handled above"),
             Intrinsic::NeedsDrop => K::Bool(self.needs_drop(ty)),
             Intrinsic::Read => next().k,
             Intrinsic::Write => K::Assign(next(), next()),

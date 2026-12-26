@@ -195,7 +195,7 @@ impl<'p> Look<'p> {
             K::Choice(i, _) if self.program.shapes.is_boxed(e.ty, *i) => self.note(ALLOCATES),
             // Such as what is called when a thread ends.
             K::Code(..) if self.trusted => self.raw(),
-            K::Code(..) | K::ForC(..) | K::Call(Callee::Kept | Callee::Pending { .. }, _) => self.note(UNKNOWN),
+            K::Code(..) | K::ForC(..) | K::Call(Callee::Kept | Callee::Pending(_), _) => self.note(UNKNOWN),
             K::Call(Callee::Fn(id), args) => {
                 let ends = [self.program.panic, self.program.outside, self.program.report];
                 if ends.contains(id) {
@@ -212,7 +212,7 @@ impl<'p> Look<'p> {
                     _ if external.pure || SPECIAL_NAMES.contains(&name) => {}
                     "malloc" | "calloc" | "realloc" | "aligned_alloc" => self.note(ALLOCATES),
                     _ if MEMORY.contains(&name) || external.module == 0 && INWARD.contains(&name) => self.raw(),
-                    _ if self.node.written || name == "amy_call" => self.note(UNKNOWN),
+                    _ if self.node.written || matches!(name, "amy_call" | "amy_tell" | "amy_park") => self.note(UNKNOWN),
                     _ => self.note(OUTSIDE),
                 }
             }

@@ -3,7 +3,7 @@ use super::{node, Checker, Decl, Implied, Item, Known, MAX_LEAVES};
 use super::follow::{Root, Spot};
 use super::pattern::{Plain, Shape};
 use amy_ast::*;
-use amy_hir::{Binding, Callee, Local, E, K, L};
+use amy_hir::{Binding, Callee, Local, Pending, E, K, L};
 use amy_ast::intern::Name;
 use amy_ast::symbol::CALLER;
 use amy_common::pool::{Id, List};
@@ -40,7 +40,7 @@ impl Checker<'_> {
     pub(super) fn block(&mut self, block: Block, span: Span) -> Res<E> {
         self.scoped(|c| {
             let mut ty = VOID;
-            let mut code = Vec::new();
+            let mut code = Vec::with_capacity(block.ids().len());
             let groups = c.f.groups.len();
             let start = c.f.visible.len();
             for (i, stmt) in block.ids().enumerate() {
@@ -607,8 +607,8 @@ impl Checker<'_> {
 
     /// The text and the separator if `e` is `text.split(separator)`, of which nobody wants the array.
     fn split_apart(&self, mut e: E) -> Result<[E; 2], E> {
-        let K::Call(Callee::Pending { decl, .. }, args) = &mut e.k else { return Err(e) };
-        let decl = &self.decls[*decl];
+        let K::Call(Callee::Pending(pending), args) = &mut e.k else { return Err(e) };
+        let decl = &self.decls[pending.decl];
         if decl.module != 0 || decl.func.name.text() != "split" {
             return Err(e);
         }
@@ -1209,7 +1209,8 @@ impl Checker<'_> {
     /// a constant cannot be changed this way, and the map counts as changed as long as the variable is used.
     fn lend_out(&mut self, e: &mut E) -> Res<()> {
         match &mut e.k {
-            K::Call(Callee::Pending { decl, targs }, args) => {
+            K::Call(Callee::Pending(pending), args) => {
+                let Pending { decl, targs } = &mut **pending;
                 for targ in targs.iter_mut() {
                     *targ = self.types.resolve(*targ);
                 }

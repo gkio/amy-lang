@@ -1,0 +1,522 @@
+//! What tasks wrote, kept in the cache folder of the user: whoever needs the same again, on another branch, in another folder of the same
+//! repository or after somebody deleted it, gets it back without running anything.
+//!
+//! Each result has a name, with the number of all that the task depends on in it. Small ones stand behind each other in one file, and all of a run are
+//! added in one go: making a file takes longer than what is in most of them. A large one has a file of its own, and beside it what the task wrote as it
+//! was. On a Mac both share their room on the disk until one of them changes. Whatever is not whole is as good as not there.
+
+import { copyFile, exists, fileInfo, readFile, readFolder, remove, writeFile } from "fs"
+import { removeFolder } from "../amyshrink/host"
+import { makeFolders } from "./cache"
+import { mix, mixText } from "./hash"
+import { Patterns, Written, hasSources, isBelow, isLink, linkAt, writtenIn } from "./outputs"
+import { folderOf, isIn, joined } from "./path"
+import { Picture } from "./picture"
+import { RULES } from "./runs"
+import { mixed, realTime } from "./stamp"
+
+extern function access(path: Ptr<u8>, how: i32): i32
+extern function chmod(path: Ptr<u8>, mode: i32): i32
+extern function getpid(): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function open(path: Ptr<u8>, flags: i32, ...): i32
+extern function close(file: i32): i32
+extern function lseek(file: i32, to: i64, from: i32): i64
+extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function syscall(number: i32, ...): i32
+extern function symlink(to: Ptr<u8>, path: Ptr<u8>): i32
+extern function uname(to: Ptr<u8>): i32
+extern function utimes(path: Ptr<u8>, times: Ptr<i64>): i32
+extern function strlen(text: Ptr<u8>): i64
+
+const HEAD = "amyrepo result 1"
+/// So many files, with so many bytes together, are read and written one by one sooner than cloned.
+const FEW = 4
+const SMALL = 65536
+/// Where the small ones are, and for each of them its name, its place and its length.
+const MANY = "small"
+const PLACES = "small.places"
+/// If the small ones have more bytes than this, the older half goes.
+const ROOM = 256 << 20
+/// Larger ones are for this computer only.
+export const LARGEST = 1 << 29
+
+/// `ms` is how long it took. `log` is what it said.
+export struct Kept { ms: i64, log: string }
+
+/// The kind of computer: what is built for one is nothing for another.
+export function platform(): string {
+  let room: u8[4096]
+  unsafe {
+    if (uname(__address(room[0])) != 0) return "?"
+    // Each part has the same room: 256 bytes on macOS and 65 on Linux. The first is the system, the fifth the processor.
+    const system = __text(__address(room[0]), strlen(__address(room[0]))).clone()
+    const at = system == "Darwin" ? 1024 : 260
+    return `${system}-${__text(__address(room[at]), strlen(__address(room[at])))}`
+  }
+}
+
+export struct Store {
+  /// "" keeps nothing.
+  folder: string
+  _platform: string
+  /// Of the names that somebody asked about.
+  _places: Map<string, Place>
+
+  static at(folder: string): Store {
+    if (folder != "" && !exists(folder)) { makeFolders(folderOf(folder)); const name = `${folder}\0`; unsafe { mkdir(address(name), 0o700) } }
+    return { folder: folder != "" && exists(folder) ? folder : "", _platform: `${platform()} ${RULES}`, _places: new Map() }
+  }
+
+  /// The name of a result, from the task and the number of all that it depends on.
+  nameOf(id: string, key: u64): string { return hex(key, mixText(mixText(mix(17, key), id), this._platform)) }
+  /// Looks for small results. Without this, only large ones are found.
+  mut find(names: string[]) {
+    if (this.folder == "" || names.length == 0) return
+    let wanted = new Map<string, bool>()
+    for (const name of names) wanted.set(name.clone(), true)
+    // The last one that has a name counts.
+    for (const { name, from, length } of placesIn(this.folder)) if (wanted.has(name)) this._places.set(name.clone(), { name: name.clone(), from, length })
+  }
+  has(name: string): bool { return this._places.has(name) || exists(`${this.folder}/${name}`) }
+  _text(name: string): string | null {
+    const place = this._places.get(name)
+    if (place == null) { try { return readFile(`${this.folder}/${name}`) } catch { return null } }
+    return pieceOf(`${this.folder}/${MANY}`, place.from, place.length)
+  }
+
+  /// How many bytes its files have.
+  weight(name: string): i64 {
+    const text = this._text(name)
+    const result = text == null ? null : read(text, text.split("\n").length > 1 ? text.split("\n")[1] : "")
+    let size = 0
+    if (result != null) for (const entry of result.entries) size += entry.size
+    return size
+  }
+
+  /// A result with all that belongs to it in one text, or nothing if there is none or it is too large.
+  whole(name: string): string | null {
+    const text = this._text(name)
+    if (text == null) return null
+    const result = read(text, text.split("\n").length > 1 ? text.split("\n")[1] : "")
+    if (result == null) return null
+    if (!result.isApart) return text
+    let size = 0
+    for (const entry of result.entries) size += entry.size
+    if (size > LARGEST) return null
+    let out = `${HEAD}\n${text.split("\n")[1]}\n${result.ms} ${result.log.length} ${size} ${result.entries.length} 0\n`
+    for (const { kind, path, size } of result.entries) out += `${kind} ${size} ${path}\n`
+    out += result.log
+    try {
+      for (const { kind, path, from, size } of result.entries) {
+        const before = out.length
+        if (kind == "l") out += text.slice(from, from + size)
+        else out += try readFile(`${this.folder}/${name}.d/${path}`)
+        if (out.length - before != size) return null
+      }
+    } catch { return null }
+    return out
+  }
+
+  /// Takes a result from a file that `opened` makes a text of. What is in it is only looked at when somebody wants it (`bring`).
+  take(name: string, path: string, opened: (text: string) => string | null) {
+    try {
+      const text = opened(readFile(path))
+      if (text == null || !text.startsWith(`${HEAD}\n`)) return
+      writeFile(path, text)
+      moved(path, `${this.folder}/${name}`)
+    } catch { }
+  }
+
+  /// Adds small results, each with its name.
+  add(all: [string, string][]) {
+    if (this.folder == "" || all.length == 0) return
+    let text = ""
+    for (const [_, one] of all) text += one
+    let from = appended(`${this.folder}/${MANY}`, text)
+    if (from < 0) return
+    let places = ""
+    for (const [name, one] of all) { places += `${name} ${from} ${one.length}\n`; from += one.length }
+    appended(`${this.folder}/${PLACES}`, places)
+  }
+
+  /// Keeps what a task wrote if that is much. If it is little, returns it for `add`. "" if there is nothing to add, or something about it cannot be
+  /// kept, or it changed meanwhile.
+  keep(root: string, name: string, id: string, ms: i64, log: string, written: Written): string {
+    if (this.folder == "" || id.includes("\n")) return ""
+    let size = 0
+    const files: i64[] = []
+    const dates: i64[] = []
+    // For each of them where it leads if it is a link, and otherwise "".
+    const links: string[] = []
+    let heads = ""
+    for (let i = 0; i < written.paths.length; i++) {
+      if (!written.isFile[i]) continue
+      const path = `${root}/${written.paths[i]}`
+      const link = linkAt(path)
+      if (link != null) { if (!staysIn(written.paths[i], link)) return ""; heads += `l ${link.length} ${written.paths[i]}\n`; files.push(i); dates.push(0); links.push(link); continue }
+      const info = fileInfo(path)
+      // The pattern is about one file, and the task did not write it.
+      if (info == null) continue
+      files.push(i)
+      dates.push(mixed(info))
+      links.push("")
+      heads += `${isExecutable(path) ? "x" : "f"} ${info.size} ${written.paths[i]}\n`
+      size += info.size
+    }
+    let own = ""
+    unsafe { own = `${this.folder}/tmp.${getpid()}.${name}` }
+    const isApart = files.length > FEW || size + log.length > SMALL
+    try {
+      let text = `${HEAD}\n${id}\n${ms} ${log.length} ${size} ${files.length} ${isApart ? 1 : 0}\n`
+      text += heads
+      text += log
+      for (let i = 0; i < files.length; i++) {
+        if (dates[i] == 0) text += links[i]
+        else if (!isApart) text += try readFile(`${root}/${written.paths[files[i]]}`)
+      }
+      if (isApart) {
+        makeFolders(`${own}.d`)
+        // The outermost folders that are wholly its own, and then single files.
+        let whole = ""
+        for (let i = 0; i < written.paths.length; i++) {
+          const path = written.paths[i]
+          if (whole != "" && path.startsWith(whole)) continue
+          if (!written.isFile[i]) {
+            makeFolders(folderOf(`${own}.d/${path}`))
+            if (cloneAll(`${root}/${path}`, `${own}.d/${path}`)) { whole = `${path}/`; continue }
+            makeFolders(`${own}.d/${path}`)
+          } else if (files.includes(i) && !isLink(`${root}/${path}`)) try copyInto(`${root}/${path}`, `${own}.d/${path}`)
+        }
+      }
+      for (let i = 0; i < files.length; i++) {
+        if (dates[i] == 0) continue
+        const info = fileInfo(`${root}/${written.paths[files[i]]}`)
+        if (info == null || mixed(info) != dates[i]) throw new Error("it changed", "CHANGED")
+      }
+      if (!isApart) return text
+      try writeFile(own, text)
+      if (!exists(`${this.folder}/${name}.d`)) { if (!moved(`${own}.d`, `${this.folder}/${name}.d`)) throw new Error("cannot move", "MOVE") }
+      else removeTree(`${own}.d`)
+      if (!moved(own, `${this.folder}/${name}`)) throw new Error("cannot move", "MOVE")
+      return ""
+    } catch {
+      try { remove(own) } catch { }
+      removeTree(`${own}.d`)
+      return ""
+    }
+  }
+
+  /// Puts back what a task wrote, and takes away what else it had written there, if nobody else writes to these places (`isShared`). Nothing if
+  /// there is no such result. If something goes wrong on the way, it is the same: then the task runs, and writes all of it itself.
+  bring(ws: Picture, name: string, id: string, patterns: Patterns, isShared: bool): Kept | null {
+    if (this.folder == "") return null
+    const text = this._text(name)
+    if (text == null) return null
+    const result = read(text, id)
+    if (result == null) return null
+    const root = ws.root
+    // Nobody gets out of the places of the task this way, whoever has made the file.
+    for (const { path } of result.entries) if (!isBelow(path) || !patterns.fits(path) || !hasPlainFolders(root, path)) return null
+    const apart = `${this.folder}/${name}.d`
+    if (result.isApart && !exists(apart)) return null
+    try {
+      if (!isShared) try this._clear(ws, patterns, result)
+      // Folders that came back as a whole. What is anywhere else can be from before.
+      const cloned: string[] = []
+      if (result.isApart) for (const tree of patterns.trees()) {
+        if (exists(`${root}/${tree}`) || !exists(`${apart}/${tree}`)) continue
+        makeFolders(folderOf(`${root}/${tree}`))
+        if (cloneAll(`${apart}/${tree}`, `${root}/${tree}`)) cloned.push(tree.clone())
+      }
+      for (const { kind, path, from, size } of result.entries) {
+        const to = `${root}/${path}`
+        if (cloned.some(tree => isIn(tree, path))) continue
+        if (isLink(to) || kind == "l" && exists(to)) try remove(to)
+        makeFolders(folderOf(to))
+        if (kind == "l") {
+          const link = text.slice(from, from + size)
+          if (!staysIn(path, link)) return null
+          const target = `${link}\0`
+          const name = `${to}\0`
+          unsafe { if (symlink(address(target), address(name)) != 0) return null }
+        } else if (result.isApart) try copyInto(`${apart}/${path}`, to)
+        else {
+          try writeFile(to, text.slice(from, from + size))
+          const name = `${to}\0`
+          unsafe { if (kind == "x") chmod(address(name), 0o755); else if (isExecutable(to)) chmod(address(name), 0o644) }
+        }
+      }
+      const used = `${this.folder}/${name}\0`
+      // The one that nobody used for the longest time goes first.
+      if (result.isApart) unsafe { utimes(address(used), null) }
+      return { ms: result.ms, log: result.log.clone() }
+    } catch { return null }
+  }
+
+  /// Takes away what a task wrote before and this result does not have. What the workspace itself has there stays.
+  _clear(ws: Picture, patterns: Patterns, result: Result) throws {
+    for (const tree of patterns.trees()) {
+      if (!hasSources(ws, tree) && !isLink(`${ws.root}/${tree}`)) removeTree(`${ws.root}/${tree}`)
+    }
+    const there = writtenIn(ws.root, patterns)
+    if (there == null) return
+    let has = new Map<string, bool>()
+    for (const { path } of result.entries) has.set(path.clone(), true)
+    for (let i = 0; i < there.paths.length; i++) {
+      if (there.isFile[i] && !has.has(there.paths[i]) && !hasSources(ws, there.paths[i]) && (isLink(`${ws.root}/${there.paths[i]}`) || exists(`${ws.root}/${there.paths[i]}`))) try remove(`${ws.root}/${there.paths[i]}`)
+    }
+  }
+
+  /// How many results there are, and how many bytes they have.
+  size(): [i64, i64] {
+    let bytes = 0
+    const all = this._all()
+    for (const one of all) bytes += one.size
+    return [all.length + placesIn(this.folder).length, bytes + (try sized(`${this.folder}/${MANY}`) catch 0)]
+  }
+
+  /// Does that at most once an hour, since it has to look at all of them.
+  tidySometimes(limit: i64) {
+    const mark = `${this.folder}/tidied`
+    const info = fileInfo(mark)
+    if (this.folder == "" || info != null && info.modified > hourAgo()) return
+    try { writeFile(mark, "") } catch { return }
+    this.tidy(limit)
+  }
+
+  /// Removes what nobody used for the longest time, until the rest has at most so many bytes: all if that is below 0. Returns how many are gone.
+  tidy(limit: i64): i64 {
+    if (this.folder == "") return 0
+    if (limit < 0) for (const name of [MANY, PLACES]) { try { remove(`${this.folder}/${name}`) } catch { } }
+    this._halve(limit / 4 < ROOM ? limit / 4 : ROOM)
+    const all = this._all()
+    all.sort((a, b) => a.used - b.used)
+    let bytes = 0
+    for (const one of all) bytes += one.size
+    let gone = 0
+    for (const one of all) {
+      if (bytes <= limit) break
+      // The file first: without it, nobody looks for the rest.
+      try { remove(`${this.folder}/${one.name}`) } catch { }
+      removeTree(`${this.folder}/${one.name}.d`)
+      bytes -= one.size
+      gone++
+    }
+    return gone
+  }
+
+  /// Leaves the older half of the small ones out, if they have more bytes than that. Whoever adds one right now loses it, or finds another one in its
+  /// place, which has another name.
+  _halve(room: i64) {
+    const size = try sized(`${this.folder}/${MANY}`) catch 0
+    if (size <= room) return
+    let text = ""
+    let places = ""
+    let own = ""
+    unsafe { own = `${this.folder}/tmp.${getpid()}` }
+    try {
+      const old = readFile(`${this.folder}/${MANY}`)
+      for (const { name, from, length } of placesIn(this.folder)) {
+        if (from < size - room / 2 || from + length > old.length) continue
+        places += `${name} ${text.length} ${length}\n`
+        text += old.slice(from, from + length)
+      }
+      writeFile(own, text)
+      writeFile(`${own}.places`, places)
+      remove(`${this.folder}/${PLACES}`)
+      moved(own, `${this.folder}/${MANY}`)
+      moved(`${own}.places`, `${this.folder}/${PLACES}`)
+    } catch { }
+  }
+
+  _all(): Old[] {
+    const all: Old[] = []
+    let apart = new Map<string, bool>()
+    try {
+      const entries = readFolder(this.folder)
+      for (const { name, isFolder } of entries) if (isFolder && name.endsWith(".d") && !name.startsWith("tmp.")) apart.set(name.slice(0, name.length - 2).clone(), true)
+      for (const { name, isFolder } of entries) {
+        const path = `${this.folder}/${name}`
+        const info = fileInfo(path)
+        if (info == null) continue
+        // Somebody was interrupted.
+        if (name.startsWith("tmp.")) { if (hourAgo() > info.changed) { if (isFolder) removeTree(path); else try remove(path) } continue }
+        if (isFolder) { if (hourAgo() > info.changed && !exists(path.slice(0, path.length - 2).clone())) removeTree(path); continue }
+        if (name.length != 32) continue
+        let size = info.size
+        if (apart.has(name)) { try { size += parseInt(readFile(path).split("\n")[2].split(" ")[2]) ?? 0 } catch { } }
+        all.push({ name: name.clone(), size, used: info.modified })
+      }
+    } catch { }
+    return all
+  }
+}
+function hourAgo(): i64 { return realTime() - 3600000000000 }
+
+struct Place { name: string, from: i64, length: i64 }
+/// Each line has a name of 32 letters, where the result starts, and how long it is.
+function placesIn(folder: string): Place[] {
+  const all: Place[] = []
+  let text = ""
+  try { text = readFile(`${folder}/${PLACES}`) } catch { return all }
+  for (const line of text.split("\n")) {
+    const space = line.length > 34 ? line.indexOf(" ", 33) : null
+    if (space == null) continue
+    all.push({ name: line.slice(0, 32).clone(), from: parseInt(line.slice(33, space)) ?? 0, length: parseInt(line.slice(space + 1, line.length)) ?? 0 })
+  }
+  return all
+}
+
+/// Adds a text to the end of a file at once, also if others do the same. Returns where it starts there, or -1.
+function appended(path: string, text: string): i64 {
+  const name = `${path}\0`
+  unsafe {
+    // O_WRONLY, O_CREAT and O_APPEND. Only the user may read it.
+    const file = open(address(name), exists("/proc/self") ? 0x441 : 0x209, 0o600 as i32)
+    if (file < 0) return -1
+    const size = text.length == 0 ? 0 : write(file, address(text), text.length)
+    const end = lseek(file, 0, 1)
+    close(file)
+    return size == text.length ? end - size : -1
+  }
+}
+function pieceOf(path: string, from: i64, length: i64): string | null {
+  const name = `${path}\0`
+  let room: u8[4096]
+  let text = ""
+  unsafe {
+    const file = open(address(name), 0, 0 as i32)
+    if (file < 0) return null
+    while (text.length < length) {
+      const size = pread(file, __address(room[0]), length - text.length < 4096 ? length - text.length : 4096, from + text.length)
+      if (size <= 0) break
+      text += __text(__address(room[0]), size)
+    }
+    close(file)
+  }
+  return text.length == length ? text : null
+}
+
+/// `10GB`, `500 MB` or a number of bytes. 0 if it is none of these.
+export function bytesOf(text: string): i64 {
+  const units: [string, i64][] = [["TB", 1 << 40], ["GB", 1 << 30], ["MB", 1 << 20], ["KB", 1 << 10], ["B", 1]]
+  for (const [name, size] of units) if (text.endsWith(name)) return (parseInt(text.slice(0, text.length - name.length).trim()) ?? 0) * size
+  return parseInt(text.trim()) ?? 0
+}
+export function sizeText(bytes: i64): string {
+  return bytes < 1 << 20 ? `${bytes / 1024} KB` : bytes < 1 << 30 ? `${bytes / (1 << 20)} MB` : `${bytes / (1 << 30)}.${bytes % (1 << 30) * 10 / (1 << 30)} GB`
+}
+
+struct Old { name: string, size: i64, used: i64 }
+
+// ---- One result ----
+
+/// `from` is where its content is in the text. `f` is a file, `x` one that can be run, and `l` a link.
+struct Entry { kind: string, path: string, from: i64, size: i64 }
+struct Result { ms: i64, log: string, isApart: bool, entries: Entry[] }
+
+/// Nothing if anything about it is not as it has to be.
+function read(text: string, id: string): Result | null {
+  let at = 0
+  const line = (): string => { const end = text.indexOf("\n", at) ?? text.length; const one = text.slice(at, end).clone(); at = end < text.length ? end + 1 : end; return one }
+  if (line() != HEAD || line() != id) return null
+  const numbers = line().split(" ").map(one => parseInt(one) ?? -1)
+  if (numbers.length != 5 || numbers.some(one => one < 0) || numbers[3] > text.length) return null
+  const entries: Entry[] = []
+  for (let i = 0; i < numbers[3]; i++) {
+    const one = line()
+    const space = one.indexOf(" ", 2)
+    if (space == null || !["f ", "x ", "l "].includes(one.slice(0, 2))) return null
+    const size = parseInt(one.slice(2, space)) ?? -1
+    if (size < 0) return null
+    entries.push({ kind: one.slice(0, 1).clone(), path: one.slice(space + 1, one.length).clone(), from: 0, size })
+  }
+  if (numbers[1] > text.length - at) return null
+  const log = text.slice(at, at + numbers[1]).clone()
+  at += numbers[1]
+  const isApart = numbers[4] == 1
+  for (mut entry of entries) {
+    if (isApart && entry.kind != "l") continue
+    if (entry.size > text.length - at) return null
+    entry.from = at
+    at += entry.size
+  }
+  if (at != text.length) return null
+  return { ms: numbers[0], log, isApart, entries }
+}
+
+function sized(path: string): i64 throws {
+  const info = fileInfo(path)
+  if (info == null) throw new Error("it is gone", "GONE")
+  return info.size
+}
+
+/// Whether a link leads to something in the same workspace, wherever that is.
+function staysIn(path: string, link: string): bool { return !link.startsWith("/") && !link.includes("\n") && !joined(folderOf(path), link).startsWith("..") }
+
+/// Whether no folder on the way to a path is a link: behind one, it would be another place.
+function hasPlainFolders(root: string, path: string): bool {
+  let folder = folderOf(path)
+  while (folder != ".") { if (isLink(`${root}/${folder}`)) return false; folder = folderOf(folder) }
+  return true
+}
+
+/// A copy that shares what is in it with the original until one of them changes, of a file or of a folder with all that is in it. Only the disks of
+/// a Mac can do that. False if it did not work or there is something at `to`.
+function cloneAll(from: string, to: string): bool {
+  if (exists("/proc/self")) return false
+  const old = `${from}\0`
+  const next = `${to}\0`
+  // `clonefileat`, which Linux has no function for that a program could be linked with. -2 is the current folder, and the flags are CLONE_NOFOLLOW and
+  // CLONE_NOOWNERCOPY.
+  unsafe { return syscall(462, -2 as i64, address(old), -2 as i64, address(next), 3 as i64) == 0 }
+}
+
+/// Writes a file, and makes its folder.
+export function putText(path: string, text: string) throws {
+  makeFolders(folderOf(path))
+  try writeFile(path, text)
+}
+
+/// Copies a file with its rights, and makes its folder.
+export function copyInto(from: string, to: string) throws {
+  makeFolders(folderOf(to))
+  if (exists(to)) try remove(to)
+  if (cloneAll(from, to)) return
+  try copyFile(from, to)
+  const name = `${to}\0`
+  if (isExecutable(from)) unsafe { chmod(address(name), 0o755) }
+}
+
+/// A folder and all that is in it. Links go, and not what they lead to.
+export function removeTree(path: string) {
+  if (isLink(path)) { try { remove(path) } catch { } return }
+  try {
+    for (const entry of readFolder(path)) if (entry.isFolder) removeTree(`${path}/${entry.name}`)
+  } catch { try { remove(path) } catch { } return }
+  removeFolder(path)
+}
+
+function moved(from: string, to: string): bool {
+  const old = `${from}\0`
+  const next = `${to}\0`
+  unsafe { return rename(address(old), address(next)) == 0 }
+}
+function isExecutable(path: string): bool {
+  const name = `${path}\0`
+  unsafe { return access(address(name), 1) == 0 }
+}
+function address(text: string): Ptr<u8> { unsafe { return __address(text.bytes()[0]) } }
+
+/// Two numbers as 32 letters.
+function hex(first: u64, second: u64): string {
+  let letters: u8[32]
+  for (let i = 0; i < 32; i++) {
+    const digit = ((i < 16 ? first : second) >> (60 - i % 16 * 4) as u64 & 15) as u8
+    letters[i] = digit < 10 ? digit + 48 : digit + 87
+  }
+  unsafe { return __text(__address(letters[0]), 32).clone() }
+}

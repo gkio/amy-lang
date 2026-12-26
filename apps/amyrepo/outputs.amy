@@ -1,0 +1,152 @@
+//! What a task wrote: its patterns, and the files that fit them now.
+
+import { readFolder } from "fs"
+import { Glob, readGlobIn } from "./glob"
+import { folderOf, isIn, joined } from "./path"
+import { Part, Picture } from "./picture"
+import { Task, outputsOf } from "./tasks"
+
+/// `folder`: where to look for what fits. `isTree`: all that is in it counts.
+struct Place { folder: string, isTree: bool, globs: Glob[], depth: i64 }
+
+export struct Patterns {
+  _places: Place[] = []
+  _no: Glob[] = []
+
+  /// Whether a task may write to a path.
+  fits(path: string): bool {
+    if (this._no.some(one => one.fits(path))) return false
+    return this._places.some(place => place.isTree ? isIn(place.folder, path) : place.globs.some(one => one.fits(path)))
+  }
+  /// Folders that belong to the task with all that is in them.
+  trees(): string[] {
+    const all: string[] = []
+    for (const place of this._places) if (this._isWhole(place)) all.push(place.folder.clone())
+    return all
+  }
+  _isWhole(place: Place): bool { return place.isTree && !this._no.some(one => mayMeet(one, place.folder)) }
+}
+
+/// Whether something in a folder can fit.
+function mayMeet(glob: Glob, folder: string): bool { return glob.start.startsWith(folder) || folder.startsWith(glob.start) }
+
+/// Nothing if a pattern leads out of the workspace, or takes a project as a whole.
+export function patternsOf(ws: Picture, task: Task): Patterns | null {
+  let all: Patterns = {}
+  const own = ws.folder(task.project)
+  for (const output of task.outputs) {
+    if (output.startsWith("!")) { all._no.push(readGlobIn(output.slice(1, output.length), own, own)); continue }
+    const glob = readGlobIn(output, own, own)
+    let folder = glob.start.endsWith("/") ? glob.start.slice(0, glob.start.length - 1).clone() : glob.start.clone()
+    const rest = output.length >= glob.start.length && output.startsWith(glob.start) ? output.slice(glob.start.length, output.length) : ""
+    const isTree = glob.exact || glob.start.endsWith("/") && (rest == "**" || rest == "**/*" || rest == "")
+    if (!isTree && !glob.start.endsWith("/")) folder = folderOf(folder)
+    if (folder == "" || folder.startsWith("/") || folder.startsWith("..") || isTree && isIn(folder, own)) return null
+    let depth = 1000
+    if (!output.includes("**")) depth = output.split("/").length - (folder == "." ? 0 : folder.split("/").length)
+    if (all._places.some(one => one.isTree && isIn(one.folder, folder))) continue
+    const at = all._places.findIndex(one => !one.isTree && one.folder == folder)
+    if (at == null || isTree) all._places.push({ folder, isTree, globs: [glob], depth })
+    else { all._places[at].globs.push(glob); if (depth > all._places[at].depth) all._places[at].depth = depth }
+  }
+  return all
+}
+
+/// Paths that a task wrote, below the root. `isFile`: and not a folder. Of a folder that belongs to it as a whole, the folders count as well: then
+/// what is added there shows.
+export struct Written { paths: string[] = [], isFile: bool[] = [] }
+
+/// Nothing if a name has something in it that lists here cannot have.
+export function writtenIn(root: string, patterns: Patterns): Written | null {
+  let all: Written = {}
+  for (const place of patterns._places) {
+    if (patterns._isWhole(place)) { addTree(root, place.folder, mut all); continue }
+    search(root, place.folder, place, patterns, place.depth, mut all)
+  }
+  // Two patterns can find the same.
+  if (patterns._places.length > 1) {
+    let seen = new Map<string, bool>()
+    let once: Written = {}
+    for (let i = 0; i < all.paths.length; i++) {
+      if (seen.has(all.paths[i])) continue
+      seen.set(all.paths[i].clone(), true)
+      once.paths.push(all.paths[i].clone())
+      once.isFile.push(all.isFile[i])
+    }
+    all = once
+  }
+  return all.paths.some(path => path.includes("\t") || path.includes("\n")) ? null : all
+}
+
+/// A path, and all that is in it if it is a folder.
+function addTree(root: string, path: string, mut all: Written) {
+  const at = all.paths.length
+  all.paths.push(path.clone())
+  all.isFile.push(true)
+  // `readFolder` goes through a link, and what is behind that belongs to somebody else.
+  if (isLink(`${root}/${path}`)) return
+  try {
+    const entries = readFolder(`${root}/${path}`)
+    all.isFile[at] = false
+    for (const entry of entries) {
+      if (entry.isFolder) addTree(root, `${path}/${entry.name}`, mut all)
+      else { all.paths.push(`${path}/${entry.name}`); all.isFile.push(true) }
+    }
+  } catch { }
+}
+
+function search(root: string, folder: string, place: Place, patterns: Patterns, depth: i64, mut all: Written) {
+  if (depth <= 0) return
+  try {
+    for (const entry of readFolder(folder == "." ? root : `${root}/${folder}`)) {
+      const path = folder == "." ? entry.name.clone() : `${folder}/${entry.name}`
+      if (!entry.isFolder) { if (patterns.fits(path)) { all.paths.push(path); all.isFile.push(true) } }
+      // Nobody means these, and they are larger than all the rest.
+      else if (entry.name != "node_modules" && entry.name != ".git") search(root, path, place, patterns, depth - 1, mut all)
+    }
+  } catch { }
+}
+
+/// Whether other tasks of the project write to the same places.
+export function isShared(ws: Picture, task: Task, patterns: Patterns): bool {
+  const [first, last] = ws.targets(task.project)
+  for (let i = first; i < last; i++) {
+    if (i == task.target) continue
+    for (const output of outputsOf(ws, task.project, i, "")) {
+      if (output.startsWith("!")) continue
+      const start = readGlobIn(output, ws.folder(task.project), ws.folder(task.project)).start
+      const folder = start.endsWith("/") ? start.slice(0, start.length - 1) : start
+      if (patterns._places.some(place => isIn(place.folder, folder) || isIn(folder, place.folder) || folder.startsWith(place.folder))) return true
+    }
+  }
+  return false
+}
+
+/// Whether the workspace itself has a file at a path, or in it: one that Git knows, or that somebody wrote by hand.
+export function hasSources(ws: Picture, path: string): bool {
+  let from = 0
+  let to = ws.count(Part.Paths)
+  while (from < to) {
+    const middle = (from + to) / 2
+    if (ws.text(Part.Paths, middle) < path) from = middle + 1
+    else to = middle
+  }
+  // `a-b` stands between `a` and `a/b`.
+  for (let i = from; i < ws.count(Part.Paths) && ws.text(Part.Paths, i).startsWith(path); i++) if (isIn(path, ws.text(Part.Paths, i))) return true
+  return false
+}
+
+extern function readlink(path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
+/// Where a link leads, or nothing if it is none.
+export function linkAt(path: string): string | null {
+  const name = `${path}\0`
+  let room: u8[4096]
+  unsafe {
+    const size = readlink(__address(name.bytes()[0]), __address(room[0]), 4096)
+    return size < 0 ? null : __text(__address(room[0]), size).clone()
+  }
+}
+export function isLink(path: string): bool { return linkAt(path) != null }
+
+/// Whether a path stays below the folder that it starts from.
+export function isBelow(path: string): bool { return path != "" && !path.startsWith("/") && !path.includes("\0") && joined(".", path) == path && !path.startsWith("..") && path != "." }

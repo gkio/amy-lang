@@ -159,10 +159,13 @@ impl Loader {
         Loader { open: Some(open), ..Loader::default() }
     }
 
-    /// One that has read what every program with tests needs. Threads that start after this can go on with copies of it.
-    pub fn for_tests() -> Result<Loader, String> {
+    /// One that has read what every program with tests needs, and one of the files if it has no mistake. Threads that start after
+    /// this can go on with copies of it.
+    pub fn for_tests(file: Option<&Path>) -> Result<Loader, String> {
         let mut loader = Loader::default();
         loader.everywhere().and_then(|_| loader.standard("test", Span::default())).map_err(|d| loader.report(&d))?;
+        // Whoever needs a file with a mistake reads it again, and reports it.
+        let _ = file.map(|file| loader.load(file));
         intern::share();
         Ok(loader)
     }
@@ -244,6 +247,12 @@ impl Loader {
             found.extend(self.modules[id].imports.iter().filter(|id| reached.insert(**id)));
         }
         reached
+    }
+
+    /// How many bytes the files have that this one imports, without the standard library.
+    pub fn size_of_imports(&self, file: usize) -> u64 {
+        let imported = self.reached([file]).into_iter().filter(|id| *id != file && !self.modules[*id].standard);
+        imported.map(|id| self.modules[id].source.text.len() as u64).sum()
     }
 
     /// What was read for a program without mistakes. `None` if files are embedded in it: whether they may be depends on more
