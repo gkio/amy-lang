@@ -54,7 +54,7 @@ Positions and lengths are bytes. What borrows costs nothing; a text that you sto
 | `s.slice(from, to)` | borrows; both are needed, `0 <= from <= to <= length`, otherwise the program stops |
 | `s.indexOf(part, from = 0): i64 \| null`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrow; without spaces, tabs and line ends, also `\r` |
-| `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text |
+| `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make no array and copy nothing |
 | `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; there is no `replace` |
 | `s += other`, `s.push(other)`, `s.clear()` | change a `let` |
 

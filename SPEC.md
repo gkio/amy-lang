@@ -773,7 +773,7 @@ and has two bytes.
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
 | `s.indexOf(part, from = 0)` | the first place of `part`, or `null`, also if `from` is past the end |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
-| `s.split(separator)` | copies of the parts, as a `string[]` |
+| `s.split(separator)` | copies of the parts, as a `string[]`. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make neither the array nor the copies |
 | `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
 
 `parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return

@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 /// The name of a value that a pattern takes apart, which no program can use.
 pub(super) const WHOLE: &str = "(whole)";
 
+/// The name of the text in `for (const part of text.split(separator))`.
+pub(super) const SPLIT: &str = "(split)";
+
 /// A `switch` with so many texts compares one after the other. For more, it asks for the length first.
 const FEW_TEXTS: usize = 4;
 
@@ -516,6 +519,15 @@ impl Checker<'_> {
         }
         let mut code = Vec::new();
         let array = self.expr(iter, None)?;
+        let array = if bind == Bind::Const && !self.is_changed(span) && self.entry(body).is_none() {
+            let at = array.span;
+            match self.split_apart(array) {
+                Ok(split) => return self.for_parts(split, at, name, body, span),
+                Err(array) => array,
+            }
+        } else {
+            array
+        };
         let mut array = self.unfixed(array);
         self.forget_changed(span);
         let before = self.f.known.clone();
@@ -571,6 +583,52 @@ impl Checker<'_> {
         self.f.known = before;
         let body = node(K::Block(vec![item, body]), VOID, span);
         code.push(node(K::Loop { cond: test.into(), step: step.into(), body: body.into() }, VOID, span));
+        Ok(node(K::Block(code), VOID, span))
+    }
+
+    /// The text and the separator if `e` is `text.split(separator)`, of which nobody wants the array.
+    fn split_apart(&self, mut e: E) -> Result<[E; 2], E> {
+        let K::Call(Callee::Pending { decl, .. }, args) = &mut e.k else { return Err(e) };
+        let decl = &self.decls[*decl];
+        if decl.module != 0 || decl.func.name.text() != "split" {
+            return Err(e);
+        }
+        let args: [E; 2] = std::mem::take(args).try_into().ok().expect("`split` takes a separator");
+        Ok(args.map(|arg| {
+            let span = arg.span;
+            if let K::Borrow(text, _) = arg.k { *text } else { node(K::Deref(arg.into()), STR, span) }
+        }))
+    }
+
+    /// `for (const part of text.split(separator))` as a loop through the text, with parts that borrow from it. If the body
+    /// changes the text, or keeps a part, `own` copies that.
+    fn for_parts(&mut self, split: [E; 2], at: Span, name: Id<Expr>, body: Block, span: Span) -> Res<E> {
+        let mut code = Vec::new();
+        let [text, separator] = split.map(|text| {
+            let l = self.declare(Name::new(SPLIT), STR, Binding::Const, text.span);
+            let span = text.span;
+            code.push(node(K::Let(l, Some(text.into())), VOID, span));
+            // Copies are known by their place, and one of the text is not one at each use.
+            node(K::Local(l), STR, at)
+        });
+        self.forget_changed(span);
+        let before = self.f.known.clone();
+        let start = self.call_core("startParts", vec![separator.clone()], at)?;
+        let parts = self.keep(start, Binding::Let, &mut code);
+        let more = self.call_core("hasPart", vec![text.clone(), parts.clone()], span)?;
+        self.f.loops.push(false);
+        let mut round = Vec::new();
+        let from = node(K::Field(parts.clone().into(), 0), I64, span);
+        let from = self.keep(from, Binding::Const, &mut round);
+        let to = self.call_core("endPart", vec![text.clone(), separator, parts], span)?;
+        let to = self.keep(to, Binding::Const, &mut round);
+        let part = self.call_core("cutPart", vec![text, from, to], span)?;
+        round.push(self.binding(Bind::Const, name, part.ty, part, span)?);
+        round.push(self.block(body, span)?);
+        self.f.loops.pop();
+        self.f.known = before;
+        let round = node(K::Block(round), VOID, span);
+        code.push(node(K::Loop { cond: more.into(), step: node(K::Void, VOID, span).into(), body: round.into() }, VOID, span));
         Ok(node(K::Block(code), VOID, span))
     }
 
@@ -1629,7 +1687,13 @@ impl Checker<'_> {
                 node(K::Int(i as _), ty, span)
             }
             ExprKind::Member(base, name) => {
-                let base = self.expr(base, None)?;
+                let mut base = self.expr(base, None)?;
+                if name.text() == "length" {
+                    base = match self.split_apart(base) {
+                        Ok(split) => return self.call_core("countParts", split.into(), span),
+                        Err(base) => base,
+                    };
+                }
                 let field = self.field(base, name, span)?;
                 self.known_field(field, hint)?
             }
@@ -1641,6 +1705,10 @@ impl Checker<'_> {
             }
             ExprKind::Index(base, i) => {
                 let (base, i) = (self.expr(base, None)?, self.value(i, I64)?);
+                let base = match self.split_apart(base) {
+                    Ok([text, separator]) => return self.call_core("partAt", vec![text, separator, i], span),
+                    Err(base) => base,
+                };
                 self.require_one(&base)?;
                 let item = match self.types.kind(base.ty) {
                     T::Struct(ARRAY, args) => args[0],

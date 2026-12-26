@@ -1420,6 +1420,70 @@ function splitAt(text: string, byte: u8): string[] {
   return parts;
 }
 
+/// How far a loop over `text.split(separator)` got. The compiler makes no array for it: it calls `startParts`, and then
+/// `endPart` as long as `hasPart`. Remembers the matches of 64 bytes, as looking anew for each part takes longer than copying it.
+struct Parts {
+  from: i64
+  /// The bytes before it are looked at, and `found` has those matches that are still to come.
+  at: i64
+  found: u64
+}
+
+function startParts(separator: string): Parts {
+  if (separator.length == 0) panic("cannot split at an empty string");
+  return { from: 0, at: 0, found: 0 };
+}
+
+function hasPart(text: string, parts: Parts): bool { return parts.from <= text.length; }
+
+/// Where the part ends that starts at `parts.from`, which then is where the next one starts.
+function endPart(text: string, separator: string, mut parts: Parts): i64 {
+  const to = separator.length == 1 ? endAt(text, separator[0], mut parts) : text.indexOf(separator, parts.from) ?? text.length;
+  parts.from = to + separator.length;
+  return to;
+}
+
+function endAt(text: string, byte: u8, mut parts: Parts): i64 {
+  while (parts.found == 0 && parts.at + 64 <= text.length) {
+    unsafe {
+      const block = __address(text._bytes._items[parts.at]);
+      parts.found = amy_matches(block, block, byte, byte);
+    }
+    parts.at += 64;
+  }
+  if (parts.found != 0) {
+    const to = parts.at - 64 + trailingZeros(parts.found);
+    parts.found &= parts.found - 1;
+    return to;
+  }
+  let to = parts.at > parts.from ? parts.at : parts.from;
+  while (to < text.length && text[to] != byte) to++;
+  return to;
+}
+
+function cutPart(text: string, from: i64, to: i64): ref string { return text.slice(from, to); }
+
+/// `text.split(separator).length`.
+function countParts(text: string, separator: string): i64 {
+  let parts = startParts(separator);
+  let count = 0;
+  for (; hasPart(text, parts); count++) endPart(text, separator, mut parts);
+  return count;
+}
+
+/// `text.split(separator)[n]`, without the other parts.
+function partAt(text: string, separator: string, n: i64): ref string {
+  let parts = startParts(separator);
+  let count = 0;
+  while (hasPart(text, parts)) {
+    const from = parts.from;
+    const to = endPart(text, separator, mut parts);
+    if (count == n) return text.slice(from, to);
+    count++;
+  }
+  outside(n, count, false);
+}
+
 function isSpace(byte: u8): bool { return byte == " " || byte >= 9 && byte <= 13; }
 
 function copyText(text: string): string { return text.clone(); }

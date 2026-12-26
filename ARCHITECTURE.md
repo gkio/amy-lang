@@ -333,6 +333,10 @@ with an item before its own work; then the call before that one is taken into it
 one of the functions does more than compute. That works out from the code of each function, and of all it calls, whether it changes
 something of its caller, prints or waits, can end the program, may not end, or cannot be known. Flix has the same in its types.
 
+**The parts of a text are no array if nobody keeps them.** `for (const part of text.split(x))`, `text.split(x)[i]` and `text.split(x).length`
+become calls that go through the text (`split_apart`). This happens before the ownership check, which then sees a part as what it is, a borrow
+of the text, and copies whatever has to outlive that. It needs no rules of its own, except that a task that uses a part asks for a copy too.
+
 **Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
 parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done
 (`limit.rs`). What this makes is thrown away. For the types it is called with, it is checked and compiled as if nothing had

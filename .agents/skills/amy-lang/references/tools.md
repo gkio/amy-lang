@@ -187,7 +187,7 @@ end by itself: `--timeout 10`.
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | a loop of your own that leaves at the first number that fits, as in `if (x == 5) return i` | `indexOf`, `includes` and `==` look at 8 to 16 numbers at once: 3 times faster for `i64`, 15 for `u8` |
 | a `Map` or a table of your own for fixed words, such as keywords | `switch (word) { case "if": ... }` looks at the length first: 52 words take 4 ns, and nothing is allocated |
-| `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
+| `const lines = text.split("\n")` of a large file: a copy of every line | `for (const line of text.split("\n"))`, which copies nothing |
 | a large text made of another large one, as in `` `<${big}>` `` or `push(x.repeat(n))`: both exist at once, 202 MB for a text of 100 MB | `push` small parts to one text: 104 MB |
 | a text that is stored in a struct or an array and used again afterwards, or that something else keeps: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own, and the last use of a text, also as `out.push(person.name)`, moves it |
 | a function that returns a text it was given, as in `source(): string { return this.text }`: a copy at each call, if it has a `mut` parameter, can fail or returns `string \| null`, or if what the text is in changes while the result is in use | `source(): ref string`. Others lend the text by themselves to callers that only look at it |

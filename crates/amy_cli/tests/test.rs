@@ -600,6 +600,12 @@ test(\"counts without a list\", t => {
     const pairs = [[1, 2], [3, 4]]
     t.is(pairs[list.length - 2][0], 3)
   })
+  const row = \"a part with more than 23 bytes;b\".repeat(9)
+  t.within({ allocations: 0, copies: 0 }, () => {
+    let size = row.split(\";\").length + row.split(\";\")[1].length
+    for (const part of row.split(\";\")) size += part.trim().length
+    t.is(size, 320)
+  })
 })
 ";
     project.write("work.test.amy", tests);
