@@ -218,6 +218,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 12 boxes in each other: 95,052 → 115 boxes laid out for one resize. Flat windows do a third less.
 - [ARCHITECTURE.md](../ARCHITECTURE.md#decisions) has the details.
 
+### Answers of the layout stay with their box ([#180](https://github.com/gkio/amy-lang/pull/180))
+
+- **Why:** answers are kept from pass to pass, for the number that a node has in the window. One new node in front, such as a menu or a message, gave all behind it other numbers, so all of them were laid out again.
+- **Decision:** if there are more or fewer nodes than before, compare them from the end as well, and move what is known to the new numbers. A box is kept only if all that is in it was in it before. In every other case it is laid out again,
+  so a wrong guess about who is who only costs time.
+- **Not taken:** looking up each node by its key in a map. That also finds several places that changed, but costs a map for each such pass. With two places, what is between them is still laid out again.
+- **Texts keep their numbers too:** every 120 passes, texts that nobody uses are forgotten, and with more than 20,000 new letters every second pass. The others got new numbers, and that made all answers void. Now they keep them, and
+  new texts get the numbers that are free. The price: about 100 bytes for each free number, as many as there were texts at once. An answer is kept only if the last pass said that its text is in use, so its number cannot stand for another one.
+- **A machine compares:** with `AMY_UI_CHECK=1`, a `Screen` lays out each pass a second time without any old answer, and stops if a place or a text differs. `tests/ui.rs` sets it for all tests of windows. Use it for each change of
+  what the layout keeps. Random windows with it found a mistake that was there before, see [below](#wrong-results-that-came-up).
+- **Numbers:** a menu that opens or closes in front of 1,605 nodes 17.7 → 4.2 million instructions and 6,409 → 10 boxes laid out, with 6,405 nodes 70.4 → 16.5 million.
+  The worst of 260 passes in which nothing changes 18.2 → 4.2 million. A letter in a text of 23,000 letters, with 1,606 nodes around it, 29.3 → 15.1 million, and 6,421 → 5 boxes.
+
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 
 - **Why:** `curl` asks before a body over 1 MiB (`Expect: 100-continue`), older versions from 1 KiB, and waits up to a second for the answer. Amy gave none.
@@ -454,6 +467,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - A variable whose address was given away could lose what was written to it, if the function called itself last ([#87](https://github.com/gkio/amy-lang/pull/87)).
 - `t = t + f(mut t)` saw the change that `f` made, an editor showed nothing for the second `t` in `t = t + 1`, and a statement that is only the name of a borrowed text read past its end (all #83).
 - Baselines above their box were aligned wrongly, and `grid-row: 1000000` took 246 MiB (#84). A box lost the margins at its top while it was measured (#96).
+  What was in a row on one baseline could stay where it had only been tried, if the row was measured once more and then found to be placed already ([#180](https://github.com/gkio/amy-lang/pull/180)).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
 ### Wide struct literals

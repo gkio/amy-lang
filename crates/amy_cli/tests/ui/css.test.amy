@@ -137,6 +137,37 @@ test("a window that changed looks like a new one", t => {
   t.ok(true)
 })
 
+/// Each bit of `on` is something that comes, goes or moves: a card at the end, a menu in front, one card in the middle, two
+/// others, and a text behind all of them.
+function cards(step: i64, on: i64) {
+  css(".card { display: flex }")
+  text(`Step ${step}`)
+  if ((on & 2) != 0) block("card") { text("Copy"); text("Paste") }
+  for (let i = 0; i < 30 + (on & 1); i++) {
+    if ((on & 4) != 0 && i == 15) continue
+    const card = (on & 8) != 0 && (i == 7 || i == 8) ? 15 - i : i
+    block("card") { text(`Card ${card}`); text("is about something"); button("Open") }
+  }
+  if ((on & 16) != 0) text("the end")
+}
+
+test("what comes or goes leaves everything else as it was", t => {
+  let old = new Screen(300, 300)
+  let most = 0
+  for (let step = 0; step < 260; step++) {
+    // One bit after the other, and then nothing for so long that old texts are forgotten.
+    const on = step < 32 ? step ^ step >> 1 : 0
+    const before = old.boxes()
+    old.show(() => cards(step, on))
+    if (step > 0 && old.boxes() - before > most) most = old.boxes() - before
+    let fresh = new Screen(300, 300)
+    fresh.show(() => cards(step, on))
+    if (`${old}` != `${fresh}`) { t.is(`${step}\n${old}`, `${step}\n${fresh}`); return }
+  }
+  // It was over 400, which is all of them.
+  t.ok(most < 40)
+})
+
 function turned(mut state: State) {
   css("button { position: absolute; left: 100px; top: 100px; width: 100px; height: 20px; transform: rotate(90deg) }")
   if (button("b")) state.count += 1
@@ -389,8 +420,9 @@ test("a box costs the same however deep it is", t => {
   }
 })
 
-test("another color lays out nothing, and whatever else changes gives the window that it gives from the start", t => {
-  const show = (mut screen: Screen, how: string): string => {
+test("another color lays out nothing, and whatever else changes does", t => {
+  const show = (mut screen: Screen, how: string): i64 => {
+    const before = screen.boxes()
     screen.show(() => {
       css(".own { width: min(100%, 400px) } .in { position: absolute; right: 3px; bottom: 3px } .takes { padding: inherit; width: inherit } .far { margin-left: var(--far, 1px) }")
       block({ width: 500 }) {
@@ -403,7 +435,7 @@ test("another color lays out nothing, and whatever else changes gives the window
         text("below")
       }
     })
-    return `${screen}`
+    return screen.boxes() - before
   }
   const painted = [
     "color: red; background: blue; border-color: red; border-radius: 9px; box-shadow: 0 2px 4px black; text-shadow: 0 1px red; opacity: 0.5; outline: 3px solid red; text-decoration: underline; cursor: pointer; z-index: 3",
@@ -417,14 +449,25 @@ test("another color lays out nothing, and whatever else changes gives the window
     "font-family: Times", "line-height: 3", "letter-spacing: 3px", "text-transform: uppercase", "white-space: nowrap", "-webkit-line-clamp: 1", "direction: rtl", "--far: 30px",
   ]
   let screen = new Screen(600, 500)
-  for (const [list, same] of [[painted, true], [placed, false]] as [string[], bool][]) for (const how of list) {
+  for (const [list, lays] of [[painted, false], [placed, true]] as [string[], bool][]) for (const how of list) {
     show(mut screen, "")
-    const before = screen.boxes()
-    const now = show(mut screen, how)
-    let other = new Screen(600, 500)
-    t.is(now == show(mut other, how) ? how : now, how)
-    t.is(screen.boxes() == before ? how : "", same ? how : "")
+    t.is(show(mut screen, how) > 0 == lays ? how : "", how)
   }
+})
+
+test("a row on one baseline stays where it is when only its size is asked for again", t => {
+  const row = (said: string, more: bool) => {
+    css(".row { display: flex; align-items: baseline } .wide { aspect-ratio: 2 }")
+    block("row") {
+      block { block("row") { block("wide") { button("Card 1") }; block { text(said) } } }
+      if (more) text("a")
+    }
+  }
+  let [old, fresh] = [new Screen(300, 300), new Screen(300, 300)]
+  for (const said of ["x", "some words that go on and on 51"]) old.show(() => row(said, false))
+  old.show(() => row("some words that go on and on 51", true))
+  fresh.show(() => row("some words that go on and on 51", true))
+  t.is(`${old}`, `${fresh}`)
 })
 
 test("margins at the top go out of a box, also if its height is known", t => {
