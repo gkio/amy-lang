@@ -156,7 +156,7 @@ function toConsole() {
 
 /// The functions of numbers that WebAssembly has no instruction for. As in C, 1 to the power of anything is 1.
 const numbers = {
-  ...Object.fromEntries(["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "hypot", "cbrt"].map(name => [name, Math[name]])),
+  ...Object.fromEntries(["sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log2", "log10", "hypot", "cbrt"].map(name => [name, Math[name]])),
   pow: (x, y) => x === 1 || x === -1 && Math.abs(y) === Infinity ? 1 : x ** y,
   fmod: (x, y) => x % y,
   fma,

@@ -82,3 +82,13 @@ print(wrong)
 //= []
 //= [0, 63]
 //= 0
+
+// Size, order, and the zeros on both sides, for each width.
+print([(-5).abs(), (5).abs(), (3).min(-4), (3).max(-4)]); print([(-128 as i8).abs(), (-7 as i8).max(3)]); print((200 as u8).max(100))
+print([(1 as u8).leadingZeros(), (-1 as i16).leadingZeros(), (0 as i32).leadingZeros(), (1).leadingZeros(), (~(0 as u64) >> 3).leadingZeros()])
+print([(0 as u8).trailingZeros(), (-32768 as i16).trailingZeros(), (12 as u32).trailingZeros(), (0).trailingZeros()])
+//= [5, 5, -4, 3]
+//= [-128, 3]
+//= 200
+//= [7, 0, 32, 63, 3]
+//= [8, 15, 2, 64]

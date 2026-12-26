@@ -146,6 +146,12 @@ print(squares() == table && crcTable() == crc && sorted() == order && fib(12) + 
 const own = squares()
 own.push(16)
 print(own.length)
+
+// An arrow function gets a number that it only reads, not a borrow of it.
+function scale(k: i64, all: bool): i64[] { return [1, 2, 3].filter(x => all || x > 1).map(x => x * k) }
+const scaled = scale(3, false)
+function getScaled(): i64 { return scaled[0] * 10 + scaled[1] }
+print(getScaled())
 //= 9
 //= [0, 1, 4, 9]
 //= 3421780262
@@ -156,3 +162,4 @@ print(own.length)
 //= [false, true] 2 true
 //= true
 //= 5
+//= 69

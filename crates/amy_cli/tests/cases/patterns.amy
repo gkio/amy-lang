@@ -147,3 +147,24 @@ switch (three) { case [1, middle, 3]: print(middle)
 //= below, with a name
 //= nothingHIhilongshort
 //= 2
+
+// A tuple that can be null.
+function sum(p: [i64, i64] | null): i64 {
+  switch (p) {
+    case null: return 0
+    case [0, b]: return -b
+    case [a, b]: return a + b
+  }
+}
+print([sum(null), sum([0, 3]), sum([1, 2])])
+struct Way { by: [string, i64] | null }
+function way(w: Way): string {
+  switch (w) {
+    case { by: [name, 1] }: return name
+    case { by: [name, many] }: return `${name} ${many}`
+    case { by: null }: return "-"
+  }
+}
+print([way({ by: ["a", 1] }), way({ by: ["b", 2] }), way({ by: null })])
+//= [0, -3, 3]
+//= [a, b 2, -]

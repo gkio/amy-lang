@@ -1418,7 +1418,9 @@ impl<'a> Reader<'a> {
             }
         }
         let place = if self.text[self.at..].starts_with(b" [") { Some(self.call_place()?) } else { None };
-        self.add_call(f, name, ty, callee, start, fixed, place);
+        // The type names the address for a result too, which does not count.
+        let results = f.arguments[start..].iter().filter(|argument| matches!(argument.role, Role::Result(_))).count() as u32;
+        self.add_call(f, name, ty, callee, start, fixed.map(|fixed| fixed - results), place);
         Some(())
     }
 

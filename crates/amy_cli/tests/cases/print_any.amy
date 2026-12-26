@@ -1,0 +1,60 @@
+// What has no `format` is printed as `inspect` shows it, and what has one as that says, wherever it is.
+struct Point { x: i64, y: f64, name: string }
+struct Money {
+  cents: i64
+  format(mut out: string) { out.push(`$${this.cents / 100}`) }
+}
+struct Secret { _key: string, open: bool }
+function point(): Point { return { x: 1, y: 2.5, name: "a" } }
+const p = point()
+const money: Money = { cents: 700 }
+print(p)
+print(`${p} costs ${money}`)
+print(p.toString().length)
+print({ _key: "k", open: true } as Secret)
+//= Point { x: 1, y: 2.5, name: "a" }
+//= Point { x: 1, y: 2.5, name: "a" } costs $7
+//= 33
+//= Secret { open: true, … }
+
+// Arrays, maps, tuples and what can be `null` look at what is in them.
+const none: Point | null = null
+const some: Point | null = { x: 3, y: 0.5, name: "b" }
+const byName = new Map<string, Point>()
+byName.set("p", point())
+print([money, money]); print([point()]); print([1, point(), money] as [i64, Point, Money])
+print(none); print(some); print(byName)
+//= [$7, $7]
+//= [Point { x: 1, y: 2.5, name: "a" }]
+//= [1, Point { x: 1, y: 2.5, name: "a" }, $7]
+//= null
+//= Point { x: 3, y: 0.5, name: "b" }
+//= {p: Point { x: 1, y: 2.5, name: "a" }}
+
+// Each type that a value can be of is asked by itself.
+type Thing = Money | Secret | i64
+struct Log { text: string }
+const things: Thing[] = [money, { _key: "k", open: false } as Secret, 5]
+let log: Log = { text: "" }
+for (const thing of things) { print(thing); log.text += `${thing};` }
+print(log.text)
+//= $7
+//= Secret { open: false, … }
+//= 5
+//= $7;Secret { open: false, … };5;
+
+// What is in something is part of how `inspect` shows it, which never calls a `format`.
+struct Sale { of: Point, price: Money }
+print({ of: p, price: money } as Sale)
+//= Sale {
+//=   of: Point { x: 1, y: 2.5, name: "a" },
+//=   price: Money { cents: 700 }
+//= }
+
+function twice<T>(value: T): string { return `${value} ${value}` }
+struct Empty {}
+function f() {}
+print(twice({} as Empty)); print(f); print([() => 1])
+//= Empty {} Empty {}
+//= <function>
+//= [<function>]

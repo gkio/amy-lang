@@ -1,0 +1,53 @@
+// A borrow ends with its last use on the way that runs. Uses in another arm, or after one that leaves, are not ahead.
+struct Card { title: string }
+const cards: Card[] = [{ title: "a" }]
+const card = cards[0]
+if (cards.length < 5) cards.push({ title: "b" })
+else print(card.title)
+print(cards.length)
+//= 2
+
+function pick(cards: Card[], n: i64): string {
+  const card = cards[0]
+  switch (n) {
+    case 0: cards.push({ title: "zero" }); break
+    case 1: return card.title
+    default: cards.push({ title: "more" })
+  }
+  return cards[cards.length - 1].title
+}
+print([pick(cards, 0), pick(cards, 1), pick(cards, 2)])
+//= [zero, a, more]
+
+function grow(cards: Card[]): i64 { cards.push({ title: "grown" }); return cards.length }
+function early(cards: Card[], n: i64): i64 {
+  const card = cards[0]
+  if (n == 0) return grow(cards)
+  else if (n == 1) { cards.clear(); return 0 }
+  for (let i = 0; i < 3; i++) if (i == n) return i
+  return card.title.length
+}
+print([early(cards, 0), early(cards, 2), early(cards, 9)])
+//= [5, 2, 1]
+function either(cards: Card[], more: bool): i64 {
+  const card = cards[0]
+  return more ? grow(cards) : card.title.length
+}
+print([either(cards, false), either(cards, true)])
+//= [1, 6]
+
+for (let i = 0; i < 3; i++) {
+  const now = cards[i]
+  if (i == 1) { cards.push({ title: "round" }); continue }
+  if (i == 2) { cards.pop(); break }
+  print(now.title)
+}
+//= a
+function check(cards: Card[]): i64 throws {
+  const card = cards[0]
+  if (cards.length > 5) { cards.pop(); throw new Error("many") }
+  return card.title.length
+}
+for (let i = 0; i < 2; i++) try { print(try check(cards)) } catch (e) { print(`${e.message} ${cards.length}`) }
+//= many 5
+//= 1

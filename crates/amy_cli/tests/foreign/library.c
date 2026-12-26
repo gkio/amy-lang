@@ -17,6 +17,18 @@ double sum(const char *kinds, ...) {
   }
   va_end(rest); return total;
 }
+/* Structs in front of what is not named: in registers, by their address or on the stack, and one that comes back in memory. */
+struct point { double x, y; }; struct pair { int64_t a; int32_t b; }; struct wide { int64_t a, b, c; };
+double weigh(struct point p, struct pair q, struct wide w, int count, ...) {
+  va_list rest; double total = p.x + 2 * p.y + 4 * (double)q.a + 8 * q.b + (double)(w.a + w.b + w.c); va_start(rest, count);
+  while (count--) total += va_arg(rest, double);
+  va_end(rest); return total;
+}
+struct wide three(int count, ...) {
+  va_list rest; struct wide w = {0, 0, 0}; va_start(rest, count);
+  w.a = va_arg(rest, long long); w.b = va_arg(rest, long long); w.c = count;
+  va_end(rest); return w;
+}
 typedef void (*Visit)(int64_t number, void *data);
 static Visit visit; static void *user;
 void set_visit(Visit v, void *data) { visit = v; user = data; }

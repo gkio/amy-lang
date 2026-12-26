@@ -12,8 +12,10 @@ This is all there is. A name in quotes is a module: `import { readFile } from "f
 | --- | --- |
 | `print(value)` | one value and a line break, to standard output. Numbers, text, `bool`, `null`, arrays, maps, and structs that have `format` |
 | `printError(value)` | the same to standard error |
-| `parseInt(text)`, `parseFloat(text)` | `i64 \| null` and `f64 \| null`; `null` if there is anything else in the text, also spaces or `0x` |
-| `value.toString()` | what `print` would write |
+| `parseInt(text, radix = 10)`, `parseFloat(text)` | `i64 \| null` and `f64 \| null`; `null` if there is anything else in the text, also spaces or `0x` |
+| `parseUnsigned(text, radix = 10)` | `u64 \| null`: for all numbers of a `u64`, without a `-` |
+| `value.toString()` | what `print` would write. `n.toString(16)` for a whole number in base 2 to 36, with small letters |
+| `x.toFixed(digits = 0)` | an `f64` with this many digits after the point, rounded as in JavaScript; `(n as f64).toFixed(1)` for a whole number |
 | `panic(message)` | ends the program with status 101 |
 | `new Error(message, code = "")` | has `.message` and `.code` |
 
@@ -27,14 +29,19 @@ Very large and small ones look as in JavaScript: `1e+21`, `1e-7`. `parseFloat` r
 | | |
 | --- | --- |
 | `xs.length` | cannot be assigned |
-| `xs.push(x)`, `xs.pop(): T \| null` | at the end; there is no `shift`, `unshift`, `splice`, `concat` or `reverse` |
+| `xs.push(x)`, `xs.pop(): T \| null` | at the end |
+| `xs.insert(i, x)`, `xs.remove(i): T` | anywhere; all items after it move, and it stops the program if there is no such place. There is no `shift`: count up the index of the first item instead, or `xs.remove(0)` if there are few. No `unshift` and `splice` either |
+| `xs.truncate(n)` | drops all but the first `n`, and keeps the memory |
 | `xs.at(i): T \| null` | borrows; `-1` is the last one |
-| `xs.slice(from, to)` | borrows a part, both numbers from 0 to `length`; copy it with `.map(x => x)` |
-| `xs.indexOf(x, from = 0): i64 \| null`, `xs.includes(x)` | for types that have `==` |
+| `xs.slice(from, to)`, `xs.slice(from)` | borrows a part, both numbers from 0 to `length`; copy it with `.map(x => x)` |
+| `xs.indexOf(x, from = 0): i64 \| null`, `xs.lastIndexOf(x)`, `xs.includes(x)` | for types that have `==` |
 | `xs.find(test)`, `xs.findIndex(test)` | the item, borrowed, or `null`; its index or `null` |
 | `xs.some(test)`, `xs.every(test)` | |
 | `xs.map((x, i) => ...)`, `xs.forEach((x, i) => ...)` | |
 | `xs.filter((x, i) => ...)` | copies, so only for text and types without memory of their own |
+| `xs.keep((x, i) => ...)` | the same in place, for all types: drops the others, returns nothing |
+| `xs.concat(others): T[]` | a new array with copies of both, as with `filter` |
+| `xs.reverse()` | in place, returns nothing |
 | `xs.reduce((sum, x, i) => ..., start)` | `start` is needed |
 | `xs.sort((a, b) => ...)` | in place and stable, returns nothing; the result is a number below 0 if `a` comes first. `string[]` can do without a function. For `u8[]` and other unsigned items write `a as i64 - b as i64` |
 | `xs.join(separator = ",")` | |
@@ -51,11 +58,14 @@ Positions and lengths are bytes. What borrows costs nothing; a text that you sto
 | | |
 | --- | --- |
 | `s.length`, `s[i]: u8`, `s.bytes()` | `bytes()` borrows them as `u8[]` |
-| `s.slice(from, to)` | borrows; both are needed, `0 <= from <= to <= length`, otherwise the program stops |
-| `s.indexOf(part, from = 0): i64 \| null`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
+| `s.slice(from, to)`, `s.slice(from)` | borrows; `0 <= from <= to <= length`, otherwise the program stops |
+| `s.characters()` | for a loop or a [chain](language.md#newer-parts): each character as a borrowed text. A flag or a letter with an accent can be several. Bad bytes give U+FFFD |
+| `s.indexOf(part, from = 0): i64 \| null`, `s.lastIndexOf(part)`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrow; without spaces, tabs and line ends, also `\r` |
 | `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make no array and copy nothing |
-| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; there is no `replace` |
+| `s.replace(part, other)`, `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; `replace` changes the first one. `$&` means nothing special |
+| `s.padStart(length, fill = " ")`, `s.padEnd(length, fill = " ")` | new text with at least so many bytes, so `é` counts as two |
+| `s.toUpperCase()`, `s.toLowerCase()` | new text; only a to z change |
 | `s += other`, `s.push(other)`, `s.clear()` | change a `let` |
 
 ## Maps
@@ -128,14 +138,14 @@ printed is written.
 
 ## `"math"`
 
-All for `f64`: `PI`, `E`, `sqrt`, `pow(x, y)`, `hypot(x, y)`, `exp`, `log` (natural), `sin`, `cos`, `tan`, `asin`, `acos`,
-`atan`, `atan2(y, x)`, `floor`, `ceil`, `round` (`round(-2.5)` is -3), `abs`, `min(a, b)`, `max(a, b)`.
+All for `f64`: `PI`, `E`, `sqrt`, `cbrt`, `pow(x, y)`, `hypot(x, y)`, `exp`, `log` (natural), `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`,
+`atan`, `atan2(y, x)`, `floor`, `ceil`, `round` (`round(-2.5)` is -3), `trunc`, `abs`, `min(a, b)`, `max(a, b)`, `isNaN(x)`.
 
 `fma(x, y, z)` is `x * y + z`, rounded once.
 
-For integers use `?:`, as in `a < b ? a : b`. To get one: `floor(x) as i64`. Whole numbers wrap around: `a.checkedAdd(b)`, `checkedSub` and
+Whole numbers have methods instead: `n.abs()`, `a.min(b)`, `a.max(b)`. To get one: `floor(x) as i64`. They wrap around: `a.checkedAdd(b)`, `checkedSub` and
 `checkedMul` return `null` instead, `saturatingAdd`, `saturatingSub` and `saturatingMul` the largest or smallest number. Bits: `countOnes()`,
-`rotateLeft(places)`, `rotateRight(places)`, and on a `u64` `trailingZeros()`: the position of the lowest bit that is 1, or 64 for 0.
+`rotateLeft(places)`, `rotateRight(places)`, `leadingZeros()`, and `trailingZeros()`, the position of the lowest bit that is 1. For 0, both are the width of the type.
 `n.bits(from, count)` is the number in these bits, from the lowest on and with a sign if the type has one, and `n.withBits(from, count, value)` puts
 one in, or stops if it does not fit. A header of 3 and 5 bits is a struct with a `u8` and methods that use them: as fast as masks by hand and as
 Zig's `packed struct`. Reading a field of a few bits takes 2 to 3 times as long as one of its own, so do it for formats, or for millions of records.
@@ -260,32 +270,10 @@ function seed(): u64 {
   return n
 }
 
-function upperCase(text: string): string {              // only a to z
-  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-  let out = ""
-  for (let i = 0; i < text.length; i++) {
-    const at = text[i] as i64 - 97
-    out += at >= 0 && at < 26 ? letters.slice(at, at + 1) : text.slice(i, i + 1)
-  }
-  return out
-}
-
-/// `toFixed`, for at least one digit.
-function fixed(x: f64, digits: i64): string {
-  let scale = 1
-  for (let i = 0; i < digits; i++) scale *= 10
-  const n = (x * scale as f64 + (x < 0.0 ? -0.5 : 0.5)) as i64
-  const size = n < 0 ? -n : n
-  const rest = (size % scale + scale).toString()
-  return `${n < 0 ? "-" : ""}${size / scale}.${rest.slice(1, rest.length)}`
-}
-
 let random: Random = { state: seed() }
 print(random.below(6) < 6 && unixTime() > 1700000000 && environment("NO_SUCH_NAME") == null)     // true
-print(`${upperCase("héllo")} ${fixed(3.14159, 2)} ${fixed(-0.5, 1)}`)                            // HéLLO 3.14 -0.5
 ```
 
-- A set is a `Map<string, bool>`. A queue is an array and an index of its first item. `padStart` is
-  `" ".repeat(width - text.length) + text`, where a number below 0 gives an empty text.
+- A set is a `Map<string, bool>`. A queue is an array and an index of its first item.
 - Regular expressions: go through the bytes with an index, or use `indexOf` and `split`.
 - Starting programs, dates, sockets by name, TLS: call C, see [unsafe.md](unsafe.md), or do that part outside of Amy.

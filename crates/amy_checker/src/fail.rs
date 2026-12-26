@@ -1,12 +1,12 @@
 //! Errors. A function that can fail returns one next to its value, or null: there is no unwinding. So every call of
 //! such a function is followed by a test, and leaving with the error is an ordinary way out of the function.
 use super::{node, Checker, Item};
-use amy_ast::{Block, Expr};
-use amy_ast::intern::Name;
+use amy_ast::{Block, Expr, ExprKind, StmtKind};
+use amy_ast::intern::{Name, Set};
 use amy_common::pool::Id;
 use amy_common::source::{err, Res, Span};
 use amy_hir::{Binding, Local, E, K, L};
-use amy_hir::types::{Ty, NEVER, T, VOID};
+use amy_hir::types::{Ty, ARRAY, MAP, NEVER, STRING, T, VOID};
 
 /// Methods that run where no `try` could be written.
 pub(super) const CANNOT_FAIL: [&str; 2] = ["drop", "format"];
@@ -133,6 +133,55 @@ impl Checker<'_> {
         self.meet(body.ty, after, handler.ty);
         let ty = if body.ty == NEVER && handler.ty == NEVER { NEVER } else { VOID };
         Ok(node(K::Catch(body.into(), handler.into()), ty, span))
+    }
+
+    /// The answer to a condition of the standard library that only depends on a type. It is known here already, so that nothing at
+    /// all is made of the other way, and the two sides of a `?:` can have different types. `__hasDrop<T>()` is whether freeing a
+    /// `T` runs a `drop` that does more than freeing arrays, texts and maps, and `__hasManyFields<T>()` whether it has more than 256.
+    pub(super) fn known_by_type(&mut self, cond: Id<Expr>) -> Res<Option<bool>> {
+        let ast = self.ast();
+        if self.modules[self.module].standard
+            && let ExprKind::Call(callee, _) = ast.exprs[cond].kind
+            && let ExprKind::Generic(name, types) = ast.exprs[callee].kind
+            && let (ExprKind::Ident(name), Some(ty)) = (ast.exprs[name].kind, types.ids().next())
+            && let asked @ ("__hasDrop" | "__hasManyFields") = name.text()
+        {
+            let ty = self.ty(ast.types[ty])?;
+            return Ok(Some(if asked == "__hasDrop" { self.has_drop(ty)? } else { self.fields(ty)?.len() > 256 }));
+        }
+        Ok(None)
+    }
+
+    fn has_drop(&mut self, ty: Ty) -> Res<bool> {
+        let (mut seen, mut next) = (Set::default(), vec![ty]);
+        while let Some(ty) = next.pop() {
+            if !seen.insert(ty) {
+                continue;
+            }
+            let mut parts = self.types.kind(ty).parts().to_vec();
+            if let T::Struct(id, _) = *self.types.kind(ty)
+                && ![ARRAY, STRING, MAP].contains(&id)
+            {
+                if self.find_method(self.structs[id].methods.clone(), Name::new("drop")).is_some() {
+                    return Ok(true);
+                }
+                parts = self.fields(ty)?.iter().map(|(_, field)| *field).collect();
+            } else if self.types.is_union(ty) {
+                parts = self.fields(ty)?.iter().map(|(_, member)| *member).collect();
+            }
+            next.extend(parts);
+        }
+        Ok(false)
+    }
+
+    /// Whether a `catch` of the standard library only throws what it caught, apart from what is for types with a `drop`. The
+    /// errors can leave without it then.
+    pub(super) fn only_passes_on(&mut self, name: Option<Id<Expr>>, handler: Block) -> Res<bool> {
+        let ast = self.ast();
+        let stmts: Vec<_> = handler.ids().map(|stmt| ast.stmts[stmt].kind).collect();
+        let (Some(name), [StmtKind::If(cond, _, other), StmtKind::Throw(thrown)]) = (name, &stmts[..]) else { return Ok(false) };
+        let (ExprKind::Ident(name), ExprKind::Ident(thrown)) = (ast.exprs[name].kind, ast.exprs[*thrown].kind) else { return Ok(false) };
+        Ok(name == thrown && other.ids().next().is_none() && self.known_by_type(*cond)? == Some(false))
     }
 
     /// Takes the error out of the local it arrived in.

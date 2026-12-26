@@ -1,0 +1,12 @@
+struct Card { title: string }
+function take(cards: Card[]): i64 throws { cards.pop(); throw new Error("none") }
+function first(cards: Card[], n: i64): i64 {
+  const card = cards[0]
+  try {
+    if (n < 5) return try take(cards)
+  } catch { print(card.title) }
+  return 1
+}
+const cards: Card[] = [{ title: "a" }]
+print(first(cards, 1))
+//! 6: cannot change `cards` here

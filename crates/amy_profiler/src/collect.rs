@@ -165,7 +165,7 @@ fn quietly(command: &mut Command) -> Result<Used, Failure> {
 
 /// Makes a file under a name that says what it was made from, unless it is there.
 fn once(path: &Path, make: impl FnOnce(&Path) -> Result<(), Failure>) -> Result<bool, Failure> {
-    if cache::mark_used(path) {
+    if cache::is_whole(path) && cache::mark_used(path) {
         return Ok(true);
     }
     let unfinished = path.with_extension(format!("unfinished.{}", std::process::id()));

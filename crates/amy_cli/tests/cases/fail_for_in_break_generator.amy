@@ -1,0 +1,9 @@
+// The loop over a generator around the `for...in` is another one, so this does not leave that either.
+struct P { x: i64 }
+function* once(): Generator<i64> { yield 1 }
+const p: P = { x: 1 }
+for (const n of once()) {
+  for (const key in p) break
+}
+//! 6: `for...in` is none
+//? one report

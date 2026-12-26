@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState};
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, SystemTime};
@@ -98,7 +98,7 @@ impl Programs {
 
     /// Whether a program was compiled before.
     pub fn has(&self, Generated { ir, libraries, .. }: &Generated) -> bool {
-        self.place(hash(ir), libraries).exists()
+        is_whole(&self.place(hash(ir), libraries))
     }
 
     /// `ir` is the hash of it.
@@ -168,7 +168,7 @@ impl Programs {
             return None;
         }
         let _ = file.set_modified(SystemTime::now());
-        Some(self.place(number(ir)?, &libraries)).filter(|program| mark_used(program))
+        Some(self.place(number(ir)?, &libraries)).filter(|program| is_whole(program) && mark_used(program))
     }
 
     /// Returns the command that runs a program, compiling it only if that was not done yet.
@@ -182,7 +182,7 @@ impl Programs {
         self.ir = hash(ir);
         let program = self.place(self.ir, libraries);
         // A sanitizer's library belongs to one version of clang, which may have been replaced since.
-        if self.mode.checks() || !mark_used(&program) {
+        if self.mode.checks() || !is_whole(&program) || !mark_used(&program) {
             self.prepare_folder()?;
             self.compile(ir)?;
             fs::rename(&self.unfinished, &program).map_err(|e| look::error(&format!("cannot write {}: {e}", program.display())))?;
@@ -242,6 +242,44 @@ fn version(file: &Path) -> Option<Version> {
     Some([data.ino() as i64, data.len() as i64, data.mtime(), data.mtime_nsec(), data.ctime(), data.ctime_nsec()])
 }
 
+/// Whether an object file or an executable is there up to its end, which its first bytes tell. A computer that lost its power
+/// can have kept the name of a file, but not all that was in it.
+pub fn is_whole(program: &Path) -> bool {
+    let mut start = [0; START];
+    let read = File::open(program).and_then(|file| Ok((file.read_at(&mut start, 0)?, file.metadata()?.len())));
+    read.is_ok_and(|(read, size)| end(&start[..read]).is_some_and(|end| end <= size))
+}
+
+/// Room for the commands of a Mach-O file: one for each library, and those of a usual program take 3 KB.
+const START: usize = 32 << 10;
+
+/// How long an ELF or a Mach-O file is at least, if it begins like this.
+fn end(start: &[u8]) -> Option<u64> {
+    let number = |at: usize, size: usize| Some(start.get(at..at + size)?.iter().rev().fold(0, |all, byte| all << 8 | u64::from(*byte)));
+    if start.starts_with(b"\x7fELF") {
+        // The table of its sections comes last.
+        return number(40, 8)?.checked_add(number(58, 2)? * number(60, 2)?).map(|end| end.max(64));
+    }
+    if number(0, 4)? != 0xfeed_facf {
+        return None;
+    }
+    if start.len() == START && 32 + number(20, 4)? > START as u64 {
+        // Too many libraries to look at. Better not to know than to compile it each time.
+        return Some(START as u64);
+    }
+    let (mut at, mut end) = (32, 0);
+    for _ in 0..number(16, 4)? {
+        end = end.max(match number(at, 4)? {
+            // A segment, and the table of names, which is last in an object file.
+            0x19 => number(at + 40, 8)?.checked_add(number(at + 48, 8)?)?,
+            2 => number(at + 16, 4)? + number(at + 20, 4)?,
+            _ => 0,
+        });
+        at += number(at + 4, 4)?.max(8) as usize;
+    }
+    Some(end)
+}
+
 /// Returns whether `program` exists.
 pub fn mark_used(program: &Path) -> bool {
     File::open(program).and_then(|file| file.set_modified(SystemTime::now())).is_ok()
@@ -289,6 +327,8 @@ mod tests {
         assert_eq!(unchanged(), None, "the program was deleted");
         let program = programs.place(7, &programs.libraries);
         fs::write(&program, "").unwrap();
+        assert_eq!(unchanged(), None, "the program is empty");
+        fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
         assert_eq!(unchanged(), Some(program.clone()));
         assert_eq!(programs.unchanged(Input::Eval("print(1)")), None);
         // The note of another program, under the name of this one.

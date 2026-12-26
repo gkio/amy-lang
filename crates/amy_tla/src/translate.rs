@@ -611,13 +611,14 @@ impl<'a> Translator<'a> {
                 nothing()
             }
             K::Again => unreachable!("`amy tla` gets the program without this"),
-            K::Break => {
+            K::Break(1..) | K::Continue(1..) => return Err(self.refuse(e.span, "`break` or `continue` with the label of a loop further out")),
+            K::Break(_) => {
                 let Loop { next, changed, .. } = self.f.loops.last().expect("the checker found the loop");
                 let call = apply(next, &self.all_current(changed));
                 self.end(&call, false);
                 nothing()
             }
-            K::Continue => {
+            K::Continue(_) => {
                 self.next_round()?;
                 nothing()
             }

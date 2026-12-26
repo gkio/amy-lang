@@ -151,16 +151,6 @@ const builtTags = [
   "number_of_bytes", "_statistics_writing_app", "_statistics_writing_date_utc", "_statistics_tags", "variant_bitrate", "software",
 ]
 
-function lower(text: string): string {
-  let out = ""
-  const small = "abcdefghijklmnopqrstuvwxyz"
-  for (let i = 0; i < text.length; i++) {
-    const at = text[i] as i64 - 65
-    out += at >= 0 && at < 26 ? small.slice(at, at + 1) : text.slice(i, i + 1)
-  }
-  return out
-}
-
 /// Whether a value says nothing, so that it cannot be lost.
 function empty(name: string, value: string): bool {
   return value == "" || value == "unknown" || value == "N/A" || value == "0:1" || value == "0" || value == "und" || value == "unspecified" ||
@@ -178,10 +168,10 @@ function same(name: string, a: string, b: string): bool {
 function lostTags(from: Map<string, string>, to: Map<string, string>, prefix: string, where: string, lost: string[]) {
   for (const [name, value] of from) {
     if (!name.startsWith(prefix) || value == "" || value == "und") continue
-    const short = lower(name.slice(prefix.length, name.length))
+    const short = name.slice(prefix.length).toLowerCase()
     if (short.startsWith("bps-") || builtTags.some(tag => short == tag || short.startsWith(`${tag}-`))) continue
     let found = false
-    for (const [other, there] of to) if (there == value && lower(other) == `${prefix}${short}`) found = true
+    for (const [other, there] of to) if (there == value && other.toLowerCase() == `${prefix}${short}`) found = true
     if (!found) lost.push(`${where}${short}=${value}`)
   }
 }

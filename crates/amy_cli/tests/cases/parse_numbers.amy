@@ -24,3 +24,15 @@ print(parseFloat("0.30000000000000004"));
 print(parseFloat("3.1415926535897932384626433832795028841971"));
 //= 0.30000000000000004
 //= 3.141592653589793
+
+// Other bases, and all numbers of a `u64`.
+print([(255).toString(16), (-255).toString(2), (0).toString(36), (-128 as i8).toString(16), (~(0 as u64)).toString(36)]);
+//= [ff, -11111111, 0, -80, 3w5e11264sgsf]
+print([parseInt("fF", 16), parseInt("-101", 2), parseInt("-8000000000000000", 16), parseInt("7fffffffffffffff", 16)]);
+//= [255, -5, -9223372036854775808, 9223372036854775807]
+for (const text of ["", "-", "0x1f", "fg", " f", "8000000000000000", "-8000000000000001", "10000000000000000"]) {
+  if (parseInt(text, 16) != null) print(text);
+}
+print([parseUnsigned("18446744073709551615"), parseUnsigned("ffffffffffffffff", 16), parseUnsigned("+7")]);
+//= [18446744073709551615, 18446744073709551615, 7]
+for (const text of ["", "+", "-1", "18446744073709551616", "184467440737095516150", "1.5"]) if (parseUnsigned(text) != null) print(text);

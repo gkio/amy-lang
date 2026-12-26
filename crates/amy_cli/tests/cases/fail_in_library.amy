@@ -1,0 +1,6 @@
+// A mistake that only shows in the library is reported where the program calls it.
+struct Button { click: () => void }
+const button: Button = { click: () => {} }
+print([button].includes({ click: () => {} }))
+//! 4: Button cannot be compared: nothing says when one () => void is the same as another
+//? one report

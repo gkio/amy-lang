@@ -90,7 +90,9 @@ impl<'a> Checker<'a> {
     fn differs(&mut self, t: Ty, wanted: usize, span: Span) -> Res<Option<String>> {
         let want = self.decls[wanted].func;
         let name = want.name;
-        let Some((decl, mut targs)) = self.find(t, name, span)? else {
+        // What stands in for a method does not count.
+        let found = self.find(t, name, span)?.filter(|(decl, _)| self.decls[*decl].func.name == name);
+        let Some((decl, mut targs)) = found else {
             if self.types.is_union(t) {
                 for (_, member) in self.fields(t)?.iter() {
                     if let Some(problem) = self.differs(*member, wanted, span)? {

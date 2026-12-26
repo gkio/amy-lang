@@ -1,0 +1,7 @@
+struct Card { title: string }
+const cards: Card[] = [{ title: "a" }]
+const card = cards[0]
+if (cards.length < 5) cards.push({ title: "b" })
+else print("many")
+print(card.title)
+//! 4: cannot change `cards` here

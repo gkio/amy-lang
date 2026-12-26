@@ -86,7 +86,7 @@ enum Found {
 /// What an expression that went wrong has to leave as it was.
 struct Context {
     visible: usize,
-    loops: Vec<bool>,
+    loops: Vec<Option<bool>>,
     keys: usize,
     groups: usize,
     known: Known,
@@ -257,7 +257,7 @@ impl Checker<'_> {
         for name in names {
             self.declare_anyway(*name);
         }
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         self.block(body, span)?;
         self.f.loops.pop();
         Ok(node(K::Void, VOID, span))
@@ -548,6 +548,9 @@ impl Checker<'_> {
         // What the library asks of a type, as `print` does with `format`, is no name that the program wrote.
         if self.modules[self.module].standard {
             return String::new();
+        }
+        if name.text() == "shift" && matches!(self.types.kind(ty), T::Struct(ARRAY, _)) {
+            return "; it would move all other items, so count up the index of the first one instead, or write `remove(0)` if there are few".into();
         }
         let names = self.members(ty).into_iter().map(|offer| offer.name.to_string()).filter(|other| !other.starts_with('_')).collect();
         super::did_you_mean(name.text(), names)

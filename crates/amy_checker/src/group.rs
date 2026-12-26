@@ -128,7 +128,7 @@ impl Checker<'_> {
         let group = self.f.groups[i];
         let fails = matches!(call.k, K::Check(..));
         // A task that starts at most once while the group is open can be in the frame of this function.
-        if name.text() == "run" && self.f.loops.len() == group.loops {
+        if name.text() == "run" && self.f.loops[group.loops..].iter().all(Option::is_none) {
             let made = match &mut call.k {
                 K::Check(made, ..) => &mut made.k,
                 made => made,

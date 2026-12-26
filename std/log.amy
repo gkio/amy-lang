@@ -26,7 +26,12 @@ export function inspect<T>(value: T): string {
 }
 
 extend string { _shown(): string { return this.clone(); } }
-extend<T> T { _shown(): string { return inspect(this); } }
+extend<T> T {
+  _shown(): string { return inspect(this); }
+
+  /// The `format` of a type that has none.
+  _formatShown(mut out: string) { out.push(inspect(this)); }
+}
 
 // ---- messages ----
 

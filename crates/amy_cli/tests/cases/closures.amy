@@ -122,3 +122,17 @@ let through = 0;
 [1, 2].forEach(x => { [10, 20].forEach(y => { unsafe { __address(through)[0] += x * y; } }); });
 print(through);
 //= 90
+
+// What a round of a loop declares can change before a function keeps it: the next round has its own.
+let kept: (() => string)[] = []
+let round = 0
+while (round < 3) {
+  round++
+  let name = "n"
+  if (round == 2) { name += "two"; kept.push(() => name); continue }
+  name += `${round}`
+  kept.push(() => name)
+}
+for (const i of [1, 2]) { let n = 0; n = i * 10; kept.push(() => `${n}`) }
+print(kept.map(get => get()))
+//= [n1, ntwo, n3, 10, 20]

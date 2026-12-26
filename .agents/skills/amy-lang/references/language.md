@@ -150,7 +150,7 @@ method have one owner, and are freed when it goes out of scope.
 - `let b = a` moves. `const b = a` borrows. `mut b = a[0]` borrows and can give that place another value.
 - A parameter borrows, `own` takes over. A field, an array item, `push`, `set` and `return` take over.
 - Nothing can be moved out of an array item, a borrow or `this`. `let list = team.names` takes the field and ends `team`.
-- A borrow lasts until its last use. Until then its source cannot be changed (after `const`) or used (after `mut`).
+- A borrow lasts until its last use on the way that runs. Until then its source cannot be changed (after `const`) or used (after `mut`).
 - A borrow cannot be stored in a field or an array, except in a [`ref struct`](#newer-parts). A function that returns one says `ref`:
 
 ```ts
@@ -318,13 +318,15 @@ else print(name)
 
 ## Control flow
 
-`if`, `while`, `for (let i = 0; i < n; i++)`, `for (const x of xs)`, `break`, `continue` as in JavaScript.
+`if`, `while`, `for (let i = 0; i < n; i++)`, `for (const x of xs)`, `break`, `continue` as in JavaScript, also with a label:
+`rows: for (...) for (...) { if (done) break rows }`.
 
 - `for (const x of xs)` borrows each item, `for (mut x of xs) x *= 2` can give it another value. `xs` cannot grow or shrink
   meanwhile; use an index for that.
 - `for...of` goes over arrays, `text.bytes()` and maps (`const [key, value]`). There is no `entries()`: use an index.
 - `switch` takes numbers, text, `bool`, enums, `T | null` and types. Only the first `case` that fits runs, so no `break` is
-  needed. `case 1: case 2:` share a body. If a `case` declares variables, give it braces.
+  needed. `case 1: case 2:` share a body, and `case Circle { color }: case Square { color }:` too, if each names the same parts
+  with the same types. If a `case` declares variables, give it braces.
 - For an enum, a `bool` or one of several types, every possibility needs a `case`, or there is a `default`.
 
 ## Errors

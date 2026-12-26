@@ -15,7 +15,7 @@ use amy_hir::{E, K, L};
 use amy_ast::intern::Name;
 use amy_common::pool::Id;
 use amy_common::source::{err, Res, Span};
-use amy_hir::types::{Ty, ARRAY, BOOL, NULL, T, TUPLE};
+use amy_hir::types::{Ty, ARRAY, BOOL, I64, NULL, T, TUPLE, VOID};
 
 /// How many tables may be looked at for one `switch`. The number can double with every column.
 const MOST_TABLES: usize = 20_000;
@@ -61,8 +61,11 @@ pub(super) struct Fit {
 
 impl Checker<'_> {
     /// Whether cases have to be looked at together to tell what is left.
-    pub(super) fn looks_inside(&self, case: &Case, subject: Ty) -> bool {
-        let has_parts = matches!(self.types.kind(subject), T::Struct(TUPLE, _) | T::Fixed(..));
+    pub(super) fn looks_inside(&mut self, case: &Case, subject: Ty) -> bool {
+        if self.types.is_union(self.present(subject)) && self.is_value(&case.label) {
+            return true;
+        }
+        let has_parts = matches!(self.types.kind(self.present(subject)), T::Struct(TUPLE, _) | T::Fixed(..));
         case.guard.is_some() || matches!(case.label, Label::Of(..) | Label::Object(..) | Label::Tuple(..)) || has_parts && self.is_tuple(&case.label)
     }
 
@@ -114,6 +117,59 @@ impl Checker<'_> {
         Ok((test.unwrap_or_else(|| node(K::Bool(true), BOOL, span)), yes, no))
     }
 
+    /// The same condition, which gives the variable `which` the number `i` where it holds.
+    pub(super) fn noted(&self, test: E, which: &E, i: usize) -> E {
+        let span = test.span;
+        let [yes, no] = [true, false].map(|b| node(K::Bool(b), BOOL, span));
+        let note = node(K::Assign(which.clone().into(), node(K::Int(i as i128), I64, span).into()), VOID, span);
+        node(K::If(test.into(), node(K::Seq(vec![note], yes.into()), BOOL, span).into(), no.into()), BOOL, span)
+    }
+
+    /// The names for the code that these cases share, from those that each of them has. A name stands for its part in the case
+    /// that fits, whose number is in the variable `which`, as after `const name = which == 0 ? a : b`.
+    pub(super) fn shared_names(&mut self, cases: &[Case], names: &[Vec<(Id<Expr>, E)>], which: Option<&E>) -> Res<Vec<(Id<Expr>, E)>> {
+        let first = &names[0];
+        if names.len() == 1 {
+            return Ok(first.clone());
+        }
+        for parts in names {
+            for (at, (id, _)) in parts.iter().enumerate() {
+                let (name, span) = self.declared(*id);
+                if parts[..at].iter().any(|(other, _)| self.declared(*other).0 == name) {
+                    self.mistake(span, format!("`{name}` is already defined"))?;
+                }
+                for (case, others) in cases.iter().zip(names) {
+                    if !others.iter().any(|(other, _)| self.declared(*other).0 == name) {
+                        self.mistake(case.span, format!("this `case` shares its code with one that names `{name}`, so it has to name that too"))?;
+                        return Ok(first.clone());
+                    }
+                }
+            }
+        }
+        let Some(which) = which else { return Ok(Vec::new()) };
+        first.iter().map(|(id, place)| {
+            let name = self.declared(*id).0;
+            let mut shared = None;
+            for (i, parts) in names.iter().enumerate().rev() {
+                let (other, part) = parts.iter().find(|(other, _)| self.declared(*other).0 == name).expect("each has it");
+                let (ty, found) = (self.types.resolve(place.ty), self.types.resolve(part.ty));
+                let at = self.declared(*other).1;
+                if ty != found {
+                    self.mistake(at, format!("`{name}` is {} here, and {} in the first `case` that shares this code; give each its own code", self.show(found), self.show(ty)))?;
+                    return Ok((*id, place.clone()));
+                }
+                shared = Some(match shared {
+                    None => part.clone(),
+                    Some(others) => {
+                        let is = node(K::Bin(BinOp::Eq, which.clone().into(), node(K::Int(i as i128), I64, at).into()), BOOL, at);
+                        node(K::If(is.into(), part.clone().into(), Box::new(others)), ty, at)
+                    }
+                });
+            }
+            Ok((*id, shared.expect("there are several")))
+        }).collect()
+    }
+
     /// Declares the names in a pattern that fits.
     pub(super) fn name_parts(&mut self, names: &[(Id<Expr>, E)]) -> Res<Vec<E>> {
         let outer = self.f.visible.len();
@@ -128,6 +184,11 @@ impl Checker<'_> {
 
     /// Takes a pattern apart for the value at `place`. `inner` tells whether a name alone can be a new one.
     pub(super) fn fit(&mut self, place: E, label: &Label, inner: bool, fit: &mut Fit) -> Res<Shape> {
+        if self.is_tuple(label) && self.types.nullable(place.ty).is_some() && matches!(self.types.kind(self.present(place.ty)), T::Struct(TUPLE, _) | T::Fixed(..)) {
+            fit.tests.push(self.has_tag(place.clone(), 1, place.span)?);
+            let tuple = self.member(place, 0)?;
+            return Ok(Shape::Tag(1, self.fit(tuple, label, inner, fit)?.into()));
+        }
         match *label {
             Label::Name(name) => self.fit_name(place, name, fit),
             Label::Value(id) if inner && self.is_new_name(id)? => self.fit_name(place, id, fit),
@@ -177,12 +238,32 @@ impl Checker<'_> {
                 let inside = self.fit(member, &Label::Object(parts, span), true, fit)?;
                 Ok(Shape::Tag(tag, inside.into()))
             }
+            Label::Value(id) if self.types.is_union(self.present(place.ty)) && self.is_value(label) => {
+                // The value is one of a member, so the others are not looked at.
+                let value = self.expr(id, Some(place.ty))?;
+                let (at, union) = (value.span, self.present(place.ty));
+                let Some(i) = self.fields(union)?.iter().position(|(_, member)| *member == value.ty) else {
+                    fit.tests.push(self.operate(BinOp::Eq, place, value, at)?);
+                    return Ok(Shape::Value(None));
+                };
+                fit.tests.push(self.has_tag(place.clone(), i + 1, at)?);
+                let whole = if self.types.nullable(place.ty).is_some() { self.member(place, 0)? } else { place };
+                let member = self.member(whole, i)?;
+                let shape = self.shape_of(&value);
+                fit.tests.push(self.operate(BinOp::Eq, member, value, at)?);
+                Ok(Shape::Tag(i + 1, shape.into()))
+            }
             Label::Type(_) | Label::Value(_) => {
                 let (shape, test, _) = self.simple(place.clone(), place, label)?;
                 fit.tests.push(test);
                 Ok(shape)
             }
         }
+    }
+
+    /// Whether a label is a value other than `null`, not a type.
+    fn is_value(&mut self, label: &Label) -> bool {
+        matches!(label, Label::Value(id) if !matches!(self.ast().exprs[*id].kind, ExprKind::Null)) && self.label_type(label).is_none()
     }
 
     fn fit_name(&mut self, place: E, name: Id<Expr>, fit: &mut Fit) -> Res<Shape> {
@@ -270,7 +351,9 @@ impl Checker<'_> {
                 let types = [&[self.tagged(t, tag)?], types_after].concat();
                 if let Some(mut found) = self.gap(rows, &types, wanted, tables)? {
                     let name = self.tag_names(t, &[tag])?.remove(0);
-                    found[0] = if found[0] == "_" { name } else { format!("{name} {}", found[0]) };
+                    // `C.B` says of which enum it is.
+                    let says_all = matches!(self.types.kind(types[0]), T::Enum(_) | T::Bool);
+                    found[0] = if found[0] == "_" { name } else if says_all { std::mem::take(&mut found[0]) } else { format!("{name} {}", found[0]) };
                     return Ok(Some(found));
                 }
             }
@@ -286,6 +369,8 @@ impl Checker<'_> {
                 Shape::Parts(parts) => [&parts[..], &row[1..]].concat(),
                 _ => [&vec![Shape::Any; fields.len()][..], &row[1..]].concat(),
             };
+            // One that is compared with the whole says nothing about its parts.
+            let rows: Vec<_> = rows.into_iter().filter(|row| !matches!(row[0], Shape::Value(_))).collect();
             let fields_types: Vec<Ty> = fields.iter().map(|(_, ty)| self.types.head(*ty)).collect();
             let types = [&fields_types[..], types_after].concat();
             let Some(mut found) = self.gap(rows.iter().map(spread).collect(), &types, spread(&wanted), tables)? else { return Ok(None) };

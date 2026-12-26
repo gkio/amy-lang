@@ -47,3 +47,41 @@ print(people.map(p => p.name.clone()).join())
 // Rows made inside of a function that is called for every item.
 print(xs.map(x => xs.map(y => x * y)).map(row => row.join(" ")).join("|"))
 //= 25 15 40 5|15 9 24 3|40 24 64 8|5 3 8 1
+
+// These change the array, and also have to be right for items that own memory: `--sanitize` finds what is freed twice or never.
+let row = [1, 2, 3]
+row.insert(0, 0); row.insert(4, 9); row.insert(2, 7)
+print(row)
+//= [0, 1, 7, 2, 3, 9]
+print(`${row.remove(2)} ${row.remove(4)} ${row.remove(0)}`)
+row.truncate(5); row.reverse()
+print(`${row} ${row.lastIndexOf(3)} ${row.lastIndexOf(7)} ${[4, 5, 4].lastIndexOf(4)}`)
+//= 7 9 0
+//= [3, 2, 1] 0 null 2
+print(`${row.concat([5, 1])} ${row.slice(1)} ${row.slice(3)}`)
+//= [3, 2, 1, 5, 1] [2, 1] []
+row.keep(x => x != 2); print(row)
+row.truncate(0); row.reverse(); row.insert(0, 8); print(row)
+//= [3, 1]
+//= [8]
+
+function team(size: i64): Person[] {
+  const made: Person[] = []
+  for (let i = 0; i < size; i++) made.push({ name: `a name with room of its own: ${i}`, age: i })
+  return made
+}
+let crew = team(6)
+function ages(crew: Person[]): string { return crew.map(p => `${p.age}${p.name.slice(p.name.length - 1)}`).join(" ") }
+crew.keep((p, i) => i % 3 != 1)
+crew.insert(1, { name: "somebody new, with another long name", age: 7 })
+crew.reverse()
+print(ages(crew))
+//= 55 33 22 7e 00
+const left = crew.remove(1)
+crew.truncate(2)
+print(`${left.name}; ${ages(crew)}`)
+//= a name with room of its own: 3; 55 22
+const both = words.concat(["a text that needs memory of its own"])
+both[0] += "!"
+print(`${both.length} ${both[0]} ${words[0]} ${both[5]}`)
+//= 6 the! the a text that needs memory of its own

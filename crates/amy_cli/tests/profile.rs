@@ -1101,7 +1101,7 @@ fn checks_a_change() {
     }
 
     // As fast, but something large stays around. How much is resident does not depend on how busy the computer is.
-    let larger = changed("larger.amy", format!("const kept: i64[] = [];\nfor (let i = 0; i < 3000000; i++) kept.push(i);\n{}", text.replace("print(", "if (kept.length == 0) print(\"never\");\nprint(")));
+    let larger = changed("larger.amy", format!("const kept: i64[] = [];\nfor (let i = 0; i < 9000000; i++) kept.push(i);\n{}", text.replace("print(", "if (kept.length == 0) print(\"never\");\nprint(")));
     let (said, _) = amy.ask(&["check", "--runs", "5", old, &larger]);
     assert!(said["meaning"].as_str().unwrap().ends_with("It needs more memory, see `metrics`"), "{said}");
 

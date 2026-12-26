@@ -57,6 +57,25 @@ fn names_are_not_taken() {
     }
 }
 
+/// Nobody sees `else if` as nested. What is nested has a limit, since the compiler calls itself for it.
+#[test]
+fn many_conditions_in_a_row() {
+    let chain = |n: usize| {
+        let links: String = (1..=n).map(|i| format!("  else if (x == {i}) return {i}\n")).collect();
+        format!("function f(x: i64): i64 {{\n  if (x == 0) return 0\n{links}  return -1\n}}\nprint([f(1), f({n}), f(-5)])\n")
+    };
+    assert_eq!(Command::new(build("chain", &chain(1000))).output().unwrap().stdout, b"[1, 1000, -1]\n");
+    let answer = |name: &str, code: &str| {
+        let output = amy().arg("ir").arg(source(name, code)).stdout(Stdio::null()).output().unwrap();
+        (output.status.code(), String::from_utf8(output.stderr).unwrap())
+    };
+    assert_eq!(answer("long_chain", &chain(10_000)), (Some(0), String::new()));
+    let (status, said) = answer("longer_chain", &chain(10_001));
+    assert!(status == Some(1) && said.contains("more than 10000 `else if` in a row"), "{status:?} {said}");
+    let (status, said) = answer("nested", &format!("if (true) {}print(1){}\n", "{ if (true) ".repeat(300), " }".repeat(300)));
+    assert!(status == Some(1) && said.contains("code is nested too deeply"), "{status:?} {said}");
+}
+
 /// `amy ir main.amy | head` is not a mistake.
 #[test]
 fn a_reader_may_stop_early() {
@@ -276,6 +295,31 @@ print(pictures.length)\n",
         let loops = optimized("pixels", &code, name);
         assert!(loops.contains("store <"), "{loops}");
     }
+}
+
+/// JSON notes which fields were there: for up to 256 in place, for more elsewhere.
+#[test]
+fn json_has_any_number_of_fields() {
+    let mut code = String::from("struct Part { id: i64\n  mut drop() { print(`free ${this.id}`) } }\n");
+    code += "function read<T>(text: string): T | null { try { return try JSON.parse<T>(text) } catch (error) { print(error.message); return null } }\n";
+    let mut expected = String::new();
+    for n in [256, 257, 1000] {
+        let last = n - 1;
+        let fields = |ty: &str| (0..last).map(|i| format!("  f{i}: i64\n")).chain([format!("  f{last}: {ty}\n")]).collect::<String>();
+        let values = (0..last).map(|i| format!("\"f{i}\":{i}")).collect::<Vec<_>>().join(",");
+        code += &format!("struct Plain{n} {{\n{}}}\nstruct Parts{n} {{\n{}}}\n", fields("string"), fields("Part"));
+        // All of them with the last one twice, and without it. Then the same with a `drop`, where the last thing is wrong.
+        code += &format!("const plain{n} = read<Plain{n}>(`{{{values},\"f{last}\":\"a\",\"f{last}\":\"b\"}}`)\n");
+        code += &format!("if (plain{n} != null) print(`${{plain{n}.f0}} ${{plain{n}.f{}}} ${{plain{n}.f{last}}}`)\n", last - 1);
+        code += &format!("print(read<Plain{n}>(`{{{values}}}`) == null)\n");
+        code += &format!("print(read<Parts{n}>(`{{{values}}}`) == null)\n");
+        code += &format!("print(read<Parts{n}>(`{{{values},\"f{last}\":{{\"id\":1}},\"f{last}\":{{\"id\":2}},\"f0\":[]}}`) == null)\n");
+        let missing = format!("line 1, column 1: `f{last}` is missing in this object\ntrue\n");
+        let column = values.len() + format!("{{,\"f{last}\":{{\"id\":1}},\"f{last}\":{{\"id\":2}},\"f0\":[").len();
+        expected += &format!("0 {} b\n{missing}{missing}free 1\nfree 2\nline 1, column {column}: expected a whole number, found `[`\ntrue\n", last - 1);
+    }
+    let output = amy().args(["run", "--sanitize"]).arg(source("fields", &code)).output().unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{}", String::from_utf8_lossy(&output.stderr));
 }
 
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the

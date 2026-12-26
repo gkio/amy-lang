@@ -1,0 +1,3 @@
+// An arrow function cannot leave a loop around it.
+outer: while (true) { [1, 2].forEach(x => { while (true) break outer }) }
+//! 2: no loop around this in the same function has the label `outer`
