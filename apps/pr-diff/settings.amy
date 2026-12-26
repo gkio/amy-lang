@@ -1,0 +1,28 @@
+//! What stays from one start to the next, in one file.
+import { readFile, writeFile } from "fs"
+import { environment } from "./fetch"
+
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+
+/// `hidden` are private repositories: the website has nothing about them, so nobody has to ask it.
+export struct Settings { excludes: string, split: bool, wrap: bool, sidebar: bool, wide: f64, last: string, viewed: Map<string, string[]>, hidden: string[] }
+
+function folder(): string { const own = environment("PRDIFF_DATA"); return own != "" ? own : `${environment("HOME")}/Library/Application Support/PR Diff` }
+
+export function load(): Settings {
+  try { const settings: Settings = JSON.parse(readFile(`${folder()}/settings.json`)); return settings } catch { }
+  return { excludes: "*.test.ts*, *.spec.ts*, *.snap", split: true, wrap: true, sidebar: true, wide: 280.0, last: "", viewed: new Map<string, string[]>(), hidden: [] }
+}
+
+/// Another file takes the place of the old one, so that a crash never leaves half of it.
+export function store(settings: Settings) {
+  const place = `${folder()}\0`
+  const [from, to] = [`${folder()}/settings.new\0`, `${folder()}/settings.json\0`]
+  const at = place.bytes()
+  const a = from.bytes()
+  const b = to.bytes()
+  unsafe { mkdir(__address(at[0]), 0x1c0) }
+  try { writeFile(from.slice(0, from.length - 1), JSON.stringify(settings)) } catch (e) { printError(e); return }
+  unsafe { rename(__address(a[0]), __address(b[0])) }
+}

@@ -1,0 +1,545 @@
+//! Draws the files below each other. Each has a place that follows from numbers alone, so a million lines cost as much as a
+//! hundred: the first file and block that can be seen are found by halving, and only lines on the screen are read and drawn.
+import { Paint, Pen, Pointer, animate } from "ui"
+import { floor, max, min, round } from "math"
+import { Block, File, Kind, Part, Status, TAB, columnAfter } from "./patch"
+import { LONGEST, Run, Syntax, Tone, isWord } from "./syntax"
+import { Colors } from "./colors"
+import { Signs } from "./signs"
+
+export const HEAD = 44.0
+export const ROW = 20.0
+const GAP = 16.0
+const SIZE = 12.0
+/// Bytes that are read for their colors in one picture, before the rest has to wait for the next.
+const BUDGET = 300000
+const UNKNOWN: u8 = 255
+
+/// A file, and what was done to it. `rows` is how many it has, for the width and mode of now.
+export struct Item { part: i64, file: i64, path: string, collapsed: bool = false, viewed: bool = false, hidden: bool = false, excluded: bool = false, rows: i64 = 0, syntax: Syntax | null = null }
+
+/// What follows from a part: for each block the first row in its file, and what its first line begins in, in the old and in the new file.
+export struct Lay { tops: u32[] = [], old: u8[] = [], new_: u8[] = [], mode: i64 = -1 }
+
+/// What somebody did in the picture, for the window to do.
+export enum Act { None, Collapse, CollapseAll, Copy, Viewed }
+export struct Done { act: Act, item: i64 = -1 }
+
+/// A place in the text: a line of a part, and a byte in it.
+export struct Spot { shown: i64 = 0, line: i64 = -1, byte: i64 = 0 }
+
+export struct View {
+  y: f64 = 0.0
+  x: f64 = 0.0
+  split: bool = true
+  wrap: bool = true
+  /// The files that are shown, in their order, and where each begins, with the end of the last.
+  shown: i64[] = []
+  tops: f64[] = [0.0]
+  height: f64 = 0.0
+  /// The file at the upper edge, as an index into `shown`.
+  first: i64 = 0
+  _letter: f64 = 0.0
+  _mode: i64 = -1
+  _dirty: bool = true
+  _grip: f64 = -1.0
+  /// What is chosen: on one side, or on both.
+  _from: Spot = {}
+  _to: Spot = {}
+  _side: i64 = -1
+  _choosing: bool = false
+  lines: i64 = 0
+
+  static new(): View { return {} }
+
+  mut clear() { this.y = 0.0; this.x = 0.0; this.shown = []; this.tops = [0.0]; this.first = 0; this._dirty = true; this._from = {}; this._to = {} }
+
+  /// Other files are shown now, or some of them opened or closed. What is at the upper edge stays there.
+  mut arrange(own shown: i64[]) {
+    const at = this.first < this.shown.length ? this.shown[this.first] : -1
+    const into = this.first < this.tops.length ? this.y - this.tops[this.first] : 0.0
+    const stay = this.y > 0.0 && at >= 0
+    this.shown = shown
+    this._dirty = true
+    if (!stay) return
+    const now = this.shown.indexOf(at)
+    if (now != null) { this.first = now; this._keep = into }
+  }
+  /// How far the file at the upper edge was above it, until the places are worked out again.
+  _keep: f64 = -1.0
+  mut touch() {
+    if (this.y > 0.0 && this.first < this.tops.length - 1) this._keep = this.y - this.tops[this.first]
+    this._dirty = true
+  }
+
+  mut goTo(shown: i64) { if (shown < this.tops.length - 1) { this.y = this.tops[shown]; this._keep = -1.0; animate() } }
+  end(): f64 { return max(this.tops[this.tops.length - 1] - this.height, 0.0) }
+
+  /// How many columns a line has before it goes on below, or 0 if it never does.
+  _columns(width: f64): i64 {
+    if (!this.wrap || this._letter <= 0.0) return 0
+    const room = this.split ? width / 2.0 - 78.0 : width - 126.0
+    return max(floor(room / this._letter), 8.0) as i64
+  }
+
+  mut _measure(parts: Part[], mut items: Item[], mut lays: Lay[], width: f64) {
+    const columns = this._columns(width)
+    const mode = columns * 2 + (this.split ? 1 : 0)
+    if (mode != this._mode) { if (this._mode >= 0 && !this._dirty) this.touch(); this._mode = mode; this._dirty = true }
+    if (!this._dirty) return
+    while (lays.length < parts.length) lays.push({})
+    let y = 0.0
+    this.tops.clear()
+    for (const at of this.shown) {
+      const [part, number] = [items[at].part, items[at].file]
+      if (lays[part].mode != mode) lay(parts[part], mut lays[part], mode, this.split, columns)
+      this.tops.push(y)
+      const file = parts[part].files[number]
+      const rows = file.to > file.from ? lays[part].tops[file.to + number] as i64 : 2
+      items[at].rows = rows
+      y += HEAD + (items[at].collapsed ? 0.0 : rows as f64 * ROW) + GAP
+    }
+    this.tops.push(y)
+    this._dirty = false
+    if (this._keep >= 0.0 && this.first < this.shown.length) {
+      const room = this.tops[this.first + 1] - this.tops[this.first]
+      this.y = this.tops[this.first] + min(this._keep, room - GAP)
+    }
+    this._keep = -1.0
+  }
+
+  mut show(pen: Pen, parts: Part[], mut items: Item[], mut lays: Lay[], look: Colors, mut signs: Signs): Done {
+    if (this._letter == 0.0) this._letter = pen.widthOf("0".repeat(64), { size: SIZE, mono: true }) / 64.0
+    const width = pen.width - 12.0
+    this.height = pen.height
+    this._measure(parts, mut items, mut lays, width)
+    this._scroll(pen)
+    this.y = max(min(this.y, this.end()), 0.0)
+    const top = round(this.y * 2.0) / 2.0
+    let done: Done = { act: Act.None }
+    this.lines = 0
+    if (this.shown.length == 0) return done
+
+    // The file at the upper edge.
+    let [low, high] = [0, this.shown.length - 1]
+    while (low < high) { const middle = (low + high + 1) / 2; if (this.tops[middle] <= top) low = middle; else high = middle - 1 }
+    this.first = low
+    let left = BUDGET
+    for (let n = low; n < this.shown.length && this.tops[n] < top + pen.height; n++) {
+      const at = this.shown[n]
+      const y = this.tops[n] - top
+      const bottom = this.tops[n + 1] - top - GAP
+      if (items[at].syntax == null) items[at].syntax = new Syntax(items[at].path)
+      if (!items[at].collapsed) {
+        // Behind the head of the file, which stays at the upper edge.
+        const cut = max(y + HEAD, HEAD)
+        pen.clip(0, cut, width, max(min(bottom, pen.height) - cut, 0.0), pen => { this._file(pen, parts[items[at].part], items[at], mut lays[items[at].part], n, y + HEAD, width, look, mut left) })
+      }
+      const act = this._head(pen, parts[items[at].part].files[items[at].file], items[at], min(max(y, 0.0), max(bottom - HEAD, y)), bottom, width, look, signs)
+      if (act != Act.None) done = { act, item: at }
+    }
+    if (left <= 0) animate()
+    const end = this.end()
+    if (end > 0.0) {
+      const long = max(pen.height * pen.height / (end + pen.height), 32.0)
+      pen.box(pen.width - 9.0, (pen.height - long) * this.y / end, 6, long, { color: look.border, radius: 3 })
+    }
+    return done
+  }
+
+  mut _scroll(pen: Pen) {
+    this.y += pen.wheelY
+    if (!this.wrap) this.x = max(this.x + pen.wheelX, 0.0); else this.x = 0.0
+    const end = this.end()
+    if (end <= 0.0) return
+    const long = max(pen.height * pen.height / (end + pen.height), 32.0)
+    if (pen.pressed && pen.x >= pen.width - 12.0) {
+      const at = (pen.height - long) * this.y / end
+      this._grip = pen.y >= at && pen.y < at + long ? pen.y - at : long / 2.0
+    }
+    if (!pen.held) this._grip = -1.0
+    if (this._grip >= 0.0) this.y = (pen.y - this._grip) / (pen.height - long) * end
+  }
+
+  // ---- the head of a file ----
+
+  _head(pen: Pen, file: File, item: Item, y: f64, bottom: f64, width: f64, look: Colors, mut signs: Signs): Act {
+    let act = Act.None
+    if (y + HEAD < 0.0) return act
+    const frame = item.collapsed ? 6.0 : 0.0
+    pen.box(0, y, width, HEAD, { color: look.muted, border: look.border, radius: frame })
+    signs.draw(pen, item.collapsed ? "chevron.right" : "chevron.down", 10, y + 14.0, look.quiet)
+    if (pressed(pen, `${item.collapsed ? "Expand" : "Collapse"} ${item.path}`, 4, y + 8.0, 28, 28)) act = pen.alt ? Act.CollapseAll : Act.Collapse
+    // From the right: what does not fit takes room from the name.
+    const right = width - 92.0
+    pen.box(right, y + 8.0, 82, 28, { color: item.viewed ? look.hunkLine : look.back, border: look.border, radius: 6 })
+    pen.box(right + 10.0, y + 15.0, 14, 14, { color: item.viewed ? look.accent : look.back, border: item.viewed ? look.accent : look.quiet, radius: 3 })
+    if (item.viewed) signs.draw(pen, "checkmark", right + 9.0, y + 14.0, 0xffffff)
+    pen.text("Viewed", right + 31.0, y + 13.0, { color: look.text, size: 12 })
+    if (pressed(pen, `Viewed ${item.path}`, right, y + 8.0, 82, 28)) act = Act.Viewed
+    const counts: Paint = { size: 12, bold: true, mono: true }
+    let x = right - 14.0 - 5.0 * 10.0
+    const [added, removed] = shares(file.added, file.removed)
+    for (let i = 0; i < 5; i++) pen.box(x + i as f64 * 10.0, y + 18.0, 8, 8, { color: i < added ? look.good : i < added + removed ? look.bad : look.border, radius: 1 })
+    const gone = `-${file.removed}`
+    x -= 8.0 + gone.length as f64 * this._letter
+    pen.text(gone, x, y + 13.0, { color: look.bad, size: 12, mono: true })
+    const come = `+${file.added}`
+    x -= 6.0 + come.length as f64 * this._letter
+    pen.text(come, x, y + 13.0, { color: look.good, size: 12, mono: true })
+    const room = x - 12.0 - 38.0 - 30.0
+    const name = file.before == "" ? item.path.clone() : `${file.before} → ${item.path}`
+    const most = max(floor(room / this._letter), 4.0) as i64
+    let from = name.length > most ? name.length - most + 1 : 0
+    while (from > 0 && from < name.length && (name[from] & 0xc0) == 0x80) from += 1
+    const seen = from > 0 ? `…${name.slice(from, name.length)}` : name
+    pen.text(seen, 38, y + 13.0, { color: look.text, size: SIZE, mono: true })
+    const end = 38.0 + min(seen.length as f64 * this._letter, room)
+    signs.draw(pen, "doc.on.doc", end + 10.0, y + 14.0, look.quiet)
+    if (pressed(pen, `Copy ${item.path}`, end + 4.0, y + 8.0, 28, 28)) act = Act.Copy
+    if (pen.released && pen.y >= y && pen.y < y + HEAD && pen.x > 34.0 && pen.x < end && !this._choosing) act = pen.alt ? Act.CollapseAll : Act.Collapse
+    return act
+  }
+
+  // ---- the lines of a file ----
+
+  mut _file(pen: Pen, part: Part, item: Item, mut lay: Lay, shown: i64, y: f64, width: f64, look: Colors, mut left: i64) {
+    const file = part.files[item.file]
+    if (file.to == file.from) {
+      pen.text(file.binary ? "Binary file not shown." : "No content changes.", 16, y + 11.0, { color: look.quiet, size: 13 })
+      return
+    }
+    const syntax = item.syntax
+    if (syntax == null) return
+    // The first block that can be seen. `tops` has one place more for each file before this one.
+    const start = max(floor((HEAD - y) / ROW), 0.0) as i64
+    const more = item.file
+    let [low, high] = [file.from, file.to - 1]
+    while (low < high) { const middle = (low + high + 1) / 2; if (lay.tops[middle + more] as i64 <= start) low = middle; else high = middle - 1 }
+    states(part, file, mut lay, syntax, low, mut left)
+    const columns = this._columns(width)
+    let runs: Run[] = []
+    for (let b = low; b < file.to; b++) {
+      const at = y + lay.tops[b + more] as f64 * ROW
+      if (at >= pen.height) break
+      const block = part.blocks[b]
+      let [old, new_] = [known(lay.old[b]), known(lay.new_[b])]
+      const last = pen.height
+      if (block.kind == Kind.Hunk) {
+        pen.box(0, at, width, ROW, { color: look.hunkLine })
+        const words = part.line(block.line)
+        pen.text(words.slice(0, words.length < 300 ? words.length : 300), 14, at + 1.0, { color: look.quiet, size: SIZE, mono: true })
+        old = 0
+        new_ = 0
+      } else if (block.kind == Kind.Same) {
+        let top = at
+        for (let i = 0; i < block.gone && top < last; i++) {
+          const line = block.line + i
+          const high = tall(part.columns[line] as i64, columns) as f64 * ROW
+          runs.clear()
+          const before = new_
+          new_ = syntax.read(part.line(line), new_, mut runs)
+          if (old == before) old = new_
+          else { let other: Run[] = []; old = syntax.read(part.line(line), old, mut other) }
+          if (top + high > HEAD) {
+            if (this.split) {
+              const half = floor(width / 2.0)
+              this._line(pen, part, shown, line, runs, 0, half, top, high, -1, columns, -1, -1, 0, block.old + i, -1, look)
+              this._line(pen, part, shown, line, runs, half, width - half, top, high, -1, columns, -1, -1, 1, -1, block.new_ + i, look)
+            } else this._line(pen, part, shown, line, runs, 0, width, top, high, -1, columns, -1, -1, 2, block.old + i, block.new_ + i, look)
+          }
+          top += high
+        }
+      } else if (this.split) {
+        const half = floor(width / 2.0)
+        const rows = block.gone > block.come ? block.gone : block.come
+        let top = at
+        for (let i = 0; i < rows && top < last; i++) {
+          const [a, b] = [block.line + i, block.line + block.gone + i]
+          const high = max(i < block.gone ? tall(part.columns[a] as i64, columns) as f64 : 1.0, i < block.come ? tall(part.columns[b] as i64, columns) as f64 : 1.0) * ROW
+          const seen = top + high > HEAD
+          const both = i < block.gone && i < block.come
+          let words: [i64, i64, i64] = [-1, -1, -1]
+          if (both && seen) words = changed(part.line(a), part.line(b))
+          if (i < block.gone) {
+            runs.clear()
+            old = syntax.read(part.line(a), old, mut runs)
+            if (seen) this._line(pen, part, shown, a, runs, 0, half, top, high, 0, columns, words[0], words[1], 0, block.old + i, -1, look)
+          } else if (seen) pen.box(0, top, half, high, { color: look.muted })
+          if (i < block.come) {
+            runs.clear()
+            new_ = syntax.read(part.line(b), new_, mut runs)
+            if (seen) this._line(pen, part, shown, b, runs, half, width - half, top, high, 1, columns, words[0], words[2], 1, -1, block.new_ + i, look)
+          } else if (seen) pen.box(half, top, width - half, high, { color: look.muted })
+          top += high
+        }
+      } else {
+        let top = at
+        for (let i = 0; i < block.gone + block.come && top < last; i++) {
+          const line = block.line + i
+          const comes = i >= block.gone
+          const high = tall(part.columns[line] as i64, columns) as f64 * ROW
+          runs.clear()
+          if (comes) new_ = syntax.read(part.line(line), new_, mut runs); else old = syntax.read(part.line(line), old, mut runs)
+          if (top + high > HEAD) {
+            const other = comes ? i - block.gone : i
+            let words: [i64, i64, i64] = [-1, -1, -1]
+            if (other < block.gone && other < block.come) words = changed(part.line(block.line + other), part.line(block.line + block.gone + other))
+            this._line(pen, part, shown, line, runs, 0, width, top, high, comes ? 1 : 0, columns, words[0], comes ? words[2] : words[1], 2, comes ? -1 : block.old + i, comes ? block.new_ + other : -1, look)
+          }
+          top += high
+        }
+      }
+      // A block goes on where this one ends, if all of it was read.
+      if (b + 1 < file.to && y + lay.tops[b + 1 + more] as f64 * ROW <= last && lay.old[b] != UNKNOWN) { lay.old[b + 1] = old; lay.new_[b + 1] = new_ }
+    }
+    if (this.split) pen.box(floor(width / 2.0), y, 1, item.rows as f64 * ROW, { color: look.border })
+  }
+
+  /// One line on one side. `kind` is 0 for what goes, 1 for what comes and -1 for the rest, `from` and `to` which bytes are other ones.
+  mut _line(pen: Pen, part: Part, shown: i64, line: i64, runs: Run[], x: f64, width: f64, y: f64, high: f64, kind: i64, columns: i64, from: i64, to: i64, side: i64, old: i64, new_: i64, look: Colors) {
+    this.lines += 1
+    const text = part.line(line)
+    const letter = this._letter
+    const gutter = side == 2 ? 96.0 : 48.0
+    if (kind >= 0) {
+      pen.box(x, y, gutter, high, { color: kind == 1 ? look.addNumber : look.delNumber })
+      pen.box(x + gutter, y, width - gutter, high, { color: kind == 1 ? look.addLine : look.delLine })
+    }
+    const number: Paint = { color: kind >= 0 ? look.text : look.quiet, size: SIZE, mono: true }
+    if (old >= 0) { const n = `${old}`; pen.text(n, x + 40.0 - n.length as f64 * letter, y + 1.0, number) }
+    if (new_ >= 0) { const n = `${new_}`; pen.text(n, x + gutter - 8.0 - n.length as f64 * letter, y + 1.0, number) }
+    if (kind >= 0) pen.text(kind == 1 ? "+" : "-", x + gutter + 8.0, y + 1.0, { color: look.text, size: SIZE, mono: true })
+    const origin = x + gutter + 22.0 - this.x
+    this._point(pen, part, shown, line, text, x, width, origin, y, high, columns, side)
+    pen.clip(x + gutter + 20.0, y, width - gutter - 20.0, high, pen => {
+      if (from >= 0 && to > from) this._mark(pen, text, from, to, columns, origin, y, kind == 1 ? look.addWord : look.delWord)
+      const [a, b] = this._chosen(shown, line, side, text.length)
+      if (b > a) this._mark(pen, text, a, b, columns, origin, y, look.chosen)
+      let [put, column] = [0, 0]
+      for (const run of runs) {
+        if (run.from > put) column = this._put(pen, text, put, run.from, column, columns, origin, y, look.tones[0], false)
+        column = this._put(pen, text, run.from, run.to, column, columns, origin, y, look.tones[run.tone as i64], run.tone == Tone.Heading)
+        put = run.to
+      }
+      if (put < text.length) this._put(pen, text, put, text.length, column, columns, origin, y, look.tones[0], false)
+    })
+  }
+
+  /// Draws a part of a line and returns the column after it. Pieces of ASCII go out at once, other letters each in its column.
+  _put(pen: Pen, text: string, from: i64, to: i64, column: i64, columns: i64, x: f64, y: f64, color: i64, bold: bool): i64 {
+    const bytes = text.bytes()
+    const letter = this._letter
+    let [at, now] = [from, column]
+    while (at < to) {
+      const row = columns > 0 ? now / columns : 0
+      const place = columns > 0 ? now % columns : now
+      const top = y + row as f64 * ROW
+      let limit = to
+      if (columns > 0 && at + columns - place < to) limit = at + columns - place
+      let end = at
+      while (end < limit && bytes[end] < 0x80 && bytes[end] != 9) end += 1
+      if (end > at) {
+        let [a, b] = [at, end]
+        // Of what goes out to the side, only the part that can be seen.
+        const hidden = floor(-(x + place as f64 * letter) / letter) as i64
+        if (hidden > 0) a = a + hidden < b ? a + hidden : b
+        const room = (pen.width - x) / letter + 1.0
+        if ((place + b - at) as f64 > room) { const cut = at + max(room - place as f64, 0.0) as i64; b = cut > a ? cut : a }
+        while (a < b && bytes[a] == 32) a += 1
+        while (b > a && bytes[b - 1] == 32) b -= 1
+        if (b > a && top < pen.height && top + ROW > 0.0) pen.text(text.slice(a, b), x + (place + a - at) as f64 * letter, top + 1.0, { color, size: SIZE, mono: true, bold })
+        now += end - at
+        at = end
+        continue
+      }
+      let next = at + 1
+      while (next < text.length && (bytes[next] & 0xc0) == 0x80) next += 1
+      if (bytes[at] != 9 && top < pen.height && top + ROW > 0.0) pen.text(text.slice(at, next), x + place as f64 * letter, top + 1.0, { color, size: SIZE, mono: true, bold })
+      now = columnAfter(bytes, at, now)
+      at = next
+    }
+    return now
+  }
+
+  /// A box behind some bytes of a line, one for each row that they are in.
+  _mark(pen: Pen, text: string, from: i64, to: i64, columns: i64, x: f64, y: f64, color: i64) {
+    let [start, end] = [columnOf(text, from), 0]
+    end = start + columnOf(text.slice(from, to), to - from)
+    while (start < end) {
+      const row = columns > 0 ? start / columns : 0
+      const last = columns > 0 && (row + 1) * columns < end ? (row + 1) * columns : end
+      pen.box(x + (start - row * columns) as f64 * this._letter, y + row as f64 * ROW, (last - start) as f64 * this._letter, ROW, { color, radius: 2 })
+      start = last
+    }
+  }
+
+  // ---- choosing text ----
+
+  mut _point(pen: Pen, part: Part, shown: i64, line: i64, text: string, x: f64, width: f64, origin: f64, y: f64, high: f64, columns: i64, side: i64) {
+    if (pen.y < max(y, HEAD) || pen.y >= y + high) return
+    // Whoever began on one side stays there, also with the pointer above the other.
+    const goesOn = pen.held && !pen.pressed && this._choosing && side == this._side
+    if (!goesOn && (pen.x < x || pen.x >= x + width)) return
+    if (pen.over && this._grip < 0.0) pen.look(Pointer.Text)
+    if (!pen.pressed && !goesOn || this._grip >= 0.0) return
+    const row = floor((pen.y - y) / ROW) as i64
+    const column = max(round((pen.x - origin) / this._letter), 0.0) as i64 + row * columns
+    let [at, now] = [0, 0]
+    const bytes = text.bytes()
+    while (at < text.length && now < column) { now = columnAfter(bytes, at, now); at += 1 }
+    while (at < text.length && (bytes[at] & 0xc0) == 0x80) at += 1
+    if (pen.pressed && !pen.shift) { this._from = { shown, line, byte: at }; this._side = side; this._choosing = true }
+    this._to = { shown, line, byte: at }
+    if (pen.pressed && pen.clicks == 2) {
+      let from = at
+      while (from > 0 && isWord(bytes[from - 1])) from -= 1
+      let to = at
+      while (to < text.length && isWord(bytes[to])) to += 1
+      this._from.byte = from
+      this._to.byte = to
+    }
+    if (pen.pressed && pen.clicks > 2) { this._from.byte = 0; this._to.byte = text.length }
+    animate()
+  }
+  /// The button was let go.
+  mut rest(pen: Pen) { if (!pen.held) this._choosing = false }
+
+  /// Which bytes of a line are chosen.
+  _chosen(shown: i64, line: i64, side: i64, length: i64): [i64, i64] {
+    if (this._from.line < 0 || side != this._side) return [0, 0]
+    const turned = this._to.shown < this._from.shown || this._to.shown == this._from.shown && (this._to.line < this._from.line || this._to.line == this._from.line && this._to.byte < this._from.byte)
+    const a = turned ? this._to : this._from
+    const b = turned ? this._from : this._to
+    if (shown < a.shown || shown > b.shown || shown == a.shown && line < a.line || shown == b.shown && line > b.line) return [0, 0]
+    return [shown == a.shown && line == a.line ? a.byte : 0, shown == b.shown && line == b.line ? b.byte : length]
+  }
+
+  /// The text that is chosen, only from the side where that began.
+  chosenText(parts: Part[], items: Item[]): string {
+    let out = ""
+    if (this._from.line < 0) return out
+    const first = this._from.shown < this._to.shown ? this._from.shown : this._to.shown
+    const last = this._from.shown < this._to.shown ? this._to.shown : this._from.shown
+    let any = false
+    for (let n = first; n <= last && n < this.shown.length; n++) {
+      const item = items[this.shown[n]]
+      const part = parts[item.part]
+      const file = part.files[item.file]
+      for (let b = file.from; b < file.to; b++) {
+        const block = part.blocks[b]
+        if (block.kind == Kind.Hunk) continue
+        for (let i = 0; i < block.gone + block.come; i++) {
+          if (block.kind == Kind.Change && (this._side == 0 && i >= block.gone || this._side == 1 && i < block.gone)) continue
+          const text = part.line(block.line + i)
+          const [from, to] = this._chosen(n, block.line + i, this._side, text.length)
+          const inside = to > from || text.length == 0 && any && this._within(n, block.line + i)
+          if (!inside) continue
+          if (any) out += "\n"
+          any = true
+          out += text.slice(from, to)
+        }
+      }
+    }
+    return out
+  }
+  _within(shown: i64, line: i64): bool { return this._chosen(shown, line, this._side, 1)[1] > 0 }
+}
+
+/// Whether something in a head was pressed, with the pointer or a key.
+function pressed(pen: Pen, label: string, x: f64, y: f64, width: f64, height: f64): bool {
+  return pen.part(label, x, y, width, height) || pen.released && pen.x >= x && pen.y >= y && pen.x < x + width && pen.y < y + height
+}
+
+/// How many of the five squares are green and red.
+function shares(added: i64, removed: i64): [i64, i64] {
+  const all = added + removed
+  if (all < 5) return [added, removed]
+  let green = round(added as f64 / all as f64 * 5.0) as i64
+  if (added > 0 && green == 0) green = 1
+  if (removed > 0 && green == 5) green = 4
+  return [green, 5 - green]
+}
+
+/// In how many rows a line of so many columns is.
+function tall(width: i64, columns: i64): i64 { return columns == 0 || width <= columns ? 1 : (width + columns - 1) / columns }
+function known(state: u8): u8 { return state == UNKNOWN ? 0 : state }
+
+export function columnOf(text: string, at: i64): i64 {
+  const bytes = text.bytes()
+  let column = 0
+  for (let i = 0; i < at; i++) column = columnAfter(bytes, i, column)
+  return column
+}
+
+/// Works out the first row of each block. After those of a file comes how many rows it has, so there is one more for each file.
+function lay(part: Part, mut into: Lay, mode: i64, split: bool, columns: i64) {
+  into.mode = mode
+  into.tops.clear()
+  into.tops.reserve(part.blocks.length + part.files.length)
+  while (into.old.length < part.blocks.length) { into.old.push(UNKNOWN); into.new_.push(UNKNOWN) }
+  for (const file of part.files) {
+    let row = 0
+    for (let b = file.from; b < file.to; b++) {
+      into.tops.push(row as u32)
+      const block = part.blocks[b]
+      if (block.kind == Kind.Hunk) row += 1
+      else if (columns == 0) row += !split || block.kind == Kind.Same ? block.gone + block.come : block.gone > block.come ? block.gone : block.come
+      else if (split && block.kind == Kind.Change) {
+        const rows = block.gone > block.come ? block.gone : block.come
+        for (let i = 0; i < rows; i++) {
+          const a = i < block.gone ? tall(part.columns[block.line + i] as i64, columns) : 1
+          const b = i < block.come ? tall(part.columns[block.line + block.gone + i] as i64, columns) : 1
+          row += a > b ? a : b
+        }
+      } else for (let i = 0; i < block.gone + block.come; i++) row += tall(part.columns[block.line + i] as i64, columns)
+    }
+    into.tops.push(row as u32)
+  }
+}
+
+/// Finds out what a block begins in, such as a comment. Reads on from the nearest one before that is known, and not more than is `left`.
+function states(part: Part, file: File, mut lay: Lay, syntax: Syntax, at: i64, mut left: i64) {
+  let from = at
+  while (from > file.from && lay.old[from] == UNKNOWN && part.blocks[from].kind != Kind.Hunk) from -= 1
+  if (lay.old[from] == UNKNOWN) { lay.old[from] = 0; lay.new_[from] = 0 }
+  let runs: Run[] = []
+  for (let b = from; b < at; b++) {
+    if (left <= 0) return
+    const block = part.blocks[b]
+    let [old, new_] = [lay.old[b], lay.new_[b]]
+    if (block.kind == Kind.Hunk) { old = 0; new_ = 0 }
+    else for (let i = 0; i < block.gone + block.come; i++) {
+      const text = part.line(block.line + i)
+      left -= text.length
+      runs.clear()
+      if (i >= block.gone) new_ = syntax.read(text, new_, mut runs)
+      else if (block.kind == Kind.Change) old = syntax.read(text, old, mut runs)
+      else {
+        const before = new_
+        new_ = syntax.read(text, new_, mut runs)
+        if (old == before) old = new_; else { runs.clear(); old = syntax.read(text, old, mut runs) }
+      }
+    }
+    lay.old[b + 1] = old
+    lay.new_[b + 1] = new_
+  }
+}
+
+/// Where two lines differ: from which byte on, and up to where in each. Whole words, and nothing if they have little in common.
+export function changed(a: string, b: string): [i64, i64, i64] {
+  if (a.length > LONGEST || b.length > LONGEST) return [-1, -1, -1]
+  const x = a.bytes()
+  const y = b.bytes()
+  const least = a.length < b.length ? a.length : b.length
+  let from = 0
+  while (from < least && x[from] == y[from]) from += 1
+  let back = 0
+  while (back < least - from && x[a.length - 1 - back] == y[b.length - 1 - back]) back += 1
+  while (from > 0 && isWord(x[from - 1]) && (from < a.length && isWord(x[from]) || from < b.length && isWord(y[from]))) from -= 1
+  while (back > 0 && isWord(x[a.length - back]) && (a.length - back > from && isWord(x[a.length - back - 1]) || b.length - back > from && isWord(y[b.length - back - 1]))) back -= 1
+  let indent = 0
+  while (indent < least && (x[indent] == 32 || x[indent] == 9) && x[indent] == y[indent]) indent += 1
+  if ((from - indent + back) * 4 < least - indent) return [-1, -1, -1]
+  return [from, a.length - back, b.length - back]
+}

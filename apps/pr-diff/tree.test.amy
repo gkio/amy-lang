@@ -1,0 +1,16 @@
+import { test } from "test"
+import { isExcluded, order, rowsOf } from "./tree"
+
+test("shows folders first, and one with only another in it as one row", t => {
+  const paths = ["README.md", "src/x.ts", "src/lib/b.ts", "src/lib/a.ts", "docs/deep/only.md", "src-old/a.ts"]
+  paths.sort((a, b) => order(a, b))
+  const closed = new Map<string, bool>()
+  t.is(rowsOf(paths, closed).map(r => `${r.depth}${r.name}`).join(), "0docs/deep,1only.md,0src,1lib,2a.ts,2b.ts,1x.ts,0src-old,1a.ts,0README.md")
+  closed.set("src/", true)
+  t.is(rowsOf(paths, closed).map(r => r.name).join(), "docs/deep,only.md,src,src-old,a.ts,README.md")
+})
+
+test("leaves out what fits a pattern", t => {
+  t.ok(isExcluded("src/a.test.ts", "*.test.ts") && isExcluded("docs/x/y.md", "*.test.ts, docs/*") && isExcluded("pkg/package-lock.json", "package-lock.json"))
+  t.ok(!isExcluded("src/a.ts", "*.test.ts, docs/*") && !isExcluded("a.ts", ""))
+})
