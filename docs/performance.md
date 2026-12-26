@@ -1232,6 +1232,23 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Cost:** a difference of 2 to 3 % that is real is more often "not clear". The same time.
 - **Numbers:** 200 runs, 14 at a time on 8 processors of a Linux container: equal functions called different 8 → 0 times, not clear 23 → 4, a function that is really slower found 194 → 200 times, and one that does nothing 176 → 200 times.
 
+### JSON remembers the order of many fields
+
+- **Why:** the reader goes over the fields of a struct in their order and compares each key with the next one in the text. In another order it finds about one for each time that it goes over all of them, so 200 fields took five times as long.
+- **Decision:** if it went over all fields and the object still goes on, the order is another one. From then on it first tries the field that came at this turn the last time, in a table of 2 KB for the whole program. A wrong guess costs one comparison, and types can share a place.
+- **Only from 40 fields on.** With fewer, comparing eight bytes at once is faster than asking: 4 to 28 fields took up to 12 % more cycles. The machine code of these is the same as before.
+- **Rejected:** a [hash of the key](#tried-and-dropped), which cost usual objects 5 to 16 %.
+- **Cost:** objects with 200 fields in the order of the struct take 9 % more cycles, with 50 fields 7 % fewer.
+- **Numbers**, cycles for each field, median of 7 in random order: 50 fields turned round 75.3 → 48.2, shuffled 54.9 → 49.2; 200 fields 197 → 89 and 117 → 92. 6,000 random objects with unknown, escaped, missing and double keys and mistakes in them are read as before.
+
+### `print` writes a long text from where it is
+
+- **Why:** `print` made the whole line first, so it copied a text to put a line break behind it. A file was in memory twice.
+- **Decision:** a text above 64 KB, which was written at once in any case, is written from where it is, and then the line break. Numbers and all other types are not asked.
+- **Not taken:** the same for `` print(`...`) ``, where the text has to be made in any case.
+- **Cost:** two instructions for each short text, and no cycles that can be measured: 29.9 for a line as before. A long line takes two calls of the system instead of one.
+- **Numbers:** a file of 100 MB: 202 → 102 MB, 80.9 → 42.9 M cycles, as `writeOutput`.
+
 ### Zeros in front of a JSON number are no digits
 
 - **Why:** a number of up to 19 digits is made at once, and one with more goes to `strtod`. The zeros of `0.0012…` counted as digits, so small numbers with 17 of their own, as most programs write them, took the slow way.
@@ -1578,7 +1595,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
 - **A light task that keeps a stack while it waits keeps all that it ever used:** 126 KB instead of 17 after a recursion of 800 calls. Most have none, see [above](#a-light-task-that-waits-has-no-stack), but nothing says which ones do.
-- **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
 ### 16. `amy tla` with one thread
 
@@ -1588,7 +1604,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 - **The main thread and a light task** need 12,000 cycles for a question and its answer, two light tasks 360, Go 930. It is the price of waking a system thread, C needs as long. Put the asking side into a `group.task`.
 - **Inserting into the middle of an array** by hand is 4 to 5 times slower than `memmove`. There is no `insert` in the library.
-- **JSON objects whose fields come in another order** than in the struct: 1.3 times slower with 10 fields, 4 with 50, 9 with 200.
+- **JSON objects whose fields come in another order** than in the struct, with fewer than 40 fields: 1.06 to 1.15 times the cycles with 10, 1.2 to 1.5 with 28. [Wider ones](#json-remembers-the-order-of-many-fields) are faster now.
 - **`log.info` with 200 KB** in one message takes 3.2 times as long as C, because it looks at each byte.
 - **A number that changes inside of a `css()` text** of 300 rules costs 90 times an inline `css`. More than 2,000 nodes with an inline style of their own: 2.6 times the instructions.
 

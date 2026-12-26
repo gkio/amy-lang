@@ -67,3 +67,20 @@ print(JSON.stringify([1.0 / 0.0, 0.0 / 0.0, 1e21, 0.000001]))
 const tiny: f64[] = try JSON.parse("[0.0012345678901234567, -0.0001234567890123456789, 0.00012345678901234567890123, 0.00000000000000000000000]")
 print(JSON.stringify(tiny))
 //= [0.0012345678901234567,-0.00012345678901234567,0.00012345678901234567,0]
+
+// So many fields that it remembers in which order the last object had them. These come in another one, and it changes.
+struct Wide { f0: i64, f1: i64, f2: i64, f3: i64, f4: i64, f5: i64, f6: i64, f7: i64, f8: i64, f9: i64, f10: i64, f11: i64, f12: i64, f13: i64, f14: i64, f15: i64, f16: i64, f17: i64, f18: i64, f19: i64, f20: i64, f21: i64, f22: i64, f23: i64, f24: i64, f25: i64, f26: i64, f27: i64, f28: i64, f29: i64, f30: i64, f31: i64, f32: i64, f33: i64, f34: i64, f35: i64, f36: i64, f37: i64, f38: i64, f39: i64, f40: i64, f41: i64 }
+{
+  let back = "";
+  let odd = "";
+  for (let i = 41; i >= 0; i--) back += `,"f${i}":${i}`;
+  for (let i = 0; i < 42; i++) odd += `,"f${i * 5 % 42}":${i * 5 % 42}`;
+  const wide: Wide[] = try JSON.parse(`[{${back.slice(1)}},{${back.slice(1)}},{${odd.slice(1)}},{"more":[1]${back},"f3":-3}]`);
+  for (const one of wide) print(`${one.f0} ${one.f3} ${one.f40} ${one.f41}`);
+  try { const none: Wide = try JSON.parse(`{${back.slice(1, back.length - 7)}}`); print(none.f0); } catch (e) { print(e.message); }
+}
+//= 0 3 40 41
+//= 0 3 40 41
+//= 0 3 40 41
+//= 0 -3 40 41
+//= line 1, column 1: `f0` is missing in this object
