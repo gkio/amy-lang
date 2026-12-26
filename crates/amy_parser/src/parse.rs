@@ -10,6 +10,9 @@ use crate::lex::{is_number_type, Tok, Token, Tokens};
 /// Bounds recursion so hostile input is a diagnostic, not a stack overflow.
 const MAX_DEPTH: u32 = 200;
 
+/// How many `else if` can follow each other. Everything after the parser calls itself for each of them.
+const MAX_LINKS: u32 = 10_000;
+
 /// How many tokens after a mistake may belong to the same statement.
 const MAX_REST: usize = 1000;
 
@@ -26,7 +29,7 @@ pub fn parse_partly(tokens: &Tokens) -> Module {
 }
 
 fn module(tokens: &Tokens, partly: bool) -> Res<Module> {
-    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
+    let mut p = Parser { tokens, partly, cut: false, pos: 0, depth: 0, links: 0, returns_value: false, fails: false, generator: false, case: None, ast: Ast::default() };
     let mut m = Module::default();
     while p.peek() != Tok::Eof {
         p.part(|p| p.item(&mut m))?;
@@ -42,6 +45,8 @@ struct Parser<'a> {
     cut: bool,
     pos: usize,
     depth: u32,
+    /// How many `else if` this is in.
+    links: u32,
     /// Set by a `return` with a value in the function being parsed.
     returns_value: bool,
     /// Whether this is in a `function*`, and not in an arrow function in there.
@@ -914,6 +919,17 @@ impl Parser<'_> {
         Ok(self.ast.stmts.add_list(vec![stmt]))
     }
 
+    /// An `if` right after `else`. Nobody sees that as nested, so it has a limit of its own.
+    fn else_if(&mut self) -> Res<Block> {
+        if self.links == MAX_LINKS {
+            return err(self.span(), format!("there are more than {MAX_LINKS} `else if` in a row"));
+        }
+        self.links += 1;
+        let stmt = self.stmt();
+        self.links -= 1;
+        Ok(self.ast.stmts.add_list(vec![stmt?]))
+    }
+
     fn condition(&mut self) -> Res<Id<Expr>> {
         self.expect(LParen)?;
         let e = self.expr_id()?;
@@ -952,7 +968,7 @@ impl Parser<'_> {
                 self.bump();
                 let cond = self.condition()?;
                 let then = self.body()?;
-                let other = if self.eat(Else) { self.body()? } else { List::default() };
+                let other = if self.eat(Else) { if self.is(If) { self.else_if()? } else { self.body()? } } else { List::default() };
                 Ok(StmtKind::If(cond, then, other))
             }
             While => {
