@@ -157,7 +157,7 @@ pub fn link_with_zig(target: Target, object: &Path, output: &Path, libraries: &[
 pub fn link(object: &Path) -> Result<PathBuf, String> {
     let object = object.canonicalize().map_err(|e| look::error(&format!("cannot read {}: {e}", object.display())))?;
     let executable = object.with_extension("linked");
-    if !executable.exists() {
+    if !crate::cache::is_whole(&executable) {
         let unfinished = object.with_extension(std::process::id().to_string());
         let status = program().arg(&object).arg("-o").arg(&unfinished).status().map_err(|e| look::error(&format!("cannot run clang: {e}")))?;
         if !status.success() {
