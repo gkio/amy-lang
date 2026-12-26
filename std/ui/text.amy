@@ -223,20 +223,19 @@ extend Paragraph {
   xOf(at: i64, early: bool = false): f64 {
     if (this.lines.length == 0) return 0.0;
     const line = this.lines[this.lineOf(at, early)];
-    // Glyphs are in the order in which they are seen, so the last one before `at` can be anywhere.
-    let after = 0.0;
-    let last = -1;
+    // Glyphs are in the order in which they are seen, so the one with the letter, and the one that is read after it, can be
+    // anywhere. Asking `endOf` for each of them would go over the line as often as it has letters.
+    let own = -1;
+    let next = line.to;
     for (let i = line.first; i < line.last; i++) {
-      const glyph = this.glyphs[i];
-      // Of several letters in one glyph, each gets the same part of it.
-      const next = this.endOf(line, i);
-      if (at >= glyph.at && at < next) {
-        const share = (at - glyph.at) as f64 / (next - glyph.at) as f64;
-        return glyph.x + (glyph.back ? 1.0 - share : share) * glyph.width;
-      }
-      if (next <= at && next > last) { last = next; after = glyph.back ? glyph.x : glyph.x + glyph.width; }
+      const begin = this.glyphs[i].at;
+      if (begin > at) { if (begin < next) next = begin; } else if (own < 0 || begin > this.glyphs[own].at) own = i;
     }
-    return at <= line.from && line.first < line.last && !this.glyphs[line.first].back ? 0.0 : after;
+    if (own < 0) return 0.0;
+    const glyph = this.glyphs[own];
+    // Of several letters in one glyph, each gets the same part of it. After the last one is the end of the line.
+    const share = at < next ? (at - glyph.at) as f64 / (next - glyph.at) as f64 : 1.0;
+    return glyph.x + (glyph.back ? 1.0 - share : share) * glyph.width;
   }
 
   /// The byte after the last one that a glyph stands for.

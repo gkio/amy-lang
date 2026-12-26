@@ -485,6 +485,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** the edits of `benchmarks/lsp/document`, least of 120 on an M1 Max in turns: 11.9 → 1.2 ms for the large file and 3.3 → 0.5 for the small one, with characters of other scripts 14.4 → 1.3 and 4.5 → 0.6.
   That is only the text. Nobody sees it in one key: checking the program takes far longer. The text itself is still copied for each edit.
 
+### The cursor in a line from right to left goes over it once
+
+- **Why:** glyphs are kept in the order in which they are seen. Where a letter ends was asked for each glyph of the line, and for each one from right to left that went over the whole line again. This happens each time a
+  field with the cursor is painted, so also when it only blinks.
+- **Decision:** one loop finds the glyph that has the letter, and the next one that is read.
+- **Came up:** in `abc שלום 12 `, the number is seen between `abc` and the word. The short cut for letters from left to right took the space before the number for all of the word, so the cursor stayed there for four letters.
+- **Numbers** (instructions for one picture of a field with the fonts of macOS): 200 letters in Hebrew 316,000 → 18,000 and in Arabic the same, 3,200 letters 72.3 M → 0.10 M. With 3,200 letters from left to right 204,000 → 124,000.
+- **Cost:** the loop does not stop early any more. With the cursor at the start of those 3,200, 47,000 → 83,000.
+- **Left:** a new letter in a long text costs far more than this, see [14](#14-one-key-in-a-long-text-shapes-all-of-it): 58 M for 3,200 letters in Hebrew, 9 times as much as in Latin. Why is not known.
+
 ### The thread that draws does not write files ([#37](https://github.com/gkio/amy-lang/issues/37))
 
 - **Why:** Amy Edit writes down what is not saved every two seconds. With 10 MB, that was JSON, two files and two `fsync` between two pictures: 35, 6 and 1 of 80 letters came later than 95 ms, depending on the disk.
