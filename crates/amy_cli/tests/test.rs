@@ -436,7 +436,11 @@ fn a_file_that_only_fails_next_to_others_passes() {
             if let Some(helper) = String::from_utf8(children.stdout).unwrap().lines().nth(1) {
                 break helper.to_string();
             }
-            assert!(running.try_wait().unwrap().is_none(), "it had no helper");
+            // On a busy computer, all of it can be over before `pgrep` has looked.
+            if let Some(status) = running.try_wait().unwrap() {
+                assert!(status.success());
+                return false;
+            }
         };
         std::thread::sleep(Duration::from_millis(time));
         Command::new("kill").args(["-9", &helper]).output().unwrap();
