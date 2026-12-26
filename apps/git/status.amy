@@ -8,7 +8,7 @@ import { Rules, decide, readRules } from "./ignore"
 import { Folder, Index, LINK, readIndex } from "./index"
 import { Reader, Store, Type, openStore } from "./objects"
 import { Repo, readHead, small } from "./repo"
-import { About, Kind, Listing, Name, askAbout, environment, handOver, hashFile, hashLink, nameAt, openFolder } from "./system"
+import { About, Kind, Listing, Name, Visit, askAbout, environment, handOver, hashFile, hashLink, nameAt } from "./system"
 
 export enum Untracked { None, Normal, All }
 
@@ -36,15 +36,15 @@ struct Part {
   doubt: string = ""
 }
 
-struct Look { root: i32, fold: bool, modes: bool, composed: bool, converts: bool, untracked: Untracked }
+struct Look { fold: bool, modes: bool, composed: bool, converts: bool, untracked: Untracked }
 
 export function readStatus(repo: Repo, untracked: Untracked): Status throws {
-  const index = try readIndex(`${repo.folder}/index`)
+  const _visit = try Visit.to(repo.root, repo.prefix == "")
+  const index = try readIndex(`${repo.folder}/index`, untracked != Untracked.None)
   const look: Look = {
-    root: openFolder(repo.root), fold: try repo.isSet("core.ignorecase", false), modes: try repo.isSet("core.filemode", true),
+    fold: try repo.isSet("core.ignorecase", false), modes: try repo.isSet("core.filemode", true),
     composed: try repo.isSet("core.precomposeunicode", false), converts: try mayConvert(repo, index), untracked,
   }
-  if (look.root < 0) throw handOver("the worktree cannot be opened")
   const parts = lookAround(index, look)
   let isRead = false
   let attributes = false
@@ -86,7 +86,7 @@ function lookAround(index: Index, look: Look): Part[] {
     return starts.parallelMap(start => {
       let part: Part = {}
       for (let i = start; i < index.starts.length && i < start + share; i++) {
-        const about = askAbout(look.root, index.path(i))
+        const about = askAbout(index.endedPath(i))
         if (about == null || about.kind == Kind.Folder) part.deleted.push(i)
         else compare(index, i, look, about, mut part)
       }
@@ -109,7 +109,7 @@ function lookInto(index: Index, number: i64, look: Look, mut listing: Listing, m
   const first = folder.firstFile
   const seen: bool[] = Array.withRoom(folder.fileCount)
   for (let i = 0; i < folder.fileCount; i++) seen.push(false)
-  if (try listing.open(look.root, path)) {
+  if (try listing.open(path)) {
     while (try listing.next()) {
       const name = listing.name()
       const kind = listing.kind()
@@ -210,12 +210,12 @@ function compare(index: Index, entry: i64, look: Look, about: About, mut part: P
   if (!sameSize && size != 0 && !(look.converts && !isLink)) { part.modified.push(entry); part.isRead = true; return }
   const path = index.path(entry)
   if (isLink) {
-    const name = hashLink(look.root, path)
+    const name = hashLink(path)
     if (name == null || name != index.name(entry)) part.modified.push(entry)
     return
   }
   part.isRead = true
-  const blob = hashFile(look.root, path, about.size)
+  const blob = hashFile(path, about.size)
   if (blob == null) { part.doubt = "a file that changes"; return }
   part.returns = part.returns || blob.returns
   if (blob.name != index.name(entry)) part.modified.push(entry)
@@ -322,7 +322,7 @@ function isOut(rules: Rules[], path: string, isFolder: bool, fold: bool): bool {
 function lookForNew(path: string, root: string, look: Look, rules: Rules[], out: string[]): bool throws {
   if (try isRepository(`${root}/${path}`)) { out.push(`${path}/`); return true }
   let listing = new Listing()
-  if (try !listing.open(look.root, path)) return false
+  if (try !listing.open(path)) return false
   const files: string[] = []
   const folders: string[] = []
   let hasRules = false
