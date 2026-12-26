@@ -1,13 +1,34 @@
 // `JSON.stringify` looks at 16 bytes of a text at once. Here a simple version, which takes one byte after the other, says what has to
-// come out: for every byte at every place of such 16, and for random texts of 0 to 100 bytes with few and with many escapes.
+// come out: for every byte at every place of such 16, and for random texts of 0 to 100 bytes with few and with many escapes. Bytes that
+// are no UTF-8 become U+FFFD, each of them one.
 extern function malloc(size: i64): Ptr<u8>
 extern function free(at: Ptr<u8>): void
 extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
 
+// How many bytes the character has that begins here, or 0: the table of RFC 3629.
+function size(text: u8[], at: i64): i64 {
+  const first = text[at]
+  const bytes = first < 128 ? 1 : first < 194 ? 0 : first < 224 ? 2 : first < 240 ? 3 : first < 245 ? 4 : 0
+  if (at + bytes > text.length) return 0
+  for (let i = 1; i < bytes; i++) {
+    const least: u8 = i > 1 ? 128 : first == 224 ? 160 : first == 240 ? 144 : 128
+    const most: u8 = i > 1 ? 191 : first == 237 ? 159 : first == 244 ? 143 : 191
+    if (text[at + i] < least || text[at + i] > most) return 0
+  }
+  return bytes
+}
+
 function simple(text: u8[]): u8[] {
   const digits = "0123456789abcdef"
   let out: u8[] = ["\""]
-  for (const byte of text) {
+  // How many bytes of a character are still to come.
+  let more = 0
+  for (let at = 0; at < text.length; at++) {
+    const byte = text[at]
+    if (more > 0) { more--; out.push(byte); continue }
+    const bytes = size(text, at)
+    if (bytes == 0) { out.push(239); out.push(191); out.push(189); continue }
+    more = bytes - 1
     if (byte == "\"" || byte == "\\") { out.push("\\"); out.push(byte) }
     else if (byte >= 32) out.push(byte)
     else {
@@ -83,4 +104,4 @@ ages.set("a \"key\" with\nmore than 16 bytes \\", ["\n", "", "one\ttwo", "C:\\Us
 print(JSON.stringify(ages))
 //= {"a \"key\" with\nmore than 16 bytes \\":["\n","","one\ttwo","C:\\Users\\ann\\AppData\\Local\\tool.exe"]}
 print(`${texts} texts, ${wrong} wrong, ${written} bytes`)
-//= 4604 texts, 0 wrong, 1118129 bytes
+//= 4604 texts, 0 wrong, 1148915 bytes
