@@ -2220,7 +2220,7 @@ done:
             wide |= room.align > 8;
             let body = self.flat_symbol(id);
             let boxes = [self.p.take_box, self.p.free_box].map(|id| self.symbol(id));
-            let attributes = [self.attributes, &self.frame(Some(Wanted::Function(id)))].concat();
+            let attributes = [self.attributes, self.frame(Some(Wanted::Function(id)))].concat();
             self.module.push_str(&tasks::definition(&self.task_symbol(id), &body, room, boxes.each_ref().map(|name| &**name), &attributes));
         }
         if wide {
