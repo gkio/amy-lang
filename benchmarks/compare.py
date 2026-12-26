@@ -7,8 +7,7 @@ last commit that changed the compiler is compared with the one before it.
 First, the machine code of all programs in `benchmarks`, `apps` and `examples` is compared, which runs none of them. Then `amy profile compare`
 says of each benchmark whose code changed whether it is faster, and why. It is the only one that judges.
 
-Needs hyperfine 2 for the page and the other languages, which are Bun, Rust, Blood, Go and Zig if they are there. A compiler that is not in the path, like that
-of Blood, can be unpacked into `target/blood`. `RUNS` says how often each version of Amy runs."""
+`RUNS` says how often each version runs. What other languages need is measured once, by `run.sh`."""
 import json
 import math
 import os
@@ -19,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
@@ -26,12 +26,8 @@ from pathlib import Path
 import pictures
 
 RUNS = int(os.environ.get("RUNS", "15"))
-# Other languages are much slower than a change of Amy is large, so a few runs are enough.
-OTHER_RUNS = 3
 # The least that is called a change of all programs together.
 THRESHOLD = 0.005
-# How to ask for the version of the other languages.
-LANGUAGES = {"bun": "bun --version", "rust": "rustc --version", "blood": "blood --version", "go": "go version", "zig": "zig version"}
 # How to build a compiler that makes the same programs, but is itself built in 11 instead of 94 seconds of processor time after a change of
 # one line. Not for measuring the compiler. Given like this, since earlier versions do not know this profile.
 FAST = [part for setting in ('inherits="release"', "lto=false", "codegen-units=256", "opt-level=1", "incremental=true") for part in ("--config", f"profile.fast.{setting}")]
@@ -76,28 +72,6 @@ def build_before(commit, profile="release"):
     return compiler
 
 
-def version(language):
-    return re.search(r"[0-9.]+[0-9]", run(*LANGUAGES[language].split()).decode())[0]
-
-
-def build_other(language, source, program):
-    """Builds a program in another language, unless it is there and its source did not change since."""
-    if program.exists() and program.stat().st_mtime > source.stat().st_mtime:
-        return
-    if language == "rust":
-        run("rustc", "-C", "opt-level=3", "-C", "panic=abort", "-o", program, source)
-    elif language == "go":
-        run("go", "build", "-o", program, source)
-    elif language == "zig":
-        run("zig", "build-exe", "-O", "ReleaseFast", f"-femit-bin={program}", source)
-    elif language == "blood":
-        with tempfile.TemporaryDirectory() as project:
-            shutil.copy(source, project)
-            Path(project, "package.blood").write_text(f'Package {{ name: "{source.stem}", src: ".", entry: "{source.stem}.main" }}\n')
-            # `--lto thin` makes it faster. The cache would otherwise go into the home folder.
-            run("blood", "build", "--lto", "thin", "-o", program, cwd=project, env={**os.environ, "HOME": project})
-
-
 def ask(amy, before, source, runs, arguments=()):
     """What `amy profile compare` says of a program that two compilers built."""
     # 30 is that it got slower.
@@ -127,24 +101,6 @@ def code_rows(answers):
     return sorted(changed, key=lambda row: -abs(row[1]["machine_instructions"][1] / row[1]["machine_instructions"][0] - 1))
 
 
-def build(name, now):
-    """The commands that run one program in each language, after checking that all print the same."""
-    source = root / f"benchmarks/{name}/{name}"
-    others = [language for language, ask in LANGUAGES.items() if shutil.which(ask.split()[0])]
-    built = {"amy": out / "amy" / name} | {language: out / f"{language}-{version(language)}" / name for language in others if language != "bun"}
-    for program in built.values():
-        program.parent.mkdir(exist_ok=True)
-    run(now, "build", f"{source}.amy", "-o", built["amy"])
-    for language in others:
-        if language != "bun":
-            build_other(language, source.with_suffix(".rs" if language == "rust" else f".{language}"), built[language])
-    commands = {who: [str(built[who])] if who in built else ["bun", f"{source}.js"] for who in ("amy", *others)}
-    commands = {who: [*command, *arguments(name)] for who, command in commands.items()}
-    if len({run(*command) for command in commands.values()}) > 1:
-        sys.exit(f"{name}: the programs print different things")
-    return commands
-
-
 def arguments(name):
     """What a benchmark reads, which is made once."""
     make = root / f"benchmarks/{name}/input.py"
@@ -156,42 +112,34 @@ def arguments(name):
     return [str(text)]
 
 
-def measure(programs):
-    """The times of all programs in milliseconds, for comparing languages.
-
-    Every round runs each program once. When the computer is busy for a while, that slows down one run of each program and
-    not all runs of one."""
-    times = {name: {who: [] for who in commands} for name, commands in programs.items()}
-    for turn in range(OTHER_RUNS):
-        print(f"\rRound {turn + 1} of {OTHER_RUNS}", end="", flush=True)
-        order = [(name, who) for name, commands in programs.items() for who in commands]
-        if turn % 2:
-            order.reverse()
-        with tempfile.NamedTemporaryFile(suffix=".json") as file:
-            named = [part for name, who in order for part in ("--command-name", f"{name} {who}", shlex.join(programs[name][who]))]
-            run("hyperfine", "--shell=none", "--output", "pipe", "--runs", "1", "--export-json", file.name, *named)
-            for result in json.load(file)["results"]:
-                name, who = result["name"].split()
-                times[name][who].append(result["measurements"][0]["time_wall_clock"]["value"] * 1000)
-    print()
-    return times
+def takes(name, amy):
+    """How many milliseconds one benchmark takes. For those whose code is the same, which nobody has to compare."""
+    program = out / "amy" / name
+    program.parent.mkdir(exist_ok=True)
+    run(amy, "build", root / f"benchmarks/{name}/{name}.amy", "-o", program)
+    times = []
+    for _ in range(5):
+        start = time.perf_counter()
+        run(program, *arguments(name))
+        times.append((time.perf_counter() - start) * 1000)
+    return statistics.median(times)
 
 
-def compare(name, times, said):
-    """One benchmark: how long it takes before and now, what that means, and why."""
+def compare(name, said, takes):
+    """One benchmark: how long it takes before and now, what that means, and why. `takes` measures it once more by itself."""
     if said["status"] == "build-failure":
         return None
-    usual = {who: statistics.median(runs) for who, runs in times.items()}
     row = {"title": pictures.BENCHMARKS[name], "ratio": 1, "interval": (1, 1), "verdict": "same", "cause": said["cause"], "said": said}
     metrics = {metric["metric"]: metric for metric in said.get("metrics", [])}
     if said["verdict"] == "not-comparable":
         sys.exit(f"{name}: the programs print different things")
     if (elapsed := metrics.get("elapsed_ms")) is None:
         # The same code takes as long, so nobody measured it twice.
-        return row | {"changed": False, "times": usual | {"before": usual["amy"], "now": usual["amy"]}}
+        usual = takes()
+        return row | {"changed": False, "times": {"before": usual, "now": usual}}
     ratio = 1 + elapsed["change"]
     words = {"improved": f"{1 / ratio:.2f}× faster", "regressed": f"{ratio:.2f}× slower", "unchanged": "same"}
-    row |= {"verdict": words.get(said["verdict"], "no clear change"), "times": usual | {"before": elapsed["a"], "now": elapsed["b"]}}
+    row |= {"verdict": words.get(said["verdict"], "no clear change"), "times": {"before": elapsed["a"], "now": elapsed["b"]}}
     # Code that only moved is no change.
     if said["cause"]["what"] != "layout":
         row |= {"ratio": ratio, "interval": tuple(1 + end for end in elapsed["change_95"])}
@@ -220,16 +168,6 @@ def headline(rows):
     return f"Amy is {1 / ratio:.2f}× faster than before" if ratio < 1 else f"Amy is {ratio:.2f}× slower than before"
 
 
-def averages(rows):
-    """How much longer the other languages take than Amy, also as a geometric mean."""
-    return {language: statistics.geometric_mean(row["times"][language] / row["times"]["amy"] for row in rows)
-            for language in LANGUAGES if language in rows[0]["times"]}
-
-
-def listed(words):
-    return " and ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
-
-
 def show(milliseconds):
     return f"{milliseconds:.1f} ms" if milliseconds < 99.95 else f"{milliseconds:.0f} ms"
 
@@ -249,12 +187,7 @@ def page(rows, before, now, answers):
   </picture>
 </p>"""
 
-    others = averages(rows)
-    names = [language.title() for language in others]
-    ratios = listed([f"{name} {ratio:.2f}" for name, ratio in zip(names, others.values())])
-    versioned = [f"{language.title()} {version(language)}" for language in others]
-    table = "\n".join(f"| {row['title']} | " + " | ".join(show(row["times"][who]) for who in ("before", "now")) + f" | {row['verdict']} | {why(row)} | "
-                      + " | ".join(show(row["times"][who]) for who in ("amy", *others)) + " |" for row in rows)
+    table = "\n".join(f"| {row['title']} | " + " | ".join(show(row["times"][who]) for who in ("before", "now")) + f" | {row['verdict']} | {why(row)} |" for row in rows)
     today = date.today()
     return f"""# {headline(rows)}
 
@@ -266,24 +199,13 @@ def page(rows, before, now, answers):
   Each run has the code elsewhere in memory, so that code which only moved does not count as a change.</i>
 </p>
 
-## Against {listed(names)}
-
-{picture("compare-average", f"Bars with how long each language takes, where Amy is 1: {ratios}.")}
-
-{picture("compare-languages", f"Bars with the time of each program in Amy and in {listed(names)}.")}
-
-<p align="center">
-  <i>Shorter is better, and each program has its own scale. This is Amy as <code>amy build</code> makes it.<br>
-  {listed(versioned)} ran {OTHER_RUNS} times each.<br>
-  The average is a geometric mean of these programs and not a general ranking.
-  <a href="../BENCHMARKS.md#rules">Not every language does the same checks.</a></i>
-</p>
+How it compares with Rust, C++, Zig, Nim, Go and others is measured once in a while: [the page](https://gkio.github.io/amy-lang/languages.html).
 
 <details>
 <summary>The same numbers as a table</summary>
 
-| | Before | Now | | Why | Amy | {" | ".join(names)} |
-| --- | ---: | ---: | --- | --- | ---: |{" ---: |" * len(others)}
+| | Before | Now | | Why |
+| --- | ---: | ---: | --- | --- |
 {table}
 
 </details>
@@ -352,8 +274,6 @@ def main():
         answers = {name: said for name, said in answers.items() if said["status"] == "ok"}
         for name, code in code_rows(answers):
             print(f"{name}: {'; '.join(calls_of(change) for change in code['changed'][:2])}")
-        others = shutil.which("hyperfine")
-        programs = dict(zip(pictures.BENCHMARKS, pool.map(lambda name: build(name, amy), pictures.BENCHMARKS))) if others else {}
     said = {}
     for name in pictures.BENCHMARKS:
         source = f"benchmarks/{name}/{name}.amy"
@@ -362,19 +282,12 @@ def main():
             print(f"\rComparing {name} with before", end="", flush=True)
             said[name] = ask(amy, old, root / source, RUNS, arguments(name))
     print()
-    if not others:
-        rows = [row for name in said if (row := compare(name, {"amy": [0]}, said[name]))]
-        for row in rows:
-            print(f"{row['title']:<26}{row['verdict']}  {why(row)}")
-        sys.exit(f"{headline(rows)}. Without hyperfine, nothing is compared with other languages, and benchmarks/COMPARE.md stays as it was")
-    times = measure(programs)
-    rows = [row for name in programs if (row := compare(name, times[name], said[name]))]
+    rows = [row for name in said if (row := compare(name, said[name], lambda: takes(name, amy)))]
     rows.sort(key=lambda row: row["ratio"])
-    pictures.compared(rows, averages(rows), show)
+    pictures.compared(rows, show)
     (root / "benchmarks/COMPARE.md").write_text(page(rows, before, now, answers))
     for row in rows:
         print(f"{row['title']:<26}{show(row['times']['before']):>9} → {show(row['times']['now']):>8}  {row['verdict']}  {why(row)}")
-    print("Times as long as Amy: " + ", ".join(f"{language.title()} {ratio:.2f}" for language, ratio in averages(rows).items()))
     print(f"{headline(rows)}: benchmarks/COMPARE.md")
 
 
