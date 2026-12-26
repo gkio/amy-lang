@@ -288,6 +288,9 @@ export struct String {
       }
       return result;
     }
+    // The result is about as long. Up to `LARGE` it grows where it is, but then it would be there twice while it moves. What is not
+    // used of so much needs no memory.
+    if (this.length > LARGE) result._outside(this.length + this.length / 8);
     let from = 0;
     while (true) {
       const to = this.indexOf(part, from) ?? this.length;

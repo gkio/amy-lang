@@ -848,6 +848,14 @@ Hardly anybody has one like these yet.
 - **Numbers** (M cycles, medians of 3 in turns on a busy M1 Max; memory is the most that was resident): the files 418 → 280 and 822 → 44 MB; 60 copies of a text of 8 MB 141 → 49; 50 times `filter` over a million numbers 194 → 108;
   200 times the same on ten threads 983 → 456 and 349 → 113 MB; 60 arrays of 3 to 6 MB from one thread to another 57 → 27 and 194 → 35 MB. Real programs hardly notice: AmyBuild with 16,000 modules takes as long and 596 instead of 572 MB, Sass 76 MB as before.
 
+### `replaceAll` of a very large text makes its result once
+
+- **Why:** the `text` benchmark needs 242 MiB. Its text has 95 and the result of `replaceAll` 96, so 191 are the floor. The result doubled as it grew, and while it moved out of the [range for large blocks](#large-blocks-on-macos-take-each-others-place-198), it was there twice.
+- **Decision:** for a text above `LARGE` (64 MiB), `replaceAll` first makes room for its length and an eighth more. What is not used of so much needs no memory. Smaller results grow where they are.
+- **Not taken:** the same from 4 MiB on: 3 % more cycles for texts of 5 and 50 MB. Giving each freed block above 64 MiB back to macOS: the footprint of the benchmark falls to 192 MiB, but a loop that makes arrays of 100 MB takes 745 instead of 288 M cycles.
+- **Numbers** (M1 Max, medians of 9 in turns): `replaceAll` alone 241 → 192 MiB and 123 → 104 M cycles. The whole benchmark stays at 242 MiB, with 231 → 208 M cycles, as the freed result stays with the process, and the array of 2.6 million words
+  (60 MiB) moves once, from a block of 48 MiB that is kept for the next one. 5 and 50 MB: as before. Not measured on Linux.
+
 ### `amy test` runs files side by side that nothing outside notices
 
 - **Why:** one process ran all files, one after another, whatever they did. The other processors only compiled.
