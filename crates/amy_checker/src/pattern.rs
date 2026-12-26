@@ -65,7 +65,7 @@ impl Checker<'_> {
         if self.types.is_union(self.present(subject)) && self.is_value(&case.label) {
             return true;
         }
-        let has_parts = matches!(self.types.kind(subject), T::Struct(TUPLE, _) | T::Fixed(..));
+        let has_parts = matches!(self.types.kind(self.present(subject)), T::Struct(TUPLE, _) | T::Fixed(..));
         case.guard.is_some() || matches!(case.label, Label::Of(..) | Label::Object(..) | Label::Tuple(..)) || has_parts && self.is_tuple(&case.label)
     }
 
@@ -184,6 +184,11 @@ impl Checker<'_> {
 
     /// Takes a pattern apart for the value at `place`. `inner` tells whether a name alone can be a new one.
     pub(super) fn fit(&mut self, place: E, label: &Label, inner: bool, fit: &mut Fit) -> Res<Shape> {
+        if self.is_tuple(label) && self.types.nullable(place.ty).is_some() && matches!(self.types.kind(self.present(place.ty)), T::Struct(TUPLE, _) | T::Fixed(..)) {
+            fit.tests.push(self.has_tag(place.clone(), 1, place.span)?);
+            let tuple = self.member(place, 0)?;
+            return Ok(Shape::Tag(1, self.fit(tuple, label, inner, fit)?.into()));
+        }
         match *label {
             Label::Name(name) => self.fit_name(place, name, fit),
             Label::Value(id) if inner && self.is_new_name(id)? => self.fit_name(place, id, fit),

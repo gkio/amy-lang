@@ -1870,7 +1870,12 @@ impl Checker<'_> {
         let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
             if let Ok(method) = self.method(base, name, span) {
                 // `this` is its first parameter.
-                let call = if self.decls[method.decl].func.params.len() == 1 { format!("() => ....{name}()") } else { format!("x => ....{name}(x)") };
+                let of = match &method.receiver {
+                    Some(E { k: K::Local(l), .. }) => self.f.locals[*l].name.text(),
+                    Some(E { k: K::Deref(of) | K::Borrow(of, _), .. }) if let K::Local(l) = of.k => self.f.locals[l].name.text(),
+                    _ => "value",
+                };
+                let call = if self.decls[method.decl].func.params.len() == 1 { format!("() => {of}.{name}()") } else { format!("x => {of}.{name}(x)") };
                 return err(span, format!("`{name}` is a method, which can only be called; for a function that does that, write `{call}`"));
             }
             let meant = self.meant(ty, name);

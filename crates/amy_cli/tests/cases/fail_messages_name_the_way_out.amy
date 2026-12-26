@@ -8,7 +8,7 @@ function method(): i64 {
   const g = a.pop
   return 0
 }
-//! 8: write `() => ....pop()`
+//! 8: write `() => a.pop()`
 function fixed() {
   let a: i64[4]
   a.push(1)
