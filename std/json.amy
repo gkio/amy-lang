@@ -573,14 +573,17 @@ struct Writer {
   bytes: Ptr<u8>
   length: i64
   room: i64
+  /// All bytes of the texts, one over the other, to see whether one of them may not be ASCII.
+  seen: u64
 
-  static new(): Writer { return { bytes: takeBox(512), length: 0, room: 512 }; }
+  static new(): Writer { return { bytes: takeBox(512), length: 0, room: 512, seen: 0 }; }
 
   mut drop() { unsafe { if (this.room > 0) freeBox(this.bytes, this.room); } }
 
   /// What was written. Nothing can be written after that.
   mut text(): string {
     unsafe {
+      if ((this.seen & NOT_ASCII) != 0 && !isUtf8(this.bytes, this.length)) return repaired(__text(this.bytes, this.length));
       if (this.length <= 1024) return __text(this.bytes, this.length).clone();
       let text = "";
       __write(text._bytes, { _items: this.bytes, length: this.length, _room: this.room });
@@ -635,14 +638,17 @@ struct Writer {
       const to = __address(this.end()[1]);
       if (length >= 16) {
         const last = length - 16;
+        let seen = eightBytes(from, last) | eightBytes(from, last + 8);
         for (let at = 0; at < last; at += 16) {
           memcpy(__address(to[at]), __address(from[at]), 16);
           const plain = amy_plainText(__address(from[at]));
           if (plain < 16) { this.escaped(text, at + plain); return; }
+          seen |= eightBytes(from, at) | eightBytes(from, at + 8);
         }
         memcpy(__address(to[last]), __address(from[last]), 16);
         const plain = amy_plainText(__address(from[last]));
         if (plain < 16) { this.escaped(text, last + plain); return; }
+        this.seen |= seen;
       } else {
         // Spaces, which are plain, where there is no text.
         let a: u64 = 0x2020202020202020;
@@ -668,6 +674,7 @@ struct Writer {
           a = a << 24 | (from[0] as u64) << 16 | (from[middle] as u64) << 8 | from[length - 1] as u64;
         }
         if (!amy_arePlain(a, b)) { this.escaped(text, 0); return; }
+        this.seen |= a | b;
       }
       to[length] = "\"";
       this.length += length + 2;
@@ -681,6 +688,8 @@ struct Writer {
   /// 16. The last bytes, which are too few, are looked up one by one.
   mut escaped(text: string, plain: i64) {
     __noInline();
+    // Nobody looks here whether it is ASCII.
+    this.seen = NOT_ASCII;
     unsafe {
       const from = text._bytes._items;
       const length = text.length;
@@ -726,6 +735,88 @@ struct Writer {
       this.byte("\"");
     }
   }
+}
+
+/// The bit of each of eight bytes that says that it is not ASCII.
+const NOT_ASCII: u64 = 0x8080808080808080;
+
+/// Whether finished JSON is UTF-8. A text may hold any bytes, such as one that was cut inside of a character, but JSON may not. Looking
+/// once at the end takes less time than looking at each text: around each is ASCII, so a character cannot begin in one and end in
+/// another. For the same reason, the first and the last byte are ASCII.
+function isUtf8(from: Ptr<u8>, length: i64): bool {
+  __noInline();
+  unsafe {
+    if (length < 3) return true;
+    let wrong = fault(0, 0, from[0], from[1]) | fault(0, from[0], from[1], from[2]);
+    if (length >= 67) {
+      // A character can go on from the block before, so the byte in front counts too.
+      for (let at = 3; at < length; at += 64) {
+        const start = at + 64 <= length ? at : length - 64;
+        let seen: u64 = from[start - 1] as u64;
+        for (let i = 0; i < 64; i += 8) seen |= eightBytes(from, start + i);
+        if ((seen & NOT_ASCII) != 0) wrong |= faults(from, start, 64);
+      }
+    } else if (length >= 19) {
+      for (let at = 3; at < length; at += 16) wrong |= faults(from, at + 16 <= length ? at : length - 16, 16);
+    } else for (let i = 3; i < length; i++) wrong |= fault(from[i - 3], from[i - 2], from[i - 1], from[i]);
+    return wrong == 0;
+  }
+}
+
+/// 0 if none of `count` bytes has a fault. Nearly all texts pass the first look, which takes half as long as the exact one.
+function faults(from: Ptr<u8>, at: i64, count: i64): u8 {
+  __inline();
+  unsafe {
+    let odd: u8 = 0;
+    for (let i = 0; i < count; i++) odd |= oddity(from[at + i - 3], from[at + i - 2], from[at + i - 1], from[at + i]);
+    if (odd < 128) return 0;
+    let wrong: u8 = 0;
+    for (let i = 0; i < count; i++) wrong |= fault(from[at + i - 3], from[at + i - 2], from[at + i - 1], from[at + i]);
+    return wrong;
+  }
+}
+
+function less(a: u8, b: u8): u8 { return a > b ? a - b : 0; }
+function top(is: bool): u8 { return is ? 128 : 0; }
+
+/// Has its top bit set if there may be a fault: `d` goes on where nothing began, or does not where it has to, or `c` begins a
+/// character for which `fault` has to look closer.
+function oddity(a: u8, b: u8, c: u8, d: u8): u8 {
+  __inline();
+  const needed = less(c, 64) | less(b, 96) | less(a, 112);
+  return needed ^ top((d & 192) == 128) | less(c, 112) | top((c & 254) == 192) | top(c == 224) | top(c == 237);
+}
+
+function bit(is: bool): u8 { return is ? 1 : 0; }
+
+/// 0 if the byte `d` can stand after the three before it, and `c` can begin a character if it does. Looks at all of them in the same
+/// way, so that LLVM checks many at once.
+function fault(a: u8, b: u8, c: u8, d: u8): u8 {
+  __inline();
+  const needed = bit(c >= 192) | bit(b >= 224) | bit(a >= 240);
+  const never = bit((c & 254) == 192) | bit(c > 244);
+  // Longer than it has to be, half a character of UTF-16, or behind the last one.
+  const gap = bit(c == 224) & bit(d < 160) | bit(c == 237) & bit(d >= 160) | bit(c == 240) & bit(d < 144) | bit(c == 244) & bit(d >= 144);
+  return needed ^ bit((d & 192) == 128) | never | gap;
+}
+
+/// Has U+FFFD instead of each byte that belongs to no character, as Go writes it.
+function repaired(text: string): string {
+  __noInline();
+  let out = "";
+  let from = 0;
+  let at = 0;
+  while (at < text.length) {
+    const size = text[at] < 128 ? 1 : character(text, at) & 7;
+    if (size == 0) {
+      out.push(text.slice(from, at));
+      out.push("\u{fffd}");
+      from = at + 1;
+    }
+    at += size > 0 ? size : 1;
+  }
+  out.push(text.slice(from, text.length));
+  return out;
 }
 
 /// Copies less than `ENDING` bytes, and puts 32 zeros after them. From 16 on, two copies that overlap take less time than a
