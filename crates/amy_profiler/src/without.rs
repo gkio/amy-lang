@@ -141,11 +141,11 @@ impl Programs {
                 break;
             }
         }
-        // Large blocks are then only as large as they have to be, so they cannot grow where they are.
-        let waits = self.source.symbol("isKept");
+        // Large blocks come from `malloc` as well then, which counts what is taken.
+        let large = self.source.symbol("isLarge");
         let mut kept = changed(ir, |name, head, body| match calls.contains_key(name) || gives.iter().any(|gives| gives == name) {
             true => format!("{head}  ret void\n"),
-            false if name == waits => format!("{head}  ret i1 false\n"),
+            false if name == large => format!("{head}  ret i1 false\n"),
             false => format!("{head}{body}"),
         });
         kept = kept.lines().filter(|line| !line.starts_with("  call void @free(")).flat_map(|line| [line, "\n"]).collect();

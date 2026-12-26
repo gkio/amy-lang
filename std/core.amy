@@ -7,7 +7,6 @@ extern function calloc(count: i64, size: i64): Ptr<u8>;
 extern function free(memory: Ptr<u8>): void;
 extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
-extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
 extern function memchr(text: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 extern function write(file: i32, bytes: Ptr<u8>, size: i64): i64;
@@ -22,6 +21,8 @@ extern function amy_mulOverflows(a: i64, b: i64): bool;
 extern function amy_mulOverflowsUnsigned(a: u64, b: u64): bool;
 extern function amy_trailingZeros(n: u64): i64;
 extern function amy_powersOfTen(): Ptr<u64>;
+/// What each byte becomes in a text of JSON: up to six bytes, and in the highest eight bits how many more than one.
+extern function amy_escaped(): Ptr<u64>;
 extern function amy_output(): Ptr<Output>;
 extern function amy_secrets(): Ptr<u64>;
 extern function getentropy(to: Ptr<u8>, size: i64): i32;
@@ -45,6 +46,7 @@ extern function signal(number: i32, action: Ptr<u8>): Ptr<u8>;
 extern function raise(signal: i32): i32;
 extern function getrlimit(what: i32, limit: Ptr<i64>): i32;
 extern function mprotect(memory: Ptr<u8>, size: i64, access: i32): i32;
+extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, offset: i64): Ptr<u8>;
 extern function pipe(files: Ptr<i32>): i32;
 extern function amy_aside(): Ptr<u8>;
 extern function amy_onMac(): bool;
@@ -514,11 +516,12 @@ export struct Map<K, V> {
         this._gone = 0;
         this._deleted = [];
       }
-      const size = __size<Entry<K, V>>();
-      const memory = enlarge(this._entries as Ptr<u8>, this._used as i64 * size, (this._mask + 1) / 2 * size, places / 2 * size);
+      const memory = enlarge(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
       release(this._places as Ptr<u8>, (this._mask + 1) * 4);
+      const empty = calloc(places, 4);
+      if (empty == null) stopNow("out of memory");
       this._entries = memory as Ptr<Entry<K, V>>;
-      this._places = emptyBlock(places * 4) as Ptr<u32>;
+      this._places = empty as Ptr<u32>;
       this._mask = places - 1;
       findSecrets();
       for (let i = 0; i < this._used; i++) {
@@ -803,15 +806,18 @@ struct Depot {
   /// Where the pages begin that were never used, and how many there are.
   fresh: Ptr<Page>
   left: i64
-  /// The same for large blocks on macOS, see `isKept`: those that kept their memory, how many bytes that is, how many more than
-  /// `MOST_KEPT` it may be, and those without memory.
+  /// Where the large blocks begin, and how many there are. The first one holds a `Large` for each. See `takeLarge`.
+  larges: i64
+  made: i64
+  /// Those that nobody uses and that kept their memory, how many bytes that is, and how many more than `LARGE` it may be.
   large: Ptr<Large>
   kept: i64
   moreKept: i64
+  /// Those whose memory the system has back.
   bareLarge: Ptr<Large>
 }
 
-/// Stands behind a large block. `used` is how many of its bytes were ever in use, so that they may have memory.
+/// What is known about a large block: the next one that nobody uses, and how many bytes of it may have memory.
 struct Large { next: Ptr<Large>, used: i64 }
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
@@ -826,9 +832,9 @@ const PAGES = 16;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
-/// See `isKept`. All blocks that wait keep so much memory together, or more by the rule for `FEWEST_SPARES`.
-const LEAST_KEPT = 2097152;
-const MOST_KEPT = 67108864;
+/// So many addresses belong to each block of `takeLarge`, and so much memory is kept in those that nobody uses.
+const LARGE = 67108864;
+const MOST_LARGE = 1024;
 
 /// Whether boxes come from pages. Not in programs that check their own use of memory or tell `amy profile` about it.
 extern function amy_hasPages(): bool;
@@ -860,7 +866,10 @@ function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
 /// The same, or null if there is no memory left.
 function tryBox(size: i64): Ptr<u8> {
   unsafe {
-    if (!amy_hasPages() || size > LARGEST_BOX) return newBlock(size);
+    if (!amy_hasPages() || size > LARGEST_BOX) {
+      const large = isLarge(size) ? takeLarge(size) : null;
+      return large == null ? malloc(size) : large;
+    }
     const shelves = amy_shelves();
     if (shelves == null) return firstBox(size);
     const page = shelves[shelfOf(size)].page;
@@ -982,85 +991,98 @@ function holdDepot(): Ptr<Depot> {
 
 function releaseDepot() { unsafe { if (amy_shares()) amy_store(__address(amy_depot()[0].lock), 0); } }
 
-/// Memory that is not from a page. Null if there is none left.
-function newBlock(size: i64): Ptr<u8> { unsafe { return isKept(size) ? takeLarge() : malloc(size); } }
-
-/// The same with zeros in it.
-function emptyBlock(size: i64): Ptr<u8> {
-  unsafe {
-    if (!isKept(size)) return present(calloc(size, 1));
-    const memory = present(takeLarge());
-    memset(memory, 0, size);
-    return memory;
-  }
-}
-
-/// Gives a block another size, or makes one if `room` is 0. Its first `used` bytes stay.
-function enlarge(memory: Ptr<u8>, used: i64, room: i64, size: i64): Ptr<u8> {
+/// Makes a block larger that is not from a page.
+function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
   unsafe {
     if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
-    if (!isKept(room) && !isKept(size)) return present(realloc(memory, size));
-    if (isKept(room) && isKept(size) && size >= room) return memory;
-    const other = present(newBlock(size));
-    if (used > 0) memcpy(other, memory, used);
-    release(memory, room);
+    const large = largeOf(memory);
+    if (large == null) return present(realloc(memory, size));
+    if (size <= LARGE) { note(large, size); return memory; }
+    const other = present(malloc(size));
+    memcpy(other, memory, large[0].used);
+    keepLarge(large);
     return other;
   }
 }
 
-/// Frees what `newBlock`, `emptyBlock` or `enlarge` made with this size. Once a block of about 5 MiB has grown with `realloc`,
-/// macOS 27 keeps its memory after `free` without using it again, unless the program says before that it does not need the contents.
+/// Frees memory that is not from a page. Once a block of about 5 MiB has grown, macOS 27 keeps its memory after `free`
+/// without using it again, unless the program says before that it does not need the contents.
 function release(memory: Ptr<u8>, size: i64) {
   unsafe {
-    if (isKept(size)) { keepLarge(memory, size); return; }
+    const large = largeOf(memory);
+    if (large != null) { keepLarge(large); return; }
     if (size >= LARGE_BLOCK && amy_load(amy_hasGrown()) != 0) amy_giveBack(memory, size);
     free(memory);
   }
 }
 
-/// Whether a block of this size waits for its next use in a list after it was freed. macOS 27 uses one of more than 2 MiB
-/// again only for exactly the same size, and keeps the memory of all others. So each gets addresses for 64 MiB there. Then it
-/// can take the place of any other, and grows where it is. Addresses that nobody writes to need no memory.
-///
-/// Programs without pages may have threads that `holdDepot` does not know about.
-function isKept(size: i64): bool { unsafe { return amy_onMac() && amy_hasPages() && size > LEAST_KEPT && size <= MOST_KEPT; } }
+/// macOS 27 uses a freed block of more than 2 MiB again only for one of exactly the same size, and keeps the memory of all others.
+/// So these come from one range of addresses, 64 MiB for each. Any of them can take the place of any other, and grows where it
+/// is. Addresses that nobody writes to need no memory.
+function isLarge(size: i64): bool { unsafe { return amy_onMac() && amy_hasPages() && size > 2097152 && size <= LARGE; } }
 
-function largeOf(memory: Ptr<u8>): Ptr<Large> { unsafe { return __address(memory[MOST_KEPT]) as Ptr<Large>; } }
-
-/// A block for any size that `isKept`, or null if there is no memory left.
-function takeLarge(): Ptr<u8> {
-  __noInline();
+/// What is known about a block of `takeLarge`, or null for any other. Only the address decides that. So it does not matter
+/// how a block was made, or which size somebody thinks that it has.
+function largeOf(memory: Ptr<u8>): Ptr<Large> {
   unsafe {
-    mut depot = holdDepot()[0];
-    let block = depot.large;
-    if (block != null) { depot.large = block[0].next; depot.kept -= block[0].used; }
-    else {
-      block = depot.bareLarge;
-      if (block != null) { depot.bareLarge = block[0].next; depot.moreKept += block[0].used; block[0].used = 0; }
-    }
-    releaseDepot();
-    if (block != null) return __address((block as Ptr<u8>)[-MOST_KEPT]);
-    const memory = malloc(MOST_KEPT + PAGE);
-    if (memory != null) largeOf(memory)[0] = { next: null, used: 0 };
-    return memory;
+    if (!amy_onMac() || !amy_hasPages()) return null;
+    const start = amy_load(__address(amy_depot()[0].larges));
+    const at = (memory as i64) - start;
+    return start == 0 || at < 0 || at >= MOST_LARGE * LARGE ? null : __address((amy_pointer(start) as Ptr<Large>)[at / LARGE]);
   }
 }
 
-function keepLarge(memory: Ptr<u8>, size: i64) {
+/// The other way round: where the block is that this belongs to.
+function blockOf(large: Ptr<Large>): Ptr<u8> {
+  unsafe {
+    const start = amy_load(__address(amy_depot()[0].larges));
+    return amy_pointer(start + ((large as i64) - start) / __size<Large>() * LARGE);
+  }
+}
+
+function note(large: Ptr<Large>, size: i64) { unsafe { if (large[0].used < size) large[0].used = size; } }
+
+/// Null if all are in use, or if the system has no such range. Then `malloc` has to do.
+function takeLarge(size: i64): Ptr<u8> {
   __noInline();
   unsafe {
-    const block = largeOf(memory);
-    if (block[0].used < size) block[0].used = size;
     mut depot = holdDepot()[0];
-    const stays = depot.kept + block[0].used <= MOST_KEPT + depot.moreKept;
-    if (stays) { block[0].next = depot.large; depot.large = block; depot.kept += block[0].used; }
+    if (depot.made == 0) {
+      // To read and write, only for this process, and without a promise that there is memory for all of it.
+      const start = mmap(null, MOST_LARGE * LARGE, 3, 0x1042, -1, 0) as i64;
+      depot.made = start == -1 ? MOST_LARGE : 1;
+      if (start != -1) amy_store(__address(depot.larges), start);
+    }
+    let large = depot.large;
+    if (large != null) { depot.large = large[0].next; depot.kept -= large[0].used; }
+    else if (depot.bareLarge != null) {
+      large = depot.bareLarge;
+      depot.bareLarge = large[0].next;
+      depot.moreKept += large[0].used;
+      large[0].used = 0;
+    }
+    else if (depot.made < MOST_LARGE) { large = __address((amy_pointer(depot.larges) as Ptr<Large>)[depot.made]); depot.made += 1; }
+    releaseDepot();
+    if (large == null) return null;
+    note(large, size);
+    return blockOf(large);
+  }
+}
+
+/// Leaves a large block to the next one. How many keep their memory follows the rule for `FEWEST_SPARES`.
+function keepLarge(large: Ptr<Large>) {
+  __noInline();
+  unsafe {
+    mut depot = holdDepot()[0];
+    const stays = depot.kept + large[0].used <= LARGE + depot.moreKept;
+    if (stays) { large[0].next = depot.large; depot.large = large; depot.kept += large[0].used; }
     releaseDepot();
     if (stays) return;
     // That takes long, so not while others wait.
-    amy_giveBack(memory, block[0].used);
+    amy_giveBack(blockOf(large), large[0].used);
     holdDepot();
-    block[0].next = depot.bareLarge;
-    depot.bareLarge = block;
+    large[0].next = depot.bareLarge;
+    depot.bareLarge = large;
     releaseDepot();
   }
 }
@@ -1196,8 +1218,9 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   if (least < 0 || more > 9223372036854775807 / __size<T>()) stopNow("the array is too large");
   unsafe {
     const old = items as Ptr<u8>;
-    // Memory from a page cannot grow where it is.
-    if (room * size > LARGEST_BOX || !amy_hasPages() && room > 0) return { items: enlarge(old, length * size, room * size, more * size) as Ptr<T>, room: more };
+    // Memory from a page cannot grow where it is, and what becomes large moves once.
+    const stays = room * size > LARGEST_BOX && (!isLarge(more * size) || largeOf(old) != null);
+    if (stays || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
     const moved = takeBox(more * size);
     if (length > 0) memcpy(moved, old, length * size);
     if (room > 0) freeBox(old, room * size);
@@ -1431,6 +1454,9 @@ extend<T> T[] {
 // This follows the stable sort of Rust. Where an item belongs is close to random, so a processor guesses half of the
 // jumps wrong if the code jumps to one place or another. Here every item is written to a place that is computed instead.
 // Nothing gets lost if `compare` contradicts itself; the items are then in some order.
+//
+// If the items begin with long parts that are in order or fall, only the rest is sorted, and all are merged. Rust finds such parts
+// anywhere, but that adds three times as much code, and each `compare` has its own copy.
 
 extend<T> T[] {
   /// Sorts in place. `compare` returns less than 0 if `a` has to come first, and more if `b` has to. Items for which it
@@ -1443,16 +1469,58 @@ extend<T> T[] {
 
 function sortBy<T, N>(mut xs: T[], compare: (a: T, b: T) => N) {
   const length = xs.length;
+  const items = xs._items;
+  if (length <= 20) { insertFrom(items, 1, length, compare); return; }
   unsafe {
-    let sorted = 1;
-    while (sorted < length && !(compare(xs._items[sorted], xs._items[sorted - 1]) < 0)) sorted++;
-    if (sorted >= length) return;
-    if (length <= 20) { insertFrom(xs._items, sorted, length, compare); return; }
-    const spare = grow<T>(null, 0, 0, length + 16).items;
     let rounds = 0;
     for (let rest = length; rest > 1; rest /= 2) rounds += 2;
-    quicksort(xs._items, length, spare, rounds, compare);
+    // To sort a shorter part again takes less time than to merge it.
+    const least = length * 3 / rounds;
+    let spare: Ptr<T> = null;
+    for (let sorted = 0; sorted < length;) {
+      let end = orderedUntil(items, sorted, length, least, compare);
+      if (sorted == 0) {
+        if (end == length) return;
+        spare = grow<T>(null, 0, 0, length + 16).items;
+      }
+      if (end - sorted < least) {
+        end = length;
+        quicksort(__address(items[sorted]), end - sorted, spare, rounds, compare);
+      }
+      if (sorted > 0) merge(items, sorted, end, spare, compare);
+      sorted = end;
+    }
     freeBox(spare as Ptr<u8>, (length + 16) * __size<T>());
+  }
+}
+
+/// Where the items end that are in order from `start` on. If these are fewer than `least`, it turns those round that fall.
+function orderedUntil<T, N>(items: Ptr<T>, start: i64, length: i64, least: i64, compare: (a: T, b: T) => N): i64 {
+  unsafe {
+    let end = start + 1;
+    while (end < length && !(compare(items[end], items[end - 1]) < 0)) end++;
+    if (end == length || end - start >= least) return end;
+    // Equal ones are turned round twice, so that they keep their order.
+    let equal = start;
+    for (end = start + 1;; end++) {
+      const isLess = end < length && compare(items[end], items[end - 1]) < 0;
+      if (!isLess && end < length && !(compare(items[end - 1], items[end]) < 0)) continue;
+      turnRound(items, equal, end);
+      if (!isLess) break;
+      equal = end;
+    }
+    turnRound(items, start, end);
+    return end;
+  }
+}
+
+function turnRound<T>(items: Ptr<T>, start: i64, end: i64) {
+  unsafe {
+    for (let i = 0; i < (end - start) / 2; i++) {
+      const item = __read(items[start + i]);
+      __write(items[start + i], __read(items[end - 1 - i]));
+      __write(items[end - 1 - i], item);
+    }
   }
 }
 
@@ -1464,7 +1532,13 @@ function quicksort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, rounds: i64,
     for (let round = rounds; end - start > 32; round--) {
       const part = __address(items[start]);
       const count = end - start;
-      if (round == 0) { mergesort(part, count, spare, compare); return; }
+      if (round == 0) {
+        const half = count / 2;
+        quicksort(part, half, spare, 0, compare);
+        quicksort(__address(part[half]), count - half, spare, 0, compare);
+        merge(part, half, count, spare, compare);
+        return;
+      }
       const eighth = count / 8;
       const middle = median(part, 0, eighth * 4, eighth * 7, eighth, compare);
       let left = 0;
@@ -1603,24 +1677,20 @@ function mergeHalves<T, N>(from: Ptr<T>, length: i64, to: Ptr<T>, compare: (a: T
   }
 }
 
-/// Merges longer and longer parts. Its time does not depend on the items.
-function mergesort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, compare: (a: T, b: T) => N) {
+/// Merges the first `middle` items with those behind them. Both parts are in order.
+function merge<T, N>(items: Ptr<T>, middle: i64, length: i64, spare: Ptr<T>, compare: (a: T, b: T) => N) {
   unsafe {
-    for (let start = 0; start < length; start += 32) {
-      sortShort(__address(items[start]), start + 32 < length ? 32 : length - start, spare, compare);
-    }
-    for (let width = 32; width < length; width *= 2) {
-      for (let start = 0; start + width < length; start += 2 * width) {
-        const end = start + 2 * width < length ? start + 2 * width : length;
-        memcpy(spare as Ptr<u8>, __address(items[start]) as Ptr<u8>, width * __size<T>());
-        let left = 0;
-        let right = start + width;
-        for (let to = start; left < width && to < end; to++) {
-          const isRight = right < end && compare(items[right], spare[left]) < 0;
-          if (isRight) { __write(items[to], __read(items[right])); right++; }
-          else { __write(items[to], __read(spare[left])); left++; }
-        }
+    memcpy(spare as Ptr<u8>, __address(items[middle]) as Ptr<u8>, (length - middle) * __size<T>());
+    // The last ones first, so that no item is written over that is still needed. Here a processor guesses most jumps right if
+    // few items go between many.
+    let left = middle;
+    for (let right = length - middle - 1; right >= 0; right--) {
+      const item = __address(spare[right]);
+      while (left > 0 && compare(item[0], items[left - 1]) < 0) {
+        left--;
+        __write(items[left + right + 1], __read(items[left]));
       }
+      __write(items[left + right], __read(item[0]));
     }
   }
 }

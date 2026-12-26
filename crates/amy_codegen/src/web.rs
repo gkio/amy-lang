@@ -96,6 +96,7 @@ declare i32 @llvm.wasm.memory.atomic.notify(ptr, i32)
 declare i32 @amy.mayPark() "wasm-import-name"="amy_mayPark"
 declare void @amy.parkAt(ptr, i32, double) "wasm-import-name"="amy_parkAt"
 declare void @amy.lookAt(ptr, i32, double) "wasm-import-name"="amy_lookAt"
+declare void @amy.ready() "wasm-import-name"="amy_ready"
 
 define internal void @amy.wait(ptr %at, i64 %seen, i64 %time, i1 %long) noinline nounwind {
   %helps = load i32, ptr @amy.helps
@@ -261,7 +262,10 @@ done:
 ; What a worker does from its beginning on.
 define void @amy_serve() "wasm-export-name"="amy_serve" nounwind {
   store i32 1, ptr @amy.helps
-  br label %next
+  atomicrmw add ptr @amy.idle, i64 1 seq_cst, align 8
+  ; Not before it counts: the pool never asks again for a thread that it did not get.
+  call void @amy.ready()
+  br label %look
 next:
   atomicrmw add ptr @amy.idle, i64 1 seq_cst, align 8
   br label %look
@@ -291,7 +295,7 @@ take:
 "#;
 /// Where the shelves of a worker are. Plain, since no function is ever continued on another thread. An address has 8 bytes in Amy.
 pub const SHELVES: &str = "
-@amy.depot = internal global <{ [5 x i64], ptr, i32, [6 x i64] }> <{ [5 x i64] zeroinitializer, ptr @amy.shelves, i32 0, [6 x i64] zeroinitializer }>, align 128
+@amy.depot = internal global <{ [5 x i64], ptr, i32, [8 x i64] }> <{ [5 x i64] zeroinitializer, ptr @amy.shelves, i32 0, [8 x i64] zeroinitializer }>, align 128
 @amy.ownShelves = internal thread_local global ptr null
 define internal ptr @amy_shelves() alwaysinline nounwind {
   %shelves = load ptr, ptr @amy.ownShelves

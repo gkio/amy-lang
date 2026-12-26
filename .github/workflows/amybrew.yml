@@ -5,8 +5,6 @@ on:
   push:
     branches: [main]
     paths: [apps/amybrew/**, .github/workflows/amybrew.yml]
-  pull_request:
-    paths: [apps/amybrew/**, .github/workflows/amybrew.yml]
   workflow_dispatch:
 permissions:
   contents: read

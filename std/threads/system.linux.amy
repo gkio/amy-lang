@@ -51,8 +51,10 @@ export function hasThreads(): bool { return true; }
 /// How to ask for memory that is not a file and belongs to this program alone, and that is only there once used.
 export function ownMemory(): i32 { return 0x4022; }
 
-/// Gives the memory of these pages back, but not their addresses. They are empty when they are used again.
+/// Gives the memory of these pages back, but not their addresses. What was there can still be there when they are used again.
 export function lendPages(memory: Ptr<u8>, size: i64) { unsafe { madvise(memory, size, 4); } }
+/// Has to be called before pages are used that `lendPages` gave back. Only macOS wants to know.
+export function takePages(memory: Ptr<u8>, size: i64) {}
 
 /// Whether this is the thread that the program started with. That one has the number of the process.
 export function isFirstThread(): bool { unsafe { return gettid() == getpid(); } }
