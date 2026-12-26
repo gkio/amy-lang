@@ -1311,6 +1311,16 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   What was in a row on one baseline could stay where it had only been tried, if the row was measured once more and then found to be placed already ([#180](https://github.com/gkio/amy-lang/pull/180)).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
+### Source maps are read once and joined side by side
+
+`apps/jsprint` keeps a map as one array of marks with 20 bytes each and one of where the lines begin, instead of an array for each line. Numbers are of the map of `typescript.js` with 696,000 marks, best of 12, three times, M1 Max.
+
+- **Joining looks beside the last answer first.** What comes next in one text nearly always comes next in the text before too, so hardly any place needs a search. With the first step moved instead of copied: 12 to 14 instead of 55 to 57 ms.
+- **The way back counts lines instead of comparing.** Marks are put into their lines by counting, and in a line they are nearly in order. 9.0 instead of 23.5 ms. Lines far apart are still sorted by comparing, or a small map could ask for much memory.
+- **All numbers of a mark are checked in one test,** since each one that is wrong has a bit above the 31st: reading takes 20.4 instead of 20.9 ms. 8.7 of these are the JSON.
+
+`oxc_sourcemap` reads it in 17.4 to 17.7 ms. Rejected: a shortcut for numbers with one digit, which made reading 9 % slower.
+
 ### Files are found from one pile of folders
 
 `apps/files` lists what Git would not ignore. Nearly all of the time is the system opening and reading folders, so the design is about asking less, and about not waiting.

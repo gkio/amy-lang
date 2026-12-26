@@ -140,7 +140,7 @@ ln -s "$PWD/.agents/skills/amy-lang" ~/.agents/skills/amy-lang     # Codex
 There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy` shows what is in a folder, `hello-server.amy`
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
-project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, [`problems`](apps/problems/README.md) shows what is wrong in a file and [`files`](apps/files/README.md) finds files as Git would, all for other programs to import, and
+project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, [`problems`](apps/problems/README.md) shows what is wrong in a file, [`files`](apps/files/README.md) finds files as Git would and [`jsprint`](apps/jsprint/README.md) reads and joins source maps, all for other programs to import, and
 [`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [`amygit`](apps/git/README.md) answers `git status` and
 `git log` on all processors. [AmyShrink](apps/amyshrink/README.md)
 makes videos smaller at top quality and measures every frame of the result. [AmyRepo](apps/amyrepo/README.md) runs the tasks of

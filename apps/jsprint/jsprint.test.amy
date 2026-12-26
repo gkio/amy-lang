@@ -1,0 +1,52 @@
+import { test } from "test"
+import { addressOf, mapFor } from "./address"
+import { Place, SourceMap, readMap } from "./map"
+import { Maps } from "./stack"
+import { chained } from "./steps"
+
+function said(place: Place | null): string { return place == null ? "-" : `${place.source}:${place.line}:${place.column}:${place.name}` }
+function back(place: [i64, i64] | null): string { return place == null ? "-" : `${place[0]}:${place[1]}` }
+function mapOf(source: string, mappings: string): SourceMap throws { return try readMap(`{"version":3,"sources":["${source}"],"names":["total","sum"],"mappings":"${mappings}"}`, "/out/a.js.map") }
+
+// Line 0: 0 is a.ts:0:0, 4 is a.ts:1:2 and was `total`, 8 comes from nowhere. Line 2: 0 is a.ts:0:4.
+const MAPPINGS = "AAAA,IACEA,I;;AADE"
+
+test("a map answers in both directions", t => {
+  let map = try mapOf("../src/a.ts", MAPPINGS)
+  t.is(map.sources[0], "/src/a.ts")
+  t.is([map.find(0, 3), map.find(0, 7), map.find(0, 9), map.find(1, 0), map.find(2, 5)].map(one => said(one)).join(" "), "/src/a.ts:0:0: /src/a.ts:1:2:total - - /src/a.ts:0:4:")
+  t.is([map.made("/src/a.ts", 1, 9), map.made("/src/a.ts", 0, 5), map.made("/src/a.ts", 1, 1)].map(one => back(one)).join(" "), "0:4 2:0 -")
+  t.is(map.write("/out"), `{"version":3,"sources":["../src/a.ts"],"names":["total","sum"],"mappings":"${MAPPINGS}"}`)
+})
+
+test("sections, and what is wrong", t => {
+  const part = "{\"version\":3,\"sources\":[\"a\"],\"mappings\":\"AAAA;AACA\"}"
+  const map = try readMap(`)]}'\n{"version":3,"sections":[{"offset":{"line":0,"column":0},"map":${part}},{"offset":{"line":1,"column":5},"map":${part}}]}`, "/m")
+  t.is([map.find(1, 4), map.find(1, 5), map.find(2, 0)].map(one => said(one)).join(" "), "/a:1:0: /a:0:0: /a:1:0:")
+  for (const wrong of ["AAA", "AACAAA", "A!AA", "AAAA,", "D", "AADA", "g"]) {
+    let code = ""
+    try { mapOf("a", wrong) } catch (e) { code = e.code }
+    t.is(`${wrong} ${code}`, `${wrong} BAD_MAP`)
+  }
+})
+
+test("steps lead to the first file, and a place that one of them does not know leads nowhere", t => {
+  // The second step: 0 is one.js:0:4, 2 is one.js:1:0, 4 is one.js:0:0 and was `sum`.
+  let broken: string[] = []
+  const map = chained([{ plugin: "vue", map: try mapOf("a.vue", MAPPINGS) }, { plugin: "min", map: try mapOf("one.js", "AAAI,EACJ,EADAC") }], "one.js", mut broken)
+  t.is([map.find(0, 0), map.find(0, 2), map.find(0, 4)].map(one => said(one)).join(" "), "/out/a.vue:1:2:total - /out/a.vue:0:0:sum")
+  const none = chained([{ plugin: "vue", map: try mapOf("a.vue", MAPPINGS) }, { plugin: "bad", map: null }, { plugin: "min", map: try mapOf("one.js", "AAAA") }], "one.js", mut broken)
+  t.is(said(none.find(0, 0)), "-")
+  t.is(broken.join(), "bad")
+})
+
+test("a stack gets the original places", t => {
+  t.is(addressOf("a\n//# sourceMappingURL=a.map\nx = '//# sourceMappingURL=b.map'\n/*# sourceMappingURL=c%20d.map */\n"), "c%20d.map")
+  const inside = try mapFor("x\n//# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImEudHMiXSwibWFwcGluZ3MiOiJBQUNFIn0=", "/out/x.js")
+  if (inside != null) t.is(said(inside.find(0, 0)), "/out/a.ts:1:2:")
+  else t.ok(false)
+  let maps = Maps.of([["http://localhost/", "/out/"]])
+  maps.add("/out/a b.js", try mapOf("a.ts", MAPPINGS))
+  const stack = "Error: no\n    at f (http://localhost/a%20b.js?v=1:1:6)\n    at async file:///out/a%20b.js:1:1\ng@/out/a b.js:3:1\n    at Array.map (<anonymous>)\n    at h (/nowhere/x.js:1:2)"
+  t.is(maps.stack(stack), "Error: no\n    at f (/out/a.ts:2:3)\n    at async /out/a.ts:1:1\ng@/out/a.ts:1:5\n    at Array.map (<anonymous>)\n    at h (/nowhere/x.js:1:2)")
+})
