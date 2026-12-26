@@ -74,6 +74,8 @@ export struct Ui {
   apple: bool = true
   /// Whether nothing should move by itself.
   still: bool = false
+  /// Whether each layout with a sheet is compared with one that knows nothing from before.
+  checks: bool = false
   /// When this is, in nanoseconds of `now`.
   time: i64 = 0
   /// When it was painted before that.

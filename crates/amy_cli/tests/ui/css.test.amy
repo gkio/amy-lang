@@ -420,6 +420,21 @@ test("a box costs the same however deep it is", t => {
   }
 })
 
+test("a row on one baseline stays where it is when only its size is asked for again", t => {
+  const row = (said: string, more: bool) => {
+    css(".row { display: flex; align-items: baseline } .wide { aspect-ratio: 2 }")
+    block("row") {
+      block { block("row") { block("wide") { button("Card 1") }; block { text(said) } } }
+      if (more) text("a")
+    }
+  }
+  let [old, fresh] = [new Screen(300, 300), new Screen(300, 300)]
+  for (const said of ["x", "some words that go on and on 51"]) old.show(() => row(said, false))
+  old.show(() => row("some words that go on and on 51", true))
+  fresh.show(() => row("some words that go on and on 51", true))
+  t.is(`${old}`, `${fresh}`)
+})
+
 test("margins at the top go out of a box, also if its height is known", t => {
   let screen = new Screen(200, 200)
   screen.show(() => {

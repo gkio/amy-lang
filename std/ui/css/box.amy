@@ -119,11 +119,14 @@ export struct Flow {
   names: NamedLine[] = []
   keys: i64[] = []
   pass: i64 = 0
-  /// How many nodes the last pass had.
+  /// How many nodes the last pass had, and when it was, as `texts` counts.
   last: i64 = 0
+  now: i64 = 0
   /// How often boxes were asked in this pass, and how often the answer was known.
   asked: i64 = 0
   known: i64 = 0
+  /// How often something in a box was placed.
+  placings: i64 = 0
   /// Goes up when the numbers of styles stand for others.
   era: i64 = 0
 }

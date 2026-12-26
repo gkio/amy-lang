@@ -1276,6 +1276,7 @@ export struct Screen {
       ui.width = width as f64;
       ui.height = height as f64;
       ui.still = true;
+      ui.checks = getenv("AMY_UI_CHECK\0"._bytes._items) != null;
       return { _ui: ui };
     }
   }
@@ -1481,6 +1482,7 @@ function openKit(): Ptr<Kit> throws {
   }
 }
 
+extern function getenv(name: Ptr<u8>): Ptr<u8>;
 extern function amy_call as amy_close(code: Ptr<u8>, kit: Ptr<u8>, unused: Ptr<u8>): void;
 
 function closeKit(own: Ptr<u8>, unused: Ptr<u8>) {

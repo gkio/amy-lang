@@ -31,6 +31,7 @@ export function boxOf(mut flow: Flow, node: i64, all: Ask): Got {
   }
   const shape = nodeOf(flow, node).shape;
   const display = styleOf(flow.styles, flow.looks, node).display;
+  const placings = flow.placings;
   let got = display == NONE ? sized(0.0, 0.0) : shape == Shape.Text || shape == Shape.Canvas ? leaf(flow, node, ask)
     : display == FLEX ? flexBox(flow, node, ask) : display == GRID ? gridBox(flow, node, ask) : blockBox(flow, node, ask);
   if (ask.low && !ask.place && styleOf(flow.styles, flow.looks, node).usual != 0 && isScroller(styleOf(flow.styles, flow.looks, node))) got.size[1] = min(got.size[1], max(48.0, orZero(pointsOf(flow, styleOf(flow.styles, flow.looks, node).least[1], NO))));
@@ -41,7 +42,8 @@ export function boxOf(mut flow: Flow, node: i64, all: Ask): Got {
   memo.ask = ask;
   memo.got = got;
   memo.pass = flow.pass;
-  if (ask.place) flow.work[node].placed = at;
+  // To find a baseline, things are placed also in a box that is only measured. They are not where its last place put them then.
+  if (ask.place) { flow.work[node].placed = at; flow.placings += 1; } else if (flow.placings != placings) flow.work[node].placed = -1;
   return got;
 }
 
@@ -1057,7 +1059,11 @@ function findKeys(mut flow: Flow, count: i64, fresh: Work) {
   flow.keys.clear();
   unsafe {
     mut texts = flow.texts[0];
-    const era = join(flow.era, texts.era);
+    // The last pass said of all texts in its answers that they are in use, and `prune` leaves those alone. If there was a `prune`
+    // in between, their numbers could stand for other texts by now.
+    if (texts.now > flow.now + 1) flow.era += 1;
+    flow.now = texts.now;
+    const era = join(join(flow.era, texts.era), flow.whole ? 1 : 0);
     for (let i = 0; i < count; i++) {
       const node = nodeOf(flow, i);
       const like = styleOf(flow.styles, flow.looks, i).like;
@@ -1106,12 +1112,17 @@ function follow(mut flow: Flow, count: i64) {
   const [most, by] = [count < last ? count : last, count - last];
   let same = 0;
   while (same < most && flow.work[last - 1 - same].key == flow.keys[count - 1 - same]) same += 1;
-  // A node that is the same at the same number stays, and then all that is in it has to, since nobody will place that again.
-  if (same > 0) for (let i = nodeOf(flow, most - same).parent; i > 0; i = nodeOf(flow, i).parent) if (flow.work[i].key == flow.keys[i]) same = most - nodeOf(flow, i).end;
-  if (by > 0) for (let i = count - 1; i >= count - same; i--) flow.work.swap(i, i - by);
-  else for (let i = count - same; i < count; i++) flow.work.swap(i, i - by);
+  const from = count - same;
+  if (by > 0) for (let i = count - 1; i >= from; i--) flow.work.swap(i, i - by);
+  else for (let i = from; i < count; i++) flow.work.swap(i, i - by);
   // Nobody says any more that the texts of these are in use, so their numbers can soon stand for others.
   for (let i = count; i < last; i++) flow.work[i].key = 0;
+  // Nobody places again what is in a box that is kept. So a box is kept only if all that is in it was in it before, wherever
+  // that came from: a new card at the end of a list can get what is known about the last texts of the one before it.
+  for (let i = count - 1; i > 0; i--) {
+    const parent = nodeOf(flow, i).parent;
+    if (flow.work[i].key != flow.keys[i] || i >= from && parent < from) flow.work[parent].key = 0;
+  }
 }
 
 /// Which of `BY_HEIGHT` and the others are true for a node by its own style.
