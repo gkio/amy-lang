@@ -178,9 +178,11 @@ impl<'a> Builder<'a> {
                     Err(_) => self.part(&mut loader, file, part, None),
                 }
             }
+            let files: Vec<usize> = units.iter().map(|unit| unit.entry.file).collect();
             for units in together(&loader, units) {
                 self.compile(&mut loader, &units);
             }
+            files.into_iter().for_each(|file| loader.forget(file));
         }
     }
 

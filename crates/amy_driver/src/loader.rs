@@ -15,6 +15,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// The files a program was read from, or should have been, each as it was right before that.
@@ -173,6 +174,14 @@ impl Loader {
         let source = self.sources.load(path).map_err(|e| Diag::new(Span::default(), e.to_string()))?;
         let module = lex::lex_without(source, others(source.text)).and_then(|tokens| parse::parse(&tokens))?;
         self.add(module, path.parent().unwrap_or(Path::new("")), source, false)
+    }
+
+    /// Lets go of a file that `load` or `load_without` returned, unless another one imports it. Whoever loads it again reads it again.
+    pub fn forget(&mut self, file: usize) {
+        if !self.modules.iter().any(|module| module.imports.contains(&file)) {
+            self.loaded.retain(|_, id| *id != Some(file));
+            self.modules[file].module = Arc::default();
+        }
     }
 
     /// Reads `text` as if it were in the file at `path`. `change` can still change what it means before anything checks it.
