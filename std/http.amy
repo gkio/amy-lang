@@ -10,14 +10,15 @@
 //! rest of an answer.
 
 import { Channel } from "channels";
-import { File as Content, exists, fileInfo, openFile } from "fs";
+import { File as Content, exists, fileInfo } from "fs";
 import { Resting, Tired, bellOf, exchange, resting, tell } from "http/resting";
-import { Watcher, soon, watcher } from "http/system";
+import { Watcher, linger, neverWait, socketOptions, soon, watcher } from "http/system";
 import { Listener, Socket, listen } from "net";
 import { File, openEar } from "net/sockets";
 import { Atomic, Mutex } from "shared";
 import { Group, sleep } from "tasks";
 import { poll, sourceOf } from "threads/poller";
+import { systemError } from "system";
 import { amy_pointer, shouldStop } from "threads/pool";
 
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
@@ -26,6 +27,8 @@ extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
 extern function shutdown(file: i32, how: i32): i32;
 extern function close(file: i32): i32;
 extern function getpeername(file: i32, address: Ptr<u8>, mut size: i32): i32;
+extern function open(path: Ptr<u8>, flags: i32): i32;
+extern function setsockopt(file: i32, level: i32, option: i32, value: Ptr<i32>, size: i32): i32;
 extern function lseek(file: i32, offset: i64, from: i32): i64;
 extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64;
 extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
@@ -64,6 +67,8 @@ struct Head {
   end: i64
   /// Where the next chunk starts that was not looked at, or 0 if there are none.
   chunk: i64
+  /// Where to go on with the headers behind the last chunk, or 0 before the first one.
+  trailer: i64
   /// Whether the client only knows HTTP/1.0.
   old: bool
   /// Whether the connection stays open afterwards.
@@ -83,7 +88,13 @@ export struct Request {
   method(): ref string { return this._part(0, this._head.methodEnd); }
 
   /// The path and the query, as they were sent.
-  url(): ref string { return this._part(this._head.methodEnd + 1, this._head.targetEnd); }
+  url(): ref string {
+    const target = this._part(this._head.methodEnd + 1, this._head.targetEnd);
+    // Clients may send the whole address, as they do to a proxy.
+    if (!target.startsWith("http://") && !target.startsWith("https://")) return target;
+    const path = target.indexOf("/", 8);
+    return path == null ? "/" : target.slice(path, target.length);
+  }
 
   /// The path as it was sent, without the query and with escapes such as `%20`.
   path(): ref string {
@@ -261,7 +272,7 @@ export function encodeURIComponent(text: string): string {
 }
 
 function refuse(status: i64): Head {
-  return { status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, bodyEnd: 0, end: 0, chunk: 0, old: false, keep: false, asks: false };
+  return { status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, bodyEnd: 0, end: 0, chunk: 0, trailer: 0, old: false, keep: false, asks: false };
 }
 
 /// Reads the head of the request that `text` starts with.
@@ -293,8 +304,10 @@ function readHead(text: string, largestBody: i64): Head {
     const field = text.slice(at, fieldEnd);
     const colon = field.indexOf(":") ?? 0;
     const name = field.slice(0, colon);
-    const value = field.slice(colon + (colon < field.length ? 1 : 0), field.length).trim();
-    if (!isName(name) || !isText(value)) return refuse(400);
+    const sent = field.slice(colon + (colon < field.length ? 1 : 0), field.length);
+    // Before `trim`, which also takes away line breaks: another server could see the end of the line there.
+    if (!isName(name) || !isText(sent)) return refuse(400);
+    const value = sent.trim();
     if (sameName(name, "host")) hosts++;
     if (sameName(name, "transfer-encoding")) {
       // HTTP/1.0 has no chunks, and twice in chunks is something else.
@@ -324,7 +337,7 @@ function readHead(text: string, largestBody: i64): Head {
   const last = body + (size ?? 0);
   let head: Head = {
     status: 0, methodEnd, targetEnd, fields: lineEnd + 2, body, bodyEnd: chunked ? body : last, end: chunked ? 0 : last,
-    chunk: chunked ? body : 0, old, keep,
+    chunk: chunked ? body : 0, trailer: 0, old, keep,
     // Whoever has begun with the body does not wait.
     asks: asks && text.length == body && (chunked || last > body),
   };
@@ -356,11 +369,11 @@ function readBody(text: string, mut head: Head, largestBody: i64) {
 
 /// What can come behind the last chunk: more headers, which nobody asks for, and an empty line.
 function readTrailers(text: string, mut head: Head, first: i64) {
-  let at = first;
+  let at = head.trailer == 0 ? first : head.trailer;
   while (true) {
     const end = text.indexOf("\r\n", at);
     if ((end ?? text.length) - first > largestHead()) { head = refuse(431); return; }
-    if (end == null) return;
+    if (end == null) { head.trailer = at; return; }
     if (end == at) { head.end = at + 2; head.status = 200; return; }
     const field = text.slice(at, end);
     const colon = field.indexOf(":") ?? 0;
@@ -449,8 +462,13 @@ export struct Response {
   static file(path: string): Response throws {
     // First, so that a file that changes meanwhile is fetched again, and not taken for the new one.
     const info = fileInfo(path);
-    const file = try openFile(path);
-    const number = file._number;
+    if (path.includes("\0")) throw new Error("a path cannot have a zero byte", "EINVAL");
+    const name = path + "\0";
+    let number: i32 = -1;
+    // Of a pipe, the system would wait for somebody who writes to it, and with it all light tasks of this thread.
+    unsafe { number = open(name._bytes._items, neverWait()); }
+    if (number < 0) throw systemError("cannot open", path);
+    const file: Content = { _number: number, _path: path.clone() };
     let byte: u8[1];
     // 2 is SEEK_END. A folder can be opened, but not read.
     let size = -1;
@@ -471,7 +489,8 @@ export function files(folder: string, path: string): Response {
   const missing: Response = { body: "Not Found", status: 404 };
   if (path.includes("\0") || path.includes("\\")) return missing;
   for (const part of path.split("/")) if (part.startsWith(".") && part != ".well-known") return missing;
-  let whole = `${folder}/${path}`;
+  // Without a folder, this would be the root of the disk.
+  let whole = `${folder == "" ? "." : folder}/${path}`;
   if (whole.endsWith("/")) whole += "index.html";
   try { return try Response.file(whole); } catch (error) {
     if (error.code != "EISDIR" || !exists(`${whole}/index.html`)) return missing;
@@ -801,10 +820,12 @@ export struct ServeOptions {
 ///
 /// A handler that wants to send its answer in pieces takes a second parameter, `mut reply`: see `Reply`.
 ///
-/// This goes on until the group of the task it runs in is cancelled. Then the connections are closed, after the answers that
-/// `handler` is busy with. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of this computer.
+/// This goes on until the group of the task it runs in is cancelled. Then it waits for the handlers that are busy, sends of their answers
+/// what the clients take at once, and closes the connections. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of this computer.
 export function serve<E>(port: i64, handler: (request: Request, mut reply: Reply) => Response throws E, own options: ServeOptions = {}) throws {
-  const { patience, largestBody } = options;
+  const patience = options.patience;
+  // Sums with it must fit into 64 bits, also for whoever writes the largest number for "no limit".
+  const largestBody = options.largestBody < 1 << 60 ? options.largestBody : 1 << 60;
   let ear = try listen(port, options.address);
   const listening = options.listening;
   if (listening != null) listening(ear.port);
@@ -840,6 +861,9 @@ export function serve<E>(port: i64, handler: (request: Request, mut reply: Reply
 ///
 /// What the handler returns then ends the answer: if it has a body, that is the last piece. If the handler fails instead, the
 /// connection breaks off, so that the client does not take what it has for all of it.
+///
+/// For `HEAD`, and for a status without a body, `write` fails with the code `"NO_BODY"` once the head is sent. If the handler does not
+/// catch that, the answer is complete.
 export struct Reply {
   /// Where the socket is, which `answerAll` borrows for longer than this is used.
   _socket: i64
@@ -853,6 +877,8 @@ export struct Reply {
   _headOnly: bool
   _keep: bool
   _started: bool
+  /// Whether sending has failed, so that nobody knows what has arrived.
+  _broken: bool
 
   /// Sends the status, the type and the headers, and the body as a first piece if there is one.
   mut start(own head: Response) throws {
@@ -870,6 +896,8 @@ export struct Reply {
   /// Sends a piece, and waits while the client is too slow. Fails if the client is gone, or takes too long. Without `start`, the answer is plain text.
   mut write(text: string) throws {
     if (!this._started) try this.start({});
+    // Nothing would be sent, so nobody would notice that the client is gone.
+    if (this._headOnly) throw new Error("this answer has no body", "NO_BODY");
     this._piece(text);
     try this._send();
   }
@@ -891,10 +919,13 @@ export struct Reply {
   }
 
   mut _send() throws {
+    if (this._broken) throw new Error("this answer has broken off already", "EPIPE");
+    this._broken = true;
     unsafe {
       mut socket = (amy_pointer(this._socket) as Ptr<Socket>)[0];
       try sendAll(mut socket, this._out, this._patience);
     }
+    this._broken = false;
     empty(mut this._out);
   }
 }
@@ -1016,7 +1047,7 @@ function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
 /// connection is over.
 function answerAll<E>(mut socket: Socket, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64, crowded: Atomic<i64>, canRest: bool): bool throws {
   let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0, _socket: socket._file.number };
-  let reply: Reply = { _socket: 0, _out: "", _date: "", _patience: patience, _old: false, _headOnly: false, _keep: true, _started: false };
+  let reply: Reply = { _socket: 0, _out: "", _date: "", _patience: patience, _old: false, _headOnly: false, _keep: true, _started: false, _broken: false };
   unsafe { reply._socket = __address(socket) as i64; }
   let second = 0;
   let large = false;
@@ -1059,7 +1090,11 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request, mut reply:
     reply._started = false;
 
     let answer = status == 200 ? answerOf(request, handler, mut reply) : { body: reason(status).clone(), status };
-    if (answer == null) return false;
+    if (answer == null || reply._broken) {
+      // With HTTP/1.0, the end of the connection would be the end of the answer. So this one ends with an error.
+      if (reply._old) unsafe { let now: i32[2]; now[0] = 1; setsockopt(socket._file.number as i32, socketOptions(), linger(), __address(now[0]), 8); }
+      return false;
+    }
     // Whoever stops the server lets the requests that it has begun with get their answers.
     const keep = reply._keep && !shouldStop();
     if (reply._started) {
@@ -1112,8 +1147,10 @@ function answerOf<E>(request: Request, handler: (request: Request, mut reply: Re
   try {
     const answer = try handler(request, mut reply);
     if (!reply._started) try check(answer);
+    else if (answer.file != null) throw new Error("a file cannot follow after `start`", "EINVAL");
     return answer;
   } catch (error) {
+    if (reply._headOnly && reply._started && error.code == "NO_BODY") return {};
     if (!reply._started && error.code == "BAD_REQUEST") return { body: error.message.clone(), status: 400 };
     // A client that leaves is no mistake of the program.
     if (!shouldStop() && !(reply._started && ["EPIPE", "ECONNRESET", "TIMEOUT"].includes(error.code))) printError(error);
@@ -1135,7 +1172,8 @@ function partOf(request: Request, mut answer: Response): Part {
   answer.headers.push(["accept-ranges", "bytes"]);
   // With another status, the file is a page about what went wrong.
   if (answer.status != 200) return { from: 0, size };
-  for (const known of (request.header("if-none-match") ?? "").split(",")) {
+  const reads = request.method() == "GET" || request.method() == "HEAD";
+  for (const known of (reads ? request.header("if-none-match") ?? "" : "").split(",")) {
     const one = known.trim();
     if (one == "*" || (one.startsWith("W/") ? one.slice(2, one.length) : one) == tag) { answer.status = 304; return { from: 0, size: 0 }; }
   }
@@ -1177,7 +1215,7 @@ function sendFile(mut socket: Socket, mut out: string, mut answer: Response, par
   let left = part.size;
   while (left > 0) {
     const count = try sent.file.read(mut out);
-    if (count == 0) return false;
+    if (count == 0) { try sendAll(mut socket, out, patience); return false; }
     if (count > left) out = out.slice(0, out.length - (count - left)).clone();
     left -= count < left ? count : left;
     // The end can go with the next answer.

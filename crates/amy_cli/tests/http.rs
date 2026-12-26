@@ -374,6 +374,9 @@ fn refuses_what_others_could_understand_differently(server: Server) {
         (400, "GET / HTTP/1.1\r\nHost: a\r\nnothing\r\n\r\n"),
         (400, "GET / HTTP/1.1\r\nHost: a\r\nX: a\nb: c\r\n\r\n"),
         (400, "GET / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n"),
+        (400, "GET / HTTP/1.1\r\nHost: a\r\nX:\nContent-Length: 40\r\n\r\n"),
+        (400, "GET / HTTP/1.1\r\nHost: a\r\nX: a\r\r\n\r\n"),
+        (400, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \u{b}chunked\r\n\r\n0\r\n\r\n"),
         (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na"),
         (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\na"),
         (400, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\na"),
@@ -517,7 +520,7 @@ fn survives_damaged_requests(server: Server) {
 const SITE: &str = r#"
 import { cookie, files, Response, serve } from "http";
 import { args } from "process";
-import { sleep } from "tasks";
+import { Group, sleep } from "tasks";
 
 struct User { name: string }
 
@@ -532,6 +535,13 @@ try serve(0, (request, mut reply) => {
     for (let i = 0; i < 3; i++) { try reply.write(`piece ${i}\n`); try sleep(5); }
     return { body: "end" };
   }
+  if (request.match("/endless") != null) { while (true) { try reply.write("more"); try sleep(5); } }
+  if (request.match("/caught") != null) {
+    try reply.start({});
+    try { const group = new Group(); try group.limit(200); try reply.write("x".repeat(30000000)); } catch (late) {}
+    return { body: "end" };
+  }
+  if (request.match("/late-file") != null) { try reply.start({}); return try Response.file(`${args()[0]}/a.css`); }
   if (request.match("/breaks") != null) { try reply.write("some"); throw new Error("on purpose"); }
   const asset = request.match("GET /assets/*");
   if (asset != null) return files(args()[0], asset.get("*"));
@@ -596,6 +606,19 @@ fn serves_a_site() {
     assert!(server.send(b"HEAD /pieces HTTP/1.1\r\nHost: x\r\n\r\n").ends_with("\r\n\r\n"));
     // No last chunk, so nobody takes this for all.
     assert!(get("/breaks", "1.1").ends_with("4\r\nsome\r\n"));
+    assert!(!get("/late-file", "1.1").ends_with("0\r\n\r\n"));
+    // Nothing is sent that could fail, and the handler has to end nevertheless. The connection goes on.
+    let text = server.send(b"HEAD /endless HTTP/1.1\r\nHost: x\r\n\r\nGET http://x/away HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(text.starts_with("HTTP/1.1 200 ") && text.contains("\r\n\r\nHTTP/1.1 303 "), "{text}");
+    // What was sent in part is not sent again, and nothing follows it.
+    let mut stream = server.connect();
+    stream.write_all(b"GET /caught HTTP/1.1\r\nHost: x\r\n\r\nGET /away HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let mut got = Vec::new();
+    let _ = stream.read_to_end(&mut got);
+    let text = String::from_utf8(got).unwrap();
+    let body = text.split_once("\r\n\r\n1c9c380\r\n").unwrap().1;
+    assert!(body.len() < 30_000_000 && body.bytes().all(|byte| byte == b'x'));
 }
 
 #[test]
