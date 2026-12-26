@@ -58,6 +58,19 @@ fn maps<K: Hash + Eq + Clone>(name: &str, keys: &[K], others: &[K], n: i64) {
     });
 }
 
+fn fresh_keys(keys: &[String], n: i64) {
+    let times = if n < 1000 { 100000 / n } else if n < 100000 { 20 } else { 1 };
+    let map: HashMap<String, i64> = keys.iter().cloned().zip(0..).collect();
+    let mut starts = vec![0];
+    for k in keys { starts.push(starts[starts.len() - 1] + k.len()); }
+    let all = keys.concat();
+    measure(&format!("text find new {n}"), n * times, || (), |_| {
+        let mut sum = 0;
+        for _ in 0..times { for i in 0..n { let at = ((i * 7919 + 13) % n) as usize; sum += map.get(&black_box(&all)[starts[at]..starts[at + 1]]).copied().unwrap_or(0); } }
+        sum
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n: i64 = args[2].parse().unwrap();
@@ -67,7 +80,9 @@ fn main() {
         "numbers" => return maps("number", &keys, &others, n),
         "texts" => {
             let texts = |keys: &[i64]| keys.iter().map(|k| format!("key{k}")).collect::<Vec<_>>();
-            return maps("text", &texts(&keys), &texts(&others), n);
+            let keys = texts(&keys);
+            maps("text", &keys, &texts(&others), n);
+            return fresh_keys(&keys, n);
         }
         _ => {}
     }

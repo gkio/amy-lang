@@ -423,15 +423,22 @@ export struct Map<K, V> {
       this._mark(position);
     }
     this.size -= 1;
-    // Otherwise a loop over few entries would have to pass many deleted ones.
-    if (this.size * 4 < this._used) this._rebuild();
+    // Otherwise a loop over few entries would have to pass many deleted ones. With only some, that is less work than this.
+    if (this.size * 4 < this._used && this._used > 16) this._rebuild();
     return true;
+  }
+
+  /// Gives `_deleted` a number for each entry and one more, so that there is always one behind. Apart from `_mark`, which is faster
+  /// without this.
+  mut _coverAll() {
+    __noInline();
+    this._deleted.reserve(this._used as i64 + 1 - this._deleted.length);
+    while (this._deleted.length <= this._used) this._deleted.push(0);
   }
 
   /// Writes down that an entry was deleted, and joins it with deleted ones next to it.
   mut _mark(position: i64) {
-    // One more than there are, so that there is always one behind it.
-    while (this._deleted.length <= this._used) this._deleted.push(0);
+    if (this._deleted.length <= this._used) this._coverAll();
     unsafe {
       const row = __address(this._deleted[position]);
       if (position == this._gone) {
