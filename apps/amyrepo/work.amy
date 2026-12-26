@@ -2,7 +2,7 @@
 //! dearest: whether anything changed at all, whether what a task depends on did, and only then the task itself.
 
 import { sleep } from "clock"
-import { FileWatcher, remove, watchFiles, writeFile } from "fs"
+import { FileWatcher, exists, remove, watchFiles, writeFile } from "fs"
 import { Command, commandOf, signsOf } from "./command"
 import { Back, Changed, End, Item, Ran, Step, View, Watch, runAll } from "./execute"
 import { Keys, contentOf, contentsOf, keysOf } from "./keys"
@@ -88,6 +88,8 @@ struct Session {
   _note: string = ""
   _watcher: FileWatcher | null = null
   _bell: string = ""
+  /// Something is there that the system does not watch, since that would be too many files. So somebody has to look now and then.
+  _isBlind: bool = false
   /// The files that are watched, by the number that the system gave them.
   _names: Map<i64, string>
   _watched: Map<string, bool>
@@ -322,30 +324,40 @@ struct Session {
       watcher.add(this._bell)
       const signal = watcher.signal()
       this._watcher = watcher
-      this._watchAll()
-      return { signal, bell: this._bell.clone() }
+      try this._watchAll()
+      return { signal, bell: this._bell.clone(), every: this._isBlind ? 1000 : -1 }
     } catch { return null }
   }
-  /// Files and folders that are not watched yet.
-  mut _watchAll() {
+  /// Files and folders that are not watched yet. What changed after it looked and before they were watched is told by nobody. So the bell makes it look
+  /// once more, which reads nothing if all dates are the same.
+  mut _watchAll() throws {
     const ws = this._opened.picture
     const paths: [string, bool][] = []
     for (let i = 0; i < ws.count(Part.Paths); i++) paths.push([ws.text(Part.Paths, i).clone(), false])
     for (let i = 0; i < ws.count(Part.Folders); i++) paths.push([ws.text(Part.Folders, i).clone(), true])
-    for (const [path, isFolder] of paths) if (!this._watched.has(path)) this._watchOne(path, isFolder)
+    let isNew = false
+    for (const [path, isFolder] of paths) if (!this._watched.has(path)) { this._watchOne(path, isFolder); if (this._watched.has(path)) isNew = true }
+    if (isNew) try writeFile(this._bell, "look")
   }
+  mut _rearm() { const watcher = this._watcher; if (watcher != null) watcher.add(this._bell) }
   mut _watchOne(path: string, isFolder: bool) {
     const watcher = this._watcher
     if (watcher == null) return
     const whole = path == "." || path == "" ? this.root : `${this.root}/${path}`
     const number = isFolder ? watcher.addFolder(whole) : watcher.add(whole)
-    if (number < 0) { this._watched.delete(path); return }
+    if (number < 0) {
+      // What is not there can come. What was refused would be refused again.
+      if (exists(whole)) { this._isBlind = true; this._watched.set(path.clone(), isFolder) } else this._watched.delete(path)
+      return
+    }
     this._watched.set(path.clone(), isFolder)
     this._names.set(number, path.clone())
   }
 
   /// Files say that something changed, and dates and contents say what. So it does no harm to hear too much.
   mut again(changed: i64[], isRunning: bool[]): Changed {
+    const wasBlind = this._isBlind
+    this._rearm()
     // Another file can have the place of the one that was watched.
     for (const number of changed) {
       const name = this._names.get(number)
@@ -360,14 +372,21 @@ struct Session {
     // Somebody is in the middle of writing a `package.json`, and will be done with it soon.
     try { opened = openPicture(this.root, asked.cache) } catch { return {} }
     if (opened == null) return {}
-    const tasks = planFor(opened.picture, asked)
-    if (!this._isSamePlan(opened, tasks)) return { isOther: true }
-    opened.save()
+    // Mostly the same files are there and need the same ones, so only those with other dates have to be read.
+    const isSame = opened.picture.bytes == this._opened.picture.bytes
+    const news = isSame ? this._newsIn(opened) : []
+    if (isSame && news.length == 0) { this._opened = opened; return {} }
+    if (!isSame || news.some(one => isForCommands(opened.picture.text(Part.Paths, one[0])))) {
+      const tasks = planFor(opened.picture, asked)
+      if (!this._isSamePlan(opened, tasks)) return { isOther: true }
+      this._tasks = tasks
+    }
+    if (isSame) for (const one of news) this._contents[one[0]] = one[1]
+    else { opened.save(); this._contents = contentsOf(opened.picture, opened.look) }
     this._opened = opened
-    this._tasks = tasks
-    this._watchAll()
+    if (!isSame) { try { this._watchAll() } catch { return { isOther: true } } }
+    if (this._isBlind && !wasBlind) return { isOther: true }
     const old = this._loose.map(one => one)
-    this._contents = contentsOf(this._opened.picture, this._opened.look)
     this._count(this._contents.map(one => one))
     const others: i64[] = []
     for (let i = 0; i < this._ids.length; i++) if (this._loose[i] != old[i] && !this._tasks.list[i].continuous) others.push(i)
@@ -385,6 +404,16 @@ struct Session {
       if (isOver) done.push(this._places[i]); else runs.push(this._places[i])
     }
     return { runs, done, back: this.news() }
+  }
+  /// The files whose contents are other ones than when it looked last, with what stands for them now.
+  _newsIn(opened: Opened): [i64, u64][] {
+    const { _opened: old, _contents: contents } = this
+    const young: i64[] = []
+    for (let i = 0; i < contents.length; i++) if (!isAsBefore(old.look, opened.look, i, old.since)) young.push(i)
+    const now = young.parallelMap(i => contentOf(`${opened.picture.root}/${opened.picture.text(Part.Paths, i)}`))
+    const news: [i64, u64][] = []
+    for (let i = 0; i < young.length; i++) if (now[i] != contents[young[i]]) news.push([young[i], now[i]])
+    return news
   }
   _asked(): Asked | null {
     const { asked } = this._wish
@@ -410,6 +439,9 @@ extern function getpid(): i32
 
 /// What a command is, as one text. "" if there is nothing to run.
 function textOf(command: Command): string { return command.text == "" ? "" : `${command.text}\n${command.folder}\n${command.variables.join("\n")}` }
+
+/// Whether commands are made from it.
+function isForCommands(path: string): bool { return path.endsWith(".json") || path.includes(".env") }
 
 function isAsBefore(before: Look, after: Look, file: i64, since: i64): bool {
   const stamp = stampOf(before.info(file), since)

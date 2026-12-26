@@ -2,16 +2,17 @@
 //! settings of npm, pnpm, yarn, bun and Nx as they are. Only `run` without `--dry-run` runs something of the repository, and AmyRepo
 //! itself writes nothing into it.
 
-import { exists, readFile, writeOutput } from "fs"
+import { exists, readFile, writeFile, writeOutput } from "fs"
 import { args, quit } from "process"
 import { currentFolder, environment } from "../amybrew/unix"
-import { holdSignals, processors, realPath } from "../amyshrink/host"
+import { holdSignals, processors, realPath, run } from "../amyshrink/host"
 import { Cause, Reached, affectedProjects, affectedTasks, toRun } from "./affected"
-import { cacheFolder } from "./cache"
+import { cacheFolder, makeFolders } from "./cache"
 import { Changes } from "./changes"
 import { parseJson } from "./json"
 import { Opened, openPicture } from "./open"
 import { Filter, copyOf, filterIn } from "./filter"
+import { graphPage } from "./page"
 import { folderOf } from "./path"
 import { Part, Picture } from "./picture"
 import { Level } from "./problem"
@@ -33,7 +34,7 @@ extern function isatty(file: i32): i32
 extern function ioctl(file: i32, what: u64, ...): i32
 
 const USAGE = `usage: amyrepo projects [--json]                       what the workspace has
-       amyrepo graph [--json]                          who needs whom, and where that is written
+       amyrepo graph [--json | --open [--affected]]    who needs whom, and where that is written, or as a page in the browser
        amyrepo run TARGET[,TARGET]...                  runs these tasks and those before them, but not what is done already
        amyrepo watch TARGET[,TARGET]...                the same, and again whenever files change, until you stop it
        amyrepo affected [--target TARGET[,TARGET]...]  what a change reaches, and why
@@ -59,7 +60,7 @@ const USAGE = `usage: amyrepo projects [--json]                       what the w
   -- ARGS          for the commands of the tasks that were asked for
 It ends with 0, with 1 if the workspace or the plan has a mistake, and with 2 if it was called in a wrong way.`
 
-struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false, force: bool = false, screen: bool = false, lines: bool = false, filters: Filter[] = [], rest: string[] = [], isAffected: bool = false, isDocker: bool = false, out: string = "out", bail: bool = false, address: string = "127.0.0.1", port: i64 = 7171, parallel: i64 = 0 }
+struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false, force: bool = false, screen: bool = false, lines: bool = false, filters: Filter[] = [], rest: string[] = [], isAffected: bool = false, isDocker: bool = false, isOpen: bool = false, out: string = "out", bail: bool = false, address: string = "127.0.0.1", port: i64 = 7171, parallel: i64 = 0 }
 
 function read(words: string[]): Call | null {
   if (words.length == 0) return null
@@ -76,6 +77,7 @@ function read(words: string[]): Call | null {
     if (word == "--screen") { call.screen = true; continue }
     if (word == "--lines") { call.lines = true; continue }
     if (word == "--affected") { call.isAffected = true; continue }
+    if (word == "--open") { call.isOpen = true; continue }
     if (word == "--docker") { call.isDocker = true; continue }
     if (word == "--bail") { call.bail = true; continue }
     if (!word.startsWith("-")) { call.words.push(word.clone()); continue }
@@ -189,7 +191,7 @@ function main(own call: Call): i32 throws {
   const { picture: ws } = opened
   switch (call.command) {
     case "projects": say(call.json ? projectsJson(ws, false) : projectsText(ws))
-    case "graph": say(call.json ? projectsJson(ws, true) : graphText(ws))
+    case "graph": if (call.isOpen) try openGraph(opened, call); else say(call.json ? projectsJson(ws, true) : graphText(ws))
     case "prune": {
       const names: string[] = []
       for (const one of call.words) for (const name of one.split(",")) if (name != "") names.push(name.clone())
@@ -213,6 +215,20 @@ function projectsText(ws: Picture): string {
     rows.push([ws.name(i).clone(), text])
   }
   return columns(rows)
+}
+
+/// Shows the graph in the browser.
+function openGraph(opened: Opened, call: Call) throws {
+  const ws = opened.picture
+  const folder = cacheFolder()
+  if (folder == "") throw new Error("there is no folder for the page", "NO_CACHE")
+  const page = graphPage(ws, call.isAffected ? affectedProjects(ws, try changesFor(opened, call)) : [])
+  const path = `${folder}/graph.html`
+  makeFolders(folder)
+  try writeFile(path, page)
+  say(path)
+  const browser = environment("BROWSER") ?? (exists("/usr/bin/open") ? "open" : "xdg-open")
+  if (browser != "none") try run([browser, path])
 }
 
 function graphText(ws: Picture): string {

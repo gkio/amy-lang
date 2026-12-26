@@ -64,7 +64,7 @@ export interface Boss {
   /// What to wait with for files that change, and a file that ends the waiting when it is written. Nothing if nobody waits for that.
   mut watch(): Watch | null
 }
-export struct Watch { signal: ChangeSignal, bell: string }
+export struct Watch { signal: ChangeSignal, bell: string, every: i64 = -1 }
 
 /// Shows what happens.
 export interface View {
@@ -196,7 +196,7 @@ export function runAll<V extends View, B extends Boss>(root: string, steps: Step
   if (isLive) group.thread(own => keys(over, own), events.sender())
   const [times, alarm] = over >= 0 ? newPipe() : [-1 as i32, -1 as i32]
   if (over >= 0) { const more: Late = { times, over, to: events.sender() }; group.thread(own => late(own), more) }
-  if (watch != null) { const more: Look = { signal: watch.signal, over, to: events.sender() }; group.thread(own => lookOut(own), more) }
+  if (watch != null) { const more: Look = { signal: watch.signal, over, to: events.sender(), every: watch.every }; group.thread(own => lookOut(own), more) }
   // When the alarm goes off that was set last, or 0.
   let rings = 0
   let deadline = 0
@@ -391,13 +391,13 @@ function keys(over: i32, own to: Sender<Event>) {
   }
 }
 
-struct Look { signal: ChangeSignal, over: i32, to: Sender<Event> }
+struct Look { signal: ChangeSignal, over: i32, to: Sender<Event>, every: i64 }
 /// Many files change together, as when somebody goes to another branch. So this waits until it is quiet, but not for long.
 function lookOut(own look: Look) {
   while (true) {
     let all: i64[] = []
     let some: i64[] = []
-    look.signal.wait(-1, mut all)
+    look.signal.wait(look.every, mut all)
     const since = realTime()
     while (realTime() - since < LONG * 1000000 && look.signal.wait(QUIET, mut some)) for (const one of some) if (!all.includes(one)) all.push(one)
     const [isOver, _] = ready(look.over, -1, 0)

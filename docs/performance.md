@@ -1072,6 +1072,13 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   at the very end, 256 MB at a time, since all of a batch is in memory: what is done is written down before, and a live screen never waits for an upload.
 - **Source files stay closed** if the settings say that imports do not count, as they never do for Turborepo ([#227](https://github.com/gkio/amy-lang/issues/227)): a first run with 1,000 projects takes 138 → 86 ms
   and 519 → 293 ms of processor time, 12 rounds in turns.
+- **Another version of a package** made everything run again, since the whole lockfile counted. Now it is read as a graph, and each project has a number for all that it reaches. Real lockfiles with up to 305 projects take 6 ms or less, and only
+  when they changed: the numbers are kept. Runs without a change of the lockfile take as long as before.
+- **While it watches,** the system says that something changed, and the dates say what. 300 projects on an M1 Max, 8 edits, from saving a file until its project is built: 32 ms, and 330 with `turbo watch`. Waiting takes no processor time. After 300 edits
+  it had 29 MB and as many open files as at the start.
+  - At first each event read all contents and all commands again: 49 ms for an edit. If the picture is the same, only files with other dates are read now, and commands only if a `.json` or `.env` file changed.
+  - Where the system cannot watch all files, looking once a second took 30 % of a processor for the same reason, and 43 % while refused files were asked for again each time. Now it is 2 %.
+  - It waits 15 ms until no more changes come, since going to another branch changes many files.
 - **A screen that waits for its next second** hid news for as long: only one alarm could be set, and a shorter one that came later was dropped. Now the newest one counts. Our own checks pressed a key first, which hid it.
 - **What misled us:** two versions with a cache each and one folder for both. Each one saw that the other had written its outputs, and built everything again.
 
