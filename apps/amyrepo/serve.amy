@@ -4,7 +4,7 @@
 //! It knows no HTTPS: put a server in front that does, before anybody uses it from another network.
 
 import { fileInfo, readFile, readFolder, remove, writeFile } from "fs"
-import { Request, Response, serve } from "http"
+import { App, Request, Response, serve } from "http"
 import { Atomic } from "shared"
 import { makeFolders } from "./cache"
 import { parseJson } from "./json"
@@ -26,23 +26,18 @@ export function serveResults(folder: string, token: string, address: string, por
   makeFolders(folder)
   const place: Place = { folder: folder.clone(), token: token.clone(), limit, added: new Atomic(0), count: new Atomic(0) }
   tidy(place)
-  try serve(port, request => try answer(place, request), { address: address.clone(), largestBody: LARGEST, listening })
+  try serve(port, (mut app: App) => answer(place, mut app), { address: address.clone(), largestBody: LARGEST, listening })
 }
 
-function answer(place: Place, request: Request): Response throws {
-  if (request.match("GET /health") != null) return { body: "fine\n" }
+function answer(place: Place, mut app: App) {
+  app.get("/health", _ => { return { body: "fine\n" } })
   // Whoever has no token learns nothing, not even what there is.
-  if (!isSameSecret(request.header("authorization") ?? "", `Bearer ${place.token}`)) return { status: 401, body: "the token is wrong or missing\n" }
-  if (request.match("GET /v8/artifacts/status") != null) return { type: "application/json", body: "{\"status\":\"enabled\"}" }
-  if (request.match("POST /v8/artifacts/events") != null) return {}
-  if (request.match("POST /v8/artifacts") != null) return known(place, request.body())
-  const put = request.match("PUT /v8/artifacts/:name")
-  if (put != null) return try keep(place, put.get("name"), request)
-  const get = request.match("GET /v8/artifacts/:name")
-  if (get != null) return found(place, get.get("name"), true)
-  const head = request.match("HEAD /v8/artifacts/:name")
-  if (head != null) return found(place, head.get("name"), false)
-  return { status: 404, body: "there is nothing\n" }
+  app.use(request => isSameSecret(request.header("authorization") ?? "", `Bearer ${place.token}`) ? null : { status: 401, body: "the token is wrong or missing\n" })
+  app.get("/v8/artifacts/status", _ => { return { type: "application/json", body: "{\"status\":\"enabled\"}" } })
+  app.post("/v8/artifacts/events", _ => { return {} })
+  app.post("/v8/artifacts", request => known(place, request.body()))
+  app.put("/v8/artifacts/:name", request => try keep(place, request.param("name"), request))
+  app.get("/v8/artifacts/:name", request => found(place, request.param("name")))
 }
 
 /// A name becomes a part of a path, so nothing else can be in it.
@@ -70,7 +65,7 @@ function keep(place: Place, name: string, request: Request): Response throws {
 struct Kept { urls: string[] }
 function line(text: string): string { return text.replaceAll("\n", " ") }
 
-function found(place: Place, name: string, wantsBody: bool): Response {
+function found(place: Place, name: string): Response {
   if (!isName(name)) return { status: 400, body: "this is no name for a result\n" }
   const path = `${place.folder}/${name}`
   let text = ""
@@ -81,7 +76,7 @@ function found(place: Place, name: string, wantsBody: bool): Response {
   const used = `${path}\0`
   // What nobody used for the longest time goes first.
   unsafe { utimes(__address(used.bytes()[0]), null) }
-  return { type: "application/octet-stream", headers, body: wantsBody ? text.slice(from, text.length).clone() : "" }
+  return { type: "application/octet-stream", headers, body: text.slice(from, text.length).clone() }
 }
 /// The two notes, and where the result itself begins.
 function notesIn(text: string): [string, string, i64] {
