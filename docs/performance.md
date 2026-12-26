@@ -395,8 +395,9 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** a lookup from the numbers of a unit to those of the program in `std/core.amy`. It changed the reports of all programs a little, also those of `amy build`. Still smaller units: `clang` needs about as long to start as to compile 500 lines.
 - **Cost:** 12 to 17 % more processor time if nothing is kept yet, since small functions are copied into more units, but that ends sooner too. The programs need the same cycles as with the old units (`jsonfmt --width 80` 1.00, `calls` 1.00, AmyBuild 1.01). For AmyBuild, 3 MB more in the
   cache, and one or two units for each edit next to the whole program, which was kept before too. From another folder, everything is compiled once more.
-- **Numbers** (one line added, M1 Max at load 100 to 250, in turns, the least of 4, 2 and 1): `calls` 2.1 → 0.5 s, AmyBuild 15.7 → 2.3, AmyBrew 35.8 → 11.3. Processor time of `clang`: `calls` 2.2 → 0.2 s, AmyBuild 17.7 → 0.3. With nothing kept: 2.3 → 1.4, 18.1 → 10.4 and 49.6 → 32.1 s. A text, a
-  line and a new function in these three each changed one unit and mostly the last one, of 24, 91 and 79.
+- **Numbers** (five usual edits, each from the state before: a comment, a text, a branch in a method, a new function, a new field in a struct; M1 Max at load 110 to 150, in turns, one run each): `calls` 1.4 to 1.9 → 0.2 to 0.5 s, 3.1 to 8.0 times sooner. AmyBuild 5.3 to 10.1 → 1.3 to 2.5 s, 2.1
+  to 6.1 times. The first four changed 1 to 3 units of 24 and 91, the field 6 and 30. AmyBrew after one more line, one run at load 200: 35.8 → 11.3 s.
+- **Still much to compile:** a new field in a struct that is used nearly everywhere, since it is in the code of all that touch it: 19 of 24 units of `calls` (2.3 times sooner) and 34 of 91 of AmyBuild (1.3 times).
 - **Left:** what is not `clang`: reading and checking all files again (AmyBrew 1.3 s of processor time), cutting (0.3), and putting the units together.
 
 ### A long top level calls its functions ([#64](https://github.com/gkio/amy-lang/issues/64))
