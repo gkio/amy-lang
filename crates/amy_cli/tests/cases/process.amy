@@ -1,8 +1,9 @@
 import { currentFolder, env } from "process"
 import { run, start } from "programs"
 import { Atomic } from "shared"
-import { Group } from "tasks"
+import { Group, sleep } from "tasks"
 import { now } from "clock"
+import { exists } from "fs"
 
 print(`${env("PATH") != null} ${env("AMY_NOT_THERE") == null} ${(try currentFolder()).startsWith("/")}`)
 //= true true true
@@ -56,16 +57,18 @@ print((try run("true", [], large)).code)
 //= EINVAL
 //= 143
 
-// A time limit ends it, and with `group` also what it started.
-const start1 = now()
+// A time limit ends it, and with `group` also what it started: that would write a file otherwise.
+const file = "/tmp/amy-process-case"
+const begin = now()
 try {
   const group = new Group()
   try group.limit(100)
-  try group.task(() => { try run("sh", ["-c", "sleep 30 & echo $! > /tmp/amy-process-case; wait"], "", { group: true }) })
-} catch (e) { print(`${e.code} ${now() - start1 < 5000000000}`) }
-print((try run("sh", ["-c", "sleep 0.1; kill -0 $(cat /tmp/amy-process-case) 2>/dev/null; echo $?; rm /tmp/amy-process-case"])).output.trim())
+  try group.task(() => { try run("sh", ["-c", `(sleep 0.6; echo late > ${file}) & sleep 30`], "", { group: true }) })
+} catch (e) { print(`${e.code} ${now() - begin < 5000000000}`) }
+try sleep(900)
+print(exists(file))
 //= TIMEOUT true
-//= 1
+//= false
 
 // Many at once, each in a light task.
 const sum = new Atomic(0)
