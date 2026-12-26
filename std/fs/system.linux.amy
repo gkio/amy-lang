@@ -5,6 +5,8 @@ export const nameAt = 19;
 /// Where `stat` puts the time of the last change, in seconds and then nanoseconds, and the size, counted in 8 bytes.
 export const modifiedAt = 11;
 export const sizeAt = 6;
+/// O_WRONLY | O_CREAT | O_APPEND.
+export const appending: i32 = 0x441;
 
 extern function getrlimit(kind: i32, limit: Ptr<i64>): i32;
 extern function setrlimit(kind: i32, limit: Ptr<i64>): i32;

@@ -461,6 +461,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** (processor time on a busy Linux server): 100, 400 and 1,600 functions took 1.9 s, 20.8 s and over a minute, and take 2.7, 7.3 and 26.8.
 - **Left:** a chain of 400 functions that each have one caller still becomes one function, which takes `amy build` 36 s. `amy run` needs 2.5, as it cuts the chain. Only a generated program looks like that.
 
+### A change is added to a file instead of writing all of it ([#182](https://github.com/gkio/amy-lang/pull/182))
+
+- **Why:** `"fs"` could only replace a file, so one more line meant writing everything again, and often reading it too. The kanban board wrote all cards for each change.
+- **Decision:** `appendFile` in `"fs"`. The board stays one file: all of it as JSON, then a line for each change, with the version of the board and a sum. A start does the changes again. The first change after a start and each megabyte
+  of lines write a new file, which takes the name of the old one. In any doubt the whole board is written as before: after an error, and if size or date of the file are not what this program left.
+- **The trap:** ext4 brings a file that replaces another one to the disk within 5 seconds, but begins with appended data only after 30. So lines alone would lose more when the power fails. A thread calls `fsync` one second after a change,
+  once for all changes until then, and a new file is on the disk before it gets the name.
+- **Not taken:** the lines in a second file. Both belong together, but a backup can have one of them, and an older program shows the board without the changes. `fsync` before each answer: all others wait for the disk then.
+- **Cost:** the program is 35 KB larger, and a start with a full megabyte of lines takes 0.2 s more. Looking at size and date takes 4 of the 56 µs of a change.
+- **Numbers** (M1 Max at load 110, old and new in turns): one line more in a file of 16 MB 6.4 → 0.03 ms, the same for 256 KB. Moving a card over HTTP, median of 5 runs: 20 cards 1.0 → 0.34 ms, 2,000 cards (1 MB) 1.7 → 0.38, and with 40 MB of
+  text 25 → 0.45, with 1.7 GB → 166 MB of memory.
+
 ### LSP tests reuse their large-stack workers
 
 - **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.

@@ -1,0 +1,142 @@
+//! Keeps the board in one file, `board.json`: first all of it as JSON, then one line for each change since that was written. So
+//! a change writes a hundred bytes, however large the board is.
+//!
+//! A line is `+`, a sum of what follows, a space, and the change as JSON. In JSON no line can begin with `+`. So this finds the end
+//! of the board, also if somebody has formatted it, and older versions of this program stop there with an error instead of
+//! showing a board without the changes.
+
+import { Board, change, emptyBoard } from "./board"
+import { appendFile, exists, fileInfo, readFile, writeFile } from "fs"
+import { systemError } from "system"
+
+/// So many bytes of lines are written before the whole board is again. Doing them again at the start takes 0.2 s then.
+const MOST_LINES = 1000000
+
+extern function open(path: Ptr<u8>, flags: i32, ...): i32
+extern function fsync(file: i32): i32
+extern function close(file: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+
+/// A change as somebody asked for it, which gives the same board when it is done again. What `change` allowed once, it has to
+/// allow later too: `store.test.amy` has a file of today.
+struct Step {
+  /// Of the board after this change.
+  version: i64
+  now: i64
+  action: string
+  fields: Map<string, string>
+}
+
+export struct Store {
+  board: Board
+  _folder: string
+  /// How many bytes of lines there are.
+  _lines: i64
+  /// The file as this program left it: how long it is, and when it was changed. -1 if it may end in the middle of a line.
+  _size: i64
+  _changed: i64
+
+  /// Changes the board, and keeps that. An error with the code WRONG has changed nothing. After any other the board is
+  /// changed but not kept, and the next change tries to keep both.
+  mut change(action: string, fields: Map<string, string>, now: i64): string throws {
+    const answer = try change(mut this.board, action, fields, now)
+    const line = lineOf(`{"version":${this.board.version},"now":${now},"action":${JSON.stringify(action)},"fields":${JSON.stringify(fields)}}`)
+    const file = fileOf(this._folder)
+    const adds = this._isAsLeft() && this._lines + line.length <= MOST_LINES
+    this._changed = -1
+    if (adds) {
+      try appendFile(file, line)
+      this._size += line.length
+      this._lines += line.length
+    } else {
+      this._size = try this._writeBoard()
+      this._lines = 0
+    }
+    const info = fileInfo(file)
+    if (info != null && info.size == this._size) this._changed = info.changed
+    return answer
+  }
+
+  /// A line only goes behind what this program has written. In any doubt, the whole board is written, as it was before there
+  /// were lines: after a start, after an error, and if somebody else has changed, replaced or deleted the file.
+  _isAsLeft(): bool {
+    const info = fileInfo(fileOf(this._folder))
+    return info != null && info.size == this._size && info.changed == this._changed
+  }
+
+  /// Returns its size. If this stops anywhere, there is the file from before or the new one, each with all that was answered.
+  /// The disk has the new one before it gets the name, so that this is also true when the power fails.
+  _writeBoard(): i64 throws {
+    const file = fileOf(this._folder)
+    let text = JSON.stringify(this.board)
+    text.push("\n")
+    try writeFile(`${file}.new`, text)
+    try sync(`${file}.new`)
+    try renameFile(`${file}.new`, file)
+    // Not every file system can do this for a folder.
+    try { sync(this._folder) } catch {}
+    return text.length
+  }
+
+  /// For when the system could not bring the lines to the disk.
+  mut distrustLines() { this._changed = -1 }
+}
+
+/// Reads the board and does what the lines say. What cannot be read is an error, and the file stays as it is.
+export function openStore(folder: string): Store throws {
+  const file = fileOf(folder)
+  if (!exists(file)) return { board: emptyBoard(), _folder: folder.clone(), _lines: 0, _size: 0, _changed: -1 }
+  const text = try readFile(file)
+  let end = text.length
+  // After a loss of power, a file can end in zeros where the disk did not have a line yet.
+  while (end > 0 && text[end - 1] == 0) end--
+  const first = text.indexOf("\n+")
+  let board: Board = try JSON.parse(text.slice(0, first ?? end))
+  let at = first == null ? end : first + 1
+  while (at < end) {
+    // Without its end, a line was being written when the program or the computer stopped, and nobody got an answer.
+    const stop = text.indexOf("\n", at)
+    if (stop == null) break
+    try { redo(mut board, text.slice(at, stop + 1)) } catch (e) {
+      throw new Error(`${file} is damaged at byte ${at}, after version ${board.version} of the board: ${e.message}. To go on without this and all later changes, cut the file there.`)
+    }
+    at = stop + 1
+  }
+  return { board, _folder: folder.clone(), _lines: 0, _size: 0, _changed: -1 }
+}
+
+function redo(mut board: Board, line: string) throws {
+  const space = line.indexOf(" ")
+  const json = space == null ? "" : line.slice(space + 1, line.length - 1)
+  if (line != lineOf(json)) throw new Error("this is not what was written")
+  const step: Step = try JSON.parse(json)
+  if (step.version != board.version + 1) throw new Error(`the next change is for version ${step.version}`)
+  try change(mut board, step.action, step.fields, step.now)
+}
+
+/// With FNV-1a, which notices every change of a single byte.
+function lineOf(json: string): string {
+  let sum: u64 = 14695981039346656037
+  for (const byte of json.bytes()) sum = (sum ^ byte as u64) * 1099511628211
+  return `+${sum} ${json}\n`
+}
+
+export function fileOf(folder: string): string { return `${folder}/board.json` }
+
+function renameFile(from: string, to: string) throws {
+  const a = `${from}\0`
+  const b = `${to}\0`
+  unsafe { if (rename(__address(a.bytes()[0]), __address(b.bytes()[0])) != 0) throw systemError("cannot rename", from) }
+}
+
+/// Waits until the disk has what is in a file or folder. Left alone, Linux begins with what was appended after half a minute.
+export function sync(path: string) throws {
+  const name = `${path}\0`
+  unsafe {
+    // 0 is O_RDONLY.
+    const file = open(__address(name.bytes()[0]), 0)
+    if (file < 0) throw systemError("cannot open", path)
+    if (fsync(file) != 0) { const error = systemError("cannot write", path); close(file); throw error }
+    close(file)
+  }
+}

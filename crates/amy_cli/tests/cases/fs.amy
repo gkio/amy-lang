@@ -1,4 +1,4 @@
-import { exists, fileInfo, watchFiles, openFile, readFile, remove, writeFile } from "fs"
+import { appendFile, exists, fileInfo, watchFiles, openFile, readFile, remove, writeFile } from "fs"
 const path = "/tmp/amy-fs-case.txt";
 
 try writeFile(path, "one\ntwo\n");
@@ -13,6 +13,19 @@ print(`[${try readFile(path)}]`);
 try writeFile(path, "");
 print(`[${try readFile(path)}]`);
 //= []
+
+// Adding keeps what is there, and creates what is not.
+try appendFile(path, "one\n");
+try appendFile(path, "two");
+print(`[${try readFile(path)}]`);
+try remove(path);
+try appendFile(path, "new");
+print(`[${try readFile(path)}]`);
+try { appendFile("/tmp", "x"); } catch (e) { print(`${e.code}: ${e}`); }
+//= [one
+//= two]
+//= [new]
+//= EISDIR: cannot open /tmp: Is a directory
 
 // More than one read's worth, and a size that is a power of two.
 let text = "0123456789abcdef";

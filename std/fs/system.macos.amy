@@ -5,6 +5,8 @@ export const nameAt = 21;
 /// Where `stat` puts the time of the last change, in seconds and then nanoseconds, and the size, counted in 8 bytes.
 export const modifiedAt = 6;
 export const sizeAt = 12;
+/// O_WRONLY | O_CREAT | O_APPEND.
+export const appending: i32 = 0x209;
 
 // ---- watching, with kqueue ----
 
