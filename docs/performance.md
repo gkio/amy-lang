@@ -452,6 +452,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - Baselines above their box were aligned wrongly, and `grid-row: 1000000` took 246 MiB (#84). A box lost the margins at its top while it was measured (#96).
 - What was written before `__error()` could change the number that the program asked for (#88).
 
+### Watching files leaves some free for the rest of the program
+
+- **Why:** on macOS, each watched file is an open one, and a program could have at most 10,240. A larger project used up all of them. Then nothing else could be opened: no file, and no connection. `amybuild dev` did not answer any more, and
+  looked at all modules every 5 ms, since it knew that some are not watched.
+- **Decision:** `watchPath` doubles the limit when it needs more, up to a quarter of `kern.maxfilesperproc`, which is 61,440 files here. It stays away from the last 1,024 numbers, or from the last eighth if there are few. What does not fit
+  is refused with -1, as `add` always could. AmyBuild then looks at all modules in turn, about once a second, instead of at all of them 200 times.
+- **The trap:** programs that are started from this one inherit the limit, and old ones close every number below it when they start. That takes 2 ms at 10,240, 14 at 61,440 and 100 at 245,760. So only who watches that many files gets a higher
+  limit, and servers stay at 10,240. macOS 27 gives only 25 files if the limit is between 26 and 50, so a test with so few shows nothing.
+- **Not taken:** FSEvents, which needs no open files. It is a framework with a thread of its own, reports a change after 5 to 23 ms instead of 0.5, and says less about what happened. It stays the way for projects with more than 60,000 files.
+- **Cost:** two more small calls of the system for each file that is watched. Linux needs one open file for all, and stays as it is.
+- **Numbers** (M1 Max at load 200 and more, `ulimit -Sn 256`): with 12,000 modules, `amybuild dev` answered nothing after 9 s and took 1.2 s of processor time in 5 s of rest. Now it answers in 1 to 8 ms and rests. If only 4,000 files are allowed,
+  it takes 0.3 s in 5 s, and hears of a change in a module that is not watched after 0.3 to 0.6 s.
+
 ### Wide struct literals
 
 - **Why:** The checker searched the declaration and the values already given for each field.

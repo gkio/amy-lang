@@ -102,7 +102,7 @@ print(numbers.length)
 | `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file: for data that matters, write another one and [rename](#not-there) it |
 | `exists(path): bool`, `remove(path) throws` | |
 | `fileInfo(path): FileInfo \| null` | `info.size` in bytes and `info.modified`, nanoseconds since 1970, without opening the file; `null` if there is none. `info.changed` is a date that no program can set: a cache of what is in files compares all three, since npm gives all files the same `modified` |
-| `watchFiles(): FileWatcher throws` | `watcher.add(path): i64` for a file and `addFolder(path)` for a folder give a number, or -1; `const signal = watcher.signal()` gives a `ChangeSignal`, then `signal.wait(ms, mut changed: i64[]): bool` waits for a change and puts those numbers into `changed`; `add` again after a change |
+| `watchFiles(): FileWatcher throws` | `watcher.add(path): i64` for a file and `addFolder(path)` for a folder give a number, or -1 if the system refuses or, on macOS, too few files would be left to open (from about 60,000 on): look at those yourself now and then; `const signal = watcher.signal()` gives a `ChangeSignal`, then `signal.wait(ms, mut changed: i64[]): bool` waits for a change and puts those numbers into `changed`; `add` again after a change |
 | `readFolder(path): FolderEntry[] throws` | `entry.name` without the folder, `entry.isFolder`; sort them yourself |
 
 | `openFile(path): File throws`, `file.read(mut text): i64 throws` | for large files: adds up to 64 KiB to `text`, returns how many bytes, 0 at the end; `text.clear()` in between |

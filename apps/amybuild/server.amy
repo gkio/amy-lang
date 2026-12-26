@@ -27,7 +27,7 @@ struct Message {
 /// How long to wait, in milliseconds, for the system to say that a file changed. Looking anyway covers what it does not
 /// tell, and often if it refused to watch something.
 const PATIENCE = 1000
-const DEAF_PATIENCE = 5
+const DEAF_PATIENCE = 25
 
 /// The project, and the pages that want to hear about it.
 struct Hub {
