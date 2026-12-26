@@ -1,5 +1,5 @@
 import { serve } from "http";
 struct Window { handle: Ptr<u8>, width: i64 }
 const window: Window = { handle: null, width: 80 };
-try serve(0, request => ({ body: `${window.width}` }));
+try serve(0, app => { app.get("/", () => ({ body: `${window.width}` })); });
 //! 4: this function uses `window`, which cannot go to another thread: Window has the field `handle`, and nothing checks who else uses the memory behind a `Ptr`

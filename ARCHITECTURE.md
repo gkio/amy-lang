@@ -552,13 +552,14 @@ list of what addresses are for.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself
   orders nothing. A race between two tasks on one thread would be hidden otherwise.
 
-**The web server is written twice only where it waits.** `next` waits for all connections at once and keeps the state of
+**The web server is written twice only where it waits.** `Server.answer` waits for all connections at once and keeps the state of
 each in a list. `serve` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
 answer and refusing what is malformed are the same functions. `serve` sends all answers that are ready together, before it
 waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
 
-- *Why routes are matched in the handler.* A list of routes with a function each, as Express has it, would need functions that are kept. These cannot fail, cannot go
-  to another thread, and take what they use along, so all of them could not share one store. `request.match` needs none of that, and allocates only for what it finds.
+- *Why the routes run for each request.* Express, Hono and Go keep a table of functions. In Amy, functions that are kept cannot fail or go to another thread, and take what they
+  use along, so they could not share a store. So `app.get` keeps nothing: it compares the path and calls the handler at once. LLVM builds it in, and it can use all that is
+  around it. The price is that a request goes past each route before its own, see [performance](docs/performance.md).
 - *Why pieces are written by the handler.* For the same reason: `reply` is lent to it for as long as it runs. Whoever does not want it leaves out the parameter.
 - *Chunks* are checked as they arrive and put together where they are once the last one is there. What is refused in the middle of a body closes the connection, since nobody
   knows where the next request would begin.

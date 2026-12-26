@@ -1,23 +1,22 @@
 // Answers many requests at the same time, also while some of them wait. In another terminal:
 //
 //     curl http://127.0.0.1:8080/slow & curl http://127.0.0.1:8080
-import { serve } from "http"
+import { Response, serve } from "http"
 import { Mutex } from "shared"
 import { sleep } from "tasks"
 
 // Several answers are in progress at once, so they take turns to count.
 const visits = new Mutex(new Map<string, i64>())
-try serve(8080, request => {
-  const count = visits.use(all => {
-    const count = (all.get(request.path()) ?? 0) + 1
-    all.set(request.path(), count)
-    return count
+try serve(8080, app => {
+  app.use(request => {
+    const count = visits.use(all => {
+      const count = (all.get(request.path()) ?? 0) + 1
+      all.set(request.path(), count)
+      return count
+    })
+    print(`${request.path()} was asked for, ${count} times by now`)
+    return null
   })
-  print(`${request.path()} was asked for, ${count} times by now`)
-  if (request.path() == "/") return { body: "Hello from Amy\n" }
-  if (request.path() == "/slow") {
-    try sleep(2000)
-    return { body: "That took two seconds\n" }
-  }
-  return { body: `There is no ${request.path()}\n`, status: 404 }
+  app.get("/", () => Response.text("Hello from Amy\n"))
+  app.get("/slow", () => { try sleep(2000); return Response.text("That took two seconds\n") })
 }, { listening: port => print(`http://127.0.0.1:${port}`) })

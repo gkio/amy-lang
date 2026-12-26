@@ -1,11 +1,12 @@
-//! An HTTP/1.1 server. There are two ways to answer requests, which read and write them with the same functions.
+//! An HTTP/1.1 server. There are two ways to answer requests, which read and write them with the same functions. Both run the routes of
+//! the program for each request, see `App`.
 //!
 //! With `serve`, each connection has a light task, and the program answers many requests at the same time. A connection
 //! has buffers of its own, and lets go of large ones when it has nothing to do. If there are many, those that are silent for longer
 //! have no task either: see `http/resting`.
 //!
-//! With a `Server`, one thread serves all connections: `next` waits until some have sent something and hands their
-//! requests to the program one by one, and `respond` sends what the program answers. Idle connections have no buffers. The server
+//! With a `Server`, one thread serves all connections: `answer` waits until some have sent something and answers their
+//! requests one by one. Idle connections have no buffers. The server
 //! has one for reading and one for writing, and a connection only keeps what was cut off: the start of a request, or the
 //! rest of an answer.
 
@@ -82,41 +83,38 @@ export struct Request {
   _text: string
   _start: i64
   _head: Head
-  _number: i64
   _socket: i64
+  /// The path of the route that was taken, such as `/users/:id`.
+  _route: string
 
   method(): ref string { return this._part(0, this._head.methodEnd); }
 
   /// The path and the query, as they were sent.
-  url(): ref string {
-    const target = this._part(this._head.methodEnd + 1, this._head.targetEnd);
-    // Clients may send the whole address, as they do to a proxy.
-    if (!target.startsWith("http://") && !target.startsWith("https://")) return target;
-    const path = target.indexOf("/", 8);
-    return path == null ? "/" : target.slice(path, target.length);
-  }
+  url(): ref string { const [from, to] = this._place(false); return this._text.slice(from, to); }
 
   /// The path as it was sent, without the query and with escapes such as `%20`.
-  path(): ref string {
-    const url = this.url();
-    return url.slice(0, url.indexOf("?") ?? url.length);
+  path(): ref string { const [from, to] = this._place(true); return this._text.slice(from, to); }
+
+  /// Where the path is in the text, and the query if it is not only `path`.
+  _place(path: bool): [i64, i64] {
+    let from = this._start + this._head.methodEnd + 1;
+    let to = this._start + this._head.targetEnd;
+    const target = this._text.slice(from, to);
+    // Clients may send the whole address, as they do to a proxy.
+    if (target.startsWith("http://") || target.startsWith("https://")) {
+      const slash = target.indexOf("/", 8);
+      // Without a path it is `/`, and there is one behind `http:`.
+      if (slash == null) { from += target.indexOf("/") ?? 0; to = from + 1; }
+      else from += slash;
+    }
+    return [from, path ? this._text.slice(0, to).indexOf("?", from) ?? to : to];
   }
 
-  /// Whether the request is one for `pattern`, such as `"GET /users/:id"`, and what stands in the places of the names. A name stands for
-  /// one part of the path, and `*` at the end for all that is left, which can be nothing. Without a method, each fits.
-  /// `GET` also fits `HEAD`: that is the same answer without its body.
-  match(pattern: string): Match | null {
-    const space = pattern.indexOf(" ");
-    if (space != null) {
-      const [wanted, method] = [pattern.slice(0, space), this.method()];
-      if (method != wanted && !(method == "HEAD" && wanted == "GET")) return null;
-    }
-    const path = this.path();
-    const first = space == null ? 0 : space + 1;
-    let found: Match = { _parts: [] };
-    if (!fits(path, pattern, first, false, mut found)) return null;
-    fits(path, pattern, first, true, mut found);
-    return found;
+  /// What stands in the path for a name of the route, without escapes: `param("id")` for `"/users/:id"`, and `param("*")` for the end of `"/files/*"`.
+  param(name: string): string {
+    let found: string | null = null;
+    if (name != "") fits(this.path(), this._route, name, mut found);
+    return found ?? panic(`the route "${this._route}" has no \`${name}\``);
   }
 
   /// The value of a field behind the `?`, without escapes. The first one if there are several.
@@ -171,31 +169,19 @@ export struct Request {
   _part(from: i64, to: i64): ref string { return this._text.slice(this._start + from, this._start + to); }
 }
 
-/// What stands in the places of the names in a pattern.
-export struct Match {
-  _parts: [string, string][]
-
-  /// The part of the path for `name`, without escapes. `get("*")` is what the star stands for.
-  get(name: string): ref string {
-    for (const [each, value] of this._parts) if (each == name) return value;
-    panic(`the pattern has no \`${name}\``);
-  }
-}
-
-/// Whether a path is one for the pattern that begins at `first`. `found` gets the parts if somebody `wants` them: most patterns do not fit,
-/// and should cost no memory.
-function fits(path: string, pattern: string, first: i64, wants: bool, mut found: Match): bool {
-  let [p, at] = [first, 0];
-  while (p < pattern.length) {
-    const starts = p > first && pattern[p - 1] == "/";
-    if (starts && pattern[p] == "*" && p + 1 == pattern.length) {
-      if (wants) found._parts.push(["*", decodeURIComponent(path.slice(at, path.length))]);
+/// Whether a path is one for a route. `found` gets the part for the name that is `wanted`.
+function fits(path: string, route: string, wanted: string, mut found: string | null): bool {
+  let [p, at] = [0, 0];
+  while (p < route.length) {
+    const starts = p > 0 && route[p - 1] == "/";
+    if (starts && route[p] == "*" && p + 1 == route.length) {
+      if (wanted == "*") found = decodeURIComponent(path.slice(at, path.length));
       return true;
     }
-    if (starts && pattern[p] == ":") {
-      const [last, end] = [pattern.indexOf("/", p) ?? pattern.length, path.indexOf("/", at) ?? path.length];
+    if (starts && route[p] == ":") {
+      const [last, end] = [route.indexOf("/", p) ?? route.length, path.indexOf("/", at) ?? path.length];
       if (end == at) return false;
-      if (wants) found._parts.push([pattern.slice(p + 1, last).clone(), decodeURIComponent(path.slice(at, end))]);
+      if (wanted != "" && route.slice(p + 1, last) == wanted) found = decodeURIComponent(path.slice(at, end));
       p = last;
       at = end;
       continue;
@@ -203,7 +189,7 @@ function fits(path: string, pattern: string, first: i64, wants: bool, mut found:
     if (at >= path.length) return false;
     const code = escaped(path, at);
     // An escaped slash is a part of a name, and none between two.
-    if (code == 47 || (code < 0 ? path[at] as i64 : code) != pattern[p] as i64) return false;
+    if (code == 47 || (code < 0 ? path[at] as i64 : code) != route[p] as i64) return false;
     at += code < 0 ? 1 : 3;
     p++;
   }
@@ -451,6 +437,8 @@ export struct Response {
 
   static json<T>(value: T, status: i64 = 200): Response { return { body: JSON.stringify(value), status, type: "application/json" }; }
 
+  static text(own body: string, status: i64 = 200): Response { return { body, status }; }
+
   static html(own body: string, status: i64 = 200): Response { return { body, status, type: "text/html; charset=utf-8" }; }
 
   /// Sends the client to another address. With 303 it asks for that with `GET`, with 307 and 308 in the same way as before.
@@ -483,7 +471,7 @@ export struct Response {
 struct Sent { file: Content, size: i64, tag: string }
 
 /// The file at `path` in `folder`, or 404. `path` is what a request asks for, without escapes, as in
-/// `files("public", asset.get("*"))` for the pattern `"GET /assets/*"`. If it is a folder, that is the `index.html` in it.
+/// `files("public", request.param("*"))` for the route `"/assets/*"`. If it is a folder, that is the `index.html` in it.
 /// Nothing outside of `folder` can be asked for, and nothing with a name that starts with a dot, except for `.well-known`. Links are followed.
 export function files(folder: string, path: string): Response {
   const missing: Response = { body: "Not Found", status: 404 };
@@ -541,6 +529,140 @@ export function cookie(name: string, value: string, options: CookieOptions = {})
   return ["set-cookie", text];
 }
 
+// ---- routes ----
+
+/// The routes of a program, which run for each request, one after the other. The first one that fits answers it:
+///
+///     try serve(8080, app => {
+///       app.get("/", () => Response.html("<h1>Hello</h1>"))
+///       app.get("/users/:id", request => Response.text(request.param("id")))
+///     })
+///
+/// If none fits, the client gets 404, or 405 if there is one for another method. If a handler fails, the error is printed, and the answer has the status
+/// 500. Only an error with the code `"BAD_REQUEST"` is the mistake of the client: that gets 400 and the message.
+///
+/// So what is to stay between requests belongs outside of the function that has the routes.
+export struct App {
+  _request: Request
+  _reply: Reply
+  /// Whether a route has taken the request, and its answer. That is `null` if it failed after it had started to write.
+  _taken: bool
+  _answer: Response | null
+  /// The methods of the routes that would have fitted.
+  _allowed: string
+  /// Where the path is in the text of the connection. Each route asks for it.
+  _from: i64
+  _to: i64
+
+  /// Answers `GET` for a path with what `handler` returns, and `HEAD` with the same without its body. In the path, `:id` stands for one part, and `*` at the
+  /// end for all that is left, which can be nothing: see `request.param`.
+  ///
+  /// A handler that sends its answer in pieces takes a second parameter: see `Reply`.
+  mut get<E>(path: string, handler: (request: Request, mut reply: Reply) => Response throws E) { this.on("GET", path, handler); }
+  mut post<E>(path: string, handler: (request: Request, mut reply: Reply) => Response throws E) { this.on("POST", path, handler); }
+  mut put<E>(path: string, handler: (request: Request, mut reply: Reply) => Response throws E) { this.on("PUT", path, handler); }
+  mut patch<E>(path: string, handler: (request: Request, mut reply: Reply) => Response throws E) { this.on("PATCH", path, handler); }
+  mut delete<E>(path: string, handler: (request: Request, mut reply: Reply) => Response throws E) { this.on("DELETE", path, handler); }
+
+  /// The same for every method.
+  mut all<E>(path: string, handler: (request: Request, mut reply: Reply) => Response throws E) { this.on("", path, handler); }
+
+  /// The same for any other method.
+  mut on<E>(method: string, path: string, handler: (request: Request, mut reply: Reply) => Response throws E) {
+    if (!this._takes(method, path)) return;
+    try { const answer = try handler(this._request, mut this._reply); try this._finish(answer); } catch (error) { this._fail(error); }
+  }
+
+  /// Answers with the files in `folder`: `app.files("/assets/*", "public")`. See `files`.
+  mut files(path: string, folder: string) { this.get(path, request => files(folder, request.param("*"))); }
+
+  /// Runs `check` before the routes that come after this. If it returns an answer, that is the one, and with `null`, they go on:
+  /// `app.use(request => request.header("key") == key ? null : { status: 401 })`.
+  mut use<E>(check: (request: Request) => Response | null throws E) {
+    if (this._taken) return;
+    try {
+      const answer = try check(this._request);
+      if (answer == null) return;
+      this._taken = true;
+      try this._finish(answer);
+    } catch (error) { this._fail(error); }
+  }
+
+  /// Adds a header to the answer of each route that comes after this, whatever that is, also 404: `app.header("access-control-allow-origin", "*")`.
+  mut header(own name: string, own value: string) { if (!this._taken) this._reply._headers.push([name, value]); }
+
+  mut _takes(method: string, path: string): bool {
+    if (this._taken) return false;
+    if (path.length == 0 || path[0] != "/") panic(`the route "${path}" has to begin with a slash`);
+    let nothing: string | null = null;
+    if (!fits(this._request._text.slice(this._from, this._to), path, "", mut nothing)) return false;
+    const asked = this._request.method();
+    if (method != "" && asked != method && !(asked == "HEAD" && method == "GET")) {
+      if (this._allowed != "") this._allowed += ", ";
+      this._allowed += method;
+      return false;
+    }
+    this._request._route = path.clone();
+    this._taken = true;
+    return true;
+  }
+
+  mut _finish(own response: Response) throws {
+    let answer = response;
+    // With a file, this would be lost without a word.
+    if (this._reply._started) { if (answer.file != null) throw new Error("a file cannot follow after `start`", "EINVAL"); }
+    else { this._reply._addHeaders(mut answer); try check(answer); }
+    this._answer = answer;
+  }
+
+  mut _fail(error: Error) {
+    const reply = this._reply;
+    this._taken = true;
+    this._answer = null;
+    if (reply._started && reply._headOnly && error.code == "NO_BODY") { this._answer = {}; return; }
+    // A client that leaves is no mistake of the program.
+    const gone = reply._started && ["EPIPE", "ECONNRESET", "TIMEOUT"].includes(error.code);
+    const isClients = !reply._started && error.code == "BAD_REQUEST";
+    if (!isClients && !gone && !shouldStop()) printError(error);
+    if (!reply._started) this._own(isClients ? { body: error.message.clone(), status: 400 } : { status: 500 });
+  }
+
+  /// Answers for the program, with the headers that it wants for all.
+  mut _own(own response: Response) {
+    let answer = response;
+    const status = answer.status;
+    this._reply._addHeaders(mut answer);
+    try { try check(answer); this._answer = answer; } catch (error) { this._answer = { status }; }
+  }
+
+  /// The answer for the request, or `null` if a handler failed after it had started to write: then the client must not take that for all.
+  mut _run<E>(routes: (mut app: App) => void throws E): Response | null {
+    this._taken = false;
+    if (this._allowed.length > 0) this._allowed._clear();
+    if (this._reply._headers.length > 0) this._reply._headers = [];
+    const [from, to] = this._request._place(true);
+    this._from = from;
+    this._to = to;
+    try { try routes(mut this); } catch (error) { this._fail(error); }
+    if (!this._taken) {
+      const allowed = this._allowed.clone();
+      const status = allowed == "" ? 404 : 405;
+      this._own({ body: reason(status).clone(), status, headers: allowed == "" ? [] : [["allow", allowed]] });
+    }
+    let answer: Response | null = null;
+    exchange(mut answer, mut this._answer);
+    return answer;
+  }
+}
+
+function newApp(socket: i64, patience: i64): App {
+  return {
+    _request: { _text: "", _start: 0, _head: refuse(0), _socket: socket, _route: "" },
+    _reply: { _socket: 0, _out: "", _date: "", _patience: patience, _headers: [], _old: false, _headOnly: false, _keep: true, _started: false, _broken: false },
+    _taken: false, _answer: null, _allowed: "", _from: 0, _to: 0,
+  };
+}
+
 // ---- one request after the other ----
 
 struct Connection {
@@ -584,9 +706,6 @@ export struct Server {
   /// How much of `_received` is dealt with, and how much of `_answers` is sent.
   _done: i64
   _sent: i64
-  /// Number of the last request handed out, and whether it still needs an answer.
-  _number: i64
-  _waiting: bool
   _second: i64
   _date: string
 
@@ -599,14 +718,20 @@ export struct Server {
     return {
       port: ear.port, _listener: ear.file, _paused: false, _connections: [], _watcher: ears,
       _at: 0, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
-      _number: 0, _waiting: false, _second: 0, _date: "",
+      _second: 0, _date: "",
     };
   }
 
-  /// Waits for a request from any connection. The one before gets the status 500 if the program has
-  /// not answered it.
-  mut next(): Request {
-    if (this._waiting) this._answer({ status: 500 }, false);
+  /// Waits for a request from any connection, and answers it: see `App`. A file is read as a whole, so large ones are for `serve`, as are answers in pieces.
+  mut answer<E>(routes: (mut app: App) => void throws E) {
+    let app = newApp(0, 0);
+    this._next(mut app._request);
+    let answer = app._run(routes) ?? { status: 500 };
+    if (answer.file != null) answer = loaded(app._request, answer);
+    this._answer(answer, app._request.method() == "HEAD");
+  }
+
+  mut _next(mut request: Request) {
     while (true) {
       if (!this._busy) { this._find(); continue; }
       if (this._connections[this._socket()].closing) { this._leave(this._send()); continue; }
@@ -626,24 +751,13 @@ export struct Server {
       let text = this._received.slice(this._done, this._done + head.end).clone();
       joinChunks(mut text, 0, mut head);
       this._done += head.end;
-      this._number++;
-      this._waiting = true;
-      return { _text: text, _start: 0, _head: head, _number: this._number, _socket: at };
+      request = { _text: text, _start: 0, _head: head, _socket: at, _route: "" };
+      return;
     }
-  }
-
-  /// Answers the request that `next` returned last. If that does not work, such as with a line break in a header, the error is
-  /// printed, and the client gets the status 500. A file is read as a whole, so large ones are for `serve`.
-  mut respond(request: Request, own response: Response) {
-    if (!this._waiting || request._number != this._number) panic("this request has been answered already");
-    let answer = checked(response);
-    if (answer.file != null) answer = loaded(request, answer);
-    this._answer(answer, request.method() == "HEAD");
   }
 
   /// `headOnly` leaves out the body, but not its length.
   mut _answer(response: Response, headOnly: bool) {
-    this._waiting = false;
     writeHead(mut this._answers, this._date, response, response.body.length, this._connections[this._socket()].closing);
     if (hasBody(response.status) && !headOnly) this._answers.push(response.body);
   }
@@ -814,15 +928,12 @@ export struct ServeOptions {
   listening: ((port: i64) => void) | null = null
 }
 
-/// Answers every request with what `handler` returns for it. Each connection has a light task, so this can answer many
-/// requests at the same time, and those of one connection in their order. If `handler` fails, the error is printed, and the
-/// answer has the status 500. Only an error with the code `"BAD_REQUEST"` is the mistake of the client: that gets 400 and the message.
-///
-/// A handler that wants to send its answer in pieces takes a second parameter, `mut reply`: see `Reply`.
+/// Answers every request with the first route that fits, see `App`. Each connection has a light task, so this can answer many
+/// requests at the same time, and those of one connection in their order.
 ///
 /// This goes on until the group of the task it runs in is cancelled. Then it waits for the handlers that are busy, sends of their answers
 /// what the clients take at once, and closes the connections. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of this computer.
-export function serve<E>(port: i64, handler: (request: Request, mut reply: Reply) => Response throws E, own options: ServeOptions = {}) throws {
+export function serve<E>(port: i64, routes: (mut app: App) => void throws E, own options: ServeOptions = {}) throws {
   const patience = options.patience;
   // Sums with it must fit into 64 bits, also for whoever writes the largest number for "no limit".
   const largestBody = options.largestBody < 1 << 60 ? options.largestBody : 1 << 60;
@@ -841,19 +952,19 @@ export function serve<E>(port: i64, handler: (request: Request, mut reply: Reply
   const group = new Group();
   if (rests) {
     group.task(own => { lookAfter(own, clients, crowded, patience); }, starts);
-    group.task(() => { wakeUp(queue, events, clients, crowded, handler, patience, largestBody); });
+    group.task(() => { wakeUp(queue, events, clients, crowded, routes, patience, largestBody); });
   }
   while (true) {
     const socket = try nextClient(mut ear);
     const first = clients.use(all => { const first = all.enter(socket); if (all.crowded()) crowded.store(1); return first; });
     if (first) try start.send(true);
-    group.task(own => { talk(own, clients, crowded, handler, patience, largestBody); }, socket);
+    group.task(own => { talk(own, clients, crowded, routes, patience, largestBody); }, socket);
   }
 }
 
 /// Sends an answer in pieces, while the handler still works on it:
 ///
-///     try serve(8080, (request, mut reply) => {
+///     app.get("/events", (request, reply) => {
 ///       try reply.start({ type: "text/event-stream" })
 ///       while (true) { try reply.write(`data: ${now()}\n\n`); try sleep(1000) }
 ///       return {}
@@ -871,6 +982,8 @@ export struct Reply {
   _out: string
   _date: string
   _patience: i64
+  /// What `app.header` wants in each answer.
+  _headers: [string, string][]
   /// The request that is being answered: whether its client only knows HTTP/1.0, whether it only wants the head, and whether the
   /// connection stays open.
   _old: bool
@@ -881,8 +994,11 @@ export struct Reply {
   _broken: bool
 
   /// Sends the status, the type and the headers, and the body as a first piece if there is one.
-  mut start(own head: Response) throws {
+  mut start(own response: Response) throws {
+    let head = response;
     if (this._started) panic("this answer has started already");
+    if (this._socket == 0) throw new Error("only `serve` sends an answer in pieces", "EINVAL");
+    this._addHeaders(mut head);
     try check(head);
     if (head.file != null) throw new Error("a file is sent in pieces anyway: return it", "EINVAL");
     this._started = true;
@@ -901,6 +1017,8 @@ export struct Reply {
     this._piece(text);
     try this._send();
   }
+
+  _addHeaders(mut answer: Response) { for (const [name, value] of this._headers) answer.headers.push([name.clone(), value.clone()]); }
 
   mut _piece(text: string) {
     // An empty chunk would be the last one.
@@ -942,13 +1060,13 @@ function nextClient(mut ear: Listener): Socket throws {
 
 /// Answers the requests of one connection, until it has nothing more to say for now. When it breaks, or the server ends, nobody is
 /// left to tell.
-function talk<E>(own socket: Socket, clients: Mutex<Resting>, crowded: Atomic<i64>, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64) {
+function talk<E>(own socket: Socket, clients: Mutex<Resting>, crowded: Atomic<i64>, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64) {
   const number = socket._file.number;
   let here: Socket | null = socket;
   let canRest = true;
   try {
     while (here != null) {
-      const silent = try answerAll(mut here, handler, patience, largestBody, crowded, canRest);
+      const silent = try answerAll(mut here, routes, patience, largestBody, crowded, canRest);
       if (!silent) break;
       clients.use(all => { all.rest(mut here); });
       // If it is still here, it waits as if there was no list.
@@ -959,7 +1077,7 @@ function talk<E>(own socket: Socket, clients: Mutex<Resting>, crowded: Atomic<i6
 }
 
 /// Gives connections that rest a task again when their clients go on.
-function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, crowded: Atomic<i64>, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64) {
+function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, crowded: Atomic<i64>, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64) {
   unsafe {
     const news = amy_pointer(events) as Ptr<i64>;
     const group = new Group();
@@ -975,7 +1093,7 @@ function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, crowded: At
         while (true) {
           const socket = ready.pop();
           if (socket == null) break;
-          group.task(own => { talk(own, clients, crowded, handler, patience, largestBody); }, socket);
+          group.task(own => { talk(own, clients, crowded, routes, patience, largestBody); }, socket);
         }
       }
     }
@@ -1045,116 +1163,99 @@ function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
 
 /// Returns true if the client has nothing to say for now, which only happens if there are many and `canRest`, and false if the
 /// connection is over.
-function answerAll<E>(mut socket: Socket, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64, crowded: Atomic<i64>, canRest: bool): bool throws {
-  let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0, _socket: socket._file.number };
-  let reply: Reply = { _socket: 0, _out: "", _date: "", _patience: patience, _old: false, _headOnly: false, _keep: true, _started: false, _broken: false };
-  unsafe { reply._socket = __address(socket) as i64; }
+function answerAll<E>(mut socket: Socket, routes: (mut app: App) => void throws E, patience: i64, largestBody: i64, crowded: Atomic<i64>, canRest: bool): bool throws {
+  let app = newApp(socket._file.number, patience);
+  unsafe { app._reply._socket = __address(socket) as i64; }
   let second = 0;
   let large = false;
   while (true) {
-    request._head = readHead(request._text.slice(request._start, request._text.length), largestBody);
+    app._request._head = readHead(app._request._text.slice(app._request._start, app._request._text.length), largestBody);
     // The client may wait for these before it sends the rest.
-    if (reply._out.length > 0 && (request._head.status == 0 || reply._out.length > largestHead())) {
-      try sendAll(mut socket, reply._out, patience);
-      reply._out._clear();
+    if (app._reply._out.length > 0 && (app._request._head.status == 0 || app._reply._out.length > largestHead())) {
+      try sendAll(mut socket, app._reply._out, patience);
+      app._reply._out._clear();
     }
-    if (request._head.status == 0) {
+    if (app._request._head.status == 0) {
       // Idle, unless the next request has begun: many at once arrive in pieces, and then the buffer is needed again at once.
-      if (request._start == request._text.length) {
-        empty(mut reply._out);
-        if (large) request._text._clear();
-        if (large && soon() > 0 && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text, largestBody); else empty(mut request._text);
-        if (canRest && crowded.load() != 0 && request._text.length == 0) {
-          request._start = 0;
+      if (app._request._start == app._request._text.length) {
+        empty(mut app._reply._out);
+        if (large) app._request._text._clear();
+        if (large && soon() > 0 && comesSoon(mut socket, mut app._request._text)) app._request._head = readHead(app._request._text, largestBody); else empty(mut app._request._text);
+        if (canRest && crowded.load() != 0 && app._request._text.length == 0) {
+          app._request._start = 0;
           // Without a time limit: somebody looks after those that are silent.
-          const count = try socket._readSoon(mut request._text);
+          const count = try socket._readSoon(mut app._request._text);
           if (count <= 0) return count < 0;
           continue;
         }
       }
-      else if (request._start > 0) request._text = request._text.slice(request._start, request._text.length).clone();
-      request._start = 0;
-      const complete = try receiveRest(mut socket, mut request, patience, largestBody);
+      else if (app._request._start > 0) app._request._text = app._request._text.slice(app._request._start, app._request._text.length).clone();
+      app._request._start = 0;
+      const complete = try receiveRest(mut socket, mut app._request, patience, largestBody);
       if (!complete) return false;
     }
-    const status = request._head.status;
-    if (status == 200) joinChunks(mut request._text, request._start, mut request._head);
+    const status = app._request._head.status;
+    if (status == 200) joinChunks(mut app._request._text, app._request._start, mut app._request._head);
     unsafe {
       const now = time(null);
-      if (now != second) { second = now; reply._date = dateText(now); }
+      if (now != second) { second = now; app._reply._date = dateText(now); }
     }
-    const isHead = status == 200 && request.method() == "HEAD";
-    reply._old = request._head.old;
-    reply._keep = request._head.keep;
-    reply._headOnly = isHead;
-    reply._started = false;
+    const isHead = status == 200 && app._request.method() == "HEAD";
+    app._reply._old = app._request._head.old;
+    app._reply._keep = app._request._head.keep;
+    app._reply._headOnly = isHead;
+    app._reply._started = false;
 
-    let answer = status == 200 ? answerOf(request, handler, mut reply) : { body: reason(status).clone(), status };
-    if (answer == null || reply._broken) {
+    let answer = status == 200 ? app._run(routes) : { body: reason(status).clone(), status };
+    if (answer == null || app._reply._broken) {
       // With HTTP/1.0, the end of the connection would be the end of the answer. So this one ends with an error.
-      if (reply._old) unsafe { let now: i32[2]; now[0] = 1; setsockopt(socket._file.number as i32, socketOptions(), linger(), __address(now[0]), 8); }
+      if (app._reply._old) unsafe { let now: i32[2]; now[0] = 1; setsockopt(socket._file.number as i32, socketOptions(), linger(), __address(now[0]), 8); }
       return false;
     }
     // Whoever stops the server lets the requests that it has begun with get their answers.
-    const keep = reply._keep && !shouldStop();
-    if (reply._started) {
+    const keep = app._reply._keep && !shouldStop();
+    if (app._reply._started) {
       // The head has said already whether the connection stays open.
-      reply._end(answer.body);
-      if (reply._keep && !keep) { try sendAll(mut socket, reply._out, patience); return false; }
+      app._reply._end(answer.body);
+      if (app._reply._keep && !keep) { try sendAll(mut socket, app._reply._out, patience); return false; }
     }
     else if (answer.file != null) {
-      const part = partOf(request, mut answer);
-      writeHead(mut reply._out, reply._date, answer, part.size, !keep);
+      const part = partOf(app._request, mut answer);
+      writeHead(mut app._reply._out, app._reply._date, answer, part.size, !keep);
       if (!isHead && hasBody(answer.status)) {
-        const whole = try sendFile(mut socket, mut reply._out, mut answer, part, patience);
+        const whole = try sendFile(mut socket, mut app._reply._out, mut answer, part, patience);
         if (!whole) return false;
       }
     }
     else {
       const headOnly = isHead || !hasBody(answer.status);
-      const last = request._start + request._head.end == request._text.length;
+      const last = app._request._start + app._request._head.end == app._request._text.length;
       const apart = !headOnly && answer.body.length > (last ? largestCopy() : leastPart());
-      writeHead(mut reply._out, reply._date, answer, answer.body.length, !keep);
-      if (!headOnly && !apart) reply._out.push(answer.body);
+      writeHead(mut app._reply._out, app._reply._date, answer, answer.body.length, !keep);
+      if (!headOnly && !apart) app._reply._out.push(answer.body);
       if (apart) {
         // The body as it is. A copy would need as much memory again, and stay with a connection that is idle from now on.
-        const sent = socket._offer(reply._out, answer.body);
-        const rest = sent < reply._out.length ? 0 : sent - reply._out.length;
-        if (rest == 0) try sendAll(mut socket, reply._out.slice(sent, reply._out.length), patience);
-        reply._out._clear();
+        const sent = socket._offer(app._reply._out, answer.body);
+        const rest = sent < app._reply._out.length ? 0 : sent - app._reply._out.length;
+        if (rest == 0) try sendAll(mut socket, app._reply._out.slice(sent, app._reply._out.length), patience);
+        app._reply._out._clear();
         try sendAll(mut socket, answer.body.slice(rest, answer.body.length), patience);
       }
     }
-    request._start += request._head.end;
-    large = request._head.end > leastPart();
+    app._request._start += app._request._head.end;
+    large = app._request._head.end > leastPart();
     if (!keep) break;
   }
 
-  try sendAll(mut socket, reply._out, patience);
-  empty(mut reply._out);
+  try sendAll(mut socket, app._reply._out, patience);
+  empty(mut app._reply._out);
   // Closing at once would make the system throw away answers that are still on their way if the client goes on sending.
   socket.finish();
   const group = new Group();
   try group.limit(patience);
   while (true) {
-    empty(mut request._text);
-    if (try socket.read(mut request._text) == 0) return false;
-  }
-}
-
-/// `null` if the handler failed after it had started to write: then the client must not take that for all.
-function answerOf<E>(request: Request, handler: (request: Request, mut reply: Reply) => Response throws E, mut reply: Reply): Response | null {
-  try {
-    const answer = try handler(request, mut reply);
-    if (!reply._started) try check(answer);
-    else if (answer.file != null) throw new Error("a file cannot follow after `start`", "EINVAL");
-    return answer;
-  } catch (error) {
-    if (reply._headOnly && reply._started && error.code == "NO_BODY") return {};
-    if (!reply._started && error.code == "BAD_REQUEST") return { body: error.message.clone(), status: 400 };
-    // A client that leaves is no mistake of the program.
-    if (!shouldStop() && !(reply._started && ["EPIPE", "ECONNRESET", "TIMEOUT"].includes(error.code))) printError(error);
-    return reply._started ? null : { status: 500 };
+    empty(mut app._request._text);
+    if (try socket.read(mut app._request._text) == 0) return false;
   }
 }
 
@@ -1265,12 +1366,6 @@ function check(answer: Response) throws {
       if (sameName(name, own)) throw new Error(`the server writes the header "${name}" itself`, "EINVAL");
     }
   }
-}
-
-/// The answer, or 500 if it cannot be sent.
-function checked(own answer: Response): Response {
-  try { check(answer); } catch (error) { printError(error); return { status: 500 }; }
-  return answer;
 }
 
 /// These two never have a body, and saying otherwise confuses clients.
