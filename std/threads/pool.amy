@@ -958,14 +958,14 @@ export function shouldStop(): bool {
   }
 }
 
-/// Runs a task that this thread started.
-function runOwn(me: Ptr<Worker>, child: Ptr<Child>) {
+/// Runs a task that this thread started, by calling `run`.
+function runOwn(me: Ptr<Worker>, child: Ptr<Child>, run: Ptr<u8>) {
   unsafe {
     const before = me[0].group;
     const group = child[0].group;
     group[0].open -= 1;
     me[0].group = group;
-    amy_call(child[0].code, child as Ptr<u8>, child[0].captured);
+    amy_call(run, child as Ptr<u8>, child[0].captured);
     me[0].group = before;
   }
 }
@@ -985,20 +985,26 @@ export function runTaken(me: Ptr<Worker>, child: Ptr<Child>) {
 }
 
 /// Waits until a task is over. If nobody has begun with it, this thread does, so one thread is always enough.
-/// `me` is this thread.
-export function waitFor(me: Ptr<Worker>, child: Ptr<Child>) {
+/// `me` is this thread, and `run` the function that it then calls.
+export function waitFor(me: Ptr<Worker>, child: Ptr<Child>, run: Ptr<u8>) {
   unsafe {
     const at = child[0].at;
     const place = __address(me[0].places[at & me[0].mask]);
     amy_pause();
     if (amy_take(place, child as i64) == 1) {
       if (me[0].end == at + 1) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
-      runOwn(me, child);
-      return;
-    }
-    if (amy_load(__address(child[0].state)) != OVER) amy_rarely(__code(help(null, null)), me as Ptr<u8>, child as Ptr<u8>);
+      runOwn(me, child, run);
+    } else amy_rarely(__code(waitForTaker(null, null)), me as Ptr<u8>, child as Ptr<u8>);
+  }
+}
+
+/// Waits until a task is over that another thread took.
+function waitForTaker(me: Ptr<Worker>, child: Ptr<Child>) {
+  unsafe {
+    if (amy_load(__address(child[0].state)) != OVER) help(me, child);
     // Its place may belong to a newer task by now.
-    if (me[0].end == at + 1 && amy_peek(place) <= 0) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
+    const at = child[0].at;
+    if (me[0].end == at + 1 && amy_peek(__address(me[0].places[at & me[0].mask])) <= 0) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
   }
 }
 
@@ -1051,7 +1057,7 @@ function runRest(group: Ptr<State>, unused: Ptr<u8>) {
       amy_set(__address(me[0].bottom), at);
       amy_pause();
       const child = amy_peek(place) <= 0 ? 0 : amy_swap(place, 0);
-      if (child != 0) runOwn(me, amy_pointer(child) as Ptr<Child>);
+      if (child != 0) runOwn(me, amy_pointer(child) as Ptr<Child>, (amy_pointer(child) as Ptr<Child>)[0].code);
       at = me[0].end - 1;
     }
     waitForOthers(me, group);

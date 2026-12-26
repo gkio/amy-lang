@@ -1053,6 +1053,20 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Numbers** (busy M1 Max, 31 rounds in turns, the median): Skynet with `parallelMap`, one thread: 4.57 → 2.20 ms and 83 → 61 M instructions, Rayon 2.62 ms and 68 M. Eight threads: 0.94 → 0.64 ms, Rayon 2.28.
   Ten cheap items: 13 % fewer instructions.
 
+### `join` calls the function of a task directly
+
+- **Why:** `join` read the address of the function from the memory of the task. Others can have that address, so LLVM could not know what it is, and called it through the pointer. For Rayon's `join`, the function is a part
+  of the type.
+- **Decision:** `Task` holds the address of the function as well. Where `join` comes after `run` in the same function, LLVM puts both in place, follows the value and sees a constant. What a task needs that somebody else took
+  has moved out of `join`, so that it is small enough for that. A task that its own thread runs in `join` no longer notes that it is over, since nobody asks.
+- **Safe because** no order in memory has changed: who runs a task is still decided by the one exchange of its place. If this thread wins it, no other has seen the task.
+- **Not taken:** keeping tasks to oneself until somebody asks, as Spice does and chili with 63 of 64 tasks. Between two looks, all others would find nothing while this thread is in a long task. A type for each function in `Task`:
+  the same code, but `[group.run(a), group.run(b)]` would no longer be an array.
+- **The ceiling:** without the fence in `put`, Fibonacci takes 1 % fewer cycles, and without the atomic exchange 6 %. A store with `release` instead of the fence takes 17 % more.
+- **Cost:** 8 bytes more for each `Task`.
+- **Numbers** (busy M1 Max, in turns): Fibonacci of 35, one thread, 15 rounds: 160 → 121 ms and 504 → 382 M cycles, Rayon 116 ms and 367. Fibonacci of 27, 31 rounds: one thread 3.36 → 2.61 ms, Rayon 2.55; eight threads
+  0.72 → 0.60, Rayon 0.54. Skynet with `group.run`, 21 rounds: one thread 12.6 → 11.0 ms.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

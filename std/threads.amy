@@ -241,7 +241,7 @@ function finishParts(me: Ptr<Worker>, range: Ptr<Range>) {
       const part = range[0].given;
       // Others can go on with the ranges further out, while this thread waits for the one inside.
       if (hasNone(me)) giveAway(me, null);
-      waitFor(me, part as Ptr<Child>);
+      waitFor(me, part as Ptr<Child>, part[0].child.code);
       range[0].given = part[0].before;
       giveBlock(me, part as Ptr<u8>);
     }
