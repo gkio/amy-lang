@@ -58,6 +58,23 @@ export function tasksFor(ws: Picture, projects: i64[], targets: string[], config
   return tasks
 }
 
+/// Only the tasks that `runs` names, which has to have all that they need.
+export function only(own tasks: Tasks, runs: bool[]): Tasks {
+  const places: i64[] = []
+  let count = 0
+  for (const one of runs) { places.push(one ? count : -1); if (one) count++ }
+  let some: Tasks = { places: tasks.places.map(one => one < 0 ? -1 : places[one]) }
+  for (const [at, name] of tasks.lost) if (places[at] >= 0) some.lost.push([places[at], name.clone()])
+  for (let i = 0; i < runs.length; i++) {
+    if (!runs[i]) continue
+    const { project, target, configuration, outputs, cache, parallel, continuous, wanted, needs } = tasks.list[i]
+    const own: Need[] = []
+    for (const { to, service, ready, reads } of needs) if (places[to] >= 0) own.push({ to: places[to], service, ready, reads })
+    some.list.push({ project, target, configuration: configuration.clone(), outputs: outputs.map(one => one), cache, parallel, continuous, wanted, needs: own })
+  }
+  return some
+}
+
 export function idOf(ws: Picture, task: Task): string {
   const id = `${ws.name(task.project)}:${ws.targetName(task.target)}`
   return task.configuration == "" ? id : `${id}:${task.configuration}`

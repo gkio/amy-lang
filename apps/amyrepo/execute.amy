@@ -146,8 +146,8 @@ const LONG = 250
 const PATIENCE = 5000
 
 /// Runs all steps, and tells the view. The numbers in `needs` are those of the list. Steps that wait for each other never start: whoever calls this
-/// has looked for that. `listens`: a signal ends it, and has to be held back in all threads (`holdSignals`, `holdResizes`).
-export function runAll<V extends View, B extends Boss>(root: string, steps: Step[], slots: i64, listens: bool, mut view: V, mut boss: B): Ran throws {
+/// has looked for that. `listens`: a signal ends it, and has to be held back in all threads (`holdSignals`, `holdResizes`). `bail`: once something failed, nothing more starts.
+export function runAll<V extends View, B extends Boss>(root: string, steps: Step[], slots: i64, listens: bool, bail: bool, mut view: V, mut boss: B): Ran throws {
   let so: Ran = { ends: steps.map(step => step.isDone ? End.Good : End.Left), times: steps.map(_ => 0), outputs: steps.map(_ => ""), isStopped: false }
   let open = Open.of(steps, so.ends)
   const watch = boss.watch()
@@ -221,8 +221,10 @@ export function runAll<V extends View, B extends Boss>(root: string, steps: Step
     return { at, slot, kind: kindOf[at], start: { words, text: text.clone(), folder: folder.clone(), environment: withPath(variables, paths), log, terminal }, to, file, mine, isWatched, isService: steps[at].isService }
   }
 
+  // Something failed, and nothing more should start.
+  let isOver = false
   while (true) {
-    while (programs.state.load() == GOING) {
+    while (programs.state.load() == GOING && !isOver) {
       let at = open.fresh.pop() ?? -1
       if (at >= 0) {
         // It was told to end, and is asked again then.
@@ -257,10 +259,10 @@ export function runAll<V extends View, B extends Boss>(root: string, steps: Step
       if (watch != null) view.rested(so)
       boss.idle(so)
     }
-    const stays = watch != null || view.stays()
+    const stays = !isOver && (watch != null || view.stays())
     if (running == 0 && services == 0 && (programs.state.load() != GOING || !stays)) break
     // Nobody needs the services any more that others asked for.
-    if (running == 0 && services > 0 && programs.state.load() == GOING && !steps.some((step, i) => step.isService && isRunning[i] && (step.isWanted || !isReady[i])) && !stays) programs.state.store(OVER)
+    if (running == 0 && services > 0 && programs.state.load() == GOING && (isOver || !steps.some((step, i) => step.isService && isRunning[i] && (step.isWanted || !isReady[i]))) && !stays) programs.state.store(OVER)
     if (programs.state.load() != GOING && deadline == 0 && over >= 0) { deadline = realTime() + PATIENCE * 1000000; if (programs.state.load() == OVER) programs.end(15) }
     if (deadline > 0) {
       const left = (deadline - realTime()) / 1000000
@@ -302,6 +304,7 @@ export function runAll<V extends View, B extends Boss>(root: string, steps: Step
         // A service that was told to end did nothing wrong.
         const isGood = status == 0 || steps[at].isService && (programs.state.load() != GOING || isAgain[at])
         so.ends[at] = isGood ? End.Good : End.Bad
+        if (bail && !isGood && !isAgain[at]) isOver = true
         if (steps[at].isService) services--; else { running--; hasNews = true }
         const result: Result = { at, end: isAgain[at] && !steps[at].isService ? End.Left : so.ends[at], status, ms, output: isWatched ? texts[at].clone() : logs.take(slot) }
         view.ended(result)

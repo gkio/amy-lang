@@ -14,7 +14,8 @@ import { Plain } from "./plain"
 import { Remote } from "./remote"
 import { serveResults } from "./serve"
 import { tasksFor } from "./tasks"
-import { Outcome, runTasks } from "./work"
+import { Item, Order, Ran, Result } from "./execute"
+import { Asked, Outcome, planFor, runTasks } from "./work"
 
 extern function getpid(): i32
 extern function setenv(name: Ptr<u8>, value: Ptr<u8>, over: i32): i32
@@ -220,4 +221,59 @@ test("what one computer built, another one gets, but only from somebody who know
   t.is(answers.map(one => one.restored), [0, 2, 0])
   t.is(answers.map(one => one.note), ["", "", ""])
   for (const path of ["", "-cache", "-served", "-results-a", "-results-b", "-results-c"]) try run(["rm", "-rf", `${root}${path}`])
+})
+
+/// Changes a file whenever all is done, and looks at what became of the change before.
+struct Editor {
+  root: string
+  round: i64 = 0
+  ids: string[] = []
+  ran: string[] = []
+  seen: string[] = []
+  mut plan(items: Item[]) { this.ids = items.map(item => item.id.clone()) }
+  mut restored(id: string, output: string, logs: string) { }
+  isLive(): bool { return false }
+  room(): [i64, i64] { return [0, 0] }
+  mut started(at: i64) { }
+  mut said(at: i64, text: string): string { return "" }
+  mut ended(result: Result) { this.ran.push(this.ids[result.at].clone()) }
+  mut pressed(text: string): Order[] { return [] }
+  mut resized() { }
+  mut look(): i64 { return 0 }
+  stays(): bool { return false }
+  mut rested(so: Ran) {
+    this.ran.sort()
+    this.seen.push(`${this.ran.join(" ")}: ${textAt(`${this.root}/libs/two/dist/out`).trim().replaceAll("\n", " ")}`)
+    this.ran = []
+    this.round++
+    const one = `${this.root}/libs/one`
+    try {
+      if (this.round == 1) try writeFile(`${one}/src/a.txt`, "changed\n")
+      else if (this.round == 2) try writeFile(`${one}/src/b.txt`, "new\n")
+      else if (this.round == 3) try remove(`${one}/src/a.txt`)
+      else try writeFile(`${one}/package.json`, "{\"name\":\"one\",\"scripts\":{\"build\":\"true\"}}")
+    } catch { }
+  }
+  mut finish() { }
+}
+
+test("while it watches, each change runs again what depends on it, and another plan ends it", t => {
+  const root = try start("watch")
+  try addProject(root, "one", "")
+  try addProject(root, "two", "one")
+  try addProject(root, "four", "")
+  try git(root, ["init", "-q"])
+  try git(root, ["add", "-A"])
+  const opened = try openPicture(root, `${root}-cache`)
+  const asked = { projects: [], targets: ["build"], configuration: "", cache: `${root}-cache` } as Asked
+  const tasks = planFor(opened.picture, asked)
+  opened.save()
+  // Another test can have set it.
+  const [name, value] = ["AMYREPO_TEST\0", "\0"]
+  unsafe { setenv(__address(name.bytes()[0]), __address(value.bytes()[0]), 1) }
+  let editor: Editor = { root }
+  const { isOther } = try runTasks(opened, tasks, { name: "build", force: false, slots: 4, asked }, mut editor)
+  t.is(editor.seen.join("\n"), "four:build one:build two:build: two one\none:build two:build: two changed\none:build two:build: two changed new\none:build two:build: two new")
+  t.ok(isOther)
+  try run(["rm", "-rf", root, `${root}-cache`])
 })

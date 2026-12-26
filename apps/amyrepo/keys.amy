@@ -104,6 +104,8 @@ export struct Keys {
   /// Something is not known that could touch every task.
   _isOpen: bool
   _inputs: Inputs
+  /// What tasks get that somebody asked for.
+  words: string[] = []
   _shared: u64[] = []
   /// What each project uses of the lockfile, and the number of the whole file for those that it does not know.
   _lock: Lock | null
@@ -257,6 +259,7 @@ export struct Keys {
     let config = ""
     ws.write(ws.config(task.target), mut config)
     hash = mixText(mixText(mix(hash, this._top), config), task.configuration)
+    if (task.wanted && this.words.length > 0) hash = mixText(hash, JSON.stringify(this.words))
     const lock = this._lock
     if (lock != null) { const own = lock.of(ws.folder(task.project)); hash = mix(hash, own == 0 ? this._locked : own) }
     for (const need of task.needs) if (!isLoose || before[need.to] != 0) hash = hash == 0 || before[need.to] == 0 ? 0 : mix(hash, before[need.to])

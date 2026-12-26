@@ -4,7 +4,7 @@ import { readFile } from "fs"
 import { keepFile } from "./cache"
 import { mix, mixText } from "./hash"
 import { Type, parseJson } from "./json"
-import { Lock, Member, readLock } from "./lock"
+import { Lock, Member, lockFor, readLock } from "./lock"
 import { Picture } from "./picture"
 
 export const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
@@ -58,6 +58,14 @@ function numberIn(text: string): u64 {
 }
 
 function packageOf(ws: Picture, project: i64): string { return ws.folder(project) == "." ? "package.json" : `${ws.folder(project)}/package.json` }
+
+/// The lockfile for only some projects, or nothing if that is not certain.
+export function lockOfSome(ws: Picture, folders: string[]): string | null {
+  const name = lockName(ws)
+  const some: Member[] = []
+  if (name == "yarn.lock") for (const { folder, name: own, needs } of membersOf(ws)) if (folder == "." || folders.includes(folder)) some.push({ folder: folder.clone(), name: own.clone(), needs: needs.map(need => [need[0].clone(), need[1].clone()] as [string, string]) })
+  try { return lockFor(name, readFile(`${ws.root}/${name}`), some, folders) } catch { return null }
+}
 
 /// What the projects ask for now, which the lockfile of yarn 1 leaves out.
 export function membersOf(ws: Picture): Member[] {

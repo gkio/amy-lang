@@ -475,7 +475,14 @@ function cloneAll(from: string, to: string): bool {
   unsafe { return syscall(462, -2 as i64, address(old), -2 as i64, address(next), 3 as i64) == 0 }
 }
 
-function copyInto(from: string, to: string) throws {
+/// Writes a file, and makes its folder.
+export function putText(path: string, text: string) throws {
+  makeFolders(folderOf(path))
+  try writeFile(path, text)
+}
+
+/// Copies a file with its rights, and makes its folder.
+export function copyInto(from: string, to: string) throws {
   makeFolders(folderOf(to))
   if (exists(to)) try remove(to)
   if (cloneAll(from, to)) return

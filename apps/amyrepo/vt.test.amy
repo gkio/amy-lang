@@ -87,7 +87,7 @@ test("news is shown at once, also by a view that waits for something later", t =
   ]
   let view: Sleepy = {}
   let nobody: Nobody = {}
-  const { ends } = try runAll("/", steps, 2, false, mut view, mut nobody)
+  const { ends } = try runAll("/", steps, 2, false, false, mut view, mut nobody)
   t.ok(ends[1] == End.Good && view.isPrompt)
 })
 

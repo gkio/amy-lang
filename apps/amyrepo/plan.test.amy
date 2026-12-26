@@ -7,6 +7,7 @@ import { run } from "../amyshrink/host"
 import { affectedProjects, affectedTasks, toRun } from "./affected"
 import { makeFolders } from "./cache"
 import { changesOf, inOrder as sorted } from "./changes"
+import { Filter, filterIn, filtered } from "./filter"
 import { openPicture } from "./open"
 import { folderOf } from "./path"
 import { Part, Picture } from "./picture"
@@ -122,6 +123,20 @@ test("a project is reached through what it needs, and an unknown plugin leaves n
   try save(root)
   try writeFile(`${root}/libs/ui/README.md`, "")
   t.is(try planOf(root, "main", ""), ALL)
+  try run(["rm", "-rf", root])
+})
+
+test("a filter means what it means for Turborepo", t => {
+  const root = try makeExample("filter")
+  const { picture: ws } = try openPicture(root, "")
+  const meant = (texts: string[]): string => {
+    const filters: Filter[] = []
+    for (const text of texts) { const one = filterIn(text); if (one == null) return "?"; filters.push(one) }
+    return filtered(ws, filters).map(i => ws.name(i).replaceAll("@example/", "")).join(" ")
+  }
+  t.is(["ui", "shop...", "shop^...", "...ui", "...^api", "./apps/*", "!./apps/*", "[main"].map(one => meant([one])).join("\n"),
+    "ui\napi ui shop\napi ui\nui admin e2e shop\ne2e shop\nadmin shop\napi ui e2e\n?")
+  t.is(meant(["...api", "!e2e"]), "api shop")
   try run(["rm", "-rf", root])
 })
 

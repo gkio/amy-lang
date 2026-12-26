@@ -1,6 +1,6 @@
 import { remove, writeFile } from "fs"
 import { test } from "test"
-import { Member, readLock } from "./lock"
+import { Member, lockFor, readLock } from "./lock"
 import { Sha256, hexOf, proofOf } from "./sha256"
 import { isPattern, readGlob, readGlobIn, readGlobs } from "./glob"
 import { reasons } from "./graph"
@@ -100,5 +100,9 @@ test("another version of a package is for those who use it, in each kind of lock
     t.is(after(text.replaceAll("Y", "N")), `${name} true [other, same]`)
     // The tools at the top are for all.
     t.is(after(text.replaceAll("T", "N")), `${name} false [same, same]`)
+    // For `a` alone, it is as before, and what only `b` used is gone.
+    const some = lockFor(name, text, name == "yarn.lock" ? [{ folder: ".", name: "top", needs: [["t", "^1"]] }, { folder: "libs/a", name: "a", needs: [["x", "^1"]] }] : [], ["libs/a"]) ?? ""
+    const own = readLock(name, some, members)
+    t.is(`${name} ${old != null && own != null && old.rest == own.rest && old.of("libs/a") == own.of("libs/a")} ${some.includes("Z") || some.includes("libs/b")}`, `${name} true false`)
   }
 })

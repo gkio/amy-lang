@@ -10,21 +10,23 @@ import { Look, Opened, lookAll, openPicture } from "./open"
 import { Part, Picture } from "./picture"
 import { isShared, patternsOf } from "./outputs"
 import { RULES, Runs, allWritten, areWhole, datesOf, keepRuns, numberOf, runsAt } from "./runs"
+import { Filter, copyOf, filtered } from "./filter"
 import { lockOf } from "./locked"
 import { Remote } from "./remote"
 import { Kept, Store } from "./store"
 import { YOUNG, mixed, realTime, stampOf } from "./stamp"
 import { Task, Tasks, idOf, tasksFor } from "./tasks"
 
-/// `name` stands for what was asked for. `store` is where results are kept, or "" for nowhere (`store.amy`), and
+/// `name` stands for what was asked for, or is "" if the same call can mean something else the next time. `store` is where results are kept, or "" for nowhere (`store.amy`), and
 /// `remote` where others have theirs.
+/// `words` go to the commands of the tasks that somebody asked for. `bail`: after something failed, nothing more starts.
 /// `listens`: a signal ends it (`runAll`). With `asked` it does not end when all is done, but goes on when files change.
-export struct Wish { name: string, force: bool, slots: i64, listens: bool = false, store: string = "", remote: Remote | null = null, asked: Asked | null = null }
+export struct Wish { name: string, force: bool, slots: i64, listens: bool = false, store: string = "", remote: Remote | null = null, asked: Asked | null = null, words: string[] = [], bail: bool = false }
 /// What somebody wants, to make the plan again: patterns for projects, and `cache` is where pictures are kept.
-export struct Asked { projects: string[], targets: string[], configuration: string, cache: string }
+export struct Asked { projects: string[], targets: string[], configuration: string, cache: string, filters: Filter[] = [] }
 export function planFor(ws: Picture, asked: Asked): Tasks {
-  const list: i64[] = []
-  for (let i = 0; i < ws.projects(); i++) if (asked.projects.length == 0 || ws.fits(i, asked.projects)) list.push(i)
+  const some = asked.filters.length > 0 ? filtered(ws, asked.filters) : ws.all()
+  const list = some.filter(i => asked.projects.length == 0 || ws.fits(i, asked.projects))
   return tasksFor(ws, list, asked.targets, asked.configuration)
 }
 /// `left`: how many did not run since something before them failed. `restored`: how many were done before, somewhere or some time else.
@@ -34,7 +36,7 @@ export struct Outcome { failed: string[], ran: i64, left: i64, restored: i64 = 0
 /// `view` shows what happens. Fails if a task cannot run here at all, before anything runs.
 export function runTasks<V extends View>(own opened: Opened, own tasks: Tasks, own wish: Wish, mut view: V): Outcome throws {
   const isWatched = wish.asked != null
-  const { slots, listens } = wish
+  const { slots, listens, bail } = wish
   let session = Session.of(opened, tasks, wish)
   if (!isWatched && session.isAllDone()) return { failed: [], ran: 0, left: 0 }
   session.look(true, [])
@@ -43,7 +45,7 @@ export function runTasks<V extends View>(own opened: Opened, own tasks: Tasks, o
   for (const { id, output, logs } of session.news()) view.restored(id, output, logs)
   let finite = 0
   for (const step of steps) if (!step.isService) finite++
-  const so: Ran = steps.length == 0 && !isWatched ? { ends: [], times: [], outputs: [], isStopped: false } : try runAll(session.root, steps, slots < finite ? slots : finite < 1 ? 1 : finite, listens, mut view, mut session)
+  const so: Ran = steps.length == 0 && !isWatched ? { ends: [], times: [], outputs: [], isStopped: false } : try runAll(session.root, steps, slots < finite ? slots : finite < 1 ? 1 : finite, listens, bail, mut view, mut session)
   view.finish()
   session.record(so)
   // Sending can take a while. So nobody sees a screen that stands still, and whoever stops it now loses nothing.
@@ -108,7 +110,7 @@ struct Session {
     const ws = this._opened.picture
     // A picture that was just made has only the dates of files, and not of the other places.
     const isWhole = this._opened.look.count() == ws.count(Part.Paths) + ws.count(Part.Folders) + ws.count(Part.Probes)
-    if (this._whole.includes(false) || !isWhole || !this._runs.knows(this._wish.name, numberOf(this._opened.look, this._opened.since))) return false
+    if (this._wish.name == "" || this._whole.includes(false) || !isWhole || !this._runs.knows(this._wish.name, numberOf(this._opened.look, this._opened.since))) return false
     if (this._runs.isNew) keepRuns(this._file, this._runs)
     return true
   }
@@ -116,6 +118,7 @@ struct Session {
   mut _count(own contents: u64[]) {
     const lock = lockOf(this._opened.picture, contents, this._opened.lockPath(), RULES)
     this._keys = Keys.of(this._opened.picture, contents, lock)
+    this._keys.words = this._wish.words.map(one => one)
     this._numbers = keysOf(this._opened.picture, this._tasks, mut this._keys)
     if (this._wish.asked != null) this._loose = keysOf(this._opened.picture, this._tasks, mut this._keys, true)
   }
@@ -167,8 +170,10 @@ struct Session {
     const steps: Step[] = []
     const problems: string[] = []
     const { _tasks: tasks, _isDone: isDone, _kept: kept } = this
+    const { words } = this._wish
+    const none: string[] = []
     // Each one reads its package.json.
-    const commands = tasks.list.parallelMap((task, i) => !isWatched && (isDone[i] || kept[i] != null) ? {} as Command : commandOf(ws, task))
+    const commands = tasks.list.parallelMap((task, i) => !isWatched && (isDone[i] || kept[i] != null) ? {} as Command : commandOf(ws, task, task.wanted ? words : none))
     this._places = []
     this._of = []
     for (let i = 0; i < this._ids.length; i++) {
@@ -275,7 +280,7 @@ struct Session {
       if (this._wish.remote != null) for (let i = 0; i < good.length; i++) if (good[i][1] >= 0 && texts[good[i][1]] != "") this._unsent.push(names[i].clone())
     }
     for (const name of this._keys.names) if (!this._runs.names.includes(name)) this._runs.names.push(name.clone())
-    if (this._isAll && !ends.includes(End.Left) && !ends.includes(End.Bad) && !numbers.includes(0)) this._runs.learn(this._wish.name, numberOf(look, since))
+    if (this._wish.name != "" && this._isAll && !ends.includes(End.Left) && !ends.includes(End.Bad) && !numbers.includes(0)) this._runs.learn(this._wish.name, numberOf(look, since))
     keepRuns(this._file, this._runs)
     // The next change is compared with what the tasks have seen.
     if (!isSame && this._wish.asked != null) this._count(this._contents.map(one => one))
@@ -383,18 +388,19 @@ struct Session {
   }
   _asked(): Asked | null {
     const { asked } = this._wish
-    return asked == null ? null : { projects: asked.projects.map(one => one), targets: asked.targets.map(one => one), configuration: asked.configuration.clone(), cache: asked.cache.clone() }
+    return asked == null ? null : { projects: asked.projects.map(one => one), targets: asked.targets.map(one => one), configuration: asked.configuration.clone(), cache: asked.cache.clone(), filters: asked.filters.map(one => copyOf(one)) }
   }
   /// Whether every task is still there, runs the same, and waits for the same ones.
   _isSamePlan(opened: Opened, tasks: Tasks): bool {
     const ws = opened.picture
+    const none: string[] = []
     if (tasks.list.length != this._ids.length || ws.problems.length != this._opened.picture.problems.length) return false
     for (let i = 0; i < tasks.list.length; i++) {
       const { needs } = tasks.list[i]
       const { needs: before } = this._tasks.list[i]
       if (idOf(ws, tasks.list[i]) != this._ids[i] || needs.length != before.length) return false
       for (let k = 0; k < needs.length; k++) if (needs[k].to != before[k].to || needs[k].ready != before[k].ready || needs[k].service != before[k].service) return false
-      if (this._places[i] >= 0 && !tasks.list[i].continuous && textOf(commandOf(ws, tasks.list[i])) != this._texts[this._places[i]]) return false
+      if (this._places[i] >= 0 && !tasks.list[i].continuous && textOf(commandOf(ws, tasks.list[i], tasks.list[i].wanted ? this._wish.words : none)) != this._texts[this._places[i]]) return false
     }
     return true
   }

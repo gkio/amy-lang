@@ -1,6 +1,7 @@
 //! What a task means as a command: a script of a package.json, or what `nx:run-commands` has in its options. Other programs of Nx
 //! are named as not known, and never guessed at.
 
+import { exists } from "fs"
 import { parseJson } from "./json"
 import { joined } from "./path"
 import { Picture } from "./picture"
@@ -24,9 +25,10 @@ export struct Command {
 
 const understood = ["command", "commands", "cwd", "parallel", "env", "color", "readyWhen"]
 
-export function commandOf(ws: Picture, task: Task): Command {
+/// `words` are for the command itself, as somebody wrote them behind `--`.
+export function commandOf(ws: Picture, task: Task, words: string[] = []): Command {
   const config = ws.config(task.target)
-  let command = commandIn(ws, task, config)
+  let command = commandIn(ws, task, config, words.map(word => ` ${quoted(word)}`).join(""))
   command.isStrict = ws.get(config, "environment") >= 0
   command.seen = ws.textsAt(config, "environment")
   command.logs = ws.textAt(config, "outputLogs").clone()
@@ -42,17 +44,22 @@ export function signsOf(ws: Picture, task: Task): string[] {
   for (let one = ws.first(place); one >= 0; one = ws.next(place, one)) if (ws.type(one) == Type.Text) all.push(ws.value(one).clone())
   return all
 }
-function commandIn(ws: Picture, task: Task, config: i64): Command {
+/// For a shell.
+function quoted(word: string): string {
+  const isPlain = word != "" && word.bytes().every(c => c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "-" || c == "_" || c == "." || c == "/" || c == ":" || c == "," || c == "@" || c == "+" || c == "=" || c == "%")
+  return isPlain ? word.clone() : `'${word.replaceAll("'", "'\\''")}'`
+}
+function commandIn(ws: Picture, task: Task, config: i64, words: string): Command {
   switch (ws.textAt(config, "executor")) {
     case "nx:noop": return {}
-    case "nx:run-script": return scriptOf(ws, task, config)
-    case "nx:run-commands": return commandsOf(ws, task, config)
-    default: return { problem: `nobody knows ${ws.textAt(config, "executor")} here` }
+    case "nx:run-script": return scriptOf(ws, task, config, words)
+    case "nx:run-commands": return commandsOf(ws, task, config, words)
+    default: return throughNx(ws, task, config, words)
   }
 }
 
 /// With what stands before and behind it, `prebuild` and `postbuild`, and the variables that npm, pnpm and Bun set.
-function scriptOf(ws: Picture, task: Task, config: i64): Command {
+function scriptOf(ws: Picture, task: Task, config: i64, words: string): Command {
   const options = ws.get(config, "options")
   for (let one = ws.first(options); one >= 0; one = ws.next(options, one)) if (ws.key(one) != "script") return { problem: `nobody knows the option ${ws.key(one)} here` }
   const name = ws.textAt(options, "script")
@@ -63,14 +70,14 @@ function scriptOf(ws: Picture, task: Task, config: i64): Command {
     const json = parseJson(ws.read(joined(ws.folder(task.project), "package.json")))
     const scripts = json.get("scripts")
     if (scripts == null || !scripts.has(name)) return { problem: `there is no script ${name}` }
-    for (const one of [`pre${name}`, name.clone(), `post${name}`]) if (scripts.textAt(one) != "") parts.push(scripts.textAt(one).clone())
+    for (const one of [`pre${name}`, name.clone(), `post${name}`]) if (scripts.textAt(one) != "") parts.push(one == name ? `${scripts.textAt(one)}${words}` : scripts.textAt(one).clone())
     variables.push(`npm_lifecycle_script=${scripts.textAt(name)}`)
     for (const key of ["name", "version"]) if (json.textAt(key) != "") variables.push(`npm_package_${key}=${json.textAt(key)}`)
   } catch (e) { return { problem: e.message } }
   return { text: together(parts), folder, variables }
 }
 
-function commandsOf(ws: Picture, task: Task, config: i64): Command {
+function commandsOf(ws: Picture, task: Task, config: i64, words: string): Command {
   const get = (key: string) => option(ws, config, task.configuration, key)
   const problem = unknownIn(ws, ws.get(config, "options")) ?? unknownIn(ws, ws.get(ws.get(config, "configurations"), task.configuration))
   if (problem != null) return { problem }
@@ -83,7 +90,7 @@ function commandsOf(ws: Picture, task: Task, config: i64): Command {
   for (const part of parts) {
     const text = filledIn(ws, part.replaceAll("{workspaceRoot}", ws.root), task.project, config, task.configuration)
     if (text == null || text == "") return { problem: `nobody can fill in ${part}` }
-    commands.push(text)
+    commands.push(`${text}${words}`)
   }
   const cwd = filledIn(ws, ws.value(get("cwd")), task.project, config, task.configuration)
   if (cwd == null) return { problem: `nobody can fill in ${ws.value(get("cwd"))}` }
@@ -95,6 +102,16 @@ function commandsOf(ws: Picture, task: Task, config: i64): Command {
 function unknownIn(ws: Picture, options: i64): string | null {
   for (let one = ws.first(options); one >= 0; one = ws.next(options, one)) if (!understood.includes(ws.key(one))) return `nobody knows the option ${ws.key(one)} here`
   return null
+}
+
+/// Any other program of Nx runs in the Nx that is installed, without the tasks before it and without its cache, since both are looked after here.
+function throughNx(ws: Picture, task: Task, config: i64, words: string): Command {
+  const executor = ws.textAt(config, "executor")
+  const program = joined(ws.root, "node_modules/.bin/nx")
+  if (executor == "") return { problem: "it has neither a command nor an executor" }
+  if (!exists(program)) return { problem: `${executor} needs Nx, which is not installed here` }
+  const id = `${ws.name(task.project)}:${ws.targetName(task.target)}${task.configuration == "" ? "" : `:${task.configuration}`}`
+  return { text: `${quoted(program)} run ${quoted(id)} --excludeTaskDependencies --skipNxCache --outputStyle=stream${words}`, folder: ws.root.clone(), variables: ["NX_TUI=false"] }
 }
 
 /// Each in a shell of its own, so that a `cd` or `exit` in one is over with it.
