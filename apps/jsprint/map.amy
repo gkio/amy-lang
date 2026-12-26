@@ -534,6 +534,51 @@ export function joinedMap(outer: SourceMap, inners: SourceMap[], which: i64[]): 
   return map
 }
 
+/// One map for several texts that are put behind each other, such as the modules of a bundle.
+export struct Pieces {
+  map: SourceMap
+  _known: Known
+  _column: i64 = 0
+
+  static empty(): Pieces { return { map: SourceMap.empty(), _known: { sources: new Map(), names: new Map() } } }
+
+  /// The next text, with its map.
+  mut add(text: string, map: SourceMap): void {
+    const line = this.map.lines.length - 1
+    let sources = map.sources.map(_ => -1 as i32)
+    let names = map.names.map(_ => -1 as i32)
+    this.map.marks.reserve(map.marks.length)
+    for (let i = 0; i + 1 < map.lines.length; i++) {
+      if (i > 0) this.map.lines.push(this.map.marks.length as u32)
+      const away = i == 0 ? this._column as u32 : 0
+      for (let j = map.lines[i] as i64; j < map.lines[i + 1] as i64; j++) {
+        const { column, source, line, from, name } = map.marks[j]
+        const own = source < 0 ? source : this._known.source(map, source as i64, mut sources, mut this.map)
+        const called = name < 0 ? name : this._known.name(map, name as i64, mut names, mut this.map)
+        this.map.marks.push({ column: column + away, source: own, line, from, name: called })
+      }
+    }
+    this._go(text, line)
+  }
+  /// The next text, which comes from nowhere.
+  mut skip(text: string): void {
+    const line = this.map.lines.length - 1
+    if (text != "" && this.map.marks.length > this.map.lines[line] as i64) this.map.marks.push({ column: this._column as u32, source: -1, line: 0, from: 0, name: -1 })
+    this._go(text, line)
+  }
+  mut _go(text: string, line: i64): void {
+    let lines = 0
+    let start = 0
+    for (let at = text.indexOf("\n"); at != null; at = text.indexOf("\n", start)) { lines++; start = at + 1 }
+    while (this.map.lines.length - 1 < line + lines) this.map.lines.push(this.map.marks.length as u32)
+    if (lines > 0) this._column = 0
+    for (let i = start; i < text.length; i++) if (text[i] < 128 || text[i] >= 192) this._column += text[i] >= 240 ? 2 : 1
+  }
+
+  /// `map` is complete after this.
+  mut done(): void { this.map.lines.push(this.map.marks.length as u32) }
+}
+
 /// The numbers of sources and names in the joined map.
 struct Known {
   sources: Map<string, i64>

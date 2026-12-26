@@ -1,0 +1,297 @@
+//! Where an expression needs brackets that is put in the place of another one, and where a statement needs braces. The levels are those of the grammar, as in
+//! esbuild's printer. Pure.
+import { Token } from "../jsparse/token"
+import {
+  HAS_BODY, HAS_INIT, HAS_PARENT, JSX, Kind, OPTIONAL, Tree
+} from "../jsparse/tree"
+
+/// How tightly the parts of an expression hold together. In a place, it is the least that needs no brackets.
+export const LOWEST: u8 = 0
+export const COMMA: u8 = 1
+export const ASSIGN: u8 = 2
+const CONDITIONAL: u8 = 3
+const COALESCE: u8 = 4
+const EITHER: u8 = 5
+const BOTH: u8 = 6
+const OR: u8 = 7
+const XOR: u8 = 8
+const AND: u8 = 9
+const EQUAL: u8 = 10
+const COMPARE: u8 = 11
+const SHIFT: u8 = 12
+const ADD: u8 = 13
+const MULTIPLY: u8 = 14
+const POWER: u8 = 15
+const UNARY: u8 = 16
+const POSTFIX: u8 = 17
+const NEW: u8 = 18
+const CALL: u8 = 19
+const MEMBER: u8 = 20
+
+/// `never` says what must not stand there without brackets, whatever its level is.
+export struct Place { least: u8, never: u16 }
+
+/// It would be read as a block, a declaration, or both.
+export const NO_STATEMENT: u16 = 1
+export const NO_BLOCK: u16 = 2
+export const NO_DECLARATION: u16 = 4
+/// In the head of a `for`, an `in` ends the first part.
+export const NO_IN: u16 = 8
+/// Behind `new`, the first `(` has the arguments.
+export const NO_CALL: u16 = 16
+/// What follows would belong to the chain.
+export const NO_CHAIN: u16 = 32
+/// `1.a` is no number and no member.
+export const NO_NUMBER: u16 = 64
+/// A decorator is a name, its members and a call.
+export const ONLY_NAMES: u16 = 128
+/// `a ?? b ?? c`, but not `a || b ?? c`.
+export const COALESCE_TOO: u16 = 256
+/// Between the tags of an element and as the value of an attribute, what is no element is in braces.
+export const ONLY_JSX: u16 = 512
+/// The head of a `for` begins with a declaration if it begins with `let`, and `async of` begins an arrow function.
+export const NO_LET: u16 = 1024
+export const NO_ASYNC: u16 = 8192
+/// Behind `extends` and `new`, no element can stand.
+export const NO_JSX: u16 = 2048
+/// Alone in a statement, a text could be a directive.
+export const NO_TEXT: u16 = 4096
+
+const FIRST = NO_STATEMENT | NO_BLOCK | NO_DECLARATION | NO_LET | NO_ASYNC
+
+export function isExpression(kind: Kind): bool {
+  return kind >= Kind.Name && kind <= Kind.NewTarget && kind != Kind.PrivateName && kind != Kind.TemplateElement && kind != Kind.Hole && kind != Kind.Property && kind != Kind.Spread ||
+    kind == Kind.FunctionExpression || kind == Kind.Arrow || kind == Kind.ClassExpression || kind == Kind.JsxElement || kind == Kind.JsxFragment || kind >= Kind.As && kind <= Kind.Instantiation
+}
+
+export function isStatement(kind: Kind): bool {
+  return kind >= Kind.Block && kind <= Kind.With || kind == Kind.Switch || kind == Kind.Try || kind == Kind.Variables || kind == Kind.Function || kind == Kind.Class ||
+    kind == Kind.Import || kind == Kind.ExportNamed || kind == Kind.ExportDefault || kind == Kind.ExportAll || kind == Kind.Interface || kind == Kind.TypeAlias || kind == Kind.Enum ||
+    kind == Kind.Module || kind == Kind.ImportEquals || kind == Kind.ExportAssignment || kind == Kind.NamespaceExport
+}
+
+/// What the parts of this node are, if they are statements that follow each other.
+export function isList(kind: Kind): bool {
+  return kind == Kind.Program || kind == Kind.Block || kind == Kind.Case || kind == Kind.StaticBlock || kind == Kind.ModuleBlock
+}
+
+function levelOfOperator(token: u8): u8 {
+  if (token == Token.Coalesce as u8) return COALESCE
+  if (token == Token.Either as u8) return EITHER
+  if (token == Token.Both as u8) return BOTH
+  if (token == Token.Or as u8) return OR
+  if (token == Token.Xor as u8) return XOR
+  if (token == Token.And as u8) return AND
+  if (token >= Token.Equal as u8 && token <= Token.NotSame as u8) return EQUAL
+  if (token >= Token.ShiftLeft as u8 && token <= Token.ShiftRightZero as u8) return SHIFT
+  if (token == Token.Plus as u8 || token == Token.Minus as u8) return ADD
+  if (token >= Token.Star as u8 && token <= Token.Percent as u8) return MULTIPLY
+  return token == Token.Power as u8 ? POWER : COMPARE
+}
+
+export function levelOf(tree: Tree, node: i64): u8 {
+  switch (tree.kind(node)) {
+    case Kind.Sequence: return COMMA
+    // What follows a type can be a part of it, as in `a as b | c`, so nothing may.
+    case Kind.Yield: case Kind.Arrow: case Kind.Assign: case Kind.As: case Kind.Satisfies: case Kind.Instantiation: return ASSIGN
+    case Kind.Conditional: return CONDITIONAL
+    case Kind.Binary: case Kind.Logical:
+      // The same for `a == b as c`.
+      return levelOf(tree, node - 1) == ASSIGN ? ASSIGN : levelOfOperator(tree.flags(node))
+    case Kind.Unary: case Kind.Await: case Kind.TypeAssertion: return UNARY
+    case Kind.Update: return POSTFIX
+    case Kind.New: return tree.text[tree.end(node) - 1] == ")" && !isCallee(tree, node) ? MEMBER : NEW
+    case Kind.Call: case Kind.ImportCall: return CALL
+    default: return MEMBER
+  }
+}
+
+/// Whether `new (a)` ends with its callee, so that the `)` belongs to that one.
+function isCallee(tree: Tree, node: i64): bool { return tree.nodes[node - 1].first == tree.nodes[node].first && tree.end(node - 1) == tree.end(node) }
+
+/// What the place of `node`, a part of `parent`, asks for by itself. What it takes over from places further out is `near`.
+export function placeIn(tree: Tree, parent: i64, node: i64): Place {
+  const kind = tree.kind(parent)
+  const isFirst = tree.nodes[node].first == tree.nodes[parent].first
+  switch (kind) {
+    case Kind.ExpressionStatement: case Kind.Paren: case Kind.Return: case Kind.Throw: case Kind.If: case Kind.While: case Kind.DoWhile: case Kind.With: case Kind.Switch: case Kind.Case:
+    case Kind.For: case Kind.ForIn: case Kind.Template: return { least: COMMA, never: 0 }
+    case Kind.Conditional: return { least: isFirst ? COALESCE : ASSIGN, never: 0 }
+    case Kind.Logical: case Kind.Binary: {
+      const token = tree.flags(parent)
+      if (token == Token.Coalesce as u8) return { least: OR, never: isFirst ? COALESCE_TOO : 0 }
+      if (token == Token.Power as u8) return { least: isFirst ? POSTFIX : POWER, never: 0 }
+      const level = levelOfOperator(token)
+      return { least: isFirst ? level : level + 1, never: 0 }
+    }
+    case Kind.Unary: case Kind.Await: return { least: UNARY, never: 0 }
+    case Kind.TypeAssertion: return { least: UNARY, never: 0 }
+    case Kind.Update: return { least: MEMBER, never: NO_CHAIN }
+    case Kind.As: case Kind.Satisfies: return { least: COMPARE, never: 0 }
+    case Kind.NonNull: case Kind.Instantiation: return { least: CALL, never: NO_CHAIN }
+    case Kind.Call: return isFirst ? { least: CALL, never: NO_CHAIN } : { least: ASSIGN, never: 0 }
+    // Without arguments, it does not matter which `new` has the `()`.
+    case Kind.New: return isFirst ? { least: node == parent - 1 ? NEW : MEMBER, never: NO_CHAIN } : { least: ASSIGN, never: 0 }
+    case Kind.Member: return { least: CALL, never: tree.has(parent, OPTIONAL) ? NO_CHAIN : NO_CHAIN | NO_NUMBER }
+    case Kind.Index: return isFirst ? { least: CALL, never: NO_CHAIN } : { least: COMMA, never: 0 }
+    case Kind.Tagged: return isFirst ? { least: CALL, never: NO_CHAIN } : { least: LOWEST, never: 0 }
+    case Kind.Assign: return isFirst ? { least: MEMBER, never: NO_CHAIN } : { least: ASSIGN, never: 0 }
+    case Kind.Class: case Kind.ClassExpression: return { least: tree.has(parent, HAS_PARENT) ? NEW : LOWEST, never: 0 }
+    case Kind.Decorator: return { least: CALL, never: ONLY_NAMES }
+    case Kind.JsxElement: case Kind.JsxFragment: case Kind.JsxAttribute: return { least: ASSIGN, never: ONLY_JSX }
+    case Kind.Block: case Kind.Program: return { least: LOWEST, never: 0 }
+    case Kind.ExportDefault: case Kind.ExportAssignment: return { least: ASSIGN, never: 0 }
+    default: return { least: ASSIGN, never: 0 }
+  }
+}
+
+/// `never` of the place of `node` from all that is around it, up to `root`. The place of that one is `outer`.
+export function near(tree: Tree, parents: u32[], node: i64, root: i64, outer: u16): u16 {
+  let never: u16 = 0
+  let isStart = true
+  let isCallee = true
+  let isOpen = true
+  let one = node
+  while (isStart || isCallee || isOpen) {
+    if (one == root) return never | outer & ((isStart ? FIRST | (one == node ? NO_TEXT : 0) : 0) | (isCallee ? NO_CALL | NO_JSX : 0) | (isOpen ? NO_IN : 0))
+    const parent = parents[one] as i64
+    if (parent == 0) break
+    const kind = tree.kind(parent)
+    const isFirst = tree.nodes[one].first == tree.nodes[parent].first
+    if (isStart) {
+      if (kind == Kind.ExpressionStatement) return never | NO_STATEMENT | NO_BLOCK | (one == node ? NO_TEXT : 0)
+      if (kind == Kind.ExportDefault) return never | NO_DECLARATION
+      if ((kind == Kind.For && tree.has(parent, HAS_INIT) || kind == Kind.ForIn || kind == Kind.ForOf) && isFirst) { never |= kind == Kind.ForOf ? NO_LET | NO_ASYNC : NO_LET; isStart = false }
+      else if (kind == Kind.Arrow && one == parent - 1 && !tree.has(parent, HAS_BODY)) { never |= NO_BLOCK; isStart = false }
+      else if (tree.start(parent) != tree.start(one)) isStart = false
+    }
+    if (isCallee) {
+      if (kind == Kind.New && isFirst) never |= NO_CALL | NO_JSX
+      if ((kind == Kind.Class || kind == Kind.ClassExpression) && tree.has(parent, HAS_PARENT)) never |= NO_JSX
+      if (kind != Kind.Member && kind != Kind.Index && kind != Kind.Tagged && kind != Kind.NonNull || !isFirst) isCallee = false
+    }
+    if (isOpen) {
+      if (kind == Kind.For && isFirst && tree.has(parent, HAS_INIT) || (kind == Kind.ForIn || kind == Kind.ForOf) && isFirst) { never |= NO_IN; isOpen = false }
+      else if (kind == Kind.Conditional && !isFirst && one != parent - 1) isOpen = false
+      else if (!isOpenKind(tree, parent) && kind != Kind.Variables && (kind != Kind.Declarator || one != parent - 1)) isOpen = false
+    }
+    one = parent
+  }
+  return never
+}
+
+/// Whether the last or first part of such a node can be seen from outside, without brackets in between.
+function isOpenKind(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Binary: case Kind.Logical: case Kind.Conditional: case Kind.Assign: case Kind.Unary: case Kind.Await: case Kind.Yield: case Kind.Sequence: case Kind.As: case Kind.Satisfies: return true
+    case Kind.Arrow: return !tree.has(node, HAS_BODY)
+    default: return false
+  }
+}
+
+/// Whether `node` can stand there as it is.
+export function fits(tree: Tree, node: i64, place: Place): bool {
+  const kind = tree.kind(node)
+  if (!isExpression(kind)) return true
+  const { least, never } = place
+  if ((never & ONLY_JSX) != 0) return kind == Kind.JsxElement || kind == Kind.JsxFragment || kind == Kind.String && tree.has(node, JSX)
+  if (least == LOWEST) return true
+  const level = levelOf(tree, node)
+  if (level < least && ((never & COALESCE_TOO) == 0 || level != COALESCE)) return false
+  if (never == 0) return true
+  if ((never & NO_CHAIN) != 0 && hasChain(tree, node)) return false
+  if ((never & NO_NUMBER) != 0 && kind == Kind.Number && isWhole(tree.source(node))) return false
+  if ((never & NO_JSX) != 0 && (tree.text[tree.start(node)] == "<" && kind != Kind.TypeAssertion)) return false
+  if ((never & NO_TEXT) != 0 && kind == Kind.String) return false
+  if ((never & NO_CALL) != 0 && hasCall(tree, node)) return false
+  if ((never & ONLY_NAMES) != 0 && !isNames(tree, node)) return false
+  if ((never & NO_IN) != 0 && hasIn(tree, node)) return false
+  return (never & FIRST) == 0 || !beginsLike(tree, node, never)
+}
+
+/// The part that the text of such a node begins with, or 0.
+function inner(tree: Tree, node: i64): i64 {
+  switch (tree.kind(node)) {
+    case Kind.Member: case Kind.Index: case Kind.Tagged: case Kind.NonNull: case Kind.Call: case Kind.Instantiation: case Kind.Chain: return tree.firstPart(node)
+    default: return 0
+  }
+}
+
+function hasChain(tree: Tree, node: i64): bool {
+  for (let one = node; one != 0; one = inner(tree, one)) if (tree.kind(one) == Kind.Chain || tree.kind(one) != Kind.NonNull && inner(tree, one) != 0 && tree.has(one, OPTIONAL)) return true
+  return false
+}
+
+function hasCall(tree: Tree, node: i64): bool {
+  for (let one = node; one != 0; one = inner(tree, one)) if (tree.kind(one) == Kind.Call || tree.kind(one) == Kind.ImportCall) return true
+  return false
+}
+
+function isNames(tree: Tree, node: i64): bool {
+  if (tree.kind(node) == Kind.Paren) return true
+  let one = tree.kind(node) == Kind.Call ? tree.firstPart(node) : node
+  while (tree.kind(one) == Kind.Member) one = tree.firstPart(one)
+  return tree.kind(one) == Kind.Name
+}
+
+function hasIn(tree: Tree, node: i64): bool {
+  const open = [node]
+  while (true) {
+    const one = open.pop()
+    if (one == null) return false
+    if (tree.kind(one) == Kind.Binary && tree.flags(one) == Token.In as u8) return true
+    if (isOpenKind(tree, one)) for (let part = tree.last(one); part != 0; part = tree.before(one, part)) {
+      // The middle of `a ? b : c` is as good as in brackets.
+      if (tree.kind(one) != Kind.Conditional || part == one - 1 || tree.before(one, part) == 0) open.push(part)
+    }
+  }
+}
+
+/// Whether the text of the node begins like something that is no expression there.
+function beginsLike(tree: Tree, node: i64, never: u16): bool {
+  const text = tree.source(node)
+  if (text[0] == "{") return (never & NO_BLOCK) != 0
+  if ((never & (NO_STATEMENT | NO_LET)) != 0 && isWordAt(text, 0, "let") && (text.length == 3 || text[skip(text, 3)] == "[")) return true
+  if ((never & NO_ASYNC) != 0 && text == "async") return true
+  if ((never & (NO_STATEMENT | NO_DECLARATION)) == 0) return false
+  if (isWordAt(text, 0, "function") || isWordAt(text, 0, "class") || text[0] == "@") return true
+  if (isWordAt(text, 0, "async")) return isWordAt(text, skip(text, 5), "function")
+  return false
+}
+
+/// `1.5.a` needs nothing.
+function isWhole(number: string): bool {
+  for (const byte of number.bytes()) if ((byte < "0" || byte > "9") && byte != "_") return false
+  return true
+}
+
+function skip(text: string, from: i64): i64 {
+  let at = from
+  while (at < text.length && text[at] <= " ") at++
+  return at < text.length ? at : text.length - 1
+}
+
+function isWordAt(text: string, at: i64, word: string): bool {
+  if (at + word.length > text.length || text.slice(at, at + word.length) != word) return false
+  if (at + word.length == text.length) return true
+  const next = text[at + word.length]
+  return !((next | 32) >= "a" && (next | 32) <= "z" || next >= "0" && next <= "9" || next == "_" || next == "$" || next == "\\" || next > 127)
+}
+
+/// Whether an `else` behind this statement would belong to an `if` in it.
+export function takesElse(tree: Tree, node: i64): bool {
+  let one = node
+  while (true) {
+    switch (tree.kind(one)) {
+      case Kind.If: {
+        // With three parts, there is an `else` already.
+        const before = tree.before(one, one - 1)
+        if (tree.before(one, before) == 0) return true
+        one = one - 1
+        break
+      }
+      case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.Labeled: case Kind.With: one = one - 1; break
+      default: return false
+    }
+  }
+}
