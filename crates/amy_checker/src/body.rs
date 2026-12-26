@@ -1351,8 +1351,10 @@ impl Checker<'_> {
         }
     }
 
-    /// What `value` adds behind `place`, if it is `place + a + b` or `\`${place}${a}${b}\``.
-    fn added_parts(&self, place: Id<Expr>, value: Id<Expr>) -> Option<Vec<Id<Expr>>> {
+    /// What `value` adds behind `place`, if it is `place + a + b` or `\`${place}${a}${b}\``. With `(place ?? "") + a`, also the
+    /// text to start with where there is none.
+    #[allow(clippy::type_complexity)]
+    fn added_parts(&self, place: Id<Expr>, value: Id<Expr>) -> Option<(Vec<Id<Expr>>, Option<Id<Expr>>)> {
         let (first, more) = match self.ast().exprs[value].kind {
             ExprKind::Binary(BinOp::Add, a, b) => (a, self.text_parts(b).unwrap_or(vec![b])),
             ExprKind::Template(parts) => {
@@ -1361,9 +1363,13 @@ impl Checker<'_> {
             }
             _ => return None,
         };
-        let mut parts = if self.same_path(place, first) { Vec::new() } else { self.added_parts(place, first)? };
+        let (mut parts, start) = match self.ast().exprs[first].kind {
+            _ if self.same_path(place, first) => (Vec::new(), None),
+            ExprKind::Logic(Logic::Coalesce, first, start) if self.same_path(place, first) && matches!(self.ast().exprs[start].kind, ExprKind::Str(_)) => (Vec::new(), Some(start)),
+            _ => self.added_parts(place, first)?,
+        };
         parts.extend(more);
-        Some(parts)
+        Some((parts, start))
     }
 
     /// Whether both are the same variable, or the same field or item of one, if nothing changes in between.
@@ -1383,13 +1389,26 @@ impl Checker<'_> {
     /// `text = text + a`. Copying all of `text` each time would take the square of the time in a loop.
     ///
     /// The text is borrowed until the parts have their values. If one of them changes it, the borrow has to become a copy, and
-    /// with that known, the next attempt makes a new text after all.
-    fn append_to_itself(&mut self, mut text: E, parts: Vec<Id<Expr>>, span: Span) -> Res<E> {
+    /// with that known, the next attempt makes a new text after all. If the text can be `null`, it is `start` then.
+    fn append_to_itself(&mut self, mut text: E, parts: Vec<Id<Expr>>, start: Option<Id<Expr>>, span: Span) -> Res<E> {
         self.require_mutable(&mut text, false)?;
         let mut code = Vec::new();
         self.settle(&mut text, &mut code);
-        let before = self.keep(text.clone(), Binding::Const, &mut code);
-        code.push(self.append_parts(text, parts, Some(before), span)?);
+        let mut before = vec![self.keep(text.clone(), Binding::Const, &mut code)];
+        let whole = text.clone();
+        if let Some(start) = start {
+            let start = self.value(start, text.ty)?;
+            let present = node(K::IsMember(text.clone().into(), 0), BOOL, span);
+            let begin = node(K::Assign(text.clone().into(), start.into()), VOID, span);
+            before.push(node(K::If(present.into(), node(K::Void, VOID, span).into(), begin.into()), VOID, span));
+            text = self.member(text, 0)?;
+        }
+        code.push(self.append_parts(text, parts, before, span)?);
+        if start.is_some() {
+            self.forget(&whole);
+            let spot = self.spot(&whole, true);
+            self.f.known.extend(spot.map(|spot| (spot, 0)));
+        }
         Ok(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span))
     }
 
@@ -1410,9 +1429,9 @@ impl Checker<'_> {
     }
 
     /// `text += \`...\`` or `text.push(\`...\`)`. Once all parts have their values, they can go right behind the text, and nobody
-    /// can tell that from making another text of them first. A part that is borrowed from `text` becomes a copy. `before` is a
-    /// borrow that lasts until then.
-    pub(super) fn append_parts(&mut self, text: E, parts: Vec<Id<Expr>>, before: Option<E>, span: Span) -> Res<E> {
+    /// can tell that from making another text of them first. A part that is borrowed from `text` becomes a copy. `before` runs
+    /// then, before anything is added.
+    pub(super) fn append_parts(&mut self, text: E, parts: Vec<Id<Expr>>, before: Vec<E>, span: Span) -> Res<E> {
         let mut parts = self.exprs(parts)?;
         if !parts.iter().all(|part| self.is_plain_part(part)) {
             parts = vec![self.template(parts, span)?];
@@ -1424,7 +1443,7 @@ impl Checker<'_> {
                 _ => joined.push(part),
             }
         }
-        let (mut code, mut writes) = (Vec::new(), Vec::from_iter(before));
+        let (mut code, mut writes) = (Vec::new(), before);
         let text = if is_path(&text) {
             text
         } else {
@@ -2076,10 +2095,16 @@ impl Checker<'_> {
         self.look(place);
         let Some(op) = op else {
             // A question can be about the place on the right.
-            if self.question.is_none() && let Some(parts) = self.added_parts(place, value) {
-                let text = self.expr(place, None)?;
-                if text.ty == STR && !self.implied.contains(&Implied::Copied(text.span)) {
-                    return self.append_to_itself(text, parts, span);
+            if self.question.is_none() && let Some((parts, start)) = self.added_parts(place, value) {
+                let mut text = self.expr(place, None)?;
+                let mut wanted = Some(text.ty);
+                if start.is_some() {
+                    // As in `coalesce`.
+                    text = self.whole_field(text);
+                    wanted = self.types.nullable(text.ty);
+                }
+                if wanted == Some(STR) && !self.implied.contains(&Implied::Copied(text.span)) {
+                    return self.append_to_itself(text, parts, start, span);
                 }
             }
             let named = self.named(place);
@@ -2110,7 +2135,7 @@ impl Checker<'_> {
         self.require_mutable(&mut target, false)?;
         if op == BinOp::Add && target.ty == STR {
             if let Some(parts) = self.text_parts(value) {
-                return self.append_parts(target, parts, None, span);
+                return self.append_parts(target, parts, Vec::new(), span);
             }
             let value = self.expr(value, None)?;
             return self.call_method(value, "format", vec![target], span);

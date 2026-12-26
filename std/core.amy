@@ -1479,8 +1479,8 @@ extend<T> T[] {
   /// items have to be strings or plain data.
   mut fill(value: T) { for (let i = 0; i < this.length; i++) this[i] = value; }
 
-  /// Combines all items into one value, from the first to the last.
-  reduce<U>(combine: (result: U, item: T, index: i64) => U, own start: U): U {
+  /// Combines all items into one value, from the first to the last. `combine` gets the result so far to keep.
+  reduce<U>(combine: (own result: U, item: T, index: i64) => U, own start: U): U {
     let result = start;
     for (let i = 0; i < this.length; i++) result = combine(result, this[i], i);
     return result;

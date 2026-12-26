@@ -89,7 +89,7 @@ impl Checker<'_> {
                         && let Some(parts) = self.text_parts(only)
                     {
                         self.require_mutable(&mut base, true)?;
-                        return self.append_parts(base, parts, None, span);
+                        return self.append_parts(base, parts, Vec::new(), span);
                     }
                     if name.text() == "set" && let Some(update) = self.update(&base, map, args, at, span)? {
                         return Ok(update);
