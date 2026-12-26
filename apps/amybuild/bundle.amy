@@ -57,9 +57,18 @@ const NS = 2
 const LOAD = 3
 const LOST = 4
 
+/// Where the names of a large module are, so that not every import goes through all that it offers.
+struct Table {
+  /// Its own exports.
+  own: Map<string, i64>
+  /// The only module behind its `export *` that has the name itself, or -1 if there are several.
+  behind: Map<string, i64>
+  /// The first one behind them of which only a run can tell what it has, or -1.
+  open: i64 = -1
+}
+
 struct Linker {
-  /// The exports of large modules by name.
-  tables: Map<string, i64>[]
+  tables: Table[]
   included: bool[]
   /// For each module, its statements and symbols that are needed.
   alive: bool[][] = []
@@ -259,7 +268,7 @@ export struct Bundle { chunks: Chunk[], problems: string }
 
 export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool): Bundle {
   let linker: Linker = {
-    tables: units.map(tableOf), included: units.map(_ => false), open: units.map(_ => false), runs: units.map(_ => false),
+    tables: units.map((_, id) => tableOf(units, id)), included: units.map(_ => false), open: units.map(_ => false), runs: units.map(_ => false),
     edges: units.map(_ => []), loaders: new Map(),
   }
   for (const unit of units) {
@@ -294,9 +303,27 @@ export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool):
   return { chunks: divide(units, linker, pages, minify, mapped), problems: "" }
 }
 
-function tableOf(unit: Unit): Map<string, i64> {
-  const table = new Map<string, i64>()
-  if (unit.script.exports.length > 8) for (let i = unit.script.exports.length - 1; i >= 0; i--) table.set(unit.script.exports[i].name.of(unit.text).clone(), i)
+function tableOf(units: Unit[], id: i64): Table {
+  const unit = units[id]
+  let table: Table = { own: new Map(), behind: new Map() }
+  if (unit.script.exports.length > 8) for (let i = unit.script.exports.length - 1; i >= 0; i--) table.own.set(unit.script.exports[i].name.of(unit.text).clone(), i)
+  if (unit.script.stars.length <= 8) return table
+  // Each module once, in the order in which `lookup` comes to them.
+  const seen = new Map<i64, bool>()
+  const todo = [id]
+  while (todo.length > 0) {
+    const at = todo.pop() ?? 0
+    if (seen.has(at) || units[at].source == null) continue
+    seen.set(at, true)
+    const { form, script, text, targets } = units[at]
+    if (form == Form.Script) {
+      for (const one of script.exports) if (table.behind.getOrInsert(one.name.of(text), at) != at) table.behind.set(one.name.of(text).clone(), -1)
+      for (let i = script.stars.length - 1; i >= 0; i--) todo.push(targets[script.stars[i]])
+    } else {
+      for (const name of fixedOf(units[at])) if (table.behind.getOrInsert(name, at) != at) table.behind.set(name.clone(), -1)
+      if (table.open < 0) table.open = at
+    }
+  }
   return table
 }
 
@@ -314,7 +341,7 @@ function fixedOf(unit: Unit): ref string[] {
 }
 
 /// What the export `name` of a module is. No name is the default one.
-function lookup(units: Unit[], tables: Map<string, i64>[], id: i64, name: string, depth: i64): Want {
+function lookup(units: Unit[], tables: Table[], id: i64, name: string, depth: i64): Want {
   const unit = units[id]
   const source = unit.source
   // Two modules that only send each other on have no such name.
@@ -323,7 +350,7 @@ function lookup(units: Unit[], tables: Map<string, i64>[], id: i64, name: string
   if (fixed != null) return { module: id, symbol: source.own + SPACE + 1 + fixed, member: "" }
   if (unit.form == Form.Common || unit.form == Form.External) return { module: id, symbol: source.own + INTEROP, member: name == "" ? "default" : name.clone() }
   if (unit.form != Form.Script) return { module: id, symbol: source.own + DEFAULT, member: name == "default" ? "" : name.clone() }
-  let at = tables[id].get(name) ?? -1
+  let at = tables[id].own.get(name) ?? -1
   if (unit.script.exports.length <= 8) at = unit.script.exports.findIndex(one => one.name.of(unit.text) == name) ?? -1
   if (at >= 0) {
     const one = unit.script.exports[at]
@@ -334,6 +361,15 @@ function lookup(units: Unit[], tables: Map<string, i64>[], id: i64, name: string
     return { module: id, symbol: one.local.isEmpty() ? source.own + DEFAULT : source.names.top.get(one.local.of(unit.text)) ?? -1, member: "" }
   }
   if (name == "") return none()
+  if (unit.script.stars.length > 8) {
+    const { behind, open } = tables[id]
+    const to = behind.get(name)
+    if (to == null) return open < 0 ? none() : lookup(units, tables, open, name, depth + 1)
+    if (to >= 0) {
+      const one = lookup(units, tables, to, name, depth + 1)
+      if (open < 0 || one.module >= 0 && one.member == "") return one
+    }
+  }
   let result = none()
   for (const star of unit.script.stars) {
     const one = lookup(units, tables, unit.targets[star], name, depth + 1)

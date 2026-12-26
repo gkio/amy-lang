@@ -95,6 +95,23 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** JavaScript 3.6 % smaller to 2.0 % larger than Vite's, CSS 4 % smaller. Time and memory of the builds stay the same, and so do the files of the generated projects.
 - **Still open:** with gzip up to 5 % larger than Vite's.
 
+### AmyBuild finds the names of a CSS module by a map
+
+- **Why:** for each class in a sheet, `Reader.local` compared all names before it, `composes` went through all classes again, and each word of an `animation` through all `@keyframes`.
+- **Decision:** a map from the name to its place in the list, which keeps the order. `composes` goes from the classes of its rule straight to their places.
+- **Cost:** two maps for each sheet. 2,000 sheets with two classes each take 3 % more instructions and no more time.
+- **Numbers:** M instructions of a whole build with one sheet, before and after: 5,000 classes 1,374 → 179, 20,000: 17,698 → 652, 80,000: 326,387 → 2,591 (22.5 → 0.2 s of processor time). With `composes` in each of 20,000: 124,453 → 798. The files are the same.
+
+### AmyBuild looks into a large `export *` file once
+
+- **Why:** for each import from a file with an `export *` for each component or icon, `lookup` asked every one of these modules whether it has the name.
+- **Decision:** a file with more than eight `export *` gets a map: each name behind them, and the only module that has it. A name that several modules have, or that competes with a module for Node, is still looked up one by one, so the rules for
+  ambiguous names are as before, which are also those of Rollup. esbuild collects the names of all such files too.
+- **Not taken:** a map for every `export *`. In a chain of files that send each other on, each would list all names behind it.
+- **Cost:** 1 MB more at the peak for 5,000 modules, of 57.
+- **Numbers:** M instructions of a whole build, before and after: 2,500 modules 2,747 → 1,595, 5,000: 8,333 → 3,881, 10,000: 28,227 → 11,752 (4.7 → 2.5 s of processor time). 10,000 with their names written out take 10,400. The files are the same.
+- **Still open:** the development server does the same search in `find` of `link.amy`. A circle of `export *` with more than one way round takes exponential time, as before: six small files 7 s.
+
 ### Sass is compiled without a tree of the result ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** compilers for Sass run a sheet into a tree of CSS and print that, since `@media` and nested rules move out of the rule around them. That is one object for each rule and property.
