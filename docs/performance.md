@@ -1336,6 +1336,7 @@ Do not start again without new facts.
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
 | Let the mixer clear only as much of its room as a block needs | 1 voice with 128 frames 102 → 92 M cycles, but 1.4 % more with 512, which is what macOS and Linux are asked for |
+| An inbox for light tasks that other threads start, instead of the lock of the thread that takes them: a chain by atomic exchange, or a list that is swapped as a whole | starting 300,000 tasks took 22 → 27 and 36 ms with one thread, 30 → 41 and 39 with 4, 31 → 39 and 37 with 8 (median of 31), though the best runs of the chain were faster. The profile shows a line at the lock, but that only holds back who starts tasks. Without it, more tasks are there at the same time, and the memory takes the time |
 | New threads that start the others, so that the first one goes on with its work | the first `parallelMap` 119.5 µs if the first thread starts all, 137.5 if one new thread does, and 156 if each helps. A new thread only runs 15 to 30 µs after it was made, and those that wait for it lose more than the first one gains |
 | Finding the random numbers of the hashes with the first map instead of with the first thread | 9 µs less, but then a map waits for a thread that prints while nobody reads. `maps_do_not_wait_for_the_output` found it |
 
