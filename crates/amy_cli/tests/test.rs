@@ -424,8 +424,10 @@ export function open(): Store {
 #[test]
 fn a_file_that_only_fails_next_to_others_passes() {
     let project = Project::new("killed");
+    // On a crowded computer, only a lot to read gets a helper. The block at the end keeps each file in one piece.
+    let much = "// something to read\n".repeat(8000);
     for name in ["a", "b"] {
-        project.tests(&format!("{name}.test.amy"), "test(\"calculates\", t => { let s = 1; for (let i = 0; i < 400000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) })");
+        project.tests(&format!("{name}.test.amy"), &format!("{much}test(\"calculates\", t => {{ let s = 1; for (let i = 0; i < 400000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) }})\n{{ }}"));
     }
     // The first process runs `a`, and its helper `b`, which it has to be doing when it is killed. On a busy computer it needs longer
     // to begin, and on a fast one `b` is over after a second, so this tries several times. If it had not begun, or was over, all passes
