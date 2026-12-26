@@ -617,8 +617,8 @@ struct Frame {
     locals: Vec<Local>,
     /// Visible locals, innermost last; blocks truncate it on exit.
     visible: Vec<L>,
-    /// For each enclosing loop, whether a `break` leaves it.
-    loops: Vec<bool>,
+    /// For each enclosing loop, whether a `break` leaves it. Nothing for a `for...in`, of which no loop is left.
+    loops: Vec<Option<bool>>,
     in_unsafe: bool,
     /// If the caller changes what this function returns a borrow of: how many parameters it has.
     lends: Option<usize>,

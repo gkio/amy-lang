@@ -300,7 +300,7 @@ impl Model {
         let values = Machine::new(program, sources).top_level(&main.code, main.locals.len()).map_err(|stop| match *stop {
             Stop::Refused(diag) => diag,
             Stop::Panic(span, what) => Diag::new(span, format!("the model cannot start: {what}")),
-            Stop::Return(_) | Stop::Break | Stop::Continue => unreachable!("the parser refuses them here"),
+            Stop::Return(_) | Stop::Break(_) | Stop::Continue(_) => unreachable!("the parser refuses them here"),
         })?;
         let variable = |name: Name, span: Option<Span>| {
             let l = main.locals.iter().position(|local| local.name == name && span.is_none_or(|span| local.span == span))?;

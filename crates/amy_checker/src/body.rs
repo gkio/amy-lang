@@ -153,27 +153,35 @@ impl Checker<'_> {
                 Ok(node(K::Block(code), ty, span))
             })?,
             StmtKind::Return(value) => self.return_(value, usize::MAX, span)?,
-            StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() && self.f.jump.is_some() => self.jump(matches!(kind, StmtKind::Continue), span)?,
-            StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() => {
-                return err(span, "not inside a loop that can be left early; `for...in` is none");
-            }
-            StmtKind::Break | StmtKind::Continue => {
-                let k = if let StmtKind::Break = kind { K::Break } else { K::Continue };
-                *self.f.loops.last_mut().unwrap() |= matches!(k, K::Break);
-                let outer = self.f.groups.iter().filter(|g| g.loops < self.f.loops.len()).count();
-                let mut code = self.end_groups(outer, usize::MAX, span)?;
-                let jump = node(k, NEVER, span);
-                if code.is_empty() {
-                    return Ok(jump);
-                }
-                code.push(jump);
-                node(K::Block(code), NEVER, span)
-            }
+            StmtKind::Break(further) => self.leave_loop(false, further, span)?,
+            StmtKind::Continue(further) => self.leave_loop(true, further, span)?,
             StmtKind::Throw(value) => self.throw(value, span)?,
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             StmtKind::ForIn { name, object, body } => self.for_in(name, object, body, span)?,
         })
+    }
+
+    /// `break`, or `continue` to `go_on`, for the loop that is this much `further` out than the innermost one.
+    pub(super) fn leave_loop(&mut self, go_on: bool, further: usize, span: Span) -> Res<E> {
+        let around = self.f.loops.len();
+        if further >= around && self.f.jump.is_some() {
+            return self.jump_further(go_on, further - around, span);
+        }
+        let at = around.checked_sub(further + 1);
+        let Some((at, Some(left))) = at.map(|at| (at, &mut self.f.loops[at])) else {
+            return err(span, "not inside a loop that can be left early; `for...in` is none");
+        };
+        *left |= !go_on;
+        let further = self.f.loops[at + 1..].iter().flatten().count();
+        let outer = self.f.groups.iter().filter(|g| g.loops <= at).count();
+        let mut code = self.end_groups(outer, usize::MAX, span)?;
+        let jump = node(if go_on { K::Continue(further) } else { K::Break(further) }, NEVER, span);
+        if code.is_empty() {
+            return Ok(jump);
+        }
+        code.push(jump);
+        Ok(node(K::Block(code), NEVER, span))
     }
 
     /// `return value`. The groups of tasks after the first `done` have come to the end of their blocks.
@@ -433,7 +441,7 @@ impl Checker<'_> {
         let after = node(K::Bin(BinOp::Add, position().into(), int(1).into()), I64, span);
         let next = self.of_map(map, "_next", after, span)?;
         let step = node(K::Assign(position().into(), next.into()), VOID, span);
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let mut round = Vec::new();
         let mut entry = self.of_map(map, "_entryAt", position(), span)?;
         if changes {
@@ -489,7 +497,7 @@ impl Checker<'_> {
             return self.loop_anyway(error, &[key], body, span);
         };
         let (key, at) = self.declared(key);
-        let loops = std::mem::take(&mut self.f.loops);
+        self.f.loops.push(None);
         let mut code = Vec::new();
         for (field, _) in fields.iter() {
             let round = self.require_visible(*field, home, object.span).and_then(|()| self.scoped(|c| {
@@ -506,7 +514,7 @@ impl Checker<'_> {
                 e
             })?);
         }
-        self.f.loops = loops;
+        self.f.loops.pop();
         let ty = if code.iter().any(|round| round.ty == NEVER) { NEVER } else { VOID };
         Ok(node(K::Block(code), ty, span))
     }
@@ -575,7 +583,7 @@ impl Checker<'_> {
         let test = node(K::Bin(BinOp::Lt, counter(), length.into()), BOOL, span);
         let one = node(K::Int(1), I64, span);
         let step = node(K::OpAssign(BinOp::Add, counter(), one.into()), VOID, span);
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let item = node(K::Index(self.place_of(view, span).into(), counter()), args[0], span);
         let item = if changes { self.borrow(item, true) } else { item };
         let binding = match bind {
@@ -625,7 +633,7 @@ impl Checker<'_> {
         let start = self.call_core("startParts", vec![separator.clone()], at)?;
         let parts = self.keep(start, Binding::Let, &mut code);
         let more = self.call_core("hasPart", vec![text.clone(), parts.clone()], span)?;
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let mut round = Vec::new();
         let from = node(K::Field(parts.clone().into(), 0), I64, span);
         let from = self.keep(from, Binding::Const, &mut round);
@@ -653,7 +661,7 @@ impl Checker<'_> {
         // Whatever is still known now holds in every round, and also after a `break`.
         self.forget_changed(span);
         let always = self.f.known.clone();
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let (cond, yes, no) = match cond {
             Some(cond) => self.test(cond)?,
             None => (node(K::Bool(true), BOOL, span), always.clone(), always.clone()),
@@ -669,7 +677,7 @@ impl Checker<'_> {
         };
         self.f.known = yes;
         let body = self.block(body, span)?;
-        let breaks = self.f.loops.pop().unwrap();
+        let breaks = self.f.loops.pop().flatten().expect("it is a loop");
         self.f.known = if breaks { always } else { no };
         let ty = if matches!(cond.k, K::Bool(true)) && !breaks { NEVER } else { VOID };
         Ok(node(K::Loop { cond: cond.into(), step: step.into(), body: body.into() }, ty, span))

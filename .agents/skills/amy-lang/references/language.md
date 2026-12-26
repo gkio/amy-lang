@@ -318,7 +318,8 @@ else print(name)
 
 ## Control flow
 
-`if`, `while`, `for (let i = 0; i < n; i++)`, `for (const x of xs)`, `break`, `continue` as in JavaScript.
+`if`, `while`, `for (let i = 0; i < n; i++)`, `for (const x of xs)`, `break`, `continue` as in JavaScript, also with a label:
+`rows: for (...) for (...) { if (done) break rows }`.
 
 - `for (const x of xs)` borrows each item, `for (mut x of xs) x *= 2` can give it another value. `xs` cannot grow or shrink
   meanwhile; use an index for that.

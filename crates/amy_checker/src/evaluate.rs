@@ -72,8 +72,9 @@ impl Place {
 
 /// Why a value never arrives.
 enum Exit {
-    Break,
-    Continue,
+    /// How many loops further out the one is that this is about.
+    Break(usize),
+    Continue(usize),
     Return(V),
     /// With a mistake, or without one if that is reported already.
     Stop(Option<Diag>),
@@ -541,8 +542,10 @@ impl Checker<'_> {
             K::Loop { cond, step, body } => {
                 while self.truth(m, cond)? {
                     match self.run_code(m, body) {
-                        Err(Exit::Break) => break,
-                        Ok(_) | Err(Exit::Continue) => {}
+                        Err(Exit::Break(0)) => break,
+                        Ok(_) | Err(Exit::Continue(0)) => {}
+                        Err(Exit::Break(further)) => return Err(Exit::Break(further - 1)),
+                        Err(Exit::Continue(further)) => return Err(Exit::Continue(further - 1)),
                         Err(exit) => return Err(exit),
                     }
                     self.run_code(m, step)?;
@@ -565,8 +568,8 @@ impl Checker<'_> {
                 let v = if let Some(value) = value { self.run_code(m, value)? } else { V::Void };
                 return Err(Exit::Return(v));
             }
-            K::Break => return Err(Exit::Break),
-            K::Continue => return Err(Exit::Continue),
+            K::Break(further) => return Err(Exit::Break(*further)),
+            K::Continue(further) => return Err(Exit::Continue(*further)),
             // An error ends all of this where it is made, so nothing here ever gets one.
             K::Check(value, _, _) | K::Catch(value, _) => self.run_code(m, value)?,
             K::Throw(_) => unreachable!("only follows an error"),

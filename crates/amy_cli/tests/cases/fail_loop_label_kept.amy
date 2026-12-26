@@ -1,0 +1,12 @@
+// A function made in an earlier round of the inner loop keeps `x` after `break outer`, so `x` cannot change there.
+let x = 1
+const all: (() => i64)[] = []
+outer: while (true) {
+  while (true) {
+    if (all.length > 0) break outer
+    all.push(() => x)
+  }
+}
+x = 2
+print(all[0]())
+//! 10: 

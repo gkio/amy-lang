@@ -46,7 +46,7 @@ does not exist.**
 | `throw "text"`, `try { }` around anything, `finally` | `throw new Error(message, code)`; `try` only where something can fail; no `finally` |
 | `Math.max`, `Math.floor`, `process.argv` | `import { max, floor } from "math"` for `f64`; `import { args, quit } from "process"` |
 | a function inside a function, `function` as a value | `const add = (x: i64) => { sum += x }`; it cannot call itself |
-| `let i = 0, j = 0`, `x = i++`, `a ** b`, `>>>`, `var`, `do`, labels | one variable each, `i++` only as a statement; the others do not exist |
+| `let i = 0, j = 0`, `x = i++`, `a ** b`, `>>>`, `var`, `do` | one variable each, `i++` only as a statement; the others do not exist |
 | `import x from`, `import * as`, `a as b`, `"./file.amy"` | `import { a } from "./file"`, only this form and without the ending |
 
 ## A whole program

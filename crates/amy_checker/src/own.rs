@@ -218,8 +218,8 @@ type Moved = Vec<(L, Span)>;
 struct Rest {
     /// How often it uses the locals that hold a borrow.
     after: Map<L, u32>,
-    /// Whether the `else` has a `break` or `continue` of the loop around it.
-    jumps: bool,
+    /// How far out the furthest loop is that a `break` or `continue` in the `else` is about, see `jumps`.
+    jumps: Option<usize>,
 }
 
 impl Flow {
@@ -280,6 +280,8 @@ struct Loop {
     kept: Moved,
     /// If the loop has a step: how things are at each `continue` so far, which goes on with the step.
     continues: Option<Vec<Flow>>,
+    /// Whether a `break` or `continue` in it is about a loop further out.
+    passed: bool,
 }
 
 /// Code whose errors are handled right after it.
@@ -465,7 +467,7 @@ impl Pass<'_, '_> {
                 self.close(e, outer)?;
             }
             K::Return(..) => self.return_(e)?,
-            K::Break | K::Continue => self.jump(e)?,
+            &mut (K::Break(further) | K::Continue(further)) => self.jump(e, further)?,
             K::Throw(_) => self.throw(e)?,
             K::Again => unreachable!("`again.rs` comes later"),
             K::Catch(..) => self.catch(e)?,
@@ -1284,7 +1286,7 @@ impl Pass<'_, '_> {
             K::Str(_) | K::Bytes(_) | K::Table(_) | K::Constant(_) | K::Items(_) => {}
             K::Int(_) | K::Float(_) | K::Bool(_) | K::Null | K::Void | K::Code(..) | K::ForC(..) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::IsNull(_)
             | K::IsMember(..) | K::Call(..) | K::Assign(..) | K::Replace(..) | K::Drop(_) | K::Free(_) | K::OpAssign(..) | K::Let(..) | K::Loop { .. }
-            | K::Block(_) | K::Return(_) | K::Break | K::Continue | K::Again | K::Throw(_) => {}
+            | K::Block(_) | K::Return(_) | K::Break(_) | K::Continue(_) | K::Again | K::Throw(_) => {}
         }
     }
 
@@ -1720,10 +1722,10 @@ impl Pass<'_, '_> {
         let rest = rest.filter(|rest| holders.iter().all(|l| rest.after.contains_key(l))).unwrap_or_else(|| {
             let others = self.uses_in(other, &holders);
             let after = holders.iter().map(|l| (*l, self.uses[l] - own[l] - others[l])).collect();
-            Rest { after, jumps: jumps(other) }
+            Rest { after, jumps: jumps(other, 0) }
         });
 
-        let left = self.left_by(then, || jumps(then));
+        let left = self.left_by(then, || jumps(then, 0));
         for l in &holders {
             let others = self.uses[l] - own[l];
             let around = outer.get(l).copied().unwrap_or(0);
@@ -1761,12 +1763,13 @@ impl Pass<'_, '_> {
 
     /// The locals that nothing can use any more once `arm` is over, if it always leaves. An error goes to the code that handles
     /// it, and a jump stays around its loop. Neither can use what is declared inside.
-    fn left_by(&self, arm: &E, jumps: impl Fn() -> bool) -> Vec<L> {
+    fn left_by(&self, arm: &E, jumps: impl Fn() -> Option<usize>) -> Vec<L> {
         if arm.ty != NEVER {
             return Vec::new();
         }
         let caught = self.catches.last().map_or(0, |c| c.outer);
-        let around = self.loops.last().filter(|_| jumps()).map_or(0, |l| l.outer);
+        let around = if self.loops.is_empty() { None } else { jumps() };
+        let around = around.map_or(0, |further| self.loops[self.loops.len() - 1 - further].outer);
         self.owned[around.max(caught)..].to_vec()
     }
 
@@ -1952,7 +1955,7 @@ impl Pass<'_, '_> {
         let unreachable = std::mem::take(&mut self.flow.dead);
         let endless = matches!(cond.k, K::Bool(true));
         let entry = self.flow.clone();
-        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new(), kept: Vec::new(), continues: None });
+        self.loops.push(Loop { outer: self.owned.len(), entry: entry.clone(), breaks: Vec::new(), lent: Vec::new(), kept: Vec::new(), continues: None, passed: false });
         let changed = self.changed.len();
         let stepped = !matches!(step.k, K::Void);
         self.loops.last_mut().unwrap().continues = stepped.then(Vec::new);
@@ -1967,7 +1970,7 @@ impl Pass<'_, '_> {
         if stepped {
             self.arrive(body, entry)?;
         } else {
-            let again = self.again()?;
+            let again = self.again(0)?;
             self.then(body, again);
         }
         // As in JavaScript, each round has variables of its own if the loop declares them, and the step changes the next.
@@ -1975,7 +1978,7 @@ impl Pass<'_, '_> {
         let own = self.owned[outside..].to_vec();
         self.flow.kept.retain(|(l, _)| !own.contains(l));
         self.scope(step, Self::statement)?;
-        let again = self.again()?;
+        let again = self.again(0)?;
         self.then(step, again);
         let kept = std::mem::take(&mut self.loops.last_mut().unwrap().kept);
         if let Some((l, at)) = kept.iter().find(|(l, _)| self.changed[changed..].iter().any(|(m, _)| m == l)) {
@@ -1985,7 +1988,10 @@ impl Pass<'_, '_> {
 
         // Every way out must leave the same locals behind. A `break` is only known to lack a
         // drop once the whole loop has been seen.
-        let Loop { breaks, lent, .. } = self.loops.pop().unwrap();
+        let Loop { breaks, lent, passed, .. } = self.loops.pop().unwrap();
+        if passed {
+            self.keep_further(&kept);
+        }
         let ends = if endless { &[][..] } else { std::slice::from_ref(&tested) };
         let all = Flow::all(breaks.iter().chain(ends));
         if !endless {
@@ -2000,7 +2006,7 @@ impl Pass<'_, '_> {
         }
         let missing: Vec<_> = breaks.iter().map(|flow| self.missing(&all, flow)).collect::<Res<_>>()?;
         if missing.iter().any(|drops| !drops.is_empty()) {
-            before_breaks(body, &mut missing.into_iter());
+            before_breaks(body, 0, &mut missing.into_iter());
         }
         self.flow = Flow { dead: unreachable || (endless && breaks.is_empty()), ..all };
         self.flow.keep(&kept);
@@ -2022,7 +2028,7 @@ impl Pass<'_, '_> {
         let missing = |pass: &mut Self, flow: &Flow| if flow.dead { Ok(Vec::new()) } else { pass.missing(&all, flow) };
         let drops: Vec<_> = continues.iter().map(|flow| missing(self, flow)).collect::<Res<_>>()?;
         if drops.iter().any(|drops| !drops.is_empty()) {
-            before_continues(body, &mut drops.into_iter());
+            before_continues(body, 0, &mut drops.into_iter());
         }
         let drops = missing(self, &end)?;
         self.then(body, drops);
@@ -2030,13 +2036,26 @@ impl Pass<'_, '_> {
         Ok(())
     }
 
-    /// Checks a jump back to the start of the innermost loop, where everything must be as it was
-    /// the first time. Returns drops for locals that were given a value since.
-    fn again(&mut self) -> Res<Vec<E>> {
+    /// A jump out of the loop that just ended can come after any round of it, so what functions made there keep is kept
+    /// where it goes to.
+    fn keep_further(&mut self, kept: &[(L, Span)]) {
+        for around in &mut self.loops {
+            around.breaks.iter_mut().chain(around.continues.iter_mut().flatten()).for_each(|flow| flow.keep(kept));
+            if around.continues.is_none() {
+                let outside = &self.owned[..around.outer];
+                around.kept.extend(kept.iter().filter(|(l, _)| outside.contains(l)));
+            }
+        }
+    }
+
+    /// Checks a jump back to the start of the loop that is `further` out than the innermost one, where everything must be as
+    /// it was the first time. Returns drops for locals that were given a value since.
+    fn again(&mut self, further: usize) -> Res<Vec<E>> {
         if self.flow.dead {
             return Ok(Vec::new());
         }
-        let entry = &self.loops.last().unwrap().entry;
+        let at = self.loops.len() - 1 - further;
+        let entry = &self.loops[at].entry;
         let moved: Vec<_> = self.flow.moved.iter().filter(|(l, _)| !entry.moved.iter().any(|(m, _)| m == l)).copied().collect();
         for (l, at) in moved {
             if !self.copied_instead(l, at, at) {
@@ -2044,7 +2063,7 @@ impl Pass<'_, '_> {
                 return err(at, msg);
             }
         }
-        let entry = self.loops.last().unwrap().entry.clone();
+        let entry = self.loops[at].entry.clone();
         for (path, at) in self.gone_only(&self.flow, &entry).into_iter().filter(|(path, _)| !path.steps.is_empty()) {
             if self.part_copied_instead(&path, at, at) {
                 continue;
@@ -2053,34 +2072,36 @@ impl Pass<'_, '_> {
             return err(at, msg);
         }
         let drops = self.missing(&entry, &self.flow.clone())?;
-        let innermost = self.loops.last_mut().unwrap();
+        let around = &mut self.loops[at];
         for lent in &self.flow.lent {
-            if !innermost.lent.contains(lent) {
-                innermost.lent.push(lent.clone());
+            if !around.lent.contains(lent) {
+                around.lent.push(lent.clone());
             }
         }
         for (l, at) in &self.flow.kept {
-            if !innermost.kept.iter().any(|(m, _)| m == l) {
-                innermost.kept.push((*l, *at));
+            if !around.kept.iter().any(|(m, _)| m == l) {
+                around.kept.push((*l, *at));
             }
         }
         Ok(drops)
     }
 
-    fn jump(&mut self, e: &mut E) -> Res<()> {
-        let outer = self.loops.last().unwrap().outer;
+    fn jump(&mut self, e: &mut E, further: usize) -> Res<()> {
+        let at = self.loops.len() - 1 - further;
+        self.loops[at + 1..].iter_mut().for_each(|passed| passed.passed = true);
+        let outer = self.loops[at].outer;
         self.leave(outer)?;
         let mut code = self.drops(outer);
         self.flow = Flow { dead: self.flow.dead, ..self.outside(outer) };
-        if let K::Continue = e.k {
+        if let K::Continue(_) = e.k {
             let flow = self.flow.clone();
-            match &mut self.loops.last_mut().unwrap().continues {
+            match &mut self.loops[at].continues {
                 Some(continues) => continues.push(flow),
-                None => code.extend(self.again()?),
+                None => code.extend(self.again(further)?),
             }
         } else {
             let flow = self.flow.clone();
-            self.loops.last_mut().unwrap().breaks.push(flow);
+            self.loops[at].breaks.push(flow);
         }
         before(e, code);
         Ok(())
@@ -2321,17 +2342,16 @@ fn locals_in(e: &E, f: &mut dyn FnMut(L)) {
     e.each(&mut |child| locals_in(child, f));
 }
 
-/// Whether `e` has a `break` or `continue` of the loop around it.
-fn jumps(e: &E) -> bool {
-    match e.k {
-        K::Break | K::Continue => true,
-        K::Loop { .. } => false,
-        _ => {
-            let mut found = false;
-            e.each(&mut |child| found = found || jumps(child));
-            found
-        }
+/// How far out the furthest loop around `e` is that a `break` or `continue` in it is about: 0 for the innermost one. There are
+/// `between` loops around this part of it.
+fn jumps(e: &E, between: usize) -> Option<usize> {
+    if let K::Break(further) | K::Continue(further) = e.k {
+        return further.checked_sub(between);
     }
+    let between = between + matches!(e.k, K::Loop { .. }) as usize;
+    let mut furthest = None;
+    e.each(&mut |child| furthest = furthest.max(jumps(child, between)));
+    furthest
 }
 
 /// Runs `code` before `e`, which produces no value.
@@ -2343,21 +2363,21 @@ fn before(e: &mut E, mut code: Vec<E>) {
     }
 }
 
-/// Puts the next of `drops` before each `break` that leaves the loop `e` is the body of.
-fn before_breaks(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
+/// Puts the next of `drops` before each `break` that leaves the loop `e` is in the body of, with so many loops in between.
+fn before_breaks(e: &mut E, between: usize, drops: &mut dyn Iterator<Item = Vec<E>>) {
     match e.k {
-        K::Break => before(e, drops.next().expect("one per break")),
-        K::Loop { .. } => {}
-        _ => e.each_mut(&mut |child| before_breaks(child, drops)),
+        K::Break(further) if further == between => before(e, drops.next().expect("one per break")),
+        K::Loop { .. } => e.each_mut(&mut |child| before_breaks(child, between + 1, drops)),
+        _ => e.each_mut(&mut |child| before_breaks(child, between, drops)),
     }
 }
 
-/// Puts the next of `drops` before each `continue` that goes on with the step of the loop `e` is the body of.
-fn before_continues(e: &mut E, drops: &mut dyn Iterator<Item = Vec<E>>) {
+/// Puts the next of `drops` before each `continue` that goes on with the step of the loop `e` is in the body of, as above.
+fn before_continues(e: &mut E, between: usize, drops: &mut dyn Iterator<Item = Vec<E>>) {
     match e.k {
-        K::Continue => before(e, drops.next().expect("one per continue")),
-        K::Loop { .. } => {}
-        _ => e.each_mut(&mut |child| before_continues(child, drops)),
+        K::Continue(further) if further == between => before(e, drops.next().expect("one per continue")),
+        K::Loop { .. } => e.each_mut(&mut |child| before_continues(child, between + 1, drops)),
+        _ => e.each_mut(&mut |child| before_continues(child, between, drops)),
     }
 }
 

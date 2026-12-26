@@ -86,7 +86,7 @@ enum Found {
 /// What an expression that went wrong has to leave as it was.
 struct Context {
     visible: usize,
-    loops: Vec<bool>,
+    loops: Vec<Option<bool>>,
     keys: usize,
     groups: usize,
     known: Known,
@@ -257,7 +257,7 @@ impl Checker<'_> {
         for name in names {
             self.declare_anyway(*name);
         }
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         self.block(body, span)?;
         self.f.loops.pop();
         Ok(node(K::Void, VOID, span))

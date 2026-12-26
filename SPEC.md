@@ -922,7 +922,20 @@ print(total(both))                         // 7
 
 ## Control flow
 
-`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript.
+`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript. So do labels, with which
+`break` and `continue` are about a loop further out:
+
+```ts
+search: for (const a of [1, 2, 3]) {
+  for (const b of [1, 2, 3]) {
+    if (b > a) continue search
+    if (a + b == 5) { print(`${a} ${b}`); break search }   // 3 2
+  }
+}
+```
+
+Everything that the loops in between own is freed on the way. Only `while` and `for` can have a label, and an arrow function cannot leave
+a loop around it.
 
 `switch` compares a value with each `case`, or finds out [which type it has](#one-of-several-types). Only the first
 `case` that fits runs, and none after it, so it needs no `break`:
@@ -1003,7 +1016,7 @@ function describe<T>(value: T): string {
 ```
 
 The compiler repeats the body for every field, so each can have another type, and nothing is looked up while the program
-runs. For now, `break` and `continue` do not work directly in such a loop.
+runs. For now, `break` and `continue` do not work directly in such a loop, but with a label they can be about a loop around it.
 
 ### Generators
 

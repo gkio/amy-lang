@@ -116,14 +116,14 @@ Parts that depend on the computer:
 | C16 | `for..of` over text | not possible; loop over `bytes()` | not documented | left out on purpose | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | pass | as expected |
 | C17 | `for..in` over struct fields | name and value of every field | SPEC Control flow | yes | [for_in](../crates/amy_cli/tests/cases/for_in.amy) | pass | pass | pass | pass | as expected |
 | C18 | `break`, `continue` in `for..in` | rejected for now | SPEC Control flow | missing | [fail_for_in_break](../crates/amy_cli/tests/cases/fail_for_in_break.amy) | pass | - | - | pass | as expected |
-| C19 | `break` and `continue` in nested loops | act on the innermost loop | SPEC Control flow | yes | [audit_control](../crates/amy_cli/tests/cases/audit_control.amy) | pass | pass | pass | pass | as expected |
+| C19 | `break` and `continue` in nested loops | act on the innermost loop, or on the one with the label | SPEC Control flow | yes; labels built with #168 (L13) | [audit_control](../crates/amy_cli/tests/cases/audit_control.amy), [loop_labels](../crates/amy_cli/tests/cases/loop_labels.amy) | pass | pass | pass | pass | as expected |
 | C20 | `continue` in `for (;;)` runs the step | as in JS | not documented (JS) | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
 | C21 | `return` from inside nested loops | leaves the function, frees what it owns | SPEC Control flow | yes | [arrays](../crates/amy_cli/tests/cases/arrays.amy), [partial_moves](../crates/amy_cli/tests/cases/partial_moves.amy) | pass | pass | pass | pass | as expected |
 | C22 | `break` outside a loop | rejected | not documented | yes | [fail_break](../crates/amy_cli/tests/cases/fail_break.amy) | pass | - | - | pass | as expected |
 | C23 | function without `return` on some path | rejected | not documented | yes | [fail_missing_return](../crates/amy_cli/tests/cases/fail_missing_return.amy) | pass | - | - | pass | as expected |
 | C24 | code after `return`, `break`, `throw`, `panic` | allowed or rejected, never run | not documented | yes | [audit_control](../crates/amy_cli/tests/cases/audit_control.amy) | pass | pass | pass | pass | allowed, never runs |
 | C25 | infinite loop without `break` as the last statement | needs no `return` | not documented | yes | [scalars](../crates/amy_cli/tests/cases/scalars.amy) | pass | pass | pass | pass | as expected |
-| C26 | `do..while`, labels, `var`, `for await`, `with` | do not exist | skill "What to write instead" | left out on purpose | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
+| C26 | `do..while`, `var`, `for await`, `with` | do not exist | skill "What to write instead" | left out on purpose | [audit.rs](../crates/amy_cli/tests/audit.rs) | pass | - | - | message unclear | #51 |
 
 ### Switch
 
@@ -491,11 +491,11 @@ const seen = new Map<i64, bool>(); seen.set(x, true)                 // today
 const extension = path.slice((path.lastIndexOf(".") ?? 0) + 1, path.length).toLowerCase()   // wanted
 ```
 
-**7. Labels, and `break` in `for..in`** (C18, C26)
+**7. `break` in `for..in`** (C18). Labels are there since #168.
 
 ```ts
-search: for (const a of xs) for (const b of xs) if (a + b == sum) break search   // wanted
-function firstPair(xs: i64[], sum: i64): string | null { … return `${a} ${b}` … }   // today
+for (const key in point) if (point[key] == 0) break                  // wanted
+all: for (const p of [0]) for (const key in point) if (point[key] == 0) break all   // today
 ```
 
 **8. A function inside a function that calls itself** (F13, F16)

@@ -23,14 +23,24 @@ const ENDS: [&str; 6] = ["reduce", "toArray", "forEach", "find", "some", "every"
 pub(super) struct Jump {
     /// What the function around the loop returns.
     pub ret: Ty,
-    /// The variable that says how the loop was left: `RETURNED`, `FAILED`, or 0.
+    /// The variable that says how the loop was left: `RETURNED`, `FAILED`, 0, or for `further`.
     left: Name,
     /// The variables for the value of a `return`, and for an error.
     value: Option<(Name, Ty)>,
     error: Option<Name>,
     returns: bool,
+    /// Which loops around the function a `break` or `continue` is about: whether to go on, and how many loops further out. The
+    /// variable is `FURTHER` for the first of them.
+    further: Vec<(bool, usize, Span)>,
     /// The variables that say how many items the `take`s still let through.
     takes: Vec<Name>,
+}
+
+impl Jump {
+    /// Whether anything asks how the loop was left.
+    fn is_told(&self) -> bool {
+        self.returns || self.error.is_some() || !self.further.is_empty()
+    }
 }
 
 /// The parameter of the function that is the body of a loop over a generator.
@@ -38,6 +48,7 @@ pub(super) const ITEM: &str = "(item)";
 
 const RETURNED: i128 = 1;
 const FAILED: i128 = 2;
+const FURTHER: i128 = 3;
 
 /// What a loop does with its items.
 #[derive(Clone)]
@@ -407,7 +418,7 @@ impl<'a> Checker<'a> {
             node(K::If(test.into(), self.wants_more(&plan.takes, span).into(), node(K::Bool(false), BOOL, span).into()), BOOL, span)
         };
         let step = node(K::OpAssign(BinOp::Add, counter(), node(K::Int(1), I64, span).into()), VOID, span);
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let item = node(K::Index(self.place_of(view, span).into(), counter()), args[0], span);
         let round = self.scoped(|c| c.round(plan, item))?;
         self.f.loops.pop();
@@ -444,7 +455,7 @@ impl<'a> Checker<'a> {
             let any = self.wants_more(&takes, span);
             run = node(K::If(any.into(), node(K::Block(vec![run]), VOID, span).into(), node(K::Void, VOID, span).into()), VOID, span);
         }
-        let Some(jump) = jump.filter(|jump| jump.returns || jump.error.is_some()) else { return Ok(run) };
+        let Some(jump) = jump.filter(Jump::is_told) else { return Ok(run) };
         // The body found these in the function around it, where they are declared before the loop.
         let left = self.local(jump.left).expect("declared by the body");
         code.push(node(K::Let(left, Some(node(K::Int(0), I64, span).into())), VOID, span));
@@ -477,6 +488,9 @@ impl<'a> Checker<'a> {
             let (l, leave) = self.leave(span)?;
             leave_if(FAILED, node(K::Block(vec![node(K::Let(l, Some(error.into())), VOID, span), leave]), NEVER, span));
         }
+        for (way, (go_on, further, at)) in (FURTHER..).zip(jump.further) {
+            leave_if(way, self.leave_loop(go_on, further, at)?);
+        }
         Ok(node(K::Block(code), VOID, span))
     }
 
@@ -495,7 +509,7 @@ impl<'a> Checker<'a> {
         }
         let ret = self.f.jump.as_ref().map_or(self.f.ret, |jump| jump.ret);
         let left = Name::unique(format!("(left {})", self.f.locals.len()));
-        let jump = Jump { ret, left, value: None, error: None, returns: false, takes: plan.takes.clone() };
+        let jump = Jump { ret, left, value: None, error: None, returns: false, further: Vec::new(), takes: plan.takes.clone() };
         self.closure_of(plan.span, wanted, &mut |c, signature| {
             c.f.jump = Some(jump.clone());
             c.f.marked = plan.marked;
@@ -514,7 +528,7 @@ impl<'a> Checker<'a> {
     /// Goes on with the next item.
     fn next_round(&mut self, span: Span) -> Res<E> {
         if !self.f.loops.is_empty() {
-            return Ok(node(K::Continue, NEVER, span));
+            return Ok(node(K::Continue(0), NEVER, span));
         }
         self.jump(true, span)
     }
@@ -522,10 +536,10 @@ impl<'a> Checker<'a> {
     /// Needs no other item.
     fn last_round(&mut self, span: Span) -> Res<E> {
         match self.f.loops.last_mut() {
-            Some(left) => *left = true,
+            Some(left) => *left = Some(true),
             None => return self.jump(false, span),
         }
-        Ok(node(K::Break, NEVER, span))
+        Ok(node(K::Break(0), NEVER, span))
     }
 
     /// `break` or `continue` of a loop whose body is a function.
@@ -536,6 +550,21 @@ impl<'a> Checker<'a> {
             return Ok(node(K::Return(Some(more.into())), NEVER, span));
         }
         self.return_from_groups(Some(more), usize::MAX, span)
+    }
+
+    /// The same for a loop that is `further` out than that one, which gets to it once the generator is back.
+    pub(super) fn jump_further(&mut self, go_on: bool, further: usize, span: Span) -> Res<E> {
+        let Some(further) = further.checked_sub(1) else { return self.jump(go_on, span) };
+        self.declare_left(span);
+        let jump = self.f.jump.as_mut().expect("this is the body of a loop");
+        let known = jump.further.iter().position(|(on, out, _)| (*on, *out) == (go_on, further));
+        let way = known.unwrap_or(jump.further.len());
+        if known.is_none() {
+            jump.further.push((go_on, further, span));
+        }
+        let left = jump.left;
+        let code = vec![self.set(left, node(K::Int(FURTHER + way as i128), I64, span), span)?, self.jump(false, span)?];
+        Ok(node(K::Block(code), NEVER, span))
     }
 
     /// Leaves the function with `value`, after the groups of tasks that are not among the first `done`. In the body of a loop over a
@@ -600,7 +629,7 @@ impl<'a> Checker<'a> {
     /// Declares the variable that says how the loop was left, for the first way out of the body.
     fn declare_left(&mut self, span: Span) {
         let jump = self.f.jump.as_ref().expect("this is such a body");
-        if !jump.returns && jump.error.is_none() {
+        if !jump.is_told() {
             let left = jump.left;
             self.outside(|c| c.declare(left, I64, Binding::Let, span));
         }
