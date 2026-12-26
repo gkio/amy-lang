@@ -19,8 +19,8 @@ import {
 } from "ui/css/style";
 import { Value, What, color, sumOf } from "ui/css/value";
 import { append } from "ui/css/property";
-import { Painter } from "ui/paint";
-import { Job, Task, Ui, contains, current } from "ui/state";
+import { Painter, newPainter } from "ui/paint";
+import { Job, Task, Ui, arrange as placeAll, contains, current, goBack, same } from "ui/state";
 import { Face, Texts } from "ui/text";
 import { Theme, mix, opacity } from "ui/theme";
 import { placeParts } from "ui/layout";
@@ -60,6 +60,8 @@ struct Dresser {
   /// The passes for which sheets were given, and nodes dressed.
   pass: i64 = 0
   dressed: i64 = 0
+  /// How many sheets the last pass had.
+  sheets: i64 = 0
   /// The themes that a sheet made, by the names that it set.
   themes: Theme[] = []
   /// A number for each theme of the window, the same for equal ones.
@@ -88,7 +90,7 @@ export function css(text: string) {
     mut own = (ui.engine.state as Ptr<Dresser>)[0];
     if (own.pass != ui.pass) {
       own.pass = ui.pass;
-      if (own.css.pool.source.length > MOST_TEXT) { own.css = newCss(own.css.dark); own.css.width = -1.0; forget(own); own.motions = {}; own.themed.clear(); own.themes.clear(); }
+      if (own.css.pool.source.length > MOST_TEXT) { own.css = newCss(own.css.dark); own.css.width = -1.0; forget(own); own.motions = {}; own.themed.clear(); own.themes.clear(); own.sheets = -1; }
     }
     if (use(own.css, text, ui.pass)) tell(own);
   }
@@ -109,6 +111,8 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
       return;
     }
     mut own = (ui[0].engine.state as Ptr<Dresser>)[0];
+    if (task[0].job == Job.GoOn) { task[0].changed = goOn(own, ui[0]); return; }
+    if (task[0].job == Job.Compare) { compare(mut own, mut ui[0]); return; }
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
     if (task[0].job == Job.Paint) { drawTree(own.flow, own.styles._items, own.looks._items, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
@@ -439,6 +443,8 @@ function dress(mut own: Dresser, mut ui: Ui) {
   sweep(own.css, ui.pass);
   if (own.styles.length > MOST_STYLES + 2 * ui.trees[1].nodes.length) forget(own);
   know(own, ui);
+  const lively = ui.lively;
+  ui.lively = false;
   own.looks.clear();
   own.fits.clear();
   own.outers.clear();
@@ -489,6 +495,10 @@ function dress(mut own: Dresser, mut ui: Ui) {
     wear(own, ui, i);
   }
   end(own.motions, ui);
+  ui.moves = ui.lively;
+  ui.lively = ui.lively || lively;
+  own.sheets = 0;
+  for (const sheet of own.css.sheets) if (sheet.on) own.sheets += 1;
   own.css.rootSize = theme.size;
   if (own.css.complaints.length > 0) tell(own);
 }
@@ -522,6 +532,97 @@ function fitOf(mut own: Dresser, at: i64, now: i64): i64 {
     own.forms[now].like = like;
   }
   return now;
+}
+
+/// What `goOn` is for: what turns or moves a box as it is painted, how much of it can be seen, and colors that nothing inside takes over.
+/// Whatever is not here is worked out in full, also what is only painted but goes on to what is inside or changes the order, such as `color`
+/// and `z-index`. `background: red` also says that there is no picture, and only painting asks for that.
+const ALONE = [
+  Prop.Transform, Prop.Translate, Prop.Rotate, Prop.Scale, Prop.Opacity,
+  Prop.Background, Prop.Images, Prop.ImagePlace, Prop.ImageSize, Prop.ImageRepeat, Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor, Prop.OutlineColor,
+];
+
+/// Goes on with what the sheets move, for a body that said the same as in the last pass. Returns false if that is not enough, for
+/// example because something came to its end. Then `dress` does all of it, as if this had not been. The last picture before the window
+/// rests is always one of those.
+function goOn(mut own: Dresser, mut ui: Ui): bool {
+  // The body can have asked for the next picture as well.
+  const lively = ui.lively;
+  ui.lively = false;
+  const went = goOnWith(own, ui);
+  if (went) ui.moves = ui.lively;
+  ui.lively = lively || went && ui.lively;
+  return went;
+}
+function goOnWith(mut own: Dresser, mut ui: Ui): bool {
+  let sheets = 0;
+  for (const sheet of own.css.sheets) if (sheet.on) { if (sheet.pass != ui.pass) return false; sheets += 1; }
+  if (sheets != own.sheets || own.looks.length != ui.trees[1].nodes.length) return false;
+  for (const mover of own.motions.movers) {
+    for (const run of mover.runs) if (!ALONE.includes(run.prop)) return false;
+    for (const play of mover.plays) for (const prop of play.props) if (!ALONE.includes(prop) && prop != Prop.AnimationEase) return false;
+  }
+  begin(own.motions, ui.pass);
+  let fits = true;
+  for (let k = 0; k < own.motions.movers.length && fits; k++) fits = goOnAt(own, ui, ui.nodeOf(own.motions.movers[k].id));
+  // Also if it does not fit: `dress` begins this pass again then, and would take all of them for new ones.
+  for (const node of ui.trees[1].nodes) ui.slots.items[node.slot].dressed = ui.pass;
+  if (!fits || !ui.lively) return false;
+  own.dressed = ui.pass;
+  return true;
+}
+
+function goOnAt(mut own: Dresser, mut ui: Ui, i: i64): bool {
+  // The window has another identity than its slot, and parts of a canvas do not know their style.
+  if (i <= 0 || own.known[i].type == 0) return false;
+  const [turns, layered] = [isMoved(own.styles[own.looks[i]]), isLayer(own.styles[own.looks[i]])];
+  const at = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, ui.slots.items[ui.trees[1].nodes[i].slot].look, own.outers[ui.trees[1].nodes[i].parent]);
+  const made = own.styles[at];
+  // It ends, or what is in it is placed in another way from now on, or painted in another order.
+  if (at != own.looks[i] || isMoved(made) != turns || isLayer(made) != layered) return false;
+  const said = ui.said.nodes[i];
+  mut node = ui.trees[1].nodes[i];
+  if (made.background != node.background) {
+    // What a control does under the pointer is only gone while it has another color than its own, as `wear` says.
+    if ((said.hover >= 0 || said.pressed >= 0) && (node.theme != said.theme || made.background == said.background)) return false;
+    node.background = made.background;
+    node.hover = -1;
+    node.pressed = -1;
+  }
+  if (node.borderWidth > 0.0) node.border = made.borders[1];
+  const end = node.end;
+  if (turns) for (let k = i; k < end; k++) {
+    // Whatever is turned in it as well has a turn of its own.
+    const t = ui.turned[k];
+    const old = ui.turns[t];
+    if (k == i || t != ui.turned[ui.trees[1].nodes[k].parent]) ui.turns[t] = turnOf(own, ui, k, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: old.left, top: old.top, right: old.right, bottom: old.bottom, up: old.up });
+  }
+  return true;
+}
+
+/// For tests: works out in full what only went on, and stops the program if a node has another place or is painted in another way then.
+function compare(mut own: Dresser, mut ui: Ui) {
+  const [slots, counts, moving] = [ui.slots.items.map(slot => slot), ui.counts, ui.moving];
+  // What fades in the slots goes on with each picture, so it is put back.
+  const draw = (own: Dresser, mut ui: Ui): Painter => {
+    let painter = newPainter();
+    painter.scale = ui.scale;
+    unsafe { drawTree(own.flow, own.styles._items, own.looks._items, ui, painter); }
+    for (let i = 0; i < slots.length; i++) { mut slot = ui.slots.items[i]; slot.hover = slots[i].hover; slot.press = slots[i].press; slot.on = slots[i].on; }
+    return painter;
+  };
+  const short = draw(own, mut ui);
+  const [order, turned] = [ui.order.map(i => i), ui.turned.map(i => i)];
+  goBack(ui);
+  own.dressed = -1;
+  placeAll(ui);
+  const full = draw(own, mut ui);
+  // Only glides ask for this, and set it again after this.
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) ui.trees[0].nodes[i].fresh = ui.trees[1].nodes[i].fresh;
+  if (!same(ui.trees[0].nodes, ui.trees[1].nodes) || !same(order, ui.order) || !same(turned, ui.turned)) panic("something that moves went on, and then things were in other places than if all was worked out");
+  if (!same(short.quads, full.quads) || !same(short.numbers, full.numbers)) panic("something that moves went on, and then looked different than if all was worked out");
+  ui.counts = counts;
+  ui.moving = moving;
 }
 
 /// Gives a node and all that is in it the theme that the names in this scope make.
@@ -731,7 +832,7 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
     ui.trees[1].nodes[i].y = y;
     ui.trees[1].nodes[i].width = work.size[0];
     ui.trees[1].nodes[i].height = work.size[1];
-    if (isMoved(style)) clip = turn(own, ui, i, style, clip);
+    if (isMoved(style)) clip = turn(own, ui, i, clip);
     ui.trees[1].nodes[i].clip = clip;
     ui.trees[1].nodes[i].radius = orNone(pointsOf(own.flow, style.corners[0], work.size[0]));
     ui.trees[1].nodes[i].content = max(work.size[1], own.reach[i]);
@@ -751,23 +852,26 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
 }
 /// Turns a node with everything in it. Returns the clip for that, which has no edges: those of what is around it are on
 /// the screen, where nothing is turned.
-function turn(own: Dresser, mut ui: Ui, i: i64, style: Styled, clip: i64): i64 {
+function turn(own: Dresser, mut ui: Ui, i: i64, clip: i64): i64 {
   if (ui.turned.length == 0) for (let k = 0; k <= i; k++) ui.turned.push(-1);
-  const node = ui.trees[1].nodes[i];
-  const [x, y] = [node.x + orNone(pointsOf(own.flow, style.origin[0], node.width)), node.y + orNone(pointsOf(own.flow, style.origin[1], node.height))];
-  const up = ui.turned[i];
   const outer = ui.trees[1].clips[clip];
-  let made: Turn = { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up };
-  if (up >= 0) made = ui.turns[up];
-  made.up = up;
+  ui.turns.push(turnOf(own, ui, i, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up: ui.turned[i] }));
+  ui.turned[i] = ui.turns.length - 1;
+  ui.trees[1].clips.push({ left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 });
+  return ui.trees[1].clips.length - 1;
+}
+/// The turn of a node. `outer` turns nothing, and says what clips it and which turn is around it.
+function turnOf(own: Dresser, ui: Ui, i: i64, outer: Turn): Turn {
+  const node = ui.trees[1].nodes[i];
+  const style = own.styles[own.looks[i]];
+  const [x, y] = [node.x + orNone(pointsOf(own.flow, style.origin[0], node.width)), node.y + orNone(pointsOf(own.flow, style.origin[1], node.height))];
+  let made = outer.up >= 0 ? ui.turns[outer.up] : outer;
+  made.up = outer.up;
   made = after(made, 1.0, 0.0, 0.0, 1.0, x + orNone(pointsOf(own.flow, style.move[0], node.width)), y + orNone(pointsOf(own.flow, style.move[1], node.height)));
   if (style.turn != 0.0) made = rotated(made, style.turn);
   made = after(made, style.scale[0], 0.0, 0.0, style.scale[1], 0.0, 0.0);
   made = through(own, made, style.transform.from, style.transform.to, style.fontSize, node.width, node.height);
-  ui.turns.push(after(made, 1.0, 0.0, 0.0, 1.0, -x, -y));
-  ui.turned[i] = ui.turns.length - 1;
-  ui.trees[1].clips.push({ left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 });
-  return ui.trees[1].clips.length - 1;
+  return after(made, 1.0, 0.0, 0.0, 1.0, -x, -y);
 }
 const TO_ARC = 0.017453292519943295;
 

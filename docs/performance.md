@@ -369,6 +369,23 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   369 → 66 ms. Memory 58 → 52 MB. The layout is the same in 1,500 random windows at three widths each, also with Hebrew, Japanese and emoji. With 1.4 million letters, more than are kept: 5,978 → 3,110 M, and 409 → 382 MB.
   One key in an input with 46 KB in a single line that wraps: 27.8 → 2.4 G instructions. That still grows with the square, inside of Core Text, which looks for the end of each line. See [14](#14-one-key-in-a-long-text-shapes-all-of-it).
 
+### What a sheet turns, moves, fades or colors goes on alone ([#241](https://github.com/gkio/amy-lang/pull/241))
+
+- **Why:** one small thing that spins asks for 120 pictures a second. Each of them ran the body, asked the rules about all nodes and placed all of them, though all of that came out the same.
+- **Decision:** the body still runs. If it said the same as last time, to the byte, and nothing else is new, rules and places stay, and only what moves gets its new look. All that has to be the same is in `goOn` in `std/ui/state.amy`:
+  the size of the window, its scale and themes, each event, the focus, what is scrolled, the sheets, and what is under the pointer. Only the properties in `ALONE` in `std/ui/css/engine.amy` count, which nothing but painting asks for.
+  Whatever is not named there is worked out in full, as is the picture in which something begins, ends, or becomes a layer of its own.
+- **Not taken: not to run the body either.** That took 6.5 times fewer instructions instead of 2.4. But a body may show the time or how far a download is, and nobody has to tell the window about that. Such a text would have stopped,
+  and nothing in the library could have noticed.
+- **A mistake does not stay:** once a second, one picture is worked out in full, and so is the last one before the window rests. If something is forgotten in `goOn`, old places can stay for a second, and not until the next event.
+  Tried with an input that was left out on purpose: right again after at most 0.96 s. This costs 1 %.
+- **A machine compares:** with `AMY_UI_CHECK=1`, each such picture is worked out in full as well, and the program stops if a node, the order or anything painted differs.
+- **What misled us:** at first all tests passed with this check, and none of them had taken the short way even once. So the test also counts `screen.layouts()`. That showed that `background: red` sets the picture behind a box too.
+  And the rules are thrown away once 4 MB of sheets came together. Then nothing moved any more, so nobody asked for the next picture. Only reading showed that.
+- **The price:** while something moves, a copy of all nodes, which is 400 bytes for each. Two nodes can only be compared by their bytes if none is left over at the end, so `Node.rest` fills it.
+- **Numbers:** a spinner of 16 points, for each picture: with 106 nodes 0.40 → 0.23 million instructions, 1,606 nodes 4.65 → 1.99, 6,406 nodes 18.2 → 7.5. With 1,606 nodes 5.1 → 2.2 % of a processor. Half of what is left
+  is the body, and most of the rest is painting.
+
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 
 - **Why:** `curl` asks before a body over 1 MiB (`Expect: 100-continue`), older versions from 1 KiB, and waits up to a second for the answer. Amy gave none.
