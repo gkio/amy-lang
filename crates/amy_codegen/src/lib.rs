@@ -442,6 +442,7 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_mulOverflowsUnsigned", "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflowsUnsigned(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
     ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
+    ("amy_fieldOrders", "@amy.fieldOrders = internal global [256 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_fieldOrders() alwaysinline ATTRIBUTES { ret ptr @amy.fieldOrders }\n"),
     ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
     ("amy_ui", "@amy.ui = internal global ptr null\ndefine internal ptr @amy_ui() alwaysinline ATTRIBUTES { ret ptr @amy.ui }\n"),
     ("amy_letWait", "define internal void @amy_letWait(ptr %code, ptr %me) alwaysinline ATTRIBUTES {\n  call void %code(ptr %me, ptr null)\n  ret void\n}\n"),

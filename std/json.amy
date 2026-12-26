@@ -16,6 +16,12 @@ extern function amy_widen(to: Ptr<u8>, from: Ptr<u8>, special: u64): i64;
 extern function amy_spaces(text: Ptr<u8>): i64;
 /// The same number, but what comes next does not wait for it: the processor goes on with the one it expects.
 extern function amy_foresee(n: i64): i64;
+/// For each type and turn, the field that came the last time. Types can share a place, which only costs time.
+extern function amy_fieldOrders(): Ptr<i64>;
+extern function amy_peek(place: Ptr<i64>): i64;
+extern function amy_set(place: Ptr<i64>, value: i64): void;
+/// No field has this number.
+const NONE = 1 << 62;
 /// Whether these are 16 bytes that can simply be copied.
 extern function amy_arePlain(a: u64, b: u64): bool;
 
@@ -1092,14 +1098,16 @@ extend<T> T {
       try json.next();
       const first = json.place();
       let open = try json.open("{", "}", "an object");
-      // The field whose key was read already, or -1.
+      // The field whose key was read already, or -1. How many times it went over all fields.
       let known = -1;
+      let turn = 0;
       while (open) {
         let found = false;
         let i = 0;
         for (const key in this) {
           if (open && (known < 0 ? json.takes("\"" + key + "\":") : known == i)) {
-            known = -1;
+            // Of a key that was read before its turn, only that field.
+            known = this._isWide() && known >= 0 ? NONE : -1;
             found = true;
             if (__hasDrop<T>()) {
               try readPart(mut this[key], seen.has(i), mut json);
@@ -1112,7 +1120,12 @@ extend<T> T {
           }
           i++;
         }
-        if (found) continue;
+        if (found) {
+          // Another order than here, so this asks where each key was the last time.
+          if (open && this._isWide()) { turn += 1; known = this._nextField(turn, mut json); }
+          continue;
+        }
+        if (this._isWide()) known = -1;
         // An unknown key, or one written in an unusual way.
         const start = json.place();
         const isUnknown = try json.skipKey();
@@ -1136,6 +1149,38 @@ extend<T> T {
       if (__hasDrop<T>()) this._dropSeen(seen);
       throw error;
     }
+  }
+
+  /// Whether it has so many fields that going over all of them for each key takes longer than asking for the last order. LLVM knows it.
+  _isWide(): bool {
+    let fields = 0;
+    for (const key in this) fields += 1;
+    return fields >= 40;
+  }
+
+  /// Takes the next key and returns the number of its field, or -1 if it is not one as programs write it. Objects of a type mostly
+  /// have the same order, so it first tries the one that came at this turn in the last object.
+  _nextField(turn: i64, mut json: Reader): i64 {
+    __noInline();
+    unsafe {
+      const order = __address(amy_fieldOrders()[(turn + __size<T>() * 5) & 255]);
+      const last = amy_peek(order);
+      const key = this._keyOf(last);
+      if (key.length > 0 && json.takes(key)) return last;
+      let i = 0;
+      for (const key in this) {
+        if (json.takes("\"" + key + "\":")) { amy_set(order, i); return i; }
+        i++;
+      }
+      return -1;
+    }
+  }
+
+  /// The key of a field, as `takes` wants it. Empty if this type has no such field.
+  _keyOf(which: i64): string {
+    let i = 0;
+    for (const key in this) { if (which == i) return "\"" + key + "\":"; i++; }
+    return "";
   }
 
   _writeJson(mut out: Writer) {
