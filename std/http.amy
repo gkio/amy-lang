@@ -11,7 +11,7 @@
 
 import { Channel } from "channels";
 import { Resting, Tired, bellOf, exchange, resting, tell } from "http/resting";
-import { Watcher, watcher } from "http/system";
+import { Watcher, soon, watcher } from "http/system";
 import { Listener, Socket, watched } from "net";
 import { File, openEar } from "net/sockets";
 import { Atomic, Mutex } from "shared";
@@ -35,8 +35,6 @@ function leastPart(): i64 { return 1 << 16; }
 /// Up to this size, the body of an answer is copied behind its head. Larger ones are sent from where they are, unless more requests
 /// have arrived already: then answers up to `leastPart` are sent together.
 function largestCopy(): i64 { return 1 << 12; }
-/// So many milliseconds a connection keeps the memory of a large request for the next one. Whoever sends many of them goes on by then.
-function soon(): i64 { return 100; }
 /// How many milliseconds are between two looks at who is silent. Whoever is at two of them has no task until the next request, which then
 /// takes about 0.04 ms more of a processor. So this is long for those who ask again and again, but short next to `patience`. If that is less than
 /// `leastPause` allows, no connection rests.
@@ -617,7 +615,7 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
       if (request._start == request._text.length) {
         empty(mut answers);
         if (large) request._text._clear();
-        if (large && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
+        if (large && soon() > 0 && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
         if (canRest && crowded.load() != 0 && request._text.length == 0) {
           request._start = 0;
           // Without a time limit: somebody looks after those that are silent.
