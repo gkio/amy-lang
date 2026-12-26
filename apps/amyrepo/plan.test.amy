@@ -2,9 +2,10 @@
 
 import { embedText, readFile, remove, writeFile } from "fs"
 import { test } from "test"
-import { makeFolders, unixTime } from "../amybrew/unix"
+import { unixTime } from "../amybrew/unix"
 import { run } from "../amyshrink/host"
 import { affectedProjects, affectedTasks, toRun } from "./affected"
+import { makeFolders } from "./cache"
 import { changesOf, inOrder as sorted } from "./changes"
 import { openPicture } from "./open"
 import { folderOf } from "./path"
@@ -55,7 +56,7 @@ function makeExample(name: string): string throws {
   let root = ""
   unsafe { root = `/tmp/amyrepo-${name}-${getpid()}` }
   try run(["rm", "-rf", root])
-  for (const [path, text] of example) { try makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+  for (const [path, text] of example) { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
   try git(root, ["init", "-q", "-b", "main"])
   try save(root)
   return root
@@ -98,7 +99,7 @@ test("a change means the tasks that read it, and what has to come before them", 
     let isNew = false
     try { old = readFile(`${root}/${path}`) } catch { isNew = true }
     if (text == "-") try remove(`${root}/${path}`)
-    else { try makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+    else { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
     t.is(`${path}: ${try planOf(root, "main", "")}`, `${path}: ${plan}`)
     if (isNew) try remove(`${root}/${path}`)
     else try writeFile(`${root}/${path}`, old)
@@ -151,7 +152,7 @@ test("what was kept is worth as much as looking at everything again", t => {
         : ["libs/ui/.gitignore", seed / 256 % 3 == 0 ? "-" : seed / 256 % 3 == 1 ? "!new.ts\n" : "src\n"] as [string, string]
       : ["tsconfig.base.json", seed / 256 % 2 == 0 ? "{}" : original("tsconfig.base.json")] as [string, string]
     if (text == "-") { try { remove(`${root}/${path}`) } catch { } }
-    else { try makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+    else { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
     // As if some time went by, so that the dates of the files can be trusted.
     const later = (unixTime() + 100) * 1000000000
     const kept = try openPicture(root, cache, later)
