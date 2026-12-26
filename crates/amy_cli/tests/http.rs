@@ -637,7 +637,8 @@ fn silent_connections_need_no_stack() {
     allow_many_files();
     let before = server.memory();
     let ask = |stream: &mut BufReader<TcpStream>, path: &str| {
-        write!(stream.get_mut(), "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        // In one piece. Linux holds a second one back for 40 ms, and then the others would be silent for too long.
+        stream.get_mut().write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
         read_answer(stream);
     };
     // More than 256, or all keep their tasks.
