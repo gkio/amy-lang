@@ -74,3 +74,6 @@ export function familyAt(): i64 { return 0; }
 /// The numbers of `SOL_SOCKET` and `SO_REUSEADDR`.
 export function socketOptions(): i32 { return 1; }
 export function reuseAddress(): i32 { return 2; }
+export function linger(): i32 { return 13; }
+/// O_NONBLOCK, for `open`.
+export function neverWait(): i32 { return 0x800; }

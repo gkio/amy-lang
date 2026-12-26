@@ -2026,13 +2026,15 @@ try serve(8080, (request, mut reply) => {
 ```
 
 `start` sends all but the rest of the body, and `write` a piece. It waits while the client is too slow, and fails once it is gone. What the handler returns then ends the
-answer, with its body as the last piece. If it fails instead, the connection breaks off, so nobody takes the answer for a complete one.
+answer, with its body as the last piece. If it fails instead, the connection breaks off, so nobody takes the answer for a complete one. For `HEAD`, `write` fails with the code
+`"NO_BODY"`, which ends the answer as it should unless the handler catches it.
 
 - Each connection has a [light task](#light-tasks), so a handler that waits, for example for another server, keeps nobody else waiting. The rules for tasks
   hold: handlers can read what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values).
 - If a handler fails, the error is printed and the answer has the status 500. That also goes for a header with a line break, which would start another one, and for
   `content-length`, `connection` and the like, which the server writes itself. An error with the code `"BAD_REQUEST"` gives 400 and its message.
-- `serve` goes on until the group of its task is cancelled. Then it finishes the answers that handlers are busy with, and closes the connections.
+- `serve` goes on until the group of its task is cancelled. Then it waits for the handlers that are busy, sends of their answers what the clients take at once, and closes the
+  connections. So a large answer to a slow client breaks off.
 - A client has `patience` milliseconds for its next request, or for 64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed,
   so silent ones do not keep others out.
 
