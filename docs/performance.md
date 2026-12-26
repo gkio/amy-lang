@@ -546,6 +546,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** the program is 35 KB larger, and a start with a full megabyte of lines takes 0.2 s more. Looking at size and date takes 4 of the 56 µs of a change.
 - **Numbers** (M1 Max at load 110, old and new in turns): one line more in a file of 16 MB 6.4 → 0.03 ms, the same for 256 KB. Moving a card over HTTP, median of 5 runs: 20 cards 1.0 → 0.34 ms, 2,000 cards (1 MB) 1.7 → 0.38, and with 40 MB of
   text 25 → 0.45, with 1.7 GB → 166 MB of memory.
+### What moves looks only at itself, and is painted only if it can be seen
+
+- **Why:** the transform or shadow between two others needs a place in a list of the sheet, and such places are used again. All of them were in one list, which each moving node searched from the start, and which
+  was walked once more for each at the end of a picture. So the work grew with the square of what moves. And what is turned has a clip without edges, so nothing turned was ever left out of a picture: 400 moving
+  cards of which 7 can be seen were painted 400 times.
+- **Decision:** each `Mover` keeps its own places. When it is gone, they go to a list for their kind and length, from which the next one takes them. `drawTree` works out where the corners of a turned box are on the screen, and
+  leaves it out if they are all beyond the same edge.
+- **Came up:** letters that go on where their box ends vanished with the box once that was out of sight, also without any transform. Now the letters and their shadows count too.
+- **Cost:** 8 % more instructions for painting a page of 1,600 nodes where nothing moves, which is 1 % of the picture.
+- **Numbers** for a picture in which all cards move, in instructions: 1,600 cards 48.8 → 24.6 M and 6,400 cards 488 → 98 M. Painting 400 cards 3.2 → 1.0 M, with 29 instead of 801 quads.
 
 ### LSP tests reuse their large-stack workers
 

@@ -30,16 +30,18 @@ struct Mover {
   back: Styled
   runs: Run[] = []
   plays: Play[] = []
+  rooms: Room[] = []
 }
 
-/// Items in one of the lists of the sheet for what is between two values. They are used again for later pictures, unless
-/// a run began at them.
-struct Room { kind: i64, from: i64, count: i64, pass: i64, id: i64, held: bool = false }
+/// Items in one of the lists of the sheet for what is between two values. The mover uses them again for later pictures,
+/// unless a run began at them.
+struct Room { kind: i64, from: i64, count: i64, pass: i64, held: bool = false }
 const SHADES = 0;
 const STEPS = 1;
 const VALUES = 2;
 const TRACKS = 3;
 const SUMS = 4;
+const KINDS = 5;
 
 /// The name of a step between two lists of functions that have nothing in common: `a` and `b` are the lists.
 export const MIDWAY = word("--midway");
@@ -48,7 +50,8 @@ export struct Motions {
   movers: Mover[] = []
   /// All that can change, once something did.
   props: Prop[] = []
-  rooms: Room[] = []
+  /// Where rooms begin that no mover has any more: a list for each kind and count, see `spareFor`.
+  spare: i64[][] = []
   /// Numbers of styles that no mover needs any more.
   free: i64[] = []
   /// The styles that were forgotten in this pass.
@@ -66,11 +69,15 @@ export function begin(mut own: Motions, pass: i64) { own.last = own.pass; own.pa
 export function end(mut own: Motions, mut ui: Ui) {
   own.older.clear();
   for (let k = own.movers.length - 1; k >= 0; k--) {
-    const id = own.movers[k].id;
     const gone = own.movers[k].pass != own.pass;
-    if (gone || own.movers[k].runs.length == 0) for (mut room of own.rooms) if (room.id == id) room.held = false;
+    if (own.movers[k].runs.length == 0) for (mut room of own.movers[k].rooms) room.held = false;
     if (!gone && (own.movers[k].runs.length > 0 || own.movers[k].plays.length > 0)) continue;
     if (own.movers[k].place >= 0 && own.movers[k].since == own.since) own.free.push(own.movers[k].place);
+    for (let r = 0; r < own.movers[k].rooms.length; r++) {
+      const room = own.movers[k].rooms[r];
+      const at = spareFor(own.spare, room.kind, room.count);
+      own.spare[at].push(room.from);
+    }
     own.movers.swap(k, own.movers.length - 1);
     own.movers.pop();
     if (k < own.movers.length) { const slot = ui.slots.find(own.movers[k].id); if (slot >= 0) ui.slots.items[slot].mover = k; }
@@ -116,7 +123,7 @@ export function moved(mut own: Motions, mut css: Css, mut styles: Styled[], mut 
     const run = own.movers[k].runs[r];
     const share = shareOf(css.pool, run, now);
     if (share >= 1.0 && gone(run, now) >= run.lasts) { own.movers[k].runs.swap(r, own.movers[k].runs.length - 1); own.movers[k].runs.pop(); r -= 1; continue; }
-    between(own, css.pool, id, run.prop, made, copyOf(own.movers[k].start), copyOf(own.movers[k].goal), share);
+    between(own, css.pool, k, run.prop, made, copyOf(own.movers[k].start), copyOf(own.movers[k].goal), share);
     note(made, run.prop, join(run.began, (share * 1.0e9) as i64));
     ui.lively = true;
     any = true;
@@ -168,13 +175,12 @@ function same(prop: Prop, a: Styled, b: Styled): bool {
 
 /// Begins a run for everything that is different now and that `transition` is about.
 function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) {
-  const id = own.movers[k].id;
   const old = copyOf(own.movers[k].goal);
   // What it looks like at this moment.
   let from = copyOf(old);
   for (let r = 0; r < own.movers[k].runs.length; r++) {
     const run = own.movers[k].runs[r];
-    between(own, css.pool, id, run.prop, from, copyOf(own.movers[k].start), copyOf(old), shareOf(css.pool, run, now));
+    between(own, css.pool, k, run.prop, from, copyOf(own.movers[k].start), copyOf(old), shareOf(css.pool, run, now));
   }
   // For each property, the last entry that has it counts.
   let chosen: i64[] = [];
@@ -197,7 +203,7 @@ function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) 
     const change = (span: Span): i64 => span.from + n % (span.to - span.from);
     let lasts = n < 0 ? 0.0 : max(css.pool.changes[change(goal.transitionTime)].lasts, 0.0);
     let waits = n < 0 || goal.transitionDelay.to == 0 ? 0.0 : css.pool.changes[change(goal.transitionDelay)].waits;
-    if (n < 0 || lasts + waits <= 0.0 || !between(own, css.pool, id, prop, probe, from, goal, 0.5)) {
+    if (n < 0 || lasts + waits <= 0.0 || !between(own, css.pool, k, prop, probe, from, goal, 0.5)) {
       if (runs) { own.movers[k].runs.swap(r, own.movers[k].runs.length - 1); own.movers[k].runs.pop(); }
       continue;
     }
@@ -210,7 +216,7 @@ function change(mut own: Motions, mut css: Css, k: i64, goal: Styled, now: i64) 
       take(prop, false, own.movers[k].back, old);
     } else take(prop, false, own.movers[k].back, from);
     // Where it is now has to stay as it is until the run is over.
-    if (runs) for (mut room of own.rooms) if (room.id == id) room.held = true;
+    if (runs) for (mut room of own.movers[k].rooms) room.held = true;
     take(prop, false, own.movers[k].start, from);
     const ease: Ease = goal.transitionEase.to == 0 ? css.pool.changes[change(goal.transitionTime)].ease : css.pool.changes[change(goal.transitionEase)].ease;
     if (runs) own.movers[k].runs[r] = { prop, began: now, waits, lasts, ease, share };
@@ -310,7 +316,6 @@ function perform(mut own: Motions, mut css: Css, mut ui: Ui, mut made: Styled, k
   if (way == 1 || way == 2 && odd || way == 3 && !odd) place = 1.0 - place;
 
   const base = copyOf(own.movers[k].goal);
-  const id = own.movers[k].id;
   let any = false;
   for (let p = 0; p < own.movers[k].plays[j].props.length; p++) {
     const prop = own.movers[k].plays[j].props[p];
@@ -330,7 +335,7 @@ function perform(mut own: Motions, mut css: Css, mut ui: Ui, mut made: Styled, k
     let ease = css.pool.motions[which[EASE] < 0 ? n : which[EASE]].ease;
     if (low >= 0 && own.movers[k].plays[j].scenes[low].props.indexOf(Prop.AnimationEase) != null) ease = css.pool.motions[a.playing[EASE].from].ease;
     const share = to <= from ? 0.0 : eased(css.pool, ease, (place - from) / (to - from));
-    between(own, css.pool, id, prop, made, a, b, share);
+    between(own, css.pool, k, prop, made, a, b, share);
     note(made, prop, join(join(name, low * 1000 + high), (share * 1.0e9) as i64));
     any = true;
   }
@@ -349,7 +354,7 @@ const FILL = 5;
 
 /// Puts the value into `made` that is at `t` between those of two styles. If there is nothing between them, it is one of
 /// both, and the result is false.
-function between(mut own: Motions, mut pool: Pool, id: i64, prop: Prop, mut made: Styled, a: Styled, b: Styled, t: f64): bool {
+function between(mut own: Motions, mut pool: Pool, mover: i64, prop: Prop, mut made: Styled, a: Styled, b: Styled, t: f64): bool {
   const mid = (x: f64, y: f64): f64 => x + (y - x) * t;
   const size = (x: Size, y: Size): Size => ({ points: mid(x.points, y.points), part: mid(x.part, y.part), by: POINTS });
   const fits = (x: Size, y: Size): bool => x.by == POINTS && y.by == POINTS;
@@ -393,13 +398,13 @@ function between(mut own: Motions, mut pool: Pool, id: i64, prop: Prop, mut made
     // Each weight and each distance is a font of its own, so there are only so many between two.
     case Prop.FontWeight: { made.weight = min(max(round(mid(a.weight, b.weight) / 100.0) * 100.0, 1.0), 1000.0); return true; }
     case Prop.Spacing: { made.spacing = round(mid(a.spacing, b.spacing) * 10.0) / 10.0; return true; }
-    case Prop.Shadow: { const list = shadesBetween(own, pool, id, a.shadows, b.shadows, a.color, b.color, t); if (list.from >= 0) { made.shadows = list; return true; } }
-    case Prop.TextShadow: { const list = shadesBetween(own, pool, id, a.textShadows, b.textShadows, a.color, b.color, t); if (list.from >= 0) { made.textShadows = list; return true; } }
-    case Prop.Transform: { made.transform = stepsBetween(own, pool, id, a.transform, b.transform, t); return true; }
-    case Prop.ImagePlace: { const list = valuesBetween(own, pool, id, a.places, b.places, t); if (list.from >= 0) { made.places = list; return true; } }
-    case Prop.ImageSize: { const list = valuesBetween(own, pool, id, a.sizes, b.sizes, t); if (list.from >= 0) { made.sizes = list; return true; } }
-    case Prop.Columns: { const list = tracksBetween(own, pool, id, a.tracks[0], b.tracks[0], t); if (list.from >= 0) { made.tracks[0] = list; return true; } }
-    case Prop.Rows: { const list = tracksBetween(own, pool, id, a.tracks[1], b.tracks[1], t); if (list.from >= 0) { made.tracks[1] = list; return true; } }
+    case Prop.Shadow: { const list = shadesBetween(own, pool, mover, a.shadows, b.shadows, a.color, b.color, t); if (list.from >= 0) { made.shadows = list; return true; } }
+    case Prop.TextShadow: { const list = shadesBetween(own, pool, mover, a.textShadows, b.textShadows, a.color, b.color, t); if (list.from >= 0) { made.textShadows = list; return true; } }
+    case Prop.Transform: { made.transform = stepsBetween(own, pool, mover, a.transform, b.transform, t); return true; }
+    case Prop.ImagePlace: { const list = valuesBetween(own, pool, mover, a.places, b.places, t); if (list.from >= 0) { made.places = list; return true; } }
+    case Prop.ImageSize: { const list = valuesBetween(own, pool, mover, a.sizes, b.sizes, t); if (list.from >= 0) { made.sizes = list; return true; } }
+    case Prop.Columns: { const list = tracksBetween(own, pool, mover, a.tracks[0], b.tracks[0], t); if (list.from >= 0) { made.tracks[0] = list; return true; } }
+    case Prop.Rows: { const list = tracksBetween(own, pool, mover, a.tracks[1], b.tracks[1], t); if (list.from >= 0) { made.tracks[1] = list; return true; } }
     // Something is there as long as it is on its way.
     case Prop.Visibility: { made.visible = t <= 0.0 ? a.visible : t >= 1.0 ? b.visible : true; return a.visible != b.visible; }
     case Prop.Display: { made.display = a.display == NONE && t > 0.0 || b.display != NONE && t >= 0.5 || t >= 1.0 ? b.display : a.display; return false; }
@@ -425,26 +430,33 @@ function tint(from: i64, to: i64, t: f64): i64 {
   return mixed;
 }
 
-/// Items for a list with `count` of them, which are used again once nobody shows them any more.
-function room(mut own: Motions, mut pool: Pool, id: i64, kind: i64, count: i64): Span {
-  for (mut each of own.rooms) if (each.kind == kind && each.count == count && each.pass < own.pass && !each.held) { each.pass = own.pass; each.id = id; return { from: each.from, to: each.from + count }; }
-  let from = 0;
+/// Items for a list with `count` of them: those that the mover had for an earlier picture, those of one that is gone, or
+/// new ones. Each mover looks only at its own, since looking at all of them made the time grow with the square.
+function room(mut own: Motions, mut pool: Pool, mover: i64, kind: i64, count: i64): Span {
+  for (mut each of own.movers[mover].rooms) if (each.kind == kind && each.count == count && each.pass < own.pass && !each.held) { each.pass = own.pass; return { from: each.from, to: each.from + count }; }
+  const at = spareFor(own.spare, kind, count);
+  let from = own.spare[at].pop() ?? -1;
   const zero = px(0.0);
-  switch (kind) {
+  if (from < 0) switch (kind) {
     case SHADES: { from = pool.shades.length; for (let i = 0; i < count; i++) pool.shades.push({ x: zero, y: zero, blur: zero, spread: zero }); }
     case STEPS: { from = pool.steps.length; for (let i = 0; i < count; i++) pool.steps.push({ name: 0, count: 0, a: zero, b: zero, c: zero, d: zero, e: zero, f: zero }); }
     case VALUES: { from = pool.values.length; for (let i = 0; i < count; i++) pool.values.push(zero); }
     case TRACKS: { from = pool.tracks.length; for (let i = 0; i < count; i++) pool.tracks.push({ kind: TrackKind.Size, least: zero, most: zero }); }
     default: { from = pool.sums.length; for (let i = 0; i < count; i++) pool.sums.push({}); }
   }
-  own.rooms.push({ kind, from, count, pass: own.pass, id });
+  own.movers[mover].rooms.push({ kind, from, count, pass: own.pass });
   return { from, to: from + count };
+}
+
+function spareFor(mut spare: i64[][], kind: i64, count: i64): i64 {
+  while (spare.length < (count + 1) * KINDS) spare.push([]);
+  return count * KINDS + kind;
 }
 
 function isLength(value: Value): bool { return value.what as i64 >= What.Px as i64 && value.what as i64 <= What.Sum as i64; }
 
 /// A value between two, or null if there is none.
-function valueBetween(mut own: Motions, mut pool: Pool, id: i64, a: Value, b: Value, t: f64): Value | null {
+function valueBetween(mut own: Motions, mut pool: Pool, mover: i64, a: Value, b: Value, t: f64): Value | null {
   if (a.what == What.Word || b.what == What.Word) return a.what == b.what && a.n == b.n ? a : null;
   if (a.what == b.what && a.what != What.Sum) return a.what == What.Color ? { what: What.Color, n: tint(a.n, b.n, t) } : { what: a.what, a: a.a + (b.a - a.a) * t };
   // Zero is the same in every unit.
@@ -454,7 +466,7 @@ function valueBetween(mut own: Motions, mut pool: Pool, id: i64, a: Value, b: Va
   const [x, y] = [sumOf(pool, a), sumOf(pool, b)];
   if (x.op != 0 || y.op != 0) return null;
   const mid = (p: f64, q: f64): f64 => p + (q - p) * t;
-  const place = room(own, pool, id, SUMS, 1).from;
+  const place = room(own, pool, mover, SUMS, 1).from;
   pool.sums[place] = { px: mid(x.px, y.px), part: mid(x.part, y.part), em: mid(x.em, y.em), rem: mid(x.rem, y.rem), vw: mid(x.vw, y.vw), vh: mid(x.vh, y.vh), vmin: mid(x.vmin, y.vmin), vmax: mid(x.vmax, y.vmax) };
   return { what: What.Sum, n: place };
 }
@@ -462,20 +474,20 @@ function valueBetween(mut own: Motions, mut pool: Pool, id: i64, a: Value, b: Va
 const NOWHERE: Span = { from: -1, to: -1 };
 
 /// If one of two lists of shadows is shorter, the others come out of nothing.
-function shadesBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, inkA: i64, inkB: i64, t: f64): Span {
+function shadesBetween(mut own: Motions, mut pool: Pool, mover: i64, a: Span, b: Span, inkA: i64, inkB: i64, t: f64): Span {
   const [first, second] = [a.to - a.from, b.to - b.from];
   const count = first > second ? first : second;
   if (count == 0) return a;
   for (let i = 0; i < first && i < second; i++) if (pool.shades[a.from + i].inside != pool.shades[b.from + i].inside) return NOWHERE;
-  const made = room(own, pool, id, SHADES, count);
+  const made = room(own, pool, mover, SHADES, count);
   const zero = px(0.0);
   for (let i = 0; i < count; i++) {
     const inside = i < first ? pool.shades[a.from + i].inside : pool.shades[b.from + i].inside;
     const none: Shade = { x: zero, y: zero, blur: zero, spread: zero, color: -1, inside };
     const [x, y] = [i < first ? pool.shades[a.from + i] : none, i < second ? pool.shades[b.from + i] : none];
     const color = tint(x.color == CURRENT ? inkA : x.color, y.color == CURRENT ? inkB : y.color, t);
-    const [left, top] = [valueBetween(own, pool, id, x.x, y.x, t) ?? y.x, valueBetween(own, pool, id, x.y, y.y, t) ?? y.y];
-    const [blur, spread] = [valueBetween(own, pool, id, x.blur, y.blur, t) ?? y.blur, valueBetween(own, pool, id, x.spread, y.spread, t) ?? y.spread];
+    const [left, top] = [valueBetween(own, pool, mover, x.x, y.x, t) ?? y.x, valueBetween(own, pool, mover, x.y, y.y, t) ?? y.y];
+    const [blur, spread] = [valueBetween(own, pool, mover, x.blur, y.blur, t) ?? y.blur, valueBetween(own, pool, mover, x.spread, y.spread, t) ?? y.spread];
     pool.shades[made.from + i] = { x: left, y: top, blur, spread, color: color < 0 ? 0xff000000 : color, inside };
   }
   return made;
@@ -490,19 +502,19 @@ function idle(like: Step): Step {
 }
 
 /// Two lists of the same functions go from value to value. All others are mixed as a whole, once their sizes are known.
-function stepsBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, t: f64): Span {
+function stepsBetween(mut own: Motions, mut pool: Pool, mover: i64, a: Span, b: Span, t: f64): Span {
   const [first, second] = [a.to - a.from, b.to - b.from];
   const count = first > second ? first : second;
   if (count == 0) return a;
   let same = true;
   for (let i = 0; i < first && i < second; i++) if (pool.steps[a.from + i].name != pool.steps[b.from + i].name || pool.steps[a.from + i].name == MIDWAY) same = false;
   if (!same) {
-    const made = room(own, pool, id, STEPS, 1);
+    const made = room(own, pool, mover, STEPS, 1);
     const zero = px(0.0);
     pool.steps[made.from] = { name: MIDWAY, count: 1, a: { what: What.List, n: a.from, to: a.to }, b: { what: What.List, n: b.from, to: b.to }, c: { what: What.Number, a: t }, d: zero, e: zero, f: zero };
     return made;
   }
-  const made = room(own, pool, id, STEPS, count);
+  const made = room(own, pool, mover, STEPS, count);
   for (let i = 0; i < count; i++) {
     let x = i < first ? pool.steps[a.from + i] : idle(pool.steps[b.from + i]);
     let y = i < second ? pool.steps[b.from + i] : idle(pool.steps[a.from + i]);
@@ -510,19 +522,19 @@ function stepsBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Spa
     if (x.name == word("scale")) { if (x.count < 2) { x.b = x.a; x.count = 2; } if (y.count < 2) { y.b = y.a; y.count = 2; } }
     const from: Value[6] = [x.a, x.b, x.c, x.d, x.e, x.f];
     let six: Value[6] = [y.a, y.b, y.c, y.d, y.e, y.f];
-    for (let k = 0; k < 6; k++) six[k] = valueBetween(own, pool, id, from[k], six[k], t) ?? six[k];
+    for (let k = 0; k < 6; k++) six[k] = valueBetween(own, pool, mover, from[k], six[k], t) ?? six[k];
     pool.steps[made.from + i] = { name: x.name, count: x.count > y.count ? x.count : y.count, a: six[0], b: six[1], c: six[2], d: six[3], e: six[4], f: six[5] };
   }
   return made;
 }
 
-function valuesBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, t: f64): Span {
+function valuesBetween(mut own: Motions, mut pool: Pool, mover: i64, a: Span, b: Span, t: f64): Span {
   const count = a.to - a.from;
   if (count == 0 || b.to - b.from != count) return NOWHERE;
-  const made = room(own, pool, id, VALUES, count);
+  const made = room(own, pool, mover, VALUES, count);
   for (let i = 0; i < count; i++) {
     const [x, y] = [pool.values[a.from + i], pool.values[b.from + i]];
-    const value = valueBetween(own, pool, id, x, y, t);
+    const value = valueBetween(own, pool, mover, x, y, t);
     if (value == null) return NOWHERE;
     pool.values[made.from + i] = value;
   }
@@ -530,16 +542,16 @@ function valuesBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Sp
 }
 
 /// The same number of columns or rows, one by one: `0fr` to `1fr` opens something as far as it needs.
-function tracksBetween(mut own: Motions, mut pool: Pool, id: i64, a: Span, b: Span, t: f64): Span {
+function tracksBetween(mut own: Motions, mut pool: Pool, mover: i64, a: Span, b: Span, t: f64): Span {
   const count = a.to - a.from;
   if (count == 0 || b.to - b.from != count) return NOWHERE;
-  const made = room(own, pool, id, TRACKS, count);
+  const made = room(own, pool, mover, TRACKS, count);
   for (let i = 0; i < count; i++) {
     const [x, y] = [pool.tracks[a.from + i], pool.tracks[b.from + i]];
     if (x.kind != y.kind || x.kind == TrackKind.Fill || x.kind == TrackKind.FitAll) return NOWHERE;
     pool.tracks[made.from + i] = x;
     if (x.kind == TrackKind.Name) continue;
-    const [least, most] = [valueBetween(own, pool, id, x.least, y.least, t), valueBetween(own, pool, id, x.most, y.most, t)];
+    const [least, most] = [valueBetween(own, pool, mover, x.least, y.least, t), valueBetween(own, pool, mover, x.most, y.most, t)];
     if (least == null || most == null) return NOWHERE;
     pool.tracks[made.from + i] = { kind: x.kind, least, most };
   }
