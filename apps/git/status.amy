@@ -4,7 +4,7 @@
 //! which folders there are, all threads share these, and one look at a folder answers both. Ignore rules are only read
 //! where something new was found. This happens in steps that change nothing they share, so no thread waits for another one.
 import { exists, readFile } from "fs"
-import { Rules, decide, readRules } from "./ignore"
+import { Rules, decide, readRules } from "../files/ignore"
 import { Folder, Index, LINK, readIndex } from "./index"
 import { Reader, Store, Type, openStore } from "./objects"
 import { Repo, readHead, small } from "./repo"

@@ -79,6 +79,8 @@ target/release/amy build apps/amyrepo/main.amy -o ~/.local/bin/amyrepo
 - `--parallel 4` runs so many tasks at the same time, instead of one for each processor. `--force` runs also what is done.
 - `--screen` shows any run on the whole screen, and `--lines` shows only lines, also for tasks that never end.
 - `--json` is for programs. Fields are only ever added, and `version` changes if one gets another meaning.
+- What is wrong in a workspace is shown with the line that says it, on the output for errors. `--problems lines` has one line for each, `json` and `github` are for programs, see
+  [problems](../problems/README.md#formats). In GitHub Actions, notes in the pull request come by themselves.
 - It ends with 0, with 1 if a task failed, or if the workspace or the plan has a mistake, such as tasks that wait for each other, with 2 if it was called
   in a wrong way, and with 130 if somebody stopped it.
 
@@ -240,7 +242,7 @@ There is no daemon. You can delete the cache at any time, and `AMYREPO_CACHE=` w
 | `facts.amy` | what files import, by their content, for all worktrees |
 | `lock.amy`, `locked.amy`, `prune.amy` | which packages each project uses, and a copy with only some projects |
 | `picture.amy`, `pack.amy` | the block of bytes, and how a workspace gets into it |
-| `files.amy`, `glob.amy` | all files that Git would not ignore |
+| `files.amy`, `glob.amy` | all files that Git would not ignore, by `.gitignore`, `.nxignore` and `.git/info/exclude`, with the rules and patterns of [`apps/files`](../files/README.md) |
 | `workspace.amy`, `merge.amy`, `json.amy` | projects and their targets, and where each value is written |
 | `infer.amy`, `config.amy` | targets that plugins of Nx would make, and settings written as code |
 | `graph.amy`, `imports.amy` | who needs whom |

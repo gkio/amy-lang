@@ -1,0 +1,292 @@
+//! For people: the message, and the code around it with marks.
+import { paint, plain } from "./paint"
+import { Plan, pathFrom } from "./plan"
+import { LEVELS, Level, Problem } from "./problem"
+import { Sheet, Sheets, positionIn, rangeOf, sheetOf } from "./sheets"
+
+/// So many lines before and after a mark.
+const AROUND = 2
+
+const OFF = "\x1b[0m"
+const BOLD = "\x1b[1m"
+const DIM = "\x1b[2m"
+const OTHER = "\x1b[34m"
+const TONES = ["\x1b[1;31m", "\x1b[1;33m", "\x1b[1;36m"]
+
+/// A part of one line. `from` and `to` are bytes in the file, later columns on the screen.
+struct Mark { line: i64, from: i64, to: i64, label: string, isMain: bool }
+
+struct Pen {
+  color: bool
+  links: bool
+  tone: string
+  mut on(tone: string, mut out: string) { if (this.color) out += tone }
+  mut off(mut out: string) { if (this.color) out += OFF }
+}
+
+/// Bytes of a place without the ends of lines behind it, as marks: one, or one for its first line and one for its last.
+function marksOf(sheet: Sheet, from: i64, to: i64, label: string, isMain: bool, mut marks: Mark[]) {
+  const { text, lines } = sheet
+  const start = from > text.length ? text.length : from
+  let end = to > text.length ? text.length : to
+  while (end > start && (text[end - 1] == "\n" || text[end - 1] == "\r")) end--
+  const first = lines.lineAt(start)
+  const last = lines.lineAt(end)
+  if (first == last) { marks.push({ line: first, from: start, to: end, label, isMain }); return }
+  marks.push({ line: first, from: start, to: lines.endOf(text, first), label: "", isMain })
+  let begin = lines.starts[last] as i64
+  while (begin < end && (text[begin] == " " || text[begin] == "\t")) begin++
+  marks.push({ line: last, from: begin, to: end, label, isMain })
+}
+
+/// Which bytes of a line are shown: all, or a part around the main mark.
+function cutOf(sheet: Sheet, line: i64, marks: Mark[], width: i64): [i64, i64] {
+  const start = sheet.lines.starts[line] as i64
+  const end = sheet.lines.endOf(sheet.text, line)
+  if (end - start <= width) return [start, end]
+  let main = -1
+  for (const mark of marks) if (main < 0 || mark.isMain) main = mark.from
+  let from = start
+  if (main - start > width * 2 / 3) {
+    let first = main
+    for (const mark of marks) if (mark.from < first && main - mark.from < width / 2) first = mark.from
+    from = first - width / 4
+  }
+  let to = from + width > end ? end : from + width
+  while (from > start && (sheet.text[from] & 0xc0) == 0x80) from--
+  while (to < end && (sheet.text[to] & 0xc0) == 0x80) to--
+  return [from, to]
+}
+
+function spaces(count: i64, mut out: string) { for (let i = 0; i < count; i++) out += " " }
+
+/// `12 │ ` in front of code, or `   · ` in front of marks.
+function gutter(number: i64, digits: i64, sign: string, mut pen: Pen, mut out: string) {
+  const text = number > 0 ? `${number}` : ""
+  pen.on(DIM, mut out)
+  spaces(digits - text.length, mut out)
+  out += `${text} ${sign}`
+  pen.off(mut out)
+}
+
+/// The marks below a line, and what they say: the last one beside its mark, the others below, from right to left.
+function writeMarks(marks: Mark[], digits: i64, mut pen: Pen, mut out: string) {
+  gutter(0, digits, "·", mut pen, mut out)
+  out += " "
+  let end = 0
+  for (const mark of marks) if (mark.to > end) end = mark.to
+  let tone = 0
+  for (let column = 0; column < end; column++) {
+    let next = 0
+    for (const mark of marks) if (column >= mark.from && column < mark.to && next != 1) next = mark.isMain ? 1 : 2
+    if (next != tone) {
+      if (tone != 0) pen.off(mut out)
+      if (next != 0) pen.on(next == 1 ? pen.tone.clone() : OTHER, mut out)
+      tone = next
+    }
+    out += next == 0 ? " " : next == 1 ? "^" : "-"
+  }
+  const last = marks.length - 1
+  const isBeside = marks[last].to == end && marks[last].label != ""
+  if (isBeside) {
+    if (tone != (marks[last].isMain ? 1 : 2)) { pen.off(mut out); pen.on(marks[last].isMain ? pen.tone.clone() : OTHER, mut out) }
+    out += " "
+    plain(marks[last].label, mut out)
+  }
+  pen.off(mut out)
+  out += "\n"
+  let isFirst = true
+  for (let i = isBeside ? last - 1 : last; i >= 0; i--) {
+    if (marks[i].label == "") continue
+    if (isFirst) stems(marks, i + 1, digits, mut pen, mut out)
+    if (isFirst) out += "\n"
+    isFirst = false
+    const column = stems(marks, i, digits, mut pen, mut out)
+    spaces(marks[i].from - column, mut out)
+    pen.on(marks[i].isMain ? pen.tone.clone() : OTHER, mut out)
+    plain(marks[i].label, mut out)
+    pen.off(mut out)
+    out += "\n"
+  }
+}
+
+/// `│` for each of the first marks that still has something to say. Returns the column behind.
+function stems(marks: Mark[], count: i64, digits: i64, mut pen: Pen, mut out: string): i64 {
+  gutter(0, digits, "·", mut pen, mut out)
+  out += " "
+  let column = 0
+  for (const mark of marks.slice(0, count)) {
+    if (mark.label == "" || mark.from < column) continue
+    spaces(mark.from - column, mut out)
+    pen.on(mark.isMain ? pen.tone.clone() : OTHER, mut out)
+    out += "│"
+    pen.off(mut out)
+    column = mark.from + 1
+  }
+  return column
+}
+
+function isBlank(sheet: Sheet, line: i64): bool {
+  return sheet.text.slice(sheet.lines.starts[line] as i64, sheet.lines.endOf(sheet.text, line)).trim() == ""
+}
+
+/// The code of one file with all of its marks.
+function writeCode(sheet: Sheet, mut marks: Mark[], digits: i64, width: i64, mut pen: Pen, mut out: string) {
+  marks.sort((a, b) => a.line != b.line ? a.line - b.line : a.from != b.from ? a.from - b.from : a.to - b.to)
+  const count = sheet.lines.starts.length
+  let shown = -1
+  let first = 0
+  while (first < marks.length) {
+    const line = marks[first].line
+    let behind = first
+    while (behind < marks.length && marks[behind].line == line) behind++
+    // Lines before it that no mark before has shown.
+    let from = line - AROUND > shown ? line - AROUND : shown + 1
+    if (from < 0) from = 0
+    while (from < line && from != shown + 1 && isBlank(sheet, from)) from++
+    if (shown < 0) while (from < line && isBlank(sheet, from)) from++
+    if (shown >= 0 && from > shown + 1) { gutter(0, digits, "⋮", mut pen, mut out); out += "\n" }
+    for (let i = from; i < line; i++) writeLine(sheet, i, digits, width, mut pen, mut out)
+    writeMarked(sheet, line, marks.slice(first, behind), digits, width, mut pen, mut out)
+    // Lines behind it, up to the next mark.
+    const next = behind < marks.length ? marks[behind].line : count
+    let to = line + AROUND + 1 < next ? line + AROUND + 1 : next
+    if (behind == marks.length || to < next) while (to > line + 1 && isBlank(sheet, to - 1)) to--
+    for (let i = line + 1; i < to; i++) writeLine(sheet, i, digits, width, mut pen, mut out)
+    shown = to - 1
+    first = behind
+  }
+}
+
+function writeLine(sheet: Sheet, line: i64, digits: i64, width: i64, mut pen: Pen, mut out: string) {
+  const start = sheet.lines.starts[line] as i64
+  const end = sheet.lines.endOf(sheet.text, line)
+  gutter(line + 1, digits, "│", mut pen, mut out)
+  if (end > start) {
+    out += " "
+    let to = end - start > width ? start + width : end
+    while (to < end && (sheet.text[to] & 0xc0) == 0x80) to--
+    paint(sheet.text, start, to, 0, true, mut out)
+    if (to < end) out += "…"
+  }
+  out += "\n"
+}
+
+function writeMarked(sheet: Sheet, line: i64, marks: Mark[], digits: i64, width: i64, mut pen: Pen, mut out: string) {
+  const [from, to] = cutOf(sheet, line, marks, width)
+  const front = from > sheet.lines.starts[line] as i64 ? 1 : 0
+  gutter(line + 1, digits, "│", mut pen, mut out)
+  if (to > from) out += front == 1 ? " …" : " "
+  const end = paint(sheet.text, from, to, 0, true, mut out)
+  if (to < sheet.lines.endOf(sheet.text, line)) out += "…"
+  out += "\n"
+  const columns: Mark[] = Array.withRoom(marks.length)
+  let nothing = ""
+  for (const mark of marks) {
+    // What is cut off is marked at the `…`.
+    const start = mark.from < from ? 0 : mark.from > to ? front + end : front + paint(sheet.text, from, mark.from, 0, false, mut nothing)
+    const stop = mark.to <= from ? 0 : mark.to > to ? front + end : front + paint(sheet.text, from, mark.to, 0, false, mut nothing)
+    columns.push({ line, from: start, to: stop > start ? stop : start + 1, label: mark.label, isMain: mark.isMain })
+  }
+  writeMarks(columns, digits, mut pen, mut out)
+}
+
+function encoded(path: string, mut out: string) {
+  const hex = "0123456789ABCDEF"
+  for (let i = 0; i < path.length; i++) {
+    const c = path[i]
+    if (c >= "a" && c <= "z" || c >= "A" && c <= "Z" || c >= "0" && c <= "9" || c == "/" || c == "-" || c == "_" || c == "." || c == "~") { out += path.slice(i, i + 1); continue }
+    const code = c as i64
+    out += `%${hex.slice(code >> 4, (code >> 4) + 1)}${hex.slice(code & 15, (code & 15) + 1)}`
+  }
+}
+
+/// `src/a.ts:12:7`, or less if less is known.
+function writePlace(mut sheet: Sheet, at: i64, hasColumn: bool, plan: Plan, pen: Pen, mut out: string) {
+  let place = ""
+  if (at >= 0) { const { line, column } = positionIn(mut sheet, at); place = hasColumn ? `:${line}:${column}` : `:${line}` }
+  if (pen.links) {
+    out += "\x1b]8;;file://"
+    encoded(sheet.file.startsWith("/") ? sheet.file.clone() : `${plan.folder}/${sheet.file}`, mut out)
+    out += `${place == "" ? "" : `#${place.slice(1, place.length)}`}\x1b\\`
+  }
+  plain(pathFrom(plan.folder, plan.folder, sheet.file), mut out)
+  out += place
+  if (pen.links) out += "\x1b]8;;\x1b\\"
+}
+
+/// Lines of a text below the code, such as the help.
+function writeTail(front: string, text: string, isLast: bool, digits: i64, mut pen: Pen, mut out: string) {
+  let isFirst = true
+  for (const line of text.trimEnd().split("\n")) {
+    gutter(0, digits, isFirst ? (isLast ? "╰─ " : "├─ ") : isLast ? "   " : "│  ", mut pen, mut out)
+    if (isFirst) { pen.on(BOLD, mut out); out += front; pen.off(mut out) }
+    else spaces(front.length, mut out)
+    plain(line, mut out)
+    out += "\n"
+    isFirst = false
+  }
+}
+
+export function fullInto(problem: Problem, mut sheets: Sheets, plan: Plan, read: (path: string) => string | null, mut out: string) {
+  let pen: Pen = { color: plan.color, links: plan.links, tone: TONES[problem.level as i64] }
+  const hasLink = problem.link != "" && plan.links
+  pen.on(pen.tone.clone(), mut out)
+  out += LEVELS[problem.level as i64]
+  if (problem.code != "") {
+    out += " "
+    if (hasLink) { out += "\x1b]8;;"; plain(problem.link, mut out); out += "\x1b\\" }
+    plain(problem.code, mut out)
+    if (hasLink) out += "\x1b]8;;\x1b\\"
+  }
+  pen.off(mut out)
+  out += ": "
+  const message = problem.message.trimEnd()
+  const first = message.indexOf("\n") ?? message.length
+  pen.on(BOLD, mut out)
+  plain(message.slice(0, first), mut out)
+  pen.off(mut out)
+  out += "\n"
+  if (first < message.length) for (const line of message.slice(first + 1, message.length).split("\n")) { out += "  "; plain(line, mut out); out += "\n" }
+
+  // The file of the problem first, then the others in the order they were given.
+  const order: i64[] = []
+  const marks: Mark[][] = []
+  const starts: i64[] = []
+  if (problem.file != "") {
+    const at = sheetOf(mut sheets, problem.file, read)
+    const range = rangeOf(sheets.list[at], problem)
+    order.push(at)
+    marks.push([])
+    starts.push(-1)
+    if (range != null) { starts[0] = range[0]; marksOf(sheets.list[at], range[0], range[1], problem.label, true, mut marks[0]) }
+  }
+  for (const place of problem.places) {
+    const at = sheetOf(mut sheets, place.file, read)
+    let where = order.indexOf(at) ?? -1
+    if (where < 0) { where = order.length; order.push(at); marks.push([]); starts.push(place.start) }
+    if (sheets.list[at].isThere) marksOf(sheets.list[at], place.start, place.end, place.label, false, mut marks[where])
+  }
+  let deepest = 0
+  for (let i = 0; i < order.length; i++) for (const mark of marks[i]) {
+    const line = mark.line + 1 + AROUND
+    const count = sheets.list[order[i]].lines.starts.length
+    if ((line < count ? line : count) > deepest) deepest = line < count ? line : count
+  }
+  const digits = `${deepest}`.length
+
+  let tails = (problem.help != "" ? 1 : 0) + problem.fixes.length + (problem.link != "" && !(hasLink && problem.code != "") ? 1 : 0)
+  for (let i = 0; i < order.length; i++) {
+    const isAlone = i + 1 == order.length && tails == 0 && marks[i].length == 0
+    gutter(0, digits, i > 0 ? (isAlone ? "╰─ " : "├─ ") : isAlone ? "╶─ " : "╭─ ", mut pen, mut out)
+    writePlace(mut sheets.list[order[i]], sheets.list[order[i]].isThere ? starts[i] : -1, i > 0 || problem.start >= 0, plan, pen, mut out)
+    if (!sheets.list[order[i]].isThere && i == 0 && problem.line > 0) out += `:${problem.line}`
+    out += "\n"
+    writeCode(sheets.list[order[i]], mut marks[i], digits, plan.width, mut pen, mut out)
+    if (i + 1 == order.length && tails == 0 && !isAlone) { gutter(0, digits, "╵", mut pen, mut out); out += "\n" }
+  }
+  if (problem.help != "") { tails--; writeTail("help: ", problem.help, tails == 0, digits, mut pen, mut out) }
+  for (const fix of problem.fixes) { tails--; writeTail("fix: ", fix.title, tails == 0, digits, mut pen, mut out) }
+  if (tails > 0) writeTail("", problem.link, true, digits, mut pen, mut out)
+  out += "\n"
+}

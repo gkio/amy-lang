@@ -1,0 +1,28 @@
+import { Cache } from "shared"
+import { Group } from "tasks"
+
+// All threads find out the same, and each gets what the first one found.
+const names: string[] = []
+for (let i = 0; i < 20000; i++) names.push(`name ${i % 5000}`)
+let found = new Cache<string, string[]>()
+{
+  const group = new Group()
+  for (let i = 0; i < 4; i++) group.thread(() => {
+    for (let k = 0; k < names.length; k++) {
+      const name = names[(k + i * 777) % names.length]
+      const one = found.get(name) ?? found.add(name, [name.clone()])
+      if (one[0] != name) print("wrong")
+    }
+  })
+}
+const lengths = names.parallelMap(name => (found.get(name) ?? []).length)
+print(lengths.filter(length => length == 1).length)
+print(found.add("name 7", ["another"]))
+found.deleteIf((name, _) => name.endsWith("7"))
+print(`${found.get("name 7") == null} ${found.get("name 8") ?? []} ${found.get("name 5000") == null}`)
+print(found.add("name 7", ["another"]))
+
+//= 20000
+//= [name 7]
+//= true [name 8] true
+//= [another]

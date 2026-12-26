@@ -1,0 +1,74 @@
+//! Names with a star that lead to paths with one: `paths` of a `tsconfig.json` and `typesVersions` of a `package.json`. Pure.
+import { Data, Kind } from "../data/tree"
+import { joined } from "./paths"
+
+/// What stands in front of and behind the star, and where that leads.
+export struct Rule { before: string, after: string, hasStar: bool, targets: string[] }
+/// `isWhole` if the ending is a part of the rule, and not of the name.
+export struct Target { path: string, isWhole: bool }
+
+export function ruleOf(name: string, own targets: string[]): Rule {
+  const star = name.indexOf("*")
+  return { before: name.slice(0, star ?? name.length).clone(), after: star == null ? "" : name.slice(star + 1, name.length).clone(), hasStar: star != null, targets }
+}
+
+/// Where the best rule leads: the one without a star, or else the one with the most in front of it.
+export function targetsOf(rules: Rule[], name: string): Target[] {
+  let found: Target[] = []
+  let best = -1
+  for (const { before, after, hasStar, targets } of rules) {
+    if (hasStar ? name.length < before.length + after.length || !name.startsWith(before) || !name.endsWith(after) : name != before) continue
+    const length = hasStar ? before.length : name.length + 1
+    if (length <= best) continue
+    best = length
+    const middle = hasStar ? name.slice(before.length, name.length - after.length) : ""
+    // The middle can have `..` in it.
+    found = targets.map(to => ({ path: to.includes("*") ? joined("", to.replaceAll("*", middle)) : to.clone(), isWhole: endingOf(to) != "" } as Target))
+  }
+  return found
+}
+
+const ENDINGS = [".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"]
+/// One of the endings that TypeScript knows, or nothing.
+export function endingOf(path: string): string {
+  for (const ending of ENDINGS) if (path.endsWith(ending)) return ending.clone()
+  return ""
+}
+
+export function textsOf(data: Data, list: i64): string[] { return data.items(list).filter(one => data.kind(one) == Kind.Text).map(one => data.text(one).clone()) }
+
+/// Whether a version, such as `5.9`, is in a range such as `>=4.2 <5 || 3.x`.
+export function isInRange(range: string, version: string): bool {
+  const have = numbersOf(version)
+  return range.split("||").some(one => {
+    if (one.includes(" - ")) {
+      const at = one.indexOf(" - ") ?? 0
+      return order(have, numbersOf(one.slice(0, at).trim())) >= 0 && order(have, numbersOf(one.slice(at + 3, one.length).trim())) <= 0
+    }
+    return one.replaceAll("> ", ">").replaceAll("< ", "<").replaceAll("= ", "=").trim().split(" ").every(part => {
+      const from = part.length - (part.trim().length)
+      let at = from
+      while (at < part.length && "<>=^~v".includes(part.slice(at, at + 1))) at++
+      const wanted = numbersOf(part.slice(at, part.length))
+      const sign = part.slice(from, at)
+      const side = order(have, wanted)
+      if (sign.startsWith(">=")) return side >= 0
+      if (sign.startsWith("<=")) return side <= 0
+      if (sign.startsWith(">")) return side > 0
+      if (sign.startsWith("<")) return side < 0
+      if (sign.startsWith("^")) return side >= 0 && have[0] == wanted[0]
+      return side == 0
+    })
+  })
+}
+/// Only as many as are given. A star is none.
+function numbersOf(text: string): i64[] {
+  let numbers: i64[] = []
+  for (const part of text.split(".")) { const one = parseInt(part.split("-")[0]); if (one == null) break; numbers.push(one) }
+  return numbers
+}
+/// What the second one does not say does not count.
+function order(a: i64[], b: i64[]): i64 {
+  for (let i = 0; i < b.length; i++) { const have = i < a.length ? a[i] : 0; if (have != b[i]) return have < b[i] ? -1 : 1 }
+  return 0
+}

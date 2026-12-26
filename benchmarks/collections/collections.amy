@@ -74,6 +74,21 @@ function maps<K>(name: string, keys: K[], others: K[], n: i64) {
   })
 }
 
+/// Finds texts that were just made, as from a file or a request. Bun keeps the hash of a text in it, so `find` never calculates one there.
+function freshKeys(keys: string[], n: i64) {
+  const times = n < 1000 ? 100000 / n : n < 100000 ? 20 : 1
+  let map = new Map<string, i64>()
+  let starts: i64[] = []
+  let all = ""
+  for (let i = 0; i < n; i++) { map.set(keys[i], i); starts.push(all.length); all += keys[i] }
+  starts.push(all.length)
+  measure(`text find new ${n}`, n * times, () => 0, _ => {
+    let sum = 0
+    for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) { const at = (i * 7919 + 13) % n; sum += map.get(all.slice(starts[at], starts[at + 1])) ?? 0 }
+    return sum
+  })
+}
+
 const what = args()[0]
 const n = parseInt(args()[1]) ?? 10
 if (what == "numbers" || what == "texts") {
@@ -81,7 +96,11 @@ if (what == "numbers" || what == "texts") {
   let others: i64[] = []
   for (let i = 0; i < n; i++) { keys.push(key(i)); others.push(key(i + n)) }
   if (what == "numbers") maps("number", keys, others, n)
-  else maps("text", keys.map(k => `key${k}`), others.map(k => `key${k}`), n)
+  else {
+    const texts = keys.map(k => `key${k}`)
+    maps("text", texts, others.map(k => `key${k}`), n)
+    freshKeys(texts, n)
+  }
 } else {
   let numbers: i64[] = []
   for (let i = 0; i < n; i++) numbers.push(key(i))

@@ -1,0 +1,742 @@
+//! Changes to a file: says what goes where, by place or by node, and writes the new text with its source map. Nothing is copied before the end, and what
+//! nobody changed is copied in one piece. All changes are ranges that contain each other or lie apart. What is moved, or is a part of new code, is a range of
+//! the file that is written somewhere else, together with the changes in it. Pure.
+import { parentsOf } from "../jsmodel/model"
+import { HAS_BODY, HAS_DECLARATION, JSX, Kind, SHORTHAND, Tree } from "../jsparse/tree"
+import { COMMA, LOWEST, ONLY_JSX, Place, fits, isExpression, isList, isStatement, near, placeIn, takesElse } from "./brackets"
+import { SourceMap } from "./map"
+import { NOWHERE, Output, Spot, isKept, isSpace, isWord } from "./output"
+import { Shape, shapeOf } from "./shape"
+
+/// In the order in which they are written at one place.
+enum Role {
+  /// Belongs to what is before the place.
+  After,
+  /// What is moved here. `node` is the number of the change that took it away.
+  Arrival,
+  Before,
+  // Ranges
+  Text, Wrap, Away, Code
+}
+
+/// The text is from `text` to `textEnd` in one string for all. That of a Wrap has two halves. Code has a shape and its parts.
+struct Change { start: u32, end: u32, text: u32 = 0, middle: u32 = 0, textEnd: u32 = 0, node: u32 = 0, shape: u32 = 0, parts: u32 = 0, role: Role }
+
+export struct Changes {
+  _all: Change[]
+  _texts: string
+  _parts: u32[]
+  _shapes: Shape[]
+  _known: Map<string, i64>
+
+  static empty(): Changes { return { _all: [], _texts: "", _parts: [], _shapes: [], _known: new Map() } }
+
+  isEmpty(): bool { return this._all.length == 0 }
+
+  mut _add(start: i64, end: i64, text: string, role: Role): void {
+    if (start < 0 || end < start) panic(`there is no text from ${start} to ${end}`)
+    const from = this._texts.length as u32
+    this._texts.push(text)
+    const textEnd = this._texts.length as u32
+    this._all.push({ start: start as u32, end: end as u32, text: from, middle: textEnd, textEnd, role })
+  }
+
+  /// All places count bytes, as those of the tree.
+  mut replace(start: i64, end: i64, text: string): void { this._add(start, end, text, start == end ? Role.Before : Role.Text) }
+  mut remove(start: i64, end: i64): void { if (start != end) this._add(start, end, "", Role.Text) }
+  /// Puts text in front of what begins at this place. It goes along if that is moved, and stays if that is replaced.
+  mut before(at: i64, text: string): void { this._add(at, at, text, Role.Before) }
+  /// Puts text behind what ends at this place.
+  mut after(at: i64, text: string): void { this._add(at, at, text, Role.After) }
+  /// The later one is outside if it is the same range.
+  mut wrap(start: i64, end: i64, before: string, after: string): void {
+    this._add(start, end, before, Role.Wrap)
+    this._texts.push(after)
+    this._all[this._all.length - 1].textEnd = this._texts.length as u32
+  }
+  /// Writes the range at `to` instead, behind what was moved there before.
+  mut move(start: i64, end: i64, to: i64): void {
+    if (start == end) return
+    this._add(start, end, "", Role.Away)
+    const away = (this._all.length - 1) as u32
+    this._add(to, to, "", Role.Arrival)
+    this._all[this._all.length - 1].node = away
+  }
+  /// Moves a statement in front of another one, both with a line of their own.
+  mut moveBefore(tree: Tree, node: i64, other: i64): void {
+    this.move(tree.start(node), tree.end(node), tree.start(other))
+    this._add(tree.start(other), tree.start(other), "\n", Role.Arrival)
+    this._all[this._all.length - 1].node = LINE
+  }
+
+  /// Replaces a node by new code. `$1` stands for the first of the parts, which are nodes in the one that is replaced, with all changes in them. Brackets are
+  /// added where a place needs them. For a statement, the code can be several, or "".
+  mut code(tree: Tree, node: i64, code: string, parts: i64[] = []): void {
+    const isOne = isExpression(tree.kind(node))
+    if (!isOne && !isStatement(tree.kind(node))) panic("only expressions and statements can be replaced by code")
+    const key = `${isOne ? "e" : "s"}${code}`
+    let shape = this._known.get(key) ?? -1
+    if (shape < 0) {
+      shape = this._shapes.length
+      this._shapes.push(shapeOf(code, isOne))
+      this._known.set(key, shape)
+    }
+    for (const hole of this._shapes[shape].holes) if (hole.number as i64 > parts.length) panic(`there is no part for $${hole.number} in ${code}`)
+    const first = this._parts.length as u32
+    for (const part of parts) {
+      if (part > node || part < tree.nodes[node].first as i64) panic("the parts have to be in the node that is replaced")
+      this._parts.push(part as u32)
+    }
+    this._add(tree.start(node), tree.end(node), "", Role.Code)
+    const last = this._all.length - 1
+    this._all[last].node = node as u32
+    this._all[last].shape = shape as u32
+    this._all[last].parts = first
+  }
+}
+
+/// `minify` leaves out spaces and comments, but not those of licences and `/* @__PURE__ */`. With a `path`, there is a map that calls the file so. `inPage` is
+/// for scripts that stand in HTML, where `</script` would end them.
+export struct How { minify: bool = false, path: string = "", inPage: bool = false }
+
+export struct Written { text: string, map: SourceMap }
+
+/// A range that is being written: of the file, or of a shape.
+struct Frame {
+  /// The shape, or -1.
+  shape: i64 = -1
+  start: i64
+  at: i64
+  end: i64
+  /// The next change, or the next hole.
+  next: i64
+  /// The change that this range belongs to, which is not to be written in it.
+  owner: i64 = -1
+  isAway: bool = false
+  takesEnd: bool = false
+  /// The next node that matters when spaces are left out.
+  node: i64
+  comment: i64 = 0
+  root: i64 = 0
+  place: Place
+  /// What closes it: a bracket, a brace, the second half of a Wrap, or ` as ` and a name of the file.
+  close: u8 = 0
+  tail: i64 = -1
+  alias: i64 = 0
+  /// Where text of a shape comes from.
+  origin: Spot | null = null
+  parts: i64 = 0
+}
+
+/// Fails if two changes overlap without one containing the other, or if something is moved to where nothing is left.
+export function write(tree: Tree, changes: Changes, how: How = {}): Written throws {
+  let writer: Writer = { out: Output.of(how.path, tree.text), minify: how.minify, all: changes._all.map(x => x), extra: "" }
+  if (how.inPage) writer.findScripts(tree, changes._texts.length)
+  try writer.sort(tree)
+  try writer.run(tree, changes)
+  writer.out.done()
+  if (how.inPage) {
+    const at = scriptIn(writer.out.text, 0)
+    if (at >= 0) throw new Error("this has `</script` or `<!--` where it cannot be written differently", "IN_PAGE")
+  }
+  let { out } = writer
+  let { text, map } = out
+  return { text, map }
+}
+
+const ANY: Place = { least: LOWEST, never: 0 }
+/// An Arrival that only begins a line.
+const LINE: u32 = 0xffffffff
+
+struct Writer {
+  out: Output
+  minify: bool
+  all: Change[]
+  /// Texts of changes that were added here.
+  extra: string
+  /// Outer changes before those in them. `behind` says for each where the first one after its range is.
+  order: u32[] = []
+  behind: u32[] = []
+  /// Changes at the edge of something that is moved, which go along.
+  goesAlong: bool[] = []
+  /// The places of the changes in `order`, only if something is moved.
+  places: u32[] = []
+  hasArrived: bool[] = []
+  frames: Frame[] = []
+  parents: u32[] = []
+  /// A statement ended here without `;`.
+  isOpen: bool = false
+  /// What comes next begins a statement, and did not before.
+  isStart: bool = false
+
+  change(at: i64): Change { return this.all[this.order[at] as i64] }
+
+  mut sort(tree: Tree): void throws {
+    const { all } = this
+    for (let i = 0; i < all.length; i++) {
+      this.order.push(i as u32)
+      if (all[i].end as i64 > tree.text.length) throw new Error(`the file ends before ${all[i].end}`, "NO_PLACE")
+    }
+    if (all.some(one => one.role == Role.Away)) for (let i = 0; i < all.length; i++) { this.places.push(0); this.hasArrived.push(false) }
+    let isSorted = true
+    for (let i = 1; i < all.length && isSorted; i++) isSorted = compare(all, (i - 1) as u32, i as u32) < 0
+    if (!isSorted) this.order.sort((a, b) => compare(all, a, b))
+    const { order } = this
+    for (let i = 0; i < order.length; i++) {
+      this.behind.push(order.length as u32)
+      this.goesAlong.push(false)
+      if (this.places.length > 0) this.places[order[i] as i64] = i as u32
+    }
+    let open: i64[] = []
+    for (let i = 0; i < order.length; i++) {
+      const one = all[order[i] as i64]
+      while (open.length > 0) {
+        const top = open[open.length - 1]
+        const outer = all[order[top] as i64]
+        if (one.start < outer.end) {
+          if (one.end > outer.end) throw new Error(`the changes from ${placeOf(tree, outer.start)} to ${placeOf(tree, outer.end)} and from ${placeOf(tree, one.start)} to ${placeOf(tree, one.end)} overlap`, "OVERLAP")
+          break
+        }
+        this.behind[top] = i as u32
+        open.pop()
+      }
+      if (one.role < Role.Text) continue
+      if (one.role == Role.Away) {
+        const outer = open.length == 0 ? null : this.change(open[open.length - 1])
+        if (outer == null || outer.start != one.start) for (let j = i - 1; j >= 0; j--) {
+          const near = this.change(j)
+          if (near.start != one.start || near.role != Role.Before) break
+          this.goesAlong[j] = true
+        }
+        if (outer == null || outer.end != one.end) for (let j = this.first(one.end as i64, i + 1); j < order.length; j++) {
+          const near = this.change(j)
+          if (near.start != one.end || near.role != Role.After) break
+          this.goesAlong[j] = true
+        }
+      }
+      open.push(i)
+    }
+  }
+
+  /// The first change from `from` on that begins at this place or later.
+  first(place: i64, from: i64): i64 {
+    let low = from
+    let high = this.order.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (this.change(middle).start as i64 < place) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+
+  mut run(tree: Tree, changes: Changes): void throws {
+    const whole: Frame = { start: 0, at: 0, end: tree.text.length, next: 0, node: 1, place: ANY, takesEnd: true }
+    this.frames.push(whole)
+    while (this.frames.length > 0) {
+      const top = this.frames.length - 1
+      let frame = this.frames[top]
+      if (frame.shape >= 0) {
+        const shape = changes._shapes[frame.shape]
+        if (frame.next < shape.holes.length && shape.tree.start(shape.holes[frame.next].node as i64) < frame.end) {
+          const hole = shape.holes[frame.next]
+          const part = changes._parts[frame.parts + hole.number as i64 - 1] as i64
+          let node = hole.node as i64
+          const outer = shape.parents[node] as i64
+          const isWhole = shape.tree.kind(outer) == Kind.ExpressionStatement && isStatement(tree.kind(part))
+          if (isWhole) node = outer
+          else if (isStatement(tree.kind(part))) panic("a statement cannot be a part of an expression")
+          this.copy(shape.tree, mut frame, shape.tree.start(node))
+          if (shape.tree.kind(outer) == Kind.Property && shape.tree.has(outer, SHORTHAND)) this.out.put(`${shape.tree.source(node)}:`, frame.origin ?? NOWHERE, "")
+          frame.at = shape.tree.end(node)
+          if (this.minify) frame.node = node + 1
+          frame.next++
+          this.frames[top] = frame
+          const place = node == shape.root ? frame.place : placeOfHole(shape, node, frame)
+          this.openPart(tree, part, place, frame.owner, isWhole && needsBraces(shape.tree, shape.parents[node] as i64, node, tree, part, part))
+          continue
+        }
+        this.copy(shape.tree, mut frame, frame.end)
+        this.close(tree, shape.tree, changes, mut frame, shape.last != 0 && endsOpen(shape.tree, shape.last))
+        continue
+      }
+
+      // The next change in this range that is to be written here.
+      let index = frame.next
+      let isFound = false
+      while (index < this.order.length) {
+        const one = this.change(index)
+        const place = one.start as i64
+        if (place > frame.end) break
+        if (index == frame.owner) { index++; continue }
+        if (this.goesAlong[index]) {
+          if (frame.isAway && (one.role == Role.Before && place == frame.start || one.role == Role.After && place == frame.end)) { isFound = true; break }
+          index++
+          continue
+        }
+        if (frame.owner < 0) { isFound = true; break }
+        if (place == frame.end && (one.role != Role.After || !frame.takesEnd) || frame.isAway && place == frame.start && one.role < Role.Text) { index++; continue }
+        // These belong to what is around it.
+        if (one.end as i64 > frame.end) { index++; continue }
+        isFound = true
+        break
+      }
+      if (!isFound) {
+        this.copy(tree, mut frame, frame.end)
+        this.close(tree, tree, changes, mut frame, frame.isAway ? this.endsStatement(tree, frame.end) : frame.root != 0 && isStatement(tree.kind(frame.root)) && endsOpen(tree, frame.root))
+        continue
+      }
+      const one = this.change(index)
+      // What is in a comment goes with it.
+      if (this.minify && isInDropped(tree, mut frame, one)) {
+        frame.next = one.role < Role.Text ? index + 1 : this.behind[index] as i64
+        this.frames[top] = frame
+        continue
+      }
+      this.copy(tree, mut frame, one.start as i64)
+      frame.next = index + 1
+      if (one.role < Role.Text) {
+        this.frames[top] = frame
+        if (one.role == Role.Arrival) {
+          if (one.node == LINE) {
+            if (!this.minify) this.write("\n", NOWHERE, "")
+            this.out.isTorn = true
+            continue
+          }
+          this.hasArrived[one.node as i64] = true
+          this.openAway(tree, one.node as i64)
+          continue
+        }
+        this.write(changes._texts.slice(one.text as i64, one.textEnd as i64), NOWHERE, "")
+        continue
+      }
+      // A range. What comes after it is next here.
+      frame.next = this.behind[index] as i64
+      frame.at = one.end as i64
+      const isStatementEnd = this.minify && this.pass(tree, mut frame, one)
+      this.frames[top] = frame
+      switch (one.role) {
+        case Role.Text: {
+          const base = changes._texts.length
+          const text = one.textEnd as i64 > base ? this.extra.slice(one.text as i64 - base, one.textEnd as i64 - base).clone() : changes._texts.slice(one.text as i64, one.textEnd as i64).clone()
+          if (text == "") { this.leave(tree, one); continue }
+          this.write(text, this.out.spotOf(tree.text, one.start as i64), nameAt(tree.text, one, text))
+          const last = text[text.length - 1]
+          if (isStatementEnd && last != ";" && last != "}") this.out.isEnded = true
+        }
+        case Role.Wrap: {
+          this.write(changes._texts.slice(one.text as i64, one.middle as i64), NOWHERE, "")
+          this.open(tree, { start: one.start as i64, at: one.start as i64, end: one.end as i64, next: index + 1, owner: index, node: this.firstNode(tree, one.start as i64), place: ANY, tail: index })
+        }
+        case Role.Away: this.leave(tree, one)
+        default: this.openCode(tree, changes, index, frame)
+      }
+    }
+    if (this.hasArrived.length > 0) for (let i = 0; i < this.all.length; i++) if (this.all[i].role == Role.Away && !this.hasArrived[i]) throw new Error("something is moved into a range that is gone, or into itself", "NO_PLACE")
+    if (this.out.isEnded) { this.out.isEnded = false; this.out.push(";") }
+    if (this.out.hasComma) { this.out.hasComma = false; this.out.push(",") }
+  }
+
+  /// Something is gone here.
+  mut leave(tree: Tree, one: Change): void {
+    this.out.isTorn = true
+    if (!this.minify && !this.isStart) this.isStart = this.beginsAt(tree, one.start as i64)
+  }
+  mut beginsAt(tree: Tree, place: i64): bool {
+    let node = this.firstNode(tree, place)
+    while (node < tree.nodes.length - 1 && tree.start(node) > place) node = this.parentOf(tree, node)
+    return node < tree.nodes.length && tree.start(node) == place && this.beginsStatement(tree, node)
+  }
+
+  /// The first node that ends behind this place.
+  firstNode(tree: Tree, at: i64): i64 {
+    let low = 1
+    let high = tree.nodes.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (tree.end(middle) <= at) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+
+  mut parentOf(tree: Tree, node: i64): i64 {
+    if (this.parents.length == 0) this.parents = parentsOf(tree)
+    return this.parents[node] as i64
+  }
+
+  /// Opens a range of the file.
+  mut open(tree: Tree, own frame: Frame): void {
+    if (this.minify) {
+      let low = 0
+      let high = tree.comments.length
+      while (low < high) {
+        const middle = (low + high) / 2
+        if ((tree.comments[middle].start as i64) < frame.start) low = middle + 1
+        else high = middle
+      }
+      frame.comment = low
+    }
+    this.frames.push(frame)
+  }
+
+  mut openAway(tree: Tree, away: i64): void {
+    const { start, end } = this.all[away]
+    const at = start as i64
+    this.out.isTorn = true
+    this.open(tree, { start: at, at, end: end as i64, next: this.first(at, 0), owner: this.places[away] as i64, isAway: true, node: this.firstNode(tree, at), place: ANY })
+  }
+
+  /// Writes a part of new code, with the changes in it.
+  mut openPart(tree: Tree, part: i64, place: Place, owner: i64, hasBraces: bool): void {
+    const start = tree.start(part)
+    const end = tree.end(part)
+    const outer = this.change(owner)
+    let next = this.first(start, owner + 1)
+    while (next < this.order.length && this.change(next).start as i64 == start && this.change(next).role == Role.After) next++
+    // If it is replaced itself, the new code says whether it needs brackets.
+    let isReplaced = false
+    for (let i = next; i < this.order.length && this.change(i).start as i64 == start; i++) {
+      const one = this.change(i)
+      if (one.role < Role.Text || one.end as i64 > end) continue
+      isReplaced = one.end as i64 == end && (one.role == Role.Code && one.node as i64 == part || one.role == Role.Text)
+      break
+    }
+    let frame: Frame = { start, at: start, end, next, owner, takesEnd: end < outer.end as i64, node: tree.nodes[part].first as i64, root: part, place }
+    this.out.isTorn = true
+    if (!this.minify && isStatement(tree.kind(part))) this.isStart = true
+    if (hasBraces || !isReplaced && !fits(tree, part, place)) this.bracket(mut frame, hasBraces)
+    this.open(tree, frame)
+  }
+  mut bracket(mut frame: Frame, isBrace: bool): void {
+    const isBraced = isBrace || (frame.place.never & ONLY_JSX) != 0
+    this.write(isBraced ? "{" : "(", NOWHERE, "")
+    frame.close = isBraced ? "}" : ")"
+    frame.place = { least: COMMA, never: 0 }
+  }
+
+  /// Writes new code for a node.
+  mut openCode(tree: Tree, changes: Changes, index: i64, outer: Frame): void {
+    const one = this.change(index)
+    const node = one.node as i64
+    const shape = changes._shapes[one.shape as i64]
+    const parent = this.parentOf(tree, node)
+    const from = this.out.spotOf(tree.text, one.start as i64)
+    if (!this.minify) this.isStart = this.beginsStatement(tree, node)
+    let frame: Frame = { shape: one.shape as i64, start: shape.start, at: shape.start, end: shape.end, next: 0, owner: index, node: 1, root: shape.root, place: ANY, origin: from, parts: one.parts as i64 }
+    this.out.isTorn = true
+    if (shape.root == 0) {
+      if (needsBraces(tree, parent, node, shape.tree, shape.first, shape.last)) this.bracket(mut frame, true)
+      this.frames.push(frame)
+      return
+    }
+    if (node == outer.root) frame.place = outer.place
+    else {
+      const { least, never } = placeIn(tree, parent, node)
+      frame.place = { least, never: never | near(tree, this.parents, node, outer.root, outer.place.never) }
+      // `{ a }` becomes `{ a: b }`, also with a value for when there is none.
+      const isDefault = tree.kind(parent) == Kind.Default && node != parent - 1
+      const holder = isDefault ? this.parentOf(tree, parent) : parent
+      if (tree.kind(holder) == Kind.Property && tree.has(holder, SHORTHAND)) this.write(`${tree.source(node)}:`, from, "")
+      else if (tree.kind(parent) == Kind.ImportSpecifier && tree.before(parent, node) == 0 && node == parent - 1) this.write(`${tree.source(node)} as `, from, "")
+      else if (tree.kind(parent) == Kind.ExportSpecifier && tree.before(parent, node) == 0 && node == parent - 1) frame.alias = node
+    }
+    const isHole = shape.holes.length == 1 && shape.holes[0].node as i64 == shape.root
+    if (!isHole && !fits(shape.tree, shape.root, frame.place)) this.bracket(mut frame, false)
+    this.frames.push(frame)
+  }
+
+  /// Text that was put in is written as it is.
+  mut write(text: string, from: Spot, name: string): void {
+    if (text == "") return
+    this.separate(text[0])
+    this.out.put(text, from, name)
+  }
+  /// A statement that ended without `;`, and something behind it in the same line.
+  mut separate(next: u8): void {
+    if (this.isOpen && next != "\n" && next != "\r" && next != ";" && next != "}") this.out.push(";")
+    this.isOpen = false
+    // It would go on with the statement before.
+    if (this.isStart && goesOn(next)) {
+      const last = lastSign(this.out.text)
+      if (last != 0 && last != ";" && last != "{" && last != ":") this.out.push(";")
+    }
+    if (!isSpace(next)) this.isStart = false
+  }
+
+  /// Copies what is up to this place.
+  mut copy(tree: Tree, mut frame: Frame, to: i64): void {
+    if (this.minify) return this.squeeze(tree, mut frame, to)
+    if (to <= frame.at) return
+    const text = tree.text
+    if (this.isOpen || this.isStart || this.out.isTorn) {
+      let first = frame.at
+      while (first < to && (text[first] == " " || text[first] == "\t")) first++
+      if (first < to) {
+        if (this.isOpen) this.separate(text[first])
+        while (first < to && isSpace(text[first])) first++
+        if (first < to) {
+          // What was in front of it is gone or somewhere else.
+          if (this.out.isTorn && !this.isStart && frame.shape < 0 && (frame.root == 0 || first > frame.start) && goesOn(text[first])) this.isStart = this.beginsAt(tree, first)
+          this.separate(text[first])
+        }
+      }
+    }
+    const { origin } = frame
+    if (origin == null) this.out.copy(text, frame.at, to)
+    else this.out.put(text.slice(frame.at, to), origin, "")
+    frame.at = to
+  }
+
+  /// Whether a statement of a list begins with this node.
+  mut beginsStatement(tree: Tree, node: i64): bool {
+    let one = node
+    while (true) {
+      const parent = this.parentOf(tree, one)
+      if (parent == 0) return false
+      if (isStatement(tree.kind(one))) return isList(tree.kind(parent))
+      if (tree.start(parent) != tree.start(one)) return false
+      one = parent
+    }
+  }
+  /// Whether a statement ends here that needs a `;` and has none.
+  endsStatement(tree: Tree, at: i64): bool {
+    for (let node = this.firstNode(tree, at - 1); node < tree.nodes.length && tree.end(node) == at; node++) if (endsOpen(tree, node)) return true
+    return false
+  }
+
+  /// Copies without spaces. Goes along the nodes, whose ends are in the order of the text.
+  mut squeeze(tree: Tree, mut frame: Frame, to: i64): void {
+    const { nodes, text } = tree
+    while (true) {
+      while (frame.node < nodes.length && (matters(nodes[frame.node].kind) == 0 || tree.end(frame.node) < frame.at)) frame.node++
+      if (frame.node >= nodes.length) break
+      const node = frame.node
+      const end = tree.end(node)
+      if (matters(nodes[node].kind) == 1) {
+        const start = tree.start(node)
+        if (start >= to) break
+        if (start > frame.at) { this.out.squeeze(tree, frame.at, start, frame.origin, mut frame.comment); frame.at = start }
+        const stop = end < to ? end : to
+        if (stop > frame.at) {
+          const { origin } = frame
+          if (origin != null) this.out.put(text.slice(frame.at, stop), origin, "")
+          else if (nodes[node].kind == Kind.Regex) this.out.copyRegex(text, frame.at, stop)
+          else this.out.copy(text, frame.at, stop)
+          if (nodes[node].kind == Kind.Hashbang) this.out.push("\n")
+          frame.at = stop
+        }
+        if (end > to) return
+        frame.node++
+        continue
+      }
+      const hasEnd = text[end - 1] == ";"
+      // Something can still be put behind it.
+      if (end > to || end == to && !hasEnd) break
+      if (hasEnd && end > frame.at) this.out.squeeze(tree, frame.at, end - 1, frame.origin, mut frame.comment)
+      else this.out.squeeze(tree, frame.at, end, frame.origin, mut frame.comment)
+      if (end > frame.at) frame.at = end
+      if (hasEnd || isStop(tree, node)) this.out.isEnded = true
+      frame.node++
+    }
+    if (to > frame.at) { this.out.squeeze(tree, frame.at, to, frame.origin, mut frame.comment); frame.at = to }
+  }
+
+  /// Goes over the nodes in a range that is replaced. Whether it was a whole statement.
+  mut pass(tree: Tree, mut frame: Frame, one: Change): bool {
+    let isStatementEnd = false
+    if (one.role == Role.Code) { frame.node = one.node as i64 + 1; return false }
+    while (frame.node < tree.nodes.length && tree.end(frame.node) <= one.end as i64) {
+      if (tree.end(frame.node) == one.end as i64 && tree.start(frame.node) < one.start as i64 && matters(tree.kind(frame.node)) == 2) break
+      if (tree.end(frame.node) == one.end as i64 && matters(tree.kind(frame.node)) == 2 && isStop(tree, frame.node)) isStatementEnd = true
+      frame.node++
+    }
+    return isStatementEnd
+  }
+
+  /// Ends a range. `own` is the tree that it is from.
+  mut close(tree: Tree, own: Tree, changes: Changes, mut frame: Frame, isOpen: bool): void {
+    if (this.minify) while (frame.node < own.nodes.length && own.end(frame.node) <= frame.end) {
+      // The end of a statement at the very end.
+      if (own.end(frame.node) == frame.end && own.start(frame.node) >= frame.start && matters(own.kind(frame.node)) == 2 && isStop(own, frame.node)) this.out.isEnded = true
+      frame.node++
+    }
+    if (isOpen && !this.minify) this.isOpen = true
+    if (frame.close != 0) {
+      this.isOpen = false
+      this.write(frame.close == ")" ? ")" : "}", NOWHERE, "")
+    }
+    if (frame.alias != 0) this.write(` as ${tree.source(frame.alias)}`, NOWHERE, "")
+    if (frame.tail >= 0) {
+      const one = this.change(frame.tail)
+      this.write(changes._texts.slice(one.middle as i64, one.textEnd as i64), NOWHERE, "")
+    } else this.out.isTorn = true
+    this.frames.pop()
+  }
+
+  /// Text that HTML would read as the end or as a comment gets another form that means the same.
+  mut findScripts(tree: Tree, base: i64): void {
+    const { text } = tree
+    let at = scriptIn(text, 0)
+    while (at >= 0) {
+      const node = this.firstNode(tree, at)
+      let form = "< "
+      if (node < tree.nodes.length && tree.start(node) <= at) {
+        const kind = tree.kind(node)
+        let slashes = 0
+        while (at > slashes && text[at - 1 - slashes] == "\\") slashes++
+        if (kind == Kind.JsxText || kind == Kind.String && tree.has(node, JSX)) form = "&lt;"
+        else if (kind == Kind.TemplateElement && tree.kind(this.parentOf(tree, this.parentOf(tree, node))) == Kind.Tagged) form = "<"
+        else if (kind == Kind.String || kind == Kind.TemplateElement || kind == Kind.Regex) form = slashes % 2 == 1 ? "x3C" : "\\x3C"
+      }
+      if (form == "< " && tree.comments.some(one => one.start as i64 <= at && at < one.end as i64)) form = "<\\"
+      if (form != "<") {
+        const start = (base + this.extra.length) as u32
+        this.extra.push(form)
+        this.all.push({ start: at as u32, end: (at + 1) as u32, text: start, middle: start, textEnd: (base + this.extra.length) as u32, role: Role.Text })
+      }
+      at = scriptIn(text, at + 1)
+    }
+  }
+}
+
+/// Whether it is a text that must stay as it is (1), or can end with a `;` (2).
+function matters(kind: Kind): u8 { return MATTERS[(kind as u8) as i64] }
+const MATTERS = makeMatters()
+
+function makeMatters(): u8[] {
+  let all: u8[] = []
+  for (let i = 0; i < 256; i++) all.push(0)
+  for (const kind of KEPT) all[(kind as u8) as i64] = 1
+  for (const kind of ENDING) all[(kind as u8) as i64] = 2
+  return all
+}
+const KEPT = [Kind.String, Kind.Regex, Kind.TemplateElement, Kind.JsxText, Kind.Hashbang]
+const ENDING = [
+  Kind.ExpressionStatement, Kind.Debugger, Kind.DoWhile, Kind.Return, Kind.Throw, Kind.Break, Kind.Continue, Kind.Variables, Kind.Function, Kind.FunctionExpression, Kind.Field, Kind.Accessor, Kind.Import,
+  Kind.ExportNamed, Kind.ExportDefault, Kind.ExportAll, Kind.TypeAlias, Kind.Module, Kind.ImportEquals, Kind.ExportAssignment, Kind.NamespaceExport, Kind.PropertySignature, Kind.MethodSignature,
+  Kind.CallSignature, Kind.ConstructSignature, Kind.IndexSignature
+]
+
+function isInDropped(tree: Tree, mut frame: Frame, one: Change): bool {
+  const { comments } = tree
+  while (frame.comment < comments.length && (comments[frame.comment].end as i64) <= frame.at) frame.comment++
+  let at = frame.comment
+  while (at < comments.length && comments[at].end <= one.start) at++
+  if (at == comments.length || comments[at].start >= one.start || one.end > comments[at].end) return false
+  return !isKept(tree.text.slice(comments[at].start as i64, comments[at].end as i64))
+}
+
+/// Whether this node needs a `;` behind it if there is none.
+function isStop(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Function: case Kind.FunctionExpression: return !tree.has(node, HAS_BODY)
+    case Kind.Module: return tree.kind(node - 1) != Kind.ModuleBlock
+    case Kind.ExportNamed: return !tree.has(node, HAS_DECLARATION)
+    case Kind.ExportDefault: return tree.kind(node - 1) != Kind.Function && tree.kind(node - 1) != Kind.Class && tree.kind(node - 1) != Kind.Interface
+    case Kind.PropertySignature: case Kind.MethodSignature: case Kind.CallSignature: case Kind.ConstructSignature: case Kind.IndexSignature: return tree.text[tree.end(node) - 1] != ","
+    // Not in the head of a `for`.
+    case Kind.Variables: return signBefore(tree, tree.start(node)) != "("
+    default: return true
+  }
+}
+
+/// The last byte before this place that is no space and in no comment.
+function signBefore(tree: Tree, from: i64): u8 {
+  let at = from
+  while (true) {
+    while (at > 0 && isSpace(tree.text[at - 1])) at--
+    if (at == 0) return 0
+    if (tree.text[at - 1] != "/") return tree.text[at - 1]
+    let low = 0
+    let high = tree.comments.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (tree.comments[middle].end as i64 < at) low = middle + 1
+      else high = middle
+    }
+    if (low == tree.comments.length || tree.comments[low].end as i64 != at) return "/"
+    at = tree.comments[low].start as i64
+  }
+}
+
+/// Whether the last statement in this one ends without the `;` that it needs.
+function endsOpen(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.Labeled: case Kind.With: return endsOpen(tree, node - 1)
+    default: return matters(tree.kind(node)) == 2 && tree.text[tree.end(node) - 1] != ";" && isStop(tree, node)
+  }
+}
+
+/// Whether these statements need braces in the place of `node`.
+function needsBraces(tree: Tree, parent: i64, node: i64, own: Tree, first: i64, last: i64): bool {
+  switch (tree.kind(parent)) {
+    case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.Labeled: case Kind.With: {
+      if (first == 0 || first != last) return true
+      const kind = own.kind(first)
+      if (kind == Kind.Class || kind == Kind.Function || kind == Kind.Variables && (own.flags(first) & 7) != 0 || kind > Kind.Variables) return true
+      return tree.kind(parent) == Kind.If && node != parent - 1 && takesElse(own, first)
+    }
+    default: return false
+  }
+}
+
+function placeOfHole(shape: Shape, node: i64, frame: Frame): Place {
+  const { least, never } = placeIn(shape.tree, shape.parents[node] as i64, node)
+  return { least, never: never | near(shape.tree, shape.parents, node, shape.root, frame.place.never) }
+}
+
+/// Text at a place goes from left to right, and what contains something comes before it.
+function compare(all: Change[], a: u32, b: u32): i64 {
+  const one = all[a as i64]
+  const other = all[b as i64]
+  if (one.start != other.start) return one.start as i64 - other.start as i64
+  const isRange = one.role >= Role.Text
+  if (!isRange || other.role < Role.Text) return one.role == other.role ? a as i64 - b as i64 : (one.role as u8) as i64 - (other.role as u8) as i64
+  if (one.end != other.end) return other.end as i64 - one.end as i64
+  if ((one.role == Role.Away) != (other.role == Role.Away)) return one.role == Role.Away ? -1 : 1
+  return b as i64 - a as i64
+}
+
+function placeOf(tree: Tree, at: u32): string {
+  let line = 1
+  let start = 0
+  for (let i = 0; i < at as i64; i++) if (tree.text[i] == "\n") { line++; start = i + 1 }
+  return `${line}:${at as i64 - start + 1}`
+}
+
+/// What a name was called that gets another one, or "".
+function nameAt(text: string, one: Change, now: string): string {
+  const before = text.slice(one.start as i64, one.end as i64)
+  return before.length < 200 && isName(before) && isName(now) && before != now ? before.clone() : ""
+}
+function isName(text: string): bool {
+  if (text == "" || text[0] >= "0" && text[0] <= "9") return false
+  for (const byte of text.bytes()) if (!isWord(byte)) return false
+  return true
+}
+
+/// Whether a statement that begins so would go on with the one before.
+function goesOn(byte: u8): bool { return byte == "(" || byte == "[" || byte == "`" || byte == "+" || byte == "-" || byte == "/" || byte == "<" }
+
+function lastSign(text: string): u8 {
+  let at = text.length
+  while (at > 0 && isSpace(text[at - 1])) at--
+  return at == 0 ? 0 : text[at - 1]
+}
+
+/// The next `</script` or `<!--`, or -1.
+function scriptIn(text: string, from: i64): i64 {
+  let at = text.indexOf("<", from) ?? -1
+  while (at >= 0) {
+    if (text.length >= at + 4 && text.slice(at + 1, at + 4) == "!--") return at
+    if (text.length >= at + 8 && text[at + 1] == "/" && isScript(text, at + 2)) return at
+    at = text.indexOf("<", at + 1) ?? -1
+  }
+  return -1
+}
+
+function isScript(text: string, at: i64): bool {
+  for (let i = 0; i < 6; i++) if ((text[at + i] | 32) != "script"[i]) return false
+  return true
+}

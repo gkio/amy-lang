@@ -1,0 +1,481 @@
+//! The text that is written, and which place in a file each part of it comes from. Pure.
+import { Tree } from "../jsparse/tree"
+import { Mark, SourceMap } from "./map"
+
+extern function amy_trailingZeros(n: u64): i64
+/// Which of the 64 bytes at `text` are this one, one of these four, or a part of a word, as a bit for each.
+extern function amy_same(text: Ptr<u8>, byte: u8): u64
+extern function amy_marks(text: Ptr<u8>, bits: u8, a: u8, b: u8, c: u8, d: u8): u64
+extern function amy_words(text: Ptr<u8>): u64
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+
+/// How many bytes are collected before they are appended, and how many more there is room for.
+const PAGE = 4096
+const MORE = 64
+
+/// 1 is a part of a word, 2 is a space.
+const CLASSES = makeClasses()
+
+function makeClasses(): u8[] {
+  const classes: u8[] = []
+  for (let i = 0; i < 256; i++) {
+    const byte = i as u8
+    const isWord = (byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$" || byte == "\\" || byte > 127
+    classes.push(isWord ? 1 : byte <= " " ? 2 : 0)
+  }
+  return classes
+}
+
+/// Whether a byte can be a space, or the first one of a space that is no ASCII.
+const STOPS = makeStops()
+
+function makeStops(): bool[] {
+  const stops: bool[] = []
+  for (let i = 0; i < 256; i++) stops.push(i <= 32 || i == 0xc2 || i >= 0xe1 && i <= 0xe3 || i == 0xef)
+  return stops
+}
+
+export function isWord(byte: u8): bool { return CLASSES[byte as i64] == 1 }
+export function isSpace(byte: u8): bool { return CLASSES[byte as i64] == 2 }
+
+/// A line and a column in the file. No line is -1.
+export struct Spot { line: i64, column: u32 }
+export const NOWHERE: Spot = { line: -1, column: 0 }
+
+export struct Output {
+  text: string = ""
+  /// The end of a statement, which needs a `;` unless a `}` follows.
+  isEnded: bool = false
+  /// A comma that says nothing at the end of a list.
+  hasComma: bool = false
+  /// Something was left out here, so two words can meet that were apart.
+  isTorn: bool = false
+  _isRegex: bool = false
+  _page: u8[] = []
+
+  // The map
+  isMapped: bool
+  map: SourceMap
+  _names: Map<string, i64>
+  _line: u32 = 0
+  _column: u32 = 0
+  /// Where the lines of the file begin, and the last place that was asked for.
+  _starts: u32[] = []
+  /// Whether all of it is ASCII, and whether it has spaces that are not.
+  _isPlain: bool = true
+  _hasWide: bool = false
+  _from: i64 = 0
+  _fromLine: i64 = 0
+  _fromColumn: u32 = 0
+
+  static of(path: string, source: string): Output {
+    let out: Output = { isMapped: path != "", map: SourceMap.empty(), _names: new Map() }
+    let bits: u8 = 0
+    for (const byte of source.bytes()) bits |= byte
+    out._isPlain = bits < 128
+    if (!out._isPlain) for (let i = 0; i < source.length && !out._hasWide; i++) out._hasWide = source[i] > 127 && wideSpace(source, i) > 0
+    if (path == "") return out
+    out.map.sources.push(path.clone())
+    out.map.contents.push(source.clone())
+    out.map.ignored.push(false)
+    out._starts.push(0)
+    let at = 0
+    unsafe {
+      if (source.length >= 64) {
+        const text = __address(source.bytes()[0])
+        for (; at + 64 <= source.length; at += 64) for (let lines = amy_same(__address(text[at]), "\n"); lines != 0; lines &= lines - 1) out._starts.push((at + amy_trailingZeros(lines) + 1) as u32)
+      }
+    }
+    for (; at < source.length; at++) if (source[at] == "\n") out._starts.push((at + 1) as u32)
+    return out
+  }
+
+  mut done(): void { if (this.isMapped) this.map.lines.push(this.map.marks.length as u32) }
+
+  /// Finds the line and the column of a place in the file.
+  mut _seek(source: string, to: i64): void {
+    if (to == this._from) return
+    const { _starts } = this
+    let line = this._fromLine
+    if (to < _starts[line] as i64 || line + 1 < _starts.length && to >= _starts[line + 1] as i64) {
+      if (line + 2 < _starts.length && to >= _starts[line + 1] as i64 && to < _starts[line + 2] as i64) line++
+      else {
+        let low = 0
+        let high = _starts.length
+        while (low < high) {
+          const middle = (low + high) / 2
+          if (_starts[middle] as i64 <= to) low = middle + 1
+          else high = middle
+        }
+        line = low - 1
+      }
+    }
+    const start = _starts[line] as i64
+    if (this._isPlain) this._fromColumn = (to - start) as u32
+    else {
+      const isBehind = line == this._fromLine && to > this._from
+      let column: u32 = isBehind ? this._fromColumn : 0
+      for (let i = isBehind ? this._from : start; i < to; i++) column += units(source[i])
+      this._fromColumn = column
+    }
+    this._from = to
+    this._fromLine = line
+  }
+
+  mut spotOf(source: string, at: i64): Spot {
+    if (!this.isMapped) return NOWHERE
+    this._seek(source, at)
+    return { line: this._fromLine, column: this._fromColumn }
+  }
+  /// Of two at one place, only the last one counts.
+  mut _add(mark: Mark): void {
+    const { marks, lines } = this.map
+    const last = marks.length - 1
+    if (last >= lines[lines.length - 1] as i64 && marks[last].column == mark.column) this.map.marks[last] = mark
+    else this.map.marks.push(mark)
+  }
+
+  /// Text that is in no file.
+  mut push(text: string): void {
+    if (this.isMapped) this._go(text)
+    this.text.push(text)
+  }
+  mut _go(text: string): void {
+    for (const byte of text.bytes()) {
+      if (byte == "\n") this._newLine()
+      else this._column += units(byte)
+    }
+  }
+  mut _newLine(): void {
+    this._line++
+    this._column = 0
+    this.map.lines.push(this.map.marks.length as u32)
+  }
+
+  /// What has to stand before the next text.
+  mut _join(next: u8, second: u8): void {
+    if (this.hasComma) {
+      this.hasComma = false
+      const last = this.text[this.text.length - 1]
+      if (next != "}" && next != ")" && (next != "]" || last == "," || last == "[")) this.push(",")
+    }
+    if (this.isEnded) {
+      this.isEnded = false
+      if (next != "}") this.push(";")
+    }
+    if (this.isTorn && this.text.length > 0 && this._meets(next, second)) this.push(" ")
+    this.isTorn = false
+    this._isRegex = false
+  }
+  /// Whether the last byte and this one would mean something else together than apart.
+  _meets(next: u8, second: u8): bool {
+    const last = this.text[this.text.length - 1]
+    if (isWord(last) && isWord(next) || this._isRegex && isWord(next)) return true
+    return isGlued(last, next, second, this.text.length > 1 ? this.text[this.text.length - 2] : 0)
+  }
+
+  /// Copies a part of the file as it is.
+  mut copy(source: string, from: i64, to: i64): void {
+    if (from >= to) return
+    this._join(source[from], from + 1 < to ? source[from + 1] : 0)
+    if (this.isMapped) this._trace(source, from, to)
+    this.text.push(source.slice(from, to))
+  }
+  mut copyRegex(source: string, from: i64, to: i64): void {
+    this.copy(source, from, to)
+    this._isRegex = true
+  }
+  /// Marks where each word and each group of other signs begins.
+  mut _trace(source: string, start: i64, to: i64): void {
+    let from = start
+    if (this._isPlain && to - from >= 64) {
+      this._seek(source, from)
+      let line = this._fromLine
+      // What to take from a place in the file to get the column, here and there.
+      let own = this._starts[line] as i64
+      let away = from - this._column as i64
+      // The first one always begins something.
+      let wordBefore: u64 = 0
+      let spaceBefore: u64 = 1
+      unsafe {
+        const text = __address(source.bytes()[0])
+        for (; from + 64 <= to; from += 64) {
+          const words = amy_words(__address(text[from]))
+          const spaces = amy_marks(__address(text[from]), 0, " ", "\n", "\r", "\t")
+          const lines = amy_same(__address(text[from]), "\n")
+          for (let bits = (words ^ (words << 1 | wordBefore) | spaces << 1 | spaceBefore) & ~spaces | lines; bits != 0; bits &= bits - 1) {
+            const at = from + amy_trailingZeros(bits)
+            if (text[at] == "\n") {
+              line++
+              own = at + 1
+              away = own
+              this.map.lines.push(this.map.marks.length as u32)
+              this._line++
+            } else this.map.marks.push({ column: (at - away) as u32, source: 0, line: line as u32, from: (at - own) as u32, name: -1 })
+          }
+          wordBefore = words >> 63
+          spaceBefore = spaces >> 63
+        }
+      }
+      this._column = (from - away) as u32
+      this._from = from
+      this._fromLine = line
+      this._fromColumn = (from - own) as u32
+      // A word can go on.
+      while (from < to && isWord(source[from]) && wordBefore == 1) { from++; this._column++ }
+    }
+    let before: u8 = 3
+    for (let i = from; i < to; i++) {
+      const byte = source[i]
+      const kind = CLASSES[byte as i64]
+      if (kind != before && kind != 2) {
+        this._seek(source, i)
+        this._add({ column: this._column, source: 0, line: this._fromLine as u32, from: this._fromColumn, name: -1 })
+      }
+      before = kind
+      if (byte == "\n") this._newLine()
+      else this._column += units(byte)
+    }
+  }
+
+  /// Writes text that stands for a place in the file, or for none. `name` is what it was called there, or "".
+  mut put(text: string, from: Spot, name: string): void {
+    if (text == "") return
+    this._join(text[0], text.length > 1 ? text[1] : 0)
+    if (this.isMapped) {
+      if (from.line < 0) {
+        this._add({ column: this._column, source: -1, line: 0, from: 0, name: -1 })
+        this._go(text)
+      } else {
+        // A line without a mark comes from nowhere, so each gets one, at its first sign.
+        let isNew = true
+        for (const byte of text.bytes()) {
+          if (isNew && byte > " ") {
+            this._add({ column: this._column, source: 0, line: from.line as u32, from: from.column, name: name == "" ? -1 : this._nameOf(name) as i32 })
+            isNew = false
+          }
+          if (byte == "\n") { this._newLine(); isNew = true } else this._column += units(byte)
+        }
+      }
+    }
+    this.text.push(text)
+  }
+  mut _nameOf(name: string): i64 {
+    const known = this._names.get(name)
+    if (known != null) return known
+    const id = this.map.names.length
+    this._names.set(name.clone(), id)
+    this.map.names.push(name.clone())
+    return id
+  }
+
+  /// Copies code without spaces and comments. No texts, regular expressions and the like may be in it. `comment` is the next one in the tree.
+  mut squeeze(tree: Tree, start: i64, to: i64, origin: Spot | null, mut comment: i64): void {
+    const { text, comments } = tree
+    while (comment < comments.length && (comments[comment].end as i64) <= start) comment++
+    let at = start
+    while (at < to) {
+      const next = comment < comments.length && (comments[comment].start as i64) < to ? comments[comment].start as i64 : to
+      if (at >= next) {
+        const from = comments[comment].start as i64
+        const end = comments[comment].end as i64
+        const all = text.slice(from, end)
+        this.isTorn = this.isTorn || at == from
+        if (isKept(all)) {
+          this.put(text.slice(at, end < to ? end : to), origin ?? this.spotOf(text, at), "")
+          if (all[1] == "/" && end <= to) this.push("\n")
+          this.isTorn = end <= to
+        }
+        // The rest comes after a change in it.
+        if (end > to) return
+        at = end
+        comment++
+        continue
+      }
+      this._pack(text, at, next, origin)
+      at = next
+    }
+  }
+
+  /// Copies code without spaces that has no comments.
+  mut _pack(source: string, from: i64, to: i64, origin: Spot | null): void {
+    while (this._page.length < PAGE + MORE + 16) this._page.push(0)
+    unsafe {
+      const text = __address(source.bytes()[0])
+      const page = __address(this._page[0])
+      const length = source.length
+      const isMapped = this.isMapped
+      let at = from
+      let count = 0
+      let isFirst = true
+      let isWhole = origin == null && !this._hasWide && (!isMapped || this._isPlain)
+      // 64 bytes at once. The rest, and what is seldom, comes below.
+      while (isWhole && at < to && at + 64 + MORE <= length) {
+        const base = at
+        let spaces = amy_marks(__address(text[base]), 0, " ", "\n", "\r", "\t")
+        if (to - base < 64) spaces |= ~(0 as u64) << (to - base) as u64
+        const words = isMapped ? amy_words(__address(text[base])) : 0
+        while (true) {
+          const rest = spaces >> (at - base) as u64
+          if ((rest & 1) != 0) {
+            this.isTorn = true
+            at += amy_trailingZeros(~rest)
+            if (at - base >= 64 || at >= to) break
+          }
+          const left = spaces >> (at - base) as u64
+          const size = left == 0 ? 64 - (at - base) : amy_trailingZeros(left)
+          const byte = text[at]
+          // A word can go on from the 64 bytes before.
+          const isNew = isFirst || this.isTorn || CLASSES[byte as i64] != CLASSES[text[at - 1] as i64]
+          if (isFirst || this.isTorn) {
+            const second = text[at + 1]
+            if (isFirst || count < 2) {
+              if (count > 0) this.text.push(__text(page, count))
+              count = 0
+              this._join(byte, second)
+              isFirst = false
+            } else {
+              const last = page[count - 1]
+              let isApart = CLASSES[last as i64] == 1 && CLASSES[byte as i64] == 1
+              if (last == "," && (byte == "}" || byte == ")" || byte == "]" && page[count - 2] != "," && page[count - 2] != "[")) {
+                count--
+                if (isMapped) this._column--
+              } else if (!isApart && (last == byte || last >= "0" && last <= "9" && byte == "." || last == "!" || last == ">")) isApart = isGlued(last, byte, second, page[count - 2])
+              if (isApart) {
+                page[count] = " "
+                count++
+                if (isMapped) this._column++
+              }
+              this.isTorn = false
+            }
+          }
+          memcpy(__address(page[count]), __address(text[at]), MORE)
+          if (size > MORE) memcpy(__address(page[count]), __address(text[at]), size)
+          if (isMapped) {
+            this._seek(source, at)
+            // Where a word begins or ends.
+            const here = words >> (at - base) as u64
+            let starts = (here ^ here << 1) & ~(1 as u64) | (isNew ? 1 : 0)
+            if (size < 64) starts &= ((1 as u64) << size as u64) - 1
+            const column = this._column
+            const line = this._fromLine as u32
+            const own = this._fromColumn
+            for (; starts != 0; starts &= starts - 1) {
+              const away = amy_trailingZeros(starts) as u32
+              this.map.marks.push({ column: column + away, source: 0, line, from: own + away, name: -1 })
+            }
+            this._column += size as u32
+          }
+          count += size
+          at += size
+          if (count > PAGE) {
+            // Two stay, so that one can see what is in front.
+            this.text.push(__text(page, count - 2))
+            memcpy(page, __address(page[count - 2]), 2)
+            count = 2
+          }
+          if (at - base >= 64) break
+        }
+      }
+      while (true) {
+        while (at < to && text[at] <= " ") { at++; this.isTorn = true }
+        if (at >= to) break
+        const byte = text[at]
+        if (STOPS[byte as i64]) {
+          const wide = wideSpace(source, at)
+          if (wide > 0) { at += wide; this.isTorn = true; continue }
+        }
+        const second: u8 = at + 1 < to ? text[at + 1] : 0
+        if (isFirst || this.isTorn && count < 2) {
+          if (count > 0) this.text.push(__text(page, count))
+          count = 0
+          this._join(byte, second)
+          isFirst = false
+        } else if (this.isTorn) {
+          // Something was left out in front of it.
+          const last = page[count - 1]
+          let isApart = CLASSES[last as i64] == 1 && CLASSES[byte as i64] == 1
+          if (last == "," && (byte == "}" || byte == ")" || byte == "]" && page[count - 2] != "," && page[count - 2] != "[")) {
+            count--
+            if (isMapped) this._column--
+          } else if (!isApart && (last == byte || last >= "0" && last <= "9" && byte == "." || last == "!" || last == ">")) isApart = isGlued(last, byte, second, page[count - 2])
+          if (isApart) {
+            page[count] = " "
+            count++
+            if (isMapped) this._column++
+          }
+          this.isTorn = false
+        }
+        let end = at + 1
+        while (end < to && !STOPS[text[end] as i64]) end++
+        while (end < to && text[end] > 127 && wideSpace(source, end) == 0) {
+          end++
+          while (end < to && !STOPS[text[end] as i64]) end++
+        }
+        if (isMapped) {
+          if (origin == null) this._trace(source, at, end)
+          else {
+            this._add({ column: this._column, source: 0, line: origin.line as u32, from: origin.column, name: -1 })
+            this._go(source.slice(at, end))
+          }
+        }
+        const size = end - at
+        if (size <= MORE && at + MORE <= length) memcpy(__address(page[count]), __address(text[at]), MORE)
+        else if (size <= PAGE - count) memcpy(__address(page[count]), __address(text[at]), size)
+        else {
+          this.text.push(__text(page, count))
+          count = 0
+          this.text.push(source.slice(at, end - 2))
+          memcpy(page, __address(text[end - 2]), 2)
+          count = 2 - size
+        }
+        count += size
+        at = end
+        if (count > PAGE) {
+          // Two stay, so that one can see what is in front.
+          this.text.push(__text(page, count - 2))
+          memcpy(page, __address(page[count - 2]), 2)
+          count = 2
+        }
+      }
+      // Whether it says anything depends on what comes next.
+      if (count > 0 && page[count - 1] == ",") {
+        count--
+        if (isMapped) this._column--
+        this.hasComma = true
+      }
+      if (count > 0) this.text.push(__text(page, count))
+    }
+  }
+}
+
+/// The same for two bytes that are not both in words. `before` is the one in front of them.
+function isGlued(last: u8, next: u8, second: u8, before: u8): bool {
+  if (last == next) return last == "+" || last == "-" || last == "/" || last == "<" || last == ">"
+  if (next == ".") return last >= "0" && last <= "9"
+  if (next == "=") return last == "!" || last == ">"
+  // `<!--` begins a comment.
+  return last == "!" && next == "-" && second == "-" && before == "<"
+}
+
+/// How many UTF-16 units begin with this byte.
+function units(byte: u8): u32 { return byte < 128 ? 1 : byte < 192 ? 0 : byte < 240 ? 1 : 2 }
+
+/// What a licence asks to keep, and what tells other tools that a call does nothing.
+export function isKept(comment: string): bool {
+  if (comment.length > 2 && comment[2] == "!") return true
+  // Nearly all have neither.
+  if (!comment.includes("@") && !comment.includes("#")) return false
+  return comment.includes("@license") || comment.includes("@preserve") || comment.includes("__PURE__") || comment.includes("__NO_SIDE_EFFECTS__")
+}
+
+/// How long a space is that is no ASCII, or 0.
+export function wideSpace(text: string, at: i64): i64 {
+  const byte = text[at]
+  if (byte == 0xc2) return at + 1 < text.length && text[at + 1] == 0xa0 ? 2 : 0
+  if (byte < 0xe1 || byte > 0xef || at + 2 >= text.length) return 0
+  const next = text[at + 1]
+  const last = text[at + 2]
+  if (byte == 0xe2) return next == 0x80 && (last <= 0x8a || last == 0xa8 || last == 0xa9 || last == 0xaf) || next == 0x81 && last == 0x9f ? 3 : 0
+  return byte == 0xef && next == 0xbb && last == 0xbf || byte == 0xe1 && next == 0x9a && last == 0x80 || byte == 0xe3 && next == 0x80 && last == 0x80 ? 3 : 0
+}

@@ -1,4 +1,4 @@
-//! Which files git leaves out: the rules of `.gitignore`, written after `man gitignore`.
+//! Which files Git leaves out: the rules of `.gitignore`, written after `man gitignore`. Other tools use them for files of their own.
 
 /// The rules of one file. `base` is the path of its folder with `/` at the end, or nothing for the root.
 export struct Rules { base: string, rules: Rule[] }
@@ -152,7 +152,7 @@ export function glob(pattern: string, text: string, fold: bool): bool {
 }
 
 /// Where the class that starts at `start` ends if it has `c` in it, otherwise -1.
-function inClass(pattern: string, start: i64, c: u8, fold: bool): i64 {
+export function inClass(pattern: string, start: i64, c: u8, fold: bool): i64 {
   let at = start + 1
   const not = at < pattern.length && (pattern[at] == "!" || pattern[at] == "^")
   if (not) at += 1

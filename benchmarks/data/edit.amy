@@ -1,0 +1,25 @@
+//! How long one change takes: `edit yaml|json FILE TIMES KEY...` sets the text at these keys and makes the new file. The parts are measured on their own.
+import { now } from "clock"
+import { readFile } from "fs"
+import { args } from "process"
+import { Edit } from "../../apps/data/edit"
+import { Step } from "../../apps/data/tree"
+
+const words = args()
+const text = try readFile(words[1])
+const times = parseInt(words[2]) ?? 1
+let path: Step[] = []
+for (const word of words.slice(3, words.length)) path.push(word.clone())
+let best: i64[] = [1 << 60, 1 << 60, 1 << 60]
+let size = 0
+for (let i = 0; i < times; i++) {
+  const start = now()
+  let edit = words[0] == "yaml" ? try Edit.yaml(text.clone()) : try Edit.json(text.clone())
+  const read = now()
+  try edit.set(path, "a new text")
+  const set = now()
+  size = (try edit.done()).length
+  const took = [read - start, set - read, now() - set]
+  for (let part = 0; part < 3; part++) if (took[part] < best[part]) best[part] = took[part]
+}
+print(`read ${best[0] / 1000} us, set ${best[1] / 1000} us, write and check ${best[2] / 1000} us, ${size} bytes`)

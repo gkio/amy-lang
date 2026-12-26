@@ -1,6 +1,6 @@
 //! Connects the files of a project: finds the definition that a name means, in whichever file it is.
 import { Facts, Kind, Meaning } from "./facts"
-import { Modules } from "./modules"
+import { Modules } from "./files"
 import { Word } from "./names"
 
 const none = -1
@@ -30,11 +30,17 @@ struct Linker {
     const linker: Linker = {
       sources: [], files: [], passedOn: [], exports: new Map(), members: new Map(), statics: new Map(), searched: []
     }
+    // Those of one file from the same source follow each other, so each source is looked for once.
+    const firsts: i64[] = []
     for (let i = 0; i < facts.imports.length; i++) {
       const now = facts.imports[i]
-      const isSame = i > 0 && facts.imports[i - 1].file == now.file && facts.imports[i - 1].source == now.source
-      linker.sources.push(isSame ? linker.sources[i - 1]
-        : modules.find(facts.files[now.file], facts.names.text(now.source)) ?? none)
+      if (i == 0 || facts.imports[i - 1].file != now.file || facts.imports[i - 1].source != now.source) firsts.push(i)
+    }
+    const found = firsts.parallelMap(i => modules.find(facts.files[facts.imports[i].file], facts.names.text(facts.imports[i].source)) ?? none)
+    let last = -1
+    for (let i = 0; i < facts.imports.length; i++) {
+      if (last + 1 < firsts.length && firsts[last + 1] == i) last++
+      linker.sources.push(found[last])
     }
     for (let i = 0; i < facts.definitions.length; i++) {
       const definition = facts.definitions[i]

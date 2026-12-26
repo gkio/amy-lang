@@ -1,0 +1,72 @@
+//! Damages files in many ways and reads each: `damage TIMES FILE...`. It ends with an error if a tree is not whole, and with a crash if the reader has one.
+import { readFile } from "fs"
+import { args } from "process"
+import { WITH_COMMENTS, readJson } from "../../apps/data/json"
+import { Data, Kind } from "../../apps/data/tree"
+import { readYaml } from "../../apps/data/yaml"
+
+const SIGNS = "{}[],:-?#&*!|>'\"%@`~ \n\t\r\\.0eu/x\0"
+
+/// Goes through all that belongs to a node, and returns the one behind it. Each key needs a value.
+function whole(data: Data, node: i64): i64 {
+  const kind = data.nodes[node].kind
+  if (kind == Kind.List || kind == Kind.Object) {
+    let count = 0
+    let part = node + 1
+    for (; part < data.behind(node); part = data.next(part)) count++
+    if (part != data.behind(node) || kind == Kind.Object && count % 2 == 1) panic(`a node with ${count} parts ends wrong: ${data.text.slice(0, 300)}`)
+    for (let one = node + 1; one < data.behind(node); one = data.next(one)) whole(data, one)
+  } else data.text(node)
+  return data.next(node)
+}
+
+/// Everything has to be inside of what it belongs to, and each node belongs somewhere.
+function check(data: Data, path: string): void {
+  if (data.mistakes.length > 0) {
+    for (const { start, end } of data.mistakes) if (start < 0 || end < start || end > data.text.length) panic(`${path}: a mistake from ${start} to ${end}`)
+    data.said()
+    for (const root of data.roots) if (whole(data, root) > data.nodes.length) panic(`${path}: the tree ends behind its nodes`)
+    data.at(["a", 1, "b"])
+    return
+  }
+  let node = 1
+  const open: i64[] = []
+  while (node < data.nodes.length) {
+    while (open.length > 0 && data.behind(open[open.length - 1]) == node) open.pop()
+    const { start, end, link, kind } = data.nodes[node]
+    if (end < start || end as i64 > data.text.length) panic(`${path}: node ${node} goes from ${start} to ${end}`)
+    if (open.length > 0 && (start < data.nodes[open[open.length - 1]].start || end > data.nodes[open[open.length - 1]].end)) panic(`${path}: node ${node} is not inside: ${data.text.slice(0, 300)}`)
+    if (kind == Kind.Alias && link as i64 >= node) panic(`${path}: alias ${node} leads on`)
+    if (kind == Kind.List || kind == Kind.Object) {
+      if (link as i64 <= node || open.length > 0 && link as i64 > data.behind(open[open.length - 1])) panic(`${path}: node ${node} has no right end`)
+      if (link as i64 > node + 1) open.push(node)
+    } else data.text(node)
+    node++
+  }
+  data.doubles()
+  for (const root of data.roots) data.merged(root)
+}
+
+const words = args()
+const times = parseInt(words[0]) ?? 1
+let seed: u64 = 7
+let count = 0
+for (const path of words.slice(2, words.length)) {
+  const text = try readFile(path)
+  if (text.length > 20000) continue
+  for (let i = 0; i < times; i++) {
+    let made = text.clone()
+    for (let j = 0; j <= i % 3; j++) {
+      seed = seed * 6364136223846793005 + 1442695040888963407
+      const at = made.length == 0 ? 0 : ((seed >> 33) as i64) % made.length
+      const sign = ((seed >> 20) as i64 & 0xfff) % SIGNS.length
+      const more = (seed >> 60) as i64
+      const to = i % 4 == 0 ? made.length : i % 4 == 1 ? at : at + more > made.length ? made.length : at + more
+      made = `${made.slice(0, at)}${i % 4 == 0 ? "" : SIGNS.slice(sign, sign + 1)}${made.slice(to, made.length)}`
+    }
+    if (words[1] == "yaml") check(readYaml(made), path)
+    else { check(readJson(made.clone()), path); check(readJson(made, WITH_COMMENTS), path) }
+    count++
+  }
+}
+print(`${count} damaged files`)

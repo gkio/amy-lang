@@ -6,6 +6,7 @@ import { exists, readFile, writeFile, writeOutput } from "fs"
 import { args, quit } from "process"
 import { currentFolder, environment } from "../amybrew/unix"
 import { holdSignals, processors, realPath, run } from "../amyshrink/host"
+import { Format, formatOf } from "../problems/plan"
 import { Cause, Reached, affectedProjects, affectedTasks, toRun } from "./affected"
 import { cacheFolder, makeFolders } from "./cache"
 import { Changes } from "./changes"
@@ -16,7 +17,7 @@ import { graphPage } from "./page"
 import { folderOf } from "./path"
 import { Part, Picture } from "./picture"
 import { Level } from "./problem"
-import { affectedProjectsJson, columns, problemText, projectWhy, projectsJson, taskWhy, tasksJson } from "./report"
+import { affectedProjectsJson, columns, projectWhy, projectsJson, showProblems, taskWhy, tasksJson } from "./report"
 import { prune } from "./prune"
 import { serveResults } from "./serve"
 import { realTime } from "./stamp"
@@ -57,10 +58,11 @@ const USAGE = `usage: amyrepo projects [--json]                       what the w
   --parallel N     so many at the same time, instead of one for each processor
   --root FOLDER    the workspace, if it is not the one around this folder
   --json           for programs
+  --problems F     how to say what is wrong in the workspace: full, lines, json or github. In GitHub Actions, notes come by themselves
   -- ARGS          for the commands of the tasks that were asked for
 It ends with 0, with 1 if the workspace or the plan has a mistake, and with 2 if it was called in a wrong way.`
 
-struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false, force: bool = false, screen: bool = false, lines: bool = false, filters: Filter[] = [], rest: string[] = [], isAffected: bool = false, isDocker: bool = false, isOpen: bool = false, out: string = "out", bail: bool = false, address: string = "127.0.0.1", port: i64 = 7171, parallel: i64 = 0 }
+struct Call { command: string = "", words: string[] = [], targets: string[] = [], projects: string[] = [], base: string = "", head: string = "", configuration: string = "", root: string = "", json: bool = false, dry: bool = false, force: bool = false, screen: bool = false, lines: bool = false, filters: Filter[] = [], rest: string[] = [], isAffected: bool = false, isDocker: bool = false, isOpen: bool = false, out: string = "out", bail: bool = false, address: string = "127.0.0.1", port: i64 = 7171, parallel: i64 = 0, problems: Format = Format.Full }
 
 function read(words: string[]): Call | null {
   if (words.length == 0) return null
@@ -89,6 +91,7 @@ function read(words: string[]): Call | null {
       case "--filter": case "-F": { const filter = filterIn(value); if (filter == null) return null; call.filters.push(filter) }
       case "--out": { if (value == "" || value.startsWith("/") || value.split("/").includes("..")) return null; call.out = value }
       case "--address": call.address = value
+      case "--problems": { const format = formatOf(value); if (format == null) return null; call.problems = format }
       case "--port": { const port = parseInt(value) ?? -1; if (port < 0 || port > 65535) return null; call.port = port }
       case "--configuration": call.configuration = value
       case "--parallel": { const count = parseInt(value) ?? 0; if (count < 1 || count > 1000) return null; call.parallel = count }
@@ -184,7 +187,7 @@ function main(own call: Call): i32 throws {
   // Before the first thread starts, so that all of them do.
   if ((call.command == "run" || call.command == "watch") && !call.dry) { holdSignals(); holdResizes() }
   const opened = try openPicture(root, cacheFolder())
-  for (const problem of opened.picture.problems) printError(problemText(problem))
+  showProblems(opened.picture, call.problems)
   let isFine = !opened.picture.problems.some(one => one.level == Level.Error)
   for (mut filter of call.filters) if (filter.since != "") filter.changed = try changedSince(opened, filter.since, call.head)
   if (call.command == "run" || call.command == "watch") return try goOn(opened, call, isFine)
@@ -304,7 +307,7 @@ function goOn(own first: Opened, call: Call, isFine: bool): i32 throws {
     if (!isOther) return isGood && isFine ? 0 : 1
     printError("the plan is another one now, so it starts again")
     opened = try openPicture(root, cacheFolder())
-    for (const problem of opened.picture.problems) printError(problemText(problem))
+    showProblems(opened.picture, call.problems)
   }
 }
 

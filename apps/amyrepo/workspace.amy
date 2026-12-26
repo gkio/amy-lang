@@ -3,9 +3,12 @@
 //! everybody sees, never a guess.
 
 import { Files } from "./files"
-import { Globs, isPattern, readGlob, readGlobs } from "./glob"
+import { readYaml } from "../data/yaml"
+import { isPattern } from "../files/glob"
+import { Globs, readGlob, readGlobs } from "./glob"
 import { Finds, Link, Site, inferTargets, isKnownPlugin } from "./infer"
-import { Json, Type, copyOf, lineOf, parseJson } from "./json"
+import { lineOf } from "../problems/lines"
+import { Json, Type, copyOf, parseJson } from "./json"
 import { areCompatible, desugared, mergeTarget, withoutSpreads } from "./merge"
 import { folderOf, joined, nameOf } from "./path"
 import { Level, Problem, Source } from "./problem"
@@ -213,7 +216,11 @@ function packageGlobs(mut ws: Workspace): Globs throws {
     if (list != null) for (const one of (list.type == Type.Object ? list.textsAt("packages") : json.textsAt("workspaces"))) patterns.push(one)
     if (json.has("nx")) patterns.push("package.json")
   }
-  if (ws.files.has("pnpm-workspace.yaml")) for (const one of yamlList(try ws.files.read("pnpm-workspace.yaml"), "packages")) patterns.push(one)
+  if (ws.files.has("pnpm-workspace.yaml")) {
+    const data = readYaml(try ws.files.read("pnpm-workspace.yaml"))
+    if (data.mistakes.length > 0) throw new Error(`pnpm-workspace.yaml: ${data.said()}`, "BAD_YAML")
+    for (const one of data.items(data.at(["packages"]))) patterns.push(data.text(one))
+  }
   if (ws.files.has("lerna.json")) {
     const json = try readSettings(mut ws, "lerna.json")
     const list = json.textsAt("packages")
@@ -229,33 +236,6 @@ function packageGlobs(mut ws: Workspace): Globs throws {
   }
   if (patterns.length > 0 && patterns.every(one => one.startsWith("!") || one == "package.json")) patterns.push("**/package.json")
   return readGlobs(patterns)
-}
-
-/// The texts of a list at the top of a YAML file: one per line with a `-`, or all in brackets.
-// ponytail: only this shape, since pnpm and people write nothing else. A YAML reader if a setting needs one.
-export function yamlList(text: string, key: string): string[] {
-  const list: string[] = []
-  let isInside = false
-  for (const raw of text.split("\n")) {
-    const comment = raw.indexOf(" #")
-    const line = (raw.trimStart().startsWith("#") ? "" : comment == null ? raw : raw.slice(0, comment)).trimEnd()
-    if (line == "") continue
-    if (line.startsWith(`${key}:`)) {
-      const rest = line.slice(key.length + 1, line.length).trim()
-      if (rest.startsWith("[") && rest.endsWith("]")) for (const one of rest.slice(1, rest.length - 1).split(",")) if (one.trim() != "") list.push(unquoted(one.trim()))
-      isInside = rest == ""
-      continue
-    }
-    if (!isInside) continue
-    const item = line.trimStart()
-    if (item.startsWith("- ")) list.push(unquoted(item.slice(2, item.length).trim()))
-    else isInside = false
-  }
-  return list
-}
-function unquoted(text: string): string {
-  const isQuoted = text.length >= 2 && (text[0] == "'" || text[0] == "\"") && text[text.length - 1] == text[0]
-  return isQuoted ? text.slice(1, text.length - 1).clone() : text.clone()
 }
 
 function fromPackage(ws: Workspace, root: string, path: string, json: Json): Draft {

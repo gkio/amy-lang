@@ -1,0 +1,103 @@
+//! Puts every kind of expression into every kind of place, as new code and as a part of new code, and reads the result again. It has to be the tree that one
+//! gets with brackets around the expression, and brackets that change nothing are reported as well.
+import { parse } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { Kind, Tree } from "../../apps/jsparse/tree"
+import { Changes, write } from "../../apps/jsprint/change"
+
+const EXPRESSIONS = [
+  "a", "this", "null", "1", "1.5", "0x1", "5n", "'s'", "/r/g", "`t`", "`t${a}`", "a`t`", "[a]", "[]", "{}", "{ a: b }", "function () {}", "async function () {}", "function* () {}", "class {}",
+  "class A extends b {}", "-a", "+a", "!a", "~a", "typeof a", "void 0", "delete a.b", "--a", "++a", "a--", "a++", "-1", "- -a", "a ** b", "a * b", "a / b", "a % b", "a + b", "a - b", "a << b",
+  "a >>> b", "a < b", "a > b", "a in b", "a instanceof b", "a == b", "a !== b", "a & b", "a ^ b", "a | b", "a && b", "a || b", "a ?? b", "a ? b : c", "a = b", "a += b", "a ??= b", "[a] = b", "{ a } = b",
+  "await a", "yield", "yield a", "yield* a", "a, b", "a(b)", "a?.(b)", "a.b", "a?.b", "a?.b.c", "a?.[b].c()", "a[b]", "a.b()", "a().b", "new a", "new a()", "new a.b", "new a().b", "new (a())", "new.target",
+  "import(a)", "import(a).b", "a => b", "a => {}", "a => ({})", "async a => b", "(a) => a in b", "a ? b in c : d", "a || b in c", "[a in b]", "a.#p", "#p in a", "super.x", "let", "let[a]", "async", "(a, b)", "(a?.b)", "<a/>", "<></>", "<a>b</a>",
+  "function () {}.b", "class {}.b()", "{}.b", "{}[a] + 1", "let[a].b", "function () {} + 1", "async function () {}()", "'use strict'", "'s' + a", "1..b", "a!", "a as b", "a satisfies b", "a == b as c", "-a as b", "a < b || c as d", "a<b>", "a<b>(c)",
+]
+/// `X` is the place.
+const PLACES = [
+  // Expressions
+  "X", "X;", "y = X", "X = y", "X, y", "y, X", "(X)", "[X]", "[...X]", "[y, X]", "f(X)", "f(...X)", "f(y, X)", "X()", "X?.()", "X(y)", "new X", "new X()", "new X(y)", "new X.y", "new X.y()", "new X[y]()", "new y(X)", "X.y", "X?.y", "X.y()",
+  "X[y]", "X?.[y]", "y[X]", "y?.[X]", "X`t`", "`t${X}`", "-X", "+X", "- -X", "--X", "X++", "y + +X", "y - -X", "!X", "typeof X", "void X", "delete X", "await X", "yield X", "yield* X", "X ** y", "y ** X", "X * y", "y * X", "X / y", "y / X", "X + y", "y + X", "y - X", "X - y",
+  "X << y", "y >> X", "X < y", "y > X", "X in y", "y in X", "X instanceof y", "X == y", "y === X", "X & y", "y & X", "X ^ y", "y | X", "X | y", "X && y", "y && X", "X || y", "y || X", "X ?? y", "y ?? X", "X ? y : z", "y ? X : z", "y ? z : X", "y += X",
+  "() => X", "async () => X", "(y = X) => y", "({ y: X })", "({ [X]: y })", "({ ...X })", "({ y: z = X } = w)", "([y = X] = w)", "class extends X {}", "class extends X.y {}", "class { y = X }", "class { static [X] = 1 }", "class { [X]() {} }", "import(X)", "import(y, X)", "<y z={X}/>", "<y {...X}/>", "<y>{X}</y>", "X as y", "X satisfies y", "X!", "X!.y",
+  // Statements
+  "if (X) y", "if (y) X; else z", "while (X) y", "do X; while (y)", "do y; while (X)", "for (X;;) y", "for (X of y) z", "for (X in y) z", "for (;X;) y", "for (;;X) y", "for (var y = X;;) z", "for (var y = [X];;) z", "for (var y = X, z;;) w", "for (y = X;;) z", "for (z = y ? X : 1;;) w", "for (z = y || X;;) w", "for (z = () => X;;) w", "for (y in X) z", "for (y of X) z", "for await (y of X) z",
+  "switch (X) {}", "switch (y) { case X: }", "with (X) y", "throw X", "return X", "var y = X", "var { y = X } = z", "let [y = X] = z", "function y(z = X) {}", "@X class Y {}", "class Y extends X {}", "class Y { @X y }", "enum Y { z = X }", "label: X", "{ X }", "X.y = z", "X.y in z", "X.y + 1", "X ? y : z, w", "X + 1 + 2",
+]
+
+/// Behind types and `let`, and for what could be a directive, brackets are added also where they are only good to have. A decorator needs them in JavaScript, but not for our parser.
+const CAREFUL = ["a as b", "-a as b", "a == b as c", "a satisfies b", "a < b || c as d", "a<b>", "let", "'use strict'", "'s'"]
+
+let count = 0
+let refused = 0
+let bracketed = 0
+let wrong = 0
+for (const language of [Language.Tsx, Language.TypeScript]) for (const place of PLACES) for (const expression of EXPRESSIONS) for (const isPart of [false, true]) for (const minify of [false, true]) {
+  const isStatement = !isPart || !fitsExpression(place, language)
+  const want = read(put(place, `(${expression}\n)`), language)
+  const goal = want == null ? "" : saidOf(want)
+  // Not every place takes every expression, such as the left side of `=`.
+  if (want == null) { refused++; continue }
+  const source = read(isPart ? `Z((${expression}\n))` : place, language)
+  if (source == null) { refused++; continue }
+  let changes = Changes.empty()
+  if (isPart) {
+    const paren = find(source, "Z") + 1
+    let call = 0
+    for (let node = 1; node < source.nodes.length; node++) if (source.kind(node) == Kind.Call && source.source(node).startsWith("Z(")) call = node
+    changes.code(source, isStatement ? call + 1 : call, put(place, "$1"), [call - 2])
+    if (paren == 0) continue
+  } else changes.code(source, find(source, "X"), expression)
+  count++
+  let text = ""
+  try { text = write(source, changes, { minify }).text } catch (e) { print(`${place} with ${expression}: ${e.message}`); continue }
+  const now = parse(text.clone(), language, Goal.Script)
+  const problem = now.problem
+  if (problem != null) { wrong++; print(`${isPart ? "part" : "code"} ${place} with ${expression}: ${short(text)} is refused, ${problem.message}`); continue }
+  if (saidOf(now) != goal) { wrong++; print(`${isPart ? "part" : "code"} ${place} with ${expression}: ${short(text)} is another program`); continue }
+  if (isPart || minify || CAREFUL.includes(expression) || place.includes("@") || !hasMore(now, place, expression, language)) continue
+  bracketed++
+  const plain = read(put(place, expression), language)
+  if (plain != null && saidOf(plain) == goal) { wrong++; print(`${place} with ${expression}: ${short(text)} needs no brackets`) }
+}
+print(`${count} written, ${refused} are no programs, ${bracketed} got brackets, ${wrong} wrong`)
+
+function around(text: string): string { return `({ async* m() { for (;;) { ${text}\n} } })` }
+function read(text: string, language: Language): Tree | null {
+  const tree = parse(around(text), language, Goal.Script)
+  return tree.problem == null ? tree : null
+}
+function fitsExpression(place: string, language: Language): bool {
+  return read(`(${place}\n)`, language) != null && !place.startsWith("function") && !place.startsWith("class Y") && !place.startsWith("@") && !place.startsWith("{") && !place.startsWith("let")
+}
+function short(text: string): string { return text.length < 40 ? JSON.stringify(text) : JSON.stringify(text.slice(20, text.length - 6)) }
+
+function find(tree: Tree, name: string): i64 {
+  for (let node = 1; node < tree.nodes.length; node++) if (tree.kind(node) == Kind.Name && tree.source(node) == name) return node
+  return 0
+}
+
+/// Whether there are more brackets than in the place and the expression.
+function hasMore(now: Tree, place: string, expression: string, language: Language): bool {
+  return brackets(now) > 1 + place.split("(").length - 1 + expression.split("(").length - 1 + 2
+}
+function brackets(tree: Tree): i64 { return tree.text.split("(").length - 1 }
+
+/// The tree without its brackets.
+function saidOf(tree: Tree): string {
+  let said = ""
+  for (let node = 1; node < tree.nodes.length; node++) {
+    const kind = tree.kind(node)
+    if (kind == Kind.Paren) continue
+    let parts = 0
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) parts++
+    said += `${kind as u8}/${kind == Kind.Spread ? 0 : tree.flags(node)}/${parts}${parts == 0 && node < tree.root() && !tree.source(node).startsWith("{") ? tree.source(node) : ""} `
+  }
+  return said
+}
+
+/// The place with this in it. Only one `X` is in each.
+function put(place: string, text: string): string {
+  const at = place.indexOf("X") ?? 0
+  return `${place.slice(0, at)}${text}${place.slice(at + 1, place.length)}`
+}

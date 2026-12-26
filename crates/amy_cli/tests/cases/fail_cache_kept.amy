@@ -1,0 +1,7 @@
+// What a cache returned stays good, so nobody can remove something while it is used.
+import { Cache } from "shared";
+let found = new Cache<string, string[]>();
+const one = found.add("a", ["b"]);
+found.deleteIf((_, _2) => true);
+print(one);
+//! 5: cannot change `found` here

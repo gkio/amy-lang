@@ -2,14 +2,14 @@
 //! is further out, such as a `break` without a loop. Those who trust their programs, as bundlers do, can leave it out.
 //!
 //! It goes through the nodes from the last to the first, so it meets each before its parts, and always knows what is
-//! around it without calling itself. What needs scopes, such as two `let` with the same name, is not found here.
+//! around it without calling itself. What needs scopes, such as two `let` with the same name, is in `apps/jsmodel/mistakes.amy`.
 import { unescaped } from "./characters"
 import { regexProblem } from "./regex"
 import { Language } from "./scan"
 import { Token } from "./token"
 import {
   ASYNC, COMPUTED, CONSTRUCTOR, DECLARE, DIRECTIVE, ESCAPED, GENERATOR, GET, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_PARENT,
-  HAS_VALUE, JSX, Kind, MODULE, Problem, SET, SHORTHAND, STATIC, Tree, USING, VAR
+  HAS_VALUE, JSX, Kind, MODULE, Problem, SET, SHORTHAND, STATIC, TYPE, Tree, USING, VAR
 } from "./tree"
 import { wrongInTypeScript } from "./typescript"
 
@@ -253,7 +253,7 @@ extend Checker {
       case Kind.Method:
         if ((flags & (STATIC | COMPUTED)) == STATIC && !frame.ambient && keyOf(tree, tree.before(node, node - 1)) == "prototype") this.fail(tree, "a class cannot have a method with this name", node)
 
-      case Kind.Program: if (!this.typescript && (flags & MODULE) != 0) this.exports(tree, node)
+      case Kind.Program: if (!this.declarations && (flags & MODULE) != 0) this.exports(tree, node)
       case Kind.Import: case Kind.ExportNamed: case Kind.ExportAll:
         let keys: string[] = []
         for (const part of tree.parts(node)) if (tree.kind(part) == Kind.ImportAttribute) {
@@ -468,6 +468,8 @@ extend Checker {
     for (const member of tree.parts(node)) {
       const kind = tree.kind(member)
       if (kind != Kind.Method && kind != Kind.Field && kind != Kind.Accessor) continue
+      // In TypeScript, a method can be described several times before it is there.
+      if (kind == Kind.Method && !tree.has(tree.last(member), HAS_BODY)) continue
       for (const part of tree.parts(member)) {
         if (tree.kind(part) != Kind.PrivateName) continue
         const flags = tree.flags(member) & (3 | STATIC)
@@ -475,7 +477,7 @@ extend Checker {
         const name = nameOf(tree, part)
         for (let i = start; i < this.privates.length; i++) {
           // Reading and writing are one member together.
-          if (this.privates[i] == name && !this.typescript && (!isPart || kinds[i - start] != (flags ^ 3))) this.fail(tree, "this name is there twice", part)
+          if (this.privates[i] == name && (!isPart || kinds[i - start] != (flags ^ 3))) this.fail(tree, "this name is there twice", part)
         }
         this.privates.push(name)
         kinds.push(isPart ? flags : 255)
@@ -489,6 +491,8 @@ extend Checker {
     const seen = new Map<string, bool>()
     for (const statement of tree.parts(root)) {
       let names: string[] = []
+      // In TypeScript, types can have the same name as something else, and functions can be described before they are there. Only what is sure to run counts.
+      if (this.typescript && (tree.has(statement, tree.kind(statement) == Kind.ExportNamed ? TYPE | HAS_DECLARATION : 0) || tree.kind(statement) == Kind.ExportDefault && !isRun(tree, tree.last(statement)))) continue
       switch (tree.kind(statement)) {
         case Kind.ExportDefault: names.push("default")
         case Kind.ExportAll: if (tree.has(statement, HAS_NAME)) names.push(keyOf(tree, tree.nodes[statement].first as i64))
@@ -497,7 +501,7 @@ extend Checker {
             let found: i64[] = []
             addNames(tree, statement - 1, found)
             for (const name of found) names.push(nameOf(tree, name))
-          } else for (const part of tree.parts(statement)) if (tree.kind(part) == Kind.ExportSpecifier) names.push(keyOf(tree, part - 1))
+          } else for (const part of tree.parts(statement)) if (tree.kind(part) == Kind.ExportSpecifier && !(this.typescript && tree.has(part, TYPE))) names.push(keyOf(tree, part - 1))
         default: continue
       }
       for (const name of names) {
@@ -506,6 +510,12 @@ extend Checker {
       }
     }
   }
+}
+
+/// Whether what TypeScript exports as `default` is there when it runs. A name can also be the one of a type.
+function isRun(tree: Tree, node: i64): bool {
+  const kind = tree.kind(node)
+  return kind != Kind.Interface && kind != Kind.Name && !(kind == Kind.Function && !tree.has(node, HAS_BODY)) && !(kind == Kind.Class && tree.has(node, DECLARE))
 }
 
 /// The name of a class, which is behind its decorators.

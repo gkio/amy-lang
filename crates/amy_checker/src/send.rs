@@ -115,6 +115,8 @@ impl Checker<'_> {
             T::Mut(inner) => self.stays(inner, way, seen),
             // What goes through a channel changes hands, and a lock protects the rest of it. With a mutex, all of it does.
             T::Struct(id, args) if self.is_end(id) || self.is_shared(id, "Mutex") || self.is_shared(id, "Atomic") => args.into_iter().find_map(|arg| self.stays(arg, Moved, seen)),
+            // Several threads read what it has at once, and the last one who has it drops that.
+            T::Struct(id, args) if self.is_shared(id, "Cache") => args.into_iter().find_map(|arg| self.stays(arg, Shared, seen).or_else(|| self.stays(arg, Moved, seen))),
             T::Function(..) => Some("nothing shows what a function that is kept has taken with it; pass that, and write the function in there".into()),
             // These have a `Ptr`, but to memory of their own that only changes when they do.
             T::Struct(ARRAY | STRING | MAP, args) => args.into_iter().find_map(|arg| self.stays(arg, way, seen)),

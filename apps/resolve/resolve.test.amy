@@ -1,0 +1,116 @@
+import { remove, writeFile } from "fs"
+import { test } from "test"
+import { makeFolders } from "../amyrepo/cache"
+import { run } from "../amyshrink/host"
+import { realPath } from "../rm/system"
+import { folderOf } from "./paths"
+import { Resolver, Way, Answer, forBrowser, forNode } from "./resolve"
+import { isInRange } from "./rules"
+import { TypeRules } from "./types"
+import { whyMissing } from "./why"
+
+extern function getpid(): i32
+
+/// A small project with all that is hard. `/p` stands for its folder in the answers.
+function project(name: string, files: [string, string][]): string throws {
+  let top = ""
+  unsafe { top = `${realPath("/tmp") ?? "/tmp"}/amy-resolve-${getpid()}-${name}` }
+  for (const [path, text] of files) {
+    const whole = `${top}/${path}`
+    makeFolders(folderOf(whole))
+    try writeFile(whole, text)
+  }
+  return top
+}
+
+const FILES: [string, string][] = [
+  ["package.json", "{\"name\":\"app\",\"imports\":{\"#dep\":{\"node\":\"dep\",\"default\":\"./src/own.js\"},\"#closed\":null}}"],
+  ["src/a.ts", ""], ["src/own.js", ""], ["src/view.tsx", ""], ["src/b/index.js", ""], ["src/Big.js", ""], ["src/empty/x.txt", ""],
+  ["tsconfig.json", "{\"extends\":\"./base.json\",\"files\":[],\"references\":[{\"path\":\"src\"}]}"],
+  ["base.json", "{ // for all\n\"compilerOptions\":{\"paths\":{\"@/*\":[\"./src/*\"],\"@/special\":[\"./src/view\"]}}}"],
+  ["src/tsconfig.json", "{\"extends\":\"../base.json\"}"],
+  ["store/dep/package.json", "{\"name\":\"dep\",\"exports\":{\".\":{\"types\":\"./index.d.ts\",\"import\":\"./index.mjs\",\"require\":\"./index.cjs\"},\"./only\":{\"require\":\"./index.cjs\"},\"./gone\":\"./dist/gone.js\",\"./in/*\":\"./lib/*.js\",\"./in/secret\":null,\"./out\":\"../x.js\"}}"],
+  ["store/dep/index.mjs", ""], ["store/dep/index.cjs", ""], ["store/dep/index.d.ts", ""], ["store/dep/lib/deep/one.js", ""],
+  ["node_modules/old/package.json", "{\"main\":\"lib\",\"module\":\"esm.js\",\"browser\":{\"./lib/index.js\":\"./web.js\",\"fs\":false}}"],
+  ["node_modules/old/lib/index.js", ""], ["node_modules/old/esm.js", ""], ["node_modules/old/web.js", ""], ["node_modules/@types/old/index.d.ts", ""],
+  ["node_modules/broken/package.json", "{\"exports\": }"], ["node_modules/mixed/package.json", "{\"exports\":{\".\":\"./a.js\",\"import\":\"./a.js\"}}"],
+]
+
+function tried(resolver: Resolver, top: string, file: string, name: string, way: Way): string {
+  const { answer, path, query } = resolver.find(`${top}/${file}`, name, way)
+  switch (answer) {
+    case Answer.Missing: { const { message, help } = whyMissing(resolver, `${top}/${file}`, name, way); return `${message}${help == "" ? "" : ` (${help})`}`.replaceAll(top, "/p") }
+    case Answer.Empty: return "empty"
+    default: return `${path.replaceAll(top, "/p")}${query}`
+  }
+}
+
+test("finds what Node and bundlers find, and says why there is nothing", t => {
+  const top = try project("find", FILES)
+  try run(["ln", "-s", "../store/dep", `${top}/node_modules/dep`])
+  const node = new Resolver(forNode())
+  const browser = new Resolver(forBrowser())
+  const cases: [string, string, string, string][] = [
+    ["n", "src/a.ts", "./own.js", "/p/src/own.js"], ["n", "src/a.ts", "./own.js?x#y", "/p/src/own.js?x#y"], ["n", "src/a.ts", "fs", "node:fs"],
+    ["n", "src/a.ts", "dep", "/p/store/dep/index.mjs"], ["r", "src/a.ts", "dep", "/p/store/dep/index.cjs"], ["n", "src/a.ts", "dep/in/deep/one", "/p/store/dep/lib/deep/one.js"],
+    ["n", "src/a.ts", "#dep", "/p/store/dep/index.mjs"], ["b", "src/a.ts", "#dep", "/p/src/own.js"], ["r", "src/a.ts", "./b", "/p/src/b/index.js"],
+    ["r", "src/a.ts", "old", "/p/node_modules/old/lib/index.js"], ["b", "src/a.ts", "old", "/p/node_modules/old/esm.js"], ["b", "src/a.ts", "old/lib", "/p/node_modules/old/web.js"],
+    ["b", "node_modules/old/esm.js", "fs", "empty"], ["b", "src/a.ts", "./a.js", "/p/src/a.ts"], ["b", "src/a.ts", "@/own", "/p/src/own.js"], ["b", "src/a.ts", "@/special", "/p/src/view.tsx"],
+    ["b", "src/a.ts", "https://a.b/c.js", "https://a.b/c.js"],
+    ["n", "src/a.ts", "none/x", "the package `none` is not installed (add it to `dependencies` and install, or write `./none/x` if a file is meant)"],
+    ["n", "src/a.ts", "./own", "there is no file `./own` (there is `own.js`: the name has to be the same, with its ending)"],
+    ["n", "src/a.ts", "./b", "`./b` is a folder (name a file in it, such as `index.js`: `import` in Node does not look for one)"],
+    ["b", "src/a.ts", "./empty", "`./empty` is a folder (it has no `package.json` that names a file, and no `index` file)"],
+    ["n", "src/a.ts", "dep/other", "`dep/other` is not in `exports` of its package (import one of these names instead)"],
+    ["n", "src/a.ts", "dep/in/secret", "`dep/in/secret` is not in `exports` of its package (import one of these names instead)"],
+    ["n", "src/a.ts", "dep/only", "`dep/only` is only there for `require` (use `require`, or a newer version of the package)"],
+    ["n", "src/a.ts", "dep/gone", "`dep/gone` leads to /p/store/dep/dist/gone.js, which is not there (the package may have to be built first)"],
+    ["n", "src/a.ts", "dep/out", "`dep/out` leads out of its package"],
+    ["n", "src/a.ts", "#closed", "`#closed` is not in `imports` of /p/package.json (names with `#` have to be there)"],
+    ["n", "src/a.ts", "broken", "/p/node_modules/broken/package.json has a mistake: line 1, column 13: a value has to be here"],
+    ["n", "src/a.ts", "mixed", "`exports` in /p/node_modules/mixed/package.json has names with and without a dot in front (write either only conditions, or only names such as `.` and `./part`)"],
+    ["n", "src/a.ts", "@one", "`@one` cannot be the name of a module"],
+  ]
+  for (const [mode, file, name, want] of cases) t.is(`${mode} ${name}: ${tried(mode == "b" ? browser : node, top, file, name, mode == "r" ? Way.Require : Way.Import)}`, `${mode} ${name}: ${want}`)
+  try writeFile(`${top}/.pnp.cjs`, "")
+  t.is(tried(new Resolver(forNode()), top, "src/a.ts", "none", Way.Import), "`none` cannot be found: this project uses Yarn Plug'n'Play, which has no `node_modules` (write `nodeLinker: node-modules` into `.yarnrc.yml`, and run `yarn install`)")
+  // The types of the same names.
+  for (const [name, want] of [["dep", "/p/store/dep/index.d.ts"], ["old", "/p/node_modules/@types/old/index.d.ts"], ["./view.js", "/p/src/view.tsx"], ["@/own", "/p/src/own.js"]] as [string, string][]) t.is(browser.types(`${top}/src/a.ts`, name, Way.Import, {} as TypeRules).path.replaceAll(top, "/p"), want)
+  try run(["rm", "-r", top])
+})
+
+test("another answer once a file is there, and none for a list that does not have it", t => {
+  const top = try project("forget", [["a.js", ""], ["package.json", "{}"]])
+  let resolver = new Resolver(forBrowser())
+  const file = `${top}/a.js`
+  t.is(resolver.find(file, "late", Way.Import).answer, Answer.Missing)
+  // Whoever watches the project learns which places matter.
+  t.ok(resolver.trace(file, "late", Way.Import).missing.includes(`${top}/node_modules`))
+  makeFolders(`${top}/node_modules/late`)
+  try writeFile(`${top}/node_modules/late/index.js`, "")
+  t.is(resolver.find(file, "late", Way.Import).answer, Answer.Missing)
+  resolver.forget([`${top}/node_modules`])
+  t.is(resolver.find(file, "late", Way.Import).path, `${top}/node_modules/late/index.js`)
+  try remove(`${top}/node_modules/late/index.js`)
+  resolver.forget([`${top}/node_modules/late/index.js`])
+  t.is(resolver.find(file, "late", Way.Import).answer, Answer.Missing)
+  // Behind a link, a file is known by two names, and only one of them is told. The folder of a new file can be new as well.
+  try run(["ln", "-s", "store", `${top}/linked`])
+  for (const [name, path] of [["./new/one.js", "new/one.js"], ["./linked/two.js", "store/two.js"], ["./linked/in/three.js", "store/in/three.js"]] as [string, string][]) {
+    const whole = `${top}/${path}`
+    t.is(resolver.find(file, name, Way.Import).answer, Answer.Missing)
+    makeFolders(folderOf(whole))
+    try writeFile(whole, "")
+    resolver.forget([whole])
+    t.is([`${resolver.find(file, name, Way.Import).answer == Answer.File}`, resolver.find(file, name, Way.Import).path], ["true", whole])
+    try remove(whole)
+    resolver.forget([whole])
+    t.is(resolver.find(file, name, Way.Import).answer, Answer.Missing)
+  }
+  let options = forBrowser()
+  options.files = ["/x/a.ts", "/x/b.ts"]
+  const listed = new Resolver(options)
+  t.is([listed.find("/x/a.ts", "./b", Way.Import).path, listed.find("/x/a.ts", "./c", Way.Import).path], ["/x/b.ts", "/x/c"])
+  t.is([">=4.2 <5", "^5.1", "<=5.0 || 5.9", "*", "4.0 - 5.8"].map(range => isInRange(range, "5.9")), [false, true, true, true, false])
+  try run(["rm", "-r", top])
+})

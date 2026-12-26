@@ -1,0 +1,92 @@
+import { test } from "test"
+import { Goal, Language } from "../jsparse/scan"
+import { parse } from "../jsparse/parse"
+import { Kind, Tree } from "../jsparse/tree"
+import { Flow, codeIn } from "./flow"
+import { globalsOf } from "./globals"
+import { ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, READ, UNCERTAIN, WRITE } from "./kinds"
+import { mistakes } from "./mistakes"
+import { modelOf, parentsOf } from "./model"
+
+/// Each reference with the place of its first declaration, `twin` for a function seen outside of its block, `own` for `arguments` or `-`. Behind it
+/// `r` and `w` for read and written, `v` and `t` for value and type. At the end the names that nobody declares.
+function said(text: string, goal: Goal): string {
+  const tree = parse(text, Language.Tsx, goal)
+  const model = modelOf(tree)
+  let out = ""
+  for (const { node: _, name, symbol, flags } of model.references) {
+    const from = symbol < 0 ? (flags & ARGUMENTS) != 0 ? "own" : "-" : model.symbols[symbol as i64].count == 0 ? "twin" : `${tree.start(model.declarationsOf(symbol as i64)[0] as i64)}`
+    out += `${model.names[name as i64]}:${from}${(flags & READ) != 0 ? "r" : ""}${(flags & WRITE) != 0 ? "w" : ""}${(flags & AS_VALUE) != 0 ? "v" : ""}${(flags & (AS_TYPE | AS_SPACE)) != 0 ? "t" : ""} `
+  }
+  return `${out}| ${model.free(true).join()}`
+}
+
+test("each name finds its declaration", t => {
+  const cases: [string, string][] = [
+    ["let a = 1; { a++; var b = a; let a; [a] = b }", "a:4wv a:33rwv b:22wv a:33rv a:33wv b:22rv | "],
+    ["try { } catch (e) { var e = 1; e }", "e:15wv e:15rv | "],
+    ["function f(a = x, c = arguments) { var x; return () => arguments }", "a:11wv x:-rv c:18wv arguments:ownrv arguments:ownrv | x"],
+    ["{ function g() { } } g(); { let h; { function h() { } } } h()", "g:twinrv h:-rv | h"],
+    ["type Q<T> = T extends (infer U)[] ? U : U; namespace N.M { } let n: N.M; interface N { }", "T:7rt U:29rt U:-rt N:53rt | U"],
+    ["\\u0061 = a; const s = <Shop.Item b={div}><div /></Shop.Item>", "a:-wv a:-rv s:18wv Shop:-rv div:-rv Shop:-rv | a,Shop,div"],
+    ["enum E { \"'b'\", 'b', c = b }", "b:16rv | "],
+    ["enum E { a, 'b', c = a | b } class C { static x = C; [E.a] = this }", "a:9rv b:12rv C:35rv E:5rv | "],
+  ]
+  for (const [text, want] of cases) t.is(said(text, Goal.Script), want)
+  t.is(said("type A = 1; const A = 2; export { A }; export type { A as B }; let v: typeof A", Goal.Module), "A:5wv A:5rvt A:5rt A:5rv | ")
+})
+
+test("questions about a model", t => {
+  const tree = parse("const a = 1; function f() { eval('a'); return a } a", Language.JavaScript, Goal.Script)
+  const model = modelOf(tree)
+  const a = model.find(1, "a")
+  t.is(model.usesIn(a).length, 3)
+  t.is(model.at(model.references[model.usesIn(a)[2] as i64].node as i64), model.usesIn(a)[2] as i64)
+  t.ok(model.scopes.every(scope => (scope.flags & UNCERTAIN) != 0))
+  t.is(parentsOf(tree)[tree.root() - 1] as i64, tree.root())
+  t.is((try globalsOf(["es5", "browser"])).get("window") ?? true, false)
+})
+
+test("what no engine runs has both places", t => {
+  const cases: [string, bool, string][] = [
+    ["{ let a; { var a } }", false, "`a` is declared twice 15 6"],
+    ["try { } catch (e) { var e; let e }", false, "`e` is declared twice 31 15"],
+    ["if (1) function f() { } let f; { function g() { } function g() { } }", false, ""],
+    ["export { a, b }; var a", false, "`b` is exported, but not declared 12"],
+    ["interface A { } class A { } type B = 1; const B = 2; type A = 1; export { C }", true, "`A` is declared twice 58 10"],
+  ]
+  for (const [text, isTypeScript, want] of cases) {
+    const tree = parse(text, isTypeScript ? Language.TypeScript : Language.JavaScript, Goal.Either)
+    const found = mistakes(tree, modelOf(tree), "a.js", isTypeScript)
+    t.is(found.map(one => `${one.message} ${one.start}${one.places.map(place => ` ${place.start}`).join()}`).join("; "), want)
+  }
+})
+
+/// The statement that begins with this text.
+function statement(tree: Tree, text: string): i64 {
+  for (let node = 1; node < tree.nodes.length; node++) if (tree.kind(node) == Kind.ExpressionStatement && tree.source(node).startsWith(text)) return node
+  return 0
+}
+
+test("what can run, and what every way passes", t => {
+  // The code of a function, whether `log()` can run, whether its end is reached without `return`, and whether each way from the start passes `log()`.
+  const cases: [string, bool, bool, bool][] = [
+    ["if (a) return 1; else throw a; log()", false, false, false],
+    ["try { return 1 } finally { log() }", true, false, true],
+    ["try { return 1 } finally { b() } log()", false, false, false],
+    ["out: while (a) { try { break out } finally { b() } log() }", false, true, false],
+    ["out: for (;;) { try { a(); continue out } finally { if (b) break out } } log()", true, true, true],
+    ["switch (a) { case 1: b(); break; default: log(); case 2: c() }", true, true, false],
+    ["switch (a) { case 1: return; default: return; case 2: b() } log()", true, true, false],
+    ["while (true) { if (a) return } log()", false, false, false],
+    ["do { a() } while (b && c); log()", true, true, true],
+    ["if (a?.b(c) ?? b) return; for (const d of a) log()", true, true, false],
+  ]
+  for (const [text, canRun, fallsOut, always] of cases) {
+    const tree = parse(`function f(a, b, c) { start(); ${text} }`, Language.JavaScript, Goal.Script)
+    let flow = Flow.of(tree)
+    flow.build(tree, codeIn(tree)[1])
+    const log = statement(tree, "log()")
+    t.is(`${text} ${flow.reaches(log, tree)} ${flow.fallsOut()} ${flow.passes(tree, statement(tree, "start()"), [log])}`, `${text} ${canRun} ${fallsOut} ${always}`)
+  }
+})

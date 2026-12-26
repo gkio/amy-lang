@@ -5,7 +5,8 @@
 //!     web^...        only what it needs                ...^ui                   only those that need it
 //!     [main]         what changed since then           !docs                    but not this one
 
-import { isPattern, readGlob } from "./glob"
+import { isPattern } from "../files/glob"
+import { readGlob } from "./glob"
 import { Picture } from "./picture"
 
 export struct Filter {

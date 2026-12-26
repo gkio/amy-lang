@@ -1,0 +1,36 @@
+//! What a tool found in a file. It hands over places as bytes, and whoever shows them works out lines and columns.
+
+export enum Level { Error, Warning, Note }
+
+/// Another place that explains the problem. `end` is behind the last byte.
+export struct Place { file: string, start: i64, end: i64, label: string = "" }
+
+/// Puts `text` in place of these bytes of the file.
+export struct Change { start: i64, end: i64, text: string }
+
+/// All changes together repair the problem.
+export struct Fix { title: string, changes: Change[] }
+
+export struct Problem {
+  level: Level
+  message: string
+  /// Such as `unused-variable`.
+  code: string = ""
+  /// From the folder where the command was started, or a whole path. "" if it is about no file.
+  file: string = ""
+  /// -1 if no place in the file is known, or only `line`.
+  start: i64 = -1
+  end: i64 = -1
+  /// From 1, for those who do not know the bytes. Do not mix both kinds in one file, or they are not in order.
+  line: i64 = 0
+  /// Stands at the mark.
+  label: string = ""
+  places: Place[] = []
+  help: string = ""
+  link: string = ""
+  fixes: Fix[] = []
+}
+
+export struct Counts { errors: i64 = 0, warnings: i64 = 0, notes: i64 = 0, files: i64 = 0 }
+
+export const LEVELS = ["error", "warning", "note"]

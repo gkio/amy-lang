@@ -1,0 +1,119 @@
+import { test } from "test"
+import { modelOf } from "../jsmodel/model"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { Kind, Tree } from "../jsparse/tree"
+import { addressOf, mapFor } from "./address"
+import { Changes, How, write } from "./change"
+import { Pieces, Place, SourceMap, readMap } from "./map"
+import { Names } from "./names"
+import { Maps } from "./stack"
+import { chained } from "./steps"
+
+function said(place: Place | null): string { return place == null ? "-" : `${place.source}:${place.line}:${place.column}:${place.name}` }
+function back(place: [i64, i64] | null): string { return place == null ? "-" : `${place[0]}:${place[1]}` }
+function mapOf(source: string, mappings: string): SourceMap throws { return try readMap(`{"version":3,"sources":["${source}"],"names":["total","sum"],"mappings":"${mappings}"}`, "/out/a.js.map") }
+
+// Line 0: 0 is a.ts:0:0, 4 is a.ts:1:2 and was `total`, 8 comes from nowhere. Line 2: 0 is a.ts:0:4.
+const MAPPINGS = "AAAA,IACEA,I;;AADE"
+
+test("a map answers in both directions", t => {
+  let map = try mapOf("../src/a.ts", MAPPINGS)
+  t.is(map.sources[0], "/src/a.ts")
+  t.is([map.find(0, 3), map.find(0, 7), map.find(0, 9), map.find(1, 0), map.find(2, 5)].map(one => said(one)).join(" "), "/src/a.ts:0:0: /src/a.ts:1:2:total - - /src/a.ts:0:4:")
+  t.is([map.made("/src/a.ts", 1, 9), map.made("/src/a.ts", 0, 5), map.made("/src/a.ts", 1, 1)].map(one => back(one)).join(" "), "0:4 2:0 -")
+  t.is(map.write("/out"), `{"version":3,"sources":["../src/a.ts"],"names":["total","sum"],"mappings":"${MAPPINGS}"}`)
+})
+
+test("sections, and what is wrong", t => {
+  const part = "{\"version\":3,\"sources\":[\"a\"],\"mappings\":\"AAAA;AACA\"}"
+  const map = try readMap(`)]}'\n{"version":3,"sections":[{"offset":{"line":0,"column":0},"map":${part}},{"offset":{"line":1,"column":5},"map":${part}}]}`, "/m")
+  t.is([map.find(1, 4), map.find(1, 5), map.find(2, 0)].map(one => said(one)).join(" "), "/a:1:0: /a:0:0: /a:1:0:")
+  for (const wrong of ["AAA", "AACAAA", "A!AA", "AAAA,", "D", "AADA", "g"]) {
+    let code = ""
+    try { mapOf("a", wrong) } catch (e) { code = e.code }
+    t.is(`${wrong} ${code}`, `${wrong} BAD_MAP`)
+  }
+})
+
+test("steps lead to the first file, and a place that one of them does not know leads nowhere", t => {
+  // The second step: 0 is one.js:0:4, 2 is one.js:1:0, 4 is one.js:0:0 and was `sum`.
+  let broken: string[] = []
+  const map = chained([{ plugin: "vue", map: try mapOf("a.vue", MAPPINGS) }, { plugin: "min", map: try mapOf("one.js", "AAAI,EACJ,EADAC") }], "one.js", mut broken)
+  t.is([map.find(0, 0), map.find(0, 2), map.find(0, 4)].map(one => said(one)).join(" "), "/out/a.vue:1:2:total - /out/a.vue:0:0:sum")
+  const none = chained([{ plugin: "vue", map: try mapOf("a.vue", MAPPINGS) }, { plugin: "bad", map: null }, { plugin: "min", map: try mapOf("one.js", "AAAA") }], "one.js", mut broken)
+  t.is(said(none.find(0, 0)), "-")
+  t.is(broken.join(), "bad")
+})
+
+test("a stack gets the original places", t => {
+  t.is(addressOf("a\n//# sourceMappingURL=a.map\nx = '//# sourceMappingURL=b.map'\n/*# sourceMappingURL=c%20d.map */\n"), "c%20d.map")
+  const inside = try mapFor("x\n//# sourceMappingURL=data:application/json;base64,eyJ2ZXJzaW9uIjozLCJzb3VyY2VzIjpbImEudHMiXSwibWFwcGluZ3MiOiJBQUNFIn0=", "/out/x.js")
+  if (inside != null) t.is(said(inside.find(0, 0)), "/out/a.ts:1:2:")
+  else t.ok(false)
+  let maps = Maps.of([["http://localhost/", "/out/"]])
+  maps.add("/out/a b.js", try mapOf("a.ts", MAPPINGS))
+  const stack = "Error: no\n    at f (http://localhost/a%20b.js?v=1:1:6)\n    at async file:///out/a%20b.js:1:1\ng@/out/a b.js:3:1\n    at Array.map (<anonymous>)\n    at h (/nowhere/x.js:1:2)"
+  t.is(maps.stack(stack), "Error: no\n    at f (/out/a.ts:2:3)\n    at async /out/a.ts:1:1\ng@/out/a.ts:1:5\n    at Array.map (<anonymous>)\n    at h (/nowhere/x.js:1:2)")
+})
+
+/// The outermost node with this text.
+function nodeOf(tree: Tree, text: string): i64 {
+  for (let node = tree.root() - 1; node > 0; node--) if (tree.source(node) == text) return node
+  return 0
+}
+/// The text after the changes, as it was and without spaces, or what is wrong.
+function after(text: string, change: (tree: Tree, mut changes: Changes) => void, inPage: bool = false): string {
+  const tree = parse(text.clone(), Language.TypeScript, Goal.Either)
+  let changes = Changes.empty()
+  change(tree, mut changes)
+  try { return `${write(tree, changes, { inPage }).text} | ${write(tree, changes, { minify: true, inPage }).text}` } catch (e) { return `${e.code} ${e.message}` }
+}
+
+test("changes by place", t => {
+  t.is(after("a();b(1);c()", (_, mut c) => { c.before(4, "x;"); c.after(3, "y"); c.move(4, 9, 0); c.replace(6, 7, "2") }), "x;b(2);a()y;c() | x;b(2);a()y;c();")
+  t.is(after("a();b();c();", (_, mut c) => { c.move(4, 8, 0); c.move(8, 12, 0) }), "b();c();a(); | b();c();a();")
+  t.is(after("a();b()\nc", (_, mut c) => { c.wrap(4, 7, "if (x) {", "}"); c.wrap(4, 7, "/*1*/", "/*2*/") }), "a();/*1*/if (x) {b()}/*2*/\nc | a();/*1*/if (x) {b()}/*2*/c;")
+  // What was between two statements, two words or two signs is gone.
+  t.is(after("a\nfoo();\n(b)\nbar()\n[c]", (_, mut c) => { c.remove(2, 8); c.remove(13, 18) }), "a\n;\n(b)\n;\n[c] | a;(b);[c];")
+  t.is(after("typeof(a)+ -(-b)", (_, mut c) => { for (const at of [6, 8, 12, 15]) c.remove(at, at + 1) }), "typeof a+ - -b | typeof a+- -b;")
+  t.is(after("a /* b */ + c\n/*! d */ e", (_, mut c) => { c.replace(5, 6, "B"); c.replace(18, 19, "D") }), "a /* B */ + c\n/*! D */ e | a+c;/*! D */e;")
+  t.is(after("abcdef", (_, mut c) => { c.replace(0, 3, "x"); c.replace(2, 5, "y") }), "OVERLAP the changes from 1:1 to 1:4 and from 1:3 to 1:6 overlap")
+  t.is(after("a();b();", (_, mut c) => { c.move(0, 4, 6); c.move(4, 8, 2) }), "NO_PLACE something is moved into a range that is gone, or into itself")
+  t.is(after("x = '</script>' // </script", (_, mut c) => {}, true), "x = '\\x3C/script>' // <\\/script | x='\\x3C/script>';")
+  t.is(after("x`</script>`", (_, mut c) => {}, true).slice(0, 7), "IN_PAGE")
+})
+
+test("changes by node", t => {
+  t.is(after("x = a ?? (b ?? (c, d))", (tree, mut c) => { for (let n = 1; n < tree.nodes.length; n++) if (tree.kind(n) == Kind.Logical) c.code(tree, n, "$1 != null ? $1 : $2", [tree.firstPart(n), n - 1]) }),
+    "x = a != null ? a : (b != null ? b : (c, d)) | x=a!=null?a:(b!=null?b:(c,d));")
+  t.is(after("f(a)\na ?? b", (tree, mut c) => { const n = nodeOf(tree, "a ?? b") - 1; c.code(tree, n, "[$1, $2]", [n - 2, n - 1]) }), "f(a)\n;[a, b] | f(a);[a,b];")
+  t.is(after("if (a) b; else c", (tree, mut c) => { c.code(tree, nodeOf(tree, "b;"), "if (x) $1", [nodeOf(tree, "b;")]); c.code(tree, nodeOf(tree, "c"), "let q = 1; q()") }), "if (a) {if (x) b;} else {let q = 1; q()} | if(a){if(x)b}else{let q=1;q()}")
+  t.is(after("import { a } from 'a'; f({ a }); export { a }", (tree, mut c) => { for (let n = 1; n < tree.nodes.length; n++) if (tree.source(n) == "a" && tree.kind(n) == Kind.Name) c.code(tree, n, "z") }),
+    "import { a as z } from 'a'; f({ a:z }); export { z as a } | import{a as z}from'a';f({a:z});export{z as a};")
+  t.is(after("import x from 'x'\nf()\nmock()\n", (tree, mut c) => { c.moveBefore(tree, nodeOf(tree, "mock()"), nodeOf(tree, "import x from 'x'")) }).split(" | ")[0], "mock()\nimport x from 'x'\nf()\n\n")
+})
+
+test("maps of changed files, one behind the other, and new names", t => {
+  const text = "import x from 'x'\nlet é = total ?? 1\nmock()"
+  const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  let changes = Changes.empty()
+  const sum = nodeOf(tree, "total ?? 1")
+  changes.code(tree, sum, "$1 != null ? $1 : $2", [sum - 2, sum - 1])
+  changes.replace(tree.start(nodeOf(tree, "x")), tree.end(nodeOf(tree, "x")), "y")
+  changes.moveBefore(tree, nodeOf(tree, "mock()"), nodeOf(tree, "import x from 'x'"))
+  const { text: made, map } = try write(tree, changes, { path: "a.js" })
+  t.is(made, "mock()\nimport y from 'x'\nlet é = total != null ? total : 1\n")
+  t.is([map.find(0, 0), map.find(1, 7), map.find(2, 8), map.find(2, 14), map.find(2, 32)].map(one => said(one)).join(" "), "a.js:2:0: a.js:0:7:x a.js:1:8: a.js:1:8: a.js:1:17:")
+  let pieces = Pieces.empty()
+  pieces.skip("/* 1 */ ")
+  pieces.add(made, map)
+  pieces.skip("let \n")
+  pieces.add(made, map)
+  pieces.done()
+  const whole = pieces.map
+  t.is([whole.find(0, 8), whole.find(2, 8), whole.find(3, 1), whole.find(4, 0), whole.find(6, 32)].map(one => said(one)).join(" "), "a.js:2:0: a.js:1:8: - a.js:2:0: a.js:1:17:")
+  t.is(whole.sources.length, 1)
+  let names = Names.of(modelOf(tree))
+  t.is([names.take("x"), names.take("x"), names.take("total"), names.take("z")].join(), "x2,x3,total2,z")
+})

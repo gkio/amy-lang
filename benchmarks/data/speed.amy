@@ -1,0 +1,23 @@
+//! Reads one file many times with `apps/data` and prints the best time: `speed FILE TIMES`.
+import { now } from "clock"
+import { readFile } from "fs"
+import { args } from "process"
+import { readJson } from "../../apps/data/json"
+import { readYaml } from "../../apps/data/yaml"
+
+const words = args()
+const text = try readFile(words[0])
+const isYaml = !words[0].endsWith(".json")
+const times = parseInt(words[1]) ?? 1
+let best = 1000000000
+let nodes = 0
+for (let i = 0; i < times; i++) {
+  const copy = text.clone()
+  const start = now()
+  const data = isYaml ? readYaml(copy) : readJson(copy)
+  const time = now() - start
+  if (time < best) best = time
+  nodes = data.nodes.length
+  if (data.mistakes.length > 0) panic(data.said())
+}
+print(`amy ${best} ns ${nodes} nodes ${text.length} bytes`)

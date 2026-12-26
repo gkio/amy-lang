@@ -1,0 +1,344 @@
+//! Patterns for paths: `**`, `*`, `?`, `[a-z]`, `[[:alpha:]]`, `{a,b}`, `{1..3}`, `\`, and `?(a)`, `*(a)`, `+(a)`, `@(a|b)`, `!(a)`.
+//! A `*` never goes over a `/`. Pure.
+import { inClass } from "./ignore"
+
+/// `dot`: `*` and `**` also find names that begin with a dot. `fold`: upper and lower case of ASCII are the same.
+export struct GlobRules { dot: bool = false, fold: bool = false }
+
+/// More than so many ways to write one pattern is a mistake, or meant to keep us busy.
+const MOST = 4096
+
+enum Shape { Same, End, Wild }
+
+/// A pattern without braces. `start` is the folder in which all that fits is. With `End`, names have to end with `rest` at any depth.
+struct Form { text: string, start: string, shape: Shape, rest: string }
+
+export struct Glob {
+  text: string
+  forms: Form[]
+  rules: GlobRules
+
+  /// Fails with `BAD_GLOB` and the place of the mistake.
+  static of(text: string, rules: GlobRules): Glob throws {
+    try check(text)
+    const forms: Form[] = []
+    for (const one of try alternatives(text)) forms.push(formOf(one, rules))
+    return { text, forms, rules }
+  }
+
+  fits(path: string): bool { return this.forms.some(form => fitsForm(form, path, this.rules)) }
+  /// Whether anything in a folder could fit, so that nobody has to look into the others. "" is where the paths begin.
+  reaches(folder: string): bool { return folder == "" || this.forms.some(form => reachesInto(form.text, folder, this.rules)) }
+  /// Whether a folder and all that is in it fits.
+  holds(folder: string): bool { return this.fits(folder) || this.forms.some(form => form.text.endsWith("/**") && fitsPath(form.text.slice(0, form.text.length - 3), 0, folder, 0, this.rules)) }
+  /// The folders where a search can start, "" for all.
+  starts(): string[] { return this.forms.map(form => form.start) }
+}
+
+/// Whether anything in it means more than itself.
+export function isPattern(text: string): bool {
+  for (let i = 0; i < text.length; i++) if (isSpecial(text, i)) return true
+  return false
+}
+
+/// Whether the character at `at` can mean more than itself.
+export function isSpecial(text: string, at: i64): bool {
+  const c = text[at]
+  return c == "*" || c == "?" || c == "[" || c == "{" || c == "\\" || at + 1 < text.length && text[at + 1] == "(" && (c == "@" || c == "+" || c == "!")
+}
+
+function formOf(text: string, rules: GlobRules): Form {
+  let special = 0
+  while (special < text.length && !isSpecial(text, special)) special++
+  if (special == text.length) return { text, start: folderOf(text), shape: rules.fold ? Shape.Wild : Shape.Same, rest: "" }
+  // `**/*.ts` and `src/**/*.ts` are what nearly everybody writes.
+  const star = text.indexOf("**/*") ?? -1
+  const isEnd = star == special && (star == 0 || text[star - 1] == "/") && !rules.fold && !isPattern(text.slice(star + 4, text.length)) && !text.slice(star + 4, text.length).includes("/") && !text.slice(star + 4, text.length).startsWith("(")
+  return { text, start: folderOf(text.slice(0, special)), shape: isEnd ? Shape.End : Shape.Wild, rest: isEnd ? text.slice(star + 4, text.length) : "" }
+}
+
+function folderOf(path: string): string {
+  let at = path.length - 1
+  while (at > 0 && path[at] != "/") at--
+  return at <= 0 ? "" : path.slice(0, at)
+}
+
+function fitsForm(form: Form, path: string, rules: GlobRules): bool {
+  switch (form.shape) {
+    case Shape.Same: return form.text == path
+    case Shape.End: {
+      if (!path.endsWith(form.rest) || form.start != "" && !(path.length > form.start.length && path.startsWith(form.start) && path[form.start.length] == "/")) return false
+      const from = form.start == "" ? 0 : form.start.length + 1
+      return path.length - form.rest.length >= nameStart(path, from) && (rules.dot || !hasDot(path, from))
+    }
+    case Shape.Wild: return fitsPath(form.text, 0, path, 0, rules)
+  }
+}
+
+function nameStart(path: string, from: i64): i64 {
+  let at = path.length
+  while (at > from && path[at - 1] != "/") at--
+  return at
+}
+/// Whether a name from `from` on begins with a dot.
+function hasDot(path: string, from: i64): bool { return from < path.length && path[from] == "." || path.indexOf("/.", from) != null }
+
+// ---- Mistakes and choices ----
+
+function wrong(text: string, at: i64, what: string): Error { return new Error(`${text}:${at + 1}: ${what}`, "BAD_GLOB") }
+
+/// Where the class that begins at `at` ends, or -1. A `]` right at its start belongs to it.
+function classEnd(text: string, at: i64): i64 {
+  let i = at + 1
+  if (i < text.length && (text[i] == "!" || text[i] == "^")) i++
+  const first = i
+  while (i < text.length) {
+    if (text[i] == "\\") i++
+    else if (text[i] == "[" && i + 1 < text.length && text[i + 1] == ":") { const end = text.indexOf(":]", i + 2); if (end != null) i = end + 1 }
+    else if (text[i] == "]" && i > first) return i
+    i++
+  }
+  return -1
+}
+
+function check(text: string) throws {
+  const open: i64[] = []
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c == "\\") { i++; if (i == text.length) throw wrong(text, i - 1, "nothing comes after this `\\`") }
+    else if (c == "[") { const end = classEnd(text, i); if (end < 0) throw wrong(text, i, "this `[` has no `]`"); i = end }
+    else if (c == "{" || c == "(" && i > 0 && "?*+@!".includes(text.slice(i - 1, i))) open.push(i)
+    else if ((c == "}" || c == ")") && open.length > 0 && (text[open[open.length - 1]] == "{") == (c == "}")) open.pop()
+  }
+  if (open.length > 0) throw wrong(text, open[0], text[open[0]] == "{" ? "this `{` has no `}`" : "this `(` has no `)`")
+}
+
+/// `a.{ts,tsx}` as `a.ts` and `a.tsx`. Braces without a `,` or `..` mean themselves.
+export function alternatives(pattern: string): string[] throws {
+  const done: string[] = []
+  const waiting: string[] = [pattern]
+  while (true) {
+    const next = waiting.pop()
+    if (next == null) return done
+    const choices = choicesIn(next)
+    if (choices.length == 0) done.push(next)
+    // From the last to the first, so that they come out in the order they are written.
+    for (let i = choices.length - 1; i >= 0; i--) waiting.push(choices[i])
+    if (done.length + waiting.length > MOST) throw wrong(pattern, 0, `this stands for more than ${MOST} patterns`)
+  }
+}
+
+/// The pattern with each choice of its first braces that have some.
+function choicesIn(pattern: string): string[] {
+  for (let open = 0; open < pattern.length; open++) {
+    if (pattern[open] == "\\") { open++; continue }
+    if (pattern[open] == "[") { const end = classEnd(pattern, open); if (end > 0) open = end; continue }
+    if (pattern[open] != "{") continue
+    const cuts = [open]
+    let depth = 0
+    let close = -1
+    for (let i = open; i < pattern.length && close < 0; i++) {
+      if (pattern[i] == "\\") i++
+      else if (pattern[i] == "[") { const end = classEnd(pattern, i); if (end > 0) i = end }
+      else if (pattern[i] == "{") depth++
+      else if (pattern[i] == "}") { depth--; if (depth == 0) close = i }
+      else if (pattern[i] == "," && depth == 1) cuts.push(i)
+    }
+    if (close < 0) return []
+    cuts.push(close)
+    const parts = cuts.length > 2 ? cuts.slice(0, cuts.length - 1).map((cut, i) => pattern.slice(cut + 1, cuts[i + 1])) : rangeOf(pattern.slice(open + 1, close))
+    if (parts.length > 0) return parts.map(part => `${pattern.slice(0, open)}${part}${pattern.slice(close + 1, pattern.length)}`)
+  }
+  return []
+}
+
+/// `1..3`, `a..e` and `0..10..5`, or nothing if it is none.
+function rangeOf(text: string): string[] {
+  const words = text.split("..")
+  if (words.length < 2 || words.length > 3) return []
+  const isLetter = words[0].length == 1 && words[1].length == 1 && parseInt(words[0]) == null && parseInt(words[1]) == null
+  const from = isLetter ? words[0][0] as i64 : parseInt(words[0])
+  const to = isLetter ? words[1][0] as i64 : parseInt(words[1])
+  let step = words.length == 3 ? parseInt(words[2]) ?? 0 : 1
+  if (from == null || to == null || step == 0) return []
+  if (step < 0) step = -step
+  const all: string[] = []
+  // One more than allowed is enough to be refused.
+  for (let n = from; (from <= to ? n <= to : n >= to) && all.length <= MOST; n += from <= to ? step : -step) all.push(isLetter ? words[0].length == 1 ? letter(n) : "" : `${n}`)
+  return all
+}
+function letter(code: i64): string { const all = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; const at = code >= 97 ? code - 71 : code - 65; return at >= 0 && at < 52 ? all.slice(at, at + 1) : "?" }
+
+// ---- Paths ----
+
+function isDeep(pattern: string, p: i64): i64 {
+  if (pattern[p] != "*" || p + 1 == pattern.length || pattern[p + 1] != "*" || p > 0 && pattern[p - 1] != "/") return -1
+  let end = p + 2
+  while (end < pattern.length && pattern[end] == "*") end++
+  return end == pattern.length || pattern[end] == "/" ? end : -1
+}
+
+/// The pattern from `from` on and the path from `start` on. Only the last `**` is tried again with more folders, which is enough.
+export function fitsPath(pattern: string, from: i64, path: string, start: i64, rules: GlobRules): bool {
+  let p = from
+  let at = start
+  let deep = -1
+  let deepAt = 0
+  while (true) {
+    let fits = false
+    const end = p < pattern.length ? isDeep(pattern, p) : -1
+    if (end == pattern.length) return at < path.length && (rules.dot || !hasDot(path, at))
+    if (end >= 0) { deep = end + 1; deepAt = at; p = deep; continue }
+    const partEnd = endOfPart(pattern, p)
+    const nameEnd = path.indexOf("/", at) ?? path.length
+    if (fitsPart(pattern.slice(p, partEnd), path.slice(at, nameEnd), rules)) {
+      if (partEnd == pattern.length && nameEnd == path.length) return true
+      if (partEnd < pattern.length && nameEnd < path.length) { p = partEnd + 1; at = nameEnd + 1; fits = true }
+    }
+    if (fits) continue
+    if (deep < 0) return false
+    if (!rules.dot && deepAt < path.length && path[deepAt] == ".") return false
+    const next = path.indexOf("/", deepAt)
+    if (next == null) return false
+    deepAt = next + 1
+    at = deepAt
+    p = deep
+  }
+}
+
+/// Whether something in `folder` could fit.
+function reachesInto(pattern: string, folder: string, rules: GlobRules): bool {
+  let p = 0
+  let at = 0
+  while (true) {
+    if (isDeep(pattern, p) >= 0) return rules.dot || !hasDot(folder, at) || pattern.includes("/.")
+    const partEnd = endOfPart(pattern, p)
+    // The last part is for files.
+    if (partEnd == pattern.length) return false
+    const nameEnd = folder.indexOf("/", at) ?? folder.length
+    if (!fitsPart(pattern.slice(p, partEnd), folder.slice(at, nameEnd), rules)) return false
+    if (nameEnd == folder.length) return true
+    p = partEnd + 1
+    at = nameEnd + 1
+  }
+}
+
+/// Where the next `/` is that is not inside of a group.
+function endOfPart(pattern: string, from: i64): i64 {
+  let depth = 0
+  for (let i = from; i < pattern.length; i++) {
+    if (pattern[i] == "(") depth++
+    else if (pattern[i] == ")") depth--
+    else if (pattern[i] == "/" && depth <= 0) return i
+  }
+  return pattern.length
+}
+
+// ---- Names ----
+
+function fitsPart(pattern: string, name: string, rules: GlobRules): bool {
+  // A dot has to be written, unless somebody asked for all.
+  if (!rules.dot && name.length > 0 && name[0] == "." && !(pattern.length > 0 && (pattern[0] == "." || pattern.startsWith("\\."))) && !(pattern.length > 2 && pattern[1] == "(" && (pattern.includes("(.") || pattern.includes("|.")))) return false
+  return fitsName(pattern, 0, name, 0, rules)
+}
+
+function isGroup(pattern: string, p: i64): bool {
+  if (p + 1 >= pattern.length || pattern[p + 1] != "(") return false
+  const c = pattern[p]
+  return c == "?" || c == "*" || c == "+" || c == "@" || c == "!"
+}
+
+function lower(c: u8): u8 { return c >= "A" && c <= "Z" ? c + 32 : c }
+/// How many bytes the character at `at` has.
+function sizeAt(name: string, at: i64): i64 {
+  let end = at + 1
+  while (name[at] >= 0xc0 && end < name.length && (name[end] & 0xc0) == 0x80) end++
+  return end - at
+}
+
+function fitsName(pattern: string, from: i64, name: string, start: i64, rules: GlobRules): bool {
+  let p = from
+  let at = start
+  let star = -1
+  let starAt = 0
+  while (true) {
+    let fits = false
+    if (p == pattern.length) {
+      if (at == name.length) return true
+    } else {
+      const c = pattern[p]
+      if (isGroup(pattern, p)) {
+        const close = endOfGroup(pattern, p + 1)
+        if (close >= 0) {
+          if (fitsGroup(c, choicesOf(pattern.slice(p + 2, close)), pattern, close + 1, name, at, rules)) return true
+          // A star before it can still take more.
+          if (star < 0 || starAt == name.length) return false
+          starAt++
+          at = starAt
+          p = star
+          continue
+        }
+      }
+      if (c == "*") { star = p + 1; starAt = at; p = star; continue }
+      if (at < name.length) {
+        if (c == "[") {
+          const end = inClass(pattern, p, name[at], rules.fold)
+          if (end >= 0) { p = end; at += sizeAt(name, at); fits = true }
+        } else if (c == "?") { p++; at += sizeAt(name, at); fits = true }
+        else {
+          const plain = c == "\\" && p + 1 < pattern.length ? p + 1 : p
+          if (pattern[plain] == name[at] || rules.fold && lower(pattern[plain]) == lower(name[at])) { p = plain + 1; at++; fits = true }
+        }
+      }
+    }
+    if (fits) continue
+    if (star < 0 || starAt == name.length) return false
+    starAt++
+    at = starAt
+    p = star
+  }
+}
+
+/// Tries a group such as `+(a|b)` at `at`, and the rest of the pattern behind it.
+function fitsGroup(kind: u8, choices: string[], pattern: string, rest: i64, name: string, at: i64, rules: GlobRules): bool {
+  if (kind == "!") {
+    for (let end = at; end <= name.length; end++) {
+      // As in a shell: what follows the group belongs to what must not be there only if it fits too.
+      if (!choices.some(choice => fitsName(choice, 0, name.slice(at, end), 0, rules)) && fitsName(pattern, rest, name, end, rules)) return true
+    }
+    return false
+  }
+  if (kind != "@" && kind != "+" && fitsName(pattern, rest, name, at, rules)) return true
+  for (let end = at; end <= name.length; end++) {
+    const part = name.slice(at, end)
+    if (!choices.some(choice => fitsName(choice, 0, part, 0, rules))) continue
+    if (fitsName(pattern, rest, name, end, rules)) return true
+    // Another round has to go on, or it would never end.
+    if ((kind == "*" || kind == "+") && end > at && fitsGroup("*", choices, pattern, rest, name, end, rules)) return true
+  }
+  return false
+}
+
+function endOfGroup(pattern: string, open: i64): i64 {
+  let depth = 0
+  for (let i = open; i < pattern.length; i++) {
+    if (pattern[i] == "\\") i++
+    else if (pattern[i] == "(") depth++
+    else if (pattern[i] == ")") { depth--; if (depth == 0) return i }
+  }
+  return -1
+}
+
+function choicesOf(text: string): string[] {
+  const choices: string[] = []
+  let depth = 0
+  let from = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] == "\\") i++
+    else if (text[i] == "(") depth++
+    else if (text[i] == ")") depth--
+    else if (text[i] == "|" && depth == 0) { choices.push(text.slice(from, i)); from = i + 1 }
+  }
+  choices.push(text.slice(from, text.length))
+  return choices
+}

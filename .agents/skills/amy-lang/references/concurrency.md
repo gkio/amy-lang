@@ -114,7 +114,9 @@ print(`${seen.use(map => map.get("a") ?? 0)} ${calls.load()}`)      // 10 10
 
 - `use` returns what the function returns. The value cannot leave it, only a copy. Keep it short, and never use the same mutex inside.
 - `Atomic` is for one `i64`: `load()`, `store(n)`, `add(n)`, `exchange(n)`; the last two return the number from before.
-- Neither can be a constant that functions use: pass it, or let the task see it.
+- `Cache` is for what never changes once it was found out: `sizes.get(path) ?? sizes.add(path, sizeOf(path))` with a `new Cache<string, i64>()`. Reading takes no lock, so it is much
+  faster than a map in a mutex if many threads read, and `parallelMap` can use it too. `add` returns what is there now. Only `deleteIf` removes something.
+- None of them can be a constant that functions use: pass it, or let the task see it.
 
 Or one task has the value, gets messages, and answers through a channel that comes with the question. The server below does that.
 

@@ -48,15 +48,13 @@ KNOWN = {
     "compiler/unicodeEscapesInNames03.ts": ESCAPES,
     "compiler/taggedTemplateNestedInvalidEscape.ts": "the expected tree is wrong: `\\u{}` has no value",
 }
-# TypeScript makes a tree of these and reports nothing, but no engine runs them. `parse` has to make the same tree, and `check` refuses them.
+# TypeScript makes a tree of these and reports nothing, but no engine runs them. `parse` has to make the same tree, and `check` or `apps/jsmodel` refuses them.
 REFUSED = {
     "compiler/jsdocThisTagWithThisParameter.ts": "a parameter called `this` in JavaScript",
+    "compiler/classOverloadForFunction.ts": "a class and a function with one name",
+    "compiler/funClodule.ts": "a function and a class with one name, which its comment calls an error too",
     "conformance/es6/moduleExportsSystem/topLevelVarHoistingCommonJS.ts": "`with` in a module, behind `@ts-ignore`",
 }
-# Wrong programs that need to know which names a scope has. To find those is not the task of this parser.
-NEEDS_SCOPES = re.compile(r"redecl|bound-names|dup-|-duplicate|hoist-lex|binding-exists|early-lex-and-var|"
-                          r"early-export-(global|unresolvable)|static-init-invalid-lex|early-catch-(function|lex)|/block-scope/")
-
 # A case: name, language, goal, form of the tree ("js", "ts" or "none"), text, where the expected tree is.
 Case = collections.namedtuple("Case", "name language goal form text expected")
 
@@ -427,9 +425,8 @@ def report(title, cases, pool, limit):
     wrong = [item for part in pool.map(compare, [cases[i:i + size] for i in range(0, len(cases), size)]) for item in part]
     files = {name.split("#")[0] for name, _ in wrong}
     total = len({case.name.split("#")[0] for case in cases})
-    scopes = [item for item in wrong if item[1] == "accepted" and NEEDS_SCOPES.search("/" + item[0])]
-    new = [item for item in wrong if item[0].split("#")[0] not in KNOWN and item not in scopes]
-    print(f"{title}: {total - len(files)} of {total}" + (f", {len(scopes)} need scopes and are not covered" if scopes else ""))
+    new = [item for item in wrong if item[0].split("#")[0] not in KNOWN]
+    print(f"{title}: {total - len(files)} of {total}")
     for name in sorted(files & KNOWN.keys()):
         print(f"  known: {name}: {KNOWN[name]}")
     groups = collections.defaultdict(list)

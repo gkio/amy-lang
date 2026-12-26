@@ -1,0 +1,138 @@
+//! For programs: one line for each problem, JSON, and notes for GitHub.
+import { Position } from "./lines"
+import { plain } from "./paint"
+import { Plan, pathFrom } from "./plan"
+import { LEVELS, Level, Problem } from "./problem"
+import { Sheet, Sheets, positionIn, rangeOf, sheetOf } from "./sheets"
+
+// ---- One line each ----
+
+export function lineInto(problem: Problem, mut sheets: Sheets, plan: Plan, read: (path: string) => string | null, mut out: string) {
+  if (problem.file != "") {
+    const at = sheetOf(mut sheets, problem.file, read)
+    plain(pathFrom(plan.folder, plan.folder, problem.file), mut out)
+    const range = rangeOf(sheets.list[at], problem)
+    if (range != null) {
+      const { line, column } = positionIn(mut sheets.list[at], range[0])
+      out += problem.start < 0 ? `:${line}` : `:${line}:${column}`
+    } else if (problem.line > 0) out += `:${problem.line}`
+    out += ": "
+  }
+  out += LEVELS[problem.level as i64]
+  if (problem.code != "") { out += " "; plain(problem.code, mut out) }
+  out += ": "
+  plain(problem.message.trimEnd(), mut out)
+  if (problem.help != "") { out += " (help: "; plain(problem.help.trimEnd(), mut out); out += ")" }
+  out += "\n"
+}
+
+// ---- JSON ----
+
+function field(name: string, value: string, mut out: string) {
+  if (value == "") return
+  out += `,"${name}":`
+  out += JSON.stringify(value)
+}
+
+function positionInto(name: string, position: Position, mut out: string) {
+  const { offset, line, column, byteColumn, utf16Column } = position
+  out += `,"${name}":{"offset":${offset},"line":${line},"column":${column},"byteColumn":${byteColumn},"utf16Column":${utf16Column}}`
+}
+
+function rangeInto(mut sheet: Sheet, start: i64, end: i64, mut out: string) {
+  positionInto("start", positionIn(mut sheet, start), mut out)
+  positionInto("end", positionIn(mut sheet, end), mut out)
+}
+
+export function jsonInto(problem: Problem, mut sheets: Sheets, read: (path: string) => string | null, mut out: string) {
+  out += `{"level":"${LEVELS[problem.level as i64]}"`
+  field("code", problem.code, mut out)
+  field("message", problem.message, mut out)
+  field("file", problem.file, mut out)
+  if (problem.file != "") {
+    const at = sheetOf(mut sheets, problem.file, read)
+    const range = rangeOf(sheets.list[at], problem)
+    if (range != null) rangeInto(mut sheets.list[at], range[0], range[1], mut out)
+    else if (problem.line > 0) out += `,"line":${problem.line}`
+    field("label", problem.label, mut out)
+    if (problem.fixes.length > 0) {
+      out += ",\"fixes\":["
+      for (let i = 0; i < problem.fixes.length; i++) {
+        const { title, changes } = problem.fixes[i]
+        out += i > 0 ? ",{\"title\":" : "{\"title\":"
+        out += JSON.stringify(title)
+        out += ",\"changes\":["
+        for (let k = 0; k < changes.length; k++) {
+          out += k > 0 ? ",{\"text\":" : "{\"text\":"
+          out += JSON.stringify(changes[k].text)
+          rangeInto(mut sheets.list[at], changes[k].start, changes[k].end, mut out)
+          out += "}"
+        }
+        out += "]}"
+      }
+      out += "]"
+    }
+  }
+  if (problem.places.length > 0) {
+    out += ",\"places\":["
+    for (let i = 0; i < problem.places.length; i++) {
+      const { file, start, end, label } = problem.places[i]
+      out += i > 0 ? ",{\"file\":" : "{\"file\":"
+      out += JSON.stringify(file)
+      const at = sheetOf(mut sheets, file, read)
+      if (sheets.list[at].isThere) rangeInto(mut sheets.list[at], start, end, mut out)
+      field("label", label, mut out)
+      out += "}"
+    }
+    out += "]"
+  }
+  field("help", problem.help, mut out)
+  field("link", problem.link, mut out)
+  out += "}"
+}
+
+// ---- GitHub ----
+
+/// As actions/toolkit does it: a `:` or `,` would end a property.
+function escaped(text: string, isProperty: bool, mut out: string) {
+  let done = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c != "%" && c != "\r" && c != "\n" && !(isProperty && (c == ":" || c == ","))) continue
+    out += text.slice(done, i)
+    out += c == "%" ? "%25" : c == "\r" ? "%0D" : c == "\n" ? "%0A" : c == ":" ? "%3A" : "%2C"
+    done = i + 1
+  }
+  out += text.slice(done, text.length)
+}
+
+/// `isAlone`: nothing else is printed, so the line in the log has to say where it is.
+export function noteInto(problem: Problem, mut sheets: Sheets, plan: Plan, isAlone: bool, read: (path: string) => string | null, mut out: string) {
+  out += problem.level == Level.Error ? "::error " : problem.level == Level.Warning ? "::warning " : "::notice "
+  let place = ""
+  if (problem.file != "") {
+    const at = sheetOf(mut sheets, problem.file, read)
+    const path = pathFrom(plan.top, plan.folder, problem.file)
+    out += "file="
+    escaped(path, true, mut out)
+    place = path.clone()
+    const range = rangeOf(sheets.list[at], problem)
+    if (range != null) {
+      const from = positionIn(mut sheets.list[at], range[0])
+      const to = positionIn(mut sheets.list[at], range[1])
+      out += `,line=${from.line},endLine=${to.line}`
+      // GitHub takes columns only within one line.
+      if (from.line == to.line && problem.start >= 0) out += `,col=${from.utf16Column},endColumn=${to.utf16Column}`
+      place += problem.start >= 0 ? `:${from.line}:${from.column}` : `:${from.line}`
+    } else if (problem.line > 0) { out += `,line=${problem.line}`; place += `:${problem.line}` }
+    out += ","
+  }
+  out += "title="
+  escaped(problem.code == "" ? LEVELS[problem.level as i64] : problem.code, true, mut out)
+  out += "::"
+  if (isAlone && place != "") { escaped(place, false, mut out); out += ": " }
+  escaped(problem.message.trimEnd(), false, mut out)
+  if (problem.help != "") { out += "%0Ahelp: "; escaped(problem.help.trimEnd(), false, mut out) }
+  if (problem.link != "") { out += "%0A"; escaped(problem.link, false, mut out) }
+  out += "\n"
+}

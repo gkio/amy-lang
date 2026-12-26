@@ -1,0 +1,224 @@
+//! What a `package.json` says about its files, by the rules of Node. Pure.
+import { readJson } from "../data/json"
+import { Data, Kind, digitOf } from "../data/tree"
+import { joined } from "./paths"
+import { Target, isInRange, ruleOf, targetsOf, textsOf } from "./rules"
+
+export struct Package {
+  folder: string
+  file: Data
+  /// Nodes of the file, or 0.
+  name: i64
+  exports: i64
+  imports: i64
+  /// `browser` if it is a list of names and not a file.
+  browser: i64
+  /// What is wrong with the file, or nothing.
+  problem: string
+}
+
+export function packageFrom(folder: string, own text: string): Package {
+  const file = readJson(text.startsWith("\u{feff}") ? text.slice(3, text.length).clone() : text)
+  const root = file.root()
+  const browser = file.get(root, "browser")
+  const problem = file.mistakes.length > 0 ? file.said() : file.kind(root) == Kind.Object ? "" : "this is no object"
+  return {
+    folder: folder.clone(), name: file.get(root, "name"), exports: real(file, file.get(root, "exports")), imports: real(file, file.get(root, "imports")),
+    browser: file.kind(browser) == Kind.Object ? browser : 0, problem, file
+  }
+}
+/// `null` is as good as nothing here.
+function real(file: Data, node: i64): i64 { return file.kind(node) == Kind.Null ? 0 : node }
+
+export enum Fit {
+  /// `to` is a whole path, or for `imports` maybe the name of another package.
+  Found,
+  /// No name fits, or the one that does leads to `null`.
+  Nothing, Closed,
+  /// A name fits, but none of its conditions.
+  NoCondition,
+  /// It leads out of the package, or is no text at all.
+  BadTarget,
+  /// Names with and without a dot in front, which mean different things.
+  Mixed
+}
+/// `node` is the place in the `package.json` that decided.
+export struct Match { fit: Fit, to: string = "", node: i64 = 0 }
+
+/// Stands for every condition there is.
+export const ALL = "*"
+
+struct Spot { node: i64, star: string | null }
+
+extend Package {
+  /// The text of a field, or nothing.
+  text(name: string): string {
+    const node = this.file.get(this.file.root(), name)
+    return node != 0 && this.file.kind(node) == Kind.Text ? this.file.text(node).clone() : ""
+  }
+
+  /// What `exports` has for `.` or `./part`.
+  exported(part: string, conditions: string[], allowsFolders: bool): Match {
+    const { file, exports } = this
+    if (file.kind(exports) != Kind.Object) return part == "." ? this._target(exports, null, false, conditions) : { fit: Fit.Nothing, node: exports }
+    const pairs = file.pairs(exports)
+    const dots = pairs.filter(pair => file.text(pair.key).startsWith(".")).length
+    if (dots != 0 && dots != pairs.length) return { fit: Fit.Mixed, node: exports }
+    if (dots == 0) return part == "." && pairs.length > 0 ? this._target(exports, null, false, conditions) : { fit: Fit.Nothing, node: exports }
+    return this._mapped(exports, part, false, conditions, allowsFolders)
+  }
+  /// What `imports` has for `#name`.
+  imported(name: string, conditions: string[], allowsFolders: bool): Match { return this._mapped(this.imports, name, true, conditions, allowsFolders) }
+
+  _mapped(map: i64, name: string, isImport: bool, conditions: string[], allowsFolders: bool): Match {
+    const { node, star } = this._spot(map, name, allowsFolders)
+    return node == 0 ? { fit: Fit.Nothing, node: map } : this._target(node, star, isImport, conditions)
+  }
+  /// The value that is for a name, and what the star stands for.
+  _spot(map: i64, name: string, allowsFolders: bool): Spot {
+    const { file } = this
+    if (!name.includes("*")) {
+      const exact = file.get(map, name)
+      if (exact != 0) return { node: exact, star: null }
+    }
+    // The longest one in front of its star, and then the longest one.
+    let node = 0
+    let front = -1
+    let length = 0
+    let star: string | null = null
+    for (const { key, value } of file.pairs(map)) {
+      const pattern = file.text(key)
+      // `./lib/` for all that is in a folder is from before there were stars.
+      const at = pattern.indexOf("*") ?? (allowsFolders && pattern.endsWith("/") ? pattern.length : -1)
+      if (at < 0 || at < front || at == front && pattern.length <= length || !name.startsWith(pattern.slice(0, at)) || name.length == at) continue
+      const after = at < pattern.length ? pattern.slice(at + 1, pattern.length) : ""
+      if (after.includes("*") || after != "" && (name.length < pattern.length || !name.endsWith(after))) continue
+      node = value
+      front = at
+      length = pattern.length
+      star = name.slice(at, name.length - after.length).clone()
+    }
+    return { node, star }
+  }
+
+  /// All that `exports` or `imports` could lead to, the best first. TypeScript takes the first one with a file, where Node takes only the first one.
+  /// What does not start with `/` is the name of another package.
+  choices(name: string, conditions: string[], version: string): string[] {
+    const { file, exports } = this
+    const isImport = name.startsWith("#")
+    const isMap = !isImport && file.kind(exports) == Kind.Object && file.pairs(exports).some(pair => file.text(pair.key).startsWith("."))
+    const { node, star } = isImport || isMap ? this._spot(isImport ? this.imports : exports, name, true) : { node: name == "." ? exports : 0, star: null } as Spot
+    let all: string[] = []
+    if (node != 0) this._gather(node, star, isImport, conditions, version, mut all)
+    return all
+  }
+  _gather(node: i64, star: string | null, isImport: bool, conditions: string[], version: string, mut all: string[]): void {
+    const { file } = this
+    if (file.kind(node) == Kind.Text) { const found = this._target(node, star, isImport, conditions); if (found.fit == Fit.Found) all.push(found.to.clone()) }
+    for (const { key, value } of file.pairs(node)) {
+      const condition = file.text(key)
+      if (condition == "default" || conditions.includes(condition) || conditions.includes(ALL) || condition.startsWith("types@") && isInRange(condition.slice(6, condition.length), version)) this._gather(value, star, isImport, conditions, version, mut all)
+    }
+    for (const item of file.items(node)) this._gather(item, star, isImport, conditions, version, mut all)
+  }
+
+  /// Where `typesVersions` leads for a path in the package, for one version of TypeScript.
+  versioned(name: string, version: string): Target[] {
+    const { file } = this
+    for (const { key, value } of file.pairs(file.get(file.root(), "typesVersions"))) {
+      if (!isInRange(file.text(key), version)) continue
+      return targetsOf(file.pairs(value).map(one => ruleOf(file.text(one.key), textsOf(file, one.value).map(to => joined(this.folder, to)))), name)
+    }
+    return []
+  }
+
+  /// What a value leads to: a text, the first condition that holds, or the first of a list that is right.
+  _target(node: i64, star: string | null, isImport: bool, conditions: string[]): Match {
+    const { file } = this
+    switch (file.kind(node)) {
+      case Kind.Null: return { fit: Fit.Closed, node }
+      case Kind.Text: {
+        const text = file.text(node)
+        const whole = star == null ? text.clone() : text.includes("*") ? text.replaceAll("*", star) : text.endsWith("/") ? `${text}${star}` : text.clone()
+        if (!text.startsWith("./")) return isImport && !text.startsWith("../") && !text.startsWith("/") && text != "" ? { fit: Fit.Found, to: whole, node } : { fit: Fit.BadTarget, node }
+        return isInside(text.slice(2, text.length)) && (star == null || isInside(star)) ? { fit: Fit.Found, to: `${this.folder}${whole.slice(1, whole.length)}`, node } : { fit: Fit.BadTarget, node }
+      }
+      case Kind.Object: {
+        for (const { key, value } of file.pairs(node)) {
+          const condition = file.text(key)
+          if (condition != "default" && !conditions.includes(condition)) continue
+          const found = this._target(value, star, isImport, conditions)
+          if (found.fit != Fit.NoCondition) return found
+        }
+        return { fit: Fit.NoCondition, node }
+      }
+      case Kind.List: {
+        let last: Match = { fit: Fit.Closed, node }
+        for (const item of file.items(node)) {
+          const found = this._target(item, star, isImport, conditions)
+          if (found.fit == Fit.Found) return found
+          last = found
+        }
+        return last
+      }
+      default: return { fit: Fit.BadTarget, node }
+    }
+  }
+
+  /// All conditions that are asked for in a value.
+  conditions(node: i64, mut all: string[]): void {
+    const { file } = this
+    for (const { key, value } of file.pairs(node)) {
+      const name = file.text(key)
+      if (!all.includes(name)) all.push(name.clone())
+      this.conditions(value, mut all)
+    }
+    for (const item of file.items(node)) this.conditions(item, mut all)
+  }
+
+  /// What `browser` puts in the place of a name: `null` if it does not have it, and an empty text for nothing at all.
+  instead(name: string): string | null {
+    const { file, browser } = this
+    if (browser == 0) return null
+    let to = file.get(browser, name)
+    if (to == 0) to = file.get(browser, `${name}.js`)
+    if (to == 0) to = file.get(browser, `${name}/index.js`)
+    if (to == 0) return null
+    if (file.kind(to) == Kind.Bool) return file.isTrue(to) ? null : ""
+    return file.kind(to) == Kind.Text ? file.text(to).clone() : null
+  }
+}
+
+/// Whether no part of a path leads out of a package or into another one, also if it is written as `%2e`.
+export function isInside(path: string): bool {
+  let start = 0
+  while (start <= path.length) {
+    const end = path.indexOf("/", start) ?? path.length
+    if (end == start && end < path.length) return false
+    const plain = decoded(path.slice(start, end))
+    if (plain == "." || plain == ".." || plain.includes("\\") || plain.includes("/") || isModules(plain)) return false
+    start = end + 1
+  }
+  return true
+}
+/// Some disks see no difference between large and small letters.
+function isModules(name: string): bool {
+  const wanted = "node_modules"
+  if (name.length != wanted.length) return false
+  for (let i = 0; i < name.length; i++) if (name[i] != wanted[i] && (name[i] | 32) != wanted[i]) return false
+  return true
+}
+
+/// `%20` and the like as what they stand for.
+export function decoded(text: string): string {
+  if (!text.includes("%")) return text.clone()
+  let bytes: u8[] = []
+  let at = 0
+  while (at < text.length) {
+    const high = text[at] == "%" && at + 2 < text.length ? digitOf(text[at + 1]) : -1
+    const low = high < 0 ? -1 : digitOf(text[at + 2])
+    bytes.push(low < 0 ? text[at] : (high * 16 + low) as u8)
+    at += low < 0 ? 1 : 3
+  }
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}

@@ -1,0 +1,261 @@
+//! Where the types of a name in an import are, by the rules of TypeScript for bundlers and for Node. Uses the same facts as `find`.
+import { Output, Owner } from "./config"
+import { There } from "./disk"
+import { ALL } from "./package"
+import { folderOf, joined, nameOf } from "./paths"
+import { Answer, Found, Reason, Resolver, Way, copyOf, isBuiltin, isPath } from "./resolve"
+import { Target, endingOf } from "./rules"
+
+/// Kinds of files, which add up. TypeScript looks for the first and the third everywhere before it takes a script.
+const TYPED = 1
+const SCRIPT = 2
+const DECLARED = 4
+const JSON = 8
+
+export struct TypeRules {
+  /// As Node does it, with `import` only for whole names. Else as bundlers do it.
+  isNode: bool = false
+  /// Of TypeScript, for `typesVersions` and `types@>=5.0`.
+  version: string = "5.9"
+  /// Every condition holds. For tools that look for any source there is.
+  takesAll: bool = false
+}
+
+/// One search, with what holds everywhere in it.
+struct Look { config: Owner, conditions: string[], version: string, isStrict: bool }
+
+extend Resolver {
+  /// The file with the types of what `name` means in `file`: `.ts`, `.d.ts` or, if there are none, the script itself.
+  types(file: string, name: string, way: Way, rules: TypeRules): Found {
+    const { isNode, version, takesAll } = rules
+    const config = this.owner(file)
+    const folder = folderOf(file)
+    const isKept = !isPath(name)
+    const key = !isKept ? "" : `${way as i64}${isNode ? "n" : "b"}${config.number} ${folder}\n${name}`
+    const known = isKept ? this.typeAnswers.see(key, copyOf) : null
+    if (known != null) return known
+    const conditions = [way == Way.Require ? "require" : "import", "types"]
+    if (isNode) conditions.push("node")
+    if (takesAll) conditions.push(ALL)
+    if (config.hasConditions) for (const one of this.configs.conditions(config)) conditions.push(one.clone())
+    const look: Look = { config, conditions, version: version.clone(), isStrict: isNode && way == Way.Import }
+    const path = this._seek(folder, name, TYPED | SCRIPT | DECLARED | JSON, look, 0)
+    const found: Found = path != "" ? { answer: Answer.File, path } : isBuiltin(name) ? { answer: Answer.Builtin, path: name.includes(":") ? name.clone() : `node:${name}` } : { answer: Answer.Missing, path: name.clone(), reason: Reason.NoFile }
+    if (isKept) this.typeAnswers.add(key, copyOf(found))
+    return found
+  }
+
+  _seek(folder: string, name: string, kinds: i64, look: Look, depth: i64): string {
+    if (name == "" || depth > 16) return ""
+    const { config } = look
+    if (isPath(name)) {
+      const path = joined(folder, name)
+      const isFolder = name.endsWith("/") || nameOf(name) == "." || nameOf(name) == ".."
+      if (config.hasRoots) for (const other of this.configs.siblings(config, path)) {
+        const found = this._path(kinds, other, isFolder, look, look.isStrict)
+        if (found != "") return found
+      }
+      return this._path(kinds, path, isFolder, look, look.isStrict)
+    }
+    if (config.hasPlaces) {
+      const found = this._places(this.configs.places(config, name), kinds, look, look.isStrict)
+      if (found != "") return found
+    }
+    const home = this.disk.home(folder)
+    if (home != "") {
+      if (name.startsWith("#") && name != "#" && !name.startsWith("#/")) {
+        for (const to of this.disk.package(home, one => one.imports == 0 ? [] : one.choices(name, look.conditions, look.version)) ?? []) {
+          const found = to.startsWith("/") ? this._chosen(kinds, to, home, folder, look) : this._seek(home, to, kinds, look, depth + 1)
+          if (found != "") return found
+        }
+      }
+      const part = this.disk.package(home, one => {
+        const own = one.name == 0 || one.exports == 0 ? "" : one.file.text(one.name)
+        return own != "" && name.startsWith(own) && (name.length == own.length || name[own.length] == "/") ? `.${name.slice(own.length, name.length)}` : ""
+      }) ?? ""
+      if (part != "") for (const some of [kinds & (TYPED | DECLARED), kinds & (SCRIPT | JSON)]) {
+        const found = this._exported(some, home, part, folder, look)
+        if (found != "") return found
+      }
+    }
+    if (name.includes(":")) return ""
+    let slash = name.indexOf("/")
+    if (name.startsWith("@") && slash != null) slash = name.indexOf("/", slash + 1)
+    const package_ = name.slice(0, slash ?? name.length)
+    const rest = slash == null ? "" : name.slice(slash + 1, name.length)
+    // All folders for types first, and only then for scripts.
+    for (const some of [kinds & (TYPED | DECLARED), kinds & (SCRIPT | JSON)]) {
+      if (some == 0) continue
+      let at = folder.clone()
+      while (true) {
+        const modules = `${at}/node_modules`
+        if (!at.endsWith("/node_modules") && this.disk.kind(modules) == There.Folder) {
+          const found = this._packaged(some, `${modules}/${package_}`, rest, folder, look)
+          if (found != "") return found
+          if ((some & DECLARED) != 0 && this.disk.kind(`${modules}/@types`) == There.Folder) {
+            const declared = this._packaged(DECLARED, `${modules}/@types/${typesName(package_)}`, rest, folder, look)
+            if (declared != "") return declared
+          }
+        }
+        if (at == "") break
+        at = folderOf(at).clone()
+      }
+    }
+    const own = this.ownPackage(package_)
+    if (own != "") for (const some of [kinds & (TYPED | DECLARED), kinds & (SCRIPT | JSON)]) {
+      const found = some == 0 ? "" : this._packaged(some, own, rest, folder, look)
+      if (found != "") return found
+    }
+    if (config.hasTypes) for (const root of this.configs.typeRoots(config)) {
+      const path = joined(root, root.endsWith("/node_modules/@types") ? typesName(name) : name)
+      const file = this._file(DECLARED, path, look.isStrict)
+      const found = file == "" && this.disk.kind(path) == There.Folder ? this._folder(DECLARED, path, look, look.isStrict) : file
+      if (found != "") return found
+    }
+    return ""
+  }
+
+  _places(places: Target[], kinds: i64, look: Look, isStrict: bool): string {
+    for (const { path, isWhole } of places) {
+      if (isWhole && this.disk.kind(path) == There.File) return this.disk.real(path)
+      const found = this._path(kinds, path, false, look, isStrict)
+      if (found != "") return found
+    }
+    return ""
+  }
+
+  /// A package in one place, with what follows its name.
+  _packaged(kinds: i64, home: string, rest: string, from: string, look: Look): string {
+    const path = rest == "" ? home.clone() : `${home}/${rest}`
+    // A single file such as `node_modules/one.d.ts` is fine as well.
+    if (this.disk.kind(home) == There.Folder) {
+      const own = this.disk.real(home)
+      if (this.disk.package(own, one => one.exports != 0) ?? false) return this._exported(kinds, own, rest == "" ? "." : `./${rest}`, from, look)
+      if (rest != "" && this.disk.kind(`${path}/package.json`) != There.File) {
+        const found = this._places(this.disk.package(own, one => one.versioned(rest, look.version)) ?? [], kinds, look, look.isStrict)
+        if (found != "") return found
+      }
+    }
+    if (rest != "" || !look.isStrict) { const found = this._file(kinds, path, look.isStrict); if (found != "") return found }
+    if (this.disk.kind(path) != There.Folder) return ""
+    const found = this._folder(kinds, path, look, look.isStrict)
+    return found == "" && rest == "" && look.isStrict ? this._file(kinds, `${path}/index.js`, true) : found
+  }
+  _exported(kinds: i64, home: string, part: string, from: string, look: Look): string {
+    for (const to of this.disk.package(home, one => one.choices(part, look.conditions, look.version)) ?? []) {
+      const found = this._chosen(kinds, to, home, from, look)
+      if (found != "") return found
+    }
+    return ""
+  }
+  /// A file that a `package.json` names. In a project that is not built yet, its source stands for what will be there.
+  _chosen(kinds: i64, path: string, home: string, from: string, look: Look): string {
+    if (look.config.hasOutput && !path.includes("/node_modules/") && look.config.path.startsWith(`${home}/`)) {
+      const source = this._source(kinds, path, home, this.configs.output(look.config))
+      if (source != "") return source
+    }
+    return this._named(kinds, path)
+  }
+  _source(kinds: i64, path: string, home: string, output: Output): string {
+    const guesses: string[] = []
+    if (output.from != "") guesses.push(output.from.clone())
+    else {
+      let end = 0
+      while (true) { guesses.push(home.slice(0, end).clone()); if (end >= home.length) break; end = home.indexOf("/", end + 1) ?? home.length }
+    }
+    for (const guess of guesses) for (const to of [output.types, output.scripts]) {
+      if (to == "" || !path.startsWith(`${to}/`)) continue
+      const base = `${guess}${path.slice(to.length, path.length)}`
+      const ending = endingOf(base)
+      if (ending == "") continue
+      const front = base.slice(0, base.length - ending.length)
+      const letter = ending[ending.length - 3]
+      for (const other of ending == ".json" ? [".json"] : letter == "m" ? [".mts", ".mjs"] : letter == "c" ? [".cts", ".cjs"] : [".tsx", ".ts", ".jsx", ".js"]) {
+        const file = `${front}${other}`
+        if ((kinds & kindOf(other)) != 0 && this.disk.kind(file) == There.File) return this.disk.real(file)
+      }
+    }
+    return ""
+  }
+
+  /// A path in an import, which may have no ending or be a folder.
+  _path(kinds: i64, path: string, isFolder: bool, look: Look, isStrict: bool): string {
+    if (!isFolder && this.disk.kind(folderOf(path)) == There.Folder) { const found = this._file(kinds, path, isStrict); if (found != "") return found }
+    return isStrict || this.disk.kind(path) != There.Folder ? "" : this._folder(kinds, path, look, isStrict)
+  }
+  _file(kinds: i64, path: string, isStrict: bool): string {
+    const found = this._replaced(kinds, path)
+    return found != "" || isStrict ? found : this._ended(kinds, path, "")
+  }
+  /// What the compiler makes a file of that name from.
+  _replaced(kinds: i64, path: string): string {
+    const name = nameOf(path)
+    if (!name.includes(".")) return ""
+    let ending = endingOf(path)
+    if (ending == "") { let at = path.length - 1; while (path[at] != ".") at--; ending = path.slice(at, path.length).clone() }
+    return this._ended(kinds, path.slice(0, path.length - ending.length), ending)
+  }
+  _ended(kinds: i64, front: string, ending: string): string {
+    const all: string[] = []
+    const letter = ending.length >= 4 ? ending[ending.length - 3] : 0
+    if (ending == ".json") { if ((kinds & DECLARED) != 0) all.push(".d.json.ts"); if ((kinds & JSON) != 0) all.push(".json") }
+    else if (ending == ".tsx" || ending == ".jsx") {
+      if ((kinds & TYPED) != 0) { all.push(".tsx"); all.push(".ts") }
+      if ((kinds & DECLARED) != 0) all.push(".d.ts")
+      if ((kinds & SCRIPT) != 0) { all.push(".jsx"); all.push(".js") }
+    } else if (ending == "" || ending == ".ts" || ending == ".d.ts" || ending == ".js") {
+      if ((kinds & TYPED) != 0) { all.push(".ts"); all.push(".tsx") }
+      if ((kinds & DECLARED) != 0) all.push(".d.ts")
+      if ((kinds & SCRIPT) != 0) { all.push(".js"); all.push(".jsx") }
+    } else if (endingOf(ending) != "" && (letter == "m" || letter == "c")) {
+      const which = letter == "m" ? "m" : "c"
+      if ((kinds & TYPED) != 0) all.push(`.${which}ts`)
+      if ((kinds & DECLARED) != 0) all.push(`.d.${which}ts`)
+      if ((kinds & SCRIPT) != 0) all.push(`.${which}js`)
+    } else if ((kinds & DECLARED) != 0) all.push(`.d${ending}.ts`)
+    for (const other of all) { const path = `${front}${other}`; if (this.disk.kind(path) == There.File) return this.disk.real(path) }
+    return ""
+  }
+  /// A file that has to be there as it is written, or as what the compiler makes it from.
+  _named(kinds: i64, path: string): string {
+    const isDeclared = path.endsWith(".d.ts") || path.endsWith(".d.mts") || path.endsWith(".d.cts")
+    const isTyped = !isDeclared && (path.endsWith(".ts") || path.endsWith(".tsx") || path.endsWith(".mts") || path.endsWith(".cts"))
+    if (isTyped && (kinds & TYPED) != 0 || (isDeclared || isTyped && path.includes(".d.")) && (kinds & DECLARED) != 0) return this.disk.kind(path) == There.File ? this.disk.real(path) : ""
+    return this._replaced(kinds, path)
+  }
+
+  /// The types of a whole folder.
+  _folder(kinds: i64, folder: string, look: Look, isStrict: bool): string {
+    const { disk } = this
+    const own = disk.real(folder)
+    const wantsTypes = (kinds & DECLARED) != 0
+    const main = disk.package(own, one => {
+      for (const field of wantsTypes ? ["typings", "types", "main"] : ["main"]) if (one.text(field) != "") return joined(own, one.text(field))
+      return ""
+    }) ?? ""
+    const isModule = disk.package(own, one => one.text("type") == "module") ?? false
+    const name = main == "" ? "index" : main.startsWith(`${own}/`) ? main.slice(own.length + 1, main.length) : ""
+    if (name != "") for (const { path, isWhole } of disk.package(own, one => one.versioned(name, look.version)) ?? []) {
+      if (isWhole && disk.kind(path) == There.File) return disk.real(path)
+      const found = this._main(kinds, path, look, isStrict && isModule)
+      if (found != "") return found
+    }
+    if (main != "" && main != own) { const found = this._main(kinds, main, look, isStrict && isModule); if (found != "") return found }
+    return isStrict ? "" : this._file(kinds, `${own}/index`, false)
+  }
+  _main(kinds: i64, path: string, look: Look, isStrict: bool): string {
+    const found = this._named(kinds, path)
+    if (found != "") return found
+    const more = kinds == DECLARED ? TYPED | DECLARED : kinds
+    const file = this._file(more, path, isStrict)
+    return file != "" ? file : isStrict || this.disk.kind(path) != There.Folder ? "" : this._file(more, `${path}/index`, false)
+  }
+}
+
+/// `@a/b` is `a__b` in `@types`.
+function typesName(name: string): string {
+  if (!name.startsWith("@")) return name.clone()
+  const slash = name.indexOf("/")
+  return slash == null ? name.clone() : `${name.slice(1, slash)}__${name.slice(slash + 1, name.length)}`
+}
+function kindOf(ending: string): i64 { return ending == ".json" ? JSON : ending.endsWith("ts") || ending == ".tsx" ? TYPED : SCRIPT }

@@ -1,0 +1,59 @@
+//! The same order in each run, whoever found the problems first: by file, then by place. What is there twice is left out.
+import { Problem } from "./problem"
+
+/// Problems `from` to `to` of `Order.items` are in one file.
+export struct Group { from: i64, to: i64 }
+/// `items` are places in the list of problems.
+export struct Order { items: i64[], groups: Group[] }
+
+struct Item { key: u64, at: i64 }
+
+function compareText(a: string, b: string): i64 { return a == b ? 0 : a < b ? -1 : 1 }
+
+/// For two in one file that begin at the same place.
+function compareRest(a: Problem, b: Problem): i64 {
+  if (a.line != b.line) return a.line - b.line
+  if (a.end != b.end) return a.end - b.end
+  if (a.level != b.level) return a.level as i64 - b.level as i64
+  const code = compareText(a.code, b.code)
+  return code != 0 ? code : compareText(a.message, b.message)
+}
+
+export function orderOf(problems: Problem[]): Order {
+  // Each file gets a number in the order of the names, so that nearly all comparisons are of two numbers.
+  const places = new Map<string, i64>()
+  const names: string[] = []
+  const files: i64[] = Array.withRoom(problems.length)
+  let last = -1
+  for (const problem of problems) {
+    if (last < 0 || names[last] != problem.file) {
+      last = places.getOrInsert(problem.file, names.length)
+      if (last == names.length) names.push(problem.file)
+    }
+    files.push(last)
+  }
+  const byName: i64[] = Array.withRoom(names.length)
+  for (let i = 0; i < names.length; i++) byName.push(i)
+  byName.sort((a, b) => compareText(names[a], names[b]))
+  const ranks: i64[] = byName.map(x => x)
+  for (let i = 0; i < byName.length; i++) ranks[byName[i]] = i
+
+  const sorted: Item[] = Array.withRoom(problems.length)
+  for (let i = 0; i < problems.length; i++) {
+    const start = problems[i].start
+    sorted.push({ key: ranks[files[i]] as u64 << 32 | (start < 0 ? 0 : start + 1) as u64 & 0xffffffff, at: i })
+  }
+  sorted.sort((a, b) => a.key != b.key ? (a.key < b.key ? -1 : 1) : compareRest(problems[a.at], problems[b.at]))
+
+  let order: Order = { items: Array.withRoom(problems.length), groups: [] }
+  let file: u64 = 0
+  for (let i = 0; i < sorted.length; i++) {
+    const { key, at } = sorted[i]
+    if (i > 0 && key == sorted[i - 1].key && compareRest(problems[at], problems[sorted[i - 1].at]) == 0) continue
+    if (i == 0 || key >> 32 != file) order.groups.push({ from: order.items.length, to: order.items.length })
+    file = key >> 32
+    order.items.push(at)
+    order.groups[order.groups.length - 1].to = order.items.length
+  }
+  return order
+}

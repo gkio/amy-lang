@@ -1,0 +1,116 @@
+//! What is where on the disk, asked once and kept. All threads share it.
+import { FileKind, fileKind, readFile, readLink } from "fs"
+import { Cache } from "shared"
+import { Package, packageFrom } from "./package"
+import { folderOf, isIn, joined, nameOf } from "./paths"
+
+export enum There { Nothing, File, Folder }
+/// `real` is the path without links, or empty if that is the path itself. If there is nothing, it says where something would have to be.
+export struct Place { kind: There, real: string }
+
+/// Links that lead to each other never end.
+const DEEPEST = 40
+
+extend<T> Cache<string, T> {
+  /// What `work` says about a value, or `null` if nobody has found that out yet.
+  see<R>(key: string, work: (value: T) => R): R | null { const value = this.get(key); return value == null ? null : work(value) }
+}
+
+export struct Disk {
+  /// Leaves links as they are, as `--preserve-symlinks` does.
+  keepsLinks: bool
+  /// Only what is in a list counts, and the system is never asked where something is.
+  isListed: bool
+  _places: Cache<string, Place>
+  _packages: Cache<string, Package>
+  /// The folder of the package that a folder belongs to, or nothing.
+  _homes: Cache<string, string>
+
+  /// With `files`, whole paths, there is nothing else on this disk. Without them it is the real one.
+  static new(keepsLinks: bool, files: string[] = []): Disk {
+    const disk: Disk = { keepsLinks, isListed: files.length > 0, _places: new Cache(), _packages: new Cache(), _homes: new Cache() }
+    let last = ""
+    for (const file of files) {
+      disk._places.add(file, { kind: There.File, real: "" })
+      let folder = folderOf(file).clone()
+      if (folder == last) continue
+      last = folder.clone()
+      while (folder != "" && disk._places.see(folder, _ => true) == null) { disk._places.add(folder, { kind: There.Folder, real: "" }); folder = folderOf(folder).clone() }
+    }
+    return disk
+  }
+
+  /// What is at a whole path without `.` and `..`.
+  at(path: string): Place { return this._at(path, 0) }
+  kind(path: string): There { return this._places.see(path, place => place.kind) ?? this._at(path, 0).kind }
+
+  _at(path: string, depth: i64): Place {
+    const old = this._places.see(path, place => ({ kind: place.kind, real: place.real.clone() } as Place))
+    if (old != null) return old
+    if (path == "" || path == "/") return { kind: There.Folder, real: "" }
+    if (this.isListed) return { kind: There.Nothing, real: "" }
+    const found = this._ask(path, depth)
+    this._places.add(path, { kind: found.kind, real: found.real.clone() })
+    return found
+  }
+  _ask(path: string, depth: i64): Place {
+    // The folder is known already, or will be for the next one. So one question about the path itself is enough, and its real path comes for free.
+    const above = this._at(folderOf(path), depth)
+    if (above.kind != There.Folder) return { kind: There.Nothing, real: above.real == "" ? "" : `${above.real}/${nameOf(path)}` }
+    if (above.real != "") {
+      const real = `${above.real}/${nameOf(path)}`
+      const { kind, real: further } = this._at(real, depth)
+      return { kind, real: further == "" ? real : further }
+    }
+    switch (fileKind(path)) {
+      case FileKind.File: return { kind: There.File, real: "" }
+      case FileKind.Folder: return { kind: There.Folder, real: "" }
+      case FileKind.Link: {
+        const to = depth < DEEPEST ? readLink(path) : null
+        if (to == null) return { kind: There.Nothing, real: "" }
+        const whole = joined(folderOf(path), to)
+        const { kind, real } = this._at(whole, depth + 1)
+        return { kind, real: this.keepsLinks ? "" : real == "" ? whole : real }
+      }
+      default: return { kind: There.Nothing, real: "" }
+    }
+  }
+
+  /// The path without links.
+  real(path: string): string {
+    const { real } = this.at(path)
+    return real == "" ? path.clone() : real
+  }
+
+  /// Has `work` look at the `package.json` in this folder. `null` if there is none.
+  package<R>(folder: string, work: (own_: Package) => R): R | null {
+    const seen = this._packages.see(folder, work)
+    if (seen != null) return seen
+    const path = `${folder}/package.json`
+    if (this.kind(path) != There.File) return null
+    try { this._packages.add(folder, packageFrom(folder, readFile(path))) } catch { return null }
+    return this._packages.see(folder, work)
+  }
+
+  /// The closest folder above with a `package.json`, or nothing. What is in `node_modules` does not belong to what is around it.
+  home(folder: string): string {
+    const old = this._homes.see(folder, home => home.clone())
+    if (old != null) return old
+    const found = folder.length <= 1 || folder.endsWith("/node_modules") ? "" : this.kind(`${folder}/package.json`) == There.File ? folder.clone() : this.home(folderOf(folder))
+    this._homes.add(folder, found.clone())
+    return found
+  }
+
+  /// These paths are new, gone or different.
+  mut forget(paths: string[]): void {
+    const { keepsLinks } = this
+    // With links left as they are, nobody knows what else a path is called.
+    this._places.deleteIf((key, place) => keepsLinks || paths.some(path => {
+      const { kind, real } = place
+      const own = real == "" ? key : real
+      return isIn(path, key) || isIn(path, own) || kind == There.Nothing && isIn(own, path)
+    }))
+    this._packages.deleteIf((key, _) => paths.some(path => isIn(path, key) || path.startsWith(key) && path.length == key.length + 13 && path.endsWith("/package.json")))
+    this._homes.deleteIf((_, _2) => true)
+  }
+}

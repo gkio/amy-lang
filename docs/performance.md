@@ -286,6 +286,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | 100,000 | 16.2 | 12.3 | 12.0 |
 | 1,000,000 | 20.2 | 15.2 | 14.1 |
 
+### Deleting from a small map asks for no memory again and again
+
+- **Why:** a map with ten texts took 13.9 ns for each entry that was deleted, more than Bun. The numbers that say which entries are gone grew in steps, and at a quarter of its entries the map was built again, for a handful of them.
+- **Decision:** these numbers get their room at once (`_coverAll`), and a map that never held more than 16 entries is not built again for being too empty. A loop passes deleted entries in one step anyway.
+  `_coverAll` is a function of its own, so that `_mark`, which each `delete` runs, stays short.
+- **Numbers:** M1 Max in use, the least of several in turns, ns for an entry. Ten texts, deleted from 10,000 maps: 13.7 → 11.0 with the first change, and 7.6 with both. In `benchmarks/collections`, ten numbers: 9.5 → 4.8.
+- **Cost:** in the same benchmark, deleting 10,000 numbers looked 4 to 10 % slower in most rounds, but no slower in a program of its own, and with the same number of instructions. Two other ways to
+  reserve the room did not change that, not even one that does nothing for large maps, so it probably is where the code lies in memory. That is not proven.
+- **Not a gap:** finding texts. Bun was ahead by up to a fifth only because it keeps the hash in the text object and the benchmark looked up the same objects again. With texts that were just made, it takes 5 to 11 times as long as Amy.
+
 ### Maps do not wait for the output (5ad7c9e, tests in [#91](https://github.com/gkio/amy-lang/pull/91))
 
 - **Why:** each map that grew took the lock of the output, only to see whether the random numbers of the hashes were there. 8 threads that made maps were as slow as one.
@@ -1377,6 +1387,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **A screen that waits for its next second** hid news for as long: only one alarm could be set, and a shorter one that came later was dropped. Now the newest one counts. Our own checks pressed a key first, which hid it.
 - **What misled us:** two versions with a cache each and one folder for both. Each one saw that the other had written its outputs, and built everything again.
 
+### Problems are put into text while the ones before are written ([#287](https://github.com/gkio/amy-lang/issues/287))
+
+- **Why:** 100,000 problems with their code are 38 MB of text. All of it at once would be in memory, so parts of 4,096 problems were made by all threads and then written by one, while the others
+  looked for work without finding any: 45 % of the processor time.
+- **Decision:** a task makes the next part while the last one is written. Files get a number in the order of their names, so that sorting compares two numbers and hardly ever paths. A line that is only
+  printable ASCII is found out without a way out of the loop, which looks at many bytes at once, and copied as a whole.
+- **Not taken:** counting lines again for each problem. An index of a file costs little, and is only made for files that are shown.
+- **Cost:** 2.5 MB, since two parts exist at a time.
+- **Numbers:** `full` 40 → 30 ms, `json` 33 → 26 ms, one thread 142 → 127 ms. The renderer of rustc takes 219 ms and codespan 103. What is left is mostly opening files and writing.
+- **Numbers of the module:** in its [README](../apps/problems/README.md#speed).
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -1402,6 +1423,96 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - Baselines above their box were aligned wrongly, and `grid-row: 1000000` took 246 MiB (#84). A box lost the margins at its top while it was measured (#96).
   What was in a row on one baseline could stay where it had only been tried, if the row was measured once more and then found to be placed already ([#180](https://github.com/gkio/amy-lang/pull/180)).
 - What was written before `__error()` could change the number that the program asked for (#88).
+
+### Names find their declarations by counting ([#277](https://github.com/gkio/amy-lang/issues/277))
+
+`apps/jsmodel` says what each name of a file means. Numbers are of `typescript.js` with 334,000 names that mean something, best of 20, three times in turns, M1 Max. All of it takes 20.5 ms, Oxc 22.3.
+
+- **One pass from the root down, over the list of nodes from its end.** Each node leaves its parts one number, with the scope and what the part is to it. Nothing calls itself, and what has no parts and is no
+  name ends at once. This is half of the time.
+- **Declarations are put together by scope by counting.** Then one list, with the last symbol of each name, says whether a scope has a name already. No scope has a map, and no pair of scope and name is hashed.
+- **Uses are resolved in the order of the text** with one list of what each name means right now. Each symbol keeps what it hides, so only the scopes between two uses are left and entered. Oxc keeps the unresolved
+  names of each scope and looks them up in the map of each scope around it.
+- **The 4,096 names looked up last** are found by three letters and the length, before anything is hashed: 4 % less time. Exact room for the symbols: another 0.5 to 1 %, and 3.6 MB less at most.
+
+- **Names that are declared twice cost 1 ms of 21** ([#293](https://github.com/gkio/amy-lang/issues/293)). While uses are resolved, the list of what each name means shows at each `var` in a block whether something is
+  between it and its function. In one scope, only names with several declarations are looked at again. No scope is searched for a name.
+
+Tried without a gain: not leaving a number at names behind a dot, which mean nothing (the same within 0.5 %). Not tried: a map of our own. The one of the library keeps bits of the hash beside each place already, and its
+random numbers keep it fast for names that somebody chose to be slow.
+
+### Data files: find all places first, then follow them ([#285](https://github.com/gkio/amy-lang/issues/285))
+
+`apps/data` reads JSON and YAML into one tree. Best of 20, in turns, M1 Max:
+
+| | At first | Now |
+| --- | --- | --- |
+| Six `package-lock.json`, 6.8 MB | 10.5 ms | 2.8 |
+| `pnpm-lock.yaml`, 2.1 MB | 5.3 ms | 3.4 |
+| JSON with 5 MB of source text | 11.9 ms | 6.1 |
+
+- **JSON waited for itself.** Where a text ends has to be known before the processor can look at the next one, about 105 cycles for each value. `apps/jsonfmt/index.amy` finds all quotes and signs 64 bytes at once, and `apps/data` now follows
+  these places. What has comments or mistakes is read again by a reader that goes byte by byte and explains itself. So the fast one never has to know why something is wrong.
+- **Plain and quoted texts of YAML** are looked through 64 bytes at once. Hashes in lockfiles are long, and spaces no longer stop it.
+- **Texts with escapes** are put together in a page of 4 KB, and all are behind each other in one text instead of one allocation for each. Escapes that follow each other, such as a line break and tabs, have a loop of their own: 9.8 → 6.3 ms.
+- **The tree has no lists:** what belongs to a value comes right behind it, and it knows where that ends. 16 bytes for each value, 10 allocations for a file.
+- **AmyRepo and AmyCalls** take as long as before, AmyBrew reads JSON 15 % faster.
+- **Without a gain:** a copy of the last bytes with zeros behind it, so that nobody asks whether the text has ended (4 %, and gone with the places), reading YAML through a pointer (nothing), and one text for all escapes alone (3 %).
+- **Still open:** sonic-rs reads texts full of escapes in 3.4 ms. We check the escapes when the places are found and read them again later.
+- **Changing one value reads the file twice and is still faster than `JSON.parse` with `JSON.stringify`** (11 against 32 ms for 6.8 MB). All changes become a list of small replacements, and the text between them is copied in one piece. Half of the time
+  is the check: the result is read again and compared. The reader takes the new text over and gives it back, instead of getting a copy: peak 51.0 to 44.2 MB, copied bytes 20.5 to 13.7 MB, time the same.
+
+### Code is written without spaces 64 bytes at once ([#278](https://github.com/gkio/amy-lang/issues/278))
+
+`apps/jsprint/output.amy` writes JavaScript from its text and not from its tree, so what nobody changed is copied. `typescript.js` with 9.1 MB, best of 10, three times in turns, M1 Max:
+
+| | At first | Words in a page | 64 bytes at once |
+| --- | --- | --- | --- |
+| Without spaces | 24.1 ms | 17.7 | 12.0 |
+| Without spaces, with a map | 45.7 ms | 42.0 | 18.3 |
+| As it was, with a map | 29.5 ms | 29.6 | 6.8 |
+
+- **Words are collected in a page of 4 KB** and appended together. Before, each of 750,000 words was one call to `push`. A table with one byte for each kind of node says whether it matters.
+- **`amy_marks` says where the spaces are in 64 bytes, `amy_words` where the words are.** From these come the end of each word and all marks for the map, without a look at single bytes. Text without spaces is in one line, so
+  the line is looked up once for each piece and not for each mark.
+- **What is seldom goes the old way:** files with spaces that are no ASCII, and maps of files that are no ASCII, whose columns count differently.
+- **Comments are searched for `@` and `#` first.** Only few have one, and then come the four words that keep a comment: 0.8 ms.
+- **Still open:** the first change by node makes a list of the parents of all nodes, 5 ms for the 945,000 of `typescript.js`.
+
+### Ways through code skip what has no branch ([#284](https://github.com/gkio/amy-lang/issues/284))
+
+`apps/jsmodel/flow.amy` finds the ways through a function as ESLint does. All 21,689 functions of `typescript.js`, best of 10, three times in turns, M1 Max: 32.4 ms at first, 16.3 now.
+
+- **Most expressions have no branch,** so nothing in them has to be looked at. One pass counts for each node how many before it can branch. If a node and the one in front of its first part have the same count, the whole
+  node is skipped: 25.0 to 16.3 ms, for 4 bytes for each node. In a `try` this does not hold, since whatever can fail is a branch there.
+- **Without lists that end at once:** 420,000 allocations became 7,500, and leaves get no entry on the stack of open nodes: 32.4 to 25.7 ms.
+- **Nodes that begin together are linked once,** from the outside to the inside. So a list in which parts come before their node can be walked from the outside without calling itself.
+
+Oxc needs 8.4 ms for its simpler graph, in a pass that it makes anyway. Not taken: the same here, since then all who ask for names would pay for it.
+
+### Source maps are read once and joined side by side
+
+`apps/jsprint` keeps a map as one array of marks with 20 bytes each and one of where the lines begin, instead of an array for each line. Numbers are of the map of `typescript.js` with 696,000 marks, best of 12, three times, M1 Max.
+
+- **Joining looks beside the last answer first.** What comes next in one text nearly always comes next in the text before too, so hardly any place needs a search. With the first step moved instead of copied: 12 to 14 instead of 55 to 57 ms.
+- **The way back counts lines instead of comparing.** Marks are put into their lines by counting, and in a line they are nearly in order. 9.0 instead of 23.5 ms. Lines far apart are still sorted by comparing, or a small map could ask for much memory.
+- **All numbers of a mark are checked in one test,** since each one that is wrong has a bit above the 31st: reading takes 20.4 instead of 20.9 ms. 8.7 of these are the JSON.
+
+`oxc_sourcemap` reads it in 17.4 to 17.7 ms. Rejected: a shortcut for numbers with one digit, which made reading 9 % slower.
+
+### Files are found from one pile of folders
+
+`apps/files` lists what Git would not ignore. Nearly all of the time is the system opening and reading folders, so the design is about asking less, and about not waiting.
+
+- **One pile, the last folder first.** Each thread takes a share of what is there, reads those folders and puts what is below back. It copies the rules of the folders above once and then needs no lock for them.
+- **Each folder is sorted where it is read,** with a folder counting as its name and a `/`. Put together, that is the order of whole paths, so nobody sorts 98,000 of them.
+- **6 threads, not 10.** On macOS more of them only wait for each other in the system: the same time, and 333 to 340 instead of 449 to 468 ms of processor time for VS Code.
+- **One call for a folder instead of two.** macOS says behind the entries whether these were all, as `readdir` knows as well.
+- **The matcher goes back only to the last `*` and the last `**`.** AmyRepo's own one tried all of them again. With the shared one its list of Linux (415 ignore files) takes 116 to 121 ms instead of 565, and 726 to 748 instead of
+  1,224 to 1,234 ms of processor time. VS Code is the same, 71 ms. AmyCalls on VS Code: 1.91 to 1.95 instead of 2.03 to 2.05 s, with 7 % more processor time, since it used one thread before.
+
+Against `rg --files`, which does not sort: 65 to 72 ms and 68 to 70 for VS Code, 109 to 113 and 104 to 111 for Linux. Medians of 9 in turns, three times, M1 Max. Rejected: reading level by level with `parallelMap`. That is less
+code and without locks, but it uses all threads, and was 0 to 7 ms slower.
 
 ### Watching files leaves some free for the rest of the program
 

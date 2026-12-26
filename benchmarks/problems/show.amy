@@ -1,0 +1,20 @@
+import { writeOutput } from "fs"
+import { now } from "clock"
+import { args } from "process"
+import { Plan, formatOf } from "../../apps/problems/plan"
+import { Level, Problem } from "../../apps/problems/problem"
+import { readFromDisk, show } from "../../apps/problems/show"
+const words = args()
+const folder = words[0]
+const limit = parseInt(words[2]) ?? 0
+const problems: Problem[] = Array.withRoom(100000)
+const begin = now()
+// As from many threads: not in order.
+for (let i = 0; i < 100000; i++) {
+  const k = i * 7919 % 100000
+  const at = k / 1000 * 230 + 13
+  problems.push({ level: k % 3 == 0 ? Level.Error : Level.Warning, code: "no-unused-vars", message: "This value is never used after it was set", file: `${folder}/f${k % 1000}.ts`, start: at, end: at + 5, label: "declared here", help: "delete it" })
+}
+const start = now()
+show(problems, { format: formatOf(words[1]) ?? panic("format"), limit, folder }, path => readFromDisk(path), part => { try { writeOutput(part) } catch { } })
+printError(`made ${(start - begin) / 1000000} ms, shown ${(now() - start) / 1000000} ms`)

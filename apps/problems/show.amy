@@ -1,0 +1,108 @@
+//! Sorts, counts and prints problems. See the README for an example.
+import { readFile } from "fs"
+import { jsonInto, lineInto, noteInto } from "./formats"
+import { fullInto } from "./full"
+import { Group, orderOf } from "./order"
+import { Format, Plan } from "./plan"
+import { Counts, Level, Problem } from "./problem"
+import { Sheets } from "./sheets"
+import { Group as Tasks } from "tasks"
+
+/// So many problems are put into text before they are written. More need more memory, and fewer leave threads without work.
+const BATCH = 4096
+
+export function readFromDisk(path: string): string | null { return try readFile(path) catch null }
+
+function counted(count: i64, name: string): string { return `${count} ${name}${count == 1 ? "" : "s"}` }
+
+/// `2 errors and 1 warning in 2 files`
+export function summaryOf(counts: Counts, hidden: i64 = 0): string {
+  const parts: string[] = []
+  if (counts.errors > 0) parts.push(counted(counts.errors, "error"))
+  if (counts.warnings > 0) parts.push(counted(counts.warnings, "warning"))
+  if (counts.notes > 0) parts.push(counted(counts.notes, "note"))
+  if (parts.length == 0) return "no problems"
+  let text = parts.length < 3 ? parts.join(" and ") : `${parts[0]}, ${parts[1]} and ${parts[2]}`
+  if (counts.files > 0) text += ` in ${counted(counts.files, "file")}`
+  return hidden > 0 ? `${text}, ${hidden} not shown` : text
+}
+
+/// The problems of one file, or some of them.
+function textOf(problems: Problem[], items: i64[], group: Group, plan: Plan, format: Format, isAlone: bool, read: (path: string) => string | null): string {
+  let out = ""
+  let sheets: Sheets = {}
+  for (const at of items.slice(group.from, group.to)) {
+    // A problem that talks about many other files must not keep them for all that follow.
+    if (sheets.list.length > 16) sheets = {}
+    switch (format) {
+      case Format.Full: fullInto(problems[at], mut sheets, plan, read, mut out)
+      case Format.Lines: lineInto(problems[at], mut sheets, plan, read, mut out)
+      case Format.Json: { if (out != "") out += ","; jsonInto(problems[at], mut sheets, read, mut out) }
+      case Format.GitHub: noteInto(problems[at], mut sheets, plan, isAlone, read, mut out)
+    }
+  }
+  return out
+}
+
+/// Writes the problems and says how many there are. `read` gets the path of a problem and is called by many threads, only for files
+/// that have to be shown, and once for each of them. `write` gets the text in pieces, in order.
+export function show(problems: Problem[], plan: Plan, read: (path: string) => string | null, write: (part: string) => void): Counts {
+  let counts: Counts = {}
+  const order = orderOf(problems)
+  for (const at of order.items) {
+    switch (problems[at].level) {
+      case Level.Error: counts.errors++
+      case Level.Warning: counts.warnings++
+      case Level.Note: counts.notes++
+    }
+  }
+  for (const group of order.groups) if (problems[order.items[group.from]].file != "") counts.files++
+
+  if (plan.format == Format.Json) write("{\"version\":1,\"problems\":[")
+  const limit = plan.format == Format.Full && plan.limit < order.items.length ? plan.limit : order.items.length
+  writeAll(problems, order.items, order.groups, limit, plan, plan.format, true, read, write)
+  switch (plan.format) {
+    case Format.Json: write(`],"errors":${counts.errors},"warnings":${counts.warnings},"notes":${counts.notes}}\n`)
+    case Format.Full: if (order.items.length > 0) write(`${summaryOf(counts, order.items.length - limit)}\n`)
+    default: { }
+  }
+  if (plan.notes) writeAll(problems, order.items, order.groups, order.items.length, plan, Format.GitHub, false, read, write)
+  return counts
+}
+
+/// The next problems from `next` on, up to `BATCH` or a little more: a file is never divided.
+function batchFrom(groups: Group[], mut next: i64, limit: i64): Group[] {
+  const batch: Group[] = []
+  let count = 0
+  while (next < groups.length && groups[next].from < limit && count < BATCH) {
+    const { from, to } = groups[next]
+    batch.push({ from, to: to < limit ? to : limit })
+    count += to - from
+    next++
+  }
+  return batch
+}
+
+function writeAll(problems: Problem[], items: i64[], groups: Group[], limit: i64, plan: Plan, format: Format, isAlone: bool, read: (path: string) => string | null, write: (part: string) => void) {
+  let next = 0
+  let isFirst = true
+  let batch = batchFrom(groups, mut next, limit)
+  if (batch.length == 0) return
+  const put = (texts: string[]) => {
+    for (const text of texts) {
+      if (!isFirst && format == Format.Json) write(",")
+      write(text)
+      isFirst = false
+    }
+  }
+  let texts = batch.parallelMap(group => textOf(problems, items, group, plan, format, isAlone, read))
+  while (true) {
+    batch = batchFrom(groups, mut next, limit)
+    if (batch.length == 0) { put(texts); return }
+    // While these are written, others make the next ones.
+    const tasks = new Tasks()
+    const coming = tasks.run(() => batch.parallelMap(group => textOf(problems, items, group, plan, format, isAlone, read)))
+    put(texts)
+    texts = coming.join()
+  }
+}

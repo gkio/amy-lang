@@ -1,7 +1,8 @@
 //! Which project needs which, and why: for each pair, the first place that says so. What settings say is worked out once and stays
 //! until one of them changes. What source files say is kept for each file, so that one that changed is all that is read again.
 
-import { Json, lineOf, parseJson } from "./json"
+import { lineOf } from "../problems/lines"
+import { Json, parseJson } from "./json"
 import { folderOf, isIn, joined } from "./path"
 import { EDGE, Part, Picture, Writer, dropped } from "./picture"
 import { Level } from "./problem"

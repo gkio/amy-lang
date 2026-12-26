@@ -1,0 +1,37 @@
+//! Writes what is in files, for conform.py: `events yaml|json|loose FILE...`. The events are those of the
+//! yaml-test-suite. Behind each file comes a line with `=`, and the reason if it was refused.
+import { readFile } from "fs"
+import { args } from "process"
+import { WITH_COMMENTS, readJson } from "../../apps/data/json"
+import { Data, Kind, Style } from "../../apps/data/tree"
+import { readYaml } from "../../apps/data/yaml"
+
+function escaped(text: string): string { return text.replaceAll("\\", "\\\\").replaceAll("\n", "\\n").replaceAll("\t", "\\t").replaceAll("\r", "\\r").replaceAll("\x08", "\\b") }
+
+function write(data: Data, node: i64, mut out: string): void {
+  let props = ""
+  if (data.anchor(node) != "") props += ` &${data.anchor(node)}`
+  if (data.tag(node) != "") props += ` <${data.tag(node)}>`
+  if (data.isAlias(node)) { out += `=ALI ${data.source(node)}\n`; return }
+  const kind = data.kind(node)
+  if (kind != Kind.List && kind != Kind.Object) {
+    const style = data.style(node)
+    const sign = style == Style.Single ? "'" : style == Style.Double ? "\"" : style == Style.Literal ? "|" : style == Style.Folded ? ">" : ":"
+    out += `=VAL${props} ${sign}${escaped(data.text(node))}\n`
+    return
+  }
+  const isFlow = data.style(node) == Style.Flow || data.style(node) == Style.Pair
+  out += kind == Kind.List ? `+SEQ${isFlow ? " []" : ""}${props}\n` : `+MAP${isFlow ? " {}" : ""}${props}\n`
+  for (let part = data.first(node); part < data.behind(node); part = data.next(part)) write(data, part, mut out)
+  out += kind == Kind.List ? "-SEQ\n" : "-MAP\n"
+}
+
+const words = args()
+const kind = words[0]
+for (const path of words.slice(1, words.length)) {
+  const text = try readFile(path)
+  const data = kind == "yaml" ? readYaml(text) : kind == "json" ? readJson(text) : readJson(text, WITH_COMMENTS)
+  let out = ""
+  if (data.mistakes.length == 0) for (const root of data.roots) write(data, root, mut out)
+  print(`${out}= ${data.said()}`)
+}

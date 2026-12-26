@@ -6,7 +6,8 @@
 //! and then all of them behind each other.
 
 import { readFile } from "fs"
-import { Json, Type, lineOf, quote } from "./json"
+import { lineOf } from "../problems/lines"
+import { Json, Type, quote } from "./json"
 import { Level, Problem } from "./problem"
 import { fitsProject } from "./workspace"
 

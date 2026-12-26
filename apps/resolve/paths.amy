@@ -1,0 +1,24 @@
+//! Paths as texts. Pure.
+
+export function isIn(folder: string, path: string): bool { return path.startsWith(folder) && (path.length == folder.length || path[folder.length] == "/") }
+
+/// The path without what follows the last `/`. That of `/a` is empty.
+export function folderOf(path: string): ref string {
+  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") return path.slice(0, i)
+  return path.slice(0, 0)
+}
+export function nameOf(path: string): ref string { return path.slice(folderOf(path).length + (path.includes("/") ? 1 : 0), path.length) }
+
+/// Follows a path from a folder, with its `.` and `..`. The top is an empty text.
+export function joined(folder: string, path: string): string {
+  let out = path.startsWith("/") ? "" : folder == "/" ? "" : folder.clone()
+  let start = 0
+  while (start <= path.length) {
+    const end = path.indexOf("/", start) ?? path.length
+    const part = path.slice(start, end)
+    if (part == "..") out = folderOf(out).clone()
+    else if (part != "." && part != "") { out += "/"; out += part }
+    start = end + 1
+  }
+  return out
+}

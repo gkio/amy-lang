@@ -1,0 +1,72 @@
+//! New code with holes, such as `$1 != null ? $1 : $2`, read once and used many times. Pure.
+import { parentsOf } from "../jsmodel/model"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { Kind, Tree } from "../jsparse/tree"
+import { isStatement } from "./brackets"
+
+export struct Hole { node: u32, number: u32 }
+
+export struct Shape {
+  tree: Tree
+  parents: u32[]
+  holes: Hole[]
+  /// The expression, or 0 for statements.
+  root: i64
+  /// The first and the last statement, or 0.
+  first: i64
+  last: i64
+  start: i64
+  end: i64
+}
+
+/// So that `await`, `yield`, `super`, `return` and `break` are possible. The code is in the braces of the loop.
+const BEFORE = "({ async* m() { for (;;) {"
+const AFTER = "\n} } })"
+
+/// `f<T>(x)` is a call, as in TypeScript, and not two comparisons.
+const LANGUAGES = [Language.Tsx, Language.TypeScript, Language.Jsx]
+
+export function shapeOf(code: string, isExpression: bool): Shape {
+  const inner = isExpression ? `(${code}\n)` : code
+  for (const language of LANGUAGES) {
+    const tree = parse(`${BEFORE}${inner}${AFTER}`, language, Goal.Script)
+    if (tree.problem != null) continue
+    const start = BEFORE.length
+    if (!isExpression) return statementsIn(tree, start, code.length, Kind.Block)
+    for (let node = tree.root(); node > 0; node--) {
+      if (tree.kind(node) != Kind.Paren || tree.start(node) != start) continue
+      return { holes: holesIn(tree), parents: parentsOf(tree), root: node - 1, first: 0, last: 0, start: tree.start(node - 1), end: tree.end(node - 1), tree }
+    }
+  }
+  // Imports and exports are only possible at the top.
+  if (!isExpression) for (const language of LANGUAGES) {
+    const tree = parse(code.clone(), language, Goal.Module)
+    if (tree.problem == null) return statementsIn(tree, 0, code.length, Kind.Program)
+  }
+  panic(`this is no ${isExpression ? "expression" : "statement"}: ${code}`)
+}
+
+function statementsIn(own tree: Tree, start: i64, length: i64, outer: Kind): Shape {
+  const parents = parentsOf(tree)
+  let first = 0
+  let last = 0
+  for (let node = 1; node < tree.nodes.length; node++) {
+    if (tree.start(node) < start || tree.end(node) > start + length || !isStatement(tree.kind(node))) continue
+    const parent = parents[node] as i64
+    if (tree.kind(parent) != outer || tree.start(parent) >= start && outer == Kind.Block) continue
+    if (first == 0) first = node
+    last = node
+  }
+  return { holes: holesIn(tree), parents, root: 0, first, last, start: first == 0 ? start : tree.start(first), end: last == 0 ? start : tree.end(last), tree }
+}
+
+function holesIn(tree: Tree): Hole[] {
+  const holes: Hole[] = []
+  for (let node = 1; node < tree.nodes.length; node++) {
+    if (tree.kind(node) != Kind.Name || tree.text[tree.start(node)] != "$") continue
+    const number = parseInt(tree.source(node).slice(1, tree.end(node) - tree.start(node)))
+    if (number != null && number > 0) holes.push({ node: node as u32, number: number as u32 })
+  }
+  return holes
+}

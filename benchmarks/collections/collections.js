@@ -29,12 +29,24 @@ function maps(name, keys, others, n) {
     for (let t = 0; t < times; t++) { const fresh = new Map(); for (let i = 0; i < n; i++) fresh.set(keys[i], i); full.push(fresh); }
   }, () => { let sum = 0; for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) if (full[t].delete(keys[(i * 7919 + 13) % n])) sum++; return sum; });
 }
+function freshKeys(keys, n) {
+  const times = n < 1000 ? 100000 / n : n < 100000 ? 20 : 1, map = new Map(), starts = [];
+  let length = 0;
+  for (let i = 0; i < n; i++) { map.set(keys[i], i); starts.push(length); length += keys[i].length; }
+  starts.push(length);
+  const all = keys.join("");
+  measure(`text find new ${n}`, n * times, () => {}, () => { let sum = 0; for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) { const at = (i * 7919 + 13) % n; sum += map.get(all.slice(starts[at], starts[at + 1])) ?? 0; } return sum; });
+}
 const [what, size] = process.argv.slice(2), n = Number(size);
 if (what == "numbers" || what == "texts") {
   const keys = [], others = [];
   for (let i = 0; i < n; i++) { keys.push(key(i)); others.push(key(i + n)); }
   if (what == "numbers") maps("number", keys, others, n);
-  else maps("text", keys.map(k => `key${k}`), others.map(k => `key${k}`), n);
+  else {
+    const texts = keys.map(k => `key${k}`);
+    maps("text", texts, others.map(k => `key${k}`), n);
+    freshKeys(texts, n);
+  }
 } else {
   const numbers = [];
   for (let i = 0; i < n; i++) numbers.push(key(i));

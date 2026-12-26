@@ -1,0 +1,93 @@
+import { test } from "test"
+import { Edit } from "./edit"
+import { WITH_COMMENTS, readJson } from "./json"
+import { Data, Kind, Style } from "./tree"
+import { readYaml } from "./yaml"
+
+/// What is in a node, in one line: lists in `[ ]`, objects in `{ }`, texts in quotes, and an alias with its name.
+function said(data: Data, node: i64): string {
+  if (data.isAlias(node)) return data.source(node).clone()
+  switch (data.kind(node)) {
+    case Kind.List: return `[${data.items(node).map(item => said(data, item)).join()}]`
+    case Kind.Object: return `{${data.pairs(node).map(one => `${said(data, one.key)}:${said(data, one.value)}`).join()}}`
+    case Kind.Text: return `"${data.text(node)}"`
+    case Kind.Null: return "null"
+    default: return data.text(node).clone()
+  }
+}
+function all(data: Data): string { return data.mistakes.length > 0 ? data.said() : data.roots.map(root => said(data, root)).join(" | ") }
+
+test("JSON with places, comments and all its mistakes", t => {
+  const text = "{\"name\": \"x\\u00e9\\ud83d\\ude00\\n\", // why\n \"big\": 9007199254740993, \"list\": [1.10, true, {\"a\": null},],}"
+  const data = readJson(text, WITH_COMMENTS)
+  t.is(all(data), "{\"name\":\"xé😀\n\",\"big\":9007199254740993,\"list\":[1.10,true,{\"a\":null}]}")
+  t.is(data.text.slice(data.start(data.at(["list", 2, "a"])), data.end(data.at(["list", 2]))), "null}")
+  t.is(data.at(["list", 7]) + data.at(["name", "a"]) + data.at(["none"]), 0)
+  t.is(data.comments.length, 1)
+  t.is(all(readJson(text)), "line 1, column 35: this file cannot have comments")
+  // It goes on where it is clear what was meant.
+  const wrong = readJson("{'a': 01, \"b\" 2 \"c\": [tru, \"\\q\"], \"d\":")
+  t.is(wrong.mistakes.map(one => `${one.start}`).join(), "1,6,14,16,22,28,38")
+  t.is(said(wrong, wrong.root()), "{\"a\":\"01\",\"b\":2,\"c\":[\"tru\",\"q\"],\"d\":null}")
+  t.is(readJson("[".repeat(100000)).mistakes.length, 1)
+  t.is(readJson(`${"[".repeat(100000)}${"]".repeat(100000)}`).mistakes.length, 0)
+})
+
+test("YAML with its kinds, ways to write and several documents", t => {
+  const text = "%TAG !e! tag:e.com,2000:\n--- # one\non: yes\nn: [0x1f, -.inf, 1e3, ~, '1', a: b]\n? [k]\n: |-\n  a\n   b\n\nf: >\n  a\n  b\n\n  c\ns: \"a\\tb\n   c\"\nt: !!str 1\nu: !e!x\n  y: &a 1\nl:\n- *a\n-\n...\nplain\n text\n"
+  const data = readYaml(text)
+  t.is(all(data), "{\"on\":\"yes\",\"n\":[0x1f,-.inf,1e3,null,\"1\",{\"a\":\"b\"}],[\"k\"]:\"a\n b\",\"f\":\"a b\nc\n\",\"s\":\"a\tb c\",\"t\":\"1\",\"u\":{\"y\":1},\"l\":[*a,null]} | \"plain text\"")
+  t.is(data.number(data.at(["n", 0])), 31.0)
+  t.is(data.number(data.at(["l", 0])), 1.0)
+  t.is(data.tag(data.at(["u"])), "tag:e.com,2000:x")
+  t.is(data.anchor(data.at(["u", "y"])), "a")
+  t.ok(data.style(data.at(["l", 1])) == Style.Empty && data.style(data.at(["f"])) == Style.Folded && data.style(data.at(["n", 5])) == Style.Pair)
+})
+
+test("YAML says what is wrong", t => {
+  const wrong: [string, string][] = [
+    ["a:\n\tb: 1", "line 2, column 2: a tab cannot indent"], ["a: b: c", "line 1, column 5: a key cannot be here; a text with `: ` needs quotes"], ["a: [1, 2\nb: 3", "line 2, column 1: this has to be indented further than the key in front of the bracket"],
+    ["a: *b", "line 1, column 4: no anchor in front of this has this name"], ["&a [*a]", "line 1, column 5: this contains itself"], ["a:\n  b: 1\n c: 2", "line 3, column 2: this is indented further than the keys above it"]
+  ]
+  for (const [text, reason] of wrong) t.is(all(readYaml(text)), reason)
+  t.is(readYaml("[".repeat(100000)).mistakes.length, 1)
+})
+
+test("merged keys, and keys that are there twice", t => {
+  const data = readYaml("base: &b {x: 1, y: 1}\nmore: &m {<<: [*b, *b], y: 2}\none: {<<: *m, z: 3}\ntwo: {a: 1, b: 2, a: 3}")
+  t.is(data.merged(data.at(["one"])).map(one => `${data.text(one.key)}${data.text(one.value)}`).join(), "z3,y2,x1")
+  t.is(data.at(["one", "x"]), 0)
+  t.is(data.doubles().map(one => `${data.start(one.first)} ${data.start(one.second)}`).join(), "78 90")
+  t.is(data.text(data.at(["two", "a"])), "3")
+})
+
+/// The file after some changes, or why they cannot be made.
+function after(text: string, isYaml: bool, change: (mut edit: Edit) => void throws Error): string {
+  try {
+    let edit = isYaml ? Edit.yaml(text.clone()) : Edit.json(text.clone(), WITH_COMMENTS)
+    change(mut edit)
+    return edit.done()
+  } catch (e) { return `${e.code} ${e.message}` }
+}
+
+test("changes in JSON leave the rest as it was", t => {
+  const text = "{\r\n\t\"files\": [\"a\", \"b\"],\r\n\t// ours\r\n\t\"deps\": {\r\n\t\t\"a\": \"1\", // one\r\n\t\t// two\r\n\t\t\"c\": \"3\"\r\n\t}\r\n}"
+  t.is(after(text, false, (mut e) => { try e.set(["deps", "b"], "2", { isSorted: true }); try e.set(["files", 2], "c"); try e.put(["deps", "e"], "{\"f\": [1]}"); try e.remove(["files", 0]) }),
+    "{\r\n\t\"files\": [\"b\", \"c\"],\r\n\t// ours\r\n\t\"deps\": {\r\n\t\t\"a\": \"1\", // one\r\n\t\t\"b\": \"2\",\r\n\t\t// two\r\n\t\t\"c\": \"3\",\r\n\t\t\"e\": {\r\n\t\t\t\"f\": [\r\n\t\t\t\t1\r\n\t\t\t]\r\n\t\t}\r\n\t}\r\n}")
+  t.is(after(text, false, (mut e) => { try e.remove(["deps", "c"]); try e.rename(["deps", "a"], "z"); try e.remove(["files"]) }), "{\r\n\t// ours\r\n\t\"deps\": {\r\n\t\t\"z\": \"1\" // one\r\n\t}\r\n}")
+  t.is(after(text, false, (mut e) => { try e.put(["deps"], "{\"c\": \"3\", \"a\": \"1\"}"); try e.set(["files", 1], "b") }), text)
+  t.is(after("{\"a\":1,\"b\":[1,2,3]}", false, (mut e) => { try e.put(["b"], "[1,3]"); try e.remove(["a"]); try e.put(["c", "d"], "{}") }), "{\"b\":[1,3],\"c\":{\"d\":{}}}")
+  t.is(after("{\"a\": 1}", false, (mut e) => { try e.set(["a", "b"], "2") }), "NO_PLACE a › b: this is no object")
+})
+
+test("changes in YAML leave the rest as it was", t => {
+  const text = "# top\npackages:\n  - 'a/*' # all\n\ncatalog:\n  # why\n  react: ^18 # c\n  '@a/b': 1.0.0\nnone: {}\n"
+  t.is(after(text, true, (mut e) => { try e.set(["catalog", "@z/y"], "1.10"); try e.set(["catalog", "react"], "on"); try e.remove(["catalog", "@a/b"]); try e.set(["packages", 1], "b"); try e.put(["none", "k"], "[1, \"a, b\"]") }),
+    "# top\npackages:\n  - 'a/*' # all\n  - 'b'\n\ncatalog:\n  # why\n  react: 'on' # c\n  '@z/y': '1.10'\nnone: { k: [1, 'a, b'] }\n")
+  t.is(after("- a: 1\n  b: 2\n- x", true, (mut e) => { try e.remove([0, "a"]); try e.set([1], "l1\nl2\n"); try e.put([2], "{\"c\": [null], \"d\": {\"e\": \"\"}}") }), "- b: 2\n- |\n  l1\n  l2\n- c:\n    - null\n  d:\n    e: ''")
+  t.is(after("a: &x {b: 1}\nc: *x\nd: *x # d\n", true, (mut e) => { try e.put(["d"], "{\"b\": 2}"); try e.put(["e"], "true") }), "a: &x {b: 1}\nc: *x\nd: # d\n  b: 2\ne: true\n")
+  t.is(after("a: &x {b: 1}\nc: *x\n", true, (mut e) => { try e.set(["a", "b"], "2") }), "SHARED the value at line 1, column 7 is also used at line 2, column 4, so both would change")
+  // The empty lines belong to the first text, and something new comes where the last line goes.
+  t.is(after("a: |+\n  x\n\nb:\n  # c:\n  - 1\nc:\n  d: 1\n  e: 2\n", true, (mut e) => { try e.remove(["b", 0]); try e.remove(["c", "e"]); try e.set(["f"], "g") }), "a: |+\n  x\n\nb: []\nc:\n  d: 1\nf: g\n")
+  t.is(after("# only this", true, (mut e) => { try e.set(["a", "b"], "c") }), "# only this\na:\n  b: c\n")
+})

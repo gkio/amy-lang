@@ -1,0 +1,85 @@
+//! Puts the places that somebody wrote into the text of a stack, as Node, Bun and browsers have it in `Error.stack`.
+import { readFile } from "fs"
+import { mapFor, pathOf } from "./address"
+import { Place, SourceMap } from "./map"
+
+/// The maps of made files. Each is read when somebody asks for the first time.
+export struct Maps {
+  /// What addresses in the network stand for: `["http://localhost:5173/", "/work/dist/"]`.
+  folders: [string, string][]
+  /// Maps that were wrong or not there. Each is named once.
+  warnings: string[] = []
+  _maps: SourceMap[] = []
+  /// The number of the map of a file, or -1 if it has none.
+  _known: Map<string, i64>
+
+  static of(own folders: [string, string][]): Maps { return { folders, _known: new Map() } }
+
+  /// Has a map of a file that is not on the disk.
+  mut add(path: string, own map: SourceMap) { this._known.set(path.clone(), this._maps.length); this._maps.push(map) }
+
+  mut find(path: string, line: i64, column: i64): Place | null {
+    let id = this._known.get(path) ?? -2
+    if (id == -2) {
+      id = -1
+      const text = try readFile(path) catch ""
+      try { const map = mapFor(text, path); if (map != null) { id = this._maps.length; this._maps.push(map) } } catch (e) { this.warnings.push(e.message) }
+      this._known.set(path.clone(), id)
+    }
+    return id < 0 ? null : this._maps[id].find(line, column)
+  }
+
+  /// The same text with the original places. Lines without a map stay as they are.
+  mut stack(text: string): string {
+    let out = ""
+    let isFirst = true
+    for (const line of text.split("\n")) {
+      if (!isFirst) out += "\n"
+      isFirst = false
+      const spot = spotIn(line)
+      const place = spot == null ? null : this.find(this._pathOf(line.slice(spot.start, spot.colon)), spot.line - 1, spot.column - 1)
+      if (spot == null || place == null || place.source == "") { out += line; continue }
+      out += line.slice(0, spot.start)
+      out += `${place.source}:${place.line + 1}:${place.column + 1}`
+      out += line.slice(spot.end, line.length)
+    }
+    return out
+  }
+
+  _pathOf(address: string): string {
+    for (const [front, folder] of this.folders) if (address.startsWith(front)) return `${folder}${pathOf(address.slice(front.length, address.length))}`
+    return address.startsWith("file://") ? pathOf(address) : address.clone()
+  }
+}
+
+/// Where in a line `path:12:34` is: the path from `start` to `colon`, and all of it up to `end`. Both numbers begin with 1.
+struct Spot { start: i64, colon: i64, end: i64, line: i64, column: i64 }
+
+/// `at name (path:1:2)` and `at path:1:2` of V8 and Bun, `name@path:1:2` of Firefox and Safari.
+function spotIn(line: string): Spot | null {
+  let end = line.trimEnd().length
+  const isClosed = end > 0 && line[end - 1] == ")"
+  if (isClosed) end--
+  const second = numberBefore(line, end)
+  if (second == end || second == 0 || line[second - 1] != ":") return null
+  const first = numberBefore(line, second - 1)
+  if (first == second - 1 || first == 0 || line[first - 1] != ":") return null
+  let start = 0
+  while (start < end && line[start] <= " ") start++
+  if (line.slice(start, end).startsWith("at ")) {
+    start += 3
+    if (isClosed) start = (line.indexOf(" (", start - 1) ?? 0) + 2
+    else if (line.slice(start, end).startsWith("async ")) start += 6
+  } else {
+    const at = line.indexOf("@")
+    if (at == null || isClosed) return null
+    start = at + 1
+  }
+  if (start >= first - 1) return null
+  return { start, colon: first - 1, end, line: parseInt(line.slice(first, second - 1)) ?? 0, column: parseInt(line.slice(second, end)) ?? 0 }
+}
+function numberBefore(line: string, end: i64): i64 {
+  let at = end
+  while (at > 0 && line[at - 1] >= "0" && line[at - 1] <= "9") at--
+  return at
+}

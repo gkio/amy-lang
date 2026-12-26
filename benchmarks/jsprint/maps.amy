@@ -1,0 +1,26 @@
+//! Makes changes of every sort to a file, and writes it with its map, for maps.cjs: `maps FILE OUT true|false`. The last one is whether without spaces.
+import { readFile, writeFile } from "fs"
+import { args } from "process"
+import { Changes, write } from "../../apps/jsprint/change"
+import { parse } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { parentsOf } from "../../apps/jsmodel/model"
+import { HAS_VALUE, Kind } from "../../apps/jsparse/tree"
+const path = args()[0]
+const tree = parse(try readFile(path), path.endsWith("ts") ? Language.TypeScript : Language.JavaScript, Goal.Either)
+let changes = Changes.empty()
+const parents = parentsOf(tree)
+let count = 0
+let first = 0
+for (let n = 1; n < tree.nodes.length; n++) {
+  if (tree.kind(n) == Kind.Logical && tree.source(n).includes("??")) { changes.code(tree, n, "$1 != null ? $1 : $2", [tree.firstPart(n), n - 1]); count++ }
+  if (tree.kind(n) == Kind.Conditional && n % 3 == 0) { const parts = tree.parts(n); changes.code(tree, n, "!$1 ? $3 : $2", parts); count++ }
+  if (tree.kind(n) == Kind.ExpressionStatement && (tree.kind(parents[n] as i64) == Kind.Block || tree.kind(parents[n] as i64) == Kind.Program) && n % 5 == 0) { changes.before(tree.start(n), "count(1);"); count++ }
+  if (tree.kind(n) == Kind.Declarator && n % 7 == 0 && tree.has(n, HAS_VALUE)) { changes.wrap(tree.start(n - 1), tree.end(n - 1), "log(", ")"); count++ }
+}
+const parts = tree.parts(tree.root())
+for (let i = 1; i < parts.length; i++) if (tree.kind(parts[i]) == Kind.Function && i % 4 == 0) { changes.moveBefore(tree, parts[i], parts[1]); count++ }
+const made = try write(tree, changes, { minify: args()[2] == "true", path: "source.js" })
+try writeFile(args()[1], made.text)
+try writeFile(`${args()[1]}.map`, made.map.write())
+print(`${count} changes, ${made.map.marks.length} marks`)

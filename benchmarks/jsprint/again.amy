@@ -1,0 +1,58 @@
+//! Writes many texts without spaces and comments, reads each again and compares the trees, for conform.py: `again <file>`. The file is one as for
+//! `benchmarks/jsparse/batch.amy`. Prints what differs, and how many are the same at the end.
+import { readFile } from "fs"
+import { args } from "process"
+import { parse } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { Kind, Tree } from "../../apps/jsparse/tree"
+import { Changes, write } from "../../apps/jsprint/change"
+
+const languages: Language[] = [Language.JavaScript, Language.Jsx, Language.TypeScript, Language.Tsx, Language.Declarations]
+const goals: Goal[] = [Goal.Script, Goal.Module, Goal.Either]
+const all = try readFile(args()[0])
+const none = Changes.empty()
+let at = 0
+let number = 0
+let same = 0
+let refused = 0
+let before = 0
+let after = 0
+while (at < all.length) {
+  const line = all.indexOf("\n", at) ?? all.length
+  const words = all.slice(at, line).split(" ")
+  const start = line + 1
+  const end = start + (parseInt(words[3]) ?? 0)
+  at = end
+  number++
+  const language = languages[parseInt(words[0]) ?? 0]
+  const goal = goals[parseInt(words[1]) ?? 0]
+  const tree = parse(all.slice(start, end).clone(), language, goal)
+  if (tree.problem != null) { refused++; continue }
+  const { text } = try write(tree, none, { minify: true })
+  before += tree.text.length
+  after += text.length
+  const other = parse(text.clone(), language, goal)
+  const problem = other.problem
+  if (problem != null) { print(`${number} ${problem.message}: ${JSON.stringify(part(text, problem.at))}`); continue }
+  const wrong = difference(tree, other)
+  if (wrong < 0) { same++; continue }
+  print(`${number} differs: ${JSON.stringify(part(tree.text, tree.start(wrong < tree.nodes.length ? wrong : 0)))} became ${JSON.stringify(part(text, other.start(wrong < other.nodes.length ? wrong : 0)))}`)
+}
+print(`same ${same} refused ${refused} bytes ${before} ${after}`)
+
+function part(text: string, at: i64): string { return text.slice(at > 30 ? at - 30 : 0, at + 50 < text.length ? at + 50 : text.length).clone() }
+
+/// The first node that is not the same, or -1. The flag of `...x` only says whether a comma follows.
+function difference(a: Tree, b: Tree): i64 {
+  for (let i = 1; i < a.nodes.length && i < b.nodes.length; i++) {
+    const one = a.nodes[i]
+    const other = b.nodes[i]
+    if (one.kind != other.kind || one.flags != other.flags && one.kind != Kind.Spread || one.first != other.first) return i
+    if (one.first as i64 == i && one.kind != Kind.Block && one.kind != Kind.ClassBody && one.kind != Kind.InterfaceBody && one.kind != Kind.JsxEmpty && one.kind != Kind.Program && isText(one.kind) && a.source(i) != b.source(i)) return i
+  }
+  return a.nodes.length == b.nodes.length ? -1 : a.nodes.length < b.nodes.length ? a.nodes.length : b.nodes.length
+}
+
+function isText(kind: Kind): bool {
+  return kind == Kind.Name || kind == Kind.PrivateName || kind == Kind.String || kind == Kind.Number || kind == Kind.BigInt || kind == Kind.Regex || kind == Kind.TemplateElement || kind == Kind.JsxText || kind == Kind.JsxName || kind == Kind.Hashbang
+}

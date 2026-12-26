@@ -1,0 +1,34 @@
+//! Writes one file with `apps/jsprint` many times: `speed FILE TIMES WHAT`. WHAT is plain, plainmap, squeeze, squeezemap, changes, changesmap or all.
+import { readFile } from "fs"
+import { args } from "process"
+import { now } from "clock"
+import { Changes, write } from "../../apps/jsprint/change"
+import { parse } from "../../apps/jsparse/parse"
+import { Goal, Language } from "../../apps/jsparse/scan"
+import { Kind, Tree } from "../../apps/jsparse/tree"
+function changed(tree: Tree, isChanged: bool): Changes {
+  let changes = Changes.empty()
+  if (isChanged) for (let n = 1; n < tree.nodes.length; n++) if (tree.kind(n) == Kind.Logical && tree.source(n).includes("??")) changes.code(tree, n, "$1 != null ? $1 : $2", [tree.firstPart(n), n - 1])
+  return changes
+}
+function best(name: string, tree: Tree, times: i64, isChanged: bool, minify: bool, path: string): void throws {
+  const changes = changed(tree, isChanged)
+  let best = 1000000000
+  let size = 0
+  for (let i = 0; i < times; i++) {
+    const start = now()
+    size = (try write(tree, changes, { minify, path })).text.length
+    const time = now() - start
+    if (time < best) best = time
+  }
+  print(`${name} ${best / 1000} us ${size}`)
+}
+const tree = parse(try readFile(args()[0]), Language.JavaScript, Goal.Either)
+const times = parseInt(args()[1]) ?? 1
+const what = args()[2]
+if (what == "all" || what == "plain") try best("plain", tree, times, false, false, "")
+if (what == "all" || what == "plainmap") try best("plain map", tree, times, false, false, "a.js")
+if (what == "all" || what == "squeeze") try best("squeeze", tree, times, false, true, "")
+if (what == "all" || what == "squeezemap") try best("squeeze map", tree, times, false, true, "a.js")
+if (what == "all" || what == "changes") try best("changes", tree, times, true, false, "")
+if (what == "all" || what == "changesmap") try best("changes squeeze map", tree, times, true, true, "a.js")

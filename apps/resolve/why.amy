@@ -1,0 +1,82 @@
+//! Says why an import means nothing, and what helps. Only runs once something is wrong, so it can ask the disk a little more.
+import { readFolder } from "fs"
+import { Kind } from "../data/tree"
+import { Level, Place, Problem } from "../problems/problem"
+import { folderOf, nameOf } from "./paths"
+import { Reason, Resolver, Way, isPath } from "./resolve"
+
+/// `start` and `end` are the place of the name in the file, or -1.
+export function whyMissing(resolver: Resolver, file: string, name: string, way: Way, start: i64 = -1, end: i64 = -1): Problem {
+  const { reason, at, node } = resolver.trace(file, name, way)
+  const home = folderOf(at)
+  let problem: Problem = { level: Level.Error, message: `cannot find \`${name}\``, code: "import-not-found", file: file.clone(), start, end }
+  switch (reason) {
+    case Reason.NoPackage: {
+      problem.message = `the package \`${at}\` is not installed`
+      problem.help = resolver.ownPackage(at) != "" ? "it is a part of this project: add it to `dependencies` and install" : `add it to \`dependencies\` and install, or write \`./${name}\` if a file is meant`
+    }
+    case Reason.NoFile: {
+      problem.message = isPath(name) ? `there is no file \`${name}\`` : `\`${name}\` leads to ${at}, which is not there`
+      const near = nearTo(at)
+      problem.help = near != "" ? `there is \`${near}\`: the name has to be the same, with its ending` : isPath(name) ? "" : "the package may have to be built first"
+    }
+    case Reason.IsFolder: {
+      problem.message = `\`${name}\` is a folder`
+      problem.help = resolver.options.isExact && way == Way.Import ? "name a file in it, such as `index.js`: `import` in Node does not look for one" : "it has no `package.json` that names a file, and no `index` file"
+    }
+    case Reason.NotExported: {
+      problem.message = `\`${name}\` is not in \`exports\` of its package`
+      problem.places = placesOf(resolver, home, node, "only what is here can be imported")
+      problem.help = "import one of these names instead"
+    }
+    case Reason.NoCondition: {
+      const there = resolver.disk.package(home, one => { let all: string[] = []; one.conditions(node, mut all); return all }) ?? []
+      problem.message = `\`${name}\` is only there for ${there.map(one => `\`${one}\``).join(", ")}`
+      problem.places = placesOf(resolver, home, node, `none of these holds for ${way == Way.Require ? "`require`" : way == Way.Style ? "a style sheet" : "`import`"}`)
+      problem.help = way == Way.Require && there.includes("import") ? "use `import` instead of `require`" : way == Way.Import && there.includes("require") ? "use `require`, or a newer version of the package" : "add one of these conditions to the settings"
+    }
+    case Reason.NotImported: {
+      problem.message = `\`${name}\` is not in \`imports\` of ${at == "" ? "any `package.json`" : at}`
+      problem.places = placesOf(resolver, home, node, "")
+      problem.help = "names with `#` have to be there"
+    }
+    case Reason.BadPackage: {
+      const said = resolver.disk.package(home, one => one.problem.clone()) ?? ""
+      problem.message = said == "" ? `\`exports\` in ${at} has names with and without a dot in front` : `${at} has a mistake: ${said}`
+      problem.places = placesOf(resolver, home, node, "")
+      problem.help = said == "" ? "write either only conditions, or only names such as `.` and `./part`" : ""
+    }
+    case Reason.BadTarget: {
+      problem.message = `\`${name}\` leads out of its package`
+      problem.places = placesOf(resolver, home, node, "this has to begin with `./` and stay in the package")
+    }
+    case Reason.YarnPnp: {
+      problem.message = `\`${name}\` cannot be found: this project uses Yarn Plug'n'Play, which has no \`node_modules\``
+      problem.help = "write `nodeLinker: node-modules` into `.yarnrc.yml`, and run `yarn install`"
+    }
+    default: problem.message = `\`${name}\` cannot be the name of a module`
+  }
+  return problem
+}
+
+/// The place in a `package.json` that decided.
+function placesOf(resolver: Resolver, folder: string, node: i64, label: string): Place[] {
+  if (node <= 0) return []
+  const place = resolver.disk.package(folder, one => ({ file: `${folder}/package.json`, start: one.file.start(node), end: one.file.end(node), label: label.clone() } as Place))
+  return place == null ? [] : [place]
+}
+
+/// A file beside a missing one that differs only in its ending, or in large and small letters.
+function nearTo(path: string): string {
+  const name = nameOf(path)
+  try {
+    for (const entry of readFolder(folderOf(path))) if (!entry.isFolder && isLike(withoutEnding(entry.name), withoutEnding(name))) return entry.name.clone()
+  } catch { }
+  return ""
+}
+function withoutEnding(name: string): ref string { return name.slice(0, name.indexOf(".", 1) ?? name.length) }
+function isLike(a: string, b: string): bool {
+  if (a.length != b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] != b[i] && ((a[i] | 32) != (b[i] | 32) || (a[i] | 32) < "a" || (a[i] | 32) > "z")) return false
+  return true
+}

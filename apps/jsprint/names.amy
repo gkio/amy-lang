@@ -1,0 +1,21 @@
+//! New names for a file. Pure.
+import { Model } from "../jsmodel/model"
+
+/// The names that a file uses anywhere, also those that it only expects from outside. So a new one clashes with nothing, wherever it is put.
+export struct Names {
+  _taken: Map<string, bool>
+
+  static of(model: Model): Names {
+    let taken = new Map<string, bool>()
+    for (const name of model.names) taken.set(name.clone(), true)
+    return { _taken: taken }
+  }
+
+  /// `wanted`, or with a number behind it if there is one already. It is taken from then on.
+  mut take(wanted: string): string {
+    let name = wanted.clone()
+    for (let i = 2; this._taken.has(name); i++) name = `${wanted}${i}`
+    this._taken.set(name.clone(), true)
+    return name
+  }
+}

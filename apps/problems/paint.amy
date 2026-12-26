@@ -1,0 +1,116 @@
+//! Text as a terminal shows it: how wide it is, and with names for what would move the cursor or hide.
+import { WIDTHS } from "./widths"
+
+/// Where a tab goes to.
+const TAB = 4
+const HEX = "0123456789ABCDEF"
+
+function widthOf(c: i64): i64 {
+  if (c < 0x300) return 1
+  let low = 0
+  let high = WIDTHS.length
+  while (high - low > 1) {
+    const middle = (low + high) / 2
+    if ((WIDTHS[middle] >> 2) as i64 <= c) low = middle
+    else high = middle
+  }
+  return (WIDTHS[low] & 3) as i64
+}
+
+/// Moves the cursor, turns the order of letters around or cannot be seen. Whoever reads code has to know that it is there.
+function isHidden(c: i64): bool {
+  return c >= 0x80 && c < 0xa0 || c == 0xad || c == 0x61c || c == 0x180e || c == 0x200b || c == 0x200e || c == 0x200f || c >= 0x2028 && c <= 0x202e ||
+    c >= 0x2060 && c <= 0x206f || c == 0xfeff || c >= 0xe0000 && c <= 0xe007f
+}
+
+function isPicture(c: i64): bool { return c >= 0x1f000 && c < 0x1fb00 || c >= 0x2190 && c < 0x2c00 || c == 0xa9 || c == 0xae || c == 0x203c || c == 0x2049 || c == 0x3030 || c == 0x303d || c == 0x3297 || c == 0x3299 }
+
+/// The character at `at` and how many bytes it has, or -1 and 1 if the bytes are none.
+function characterAt(text: string, at: i64, to: i64): [i64, i64] {
+  const c = text[at] as i64
+  if (c < 0x80) return [c, 1]
+  const size = c >= 0xf0 && c < 0xf5 ? 4 : c >= 0xe0 && c < 0xf0 ? 3 : c >= 0xc2 && c < 0xe0 ? 2 : 0
+  if (size == 0 || at + size > to) return [-1, 1]
+  let code = c & (0x7f >> size)
+  for (let i = 1; i < size; i++) {
+    if ((text[at + i] & 0xc0) != 0x80) return [-1, 1]
+    code = code << 6 | (text[at + i] & 0x3f) as i64
+  }
+  return [code, size]
+}
+
+function nameInto(c: i64, mut out: string) {
+  out += "<U+"
+  for (let i = c > 0xffff ? 4 : 3; i >= 0; i--) { const digit = c >> (i * 4) & 15; out += HEX.slice(digit, digit + 1) }
+  out += ">"
+}
+
+/// Only letters, digits, signs and spaces of ASCII, as nearly all lines. Without a way out, it looks at many bytes at once.
+function isPlain(text: string): bool {
+  let others = 0
+  for (const c of text.bytes()) others += (c - 0x20 >= 0x5f) as i64
+  return others == 0
+}
+
+/// Adds these bytes of a line to `out` as they can be shown, and returns the column behind them. `out` only gets something if `isShown`.
+export function paint(text: string, from: i64, to: i64, start: i64, isShown: bool, mut out: string): i64 {
+  if (isPlain(text.slice(from, to))) {
+    if (isShown) out += text.slice(from, to)
+    return start + to - from
+  }
+  let column = start
+  let at = from
+  let before = 0                                       // the last character that takes room
+  let isJoined = false
+  while (at < to) {
+    const run = at
+    while (at < to && text[at] >= " " && text[at] < 0x7f) at++
+    if (at > run) {
+      if (isShown) out += text.slice(run, at)
+      column += at - run
+      before = text[at - 1] as i64
+      isJoined = false
+      if (at == to) break
+    }
+    const [c, size] = characterAt(text, at, to)
+    if (c == 9) {
+      const wide = TAB - column % TAB
+      if (isShown) out += "    ".slice(0, wide)
+      column += wide
+    } else if (c < 0) {
+      if (isShown) out += "\u{fffd}"
+      column++
+    } else if (c < 0x20 || c == 0x7f) {
+      // ␀ to ␟ and ␡ have their own characters: U+2400 to U+241F, and U+2421.
+      if (isShown) { const at = (c == 0x7f ? 0x21 : c) * 3; out += SIGNS.slice(at, at + 3) }
+      column++
+    } else if (isHidden(c) && !(c >= 0xe0000 && before == 0x1f3f4)) {
+      if (isShown) nameInto(c, mut out)
+      column += c > 0xffff ? 9 : 8
+    } else {
+      if (isShown) out += text.slice(at, at + size)
+      if (c == 0x200d) { isJoined = isPicture(before); at += size; continue }
+      const wide = widthOf(c)
+      // Several characters can be one picture: a family, a color of the skin, and the mark that asks for a picture.
+      if (c == 0xfe0f && (isPicture(before) || before < 0x80) && widthOf(before) == 1) { column++; before = 0x1f600 }
+      else if (!(isJoined && isPicture(c)) && !(c >= 0x1f3fb && c <= 0x1f3ff && isPicture(before))) column += wide
+      if (wide > 0) before = c
+    }
+    isJoined = false
+    at += size
+  }
+  return column
+}
+
+const SIGNS = "␀␁␂␃␄␅␆␇␈␉␊␋␌␍␎␏␐␑␒␓␔␕␖␗␘␙␚␛␜␝␞␟␠␡"
+
+/// A message in one line.
+export function plain(text: string, mut out: string) {
+  if (!text.includes("\n")) { paint(text, 0, text.length, 0, true, mut out); return }
+  let start = 0
+  for (const line of text.split("\n")) {
+    if (start > 0) out += " "
+    start = 1
+    paint(line, 0, line.endsWith("\r") ? line.length - 1 : line.length, 0, true, mut out)
+  }
+}

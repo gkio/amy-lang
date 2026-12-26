@@ -1,0 +1,72 @@
+import { exists, writeFile } from "fs"
+import { run } from "../amyshrink/host"
+import { test } from "test"
+import { makeFolders } from "../amyrepo/cache"
+import { folderOf } from "../amyrepo/path"
+import { Glob } from "./glob"
+import { Nearest } from "./nearest"
+import { Ignores, Wanted, listFiles } from "./walk"
+
+function fits(pattern: string, path: string): bool throws { return (try Glob.of(pattern, {})).fits(path) }
+
+test("patterns", t => {
+  const cases: [string, string, bool][] = [
+    ["**/*.ts", "a.ts", true], ["**/*.ts", "a/b.ts", true], ["**/*.ts", "a/.b.ts", false], ["**/*.ts", ".a/b.ts", false], ["src/**/*.ts", "srcs/a.ts", false],
+    ["src/**/b/*.js", "src/b/x/b/c.js", true], ["*", "a/b", false], [".*", ".a", true], ["?.ts", "é.ts", true], ["[[:digit:]]*", "1a", true],
+    ["a.{ts,js}", "a.js", true], ["{1..3}.md", "2.md", true], ["{a,b[}]}", "b}", true], ["\\*", "*", true], ["\\*", "a", false],
+    ["*.@(c|m)ts", "a.mts", true], ["!(a|b).ts", "b.ts", false], ["*.!(d).ts", "a.d.ts", false], ["a/**", "a", false],
+  ]
+  for (const [pattern, path, want] of cases) t.is(`${pattern} ${path} ${try fits(pattern, path)}`, `${pattern} ${path} ${want}`)
+  // Trying each way would take longer than anybody waits.
+  t.is(try fits("*a*a*a*a*a*a*a*a*a*a*a*b", "a".repeat(200)), false)
+  for (const [wrong, place] of [["src/[a", "src/[a:5"], ["{a,{b}", "{a,{b}:1"], ["a\\", "a\\:2"], ["{1..9999}", "{1..9999}:1"]] as [string, string][]) {
+    let said = ""
+    try { Glob.of(wrong, {}) } catch (e) { said = e.message }
+    t.is(said.slice(0, place.length), place)
+  }
+})
+
+extern function getpid(): i32
+
+/// A repository, with one inside of it.
+function make(name: string): string throws {
+  let root = ""
+  unsafe { root = `/tmp/amy-files-${getpid()}-${name}` }
+  const files: [string, string][] = [
+    [".git/info/exclude", "secret\n"], [".gitignore", "*.log\n/out/\n"], [".lintignore", "!keep.log\nskip.ts\n"], ["a.ts", ""], ["a/b.ts", ""], ["a-b.ts", ""], ["a/keep.log", ""],
+    ["a/.gitignore", "!b.log\nc.ts\n"], ["a/b.log", ""], ["a/c.ts", ""], ["a/secret", ""], ["a/skip.ts", ""], ["out/x.ts", ""], ["node_modules/x.ts", ""],
+    ["inner/.git/HEAD", ""], ["inner/x.log", ""], ["z/out/y.ts", ""],
+  ]
+  for (const [path, text] of files) { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+  return root
+}
+
+function names(own wanted: Wanted): string throws { return (try listFiles(wanted)).files.join(" ") }
+
+test("a walk", t => {
+  const root = try make("walk")
+  t.is(try names({ folder: root }), ".gitignore .lintignore a-b.ts a.ts a/.gitignore a/b.log a/b.ts a/skip.ts inner/x.log z/out/y.ts")
+  t.is(try names({ folder: root, ignoreFiles: [".lintignore"], take: ["**/*.{ts,log}"] }), "a-b.ts a.ts a/b.log a/b.ts a/keep.log inner/x.log z/out/y.ts")
+  // From inside, the rules of the folders above count too, and a pattern can lead out again.
+  t.is(try names({ folder: `${root}/a`, take: ["*.ts", "../z/**"] }), "../z/out/y.ts b.ts skip.ts")
+  t.is(try names({ folder: root, take: ["**/*.ts"], leave: ["a/"] }), "a-b.ts a.ts z/out/y.ts")
+  let ignores = try Ignores.of({ folder: root })
+  t.is([ignores.has("a/c.ts"), ignores.has("a/b.ts"), ignores.has("out/new/file"), ignores.has("a/secret"), ignores.has("inner/x.log")].map(one => `${one}`).join(" "), "true false true true false")
+  try run(["rm", "-rf", root])
+})
+
+test("settings", t => {
+  const root = try make("settings")
+  try writeFile(`${root}/one.json`, "")
+  try writeFile(`${root}/z/two.json`, "")
+  let nearest = Nearest.of(["one.json", "two.json"])
+  t.is(try nearest.find(`${root}/a`), `${root}/one.json`)
+  t.is(try nearest.find(`${root}/z/out`), `${root}/z/two.json`)
+  try writeFile(`${root}/a/one.json`, "")
+  try writeFile(`${root}/a/two.json`, "")
+  let again = Nearest.of(["one.json", "two.json"])
+  let code = ""
+  try { again.find(`${root}/a`) } catch (e) { code = e.code }
+  t.is(code, "TWO_SETTINGS")
+  try run(["rm", "-rf", root])
+})
