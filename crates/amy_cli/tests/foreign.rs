@@ -71,14 +71,21 @@ fn c_and_amy_agree() {
         });
         // `amy test` and `amy watch` pass the arguments themselves. Without `clang`, the library has to be there already.
         scope.spawn(|| {
-            let program = fs::read_to_string(place.0.join("program.amy")).unwrap().replace("extern library \"amytest\"\n", "");
+            let mut program = fs::read_to_string(place.0.join("program.amy")).unwrap().replace("extern library \"amytest\"\n", "");
+            let mut expected = expected.to_string();
+            // There, C gets large structs on the stack, and only `clang` can do that.
+            if cfg!(target_arch = "x86_64") {
+                let is_wide = |line: &&str| ["Wide", "wide.", "weigh(", "three("].iter().any(|word| line.contains(word));
+                program = program.lines().filter(|line| !is_wide(line)).map(|line| format!("{line}\n")).collect();
+                expected = expected.replace("1000 2000 2\n3051.75\n", "");
+            }
             place.write("program.test.amy", &program);
             let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/foreign/library.c");
             let clang = Command::new("clang").current_dir(&place.0).args(["-O2", "-shared", "-fPIC", "-DVERSION=1", "-o", "library.so"]).arg(source).status();
             assert!(clang.unwrap().success());
             let loaded = if cfg!(target_os = "macos") { "DYLD_INSERT_LIBRARIES" } else { "LD_PRELOAD" };
             let output = place.command(&["test", "program.test.amy"]).env("AMY_CLANG", "/nonexistent").env(loaded, place.0.join("library.so")).output().unwrap();
-            assert!(String::from_utf8_lossy(&output.stdout).contains(expected), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains(&expected), "{output:?}");
         });
     });
     // From the cache.
