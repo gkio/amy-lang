@@ -15,13 +15,15 @@ pub struct Target {
     pub system: System,
     /// ARM with 64 bits, or else x86-64, if it is not for the web.
     pub arm: bool,
+    /// Any x86-64, also one that has nothing newer than SSE2. `--cpu` says otherwise.
+    pub basic: bool,
 }
 
 const NAMES: [(&str, Target, &str); 5] = [
-    ("macos-arm64", Target { system: System::Mac, arm: true }, "arm64-apple-macosx"),
-    ("macos-x64", Target { system: System::Mac, arm: false }, "x86_64-apple-macosx"),
-    ("linux-arm64", Target { system: System::Linux, arm: true }, "aarch64-linux-gnu"),
-    ("linux-x64", Target { system: System::Linux, arm: false }, "x86_64-linux-gnu"),
+    ("macos-arm64", Target { system: System::Mac, arm: true, basic: false }, "arm64-apple-macosx"),
+    ("macos-x64", Target { system: System::Mac, arm: false, basic: true }, "x86_64-apple-macosx"),
+    ("linux-arm64", Target { system: System::Linux, arm: true, basic: false }, "aarch64-linux-gnu"),
+    ("linux-x64", Target { system: System::Linux, arm: false, basic: true }, "x86_64-linux-gnu"),
     ("web", Target::WEB, "wasm32-unknown-unknown"),
 ];
 
@@ -33,8 +35,8 @@ impl Default for Target {
 
 impl Target {
     /// The computer that this compiler was built for.
-    pub const HERE: Target = Target { system: if cfg!(target_os = "linux") { System::Linux } else { System::Mac }, arm: cfg!(target_arch = "aarch64") };
-    pub const WEB: Target = Target { system: System::Web, arm: false };
+    pub const HERE: Target = Target { system: if cfg!(target_os = "linux") { System::Linux } else { System::Mac }, arm: cfg!(target_arch = "aarch64"), basic: cfg!(not(target_arch = "aarch64")) };
+    pub const WEB: Target = Target { system: System::Web, arm: false, basic: false };
 
     /// The one that `--target` names, or a message with all of them.
     pub fn named(name: &str) -> Result<Target, String> {
@@ -44,7 +46,7 @@ impl Target {
 
     /// What clang and zig call it.
     pub fn triple(self) -> &'static str {
-        NAMES.iter().find(|(_, target, _)| *target == self).expect("all have a name").2
+        NAMES.iter().find(|(_, target, _)| (target.system, target.arm) == (self.system, self.arm)).expect("all have a name").2
     }
 
     pub fn mac(self) -> bool {
