@@ -627,6 +627,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers** on a busy M1 Max: 1,000 tasks that sleep 100 ms 10.07 → 0.26 s. A server with 40 requests that sleep 500 ms each: the last one is done after 2,015 → 521 ms, and other requests meanwhile take
   488 → 1.3 ms (median), and 13 ms at most.
 
+### The end of a block with `atEnd` takes the lock twice, not three times
+
+- **Why:** in a program with threads, one `atEnd` took 23 ns, and in one without 4. Its list has one lock, and each use took it three times: to get into the list, to begin with the action, and to leave. On an M1, a swap that
+  follows the store which gave the lock back waits for that store, so each time costs 3 to 7 ns, although nobody else wants the lock. Half of that was an order for all memory (`seq_cst`) that a lock does not need.
+- **Decision:** taking the lock is `acquire` (`amy_hold`). Who begins with an action is decided without it, by one `cmpxchg` on the node, which costs 1.3 ns. `run` claims the node and then looks whether the program ends. The thread that ends
+  it says so first and then claims. All four are `seq_cst`, so one of them always sees the other: a claim from before the end is waited for, and one from after it is given back before anything was done. Whoever lost its claim to the end
+  does not return, since its caller would free the node. `disarm` claims too, or it could take out a node that somebody has begun with.
+- **Not taken:** looking for the end first and claiming then. It has one store less, and the node is freed under the thread that uses it (`ending.amy` finds that in 11 of 48 runs). A list for each thread: the newest comes first in all
+  of the program, and a light task can end its block on another thread. Leaving a node that is done to the next `atEnd` would save the second lock too, about 3 ns, but nodes below one that stays would pile up.
+- **Cost:** none found. Without threads there is one check less, and the time is the same.
+- **Numbers** on a busy M1 Max, in turns: one `atEnd` with threads 28.0 → 14.4 ns (least 23.9 → 12.3, of which 2 are the action), four 110 → 60. Eight threads that do nothing else: 89 → 50 ns each. Without threads 4.2, Rust's `Drop` 2.1.
+  Not measured on x86-64. Little may be gained there: a swap is the same instruction for every order, and `cmpxchg` takes as long.
+
 ### Four small ones: bytes at once, lines in sight, and open files
 
 - **`replaceAll` of one byte by one byte** looked for each match and extended the result twice for each. The length stays the same, so it is one loop over all bytes now, which LLVM vectorizes. 400 KB with a match in every
@@ -1171,6 +1184,7 @@ Do not start again without new facts.
 | Delete files in the order of their inodes, or read each folder into a larger buffer | no gain on APFS: 20,000 files took 1408 ms as they come, 1483 with the buffer, and 2035 with both |
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
+
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
