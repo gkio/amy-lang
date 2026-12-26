@@ -1,0 +1,303 @@
+//! What a task depends on, as one number. If it is the same as when the task last succeeded, and what it wrote is still there,
+//! there is nothing to do. 0 means that nobody can tell, and then the task runs.
+//!
+//! In the number are the command, the files that its `inputs` name, those of the projects below, the settings at the top, the packages that
+//! the project uses (`lock.amy`) or the whole lockfile, the variables it names, and the numbers of the tasks before it. That is more than Nx takes: a task that comes before
+//! another one counts for it even if nobody said that its output is read.
+//!
+//! What stands for a file is made from Git's hash of its content. Git's index has it for all files that did not change, so only
+//! those that did are opened.
+
+import { fileInfo, readFile } from "fs"
+import { environment } from "../amyshrink/host"
+import { openAbout } from "./affected"
+import { groupsOf } from "./graph"
+import { blobStamp, mix, mixText } from "./hash"
+import { Answer, compare, contentAt, endOf, nextOf, placeOf, stateOf } from "./index"
+import { Inputs } from "./inputs"
+import { Lock } from "./lock"
+import { locks } from "./locked"
+import { Look } from "./open"
+import { Part, Picture } from "./picture"
+import { Task, Tasks, inOrder } from "./tasks"
+import { environmentLines, fitsVariable, letsIn, nameIn } from "./variables"
+
+extern function access(path: Ptr<u8>, how: i32): i32
+
+/// Files at the top that can change what any task does.
+const wide = ["package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc.yml", ".pnpmfile.cjs", ".nvmrc", ".node-version", ".tool-versions", "mise.toml", "bunfig.toml", "tsconfig.base.json", "tsconfig.json"]
+/// Programs behave differently with this one, whether or not somebody says so.
+const always = ["NODE_ENV"]
+
+/// How many files one thread reads at a time.
+const CHUNK = 32
+
+// ---- Files ----
+
+/// What stands for each file, or 0 if nobody can read it. `look` has the dates from before that.
+export function contentsOf(ws: Picture, look: Look): u64[] {
+  const count = ws.count(Part.Paths)
+  let contents: u64[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) contents.push(0)
+  fromIndex(ws, look, mut contents)
+  const open: i64[] = []
+  for (let i = 0; i < count; i++) if (contents[i] == 0) open.push(i)
+  const chunks: i64[] = []
+  for (let i = 0; i < open.length; i += CHUNK) chunks.push(i)
+  const read = chunks.parallelMap(from => open.slice(from, from + CHUNK < open.length ? from + CHUNK : open.length).map(at => contentOf(`${ws.root}/${ws.text(Part.Paths, at)}`)))
+  for (let i = 0; i < open.length; i++) contents[open[i]] = read[i / CHUNK][i % CHUNK]
+  return contents
+}
+
+/// What stands for one file as it is now, or 0.
+export function contentOf(path: string): u64 {
+  const name = `${path}\0`
+  let isExecutable = false
+  // 1 is X_OK.
+  unsafe { isExecutable = access(__address(name.bytes()[0]), 1) == 0 }
+  try { return blobStamp(readFile(path), isExecutable) } catch { return 0 }
+}
+
+function fromIndex(ws: Picture, look: Look, mut contents: u64[]) {
+  const place = placeOf(ws.root)
+  if (place == null) return
+  let index = ""
+  try {
+    // Hashes of another length.
+    if (readFile(`${place.shared}/config`).includes("sha256")) return
+    index = readFile(`${place.own}/index`)
+  } catch { return }
+  const written = fileInfo(`${place.own}/index`)
+  const state = stateOf(index)
+  if (written == null || !state.isUsual) return
+  const prefix = ws.root == place.top ? "" : `${ws.root.slice(place.top == "/" ? 1 : place.top.length + 1, ws.root.length)}/`
+  const files = ws.count(Part.Paths)
+  let file = 0
+  let at = 12
+  for (let i = 0; i < state.entries && file < files; i++) {
+    const end = endOf(index, at)
+    const whole = index.slice(at + 62, end)
+    const entry = at
+    at = nextOf(at, end)
+    if (!whole.startsWith(prefix)) continue
+    const path = whole.slice(prefix.length, whole.length)
+    while (file < files && ws.text(Part.Paths, file) < path) file++
+    if (file == files || ws.text(Part.Paths, file) != path) continue
+    const info = look.info(file)
+    if (info != null && compare(index, entry, info, written.modified) == Answer.Same) contents[file] = contentAt(index, entry, info.size)
+  }
+}
+
+// ---- Projects ----
+
+/// What a named input is in each project, and together with all that the project needs.
+struct Deep { name: string, own: u64[], total: u64[] }
+
+export struct Keys {
+  _contents: u64[]
+  /// The files of a project are from its start to before the next one.
+  _starts: i64[]
+  _files: i64[]
+  _groups: i64[][]
+  /// What counts for every task.
+  _top: u64
+  /// Something is not known that could touch every task.
+  _isOpen: bool
+  _inputs: Inputs
+  /// What tasks get that somebody asked for.
+  words: string[] = []
+  _shared: u64[] = []
+  /// What each project uses of the lockfile, and the number of the whole file for those that it does not know.
+  _lock: Lock | null
+  _locked: u64
+  _within: Map<i64, u64>
+  _deep: Deep[] = []
+  /// The variables that somebody asked about.
+  names: string[]
+  _lines: string[] = []
+
+  /// Before anything is known.
+  static none(): Keys { return { _contents: [], _starts: [], _files: [], _groups: [], _top: 0, _isOpen: true, _inputs: Inputs.empty(), _lock: null, _locked: 0, _within: new Map(), names: [] } }
+  static of(ws: Picture, own contents: u64[], own lock: Lock | null = null): Keys {
+    const projects = ws.projects()
+    let starts: i64[] = []
+    for (let i = 0; i <= projects; i++) starts.push(0)
+    for (let i = 0; i < contents.length; i++) if (ws.int(Part.Owners, i) >= 0) starts[ws.int(Part.Owners, i) + 1] += 1
+    for (let i = 0; i < projects; i++) starts[i + 1] += starts[i]
+    let next = starts.map(one => one)
+    let files: i64[] = []
+    for (let i = 0; i < starts[projects]; i++) files.push(0)
+    for (let i = 0; i < contents.length; i++) {
+      const owner = ws.int(Part.Owners, i)
+      if (owner < 0) continue
+      files[next[owner]] = i
+      next[owner] += 1
+    }
+    const needs: i64[][] = []
+    for (let i = 0; i < projects; i++) {
+      const [first, last] = ws.edges(i)
+      const list: i64[] = []
+      for (let edge = first; edge < last; edge++) list.push(ws.to(edge))
+      needs.push(list)
+    }
+    let top: u64 = lock == null ? 1 : lock.rest
+    let locked: u64 = 0
+    for (let i = 0; i < locks.length + wide.length; i++) {
+      const name = i < locks.length ? locks[i] : wide[i - locks.length]
+      const file = ws.file(name)
+      if (lock != null && file >= 0 && locked == 0 && i < locks.length) { locked = contents[file]; continue }
+      if (file >= 0) top = top == 0 || contents[file] == 0 ? 0 : mix(mixText(top, name), contents[file])
+    }
+    for (const name of always) top = top == 0 ? 0 : mixVariable(top, name)
+    return { _contents: contents, _starts: starts, _files: files, _groups: groupsOf(needs), _top: top, _isOpen: openAbout(ws, "") != "", _inputs: Inputs.empty(), _lock: lock, _locked: locked, _within: new Map(), names: always.map(one => one) }
+  }
+
+  /// The files that a kind of inputs takes from the workspace, wherever they are.
+  mut _sharedOf(ws: Picture, place: i64): u64 {
+    while (this._shared.length <= place) {
+      const at = this._shared.length
+      let hash: u64 = 3
+      if (this._inputs.all[at].shared.length > 0) {
+        for (let i = 0; i < this._contents.length && hash != 0; i++) {
+          const path = ws.text(Part.Paths, i)
+          if (this._inputs.all[at].hasShared(path)) hash = this._contents[i] == 0 ? 0 : mix(mixText(hash, path), this._contents[i])
+        }
+      }
+      this._shared.push(hash)
+    }
+    return this._shared[place]
+  }
+
+  /// What a kind of inputs takes from a project itself and from the workspace. What the project is made from always counts.
+  mut _withinOf(ws: Picture, place: i64, project: i64): u64 {
+    const key = place * ws.projects() + project
+    const old = this._within.get(key)
+    if (old != null) return old
+    let hash = this._inputs.all[place].open != "" || this._inputs.all[place].asks || openAbout(ws, ws.name(project)) != "" ? 0 : this._sharedOf(ws, place)
+    const root = ws.folder(project)
+    for (let i = this._starts[project]; i < this._starts[project + 1] && hash != 0; i++) {
+      const file = this._files[i]
+      const path = ws.text(Part.Paths, file)
+      const inner = root == "." ? path : path.slice(root.length + 1, path.length)
+      if (inner != "package.json" && inner != "project.json" && !this._inputs.all[place].hasOwn(inner)) continue
+      hash = this._contents[file] == 0 ? 0 : mix(mixText(hash, path), this._contents[file])
+    }
+    if (this._inputs.all[place].environment.length > 0) {
+      const names = this._inputs.all[place].environment.map(one => one)
+      if (this._lines.length == 0) this._lines = environmentLines()
+      if (hash != 0) hash = mixVariables(hash, names, this._lines)
+      for (const name of names) if (!name.startsWith("!") && !this.names.includes(name)) this.names.push(name)
+    }
+    this._within.set(key, hash)
+    return hash
+  }
+
+  /// The place of a named input among `_deep`.
+  mut _deepOf(ws: Picture, name: string): i64 {
+    const old = this._deep.findIndex(one => one.name == name)
+    if (old != null) return old
+    const at = this._deep.length
+    // It is there before it is filled, and nothing in it is known: names that mean each other come to an end.
+    const none = this._groups.length == 0 ? [] as u64[] : zeros(ws.projects())
+    this._deep.push({ name: name.clone(), own: none, total: zeros(ws.projects()) })
+    const own: u64[] = Array.withRoom(ws.projects())
+    for (let i = 0; i < ws.projects(); i++) {
+      const place = this._inputs.named(ws, i, name)
+      own.push(this._withBelow(ws, place, i, this._withinOf(ws, place, i), name))
+    }
+    const total = zeros(ws.projects())
+    for (let k = 0; k < this._groups.length; k++) {
+      let hash: u64 = 5
+      // First what each one has, and then what stands below all of them.
+      for (const one of this._groups[k]) hash = hash == 0 || own[one] == 0 ? 0 : mix(hash, own[one])
+      for (const one of this._groups[k]) {
+        const [first, last] = ws.edges(one)
+        for (let edge = first; edge < last; edge++) {
+          const to = ws.to(edge)
+          if (this._groups[k].includes(to)) continue
+          hash = hash == 0 || total[to] == 0 ? 0 : mix(hash, total[to])
+        }
+      }
+      for (const one of this._groups[k]) total[one] = hash
+    }
+    this._deep[at].own = own
+    this._deep[at].total = total
+    return at
+  }
+
+  /// `hash`, and what a kind of inputs takes from other projects. `name` is the one that is being worked out.
+  mut _withBelow(ws: Picture, place: i64, project: i64, start: u64, name: string): u64 {
+    let hash = start
+    for (let i = 0; i < this._inputs.all[place].below.length && hash != 0; i++) {
+      const inner = this._inputs.all[place].below[i].name.clone()
+      const hasPatterns = this._inputs.all[place].below[i].patterns.length > 0
+      // What is below has it already.
+      if (inner == name && !hasPatterns) continue
+      const at = this._deepOf(ws, inner)
+      hash = mixText(hash, inner)
+      if (hasPatterns) {
+        for (let other = 0; other < ws.projects() && hash != 0; other++) {
+          if (ws.fits(other, this._inputs.all[place].below[i].patterns)) hash = this._deep[at].total[other] == 0 ? 0 : mix(hash, this._deep[at].total[other])
+        }
+        continue
+      }
+      const [first, last] = ws.edges(project)
+      for (let edge = first; edge < last && hash != 0; edge++) {
+        const below = this._deep[at].total[ws.to(edge)]
+        hash = below == 0 ? 0 : mix(hash, below)
+      }
+    }
+    return hash
+  }
+
+  /// `before` are the numbers of the tasks so far.
+  mut _task(ws: Picture, task: Task, before: u64[], isLoose: bool): u64 {
+    if (!task.cache && !isLoose || task.continuous || this._isOpen || this._top == 0) return 0
+    const place = this._inputs.of(ws, task.project, task.target)
+    let hash = this._withBelow(ws, place, task.project, this._withinOf(ws, place, task.project), "")
+    if (hash == 0) return 0
+    let config = ""
+    ws.write(ws.config(task.target), mut config)
+    hash = mixText(mixText(mix(hash, this._top), config), task.configuration)
+    if (task.wanted && this.words.length > 0) hash = mixText(hash, JSON.stringify(this.words))
+    const lock = this._lock
+    if (lock != null) { const own = lock.of(ws.folder(task.project)); hash = mix(hash, own == 0 ? this._locked : own) }
+    for (const need of task.needs) if (!isLoose || before[need.to] != 0) hash = hash == 0 || before[need.to] == 0 ? 0 : mix(hash, before[need.to])
+    return hash
+  }
+}
+
+/// The number of each task. If it `isLoose`, tasks whose results nobody may keep have one as well: it says whether something changed for them, and nothing more.
+export function keysOf(ws: Picture, tasks: Tasks, mut keys: Keys, isLoose: bool = false): u64[] {
+  let all = zeros(tasks.list.length)
+  for (const at of inOrder(tasks)) all[at] = keys._task(ws, tasks.list[at], all, isLoose)
+  return all
+}
+
+/// Patterns for names, of which those with a `!` take some away again.
+function mixVariables(start: u64, names: string[], lines: string[]): u64 {
+  let hash = start
+  for (const name of names) if (!name.startsWith("!") && !name.includes("*")) hash = mixVariable(hash, name)
+  if (names.some(name => name.includes("*"))) hash = mixLines(hash, lines.filter(line => letsIn(names, nameIn(line))))
+  return hash
+}
+function mixLines(start: u64, own lines: string[]): u64 {
+  let hash = start
+  // Nobody promises their order.
+  lines.sort()
+  for (const line of lines) hash = mixText(hash, line)
+  return hash
+}
+
+/// A variable that is not there is something else than an empty one. `name` can have a `*`, and then all that fit count.
+export function mixVariable(hash: u64, name: string): u64 {
+  if (name.includes("*")) return mixLines(mixText(hash, name), environmentLines().filter(line => fitsVariable(name, nameIn(line))))
+  const value = environment(name)
+  return value == null ? mix(mixText(hash, name), 1) : mixText(mix(mixText(hash, name), 2), value)
+}
+
+export function zeros(count: i64): u64[] {
+  const list: u64[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) list.push(0)
+  return list
+}
