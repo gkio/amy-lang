@@ -8,7 +8,6 @@ make something faster, so that you do not search where others have searched, or 
 - [How to find a large cost](#how-to-find-a-large-cost), and [what misled us](#what-misled-us)
 - [The causes behind the findings](#the-causes-behind-the-findings)
 - [Decisions](#decisions): what was changed, what was rejected, what it costs
-- [In review](#in-review)
 - [Open](#open): found, not fixed, each with a program that shows it
 - [Tried and dropped](#tried-and-dropped)
 - [Measured and fine](#measured-and-fine)
