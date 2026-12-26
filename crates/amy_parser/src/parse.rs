@@ -545,8 +545,16 @@ impl Parser<'_> {
             if self.is(Null) {
                 self.mistake(self.span(), format!("`null` cannot be part of a `type`; write `{name} | null` where there may be none"))?;
             }
-            // One type alone is another name for it, which can be that of a function: `type Handler = (x: i64) => i64`.
-            members.push(if members.is_empty() && self.is(LParen) { self.ty()? } else { self.ty_postfix()? });
+            let (lo, is_group) = (self.span(), members.is_empty() && self.is(LParen));
+            let ty = self.ty_postfix()?;
+            // One type alone is another name for it, and in brackets it can be one that may be null: `type Found = (User) | null`.
+            if is_group && self.is(Pipe) && self.next_is(Null) {
+                self.bump();
+                self.bump();
+                members.push(self.wrap_ty(lo, ty, TyKind::Null));
+                break;
+            }
+            members.push(ty);
             if !self.eat(Pipe) {
                 break;
             }

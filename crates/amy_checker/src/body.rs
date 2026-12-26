@@ -852,6 +852,7 @@ impl Checker<'_> {
             }
             _ => self.subject(subject, &mut code)?,
         };
+        let l = self.member_left(l, span, &mut code)?;
         let ty = self.place_of(l, span).ty;
         let (all, before) = (self.tags(ty), self.f.known.clone());
         let looks_inside = cases.any(|case| self.looks_inside(case, ty));
@@ -943,6 +944,22 @@ impl Checker<'_> {
         let ty = rest.ty;
         code.push(rest);
         Ok(node(K::Block(code), ty, span))
+    }
+
+    /// If a local is known to be a member that is a choice as well, a `switch` in `span` is about that: it has the same name in
+    /// there, unless something gives the whole another value.
+    fn member_left(&mut self, l: L, span: Span, code: &mut Vec<E>) -> Res<L> {
+        let (name, whole) = (self.f.locals[l].name, self.place_of(l, span).ty);
+        if !self.types.is_union(self.present(whole)) || self.changed(span).iter().any(|(_, other)| *other == name) {
+            return Ok(l);
+        }
+        let part = self.known_place(l, None, span)?;
+        if part.ty == whole || part.ty == self.present(whole) || self.tags(part.ty).is_empty() {
+            return Ok(l);
+        }
+        let inner = self.declare(name, part.ty, Binding::Const, span);
+        code.push(node(K::Let(inner, Some(part.into())), VOID, span));
+        Ok(inner)
     }
 
     /// Which of the `texts` a local is, each with its number and a test for it, or -1. Its length rules out nearly all of them at once, as in Zig's
