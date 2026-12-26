@@ -9,7 +9,7 @@ use std::ffi::CString;
 const HEAD: usize = 8;
 
 /// Translates a program for `run`. Fails if that could not run it.
-pub fn pack(Generated { ir, libraries, places }: &Generated) -> Result<Vec<u8>, String> {
+pub fn pack(Generated { ir, libraries, places, .. }: &Generated) -> Result<Vec<u8>, String> {
     if !memory::can_have_code() {
         return Err("the system does not run code from memory".into());
     }

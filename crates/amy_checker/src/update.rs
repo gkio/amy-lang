@@ -34,7 +34,7 @@ impl Checker<'_> {
                 return Ok(None);
             }
             let (mut code, before, entry) = self.entry_of(map, key, missing, span)?;
-            code.push(self.append_parts(entry, parts, Some(before), span)?);
+            code.push(self.append_parts(entry, parts, vec![before], span)?);
             return Ok(Some(node(K::Seq(code, node(K::Void, VOID, span).into()), VOID, span)));
         }
         // Division is left out, as it can fail once `x` has its value.
