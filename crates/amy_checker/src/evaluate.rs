@@ -487,7 +487,17 @@ impl Checker<'_> {
                 let (length, items) = (V::Number(Number::Int(bytes.len() as i128)), bytes.iter().map(|b| V::Number(Number::Int(*b as i128))).collect());
                 V::Fields(vec![V::Place(Place::new(m.allocate(items), 0)), length, V::Number(Number::Int(0))])
             }
-            K::Closure(values) => V::Fields(values.iter().map(|value| self.run_code(m, value)).collect::<Run<_>>()?),
+            K::Closure(captures) => {
+                let mut values = Vec::new();
+                for (i, capture) in captures.iter().enumerate() {
+                    // A number it only reads is passed as such, though the ownership check sees a borrow.
+                    values.push(self.run_code(m, match &capture.k {
+                        K::Borrow(place, false) if self.shapes.fields[&e.ty][i].1 == place.ty => place,
+                        _ => capture,
+                    })?);
+                }
+                V::Fields(values)
+            }
             // ponytail: a list of a million would nest as deep here. Put such values in `memory` if a table ever needs them.
             K::Choice(i, _) if self.shapes.is_boxed(e.ty, *i) => return later(e.span, &format!("{}, which contains itself,", self.show(e.ty))),
             K::Choice(i, value) => V::Choice(*i, self.run_code(m, value)?.into()),
