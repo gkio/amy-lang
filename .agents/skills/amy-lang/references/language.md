@@ -150,7 +150,7 @@ method have one owner, and are freed when it goes out of scope.
 - `let b = a` moves. `const b = a` borrows. `mut b = a[0]` borrows and can give that place another value.
 - A parameter borrows, `own` takes over. A field, an array item, `push`, `set` and `return` take over.
 - Nothing can be moved out of an array item, a borrow or `this`. `let list = team.names` takes the field and ends `team`.
-- A borrow lasts until its last use. Until then its source cannot be changed (after `const`) or used (after `mut`).
+- A borrow lasts until its last use on the way that runs. Until then its source cannot be changed (after `const`) or used (after `mut`).
 - A borrow cannot be stored in a field or an array, except in a [`ref struct`](#newer-parts). A function that returns one says `ref`:
 
 ```ts

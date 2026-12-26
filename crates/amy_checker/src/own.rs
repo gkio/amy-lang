@@ -78,6 +78,8 @@ impl Checker<'_> {
             borrows: Map::default(),
             parts: Set::default(),
             uses: Map::default(),
+            elsewhere: Map::default(),
+            rest: None,
             busy: Vec::new(),
             groups: Vec::new(),
             block: 0,
@@ -165,6 +167,11 @@ struct Pass<'c, 'a> {
     parts: Set<L>,
     /// How many uses of each local are still ahead.
     uses: Map<L, u32>,
+    /// How many of these no way from here leads to, for locals that hold a borrow: those in the other arm of an `if`, and
+    /// those after an arm that leaves.
+    elsewhere: Map<L, u32>,
+    /// What comes after an `if`, for the one that is all there is in its `else`.
+    rest: Option<Rest>,
     /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
     /// local is ahead.
     busy: Vec<L>,
@@ -206,6 +213,14 @@ struct Flow {
 }
 
 type Moved = Vec<(L, Span)>;
+
+/// What is known of what follows an `if`.
+struct Rest {
+    /// How often it uses the locals that hold a borrow.
+    after: Map<L, u32>,
+    /// Whether the `else` has a `break` or `continue` of the loop around it.
+    jumps: bool,
+}
 
 impl Flow {
     /// What is known where this way and another one meet.
@@ -946,7 +961,7 @@ impl Pass<'_, '_> {
     }
 
     fn conflicts(&self, path: &Path, sort: fn(&Loan) -> bool) -> impl Iterator<Item = &Loan> {
-        let in_use = |l| self.uses.get(&l).is_some_and(|n| *n > 0) || self.busy.contains(&l);
+        let in_use = |l| self.uses.get(&l).is_some_and(|n| *n > self.elsewhere.get(&l).copied().unwrap_or(0)) || self.busy.contains(&l);
         self.loans.iter().filter(move |loan| sort(loan) && loan.path.overlaps(path) && loan.holder.is_none_or(in_use))
     }
 
@@ -1684,15 +1699,75 @@ impl Pass<'_, '_> {
 
     fn branch(&mut self, e: &mut E) -> Res<()> {
         let K::If(cond, then, other) = &mut e.k else { unreachable!() };
+        let rest = self.rest.take();
         let [yes, no] = self.told(cond);
         self.scope(cond, Self::value)?;
         let before = self.flow.clone();
+        let holders = self.holders();
+        // In most places, nothing is borrowed.
+        if holders.is_empty() {
+            self.learn(yes);
+            self.scope(then, Self::value)?;
+            let a = std::mem::replace(&mut self.flow, before);
+            self.learn(no);
+            self.scope(other, Self::value)?;
+            return self.meet(then, a, other);
+        }
+        let outer = self.elsewhere.clone();
+        // The uses in each arm and after both. An `else if` has the same after it as what it belongs to, so a long row of them
+        // is counted only once.
+        let own = self.uses_in(then, &holders);
+        let rest = rest.filter(|rest| holders.iter().all(|l| rest.after.contains_key(l))).unwrap_or_else(|| {
+            let others = self.uses_in(other, &holders);
+            let after = holders.iter().map(|l| (*l, self.uses[l] - own[l] - others[l])).collect();
+            Rest { after, jumps: jumps(other) }
+        });
+
+        let left = self.left_by(then, || jumps(then));
+        for l in &holders {
+            let others = self.uses[l] - own[l];
+            let around = outer.get(l).copied().unwrap_or(0);
+            self.elsewhere.insert(*l, if left.contains(l) { others } else { around + others - rest.after[l] });
+        }
         self.learn(yes);
         self.scope(then, Self::value)?;
         let a = std::mem::replace(&mut self.flow, before);
+
+        self.elsewhere.clone_from(&outer);
+        let left = self.left_by(other, || rest.jumps);
+        self.elsewhere.extend(holders.iter().filter(|l| left.contains(l)).map(|l| (*l, rest.after[l])));
         self.learn(no);
+        let goes_on = matches!(&other.k, K::Block(code) if matches!(&code[..], [E { k: K::If(..), .. }]));
+        self.rest = goes_on.then_some(rest);
         self.scope(other, Self::value)?;
+        self.elsewhere = outer;
         self.meet(then, a, other)
+    }
+
+    /// The locals that hold a borrow and are still used.
+    fn holders(&self) -> Vec<L> {
+        let mut holders: Vec<L> = self.loans.iter().filter_map(|loan| loan.holder).filter(|l| self.uses.get(l).is_some_and(|n| *n > 0)).collect();
+        holders.sort_unstable();
+        holders.dedup();
+        holders
+    }
+
+    /// How often `e` uses each of `locals`.
+    fn uses_in(&self, e: &E, locals: &[L]) -> Map<L, u32> {
+        let mut uses: Map<L, u32> = locals.iter().map(|l| (*l, 0)).collect();
+        locals_in(e, &mut |l| if locals.contains(&l) { *uses.get_mut(&l).expect("each has a number") += 1 });
+        uses
+    }
+
+    /// The locals that nothing can use any more once `arm` is over, if it always leaves. An error goes to the code that handles
+    /// it, and a jump stays around its loop. Neither can use what is declared inside.
+    fn left_by(&self, arm: &E, jumps: impl Fn() -> bool) -> Vec<L> {
+        if arm.ty != NEVER {
+            return Vec::new();
+        }
+        let caught = self.catches.last().map_or(0, |c| c.outer);
+        let around = self.loops.last().filter(|_| jumps()).map_or(0, |l| l.outer);
+        self.owned[around.max(caught)..].to_vec()
     }
 
     /// Two ways meet: `first`, which ended with the flow `a`, and `second`, which was just walked.
@@ -1840,6 +1915,8 @@ impl Pass<'_, '_> {
                 borrows: self.borrows.clone(),
                 parts: self.parts.clone(),
                 uses: self.uses.clone(),
+                elsewhere: self.elsewhere.clone(),
+                rest: None,
                 busy: self.busy.clone(),
                 groups: self.groups.clone(),
                 block: self.block,
@@ -2242,6 +2319,19 @@ fn locals_in(e: &E, f: &mut dyn FnMut(L)) {
         f(l);
     }
     e.each(&mut |child| locals_in(child, f));
+}
+
+/// Whether `e` has a `break` or `continue` of the loop around it.
+fn jumps(e: &E) -> bool {
+    match e.k {
+        K::Break | K::Continue => true,
+        K::Loop { .. } => false,
+        _ => {
+            let mut found = false;
+            e.each(&mut |child| found = found || jumps(child));
+            found
+        }
+    }
 }
 
 /// Runs `code` before `e`, which produces no value.

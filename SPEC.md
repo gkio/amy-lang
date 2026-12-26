@@ -405,7 +405,8 @@ print(b.length)
 print(a.length)                  // error: `a` no longer has a value here
 ```
 
-A **borrow** lasts from where it is made to the last use of the variable holding it. During that time:
+A **borrow** lasts from where it is made to the last use of the variable holding it, on the way that runs: uses in another arm of an
+`if`, or after an arm that leaves, do not count there. During that time:
 
 - the source of a `const` borrow cannot be changed, moved or freed;
 - the source of a `mut` borrow cannot be used at all.
