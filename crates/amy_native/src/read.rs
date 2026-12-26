@@ -882,17 +882,16 @@ impl<'a> Reader<'a> {
         while self.symbol(b')').is_none() {
             let ty = self.ty()?;
             if let Symbol::ForC(_) = symbol {
-                let result = self.result_address()?;
+                // What C passes and in which way depends on these, so nothing unknown may be among them.
+                let (result, _) = self.promises()?;
                 parameters.extend(ty.roles(result));
-            }
-            // Promises for LLVM, up to the name.
-            while self.peek() != b'%' {
-                if self.peek() == b'\n' {
-                    return None;
+                self.spaces();
+            } else {
+                while !matches!(self.peek(), b'%' | b'\n') {
+                    self.at += 1;
                 }
-                self.at += 1;
             }
-            self.at += 1;
+            self.symbol(b'%')?;
             let name = self.name();
             self.make(f, name, ty);
             self.comma();
@@ -950,6 +949,26 @@ impl<'a> Reader<'a> {
             }
             while !matches!(self.peek(), b'\n' | b'}') && !self.instruction_follows() {
                 self.at += 1;
+            }
+        }
+    }
+
+    /// What is said about an argument or parameter after its type: the register, if it is the address for a result of C, and
+    /// whether C wants a small number with its sign. Stops at the first unknown word.
+    fn promises(&mut self) -> Option<(Option<u8>, bool)> {
+        let result = self.result_address()?;
+        let mut signed = false;
+        loop {
+            if self.word(b"signext") {
+                signed = true;
+            } else if self.word(b"align") {
+                self.count()?;
+            } else if self.word(b"alignstack") {
+                self.symbol(b'(')?;
+                self.count()?;
+                self.symbol(b')')?;
+            } else if !(self.word(b"zeroext") || self.word(b"noalias") || self.word(b"nocapture")) {
+                return Some((result, signed));
             }
         }
     }
@@ -1322,21 +1341,7 @@ impl<'a> Reader<'a> {
         let start = f.arguments.len();
         while self.symbol(b')').is_none() {
             let ty = self.ty()?;
-            let result = self.result_address()?;
-            let mut signed = false;
-            loop {
-                if self.word(b"signext") {
-                    signed = true;
-                } else if self.word(b"align") {
-                    self.count()?;
-                } else if self.word(b"alignstack") {
-                    self.symbol(b'(')?;
-                    self.count()?;
-                    self.symbol(b')')?;
-                } else if !(self.word(b"zeroext") || self.word(b"noalias") || self.word(b"nocapture")) {
-                    break;
-                }
-            }
+            let (result, signed) = self.promises()?;
             let (at, count) = self.operands(f, ty)?;
             for ((ty, role), at) in ty.roles(result).zip(at..at + count) {
                 f.arguments.push(Argument { ty, role, operand: f.operands[at as usize], signed });

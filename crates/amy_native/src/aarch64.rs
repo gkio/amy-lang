@@ -95,7 +95,6 @@ impl Machine {
     /// Fills in the size of the frame of the function that ends here.
     pub fn end(&mut self, used: u32, _outgoing: u32) {
         let size = used.next_multiple_of(16);
-        assert!(size < 1 << 24, "the frame of a function is too large");
         let steps = [0xd140_03ff | (size >> 12) << 10, 0xd100_03ff | (size & 0xfff) << 10];
         for (at, step) in steps.into_iter().enumerate() {
             self.code[self.frame + 4 * at..][..4].copy_from_slice(&step.to_le_bytes());

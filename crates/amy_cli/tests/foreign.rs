@@ -69,6 +69,17 @@ fn c_and_amy_agree() {
             said(&place.amy_with_library(&["build", "program.amy"]));
             assert_eq!(said(&Command::new(place.0.join("program")).output().unwrap()), expected);
         });
+        // `amy test` and `amy watch` pass the arguments themselves. Without `clang`, the library has to be there already.
+        scope.spawn(|| {
+            let program = fs::read_to_string(place.0.join("program.amy")).unwrap().replace("extern library \"amytest\"\n", "");
+            place.write("program.test.amy", &program);
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/foreign/library.c");
+            let clang = Command::new("clang").current_dir(&place.0).args(["-O2", "-shared", "-fPIC", "-DVERSION=1", "-o", "library.so"]).arg(source).status();
+            assert!(clang.unwrap().success());
+            let loaded = if cfg!(target_os = "macos") { "DYLD_INSERT_LIBRARIES" } else { "LD_PRELOAD" };
+            let output = place.command(&["test", "program.test.amy"]).env("AMY_CLANG", "/nonexistent").env(loaded, place.0.join("library.so")).output().unwrap();
+            assert!(String::from_utf8_lossy(&output.stdout).contains(expected), "{output:?}");
+        });
     });
     // From the cache.
     assert_eq!(said(&place.amy_with_library(&["run", "program.amy"])), expected);

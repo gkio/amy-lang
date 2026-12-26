@@ -121,6 +121,11 @@ impl Drop for Memory {
     }
 }
 
+/// Whether the system runs what a program wrote into memory. Some are set up not to.
+pub fn can_have_code() -> bool {
+    Memory::new(PAGE).is_some_and(|memory| memory.into_code(PAGE).is_ok())
+}
+
 /// Machine code that can run.
 pub struct Code(Memory);
 

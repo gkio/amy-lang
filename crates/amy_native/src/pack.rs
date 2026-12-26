@@ -10,6 +10,9 @@ const HEAD: usize = 8;
 
 /// Translates a program for `run`. Fails if that could not run it.
 pub fn pack(Generated { ir, libraries, places }: &Generated) -> Result<Vec<u8>, String> {
+    if !memory::can_have_code() {
+        return Err("the system does not run code from memory".into());
+    }
     let system_libraries = Libraries::open(libraries).ok_or("a library is not one of the system")?;
     let unit = Unit::translate(ir)?;
     let mut memory = Vec::new();

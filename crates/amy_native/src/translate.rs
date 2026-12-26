@@ -240,6 +240,10 @@ impl Translator {
         for (jump, block) in &self.jumps {
             m.aim(*jump, self.labels[*block as usize]);
         }
+        // Two instructions make room for less than this on ARM.
+        if self.used + outgoing >= 1 << 24 {
+            return Err("too much memory in a function");
+        }
         m.end(self.used, outgoing);
         Ok(())
     }

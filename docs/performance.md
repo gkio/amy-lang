@@ -386,7 +386,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 
 - **Why:** from a saved file to the new output, most of the time was `clang -O0`, although `amy test` has a code generator of its own that needs 0.1 s for all of AmyBrew.
 - **Decision:** `amy watch` uses `amy_native` too. It hands the program to a new process as machine code with a list of missing addresses, so the old program runs until the new one is complete.
-  What only `clang` can do is noticed before that, and then `clang` stays for the rest of the session. Structs of floats for C, which every window needs, are no such reason any more.
+  Whatever `amy_native` does not know for sure is noticed before that, and then `clang` makes the whole program for the rest of the session. Structs of floats for C, which every window needs, are no such reason any more.
 - **Not taken:** a fork of the process, as in `amy test`: the frameworks of macOS do not work after one. Handing over the IR: 32 MB for AmyBrew instead of 9, and a mistake would show too late.
 - **Cost:** programs that calculate for long run slower than from `clang -O0`: `fib` 1.15 times the cycles, `collatz` 1.4, `strings` 1.1, `sort` 1.07, `matrix` 0.97. `amy run` is for those. `amy test` needs 0.3 % more instructions.
 - **Numbers** (M1 Max at load 200, medians in turns): one line 46 → 18 ms, `jsonfmt` 131 → 45, `calls` 210 → 57, `kanban` 173 → 53, `stats` 1,176 → 244, `edit` 1,516 → 311, `equalizer` 2,009 → 559, AmyBrew 7.1 → 2.7 s.
