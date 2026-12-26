@@ -136,7 +136,7 @@ Parts that depend on the computer:
 | S5 | on a union | narrows in each case | SPEC One of several types | yes | [unions](../crates/amy_cli/tests/cases/unions.amy) | pass | pass | pass | pass | as expected |
 | S6 | on `T \| null` | `case null`; narrowed elsewhere | SPEC Control flow | yes | [patterns](../crates/amy_cli/tests/cases/patterns.amy) | pass | pass | pass | pass | as expected |
 | S7 | on a float, `NaN`, `-0` | by `==`: `NaN` fits nothing | not documented | yes | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy) | pass | pass | pass | pass | as expected |
-| S8 | several `case` with one body | any of them | SPEC Control flow | yes | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy) | pass | pass | pass | pass | as expected |
+| S8 | several `case` with one body | any of them; can name parts if all name the same | SPEC Control flow | yes; names built with #168 (L5) | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy), [patterns_shared](../crates/amy_cli/tests/cases/patterns_shared.amy) | pass | pass | pass | pass | as expected |
 | S9 | `default` in the middle or first | still tried last | not documented | yes | [audit_switch](../crates/amy_cli/tests/cases/audit_switch.amy) | pass | pass | pass | pass | as expected |
 | S10 | case values that are constants or expressions | compared in order | SPEC Control flow | yes | [patterns](../crates/amy_cli/tests/cases/patterns.amy) | pass | pass | pass | pass | as expected |
 | S11 | patterns: struct, nested, tuple, text, number, `null`, `_` | as described | SPEC Control flow | yes | [patterns](../crates/amy_cli/tests/cases/patterns.amy) | pass | pass | pass | pass | as expected |

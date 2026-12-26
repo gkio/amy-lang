@@ -993,6 +993,9 @@ function fizz(i: i64): string {
 - `Name { field }` asks for a type and names a field of it, `{ field: pattern }` looks into the field, `[a, b]` into a tuple. A number,
   a text, `null`, a member of an enum or a constant asks for that value. `_` fits everything.
 - A name that starts with a small letter is new and borrows its part. Names of constants keep their meaning.
+- Cases that share code can name parts if each names the same ones, with the same types:
+  `case Circle { color }: case Square { color }: return color`. A name then stands for the part in the case that fits. Nothing in
+  the part can be changed through it, as after `const color = a ? b : c`.
 - The cases are tried in order, but nothing is made or tested twice. With more than four texts, the length decides first which of
   them are compared at all, so 52 keywords take no longer than a few.
 - One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the

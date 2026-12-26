@@ -1,0 +1,30 @@
+// What cases that share their code cannot name.
+struct Circle { color: string, radius: f64, tags: string[] }
+struct Square { color: i64, side: f64, tags: string[] }
+struct Empty {}
+type Shape = Circle | Square | Empty
+function more(shape: Shape) {
+  switch (shape) {
+    case Circle { radius: size }:
+    case Square { side: size, tags }: print(size)
+    default: print(2)
+  }
+}
+function types(shape: Shape) {
+  switch (shape) {
+    case Circle { color }:
+    case Square { color }: print(color)
+    default: print(2)
+  }
+}
+function changes(mut shape: Shape) {
+  switch (shape) {
+    case Circle { tags }: case Square { tags }: tags.push("new")
+    default: print(2)
+  }
+}
+let shape: Shape = {} as Empty
+more(shape); types(shape); changes(mut shape)
+//! 8: this `case` shares its code with one that names `tags`, so it has to name that too
+//! 16: `color` is i64 here, and string in the first `case` that shares this code; give each its own code
+//! 22: `tags` is one of several values, and later changed; change the one you mean directly

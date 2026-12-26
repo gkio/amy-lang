@@ -15,7 +15,7 @@ use amy_hir::{E, K, L};
 use amy_ast::intern::Name;
 use amy_common::pool::Id;
 use amy_common::source::{err, Res, Span};
-use amy_hir::types::{Ty, ARRAY, BOOL, NULL, T, TUPLE};
+use amy_hir::types::{Ty, ARRAY, BOOL, I64, NULL, T, TUPLE, VOID};
 
 /// How many tables may be looked at for one `switch`. The number can double with every column.
 const MOST_TABLES: usize = 20_000;
@@ -112,6 +112,59 @@ impl Checker<'_> {
         let test = tests.into_iter().rev().reduce(and);
         names.extend(fit.names);
         Ok((test.unwrap_or_else(|| node(K::Bool(true), BOOL, span)), yes, no))
+    }
+
+    /// The same condition, which gives the variable `which` the number `i` where it holds.
+    pub(super) fn noted(&self, test: E, which: &E, i: usize) -> E {
+        let span = test.span;
+        let [yes, no] = [true, false].map(|b| node(K::Bool(b), BOOL, span));
+        let note = node(K::Assign(which.clone().into(), node(K::Int(i as i128), I64, span).into()), VOID, span);
+        node(K::If(test.into(), node(K::Seq(vec![note], yes.into()), BOOL, span).into(), no.into()), BOOL, span)
+    }
+
+    /// The names for the code that these cases share, from those that each of them has. A name stands for its part in the case
+    /// that fits, whose number is in the variable `which`, as after `const name = which == 0 ? a : b`.
+    pub(super) fn shared_names(&mut self, cases: &[Case], names: &[Vec<(Id<Expr>, E)>], which: Option<&E>) -> Res<Vec<(Id<Expr>, E)>> {
+        let first = &names[0];
+        if names.len() == 1 {
+            return Ok(first.clone());
+        }
+        for parts in names {
+            for (at, (id, _)) in parts.iter().enumerate() {
+                let (name, span) = self.declared(*id);
+                if parts[..at].iter().any(|(other, _)| self.declared(*other).0 == name) {
+                    self.mistake(span, format!("`{name}` is already defined"))?;
+                }
+                for (case, others) in cases.iter().zip(names) {
+                    if !others.iter().any(|(other, _)| self.declared(*other).0 == name) {
+                        self.mistake(case.span, format!("this `case` shares its code with one that names `{name}`, so it has to name that too"))?;
+                        return Ok(first.clone());
+                    }
+                }
+            }
+        }
+        let Some(which) = which else { return Ok(Vec::new()) };
+        first.iter().map(|(id, place)| {
+            let name = self.declared(*id).0;
+            let mut shared = None;
+            for (i, parts) in names.iter().enumerate().rev() {
+                let (other, part) = parts.iter().find(|(other, _)| self.declared(*other).0 == name).expect("each has it");
+                let (ty, found) = (self.types.resolve(place.ty), self.types.resolve(part.ty));
+                let at = self.declared(*other).1;
+                if ty != found {
+                    self.mistake(at, format!("`{name}` is {} here, and {} in the first `case` that shares this code; give each its own code", self.show(found), self.show(ty)))?;
+                    return Ok((*id, place.clone()));
+                }
+                shared = Some(match shared {
+                    None => part.clone(),
+                    Some(others) => {
+                        let is = node(K::Bin(BinOp::Eq, which.clone().into(), node(K::Int(i as i128), I64, at).into()), BOOL, at);
+                        node(K::If(is.into(), part.clone().into(), Box::new(others)), ty, at)
+                    }
+                });
+            }
+            Ok((*id, shared.expect("there are several")))
+        }).collect()
     }
 
     /// Declares the names in a pattern that fits.

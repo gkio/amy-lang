@@ -98,7 +98,7 @@ function twice(pair: Pair) {
 function shared(shape: Shape) {
   switch (shape) {
     case Circle { radius }:
-    case Square { size: radius }: print(radius)
+    case Square: print(radius)
   }
 }
 
@@ -162,7 +162,7 @@ function trees(own tree: Tree, own pair: Pair) {
 //! 82: this is Leaf or Node; say which one, as in `Name { ... }`
 //! 88: [i64, i64] has 2 parts, not 3
 //! 94: this pattern asks for `left` twice
-//! 100: a `case` that names a part cannot share its code with another one; give each its own
+//! 101: this `case` shares its code with one that names `radius`, so it has to name that too
 //! 108: this would change the value that the `switch` is looking at
 //! 114: this would change the value that the `switch` is looking at
 //! 121: this would change the value that the `switch` is looking at

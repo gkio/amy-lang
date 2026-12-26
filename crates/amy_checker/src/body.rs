@@ -867,14 +867,21 @@ impl Checker<'_> {
             }
             // Whether one of the labels fits, and what is known then.
             let mut fits: Option<(E, Known)> = None;
-            let mut names = Vec::new();
-            for case in &arm.cases {
-                let label = if looks_inside { self.case(l, case, &mut rows, &mut names) } else { self.label(l, &case.label, &mut values) };
+            let (mut names, mut which) = (Vec::new(), None);
+            for (i, case) in arm.cases.iter().enumerate() {
+                let mut parts = Vec::new();
+                let label = if looks_inside { self.case(l, case, &mut rows, &mut parts) } else { self.label(l, &case.label, &mut values) };
                 if let (Ok((test, ..)), Some(Shape::Value(Some(Plain::Text(text)))), true) = (&label, values.get(texts.len()), ty == STR) {
                     texts.push((*text, ways.len(), test.clone()));
                 }
                 let unknown = (node(K::Void, NEVER, span), self.f.known.clone(), self.f.known.clone());
-                let (test, yes, no) = self.go_on(label, unknown)?;
+                let (mut test, yes, no) = self.go_on(label, unknown)?;
+                if !parts.is_empty() && i + 1 < arm.cases.len() {
+                    let last = node(K::Int(arm.cases.len() as i128 - 1), I64, span);
+                    let which = which.get_or_insert_with(|| self.keep(last, Binding::Let, &mut code));
+                    test = self.noted(test, which, i);
+                }
+                names.push(parts);
                 fits = Some(match fits {
                     Some((other, known)) => {
                         let always = node(K::Bool(true), BOOL, span);
@@ -885,11 +892,10 @@ impl Checker<'_> {
                 self.f.known = no;
             }
             let (test, known) = fits.expect("there is a label");
-            if let ([_, _, ..], Some((name, _))) = (&arm.cases[..], names.first()) {
-                self.mistake(self.ast().exprs[*name].span, "a `case` that names a part cannot share its code with another one; give each its own")?;
-            }
+            let shared = self.shared_names(&arm.cases, &names, which.as_ref())?;
             let left = std::mem::replace(&mut self.f.known, known);
-            ways.push((test, self.arm(arm, &names, &mut ends)?));
+            let way = self.arm(arm, &shared, &names[1..], &mut ends)?;
+            ways.push((test, way, which.is_some()));
             self.f.known = left;
         }
         let missing = if looks_inside {
@@ -907,14 +913,17 @@ impl Checker<'_> {
                 if covers_all {
                     self.mistake(arm.span, "there is a `case` for everything, so `default` never runs")?;
                 }
-                self.arm(arm, &[], &mut ends)?
+                self.arm(arm, &[], &[], &mut ends)?
             }
             None if let Some(names) = missing => {
                 self.mistake(span, format!("this `switch` has no `case` for {names}, and no `default`"))?;
                 node(K::Void, VOID, span)
             }
-            // One of them has to fit, so the last needs no test.
-            None if covers_all && let Some((_, last)) = ways.pop() => last,
+            // One of them has to fit, so the last needs no test, except to find out which of its cases it is.
+            None if covers_all && let Some((test, last, asks)) = ways.pop() => {
+                let ty = last.ty;
+                if asks { node(K::Block(vec![test, last]), ty, span) } else { last }
+            }
             None => {
                 ends.push(self.f.known.clone());
                 node(K::Void, VOID, span)
@@ -922,11 +931,11 @@ impl Checker<'_> {
         };
         if texts.len() > FEW_TEXTS && texts.len() == arms.iter().map(|arm| arm.cases.len()).sum::<usize>() {
             let found = self.find_text(l, texts, &mut code, span)?;
-            for (i, (test, _)) in ways.iter_mut().enumerate() {
+            for (i, (test, ..)) in ways.iter_mut().enumerate() {
                 *test = node(K::Bin(BinOp::Eq, found.clone().into(), node(K::Int(i as i128), I64, span).into()), BOOL, test.span);
             }
         }
-        while let Some((test, way)) = ways.pop() {
+        while let Some((test, way, _)) = ways.pop() {
             let ty = if way.ty == NEVER && rest.ty == NEVER { NEVER } else { VOID };
             rest = node(K::If(test.into(), way.into(), rest.into()), ty, span);
         }
@@ -954,13 +963,15 @@ impl Checker<'_> {
         Ok(self.keep(found, Binding::Const, code))
     }
 
-    /// Checks what a `case` runs. If it gets to its end, what is known there is one of the `ends`.
-    fn arm(&mut self, arm: &Arm, names: &[(Id<Expr>, E)], ends: &mut Vec<Known>) -> Res<E> {
+    /// Checks what a `case` runs. If it gets to its end, what is known there is one of the `ends`. The `others` are what the names are
+    /// called in the other cases that share this code.
+    fn arm(&mut self, arm: &Arm, names: &[(Id<Expr>, E)], others: &[Vec<(Id<Expr>, E)>], ends: &mut Vec<Known>) -> Res<E> {
         let body = if names.is_empty() {
             self.block(arm.body, arm.span)?
         } else {
             self.scoped(|c| {
                 let mut code = c.name_parts(names)?;
+                others.iter().flatten().for_each(|(name, _)| c.look(*name));
                 let body = c.block(arm.body, arm.span)?;
                 let ty = body.ty;
                 code.push(body);

@@ -325,7 +325,8 @@ else print(name)
   meanwhile; use an index for that.
 - `for...of` goes over arrays, `text.bytes()` and maps (`const [key, value]`). There is no `entries()`: use an index.
 - `switch` takes numbers, text, `bool`, enums, `T | null` and types. Only the first `case` that fits runs, so no `break` is
-  needed. `case 1: case 2:` share a body. If a `case` declares variables, give it braces.
+  needed. `case 1: case 2:` share a body, and `case Circle { color }: case Square { color }:` too, if each names the same parts
+  with the same types. If a `case` declares variables, give it braces.
 - For an enum, a `bool` or one of several types, every possibility needs a `case`, or there is a `default`.
 
 ## Errors
