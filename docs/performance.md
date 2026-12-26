@@ -416,6 +416,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **How it was found:** a loop of 40 rounds failed always in its second one. What fails now and then in one round can be certain in the next, so repeat it in one program before you blame the computer.
 - **Numbers** (M1 Max, two tasks of 10 ms after a pause, eight times): 11, 20, 11, 19, 11, 19, 10, 20 → 10 to 14 ms each. A million tasks that do nothing cost the same instructions as before.
 
+### Threads for light tasks leave their pages before they sleep too
+
+- **Why:** a thread keeps pages for small values. The other threads leave them to the next one before they sleep, but those for light tasks did not. If a task makes much and another thread drops it, all of that memory
+  waited until its thread had something to do again, and each thread could keep as much.
+- **Decision:** `restShelves` before they sleep, as the others do.
+- **Cost:** about 600 instructions for a sleep, of 36,800. A server with one or 50 connections takes as many for each request as before.
+- **Numbers** (busy M1 Max, resident): a task makes a million small arrays, and then the main thread as many: 147 → 86 MB. One task that builds trees of 64 MB one after the other and waits for others meanwhile:
+  131 to 195 → 66 MB.
+
 ### Quiet C functions do not write the output first ([#88](https://github.com/gkio/amy-lang/pull/88))
 
 - **Why:** what is printed is collected, and written before any call of C, since that could print too. One `snprintf` for each line meant one `write` for each line.

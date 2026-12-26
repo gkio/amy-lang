@@ -886,6 +886,8 @@ function sleepLight(light: Ptr<Light>) {
     amy_add(__address(lights[0].looking), -1);
     // This can take as long as nobody reads it, so meanwhile nobody may count on this thread.
     flush();
+    // What others free meanwhile should not wait for this one either.
+    restShelves();
     amy_add(__address(lights[0].sleeping), 1);
     // The last one to sleep always gets this, unless the watcher has it, which gives it back.
     const guards = guard(lights);

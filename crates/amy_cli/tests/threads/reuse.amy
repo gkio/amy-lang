@@ -1,0 +1,19 @@
+// What a light task made and another thread drops can be used again, also if the thread of that task has nothing more to do.
+import { Group, sleep } from "tasks"
+
+function build(count: i64): i64[][] { const all: i64[][] = []; for (let i = 0; i < count; i++) all.push([i, i, i, i, i, i, i, i]); return all }
+/// Where these are. Small values share pages of 64 KiB.
+function pages(all: i64[][]): i64[] { return all.map(one => { unsafe { return __address(one[0]) as i64 >> 16 } }) }
+
+const left = new Map<i64, bool>()
+{ const group = new Group(); const all = group.task(() => build(20000)).join(); for (const page of pages(all)) left.set(page, true) }
+// Nobody says when that thread sleeps, so this makes more and more until it gets one of those pages.
+const mine: i64[][][] = []
+let found = false
+for (let i = 0; i < 200 && !found; i++) {
+  try sleep(10)
+  mine.push(build(2000))
+  found = pages(mine[i]).some(page => left.has(page))
+}
+if (!found) print(`none of ${left.size} pages was used again`)
+print("done")

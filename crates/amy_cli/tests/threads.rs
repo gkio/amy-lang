@@ -152,6 +152,13 @@ fn stacks_of_light_tasks() {
     assert!(output.status.success() && output.stdout == b"done\n", "{output:?}");
 }
 
+/// A thread for light tasks that sleeps does not keep the memory that others free for it.
+#[test]
+fn memory_of_threads_that_sleep() {
+    let output = run(&build("reuse", &[]), &[], 4, 1).unwrap();
+    assert!(output.status.success() && output.stdout == b"done\n", "{output:?}");
+}
+
 /// One at a time gets into a mutex, also if it waits there, and an atomic counts everything.
 #[test]
 fn shared_values() {
