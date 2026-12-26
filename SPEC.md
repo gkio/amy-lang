@@ -674,7 +674,7 @@ no such item.
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
 | `xs.fill(x)` | gives every item the value `x`, for numbers and other plain data as fast as memory can be written; strings are copied |
 | `xs.join(separator = ",")` | a string of all items |
-| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64` |
+| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64`. As the result of an arrow function that is written there, `a - b` of whole numbers says which one is less, also if the difference does not fit into its type |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
 | `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
 | `xs.reduce(f, start)` | combines all items with `f(result, item, index)`, which gets `result` to keep, so it can also change it and return it |

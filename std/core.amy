@@ -1682,23 +1682,33 @@ function quicksort<T, N>(items: Ptr<T>, length: i64, spare: Ptr<T>, rounds: i64,
       }
       const eighth = count / 8;
       const middle = median(part, 0, eighth * 4, eighth * 7, eighth, compare);
+      // LLVM would load it again for each item, since it cannot know that it stays the same in the array.
+      const pivot = __read(part[middle]);
       let left = 0;
+      // Those that are less go to the start of `spare`, the others to its end. `left` counts for both, so nothing here branches.
+      let back = __address(spare[count - 1]);
       for (let i = 0; i < count; i++) {
-        const isLess = compare(part[i], part[middle]) < 0;
-        __write(spare[isLess ? left : count - 1 - i + left], __read(part[i]));
+        const isLess = compare(part[i], pivot) < 0;
+        __write((isLess ? spare : back)[left], __read(part[i]));
         left += isLess as i64;
+        back = __address(back[-1]);
       }
       if (left == 0) {
         // It was one of the smallest. Those that are equal to it are finished.
+        back = __address(spare[count - 1]);
         for (let i = 0; i < count; i++) {
-          const isEqual = !(compare(part[middle], part[i]) < 0);
-          __write(spare[isEqual ? left : count - 1 - i + left], __read(part[i]));
+          const isEqual = !(compare(pivot, part[i]) < 0);
+          __write((isEqual ? spare : back)[left], __read(part[i]));
           left += isEqual as i64;
+          back = __address(back[-1]);
         }
+        // It still belongs to the array.
+        __write(part[middle], pivot);
         takeBack(part, count, spare, left);
         start += left;
         continue;
       }
+      __write(part[middle], pivot);
       takeBack(part, count, spare, left);
       quicksort(__address(part[left]), count - left, spare, round - 1, compare);
       end = start + left;
