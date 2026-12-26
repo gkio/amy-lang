@@ -386,17 +386,18 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["admin"]}
 **A web server** is in the library:
 
 ```ts
-import { files, Response, serve } from "http"
+import { Response, serve } from "http"
 
 struct User { name: string, age: i64 }
 
-try serve(8080, request => {
-  if (request.match("GET /") != null) return Response.html("<h1>Hello</h1>")
-  const user = request.match("GET /users/:name")
-  if (user != null) return Response.json({ name: user.get("name").clone(), age: 31 } as User)
-  const asset = request.match("GET /assets/*")
-  if (asset != null) return files("public", asset.get("*"))
-  return { body: "Not found", status: 404 }
+try serve(8080, app => {
+  app.get("/", () => Response.html("<h1>Hello</h1>"))
+  app.get("/users/:name", request => Response.json({ name: request.param("name"), age: 31 } as User))
+  app.post("/users", request => {
+    const user: User = try request.json()
+    return Response.json(user, 201)
+  })
+  app.files("/assets/*", "public")
 })
 ```
 

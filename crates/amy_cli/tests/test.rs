@@ -425,10 +425,11 @@ export function open(): Store {
 fn a_file_that_only_fails_next_to_others_passes() {
     let project = Project::new("killed");
     for name in ["a", "b"] {
-        project.tests(&format!("{name}.test.amy"), "test(\"calculates\", t => { let s = 1; for (let i = 0; i < 300000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) })");
+        project.tests(&format!("{name}.test.amy"), "test(\"calculates\", t => { let s = 1; for (let i = 0; i < 400000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) })");
     }
-    // The first process runs `a`, and its helper `b`, which it has to be doing when it is killed. If it has not begun, as on a busy
-    // computer, or is done already, as on a fast one, all passes without a word. `b` takes many times as long as it needs to begin.
+    // The first process runs `a`, and its helper `b`, which it has to be doing when it is killed. On a busy computer it needs longer
+    // to begin, and on a fast one `b` is over after a second, so this tries several times. If it had not begun, or was over, all passes
+    // without a word. `b` cannot say that it has begun: whatever others could notice never runs next to them.
     let killed_after = |time: u64| {
         let mut running = project.command(&["test"]).stdout(Stdio::piped()).spawn().unwrap();
         let helper = loop {
@@ -449,7 +450,7 @@ fn a_file_that_only_fails_next_to_others_passes() {
         assert!(output.status.success() && out.contains("\n  2 passed   2 total"), "{out}");
         out.contains("b.test.amy\n    It failed next to other files, but passes alone")
     };
-    assert!([20, 100, 500, 2500].into_iter().any(killed_after), "nothing says that a file failed");
+    assert!([100, 300, 600, 100, 300, 600].into_iter().any(killed_after), "nothing says that a file failed");
 }
 
 /// Several threads compile a big file, each a part of it. Nobody can tell. A block at the end keeps the same file in one piece.

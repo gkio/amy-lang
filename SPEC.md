@@ -1374,12 +1374,12 @@ function ask(port: i64): string throws {
 already, the error comes out instead:
 
 ```ts
-import { serve } from "http"
+import { Response, serve } from "http"
 import { Group, restart } from "tasks"
 
 const group = new Group()
 try group.task(() => try restart(() => {
-  try serve(8080, request => ({ body: "Hello" }))
+  try serve(8080, app => { app.get("/", () => Response.text("Hello")) })
 }))
 ```
 
@@ -1975,26 +1975,38 @@ import { cookie, Response, serve } from "http"
 
 struct User { name: string }
 
-try serve(8080, request => {
-  if (request.match("GET /") != null) return { body: "Hello" }
-  const user = request.match("GET /users/:id")
-  if (user != null) return { body: `User ${user.get("id")}, page ${request.query("page") ?? "1"}` }
-  if (request.match("POST /users") != null) {
+try serve(8080, app => {
+  app.get("/", () => Response.text("Hello"))
+  app.get("/users/:id", request => Response.text(`User ${request.param("id")}, page ${request.query("page") ?? "1"}`))
+  app.post("/users", request => {
     const user: User = try request.json()
     return Response.json(user, 201)
-  }
-  if (request.match("POST /login") != null) return { status: 303, headers: [["location", "/"], cookie("session", "x7")] }
-  return { body: "Not found", status: 404 }
+  })
+  app.post("/login", () => ({ status: 303, headers: [["location", "/"], cookie("session", "x7")] }))
+  app.files("/assets/*", "public")
 })
 ```
 
-`serve(port, handler, options = {})` answers every request with what `handler` returns for it, many at the same time. The options are `address = "127.0.0.1"`
+The function with the routes runs for each request, and the first route that fits answers it. So the order counts, as in Express, and what should stay between requests, such as a
+[`Mutex`](#shared-values), belongs outside of it. If none fits, the client gets 404, or 405 if there is one for another method.
+
+| Routes | |
+| --- | --- |
+| `app.get(path, handler)`, `post`, `put`, `patch`, `delete` | answer this method with what `handler` returns. `get` also answers `HEAD` |
+| `app.all(path, handler)`, `app.on("PROPFIND", path, handler)` | the same for every method, or for any other |
+| `app.files(path, folder)` | sends the files of a folder, see `files` below |
+| `app.use(check)` | runs before what comes after it. If it returns an answer, that is the one, and with `null` it goes on: `app.use(request => request.header("key") == key ? null : { status: 401 })` |
+| `app.header(name, value)` | adds a header to all answers of what comes after it, also to 404 |
+
+In a path, `:id` stands for one part, and `*` at the end for all that is left.
+
+`serve(port, routes, options = {})` answers many requests at the same time. The options are `address = "127.0.0.1"`
 (`"0.0.0.0"` lets other computers connect), `patience = 60000`, `largestBody` (16 MiB) and `listening: port => ...`, which is called once clients can
 connect. Port 0 means any that is free. It fails if it cannot listen there, with `EADDRINUSE` if the port is taken.
 
 | A request has | |
 | --- | --- |
-| `match(pattern)` | `null`, or what stands in the places of the names: `get("id")` for `"GET /users/:id"`, `get("*")` for all behind `"/assets/*"`. Without a method, each fits. `GET` also fits `HEAD` |
+| `param(name)` | what stands in the path for `:name`, without escapes, and `param("*")` for the end. It is a mistake of the program to ask for one that the route does not have |
 | `query(name)`, `form(name)`, `cookie(name)` | the value of a field behind the `?`, of a form in the body, or of a cookie, without escapes, or `null` |
 | `json()` | the body as the type that is wanted. If it does not fit, the client gets 400 with the reason |
 | `header(name)` | the value of a header, or `null` |
@@ -2004,7 +2016,7 @@ connect. Port 0 means any that is free. It fails if it cannot listen there, with
 | An answer is a `Response` | |
 | --- | --- |
 | `{ body, status, type, headers }` | each can be left out. `status` is 200, `type` plain text, `headers` a list as in `[["cache-control", "no-store"]]` |
-| `Response.json(value, status = 200)`, `Response.html(text, status = 200)` | with the type for that |
+| `Response.text(text, status = 200)`, `Response.html(text, status = 200)`, `Response.json(value, status = 200)` | with the type for that |
 | `Response.redirect(to, status = 303)` | sends the client to another address |
 | `Response.file(path)` | a file, read while it is sent. Clients that have it get 304, and those that want a part get only that. Fails if there is none |
 | `files(folder, path)` | the same for a path that a client asks for, or 404. Nothing outside of the folder, no names that start with a dot, and `index.html` for a folder |
@@ -2018,10 +2030,12 @@ connect. Port 0 means any that is free. It fails if it cannot listen there, with
 import { serve } from "http"
 import { sleep } from "tasks"
 
-try serve(8080, (request, mut reply) => {
-  try reply.start({ type: "text/event-stream" })
-  for (let i = 0; i < 10; i++) { try reply.write(`data: ${i}\n\n`); try sleep(1000) }
-  return {}
+try serve(8080, app => {
+  app.get("/events", (request, reply) => {
+    try reply.start({ type: "text/event-stream" })
+    for (let i = 0; i < 10; i++) { try reply.write(`data: ${i}\n\n`); try sleep(1000) }
+    return {}
+  })
 })
 ```
 
@@ -2041,18 +2055,18 @@ answer, with its body as the last piece. If it fails instead, the connection bre
 **One request after the other**, on one thread for all connections, is for programs that keep what they know in ordinary variables. Nobody else gets an answer meanwhile:
 
 ```ts
-import { Server } from "http"
+import { Response, Server } from "http"
 
 let server = try new Server(8080)              // and the address, `"127.0.0.1"` if left out
 let visits = 0
 while (true) {
-  const request = server.next()
-  visits += 1
-  server.respond(request, { body: `Visit ${visits}` })
+  server.answer(app => {
+    app.get("/", () => { visits += 1; return Response.text(`Visit ${visits}`) })
+  })
 }
 ```
 
-`server.port` says which port it is. A request that gets no answer before the next call of `next` is answered with status 500. There are no time limits
+`server.port` says which port it is. `answer` waits for one request and answers it. There are no time limits
 and no pieces, and a file is read as a whole.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. A server

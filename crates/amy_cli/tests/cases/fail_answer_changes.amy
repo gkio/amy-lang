@@ -1,8 +1,7 @@
 import { serve } from "http";
 
 let count = 0;
-try serve(0, request => {
-  count++;
-  return { body: `${count}` };
+try serve(0, app => {
+  app.get("/", () => { count++; return { body: `${count}` }; });
 });
 //! 5: `count` cannot change here, because several threads run this function at once; send what changes through a channel
