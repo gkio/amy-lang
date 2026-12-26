@@ -331,10 +331,10 @@ On macOS, Amy got two events for each request, one of them only to say that the 
 events 0.30 times per request, `hyper` 0.08 times. Now it is one event, and 0.20 times. In turns with the version before, that is
 11.0 instead of 12.3 µs on one thread (`hyper` in the same rounds: 12.2), and 18.0 instead of 20.9 µs on eight, on a busy computer.
 
-**Since then, a connection only has a stack while there is a request.** In turns with the version before, on 2026-12-26: 300 idle connections take 2.6 instead of 20.3 KB each, where Bun takes 9.0 in the table above, and 512 busy ones
+**Since then, a connection only has a stack while there is a request.** In turns with the version before, on 2026-12-26: 300 idle connections take 1.8 instead of 20.3 KB each, where Bun takes 9.0 in the table above, and 512 busy ones
 5.0 instead of 12.6 MB in all. Processor time for each request is 10.4 instead of 10.8 µs on one thread and 13.1 instead of 15.3 on eight, on a busy computer.
 
-**Where Amy loses:** on one thread, `answer` needs more processor time than `next`, and `next` needs a ninth of the memory for an idle connection. How long the slowest answers take changes more between runs
+**Where Amy loses:** on one thread, `answer` needs more processor time than `next`, and `next` needs a sixth of the memory for an idle connection. How long the slowest answers take changes more between runs
 than between servers.
 
 ## Work on several threads
@@ -469,7 +469,7 @@ What all threads needed together says more about a computer that has other thing
 
 **Where Amy loses:**
 
-- *Memory of a waiting task* is still six times that of Tokio, but see below.
+- *Memory of a waiting task* is still three times that of Tokio, but see below.
 - *Processor time of starting tasks on eight threads* is 1.1 times that of Tokio: threads without work look for some. Since this table, a task takes
   128 instead of 192 bytes. In pairs, starting 300,000 of them on one thread takes 12 % less time, and 44 instead of 64 MB.
 - *Bun starts tasks fastest.* Its tasks begin as function calls on the same thread.
@@ -478,7 +478,7 @@ What all threads needed together says more about a computer that has other thing
 
 | | Threads | Amy before | Amy | Tokio | Bun | Node.js |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Memory of a waiting task, KB | 8 | 17.1 | 1.60 | 0.26 | 1.34 | 2.36 |
+| Memory of a waiting task, KB | 8 | 17.1 | 0.86 | 0.26 | 1.34 | 2.36 |
 | Processor time to start a task that waits, µs | 8 | 45.2 | 2.61 | 4.00 | 3.45 | 5.81 |
 | Two tasks, a value there and back, ns | 1 | 101 | 75.5 | 242 | 203 | 319 |
 | | 8 | 100 | 76.2 | 206 | 199 | 317 |

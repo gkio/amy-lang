@@ -621,7 +621,13 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **What it must not cost:** tasks that end without a wait gain nothing from this. In the first version they went this way too, each through the loop of its thread, and starting 300,000 took 28 → 37 ms with 8 threads. Now
   a task that cannot wait shares a stack with others of its kind as before, and a fiber whose task is over takes the next one itself. What is left is 6 % more instructions: 24.5 → 25.8 ms with one thread and 39.0 → 41.0 with 8,
   where the quartiles overlap (31 rounds).
-- **Still open:** 1.7 KB for each task is mostly `Worker`, which keeps 384 bytes of distance between threads that a task without places does not need.
+- **Smaller since then: 1.7 → 0.86 KB for each waiting task.** 10,000 of them take 17.5 → 8.6 MB and 54 → 46 million instructions (busy M1 Max, 3 runs in turns for each step).
+  - *Variables that no wait can follow* are not kept any more (13.3 → 9.3 MB). Three errors of 88 bytes were most of what a task kept: a `catch` at its end needs its variable only until the function returns, whoever
+    has its address. So a variable stays on the ordinary stack if none of the blocks that mention it leads to a wait. What a task keeps went from 464 to 112 bytes.
+  - *The `Shelf`* (17.5 → 13.4 MB, and 8.9 → 8.6 with the condition variable): where others find the tasks of a worker, with 384 bytes that keep threads apart, and the condition variable of a thread are now in a block of their own. Only a worker that has offered a task gets one. An idle connection of
+    `serve` takes 2.7 → 1.8 KB with both.
+  - *Cost:* one more load for each `run`: 1.7 % more instructions and 0.6 % more cycles for Fibonacci of 35 with a task for each call, median of 21 rounds.
+- **Still open:** variables that are used at different times could share their room. A task has 368 bytes that are its own, and 184 for its result and what it was given.
 
 ### Light tasks share their work, and leave no trace while they wait
 
