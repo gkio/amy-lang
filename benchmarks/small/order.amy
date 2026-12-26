@@ -1,0 +1,14 @@
+// Sorts what is in order already, at least in parts: falling, joined from two lists, with a few items behind it, and not at all.
+function falling(n: i64): i64[] { let xs: i64[] = []; for (let i = 0; i < n; i++) xs.push(n - i); return xs }
+function joined(n: i64): i64[] { let xs: i64[] = []; for (let i = 0; i < n; i++) xs.push(i < n / 2 ? i * 2 : (i - n / 2) * 2 + 1); return xs }
+function appended(n: i64): i64[] { let xs: i64[] = []; for (let i = 0; i < n; i++) xs.push(i < n - 20 ? i : i * 7919 % n); return xs }
+function mixed(n: i64): i64[] { let xs: i64[] = []; let seed = n; for (let i = 0; i < n; i++) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; xs.push(seed >> 8) } return xs }
+let check = 0
+for (let round = 0; round < 10; round++) {
+  let lists = [falling(100000 + round), joined(100000 + round), appended(100000 + round), mixed(20000 + round)]
+  for (mut xs of lists) {
+    xs.sort((a, b) => a - b)
+    check = (check * 31 + xs[xs.length / 3]) & 0xffffffffffff
+  }
+}
+print(check)

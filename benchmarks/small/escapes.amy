@@ -1,0 +1,8 @@
+// Writes source code, HTML and plain words as JSON. In the first two, every 20 to 50 bytes one needs an escape.
+struct Page { name: string, code: string, html: string, words: string }
+const code = "function greet(name) {\n\tif (name == \"\") return \"nobody\";\n\treturn \"Hello, \" + name;\n}\n"
+const html = "<p class=\"first\">One line of text, and then the next one.</p>\n<a href=\"/about\">About</a>\n"
+const page: Page = { name: "page", code: code.repeat(2000), html: html.repeat(2000), words: "nothing special here ".repeat(8000) }
+let bytes = 0
+for (let i = 0; i < 40; i++) bytes += JSON.stringify(page).length
+print(bytes)

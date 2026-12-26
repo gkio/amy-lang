@@ -1,0 +1,53 @@
+//! Starts another program, and says what it needed once it has ended.
+extern function posix_spawnp(to: Ptr<i32>, name: Ptr<u8>, files: Ptr<u64>, options: Ptr<u64>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function posix_spawn_file_actions_init(files: Ptr<u64>): i32
+extern function posix_spawn_file_actions_addopen(files: Ptr<u64>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32
+extern function posix_spawn_file_actions_destroy(files: Ptr<u64>): i32
+extern function waitid(kind: i32, process: u32, information: Ptr<u64>, options: i32): i32
+extern function waitpid(process: i32, status: Ptr<i32>, options: i32): i32
+extern function proc_pid_rusage(process: i32, version: i32, information: Ptr<i64>): i32
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+
+export struct Ran { status: i64, instructions: i64, memory: i64 }
+
+function address(text: string): Ptr<u8> { unsafe { return __address(text.bytes()[0]) } }
+
+export function setting(name: string): string | null {
+  const asked = `${name}\0`
+  unsafe { const at = getenv(address(asked)); return at == null ? null : __text(at, strlen(at)).clone() }
+}
+
+/// Runs `words[0]` with the other words and nothing but these settings. What it prints goes into a file.
+export function run(words: string[], settings: string[], output: string): Ran {
+  const texts = words.map(word => `${word}\0`)
+  const known = settings.map(text => `${text}\0`)
+  const given: Ptr<u8>[] = texts.map(text => address(text))
+  given.push(null)
+  const environs: Ptr<u8>[] = known.map(text => address(text))
+  environs.push(null)
+  const nothing = "/dev/null\0"
+  const to = `${output}\0`
+  // Larger than the types of the system are anywhere.
+  let files: u64[64]
+  let ended: u64[32]
+  let used: i64[64]
+  let id: i32 = 0
+  let status: i32 = 0
+  unsafe {
+    const at = __address(files[0])
+    posix_spawn_file_actions_init(at)
+    posix_spawn_file_actions_addopen(at, 0, address(nothing), 0, 0)
+    // O_WRONLY, O_CREAT and O_TRUNC of macOS.
+    posix_spawn_file_actions_addopen(at, 1, address(to), 0x601, 420)
+    posix_spawn_file_actions_addopen(at, 2, address(nothing), 1, 0)
+    const failed = posix_spawnp(__address(id), given[0], at, null, __address(given[0]), __address(environs[0]))
+    posix_spawn_file_actions_destroy(at)
+    if (failed != 0) return { status: -1, instructions: 0, memory: 0 }
+    // WEXITED and WNOWAIT: it stays there until it was asked what it used.
+    while (waitid(1, id as u32, __address(ended[0]), 0x24) != 0) { }
+    proc_pid_rusage(id, 4, __address(used[0]))
+    while (waitpid(id, __address(status), 0) != id) { }
+  }
+  return { status: status as i64, instructions: used[31], memory: used[30] }
+}

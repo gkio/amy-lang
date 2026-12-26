@@ -1,0 +1,446 @@
+// What programs do all the time, each as small as it can be: what does one cost?
+//
+//   amy run benchmarks/basics/basics.amy                             all of them
+//   amy run benchmarks/basics/basics.amy Maps                        those with this in their name
+//   amy run benchmarks/basics/basics.amy --save before.json          keeps what they cost
+//   amy run benchmarks/basics/basics.amy --against before.json       says what changed since then
+//
+// `--names` says what there is, and `--once NAME` does one of them a fixed number of times, for `benchmarks/snapshot.py`.
+//
+// On a Mac, the processor says how many instructions each needed. That is nearly the same each time, also on a busy computer, so all of them
+// are done in a moment. Each works on something that was made before, and returns a number that depends on all that it did, so that nothing
+// can be left out. Those with a # are from the issue or pull request with that number.
+import { sqrt } from "math"
+import { now, sleep } from "clock"
+import { args, quit } from "process"
+import { exists, readFile, readFolder, remove, writeFile } from "fs"
+import { inspect } from "log"
+import { Atomic, Mutex } from "shared"
+import { Channel } from "channels"
+import { Group } from "tasks"
+import { Counted, counted } from "./counter"
+
+/// The same number, but LLVM does not know that.
+extern function amy_hide(n: i64): i64
+function hide(n: i64): i64 { unsafe { return amy_hide(n) } }
+/// Does nothing, but LLVM has to expect that this reads all of the array. Else it leaves out memory that nobody looks at.
+extern function amy_keep(value: Ptr<u8>): void
+function keep<T>(xs: T[]): i64 { unsafe { amy_keep(__address(xs) as Ptr<u8>) } return xs.length }
+
+/// Two numbers that every map begins with. They are random, but here always the same.
+extern function amy_secrets(): Ptr<u64>
+function begin(first: i64, second: i64) { unsafe { const secrets = amy_secrets(); secrets[0] = (first | 1) as u64; secrets[1] = (second | 1) as u64 } }
+
+/// What one operation costs. `grows` is how much more it costs with four times as many: 1 if that makes no difference.
+struct Cost { name: string, instructions: f64, cycles: f64, ns: f64, grows: f64 = 1.0 }
+
+struct Checks {
+  /// Only what has this in its name. With `once`, what is called that, and a fixed number of times.
+  wanted: string
+  once: bool
+  /// Only says what there is.
+  names: bool
+  quiet: bool
+  sum: i64 = 0
+  room: i64[]
+  /// What asking the processor costs itself.
+  asking: i64 = 0
+  costs: Cost[] = []
+  /// What they cost before, with `--against`.
+  before: Cost[] = []
+
+  /// Whether this one is to be measured.
+  _takes(name: string): bool {
+    if (this.once ? name != this.wanted : !name.includes(this.wanted)) return false
+    if (this.quiet && waits(name)) return false
+    if (this.names) print(name)
+    return !this.names
+  }
+
+  /// The least that `n` operations cost, for each of them: runs until this many in a row found nothing less, since a busy computer
+  /// interrupts some of them, and what the system does then is counted too.
+  _least<T>(mut state: T, n: i64, runs: i64, work: (mut state: T, n: i64) => i64): Cost {
+    let least: Cost = { name: "", instructions: 0.0, cycles: 0.0, ns: 0.0 }
+    let first = true
+    let without = 0
+    while (without < runs) {
+      const before = counted(this.room)
+      const start = now()
+      this.sum += work(mut state, n)
+      const ns = (now() - start) as f64 / n as f64
+      const after = counted(this.room)
+      const instructions = (after.instructions - before.instructions - this.asking) as f64 / n as f64
+      const cycles = (after.cycles - before.cycles) as f64 / n as f64
+      without = instructions < least.instructions * 0.998 ? 0 : without + 1
+      if (first || instructions < least.instructions) least.instructions = instructions
+      if (first || cycles < least.cycles) least.cycles = cycles
+      if (first || ns < least.ns) least.ns = ns
+      first = false
+    }
+    return least
+  }
+
+  /// Runs `work` with what `make` made, for `n` operations at a time: twice as many until that is long enough to count.
+  check<T>(name: string, make: () => T, work: (mut state: T, n: i64) => i64) {
+    if (!this._takes(name)) return
+    let state = make()
+    if (this.once) { this.sum += work(mut state, 200000); return }
+    let n = 1
+    while (true) {
+      const cost = this._least(mut state, n, 1, work)
+      // Time only decides where nothing else can: on a busy computer, anything can take long.
+      if (this.asking > 0 && !waits(name) ? cost.instructions * (n as f64) > 1000000.0 : cost.ns * (n as f64) > 4000000.0) break
+      n *= 2
+    }
+    let cost = this._least(mut state, n, 8, work)
+    cost.name = name.clone()
+    // What costs more is only believed if it does so again and again, each time with something new.
+    for (let i = 0; i < 5 && this.before.some(old => old.name == cost.name && change(old, cost) > 0.0); i++) {
+      let other = make()
+      const again = this._least(mut other, n, 8, work)
+      if (again.instructions < cost.instructions) cost.instructions = again.instructions
+    }
+    this._add(cost)
+  }
+
+  /// The same for what may take longer for each one the more there are: a thousand, and four times as many.
+  grows(name: string, work: (n: i64) => i64) {
+    if (!this._takes(name)) return
+    if (this.once) { this.sum += work(4000); return }
+    let none = 0
+    const few = this._least(mut none, 1000, 3, (mut none, n) => work(n))
+    let many = this._least(mut none, 4000, 3, (mut none, n) => work(n))
+    many.name = name.clone()
+    many.grows = few.instructions > 0.0 ? many.instructions / few.instructions : many.ns / few.ns
+    this._add(many)
+  }
+
+  _add(own cost: Cost) {
+    if (!this.quiet) print(`${left(cost.name, 48)}${right(this.asking > 0 ? short(cost.instructions) : "-", 12)}${right(this.asking > 0 ? short(cost.cycles) : "-", 12)}${right(short(cost.ns), 13)}${cost.grows > 1.5 ? `   ${short(cost.grows)} times as much for each if there are 4 times as many` : ""}`)
+    this.costs.push(cost)
+  }
+}
+
+/// Whether it needs something else each time, since it waits for others. Only its time says something, and it is not compared.
+function waits(name: string): bool { return name.startsWith("Threads") || name.startsWith("Files") || name.startsWith("Time") }
+
+function left(text: string, width: i64): string { return text.length < width ? text + " ".repeat(width - text.length) : `${text} ` }
+function right(text: string, width: i64): string { return text.length < width ? " ".repeat(width - text.length) + text : ` ${text}` }
+function short(x: f64): string { const tenths = (x * 10.0 + 0.5) as i64; return `${tenths / 10}.${tenths % 10}` }
+
+/// These ask the system for memory, which goes another way in some runs: only 10 % more is a change.
+const LOOSE = ["#179 a map with one entry", "Maps: clear and fill 16", "Texts: copy 87 bytes"]
+
+/// How many instructions more one needs now. Below 2 % or half an instruction is no change.
+function change(old: Cost, now: Cost): f64 {
+  const more = now.instructions - old.instructions
+  const size = more < 0.0 ? 0.0 - more : more
+  return size < 0.5 || size < old.instructions * (LOOSE.includes(now.name) ? 0.1 : 0.02) ? 0.0 : more
+}
+
+/// Says what costs more or less than in `before`, and returns whether something costs more.
+function compare(before: Cost[], after: Cost[]): bool {
+  let less = 0
+  let dearer = 0
+  let same = 0
+  for (const now of after) {
+    for (const old of before) {
+      if (old.name != now.name) continue
+      const more = change(old, now)
+      if (more == 0.0) { same++; continue }
+      if (more < 0.0) less++; else dearer++
+      const percent = more / old.instructions * 100.0
+      print(`${more < 0.0 ? "less" : "MORE"}  ${left(now.name, 48)}${right(short(old.instructions), 10)} -> ${left(short(now.instructions), 10)}${more < 0.0 ? "-" : "+"}${short(more < 0.0 ? 0.0 - percent : percent)} %`)
+    }
+  }
+  print(`${less} cost less, ${dearer} cost more, ${same} the same (instructions for one operation)`)
+  return dearer > 0
+}
+
+// ---- what they work with ----
+
+const FEW = 1024
+const MANY = 1 << 20
+struct Node { value: i64, next: Node | null }
+struct Tree { left: Tree | null, right: Tree | null }
+struct Circle { radius: f64 }
+struct Square { side: f64 }
+type Shape = Circle | Square
+struct Named { map: Map<string, i64>, keys: string[] }
+struct User { id: i64, name: string, admin: bool, tags: string[] }
+
+function next(seed: i64): i64 { return (seed * 1103515245 + 12345) & 0x7fffffff }
+function numbers(n: i64): i64[] { let xs: i64[] = []; let seed = 1; for (let i = 0; i < n; i++) { seed = next(seed); xs.push(seed >> 8) } return xs }
+function inOrder(n: i64): i64[] { let xs: i64[] = []; for (let i = 0; i < n; i++) xs.push(i); return xs }
+function floats(n: i64): f64[] { let xs: f64[] = []; for (let i = 0; i < n; i++) xs.push(i as f64 * 0.37); return xs }
+function words(n: i64): string[] { let xs: string[] = []; for (const x of numbers(n)) xs.push(`word ${x}`); return xs }
+function ages(n: i64): Map<i64, i64> { const map = new Map<i64, i64>(); for (let i = 0; i < n; i++) map.set(i * 7, i); return map }
+function named(n: i64): Map<string, i64> { const map = new Map<string, i64>(); for (let i = 0; i < n; i++) map.set(`key ${i}`, i); return map }
+function names(n: i64): string[] { let xs: string[] = []; for (let i = 0; i < n; i++) xs.push(`key ${i}`); return xs }
+function tree(depth: i64): Tree | null { if (depth == 0) return null; return { left: tree(depth - 1), right: tree(depth - 1) } as Tree }
+function sorts(mut all: Checks, name: string, make: () => i64[]) {
+  all.check(name, make, (mut from, n) => {
+    let left = n
+    let last = 0
+    while (left > 0) { let xs = from.map(x => x); xs.sort((a, b) => a - b); last += xs[xs.length / 2]; left -= xs.length }
+    return last
+  })
+}
+
+function added(a: i64, b: i64): i64 { __noInline(); return a + b }
+function fib(n: i64): i64 { return n < 2 ? n : fib(n - 1) + fib(n - 2) }
+function refuses(n: i64): i64 throws { __noInline(); if (n % 2 == 0) throw new Error("even", "EVEN"); return n }
+function accepts(n: i64): i64 throws { __noInline(); if (n < 0) throw new Error("below 0", "BELOW"); return n }
+function* upTo(end: i64): Generator<i64> { for (let i = 0; i < end; i++) yield i }
+function area(shape: Shape): f64 { switch (shape) { case Circle: return 3.14 * shape.radius * shape.radius; case Square: return shape.side * shape.side } }
+
+const nothing = () => 0
+const given = args()
+const how = given.length > 0 && given[0].startsWith("--") ? given[0].clone() : ""
+const what = given.length == 0 || how != "" && given.length == 1 ? "" : given[given.length - 1].clone()
+const files = how == "--save" || how == "--against"
+const known: Cost[] = how == "--against" ? try JSON.parse<Cost[]>(try readFile(what)) : []
+let all: Checks = { wanted: files ? "" : what, once: how == "--once", names: how == "--names", quiet: files, room: [], before: known }
+for (let i = 0; i < 64; i++) all.room.push(0)
+begin(0x2545f4914f6cdd1d, 0x1b873593cc9e2d51)
+for (let i = 0; i < 100; i++) {
+  const from = counted(all.room).instructions
+  const asking = counted(all.room).instructions - from
+  if (i == 0 || asking < all.asking) all.asking = asking
+}
+if (how == "" ) print(`${left("one operation", 48)}${right("instructions", 12)}${right("cycles", 12)}${right("nanoseconds", 13)}`)
+
+// ---- loops ----
+all.check("Loops: count", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) s = hide(s + i); return s })
+all.check("Loops: one inside of another", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n / 8; i++) for (let j = 0; j < 8; j++) s = hide(s + j); return s })
+all.check("Loops: over the items of an array", () => numbers(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n / FEW + 1; i++) for (const x of xs) s = hide(s + x); return s })
+all.check("Loops: over an array by index", () => numbers(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s = hide(s + xs[i % FEW]); return s })
+all.check("Loops: sum that can use several lanes", () => numbers(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n / FEW + 1; i++) { for (const x of xs) s += x; s = hide(s) } return s })
+all.check("Loops: a condition that repeats", () => inOrder(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) { if (xs[i % FEW] % 2 == 0) s = hide(s + 1); else s = hide(s ^ 3) } return s })
+all.check("Loops: a condition nobody can guess", () => numbers(MANY), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) { if (xs[i % MANY] % 2 == 0) s = hide(s + 1); else s = hide(s ^ 3) } return s })
+all.check("Loops: a grid, row by row", () => numbers(MANY), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s = hide(s + xs[(i >> 10 & 1023) * 1024 + (i & 1023)]); return s })
+all.check("Loops: a grid, column by column", () => numbers(MANY), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s = hide(s + xs[(i & 1023) * 1024 + (i >> 10 & 1023)]); return s })
+
+// ---- numbers ----
+all.check("Numbers: multiply", nothing, (mut _, n) => { let s = 1; for (let i = 0; i < n; i++) s = hide((s & 0xffff) * 31 + i); return s })
+all.check("Numbers: divide", nothing, (mut _, n) => { let s = 1; for (let i = 0; i < n; i++) s = hide(1000000007 / (s % 1000 + 3)); return s })
+all.check("Numbers: multiply and add floats", nothing, (mut _, n) => { let s = 1.0; for (let i = 0; i < n; i++) s = s * 0.999 + 1.5; return s as i64 })
+all.check("Numbers: square root", nothing, (mut _, n) => { let s = 1.0; for (let i = 0; i < n; i++) s = sqrt(s + 2.0); return (s * 1000.0) as i64 })
+all.check("Numbers: integer to text", nothing, (mut _, n) => { let s = 0; let line = ""; for (let i = 0; i < n; i++) { line.clear(); line.push(`${i * 7919}`); s += line.length } return s })
+all.check("Numbers: float to text", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) s += `${i as f64 * 0.37}`.length; return s })
+all.check("Numbers: text to integer", () => numbers(FEW).map(x => `${x}`), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s += parseInt(xs[i % FEW]) ?? 0; return s })
+all.check("Numbers: text to float", () => floats(FEW).map(x => `${x}`), (mut xs, n) => { let s = 0.0; for (let i = 0; i < n; i++) s += parseFloat(xs[i % FEW]) ?? 0.0; return s as i64 })
+
+// ---- functions ----
+all.check("Functions: call", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) s = added(s, i); return s })
+all.check("Functions: call itself", nothing, (mut _, n) => { let s = 0; let left = n; while (left > 0) { s += fib(hide(20)); left -= 21891 } return s })
+all.check("Functions: call one from an array", () => { let all: ((x: i64) => i64)[] = []; all.push(x => x + 1); all.push(x => x ^ 5); all.push(x => x * 3 & 0xffff); all.push(x => x - 7); return all }, (mut items, n) => { let s = 0; for (let i = 0; i < n; i++) s = items[i % 4](s); return s })
+all.check("Functions: which type is it", () => { let all: Shape[] = []; for (const x of numbers(FEW)) { if (x % 2 == 0) all.push({ radius: 1.5 } as Circle); else all.push({ side: 2.5 } as Square) } return all }, (mut items, n) => { let s = 0.0; for (let i = 0; i < n; i++) s += area(items[i % FEW]); return s as i64 })
+all.check("Functions: one that could fail", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += accepts(i) } catch (e) { s-- } } return s })
+all.check("Functions: one that fails, and catch it", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += refuses(i * 2) } catch (e) { s++ } } return s })
+all.check("Functions: next of a generator", nothing, (mut _, n) => { let s = 0; for (const x of upTo(n)) s = hide(s + x); return s })
+
+// ---- memory ----
+all.check("Memory: a small array that ends at once", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { let xs = [i, i + 1]; s += keep(xs) } return s })
+all.check("Memory: make 16 bytes, free those before", () => { let xs: (Node | null)[] = []; for (let i = 0; i < FEW; i++) xs.push(null); return xs }, (mut xs, n) => {
+  for (let i = 0; i < n; i++) xs[hide(i) % FEW] = { value: i, next: null } as Node
+  return xs.length
+})
+all.check("Memory: make 64 KB, free those before", () => { let xs: u8[][] = []; for (let i = 0; i < 4; i++) xs.push([]); return xs }, (mut xs, n) => { for (let i = 0; i < n; i++) { let made: u8[] = Array.withRoom(65536); made.push(hide(i) as u8); xs[i % 4] = made } return xs[1].length })
+all.check("Memory: make 4 MB, free those before", () => { let xs: u8[][] = []; for (let i = 0; i < 4; i++) xs.push([]); return xs }, (mut xs, n) => { for (let i = 0; i < n; i++) { let made: u8[] = Array.withRoom(4194304); made.push(hide(i) as u8); xs[i % 4] = made } return xs[1].length })
+all.check("Memory: a list of 1000, then free it", nothing, (mut _, n) => {
+  let s = 0
+  let left = n
+  while (left > 0) { let list: Node | null = null; for (let i = 0; i < 1000; i++) list = { value: i, next: list } as Node; if (list != null) s += list.value; left -= 1000 }
+  return s
+})
+all.check("Memory: a tree of 1023, then free it", nothing, (mut _, n) => { let s = 0; let left = n; while (left > 0) { const all = tree(hide(10)); if (all != null) s++; left -= 1023 } return s })
+all.check("Memory: free in another order than made", nothing, (mut _, n) => {
+  let s = 0
+  let all: string[] = []
+  for (let i = 0; i < FEW; i++) all.push("")
+  let seed = 1
+  for (let i = 0; i < n; i++) { seed = next(seed); all[(seed >> 8) % FEW] = "x".repeat(16 + (seed >> 12) % 200); s++ }
+  return s + all[0].length
+})
+all.check("Memory: copy 1 KB", () => numbers(128), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s += keep(xs.map(x => x)); return s })
+all.check("Memory: fill 1 KB", () => numbers(128), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) { xs.fill(hide(i)); s += keep(xs) } return s })
+all.check("Memory: read 8 MB in order", () => numbers(MANY), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s = hide(s + xs[i & (MANY - 1)]); return s })
+all.check("Memory: read 8 MB here and there", () => numbers(MANY), (mut xs, n) => { let s = 0; let at = 1; for (let i = 0; i < n; i++) { at = (xs[at] + i) & (MANY - 1); s += at } return s })
+
+// ---- arrays ----
+all.check("Arrays: push, growing", nothing, (mut _, n) => { let s = 0; let left = n; while (left > 0) { let xs: i64[] = []; for (let i = 0; i < FEW; i++) xs.push(hide(i)); s += keep(xs); left -= FEW } return s })
+all.check("Arrays: push with room", nothing, (mut _, n) => { let s = 0; let left = n; let xs: i64[] = Array.withRoom(FEW); while (left > 0) { xs.clear(); for (let i = 0; i < FEW; i++) xs.push(hide(i)); s += keep(xs); left -= FEW } return s })
+all.check("Arrays: push and pop", () => numbers(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) { xs.push(hide(i)); s += xs.pop() ?? 0 } return s })
+all.check("Arrays: write by index", () => numbers(FEW), (mut xs, n) => { for (let i = 0; i < n; i++) xs[hide(i) % FEW] = i; return xs[5] })
+all.check("Arrays: swap", () => numbers(FEW), (mut xs, n) => { for (let i = 0; i < n; i++) xs.swap(hide(i) % FEW, (i * 7) % FEW); return xs[5] })
+all.check("Arrays: delete one of 1024, moving the rest", () => numbers(FEW), (mut xs, n) => {
+  let s = 0
+  for (let i = 0; i < n; i++) { const at = hide(i) % FEW; const gone = xs[at]; for (let j = at; j + 1 < xs.length; j++) xs[j] = xs[j + 1]; xs.pop(); xs.push(gone + 1); s += gone }
+  return s
+})
+all.check("Arrays: delete one, the last takes its place", () => numbers(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) { xs.swap(hide(i) % FEW, xs.length - 1); s += xs.pop() ?? 0; xs.push(i) } return s })
+all.check("Arrays: find a number in 1024", () => inOrder(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s += xs.indexOf(hide(FEW - 1)) ?? 0; return s })
+all.check("Arrays: binary search in a million", () => inOrder(MANY), (mut xs, n) => {
+  let s = 0
+  let seed = 1
+  for (let i = 0; i < n; i++) {
+    seed = next(seed)
+    const wanted = (seed >> 8) % MANY
+    let low = 0
+    let high = xs.length
+    while (low < high) { const middle = (low + high) / 2; if (xs[middle] < wanted) low = middle + 1; else high = middle }
+    s += low
+  }
+  return s
+})
+all.check("Arrays: map, for each item", () => numbers(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += keep(xs.map(x => x * 3)); left -= FEW } return s })
+all.check("Arrays: filter, for each item", () => numbers(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += keep(xs.filter(x => x % 2 == 0)); left -= FEW } return s })
+all.check("Arrays: reduce, for each item", () => numbers(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s = hide(s + xs.reduce((a, b) => a ^ b, 0)); left -= FEW } return s })
+all.check("Arrays: join, for each item", () => names(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += xs.join(",").length; left -= FEW } return s })
+sorts(mut all, "Sorting: 1024 mixed numbers, each", () => numbers(FEW))
+sorts(mut all, "Sorting: 1024 in order, each", () => inOrder(FEW))
+sorts(mut all, "Sorting: 1024 in reverse, each", () => inOrder(FEW).map(x => FEW - x))
+sorts(mut all, "Sorting: 1024 with 8 different, each", () => numbers(FEW).map(x => x % 8))
+all.check("Sorting: 1024 texts, each", () => words(FEW), (mut from, n) => { let s = 0; let left = n; while (left > 0) { let xs = from.map(x => x); xs.sort(); s += xs[5].length; left -= FEW } return s })
+
+// ---- maps ----
+all.check("Maps: get", () => ages(FEW), (mut map, n) => { let s = 0; for (let i = 0; i < n; i++) s += map.get(hide(i) % FEW * 7) ?? 0; return s })
+all.check("Maps: get what is not there", () => ages(FEW), (mut map, n) => { let s = 0; for (let i = 0; i < n; i++) if (map.has(hide(i) % FEW * 7 + 1)) s++; return s })
+all.check("Maps: get out of a million", () => ages(MANY), (mut map, n) => { let s = 0; let seed = 1; for (let i = 0; i < n; i++) { seed = next(seed); s += map.get((seed >> 8) % MANY * 7) ?? 0 } return s })
+all.check("Maps: replace", () => ages(FEW), (mut map, n) => { for (let i = 0; i < n; i++) map.set(hide(i) % FEW * 7, i); return map.size })
+all.check("Maps: add, growing", nothing, (mut _, n) => { let s = 0; let left = n; while (left > 0) { s += ages(FEW).size; left -= FEW } return s })
+all.check("Maps: delete and add", () => ages(FEW), (mut map, n) => { let s = 0; for (let i = 0; i < n; i++) { const key = hide(i) % FEW * 7; if (map.delete(key)) s++; map.set(key, i) } return s })
+all.check("Maps: count with getOrInsert", () => ages(FEW), (mut map, n) => { for (let i = 0; i < n; i++) map.getOrInsert(hide(i) % FEW * 7, 0) += 1; return map.size })
+all.check("Maps: go over, for each key", () => ages(FEW), (mut map, n) => { let s = 0; let left = n; while (left > 0) { for (const [key, value] of map) s = hide(s + key + value); left -= FEW } return s })
+all.check("Maps: get by text", () => ({ map: named(FEW), keys: names(FEW) } as Named), (mut both, n) => { let s = 0; for (let i = 0; i < n; i++) s += both.map.get(both.keys[hide(i) % FEW]) ?? 0; return s })
+all.check("Maps: delete and add by text", () => ({ map: named(FEW), keys: names(FEW) } as Named), (mut both, n) => { let s = 0; for (let i = 0; i < n; i++) { const at = hide(i) % FEW; if (both.map.delete(both.keys[at])) s++; both.map.set(both.keys[at].clone(), i) } return s })
+
+// ---- texts ----
+const LINE = "The quick brown fox jumps over the lazy dog, and then it sleeps; key=value, other=thing"
+all.check("Texts: append one byte", nothing, (mut _, n) => { let s = ""; for (let i = 0; i < n; i++) { if (s.length > 4096) s.clear(); s.push("x") } return s.length })
+all.check("Texts: append 87 bytes", () => LINE.clone(), (mut line, n) => { let s = ""; let all = 0; for (let i = 0; i < n; i++) { if (s.length > 4096) { all += s.length; s.clear() } s.push(line) } return all })
+all.check("Texts: put together", () => names(FEW), (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s += `${xs[i % FEW]}: ${i}`.length; return s })
+all.check("Texts: copy 87 bytes", () => LINE.clone(), (mut line, n) => { let s = 0; for (let i = 0; i < n; i++) s += line.clone()[hide(5)] as i64; return s })
+all.check("Texts: take a part", () => LINE.clone(), (mut line, n) => { let s = 0; for (let i = 0; i < n; i++) s += line.slice(hide(4), 9 + i % 32)[0] as i64; return s })
+all.check("Texts: equal, 87 bytes", () => [LINE.clone(), LINE.clone()], (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) if (xs[hide(0)] == xs[hide(1)]) s++; return s })
+all.check("Texts: find a part", () => LINE.clone(), (mut line, n) => { let s = 0; for (let i = 0; i < n; i++) s += line.indexOf("sleeps", hide(0)) ?? 0; return s })
+all.check("Texts: split at spaces", () => LINE.clone(), (mut line, n) => { let s = 0; for (let i = 0; i < n; i++) s += line.split(" ").length; return s })
+all.check("Texts: replace two parts", () => LINE.clone(), (mut line, n) => { let s = 0; for (let i = 0; i < n; i++) s += line.replaceAll("=", " is ").length; return s })
+all.check("Texts: go over the bytes, each", () => LINE.clone(), (mut line, n) => { let s = 0; let left = n; while (left > 0) { for (const byte of line.bytes()) s = hide(s + byte as i64); left -= line.length } return s })
+all.check("JSON: write a small struct", () => ({ id: 7, name: "Ann", admin: true, tags: ["a", "b"] } as User), (mut user, n) => { let s = 0; for (let i = 0; i < n; i++) s += JSON.stringify(user).length; return s })
+all.check("JSON: read a small struct", () => "{\"id\":7,\"name\":\"Ann\",\"admin\":true,\"tags\":[\"a\",\"b\"]}", (mut text, n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += JSON.parse<User>(text).id } catch (e) { s-- } } return s })
+
+// ---- from issues and pull requests ----
+struct Person { name: string, age: i64, nick(): string { return this.name } }
+function people(n: i64): Person[] { let xs: Person[] = []; for (let i = 0; i < n; i++) xs.push({ name: `a person with a long name ${i}`, age: i }); return xs }
+function size(text: string | null): i64 { return text == null ? 0 : text.length }
+function nameOf(p: Person): string | null { return p.age < 0 ? null : p.name }
+function longer(own text: string, x: i64): string { return text + `${x},` }
+struct Two { on: i64[], xs: i64[] }
+all.check("#213 let name = p.name", () => people(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { for (const p of xs) { let name = p.name; s += name.length } left -= FEW } return s })
+all.check("#214 map.set(k, (map.get(k) ?? 0) + 1)", () => ages(FEW), (mut map, n) => { for (let i = 0; i < n; i++) { const k = hide(i) % FEW * 7; map.set(k, (map.get(k) ?? 0) + 1) } return map.size })
+all.grows("#214 map.set(k, (map.get(k) ?? \"\") + line)", n => { const map = new Map<i64, string>(); for (let i = 0; i < n; i++) map.set(i % 4, (map.get(i % 4) ?? "") + "a line, "); return (map.get(1) ?? "").length })
+all.grows("#215 words.reduce((out, w) => out + w, \"\")", n => { const words = names(n); return words.reduce((out, w) => out + w + " ", "").length })
+all.grows("#215 out = add(out, i) with own text", n => { let out = ""; for (let i = 0; i < n; i++) out = longer(out, i); return out.length })
+all.grows("#83 out += word", n => { const words = names(n); let out = ""; for (const w of words) out += w + " "; return out.length })
+all.check("#218 if (on[i] != 0) s += xs[i]", () => ({ on: numbers(FEW * 8).map(x => x >> 3 & 1), xs: numbers(FEW * 8) } as Two), (mut two, n) => { let s = 0; let left = n; while (left > 0) { for (let i = 0; i < two.xs.length; i++) if (two.on[i] != 0) s += two.xs[i]; s = hide(s); left -= two.xs.length } return s })
+all.check("#220 for (const line of text.split(newline))", () => people(FEW).map(p => p.name.clone()).join("\n"), (mut text, n) => { let s = 0; let left = n; while (left > 0) { for (const line of text.split("\n")) s += line.length; left -= FEW } return s })
+all.check("#221 a text for a parameter string | null", () => people(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { for (const p of xs) s += size(p.name); left -= FEW } return s })
+all.check("#221 a function that returns string | null", () => people(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { for (const p of xs) s += (nameOf(p) ?? "").length; left -= FEW } return s })
+all.check("#221 people.map(p => p.name).join()", () => people(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += xs.map(p => p.name).join(", ").length; left -= FEW } return s })
+all.check("#199 a method that returns a text", () => people(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { for (const p of xs) s += p.nick().length; left -= FEW } return s })
+all.check("#179 a map with one entry", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { const m = new Map<i64, i64>(); m.set(hide(i), 1); s += m.size } return s })
+all.grows("#187 a cache that drops the oldest", n => {
+  const cache = new Map<i64, i64>()
+  for (let i = 0; i < n; i++) cache.set(i, 1)
+  let s = 0
+  for (let i = n; i < n * 2; i++) { let oldest = -1; for (const [key, _] of cache) if (key != 0) { oldest = key; break } cache.delete(oldest); cache.set(i, 1); s += oldest }
+  return s
+})
+all.check("#67 4 KB of a fixed size, one byte used", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { let room: u8[4096]; room[hide(i) % 4096] = 1; s += room[hide(7)] as i64 } return s })
+all.check("#160 the text of a small list", () => [1, 20, 300], (mut xs, n) => { let s = 0; for (let i = 0; i < n; i++) s += inspect(xs).length; return s })
+all.check("#159 a float as JSON", () => floats(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += JSON.stringify(xs).length; left -= FEW } return s })
+all.check("#164 every item is above 0 and below 9999", () => numbers(FEW * 8).map(x => x & 1023), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { let fine = true; for (const x of xs) fine = fine && x >= 0 && x < 9999; if (fine) s++; s = hide(s); left -= xs.length } return s })
+all.check("#73 xs.filter(x => x > 10).length", () => numbers(FEW * 8), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += xs.filter(x => (x & 7) > 3).length; s = hide(s); left -= xs.length } return s })
+all.grows("#97 a queue in a map: add behind, take the first", n => { const queue = new Map<i64, i64>(); let s = 0; for (let i = 0; i < 100; i++) queue.set(i, i); for (let i = 100; i < n; i++) { let first = 0; for (const [key, _] of queue) { first = key; break } queue.delete(first); queue.set(i, i); s += first } return s })
+
+// ---- missing before, and in the suites of others ----
+struct Place { x: i64, y: i64 }
+struct Wide { a: i64, b: i64, c: i64, d: i64, e: i64, f: i64 }
+all.check("Maps: get by a struct", () => { let map = new Map<Place, i64>(); for (let i = 0; i < FEW; i++) map.set({ x: i, y: i * 3 }, i); return map }, (mut map, n) => { let s = 0; for (let i = 0; i < n; i++) { const k = hide(i) % FEW; s += map.get({ x: k, y: k * 3 }) ?? 0 } return s })
+all.check("Maps: clear and fill 16", () => new Map<i64, i64>(), (mut map, n) => { let s = 0; for (let i = 0; i < n; i++) { map.clear(); for (let k = 0; k < 16; k++) map.set(hide(k), i); s += map.size } return s })
+all.check("Numbers: bits", nothing, (mut _, n) => { let s = 1; for (let i = 0; i < n; i++) s = hide((s ^ (s << 13)) ^ (s >> 7) & 0xffff); return s })
+all.check("Texts: trim", () => "   something with room around it   ", (mut text, n) => { let s = 0; for (let i = 0; i < n; i++) s += text.trim().length + hide(i) % 2; return s })
+all.check("JSON: read, fields in another order", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += JSON.parse<Wide>(`{"f":1,"e":2,"d":3,"c":4,"b":5,"a":${hide(i) % 10}}`).a } catch (e) { s-- } } return s })
+
+// How bad it gets if a program has bad luck with its random numbers: the worst of 64 beginnings.
+if (all._takes("#200 Maps: get, with the worst random numbers")) {
+  let worst: Cost = { name: "#200 Maps: get, with the worst random numbers", instructions: 0.0, cycles: 0.0, ns: 0.0 }
+  let seed = 1
+  for (let i = 0; i < 64; i++) {
+    seed = next(seed)
+    const first = seed * 0x100000001b3
+    seed = next(seed)
+    begin(first, seed * 0x1b873593cc9e2d51)
+    let map = new Map<i64, i64>()
+    for (let k = 0; k < 1000; k++) map.set(k, k)
+    const cost = all._least(mut map, 4000, 4, (mut map, n) => { let s = 0; for (let k = 0; k < n; k++) s += map.get(k % 1000) ?? 0; return s })
+    if (cost.instructions > worst.instructions || all.asking == 0 && cost.ns > worst.ns) worst = { name: worst.name.clone(), instructions: cost.instructions, cycles: cost.cycles, ns: cost.ns }
+  }
+  begin(0x2545f4914f6cdd1d, 0x1b873593cc9e2d51)
+  if (!all.once) all._add(worst)
+}
+
+// ---- threads: they do something else each time, so only their time says something ----
+all.check("Threads: add to an atomic number", () => new Atomic(0), (mut number, n) => { for (let i = 0; i < n; i++) number.add(1); return number.load() })
+all.check("Threads: use a mutex that is free", () => new Mutex(0), (mut mutex, n) => { let s = 0; for (let i = 0; i < n; i++) s += mutex.use(x => x + 1); return s })
+all.check("Threads: use a mutex that 4 want", () => new Mutex(0), (mut mutex, n) => {
+  {
+    const group = new Group()
+    for (let k = 0; k < 4; k++) group.thread(() => { for (let i = 0; i < n / 4 + 1; i++) mutex.use(x => { x += 1 }) })
+  }
+  return mutex.use(x => x + 0)
+})
+all.check("Threads: start one and wait for it", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { const group = new Group(); const one = group.thread(() => i + 1); s += one.join() } return s })
+all.check("Threads: start a light task and wait", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { const group = new Group(); const one = group.task(() => i + 1); s += one.join() } return s })
+all.check("Threads: send through a channel", nothing, (mut _, n) => {
+  let s = 0
+  const channel = new Channel<i64>(64)
+  const sender = channel.sender()
+  const group = new Group()
+  group.task(own => { for (let i = 0; i < n; i++) { try { own.send(i) } catch (e) { return } } }, sender)
+  try { while (true) { const x = try channel.receive(); if (x == null) break; s += x } } catch (e) { s-- }
+  return s
+})
+all.check("Threads: make 256 bytes here, free them there", nothing, (mut _, n) => {
+  let s = 0
+  const channel = new Channel<u8[]>(64)
+  const sender = channel.sender()
+  const group = new Group()
+  group.task(own => { for (let i = 0; i < n; i++) { let made: u8[] = Array.withRoom(256); made.push(hide(i) as u8); try { own.send(made) } catch (e) { return } } }, sender)
+  try { while (true) { const made = try channel.receive(); if (made == null) break; s += made.length } } catch (e) { s-- }
+  return s
+})
+
+all.check("Threads: #211 32 light tasks that sleep 1 ms", nothing, (mut _, n) => { for (let i = 0; i < n; i++) { const group = new Group(); for (let k = 0; k < 32; k++) group.task(() => { sleep(1) }) } return n })
+all.check("Threads: #50 parallelMap, for each of 1024", () => numbers(FEW), (mut xs, n) => { let s = 0; let left = n; while (left > 0) { s += xs.parallelMap(x => x * 3)[hide(9)]; left -= FEW } return s })
+
+// ---- files ----
+const PATH = "/tmp/amy-basics.txt"
+function touch(path: string, text: string): i64 { try { writeFile(path, text); return 1 } catch (e) { return 0 } }
+function gone(path: string): i64 { try { remove(path); return 1 } catch (e) { return 0 } }
+all.check("Files: write 4 KB and delete it", () => "x".repeat(4096), (mut text, n) => { let s = 0; for (let i = 0; i < n; i++) s += touch(PATH, text) + gone(PATH); return s })
+all.check("Files: read 4 KB", () => touch(PATH, "x".repeat(4096)), (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += readFile(PATH).length } catch (e) { s-- } } return s })
+all.check("Files: is it there", () => touch(PATH, "x"), (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) if (exists(PATH)) s++; return s })
+gone(PATH)
+all.check("Files: what is in a folder", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) { try { s += readFolder("/usr").length } catch (e) { s-- } } return s })
+all.check("Time: ask the clock", nothing, (mut _, n) => { let s = 0; for (let i = 0; i < n; i++) s ^= now(); return s & 1 })
+
+if (all.once) print(all.sum)
+if (how == "") print(`${all.costs.length} operations`)
+if (files) {
+  if (all.asking == 0) { printError("this computer does not count instructions; use benchmarks/snapshot.py"); quit(2) }
+  if (how == "--save") { try writeFile(what, JSON.stringify(all.costs)); print(`${all.costs.length} operations are kept in ${what}`) }
+  else if (compare(all.before, all.costs)) quit(30)
+}

@@ -1,0 +1,15 @@
+//! What the processor itself has counted for this program. It is there anyway, so asking is all that it costs.
+extern function getpid(): i32
+extern function proc_pid_rusage(process: i32, version: i32, information: Ptr<i64>): i32
+/// Known while compiling, so that nothing of macOS is left in a program for Linux.
+extern function amy_onMac(): bool
+
+export struct Counted { instructions: i64, cycles: i64 }
+
+/// All that this process needed so far. In a virtual machine and on Linux, the instructions are 0: Linux only
+/// tells with `perf_event_open`, which most containers do not offer, so `benchmarks/snapshot.py` counts there.
+export function counted(room: i64[]): Counted {
+  // `struct rusage_info_v4` is 37 numbers long.
+  unsafe { if (amy_onMac()) proc_pid_rusage(getpid(), 4, __address(room[0])) }
+  return { instructions: room[31], cycles: room[32] }
+}
