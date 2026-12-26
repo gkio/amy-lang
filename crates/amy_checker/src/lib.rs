@@ -33,7 +33,7 @@ mod update;
 mod whole;
 
 use amy_ast::*;
-use amy_hir::{Binding, Callee, Function, Local, E, K, L, SPECIAL_NAMES};
+use amy_hir::{Binding, Callee, Function, Local, Pending, E, K, L, SPECIAL_NAMES};
 use amy_ast::intern::{Map, Name, Set};
 use amy_common::pool::{Id, List};
 use amy_common::phases::{recording, timed};
@@ -1586,8 +1586,9 @@ impl<'a> Checker<'a> {
             self.complete(*ty, e.span)?;
         }
         if let K::Call(callee, args) = &mut e.k
-            && let Callee::Pending { decl, targs } = callee
+            && let Callee::Pending(pending) = callee
         {
+            let Pending { decl, targs } = &mut **pending;
             if let Some((test, run)) = self.test && *decl == test {
                 *callee = Callee::Fn(run);
                 args.extend(self.test_code(args[1].ty, args[1].span)?);

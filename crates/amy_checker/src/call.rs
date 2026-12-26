@@ -3,7 +3,7 @@ use super::fail::CANNOT_FAIL;
 use super::{node, Checker, Decl, Group, Item, Owner, COUNTS};
 use std::rc::Rc;
 use amy_ast::*;
-use amy_hir::{Binding, Callee, Intrinsic, E, K};
+use amy_hir::{Binding, Callee, Intrinsic, Pending, E, K};
 use amy_ast::intern::Name;
 use amy_common::pool::{Id, List};
 use amy_common::source::{err, Res, Span};
@@ -310,7 +310,7 @@ impl Checker<'_> {
         let mut args = args.ids();
         if let Code | CodeHere | Flat = kind {
             let call = self.expr(args.next().unwrap(), None)?;
-            if !matches!(call.k, K::Call(Callee::Pending { .. }, _)) {
+            if !matches!(call.k, K::Call(Callee::Pending(_), _)) {
                 return err(call.span, format!("`{name}` needs a call of a function that cannot fail"));
             }
             let ty = self.types.add(T::Ptr(U8));
@@ -578,7 +578,8 @@ impl Checker<'_> {
         let mut params = func.params.iter().zip(signature.types.iter().copied());
         // It comes after all defaults, so it does not count.
         let body = if func.generator { params.next_back().and(args.pop()) } else { None };
-        let mut checked = Vec::new();
+        // Most calls stay in the program until all of it is compiled, so they get no room to spare.
+        let mut checked = Vec::with_capacity(signature.types.len().max(args.len()));
         if let Some(receiver) = receiver {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
@@ -656,7 +657,7 @@ impl Checker<'_> {
         let fails = self.can_fail(id, &targs);
         let callee = match func.body {
             None if !self.is_abstract(id) => Callee::Extern(self.extern_ids[&id]),
-            _ => Callee::Pending { decl: id, targs },
+            _ => Callee::Pending(Pending { decl: id, targs }.into()),
         };
         let mut call = node(K::Call(callee, checked), ret, span);
         // Reported where it is declared. Only methods run without being called, so functions may have these names.

@@ -968,22 +968,42 @@ pub struct Observed {
 }
 
 pub fn generate(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, Kind::Program).generated
+    observed(program, sources, mode).generated
 }
 
 /// The same for a library, which runs nothing by itself.
 pub fn generate_library(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, Kind::Library).generated
+    module(program, sources, mode, Kind::Library, &mut |_| true).expect("nobody stops it").generated
 }
 
 /// Like `generate`, for the modes that `amy profile` has.
 pub fn observed(program: &Program, sources: &Sources, mode: Mode) -> Observed {
-    module(program, sources, mode, Kind::Program)
+    module(program, sources, mode, Kind::Program, &mut |_| true).expect("nobody stops it")
 }
 
-/// The same for `amy_native`, which has some functions of its own instead of what only LLVM knows.
-pub fn generate_for_memory(program: &Program, sources: &Sources, mode: Mode) -> Generated {
-    module(program, sources, mode, Kind::InMemory).generated
+/// The same for `amy_native`, which has some functions of its own instead of what only LLVM knows. `read` gets the IR in parts, each
+/// with whole functions, so that nobody ever has all of it in memory, and says whether it can go on. If not, there is no result,
+/// and neither if a library is needed that `is_known` does not know. Otherwise the result has no IR.
+pub fn generate_for_memory(program: &Program, sources: &Sources, mode: Mode, is_known: impl Fn(&str) -> bool, mut read: impl FnMut(&str) -> bool) -> Option<Generated> {
+    const PART: usize = 32 << 10;
+    let knows = |libraries: &[Library]| libraries.iter().all(|library| is_known(library.name.text()));
+    // Until it is clear whether the program needs one of the others, reading it could be for nothing.
+    let sure = program.libraries.iter().all(|libraries| knows(libraries));
+    let mut asked = 0;
+    let mut pass_on = |g: &mut Gen| {
+        if !sure {
+            let more = std::mem::replace(&mut asked, g.asked.len()) < g.asked.len();
+            return !more || knows(&g.needed());
+        }
+        if g.module.len() < PART {
+            return true;
+        }
+        let goes_on = read(&g.module);
+        g.module.clear();
+        goes_on
+    };
+    let mut generated = module(program, sources, mode, Kind::InMemory, &mut pass_on)?.generated;
+    read(&std::mem::take(&mut generated.ir)).then_some(generated)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -994,7 +1014,8 @@ enum Kind {
     InMemory,
 }
 
-fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Observed {
+/// `pass_on` may take what there is of the module after each function, and says whether to go on.
+fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind, pass_on: &mut dyn FnMut(&mut Gen) -> bool) -> Option<Observed> {
     let in_memory = kind == Kind::InMemory;
     let layouts = layouts(&program.types, &program.shapes, program.target);
     let sharing = sharing(&program.types, &program.shapes);
@@ -1047,6 +1068,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         code: Code::default(),
     };
     if !in_memory {
+        g.module.reserve(program.functions.len() * 4096);
         let masks = [SPECIAL, if program.target.arm { MASK_ON_ARM } else { MASK_ON_X86 }].concat();
         g.module.push_str(&if web { web::masks(&masks) } else { masks });
     }
@@ -1069,6 +1091,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let names = if let [_] = program.mains[..] { vec![String::new()] } else { (0..program.mains.len()).map(|n| format!(".{n}")).collect() };
     for (main, name) in program.mains.iter().zip(&names) {
         g.function(None, main, &format!("@amy.main{name}"));
+        if !pass_on(&mut g) {
+            return None;
+        }
     }
     // Nothing in memory can find them by their names.
     for (name, id) in program.for_c.iter().filter(|_| !in_memory) {
@@ -1105,6 +1130,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
                 Wanted::Flat(id) => g.function(Some(id), &program.functions[id], &g.flat_symbol(id)),
                 Wanted::Task(id) => g.task(id),
             });
+            if !pass_on(&mut g) {
+                return None;
+            }
         }
         // Without functions that call themselves, a stack only gets full if it is small. Sanitizers say it themselves, and
         // what signals do is up to the program that uses a library.
@@ -1223,7 +1251,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     }
     let (libraries, late) = g.libraries();
     let ir = g.debug.take().map(|debug| debug.finish(&g.module)).unwrap_or(g.module);
-    Observed { generated: Generated { ir, libraries, late, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() }
+    Some(Observed { generated: Generated { ir, libraries, late, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() })
 }
 
 struct Gen<'a> {
@@ -2285,11 +2313,16 @@ done:
         self.declare(e.name.text(), &format!("{ext} {ret} @{}({}){about}", e.name, params.join(", ")));
     }
 
+    /// The libraries of the files that use theirs so far, those of a file before those of the files it imports.
+    fn needed(&self) -> Vec<Library> {
+        let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
+        asked.flat_map(|(_, libraries)| libraries).copied().collect()
+    }
+
     /// The names of the libraries of the files that use theirs, each once, and what has the linker of macOS look for them
     /// without being told by whoever starts it. One that needs another has to come before it. Then those of them that can wait.
     fn libraries(&mut self) -> (Vec<String>, Vec<String>) {
-        let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
-        let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
+        let all = self.needed();
         let once: Vec<Library> = all.iter().enumerate().filter(|(i, library)| !all[i + 1..].contains(library)).map(|(_, library)| *library).collect();
         if self.p.target.mac() && !once.is_empty() {
             let first = FIRST_LOOP + self.loops;
@@ -4392,7 +4425,7 @@ done:
                 values.push(("ptr", "", Passed::Whole(block)));
                 (code, false, false)
             }
-            Callee::Pending { .. } => unreachable!("resolved by the checker"),
+            Callee::Pending(_) => unreachable!("resolved by the checker"),
         };
         let mut list = match (into, &result) {
             (Some(to), None) => ["ptr ", to].concat(),
