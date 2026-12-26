@@ -1,0 +1,10 @@
+{
+  "name": "@example/api",
+  "private": true,
+  "main": "src/index.ts",
+  "scripts": {
+    "generate": "node ../../tools/routes.js",
+    "build": "node ../../tools/bundle.js",
+    "test": "node --test src"
+  }
+}

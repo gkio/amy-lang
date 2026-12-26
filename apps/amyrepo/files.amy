@@ -1,14 +1,31 @@
 //! All files of the workspace that Git would not ignore. Folders are read on many threads, and one loop decides what to read next.
 
 import { Channel, Sender } from "channels"
-import { exists, readFile, readFolder } from "fs"
+import { FolderEntry, exists, fileInfo, readFile, readFolder } from "fs"
+import { Mutex } from "shared"
 import { Group } from "tasks"
 import { Glob, readGlob } from "./glob"
+import { stampOf } from "./stamp"
+
+/// What somebody asked for: files of the list, by their numbers, and whole paths of others. Whoever keeps an answer that was
+/// made from it has to know when one of these changes.
+/// `texts` has what was read already: several rules ask for the same settings.
+struct Asked { files: bool[], others: string[], texts: Map<string, string> }
 
 /// Paths below `root`, in the order of their bytes. So what is in a folder stands together.
 export struct Files {
   root: string
   all: string[]
+  /// The folders that were looked into, "" for the root, their stamps from before that, and what stands for all their names.
+  folders: string[]
+  folderStamps: i64[]
+  folderNames: i64[]
+  _asked: Mutex<Asked>
+
+  static of(root: string, own all: string[], own folders: string[], own folderStamps: i64[], own folderNames: i64[]): Files {
+    const files = all.map(_ => false)
+    return { root: root.clone(), all, folders, folderStamps, folderNames, _asked: new Mutex({ files, others: [], texts: new Map() } as Asked) }
+  }
 
   /// The first path that is not before `path`.
   place(path: string): i64 {
@@ -31,7 +48,43 @@ export struct Files {
     // "0" is the byte after "/".
     return [this.place(`${folder}/`), this.place(`${folder}0`)]
   }
-  read(path: string): string throws { return try readFile(`${this.root}/${path}`) }
+  read(path: string): string throws {
+    this.note(path)
+    let old = ""
+    if (this._asked.use(asked => { const text = asked.texts.get(path); if (text != null) old += text; return text != null })) return old
+    const text = try readFile(`${this.root}/${path}`)
+    this.keep(path, text)
+    return text
+  }
+  /// Has the text of a file here before somebody asks for it.
+  keep(path: string, text: string) { this._asked.use(asked => { asked.texts.set(path.clone(), text.clone()) }) }
+  /// Whether something is there, also if Git ignores it.
+  exists(path: string): bool {
+    // What is in it does not matter, and the names of a folder are watched anyway.
+    if (this.has(path)) return true
+    this.note(path)
+    return exists(`${this.root}/${path}`)
+  }
+  /// Remembers that an answer depends on a file, whether there is one or not.
+  note(path: string) {
+    const at = this.place(path)
+    const isListed = at < this.all.length && this.all[at] == path
+    const whole = isListed ? "" : path.startsWith("/") ? path.clone() : `${this.root}/${path}`
+    this._asked.use(asked => {
+      if (isListed) asked.files[at] = true
+      else if (!asked.others.includes(whole)) asked.others.push(whole.clone())
+    })
+  }
+  /// For each file whether somebody asked for it.
+  asked(): bool[] { return this._asked.use(asked => asked.files.map(one => one)) }
+  /// The text of a file of the list, if somebody read it here.
+  kept(path: string): string | null {
+    let text = ""
+    if (!this._asked.use(asked => { const old = asked.texts.get(path); if (old != null) text += old; return old != null })) return null
+    return text
+  }
+  /// Whole paths outside of the list.
+  others(): string[] { return this._asked.use(asked => asked.others.map(one => one)) }
 }
 
 /// One line of an ignore file.
@@ -48,77 +101,130 @@ struct Rule {
 struct Rules { base: string, list: Rule[], above: i64 }
 
 struct Job { path: string, rules: i64, to: Sender<Listing> }
-struct Listing { path: string, rules: i64, files: string[], folders: string[], ignores: string[], error: string }
+/// What is in a folder. If it was `known` before, without what is ignored.
+export struct Listing { path: string, rules: i64, stamp: i64, names: i64, files: string[], folders: string[], ignores: string[], error: string, known: bool = false }
+
+/// Files that say what Git and Nx leave out. They decide what is in the list.
+export const ignoreFiles = [".gitignore", ".nxignore"]
 
 /// Never looked into, whatever Git says.
 const never = [".git", "node_modules"]
 const caches = [".nx/cache", ".nx/workspace-data", ".yarn/cache"]
 
-/// Fails if the folder itself cannot be read. Folders below that cannot be read are in `unread`.
-export function listFiles(root: string, mut unread: string[]): Files throws {
+/// A folder and the stamp it had before it was read.
+struct Folder { path: string, stamp: i64, names: i64 }
+
+/// Folders that are the same as before, so that nobody has to read them.
+export struct Before {
+  list: Listing[] = []
+  _places: Map<string, i64>
+
+  static empty(): Before { return { _places: new Map() } }
+  mut add(own listing: Listing) { this._places.set(listing.path.clone(), this.list.length); this.list.push(listing) }
+  place(path: string): i64 { return this._places.get(path) ?? -1 }
+}
+
+/// Fails if the folder itself cannot be read. Folders below that cannot be read are in `unread`. `since` is when this began.
+/// What is in `before` is only good as long as the ignore files are the same: whoever passes something has to check that.
+export function listFiles(root: string, since: i64, before: Before, mut unread: string[]): Files throws {
   const all: string[] = []
+  const folders: Folder[] = []
   const rules: Rules[] = []
   try readFolder(root)
-  addOuterRules(root, rules)
+  const asked = addOuterRules(root, rules)
   let listings = new Channel<Listing>(1024)
   {
     const group = new Group()
-    group.task(own => list(root, own), { path: "", rules: rules.length - 1, to: listings.sender() } as Job)
-    let open = 1
-    while (open > 0) {
-      const listing = try listings.receive()
+    // Those in `before` with their rules, and how many others are being read.
+    const known: [i64, i64][] = []
+    let open = 0
+    if (before.place("") >= 0) known.push([before.place(""), rules.length - 1])
+    else { open = 1; group.task(own => list(root, since, own), { path: "", rules: rules.length - 1, to: listings.sender() } as Job) }
+    while (open > 0 || known.length > 0) {
+      let listing: Listing | null = null
+      const next = known.pop()
+      if (next != null) listing = again(root, before.list[next[0]], next[1])
+      else { open--; listing = try listings.receive() }
       if (listing == null) break
-      open--
       if (listing.error != "") unread.push(`${listing.path}: ${listing.error}`)
+      folders.push({ path: listing.path, stamp: listing.stamp, names: listing.names })
       let last = listing.rules
       if (listing.ignores.length > 0) {
         const own: Rule[] = []
         for (const text of listing.ignores) addRules(text, own)
+        for (const name of ignoreFiles) if (listing.files.includes(name)) asked.push(listing.path == "" ? name.clone() : `${listing.path}/${name}`)
         rules.push({ base: listing.path, list: own, above: last })
         last = rules.length - 1
       }
       const front = listing.path == "" ? "" : `${listing.path}/`
       for (const name of listing.files) {
         const path = `${front}${name}`
-        if (!isIgnored(rules, last, path, name, false)) all.push(path)
+        if (listing.known || !isIgnored(rules, last, path, name, false)) all.push(path)
       }
       for (const name of listing.folders) {
         const path = `${front}${name}`
-        if (caches.includes(path) || isIgnored(rules, last, path, name, true)) continue
+        if (!listing.known && (caches.includes(path) || isIgnored(rules, last, path, name, true))) continue
+        const place = before.place(path)
+        if (place >= 0) { known.push([place, last]); continue }
         open++
-        group.task(own => list(root, own), { path, rules: last, to: listings.sender() } as Job)
+        group.task(own => list(root, since, own), { path, rules: last, to: listings.sender() } as Job)
       }
     }
   }
   all.sort()
-  return { root: root.clone(), all }
+  folders.sort((a, b) => a.path < b.path ? -1 : 1)
+  const files = Files.of(root, all, folders.map(one => one.path), folders.map(one => one.stamp), folders.map(one => one.names))
+  for (const path of asked) files.note(path)
+  return files
 }
 
-function list(root: string, own job: Job) {
-  const listing: Listing = { path: job.path, rules: job.rules, files: [], folders: [], ignores: [], error: "" }
+/// A folder from `before`, with what its ignore files say.
+function again(root: string, old: Listing, rules: i64): Listing {
+  const listing: Listing = { path: old.path, rules, stamp: old.stamp, names: old.names, files: old.files.map(one => one), folders: old.folders.map(one => one), ignores: [], error: "", known: true }
+  for (const name of ignoreFiles) if (old.files.includes(name)) { try { listing.ignores.push(readFile(old.path == "" ? `${root}/${name}` : `${root}/${old.path}/${name}`)) } catch { } }
+  return listing
+}
+
+/// Stands for the names in a folder, also the ignored ones, in whatever order the system has them.
+export function namesOf(entries: FolderEntry[]): i64 {
+  let sum: u64 = entries.length as u64
+  for (const { name, isFolder } of entries) {
+    let hash: u64 = isFolder ? 14695981039346656037 : 14695981039346656038
+    for (let i = 0; i < name.length; i++) hash = (hash ^ name[i] as u64) * 1099511628211
+    sum += (hash ^ hash >> 31) * 0x9e3779b97f4a7c15
+  }
+  return sum as i64
+}
+
+function list(root: string, since: i64, own job: Job) {
   const folder = job.path == "" ? root.clone() : `${root}/${job.path}`
+  const listing: Listing = { path: job.path, rules: job.rules, stamp: stampOf(fileInfo(folder), since), names: 0, files: [], folders: [], ignores: [], error: "" }
   try {
-    for (const entry of readFolder(folder)) {
+    const entries = readFolder(folder)
+    listing.names = namesOf(entries)
+    for (const entry of entries) {
       if (never.includes(entry.name)) continue
       if (entry.isFolder) listing.folders.push(entry.name)
       else listing.files.push(entry.name)
     }
-    for (const name of [".gitignore", ".nxignore"]) if (listing.files.includes(name)) listing.ignores.push(readFile(`${folder}/${name}`))
+    for (const name of ignoreFiles) if (listing.files.includes(name)) listing.ignores.push(readFile(`${folder}/${name}`))
   } catch (e) { listing.error = e.message }
   // It can only fail when nobody waits any more.
   try { job.to.send(listing) } catch { }
 }
 
-/// If the workspace is only a part of a repository, the ignore files above it count as well.
-function addOuterRules(root: string, rules: Rules[]) {
+/// If the workspace is only a part of a repository, the ignore files above it count as well. Returns what was looked for.
+function addOuterRules(root: string, rules: Rules[]): string[] {
+  const seen: string[] = []
   let above = root.clone()
   let inner = ""
   const texts: [string, string][] = []
   while (!exists(`${above}/.git`)) {
     const cut = lastSlash(above)
-    if (cut <= 0) return
+    if (cut <= 0) return seen
     inner = inner == "" ? above.slice(cut + 1, above.length).clone() : `${above.slice(cut + 1, above.length)}/${inner}`
     above = above.slice(0, cut).clone()
+    seen.push(`${above}/.gitignore`)
     try { texts.push([inner, readFile(`${above}/.gitignore`)]) } catch { }
   }
   for (let i = texts.length - 1; i >= 0; i--) {
@@ -126,6 +232,7 @@ function addOuterRules(root: string, rules: Rules[]) {
     addRules(texts[i][1], own)
     rules.push({ base: `^${texts[i][0]}`, list: own, above: rules.length - 1 })
   }
+  return seen
 }
 
 export function lastSlash(path: string): i64 {

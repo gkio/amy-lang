@@ -1,0 +1,228 @@
+//! The workspace in `example`, one change at a time. The plans were written down by hand, from what its settings say.
+
+import { embedText, readFile, remove, writeFile } from "fs"
+import { test } from "test"
+import { unixTime } from "../amybrew/unix"
+import { run } from "../amyshrink/host"
+import { affectedProjects, affectedTasks, toRun } from "./affected"
+import { makeFolders } from "./cache"
+import { changesOf, inOrder as sorted } from "./changes"
+import { openPicture } from "./open"
+import { folderOf } from "./path"
+import { Picture } from "./picture"
+import { projectsJson } from "./report"
+import { Tasks, circleIn, idOf, inOrder, tasksFor } from "./tasks"
+import { trackedChanges } from "./tracked"
+
+extern function getpid(): i32
+
+const example: [string, string][] = [
+  [".gitignore", embedText("./example/.gitignore")],
+  ["apps/admin/package.json", embedText("./example/apps/admin/package.json")],
+  ["apps/admin/src/main.test.ts", embedText("./example/apps/admin/src/main.test.ts")],
+  ["apps/admin/src/main.ts", embedText("./example/apps/admin/src/main.ts")],
+  ["apps/shop/package.json", embedText("./example/apps/shop/package.json")],
+  ["apps/shop/src/main.test.ts", embedText("./example/apps/shop/src/main.test.ts")],
+  ["apps/shop/src/main.ts", embedText("./example/apps/shop/src/main.ts")],
+  ["e2e/package.json", embedText("./example/e2e/package.json")],
+  ["e2e/src/open.js", embedText("./example/e2e/src/open.js")],
+  ["libs/api/.gitignore", embedText("./example/libs/api/.gitignore")],
+  ["libs/api/package.json", embedText("./example/libs/api/package.json")],
+  ["libs/api/routes.json", embedText("./example/libs/api/routes.json")],
+  ["libs/api/src/index.test.ts", embedText("./example/libs/api/src/index.test.ts")],
+  ["libs/api/src/index.ts", embedText("./example/libs/api/src/index.ts")],
+  ["libs/ui/README.md", embedText("./example/libs/ui/README.md")],
+  ["libs/ui/package.json", embedText("./example/libs/ui/package.json")],
+  ["libs/ui/src/button.test.ts", embedText("./example/libs/ui/src/button.test.ts")],
+  ["libs/ui/src/button.ts", embedText("./example/libs/ui/src/button.ts")],
+  ["libs/ui/src/index.ts", embedText("./example/libs/ui/src/index.ts")],
+  ["nx.json", embedText("./example/nx.json")],
+  ["package-lock.json", embedText("./example/package-lock.json")],
+  ["package.json", embedText("./example/package.json")],
+  ["settings/shop.json", embedText("./example/settings/shop.json")],
+  ["tools/bundle.js", embedText("./example/tools/bundle.js")],
+  ["tools/routes.js", embedText("./example/tools/routes.js")],
+  ["tools/serve.js", embedText("./example/tools/serve.js")],
+  ["tsconfig.base.json", embedText("./example/tsconfig.base.json")]
+]
+
+function original(path: string): string {
+  for (const [name, text] of example) if (name == path) return text.clone()
+  panic(`the example has no ${path}`)
+}
+
+/// The example in a folder of its own, as one commit.
+function makeExample(name: string): string throws {
+  let root = ""
+  unsafe { root = `/tmp/amyrepo-${name}-${getpid()}` }
+  try run(["rm", "-rf", root])
+  for (const [path, text] of example) { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+  try git(root, ["init", "-q", "-b", "main"])
+  try save(root)
+  return root
+}
+function git(root: string, words: string[]) throws {
+  const all = ["git", "-C", root, "-c", "user.name=x", "-c", "user.email=x@localhost", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"]
+  for (const word of words) all.push(word)
+  try run(all)
+}
+function save(root: string) throws { try git(root, ["add", "-A"]); try git(root, ["commit", "-q", "-m", "x"]) }
+
+/// What `build` and `test` mean after the changes, one after the other.
+function planOf(root: string, base: string, head: string): string throws {
+  const { picture: ws } = try openPicture(root, "")
+  const tasks = tasksFor(ws, [0, 1, 2, 3, 4].filter(at => at < ws.projects()), ["build", "test"])
+  const runs = toRun(tasks, affectedTasks(ws, tasks, try changesOf(root, base, head)).whys)
+  return names(ws, tasks, inOrder(tasks).filter(at => runs[at]))
+}
+function names(ws: Picture, tasks: Tasks, list: i64[]): string { return list.map(at => idOf(ws, tasks.list[at]).replaceAll("@example/", "")).join(" ") }
+
+const ALL = "api:generate api:build api:test ui:build ui:test admin:build admin:test shop:dev e2e:test shop:build shop:test"
+
+test("a change means the tasks that read it, and what has to come before them", t => {
+  const root = try makeExample("plan")
+  // The file, what is in it afterwards ("-" if it is deleted), and the plan.
+  const cases: [string, string, string][] = [
+    ["apps/admin/src/main.ts", `${original("apps/admin/src/main.ts")}// more`, "ui:build admin:build admin:test"],
+    ["libs/ui/src/button.ts", "export const button = 1", "api:generate api:build ui:build ui:test admin:build admin:test shop:dev e2e:test shop:build shop:test"],
+    ["libs/ui/src/button.test.ts", "// nothing", "ui:test"],
+    ["libs/ui/src/button.test.ts", "-", "ui:test"],
+    ["libs/api/routes.json", "[]", "api:generate api:build api:test ui:build shop:dev e2e:test shop:build shop:test"],
+    // Nobody has added it to Git yet.
+    ["apps/shop/src/cart.ts", "export {}", "api:generate api:build ui:build shop:dev e2e:test shop:build shop:test"],
+    ["settings/shop.json", "{}", ALL], ["package-lock.json", "{}", ALL], ["nx.json", original("nx.json").replaceAll("true", "false"), ALL],
+    ["tsconfig.base.json", original("tsconfig.base.json").replaceAll("true", "false"), ALL], ["apps/admin/package.json", "-", ALL.replaceAll(" admin:build admin:test", "")],
+    ["package.json", original("package.json").replaceAll("\"example\"", "\"other\""), ""], ["tools/serve.js", "", ""], ["libs/api/dist/index.js", "", ""]
+  ]
+  for (const [path, text, plan] of cases) {
+    let old = ""
+    let isNew = false
+    try { old = readFile(`${root}/${path}`) } catch { isNew = true }
+    if (text == "-") try remove(`${root}/${path}`)
+    else { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+    t.is(`${path}: ${try planOf(root, "main", "")}`, `${path}: ${plan}`)
+    if (isNew) try remove(`${root}/${path}`)
+    else try writeFile(`${root}/${path}`, old)
+  }
+  // The same between two commits, where only the new one has another package.json at the top.
+  try writeFile(`${root}/libs/ui/src/button.test.ts`, "// nothing")
+  try save(root)
+  try writeFile(`${root}/package.json`, original("package.json").replaceAll("6.0.2", "6.0.3"))
+  t.is(try planOf(root, "main~1", "main"), "ui:test")
+  try run(["rm", "-rf", root])
+})
+
+test("a project is reached through what it needs, and an unknown plugin leaves nothing out", t => {
+  const root = try makeExample("projects")
+  try writeFile(`${root}/libs/ui/src/button.test.ts`, "// nothing")
+  const { picture: ws } = try openPicture(root, "")
+  const whys = affectedProjects(ws, try changesOf(root, "main", ""))
+  t.is(whys.map((why, i) => `${ws.name(i)} ${why.cause as i64}`).join(", "), "@example/api 0, @example/ui 1, admin 7, e2e 7, shop 7")
+  try writeFile(`${root}/nx.json`, original("nx.json").replaceAll("\"analytics\"", "\"plugins\": [\"./tools/own-plugin\"], \"analytics\""))
+  try save(root)
+  try writeFile(`${root}/libs/ui/README.md`, "")
+  t.is(try planOf(root, "main", ""), ALL)
+  try run(["rm", "-rf", root])
+})
+
+test("tasks that wait for each other are found with their way", t => {
+  const root = try makeExample("circle")
+  try writeFile(`${root}/libs/ui/package.json`, "{\"name\":\"@example/ui\",\"scripts\":{\"build\":\"\"},\"nx\":{\"targets\":{\"build\":{\"dependsOn\":[\"shop:build\"]}}}}")
+  const { picture: ws } = try openPicture(root, "")
+  const tasks = tasksFor(ws, [ws.project("admin")], ["build"])
+  t.is(names(ws, tasks, circleIn(tasks)), "ui:build shop:build ui:build")
+  try run(["rm", "-rf", root])
+})
+
+test("what was kept is worth as much as looking at everything again", t => {
+  const root = try makeExample("kept")
+  const cache = `${root}-cache`
+  const sources = ["apps/shop/src/main.ts", "apps/admin/src/main.ts", "libs/ui/src/index.ts", "libs/ui/src/new.ts", "e2e/src/open.js"]
+  const texts = ["import \"@example/api\"", "import \"@example/ui\"\n", "\nimport \"@example/ui\"", "import {", "export {}", "-"]
+  let seed = 7
+  let read = 0
+  let made = 0
+  for (let turn = 0; turn < 120; turn++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    const kind = seed / 65536 % 10
+    // Mostly source files, and now and then settings, ignored files and folders.
+    const [path, text] = kind < 7 ? [sources[seed / 1024 % sources.length], texts[seed / 256 % texts.length]] as [string, string]
+      : kind == 7 ? ["libs/more/package.json", seed / 256 % 2 == 0 ? "-" : `{"name":"more${seed % 3}","dependencies":{"@example/ui":"*"}}`] as [string, string]
+      : kind == 8 ? turn % 2 == 0 ? [".gitignore", seed / 256 % 2 == 0 ? "dist\nnew.ts\n" : "dist\n"] as [string, string]
+        : ["libs/ui/.gitignore", seed / 256 % 3 == 0 ? "-" : seed / 256 % 3 == 1 ? "!new.ts\n" : "src\n"] as [string, string]
+      : ["tsconfig.base.json", seed / 256 % 2 == 0 ? "{}" : original("tsconfig.base.json")] as [string, string]
+    if (text == "-") { try { remove(`${root}/${path}`) } catch { } }
+    else { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+    // As if some time went by, so that the dates of the files can be trusted.
+    const later = (unixTime() + 100) * 1000000000
+    const kept = try openPicture(root, cache, later)
+    kept.save()
+    if (turn > 0) read += kept.read
+    if ((try openPicture(root, cache, later)).isNew) made++
+    const [found, right] = [projectsJson(kept.picture, true), projectsJson((try openPicture(root, "")).picture, true)]
+    // One difference is enough: those after it say nothing new.
+    if (found != right) { t.is(`${turn} ${path}: ${found}`, `${turn} ${path}: ${right}`); break }
+  }
+  t.is(made, 0)
+  // The one that changed or came back, and those that nobody could read.
+  t.ok(read > 30 && read < 120)
+  try run(["rm", "-rf", root, cache])
+})
+
+test("the index of Git gives the same changes as asking Git", t => {
+  const root = try makeExample("index")
+  const files = ["libs/ui/src/button.ts", "libs/ui/src/index.ts", "apps/shop/src/main.ts", "libs/ui/new file.ts", "libs/ui/src/hidden.ts", "package-lock.json"]
+  try writeFile(`${root}/.git/info/exclude`, "hidden.ts\n")
+  let seed = 11
+  let asked = 0
+  for (let turn = 0; turn < 60; turn++) {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    const path = files[seed / 1024 % files.length]
+    let text = ""
+    try { text = readFile(`${root}/${path}`) } catch { }
+    try {
+      switch (seed / 65536 % 9) {
+        // As long as before, or longer, or as it was at first.
+        case 0: case 1: writeFile(`${root}/${path}`, text.replaceAll("t", "T"))
+        case 2: writeFile(`${root}/${path}`, `${text}// ${turn}\n`)
+        case 3: git(root, ["checkout", "main~0", "--", path])
+        case 4: git(root, ["add", "-A"])
+        case 5: remove(`${root}/${path}`)
+        case 6: git(root, ["rm", "-q", "--cached", path])
+        case 7: run(["chmod", seed / 256 % 2 == 0 ? "755" : "644", `${root}/${path}`])
+        default: if (turn % 3 == 0) { git(root, ["checkout", "-q", "-B", `b${turn}`]); save(root) }
+      }
+    } catch { }
+    // The whole workspace, and one that is only a part of the repository.
+    for (const place of [root.clone(), `${root}/libs`]) {
+      const opened = try openPicture(place, `${root}-cache`)
+      const known = try trackedChanges(opened.picture, opened.look, "main", "", opened.changesPath())
+      const right = try changesOf(place, "main", "")
+      if (known == null) continue
+      asked++
+      let list = known.list
+      sorted(mut list)
+      const [found, wanted] = [list.map(one => `${one.kind as i64} ${one.path}`).join("\n"), right.list.map(one => `${one.kind as i64} ${one.path}`).join("\n")]
+      if (found != wanted || known.base != right.base) { t.is(`${turn} ${seed / 65536 % 9} ${place} ${known.base}\n${found}`, `${turn} ${seed / 65536 % 9} ${place} ${right.base}\n${wanted}`); return }
+    }
+  }
+  t.is(asked, 120)
+  try run(["rm", "-rf", root, `${root}-cache`])
+})
+
+test("a new worktree opens only what no other one had", t => {
+  const root = try makeExample("facts")
+  const [two, cache] = [`${root}-two`, `${root}-cache`]
+  const first = try openPicture(root, cache)
+  first.save()
+  try git(root, ["worktree", "add", "-q", two])
+  // Something else in one file, with the size that it had, and a file that Git does not know.
+  const main = `${two}/apps/admin/src/main.ts`
+  try writeFile(main, (try readFile(main)).replaceAll("@example/ui", "@example/no"))
+  try writeFile(`${two}/apps/admin/src/new.ts`, "import '@example/api'\n")
+  const second = try openPicture(two, cache)
+  // Git trusts no date from the moment in which it wrote its index, so there can be some more.
+  t.ok(second.read >= 2 && second.read < first.read)
+  t.is(projectsJson(second.picture, true), projectsJson((try openPicture(two, "")).picture, true))
+  try run(["rm", "-rf", root, two, cache])
+})

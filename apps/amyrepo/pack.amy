@@ -1,0 +1,178 @@
+//! Puts a workspace into a picture, except for its graph.
+
+import { Alias, Fixed, IMPORT, OPEN, Texts, readsImports } from "./graph"
+import { Imports, isSource } from "./imports"
+import { plain } from "./json"
+import { folderOf } from "./path"
+import { Part, Tape, Use, Writer } from "./picture"
+import { Workspace } from "./workspace"
+
+/// Settings longer than this are read again. Nobody writes such ones by hand.
+const LARGE = 65536
+
+/// Whole paths and what they were like.
+export struct Stamped { paths: string[], stamps: i64[] }
+
+/// What source files say, on its way into a picture.
+export struct Said {
+  of: i32[]
+  list: i32[] = []
+  unreadable: string[] = []
+
+  mut add(file: i64, path: string, found: Imports, mut specs: Texts) {
+    this.of[file] = this.list.length as i32
+    this.list.push(found.list.length as i32)
+    for (const { spec, line, dynamic } of found.list) {
+      this.list.push((line * 2 + (dynamic ? 1 : 0)) as i32)
+      this.list.push(specs.id(spec) as i32)
+      this.list.push(OPEN as i32)
+    }
+    if (found.error != "") { this.unreadable.push(path); this.unreadable.push(`${found.line}`); this.unreadable.push(found.error) }
+  }
+}
+
+/// The last parts, with a graph that has nothing in it yet.
+export function putSaid(mut writer: Writer, said: Said, specs: Texts) {
+  writer.ints(Part.ImportsOf, said.of)
+  writer.ints(Part.Imports, said.list)
+  // Threads finish in any order, and the answer has to be the same each time.
+  const order: i64[] = []
+  for (let i = 0; i < said.unreadable.length; i += 3) order.push(i)
+  order.sort((a, b) => said.unreadable[a] < said.unreadable[b] ? -1 : 1)
+  const unreadable: string[] = []
+  for (const at of order) for (let k = 0; k < 3; k++) unreadable.push(said.unreadable[at + k])
+  writer.texts(Part.Unreadable, unreadable)
+  writer.texts(Part.Specs, specs.list)
+  for (const part of [Part.EdgesOf, Part.Edges, Part.UsersOf, Part.Users, Part.CirclesOf, Part.Circles]) writer.ints(part, [])
+}
+
+/// All parts. `specs` gets those of the edges as well.
+export function packed(ws: Workspace, aliases: Alias[], edges: Fixed[], stamps: i64[], others: Stamped, own said: Said, own specs: Texts): Writer {
+  const { files, projects } = ws
+  let texts = specs
+  let sources = said
+  let writer = new Writer()
+  writer.texts(Part.About, [files.root])
+  writer.texts(Part.Paths, files.all)
+  const uses: i32[] = Array.withRoom(files.all.length)
+  const owners: i32[] = Array.withRoom(files.all.length)
+  const asked = files.asked()
+  const isRead = readsImports(ws)
+  let owner = -1
+  for (let i = 0; i < files.all.length; i++) {
+    const path = files.all[i]
+    // Files of one folder have the same owner, and stand together.
+    if (i == 0 || !isBeside(files.all[i - 1], path)) owner = ws.owner(path)
+    owners.push(owner as i32)
+    const counts = isRead && isSource(path)
+    uses.push((asked[i] ? Use.Setting : counts && owner >= 0 ? Use.Source : Use.None) as i32)
+    if (!counts) sources.of[i] = -1
+  }
+  writer.ints(Part.Uses, uses)
+  writer.longs(Part.Stamps, stamps)
+  writer.ints(Part.Owners, owners)
+  writer.texts(Part.Folders, files.folders)
+  writer.longs(Part.FolderStamps, files.folderStamps)
+  writer.longs(Part.FolderNames, files.folderNames)
+  writer.texts(Part.Probes, others.paths)
+  writer.longs(Part.ProbeStamps, others.stamps)
+
+  writer.texts(Part.Names, projects.map(one => one.name))
+  writer.texts(Part.Roots, projects.map(one => one.root))
+  const byRoot = projects.map((_, i) => i as i32)
+  byRoot.sort((a, b) => projects[a].root < projects[b].root ? -1 : projects[a].root > projects[b].root ? 1 : a as i64 - b as i64)
+  writer.ints(Part.ByRoot, byRoot)
+  writer.texts(Part.Types, projects.map(one => one.type))
+  writer.texts(Part.Packages, projects.map(one => one.package))
+
+  let tape = Tape.empty()
+  const settings = tape.add(ws.settings)
+  const tagsOf: i32[] = [0]
+  const tags: string[] = []
+  const targetsOf: i32[] = [0]
+  const targetNames: string[] = []
+  const configs: i32[] = []
+  const reads: i32[] = []
+  const ownInputs: i32[] = []
+  let kinds = new Map<string, i64>()
+  const names = ws.settings.get("namedInputs")
+  const isVaried = names != null && varies(plain(names))
+  for (let i = 0; i < projects.length; i++) {
+    const project = projects[i]
+    for (const tag of project.tags) tags.push(tag)
+    tagsOf.push(tags.length as i32)
+    ownInputs.push(project.inputs.keys.length == 0 ? -1 : tape.add(project.inputs))
+    for (const target of project.targets) {
+      targetNames.push(target.name)
+      configs.push(tape.add(target.config))
+      // Targets with the same list read the same, unless their projects give a name another meaning.
+      const list = target.config.get("inputs")
+      let key = list == null ? "" : plain(list)
+      if (isVaried || project.inputs.keys.length > 0 || varies(key)) key = `${i} ${key}`
+      let kind = kinds.get(key) ?? -1
+      if (kind < 0) { kind = kinds.size; kinds.set(key, kind) }
+      reads.push(kind as i32)
+    }
+    targetsOf.push(targetNames.length as i32)
+  }
+  writer.ints(Part.TagsOf, tagsOf)
+  writer.texts(Part.Tags, tags)
+  writer.ints(Part.OwnInputs, ownInputs)
+  writer.ints(Part.TargetsOf, targetsOf)
+  writer.texts(Part.TargetNames, targetNames)
+  writer.ints(Part.Configs, configs)
+  writer.ints(Part.Reads, reads)
+  const keptOf: i32[] = []
+  const kept: string[] = []
+  for (let i = 0; i < files.all.length; i++) {
+    if (!asked[i]) continue
+    const text = files.kept(files.all[i])
+    if (text != null && text.length <= LARGE) { keptOf.push(i as i32); kept.push(text) }
+  }
+  writer.ints(Part.KeptOf, keptOf)
+  writer.texts(Part.Kept, kept)
+  const lines: string[] = []
+  for (const { start, end, isExact, targets } of aliases) for (const one of [start, end, isExact ? "1" : "", targets.join("\n")]) lines.push(one)
+  writer.texts(Part.Aliases, lines)
+
+  // They come project by project for each kind of settings, and are needed project by project.
+  let chain: i64[] = []
+  let first: i64[] = projects.map(_ => -1)
+  let last: i64[] = projects.map(_ => -1)
+  for (let i = 0; i < edges.length; i++) {
+    const { from } = edges[i]
+    chain.push(-1)
+    if (first[from] < 0) first[from] = i
+    else chain[last[from]] = i
+    last[from] = i
+  }
+  const fixedOf: i32[] = [0]
+  const fixed: i32[] = []
+  for (let i = 0; i < projects.length; i++) {
+    for (let at = first[i]; at >= 0; at = chain[at]) {
+      const { to, reason, file, line, spec } = edges[at]
+      const place = files.has(file) ? files.place(file) : -1 - texts.id(file)
+      for (const number of [to, reason, place, line, texts.id(spec)]) fixed.push(number as i32)
+    }
+    fixedOf.push((fixed.length / 5) as i32)
+  }
+  writer.ints(Part.FixedOf, fixedOf)
+  writer.ints(Part.Fixed, fixed)
+
+  const made: string[] = []
+  for (const source of ws.sources) { made.push(source.by); made.push(source.file) }
+  writer.texts(Part.Sources, made)
+  const problems: string[] = []
+  for (const { level, code, message, file, line, project } of ws.problems) for (const one of [`${level as i64}`, code, message, file, `${line}`, project]) problems.push(one)
+  writer.texts(Part.Problems, problems)
+  writer.ints(Part.Settings, [settings, (isVaried ? 1 : 0) as i32])
+  writer.ints(Part.Tape, tape.list)
+  writer.text(Part.Words, tape.words)
+  putSaid(mut writer, sources, texts)
+  return writer
+}
+
+function isBeside(a: string, b: string): bool { return folderOf(a) == folderOf(b) }
+
+/// Whether an input is something else in each project.
+export function varies(text: string): bool { return text.includes("{projectName}") || text.includes("/{projectRoot}") }

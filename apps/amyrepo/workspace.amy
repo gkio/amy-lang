@@ -2,8 +2,7 @@
 //! from. Nothing of the repository runs for it. What cannot be known without running something becomes a problem that
 //! everybody sees, never a guess.
 
-import { exists, readFile } from "fs"
-import { Files, listFiles } from "./files"
+import { Files } from "./files"
 import { Globs, isPattern, readGlob, readGlobs } from "./glob"
 import { Finds, Link, Site, inferTargets, isKnownPlugin } from "./infer"
 import { Json, Type, copyOf, lineOf, parseJson } from "./json"
@@ -46,6 +45,8 @@ export struct Workspace {
   /// The projects by their roots and by their names.
   roots: Map<string, i64>
   names: Map<string, i64>
+  /// For each executor that was asked about, whether it ends.
+  servers: Map<string, bool>
 
   /// The project that a file belongs to: the innermost one around it. -1 if there is none.
   owner(path: string): i64 {
@@ -83,15 +84,14 @@ const harmless = [
 ]
 
 /// Fails only if there is no workspace at `root`, or if one of its own files cannot be read as JSON.
-export function openWorkspace(root: string): Workspace throws {
-  let unread: string[] = []
-  const files = try listFiles(root, unread)
+export function readWorkspace(own files: Files, unread: string[]): Workspace throws {
+  const manager = managerOf(files)
   let ws: Workspace = {
-    files, settings: { type: Type.Object }, sources: [], projects: [], problems: [], links: [], manager: managerOf(root),
-    roots: new Map(), names: new Map()
+    files, settings: { type: Type.Object }, sources: [], projects: [], problems: [], links: [], manager,
+    roots: new Map(), names: new Map(), servers: new Map()
   }
   for (const one of unread) ws.problems.push({ level: Level.Open, code: "UNREADABLE", message: `cannot read the folder ${one}` })
-  if (exists(`${root}/nx.json`)) ws.settings = try readSettings(mut ws, "nx.json")
+  if (ws.files.exists("nx.json")) ws.settings = try readSettings(mut ws, "nx.json")
   checkSettings(mut ws)
 
   const drafts = try collectDrafts(mut ws)
@@ -121,8 +121,8 @@ function readSettings(mut ws: Workspace, path: string): Json throws {
   catch (e) { throw new Error(`${path}: ${e.message}`, e.code) }
 }
 
-function managerOf(root: string): string {
-  for (const [file, name] of [["bun.lockb", "bun"], ["bun.lock", "bun"], ["yarn.lock", "yarn"], ["pnpm-lock.yaml", "pnpm"], ["pnpm-workspace.yaml", "pnpm"]] as [string, string][]) if (exists(`${root}/${file}`)) return name
+function managerOf(files: Files): string {
+  for (const [file, name] of [["bun.lockb", "bun"], ["bun.lock", "bun"], ["yarn.lock", "yarn"], ["pnpm-lock.yaml", "pnpm"], ["pnpm-workspace.yaml", "pnpm"]] as [string, string][]) if (files.exists(file)) return name
   return "npm"
 }
 
@@ -284,7 +284,7 @@ function fromPackage(ws: Workspace, root: string, path: string, json: Json): Dra
   }
   const targets = nx == null ? null : nx.get("targets")
   if (targets != null) for (let i = 0; i < targets.keys.length; i++) put(draft.written, targets.keys[i], desugared(copyOf(targets.items[i])))
-  if (!json.isTrue("private") && !draft.written.some(one => one.name == "nx-release-publish") && exists(`${ws.files.root}/node_modules/@nx/js/package.json`)) {
+  if (!json.isTrue("private") && !draft.written.some(one => one.name == "nx-release-publish") && ws.files.exists("node_modules/@nx/js/package.json")) {
     try { draft.written.push({ name: "nx-release-publish", config: parseJson("{\"executor\":\"@nx/js:release-publish\",\"dependsOn\":[\"^nx-release-publish\"],\"options\":{}}", json.from as i64, true) }) } catch { }
   }
   return draft
@@ -316,6 +316,7 @@ function infer(mut ws: Workspace, drafts: Draft[]) {
   }
   for (const found of finds.targets) put(drafts[places.get(found.root) ?? 0].inferred, found.name, desugared(copyOf(found.config)))
   for (const one of finds.sources) ws.sources.push({ by: one.by, file: one.file })
+  for (const path of settings.asked) ws.files.note(path)
   for (const one of finds.links) ws.links.push({ folder: one.folder, spec: one.spec, file: one.file })
   for (const one of finds.problems) {
     const at = places.get(one.project)
@@ -342,7 +343,7 @@ function finish(mut ws: Workspace, draft: Draft) {
     const effective = above == null ? copyOf(config) : mergeTarget(config, above.config)
     for (const layer of defaultsFor(ws, project, target, effective, below == null ? "" : byOf(ws, below.config))) config = mergeTarget(config, layer)
     if (above != null) config = mergeTarget(config, above.config)
-    project.targets.push({ name: target, config: normalized(ws, project, withoutSpreads(config)) })
+    project.targets.push({ name: target, config: normalized(mut ws, project, withoutSpreads(config)) })
   }
   for (const target of project.targets) {
     const open: string[] = []
@@ -417,12 +418,12 @@ function fitsName(pattern: string, name: string): bool {
 }
 
 /// Fills in what every target has.
-function normalized(ws: Workspace, project: Project, own config: Json): Json {
+function normalized(mut ws: Workspace, project: Project, own config: Json): Json {
   let target = config
   for (const key of ["options", "configurations"]) if (!target.has(key)) target.set(key, { type: Type.Object })
   if (!target.has("parallelism")) target.set("parallelism", { type: Type.Bool, text: "true" })
   if (!target.has("executor")) target.set("executor", { type: Type.Text, text: "nx:noop" })
-  else if (!target.has("continuous") && isServer(ws, target.textAt("executor"))) target.set("continuous", { type: Type.Bool, text: "true" })
+  else if (!target.has("continuous") && isServer(mut ws, target.textAt("executor"))) target.set("continuous", { type: Type.Bool, text: "true" })
   for (const key of ["options", "configurations"]) {
     const at = target.place(key)
     fill(mut target.items[at], project)
@@ -438,16 +439,22 @@ function fill(mut json: Json, project: Project) {
 }
 
 /// Whether the schema of an executor says that it never ends. Only its JSON files are read.
-function isServer(ws: Workspace, executor: string): bool {
+function isServer(mut ws: Workspace, executor: string): bool {
+  const old = ws.servers.get(executor)
+  if (old != null) return old
   const colon = executor.indexOf(":")
-  if (colon == null || executor.startsWith("nx:")) return false
-  const from = executor.startsWith(".") ? joined(ws.files.root, executor.slice(0, colon)) : `${ws.files.root}/node_modules/${executor.slice(0, colon)}`
-  try {
-    const package = parseJson(readFile(`${from}/package.json`))
-    const list = joined(from, package.textAt("executors") != "" ? package.textAt("executors") : package.textAt("builders"))
-    const json = parseJson(readFile(list))
-    const executors = json.get("executors")
-    const one = executors == null ? null : executors.get(executor.slice(colon + 1, executor.length))
-    return one != null && parseJson(readFile(joined(folderOf(list), one.textAt("schema")))).isTrue("continuous")
-  } catch { return false }
+  let answer = false
+  if (colon != null && !executor.startsWith("nx:")) {
+    const from = executor.startsWith(".") ? joined(".", executor.slice(0, colon)) : `node_modules/${executor.slice(0, colon)}`
+    try {
+      const package = parseJson(ws.files.read(`${from}/package.json`))
+      const list = joined(from, package.textAt("executors") != "" ? package.textAt("executors") : package.textAt("builders"))
+      const json = parseJson(ws.files.read(list))
+      const executors = json.get("executors")
+      const one = executors == null ? null : executors.get(executor.slice(colon + 1, executor.length))
+      answer = one != null && parseJson(ws.files.read(joined(folderOf(list), one.textAt("schema")))).isTrue("continuous")
+    } catch { }
+  }
+  ws.servers.set(executor.clone(), answer)
+  return answer
 }

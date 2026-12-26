@@ -1,0 +1,426 @@
+//! Everything that is known of a workspace, as one block of bytes that is only read. All commands work on this and on nothing
+//! else. The first run makes it. A later one reads it from disk and has nothing to unpack: a number or a text is taken from
+//! where it stands, and a target that nobody asks for costs nothing.
+//!
+//! In front are the places of the parts, then the parts themselves. A part has numbers of one size, or texts: the end of each,
+//! and then all of them behind each other.
+
+import { readFile } from "fs"
+import { Json, Type, lineOf, quote } from "./json"
+import { Level, Problem } from "./problem"
+import { fitsProject } from "./workspace"
+
+export enum Part {
+  // Its folder, and how it was made.
+  About,
+  // Files in the order of their paths, what they are for, and whether they are the same as before (`stampOf`).
+  Paths, Uses, Stamps, Owners,
+  // The same for the folders with these files, and for what was looked for elsewhere.
+  Folders, FolderStamps, FolderNames, Probes, ProbeStamps,
+  // Projects in the order of their names, and their numbers in the order of their folders.
+  Names, Roots, ByRoot, Types, Packages, TagsOf, Tags, OwnInputs,
+  // For each project where its targets begin, and for each target its name, its settings, and which other targets read the same.
+  TargetsOf, TargetNames, Configs, Reads,
+  // Settings with their text: the numbers of their files, and then the texts. Making the projects again needs all of them.
+  KeptOf, Kept,
+  // What imports can mean: four texts for each entry of `paths`, the last with a line for each place.
+  Aliases,
+  // Edges that settings say, with a reason more: `dropped`.
+  FixedOf, Fixed,
+  // Who made a value and in which file, and what is wrong.
+  Sources, Problems,
+  // nx.json, and whether its named inputs say something else in each project.
+  Settings,
+  // JSON. A node has its type, its source, its place there, its size, and then its text (start and length) or how many are in it.
+  Tape, Words,
+  // What source files say, and what follows from that. Only these change with a source file.
+  // For each file its place in Imports, or -1: how many, then for each the line, the spec and the project.
+  ImportsOf, Imports, Unreadable,
+  Specs,
+  // Where the edges of a project begin. Each has five numbers: the project, the reason, the file, the line and the spec.
+  EdgesOf, Edges, UsersOf, Users, CirclesOf, Circles
+}
+const PARTS = 42
+/// Where the first part begins: behind the name of the format, the version, the length, the sum and the places.
+const HEAD = 32 + PARTS * 16
+
+/// A reason behind those of `graph.amy`: an edge that a project does not want.
+export const dropped = 5
+
+/// `Setting`: the projects were made from it. `Source`: only its imports count.
+export enum Use { None, Source, Setting }
+
+const kinds = [Type.Null, Type.Bool, Type.Number, Type.Text, Type.List, Type.Object, Type.Unknown]
+
+/// An edge without its texts. `file` is one of the list, or below 0 a text of `Specs`.
+export struct Edge { to: i64, reason: i64, file: i64, line: i64, spec: i64 }
+export const EDGE = 5
+const NODE = 6
+
+export struct Picture {
+  root: string
+  bytes: string
+  problems: Problem[]
+
+  /// Takes bytes that a `Writer` made. The caller knows that they are whole.
+  static of(own bytes: string): Picture {
+    let picture: Picture = { root: "", bytes, problems: [] }
+    picture.root = picture.text(Part.About, 0).clone()
+    for (let i = 0; i + 5 < picture.count(Part.Problems); i += 6) {
+      const level = picture.text(Part.Problems, i)
+      picture.problems.push({
+        level: level == "0" ? Level.Error : level == "1" ? Level.Open : Level.Note, code: picture.text(Part.Problems, i + 1).clone(), message: picture.text(Part.Problems, i + 2).clone(),
+        file: picture.text(Part.Problems, i + 3).clone(), line: parseInt(picture.text(Part.Problems, i + 4)) ?? 0, project: picture.text(Part.Problems, i + 5).clone()
+      })
+    }
+    for (let i = 0; i + 2 < picture.count(Part.Unreadable); i += 3) {
+      const file = picture.text(Part.Unreadable, i).clone()
+      const owner = picture.owner(file)
+      picture.problems.push({
+        level: Level.Open, code: "UNREADABLE", message: `what it imports is not known: ${picture.text(Part.Unreadable, i + 2)}`,
+        file, line: parseInt(picture.text(Part.Unreadable, i + 1)) ?? 0, project: owner < 0 ? "" : picture.name(owner).clone()
+      })
+    }
+    return picture
+  }
+
+  // ---- Numbers and texts ----
+
+  _long(at: i64): i64 { unsafe { return (__address(this.bytes.bytes()[at]) as Ptr<i64>)[0] } }
+  _int(at: i64): i64 { unsafe { return (__address(this.bytes.bytes()[at]) as Ptr<i32>)[0] as i64 } }
+  _start(part: Part): i64 { return this._long(32 + part as i64 * 16) }
+  /// How many a part has.
+  count(part: Part): i64 { return this._long(40 + part as i64 * 16) }
+
+  int(part: Part, i: i64): i64 {
+    if (i < 0 || i >= this.count(part)) panic("outside of the picture")
+    return this._int(this._start(part) + i * 4)
+  }
+  long(part: Part, i: i64): i64 {
+    if (i < 0 || i >= this.count(part)) panic("outside of the picture")
+    return this._long(this._start(part) + i * 8)
+  }
+  text(part: Part, i: i64): ref string {
+    const count = this.count(part)
+    if (i < 0 || i >= count) panic("outside of the picture")
+    const start = this._start(part)
+    const texts = start + count * 4
+    return this.bytes.slice(texts + (i == 0 ? 0 : this._int(start + i * 4 - 4)), texts + this._int(start + i * 4))
+  }
+  /// Where a text is in a part that is sorted, or -1.
+  find(part: Part, text: string): i64 {
+    let low = 0
+    let high = this.count(part)
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (this.text(part, middle) < text) low = middle + 1
+      else high = middle
+    }
+    return low < this.count(part) && this.text(part, low) == text ? low : -1
+  }
+
+  // ---- Projects ----
+
+  projects(): i64 { return this.count(Part.Names) }
+  name(project: i64): ref string { return this.text(Part.Names, project) }
+  folder(project: i64): ref string { return this.text(Part.Roots, project) }
+  project(name: string): i64 { return this.find(Part.Names, name) }
+
+  /// The project in exactly this folder, or -1.
+  at(root: string): i64 {
+    let low = 0
+    let high = this.projects()
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (this.folder(this.int(Part.ByRoot, middle)) < root) low = middle + 1
+      else high = middle
+    }
+    return low < this.projects() && this.folder(this.int(Part.ByRoot, low)) == root ? this.int(Part.ByRoot, low) : -1
+  }
+  /// The project that a file belongs to: the innermost one around it. -1 if there is none.
+  owner(path: string): i64 {
+    let end = path.length
+    while (end > 0) {
+      const at = this.at(path.slice(0, end))
+      if (at >= 0) return at
+      end--
+      while (end > 0 && path[end] != "/") end--
+    }
+    return this.at(".")
+  }
+  tags(project: i64): string[] {
+    const tags: string[] = []
+    for (let i = this.int(Part.TagsOf, project); i < this.int(Part.TagsOf, project + 1); i++) tags.push(this.text(Part.Tags, i))
+    return tags
+  }
+  /// Whether a list of patterns such as `["tag:ui", "!legacy-*"]` means a project.
+  fits(project: i64, patterns: string[]): bool { return fitsProject(patterns, this.name(project), this.folder(project), this.tags(project)) }
+
+  // ---- Targets ----
+
+  /// Its targets are the numbers from the first to before the second.
+  targets(project: i64): [i64, i64] { return [this.int(Part.TargetsOf, project), this.int(Part.TargetsOf, project + 1)] }
+  targetName(target: i64): ref string { return this.text(Part.TargetNames, target) }
+  /// The number of a target of a project, or -1.
+  target(project: i64, name: string): i64 {
+    const [from, to] = this.targets(project)
+    for (let i = from; i < to; i++) if (this.targetName(i) == name) return i
+    return -1
+  }
+  config(target: i64): i64 { return this.int(Part.Configs, target) }
+
+  // ---- What needs what ----
+
+  edges(project: i64): [i64, i64] { return [this.int(Part.EdgesOf, project), this.int(Part.EdgesOf, project + 1)] }
+  /// Only where an edge leads.
+  to(edge: i64): i64 { return this.int(Part.Edges, edge * EDGE) }
+  edge(at: i64): Edge {
+    const from = at * EDGE
+    return { to: this.int(Part.Edges, from), reason: this.int(Part.Edges, from + 1), file: this.int(Part.Edges, from + 2), line: this.int(Part.Edges, from + 3), spec: this.int(Part.Edges, from + 4) }
+  }
+  users(project: i64): [i64, i64] { return [this.int(Part.UsersOf, project), this.int(Part.UsersOf, project + 1)] }
+  user(at: i64): i64 { return this.int(Part.Users, at) }
+  /// The edge from one project to another, or -1.
+  edgeTo(from: i64, to: i64): i64 {
+    const [first, last] = this.edges(from)
+    for (let i = first; i < last; i++) if (this.to(i) == to) return i
+    return -1
+  }
+  /// The file that an edge comes from.
+  edgeFile(edge: Edge): ref string {
+    if (edge.file < 0) return this.text(Part.Specs, -1 - edge.file)
+    return this.text(Part.Paths, edge.file)
+  }
+
+  // ---- Files ----
+
+  /// The number of a file, or -1.
+  file(path: string): i64 { return this.find(Part.Paths, path) }
+
+  // ---- JSON ----
+
+  _node(node: i64, field: i64): i64 { return this.int(Part.Tape, node + field) }
+  type(node: i64): Type {
+    const type = this._node(node, 0)
+    return kinds[type < kinds.length ? type : 0]
+  }
+  _word(start: i64, length: i64): ref string {
+    const from = this._start(Part.Words) + start
+    return this.bytes.slice(from, from + length)
+  }
+  /// The text of a node that is no list and no object. -1 is no node, and has none.
+  value(node: i64): ref string {
+    if (node < 0 || this._node(node, 0) > Type.Text as i64) return ""
+    return this._word(this._node(node, 4), this._node(node, 5))
+  }
+  /// The first thing in a list or object, or -1.
+  first(node: i64): i64 {
+    if (node < 0 || this._node(node, 0) != Type.List as i64 && this._node(node, 0) != Type.Object as i64 || this._node(node, 4) == 0) return -1
+    return node + NODE + (this._node(node, 0) == Type.Object as i64 ? 2 : 0)
+  }
+  /// The one behind `child` in `node`, or -1.
+  next(node: i64, child: i64): i64 {
+    const at = child + this._node(child, 3) + (this._node(node, 0) == Type.Object as i64 ? 2 : 0)
+    return at < node + this._node(node, 3) ? at : -1
+  }
+  /// The key of something in an object.
+  key(child: i64): ref string { return this._word(this._node(child, -2), this._node(child, -1)) }
+  /// What is at a key, or -1.
+  get(node: i64, key: string): i64 {
+    if (node < 0 || this._node(node, 0) != Type.Object as i64) return -1
+    for (let child = this.first(node); child >= 0; child = this.next(node, child)) if (this.key(child) == key) return child
+    return -1
+  }
+  textAt(node: i64, key: string): ref string {
+    const at = this.get(node, key)
+    return at >= 0 && this._node(at, 0) == Type.Text as i64 ? this.value(at) : ""
+  }
+  isTrue(node: i64, key: string): bool { const at = this.get(node, key); return at >= 0 && this._node(at, 0) == Type.Bool as i64 && this.value(at) == "true" }
+  isFalse(node: i64, key: string): bool { const at = this.get(node, key); return at >= 0 && this._node(at, 0) == Type.Bool as i64 && this.value(at) == "false" }
+  /// All texts of the list at a key, or the one text there.
+  textsAt(node: i64, key: string): string[] {
+    const texts: string[] = []
+    const at = this.get(node, key)
+    if (at < 0) return texts
+    if (this._node(at, 0) == Type.Text as i64) texts.push(this.value(at))
+    for (let child = this.first(at); child >= 0; child = this.next(at, child)) if (this._node(child, 0) == Type.Text as i64) texts.push(this.value(child))
+    return texts
+  }
+  write(node: i64, mut out: string) {
+    const type = this.type(node)
+    switch (type) {
+      case Type.Null: out += "null"
+      case Type.Bool: case Type.Number: out += this.value(node)
+      case Type.Text: quote(this.value(node), mut out)
+      case Type.Unknown: out += "{\"unknown\":true}"
+      case Type.List: case Type.Object: {
+        out += type == Type.List ? "[" : "{"
+        for (let child = this.first(node); child >= 0; child = this.next(node, child)) {
+          if (child != this.first(node)) out += ","
+          if (type == Type.Object) { quote(this.key(child), mut out); out += ":" }
+          this.write(child, mut out)
+        }
+        out += type == Type.List ? "]" : "}"
+      }
+    }
+  }
+  /// The number of the source of a node, or -1, and the byte in it.
+  origin(node: i64): [i64, i64] { return [this._node(node, 1), this._node(node, 2)] }
+
+  settings(): i64 { return this.int(Part.Settings, 0) }
+  /// A named input of nx.json can say something else in each project.
+  isVaried(): bool { return this.int(Part.Settings, 1) == 1 }
+  read(path: string): string throws { return try readFile(`${this.root}/${path}`) }
+
+  /// `file:line` of a value, and the rule that made it if nobody wrote it.
+  place(node: i64): string {
+    const [source, at] = this.origin(node)
+    if (source < 0) return ""
+    const by = this.text(Part.Sources, source * 2)
+    const file = this.text(Part.Sources, source * 2 + 1)
+    if (at < 0) return by == "" ? file.clone() : `${by} from ${file}`
+    let line = 0
+    try { line = lineOf(this.read(file), at) } catch { }
+    return `${file}:${line}`
+  }
+}
+
+// ---- Making one ----
+
+/// The first bytes of a file with a picture.
+export const MAGIC = "AMYREPO\n"
+
+/// Puts the parts behind each other, in the order in which `Part` has them. Those of an older picture can be taken over.
+export struct Writer {
+  bytes: string = ""
+  _places: i64[] = []
+
+  static new(): Writer {
+    let writer: Writer = {}
+    for (let i = 0; i < HEAD; i++) writer.bytes += "\0"
+    return writer
+  }
+
+  mut _part(part: Part, count: i64) {
+    while (this.bytes.length % 8 != 0) this.bytes += "\0"
+    if (this._places.length != part as i64 * 2) panic("a part is not at its place")
+    this._places.push(this.bytes.length)
+    this._places.push(count)
+  }
+  mut ints(part: Part, list: i32[]) {
+    this._part(part, list.length)
+    if (list.length > 0) unsafe { this.bytes += __text(__address(list[0]) as Ptr<u8>, list.length * 4) }
+  }
+  mut longs(part: Part, list: i64[]) {
+    this._part(part, list.length)
+    if (list.length > 0) unsafe { this.bytes += __text(__address(list[0]) as Ptr<u8>, list.length * 8) }
+  }
+  mut texts(part: Part, list: string[]) {
+    let ends: i32[] = Array.withRoom(list.length)
+    let end = 0
+    for (const text of list) { end += text.length; ends.push(end as i32) }
+    this.ints(part, ends)
+    for (const text of list) this.bytes += text
+  }
+  mut text(part: Part, text: string) { this._part(part, text.length); this.bytes += text }
+  /// Every part from here up to, but without, `end`, as another picture has it.
+  mut same(picture: Picture, end: Part) { this._take(picture, end as i64) }
+  mut rest(picture: Picture) { this._take(picture, PARTS) }
+  mut _take(picture: Picture, end: i64) {
+    while (this._places.length < end * 2) {
+      const part = this._places.length / 2
+      const start = picture._long(32 + part * 16)
+      const next = part + 1 < PARTS ? picture._long(48 + part * 16) : picture.bytes.length - 8
+      while (this.bytes.length % 8 != 0) this.bytes += "\0"
+      this._places.push(this.bytes.length)
+      this._places.push(picture._long(40 + part * 16))
+      this.bytes += picture.bytes.slice(start, next)
+    }
+  }
+
+  /// The whole picture. `version` says by which rules it was made.
+  own done(version: u64): string {
+    if (this._places.length != PARTS * 2 || Part.Circles as i64 + 1 != PARTS) panic("a part is missing")
+    // Room behind the last number, so that reading eight bytes never leaves the text.
+    this.bytes += "\0\0\0\0\0\0\0\0"
+    while (this.bytes.length % 8 != 0) this.bytes += "\0"
+    const magic = MAGIC
+    unsafe {
+      const head = __address(this.bytes.bytes()[0]) as Ptr<i64>
+      head[0] = (__address(magic.bytes()[0]) as Ptr<i64>)[0]
+      head[1] = version as i64
+      head[2] = this.bytes.length
+      for (let i = 0; i < this._places.length; i++) head[4 + i] = this._places[i]
+      head[3] = sumOf(this.bytes)
+    }
+    return this.bytes
+  }
+}
+
+/// Whether bytes from the disk are a whole picture that was made by these rules.
+export function isWhole(bytes: string, version: u64): bool {
+  if (bytes.length < HEAD || !bytes.startsWith(MAGIC)) return false
+  unsafe {
+    const head = __address(bytes.bytes()[0]) as Ptr<i64>
+    return head[1] == version as i64 && head[2] == bytes.length && head[3] == sumOf(bytes)
+  }
+}
+
+/// Of all but the sum itself. If the power fails, a file can have its name and its length, but not yet its content.
+function sumOf(bytes: string): i64 {
+  let sums: u64[4]
+  unsafe {
+    const words = __address(bytes.bytes()[0]) as Ptr<u64>
+    const count = bytes.length / 8
+    let i = 4
+    while (i + 4 <= count) {
+      sums[0] = (sums[0] ^ words[i]) * 0x9e3779b97f4a7c15
+      sums[1] = (sums[1] ^ words[i + 1]) * 0x9e3779b97f4a7c15
+      sums[2] = (sums[2] ^ words[i + 2]) * 0x9e3779b97f4a7c15
+      sums[3] = (sums[3] ^ words[i + 3]) * 0x9e3779b97f4a7c15
+      i += 4
+    }
+    while (i < count) { sums[0] = (sums[0] ^ words[i]) * 0x9e3779b97f4a7c15; i++ }
+    let all = words[2]
+    for (let k = 0; k < 4; k++) all = ((all ^ sums[k]) ^ (sums[k] >> 29)) * 0xbf58476d1ce4e5b9
+    return all as i64
+  }
+}
+
+/// JSON on its way into a picture.
+export struct Tape {
+  list: i32[] = []
+  words: string = ""
+  _known: Map<string, i64>
+
+  static empty(): Tape { return { _known: new Map() } }
+
+  mut _word(text: string) {
+    let at = this._known.get(text) ?? -1
+    if (at < 0) {
+      at = this.words.length
+      this.words += text
+      this._known.set(text.clone(), at)
+    }
+    this.list.push(at as i32)
+    this.list.push(text.length as i32)
+  }
+  /// Returns where it is.
+  mut add(json: Json): i32 {
+    const at = this.list.length
+    this.list.push(json.type as i32)
+    this.list.push(json.from)
+    this.list.push(json.at)
+    this.list.push(0)
+    if (json.type == Type.List || json.type == Type.Object) {
+      this.list.push(json.items.length as i32)
+      this.list.push(0)
+      for (let i = 0; i < json.items.length; i++) {
+        if (json.type == Type.Object) this._word(json.keys[i])
+        this.add(json.items[i])
+      }
+    } else this._word(json.text)
+    this.list[at + 3] = (this.list.length - at) as i32
+    return at as i32
+  }
+}

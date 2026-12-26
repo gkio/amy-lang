@@ -63,6 +63,7 @@ impl<'a> Checker<'a> {
         self.instances.truncate(first);
         self.instance_ids.retain(|_, id| *id < first);
         self.works.retain(|id, _| *id < first);
+        self.recursive.retain(|id| *id < first);
         self.shapes.drops.retain(|_, id| *id < first);
     }
 

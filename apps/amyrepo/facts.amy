@@ -1,0 +1,179 @@
+//! What source files import, by what is in them. Git has a hash of the content of each file in its index. If the dates there are
+//! those of the file, the hash is known without opening the file, and so is what it imports, if any worktree of this
+//! repository had the same content before. So a new worktree and another branch open only what nobody has seen.
+//!
+//! The key has the size on disk too. A file that Git changes while it writes it, as with other line ends or Git LFS, has the
+//! hash of what it was before, and another size.
+//!
+//! One line for each content, in order: its key, and then for each import a tab, the line, "+" if it is dynamic, a space
+//! and what is imported. The text is searched as it was read, and nothing is unpacked.
+
+import { FileInfo, embedText, fileInfo, readFile } from "fs"
+import { realPath } from "../amyshrink/host"
+import { keepFile } from "./cache"
+import { Imports, isSource } from "./imports"
+import { Answer, Place, addId, compare, endOf, nextOf, placeOf, stateOf } from "./index"
+import { Part, Picture } from "./picture"
+
+/// Only good for the code that found it out, as a picture is.
+const RULES = hashOf([embedText("./facts.amy"), embedText("./imports.amy"), embedText("../jsparse/parse.amy"), embedText("../jsparse/scan.amy"), embedText("../jsparse/tree.amy")])
+export function hashOf(texts: string[]): u64 {
+  let hash: u64 = 14695981039346656037
+  for (const text of texts) for (let i = 0; i < text.length; i++) hash = (hash ^ text[i] as u64) * 1099511628211
+  return hash
+}
+
+/// The last line says that nothing is missing.
+const END = "~end\n"
+/// Contents that are in no file any more stay until there are so many times more than there are files.
+const TIMES = 4
+
+/// Size and dates of the file with this number, as `Look` has them.
+interface Dates { info(at: i64): FileInfo | null }
+
+/// What decides how a file is read, besides its content.
+function kindOf(path: string): ref string {
+  if (path.endsWith(".d.ts")) return "d.ts"
+  let at = path.length
+  while (at > 0 && path[at - 1] != ".") at--
+  return path.slice(at, path.length)
+}
+
+/// The keys of some files, or "" for each that has to be opened to know what is in it.
+function keysOf<T extends Dates>(place: Place, root: string, files: string[], dates: T): string[] {
+  const keys: string[] = files.map(_ => "")
+  // Hashes of another length. Whoever has these reads all files.
+  try { if (readFile(`${place.shared}/config`).includes("sha256")) return keys } catch { return keys }
+  let index = ""
+  try { index = readFile(`${place.own}/index`) } catch { return keys }
+  const written = fileInfo(`${place.own}/index`)
+  const state = stateOf(index)
+  if (written == null || !state.isUsual) return keys
+  const prefix = root == place.top ? "" : `${root.slice(place.top == "/" ? 1 : place.top.length + 1, root.length)}/`
+  let file = 0
+  let at = 12
+  for (let i = 0; i < state.entries && file < files.length; i++) {
+    const end = endOf(index, at)
+    const whole = index.slice(at + 62, end)
+    const entry = at
+    at = nextOf(at, end)
+    if (!whole.startsWith(prefix)) continue
+    const path = whole.slice(prefix.length, whole.length)
+    while (file < files.length && files[file] < path) file++
+    if (file == files.length || files[file] != path) continue
+    const info = dates.info(file)
+    if (info == null || !isSource(path) || compare(index, entry, info, written.modified) != Answer.Same) continue
+    addId(index, entry, mut keys[file])
+    keys[file] += ` ${info.size} ${kindOf(path)}`
+  }
+  return keys
+}
+
+/// What is known, for the files of one workspace.
+export struct Facts {
+  _text: string
+  /// Where lines begin.
+  _lines: i64[]
+  _keys: string[]
+
+  static none(): Facts { return { _text: "", _lines: [], _keys: [] } }
+
+  /// What the file with this number imports, if that is known.
+  of(file: i64): Imports | null {
+    if (this._lines.length == 0 || this._keys[file] == "") return null
+    const key = this._keys[file]
+    let low = 0
+    let high = this._lines.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (keyAt(this._text, this._lines[middle]) < key) low = middle + 1
+      else high = middle
+    }
+    if (low == this._lines.length || keyAt(this._text, this._lines[low]) != key) return null
+    const found: Imports = {}
+    let at = this._lines[low] + key.length
+    while (this._text[at] == "\t") {
+      let line = 0
+      at++
+      while (this._text[at] >= "0" && this._text[at] <= "9") { line = line * 10 + (this._text[at] - "0") as i64; at++ }
+      const dynamic = this._text[at] == "+"
+      at += dynamic ? 2 : 1
+      const from = at
+      while (this._text[at] != "\t" && this._text[at] != "\n") at++
+      found.list.push({ spec: this._text.slice(from, at).clone(), line, dynamic })
+    }
+    return found
+  }
+}
+function keyAt(text: string, at: i64): ref string {
+  let end = at
+  while (text[end] != "\t" && text[end] != "\n") end++
+  return text.slice(at, end)
+}
+
+/// One for all worktrees, whichever links lead to them.
+function pathOf(place: Place, cache: string): string { return `${cache}/${hashOf([realPath(place.shared) ?? place.shared])}.facts` }
+
+function textAt(path: string): string {
+  try {
+    const text = readFile(path)
+    if (text.startsWith(`${RULES}\n`) && text.endsWith(END)) return text
+  } catch { }
+  return ""
+}
+function linesOf(text: string): i64[] {
+  const lines: i64[] = []
+  if (text == "") return lines
+  let at = (text.indexOf("\n") ?? 0) + 1
+  const end = text.length - END.length
+  while (at < end) {
+    lines.push(at)
+    while (text[at] != "\n") at++
+    at++
+  }
+  return lines
+}
+
+/// `files` are in order, and `dates` has the same numbers.
+export function factsFor<T extends Dates>(root: string, cache: string, files: string[], dates: T): Facts {
+  if (cache == "") return Facts.none()
+  const place = placeOf(root)
+  if (place == null) return Facts.none()
+  const text = textAt(pathOf(place, cache))
+  if (text == "") return Facts.none()
+  return { _lines: linesOf(text), _text: text, _keys: keysOf(place, root, files, dates) }
+}
+
+/// Adds what a picture says. `dates` are from before its files were read.
+export function keepFacts<T extends Dates>(picture: Picture, cache: string, dates: T) {
+  const place = placeOf(picture.root)
+  if (cache == "" || place == null) return
+  const files: string[] = []
+  for (let i = 0; i < picture.count(Part.Paths); i++) files.push(picture.text(Part.Paths, i).clone())
+  const keys = keysOf(place, picture.root, files, dates)
+  // They are read again each time, which says what is wrong with them.
+  for (let i = 0; i < picture.count(Part.Unreadable); i += 3) { const at = files.indexOf(picture.text(Part.Unreadable, i)); if (at != null) keys[at] = "" }
+  const lines: string[] = []
+  for (let i = 0; i < files.length; i++) {
+    const from = picture.int(Part.ImportsOf, i)
+    if (from < 0 || keys[i] == "") continue
+    let line = keys[i].clone()
+    let isPlain = true
+    for (let k = 0; k < picture.int(Part.Imports, from); k++) {
+      const place = picture.int(Part.Imports, from + 1 + k * 3)
+      const spec = picture.text(Part.Specs, picture.int(Part.Imports, from + 2 + k * 3))
+      if (spec.includes("\t") || spec.includes("\n")) isPlain = false
+      line += `\t${place / 2}${place % 2 == 1 ? "+" : ""} ${spec}`
+    }
+    if (isPlain) lines.push(line)
+  }
+  if (lines.length == 0) return
+  const path = pathOf(place, cache)
+  const old = textAt(path)
+  const known = linesOf(old)
+  if (known.length < lines.length * TIMES) for (const at of known) lines.push(old.slice(at, old.indexOf("\n", at) ?? old.length).clone())
+  lines.sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+  let text = `${RULES}\n`
+  for (let i = 0; i < lines.length; i++) if (i == 0 || lines[i] != lines[i - 1]) { text += lines[i]; text += "\n" }
+  keepFile(path, `${text}${END}`)
+}

@@ -1,0 +1,319 @@
+//! Which tasks a request means and which have to come before them. A target of a project becomes at most one task in a run, since
+//! the configuration that was asked for decides which one it has. So a task has a number, and nothing is looked up by its name.
+
+import { isPattern, readGlob } from "./glob"
+import { Type } from "./json"
+import { Part, Picture } from "./picture"
+
+/// Why a task has to wait for another. `service`: that one never ends, so it only has to run, or to say that it is `ready`.
+/// `reads`: what the other one writes or serves is an input, and not only its end counts.
+export struct Need { to: i64, service: bool = false, ready: bool = false, reads: bool = false }
+
+/// What an entry of `dependsOn` says, whatever it leads to. `outputs`: the task reads what those before it write. `serves`: it
+/// reads what a service gives it.
+struct Entry { ready: bool, outputs: bool, serves: bool }
+
+export struct Task {
+  project: i64
+  /// Its number among the targets of all projects.
+  target: i64
+  configuration: string
+  outputs: string[]
+  cache: bool
+  parallel: bool
+  /// It runs until somebody stops it.
+  continuous: bool
+  /// Somebody asked for it, so it is not only there because another one needs it.
+  wanted: bool
+  needs: Need[] = []
+}
+
+/// Tasks that write to the same place, or into it.
+export struct Clash { path: string, tasks: i64[] }
+
+export struct Tasks {
+  list: Task[] = []
+  /// For each target its task, or -1.
+  places: i64[] = []
+  /// What a `dependsOn` names and nothing fits.
+  lost: [i64, string][] = []
+}
+
+/// The tasks for `targets` in `projects` that have them, and all they need. Only what is reached is looked at.
+export function tasksFor(ws: Picture, projects: i64[], targets: string[], configuration: string = ""): Tasks {
+  let tasks: Tasks = {}
+  const count = ws.count(Part.TargetNames)
+  tasks.places = Array.withRoom(count)
+  for (let i = 0; i < count; i++) tasks.places.push(-1)
+  for (const project of projects) {
+    for (const name of targets) {
+      const target = ws.target(project, name)
+      if (target >= 0) take(ws, mut tasks, project, target, configuration, true)
+    }
+  }
+  let seen: i64[] = Array.withRoom(ws.projects())
+  for (let i = 0; i < ws.projects(); i++) seen.push(-1)
+  // It grows while it is gone through.
+  for (let i = 0; i < tasks.list.length; i++) expand(ws, mut tasks, i, configuration, mut seen)
+  return tasks
+}
+
+export function idOf(ws: Picture, task: Task): string {
+  const id = `${ws.name(task.project)}:${ws.targetName(task.target)}`
+  return task.configuration == "" ? id : `${id}:${task.configuration}`
+}
+
+/// The number of a task, which is made if it is new.
+function take(ws: Picture, mut tasks: Tasks, project: i64, target: i64, asked: string, wanted: bool): i64 {
+  if (tasks.places[target] >= 0) return tasks.places[target]
+  const config = ws.config(target)
+  const configuration = asked != "" && ws.get(ws.get(config, "configurations"), asked) >= 0 ? asked.clone() : ws.textAt(config, "defaultConfiguration").clone()
+  tasks.places[target] = tasks.list.length
+  tasks.list.push({
+    project, target, configuration, outputs: outputsOf(ws, project, target, configuration), cache: ws.isTrue(config, "cache"),
+    parallel: !ws.isFalse(config, "parallelism"), continuous: ws.isTrue(config, "continuous"), wanted
+  })
+  return tasks.list.length - 1
+}
+
+function expand(ws: Picture, mut tasks: Tasks, at: i64, configuration: string, mut seen: i64[]) {
+  const project = tasks.list[at].project
+  const config = ws.config(tasks.list[at].target)
+  const list = ws.get(config, "dependsOn")
+  if (list < 0) return
+  const reads = readsOutputs(ws, config)
+  // `^name` entries, which go down the graph together.
+  const below: Entry[] = []
+  const names: string[] = []
+  for (let entry = ws.first(list); entry >= 0; entry = ws.next(list, entry)) {
+    const isText = ws.type(entry) == Type.Text
+    const written = (isText ? ws.value(entry) : ws.textAt(entry, "target")).clone()
+    let target = written.clone()
+    const kind: Entry = { ready: ws.textAt(entry, "waitFor") == "ready", outputs: reads, serves: !ws.isFalse(entry, "inputs") }
+    const patterns = ws.textsAt(entry, "projects")
+    let others: i64[] = []
+    let named = patterns.length > 0
+    if (isText && target.startsWith("^") || !named && ws.isTrue(entry, "dependencies")) {
+      if (target.startsWith("^")) target = target.slice(1, target.length).clone()
+      for (const name of namesOf(ws, target)) { names.push(name.clone()); below.push({ ready: kind.ready, outputs: kind.outputs, serves: kind.serves }) }
+      continue
+    }
+    if (named) for (let i = 0; i < ws.projects(); i++) { if (ws.fits(i, patterns)) others.push(i) }
+    else if (isText && ws.target(project, target) < 0) {
+      // `project:target`. A name can have a colon as well.
+      for (let i = 0; i < target.length; i++) {
+        if (target[i] != ":") continue
+        const other = ws.project(target.slice(0, i))
+        if (other < 0) continue
+        others.push(other)
+        target = target.slice(i + 1, target.length).clone()
+        named = true
+        break
+      }
+    }
+    if (!named) others.push(project)
+    let found = 0
+    for (const name of namesOf(ws, target)) for (const other of others) if (need(ws, mut tasks, at, other, name, configuration, kind)) found++
+    if (found == 0 && (named || target.includes(":"))) tasks.lost.push([at, written])
+  }
+  if (names.length == 0) return
+  // What the projects below have under these names. A project that lacks one of them is looked through, for all of them, as Nx
+  // does it. If projects without it need each other in a circle, Nx loses what is behind them, and here it stays.
+  // ponytail: goes over all below for each task whose dependencies lack the target. Remember it per project if that shows up.
+  const queue = [project]
+  seen[project] = at
+  for (let i = 0; i < queue.length; i++) {
+    const [first, last] = ws.edges(queue[i])
+    for (let edge = first; edge < last; edge++) {
+      const to = ws.to(edge)
+      let lacks = false
+      for (let k = 0; k < names.length; k++) if (!need(ws, mut tasks, at, to, names[k], configuration, below[k])) lacks = true
+      if (lacks && seen[to] != at) { seen[to] = at; queue.push(to) }
+    }
+  }
+}
+
+/// `at` waits for a target of a project. Returns whether the project has it.
+function need(ws: Picture, mut tasks: Tasks, at: i64, project: i64, name: string, configuration: string, kind: Entry): bool {
+  const target = ws.target(project, name)
+  if (target < 0) return false
+  const to = take(ws, mut tasks, project, target, configuration, false)
+  if (to == at) return true
+  const service = tasks.list[to].continuous
+  const reads = service ? kind.serves : kind.outputs
+  for (mut old of tasks.list[at].needs) if (old.to == to) { old.ready = old.ready || service && kind.ready; old.reads = old.reads || reads; return true }
+  tasks.list[at].needs.push({ to, service, ready: service && kind.ready, reads })
+  return true
+}
+
+/// The names that a target in `dependsOn` stands for.
+function namesOf(ws: Picture, target: string): string[] {
+  if (!isPattern(target)) return [target.clone()]
+  const glob = readGlob(target)
+  const names: string[] = []
+  for (let i = 0; i < ws.count(Part.TargetNames); i++) if (!names.includes(ws.targetName(i)) && glob.fits(ws.targetName(i))) names.push(ws.targetName(i))
+  return names
+}
+
+function readsOutputs(ws: Picture, config: i64): bool {
+  const inputs = ws.get(config, "inputs")
+  for (let one = ws.first(inputs); one >= 0; one = ws.next(inputs, one)) if (ws.get(one, "dependentTasksOutputFiles") >= 0) return true
+  return false
+}
+
+// ---- What a task writes ----
+
+export function outputsOf(ws: Picture, project: i64, target: i64, configuration: string): string[] {
+  const config = ws.config(target)
+  const outputs: string[] = []
+  const list = ws.get(config, "outputs")
+  if (list >= 0) {
+    for (let one = ws.first(list); one >= 0; one = ws.next(list, one)) {
+      const text = ws.value(one)
+      const not = text.startsWith("!")
+      const path = filledIn(ws, not ? text.slice(1, text.length) : text, project, config, configuration)
+      if (path == null) continue
+      const whole = not ? `!${path}` : path
+      if (!outputs.includes(whole)) outputs.push(whole)
+    }
+    return outputs
+  }
+  const path = option(ws, config, configuration, "outputPath")
+  if (path >= 0) {
+    if (ws.type(path) != Type.List) return [ws.value(path).clone()]
+    for (let one = ws.first(path); one >= 0; one = ws.next(path, one)) outputs.push(ws.value(one))
+    return outputs
+  }
+  // What Nx takes to be the output of a build that does not say it.
+  const root = ws.folder(project)
+  if (ws.targetName(target) == "build" || ws.targetName(target) == "prepare") return [`dist/${root}`, `${root}/dist`, `${root}/build`, `${root}/public`]
+  return outputs
+}
+
+/// An option of a target, from its configuration first, or -1.
+function option(ws: Picture, config: i64, configuration: string, key: string): i64 {
+  if (configuration != "") {
+    const value = ws.get(ws.get(ws.get(config, "configurations"), configuration), key)
+    if (value >= 0) return value
+  }
+  return ws.get(ws.get(config, "options"), key)
+}
+
+/// A path without its `{…}`, or nothing if one of them has no value: then the task does not write there.
+function filledIn(ws: Picture, text: string, project: i64, config: i64, configuration: string): string | null {
+  let out = ""
+  let at = 0
+  while (at < text.length) {
+    if (text[at] != "{") {
+      const next = text.indexOf("{", at) ?? text.length
+      out += text.slice(at, next)
+      at = next
+      continue
+    }
+    // `{options.dir ?? {projectRoot}/dist}` has braces inside.
+    let depth = 0
+    let end = at
+    while (end < text.length) {
+      if (text[end] == "{") depth++
+      else if (text[end] == "}") { depth--; if (depth == 0) break }
+      end++
+    }
+    if (end == text.length) { out += text.slice(at, end); break }
+    const inner = text.slice(at + 1, end)
+    const other = inner.indexOf("??")
+    const token = (other == null ? inner : inner.slice(0, other)).trim()
+    at = end + 1
+    let value: string | null = null
+    if (token == "workspaceRoot") { if (at < text.length && text[at] == "/") at++; continue }
+    if (token == "projectRoot" || token == "project.root") value = ws.folder(project).clone()
+    else if (token == "projectName" || token == "project.name") value = ws.name(project).clone()
+    else if (token.startsWith("options.")) {
+      const found = option(ws, config, configuration, token.slice(8, token.length))
+      if (ws.value(found) != "") value = ws.value(found).clone()
+    }
+    if (value == null && other != null) value = filledIn(ws, inner.slice(other + 2, inner.length).trim(), project, config, configuration)
+    if (value == null) return null
+    out += value
+  }
+  return out.startsWith("./") ? out.slice(2, out.length).clone() : out
+}
+
+// ---- In which order, and what cannot run ----
+
+/// All tasks, each one behind those that it needs. If some wait for each other, one of them has to be first.
+export function inOrder(tasks: Tasks): i64[] {
+  let next: i64[] = Array.withRoom(tasks.list.length)
+  // -1: not seen.
+  for (const _ of tasks.list) next.push(-1)
+  const order: i64[] = Array.withRoom(tasks.list.length)
+  const path: i64[] = []
+  for (let start = 0; start < tasks.list.length; start++) {
+    if (next[start] >= 0) continue
+    path.push(start)
+    next[start] = 0
+    while (path.length > 0) {
+      const at = path[path.length - 1]
+      if (next[at] == tasks.list[at].needs.length) { order.push(at); path.pop(); continue }
+      const to = tasks.list[at].needs[next[at]].to
+      next[at] += 1
+      if (next[to] < 0) { next[to] = 0; path.push(to) }
+    }
+  }
+  return order
+}
+
+/// Tasks that wait for each other, in their order and with the first one again at the end. Empty if there are none.
+export function circleIn(tasks: Tasks): i64[] {
+  // 0: not seen. 1: on the way. 2: done.
+  let state: u8[] = Array.withRoom(tasks.list.length)
+  let next: i64[] = Array.withRoom(tasks.list.length)
+  for (const _ of tasks.list) { state.push(0); next.push(0) }
+  const path: i64[] = []
+  for (let start = 0; start < tasks.list.length; start++) {
+    if (state[start] != 0) continue
+    path.push(start)
+    state[start] = 1
+    while (path.length > 0) {
+      const at = path[path.length - 1]
+      if (next[at] == tasks.list[at].needs.length) { state[at] = 2; path.pop(); continue }
+      const to = tasks.list[at].needs[next[at]].to
+      next[at] += 1
+      if (state[to] == 0) { state[to] = 1; path.push(to) }
+      else if (state[to] == 1) {
+        const circle = path.slice(path.indexOf(to) ?? 0, path.length).map(one => one)
+        circle.push(to)
+        return circle
+      }
+    }
+  }
+  return []
+}
+
+struct Place { path: string, task: i64 }
+
+/// Places that more than one task writes to. Patterns only clash if they are the same, or in a folder that another one writes.
+export function clashesIn(tasks: Tasks): Clash[] {
+  const places: Place[] = []
+  for (let i = 0; i < tasks.list.length; i++) for (const path of tasks.list[i].outputs) if (!path.startsWith("!")) places.push({ path: path.endsWith("/") ? path.slice(0, path.length - 1).clone() : path, task: i })
+  places.sort((a, b) => order(a.path, b.path) != 0 ? order(a.path, b.path) : a.task - b.task)
+  const clashes: Clash[] = []
+  // What is in a folder comes right behind it.
+  let from = 0
+  while (from < places.length) {
+    let to = from + 1
+    const writers = [places[from].task]
+    while (to < places.length && holds(places[from].path, places[to].path)) { if (!writers.includes(places[to].task)) writers.push(places[to].task); to++ }
+    if (writers.length > 1) clashes.push({ path: places[from].path.clone(), tasks: writers })
+    from = to
+  }
+  return clashes
+}
+/// By their parts, so that all that is in a folder comes right behind it: `a/b` before `a-b`.
+function order(a: string, b: string): i64 {
+  for (let i = 0; i < a.length && i < b.length; i++) {
+    if (a[i] == b[i]) continue
+    return a[i] == "/" ? -1 : b[i] == "/" ? 1 : a[i] as i64 - b[i] as i64
+  }
+  return a.length - b.length
+}
+function holds(outer: string, path: string): bool { return path.startsWith(outer) && (path.length == outer.length || path[outer.length] == "/") }

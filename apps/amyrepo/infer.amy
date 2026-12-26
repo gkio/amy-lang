@@ -30,6 +30,17 @@ export struct Finds { targets: Found[] = [], links: Link[] = [], sources: Source
 const known = ["@nx/vite/plugin", "@nx/vitest", "@nx/vitest/plugin", "@nx/storybook/plugin", "@nx/oxlint", "@nx/oxlint/plugin"]
 export function isKnownPlugin(name: string): bool { return known.includes(name) }
 
+/// Whether one of the plugins makes targets from a file, so that a change of it can change more than what the file says.
+export function isRead(plugins: string[], path: string): bool {
+  const name = nameOf(path)
+  for (const plugin of plugins) {
+    const names = plugin == "@nx/vite/plugin" ? ["vite.config."] : plugin.startsWith("@nx/vitest") ? ["vite.config.", "vitest.config."] : plugin == "@nx/storybook/plugin" && nameOf(folderOf(path)) == ".storybook" ? ["main."] : []
+    if (names.some(one => name.startsWith(one) && scripts.some(end => name.length == one.length + end.length && name.endsWith(end)))) return true
+    if (plugin.startsWith("@nx/oxlint") && lintSettings.includes(name)) return true
+  }
+  return false
+}
+
 const scripts = ["js", "ts", "mjs", "mts", "cjs", "cts"]
 const lintable = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte", "astro"]
 const lintSettings = [".oxlintrc.json", ".oxlintrc.jsonc", "oxlint.config.ts", "oxlint.config.mts"]

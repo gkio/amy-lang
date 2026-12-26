@@ -1,0 +1,87 @@
+//! What Git says is different. Git runs without a shell, and is told to write nothing, not even its index.
+
+import { exists, readFile } from "fs"
+import { run } from "../amyshrink/host"
+
+export enum Kind { Added, Changed, Deleted }
+export struct Change { path: string, kind: Kind }
+
+export struct Changes {
+  root: string
+  /// Where it was compared from: the last commit that both sides have, or the base itself if there is none.
+  base: string
+  /// "" for the files as they are now.
+  head: string
+  /// In the order of their paths. A file that moved is one that was deleted and one that was added.
+  list: Change[]
+  /// Not everything could be found out, for this reason. Then nothing may be left out.
+  unknown: string = ""
+
+  /// A file as it was, and as it is afterwards. "" if it is not there.
+  before(path: string): string { return textAt(this.root, this.base, path) }
+  after(path: string): string {
+    if (this.head != "") return textAt(this.root, this.head, path)
+    try { return readFile(`${this.root}/${path}`) } catch { return "" }
+  }
+}
+
+/// Apple's /usr/bin/git only looks up the real one, for 6 ms each time.
+function program(): string {
+  for (const one of ["/Library/Developer/CommandLineTools/usr/bin/git", "/Applications/Xcode.app/Contents/Developer/usr/bin/git"]) if (exists(one)) return one
+  return "git"
+}
+
+/// What Git answers.
+export function git(root: string, words: string[]): string throws {
+  const all = [program(), "--no-optional-locks", "-C", root]
+  for (const word of words) all.push(word)
+  return try run(all)
+}
+
+/// The answer of `git diff --name-status -z`.
+export function listOf(text: string): Change[] {
+  const list: Change[] = []
+  let kind = Kind.Changed
+  let isPath = false
+  for (const part of text.split("\0")) {
+    if (part == "") continue
+    if (isPath) list.push({ path: part.clone(), kind })
+    else kind = part == "A" ? Kind.Added : part == "D" ? Kind.Deleted : Kind.Changed
+    isPath = !isPath
+  }
+  return list
+}
+
+/// Compares `base` with `head`, or with the files as they are now, staged or not and also new ones, if `head` is "".
+/// Fails if there is no Git, or if a name means no commit although the whole history is there.
+export function changesOf(root: string, base: string, head: string): Changes throws {
+  for (const name of [base, head]) if (name.startsWith("-")) throw new Error(`${name} is no commit`, "NO_COMMIT")
+  const end = head == "" ? "HEAD" : head
+  let from = ""
+  let problem = ""
+  try { from = git(root, ["merge-base", "--end-of-options", base, end]).trim().clone() } catch (e) { problem = e.message }
+  if (from == "") {
+    // Without a common commit, comparing with the base itself finds what one side changed as well: more, never less.
+    try { from = git(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`]).trim().clone() } catch { }
+    let isShallow = false
+    try { isShallow = git(root, ["rev-parse", "--is-shallow-repository"]).trim() == "true" } catch (e) { throw new Error(`cannot ask Git: ${e.message}`, "NO_GIT") }
+    if (from == "" && !isShallow) throw new Error(problem == "" ? `${base} is no commit here` : problem, "NO_COMMIT")
+    if (from == "" || isShallow) return { root: root.clone(), base: from == "" ? base.clone() : from, head: head.clone(), list: [], unknown: `this clone does not have the history between ${base} and ${end}` }
+  }
+  const words = ["diff", "--name-status", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", "--relative", "-z", "--end-of-options", from]
+  if (head != "") words.push(head)
+  const texts = (head == "" ? [words, ["ls-files", "--others", "--exclude-standard", "-z"]] : [words]).parallelMap(one => {
+    try { return [git(root, one), ""] } catch (e) { return ["", e.message] }
+  })
+  for (const one of texts) if (one[1] != "") throw new Error(`cannot compare with Git: ${one[1]}`, "NO_GIT")
+  let list = listOf(texts[0][0])
+  if (texts.length > 1) for (const path of texts[1][0].split("\0")) if (path != "") list.push({ path: path.clone(), kind: Kind.Added })
+  inOrder(mut list)
+  return { root: root.clone(), base: from, head: head.clone(), list }
+}
+
+export function inOrder(mut list: Change[]) { list.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : a.kind as i64 - b.kind as i64) }
+
+function textAt(root: string, commit: string, path: string): string {
+  try { return git(root, ["show", "--end-of-options", `${commit}:./${path}`]) } catch { return "" }
+}

@@ -1,0 +1,59 @@
+//! What one run keeps for the next, in the cache folder of the user. All of it can be thrown away at any time: without it, a run
+//! only takes longer. So nobody hears of a problem here.
+
+import { exists, fileInfo, readFolder, remove, writeFile } from "fs"
+import { environment, unixTime } from "../amybrew/unix"
+import { folderOf } from "./path"
+
+extern function chmod(path: Ptr<u8>, mode: i32): i32
+extern function getpid(): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+
+/// Where files are kept, or "" for nowhere.
+export function cacheFolder(): string {
+  const own = environment("AMYREPO_CACHE")
+  if (own != null) return own
+  const home = environment("HOME") ?? ""
+  if (home == "") return ""
+  if (exists(`${home}/Library/Caches`)) return `${home}/Library/Caches/amyrepo`
+  return `${environment("XDG_CACHE_HOME") ?? `${home}/.cache`}/amyrepo`
+}
+
+/// Makes a folder and those around it. If that fails, writing into it says so. The one of AmyBrew only knows macOS.
+export function makeFolders(path: string) {
+  if (path == "" || exists(path)) return
+  makeFolders(folderOf(path))
+  const name = `${path}\0`
+  unsafe { mkdir(__address(name.bytes()[0]), 0o777) }
+}
+
+/// Puts a file there, or a new one in its place. Others see the old one or the new one, and never a part.
+export function keepFile(path: string, text: string) {
+  if (path == "") return
+  let name = ""
+  unsafe { name = `${path}.${getpid()}` }
+  try {
+    makeFolders(folderOf(path))
+    // Nobody needs to look for old ones often. A new one comes seldom.
+    if (!exists(path)) forgetOld(folderOf(path))
+    writeFile(name, text)
+    const from = `${name}\0`
+    const to = `${path}\0`
+    unsafe {
+      // It has the names of all files, so it is for nobody else.
+      chmod(__address(from.bytes()[0]), 0o600)
+      if (rename(__address(from.bytes()[0]), __address(to.bytes()[0])) != 0) remove(name)
+    }
+  } catch { try { remove(name) } catch { } }
+}
+
+/// What nobody made again for this long is of a folder that is gone, or it takes one longer run to have it back.
+const MONTH = 30 * 24 * 60 * 60
+function forgetOld(folder: string) throws {
+  for (const entry of try readFolder(folder)) {
+    const path = `${folder}/${entry.name}`
+    const info = fileInfo(path)
+    if (!entry.isFolder && info != null && unixTime() - info.changed / 1000000000 > MONTH) try remove(path)
+  }
+}
