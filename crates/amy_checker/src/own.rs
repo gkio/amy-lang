@@ -26,7 +26,7 @@ mod confirm;
 
 use super::change::{Spared, Way};
 use super::iterate::ITEM;
-use super::body::WHOLE;
+use super::body::{SPLIT, WHOLE};
 use super::group::Work;
 use super::{node, Checker, Implied, Why};
 pub(super) use confirm::{numbered, Need};
@@ -951,9 +951,16 @@ impl Pass<'_, '_> {
                 return Err(self.frozen(*l, at, *kept));
             }
         }
-        if let Some(loan) = self.lent(path, |_| true) {
+        if let Some(loan) = self.lent(path, |_| true).cloned() {
+            // The text of a loop over its parts can be a copy instead, which the task then uses.
+            let of_loop = |(l, loans): (&L, &Vec<Loan>)| (self.locals[*l].name.text() == SPLIT && loans.iter().any(|own| own.path.overlaps(&loan.path))).then_some(self.locals[*l].span);
+            if let Some(text) = self.borrows.iter().find_map(of_loop)
+                && self.c.imply_copy(Implied::Copied(text), "a task uses a part of it while it can change", at, false)
+            {
+                return Ok(());
+            }
             let msg = format!("cannot {action} `{}` here", self.locals[path.root].name);
-            return Err(Diag { span: at, msg, note: still(loan, at) });
+            return Err(Diag { span: at, msg, note: still(&loan, at) });
         }
         let why = "what it is a part of can change while it is in use";
         let loans = self.conflicts(path, |_| true).cloned().collect();

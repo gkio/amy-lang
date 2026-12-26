@@ -299,6 +299,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
+### Going through the parts of a text makes no array ([#220](https://github.com/gkio/amy-lang/issues/220))
+
+- **Why:** `for (const line of text.split("\n"))` copied each part into an array that ended with the loop, and `text.split(",")[1]` made all parts for one of them. The apps of this repository do the first 60 times, the second 83 times.
+- **Decision:** the checker takes such a call apart (`split_apart`): the loop goes through the text itself, and each part borrows from it. An index and `length` call `partAt` and `countParts`. If the body changes the text, the usual rules copy the text
+  once. If a task still uses a part then, `changeable` asks for that copy.
+- **Looking anew for each part was slower than copying it.** With `indexOf` for each part, a text with parts of two bytes took 85 instead of 30 M cycles, without a single allocation. `Parts` remembers the matches of 64 bytes at once, as `splitAt` does.
+- **Copies are known by their place in the source.** The compiler's own uses of a text need another place than the text, or each of them becomes a copy.
+- **Not taken:** `text.split(x).map(f)`, `filter` and the like, which still start with the array. `const parts = text.split(x)` keeps it as well, since anything can happen to `parts`.
+- **Cost:** an empty separator is reported from `startParts`, and an index outside from `partAt`, so the trace has one line more.
+- **Numbers:** 500 times through 4,000 parts, in cycles: 29.6 → 13.5 M for parts of 2 bytes, 56.4 → 17.7 M for 18, 197 → 41.8 M for 85, where 4,000,503 allocations became 3. `name.split("/")[2]` and `name.split("@")[0]`, 200,000 times: 56.0 → 5.9 M,
+  800,002 → 2 allocations. Parts that are all kept: 77.9 → 47.4 M, half the allocations. A separator of four bytes: 53.9 → 49.3 M. Least of 5 runs each on a busy M1 Max.
+
 ### Light tasks share their work, and leave no trace while they wait
 
 - **Why:** the first `parallelMap` of a light task ran on one thread, since a task had no place where others could take something. Later ones were as fast as elsewhere: the end of the first one made the task offer
