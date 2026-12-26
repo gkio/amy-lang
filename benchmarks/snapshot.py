@@ -56,7 +56,7 @@ MORE = {
     "Writing a log": ("log/log", ["matched", 100_000]),
 }
 folder = compare.root / "benchmarks/snapshots"
-arch = {"aarch64": "arm64", "x86_64": "x64"}.get(platform.machine(), platform.machine())
+arch = {"aarch64": "arm64"}.get(platform.machine(), platform.machine())
 
 
 def programs_listed():
