@@ -26,7 +26,7 @@ A crate uses only crates from lines below its own, which `cargo` makes sure of:
 | --- | --- |
 | `amy_cli` | the command `amy`, `amy watch`, and in `crates/amy_cli/tests/` all tests that run the command |
 | `amy_lsp`, `amy_profiler`, `amy_test_runner`, `amy_tla` | what `amy lsp`, `amy profile` with `amy bench`, `amy test` and `amy tla` do. They do not know each other |
-| `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` |
+| `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` and `amy watch` |
 | `amy_driver` | reads files and their imports, runs the steps, calls `clang`, keeps built programs |
 | `amy_codegen` | typed tree to LLVM IR |
 | `amy_checker` | syntax tree to typed tree: names, types, ownership |
@@ -139,10 +139,13 @@ table of calls for reports, and `amy_units` says how many there are. It works on
 about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
 module, since its programs are compiled once and run often.
 
-**`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
-`crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
-`run` and `build` optimize. The next `clang` is started before there is anything to compile, because starting it takes
-as long as compiling a small program.
+**`watch` compiles without optimizing, and without `clang` where it can.** Someone who has just saved a file waits for the result. So `amy_native`
+makes the program, as for tests (see below), and writes it into a file as if it was at address 0, with a list of where addresses
+are missing (`pack.rs`). A new `amy` process reads that and fills them in. The program itself can be over 55 times slower, so
+`run` and `build` optimize. If a program has something that `amy_native` does not know, such as a library that is not of the system,
+`clang -O0` compiles it, from then on until `amy watch` ends. The next `clang` is then started before there is anything to compile, because
+starting it takes as long as compiling a small program. The process that compiles looks up every C function before it
+hands a program over, so the new one never finds out that something is missing.
 
 **A test runs where it is written.** `test(name, body)` calls `body` at once. The other ways were a list of tests that runs at the
 end, which would have to keep arrow functions after the variables they use are gone, and code that the compiler collects
@@ -151,7 +154,7 @@ a parameter of the standard library can have `__caller` as its default.
 
 **Tests do not go through `clang`.** Starting it takes 8 ms, and it needs far more time than everything before it. So
 `amy_native` turns the LLVM IR into machine code itself: one pass, no optimizing, the last few values in registers, and all else in
-memory. That is slower code, but most tests run for microseconds. It reads the IR that `clang` gets from `amy watch`, so there is only one code
+memory. That is slower code, but most tests run for microseconds. It reads the IR that `clang -O0` gets, so there is only one code
 generator, which leaves out hints and versions of loops that only help an optimizer. `crates/amy_cli/tests/native.rs` compares what programs print with what `clang` makes of them. It knows arm64 and x86-64, on macOS
 and Linux. What it does not know, such as libraries that need a linker, still becomes an executable.
 

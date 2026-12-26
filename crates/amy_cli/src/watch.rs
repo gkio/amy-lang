@@ -1,6 +1,8 @@
 //! `amy watch`: runs a program, and again whenever one of its files changes.
 use amy_codegen::Mode;
 use amy_common::look;
+use amy_common::stack::on_big_stack;
+use amy_driver::Input;
 use amy_driver::cache::Programs;
 use amy_driver::loader::{Loads, Stamp};
 use crate::compile;
@@ -77,16 +79,31 @@ fn handle_signals() {
 pub fn watch(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String> {
     handle_signals();
     let mut programs = Programs::new(mode)?;
+    // Another version of Amy could not run what this one makes. If somebody installs one, `clang` goes on.
+    let amy: Loads = std::env::current_exe().iter().map(|amy| (amy.clone(), Stamp::of(amy))).collect();
+    // Many times faster than `clang`, which has to do it if a program has something that `amy_native` does not know.
+    let mut own = !mode.checks() && !amy.is_empty();
     let before = terminal();
     let mut running: Option<Child> = None;
     while STOP.load(SeqCst) == 0 {
         let mut loads = Loads::new();
-        let compiled = compile(file, mode, &mut loads);
+        own &= !changed(&amy);
+        let compiled = if own { on_big_stack(|| amy_driver::compile_for_memory(Input::File(file), mode, &mut loads)) } else { compile(file, mode, &mut loads) };
         // Perhaps the compiler read a file that someone was writing.
         if changed(&loads) {
             continue;
         }
-        let program = compiled.and_then(|compiled| programs.program(&compiled));
+        let program = match compiled {
+            Ok(compiled) if own => match amy_native::pack(&compiled) {
+                Ok(packed) => programs.pass(&packed),
+                Err(_) => {
+                    // Not to be tried again after each change, since most likely that stays so.
+                    own = false;
+                    continue;
+                }
+            },
+            compiled => compiled.and_then(|compiled| programs.program(&compiled)),
+        };
         if program.is_err() {
             std::thread::sleep(SETTLED);
         }
@@ -105,7 +122,7 @@ pub fn watch(file: &str, mode: Mode, args: &[&str]) -> Result<Infallible, String
         });
         running = started.map_err(|report| look::show(&report)).ok();
         // Without either of them it still works, only slower.
-        let _ = programs.prepare();
+        let _ = if own { Ok(()) } else { programs.prepare() };
         let events = Events::of(&loads).ok();
         while STOP.load(SeqCst) == 0 && !changed(&loads) {
             if let Some(child) = &mut running

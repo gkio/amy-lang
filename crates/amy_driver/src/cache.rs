@@ -70,6 +70,30 @@ impl Programs {
             let _ = clang::finish(clang, "");
         }
         let _ = fs::remove_file(&self.unfinished);
+        let _ = fs::remove_file(self.passed());
+    }
+
+    /// Where a program is that only this process starts.
+    fn passed(&self) -> PathBuf {
+        self.unfinished.with_added_extension("passed")
+    }
+
+    /// Returns the command that runs what `amy_native` packed. It is good until the next one, or `close`.
+    pub fn pass(&self, packed: &[u8]) -> Result<Command, String> {
+        let program = self.passed();
+        if !program.exists() {
+            self.prepare_folder()?;
+        }
+        // The one from before may only be starting, and still has to find a complete program.
+        let written = fs::write(&self.unfinished, packed).and_then(|()| fs::rename(&self.unfinished, &program));
+        written.map_err(|e| look::error(&format!("cannot write {}: {e}", program.display())))?;
+        self.amy("run-packed", &program)
+    }
+
+    fn prepare_folder(&self) -> Result<(), String> {
+        fs::create_dir_all(&self.folder).map_err(|e| look::error(&format!("cannot create {}: {e}", self.folder.display())))?;
+        delete_unused(&self.folder);
+        Ok(())
     }
 
     /// Whether a program was compiled before.
@@ -158,8 +182,7 @@ impl Programs {
         let program = self.place(self.ir, libraries);
         // A sanitizer's library belongs to one version of clang, which may have been replaced since.
         if self.mode.checks() || !mark_used(&program) {
-            fs::create_dir_all(&self.folder).map_err(|e| look::error(&format!("cannot create {}: {e}", self.folder.display())))?;
-            delete_unused(&self.folder);
+            self.prepare_folder()?;
             self.compile(ir)?;
             fs::rename(&self.unfinished, &program).map_err(|e| look::error(&format!("cannot write {}: {e}", program.display())))?;
         }
@@ -171,9 +194,13 @@ impl Programs {
         if !self.in_memory() {
             return Ok(Command::new(program));
         }
-        // A new process, so that the program does not start with the memory of the compiler.
+        self.amy("load", program)
+    }
+
+    /// A new process of this compiler, so that a program does not start with the memory of one that compiled.
+    fn amy(&self, how: &str, program: &Path) -> Result<Command, String> {
         let mut amy = Command::new(std::env::current_exe().map_err(|e| look::error(&format!("cannot find amy: {e}")))?);
-        amy.arg("load").arg(program);
+        amy.arg(how).arg(program);
         Ok(amy)
     }
 }

@@ -7,9 +7,10 @@ pub mod web;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod object;
 
-use amy_checker::Entry;
+use amy_checker::{Entry, Program};
 use amy_codegen::{Mode, Generated};
 use amy_common::look;
+use amy_common::source::Sources;
 use amy_common::target::Target;
 use crate::loader::{Contents, Loader, Loads};
 use std::path::Path;
@@ -29,7 +30,15 @@ pub fn compile(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Genera
 pub fn compile_for(target: Target, input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
     let mut loader = Loader::default();
     loader.target = target;
-    let generated = generate(&mut loader, input, mode);
+    let generated = generate(&mut loader, input, mode, amy_codegen::generate);
+    loads.append(&mut loader.loads);
+    generated
+}
+
+/// The same for this computer and `amy_native`.
+pub fn compile_for_memory(input: Input<'_>, mode: Mode, loads: &mut Loads) -> Result<Generated, String> {
+    let mut loader = Loader::default();
+    let generated = generate(&mut loader, input, mode, amy_codegen::generate_for_memory);
     loads.append(&mut loader.loads);
     generated
 }
@@ -37,17 +46,17 @@ pub fn compile_for(target: Target, input: Input<'_>, mode: Mode, loads: &mut Loa
 /// The same for this computer, and what the program was made of, if `is_unchanged` can tell.
 pub fn compile_noted(input: Input<'_>, mode: Mode) -> Result<(Generated, Option<Contents>), String> {
     let mut loader = Loader::default();
-    let generated = generate(&mut loader, input, mode)?;
+    let generated = generate(&mut loader, input, mode, amy_codegen::generate)?;
     Ok((generated, loader.contents()))
 }
 
-fn generate(loader: &mut Loader, input: Input<'_>, mode: Mode) -> Result<Generated, String> {
+fn generate(loader: &mut Loader, input: Input<'_>, mode: Mode, how: fn(&Program, &Sources, Mode) -> Generated) -> Result<Generated, String> {
     let entry = match input {
         Input::File(path) => loader.load(Path::new(path))?,
         Input::Eval(text) => loader.eval(text).map_err(|d| loader.report(&d))?,
     };
     let files = loader.files(&[Entry::whole(entry)], false)?;
-    Ok(amy_codegen::generate(&files.check()?, files.sources, mode))
+    Ok(how(&files.check()?, files.sources, mode))
 }
 
 /// The same for a library, from which C can call the `extern` functions that are written in the file and in those it imports.

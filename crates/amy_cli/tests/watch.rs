@@ -94,12 +94,18 @@ fn leaves_nothing_behind() {
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     let main = folder.join("main.amy");
-    let program = |text: &str| {
-        format!("extern function getpid(): i32\nextern function sleep(seconds: i32): i32\nunsafe {{ print(`{text} ${{getpid()}}`); sleep(1000) }}\n")
-    };
-    for signal_name in ["-HUP", "-TERM"] {
+    fs::write(folder.join("own.c"), "int own(void) { return 0; }\n").unwrap();
+    for command in ["clang -c own.c", "ar rcs libown.a own.o"] {
+        assert!(Command::new("sh").current_dir(&folder).args(["-c", command]).status().unwrap().success());
+    }
+    // Amy makes the first program itself. The second one has a library that only `clang` can find.
+    for (signal_name, clang, library, own) in [("-HUP", "/nonexistent", "", "0"), ("-TERM", "clang", "extern library \"own\"\nextern function own(): i32\n", "own()")] {
+        let program = |text: &str| {
+            format!("{library}extern function getpid(): i32\nextern function sleep(seconds: i32): i32\nunsafe {{ print(`{text} ${{getpid() + {own}}}`); sleep(1000) }}\n")
+        };
         fs::write(&main, program("one")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+        command.env("AMY_CLANG", clang).env("LIBRARY_PATH", &folder);
         let mut amy = Watching(command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).spawn().unwrap());
         let output = lines(amy.0.stdout.take().unwrap());
         output.recv_timeout(PATIENCE).unwrap();

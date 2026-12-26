@@ -104,3 +104,16 @@ fn calculates_what_clang_calculates() {
         }
     });
 }
+
+/// A function with 19 MB on the stack is for `clang`, which has a way for it on ARM. Nothing calls it here.
+#[test]
+fn leaves_what_it_cannot_do() {
+    let mut code = String::from("import { args } from \"process\"\nfunction rare(n: i64): i64 { unsafe {\n  let sum = n\n");
+    for id in 0..300 {
+        writeln!(code, "  let v{id}: i64[8000] = __uninit()\n  v{id}[n] = n\n  sum += v{id}[n]").unwrap();
+    }
+    code.push_str("  return sum\n} }\nprint(\"hello\")\nif (args().length > 99) print(rare(3))\n");
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-large.amy");
+    std::fs::write(&file, code).unwrap();
+    assert!(printed(&["test"], &file, "clang").starts_with("hello\n"));
+}
