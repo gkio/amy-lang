@@ -12,7 +12,7 @@ use super::follow::Root;
 use super::lend::Of;
 use super::own::{numbered, Need, Part};
 use super::{node, Checker, Frame, Instance, Item, State};
-use amy_ast::{Arrow, Expr, ExprKind, Mode, Param, Signature, TyExpr, TyKind};
+use amy_ast::{Arrow, BinOp, Expr, ExprKind, Mode, Param, Signature, TyExpr, TyKind};
 use amy_ast::intern::Name;
 use amy_common::pool::{Id, List};
 use amy_common::source::{err, Res, Span};
@@ -36,8 +36,9 @@ pub(super) struct Closure {
     pub copied: Vec<(usize, Span)>,
     /// What it relies on for them, after checks around it.
     pub needs: Vec<(usize, Need)>,
-    /// What is left to finish: the parameters, the state of the checker, and the code.
-    unfinished: Option<(Vec<L>, Frame, E)>,
+    /// What is left to finish: the parameters, the state of the checker, and the code. In a box, since most of the many arrow
+    /// functions of a program are finished.
+    unfinished: Option<Box<(Vec<L>, Frame, E)>>,
 }
 
 /// A function type as written, `(x: T) => U`.
@@ -369,7 +370,7 @@ impl Checker<'_> {
         }
         let end = code.ty;
         all.push(code);
-        self.closures.last_mut().unwrap().unfinished = Some((params, inner, node(K::Block(all), end, span)));
+        self.closures.last_mut().unwrap().unfinished = Some(Box::new((params, inner, node(K::Block(all), end, span))));
         Ok(node(K::Closure(borrows), ty, span))
     }
 
@@ -422,6 +423,49 @@ impl Checker<'_> {
         Ok((params, code))
     }
 
+    /// Makes `a - b`, as the result of the last function, a comparison. Whoever sorts only asks which of the two is less, and a
+    /// difference that does not fit into its type would say the opposite. LLVM also sorts faster with it.
+    pub(super) fn compare_differences(&mut self) {
+        let Some((_, frame, code)) = self.closures.last_mut().and_then(|closure| closure.unfinished.as_deref_mut()) else { return };
+        fn results(e: &mut E, change: &mut dyn FnMut(&mut E)) {
+            match &mut e.k {
+                K::Return(Some(value)) => result(value, change),
+                K::Closure(_) => {}
+                _ => e.each_mut(&mut |e| results(e, change)),
+            }
+        }
+        fn result(e: &mut E, change: &mut dyn FnMut(&mut E)) {
+            match &mut e.k {
+                K::If(_, yes, no) => {
+                    result(yes, change);
+                    result(no, change);
+                }
+                K::Seq(_, last) => result(last, change),
+                K::Bin(BinOp::Sub, ..) => change(e),
+                _ => {}
+            }
+        }
+        let types = &self.types;
+        results(code, &mut |e| {
+            let (ty, span) = (types.head(e.ty), e.span);
+            let K::Bin(_, a, b) = &mut e.k else { unreachable!("only called for differences") };
+            if !types.is_int(ty) {
+                return;
+            }
+            let mut keep = |value: &mut E| {
+                let local = frame.locals.len();
+                frame.locals.push(Local { name: Name::new("(compared)"), ty, binding: Binding::Fixed, span });
+                let value = std::mem::replace(value, node(K::Void, VOID, span));
+                (local, node(K::Let(local, Some(value.into())), VOID, span))
+            };
+            let ((a, first), (b, second)) = (keep(a), keep(b));
+            let of = |l: L| Box::new(node(K::Local(l), ty, span));
+            let is = |op: BinOp| Box::new(node(K::Cast(node(K::Bin(op, of(a), of(b)), BOOL, span).into()), ty, span));
+            let sign = node(K::Bin(BinOp::Sub, is(BinOp::Gt), is(BinOp::Lt)), ty, span);
+            *e = node(K::Seq(vec![first, second], sign.into()), ty, span);
+        });
+    }
+
     /// Declares a parameter of a function that is a value.
     pub(super) fn declare_passed(&mut self, name: Name, ty: Ty, mode: Mode, span: Span) -> L {
         let ty = self.passed(ty, mode);
@@ -470,7 +514,8 @@ impl Checker<'_> {
     pub(super) fn finish_closure(&mut self, ty: Ty, captures: &mut [E]) -> Res<()> {
         let T::Closure(id, _) = *self.types.kind(ty) else { unreachable!("a closure has a type of its own") };
         // One that uses nothing can be there twice: under its name, and where that is kept.
-        let Some((params, mut frame, mut code)) = self.closures[id].unfinished.take() else { return Ok(()) };
+        let Some(unfinished) = self.closures[id].unfinished.take() else { return Ok(()) };
+        let (params, mut frame, mut code) = *unfinished;
         let K::Block(start) = &mut code.k else { unreachable!("it takes the captured variables apart first") };
         let how = self.closures[id].signature.how;
         let mut fields = Vec::new();

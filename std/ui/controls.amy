@@ -1,0 +1,50 @@
+//! What the functions of "ui" and the elements of "html" have in common.
+import { Ui, focusOn, themeOf } from "ui/state";
+import { fade, mix } from "ui/theme";
+import { Node } from "ui/tree";
+
+/// Gives the keyboard to something once, when it comes.
+export function appear(mut ui: Ui, id: i64, slot: i64) { if (ui.slots.items[slot].since == ui.pass) focusOn(ui, id, false); }
+
+/// Keeps the names that the rules of a sheet ask for.
+export function nameFor(mut ui: Ui, node: i64, classes: string, id: string, css: string) {
+  mut tree = ui.trees[0];
+  const from = tree.letters.length;
+  tree.letters.push(classes);
+  const idFrom = tree.letters.length;
+  tree.letters.push(id);
+  const cssFrom = tree.letters.length;
+  tree.letters.push(css);
+  tree.named.push({ node, classFrom: from, classTo: idFrom, idFrom, idTo: cssFrom, cssFrom, cssTo: tree.letters.length });
+}
+
+/// It is still there, but paler, and nobody can use it.
+export function disable(mut ui: Ui, node: i64) {
+  mut own = ui.trees[0].nodes[node];
+  // The color of what it is in is pale already.
+  if (!own.disabled) own.color = fade(own.color, 0.45);
+  own.disabled = true;
+  pale(own);
+}
+export function pale(mut own: Node) {
+  if (own.background >= 0) own.background = fade(own.background, 0.6);
+  if (own.border >= 0) own.border = fade(own.border, 0.6);
+}
+
+/// The look that all controls begin with.
+export function control(mut ui: Ui, node: i64) {
+  const theme = themeOf(ui);
+  mut own = ui.trees[0].nodes[node];
+  own.left = theme.padding;
+  own.right = theme.padding;
+  own.top = theme.paddingY;
+  own.bottom = theme.paddingY;
+  own.background = theme.surface;
+  own.hover = mix(theme.surface, theme.text, theme.dark ? 0.09 : 0.05);
+  own.pressed = mix(theme.surface, theme.text, theme.dark ? 0.18 : 0.12);
+  own.border = theme.border;
+  own.borderWidth = theme.borderWidth;
+  own.radius = theme.radius;
+  own.focusable = true;
+  if (own.disabled) pale(own);
+}

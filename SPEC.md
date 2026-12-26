@@ -66,7 +66,10 @@ keep the low bits, a float that does not fit becomes the nearest integer that do
 - `n.bits(from, count)` is the number in `count` bits, where `from` 0 is the lowest. If the type of `n` has a sign, the highest of
   these bits is the sign, as in `(n as i8).bits(4, 4)`. `n.withBits(from, count, value)` is `n` with `value` in them, and all other
   bits as they were. Bits that the type does not have are a panic, and so is a value that needs more than `count`.
-- `n.trailingZeros()` on a `u64` is the position of its lowest bit that is 1, counted from 0, as an `i64`. For 0 it is 64.
+- `n.trailingZeros()` is the position of the lowest bit that is 1, counted from 0, as an `i64`. `n.leadingZeros()` is how many zeros are above the
+  highest one. For 0, both are the width of the type.
+- `n.abs()`, `a.min(b)` and `a.max(b)` are for whole numbers, and those of [`"math"`](#math) for `f64`. The smallest number has no size that fits, so
+  `abs` wraps around, as `-n` does.
 - Conditions have to be `bool`; there are no truthy values.
 - `===` compares numbers, booleans and the text of strings. `<` compares strings by their characters.
 - It also compares structs, arrays, unions and `T | null`, by what is in them. In JavaScript, two objects are only equal if
@@ -190,7 +193,19 @@ print(square(3))                               // 9
 
 If only the statements after it use a `const`, it is made when the program runs, and `const now = clock()` is fine there.
 
-Any other variable outside of functions belongs to the statements around it, and functions cannot see it.
+A `let` outside of functions belongs to the statements around it, and **the functions of the same file can use and change it**:
+
+```ts
+let count = 0
+function add() { count++ }
+add()
+print(count)   // 1
+```
+
+The compiler passes it along with each call, so it is no global variable: what holds for a borrowed or `mut` parameter holds here as well. A
+list cannot change while somebody goes through it, and a function cannot give the variable away: `past.push(clips.clone())`. A
+function that is given another one, as in `card(() => add())`, hands it the variables too. Methods and other files do not see them.
+Any other `const`, whose value is only known when the program runs, cannot be used by functions.
 
 ## Functions
 
@@ -405,10 +420,14 @@ print(b.length)
 print(a.length)                  // error: `a` no longer has a value here
 ```
 
-A **borrow** lasts from where it is made to the last use of the variable holding it. During that time:
+A **borrow** lasts from where it is made to the last use of the variable holding it, on the way that runs: uses in another arm of an
+`if`, or after an arm that leaves, do not count there. During that time:
 
 - the source of a `const` borrow cannot be changed, moved or freed;
 - the source of a `mut` borrow cannot be used at all.
+
+A branch that always returns is a way of its own: what comes after it does not count there. So a loop can remove the item it borrows, if it
+returns right after: `if (gone) { remove(todos, todo.id); return }`.
 
 ```ts
 let grid = [[1, 2], [3, 4]]
@@ -626,7 +645,8 @@ print(4.isEven())
 print([1, 2, 3].last())
 ```
 
-A type can be printed and used in templates if it has a method `format(mut out: string)`.
+A method `format(mut out: string)` says how a type is printed and put into templates. Without one, it looks as
+[`inspect`](#standard-library) shows it.
 
 An `extend` for a certain type goes before one for more types, such as `extend<T> T[]`, if it is written first. A method that nobody could
 call, because the type already has one with its name, is an error. That also goes for methods in other files and in the library.
@@ -668,13 +688,19 @@ no such item.
 | --- | --- |
 | `xs.length` | number of items |
 | `xs.push(x)`, `xs.pop()` | add or remove at the end; `pop` returns `T \| null` |
+| `xs.clone()` | a copy that shares nothing, also of the texts and arrays in its items; every other value has `clone()` too |
 | `xs.at(i)` | the item, or `null`; negative positions count from the end |
-| `xs.slice(from, to)` | borrows a part, without copying |
+| `xs.slice(from, to)`, `xs.slice(from)` | borrows a part, or all from there on, without copying |
 | `xs.indexOf(x, from = 0)`, `xs.includes(x)` | the first place of `x`, or `null`, also if `from` is past the end; whether there is one. NaN is equal to nothing, so it is never found |
+| `xs.lastIndexOf(x)` | the last place of `x`, or `null` |
+| `xs.insert(i, x)`, `xs.remove(i)` | puts `x` at position `i`, where `xs.length` is the end; takes the item out and returns it. All items after it move, so there is no `shift` |
+| `xs.truncate(n)` | drops all but the first `n` items, and keeps the memory |
+| `xs.reverse()`, `xs.keep(test)` | in place: turns the order round; drops the items for which `test(item, index)` is false. Neither returns anything |
+| `xs.concat(others)` | a new array with copies of the items of both, which have to be strings or plain data |
 | `xs.swap(i, j)`, `xs.clear()`, `xs.reserve(n)` | |
 | `xs.fill(x)` | gives every item the value `x`, for numbers and other plain data as fast as memory can be written; strings are copied |
 | `xs.join(separator = ",")` | a string of all items |
-| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64` |
+| `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64`. As the result of an arrow function that is written there, `a - b` of whole numbers says which one is less, also if the difference does not fit into its type |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
 | `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
 | `xs.reduce(f, start)` | combines all items with `f(result, item, index)`, which gets `result` to keep, so it can also change it and return it |
@@ -769,19 +795,30 @@ and has two bytes.
 
 | | |
 | --- | --- |
-| `s.slice(from, to)`, `s.bytes()` | borrows a part, or the bytes |
+| `s.slice(from, to)`, `s.slice(from)`, `s.bytes()` | borrows a part, all from there on, or the bytes |
+| `s.characters()` | a [generator](#generators) of the characters, each a borrowed text. What people see as one can be several, such as a flag. Each byte that belongs to no character is a U+FFFD |
 | `s.clear()` | empties it, and keeps the memory for new text |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
 | `s.indexOf(part, from = 0)` | the first place of `part`, or `null`, also if `from` is past the end |
+| `s.lastIndexOf(part)` | the last place of `part`, or `null` |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.split(separator)` | copies of the parts, as a `string[]`. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make neither the array nor the copies |
-| `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
+| `s.replace(part, other)`, `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string; `replace` only changes the first `part`, and `part` cannot be empty |
+| `s.padStart(length, fill = " ")`, `s.padEnd(length, fill = " ")` | a new string of at least `length` bytes, with `fill` before or after it as often as needed |
+| `s.toUpperCase()`, `s.toLowerCase()` | a new string. Only the letters from A to Z change, and not `é` |
 
 `parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return
-`null` if there is anything else in it.
+`null` if there is anything else in it. `parseInt(s, radix)` reads another base from 2 to 36, without a `0x` in front.
+`parseUnsigned(s, radix = 10)` returns a `u64`, for numbers that an `i64` has no room for.
+
+`n.toString(radix)` writes a whole number in another base. `x.toFixed(digits = 0)` writes an `f64` with 0 to 100 digits after the point. As
+in JavaScript, it rounds the exact value, and away from 0 in the middle; from 1e21 on, it is the same as `x.toString()`.
 
 ```ts
 const port = parseInt("80x") ?? 8080
+print(`${(255).toString(16)} ${parseInt("ff", 16)}`)                // ff 255
+print(`${(2.5).toFixed()} ${(1.005).toFixed(2)} ${"7".padStart(3, "0")}`)   // 3 1.00 007
+print("a/b/c.TXT".slice("a/b/c.TXT".lastIndexOf(".") ?? 0).toLowerCase())   // .txt
 for (const field of "a=1;b=2".split(";")) print(field.slice(0, field.indexOf("=") ?? 0))
 ```
 
@@ -921,7 +958,20 @@ print(total(both))                         // 7
 
 ## Control flow
 
-`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript.
+`if`, `while`, `for (;;)`, `for (... of array)`, `break`, `continue` and `return` work as in JavaScript. So do labels, with which
+`break` and `continue` are about a loop further out:
+
+```ts
+search: for (const a of [1, 2, 3]) {
+  for (const b of [1, 2, 3]) {
+    if (b > a) continue search
+    if (a + b == 5) { print(`${a} ${b}`); break search }   // 3 2
+  }
+}
+```
+
+Everything that the loops in between own is freed on the way. Only `while` and `for` can have a label, and an arrow function cannot leave
+a loop around it.
 
 `switch` compares a value with each `case`, or finds out [which type it has](#one-of-several-types). Only the first
 `case` that fits runs, and none after it, so it needs no `break`:
@@ -979,6 +1029,9 @@ function fizz(i: i64): string {
 - `Name { field }` asks for a type and names a field of it, `{ field: pattern }` looks into the field, `[a, b]` into a tuple. A number,
   a text, `null`, a member of an enum or a constant asks for that value. `_` fits everything.
 - A name that starts with a small letter is new and borrows its part. Names of constants keep their meaning.
+- Cases that share code can name parts if each names the same ones, with the same types:
+  `case Circle { color }: case Square { color }: return color`. A name then stands for the part in the case that fits. Nothing in
+  the part can be changed through it, as after `const color = a ? b : c`.
 - The cases are tried in order, but nothing is made or tested twice. With more than four texts, the length decides first which of
   them are compared at all, so 52 keywords take no longer than a few.
 - One with a condition may not run, so it does not count as the `case` for anything. The condition cannot change the value that the
@@ -1002,7 +1055,7 @@ function describe<T>(value: T): string {
 ```
 
 The compiler repeats the body for every field, so each can have another type, and nothing is looked up while the program
-runs. For now, `break` and `continue` do not work directly in such a loop.
+runs. For now, `break` and `continue` do not work directly in such a loop, but with a label they can be about a loop around it.
 
 ### Generators
 
@@ -1655,7 +1708,7 @@ loaded by the first call of something in them, or when `dlsym` does not find a n
 
 ## Standard library
 
-Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
+Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseUnsigned(text)`, `parseFloat(text)` and
 `value.toString()`.
 
 `"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `appendFile(path, text) throws` adds to the end of a file
@@ -1718,6 +1771,7 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["a","b"]}
 - An error has the code `BAD_JSON` and says where it is: ``line 3, column 7: expected a number, found `x` ``. Numbers have
   to fit: `300` is no `u8`, and `1.5` no `i64`.
 - Objects and arrays can contain each other up to 128 levels deep.
+- If reading fails, the [`drop`](#structs) of a struct only runs for those that were read completely.
 - As in JavaScript, infinity and NaN become `null`, and a member of an enum its number. An enum cannot be read yet, and
   one of several types neither read nor written.
 - A struct with private fields can only be read and written by other code of its file.
@@ -1772,14 +1826,15 @@ and only shown as `…`. It never calls a `format` of the program.
 | `PI`, `E` | |
 | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)` | |
 | `atan2(y, x)` | the angle of a point, from `-PI` to `PI` |
-| `sqrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
-| `exp(x)`, `log(x)` | the natural logarithm |
-| `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)` | |
+| `sqrt(x)`, `cbrt(x)`, `pow(x, y)`, `hypot(x, y)` | |
+| `exp(x)`, `log(x)`, `log2(x)`, `log10(x)` | `log` is the natural logarithm |
+| `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)`, `abs(x)` | `trunc` leaves out what is after the point |
 | `min(a, b)`, `max(a, b)` | |
+| `isNaN(x)` | |
 | `fma(x, y, z)` | `x * y + z`, rounded once instead of twice; nothing else in a program is ever joined like that |
 
 - They are the functions of the C library of the system, so the last digit can differ between systems. `sqrt`, `floor`,
-  `ceil`, `round`, `abs`, `min` and `max` are exact everywhere.
+  `ceil`, `round`, `trunc`, `abs`, `min` and `max` are exact everywhere.
 - `round` moves away from 0 in the middle, as in C, Rust and Go: `round(-2.5)` is -3. In JavaScript it is -2.
 - What has no result is NaN, as in `sqrt(-1.0)`. NaN goes in, NaN comes out, with these exceptions: `pow(x, 0.0)` and
   `pow(1.0, y)` are 1, and `hypot` is infinite if either side is. In JavaScript, `Math.pow(1, NaN)` is NaN.
@@ -1929,7 +1984,22 @@ gets a number and returns a result.
 
 ### Windows
 
-`"ui"` shows windows that a graphics processor draws:
+They can be written with tags, as in HTML. Between tags is HTML, between `{ }` is Amy, and nothing is imported:
+
+```ts
+let count = 0
+
+<html>
+  <title>Counter</title>
+  <button onclick={count++} while-tap={{ scale: 0.95 }}>Pressed {count} times</button>
+</html>
+```
+
+A `<` starts a tag where a statement can start, or after `=>`, `return` and `{` in a tag, where no comparison can be. Each element becomes a call of a
+function in `std/html.amy`, and `<Card title="Sound">` one of `Card`, with attributes as arguments by name. [html.md](.agents/skills/amy-lang/references/html.md)
+has all of it, and what is still missing.
+
+`"ui"` has the functions below that, and shows windows that a graphics processor draws:
 
 ```ts
 import { button, row, text, window } from "ui"

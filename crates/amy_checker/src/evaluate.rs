@@ -72,8 +72,9 @@ impl Place {
 
 /// Why a value never arrives.
 enum Exit {
-    Break,
-    Continue,
+    /// How many loops further out the one is that this is about.
+    Break(usize),
+    Continue(usize),
     Return(V),
     /// With a mistake, or without one if that is reported already.
     Stop(Option<Diag>),
@@ -252,7 +253,7 @@ impl Checker<'_> {
             Exit::Stop(Some(d)) if self.in_library(d.span) && !self.in_library(span) => {
                 let msg = match &*self.instances[id].name {
                     _ if !d.msg.ends_with(LATER) => d.msg,
-                    "format" => format!("putting a text together {LATER}"),
+                    "format" | "_formatShown" => format!("putting a text together {LATER}"),
                     name => format!("`{name}` {LATER}"),
                 };
                 Exit::Stop(Some(Diag { span, msg, ..d }))
@@ -486,7 +487,17 @@ impl Checker<'_> {
                 let (length, items) = (V::Number(Number::Int(bytes.len() as i128)), bytes.iter().map(|b| V::Number(Number::Int(*b as i128))).collect());
                 V::Fields(vec![V::Place(Place::new(m.allocate(items), 0)), length, V::Number(Number::Int(0))])
             }
-            K::Closure(values) => V::Fields(values.iter().map(|value| self.run_code(m, value)).collect::<Run<_>>()?),
+            K::Closure(captures) => {
+                let mut values = Vec::new();
+                for (i, capture) in captures.iter().enumerate() {
+                    // A number it only reads is passed as such, though the ownership check sees a borrow.
+                    values.push(self.run_code(m, match &capture.k {
+                        K::Borrow(place, false) if self.shapes.fields[&e.ty][i].1 == place.ty => place,
+                        _ => capture,
+                    })?);
+                }
+                V::Fields(values)
+            }
             // ponytail: a list of a million would nest as deep here. Put such values in `memory` if a table ever needs them.
             K::Choice(i, _) if self.shapes.is_boxed(e.ty, *i) => return later(e.span, &format!("{}, which contains itself,", self.show(e.ty))),
             K::Choice(i, value) => V::Choice(*i, self.run_code(m, value)?.into()),
@@ -541,8 +552,10 @@ impl Checker<'_> {
             K::Loop { cond, step, body } => {
                 while self.truth(m, cond)? {
                     match self.run_code(m, body) {
-                        Err(Exit::Break) => break,
-                        Ok(_) | Err(Exit::Continue) => {}
+                        Err(Exit::Break(0)) => break,
+                        Ok(_) | Err(Exit::Continue(0)) => {}
+                        Err(Exit::Break(further)) => return Err(Exit::Break(further - 1)),
+                        Err(Exit::Continue(further)) => return Err(Exit::Continue(further - 1)),
                         Err(exit) => return Err(exit),
                     }
                     self.run_code(m, step)?;
@@ -565,8 +578,8 @@ impl Checker<'_> {
                 let v = if let Some(value) = value { self.run_code(m, value)? } else { V::Void };
                 return Err(Exit::Return(v));
             }
-            K::Break => return Err(Exit::Break),
-            K::Continue => return Err(Exit::Continue),
+            K::Break(further) => return Err(Exit::Break(*further)),
+            K::Continue(further) => return Err(Exit::Continue(*further)),
             // An error ends all of this where it is made, so nothing here ever gets one.
             K::Check(value, _, _) | K::Catch(value, _) => self.run_code(m, value)?,
             K::Throw(_) => unreachable!("only follows an error"),
@@ -601,6 +614,7 @@ impl Checker<'_> {
                 self.drop_value(m, &place, ty, span)?;
                 V::Void
             }
+            (Intrinsic::Forget, _) => V::Void,
             (Intrinsic::Address, [place]) => V::Place(self.place(m, place)?),
             _ => return later(span, KEPT),
         })

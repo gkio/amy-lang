@@ -1,0 +1,9 @@
+let names = ["a", "b"]
+let saved: string[][] = []
+function add() { names.push("c") }
+function all() { for (const name of names) { add(); print(name) } }
+function keep() { saved.push(names) }
+all()
+keep()
+//! 4: cannot change `names` here (in `all`)
+//! 5: `names` belongs to the whole program, so a function cannot give it away; copy it with `names.clone()`

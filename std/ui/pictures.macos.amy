@@ -1,0 +1,36 @@
+//! Reads files with pictures. AppKit knows all common kinds, and a program with a window has it anyway.
+import { Image } from "ui/image";
+import { classOf, closePool, openPool, send, send1, textFor } from "ui/objc";
+
+extern struct Area { x: f64, y: f64, width: f64, height: f64 }
+
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, row: i64, colors: Ptr<u8>, info: u32): Ptr<u8>;
+extern function CGColorSpaceCreateDeviceRGB(): Ptr<u8>;
+extern function CGColorSpaceRelease(space: Ptr<u8>): void;
+extern function CGContextDrawImage(context: Ptr<u8>, area: Area, image: Ptr<u8>): void;
+extern function CGContextRelease(context: Ptr<u8>): void;
+extern function CGImageGetWidth(image: Ptr<u8>): i64;
+extern function CGImageGetHeight(image: Ptr<u8>): i64;
+
+/// The picture in a file, or `null` if there is none that can be read.
+export function readPicture(path: string): Image | null {
+  unsafe {
+    const pool = openPool();
+    const found = send1(classOf("NSBitmapImageRep\0"), "imageRepWithContentsOfFile:\0", textFor(path));
+    const picture = found == null ? null : send(found, "CGImage\0");
+    if (picture == null) { closePool(pool); return null; }
+    const [width, height] = [CGImageGetWidth(picture), CGImageGetHeight(picture)];
+    if (width < 1 || height < 1 || width > 16384 || height > 16384) { closePool(pool); return null; }
+    let points: u8[] = [];
+    for (let i = 0; i < width * height * 4; i++) points.push(0);
+    const colors = CGColorSpaceCreateDeviceRGB();
+    // Blue first, with the colors multiplied by the opacity.
+    const context = CGBitmapContextCreate(points._items, width, height, 8, width * 4, colors, 8194);
+    CGColorSpaceRelease(colors);
+    if (context != null) { CGContextDrawImage(context, { x: 0.0, y: 0.0, width: width as f64, height: height as f64 }, picture); CGContextRelease(context); }
+    closePool(pool);
+    let made = Image.new(width, height);
+    made.set(points);
+    return made;
+  }
+}

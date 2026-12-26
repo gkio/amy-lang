@@ -192,13 +192,19 @@ pub fn measure(trial: &Trial, programs: [&Program; 2], empties: Option<[Option<R
         ("peak_footprint_bytes", trial.threshold, |used| used.footprint.map(|n| n as f64)),
     ];
     // Next to a large program, a small one counts with the most that it can have had.
-    let small = trials.iter().flatten().all(|used| used.small);
+    let all_small = trials.iter().flatten().all(|used| used.small);
+    let mut small = all_small;
     let mut results: Vec<Value> = Vec::new();
-    for (metric, threshold, of) in metrics.into_iter().filter(|(metric, ..)| !(small && *metric == "peak_resident_bytes")) {
+    for (metric, threshold, of) in metrics.into_iter().filter(|(metric, ..)| !(all_small && *metric == "peak_resident_bytes")) {
         let [a, b] = [0, 1].map(|which| trials[which].iter().filter_map(of).collect::<Vec<f64>>());
         if rounds > 0 && a.len() == rounds && b.len() == rounds {
             let mut result = judge_rounds(&a, &b, threshold);
             result["metric"] = json!(metric);
+            // If that is as much as the other one needs, nobody knows how much less it was.
+            if metric == "peak_resident_bytes" && result["verdict"] == "unchanged" && trials.iter().any(|trials| trials.iter().all(|used| used.small)) {
+                small = true;
+                continue;
+            }
             results.push(result);
         }
     }

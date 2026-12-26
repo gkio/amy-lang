@@ -1,0 +1,27 @@
+enum Color { Red, Green }
+struct Point { x: i64, name: string }
+type Part = Point | string
+function part(p: Part): i64 {
+  switch (p) { case Point { x: 1 }: return 1
+    case "x": return 2
+    case string: return p.length }
+}
+type Shade = Color | string
+function shade(s: Shade): string {
+  switch (s) { case Color.Red: return "red"
+    case string: return s }
+}
+type Flag = bool | string
+function flag(f: Flag): string {
+  switch (f) { case true: return "yes"
+    case false: return "no" }
+}
+function twice(p: Part): i64 {
+  switch (p) { case "x": return 1
+    case "x": return 2
+    default: return 3 }
+}
+//! 5: this `switch` has no `case` for every `Point`
+//! 11: this `switch` has no `case` for every `Color.Green`
+//! 16: this `switch` has no `case` for every `string`
+//! 21: this cannot be the case any more

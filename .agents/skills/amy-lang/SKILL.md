@@ -36,17 +36,18 @@ does not exist.**
 | `a?.b` | `if (a != null) print(a.b)`. `a.b != null && a.b.c == 1` works until something may change `a`; for `xs[i].b` and `f().b`, first `const b = xs[i].b` |
 | `3 / 2.0`, `n * 1.5` with an integer `n` | `n as f64 * 1.5`; no number converts to a float by itself, except a literal: `const x: f64 = 3` |
 | `[...xs, x]`, `{ ...o }`, `const { a = 1 } = o` | no spread, and no defaults in patterns: `push`, name the fields. `const { a, b } = o` and `const [a, b] = pair` work |
-| `for (const c of text)`, `text[i]` as text | `text[i]` is a byte (`u8`); one character of ASCII text is `text.slice(i, i + 1)` |
-| `s.slice(1)`, `s.slice(-2)`, `s.slice(0, 99)` | both ends are needed and have to be inside: `s.slice(1, s.length)`; otherwise the program stops |
+| `for (const c of text)`, `text[i]` as text | `for (const c of text.characters())`; `text[i]` is a byte (`u8`), and one character of ASCII text is `text.slice(i, i + 1)` |
+| `s.slice(-2)`, `s.slice(0, 99)` | both ends have to be inside: `s.slice(s.length - 2)`; otherwise the program stops |
 | `xs.indexOf(x) === -1`, `s.indexOf(x) < 0` | `indexOf` returns `null` if there is none: `xs.indexOf(x) == null` |
+| `xs.shift()` | an index of the first item that counts up, or `xs.remove(0)` if there are few |
 | `xs.sort()` as a value, `xs.sort()` for numbers | sorts in place, returns nothing: `xs.sort((a, b) => a - b)`; only `string[]` needs no function |
 | `m.get(k).push(x)`, `m[k]`, `m.keys()` | keep an index, see [below](#ownership); `m.get(k)`; `for (const [k, v] of m)` |
 | `parseInt("80x")` is `80` | it is `null`, as for all text that is not only a number |
 | `async`, `await`, `Promise.all` | plain calls; `parallelMap`, `Group` and channels, see [concurrency.md](references/concurrency.md) |
 | `throw "text"`, `try { }` around anything, `finally` | `throw new Error(message, code)`; `try` only where something can fail; no `finally` |
-| `Math.max`, `Math.floor`, `process.argv` | `import { max, floor } from "math"` for `f64`; `import { args, quit } from "process"` |
+| `Math.max`, `Math.floor`, `process.argv` | `import { max, floor } from "math"` for `f64`, `a.max(b)` for whole numbers; `import { args, quit } from "process"` |
 | a function inside a function, `function` as a value | `const add = (x: i64) => { sum += x }`; it cannot call itself |
-| `let i = 0, j = 0`, `x = i++`, `a ** b`, `>>>`, `var`, `do`, labels | one variable each, `i++` only as a statement; the others do not exist |
+| `let i = 0, j = 0`, `x = i++`, `a ** b`, `>>>`, `var`, `do` | one variable each, `i++` only as a statement; the others do not exist |
 | `import x from`, `import * as`, `a as b`, `"./file.amy"` | `import { a } from "./file"`, only this form and without the ending |
 
 ## A whole program
@@ -103,8 +104,9 @@ channels, and structs or types that contain one of them or a `string`: these hav
 | look at a part | `const row = grid[0]` borrows it; changing `row` changes `grid` |
 | have a value of your own | `let b = a` moves it, and `a` is gone |
 | return a part without copying | `: ref string[]` as the type of the result |
-| copy an array | `xs.map(x => x)` for numbers and text, `xs.map(x => copy(x))` with your own `copy` for structs |
-| take something out of an array | `pop()`, or `swap(i, xs.length - 1)` and then `pop()` |
+| copy anything | `x.clone()`: arrays, structs and texts, with all that is in them |
+| share state between functions | a `let` at the top level of the file, which its functions can use and change |
+| take something out of an array | `xs.remove(i)`, `xs.keep(x => !x.done)` or `pop()`; `xs.insert(i, x)` puts one in |
 | change a value in a map | `m.getOrInsert(key, 0) += 1`, or change what `m.get(key)` returned |
 
 While a borrow is still used later, its source cannot be changed:
@@ -124,8 +126,8 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 
 ## Does not exist
 
-- **In the language**: spread, `finally`, classes, closures that change what they keep, `Shape[]` for an interface, printing a struct without a `format` method (`inspect(value)` from `"log"` shows any value).
-- **In the library**: sets (use `Map<string, bool>`), regular expressions, upper and lower case, `toFixed`, random numbers,
+- **In the language**: spread, `finally`, classes, closures that change what they keep, `Shape[]` for an interface.
+- **In the library**: sets (use `Map<string, bool>`), regular expressions, upper and lower case beyond ASCII, random numbers,
   time of day, environment variables, starting other programs, HTTP requests to others, HTTPS, appending to files.
   [library.md](references/library.md#not-there) has short replacements for most of these.
 - **As a tool**: formatter, package manager, Windows.
@@ -137,6 +139,7 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 | [language.md](references/language.md) | before the first larger program, and for unions, `null`, closures, generics, methods, errors |
 | [library.md](references/library.md) | before you call anything not shown here: strings, arrays, maps, JSON, files, log, math, time, terminal, sound |
 | [ui.md](references/ui.md) | for desktop programs with a window |
+| [html.md](references/html.md) | for windows written with tags, as in HTML, and for motion |
 | [concurrency.md](references/concurrency.md) | for threads, tasks, channels, TCP, and any web server |
 | [errors.md](references/errors.md) | when a message of the compiler or a stopped program does not explain itself |
 | [tools.md](references/tools.md) | for tests, checking every state with `amy tla`, the profiler, `--sanitize`, `build`, editors and scripts that call `amy` |

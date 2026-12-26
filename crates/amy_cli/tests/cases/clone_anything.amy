@@ -1,0 +1,12 @@
+// A copy shares nothing with what it was made of.
+struct Clip { id: i64, name: string }
+struct Lane { clips: Clip[], title: string | null, levels: f64[] }
+let lane: Lane = { clips: [{ id: 1, name: "a name that does not fit in place" }], title: "one", levels: [0.5] }
+let copy = lane.clone()
+copy.clips[0].name = "changed"
+copy.clips.push({ id: 2, name: "new" })
+copy.levels[0] = 9.0
+print(`${lane.clips.length} ${lane.clips[0].name} ${lane.levels[0]} ${copy.title ?? "none"}`)
+//= 1 a name that does not fit in place 0.5 one
+print(copy.clips != lane.clips.clone())
+//= true

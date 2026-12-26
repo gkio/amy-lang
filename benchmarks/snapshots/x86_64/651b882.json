@@ -1,0 +1,1202 @@
+{
+ "commit": "651b882",
+ "title": "Merge pull request #509 from gkio/core/page-numbers",
+ "date": "2026-12-26T21:47:39+02:00",
+ "container": "d5fd92c53c058af8",
+ "system": "Linux x86_64",
+ "clang": "Debian clang version 19.1.7 (3+b1)",
+ "smoke": {
+  "tried": 344,
+  "failed": [
+   "apps/amybrew/about.amy",
+   "apps/amybrew/adopt.amy",
+   "apps/amybrew/advice.amy",
+   "apps/amybrew/aging.amy",
+   "apps/amybrew/approval.amy",
+   "apps/amybrew/asjson.amy",
+   "apps/amybrew/assistant.amy",
+   "apps/amybrew/bottle.amy",
+   "apps/amybrew/bundle.amy",
+   "apps/amybrew/cached.amy",
+   "apps/amybrew/cask.amy",
+   "apps/amybrew/cellar.amy",
+   "apps/amybrew/cleanup.amy",
+   "apps/amybrew/core.amy",
+   "apps/amybrew/crate.amy",
+   "apps/amybrew/creating.amy",
+   "apps/amybrew/extras.amy",
+   "apps/amybrew/fetch.amy",
+   "apps/amybrew/forbidden.amy",
+   "apps/amybrew/foreign.amy",
+   "apps/amybrew/formula.amy",
+   "apps/amybrew/hands.amy",
+   "apps/amybrew/health.amy",
+   "apps/amybrew/holes.amy",
+   "apps/amybrew/info.amy",
+   "apps/amybrew/inside.amy",
+   "apps/amybrew/install.amy",
+   "apps/amybrew/installed.amy",
+   "apps/amybrew/keeping.amy",
+   "apps/amybrew/keg.amy",
+   "apps/amybrew/linkage.amy",
+   "apps/amybrew/list.amy",
+   "apps/amybrew/loading.amy",
+   "apps/amybrew/mac.amy",
+   "apps/amybrew/macho.amy",
+   "apps/amybrew/main.amy",
+   "apps/amybrew/make.amy",
+   "apps/amybrew/needs.amy",
+   "apps/amybrew/order.amy",
+   "apps/amybrew/origins.amy",
+   "apps/amybrew/packages.amy",
+   "apps/amybrew/papers.amy",
+   "apps/amybrew/parts.amy",
+   "apps/amybrew/past.amy",
+   "apps/amybrew/placing.amy",
+   "apps/amybrew/plan.amy",
+   "apps/amybrew/pour.amy",
+   "apps/amybrew/proof.amy",
+   "apps/amybrew/proving.amy",
+   "apps/amybrew/python.amy",
+   "apps/amybrew/recipe.amy",
+   "apps/amybrew/refresh.amy",
+   "apps/amybrew/relations.amy",
+   "apps/amybrew/removal.amy",
+   "apps/amybrew/rename.amy",
+   "apps/amybrew/running.amy",
+   "apps/amybrew/sbom.amy",
+   "apps/amybrew/search.amy",
+   "apps/amybrew/services.amy",
+   "apps/amybrew/source.amy",
+   "apps/amybrew/state.amy",
+   "apps/amybrew/steps.amy",
+   "apps/amybrew/switches.amy",
+   "apps/amybrew/tapping.amy",
+   "apps/amybrew/taps.amy",
+   "apps/amybrew/uninstall.amy",
+   "apps/amybrew/update.amy",
+   "apps/amybrew/upgrade.amy",
+   "apps/amybrew/verify.amy",
+   "apps/amybrew/view.amy",
+   "apps/amybrew/web.amy",
+   "apps/amybrew/words.amy",
+   "apps/amybrew/work.amy",
+   "apps/amybrew/workshop.amy",
+   "apps/amybrew/xcode.amy",
+   "apps/equalizer/app.amy",
+   "apps/equalizer/controls.amy",
+   "apps/equalizer/curve.amy",
+   "apps/equalizer/demo.amy",
+   "apps/equalizer/devices.amy",
+   "apps/equalizer/keeper.amy",
+   "apps/equalizer/loudness.amy",
+   "apps/equalizer/mac.amy",
+   "apps/equalizer/main.amy",
+   "apps/equalizer/materials.amy",
+   "apps/equalizer/objects.amy",
+   "apps/equalizer/picture.amy",
+   "apps/equalizer/rocker.amy",
+   "apps/equalizer/sound.amy",
+   "apps/equalizer/tap.amy",
+   "apps/pr-diff/app.amy",
+   "apps/pr-diff/bench.amy",
+   "apps/pr-diff/main.amy",
+   "apps/pr-diff/shot.amy",
+   "apps/pr-diff/signs.amy",
+   "apps/pr-diff/speed.amy",
+   "apps/pr-diff/view.amy",
+   "apps/stats/apple.amy",
+   "apps/stats/board.amy",
+   "apps/stats/main.amy",
+   "apps/stats/panel.amy",
+   "apps/stats/system.amy"
+  ]
+ },
+ "programs": {
+  "Calling functions": {
+   "source": "71294577496f51b5",
+   "prints": "8e8bf3299e38a97f",
+   "instructions": 1343229635,
+   "cycles": 1343528705,
+   "memory": 1288,
+   "ms": 120.6,
+   "size": 34232
+  },
+  "Arithmetic": {
+   "source": "14901ddc7848f06f",
+   "prints": "78a262dd40eba0f7",
+   "instructions": 1196041848,
+   "cycles": 1196340918,
+   "memory": 1256,
+   "ms": 131.2,
+   "size": 34200
+  },
+  "Finding primes": {
+   "source": "c452a444a03424c4",
+   "prints": "aad0258bd982843e",
+   "instructions": 2307492990,
+   "cycles": 3160684230,
+   "memory": 6208,
+   "ms": 268.7,
+   "size": 32360
+  },
+  "Sorting numbers": {
+   "source": "037e7ab26426e601",
+   "prints": "0c0a9429649c96cf",
+   "instructions": 1371788190,
+   "cycles": 1799162960,
+   "memory": 40360,
+   "ms": 477.9,
+   "size": 37336
+  },
+  "Multiplying matrices": {
+   "source": "82344fb4f1ba4cc2",
+   "prints": "cbf9c52760dd051c",
+   "instructions": 1586445560,
+   "cycles": 1936008530,
+   "memory": 4356,
+   "ms": 93.5,
+   "size": 36488
+  },
+  "Building 3 million texts": {
+   "source": "dc48312f8e22c2e4",
+   "prints": "f843dd87e01c91de",
+   "instructions": 605206487,
+   "cycles": 853033417,
+   "memory": 71556,
+   "ms": 84.9,
+   "size": 32160
+  },
+  "Printing 2 million lines": {
+   "source": "b46772df363af6c8",
+   "prints": "c00f1ac569cf75d5",
+   "instructions": 411857188,
+   "cycles": 418810238,
+   "memory": 1372,
+   "ms": 35.8,
+   "size": 21232
+  },
+  "Searching and replacing": {
+   "source": "8d240807d50c3db6",
+   "prints": "ccf6f05c4881d114",
+   "instructions": 394279830,
+   "cycles": 1160285490,
+   "memory": 196756,
+   "ms": 216.5,
+   "size": 44792
+  },
+  "Counting words": {
+   "source": "7de126c4e0e631b0",
+   "prints": "83f8a8bd5a25fdc5",
+   "instructions": 156396232,
+   "cycles": 328638552,
+   "memory": 98920,
+   "ms": 95.3,
+   "size": 30600
+  },
+  "Reading `twitter`": {
+   "source": "15835ace23abaaa9",
+   "prints": "9a271f2a916b0b6e",
+   "instructions": 70778195,
+   "cycles": 92821435,
+   "memory": 2808,
+   "ms": 9.7,
+   "size": 630664
+  },
+  "Writing `twitter`": {
+   "source": "2a3b800e4a6f1890",
+   "prints": "fe73b486fa651edf",
+   "instructions": 34519949,
+   "cycles": 45371949,
+   "memory": 3388,
+   "ms": 5.8,
+   "size": 630664
+  },
+  "Reading `citm_catalog`": {
+   "source": "83999a60ed299f87",
+   "prints": "9a271f2a916b0b6e",
+   "instructions": 153901878,
+   "cycles": 160752548,
+   "memory": 2576,
+   "ms": 13.6,
+   "size": 207688
+  },
+  "Writing `citm_catalog`": {
+   "source": "657591147a20b155",
+   "prints": "cf97601b794d41b6",
+   "instructions": 54410625,
+   "cycles": 62684175,
+   "memory": 3056,
+   "ms": 7.6,
+   "size": 207688
+  },
+  "Reading `canada`": {
+   "source": "58e86407c9da9d6f",
+   "prints": "9a271f2a916b0b6e",
+   "instructions": 972302384,
+   "cycles": 1010519834,
+   "memory": 6952,
+   "ms": 85.2,
+   "size": 120912
+  },
+  "Writing `canada`": {
+   "source": "ee4e4079e0060a27",
+   "prints": "8dce88af9ff67745",
+   "instructions": 657050484,
+   "cycles": 689904954,
+   "memory": 9128,
+   "ms": 87.1,
+   "size": 120912
+  },
+  "Sorting what is nearly in order": {
+   "source": "7dd2709026efa885",
+   "prints": "cf282b4442ab39dc",
+   "instructions": 124627937,
+   "cycles": 152077637,
+   "memory": 4052,
+   "ms": 23.0,
+   "size": 40528
+  },
+  "Writing JSON with escapes": {
+   "source": "5db6ddcc70446ecf",
+   "prints": "08da75a963bb9f95",
+   "instructions": 67351337,
+   "cycles": 80519767,
+   "memory": 2308,
+   "ms": 7.3,
+   "size": 44720
+  },
+  "Constants in a function": {
+   "source": "3546f6f702bcd3d5",
+   "prints": "afa6c13bd0807cfc",
+   "instructions": 18134341,
+   "cycles": 18438411,
+   "memory": 1224,
+   "ms": 2.9,
+   "size": 21384
+  },
+  "Borrowing texts": {
+   "source": "6d306ecc1bab9c82",
+   "prints": "b6a2109a4863f219",
+   "instructions": 855487989,
+   "cycles": 890558729,
+   "memory": 3348,
+   "ms": 61.7,
+   "size": 44864
+  },
+  "Copying texts": {
+   "source": "1520ae393beb2847",
+   "prints": "b6a2109a4863f219",
+   "instructions": 1131488250,
+   "cycles": 1166568590,
+   "memory": 3492,
+   "ms": 97.5,
+   "size": 44864
+  },
+  "`map` and `filter`": {
+   "source": "90cda17940aa407f",
+   "prints": "6f204aa60cdd6a61",
+   "instructions": 367637020,
+   "cycles": 1192968600,
+   "memory": 79432,
+   "ms": 70.9,
+   "size": 21416
+  },
+  "Generators": {
+   "source": "50d3b10c1b632761",
+   "prints": "6f204aa60cdd6a61",
+   "instructions": 367637009,
+   "cycles": 1192968479,
+   "memory": 79488,
+   "ms": 71.2,
+   "size": 21416
+  },
+  "Expressions": {
+   "source": "fd55af95e14949f5",
+   "prints": "d91f852402ed0f5b",
+   "instructions": 782466903,
+   "cycles": 917032733,
+   "memory": 9556,
+   "ms": 116.8,
+   "size": 37544
+  },
+  "Callbacks": {
+   "source": "e5de73edb7363dae",
+   "prints": "c0cfeb487d520b3e",
+   "instructions": 267591055,
+   "cycles": 286819255,
+   "memory": 1496,
+   "ms": 22.6,
+   "size": 44608
+  },
+  "Making functions": {
+   "source": "7115c0b161d1de5b",
+   "prints": "e80a3dcd8569a023",
+   "instructions": 49042367,
+   "cycles": 59683547,
+   "memory": 1704,
+   "ms": 5.3,
+   "size": 36552
+  },
+  "Maps with texts": {
+   "source": "e22bdc94904e1234",
+   "prints": "cba837f984d9d32e",
+   "instructions": 1123277940,
+   "cycles": 1227726770,
+   "memory": 3184,
+   "ms": 212.2,
+   "size": 40696
+  },
+  "Maps with structs": {
+   "source": "354ad0902da0692d",
+   "prints": "cba837f984d9d32e",
+   "instructions": 277873078,
+   "cycles": 371334618,
+   "memory": 2856,
+   "ms": 57.6,
+   "size": 36640
+  },
+  "Printing a struct": {
+   "source": "751c11b452ab543e",
+   "prints": "494b51674e32cce6",
+   "instructions": 644987702,
+   "cycles": 646367872,
+   "memory": 1420,
+   "ms": 57.8,
+   "size": 104200
+  },
+  "Writing a log": {
+   "source": "284841d2ea975192",
+   "prints": "9a271f2a916b0b6e",
+   "instructions": 77482030,
+   "cycles": 77813460,
+   "memory": 1380,
+   "ms": 79.0,
+   "size": 104200
+  },
+  "Compiling AmyBuild": {
+   "source": "e3c9acdcbfed3a8c",
+   "instructions": 2768620331,
+   "cycles": 3913802981,
+   "memory": 56920,
+   "ms": 470.1,
+   "size": 10202840
+  },
+  "Compiling Amy Edit": {
+   "source": "77d9b4fe5ffd215b",
+   "instructions": 2040352306,
+   "cycles": 2962683856,
+   "memory": 50940,
+   "ms": 369.5,
+   "size": 10202840
+  },
+  "Loops: count": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1602147,
+   "cycles": 2031247,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: one inside of another": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1029953,
+   "cycles": 1468873,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: over the items of an array": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1618548,
+   "cycles": 2073858,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: over an array by index": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2412705,
+   "cycles": 2867535,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: sum that can use several lanes": {
+   "source": "153fe0f17303bdab",
+   "instructions": 567548,
+   "cycles": 1022588,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: a condition that repeats": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2807106,
+   "cycles": 3262476,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: a condition nobody can guess": {
+   "source": "153fe0f17303bdab",
+   "instructions": 10145191,
+   "cycles": 25286611,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: a grid, row by row": {
+   "source": "153fe0f17303bdab",
+   "instructions": 9745555,
+   "cycles": 24886705,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Loops: a grid, column by column": {
+   "source": "153fe0f17303bdab",
+   "instructions": 10745557,
+   "cycles": 27639507,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: multiply": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2403009,
+   "cycles": 2833359,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: divide": {
+   "source": "153fe0f17303bdab",
+   "instructions": 5002163,
+   "cycles": 5431783,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: multiply and add floats": {
+   "source": "153fe0f17303bdab",
+   "instructions": 654932,
+   "cycles": 1093262,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: square root": {
+   "source": "153fe0f17303bdab",
+   "instructions": 653032,
+   "cycles": 1083482,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: integer to text": {
+   "source": "153fe0f17303bdab",
+   "instructions": 31921348,
+   "cycles": 32360498,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: float to text": {
+   "source": "153fe0f17303bdab",
+   "instructions": 67453700,
+   "cycles": 67888500,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: text to integer": {
+   "source": "153fe0f17303bdab",
+   "instructions": 33100487,
+   "cycles": 33602867,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: text to float": {
+   "source": "153fe0f17303bdab",
+   "instructions": 43910571,
+   "cycles": 44411551,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: call": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1802139,
+   "cycles": 2231409,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: call itself": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2527717,
+   "cycles": 2958937,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: call one from an array": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2706246,
+   "cycles": 3153566,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: which type is it": {
+   "source": "153fe0f17303bdab",
+   "instructions": 3433451,
+   "cycles": 3937661,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: one that could fail": {
+   "source": "153fe0f17303bdab",
+   "instructions": 5005022,
+   "cycles": 5443672,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: one that fails, and catch it": {
+   "source": "153fe0f17303bdab",
+   "instructions": 71404676,
+   "cycles": 71843296,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Functions: next of a generator": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1605020,
+   "cycles": 2043450,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: a small array that ends at once": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2404696,
+   "cycles": 2843356,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: make 16 bytes, free those before": {
+   "source": "153fe0f17303bdab",
+   "instructions": 12638307,
+   "cycles": 13122747,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: make 64 KB, free those before": {
+   "source": "153fe0f17303bdab",
+   "instructions": 90645380,
+   "cycles": 91089160,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: make 4 MB, free those before": {
+   "source": "153fe0f17303bdab",
+   "instructions": 137605987,
+   "cycles": 139654877,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: a list of 1000, then free it": {
+   "source": "153fe0f17303bdab",
+   "instructions": 8015721,
+   "cycles": 8476071,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: a tree of 1023, then free it": {
+   "source": "153fe0f17303bdab",
+   "instructions": 13453315,
+   "cycles": 13913975,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: free in another order than made": {
+   "source": "153fe0f17303bdab",
+   "instructions": 69808439,
+   "cycles": 78950069,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: copy 1 KB": {
+   "source": "153fe0f17303bdab",
+   "instructions": 73004242,
+   "cycles": 73440022,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: fill 1 KB": {
+   "source": "153fe0f17303bdab",
+   "instructions": 37204235,
+   "cycles": 37638095,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: read 8 MB in order": {
+   "source": "153fe0f17303bdab",
+   "instructions": 9745589,
+   "cycles": 24887889,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Memory: read 8 MB here and there": {
+   "source": "153fe0f17303bdab",
+   "instructions": 8625499,
+   "cycles": 25507039,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: push, growing": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1901308,
+   "cycles": 2347848,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: push with room": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1812046,
+   "cycles": 2259486,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: push and pop": {
+   "source": "153fe0f17303bdab",
+   "instructions": 3611769,
+   "cycles": 4060929,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: write by index": {
+   "source": "153fe0f17303bdab",
+   "instructions": 3210850,
+   "cycles": 3658560,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: swap": {
+   "source": "153fe0f17303bdab",
+   "instructions": 5609742,
+   "cycles": 6054802,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: delete one of 1024, moving the rest": {
+   "source": "153fe0f17303bdab",
+   "instructions": 193836946,
+   "cycles": 194284906,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: delete one, the last takes its place": {
+   "source": "153fe0f17303bdab",
+   "instructions": 5811329,
+   "cycles": 6259299,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: find a number in 1024": {
+   "source": "153fe0f17303bdab",
+   "instructions": 496407207,
+   "cycles": 496863277,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: binary search in a million": {
+   "source": "153fe0f17303bdab",
+   "instructions": 54410279,
+   "cycles": 103251869,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: map, for each item": {
+   "source": "153fe0f17303bdab",
+   "instructions": 954893,
+   "cycles": 1424363,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: filter, for each item": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2142135,
+   "cycles": 2644645,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: reduce, for each item": {
+   "source": "153fe0f17303bdab",
+   "instructions": 568252,
+   "cycles": 1023292,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Arrays: join, for each item": {
+   "source": "153fe0f17303bdab",
+   "instructions": 9129436,
+   "cycles": 10153456,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Sorting: 1024 mixed numbers, each": {
+   "source": "153fe0f17303bdab",
+   "instructions": 32411951,
+   "cycles": 32937361,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Sorting: 1024 in order, each": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1868794,
+   "cycles": 2339164,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Sorting: 1024 in reverse, each": {
+   "source": "153fe0f17303bdab",
+   "instructions": 4880912,
+   "cycles": 5353092,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Sorting: 1024 with 8 different, each": {
+   "source": "153fe0f17303bdab",
+   "instructions": 17283250,
+   "cycles": 17808730,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Sorting: 1024 texts, each": {
+   "source": "153fe0f17303bdab",
+   "instructions": 151532038,
+   "cycles": 157630208,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: get": {
+   "source": "153fe0f17303bdab",
+   "instructions": 9847453,
+   "cycles": 10366773,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: get what is not there": {
+   "source": "153fe0f17303bdab",
+   "instructions": 10108337,
+   "cycles": 10628517,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: get out of a million": {
+   "source": "153fe0f17303bdab",
+   "instructions": 281242579,
+   "cycles": 409104009,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: replace": {
+   "source": "153fe0f17303bdab",
+   "instructions": 14955791,
+   "cycles": 15565961,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: add, growing": {
+   "source": "153fe0f17303bdab",
+   "instructions": 17952424,
+   "cycles": 18897294,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: delete and add": {
+   "source": "153fe0f17303bdab",
+   "instructions": 57814401,
+   "cycles": 61991501,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: count with getOrInsert": {
+   "source": "153fe0f17303bdab",
+   "instructions": 13957337,
+   "cycles": 14559637,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: go over, for each key": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2930369,
+   "cycles": 3451159,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: get by text": {
+   "source": "153fe0f17303bdab",
+   "instructions": 26572768,
+   "cycles": 28947918,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: delete and add by text": {
+   "source": "153fe0f17303bdab",
+   "instructions": 90237452,
+   "cycles": 98540822,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: append one byte": {
+   "source": "153fe0f17303bdab",
+   "instructions": 3006860,
+   "cycles": 3456410,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: append 87 bytes": {
+   "source": "153fe0f17303bdab",
+   "instructions": 10827470,
+   "cycles": 11277970,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: put together": {
+   "source": "153fe0f17303bdab",
+   "instructions": 27287578,
+   "cycles": 27763808,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: copy 87 bytes": {
+   "source": "153fe0f17303bdab",
+   "instructions": 36603200,
+   "cycles": 37035250,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: take a part": {
+   "source": "153fe0f17303bdab",
+   "instructions": 5803186,
+   "cycles": 6234436,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: equal, 87 bytes": {
+   "source": "153fe0f17303bdab",
+   "instructions": 14203680,
+   "cycles": 14637380,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: find a part": {
+   "source": "153fe0f17303bdab",
+   "instructions": 35003181,
+   "cycles": 35435911,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: split at spaces": {
+   "source": "153fe0f17303bdab",
+   "instructions": 89203335,
+   "cycles": 89635845,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: replace two parts": {
+   "source": "153fe0f17303bdab",
+   "instructions": 117007376,
+   "cycles": 117458486,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: go over the bytes, each": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1855811,
+   "cycles": 2294971,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "JSON: write a small struct": {
+   "source": "153fe0f17303bdab",
+   "instructions": 110606058,
+   "cycles": 111057158,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "JSON: read a small struct": {
+   "source": "153fe0f17303bdab",
+   "instructions": 232804983,
+   "cycles": 233254063,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#213 let name = p.name": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1953444,
+   "cycles": 2534704,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#214 map.set(k, (map.get(k) ?? 0) + 1)": {
+   "source": "153fe0f17303bdab",
+   "instructions": 13958339,
+   "cycles": 14577419,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#214 map.set(k, (map.get(k) ?? \"\") + line)": {
+   "source": "153fe0f17303bdab",
+   "instructions": 429310,
+   "cycles": 993710,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#215 words.reduce((out, w) => out + w, \"\")": {
+   "source": "153fe0f17303bdab",
+   "instructions": 743819,
+   "cycles": 1446049,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#215 out = add(out, i) with own text": {
+   "source": "153fe0f17303bdab",
+   "instructions": 737980,
+   "cycles": 1220650,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#83 out += word": {
+   "source": "153fe0f17303bdab",
+   "instructions": 870411,
+   "cycles": 1571231,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#218 if (on[i] != 0) s += xs[i]": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1979658,
+   "cycles": 3284728,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#220 for (const line of text.split(newline))": {
+   "source": "153fe0f17303bdab",
+   "instructions": 9321804,
+   "cycles": 9997764,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#221 a text for a parameter string | null": {
+   "source": "153fe0f17303bdab",
+   "instructions": 33364516,
+   "cycles": 35939916,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#221 a function that returns string | null": {
+   "source": "153fe0f17303bdab",
+   "instructions": 33765964,
+   "cycles": 36341354,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#221 people.map(p => p.name).join()": {
+   "source": "153fe0f17303bdab",
+   "instructions": 42323408,
+   "cycles": 46059718,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#199 a method that returns a text": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1955003,
+   "cycles": 2543523,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#179 a map with one entry": {
+   "source": "153fe0f17303bdab",
+   "instructions": 63805696,
+   "cycles": 64254036,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#187 a cache that drops the oldest": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1922075,
+   "cycles": 3039395,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#67 4 KB of a fixed size, one byte used": {
+   "source": "153fe0f17303bdab",
+   "instructions": 828604698,
+   "cycles": 829043948,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#160 the text of a small list": {
+   "source": "153fe0f17303bdab",
+   "instructions": 121205143,
+   "cycles": 121646283,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#159 a float as JSON": {
+   "source": "153fe0f17303bdab",
+   "instructions": 51483720,
+   "cycles": 51979430,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#164 every item is above 0 and below 9999": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1045806,
+   "cycles": 1974656,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#73 xs.filter(x => x > 10).length": {
+   "source": "153fe0f17303bdab",
+   "instructions": 826340,
+   "cycles": 1638150,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#97 a queue in a map: add behind, take the first": {
+   "source": "153fe0f17303bdab",
+   "instructions": 1599958,
+   "cycles": 2066388,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: get by a struct": {
+   "source": "153fe0f17303bdab",
+   "instructions": 12141431,
+   "cycles": 12720451,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Maps: clear and fill 16": {
+   "source": "153fe0f17303bdab",
+   "instructions": 140206661,
+   "cycles": 140660841,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Numbers: bits": {
+   "source": "153fe0f17303bdab",
+   "instructions": 2802094,
+   "cycles": 3230634,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "Texts: trim": {
+   "source": "153fe0f17303bdab",
+   "instructions": 22602093,
+   "cycles": 23031303,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "JSON: read, fields in another order": {
+   "source": "153fe0f17303bdab",
+   "instructions": 324804678,
+   "cycles": 325251838,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  },
+  "#200 Maps: get, with the worst random numbers": {
+   "source": "153fe0f17303bdab",
+   "instructions": 57746025,
+   "cycles": 58448535,
+   "memory": 0,
+   "ms": 0,
+   "size": 0
+  }
+ }
+}

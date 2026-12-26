@@ -35,3 +35,16 @@ print(odd.length)
 //= true false true true false false
 //= true p0 p994
 //= 100
+// A difference that does not fit into its type still says which one is less.
+const far: i32[] = [2147483647, -5, 3, -2147483648, 0]
+far.sort((a, b) => a - b)
+print(far)
+far.sort((a, b) => { if (a == b) return 0; return b - a })
+print(far)
+struct Pair { x: i64, y: i64 }
+const pairs: Pair[] = [{ x: 9223372036854775807, y: 1 }, { x: -2, y: 9223372036854775807 }, { x: -2, y: -9 }, { x: 5, y: 0 }]
+pairs.sort((a, b) => a.x != b.x ? a.x - b.x : a.y - b.y)
+print(pairs.map(p => p.y))
+//= [-2147483648, -5, 0, 3, 2147483647]
+//= [2147483647, 3, 0, -5, -2147483648]
+//= [-9, 9223372036854775807, 0, 1]

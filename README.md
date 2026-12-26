@@ -825,7 +825,7 @@ made Amy faster and smaller, what is still slow, and what was tried without a ga
 | **Functions** | generics, methods, `extend`, arrow functions that are passed, stored or returned | arrow functions that change what they took along; methods as values |
 | **Errors** | `throw`, `try`, `catch` | `finally`; errors that leave the function of a `map` |
 | **Memory** | owners and borrows, checked when compiling; arrays of a fixed length, stored in place; constant tables, also made by functions while compiling; `ref struct` for structs that borrow; `atEnd` for what has to be undone also after a panic | |
-| **Text** | searching, splitting, replacing, by bytes | Unicode rules such as upper case; regular expressions |
+| **Text** | searching, splitting, replacing, by bytes; characters; upper and lower case of A to Z | other rules of Unicode; regular expressions |
 | **Collections** | arrays, `Map`, sorting | sets |
 | **JSON** | into and out of known types | reading enums; `A \| B` |
 | **Messages** | levels, any value as text, where a failure was and what called it | levels other than `debug` cannot be turned off; the cause of an error |

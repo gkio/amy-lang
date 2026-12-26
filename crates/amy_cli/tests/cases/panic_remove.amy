@@ -1,0 +1,5 @@
+let xs = ["a", "b"]
+print(xs.remove(1))
+//= b
+xs.remove(1)
+//! 4: Index 1 is outside an array of length 1

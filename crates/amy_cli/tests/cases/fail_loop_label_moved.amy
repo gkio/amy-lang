@@ -1,0 +1,13 @@
+// The next round of the loop with the label would not have what this one moved.
+function take(own xs: i64[]) { print(xs.length) }
+function twice(own xs: i64[]) {
+  let mine = xs
+  outer: for (let i = 0; i < 3; i++) {
+    while (true) {
+      if (i == 1) { take(mine); continue outer }
+      break
+    }
+  }
+}
+twice([1])
+//! 7: `mine` is moved inside a loop, so the next round would not have it

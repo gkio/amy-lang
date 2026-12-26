@@ -2,8 +2,8 @@
 import { AUTO, CURRENT, NONE, NORMAL, SOLID } from "ui/css/style";
 import { Kind, exact, scan, word } from "ui/css/scan";
 import {
-  CLOSE, COMMA, Change, Ease, ImageKind, Motion, Pool, SLASH, Value, What, angle, areas, color, calls, done, ease, length, mark, name, number, own, peek,
-  picture, position, px, says, shade, share, smooth, spaces, steps, time, tracks,
+  CLOSE, COMMA, Change, Curve, Ease, ImageKind, Motion, Pool, SLASH, Value, What, angle, areas, color, calls, done, ease, length, mark, name, number, own, peek,
+  picture, position, px, restsAfter, says, shade, share, smooth, spaces, steps, time, tracks,
 } from "ui/css/value";
 import { max } from "math";
 
@@ -240,10 +240,8 @@ function special(mut pool: Pool, known: Known): Value | null {
     case Prop.Display: {
       const said = name(pool);
       if (said == word("list-item") || said == word("flow")) return wordy(word("block"));
-      if (said == word("inline-block")) return wordy(word("flow-root"));
-      if (said == word("inline-flex") || said == word("-webkit-box")) return wordy(word("flex"));
-      if (said == word("inline-grid")) return wordy(word("grid"));
-      return said == word("block") || said == word("flow-root") || said == word("flex") || said == word("grid") || said == word("inline") || said == NONE || said == word("contents") ? wordy(said) : null;
+      if (said == word("-webkit-box")) return wordy(word("flex"));
+      return said == word("inline-block") || said == word("inline-flex") || said == word("inline-grid") || said == word("block") || said == word("flow-root") || said == word("flex") || said == word("grid") || said == word("inline") || said == NONE || said == word("contents") ? wordy(said) : null;
     }
     case Prop.JustifyContent: case Prop.AlignContent: case Prop.AlignItems: case Prop.JustifyItems: case Prop.AlignSelf: case Prop.JustifySelf: {
       const safe = says(pool, word("safe")) ? 32 : 0;
@@ -700,6 +698,8 @@ function shorthand(mut pool: Pool, all: Properties, name: string, mut out: Said[
           if (which == 0) break;
           made.name = which;
         }
+        // A spring says itself how long it takes, so one time is how long it waits.
+        if (made.ease.curve == Curve.Spring) { if (times == 1) made.waits = made.lasts; made.lasts = restsAfter(made.ease) * 1000.0; }
         pool.changes.push(made);
         if (!mark(pool, COMMA)) break;
       }

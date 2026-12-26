@@ -1,0 +1,16 @@
+// Each function reports its first one.
+function count<T>(xs: T[]): i64 { return xs.length }
+function loop() { for (const x of []) print(1) }
+function inner() { print([[]].length) }
+function passed() { print(count([])) }
+loop()
+inner()
+passed()
+let later = []
+later.push(1)
+print([[], [1]])
+const xs = []
+//! 3: nothing says what is in this array
+//! 4: cannot infer `T`; give the array a type
+//! 5: nothing says what is in this array
+//! 12: nothing says what is in this array

@@ -1,7 +1,7 @@
 import { test } from "test"
 import { Screen, Key } from "ui"
 import { Board, SHOWS, Shows } from "./board"
-import { Panel, fixed, signOf, speed } from "./panel"
+import { Panel, signOf, speed } from "./panel"
 import { appIn, nameIn } from "./system"
 
 const GB = 1000000000
@@ -95,5 +95,5 @@ test("all processes of an app are one, and pictures of apps that are shown are n
   for (let i = 0; i < 40; i++) now.keep([{ path: i == 0 ? "/Applications/Safari.app" : `${i}`, picture: {} }])
   t.is(now.icons.length, 12)
   t.ok(now.knows("/Applications/Safari.app"))
-  t.is([fixed(5.25, 1), speed(999.0)], ["5.3", "999 bytes/sec"])
+  t.is([(5.25).toFixed(1), speed(999.0)], ["5.3", "999 bytes/sec"])
 })

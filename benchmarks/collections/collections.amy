@@ -1,0 +1,97 @@
+// What programs do with maps and arrays all the time, the same in each language. run.py says how it is measured.
+import { now } from "clock"
+import { args } from "process"
+
+// Gets each result before the clock stops, or else a compiler works it out after that.
+extern function srand(seed: u32): void
+
+struct Player { id: i64, score: i64, name: string }
+
+function key(i: i64): i64 { return i * 2654435761 % 4294967296 }
+
+/// Does the same several times, and prints what came out and the least time for each item. What `work` reads is made anew each
+/// time, or else a compiler does the work only once.
+function measure<S>(name: string, items: i64, prepare: () => S, work: (mut state: S) => i64) {
+  let best = 1 << 62
+  let check = 0
+  for (let round = 0; round < 7; round++) {
+    let state = prepare()
+    const start = now()
+    check = work(mut state)
+    unsafe { srand(check as u32) }
+    const time = now() - start
+    if (time < best) best = time
+  }
+  print(`${name} ${check} ${best as f64 / items as f64}`)
+}
+
+function maps<K>(name: string, keys: K[], others: K[], n: i64) {
+  // Small maps are made many times, so that there is something to measure.
+  const times = n < 1000 ? 100000 / n : n < 100000 ? 20 : 1
+  const all = n * times
+  let map = new Map<K, i64>()
+  measure(`${name} add ${n}`, all, () => 0, _ => {
+    let sum = 0
+    for (let t = 0; t < times; t++) {
+      let fresh = new Map<K, i64>()
+      for (let i = 0; i < n; i++) fresh.set(keys[i], i)
+      sum += fresh.size
+    }
+    return sum
+  })
+  for (let i = 0; i < n; i++) map.set(keys[i], i)
+  measure(`${name} find ${n}`, all, () => 0, _ => {
+    let sum = 0
+    for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) sum += map.get(keys[(i * 7919 + 13) % n]) ?? 0
+    return sum
+  })
+  measure(`${name} miss ${n}`, all, () => 0, _ => {
+    let sum = 0
+    for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) if (map.has(others[(i * 7919 + 13) % n])) sum++
+    return sum
+  })
+  measure(`${name} update ${n}`, all, () => 0, _ => {
+    for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) { const at = (i * 7919 + 13) % n; map.set(keys[at], (map.get(keys[at]) ?? 0) + 1) }
+    return map.size
+  })
+  measure(`${name} walk ${n}`, all, () => 0, _ => {
+    let sum = 0
+    for (let t = 0; t < times; t++) for (const [key, value] of map) sum += value
+    return sum % 1000
+  })
+  measure(`${name} delete ${n}`, all, () => {
+    let full: Map<K, i64>[] = []
+    for (let t = 0; t < times; t++) {
+      let fresh = new Map<K, i64>()
+      for (let i = 0; i < n; i++) fresh.set(keys[i], i)
+      full.push(fresh)
+    }
+    return full
+  }, (mut full) => {
+    let sum = 0
+    for (let t = 0; t < times; t++) for (let i = 0; i < n; i++) if (full[t].delete(keys[(i * 7919 + 13) % n])) sum++
+    return sum
+  })
+}
+
+const what = args()[0]
+const n = parseInt(args()[1]) ?? 10
+if (what == "numbers" || what == "texts") {
+  let keys: i64[] = []
+  let others: i64[] = []
+  for (let i = 0; i < n; i++) { keys.push(key(i)); others.push(key(i + n)) }
+  if (what == "numbers") maps("number", keys, others, n)
+  else maps("text", keys.map(k => `key${k}`), others.map(k => `key${k}`), n)
+} else {
+  let numbers: i64[] = []
+  for (let i = 0; i < n; i++) numbers.push(key(i))
+  measure(`map ${n}`, n, () => numbers.map(x => x), xs => { const ys = xs.map(x => x * 3 + 1); return ys[n - 1] + ys.length })
+  measure(`filter ${n}`, n, () => numbers.map(x => x), xs => xs.filter(x => x % 3 == 0).length)
+  measure(`reduce ${n}`, n, () => numbers.map(x => x), xs => xs.reduce((sum, x) => sum + x, 0) % 1000)
+  measure(`chain ${n}`, n, () => numbers.map(x => x), xs => xs.map(x => x * 3 + 1).filter(x => x % 2 == 0).reduce((sum, x) => sum + x, 0) % 1000)
+  measure(`texts ${n}`, n, () => numbers.map(x => x), xs => xs.map(x => `n${x}`).filter(x => x.length > 10).length)
+  measure(`sort numbers ${n}`, n, () => numbers.map(x => x), (mut xs) => { xs.sort((a, b) => a - b); return xs[n / 2] })
+  const players = numbers.map(x => ({ id: x, score: x % 1000, name: `player${x}` }) as Player)
+  measure(`sort structs ${n}`, n, () => players.map(p => ({ id: p.id, score: p.score, name: `${p.name}` }) as Player), (mut ps) => { ps.sort((a, b) => a.score - b.score); return ps[n / 2].id })
+  measure(`sort by name ${n}`, n, () => players.map(p => ({ id: p.id, score: p.score, name: `${p.name}` }) as Player), (mut ps) => { ps.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0); return ps[n / 2].id })
+}

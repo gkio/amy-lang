@@ -62,3 +62,6 @@ impl Sym {
 
 /// The default of a parameter that no call can give: the compiler fills in the place of the call.
 pub const CALLER: &str = "__caller";
+
+/// What the name of the type of a shared variable starts with, if nobody wrote that type.
+pub const TYPE_OF: &str = "typeof ";

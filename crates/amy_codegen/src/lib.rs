@@ -1854,7 +1854,7 @@ impl<'a> Counted<'a> {
     /// be right, since the room for the items is only checked once.
     fn pushes(&self, names: &[String]) -> Vec<&'a [E]> {
         fn leaves(e: &E) -> bool {
-            let mut found = matches!(e.k, K::Break | K::Continue | K::Return(_) | K::Throw(_) | K::Check(..) | K::Catch(..));
+            let mut found = matches!(e.k, K::Break(_) | K::Continue(_) | K::Return(_) | K::Throw(_) | K::Check(..) | K::Catch(..));
             e.each(&mut |child| found |= leaves(child));
             found
         }
@@ -1920,7 +1920,7 @@ impl<'a> Counted<'a> {
             }
             K::Assign(place, _) | K::OpAssign(_, place, _) if !stored(place) => return false,
             K::Int(_) | K::Bool(_) | K::Void | K::Field(..) | K::Deref(_) | K::Un(..) | K::Bin(..) | K::Cast(_) | K::Assign(..)
-            | K::OpAssign(..) | K::Let(..) | K::If(..) | K::Block(_) | K::Seq(..) | K::Continue => {}
+            | K::OpAssign(..) | K::Let(..) | K::If(..) | K::Block(_) | K::Seq(..) | K::Continue(0) => {}
             _ => return false,
         }
         let mut simple = true;
@@ -2461,6 +2461,20 @@ done:
     fn passed_as(&self, t: Ty, way: &Way) -> Vec<String> {
         let Layout { size, align, .. } = self.layout(t).expect("only structs have a way");
         way.parameters(Rules::of(self.p.target), *size, *align)
+    }
+
+    /// The types of the parameters in front of `...`, which a call has to repeat. Without what only says how they go.
+    fn fixed(&self, ways: &[(Ty, Option<Way>)], result: &Option<Way>) -> Vec<String> {
+        let mut types = Vec::from_iter(matches!(result, Some(Way::Address)).then(|| "ptr".to_string()));
+        for (t, way) in ways {
+            let Some(way) = way else {
+                types.push(self.ll(*t).to_string());
+                continue;
+            };
+            let passed = self.passed_as(*t, way);
+            types.extend(passed.iter().map(|part| if part.starts_with("ptr") { "ptr" } else { part.trim_end_matches(abi::ALIGNED) }.to_string()));
+        }
+        types
     }
 
     /// The parameter for the address of a result.
@@ -3510,9 +3524,10 @@ done:
                 self.terminate(format_args!("br label %again"));
                 String::new()
             }
-            K::Break | K::Continue => {
-                let (end, next) = self.code.loops.last().unwrap().clone();
-                let target = if matches!(e.k, K::Break) { end } else { next };
+            K::Break(further) | K::Continue(further) => {
+                let loops = &self.code.loops;
+                let (end, next) = loops[loops.len() - 1 - further].clone();
+                let target = if matches!(e.k, K::Break(_)) { end } else { next };
                 self.terminate(format_args!("br label %{target}"));
                 String::new()
             }
@@ -4410,9 +4425,8 @@ done:
                 let (passed, returned) = self.ways(&external.params, ret);
                 ways = external.params.iter().copied().zip(passed).collect();
                 result = returned;
-                let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
                 let name = if !self.late.is_empty() && external.name.text() == "dlsym" { "amy.dlsym" } else { external.name.text() };
-                (if external.variadic { format!("({}, ...) @{name}", fixed.join(", ")) } else { format!("@{name}") }, true, false)
+                (if external.variadic { format!("({}, ...) @{name}", self.fixed(&ways, &result).join(", ")) } else { format!("@{name}") }, true, false)
             }
             Callee::Kept => {
                 let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };

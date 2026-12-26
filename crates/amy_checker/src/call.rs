@@ -17,6 +17,10 @@ pub(super) struct Target {
     pub receiver: Option<E>,
 }
 
+/// What the standard library calls when a function gets this many arguments instead. A default would have every other call ask
+/// whether it was given, and what the end of a text is depends on the text.
+const WITH_OTHER_COUNT: [(&str, usize, &str); 3] = [("slice", 1, "_sliceFrom"), ("toString", 1, "_toStringWith"), ("parseInt", 2, "parseIntWith")];
+
 /// An argument as written, or one the compiler supplies.
 pub(super) enum Arg {
     Written(Id<Expr>),
@@ -260,6 +264,7 @@ impl Checker<'_> {
             "__read" => (Read, false, 1),
             "__write" => (Write, false, 2),
             "__drop" => (Drop, false, 1),
+            "__forget" => (Forget, false, 1),
             "__address" => (Address, false, 1),
             "__view" | "__text" => (Address, false, 2),
             "__noInline" => (NoInline, false, 0),
@@ -319,6 +324,9 @@ impl Checker<'_> {
         let place = self.expr(args.next().unwrap(), None)?;
         if !place.is_place() {
             return err(place.span, format!("`{name}` needs a place in memory"));
+        }
+        if kind == Forget && !matches!(place.k, K::Local(_)) {
+            return err(place.span, "`__forget` needs a variable");
         }
         let held = place.ty;
         if let (Address, K::Local(l)) = (kind, &place.k) {
@@ -406,6 +414,17 @@ impl Checker<'_> {
             } else {
                 self.types.rollback(before);
             }
+        }
+        // As `inspect` shows it. A tuple and a union have a `format` that asks what they are made of.
+        let shown = match self.types.kind(ty) {
+            T::Struct(id, _) => *id != TUPLE && !self.types.borrows(ty),
+            T::Function(..) | T::Closure(..) | T::Ptr(_) => true,
+            _ => false,
+        };
+        if shown && found.is_none() && private.is_none() && name.text() == "format" {
+            let inspected = self.find(ty, Name::new("_formatShown"), at)?;
+            self.needs_inspector |= inspected.is_none();
+            return Ok(inspected);
         }
         Ok(found.or(private))
     }
@@ -539,8 +558,22 @@ impl Checker<'_> {
         }
     }
 
+    /// The function for this many arguments, see `WITH_OTHER_COUNT`.
+    fn for_count(&mut self, target: Target, given: usize, at: Span) -> Res<Target> {
+        let Decl { func, module, .. } = self.decls[target.decl];
+        let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count == given && *name == func.name.text());
+        let Some((.., other)) = other.filter(|_| self.modules[module].standard) else { return Ok(target) };
+        let Some(ty) = target.receiver.as_ref().map(|receiver| receiver.ty) else {
+            return Ok(Target { decl: self.function_of(module, other), ..target });
+        };
+        Ok(match self.find(ty, Name::new(other), at)? {
+            Some((decl, targs)) => Target { decl, targs, ..target },
+            None => target,
+        })
+    }
+
     pub(super) fn apply(&mut self, target: Target, explicit: List<TyExpr>, mut args: Vec<Arg>, hint: Option<Ty>, span: Span) -> Res<E> {
-        let Target { decl: id, mut targs, receiver } = target;
+        let Target { decl: id, mut targs, receiver } = self.for_count(target, args.len(), span)?;
         let Decl { func, module, .. } = self.decls[id];
         let ast = &self.modules[module].module.ast;
         // The mathematics of the standard library cannot do any harm.
@@ -584,6 +617,9 @@ impl Checker<'_> {
             let (this, _) = params.next().unwrap();
             checked.push(self.pass_to(this, receiver)?);
         }
+        if args.iter().any(|arg| matches!(arg, Arg::Written(arg) if matches!(self.ast().exprs[*arg].kind, ExprKind::Named(..)))) {
+            args = self.by_name(func, ast, checked.len(), args, self.modules[self.decls[id].module].standard, span)?;
+        }
         self.place_block(func, checked.len(), &mut args)?;
         // The places of calls come last, and the compiler fills them in.
         let is_place = |p: &Param| p.default.is_some_and(|value| matches!(ast.exprs[value].kind, ExprKind::Ident(name) if name.text() == amy_ast::symbol::CALLER));
@@ -591,6 +627,12 @@ impl Checker<'_> {
         let defaults = func.params.iter().filter_map(|p| p.default);
         let least = params.len() - defaults.clone().count();
         if given < least || given > most && !func.variadic {
+            let other = WITH_OTHER_COUNT.iter().find(|(name, count, _)| *count != given && *name == func.name.text());
+            let (least, most) = match other.filter(|_| self.modules[module].standard) {
+                Some((_, count, _)) => (least.min(*count), most.max(*count)),
+                None => (least, most),
+            };
+            let (least, most, given) = (least - func.shared, most - func.shared, given - func.shared);
             let want = if func.variadic { format!("at least {least}") } else if least == most { most.to_string() } else { format!("{least} to {most}") };
             return err(span, format!("`{}` {}", func.name, super::takes(want, "argument", given)));
         }
@@ -633,7 +675,14 @@ impl Checker<'_> {
         }
         for (i, ((at, arg), wanted)) in functions.into_iter().zip(signature.functions.iter().cloned()).enumerate() {
             let function = match arg {
-                Arg::Written(arg) => self.function_argument(arg, wanted)?,
+                Arg::Written(arg) => {
+                    let known = self.closures.len();
+                    let function = self.function_argument(arg, wanted)?;
+                    if func.name.text() == "sort" && self.modules[self.decls[id].module].standard && self.closures.len() > known {
+                        self.compare_differences();
+                    }
+                    function
+                }
                 Arg::Default(arrow) => self.apart(self.decls[id].module, |c| c.function_argument(arrow, wanted))?,
                 Arg::Body(plan) => self.body_function(&plan, wanted)?,
                 Arg::Made(_) => return err(span, format!("`{}` takes a function, so it can only be called; call it in a new function: `x => ...`", func.name)),
@@ -670,6 +719,34 @@ impl Checker<'_> {
             T::Ref(inner) => node(K::Deref(call.into()), inner, span),
             _ => call,
         })
+    }
+
+    /// Puts arguments that say which parameter they are for in the order of those. `before` says how many are there already.
+    fn by_name(&self, func: &Func, defaults: &Ast, before: usize, args: Vec<Arg>, is_tag: bool, span: Span) -> Res<Vec<Arg>> {
+        let ast = self.ast();
+        let (named, mut sorted): (Vec<_>, Vec<_>) = args.into_iter().partition(|arg| matches!(arg, Arg::Written(arg) if matches!(ast.exprs[*arg].kind, ExprKind::Named(..))));
+        let mut named: Vec<_> = named.into_iter().map(|arg| {
+            let Arg::Written(arg) = arg else { unreachable!("only these have names") };
+            let ExprKind::Named(name, value) = ast.exprs[arg].kind else { unreachable!("just asked") };
+            (name, value, ast.exprs[arg].span)
+        }).collect();
+        for param in &func.params[(before + sorted.len()).min(func.params.len())..] {
+            if let Some(at) = named.iter().position(|(name, ..)| *name == param.name) {
+                sorted.push(Arg::Written(named.remove(at).1));
+            } else if let Some(value) = param.default {
+                if !matches!(defaults.exprs[value].kind, ExprKind::Ident(name) if name.text() == amy_ast::symbol::CALLER) {
+                    sorted.push(Arg::Default(value));
+                }
+            } else {
+                return err(span, format!("`{}` needs `{}`", func.name, param.name));
+            }
+        }
+        match named.first() {
+            // The program did not write the function, but a tag.
+            Some((name, _, at)) if is_tag => err(*at, format!("there is no attribute `{}` here", name.text().replace('_', "-"))),
+            Some((name, _, at)) => err(*at, format!("`{}` has no `{name}`", func.name)),
+            None => Ok(sorted),
+        }
     }
 
     /// Moves a block that was written after the call to where the function wants it: `row({ gap: 4 }) { ... }` is

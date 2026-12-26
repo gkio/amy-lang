@@ -3,6 +3,7 @@ use amy_ast::intern::Name;
 use amy_ast::symbol::{KEYWORDS, PUNCT};
 use amy_ast::symbol::Sym::{self, *};
 use amy_common::source::{err, Res, Source, Span};
+use crate::markup::{Hole, Place, Tag};
 use std::ops::Range;
 
 /// For each ASCII byte, the range of `PUNCT` entries that start with it.
@@ -37,6 +38,14 @@ pub enum Tok {
     HoleOpen,
     HoleClose,
     TemplateClose,
+    /// An element is `TagOpen`, then attributes, then `TagEnd`, what is in it, and `TagClose`. The last one is always there, also
+    /// for `<br>` and where HTML lets a file leave it out. What is in it are elements, `Str`, and `HoleOpen ... HoleClose` with
+    /// code. A name that starts with a small letter is in small letters.
+    TagOpen(Name),
+    /// Its value follows, if it has one: `Str`, `HoleOpen ... HoleClose`, or a template.
+    Attr(Name),
+    TagEnd,
+    TagClose(Name),
     Eof,
 }
 
@@ -75,19 +84,21 @@ pub fn lex_partly(source: Source, cursor: Option<usize>) -> Tokens {
     lexer.out
 }
 
-struct Lexer {
-    source: Source,
-    bytes: &'static [u8],
-    pos: usize,
-    out: Tokens,
-    /// For each open `${`, how many `{` are open inside it.
-    holes: Vec<u32>,
+pub(crate) struct Lexer {
+    pub(crate) source: Source,
+    pub(crate) bytes: &'static [u8],
+    pub(crate) pos: usize,
+    pub(crate) out: Tokens,
+    /// What each `}` ends that is not an ordinary one, and how many `{` are open inside it.
+    pub(crate) holes: Vec<(Hole, u32)>,
+    /// The elements that are open.
+    pub(crate) tags: Vec<Tag>,
     /// Token indices of `<` that may still open type arguments.
     angles: Vec<u32>,
     /// The `<` matched by the token just pushed, if that was its `>`.
     closed: Option<u32>,
     /// Whether to go on after a mistake.
-    partly: bool,
+    pub(crate) partly: bool,
     cursor: Option<usize>,
     /// What to leave out, the next one last.
     others: Vec<Range<usize>>,
@@ -114,6 +125,7 @@ impl Lexer {
             // Code averages a token per three or four bytes; guessing low costs one regrowth.
             out: Tokens { list: Vec::with_capacity(source.text.len() / 4 + 1), numbers: Vec::new() },
             holes: Vec::new(),
+            tags: Vec::new(),
             angles: Vec::new(),
             closed: None,
             partly: false,
@@ -122,19 +134,19 @@ impl Lexer {
         }
     }
 
-    fn peek(&self, ahead: usize) -> u8 {
+    pub(crate) fn peek(&self, ahead: usize) -> u8 {
         self.bytes.get(self.pos + ahead).copied().unwrap_or(0)
     }
 
-    fn span(&self, lo: usize) -> Span {
+    pub(crate) fn span(&self, lo: usize) -> Span {
         Span { lo: self.source.base + lo as u32, hi: self.source.base + self.pos as u32 }
     }
 
-    fn mistake(&self, span: Span, msg: impl Into<String>) -> Res<()> {
+    pub(crate) fn mistake(&self, span: Span, msg: impl Into<String>) -> Res<()> {
         if self.partly { Ok(()) } else { err(span, msg) }
     }
 
-    fn push(&mut self, tok: Tok, lo: usize, nl: bool) {
+    pub(crate) fn push(&mut self, tok: Tok, lo: usize, nl: bool) {
         self.match_angles(tok);
         self.out.list.push(Token { tok, span: self.span(lo), nl });
     }
@@ -175,8 +187,10 @@ impl Lexer {
                 continue;
             }
             if lo == self.bytes.len() {
-                if !self.holes.is_empty() {
-                    self.mistake(self.span(lo), "unterminated `${` in template literal")?;
+                match self.holes.last() {
+                    Some((Hole::Template, _)) => self.mistake(self.span(lo), "unterminated `${` in template literal")?,
+                    Some(_) => self.mistake(self.span(lo), "expected `}`, found end of input")?,
+                    None => {}
                 }
                 self.push(Tok::Eof, lo, nl);
                 return Ok(());
@@ -196,17 +210,27 @@ impl Lexer {
                     Tok::Str(text)
                 }
                 b if is_word(b) => self.word(),
+                b'<' if self.starts_tag(nl) => {
+                    self.begin_tag(nl)?;
+                    continue;
+                }
                 _ => Tok::Sym(self.punct()?),
             };
             match (tok, self.holes.last_mut()) {
-                (Tok::Sym(RBrace), Some(0)) => {
+                (Tok::Sym(RBrace), Some((hole, 0))) => {
+                    let hole = *hole;
                     self.holes.pop();
                     self.push(Tok::HoleClose, lo, nl);
-                    self.template_text(lo)?;
+                    match hole {
+                        Hole::Template => self.template_text(lo)?,
+                        Hole::Child => self.markup(Place::Content)?,
+                        Hole::Value => self.markup(Place::Tag)?,
+                        Hole::Quoted(quote) => self.markup(Place::Quoted(quote))?,
+                    }
                     continue;
                 }
-                (Tok::Sym(LBrace), Some(open)) => *open += 1,
-                (Tok::Sym(RBrace), Some(open)) => *open -= 1,
+                (Tok::Sym(LBrace), Some((_, open))) => *open += 1,
+                (Tok::Sym(RBrace), Some((_, open))) => *open -= 1,
                 _ => {}
             }
             self.push(tok, lo, nl);
@@ -337,7 +361,7 @@ impl Lexer {
         } else {
             self.pos += 2;
             self.push(Tok::HoleOpen, lo, false);
-            self.holes.push(0);
+            self.holes.push((Hole::Template, 0));
         }
         Ok(())
     }
@@ -503,6 +527,12 @@ mod tests {
         let deep = "`${".repeat(100_000);
         for src in [&deep, "\"abc", "'a\n'", "`a${1", "`a", "/* x", "99999999999999999999", "0x", "\"\\q\"", "\"\\", "\"\\u{", "\"\\é\"", "§", "1e", "é"] {
             assert!(lex_str(src).is_err(), "{:?} should be rejected", &src[..src.len().min(20)]);
+        }
+        let deep = "<b>".repeat(100_000);
+        for src in [&deep, "<b", "<b a", "<b a=", "<b a=\"x", "<b>{1", "<b>{1</b>", "<b>}</b>", "<b></i>", "</b>", "<!--", "<style>", "<script></script>", "<b>&#"] {
+            assert!(lex_str(src).is_err(), "{:?} should be rejected", &src[..src.len().min(20)]);
+            // Whoever is still writing it gets tokens anyway.
+            lex_partly(Source { text: src.to_string().leak(), base: 0, standard: false }, None);
         }
     }
 }
