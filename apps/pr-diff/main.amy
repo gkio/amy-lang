@@ -1,0 +1,98 @@
+//! PR Diff: reads pull requests of GitHub. `amy run main.amy [address, or a file with a diff]`.
+import { Channel } from "channels"
+import { now } from "clock"
+import { exists, openFile } from "fs"
+import { args, quit } from "process"
+import { Mutex } from "shared"
+import { Group } from "tasks"
+import { wake, window } from "ui"
+import { App, Job, Shared } from "./app"
+import { Bench } from "./bench"
+import { describe, diff, environment } from "./fetch"
+import { Part, Reader } from "./patch"
+import { store } from "./settings"
+
+/// Large enough that few parts are made, and small enough that the first files are there at once.
+const LEAST = 262144
+
+/// Hands over files. Returns whether somebody still wants more of them.
+function put(shared: Mutex<Shared>, turn: i64, own part: Part): bool {
+  let moved = [part]
+  let wanted = false
+  shared.use(s => {
+    wanted = s.wants(turn)
+    const part = moved.pop()
+    if (wanted && part != null) s.parts.push(part)
+  })
+  if (wanted) wake()
+  return wanted
+}
+
+function get(shared: Mutex<Shared>, job: Job) {
+  const turn = job.turn
+  let reader = new Reader()
+  let first = true
+  const take = (text: string): bool => {
+    // The first files should be seen as soon as they are there.
+    const part = reader.take(text, first ? 1 : LEAST)
+    if (part == null) return shared.use(s => s.wants(turn))
+    first = false
+    return put(shared, turn, part)
+  }
+  let error = ""
+  let hidden = false
+  try {
+    const pull = job.pull
+    if (pull != null) hidden = diff(pull, job.commit, job.hidden, take)
+    else {
+      let file = openFile(job.path)
+      let text = ""
+      while (file.read(mut text) > 0) { if (!take(text)) return; text.clear() }
+    }
+    const last = reader.finish()
+    if (last != null) put(shared, turn, last)
+  } catch (e) { error = e.message.clone() }
+  shared.use(s => { if (s.wants(turn)) { s.done = true; s.hidden = hidden; if (error != "") s.error = error.clone() } })
+  wake()
+}
+
+function tell(shared: Mutex<Shared>, job: Job) {
+  const pull = job.pull
+  const request = job.request
+  if (pull == null) return
+  try {
+    describe(pull, (own info, own commits) => {
+      let moved = [info]
+      let wanted = false
+      shared.use(s => {
+        wanted = s.tells(request)
+        if (!wanted) return
+        s.info = moved.pop()
+        for (const c of commits) s.commits.push(c.copy())
+      })
+      wake()
+      return wanted
+    })
+  } catch (e) { shared.use(s => { if (s.tells(request)) s.error = e.message.clone() }); wake() }
+}
+
+const shared = new Mutex({} as Shared)
+const diffs = new Channel<Job>(8)
+const infos = new Channel<Job>(8)
+let app = new App(diffs.sender(), infos.sender())
+const group = new Group()
+group.thread(jobs => { try { while (true) { const job = jobs.receive(); if (job == null) return; get(shared, job) } } catch { } }, diffs)
+group.thread(jobs => { try { while (true) { const job = jobs.receive(); if (job == null) return; tell(shared, job) } } catch { } }, infos)
+
+const measured = environment("PRDIFF_BENCH") != ""
+let bench: Bench = new Bench(now())
+const given = args()
+if (given.length > 0) app.open(exists(given[0]) && !given[0].startsWith("/") ? `${environment("PWD")}/${given[0]}` : given[0])
+try window("PR Diff", { width: measured ? 900 : 1280, height: measured ? 632 : 820, minWidth: 720, minHeight: 420 }) {
+  const began = now()
+  app.show(shared)
+  if (measured) bench.step(mut app, began)
+}
+store(app.settings)
+// Not after a thread that may still wait for the network.
+quit(0)

@@ -193,16 +193,18 @@ amy build --dmg apps/equalizer/main.amy -o AmyEqualizer.dmg
 
 <img alt="The equalizer: rows for Output, Boost and Input, and one for each app with a brass slider, red lamps and an output. The ten bands of Music are open." src="apps/equalizer/images/music.webp" width="520">
 
-### Amy Edit and System Status
+### Amy Edit, PR Diff and System Status
 
 <img align="right" alt="The panel of System Status: storage, battery, processors, memory, network and other disks" src="apps/stats/images/panel.webp" width="190">
 
 [Amy Edit](apps/edit/README.md) is a text editor with many cursors and 56 themes that opens 100 MB in 19 ms.
-[System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. Both are
-apps of about 0.5 MB to download:
+[PR Diff](apps/pr-diff/README.md) reads pull requests of GitHub, and scrolls through 5,394 files with 120 pictures a second.
+[System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. All are
+small apps:
 
 ```sh
 amy build --dmg apps/edit/main.amy -o AmyEdit.dmg
+amy build --dmg apps/pr-diff/main.amy -o PRDiff.dmg
 amy build --dmg apps/stats/main.amy -o SystemStatus.dmg
 ```
 

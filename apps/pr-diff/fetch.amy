@@ -1,0 +1,211 @@
+//! Gets a pull request. Public ones come from the address that ends in `.diff`: it has no limit of 300 files as the API has, and
+//! arrives piece by piece. For private ones there is the API, and git for those that are too large for it.
+import { exists } from "fs"
+import { systemError } from "system"
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function strlen(text: Ptr<u8>): i64
+extern function pipe(ends: Ptr<i32>): i32
+extern function fcntl(file: i32, what: i32, ...): i32
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function close(file: i32): i32
+extern function kill(id: i32, signal: i32): i32
+extern function waitpid(id: i32, status: Ptr<i32>, options: i32): i32
+extern function posix_spawnp(to: Ptr<i32>, name: Ptr<u8>, files: Ptr<u64>, options: Ptr<u64>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function posix_spawn_file_actions_init(files: Ptr<u64>): i32
+extern function posix_spawn_file_actions_addopen(files: Ptr<u64>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32
+extern function posix_spawn_file_actions_adddup2(files: Ptr<u64>, from: i32, to: i32): i32
+extern function posix_spawn_file_actions_destroy(files: Ptr<u64>): i32
+
+export function environment(name: string): string {
+  const key = `${name}\0`
+  const bytes = key.bytes()
+  unsafe { const value = getenv(__address(bytes[0])); return value == null ? "" : __text(value, strlen(value)).clone() }
+}
+function address(text: string): Ptr<u8> { const bytes = text.bytes(); unsafe { return __address(bytes[0]) } }
+
+/// Where programs are. An app that is started from the Dock does not get the PATH of the shell.
+function folders(): string { return `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${environment("PATH")}` }
+/// `posix_spawnp` would look in the PATH of this program, and not in the one for the other.
+function placeOf(program: string): string {
+  for (const folder of folders().split(":")) if (exists(`${folder}/${program}`)) return `${folder}/${program}`
+  return program.clone()
+}
+
+/// Another program while it runs. Its errors come out between its output, and dropping it ends it.
+export struct Program {
+  _id: i32
+  _end: i32
+  _room: u8[]
+
+  static start(words: string[]): Program throws {
+    let ends: i32[2]
+    let id: i32 = 0
+    unsafe {
+      if (pipe(__address(ends[0])) != 0) throw systemError("cannot start", words[0])
+      for (const end of [ends[0], ends[1]]) fcntl(end, 2, 1 as i32)
+      const texts = words.map(word => `${word}\0`)
+      const file = `${placeOf(words[0])}\0`
+      const settings = [`PATH=${folders()}\0`, "GIT_TERMINAL_PROMPT=0\0"]
+      for (const name of ["HOME", "USER", "TMPDIR", "LANG", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "HTTPS_PROXY", "https_proxy"]) {
+        const value = environment(name)
+        if (value != "") settings.push(`${name}=${value}\0`)
+      }
+      const arguments: Ptr<u8>[] = texts.map(text => address(text))
+      arguments.push(null)
+      const environs: Ptr<u8>[] = settings.map(text => address(text))
+      environs.push(null)
+      let files: u64[64]
+      const nothing = "/dev/null\0"
+      posix_spawn_file_actions_init(__address(files[0]))
+      posix_spawn_file_actions_addopen(__address(files[0]), 0, address(nothing), 0, 0)
+      posix_spawn_file_actions_adddup2(__address(files[0]), ends[1], 1)
+      posix_spawn_file_actions_adddup2(__address(files[0]), ends[1], 2)
+      const failed = posix_spawnp(__address(id), address(file), __address(files[0]), null, __address(arguments[0]), __address(environs[0]))
+      posix_spawn_file_actions_destroy(__address(files[0]))
+      close(ends[1])
+      if (failed != 0) { close(ends[0]); throw new Error(failed == 2 ? `${words[0]} is not installed` : `cannot start ${words[0]}: error ${failed}`, "NO_PROGRAM") }
+    }
+    let room: u8[] = Array.withRoom(65536)
+    for (let i = 0; i < 65536; i++) room.push(0)
+    return { _id: id, _end: ends[0], _room: room }
+  }
+
+  /// Adds what came to `text`. Returns false at the end.
+  mut more(mut text: string): bool {
+    unsafe {
+      const size = read(this._end, __address(this._room[0]), this._room.length)
+      if (size <= 0) return false
+      text += __text(__address(this._room[0]), size)
+      return true
+    }
+  }
+
+  /// Waits for its end and returns its status.
+  mut finish(): i64 {
+    let status: i32 = 0
+    unsafe { if (this._id > 0) waitpid(this._id, __address(status), 0) }
+    this._id = 0
+    return (status >> 8 & 255) as i64 + (status & 127) as i64 * 256
+  }
+
+  mut drop() {
+    unsafe {
+      close(this._end)
+      if (this._id > 0) { kill(this._id, 15); let status: i32 = 0; waitpid(this._id, __address(status), 0) }
+    }
+  }
+}
+
+/// Runs a program to its end and returns what it wrote.
+export function output(words: string[]): string throws {
+  let program = try Program.start(words)
+  let text = ""
+  while (program.more(mut text)) { }
+  if (program.finish() != 0) throw new Error(text.trim().clone(), "FAILED")
+  return text
+}
+
+/// `owner/name` and a number.
+export struct Pull { repo: string, number: i64 }
+extend Pull { url(): string { return `https://github.com/${this.repo}/pull/${this.number}` } }
+
+/// Takes addresses, with and without `https://` and whatever comes after the number, and `owner/name#12`.
+export function pullOf(text: string): Pull | null {
+  let rest = text.trim().clone()
+  for (const start of ["https://", "http://", "www.", "github.com/"]) if (rest.startsWith(start)) rest = rest.slice(start.length, rest.length).clone()
+  const parts = rest.replaceAll("#", "/pull/").split("/")
+  if (parts.length < 4 || parts[2] != "pull" || !isName(parts[0]) || !isName(parts[1])) return null
+  let end = 0
+  while (end < parts[3].length && parts[3][end] >= "0" && parts[3][end] <= "9") end += 1
+  const number = parseInt(parts[3].slice(0, end))
+  return number == null ? null : { repo: `${parts[0]}/${parts[1]}`, number }
+}
+/// It becomes a part of addresses and of words for other programs.
+function isName(text: string): bool {
+  return text != "" && !text.startsWith("-") && text.bytes().every(b => b >= "a" && b <= "z" || b >= "A" && b <= "Z" || b >= "0" && b <= "9" || b == "-" || b == "_" || b == ".")
+}
+
+export struct Commit { oid: string, title: string, date: string, author: string }
+extend Commit { copy(): Commit { return { oid: this.oid.clone(), title: this.title.clone(), date: this.date.clone(), author: this.author.clone() } } }
+export struct Info { title: string, number: i64, state: string, draft: bool, author: string, base: string, head: string, baseOid: string, headOid: string, count: i64 }
+
+struct User { login: string }
+struct Who { name: string | null, user: User | null }
+struct Told { oid: string, messageHeadline: string, committedDate: string, author: Who | null }
+struct Node { commit: Told }
+struct Page { hasNextPage: bool, endCursor: string | null }
+struct Commits { totalCount: i64, pageInfo: Page, nodes: Node[] }
+struct Request { title: string, number: i64, state: string, isDraft: bool, author: User | null, baseRefName: string, headRefName: string, baseRefOid: string, headRefOid: string, commits: Commits }
+struct Repository { pullRequest: Request }
+struct Data { repository: Repository }
+struct Reply { data: Data }
+
+const QUESTION = "query($o:String!,$r:String!,$n:Int!,$after:String){repository(owner:$o,name:$r){pullRequest(number:$n){title number state isDraft author{login} baseRefName headRefName baseRefOid headRefOid commits(first:100,after:$after){totalCount pageInfo{hasNextPage endCursor} nodes{commit{oid messageHeadline committedDate author{name user{login}}}}}}}}"
+
+/// Tells `found` about the request as soon as the first 100 commits are there, and then about each 100 more, until that says no.
+export function describe(pull: Pull, found: (own info: Info, own commits: Commit[]) => bool): void throws {
+  const slash = pull.repo.indexOf("/") ?? 0
+  let after = ""
+  while (true) {
+    const words = ["gh", "api", "graphql", "-f", `query=${QUESTION}`, "-f", `o=${pull.repo.slice(0, slash)}`, "-f", `r=${pull.repo.slice(slash + 1, pull.repo.length)}`, "-F", `n=${pull.number}`]
+    if (after != "") { words.push("-f"); words.push(`after=${after}`) }
+    const reply: Reply = try JSON.parse(try output(words))
+    const r = reply.data.repository.pullRequest
+    let commits: Commit[] = []
+    for (const node of r.commits.nodes) {
+      const c = node.commit
+      let author = "unknown"
+      if (c.author != null) author = c.author.user != null ? c.author.user.login.clone() : (c.author.name ?? "unknown").clone()
+      commits.push({ oid: c.oid.clone(), title: c.messageHeadline.clone(), date: c.committedDate.clone(), author })
+    }
+    const info: Info = {
+      title: r.title.clone(), number: r.number, state: r.state.clone(), draft: r.isDraft, author: r.author == null ? "ghost" : r.author.login.clone(),
+      base: r.baseRefName.clone(), head: r.headRefName.clone(), baseOid: r.baseRefOid.clone(), headOid: r.headRefOid.clone(), count: r.commits.totalCount,
+    }
+    if (!found(info, commits) || !r.commits.pageInfo.hasNextPage) return
+    after = (r.commits.pageInfo.endCursor ?? "").clone()
+  }
+}
+
+/// Hands the diff of a request, or of one of its commits, to `take` while it arrives, until that says no.
+export function diff(pull: Pull, commit: string, hidden: bool, take: (text: string) => bool): bool throws {
+  const page = commit == "" ? `${pull.url()}.diff` : `https://github.com/${pull.repo}/commit/${commit}.diff`
+  // `-f` says nothing about a page that is not there, which is what private ones look like.
+  let came = false
+  const status = hidden ? 22 : try stream(["curl", "-sfL", "--compressed", "--max-time", "120", page], text => { came = true; return take(text) })
+  if (status == 0) return false
+  // Starting again would show the same files twice.
+  if (came) throw new Error("The connection broke before all files were there. Load it again.", "BROKEN")
+  const api = commit == "" ? `repos/${pull.repo}/pulls/${pull.number}` : `repos/${pull.repo}/commits/${commit}`
+  try { take(output(["gh", "api", "-H", "Accept: application/vnd.github.diff", api])); return true } catch (e) {
+    if (commit != "" || !e.message.includes("HTTP 406")) throw e
+  }
+  try withGit(pull, take)
+  return true
+}
+
+function stream(words: string[], take: (text: string) => bool): i64 throws {
+  let program = try Program.start(words)
+  let text = ""
+  while (program.more(mut text)) { if (!take(text)) return 0; text.clear() }
+  return program.finish()
+}
+
+/// Only two commits with their folders, and then the files that differ, all at once.
+export function withGit(pull: Pull, take: (text: string) => bool): void throws {
+  const base = (try output(["gh", "api", `repos/${pull.repo}/pulls/${pull.number}`, "--jq", ".base.sha + \" \" + .head.sha"])).trim().split(" ")
+  const [from, to] = [base[0], base[1]]
+  const start = (try output(["gh", "api", `repos/${pull.repo}/compare/${from}...${to}?per_page=1`, "--jq", ".merge_base_commit.sha"])).trim().clone()
+  const folder = (try output(["mktemp", "-d", "-t", "prdiff"])).trim().clone()
+  try {
+    output(["git", "init", "-q", "--bare", folder])
+    const settings = ["remote.origin.url", `https://github.com/${pull.repo}.git`, "remote.origin.promisor", "true", "remote.origin.partialclonefilter", "blob:none", "credential.helper", "!gh auth git-credential"]
+    for (let i = 0; i < settings.length; i += 2) output(["git", "-C", folder, "config", settings[i], settings[i + 1]])
+    output(["git", "-C", folder, "fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin", start, to])
+    stream(["git", "-C", folder, "diff", "--no-color", "--no-ext-diff", start, to], take)
+  } catch (e) { forget(folder); throw e }
+  forget(folder)
+}
+/// `mktemp` made it for this alone.
+function forget(folder: string) { if (folder.includes("prdiff")) try { output(["rm", "-rf", folder]) } catch { } }

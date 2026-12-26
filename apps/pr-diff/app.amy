@@ -1,0 +1,498 @@
+//! The window. All of it is described anew for each picture, from what `App` knows.
+import { Pen, animate, block, button, canvas, copy, css, input, key, list, option, popup, row, shortcut, space, splitter, text, theme } from "ui"
+import { Sender } from "channels"
+import { Mutex } from "shared"
+import { now } from "clock"
+import { min } from "math"
+import { Part } from "./patch"
+import { Commit, Info, Pull, pullOf } from "./fetch"
+import { Act, Item, Lay, View } from "./view"
+import { Row, isExcluded, order, rowsOf } from "./tree"
+import { Colors, colors } from "./colors"
+import { Signs, browse } from "./signs"
+import { Settings, load, store } from "./settings"
+
+extern function time(at: Ptr<i64>): i64
+
+/// What to get: a request, one commit of it, or a file on this computer. The threads drop what belongs to an older `turn`.
+export struct Job { turn: i64, request: i64 = 0, pull: Pull | null = null, commit: string = "", path: string = "", hidden: bool = false }
+/// What the threads found.
+export struct Shared { turn: i64 = 0, request: i64 = 0, parts: Part[] = [], info: Info | null = null, commits: Commit[] = [], error: string = "", done: bool = false, hidden: bool = false }
+extend Shared {
+  /// Whether nobody asked for other files since. Whoever comes first with a new number throws away what is there.
+  mut wants(turn: i64): bool {
+    if (turn > this.turn) { this.turn = turn; this.parts.clear(); this.error = ""; this.done = false; this.hidden = false }
+    return this.turn == turn
+  }
+  /// The same for the request, which stays while somebody goes through its commits.
+  mut tells(request: i64): bool {
+    if (request > this.request) { this.request = request; this.info = null; this.commits.clear() }
+    return this.request == request
+  }
+}
+
+enum Menu { None, Commits, Settings, Exclude }
+const STATUS = ["doc.badge.ellipsis", "doc.badge.plus", "xmark.bin", "arrow.right.doc.on.clipboard"]
+
+export struct App {
+  parts: Part[] = []
+  items: Item[] = []
+  lays: Lay[] = []
+  view: View
+  /// All files in the order of the tree.
+  _order: i64[] = []
+  _rows: Row[] = []
+  _closed: Map<string, bool>
+  _dirty: bool = false
+  /// The same for the rows of the tree alone.
+  _folded: bool = false
+
+  turn: i64 = 0
+  _request: i64 = 0
+  _pull: Pull | null = null
+  _info: Info | null = null
+  _commits: Commit[] = []
+  _commit: string = ""
+  loading: bool = false
+  _error: string = ""
+  _url: string = ""
+  _asks: i64 = 0
+  _filter: string = ""
+  _files: bool = true
+  _menu: Menu
+  _copied: i64 = 0
+  settings: Settings
+  signs: Signs
+  _look: Colors
+  _picks: Sender<Job>
+  _tells: Sender<Job>
+
+  static new(own diffs: Sender<Job>, own infos: Sender<Job>): App {
+    const settings = load()
+    let view = new View()
+    view.split = settings.split
+    view.wrap = settings.wrap
+    return { view, _closed: new Map<string, bool>(), _menu: Menu.None, _url: settings.last.clone(), settings, signs: new Signs(), _look: colors(true), _picks: diffs, _tells: infos }
+  }
+
+  // ---- getting it ----
+
+  mut open(address: string) {
+    this._error = ""
+    if (address.trim().startsWith("/")) { this._begin(); this._pull = null; this._send({ turn: this.turn, path: address.trim().clone() }, false); return }
+    const pull = pullOf(address)
+    if (pull == null) { this._error = "This is no address of a pull request. It looks like github.com/owner/name/pull/12."; return }
+    this._begin()
+    this._request += 1
+    this._info = null
+    this._commits = []
+    this._commit = ""
+    this._closed.clear()
+    this._filter = ""
+    this._files = true
+    this._url = pull.url()
+    this.settings.last = pull.url()
+    store(this.settings)
+    this._pull = { repo: pull.repo.clone(), number: pull.number }
+    this._send({ turn: this.turn, pull }, true)
+  }
+  mut _pick(commit: string) {
+    if (this._pull == null) return
+    const pull: Pull = { repo: this._pull.repo.clone(), number: this._pull.number }
+    this._begin()
+    this._commit = commit.clone()
+    this._files = true
+    this._send({ turn: this.turn, pull, commit: commit.clone() }, false)
+  }
+  mut _begin() {
+    this.turn += 1
+    this.loading = true
+    this.parts = []
+    this.items = []
+    this.lays = []
+    this._order = []
+    this._rows = []
+    this.view.clear()
+  }
+  _send(job: Job, all: bool) {
+    const pull = job.pull
+    try {
+      if (all && pull != null) this._tells.send({ turn: job.turn, request: this._request, pull: { repo: pull.repo.clone(), number: pull.number } })
+      this._picks.send({ turn: job.turn, pull: pull == null ? null : { repo: pull.repo.clone(), number: pull.number }, commit: job.commit.clone(), path: job.path.clone(), hidden: pull != null && this.settings.hidden.includes(pull.repo) })
+    } catch { }
+  }
+
+  /// Takes over what the threads found since the last picture.
+  mut take(shared: Mutex<Shared>) {
+    const [turn, request] = [this.turn, this._request]
+    let fresh: Part[] = []
+    let info: Info | null = null
+    let commits: Commit[] = []
+    let error = ""
+    let [done, hidden] = [false, false]
+    shared.use(s => {
+      s.wants(turn)
+      s.tells(request)
+      while (true) { const part = s.parts.pop(); if (part == null) break; fresh.push(part) }
+      const i = s.info
+      if (i != null) info = { title: i.title.clone(), number: i.number, state: i.state.clone(), draft: i.draft, author: i.author.clone(), base: i.base.clone(), head: i.head.clone(), baseOid: i.baseOid.clone(), headOid: i.headOid.clone(), count: i.count }
+      s.info = null
+      for (const c of s.commits) commits.push(c.copy())
+      s.commits.clear()
+      error = s.error.clone()
+      s.error = ""
+      done = s.done
+      hidden = s.hidden
+    })
+    if (info != null) this._info = info
+    for (const c of commits) this._commits.push(c.copy())
+    if (error != "") this._error = error
+    if (done) this.loading = false
+    const pull = this._pull
+    if (hidden && pull != null && !this.settings.hidden.includes(pull.repo)) { this.settings.hidden.push(pull.repo.clone()); store(this.settings) }
+    if (fresh.length == 0) return
+    // The last one comes out first.
+    while (true) { const part = fresh.pop(); if (part == null) break; this._add(part) }
+    this._dirty = true
+  }
+
+  mut _add(own part: Part) {
+    const at = this.parts.length
+    const pull = this._pull
+    const viewed = pull == null ? null : this.settings.viewed.get(pull.url())
+    for (let i = 0; i < part.files.length; i++) {
+      const path = part.files[i].path.clone()
+      const seen = viewed != null && viewed.includes(path)
+      this.items.push({ part: at, file: i, path, viewed: seen, collapsed: seen, excluded: isExcluded(path, this.settings.excludes) })
+    }
+    this.parts.push(part)
+  }
+
+  mut _arrange() {
+    if (this._dirty) {
+      this._dirty = false
+      for (let i = this._order.length; i < this.items.length; i++) this._order.push(i)
+      const items = this.items
+      this._order.sort((a, b) => order(items[a].path, items[b].path))
+      this._folded = true
+      const filter = lower(this._filter)
+      this.view.arrange(this._order.filter(i => !items[i].excluded && !items[i].hidden && (filter == "" || lower(items[i].path).includes(filter))))
+    }
+    if (this._folded) {
+      this._folded = false
+      const filter = lower(this._filter)
+      const found: i64[] = this._order.filter(i => filter == "" || lower(this.items[i].path).includes(filter))
+      const none = new Map<string, bool>()
+      this._rows = rowsOf(found.map(i => this.items[i].path.clone()), filter == "" ? this._closed : none)
+      for (mut r of this._rows) if (r.file >= 0) r.file = found[r.file]
+    }
+  }
+
+  mut _view(item: i64) {
+    const viewed = !this.items[item].viewed
+    this.items[item].viewed = viewed
+    this.items[item].collapsed = viewed
+    this.view.touch()
+    const pull = this._pull
+    if (pull == null) return
+    this.settings.viewed.set(pull.url(), this.items.filter_viewed())
+    store(this.settings)
+  }
+
+  // ---- the window ----
+
+  mut show(shared: Mutex<Shared>) {
+    this.take(shared)
+    this._arrange()
+    const dark = theme().dark
+    if (dark != this._look.dark) this._look = colors(dark)
+    css(SHEET)
+    if (this._look.dark) css(DARK); else css(LIGHT)
+    if (shortcut("main+l")) this._asks += 1
+    this._header()
+    this._bar()
+    if (this._error != "") row("flash") { text(this._error, "grows"); if (button("×", "bare")) this._error = "" }
+    if (this.turn == 0) block("empty") { text("Review a pull request", "large"); text("Paste the address of a pull request above. ⌘L goes there.", "quiet") }
+    else if (this._files) this._main()
+    else this._commitList()
+  }
+
+  mut _header() {
+    const info = this._info
+    if (info == null) return
+    const kind = info.draft && info.state == "OPEN" ? "Draft" : info.state == "OPEN" ? "Open" : info.state == "MERGED" ? "Merged" : "Closed"
+    block("header") {
+      row("line") { text(info.title, "title"); text(`#${info.number}`, "number") }
+      row("line") {
+        text(kind, `state ${kind}`)
+        text(info.author, "strong")
+        text(`${info.state == "MERGED" ? "merged" : "wants to merge"} ${info.count} commit${info.count == 1 ? "" : "s"} into`, "quiet")
+        text(info.base, "branch")
+        text("from", "quiet")
+        text(info.head, "branch")
+      }
+    }
+  }
+
+  mut _bar() {
+    let go = false
+    row("bar") {
+      if (this.turn > 0) {
+        if (button(this._info == null ? "Commits" : `Commits ${this._info.count}`, { class: "tab", chosen: !this._files })) this._files = false
+        if (button(`Files changed ${this.items.length}`, { class: "tab", chosen: this._files })) this._files = true
+      }
+      key(this._asks) {
+        input(mut this._url, "Paste a pull request URL", { class: "url", autofocus: this._asks > 0 || this.turn == 0 })
+        if (shortcut("enter")) go = true
+      }
+      if (button("Load", "plain")) go = true
+      const address = this._pull == null ? "" : this._pull.url()
+      if (address != "" && sign(mut this.signs, this._look, "Open on GitHub", "arrow.up.right.square")) browse(address)
+    }
+    block(this.loading ? "busy" : "still")
+    if (go) this.open(this._url.clone())
+  }
+
+  mut _main() {
+    row("main") {
+      if (this.settings.sidebar) {
+        block({ class: "side", width: this.settings.wide }) { this._tree() }
+        if (splitter("Width of the files", mut this.settings.wide, 180, 560)) store(this.settings)
+      }
+      block("pane") {
+        this._tools()
+        if (this.view.shown.length == 0 && !this.loading) block("empty") { text("No files to show", "large"); text("All files are excluded or filtered.", "quiet") }
+        else canvas((pen: Pen) => { this._page(pen) }, "page", "Changes")
+      }
+    }
+  }
+
+  mut _page(pen: Pen) {
+    const done = this.view.show(pen, this.parts, mut this.items, mut this.lays, this._look, mut this.signs)
+    this.view.rest(pen)
+    if (shortcut("main+c")) { const chosen = this.view.chosenText(this.parts, this.items); if (chosen != "") copy(chosen) }
+    this._turnPages(pen)
+    switch (done.act) {
+      case Act.None: { }
+      case Act.Copy: { copy(this.items[done.item].path); this._copied = now() }
+      case Act.Collapse: { this.items[done.item].collapsed = !this.items[done.item].collapsed; this.view.touch() }
+      case Act.CollapseAll: this._collapse(!this.items[done.item].collapsed)
+      case Act.Viewed: this._view(done.item)
+    }
+    if (done.act != Act.None) animate()
+  }
+  mut _turnPages(pen: Pen) {
+    if (shortcut("pagedown") || shortcut("space")) this.view.y += pen.height - 60.0
+    if (shortcut("pageup") || shortcut("shift+space")) this.view.y -= pen.height - 60.0
+    if (shortcut("home") || shortcut("main+up")) this.view.y = 0.0
+    if (shortcut("end") || shortcut("main+down")) this.view.y = this.view.end()
+    if (shortcut("down")) this.view.y += 40.0
+    if (shortcut("up")) this.view.y -= 40.0
+  }
+  mut _collapse(all: bool) { for (const i of this.view.shown) this.items[i].collapsed = all; this.view.touch() }
+
+  mut _tree() {
+    row("find") {
+      if (input(mut this._filter, "Filter files…", "field")) this._dirty = true
+      block("anchor") {
+        if (sign(mut this.signs, this._look, "Exclude files", "line.3.horizontal.decrease", this._menu == Menu.Exclude)) this._menu = Menu.Exclude
+        if (this._menu == Menu.Exclude && popup("exclude", () => {
+          text("Exclude files", "strong")
+          text("Patterns such as *.snap or docs/*, separated by commas or lines.", "quiet")
+          if (input(mut this.settings.excludes, "*.test.ts*", { class: "patterns", lines: 4 })) {
+            for (mut item of this.items) item.excluded = isExcluded(item.path, this.settings.excludes)
+            this._dirty = true
+          }
+          text(`${this.items.reduce((n, i) => i.excluded ? n + 1 : n, 0)} of ${this.items.length} files excluded`, "quiet")
+        })) { this._menu = Menu.None; store(this.settings) }
+      }
+    }
+    const active = this.view.first < this.view.shown.length ? this.view.shown[this.view.first] : -1
+    let [go, turn, hide] = [-1, -1, -1]
+    list(this._rows.length, 28, i => {
+      const [file, depth] = [this._rows[i].file, this._rows[i].depth]
+      const name = this._rows[i].name
+      const off = file >= 0 && (this.items[file].hidden || this.items[file].excluded)
+      key(this._rows[i].path) {
+        if (option(name, file >= 0 && file == active, () => {
+          canvas(pen => {
+            const x = depth as f64 * 12.0
+            const look = this._look
+            if (file < 0) {
+              const open = this._filter != "" || !this._closed.has(this._rows[i].path)
+              this.signs.draw(pen, open ? "chevron.down" : "chevron.right", x, 6, look.quiet)
+              this.signs.draw(pen, "folder.fill", x + 18.0, 6, look.accent)
+            } else {
+              const status = this.parts[this.items[file].part].files[this.items[file].file].status as i64
+              this.signs.draw(pen, STATUS[status], x + 18.0, 6, status == 1 ? look.good : status == 2 ? look.bad : look.quiet)
+            }
+            pen.passWheel()
+          }, { class: "mark", width: depth as f64 * 12.0 + 38.0 })
+          text(name, off ? "name off" : "name")
+          if (file >= 0 && !this.items[file].excluded && sign(mut this.signs, this._look, off ? "Show in diff" : "Hide from diff", off ? "eye.slash" : "eye")) hide = file
+        }, { class: "entry", waits: true })) { if (file >= 0) go = file; else turn = i }
+      }
+    }, "tree", null, i => this._rows[i].name, active < 0 ? -1 : this._rows.findIndex(r => r.file == active) ?? -1)
+    if (hide >= 0) { this.items[hide].hidden = !this.items[hide].hidden; this._dirty = true; animate() }
+    else if (go >= 0) this.view.goTo(this.view.shown.indexOf(go) ?? this.view.first)
+    if (turn >= 0) {
+      const path = this._rows[turn].path.clone()
+      if (!this._closed.delete(path)) this._closed.set(path, true)
+      this._folded = true
+      animate()
+    }
+  }
+
+  mut _tools() {
+    let picked: string | null = null
+    row("tools") {
+      if (sign(mut this.signs, this._look, "Show or hide the files", "sidebar.left")) { this.settings.sidebar = !this.settings.sidebar; store(this.settings) }
+      if (this._pull != null) block("anchor") {
+        const chosen = this._commits.find(c => c.oid == this._commit)
+        if (button(chosen == null ? "All commits ▾" : `${chosen.title} ▾`, "bare commit")) this._menu = Menu.Commits
+        if (this._menu == Menu.Commits && popup("menu", () => {
+          if (option("Show all changes", this._commit == "", () => text(`Show all changes · ${this._commits.length} commits`), "item")) picked = ""
+          list(this._commits.length, 44, i => {
+            const c = this._commits[i]
+            key(c.oid) { if (option(c.title, c.oid == this._commit, () => { text(c.title, "name"); text(`${c.author} · ${c.oid.slice(0, 7)}`, "quiet small") }, "item two")) picked = c.oid.clone() }
+          }, { class: "commits", height: min(this._commits.length as f64 * 44.0, 360.0) })
+        })) this._menu = Menu.None
+      }
+      space()
+      if (now() - this._copied < 1500000000) { text("Copied", "quiet"); animate() }
+      text(`${this.view.shown.reduce((n, i) => this.items[i].viewed ? n + 1 : n, 0)} / ${this.view.shown.length} viewed`, "quiet")
+      block("anchor") {
+        if (sign(mut this.signs, this._look, "Settings of the view", "gearshape", this._menu == Menu.Settings)) this._menu = Menu.Settings
+        if (this._menu == Menu.Settings && popup("menu right", () => {
+          if (option("Split", this.view.split, () => text("Split"), "item")) this._set(true, this.view.wrap)
+          if (option("Unified", !this.view.split, () => text("Unified"), "item")) this._set(false, this.view.wrap)
+          if (button(this.view.wrap ? "✓ Wrap lines" : "Wrap lines", "item")) this._set(this.view.split, !this.view.wrap)
+          if (button("Collapse all", "item")) { this._collapse(true); this._menu = Menu.None }
+          if (button("Expand all", "item")) { this._collapse(false); this._menu = Menu.None }
+        })) this._menu = Menu.None
+      }
+    }
+    if (picked != null) { this._menu = Menu.None; this._pick(picked) }
+  }
+  mut _set(split: bool, wrap: bool) {
+    this.view.split = split
+    this.view.wrap = wrap
+    this.settings.split = split
+    this.settings.wrap = wrap
+    this.view.touch()
+    store(this.settings)
+  }
+
+  mut _commitList() {
+    let picked = ""
+    list(this._commits.length, 56, i => {
+      const c = this._commits[i]
+      key(c.oid) {
+        row("commit-row") {
+          block("grows") {
+            if (button(c.title, "link")) picked = c.oid.clone()
+            text(`${c.author} committed ${ago(c.date)}, ${day(c.date)}`, "quiet small")
+          }
+          if (button(c.oid.slice(0, 7), "plain")) picked = c.oid.clone()
+          if (sign(mut this.signs, this._look, "Copy full SHA", "doc.on.doc")) copy(c.oid)
+        }
+      }
+    }, "all-commits")
+    if (picked != "") this._pick(picked)
+  }
+}
+
+extend Item[] { filter_viewed(): string[] { let out: string[] = []; for (const item of this) if (item.viewed) out.push(item.path.clone()); return out } }
+
+function lower(name: string): string {
+  if (name.bytes().every(b => b < "A" || b > "Z")) return name.clone()
+  const bytes = name.bytes().map(b => b >= "A" && b <= "Z" ? b + 32 : b)
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+/// `2025-12-01T10:00:00Z` as `Dec 1, 2025`.
+export function day(date: string): string {
+  if (date.length < 10) return ""
+  const month = parseInt(date.slice(5, 7)) ?? 1
+  return month < 1 || month > 12 ? "" : `${MONTHS[month - 1]} ${parseInt(date.slice(8, 10)) ?? 0}, ${date.slice(0, 4)}`
+}
+export function seconds(date: string): i64 {
+  if (date.length < 19) return 0
+  const part = (from: i64, to: i64): i64 => parseInt(date.slice(from, to)) ?? 0
+  const month = part(5, 7)
+  // March is the first month, so that the day of a leap year is the last one.
+  const year = month <= 2 ? part(0, 4) - 1 : part(0, 4)
+  const days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + part(8, 10) - 1 - 719468
+  return days * 86400 + part(11, 13) * 3600 + part(14, 16) * 60 + part(17, 19)
+}
+function ago(date: string): string {
+  let past = 0
+  unsafe { past = time(null) - seconds(date) }
+  const units = [31536000, 2592000, 86400, 3600, 60]
+  const names = ["year", "month", "day", "hour", "minute"]
+  for (let i = 0; i < 5; i++) if (past >= units[i]) { const n = past / units[i]; return `${n} ${names[i]}${n > 1 ? "s" : ""} ago` }
+  return "just now"
+}
+
+const DARK = "window { --side: #0d1117; --muted-back: #151b23; --line: #3d444d; --soft: #9198a1; --blue: #4493f8; --branch: #121d2f; --press: #212830; background: #0d1117; color: #f0f6fc }"
+const LIGHT = "window { --side: #ffffff; --muted-back: #f6f8fa; --line: #d1d9e0; --soft: #59636e; --blue: #0969da; --branch: #ddf4ff; --press: #f6f8fa; background: #ffffff; color: #1f2328 }"
+const SHEET = `
+window { padding: 0; gap: 0; font-size: 13px }
+.quiet { color: var(--soft) } .strong { font-weight: 600 } .small { font-size: 12px } .large { font-size: 20px; font-weight: 600 }
+.grows { flex: 1; min-width: 0 }
+.header { flex: none; padding: 14px 20px 0 20px; gap: 8px }
+.line { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.title { font-size: 22px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0 }
+.number { font-size: 22px; color: var(--soft); flex: none }
+.state { padding: 5px 12px; border-radius: 16px; color: #ffffff; font-weight: 500; flex: none }
+.Open { background: #238636 } .Merged { background: #8957e5 } .Closed { background: #da3633 } .Draft { background: #656c76 }
+.branch { padding: 2px 7px; border-radius: 6px; background: var(--branch); color: var(--blue); font-family: monospace; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0 }
+.bar { display: flex; flex: none; height: 49px; align-items: center; gap: 8px; padding: 0 20px; border-bottom: 1px solid var(--line) }
+.tab { height: 32px; padding: 0 12px; border: none; border-radius: 6px; background: transparent; color: inherit; white-space: nowrap; flex: none }
+.tab:hover { background: var(--muted-back) } .tab:checked { background: var(--press); font-weight: 600 }
+.url { flex: 1; min-width: 80px; height: 32px; border-radius: 6px }
+.plain { height: 32px; padding: 0 12px; border-radius: 6px; background: var(--press); border: 1px solid var(--line); color: inherit; flex: none }
+.bare { height: 28px; padding: 0 8px; border: none; border-radius: 6px; background: transparent; color: inherit }
+.bare:hover { background: var(--muted-back) }
+.commit { max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600 }
+.sign { flex: none; width: 28px; height: 28px }
+.busy, .still { height: 2px; flex: none } .busy { background: var(--blue); animation: pulse 900ms ease-in-out infinite alternate }
+@keyframes pulse { from { opacity: 0.2 } to { opacity: 1 } }
+.flash { display: flex; flex: none; align-items: center; padding: 8px 20px; background: rgb(248 81 73 / 0.15) }
+.empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px }
+.main { display: flex; flex: 1; min-height: 0; gap: 0 }
+.side { display: flex; flex-direction: column; flex: none; gap: 0; min-height: 0; background: var(--side) }
+.find { display: flex; flex: none; height: 48px; align-items: center; gap: 6px; padding: 0 10px }
+.field { flex: 1; min-width: 0; height: 30px; border-radius: 6px }
+.anchor { position: relative; flex: none }
+.exclude { width: 300px; padding: 14px; gap: 8px; border-radius: 10px; background: var(--muted-back); border: 1px solid var(--line) }
+.patterns { height: 86px }
+.tree { flex: 1; min-height: 0; padding: 0 6px }
+.entry { display: flex; flex: 1; min-width: 0; height: 28px; align-items: center; gap: 0; padding: 0 2px 0 6px; border-radius: 6px; background: transparent; overflow: hidden }
+.entry:hover { background: var(--muted-back) } .entry:checked { background: var(--press) }
+.mark { flex: none; height: 28px }
+.name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis } .off { color: var(--soft); text-decoration: line-through }
+.pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; gap: 0 }
+.tools { display: flex; flex: none; height: 48px; align-items: center; gap: 8px; padding: 0 16px 0 12px }
+.page { flex: 1; min-height: 0; margin: 0 4px 0 12px }
+.menu { width: 340px; padding: 6px; gap: 2px; border-radius: 10px; background: var(--muted-back); border: 1px solid var(--line) } .right { width: 190px }
+.item { display: flex; width: 100%; min-height: 30px; padding: 6px 10px; border: none; border-radius: 6px; background: transparent; color: inherit; text-align: left }
+.item:hover { background: var(--press) } .item:checked { background: var(--branch); color: var(--blue) }
+.two { flex-direction: column; gap: 1px; height: 44px; padding: 4px 10px }
+.all-commits { flex: 1; min-height: 0; padding: 12px 20px }
+.commit-row { display: flex; flex: 1; height: 56px; align-items: center; gap: 10px; border-bottom: 1px solid var(--line) }
+.link { padding: 0; height: 22px; border: none; background: transparent; color: inherit; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left } .link:hover { color: var(--blue) }
+`
+
+/// A symbol that can be pressed.
+function sign(mut signs: Signs, look: Colors, label: string, name: string, chosen: bool = false): bool {
+  let hit = false
+  canvas(pen => {
+    if (pen.over || chosen) pen.box(0, 0, pen.width, pen.height, { color: look.muted, radius: 6 })
+    signs.draw(pen, name, (pen.width - 16.0) / 2.0, (pen.height - 16.0) / 2.0, look.quiet)
+    if (pen.part(label, 0, 0, pen.width, pen.height) || pen.released && pen.over) hit = true
+    pen.passWheel()
+  }, "sign")
+  return hit
+}

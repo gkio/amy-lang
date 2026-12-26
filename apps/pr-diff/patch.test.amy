@@ -1,0 +1,60 @@
+import { test } from "test"
+import { Kind, Part, Reader, Status, read } from "./patch"
+
+const DIFF = `diff --git a/new.ts b/new.ts
+new file mode 100644
+--- /dev/null
++++ b/new.ts
+@@ -0,0 +1 @@
++x
+diff --git a/old name.ts b/moved.ts
+similarity index 90%
+rename from old name.ts
+rename to moved.ts
+diff --git a/gone.sql b/gone.sql
+deleted file mode 100644
+--- a/gone.sql
++++ /dev/null
+@@ -1,2 +0,0 @@
+--- a comment
+-x
+diff --git a/logo.png b/logo.png
+Binary files a/logo.png and b/logo.png differ
+diff --git "a/\\303\\244 b/c.ts" "b/\\303\\244 b/c.ts"
+--- "a/\\303\\244 b/c.ts"
++++ "b/\\303\\244 b/c.ts"
+@@ -4,3 +4,4 @@ name
+ a
+-\tb
++ää
++c
+ d
+\\ No newline at end of file
+`
+
+function names(part: Part): string { return part.files.map(f => `${f.path}|${f.before}|${f.status as i64}|${f.binary}|+${f.added}-${f.removed}`).join("\n") }
+const EXPECTED = "new.ts||1|false|+1-0\nmoved.ts|old name.ts|3|false|+0-0\ngone.sql||2|false|+0-2\nlogo.png||0|true|+0-0\nä b/c.ts||0|false|+2-1"
+
+test("reads files, names and lines that look like headers", t => {
+  const part = read(DIFF)
+  t.is(names(part), EXPECTED)
+  const file = part.files[4]
+  t.is(part.blocks.slice(file.from, file.to).map(b => `${b.kind as i64} ${b.gone} ${b.come} ${b.old} ${b.new_}`).join(), "0 1 0 4 4,1 1 0 4 4,2 1 2 5 5,1 1 0 6 7")
+  const change = part.blocks[file.from + 2]
+  t.is(`${part.line(change.line + 1)} ${part.columns[change.line]} ${part.columns[change.line + 1]}`, "ää 5 2")
+})
+
+test("gives the same, however it is cut", t => {
+  for (const size of [1, 7, 64]) {
+    let reader = new Reader()
+    let found: string[] = []
+    for (let at = 0; at < DIFF.length; at += size) {
+      const part = reader.take(DIFF.slice(at, at + size < DIFF.length ? at + size : DIFF.length), 1)
+      if (part != null) found.push(names(part))
+    }
+    const last = reader.finish()
+    if (last != null) found.push(names(last))
+    t.is(found.join("\n"), EXPECTED)
+    t.is(found.length, 5)
+  }
+})

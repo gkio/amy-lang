@@ -1,0 +1,34 @@
+//! Draws the window into a picture without opening one: `amy run shot.amy x.diff out.ppm [split|unified] [scroll] [width] [address]`, with `DARK=1` for dark colors.
+import { Channel } from "channels"
+import { readFile, writeFile } from "fs"
+import { args } from "process"
+import { Mutex } from "shared"
+import { Screen, dark, look } from "ui"
+import { App, Job, Shared } from "./app"
+import { Info, describe, environment, pullOf } from "./fetch"
+import { read } from "./patch"
+
+const words = args()
+const diffs = new Channel<Job>(8)
+const infos = new Channel<Job>(8)
+let app = new App(diffs.sender(), infos.sender())
+app.open(words[0])
+app.view.split = words.length < 3 || words[2] == "split"
+const shared = new Mutex({} as Shared)
+const text = try readFile(words[0])
+let known: Info[] = []
+const pull = words.length > 5 ? pullOf(words[5]) : null
+if (pull != null) try describe(pull, (own info, own commits) => { known.push(info); return false })
+shared.use(s => {
+  s.wants(1)
+  s.parts.push(read(text.clone()))
+  s.done = true
+  s.info = known.pop()
+})
+let screen = new Screen(words.length > 4 ? parseInt(words[4]) ?? 1200 : 1200, 760)
+try screen.real()
+for (let i = 0; i < 4; i++) { if (i == 2) app.view.y = (words.length > 3 ? parseInt(words[3]) ?? 0 : 0) as f64; screen.show(() => { if (environment("DARK") != "") look(dark()); app.show(shared) }) }
+const photo = try screen.photo(2.0)
+const out: u8[] = []
+for (let i = 0; i < photo.points.length; i += 4) { out.push(photo.points[i + 2]); out.push(photo.points[i + 1]); out.push(photo.points[i]) }
+unsafe { try writeFile(words[1], `P6\n${photo.width} ${photo.height}\n255\n${__text(__address(out[0]), out.length)}`) }

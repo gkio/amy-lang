@@ -1,0 +1,101 @@
+//! Symbols of macOS as pictures, each made once for its color.
+import { Image, Pen } from "ui"
+extern framework "AppKit"
+extern framework "CoreGraphics"
+extern framework "CoreFoundation"
+extern library "objc"
+extern struct Rect { x: f64, y: f64, width: f64, height: f64 }
+extern struct Size { width: f64, height: f64 }
+extern function objc_getClass(name: Ptr<u8>): Ptr<u8>
+extern function sel_registerName(name: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask(to: Ptr<u8>, what: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask1(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as ask2(to: Ptr<u8>, what: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): Ptr<u8>
+extern function objc_msgSend as askSize(to: Ptr<u8>, what: Ptr<u8>): Size
+extern function objc_msgSend as askWeight(to: Ptr<u8>, what: Ptr<u8>, size: f64, weight: f64): Ptr<u8>
+extern function objc_msgSend as askContext(to: Ptr<u8>, what: Ptr<u8>, context: Ptr<u8>, flipped: i64): Ptr<u8>
+extern function objc_msgSend as drawIn(to: Ptr<u8>, what: Ptr<u8>, rect: Rect): void
+extern function objc_autoreleasePoolPush(): Ptr<u8>
+extern function objc_autoreleasePoolPop(pool: Ptr<u8>): void
+extern function CFRelease(thing: Ptr<u8>): void
+extern function CFStringCreateWithBytes(allocator: Ptr<u8>, bytes: Ptr<u8>, length: i64, encoding: u32, external: bool): Ptr<u8>
+extern function CGColorSpaceCreateDeviceRGB(): Ptr<u8>
+extern function CGBitmapContextCreate(points: Ptr<u8>, width: i64, height: i64, bits: i64, row: i64, colors: Ptr<u8>, kind: u32): Ptr<u8>
+extern function CGContextSetBlendMode(context: Ptr<u8>, mode: i32): void
+extern function CGContextSetRGBFillColor(context: Ptr<u8>, red: f64, green: f64, blue: f64, opacity: f64): void
+extern function CGContextFillRect(context: Ptr<u8>, rect: Rect): void
+
+/// Points of a picture, which is drawn half as large.
+const POINTS = 32
+
+function chars(name: string): Ptr<u8> { const bytes = name.bytes(); unsafe { return __address(bytes[0]) } }
+function classOf(name: string): Ptr<u8> { unsafe { return objc_getClass(chars(name)) } }
+function named(name: string): Ptr<u8> { unsafe { return sel_registerName(chars(name)) } }
+function textFor(text: string): Ptr<u8> { unsafe { return CFStringCreateWithBytes(null, chars(text), text.length, 0x08000100, false) } }
+
+/// Opens an address in the browser.
+export function browse(url: string) {
+  if (!url.startsWith("https://")) return
+  unsafe {
+    const pool = objc_autoreleasePoolPush()
+    const text = textFor(url)
+    const address = ask1(classOf("NSURL\0"), named("URLWithString:\0"), text)
+    if (address != null) ask1(ask(classOf("NSWorkspace\0"), named("sharedWorkspace\0")), named("openURL:\0"), address)
+    CFRelease(text)
+    objc_autoreleasePoolPop(pool)
+  }
+}
+
+export struct Signs {
+  _places: Map<string, i64>
+  _pictures: Image[] = []
+  static new(): Signs { return { _places: new Map<string, i64>() } }
+
+  /// In the middle of 16 by 16 points.
+  mut draw(pen: Pen, name: string, x: f64, y: f64, color: i64) {
+    const key = `${name}${color}`
+    let place = this._places.get(key) ?? -1
+    if (place < 0) {
+      place = this._pictures.length
+      let picture = new Image(POINTS, POINTS)
+      picture.set(drawn(name, color))
+      this._pictures.push(picture)
+      this._places.set(key, place)
+    }
+    pen.image(this._pictures[place], x, y, 16, 16)
+  }
+}
+
+function drawn(name: string, color: i64): u8[] {
+  let points: u8[] = Array.withRoom(POINTS * POINTS * 4)
+  for (let i = 0; i < POINTS * POINTS * 4; i++) points.push(0)
+  unsafe {
+    const pool = objc_autoreleasePoolPush()
+    const title = textFor(name)
+    const plain = ask2(classOf("NSImage\0"), named("imageWithSystemSymbolName:accessibilityDescription:\0"), title, null)
+    CFRelease(title)
+    if (plain != null) {
+      const image = ask1(plain, named("imageWithSymbolConfiguration:\0"), askWeight(classOf("NSImageSymbolConfiguration\0"), named("configurationWithPointSize:weight:\0"), 12.0, 0.2))
+      const own = askSize(image, named("size\0"))
+      const colors = CGColorSpaceCreateDeviceRGB()
+      const context = CGBitmapContextCreate(__address(points[0]), POINTS, POINTS, 8, POINTS * 4, colors, 8194)
+      CFRelease(colors)
+      const most = own.width > own.height ? own.width : own.height
+      const scale = most > 16.0 ? 32.0 / most : 2.0
+      const [width, height] = [own.width * scale, own.height * scale]
+      const graphics = classOf("NSGraphicsContext\0")
+      ask(graphics, named("saveGraphicsState\0"))
+      ask1(graphics, named("setCurrentContext:\0"), askContext(graphics, named("graphicsContextWithCGContext:flipped:\0"), context, 0))
+      const middle: Rect = { x: (32.0 - width) / 2.0, y: (32.0 - height) / 2.0, width, height }
+      drawIn(image, named("drawInRect:\0"), middle)
+      ask(graphics, named("restoreGraphicsState\0"))
+      CGContextSetBlendMode(context, 18)
+      CGContextSetRGBFillColor(context, (color >> 16 & 255) as f64 / 255.0, (color >> 8 & 255) as f64 / 255.0, (color & 255) as f64 / 255.0, 1.0)
+      const all: Rect = { x: 0.0, y: 0.0, width: 32.0, height: 32.0 }
+      CGContextFillRect(context, all)
+      CFRelease(context)
+    }
+    objc_autoreleasePoolPop(pool)
+  }
+  return points
+}

@@ -1,0 +1,89 @@
+import { test } from "test"
+import { Channel } from "channels"
+import { Mutex } from "shared"
+import { Key, Screen } from "ui"
+import { App, Job, Shared } from "./app"
+import { read } from "./patch"
+
+const DIFF = `diff --git a/src/one.ts b/src/one.ts
+index 1..2 100644
+--- a/src/one.ts
++++ b/src/one.ts
+@@ -1,3 +1,3 @@
+ const first = 1
+-const total = 2
++const totals = 2
+ const last = 3
+diff --git a/src/deep/two.ts b/src/deep/two.ts
+index 1..2 100644
+--- a/src/deep/two.ts
++++ b/src/deep/two.ts
+@@ -1 +1,40 @@
+-old
+${"+new\n".repeat(40)}diff --git a/src/one.test.ts b/src/one.test.ts
+index 1..2 100644
+--- a/src/one.test.ts
++++ b/src/one.test.ts
+@@ -1 +1 @@
+-a
++b
+`
+
+test("reads a diff: folding, marking as viewed, filtering, copying, and nothing at the upper edge jumps", t => {
+  const diffs = new Channel<Job>(8)
+  const infos = new Channel<Job>(8)
+  let app = new App(diffs.sender(), infos.sender())
+  app.settings.viewed.clear()
+  app.settings.excludes = "*.test.ts"
+  app.view.split = true
+  app.open("/some.diff")
+  const shared = new Mutex({} as Shared)
+  shared.use(s => { s.wants(app.turn); s.parts.push(read(DIFF.clone())); s.done = true })
+  let screen = new Screen(1000, 500)
+  const show = (mut screen: Screen, mut app: App) => { for (let i = 0; i < 3; i++) screen.show(() => app.show(shared)) }
+  show(mut screen, mut app)
+
+  // Folders come first, and what is excluded stays in the tree but not in the diff.
+  t.is(app.view.shown.map(i => app.items[i].path.clone()), ["src/deep/two.ts", "src/one.ts"])
+  t.ok(screen.has("one.test.ts"))
+  const whole = app.view.tops[1]
+
+  // Other rows for each mode, but the same line at the upper edge.
+  app.view.y = 300.0
+  screen.click("Settings of the view")
+  show(mut screen, mut app)
+  screen.click("Unified")
+  show(mut screen, mut app)
+  t.ok(app.view.tops[1] == whole + 20.0)
+  t.ok(app.view.y == 300.0)
+  screen.type(Key.Escape)
+  show(mut screen, mut app)
+
+  // The left half has only the old text.
+  app.view.split = true
+  app.view.touch()
+  show(mut screen, mut app)
+  screen.click("one.ts")
+  show(mut screen, mut app)
+  const page = screen.place("Changes")
+  const top = page.y + app.view.tops[1] - app.view.y + 44.0
+  screen.moveTo(page.x + 72.0, top + 30.0)
+  screen.press()
+  show(mut screen, mut app)
+  screen.moveTo(page.x + 400.0, top + 70.0)
+  show(mut screen, mut app)
+  screen.release()
+  show(mut screen, mut app)
+  t.is(app.view.chosenText(app.parts, app.items), "const first = 1\nconst total = 2\nconst last = 3")
+
+  screen.click("Viewed src/one.ts")
+  show(mut screen, mut app)
+  t.ok(app.items[0].viewed && app.items[0].collapsed)
+  t.ok(screen.has("1 / 2 viewed"))
+
+  screen.click("Filter files…")
+  screen.write("TWO")
+  show(mut screen, mut app)
+  t.is(app.view.shown.length, 1)
+  t.ok(!screen.has("one.ts"))
+})

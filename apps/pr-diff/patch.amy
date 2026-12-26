@@ -1,0 +1,229 @@
+//! Reads a diff while it is still arriving. The text stays as it came, in parts of some whole files. Beside it there are only
+//! numbers: where each line begins, how many columns it has, and blocks of lines of one kind.
+
+export enum Status { Modified, Added, Removed, Renamed }
+export enum Kind { Hunk, Same, Change }
+
+/// Lines below each other that belong together. A change has first what goes, then what comes. No block has more than `MOST`
+/// lines on a side, so whoever looks for a line in one never reads far.
+export struct Block {
+  kind: Kind
+  /// Its first line in `starts`, and how many go and come. `Same` counts each line once, in `gone`.
+  line: i64
+  gone: i64 = 0
+  come: i64 = 0
+  /// The numbers of the first line in the old and in the new file.
+  old: i64 = 0
+  new_: i64 = 0
+}
+const MOST = 256
+
+export struct File {
+  path: string
+  /// The name from before, if it has another one now.
+  before: string = ""
+  status: Status
+  binary: bool = false
+  added: i64 = 0
+  removed: i64 = 0
+  /// Its blocks in the part.
+  from: i64 = 0
+  to: i64 = 0
+}
+
+/// Some files, with the text they came in.
+export struct Part {
+  text: string
+  files: File[] = []
+  blocks: Block[] = []
+  /// Where each line of the hunks begins, after its sign, and one more at the end of each hunk.
+  starts: u32[] = []
+  /// Where it ends, without the end of the line.
+  ends: u32[] = []
+  /// How many columns it has: tabs go on to the next multiple of `TAB`, all others count once, wide ones twice.
+  columns: u32[] = []
+}
+export const TAB = 4
+
+extend Part {
+  /// The text of a line, without its sign.
+  line(at: i64): ref string { return this.text.slice(this.starts[at] as i64, this.ends[at] as i64) }
+}
+
+const FILE = "diff --git "
+
+/// Cuts what arrives into parts of whole files.
+export struct Reader {
+  _rest: string = ""
+  /// Up to where `_rest` has no beginning of a file but the first.
+  _looked: i64 = 1
+  /// The last beginning of a file that was found.
+  _cut: i64 = 0
+
+  static new(): Reader { return {} }
+
+  /// Takes more of the diff. Returns a part as soon as there is enough of it, with all files that are complete.
+  mut take(more: string, least: i64): Part | null {
+    this._rest += more
+    while (true) {
+      const next = this._rest.indexOf("\ndiff --git ", this._looked - 1)
+      if (next == null) break
+      this._cut = next + 1
+      this._looked = next + 2
+    }
+    const end = this._rest.length - FILE.length
+    if (end > this._looked) this._looked = end
+    if (this._cut < least) return null
+    const text = this._rest.slice(0, this._cut).clone()
+    this._rest = this._rest.slice(this._cut, this._rest.length).clone()
+    this._looked = 1
+    this._cut = 0
+    return read(text)
+  }
+
+  /// What is left, once nothing more comes.
+  mut finish(): Part | null {
+    if (this._rest == "") return null
+    const text = this._rest.clone()
+    this._rest = ""
+    return read(text)
+  }
+}
+
+export function read(own text: string): Part {
+  let part: Part = { text }
+  const bytes = part.text.bytes()
+  const size = bytes.length
+  let at = 0
+  // How many lines of the hunk are still to come: a removed line `-- a` looks like a header otherwise.
+  let [old, new_, oldLeft, newLeft] = [0, 0, 0, 0]
+  while (at < size) {
+    const end = part.text.indexOf("\n", at) ?? size
+    const sign = end > at ? bytes[at] : 32
+    if (oldLeft > 0 || newLeft > 0) {
+      if (sign == "\\") { at = end + 1; continue }
+      const kind = sign == "+" || sign == "-" ? Kind.Change : Kind.Same
+      const line = part.starts.length
+      const start = end > at ? at + 1 : at
+      // A line that ends as in Windows does not show that.
+      const stop = end > start && bytes[end - 1] == "\r" ? end - 1 : end
+      part.starts.push(start as u32)
+      part.ends.push(stop as u32)
+      part.columns.push(width(bytes.slice(start, stop)) as u32)
+      const last = part.blocks.length - 1
+      const file = part.files.length - 1
+      const block = part.blocks[last]
+      const fits = block.kind == kind && (kind == Kind.Same ? block.gone < MOST : sign == "-" ? block.come == 0 && block.gone < MOST : block.come < MOST)
+      if (!fits) part.blocks.push({ kind, line, old, new_ })
+      mut into = part.blocks[part.blocks.length - 1]
+      if (sign == "+") { into.come += 1; new_ += 1; newLeft -= 1; part.files[file].added += 1 }
+      else if (sign == "-") { into.gone += 1; old += 1; oldLeft -= 1; part.files[file].removed += 1 }
+      else { into.gone += 1; old += 1; new_ += 1; oldLeft -= 1; newLeft -= 1 }
+      part.files[file].to = part.blocks.length
+      at = end + 1
+      continue
+    }
+    const line = part.text.slice(at, end)
+    if (line.startsWith(FILE)) {
+      const from = part.blocks.length
+      part.files.push({ path: nameIn(line), status: Status.Modified, from, to: from })
+    } else if (part.files.length > 0) {
+      const file = part.files.length - 1
+      if (line.startsWith("@@ ")) {
+        const [a, b] = numbers(line, 4)
+        const plus = line.indexOf("+") ?? 0
+        const [c, d] = numbers(line, plus + 1)
+        old = a
+        oldLeft = b
+        new_ = c
+        newLeft = d
+        const number = part.starts.length
+        part.starts.push(at as u32)
+        part.ends.push(end as u32)
+        part.columns.push((end - at) as u32)
+        part.blocks.push({ kind: Kind.Hunk, line: number, gone: 1, old, new_ })
+        part.files[file].to = part.blocks.length
+      } else if (line.startsWith("new file mode")) part.files[file].status = Status.Added
+      else if (line.startsWith("deleted file mode")) part.files[file].status = Status.Removed
+      else if (line.startsWith("rename from ")) { part.files[file].status = Status.Renamed; part.files[file].before = plain(line.slice(12, line.length)) }
+      else if (line.startsWith("rename to ")) part.files[file].path = plain(line.slice(10, line.length))
+      else if (line.startsWith("+++ b/") || line.startsWith("+++ \"b/")) part.files[file].path = named(line.slice(4, line.length))
+      else if (line.startsWith("--- a/") || line.startsWith("--- \"a/")) { if (part.files[file].status == Status.Removed) part.files[file].path = named(line.slice(4, line.length)) }
+      else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) part.files[file].binary = true
+    }
+    at = end + 1
+  }
+  return part
+}
+
+/// Two numbers as in `12,3`, from a place in a line. A single one stands for `12,1`.
+function numbers(line: string, from: i64): [i64, i64] {
+  let at = from
+  let first = 0
+  while (at < line.length && line[at] >= "0" && line[at] <= "9") { first = first * 10 + (line[at] - "0") as i64; at += 1 }
+  if (at >= line.length || line[at] != ",") return [first, 1]
+  at += 1
+  let second = 0
+  while (at < line.length && line[at] >= "0" && line[at] <= "9") { second = second * 10 + (line[at] - "0") as i64; at += 1 }
+  return [first, second]
+}
+
+/// The name in `diff --git a/x b/x`. Both are the same, unless a line `rename to` says another one later.
+function nameIn(line: string): string {
+  const names = line.slice(FILE.length, line.length)
+  const half = names.length / 2
+  if (names.length > 4 && names.startsWith("a/") && names[half] == " " && names.slice(2, half) == names.slice(half + 3, names.length)) return names.slice(2, half).clone()
+  if (names.startsWith("\"")) { const second = names.indexOf(" \"b/"); if (second != null) return named(names.slice(second + 1, names.length)) }
+  let at = 0
+  let last = 0
+  while (true) { const next = names.indexOf(" b/", at); if (next == null) break; last = next; at = next + 1 }
+  return last > 0 ? names.slice(last + 3, names.length).clone() : names.clone()
+}
+
+/// `b/x`, also in quotes, and with a tab behind it if there is a space in it.
+function named(text: string): string {
+  const name = plain(text.endsWith("\t") ? text.slice(0, text.length - 1) : text)
+  return name.length > 2 ? name.slice(2, name.length).clone() : name
+}
+
+/// Git writes names with other letters than ASCII as `"a\303\244"`.
+function plain(text: string): string {
+  if (!text.startsWith("\"") || !text.endsWith("\"") || text.length < 2) return text.clone()
+  const bytes: u8[] = []
+  let at = 1
+  while (at < text.length - 1) {
+    if (text[at] != "\\") { bytes.push(text[at]); at += 1; continue }
+    const next = text[at + 1]
+    if (next >= "0" && next <= "3" && at + 3 < text.length) {
+      bytes.push((next - "0") * 64 + (text[at + 2] - "0") * 8 + (text[at + 3] - "0"))
+      at += 4
+      continue
+    }
+    bytes.push(next == "t" ? 9 : next == "n" ? 10 : next)
+    at += 2
+  }
+  if (bytes.length == 0) return ""
+  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }
+}
+
+/// The columns of a line. Most have neither tabs nor other letters than ASCII, and are as wide as they are long.
+function width(line: u8[]): i64 {
+  let odd = 0
+  for (const byte of line) odd += (byte >= 0x80 || byte == 9) as i64
+  if (odd == 0) return line.length
+  let column = 0
+  for (let i = 0; i < line.length; i++) column = columnAfter(line, i, column)
+  return column
+}
+
+/// The column after a byte. Those inside of a letter take no room.
+export function columnAfter(line: u8[], at: i64, column: i64): i64 {
+  const byte = line[at]
+  if (byte == 9) return column + TAB - column % TAB
+  if (byte < 0x80) return column + 1
+  if ((byte & 0xc0) == 0x80) return column
+  if (byte < 0xe1 || at + 2 >= line.length) return column + 1
+  const c = byte >= 0xf0 ? 0x1f300 : (byte & 15) as i64 << 12 | (line[at + 1] & 63) as i64 << 6 | (line[at + 2] & 63) as i64
+  const wide = c >= 0x1100 && c <= 0x115f || c >= 0x2e80 && c <= 0xa4cf || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xff00 && c <= 0xff60 || c >= 0x1f300
+  return column + (wide ? 2 : 1)
+}
