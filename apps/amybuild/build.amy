@@ -209,19 +209,23 @@ export function build(plan: Plan): Built throws {
     }
     if (styles[c] != "") builder.put(`${ASSETS}${filled(fileOf(chunks, c, true), hashes)}`, styles[c].clone())
   }
-  copyPublic(`${root}/public`, "", mut builder)
+  const generated = builder.outputs.length
+  copyPublic(`${root}/public`, "", generated, mut builder)
   let { outputs, project } = builder
   outputs.sort((a, b) => a.path < b.path ? -1 : 1)
   return { root: root.clone(), outputs, modules: project.units.length }
 }
 
 /// What is in `public` goes along as it is, unless a page has the same name.
-function copyPublic(folder: string, path: string, mut builder: Builder) {
+function copyPublic(folder: string, path: string, generated: i64, mut builder: Builder) {
   try {
     for (const entry of try readFolder(`${folder}${path}`)) {
       const inner = `${path}/${entry.name}`
-      if (isFolder(`${folder}${inner}`)) copyPublic(folder, inner, mut builder)
-      else if (!builder.outputs.some(one => one.path == inner.slice(1, inner.length))) try builder.share(inner.slice(1, inner.length), `${folder}${inner}`)
+      if (isFolder(`${folder}${inner}`)) copyPublic(folder, inner, generated, mut builder)
+      else {
+        const name = inner.slice(1, inner.length)
+        if (!builder.outputs.slice(0, generated).some(one => one.path == name)) try builder.share(name, `${folder}${inner}`)
+      }
     }
   } catch {}
 }

@@ -963,6 +963,11 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Cost** (cycles, Linux x86-64 with SSE2, middle of nine runs in turns): canada the same, citm_catalog +9 %, twitter, much of which is Japanese, +38 %, a small object +4 %, the same in Russian +21 %. Long
   Russian texts take 2.2 times as long: the check takes 0.9 cycles for a byte there, as much as writing it.
 - **Still open:** moving bytes by a table, as simdjson does, needs fewer instructions. ARM always can, x86-64 only from SSSE3 on.
+### AmyBuild only checks generated paths when copying public files
+
+- **Why:** The collision check compared each public file with all earlier public files, even though their paths are distinct.
+- **Decision:** Check only the prefix of outputs that were generated before the public directory walk. Generated files still win on matching paths.
+- **Measured:** Full build with 10,000 public files: 397 to 117 ms on Linux x86-64 and 1,112 to 917 ms on Apple Silicon. Eight alternating measured runs after two warm-ups. Four fixtures emitted identical files, including generated files that collide with public files at the root and in a subdirectory.
 
 ### Other work of the same days
 
