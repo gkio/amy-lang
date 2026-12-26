@@ -19,7 +19,7 @@ import { Task } from "./tasks"
 
 /// What is kept is only good for the code that made it.
 export const RULES = hashOf([
-  embedText("./runs.amy"), embedText("./keys.amy"), embedText("./hash.amy"), embedText("./inputs.amy"), embedText("./tasks.amy"), embedText("./execute.amy"), embedText("./command.amy"), embedText("./program.amy"),
+  embedText("./runs.amy"), embedText("./keys.amy"), embedText("./lock.amy"), embedText("./locked.amy"), embedText("./hash.amy"), embedText("./inputs.amy"), embedText("./tasks.amy"), embedText("./execute.amy"), embedText("./command.amy"), embedText("./program.amy"),
   embedText("./index.amy"), embedText("./stamp.amy"), embedText("./glob.amy"), embedText("./picture.amy"), embedText("./graph.amy"), embedText("./workspace.amy"), embedText("./infer.amy"),
   embedText("./outputs.amy"), embedText("./turbo.amy"), embedText("./variables.amy"), embedText("./store.amy")
 ])

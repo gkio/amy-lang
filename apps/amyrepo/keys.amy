@@ -1,8 +1,8 @@
 //! What a task depends on, as one number. If it is the same as when the task last succeeded, and what it wrote is still there,
 //! there is nothing to do. 0 means that nobody can tell, and then the task runs.
 //!
-//! In the number are the command, the files that its `inputs` name, those of the projects below, the settings and the lockfile at the
-//! top, the variables it names, and the numbers of the tasks before it. That is more than Nx takes: a task that comes before
+//! In the number are the command, the files that its `inputs` name, those of the projects below, the settings at the top, the packages that
+//! the project uses (`lock.amy`) or the whole lockfile, the variables it names, and the numbers of the tasks before it. That is more than Nx takes: a task that comes before
 //! another one counts for it even if nobody said that its output is read.
 //!
 //! What stands for a file is made from Git's hash of its content. Git's index has it for all files that did not change, so only
@@ -10,11 +10,13 @@
 
 import { fileInfo, readFile } from "fs"
 import { environment } from "../amyshrink/host"
-import { locks, openAbout } from "./affected"
+import { openAbout } from "./affected"
 import { groupsOf } from "./graph"
 import { blobStamp, mix, mixText } from "./hash"
 import { Answer, compare, contentAt, endOf, nextOf, placeOf, stateOf } from "./index"
 import { Inputs } from "./inputs"
+import { Lock } from "./lock"
+import { locks } from "./locked"
 import { Look } from "./open"
 import { Part, Picture } from "./picture"
 import { Task, Tasks, inOrder } from "./tasks"
@@ -23,7 +25,7 @@ import { environmentLines, fitsVariable, letsIn, nameIn } from "./variables"
 extern function access(path: Ptr<u8>, how: i32): i32
 
 /// Files at the top that can change what any task does.
-const wide = ["package.json", "pnpm-workspace.yaml", ".npmrc", ".nvmrc", ".node-version", ".tool-versions", "mise.toml", "bunfig.toml", "tsconfig.base.json", "tsconfig.json"]
+const wide = ["package.json", "pnpm-workspace.yaml", ".npmrc", ".yarnrc.yml", ".pnpmfile.cjs", ".nvmrc", ".node-version", ".tool-versions", "mise.toml", "bunfig.toml", "tsconfig.base.json", "tsconfig.json"]
 /// Programs behave differently with this one, whether or not somebody says so.
 const always = ["NODE_ENV"]
 
@@ -103,13 +105,18 @@ export struct Keys {
   _isOpen: bool
   _inputs: Inputs
   _shared: u64[] = []
+  /// What each project uses of the lockfile, and the number of the whole file for those that it does not know.
+  _lock: Lock | null
+  _locked: u64
   _within: Map<i64, u64>
   _deep: Deep[] = []
   /// The variables that somebody asked about.
   names: string[]
   _lines: string[] = []
 
-  static of(ws: Picture, own contents: u64[]): Keys {
+  /// Before anything is known.
+  static none(): Keys { return { _contents: [], _starts: [], _files: [], _groups: [], _top: 0, _isOpen: true, _inputs: Inputs.empty(), _lock: null, _locked: 0, _within: new Map(), names: [] } }
+  static of(ws: Picture, own contents: u64[], own lock: Lock | null = null): Keys {
     const projects = ws.projects()
     let starts: i64[] = []
     for (let i = 0; i <= projects; i++) starts.push(0)
@@ -131,14 +138,16 @@ export struct Keys {
       for (let edge = first; edge < last; edge++) list.push(ws.to(edge))
       needs.push(list)
     }
-    let top: u64 = 1
+    let top: u64 = lock == null ? 1 : lock.rest
+    let locked: u64 = 0
     for (let i = 0; i < locks.length + wide.length; i++) {
       const name = i < locks.length ? locks[i] : wide[i - locks.length]
       const file = ws.file(name)
+      if (lock != null && file >= 0 && locked == 0 && i < locks.length) { locked = contents[file]; continue }
       if (file >= 0) top = top == 0 || contents[file] == 0 ? 0 : mix(mixText(top, name), contents[file])
     }
     for (const name of always) top = top == 0 ? 0 : mixVariable(top, name)
-    return { _contents: contents, _starts: starts, _files: files, _groups: groupsOf(needs), _top: top, _isOpen: openAbout(ws, "") != "", _inputs: Inputs.empty(), _within: new Map(), names: always.map(one => one) }
+    return { _contents: contents, _starts: starts, _files: files, _groups: groupsOf(needs), _top: top, _isOpen: openAbout(ws, "") != "", _inputs: Inputs.empty(), _lock: lock, _locked: locked, _within: new Map(), names: always.map(one => one) }
   }
 
   /// The files that a kind of inputs takes from the workspace, wherever they are.
@@ -240,23 +249,25 @@ export struct Keys {
   }
 
   /// `before` are the numbers of the tasks so far.
-  mut _task(ws: Picture, task: Task, before: u64[]): u64 {
-    if (!task.cache || task.continuous || this._isOpen || this._top == 0) return 0
+  mut _task(ws: Picture, task: Task, before: u64[], isLoose: bool): u64 {
+    if (!task.cache && !isLoose || task.continuous || this._isOpen || this._top == 0) return 0
     const place = this._inputs.of(ws, task.project, task.target)
     let hash = this._withBelow(ws, place, task.project, this._withinOf(ws, place, task.project), "")
     if (hash == 0) return 0
     let config = ""
     ws.write(ws.config(task.target), mut config)
     hash = mixText(mixText(mix(hash, this._top), config), task.configuration)
-    for (const need of task.needs) hash = hash == 0 || before[need.to] == 0 ? 0 : mix(hash, before[need.to])
+    const lock = this._lock
+    if (lock != null) { const own = lock.of(ws.folder(task.project)); hash = mix(hash, own == 0 ? this._locked : own) }
+    for (const need of task.needs) if (!isLoose || before[need.to] != 0) hash = hash == 0 || before[need.to] == 0 ? 0 : mix(hash, before[need.to])
     return hash
   }
 }
 
-/// The number of each task.
-export function keysOf(ws: Picture, tasks: Tasks, mut keys: Keys): u64[] {
+/// The number of each task. If it `isLoose`, tasks whose results nobody may keep have one as well: it says whether something changed for them, and nothing more.
+export function keysOf(ws: Picture, tasks: Tasks, mut keys: Keys, isLoose: bool = false): u64[] {
   let all = zeros(tasks.list.length)
-  for (const at of inOrder(tasks)) all[at] = keys._task(ws, tasks.list[at], all)
+  for (const at of inOrder(tasks)) all[at] = keys._task(ws, tasks.list[at], all, isLoose)
   return all
 }
 

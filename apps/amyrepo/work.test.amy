@@ -49,9 +49,9 @@ function build(root: string, store: string = "", own remote: Remote | null = nul
   const all: i64[] = []
   for (let i = 0; i < opened.picture.projects(); i++) all.push(i)
   let quiet = new Plain(0, 0, true)
-  const outcome = try runTasks(opened, tasksFor(opened.picture, all, ["build"]), { name: "build", force: false, slots: 4, store, remote }, mut quiet)
+  const tasks = tasksFor(opened.picture, all, ["build"])
   opened.save()
-  return outcome
+  return try runTasks(opened, tasks, { name: "build", force: false, slots: 4, store, remote }, mut quiet)
 }
 function textAt(path: string): string { try { return readFile(path) } catch { return "" } }
 

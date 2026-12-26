@@ -20,7 +20,7 @@ import { realTime } from "./stamp"
 import { Tasks, circleIn, clashesIn, idOf, inOrder, tasksFor } from "./tasks"
 import { changesIn } from "./tracked"
 import { Store, bytesOf, sizeText } from "./store"
-import { runTasks } from "./work"
+import { Asked, planFor, runTasks } from "./work"
 import { Plain, timeText } from "./plain"
 import { Remote } from "./remote"
 import { Screen } from "./screen"
@@ -33,6 +33,7 @@ extern function ioctl(file: i32, what: u64, ...): i32
 const USAGE = `usage: amyrepo projects [--json]                       what the workspace has
        amyrepo graph [--json]                          who needs whom, and where that is written
        amyrepo run TARGET[,TARGET]...                  runs these tasks and those before them, but not what is done already
+       amyrepo watch TARGET[,TARGET]...                the same, and again whenever files change, until you stop it
        amyrepo affected [--target TARGET[,TARGET]...]  what a change reaches, and why
        amyrepo why PROJECT:TASK                        why a task would run, and what for
        amyrepo cache [clean]                           what is kept of earlier runs, or forget it
@@ -82,9 +83,9 @@ function read(words: string[]): Call | null {
   }
   if (call.command == "serve") return call.words.length == 0 ? call : null
   if (call.command == "cache") return call.words.length == 0 || call.words.length == 1 && call.words[0] == "clean" ? call : null
-  const count = call.command == "run" || call.command == "why" ? 1 : 0
-  if (!["projects", "graph", "run", "affected", "why"].includes(call.command) || call.words.length != count) return null
-  if (call.command == "run") for (const one of call.words[0].split(",")) if (one != "") call.targets.push(one.clone())
+  const count = call.command == "run" || call.command == "watch" || call.command == "why" ? 1 : 0
+  if (!["projects", "graph", "run", "watch", "affected", "why"].includes(call.command) || call.words.length != count) return null
+  if (call.command == "run" || call.command == "watch") for (const one of call.words[0].split(",")) if (one != "") call.targets.push(one.clone())
   return call
 }
 
@@ -154,7 +155,7 @@ function main(call: Call): i32 throws {
   const root = call.root == "" ? rootAround(currentFolder()) : realPath(call.root)
   if (root == null) fail(call.root == "" ? "there is no workspace here: no nx.json, pnpm-workspace.yaml or package.json" : `there is no folder ${call.root}`)
   // Before the first thread starts, so that all of them do.
-  if (call.command == "run" && !call.dry) { holdSignals(); holdResizes() }
+  if ((call.command == "run" || call.command == "watch") && !call.dry) { holdSignals(); holdResizes() }
   const opened = try openPicture(root, cacheFolder())
   const { picture: ws } = opened
   for (const problem of ws.problems) printError(problemText(problem))
@@ -162,7 +163,7 @@ function main(call: Call): i32 throws {
   switch (call.command) {
     case "projects": say(call.json ? projectsJson(ws, false) : projectsText(ws))
     case "graph": say(call.json ? projectsJson(ws, true) : graphText(ws))
-    case "run": isFine = (call.dry ? plan(ws, call) : try work(opened, call)) && isFine
+    case "run": case "watch": return try goOn(opened, call, isFine)
     case "affected": isFine = (call.targets.length == 0 ? try listProjects(opened, call) : try listTasks(opened, call)) && isFine
     default: try explain(opened, call)
   }
@@ -194,8 +195,9 @@ function graphText(ws: Picture): string {
   return columns(rows)
 }
 
+function askedIn(call: Call): Asked { return { projects: call.projects.map(one => one), targets: call.targets.map(one => one), configuration: call.configuration, cache: cacheFolder() } }
 function wantedTasks(ws: Picture, call: Call): Tasks {
-  const tasks = tasksFor(ws, chosen(ws, call.projects), call.targets, call.configuration)
+  const tasks = planFor(ws, askedIn(call))
   if (tasks.list.length == 0) fail(`no project has a target ${call.targets.join(" or ")}`)
   return tasks
 }
@@ -226,23 +228,43 @@ function results(call: Call) {
   say(`${count} results, ${sizeText(bytes)} of at most ${sizeText(largest())}\n${store.folder}`)
 }
 
-/// Runs what is not done, and says what came of it. Services get the whole screen if there is one.
-function work(opened: Opened, call: Call): bool throws {
+/// Runs it once, or again and again: if the plan is another one after a change, it begins anew.
+function goOn(own first: Opened, call: Call, isFine: bool): i32 throws {
+  if (call.dry) { const isGood = plan(first.picture, call); first.save(); return isGood && isFine ? 0 : 1 }
+  let opened = first
+  while (true) {
+    const root = opened.picture.root.clone()
+    const [isGood, isOther] = try work(opened, call)
+    if (!isOther) return isGood && isFine ? 0 : 1
+    printError("the plan is another one now, so it starts again")
+    opened = try openPicture(root, cacheFolder())
+    for (const problem of opened.picture.problems) printError(problemText(problem))
+  }
+}
+
+/// Runs what is not done, and says what came of it. Services get the whole screen if there is one. The second is true if the plan changed meanwhile.
+function work(own opened: Opened, call: Call): [bool, bool] throws {
   const tasks = wantedTasks(opened.picture, call)
-  if (!check(opened.picture, tasks)) return false
+  if (!check(opened.picture, tasks)) { opened.save(); return [false, false] }
+  opened.save()
   const wantsScreen = call.screen || !call.lines && tasks.list.some(task => task.continuous && task.wanted)
   if (wantsScreen && isTerminal()) { let view = try Screen.open(); return try runWith(opened, call, tasks, mut view) }
   const [columns, rows] = sizeOfOutput()
   let view = new Plain(columns, rows)
   return try runWith(opened, call, tasks, mut view)
 }
-function runWith<V extends View>(opened: Opened, call: Call, tasks: Tasks, mut view: V): bool throws {
+function runWith<V extends View>(own opened: Opened, call: Call, own tasks: Tasks, mut view: V): [bool, bool] throws {
   const start = realTime()
   const store = resultsFolder()
-  const { failed, ran, left, restored, isStopped, note } = try runTasks(opened, tasks, { name: `${call.targets.join(",")} ${call.projects.join(",")} ${call.configuration}`, force: call.force, slots: slotsFor(opened.picture, call), listens: true, store, remote: Remote.find() }, mut view)
   // Tasks that packages have no script for only lead to others.
   let all = 0
   for (const task of tasks.list) if (opened.picture.textAt(opened.picture.config(task.target), "executor") != "nx:noop") all++
+  const hasServices = tasks.list.some(task => task.continuous && task.wanted)
+  const slots = slotsFor(opened.picture, call)
+  const isWatched = call.command == "watch"
+  const { failed, ran, left, restored, isStopped, note, isOther } = try runTasks(opened, tasks, { name: `${call.targets.join(",")} ${call.projects.join(",")} ${call.configuration}`, force: call.force, slots, listens: true, store, remote: Remote.find(), asked: isWatched ? askedIn(call) : null }, mut view)
+  if (isOther) return [true, true]
+  if (isWatched) { if (note != "") printError(`note: ${note}`); return [true, false] }
   const parts = [`${all} ${all == 1 ? "task" : "tasks"}`]
   if (ran > 0) parts.push(`${ran} ran`)
   if (restored > 0) parts.push(`${restored} restored`)
@@ -252,9 +274,9 @@ function runWith<V extends View>(opened: Opened, call: Call, tasks: Tasks, mut v
   if (note != "") printError(`note: ${note}`)
   if (ran > 0) Store.at(store).tidySometimes(largest())
   // There is no other way to end a service.
-  if (isStopped && !tasks.list.some(task => task.continuous && task.wanted)) fail("stopped. What is done stays done", 130)
+  if (isStopped && !hasServices) fail("stopped. What is done stays done", 130)
   if (failed.length > 0) printError(`error: failed: ${failed.join(", ")}`)
-  return failed.length == 0
+  return [failed.length == 0, false]
 }
 /// As many as the call or `turbo.json` says, or one for each processor.
 function slotsFor(ws: Picture, call: Call): i64 {

@@ -9,6 +9,7 @@
 
 import { Channel, Sender } from "channels"
 import { Group } from "tasks"
+import { ChangeSignal, writeFile } from "fs"
 import { environment } from "../amyshrink/host"
 import { Command, plainWords } from "./command"
 import {
@@ -30,12 +31,15 @@ extern function sigwait(set: Ptr<u64>, signal: Ptr<i32>): i32
 /// `isService`: it never ends by itself. If it `isWanted`, it runs until somebody stops it, and otherwise as long as others need it.
 export struct Step {
   command: Command, needs: i64[], ms: i64, isAlone: bool = false, starts: i64[] = [], readies: i64[] = [], isService: bool = false, isWanted: bool = false, signs: string[] = []
+  /// It was done before, and is only there because it may have to run again.
+  isDone: bool = false
 }
 
 /// `Left`: something before it failed, so it did not run.
 export enum End { Left, Good, Bad }
 /// How each step ended, how long it took in milliseconds, what it said if it is `Good` and no service, and whether somebody stopped them.
-export struct Ran { ends: End[], times: i64[], outputs: string[], isStopped: bool }
+export struct Ran { ends: End[], times: i64[], outputs: string[], isStopped: bool, isOther: bool = false }
+/// If it is `Left`, it did not come to its end, and starts again.
 export struct Result { at: i64, end: End, status: i64, ms: i64, output: string }
 
 /// What somebody wants who looks at it.
@@ -44,7 +48,23 @@ export struct Order { what: Wants, at: i64 = -1, text: string = "" }
 
 /// What a view shows of a step. `logs` is what `outputLogs` says of the task.
 /// `isEmpty`: there is nothing to run, and nobody hears of it again.
-export struct Item { id: string, isService: bool, logs: string, isEmpty: bool = false }
+export struct Item { id: string, isService: bool, logs: string, isEmpty: bool = false, isDone: bool = false }
+
+/// What has to happen when files change: `runs` are the steps that have to run again, and `done` those that are right again without that.
+/// `isOther`: the plan is not the same any more.
+export struct Changed { runs: i64[] = [], done: i64[] = [], back: Back[] = [], isOther: bool = false }
+/// A task that did not have to run, since what it writes came back.
+export struct Back { id: string, output: string, logs: string }
+/// Knows what the steps are for.
+export interface Boss {
+  /// Nothing runs any more but services, which can take the whole day.
+  mut idle(so: Ran): void
+  /// Files changed, and `changed` are the numbers that `watch` gave them.
+  mut again(changed: i64[], isRunning: bool[]): Changed
+  /// What to wait with for files that change, and a file that ends the waiting when it is written. Nothing if nobody waits for that.
+  mut watch(): Watch | null
+}
+export struct Watch { signal: ChangeSignal, bell: string }
 
 /// Shows what happens.
 export interface View {
@@ -66,12 +86,14 @@ export interface View {
   mut look(): i64
   /// Whether to stay when nothing runs any more.
   stays(): bool
+  /// For now, all is done that can be done, and it goes on when files change.
+  mut rested(so: Ran): void
   /// Nothing comes after this.
   mut finish(): void
 }
 
-enum What { Ended, Said, Pressed, Resized, Late }
-struct Event { what: What, at: i64 = 0, slot: i64 = 0, status: i64 = 0, ms: i64 = 0, text: string = "" }
+enum What { Ended, Said, Pressed, Resized, Late, Changed }
+struct Event { what: What, at: i64 = 0, slot: i64 = 0, status: i64 = 0, ms: i64 = 0, text: string = "", changed: i64[] = [] }
 struct Job { at: i64, slot: i64, kind: i64, start: Start, to: Sender<Event>, file: i32 = -1, mine: i32 = -1, isWatched: bool = false, isService: bool = false }
 
 enum Until { Done, Started, Ready }
@@ -86,19 +108,23 @@ struct Open {
   /// Who waits for each one.
   behind: Link[][]
 
-  static of(steps: Step[]): Open {
-    let behind: Link[][] = steps.map(_ => [])
-    let fresh: i64[] = []
-    let waits: i64[] = []
+  static of(steps: Step[], ends: End[]): Open {
+    let open: Open = { waits: steps.map(_ => 0), behind: steps.map(_ => []) }
+    const none = steps.map(_ => false)
+    open.renew(steps, ends, none, none)
+    return open
+  }
+  /// Starts over with what is not good yet. One that runs keeps its place, and is asked again when it ends.
+  mut renew(steps: Step[], ends: End[], isRunning: bool[], isReady: bool[]) {
+    this.fresh = []
+    for (let i = 0; i < steps.length; i++) { this.waits[i] = 0; this.behind[i] = [] }
     for (let i = 0; i < steps.length; i++) {
-      const { needs, starts, readies } = steps[i]
-      for (const need of needs) behind[need].push({ to: i, until: Until.Done })
-      for (const need of starts) behind[need].push({ to: i, until: Until.Started })
-      for (const need of readies) behind[need].push({ to: i, until: Until.Ready })
-      waits.push(needs.length + starts.length + readies.length)
-      if (waits[i] == 0) fresh.push(i)
+      if (ends[i] != End.Left) continue
+      for (const need of steps[i].needs) if (ends[need] != End.Good) { this.behind[need].push({ to: i, until: Until.Done }); this.waits[i] += 1 }
+      for (const need of steps[i].starts) if (!isRunning[need]) { this.behind[need].push({ to: i, until: Until.Started }); this.waits[i] += 1 }
+      for (const need of steps[i].readies) if (!isReady[need]) { this.behind[need].push({ to: i, until: Until.Ready }); this.waits[i] += 1 }
+      if (this.waits[i] == 0 && !isRunning[i]) this.fresh.push(i)
     }
-    return { fresh, waits, behind }
   }
   /// Once is enough, also if a step runs again.
   mut release(at: i64, until: Until) {
@@ -113,16 +139,25 @@ struct Open {
   mut releaseAll(at: i64) { for (const until of [Until.Started, Until.Ready, Until.Done]) this.release(at, until) }
 }
 
+/// Milliseconds without a change until somebody looks, and at most.
+const QUIET = 15
+const LONG = 250
 /// How long a program has to end after it was told to.
 const PATIENCE = 5000
 
 /// Runs all steps, and tells the view. The numbers in `needs` are those of the list. Steps that wait for each other never start: whoever calls this
-/// has looked for that. `listens`: a signal ends it, and has to be held back in all threads (`holdSignals`, `holdResizes`). `idle` hears when only
-/// services are left, which can take the whole day.
-export function runAll<V extends View>(root: string, steps: Step[], slots: i64, listens: bool, mut view: V, idle: (so: Ran) => void): Ran throws {
-  let so: Ran = { ends: steps.map(_ => End.Left), times: steps.map(_ => 0), outputs: steps.map(_ => ""), isStopped: false }
-  let open = Open.of(steps)
-  let line: Heap = { ranks: ranksOf(steps, open.behind.map(list => list.map(link => link.to))) }
+/// has looked for that. `listens`: a signal ends it, and has to be held back in all threads (`holdSignals`, `holdResizes`).
+export function runAll<V extends View, B extends Boss>(root: string, steps: Step[], slots: i64, listens: bool, mut view: V, mut boss: B): Ran throws {
+  let so: Ran = { ends: steps.map(step => step.isDone ? End.Good : End.Left), times: steps.map(_ => 0), outputs: steps.map(_ => ""), isStopped: false }
+  let open = Open.of(steps, so.ends)
+  const watch = boss.watch()
+  let behind: i64[][] = steps.map(_ => [])
+  for (let i = 0; i < steps.length; i++) {
+    for (const need of steps[i].needs) behind[need].push(i)
+    for (const need of steps[i].starts) behind[need].push(i)
+    for (const need of steps[i].readies) behind[need].push(i)
+  }
+  let line: Heap = { ranks: ranksOf(steps, behind) }
   // The same for all, and only read.
   const lines = environmentLines()
   // Which ones a task gets, for each list of names that some of them have.
@@ -155,19 +190,20 @@ export function runAll<V extends View>(root: string, steps: Step[], slots: i64, 
   let events = new Channel<Event>(slots + 16)
   const programs = Programs.of(places)
   // Closing one end wakes up all who wait at the other.
-  const [over, ending] = isLive || hasServices ? newPipe() : [-1 as i32, -1 as i32]
+  const [over, ending] = isLive || hasServices || watch != null ? newPipe() : [-1 as i32, -1 as i32]
   const group = new Group()
   if (listens) group.thread(own => listen(programs, own, isLive), events.sender())
   if (isLive) group.thread(own => keys(over, own), events.sender())
   const [times, alarm] = over >= 0 ? newPipe() : [-1 as i32, -1 as i32]
   if (over >= 0) { const more: Late = { times, over, to: events.sender() }; group.thread(own => late(own), more) }
+  if (watch != null) { const more: Look = { signal: watch.signal, over, to: events.sender() }; group.thread(own => lookOut(own), more) }
   // When the alarm goes off that was set last, or 0.
   let rings = 0
   let deadline = 0
   let running = 0
   let services = 0
   let isAlone = false
-  let hasNews = false
+  let hasNews = watch != null
   let [columns, rows] = view.room()
 
   const jobFor = (at: i64, slot: i64, columns: i64, rows: i64, own to: Sender<Event>): Job => {
@@ -189,6 +225,8 @@ export function runAll<V extends View>(root: string, steps: Step[], slots: i64, 
     while (programs.state.load() == GOING) {
       let at = open.fresh.pop() ?? -1
       if (at >= 0) {
+        // It was told to end, and is asked again then.
+        if (isRunning[at]) continue
         if (steps[at].command.text == "") { so.ends[at] = End.Good; open.releaseAll(at); continue }
         if (!steps[at].isService) { line.push(at); continue }
       } else {
@@ -213,10 +251,16 @@ export function runAll<V extends View>(root: string, steps: Step[], slots: i64, 
       if (signs.length == 0) { isReady[at] = true; open.release(at, Until.Ready) }
     }
     let wait = view.look()
-    if (running == 0 && services > 0 && hasNews) { hasNews = false; idle(so) }
-    if (running == 0 && services == 0 && (programs.state.load() != GOING || !view.stays())) break
+    if (running == 0 && (services > 0 || watch != null) && hasNews && programs.state.load() == GOING) {
+      hasNews = false
+      // Keeping what is done has to wait a moment for the clock of the files, and nobody else has to.
+      if (watch != null) view.rested(so)
+      boss.idle(so)
+    }
+    const stays = watch != null || view.stays()
+    if (running == 0 && services == 0 && (programs.state.load() != GOING || !stays)) break
     // Nobody needs the services any more that others asked for.
-    if (running == 0 && services > 0 && programs.state.load() == GOING && !steps.some((step, i) => step.isService && isRunning[i] && (step.isWanted || !isReady[i])) && !view.stays()) programs.state.store(OVER)
+    if (running == 0 && services > 0 && programs.state.load() == GOING && !steps.some((step, i) => step.isService && isRunning[i] && (step.isWanted || !isReady[i])) && !stays) programs.state.store(OVER)
     if (programs.state.load() != GOING && deadline == 0 && over >= 0) { deadline = realTime() + PATIENCE * 1000000; if (programs.state.load() == OVER) programs.end(15) }
     if (deadline > 0) {
       const left = (deadline - realTime()) / 1000000
@@ -228,9 +272,20 @@ export function runAll<V extends View>(root: string, steps: Step[], slots: i64, 
 
     const event = try events.receive()
     if (event == null) break
-    const { what, at, slot, status, ms, text } = event
+    const { what, at, slot, status, ms, text, changed } = event
     switch (what) {
       case What.Late: rings = 0
+      case What.Changed: {
+        const { runs, done, back, isOther } = boss.again(changed, isRunning)
+        if (isOther) { so.isOther = true; if (programs.state.load() == GOING) programs.state.store(OVER); continue }
+        if (runs.length + done.length == 0) continue
+        hasNews = true
+        for (const { id, output, logs } of back) view.restored(id, output, logs)
+        for (const one of done) so.ends[one] = End.Good
+        for (const one of runs) { so.ends[one] = End.Left; if (isRunning[one]) { isAgain[one] = true; programs.endOne(slotOf[one], 15) } }
+        line.clear()
+        open.renew(steps, so.ends, isRunning, isReady)
+      }
       case What.Said: {
         typeInto(files[at], view.said(at, text))
         if (!steps[at].isService) texts[at] += text
@@ -248,13 +303,13 @@ export function runAll<V extends View>(root: string, steps: Step[], slots: i64, 
         const isGood = status == 0 || steps[at].isService && (programs.state.load() != GOING || isAgain[at])
         so.ends[at] = isGood ? End.Good : End.Bad
         if (steps[at].isService) services--; else { running--; hasNews = true }
-        const result: Result = { at, end: so.ends[at], status, ms, output: isWatched ? texts[at].clone() : logs.take(slot) }
+        const result: Result = { at, end: isAgain[at] && !steps[at].isService ? End.Left : so.ends[at], status, ms, output: isWatched ? texts[at].clone() : logs.take(slot) }
         view.ended(result)
         so.times[at] = ms
         so.outputs[at] = isGood && !steps[at].isService ? result.output.clone() : ""
         texts[at] = ""
         if (!steps[at].isService) free.push(slot)
-        if (isAgain[at]) { isAgain[at] = false; if (programs.state.load() == GOING) open.fresh.push(at) }
+        if (isAgain[at]) { isAgain[at] = false; so.ends[at] = End.Left; if (programs.state.load() == GOING && open.waits[at] == 0) open.fresh.push(at) }
         else if (isGood) open.releaseAll(at)
       }
       case What.Resized: {
@@ -275,6 +330,7 @@ export function runAll<V extends View>(root: string, steps: Step[], slots: i64, 
   so.isStopped = programs.state.exchange(OVER) == STOPPING
   if (listens) unsafe { kill(getpid(), 1) }
   closeFile(ending)
+  if (watch != null) { try { writeFile(watch.bell, "over") } catch { } }
   return so
 }
 
@@ -329,6 +385,21 @@ function keys(over: i32, own to: Sender<Event>) {
     // The terminal is gone. That is a signal as well.
     if (text == "") return
     try { to.send({ what: What.Pressed, text }) } catch { return }
+  }
+}
+
+struct Look { signal: ChangeSignal, over: i32, to: Sender<Event> }
+/// Many files change together, as when somebody goes to another branch. So this waits until it is quiet, but not for long.
+function lookOut(own look: Look) {
+  while (true) {
+    let all: i64[] = []
+    let some: i64[] = []
+    look.signal.wait(-1, mut all)
+    const since = realTime()
+    while (realTime() - since < LONG * 1000000 && look.signal.wait(QUIET, mut some)) for (const one of some) if (!all.includes(one)) all.push(one)
+    const [isOver, _] = ready(look.over, -1, 0)
+    if (isOver) return
+    try { look.to.send({ what: What.Changed, changed: all }) } catch { return }
   }
 }
 
@@ -393,6 +464,7 @@ struct Heap {
   ranks: i64[]
   _list: i64[] = []
 
+  mut clear() { this._list.clear() }
   _before(a: i64, b: i64): bool { return this.ranks[a] != this.ranks[b] ? this.ranks[a] > this.ranks[b] : a < b }
   mut push(step: i64) {
     this._list.push(step)

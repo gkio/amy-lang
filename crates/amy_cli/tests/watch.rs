@@ -175,7 +175,7 @@ unsafe {{ print(`{word}${{[1, 2, 3].parallelMap(x => x * x)[2]}} ${{getpid()}}`)
     assert!(!signal(&last, "-0"), "the program runs on without `amy watch`");
 }
 
-/// On macOS each watched file is an open one. Whatever else the program opens has to fit next to them.
+/// On macOS each watched file is an open one. Whatever else the program opens has to fit next to them, and programs that it starts do not get them.
 #[test]
 fn watching_leaves_files_to_open() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("watch-many");
@@ -184,6 +184,7 @@ fn watching_leaves_files_to_open() {
     fs::write(
         &main,
         "import { readFile, watchFiles, writeFile } from \"fs\";
+extern function system(command: Ptr<u8>): i32;
 let watcher = try watchFiles();
 let watched: i64[] = [];
 for (let i = 0; i < 100; i++) { try writeFile(`${i}.txt`, \"old\"); watched.push(watcher.add(`${i}.txt`)); }
@@ -191,11 +192,13 @@ try writeFile(\"0.txt\", \"new\");
 let changed: i64[] = [];
 print(watcher.signal().wait(5000, mut changed) && changed.includes(watched[0]));
 print(try readFile(\"0.txt\"));
+const look = `test ! -e /dev/fd/${watched[30]}\\0`;
+unsafe { print(system(__address(look.bytes()[0]))); }
 ",
     )
     .unwrap();
     let built = Command::new(env!("CARGO_BIN_EXE_amy")).arg("build").arg(&main).arg("-o").arg(&program).output().unwrap();
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
     let output = Command::new("sh").args(["-c", "ulimit -n 64; exec ./main"]).current_dir(&folder).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\nnew\n", "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\nnew\n0\n", "{}", String::from_utf8_lossy(&output.stderr));
 }

@@ -56,6 +56,8 @@ export struct Opened {
   }
   /// Where to keep what Git said about it, or "".
   changesPath(): string { return this._path == "" ? "" : `${this._path}.changes` }
+  /// Where to keep which packages each project uses, or "".
+  lockPath(): string { return this._path == "" ? "" : `${this._path}.lock` }
   /// Where to keep which tasks are done, or "".
   runsPath(): string { return this._path == "" ? "" : `${this._path}.runs` }
 }

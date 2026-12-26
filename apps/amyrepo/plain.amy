@@ -3,7 +3,7 @@
 
 import { writeOutput } from "fs"
 import { quit } from "process"
-import { End, Item, Order, Result, View, Wants } from "./execute"
+import { End, Item, Order, Ran, Result, View, Wants } from "./execute"
 import { realTime } from "./stamp"
 import { columnsOf, fitted } from "./vt"
 
@@ -51,11 +51,23 @@ export struct Plain {
     out(`${this._gone()}${text.endsWith("\n") ? text : `${text}\n`}`)
   }
   mut restored(id: string, output: string, logs: string) { this.say(textOf(id, "restored", output, logs == "new-only" ? "none" : logs, false)) }
+  mut rested(so: Ran) {
+    let bad = 0
+    let left = 0
+    for (let i = 0; i < so.ends.length; i++) if (so.ends[i] == End.Bad) bad++; else if (so.ends[i] == End.Left && !this._items[i].isService) left++
+    this.say(`${bad == 0 ? "all done" : `${bad} failed`}${left == 0 ? "" : `, ${left} left out behind ${bad == 1 ? "it" : "them"}`}, waits for changes`)
+    this._all = 0
+    this._done = 0
+  }
   mut finish() { const gone = this._gone(); if (gone != "") out(gone) }
 
   isLive(): bool { return false }
   room(): [i64, i64] { return this.columns == 0 ? [0, 0] : [this.columns - this._width - 3 > 20 ? this.columns - this._width - 3 : 20, this.rows] }
-  mut started(at: i64) { if (!this._items[at].isService) { this._running.push(at); this._times.push(realTime()) } }
+  mut started(at: i64) {
+    if (this._running.length == 0) this._since = realTime()
+    if (this._done + this._running.length >= this._all) this._all = this._done + this._running.length + 1
+    if (!this._items[at].isService) { this._running.push(at); this._times.push(realTime()) }
+  }
 
   mut said(at: i64, text: string): string {
     const all = `${this._parts[at]}${text}`
@@ -85,15 +97,17 @@ export struct Plain {
     const { at, end, status, ms, output } = result
     const { id, isService, logs } = this._items[at]
     const isBad = end == End.Bad
+    const isStopped = end == End.Left
     if (isService) {
       if (this._parts[at] != "") this.say(this._line(at, this._parts[at]))
       this._parts[at] = ""
       this.say(isBad ? `failed ${id}  ended with ${status}` : `${id}  ended`)
       return
     }
-    this._done++
+    if (!isStopped) this._done++
     const place = this._running.indexOf(at)
     if (place != null) { this._running.swap(place, this._running.length - 1); this._running.pop(); this._times.swap(place, this._times.length - 1); this._times.pop() }
+    if (isStopped) { this.say(`${id}  files changed, so it starts over`); return }
     this.say(textOf(isBad ? `failed ${id}` : id, isBad ? `${timeText(ms)}, ended with ${status}` : timeText(ms), output, logs, isBad))
   }
 

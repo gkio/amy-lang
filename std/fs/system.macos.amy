@@ -99,8 +99,8 @@ export function watchPath(queue: i32, name: Ptr<u8>, old: i32, folder: bool): i3
   unsafe {
     // Closing it ends the watching. The name may mean another file by now.
     if (old >= 0) close(old);
-    // O_EVTONLY: does not keep a volume from being ejected.
-    const file = open(name, 0x8000);
+    // O_EVTONLY: does not keep a volume from being ejected. O_CLOEXEC: programs that are started from here do not get it.
+    const file = open(name, 0x1008000);
     if (file < 0) return -1;
     if (!leavesRoom(file)) { close(file); return -1; }
     // ident; EVFILT_VNODE, EV_ADD | EV_CLEAR and what to tell of: delete, write, extend, attrib, rename; data; udata.

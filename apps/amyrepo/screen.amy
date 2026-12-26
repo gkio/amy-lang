@@ -7,7 +7,7 @@
 //!     ↑↓ choose  ↵ type  r restart  f wide  pgup pgdn scroll  q quit
 
 import { Terminal } from "terminal"
-import { End, Item, Order, Result, Wants } from "./execute"
+import { End, Item, Order, Ran, Result, Wants } from "./execute"
 import { timeText, toRight } from "./plain"
 import { realTime } from "./stamp"
 import { Pane, columnsOf, fitted } from "./vt"
@@ -145,7 +145,7 @@ export struct Screen {
 
   mut plan(items: Item[]) {
     // Those that others wait for come first in a plan. Whoever looks at a screen wants the services.
-    for (const wants of [true, false]) for (const item of items) if (item.isService == wants && !item.isEmpty) this.board.list.push({ id: item.id.clone(), isService: item.isService, pane: new Pane(1, 1) })
+    for (const wants of [true, false]) for (const item of items) if (item.isService == wants && !item.isEmpty) this.board.list.push({ id: item.id.clone(), isService: item.isService, state: item.isDone ? State.Good : State.Waits, pane: new Pane(1, 1) })
     this._ids = items.map(item => item.id)
     this.board._fit()
     this._isNew = true
@@ -155,11 +155,14 @@ export struct Screen {
     let pane = new Pane(columns, rows)
     // A program would have had a terminal that goes to the start of the line by itself.
     pane.feed(output.replaceAll("\n", "\r\n"))
-    this.board.list.push({ id: id.clone(), isService: false, state: State.Restored, pane })
+    const old = this.board.list.findIndex(one => one.id == id)
+    if (old == null) this.board.list.push({ id: id.clone(), isService: false, state: State.Restored, pane })
+    else { this.board.list[old].state = State.Restored; this.board.list[old].pane = pane; this._isNew = true }
     this.board._fit()
   }
   _place(at: i64): i64 { return this.board.list.findIndex(one => one.id == this._ids[at]) ?? 0 }
 
+  mut rested(so: Ran) { this._after = ""; this._isNew = true }
   mut say(text: string) { this._after += text.endsWith("\n") ? text : `${text}\n` }
   mut finish() { this._terminal.close(); if (this._after != "") print(this._after.slice(0, this._after.length - 1)) }
 
@@ -181,6 +184,7 @@ export struct Screen {
   }
   mut ended(result: Result) {
     const { at, end, status, ms, output } = result
+    if (end == End.Left) return
     const place = this._place(at)
     this.board.list[place].state = end == End.Bad ? State.Bad : State.Good
     this.board.list[place].ms = ms

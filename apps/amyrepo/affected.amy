@@ -9,6 +9,8 @@ import { Change, Changes, Kind } from "./changes"
 import { isRead } from "./infer"
 import { Inputs } from "./inputs"
 import { Json, Type, copyOf, parseJson, same } from "./json"
+import { readLock } from "./lock"
+import { isByPackage, lockName, locks, membersOf } from "./locked"
 import { folderOf, nameOf } from "./path"
 import { Picture } from "./picture"
 import { Level } from "./problem"
@@ -51,7 +53,6 @@ struct Facts {
   all: Why = {}
 }
 
-export const locks = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"]
 const packageKeys = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies", "overrides", "resolutions", "pnpm", "packageManager", "engines", "catalog", "catalogs", "patchedDependencies"]
 
 function factsOf(ws: Picture, changes: Changes): Facts {
@@ -66,7 +67,7 @@ function factsOf(ws: Picture, changes: Changes): Facts {
     const name = nameOf(path)
     const isTop = name.length == path.length
     if (isTop && (name == "nx.json" || name == ".gitignore" || name == ".nxignore" || name == "pnpm-workspace.yaml" || name == "lerna.json")) reach(mut facts.all, { cause: Cause.Everything, change: i })
-    if (isTop && locks.includes(name)) reach(mut facts.packages, { cause: Cause.Packages, change: i })
+    if (isTop && locks.includes(name)) readLocks(ws, changes, i, mut facts)
     if (isTop && name == "package.json") readPackage(changes, i, mut facts)
     if (isTop && (name == "tsconfig.base.json" || name == "tsconfig.json" && ws.file("tsconfig.base.json") < 0)) readAliases(ws, changes, i, mut facts)
     if (name == "project.json" || name == "package.json") {
@@ -87,6 +88,21 @@ function pluginsOf(ws: Picture): string[] {
   const list = ws.get(ws.settings(), "plugins")
   for (let one = ws.first(list); one >= 0; one = ws.next(list, one)) names.push(ws.type(one) == Type.Text ? ws.value(one) : ws.textAt(one, "plugin"))
   return names
+}
+
+/// Another version of a package is for those who use it, if both lockfiles say who that is.
+function readLocks(ws: Picture, changes: Changes, change: i64, mut facts: Facts) {
+  const { path } = changes.list[change]
+  if (isByPackage(ws) && path == lockName(ws)) {
+    const members = path == "yarn.lock" ? membersOf(ws) : []
+    const old = readLock(path, changes.before(path), members)
+    const new_ = readLock(path, changes.after(path), members)
+    if (old != null && new_ != null && old.rest == new_.rest) {
+      for (let i = 0; i < ws.projects(); i++) if (new_.of(ws.folder(i)) == 0 || new_.of(ws.folder(i)) != old.of(ws.folder(i))) reach(mut facts.settings[i], { cause: Cause.Packages, change })
+      return
+    }
+  }
+  reach(mut facts.packages, { cause: Cause.Packages, change })
 }
 
 /// The package.json at the top is about packages for everybody, about which folders are projects, and about itself.

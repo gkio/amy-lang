@@ -1,7 +1,7 @@
 //! What several programs write, as a real terminal shows it.
 
 import { test } from "test"
-import { End, Item, Order, Result, Step, runAll, withoutColors } from "./execute"
+import { Changed, End, Item, Order, Ran, Result, Step, Watch, runAll, withoutColors } from "./execute"
 import { realTime } from "./stamp"
 import { Board, State } from "./screen"
 import { Pane, columnsOf } from "./vt"
@@ -48,6 +48,11 @@ test("on the screen, nothing moves when a task starts, ends or fails, and all ro
   board.resize(60, 8)
   t.is(board.draw(0).map(row => columnsOf(withoutColors(row))), [60, 60, 60, 60, 60, 60, 60, 60])
 })
+struct Nobody {
+  mut idle(so: Ran) { }
+  mut again(changed: i64[], isRunning: bool[]): Changed { return {} }
+  mut watch(): Watch | null { return null }
+}
 /// Waits long for its next look, until something comes that it has to show at once.
 struct Sleepy {
   heard: i64 = 0
@@ -71,6 +76,7 @@ struct Sleepy {
     return 60000
   }
   stays(): bool { return false }
+  mut rested(so: Ran) { }
   mut finish() { }
 }
 
@@ -80,7 +86,8 @@ test("news is shown at once, also by a view that waits for something later", t =
     { command: { text: "sleep 1", folder: "/" }, needs: [], ms: 0 }
   ]
   let view: Sleepy = {}
-  const { ends } = try runAll("/", steps, 2, false, mut view, _ => { })
+  let nobody: Nobody = {}
+  const { ends } = try runAll("/", steps, 2, false, mut view, mut nobody)
   t.ok(ends[1] == End.Good && view.isPrompt)
 })
 
