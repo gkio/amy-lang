@@ -4,13 +4,17 @@
 //!     1 running, 3 of 4 done   │ web:dev  runs
 //!     ● web:dev                │ VITE ready in 120 ms
 //!     ✓ ui:build        1.2 s  │ Local: http://localhost:5173
-//!     ↑↓ choose  ↵ type  r restart  f wide  pgup pgdn scroll  q quit
+//!     ↑↓ choose  wheel scroll  drag copy  y copy all  / find  ↵ type  r restart  f wide  q quit
 
+import { Cleanup, atEnd } from "cleanup"
+import { writeOutput } from "fs"
 import { Terminal } from "terminal"
+import { copied } from "./clipboard"
 import { End, Item, Order, Ran, Result, Wants } from "./execute"
 import { timeText, toRight } from "./plain"
 import { realTime } from "./stamp"
-import { Pane, columnsOf, fitted } from "./vt"
+import { MOUSE_OFF, MOUSE_ON, Mouse, Typed, typedIn } from "./typed"
+import { Pane, Span, columnsOf, fitted } from "./vt"
 
 export enum State { Waits, Runs, Good, Bad, Restored }
 /// A task, with what it wrote.
@@ -19,6 +23,8 @@ export struct Shown { id: string, isService: bool, state: State = State.Waits, s
 const TIME = 8
 /// Between two pictures, in milliseconds.
 const FRAME = 16
+/// So many lines for each step of a wheel.
+const STEP = 3
 
 /// All that the screen shows. Pure.
 export struct Board {
@@ -33,6 +39,17 @@ export struct Board {
   isOnly: bool = false
   isTyping: bool = false
   isEnding: bool = false
+  /// The line and column where the mouse went down in the log, and where it is now, if it moved.
+  _from: [i64, i64] | null = null
+  _to: [i64, i64] | null = null
+  /// What somebody looks for, and the line in which it was found last, or -1.
+  query: string = ""
+  isAsking: bool = false
+  _found: i64 = -1
+  /// What just happened, until the next key.
+  note: string = ""
+
+  static new(columns: i64, rows: i64): Board { return { columns, rows } }
 
   /// How wide the names are. The list never takes more than a third.
   _names(): i64 {
@@ -50,8 +67,9 @@ export struct Board {
 
   mut choose(at: i64) {
     if (this.list.length == 0) return
-    this.chosen = at < 0 ? 0 : at >= this.list.length ? this.list.length - 1 : at
-    this.up = 0
+    const next = at < 0 ? 0 : at >= this.list.length ? this.list.length - 1 : at
+    if (next != this.chosen) { this.up = 0; this.isTyping = false; this._found = -1; this._unmark() }
+    this.chosen = next
     const height = this.room()[1]
     if (this.chosen < this.first) this.first = this.chosen
     if (this.chosen >= this.first + height) this.first = this.chosen - height + 1
@@ -67,8 +85,94 @@ export struct Board {
   }
   mut _fit() {
     const [columns, rows] = this.room()
-    for (mut one of this.list) one.pane.resize(columns, rows)
+    this._unmark()
+    this._found = -1
+    for (let i = 0; i < this.list.length; i++) {
+      const isRead = i == this.chosen && this.up > 0
+      // Whoever reads further up sees the same line at the top.
+      const top = this.list[i].pane.resize(columns, rows, isRead ? this._top() : 0)
+      if (isRead) { this.up = this.list[i].pane.first() - top; this.scroll(0) }
+    }
     this.choose(this.chosen)
+  }
+  /// The number of the line at the top of the log.
+  _top(): i64 { return this.list[this.chosen].pane.first() - this.up }
+  mut _unmark() { this._from = null; this._to = null }
+
+  /// Takes what a program said. Whoever reads further up, or marks something, keeps the same lines before their eyes.
+  mut said(at: i64, text: string): string {
+    const before = this.list[at].pane.first()
+    const answer = this.list[at].pane.feed(text)
+    if (at == this.chosen) this.scroll(this.up > 0 || this._from != null ? this.list[at].pane.first() - before : 0)
+    return answer
+  }
+
+  /// Returns what has to be copied, or "".
+  mut mouse(what: Mouse, x: i64, y: i64): string {
+    const [columns, height] = this.room()
+    const left = this.hasList() ? this.columns - columns : 0
+    const isLog = x >= left
+    const row = y < 1 ? 0 : y > height ? height - 1 : y - 1
+    switch (what) {
+      case Mouse.WheelUp: case Mouse.WheelDown: {
+        const by = what == Mouse.WheelUp ? STEP : -STEP
+        const most = this.list.length - height
+        if (isLog || most <= 0) this.scroll(by)
+        else this.first = this.first - by < 0 ? 0 : this.first - by > most ? most : this.first - by
+      }
+      case Mouse.Down: {
+        this._unmark()
+        if (y < 1 || y > height) return ""
+        if (isLog) this._from = [this._top() + row, x - left]
+        else if (this.first + row < this.list.length) this.choose(this.first + row)
+      }
+      case Mouse.Drag: {
+        const from = this._from
+        if (from == null) return ""
+        // Further than the log goes, more of it comes.
+        if (y < 1) this.scroll(1); else if (y > height) this.scroll(-1)
+        const to: [i64, i64] = [this._top() + row, x < left ? 0 : x - left]
+        if (this._to != null || to[0] != from[0] || to[1] != from[1]) this._to = to
+      }
+      case Mouse.Up: {
+        const text = this._marked()
+        if (text == "") this._unmark()
+        return text
+      }
+    }
+    return ""
+  }
+  /// The first and the last place that are marked.
+  _range(): [i64, i64, i64, i64] | null {
+    const { _from: from, _to: to } = this
+    if (from == null || to == null) return null
+    return from[0] < to[0] || from[0] == to[0] && from[1] <= to[1] ? [from[0], from[1], to[0], to[1]] : [to[0], to[1], from[0], from[1]]
+  }
+  _marked(): string {
+    const range = this._range()
+    return range == null ? "" : this.list[this.chosen].pane.textOf([range[0], range[1]], [range[2], range[3]])
+  }
+
+  /// Goes to the next place of what somebody looks for, further up or down.
+  mut find(isUp: bool) {
+    const { pane } = this.list[this.chosen]
+    const height = this.room()[1]
+    const from = this._found >= 0 ? this._found : isUp ? this._top() + height : this._top() - 1
+    const found = pane.find(this.query, from, isUp)
+    if (found < 0) { this.note = `${this.query} is not ${this._found < 0 ? "there" : isUp ? "further up" : "further down"}`; return }
+    this._found = found
+    const top = this._top()
+    // In the middle, unless it can be seen anyway.
+    if (found < top || found >= top + height) { this.up = pane.first() - found + height / 2; this.scroll(0) }
+  }
+  /// What stands out in the log.
+  _spans(columns: i64, height: i64): Span[] {
+    const range = this._range()
+    if (range == null) return this.query == "" ? [] : this.list[this.chosen].pane.matches(this.query, this._top(), height)
+    const all: Span[] = []
+    const top = this._top()
+    for (let row = range[0] < top ? top : range[0]; row <= range[2] && row < top + height; row++) all.push({ row, from: row == range[0] ? range[1] : 0, to: row == range[2] ? range[3] + 1 : columns })
+    return all
   }
 
   /// All rows, each exactly as wide as the screen.
@@ -83,12 +187,13 @@ export struct Board {
     const line = (list: string, text: string) => { rows.push(has ? `${list} \x1b[2m│\x1b[0m ${text}` : text) }
     const above = this.up == 0 ? "" : `  ${this.up} lines up`
     line(`\x1b[1m${fitted(` ${running} running, ${this.list.length - running - count(this.list, State.Waits)} of ${this.list.length} done`, left)}\x1b[0m`, `\x1b[1m${cut(`${one.id}  ${stateText(one)}${above}`, columns)}\x1b[0m`)
-    const texts = one.pane.show(columns, height, this.up)
+    const texts = one.pane.show(columns, height, this.up, this._spans(columns, height))
     for (let i = 0; i < height; i++) {
       const at = this.first + i
       line(at < this.list.length ? rowText(this.list[at], names, now, at == this.chosen) : " ".repeat(left), texts[i])
     }
-    const help = this.isEnding ? "ending all, once more to end them at once" : this.isTyping ? `all keys go to ${one.id}, ctrl-z comes back` : "↑↓ choose  ↵ type  r restart  f wide  pgup pgdn scroll  q quit"
+    const help = this.isEnding ? "ending all, once more to end them at once" : this.isAsking ? `/${this.query}▏` : this.note != "" ? this.note : this.isTyping ? `all keys go to ${one.id}, ctrl-z comes back`
+      : this.query != "" ? `/${this.query}  n further up  N further down  esc ends it` : "↑↓ choose  wheel scroll  drag copy  y copy all  / find  ↵ type  r restart  f wide  q quit"
     rows.push(`\x1b[2m${cut(` ${help}`, this.columns)}\x1b[0m`)
     return rows
   }
@@ -136,11 +241,17 @@ export struct Screen {
   /// What people should read when the screen is gone.
   _after: string = ""
   _ids: string[] = []
+  /// The start of a key whose rest did not come yet.
+  _part: string = ""
+  _mouse: Cleanup<bool>
 
   static open(): Screen throws {
     const terminal = try Terminal.open()
     const { columns, rows } = terminal.size()
-    return { board: { columns, rows }, _terminal: terminal }
+    // Whatever happens, the next program does not get it.
+    const mouse = atEnd(true, _ => { try { writeOutput(MOUSE_OFF) } catch { } })
+    try writeOutput(MOUSE_ON)
+    return { board: new Board(columns, rows), _terminal: terminal, _mouse: mouse }
   }
 
   mut plan(items: Item[]) {
@@ -164,7 +275,7 @@ export struct Screen {
 
   mut rested(so: Ran) { this._after = ""; this._isNew = true }
   mut say(text: string) { this._after += text.endsWith("\n") ? text : `${text}\n` }
-  mut finish() { this._terminal.close(); if (this._after != "") print(this._after.slice(0, this._after.length - 1)) }
+  mut finish() { this._mouse.run(); this._terminal.close(); if (this._after != "") print(this._after.slice(0, this._after.length - 1)) }
 
   isLive(): bool { return true }
   room(): [i64, i64] { return this.board.room() }
@@ -176,10 +287,8 @@ export struct Screen {
   }
   mut said(at: i64, text: string): string {
     const place = this._place(at)
-    const before = this.board.list[place].pane.above()
-    const answer = this.board.list[place].pane.feed(text)
-    // Whoever reads further up keeps the same lines before their eyes.
-    if (place == this.board.chosen) { if (this.board.up > 0) this.board.scroll(this.board.list[place].pane.above() - before); this._isNew = true }
+    const answer = this.board.said(place, text)
+    if (place == this.board.chosen) this._isNew = true
     return answer
   }
   mut ended(result: Result) {
@@ -202,29 +311,66 @@ export struct Screen {
   stays(): bool { return this.board.list.some(one => one.isService || one.state == State.Bad) }
 
   mut pressed(text: string): Order[] {
-    const orders: Order[] = []
+    let orders: Order[] = []
     this._isNew = true
-    const at = this._ids.indexOf(this.board.list[this.board.chosen].id) ?? 0
-    if (this.board.isTyping) {
-      const end = text.indexOf("\x1a")
-      if (end == null) return [{ what: Wants.Type, at, text: text.clone() }]
-      this.board.isTyping = false
-      if (end > 0) orders.push({ what: Wants.Type, at, text: text.slice(0, end).clone() })
-      return orders
+    this.board.note = ""
+    const [all, part] = typedIn(`${this._part}${text}`)
+    this._part = part
+    for (const { key, mouse, x, y } of all) {
+      if (mouse != null) { this._copy(this.board.mouse(mouse, x, y)); continue }
+      const at = this._ids.indexOf(this.board.list[this.board.chosen].id) ?? 0
+      if (this.board.isTyping) {
+        if (key == "\x1a") { this.board.isTyping = false; continue }
+        // Whoever types wants to see it.
+        this.board.scroll(-(1 << 30))
+        const last = orders.length - 1
+        if (last >= 0 && orders[last].what == Wants.Type && orders[last].at == at) orders[last].text += key
+        else orders.push({ what: Wants.Type, at, text: key.clone() })
+      }
+      else if (this.board.isAsking) this._ask(key)
+      else this._key(key, at, mut orders)
     }
+    return orders
+  }
+  mut _copy(text: string) {
+    if (text == "") return
+    const sequence = copied(text)
+    if (sequence != "") this._terminal.write(sequence)
+    const lines = text.trimEnd().split("\n").length
+    this.board.note = `copied ${lines} line${lines == 1 ? "" : "s"}`
+  }
+  /// What somebody looks for, letter by letter.
+  mut _ask(key: string) {
+    if (key == "\r") { this.board.isAsking = false; this.board._found = -1; if (this.board.query != "") this.board.find(true) }
+    else if (key == "\x1b" || key == "\x03") { this.board.isAsking = false; this.board.query = "" }
+    else if (key == "\x7f" || key == "\x08") {
+      let end = this.board.query.length - 1
+      while (end > 0 && (this.board.query[end] & 0xc0) == 0x80) end--
+      if (end >= 0) this.board.query = this.board.query.slice(0, end).clone()
+    }
+    else if (key[0] >= 32) this.board.query += key
+  }
+  mut _key(key: string, at: i64, mut orders: Order[]) {
     const page = this.board.room()[1]
     const { chosen } = this.board
-    if (text == "\x1b[A" || text == "\x1bOA" || text == "k") this.board.choose(chosen - 1)
-    else if (text == "\x1b[B" || text == "\x1bOB" || text == "j") this.board.choose(chosen + 1)
-    else if (text == "\x1b[5~") this.board.scroll(page - 1)
-    else if (text == "\x1b[6~") this.board.scroll(1 - page)
-    else if (text == "g") this.board.scroll(1 << 30)
-    else if (text == "G") this.board.scroll(-(1 << 30))
-    else if (text == "\r" || text == "i") this.board.isTyping = this.board.list[chosen].state == State.Runs
-    else if (text == "f") { this.board.isOnly = !this.board.isOnly; this.board._fit(); this._last = [] }
-    else if (text == "r") orders.push({ what: Wants.Restart, at })
-    else if (text == "q" || text == "\x03") { this.board.isEnding = true; orders.push({ what: Wants.Stop }) }
-    return orders
+    switch (key) {
+      case "\x1b[A": case "\x1bOA": case "k": this.board.choose(chosen - 1)
+      case "\x1b[B": case "\x1bOB": case "j": this.board.choose(chosen + 1)
+      case "\x1b[5~": this.board.scroll(page - 1)
+      case "\x1b[6~": this.board.scroll(1 - page)
+      case "g": case "\x1b[H": case "\x1b[1~": this.board.scroll(1 << 30)
+      case "G": case "\x1b[F": case "\x1b[4~": this.board.scroll(-(1 << 30))
+      case "\r": case "i": this.board.isTyping = this.board.list[chosen].state == State.Runs
+      case "f": { this.board.isOnly = !this.board.isOnly; this.board._fit(); this._last = [] }
+      case "r": orders.push({ what: Wants.Restart, at })
+      case "y": { const all = this.board.list[chosen].pane.all(); if (all == "") this.board.note = "there is nothing to copy"; else this._copy(all) }
+      case "/": { this.board.isAsking = true; this.board.query = "" }
+      case "n": if (this.board.query != "") this.board.find(true)
+      case "N": if (this.board.query != "") this.board.find(false)
+      case "\x1b": { this.board.query = ""; this.board._found = -1; this.board._unmark() }
+      case "q": case "\x03": { this.board.isEnding = true; orders.push({ what: Wants.Stop }) }
+      default: return
+    }
   }
 
   mut look(): i64 {
