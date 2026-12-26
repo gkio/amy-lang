@@ -76,6 +76,7 @@ impl Checker<'_> {
             catches: Vec::new(),
             loans: Vec::new(),
             borrows: Map::default(),
+            parts: Set::default(),
             uses: Map::default(),
             busy: Vec::new(),
             groups: Vec::new(),
@@ -160,6 +161,8 @@ struct Pass<'c, 'a> {
     /// For each local holding a borrow, what it borrows. Empty for parameters, whose borrows
     /// outlive the function.
     borrows: Map<L, Vec<Loan>>,
+    /// Those of them that are a part of a text, as `const name = line.split(";")[0]`.
+    parts: Set<L>,
     /// How many uses of each local are still ahead.
     uses: Map<L, u32>,
     /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
@@ -1009,11 +1012,7 @@ impl Pass<'_, '_> {
             }
         }
         if let Some(loan) = self.lent(path, |_| true).cloned() {
-            // The text of a loop over its parts can be a copy instead, which the task then uses.
-            let of_loop = |(l, loans): (&L, &Vec<Loan>)| (self.locals[*l].name.text() == SPLIT && loans.iter().any(|own| own.path.overlaps(&loan.path))).then_some(self.locals[*l].span);
-            if let Some(text) = self.borrows.iter().find_map(of_loop)
-                && self.c.imply_copy(Implied::Copied(text), "a task uses a part of it while it can change", at, false)
-            {
+            if self.copies_parts(&loan, at, "a task uses a part of it while it can change") {
                 return Ok(());
             }
             let msg = format!("cannot {action} `{}` here", self.locals[path.root].name);
@@ -1030,7 +1029,7 @@ impl Pass<'_, '_> {
                 self.c.imply_copy(Implied::Copied(place), why, at, false)
             }
         };
-        if copied {
+        if copied || self.copies_parts(&loan, at, why) {
             return Ok(());
         }
         let name = self.locals[path.root].name;
@@ -1039,6 +1038,15 @@ impl Pass<'_, '_> {
             return Err(Diag { span: at, msg: format!("cannot use `{name}` here"), note: Some((loan.span, self.changing(&loan))) });
         }
         Err(Diag { span: at, msg: format!("cannot {action} `{name}` here"), note: Some((loan.span, "this still borrows it")) })
+    }
+
+    /// Whether what `loan` borrows from is a text that was split, and no longer has to be borrowed. In a loop over the parts, the
+    /// text can be a copy instead, and a part that has a name can be one itself.
+    fn copies_parts(&mut self, loan: &Loan, at: Span, why: &'static str) -> bool {
+        let of_split = |l: L| self.locals[l].name.text() == SPLIT || self.parts.contains(&l);
+        let from = self.borrows.iter().filter(|(l, loans)| of_split(**l) && loans.iter().any(|own| own.path.overlaps(&loan.path)));
+        let places: Vec<_> = from.map(|(l, _)| self.locals[*l].span).collect();
+        places.into_iter().fold(false, |any, place| self.c.imply_copy(Implied::Copied(place), why, at, false) || any)
     }
 
     /// Walks a borrow, which goes to the function in `to` if that is known.
@@ -1449,6 +1457,9 @@ impl Pass<'_, '_> {
                 let Local { ty, span, .. } = self.locals[l];
                 self.outlives(&loans, outer, init.span, (ty, span))?;
                 self.borrows.insert(l, loans);
+                if self.borrows_text(self.locals[l].ty) && self.c.parts.iter().any(|part| init.span.lo <= part.lo && part.hi <= init.span.hi) {
+                    self.parts.insert(l);
+                }
             }
             if let Some(whole) = save {
                 let (ty, span) = (init.ty, init.span);
@@ -1825,6 +1836,7 @@ impl Pass<'_, '_> {
                 catches: self.catches.clone(),
                 loans: self.loans.clone(),
                 borrows: self.borrows.clone(),
+                parts: self.parts.clone(),
                 uses: self.uses.clone(),
                 busy: self.busy.clone(),
                 groups: self.groups.clone(),

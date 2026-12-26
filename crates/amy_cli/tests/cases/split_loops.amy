@@ -53,6 +53,23 @@ later(`${long("task")};b`);
 //= task, and long enough to need memory of its own
 //= b
 
+function one(own text: string) {
+  const group = new Group();
+  const part = text.split(";")[1];
+  group.run(() => { print(part); });
+  text = "gone";
+}
+one(`a;${long("a part for a task")}`);
+//= a part for a task, and long enough to need memory of its own
+
+ref struct Look { text: string }
+let looked = `a;${long("seen")}`;
+const seen = looked.split(";")[1];
+const look: Look = { text: seen };
+looked = "gone";
+print(look.text);
+//= seen, and long enough to need memory of its own
+
 struct Rope { n: i64, split(by: string): string[] { return [`${by}${this.n}`]; } }
 const rope: Rope = { n: 3 };
 for (const part of rope.split("r")) print(part);

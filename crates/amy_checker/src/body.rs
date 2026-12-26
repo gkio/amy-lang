@@ -1715,7 +1715,10 @@ impl Checker<'_> {
             ExprKind::Index(base, i) => {
                 let (base, i) = (self.expr(base, None)?, self.value(i, I64)?);
                 let base = match self.split_apart(base) {
-                    Ok([text, separator]) => return self.call_core("partAt", vec![text, separator, i], span),
+                    Ok([text, separator]) => {
+                        self.parts.push(span);
+                        return self.call_core("partAt", vec![text, separator, i], span);
+                    }
                     Err(base) => base,
                 };
                 self.require_one(&base)?;

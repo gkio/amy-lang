@@ -411,6 +411,8 @@ struct Checker<'a> {
     /// What this attempt adds to that.
     found: Set<Implied>,
     copied: Map<Span, Why>,
+    /// Where `text.split(separator)[i]` is, which borrows that part of the text.
+    parts: Vec<Span>,
     /// The texts that are not copied because a function should leave them alone.
     spared: Vec<Spared>,
     /// Types that `complete` is done with.
@@ -747,6 +749,7 @@ impl<'a> Checker<'a> {
             implied,
             found: Set::default(),
             copied: Map::default(),
+            parts: Vec::new(),
             spared: Vec::new(),
             completed: Vec::new(),
             starts_threads: false,
