@@ -76,7 +76,7 @@ impl Unit {
 }
 
 /// Translates a program and puts it into the room. Functions of the system can be replaced by others.
-pub fn compile(Generated { ir, libraries, places }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
+pub fn compile(Generated { ir, libraries, places, .. }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
     // Only the linker knows where to look for them, except for the one with mathematics.
     if let Some(library) = libraries.iter().find(|library| *library != "m" || !memory::open_mathematics()) {
         return Err(format!("the library {library} is missing"));

@@ -282,26 +282,34 @@ impl<'a> Build<'a> {
 
     /// `more` is for clang.
     fn compile(&self, output: &Path, more: &[OsString]) -> Result<(), String> {
-        let (compiled, mut clang) = if self.kind == Kind::Library {
-            (on_big_stack(|| amy_driver::compile_library(self.file, self.mode))?, clang::library(self.mode, output))
-        } else {
-            let compiled = on_big_stack(|| amy_driver::compile_for(self.target, Input::File(self.file), self.mode, &mut Vec::new()))?;
-            (compiled, clang::command_for(self.mode, self.target))
+        let is_library = self.kind == Kind::Library;
+        let compiled = on_big_stack(|| match is_library {
+            true => amy_driver::compile_library(self.file, self.mode),
+            false => amy_driver::compile_for(self.target, Input::File(self.file), self.mode, &mut Vec::new()),
+        })?;
+        let recorded = self.recorded.then(|| recorded::flag(self.file, &compiled)).transpose()?;
+        let Generated { ir, libraries, late, .. } = compiled;
+        let clang = || {
+            let mut clang = if is_library { clang::library(self.mode, output) } else { clang::command_for(self.mode, self.target) };
+            // On ARM, `-march` takes the version of the architecture.
+            clang.args(&recorded).args(self.cpu.map(|name| format!("{}={name}", if self.target.arm { "-mcpu" } else { "-march" })));
+            clang
         };
-        if self.recorded {
-            clang.arg(recorded::flag(self.file, &compiled)?);
-        }
-        let Generated { ir, libraries, .. } = compiled;
-        // On ARM, `-march` takes the version of the architecture.
-        clang.args(self.cpu.map(|name| format!("{}={name}", if self.target.arm { "-mcpu" } else { "-march" })));
         if self.target.linux() && !Target::HERE.linux() {
             let object = output.with_extension(format!("{}.o", std::process::id()));
-            let made = clang::finish(clang::start(clang.arg("-c"), &object, &[])?, &ir);
+            let made = clang::finish(clang::start(clang().arg("-c"), &object, &[])?, &ir);
             let linked = made.and_then(|()| clang::link_with_zig(self.target, &object, output, &libraries));
             let _ = std::fs::remove_file(&object);
             return linked;
         }
-        clang::finish(clang::start(clang.args(more), output, &libraries)?, &ir)
+        if !late.is_empty() {
+            let made = clang::finish(clang::start(clang().args(more).args(clang::late(&late)), output, &libraries)?, &ir);
+            if made.is_ok() && clang::loads_late(output) {
+                return Ok(());
+            }
+            // An older linker, or a program for an older macOS. Then the frameworks are loaded at the start.
+        }
+        clang::finish(clang::start(clang().args(more), output, &libraries)?, &ir)
     }
 }
 

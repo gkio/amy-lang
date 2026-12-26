@@ -176,6 +176,48 @@ fn links_only_what_is_used() {
     assert_eq!(said(&place.amy(&["run", "program.amy"])), "done\n");
 }
 
+/// The start of a program does not load its frameworks. The first call does, and so does whoever looks for something by its name.
+/// Where the program asks for anything that could look in another way, it is built as if there were no such thing.
+#[test]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn frameworks_wait_for_the_first_call() {
+    let place = Place::new("foreign-late");
+    let program = |wants: &str| {
+        format!(
+            "extern framework \"CoreFoundation\"
+            extern function CFStringGetTypeID(): u64
+            extern function CFGetTypeID(object: Ptr<u8>): u64
+            extern function CFStringCreateWithCString(allocator: Ptr<u8>, text: Ptr<u8>, encoding: u32): Ptr<u8>
+            extern function dlsym(library: i64, name: Ptr<u8>): Ptr<Ptr<u8>>
+            const name = \"kCFPreferencesAnyUser\\0\".bytes()
+            unsafe {{ print(CFGetTypeID({wants}) == CFStringGetTypeID()) }}\n"
+        )
+    };
+    let by_name = program("dlsym(-2, __address(name[0]))[0]");
+    // Without having been loaded, the framework would have no memory for a text.
+    for text in [&program("CFStringCreateWithCString(null, __address(name[0]), 0x08000100)"), &by_name] {
+        place.write("program.amy", text);
+        said(&place.amy(&["build", "program.amy"]));
+        assert_eq!(said(&Command::new(place.0.join("program")).output().unwrap()), "true\n", "{text}");
+        let sections = said(&Command::new("otool").current_dir(&place.0).args(["-l", "program"]).output().unwrap());
+        assert!(sections.contains("__delay_stubs"), "{sections}");
+    }
+    let waits = |more: &str| {
+        place.write("program.amy", &format!("{by_name}{more}"));
+        said(&place.amy(&["ir", "program.amy"])).contains("@amy.dlsym(")
+    };
+    assert!(waits(""));
+    for more in [
+        "extern library \"z\"",
+        "extern framework \"IOKit\"",
+        "extern function objc_getClass(name: Ptr<u8>): Ptr<u8>\nunsafe { objc_getClass(null) }",
+        "extern function CFBundleGetMainBundle(): Ptr<u8>\nunsafe { CFBundleGetMainBundle() }",
+        "extern function dlopen(path: Ptr<u8>, how: i32): Ptr<u8>\nunsafe { dlopen(null, 2) }",
+    ] {
+        assert!(!waits(more), "{more}");
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn links_only_what_is_used() {

@@ -799,6 +799,37 @@ const POWERS: &str = "amy_powersOfTen";
 /// The same for the table of [`escapes`].
 const ESCAPED: &str = "amy_escaped";
 
+/// `dlsym` for programs whose frameworks wait for the first call. What is only looked for by its name, such as a constant, would not
+/// be there before that.
+const FIND_BY_NAME: &str = "
+define internal ptr @amy.dlsym(ptr %library, ptr %name) noinline nounwind {
+  %found = call ptr @dlsym(ptr %library, ptr %name)
+  %missing = icmp eq ptr %found, null
+  br i1 %missing, label %load, label %done
+load:
+LOAD  %again = call ptr @dlsym(ptr %library, ptr %name)
+  br label %done
+done:
+  %address = phi ptr [ %found, %0 ], [ %again, %load ]
+  ret ptr %address
+}
+";
+
+/// The frameworks that can wait for the first call of something in them. A program is only trusted with that if all it asks for is
+/// known to be found then as well. These two are C and nothing else, and what is in them is reached by calling it, as Amy has no
+/// variables of C and no addresses of its functions, or by `dlsym`, see `FIND_BY_NAME`. Whatever else a program names could look for
+/// something in a way that nobody sees here: other libraries, Objective-C, or a function that finds others by their names. Then
+/// everything is loaded at the start. So it is in libraries, whose programs are unknown, and on Intel, where nobody tried it.
+fn can_wait(program: &Program, mode: Mode, kind: Kind) -> &'static [&'static str] {
+    const KNOWN: &[&str] = &["CoreFoundation", "Security"];
+    const BY_NAME: [&str; 11] = ["CFBundle", "CFPlugIn", "NS", "class_", "dlopen", "dyld_", "_dyld_get", "_dyld_image", "_dyld_lookup", "_dyld_register", "objc_"];
+    let trusted = |library: &Library| if library.framework { KNOWN.contains(&library.name.text()) } else { library.name.text() == "m" };
+    let asks = |external: &Extern| BY_NAME.iter().any(|start| external.name.text().starts_with(start));
+    let fits = kind == Kind::Program && program.target.mac() && program.target.arm && !mode.checks();
+    let known = fits && program.libraries.iter().flatten().all(trusted) && !program.externs.iter().any(asks);
+    if known && program.libraries.iter().flatten().any(|library| library.framework) { KNOWN } else { &[] }
+}
+
 /// What counts as an allocation or a copy for the budget of a test: the number that `spend` in `std/test.amy` has for it.
 /// The last argument of each is a size.
 const SPENDING: [(&str, usize); 6] = [("malloc", 0), ("calloc", 0), ("realloc", 0), ("aligned_alloc", 0), ("memcpy", 1), ("memmove", 1)];
@@ -870,6 +901,8 @@ pub struct Generated {
     pub ir: String,
     /// By name, such as "z" for libz.
     pub libraries: Vec<String>,
+    /// Those of them that are frameworks which the first call can load. See `clang::late`.
+    pub late: Vec<String>,
     /// For a program in memory, the calls that a failure can come from.
     pub places: Vec<u8>,
 }
@@ -956,6 +989,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).copied().chain(web::names().filter(|_| web)).map(|name| name.to_string()).collect(),
         asked: Set::default(),
         called: Set::default(),
+        late: can_wait(program, mode, kind),
         stored: Map::default(),
         known: Set::default(),
         wanted: Vec::new(),
@@ -1132,9 +1166,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     for id in FIRST_LOOP..FIRST_LOOP + g.loops {
         writeln!(g.module, "!{id} = distinct !{{!{id}, !6}}").unwrap();
     }
-    let libraries = g.libraries();
+    let (libraries, late) = g.libraries();
     let ir = g.debug.take().map(|debug| debug.finish(&g.module)).unwrap_or(g.module);
-    Observed { generated: Generated { ir, libraries, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() }
+    Observed { generated: Generated { ir, libraries, late, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() }
 }
 
 struct Gen<'a> {
@@ -1164,6 +1198,8 @@ struct Gen<'a> {
     /// The files whose `extern` functions are called, and the names of these functions.
     asked: Set<usize>,
     called: Set<&'static str>,
+    /// See `can_wait`.
+    late: &'static [&'static str],
     /// Functions called so far, and those among them still to be generated.
     known: Set<Wanted>,
     wanted: Vec<Wanted>,
@@ -2071,8 +2107,8 @@ done:
     }
 
     /// The names of the libraries of the files that use theirs, each once, and what has the linker of macOS look for them
-    /// without being told by whoever starts it. One that needs another has to come before it.
-    fn libraries(&mut self) -> Vec<String> {
+    /// without being told by whoever starts it. One that needs another has to come before it. Then those of them that can wait.
+    fn libraries(&mut self) -> (Vec<String>, Vec<String>) {
         let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
         let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
         let once: Vec<Library> = all.iter().enumerate().filter(|(i, library)| !all[i + 1..].contains(library)).map(|(_, library)| *library).collect();
@@ -2085,7 +2121,20 @@ done:
                 writeln!(self.module, "!{} = !{{!\"{option}{}\"}}", first + i, library.name).unwrap();
             }
         }
-        once.iter().map(|library| library.name.to_string()).collect()
+        let names: Vec<_> = once.iter().map(|library| library.name.to_string()).collect();
+        let late: Vec<_> = names.iter().filter(|name| self.late.contains(&name.as_str())).cloned().collect();
+        if !self.late.is_empty() && self.called.contains("dlsym") {
+            let mut load = String::new();
+            for name in &late {
+                let place = format!("/System/Library/Frameworks/{name}.framework/{name}");
+                writeln!(self.module, "@amy.framework.{name} = private unnamed_addr constant [{} x i8] c\"{place}\\00\"", place.len() + 1).unwrap();
+                // 2 is RTLD_NOW.
+                writeln!(load, "  call ptr @dlopen(ptr @amy.framework.{name}, i32 2)").unwrap();
+            }
+            self.declare("dlopen", "ptr @dlopen(ptr, i32)");
+            self.module.push_str(&FIND_BY_NAME.replace("LOAD", &load));
+        }
+        (names, late)
     }
 
     /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
@@ -4064,7 +4113,8 @@ done:
                 ways = external.params.iter().copied().zip(passed).collect();
                 result = returned;
                 let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
-                (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
+                let name = if !self.late.is_empty() && external.name.text() == "dlsym" { "amy.dlsym" } else { external.name.text() };
+                (if external.variadic { format!("({}, ...) @{name}", fixed.join(", ")) } else { format!("@{name}") }, true, false)
             }
             Callee::Kept => {
                 let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };
