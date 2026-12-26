@@ -2,7 +2,7 @@ import { test } from "test"
 import { Channel } from "channels"
 import { Mutex } from "shared"
 import { Key, Screen } from "ui"
-import { App, Job, Shared } from "./app"
+import { App, Job, marked, Shared } from "./app"
 import { read } from "./patch"
 
 const DIFF = `diff --git a/src/one.ts b/src/one.ts
@@ -80,6 +80,8 @@ test("reads a diff: folding, marking as viewed, filtering, copying, and nothing 
   show(mut screen, mut app)
   t.ok(app.items[0].viewed && app.items[0].collapsed)
   t.ok(screen.has("1 / 2 viewed"))
+  t.is(marked(["other.ts", "src/one.ts"], "src/one.ts", false), ["other.ts"])
+  t.is(marked(["other.ts"], "src/one.ts", true), ["other.ts", "src/one.ts"])
 
   screen.click("Filter files…")
   screen.write("TWO")

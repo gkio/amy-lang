@@ -195,7 +195,7 @@ export struct App {
     this.view.touch()
     const pull = this._pull
     if (pull == null) return
-    this.settings.viewed.set(pull.url(), this.items.filter_viewed())
+    this.settings.viewed.set(pull.url(), marked(this.settings.viewed.get(pull.url()) ?? [], this.items[item].path, viewed))
     store(this.settings)
   }
 
@@ -402,7 +402,6 @@ export struct App {
   }
 }
 
-extend Item[] { filter_viewed(): string[] { let out: string[] = []; for (const item of this) if (item.viewed) out.push(item.path.clone()); return out } }
 
 function lower(name: string): string {
   if (name.bytes().every(b => b < "A" || b > "Z")) return name.clone()
@@ -495,4 +494,13 @@ function sign(mut signs: Signs, look: Colors, label: string, name: string, chose
     pen.passWheel()
   }, "sign")
   return hit
+}
+
+/// The files that count as viewed after one of them was marked. The others stay, since not all of them have to be here: with a single
+/// commit there are fewer, and while a diff still loads too.
+export function marked(paths: string[], path: string, viewed: bool): string[] {
+  const all: string[] = []
+  for (const one of paths) if (one != path) all.push(one.clone())
+  if (viewed) all.push(path.clone())
+  return all
 }

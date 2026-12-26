@@ -203,7 +203,8 @@ export function withGit(pull: Pull, take: (text: string) => bool): void throws {
     const settings = ["remote.origin.url", `https://github.com/${pull.repo}.git`, "remote.origin.promisor", "true", "remote.origin.partialclonefilter", "blob:none", "credential.helper", "!gh auth git-credential"]
     for (let i = 0; i < settings.length; i += 2) output(["git", "-C", folder, "config", settings[i], settings[i + 1]])
     output(["git", "-C", folder, "fetch", "-q", "--depth=1", "--filter=blob:none", "--no-tags", "origin", start, to])
-    stream(["git", "-C", folder, "diff", "--no-color", "--no-ext-diff", start, to], take)
+    // It gets the files themselves only now, so the connection can still break.
+    if (stream(["git", "-C", folder, "diff", "--no-color", "--no-ext-diff", start, to], take) != 0) throw new Error("The connection broke before all files were there. Load it again.", "BROKEN")
   } catch (e) { forget(folder); throw e }
   forget(folder)
 }
