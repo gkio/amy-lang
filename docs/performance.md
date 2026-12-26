@@ -412,8 +412,10 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 
 - **Why:** a connection of `server.answer` kept the buffers of its largest request and answer, and each large body was copied behind its head first.
 - **Decision:** buffers over 64 KiB go when there is nothing to do. A body over 4 KiB is sent from where it is, with one `writev`. After a request over 64 KiB the
-  memory stays for 100 ms more, in case that the client goes on.
-- **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show.
+  memory stays for 100 ms more on Linux, in case that the client goes on.
+- **Rejected:** letting go at once. Then each upload takes new pages from the system: on Linux 1 MB took 68 % more cycles and 16 MB took 96 % more. On a Mac that did not show,
+  and there the 100 ms did harm: 40 connections that sent 2 MB each, one after the other, had their memory at the same time, and `malloc` kept 85 MB after they let go
+  ([#208](https://github.com/gkio/amy-lang/issues/208)). So a Mac lets go at once.
   Also rejected: room for all of `Content-Length` at once, since then 60 bytes make the server ask for 16 MB.
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
@@ -439,6 +441,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   Starting and joining a task, and leaving a group whose tasks are over, take the same.
 - **Safe because** the one report of the race detector was another mistake, at the end of the program, which [#201](https://github.com/gkio/amy-lang/pull/201) fixed. With that fix, 10,000 schedules
   passed. A model of three tasks in nested groups never hangs in any order of steps, and does if one of the two conditions is wrong.
+
+### JSON is checked for UTF-8 once, when it is finished ([#61](https://github.com/gkio/amy-lang/issues/61))
+
+- **Why:** a `string` can hold any bytes, and JSON may not. This costs time and is no gain: without it, other programs refuse what Amy writes.
+- **Decision:** the writer collects the bits of all texts while it copies them. Only if one is not ASCII, or a text needed an escape, it goes over the finished JSON, 64 bytes at once, and
+  looks closer only at blocks that are not ASCII. A first look finds all that may be wrong, and the exact one runs only there. Zig and Go check each text when they write it, too.
+- **Rejected:** checking each text on its own, and scanning JSON whose texts are ASCII (+19 % cycles for a small object). A `string` that is always UTF-8 would cost nothing here, but `slice` up to 4 times
+  as much, and it would change programs.
+- **Cost** (cycles, Linux x86-64 with SSE2, middle of nine runs in turns): canada the same, citm_catalog +9 %, twitter, much of which is Japanese, +38 %, a small object +4 %, the same in Russian +21 %. Long
+  Russian texts take 2.2 times as long: the check takes 0.9 cycles for a byte there, as much as writing it.
+- **Still open:** moving bytes by a table, as simdjson does, needs fewer instructions. ARM always can, x86-64 only from SSSE3 on.
 
 ### Other work of the same days
 
