@@ -581,7 +581,7 @@ waits for more requests. A connection begins with room for 2 KiB, which doubles 
   knows where the next request would begin.
 
 **A connection has a stack only while there is a request.** Its task waits for the client without one, since the compiler knows all that happens until then. A handler can call
-anything, so `attend` borrows a stack of its thread for it with `onStack`, answers all requests that are there, and gives it back. An idle connection takes 2 to 4 KB that way, from the
+anything, so `attend` borrows a stack of its thread for it with `onStack`, answers all requests that are there, and gives it back. An idle connection takes about 2 KB that way, from the
 first moment on.
 
 - *Who ends silence.* One task looks through all connections, sixteen times within `patience`, as long as there are any. If one is in the same wait for longer than that, the wait

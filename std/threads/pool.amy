@@ -185,8 +185,7 @@ export struct Worker {
   /// Whether it gives parts of these away: `NEVER`, `LATER` if it takes long since `start`, or `NOW`.
   gives: i64
   start: i64
-  /// Signalled when `ready` becomes true, for a thread that waits for something else than work.
-  signal: Space
+  /// Whether somebody woke it. Then the `signal` of a thread is signalled, which waits for something else than work.
   ready: bool
   /// Null for a thread. A light task has a `Worker` too, and waits this way.
   waits: Ptr<Waits>
@@ -201,7 +200,15 @@ export struct Worker {
   stack: Ptr<u8>
   /// The only place of a light task without a stand: `NOWHERE`.
   none: i64
-  // Space keeps apart what different threads write, since processors exchange 64 or 128 bytes at a time.
+  /// What others look at, or null if it never had a task for them. There can be many thousands of light tasks, so these do without.
+  shelf: Ptr<Shelf>
+  /// Only on the web: how many mutexes its task has.
+  mutexes: i64
+}
+
+/// Where others find the tasks of a worker. Space keeps apart what different threads write, since processors exchange 64 or 128 bytes at a
+/// time.
+struct Shelf {
   gap: Space
   gap2: Space
   /// Like `end`.
@@ -212,6 +219,8 @@ export struct Worker {
   top: i64
   /// A `Ring`.
   ring: i64
+  /// See `ready`. Only a thread waits for it, and that has a shelf from the beginning.
+  signal: Space
   gap5: Space
   gap6: Space
 }
@@ -369,7 +378,7 @@ function stopPool(pool: Ptr<Pool>, unused: Ptr<u8>) {
     hold(pool);
     pool[0].stopping = true;
     pthread_cond_broadcast(__address(pool[0].work));
-    for (let worker = pool[0].resting; worker != null; worker = worker[0].resting) pthread_cond_signal(__address(worker[0].signal));
+    for (let worker = pool[0].resting; worker != null; worker = worker[0].resting) pthread_cond_signal(__address(worker[0].shelf[0].signal));
     release(pool);
     // Without work, none of them starts another. All have to be over before the first goes, since they look at each other.
     let stand = amy_pointer(pool[0].stands) as Ptr<Stand>;
@@ -406,9 +415,9 @@ export function newWorker(pool: Ptr<Pool>): Ptr<Worker> {
     if (worker == null) return null;
     __write(worker[0], plainWorker(pool));
     if (pool[0].stands == 0 && worker[0].gives != NEVER) worker[0].gives = LATER;
-    if (!show(worker)) { free(amy_pointer(worker[0].ring)); free(worker as Ptr<u8>); return null; }
+    if (!show(worker)) { free(worker[0].shelf as Ptr<u8>); free(worker as Ptr<u8>); return null; }
     worker[0].victim = worker[0].stand[0].next;
-    pthread_cond_init(__address(worker[0].signal), null);
+    pthread_cond_init(__address(worker[0].shelf[0].signal), null);
     return worker;
   }
 }
@@ -418,9 +427,8 @@ export function plainWorker(pool: Ptr<Pool>): Worker {
   unsafe {
     return {
       end: 0, places: null, mask: 0, group: null, pool: pool, spare: null, stand: null, victim: null, outermost: null, innermost: null,
-      gives: pool[0].most == 0 ? NEVER : NOW, start: 0, signal: noSpace(), ready: false, waits: null, wait: 0, waiting: 0, task: null, resting: null,
-      thread: 0, stack: null, none: NOWHERE, gap: noSpace(), gap2: noSpace(), bottom: 0, gap3: noSpace(), gap4: noSpace(), top: 0, ring: 0,
-      gap5: noSpace(), gap6: noSpace(),
+      gives: pool[0].most == 0 ? NEVER : NOW, start: 0, ready: false, waits: null, wait: 0, waiting: 0, task: null, resting: null,
+      thread: 0, stack: null, none: NOWHERE, shelf: null, mutexes: 0,
     };
   }
 }
@@ -429,10 +437,16 @@ export function plainWorker(pool: Ptr<Pool>): Worker {
 /// is only one.
 function show(worker: Ptr<Worker>): bool {
   unsafe {
-    // Whoever waits for a light task can look here before it has a stand.
-    if (worker[0].ring == 0) amy_store(__address(worker[0].ring), newRing(worker[0].waits == null ? PLACES : FEW_PLACES, null) as i64);
-    const ring = amy_pointer(worker[0].ring) as Ptr<Ring>;
-    if (ring == null) return false;
+    if (worker[0].shelf == null) {
+      const shelf = malloc(__size<Shelf>()) as Ptr<Shelf>;
+      if (shelf == null) return false;
+      const places = newRing(worker[0].waits == null ? PLACES : FEW_PLACES, null);
+      if (places == null) { free(shelf as Ptr<u8>); return false; }
+      __write(shelf[0], { gap: noSpace(), gap2: noSpace(), bottom: 0, gap3: noSpace(), gap4: noSpace(), top: 0, ring: places as i64, signal: noSpace(), gap5: noSpace(), gap6: noSpace() });
+      // Whoever waits for a light task can look here before it has a stand.
+      amy_store(__address(worker[0].shelf) as Ptr<i64>, shelf as i64);
+    }
+    const ring = amy_pointer(worker[0].shelf[0].ring) as Ptr<Ring>;
     const pool = worker[0].pool;
     let stand = pool[0].spare;
     if (stand != null) {
@@ -472,18 +486,21 @@ export function hide(me: Ptr<Worker>) {
 
 export function freeWorker(worker: Ptr<Worker>) {
   unsafe {
-    let ring = amy_pointer(worker[0].ring) as Ptr<Ring>;
-    while (ring != null) {
-      const before = ring[0].before;
-      free(ring as Ptr<u8>);
-      ring = before;
+    if (worker[0].shelf != null) {
+      let ring = amy_pointer(worker[0].shelf[0].ring) as Ptr<Ring>;
+      while (ring != null) {
+        const before = ring[0].before;
+        free(ring as Ptr<u8>);
+        ring = before;
+      }
+      pthread_cond_destroy(__address(worker[0].shelf[0].signal));
+      free(worker[0].shelf as Ptr<u8>);
     }
     while (worker[0].spare != null) {
       const spare = worker[0].spare;
       worker[0].spare = spare[0].next;
       free(spare as Ptr<u8>);
     }
-    pthread_cond_destroy(__address(worker[0].signal));
     if (worker[0].stack != null) freeStack(worker[0].stack, STACK);
     free(worker as Ptr<u8>);
   }
@@ -647,7 +664,7 @@ export function rest(me: Ptr<Worker>) {
 /// The same for whoever knows that it is no light task.
 export function restAsThread(me: Ptr<Worker>) {
   unsafe {
-    while (!me[0].ready) pthread_cond_wait(__address(me[0].signal), __address(me[0].pool[0].lock));
+    while (!me[0].ready) pthread_cond_wait(__address(me[0].shelf[0].signal), __address(me[0].pool[0].lock));
     me[0].ready = false;
   }
 }
@@ -655,7 +672,7 @@ export function restAsThread(me: Ptr<Worker>) {
 /// The same for at most so many nanoseconds. False if somebody woke this thread: then `rest` still has to note it.
 function restShortly(me: Ptr<Worker>, nanoseconds: i64): bool {
   unsafe {
-    if (!me[0].ready) waitAtMost(__address(me[0].signal) as Ptr<u8>, __address(me[0].pool[0].lock) as Ptr<u8>, nanoseconds);
+    if (!me[0].ready) waitAtMost(__address(me[0].shelf[0].signal) as Ptr<u8>, __address(me[0].pool[0].lock) as Ptr<u8>, nanoseconds);
     return !me[0].ready;
   }
 }
@@ -665,7 +682,7 @@ export function wake(worker: Ptr<Worker>) {
   unsafe {
     if (worker[0].waits != null) { amy_tell(worker[0].waits[0].wake, worker as Ptr<u8>, null); return; }
     worker[0].ready = true;
-    pthread_cond_signal(__address(worker[0].signal));
+    pthread_cond_signal(__address(worker[0].shelf[0].signal));
   }
 }
 
@@ -773,6 +790,8 @@ function newRing(places: i64, before: Ptr<Ring>): Ptr<Ring> {
   }
 }
 
+/// For a worker that may never have had a task for others.
+function setBottom(me: Ptr<Worker>, at: i64) { unsafe { if (me[0].shelf != null) amy_set(__address(me[0].shelf[0].bottom), at); } }
 function placesOf(ring: Ptr<Ring>): Ptr<i64> { unsafe { return __address(ring[1]) as Ptr<i64>; } }
 
 /// Lets other threads take a task, until this one wants it back.
@@ -787,16 +806,18 @@ export function put(me: Ptr<Worker>, child: Ptr<Child>, mark: i64): bool {
     amy_onStack();
     const at = me[0].end;
     child[0].at = at;
-    if (at - amy_peek(__address(me[0].top)) > me[0].mask || amy_peek(__address(me[0].places[at & me[0].mask])) != 0) {
+    // Without a shelf, its only place is `NOWHERE`.
+    if (amy_peek(__address(me[0].places[at & me[0].mask])) != 0 || at - amy_peek(__address(me[0].shelf[0].top)) > me[0].mask) {
       amy_rarely(__code(makeRoom(null, null)), me as Ptr<u8>, null);
     }
     me[0].end = at + 1;
     amy_pause();
     amy_publish(__address(me[0].places[at & me[0].mask]), child as i64 | mark);
-    amy_set(__address(me[0].bottom), at + 1);
+    const shelf = me[0].shelf;
+    amy_set(__address(shelf[0].bottom), at + 1);
     // Whoever took the last one left it behind that, and then this task is the only one here.
-    let top = amy_peek(__address(me[0].top));
-    if (top > at) { top = at; amy_set(__address(me[0].top), at); }
+    let top = amy_peek(__address(shelf[0].top));
+    if (top > at) { top = at; amy_set(__address(shelf[0].top), at); }
     const pool = me[0].pool;
     // One more thread for every task that waits, until all have come.
     if (amy_peek(__address(pool[0].free)) == 0) return false;
@@ -822,9 +843,9 @@ function makeRoom(me: Ptr<Worker>, unused: Ptr<u8>) {
     // These were taken, or joined in another order. `top` may say more than that: whoever took a task sets it late, when
     // there can be new ones in front of it.
     while (oldest < end && amy_peek(__address(me[0].places[oldest & me[0].mask])) == 0) oldest += 1;
-    amy_set(__address(me[0].top), oldest);
+    amy_set(__address(me[0].shelf[0].top), oldest);
     if (end - oldest <= size / 2) return;
-    const ring = newRing(size * 2, amy_pointer(me[0].ring) as Ptr<Ring>);
+    const ring = newRing(size * 2, amy_pointer(me[0].shelf[0].ring) as Ptr<Ring>);
     if (ring == null) panic("out of memory");
     // The newest first: whoever looks for the oldest among the old places must not find a newer one instead. Others may
     // look there for as long as they like, since a task is never in both.
@@ -834,7 +855,7 @@ function makeRoom(me: Ptr<Worker>, unused: Ptr<u8>) {
     }
     me[0].places = placesOf(ring);
     me[0].mask = ring[0].mask;
-    amy_store(__address(me[0].ring), ring as i64);
+    amy_store(__address(me[0].shelf[0].ring), ring as i64);
   }
 }
 
@@ -843,16 +864,19 @@ function makeRoom(me: Ptr<Worker>, unused: Ptr<u8>) {
 export function markOf(whole: Ptr<u8>): i64 { return ((whole as i64 >> 3) * 40503 >> 12 & 32767) << 48; }
 const ADDRESS = 281474976710655;
 
+/// The shelf of another worker, or null.
+function shelfOf(other: Ptr<Worker>): Ptr<Shelf> { unsafe { return amy_pointer(amy_load(__address(other[0].shelf) as Ptr<i64>)) as Ptr<Shelf>; } }
+
 /// The oldest task that another thread has not begun with, which this one now has to run, or null. If `mark` is not 0, only
 /// one that has it.
 export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>, mark: i64 = 0): Ptr<Child> {
   unsafe {
-    const top = amy_load(__address(other[0].top));
-    const bottom = amy_load(__address(other[0].bottom));
+    const shelf = shelfOf(other);
+    if (shelf == null) return null;
+    const top = amy_load(__address(shelf[0].top));
+    const bottom = amy_load(__address(shelf[0].bottom));
     if (top >= bottom) return null;
-    const ring = amy_pointer(amy_load(__address(other[0].ring))) as Ptr<Ring>;
-    // A light task that never had any.
-    if (ring == null) return null;
+    const ring = amy_pointer(amy_load(__address(shelf[0].ring))) as Ptr<Ring>;
     const mask = ring[0].mask;
     let passed = false;
     for (let at = top > bottom - mask ? top : bottom - mask - 1; at < bottom; at++) {
@@ -863,7 +887,7 @@ export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>, mark: i64 = 0): Pt
       amy_pause();
       if (amy_replace(place, found, 0) == 0) continue;
       amy_pause();
-      if (!passed) amy_replace(__address(other[0].top), top, at + 1);
+      if (!passed) amy_replace(__address(shelf[0].top), top, at + 1);
       const child = amy_pointer(found & ADDRESS) as Ptr<Child>;
       amy_store(__address(child[0].taker), me as i64);
       return child;
@@ -898,11 +922,12 @@ function hasWork(me: Ptr<Worker>): bool {
     for (let stand = amy_pointer(amy_load(__address(pool[0].stands))) as Ptr<Stand>; stand != null; stand = stand[0].next) {
       const other = amy_pointer(amy_load(__address(stand[0].worker))) as Ptr<Worker>;
       if (other == null) continue;
-      const bottom = amy_load(__address(other[0].bottom));
-      const ring = amy_pointer(amy_load(__address(other[0].ring))) as Ptr<Ring>;
+      const shelf = shelfOf(other);
+      const bottom = amy_load(__address(shelf[0].bottom));
+      const ring = amy_pointer(amy_load(__address(shelf[0].ring))) as Ptr<Ring>;
       const mask = ring[0].mask;
       // `top` can stay behind when all tasks are gone, and then a thread that believed it would never sleep.
-      let at = amy_load(__address(other[0].top));
+      let at = amy_load(__address(shelf[0].top));
       if (at < bottom - mask - 1) at = bottom - mask - 1;
       for (; at < bottom; at++) if (amy_peek(__address(placesOf(ring)[at & mask])) != 0) return true;
     }
@@ -961,7 +986,7 @@ function serveOne(me: Ptr<Worker>): Ptr<u8> {
       hold(pool);
       me[0].resting = pool[0].resting;
       pool[0].resting = me;
-      while (!me[0].ready && !pool[0].stopping) pthread_cond_wait(__address(me[0].signal), __address(pool[0].lock));
+      while (!me[0].ready && !pool[0].stopping) pthread_cond_wait(__address(me[0].shelf[0].signal), __address(pool[0].lock));
       const go = me[0].ready;
       me[0].ready = false;
       release(pool);
@@ -1043,7 +1068,7 @@ function takeBack(me: Ptr<Worker>, child: Ptr<Child>, mark: i64): bool {
     const at = child[0].at;
     amy_pause();
     if (amy_take(__address(me[0].places[at & me[0].mask]), child as i64 | mark) == 0) return false;
-    if (me[0].end == at + 1) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
+    if (me[0].end == at + 1) { me[0].end = at; amy_set(__address(me[0].shelf[0].bottom), at); }
     return true;
   }
 }
@@ -1057,7 +1082,7 @@ function waitForOther(me: Ptr<Worker>, child: Ptr<Child>, mark: i64) {
     if (__hasStack()) {
       // Its place may belong to a newer task by now.
       const at = child[0].at;
-      if (me[0].end == at + 1 && amy_peek(__address(me[0].places[at & me[0].mask])) <= 0) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
+      if (me[0].end == at + 1 && amy_peek(__address(me[0].places[at & me[0].mask])) <= 0) { me[0].end = at; setBottom(me, at); }
     }
   }
 }
@@ -1124,7 +1149,7 @@ function runRest(group: Ptr<State>, unused: Ptr<u8>) {
       while (at >= group[0].base && at >= me[0].end - me[0].mask - 1) {
         const place = __address(me[0].places[at & me[0].mask]);
         me[0].end = at;
-        amy_set(__address(me[0].bottom), at);
+        setBottom(me, at);
         amy_pause();
         const child = amy_pointer(amy_peek(place) <= 0 ? 0 : amy_swap(place, 0) & ADDRESS) as Ptr<Child>;
         if (child != null) runOwn(me, child, child[0].code);
@@ -1133,7 +1158,7 @@ function runRest(group: Ptr<State>, unused: Ptr<u8>) {
     }
     waitForOthers(me, group);
     me[0].end = group[0].base;
-    amy_set(__address(me[0].bottom), group[0].base);
+    setBottom(me, group[0].base);
     if (group[0].limit != null) amy_tell(group[0].limit[0].end, group as Ptr<u8>, null);
   }
 }
@@ -1144,7 +1169,7 @@ export function trim(me: Ptr<Worker>, base: i64) {
     let end = me[0].end;
     while (end > base && amy_peek(__address(me[0].places[(end - 1) & me[0].mask])) <= 0) end--;
     me[0].end = end;
-    amy_set(__address(me[0].bottom), end);
+    setBottom(me, end);
   }
 }
 

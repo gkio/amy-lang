@@ -6,10 +6,10 @@
 //! does the same.
 //!
 //! Variables whose address nobody takes stay where LLVM can put them into registers, and only go to the frame at a wait if somebody reads
-//! them later. All others are in the frame from the beginning, so their addresses stay the same.
+//! them later. All others are in the frame from the beginning, so their addresses stay the same, unless no wait comes after them.
 //!
 //! This only knows what this crate writes: each instruction on a line, and each wait in blocks of its own, `call.N`, `away.N` and `on.N`.
-use amy_ast::intern::Map;
+use amy_ast::intern::{Map, Set};
 use std::fmt::Write;
 
 /// Where the frames of what a function calls begin, for the code before `made` has seen it. Only one of them is at work at a time.
@@ -278,6 +278,25 @@ impl Steps {
             }
         }
 
+        // From where a wait can come. What is only mentioned elsewhere is over before this call returns, whoever has its address.
+        let mut can_wait: Vec<bool> = blocks.iter().map(|block| block.label.starts_with("away.")).collect();
+        let mut changes = true;
+        while changes {
+            changes = false;
+            for b in (0..blocks.len()).rev() {
+                if !can_wait[b] && next[b].iter().any(|next| can_wait[*next]) {
+                    can_wait[b] = true;
+                    changes = true;
+                }
+            }
+        }
+        let mut stays: Set<&str> = slots.iter().map(|(name, _)| *name).collect();
+        for block in blocks.iter().zip(&can_wait).filter_map(|(block, waits)| waits.then_some(block)) {
+            block.lines.iter().flat_map(|line| names(line)).for_each(|(_, name)| {
+                stays.remove(name);
+            });
+        }
+
         // What is needed after each wait gets a place in the frame. A call happens again, so its result is no part of that.
         let mut frame = Room { size: 8, align: 8 };
         let mut waits = Vec::new();
@@ -298,7 +317,7 @@ impl Steps {
         let params: Vec<String> = self.params.iter().map(|(ty, name)| format!("{ty} {name}")).collect();
         let mut code = format!("{}(ptr %frame{}{}){} {{\nstart:\n", self.head, if params.is_empty() { "" } else { ", " }, params.join(", "), self.tail);
         for (name, made) in &slots {
-            if is_plain[name] {
+            if is_plain[name] || stays.contains(name) {
                 writeln!(code, "  {name} = {made}").unwrap();
                 continue;
             }

@@ -63,7 +63,7 @@ Numbers without a mark are those of the authors of the project, on their compute
 So copying is cheap only for little data. A task that sleeps today has about 1 KB on its stack, by adding up the frames in the machine code.
 
 **What is left after the stack [M].** 20,000 tasks in `sleep` take 337 MB: 313 for stacks, 21 for small blocks, 3 for page tables. So about **1.1 KB per task
-stays** whatever happens to the stack, four times all of Tokio's task. Without stacks, a waiting task now takes 1.7 KB in all; see 1.5 for the rest.
+stays** whatever happens to the stack, four times all of Tokio's task. Without stacks, a waiting task now takes 0.9 KB in all; see 1.5 for the rest.
 
 ### 1.2 Why Amy makes its state machines itself, and not LLVM
 
