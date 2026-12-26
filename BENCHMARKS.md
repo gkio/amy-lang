@@ -636,6 +636,87 @@ twice, which `check` does not.
 **The trees are right.** All 39 of acorn-jsx, all 47,812 of Test262 and 10,311 of 10,315 of TypeScript's own tests are the same as those of
 Acorn and TypeScript-ESLint. In [the other four](benchmarks/jsparse/README.md#what-is-not-the-same), the expected tree is wrong.
 
+## Maps, and arrays with functions
+
+`benchmarks/collections/run.py` does what ordinary programs do all the time: the same work with the same data in each language, and all have to
+get the same result. The least of 21 times in turns, on 2026-12-26 on an M1 Max in use, with rustc 1.100.1, Go 1.26.4 and Bun 1.5.0. "Miss" looks
+for keys that are not there, "update" reads and writes, and "chain" is `map`, `filter` and `reduce` in a row. All sort with a comparison and keep equal items in their order.
+
+### Maps with numbers as keys
+
+| ns for an item | Items | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| add | 10 | **8.65** | 35.2 | 27.0 | 12.0 |
+| add | 10,000 | **9.27** | 35.6 | 35.5 | 15.0 |
+| add | 1,000,000 | **16.3** | 52.1 | 56.6 | 40.0 |
+| find | 10 | **2.42** | 9.72 | 6.37 | 3.90 |
+| find | 10,000 | **4.35** | 11.4 | 10.1 | 9.34 |
+| find | 1,000,000 | **14.4** | 45.9 | 42.0 | 35.4 |
+| miss | 10 | **1.22** | 8.93 | 5.48 | 3.31 |
+| miss | 10,000 | **6.23** | 12.5 | 11.3 | 9.80 |
+| miss | 1,000,000 | 18.8 | **18.1** | 36.5 | 31.9 |
+| update | 10 | **2.49** | 9.75 | 6.88 | 7.27 |
+| update | 10,000 | **5.11** | 11.3 | 11.0 | 16.1 |
+| update | 1,000,000 | **18.1** | 46.2 | 49.7 | 63.3 |
+| walk | 10 | **0.41** | 0.73 | 8.55 | 1.67 |
+| walk | 10,000 | **0.56** | 1.68 | 6.65 | 2.07 |
+| walk | 1,000,000 | **0.56** | 2.66 | 8.06 | 1.94 |
+| delete | 10 | **9.79** | 13.7 | 21.1 | 11.6 |
+| delete | 10,000 | **7.93** | 26.0 | 29.6 | 19.1 |
+| delete | 1,000,000 | **27.9** | 56.4 | 91.0 | 59.6 |
+
+### Maps with texts as keys
+
+| ns for an item | Items | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| add | 10 | **11.5** | 65.0 | 33.0 | 13.0 |
+| add | 10,000 | 17.9 | 70.3 | 52.4 | **16.4** |
+| add | 1,000,000 | **31.0** | 140.7 | 102.9 | 99.4 |
+| find | 10 | 4.97 | 14.8 | 9.57 | **4.14** |
+| find | 10,000 | 9.30 | 22.1 | 16.6 | **9.26** |
+| find | 1,000,000 | **34.3** | 144.0 | 90.5 | 88.6 |
+| miss | 10 | **2.47** | 12.5 | 6.81 | 3.38 |
+| miss | 10,000 | **7.50** | 20.7 | 15.4 | 9.75 |
+| miss | 1,000,000 | **35.2** | 59.3 | 80.0 | 86.9 |
+| update | 10 | **5.13** | 32.5 | 13.2 | 7.55 |
+| update | 10,000 | **9.71** | 39.0 | 21.6 | 15.4 |
+| update | 1,000,000 | **37.8** | 230.3 | 118.6 | 143.0 |
+| walk | 10 | **0.44** | 0.72 | 9.04 | 1.58 |
+| walk | 10,000 | **0.55** | 1.62 | 6.65 | 2.13 |
+| walk | 1,000,000 | **0.57** | 2.71 | 8.43 | 1.99 |
+| delete | 10 | 15.3 | 30.6 | 30.6 | **11.6** |
+| delete | 10,000 | 20.6 | 50.4 | 45.5 | **20.5** |
+| delete | 1,000,000 | **83.4** | 236.5 | 197.1 | 127.6 |
+
+### Arrays
+
+| ns for an item | Items | Amy | Rust | Go | Bun |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| map | 1,000 | **0.29** | 0.42 | 0.96 | 13.6 |
+| map | 100,000 | 0.26 | **0.26** | 0.69 | 2.03 |
+| filter | 1,000 | **0.29** | 1.00 | 1.29 | 11.9 |
+| filter | 100,000 | **0.27** | 0.54 | 1.39 | 1.75 |
+| reduce | 1,000 | **0.08** | **0.08** | 0.33 | 9.62 |
+| reduce | 100,000 | 0.09 | **0.09** | 0.41 | 0.96 |
+| chain | 1,000 | **0.46** | 0.50 | 2.38 | 26.3 |
+| chain | 100,000 | 0.47 | **0.47** | 3.13 | 4.70 |
+| texts | 1,000 | **9.46** | 58.1 | 47.9 | 35.9 |
+| texts | 100,000 | **9.11** | 52.4 | 56.2 | 36.9 |
+| sort numbers | 1,000 | 6.42 | **6.17** | 73.6 | 79.5 |
+| sort numbers | 100,000 | 11.5 | **11.2** | 151.8 | 127.7 |
+| sort structs | 1,000 | 15.5 | **14.5** | 99.2 | 69.2 |
+| sort structs | 100,000 | 22.2 | **20.2** | 195.6 | 153.1 |
+| sort by name | 1,000 | 42.2 | **37.2** | 151.5 | 156.9 |
+| sort by name | 100,000 | 76.2 | **73.8** | 293.2 | 343.7 |
+
+**Where Amy loses:** with texts in small and medium maps, Bun is ahead in five of twelve rows, by up to a third when deleting. Looking for numbers that are not
+in a map with a million others takes 1.0 to 1.6 times as long as in Rust, which differs from run to run. Sorting takes 2 to 13 % longer than in Rust.
+
+**What explains the differences.** The maps of Rust use SipHash, which is slower and made for keys that an attacker chooses; many Rust programs use a
+crate with a faster hash instead, and nobody has measured that here. Amy and Bun keep entries in the order in which they came, so walking through them is
+like walking through an array, while Go starts at a random place each time. In Rust and Go, a text of its own is allocated for each key that is added
+or made by `map`. Amy keeps texts of up to 23 bytes in place.
+
 ## Many small objects
 
 `benchmarks/run.sh expressions` builds 20 expressions of 524,287 parts each, evaluates and frees them. Each part is an object of
@@ -1132,5 +1213,5 @@ types of `twitter` grows from 453 to 503 KB, and building it takes a sixth longe
 
 ## Not measured yet
 
-Hash maps and sorting functions in all languages; folders and many small files, for which `benchmarks/tree/run.py` is a start; several threads on Linux with nothing else to do;
+Folders and many small files, for which `benchmarks/tree/run.py` is a start; several threads on Linux with nothing else to do;
 other processors than Apple's; how a game looks in a real terminal and how late a real loudspeaker is.
