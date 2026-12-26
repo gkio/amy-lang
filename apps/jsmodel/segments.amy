@@ -1,0 +1,758 @@
+//! Joins the ways of `flow.amy`: segments, the ways between them, and where `break`, `continue`, `return` and `throw` go. Pure.
+//!
+//! The rules are those of ESLint's `code-path-state.js` (MIT, see `LICENSES/eslint.txt`), so that its rules find the same segments with the same numbers.
+//! Here everything is a number in a few lists. A group is as many segments side by side as the code around has copies of: 1, and twice as many in each
+//! `finally`, one for the normal way and one for the way out. A fork collects groups that come together later.
+import { Kind } from "../jsparse/tree"
+
+/// Code without a branch. `isReachable` says whether it can run.
+export struct Segment { isReachable: bool, _isUsed: bool = false, _before: List = {}, _after: List = {} }
+struct List { first: u32 = 0, last: u32 = 0 }
+/// `isBack` leads to code that ran before, such as the start of a loop.
+struct Way { to: u32, next: u32 = 0, isBack: bool = false }
+
+/// What decides where to go.
+export enum Choice { And, Or, Nullish, Test, Loop }
+
+struct Fork { upper: i32, count: u32, items: List = {} }
+struct Item { group: u32, next: u32 = 0 }
+struct Chosen { kind: Choice, isResult: bool, isDone: bool = false, yes: u32, no: u32, nullish: u32 }
+struct Break { canBreak: bool, label: string, broken: u32 }
+struct Loop {
+  kind: Kind, label: string, broken: u32, continued: u32, isEndless: bool = false
+  /// Groups, or -1: where `continue` goes, and what the parts of the loop begin and end with.
+  again: i32 = -1, start: i32 = -1, before: i32 = -1, test: i32 = -1, endOfTest: i32 = -1, update: i32 = -1, endOfUpdate: i32 = -1, endOfLeft: i32 = -1
+}
+struct Switch { hasCase: bool, start: i32 = -1, body: i32 = -1, isEmpty: bool = false, isLast: bool = false, forks: u32 = 0 }
+enum Part { Try, Catch, Finally }
+struct Try { hasFinally: bool, part: Part = Part.Try, returned: u32, thrown: u32, jumped: u32, breaks: u32, loops: u32, endOfTry: bool = false, endOfCatch: bool = false }
+/// A `break` or `continue` that goes through the `finally` of a `try` first.
+struct Jump { from: u32, isContinue: bool, label: string }
+
+export struct Segments {
+  /// The first is where the code begins. Their numbers are those of ESLint minus 1.
+  all: Segment[]
+  /// Groups of segments, one behind the other.
+  groups: u32[]
+  /// Ends with a `return` or behind the last statement, and with a `throw`.
+  returned: u32[]
+  thrown: u32[]
+  /// Whether the end of the code is reached without a `return`.
+  fallsOut: bool
+  /// What the code belongs to right now: a group and how many it has.
+  current: u32
+  currentCount: u32
+  /// How many places with `?.` each chain around has.
+  chains: u32[]
+  _ways: Way[]
+  _forks: Fork[]
+  _items: Item[]
+  _fork: u32
+  _choices: Chosen[]
+  _breaks: Break[]
+  _loops: Loop[]
+  _switches: Switch[]
+  _tries: Try[]
+  _jumps: Jump[]
+  /// For lists that end at once.
+  _some: u32[]
+  _flat: u32[]
+  _marks: u32[]
+  _mark: u32
+
+  static empty(): Segments {
+    return {
+      all: [], groups: [], returned: [], thrown: [], fallsOut: false, current: 0, currentCount: 0, chains: [], _ways: [], _forks: [], _items: [], _fork: 0,
+      _choices: [], _breaks: [], _loops: [], _switches: [], _tries: [], _jumps: [], _some: [], _flat: [], _marks: [], _mark: 0
+    }
+  }
+
+  /// Whether a `try` is around.
+  isTrying(): bool { return this._tries.length > 0 }
+
+  // Questions
+
+  /// The segments that can run right behind this one.
+  after(segment: i64): u32[] {
+    const found: u32[] = []
+    for (let at = this.all[segment]._after.first as i64; at != 0; at = this._ways[at].next as i64) if (this.all[this._ways[at].to as i64].isReachable) found.push(this._ways[at].to)
+    return found
+  }
+  /// The same with those that cannot run, as ESLint draws them.
+  allAfter(segment: i64): u32[] {
+    const found: u32[] = []
+    for (let at = this.all[segment]._after.first as i64; at != 0; at = this._ways[at].next as i64) found.push(this._ways[at].to)
+    return found
+  }
+  /// The segments in front of this one that can run, and whether they come back from further down.
+  before(segment: i64): [u32, bool][] {
+    const found: [u32, bool][] = []
+    for (let at = this.all[segment]._before.first as i64; at != 0; at = this._ways[at].next as i64) if (this.all[this._ways[at].to as i64].isReachable) found.push([this._ways[at].to, this._ways[at].isBack])
+    return found
+  }
+  isReachable(group: u32, count: u32): bool {
+    for (let i = group as i64; i < (group + count) as i64; i++) if (this.all[this.groups[i] as i64].isReachable) return true
+    return false
+  }
+  headIsReachable(): bool { return this._forks[this._fork as i64].items.last != 0 && this.isReachable(this._head(), this._count()) }
+
+  // Segments and ways
+
+  mut start(): void {
+    this.all.clear(); this.groups.clear(); this.returned.clear(); this.thrown.clear(); this.chains.clear(); this._ways.clear(); this._forks.clear(); this._items.clear()
+    this._choices.clear(); this._breaks.clear(); this._loops.clear(); this._switches.clear(); this._tries.clear(); this._jumps.clear()
+    // 0 stands for none.
+    this._ways.push({ to: 0 })
+    this._items.push({ group: 0 })
+    this._forks.push({ upper: -1, count: 1 })
+    this._fork = 0
+    this.all.push({ isReachable: true })
+    this.groups.push(0)
+    this._add(0, 0, 1)
+    this.current = 0
+    this.currentCount = 0
+    this.fallsOut = false
+  }
+  /// The end of the code.
+  mut finish(): void {
+    if (this.currentCount == 0 || !this.all[this.groups[this.current as i64] as i64].isReachable) return
+    this.fallsOut = true
+    this._leave(this.current, this.currentCount, false)
+  }
+  /// What was made last is now what runs. Returns whether that is something else than before.
+  mut forward(): bool {
+    const head = this._head()
+    const count = this._count()
+    if (this.currentCount == count && this.current == head) return false
+    let isOther = this.currentCount != count
+    for (let i = 0; i < count as i64; i++) {
+      const segment = this.groups[head as i64 + i]
+      if (i < this.currentCount as i64 && this.groups[this.current as i64 + i] == segment) continue
+      isOther = true
+      this._use(segment as i64)
+    }
+    this.current = head
+    this.currentCount = count
+    return isOther
+  }
+
+  mut _way(to: u32, isBack: bool): u32 { this._ways.push({ to, isBack }); return (this._ways.length - 1) as u32 }
+  mut _goBefore(segment: i64, way: u32): void {
+    const { last } = this.all[segment]._before
+    if (last == 0) this.all[segment]._before.first = way
+    else this._ways[last as i64].next = way
+    this.all[segment]._before.last = way
+  }
+  mut _goAfter(segment: i64, way: u32): void {
+    const { last } = this.all[segment]._after
+    if (last == 0) this.all[segment]._after.first = way
+    else this._ways[last as i64].next = way
+    this.all[segment]._after.last = way
+  }
+  /// Only when code belongs to a segment, those in front of it lead there.
+  mut _use(segment: i64): void {
+    if (this.all[segment]._isUsed) return
+    this.all[segment]._isUsed = true
+    for (let at = this.all[segment]._before.first as i64; at != 0; at = this._ways[at].next as i64) this._goAfter(this._ways[at].to as i64, this._way(segment as u32, false))
+  }
+
+  mut _newMark(): void {
+    while (this._marks.length < this.all.length) this._marks.push(0)
+    this._mark++
+  }
+  /// Leaves each segment of `_some` in `_flat` once. For one without any code, those in front of it.
+  mut _flatten(): void {
+    this._newMark()
+    this._flat.clear()
+    for (let i = 0; i < this._some.length; i++) {
+      const segment = this._some[i]
+      if (this._marks[segment as i64] == this._mark) continue
+      if (this.all[segment as i64]._isUsed) { this._marks[segment as i64] = this._mark; this._flat.push(segment); continue }
+      for (let at = this.all[segment as i64]._before.first as i64; at != 0; at = this._ways[at].next as i64) {
+        const before = this._ways[at].to
+        if (this._marks[before as i64] == this._mark) continue
+        this._marks[before as i64] = this._mark
+        this._flat.push(before)
+      }
+    }
+  }
+  /// A new segment behind those in `_some`.
+  mut _segment(canRun: bool): u32 {
+    let isReachable = false
+    if (canRun) for (const one of this._some) if (this.all[one as i64].isReachable) isReachable = true
+    this._flatten()
+    this.all.push({ isReachable })
+    const segment = this.all.length - 1
+    for (let i = 0; i < this._flat.length; i++) this._goBefore(segment, this._way(this._flat[i], false))
+    return segment as u32
+  }
+
+  // Forks
+
+  _head(): u32 { return this._items[this._forks[this._fork as i64].items.last as i64].group }
+  _count(): u32 { return this._forks[this._fork as i64].count }
+  _isEmpty(fork: u32): bool { return this._forks[fork as i64].items.first == 0 }
+  mut _newFork(times: u32 = 1): u32 {
+    this._forks.push({ upper: this._fork as i32, count: this._count() * times })
+    return (this._forks.length - 1) as u32
+  }
+  mut _clear(fork: u32): void { this._forks[fork as i64].items = {} }
+  mut _add(fork: u32, group: u32, count: u32): void {
+    const merged = this._merged(fork, group, count)
+    this._items.push({ group: merged })
+    const item = (this._items.length - 1) as u32
+    const { last } = this._forks[fork as i64].items
+    if (last == 0) this._forks[fork as i64].items.first = item
+    else this._items[last as i64].next = item
+    this._forks[fork as i64].items.last = item
+  }
+  mut _addAll(fork: u32, from: u32): void {
+    for (let at = this._forks[from as i64].items.first as i64; at != 0; at = this._items[at].next as i64) this._add(fork, this._items[at].group, this._forks[fork as i64].count)
+  }
+  mut _replace(group: u32, count: u32): void {
+    const { last } = this._forks[this._fork as i64].items
+    if (last == 0) { this._add(this._fork, group, count); return }
+    const merged = this._merged(this._fork, group, count)
+    this._items[last as i64].group = merged
+  }
+  /// Out of a `finally`, there are fewer copies than in it.
+  mut _merged(fork: u32, group: u32, count: u32): u32 {
+    const want = this._forks[fork as i64].count
+    let from = group as i64
+    let length = count as i64
+    while (length > want as i64) {
+      const half = length / 2
+      const next = this.groups.length
+      for (let i = 0; i < half; i++) {
+        this._some.clear()
+        this._some.push(this.groups[from + i])
+        this._some.push(this.groups[from + i + half])
+        const segment = this._segment(true)
+        this.groups.push(segment)
+      }
+      from = next
+      length = half
+    }
+    return from as u32
+  }
+  /// A new group behind the last group of a fork, or behind all of them.
+  mut _next(fork: u32, isAll: bool, canRun: bool = true): u32 {
+    const { count, items } = this._forks[fork as i64]
+    const group = this.groups.length as u32
+    for (let i = 0; i < count as i64; i++) {
+      this._some.clear()
+      for (let at = (isAll ? items.first : items.last) as i64; at != 0; at = this._items[at].next as i64) this._some.push(this.groups[this._items[at].group as i64 + i])
+      const segment = this._segment(canRun)
+      if (!canRun) this._use(segment as i64)
+      this.groups.push(segment)
+    }
+    return group
+  }
+  mut _group(segments: u32[]): u32 {
+    const group = this.groups.length as u32
+    for (const one of segments) this.groups.push(one)
+    return group
+  }
+  /// As many segments as the last group has, with no way to them yet.
+  mut _apart(): u32 {
+    const head = this._head()
+    const group = this.groups.length as u32
+    for (let i = 0; i < this._count() as i64; i++) {
+      const isReachable = this.all[this.groups[head as i64 + i] as i64].isReachable
+      this.all.push({ isReachable })
+      this.groups.push((this.all.length - 1) as u32)
+    }
+    return group
+  }
+  mut _go(group: u32): void { this._replace(group, this._count()) }
+  /// What comes now cannot run.
+  mut _stop(): void { this._go(this._next(this._fork, false, false)) }
+  mut _enterFork(times: u32 = 1): void { this._fork = this._newFork(times) }
+  mut _leaveFork(): void {
+    const inner = this._fork
+    this._fork = this._forks[inner as i64].upper as u32
+    this._replace(this._next(inner, true), this._forks[inner as i64].count)
+  }
+  _upper(): u32 { return this._forks[this._fork as i64].upper as u32 }
+  _headOf(fork: u32): u32 { return this._items[this._forks[fork as i64].items.last as i64].group }
+  mut fork(): void { this._add(this._fork, this._next(this._upper(), false), this._forks[this._upper() as i64].count) }
+  mut _bypass(): void { this._add(this._fork, this._headOf(this._upper()), this._forks[this._upper() as i64].count) }
+
+  /// From the end of a loop back to its start.
+  mut _loop(from: u32, fromCount: u32, to: i32, toCount: u32): void {
+    this._some.clear()
+    for (let i = from as i64; i < (from + fromCount) as i64; i++) this._some.push(this.groups[i])
+    this._flatten()
+    const froms = this._flat.map(x => x)
+    this._some.clear()
+    for (let i = to as i64; i < to as i64 + toCount as i64; i++) this._some.push(this.groups[i])
+    this._flatten()
+    const tos = this._flat.map(x => x)
+    for (let i = 0; i < froms.length && i < tos.length; i++) {
+      this._goAfter(froms[i] as i64, this._way(tos[i], false))
+      this._goBefore(tos[i] as i64, this._way(froms[i], this.all[tos[i] as i64]._before.first != 0))
+    }
+  }
+
+  // Conditions
+
+  mut choose(kind: Choice, isResult: bool): void {
+    const yes = this._newFork()
+    const no = this._newFork()
+    const nullish = this._newFork()
+    this._choices.push({ kind, isResult, yes, no, nullish })
+  }
+  mut _all(choice: i64): void {
+    const { yes, no, nullish } = this._choices[choice]
+    const head = this._head()
+    const count = this._count()
+    this._add(yes, head, count)
+    this._add(no, head, count)
+    this._add(nullish, head, count)
+  }
+  mut chosen(): void {
+    const top = this._choices.length - 1
+    const { kind, isResult, isDone, yes, no, nullish } = this._choices[top]
+    if (kind == Choice.Loop) { this._choices.pop(); return }
+    if (kind == Choice.Test) {
+      const branch = isDone ? no : yes
+      this._clear(branch)
+      this._add(branch, this._head(), this._count())
+    } else {
+      if (!isDone) this._all(top)
+      if (isResult) {
+        this._choices.pop()
+        const { yes: outerYes, no: outerNo, nullish: outerNullish } = this._choices[top - 1]
+        this._addAll(outerYes, yes)
+        this._addAll(outerNo, no)
+        this._addAll(outerNullish, nullish)
+        this._choices[top - 1].isDone = true
+        return
+      }
+    }
+    this._choices.pop()
+    this._addAll(yes, no)
+    this._go(this._next(yes, true))
+  }
+  /// The right side of `&&`, `||` and `??`.
+  mut right(): void {
+    const top = this._choices.length - 1
+    const { kind, isDone, yes, no, nullish } = this._choices[top]
+    if (isDone) {
+      const from = kind == Choice.And ? yes : kind == Choice.Or ? no : nullish
+      this._go(this._next(from, true))
+      this._clear(from)
+      this._choices[top].isDone = false
+      return
+    }
+    const head = this._head()
+    const count = this._count()
+    if (kind != Choice.And) this._add(yes, head, count)
+    if (kind != Choice.Or) this._add(no, head, count)
+    if (kind == Choice.And) this._add(nullish, head, count)
+    this._go(this._next(this._fork, false))
+  }
+  mut whenTrue(): void {
+    const top = this._choices.length - 1
+    if (!this._choices[top].isDone) this._all(top)
+    this._choices[top].isDone = false
+    this._go(this._next(this._choices[top].yes, true))
+  }
+  mut whenFalse(): void {
+    const top = this._choices.length - 1
+    const { yes, no } = this._choices[top]
+    this._clear(yes)
+    this._add(yes, this._head(), this._count())
+    this._choices[top].isDone = true
+    this._go(this._next(no, true))
+  }
+  mut optional(): void {
+    if (this.chains.length == 0) return
+    this.chains[this.chains.length - 1]++
+    this.choose(Choice.Nullish, false)
+  }
+  mut optionalRight(): void { if (this.chains.length > 0) this.right() }
+  mut leaveChain(): void { for (let i = this.chains.pop() ?? 0; i > 0; i--) this.chosen() }
+  mut enterDefault(): void { this._enterFork(); this._bypass(); this.fork() }
+  mut leaveDefault(): void { this._leaveFork() }
+
+  // `switch`
+
+  mut enterSwitch(hasCase: bool, own label: string): void {
+    this._switches.push({ hasCase })
+    this.enterBreak(true, label)
+  }
+  mut caseBody(isEmpty: bool, isDefault: bool): void {
+    const top = this._switches.length - 1
+    if (!this._switches[top].hasCase) return
+    const outer = this._fork
+    this._enterFork()
+    this._add(this._fork, this._next(outer, true), this._forks[outer as i64].count)
+    if (isDefault) {
+      this._switches[top].start = this._headOf(outer) as i32
+      if (isEmpty) this._switches[top].isEmpty = true
+      else this._switches[top].body = this._head() as i32
+    } else if (!isEmpty && this._switches[top].isEmpty) {
+      this._switches[top].isEmpty = false
+      this._switches[top].body = this._head() as i32
+    }
+    this._switches[top].isLast = isDefault
+    this._switches[top].forks++
+  }
+  mut leaveSwitch(): void {
+    const lastOne = this._switches.pop()
+    if (lastOne == null) return
+    const { start, body, isLast, forks } = lastOne
+    const broken = this.leaveBreak()
+    if (forks == 0) {
+      if (this._isEmpty(broken)) return
+      this._add(broken, this._next(this._fork, false), this._count())
+      this._go(this._next(broken, true))
+      return
+    }
+    const last = this._head()
+    this._bypass()
+    const lastCase = this._head()
+    const count = this._count()
+    this._add(broken, last, count)
+    if (!isLast) {
+      if (body >= 0) {
+        this._part(start, body, count)
+        this._loop(lastCase, count, body, count)
+      } else this._add(broken, lastCase, count)
+    }
+    for (let i = 0; i < forks as i64; i++) this._fork = this._upper()
+    this._go(this._next(broken, true))
+  }
+  /// `default` in the middle is not reached from the `case` in front of it, but when no other fits.
+  mut _part(from: i32, to: i32, count: u32): void {
+    for (let i = 0; i < count as i64; i++) {
+      const before = this.groups[from as i64 + i]
+      const after = this.groups[to as i64 + i]
+      const ways = this._without(this.all[before as i64]._after.first, after)
+      this.all[before as i64]._after = ways
+      const back = this._without(this.all[after as i64]._before.first, before)
+      this.all[after as i64]._before = back
+    }
+  }
+  /// The first way to `to` is gone, or else the last way, as in ESLint.
+  mut _without(first: u32, to: u32): List {
+    let found = 0
+    let last = 0
+    for (let at = first as i64; at != 0; at = this._ways[at].next as i64) {
+      if (found == 0 && this._ways[at].to == to) found = at
+      last = at
+    }
+    if (found == 0) found = last
+    const list: List = {}
+    let before = 0
+    for (let at = first as i64; at != 0; at = this._ways[at].next as i64) {
+      if (at == found) continue
+      if (before == 0) list.first = at as u32
+      else this._ways[before].next = at as u32
+      before = at
+    }
+    if (before != 0) this._ways[before].next = 0
+    list.last = before as u32
+    return list
+  }
+
+  // `try`
+
+  mut enterTry(hasFinally: bool): void {
+    const returned = this._newFork()
+    const thrown = this._newFork()
+    const jumped = this._newFork()
+    this._tries.push({ hasFinally, returned, thrown, jumped, breaks: this._breaks.length as u32, loops: this._loops.length as u32 })
+  }
+  mut enterCatch(): void {
+    const top = this._tries.length - 1
+    const { thrown } = this._tries[top]
+    this._tries[top].part = Part.Catch
+    const own = this._newFork()
+    this._tries[top].thrown = own
+    this._tries[top].endOfTry = this.headIsReachable()
+    this._add(thrown, this._head(), this._count())
+    const group = this._next(thrown, true)
+    this._enterFork()
+    this._bypass()
+    this._add(this._fork, group, this._count())
+  }
+  mut enterFinally(): void {
+    const top = this._tries.length - 1
+    const { part, returned, thrown, jumped } = this._tries[top]
+    const leaving = this._head()
+    if (part == Part.Catch) {
+      this._leaveFork()
+      this._tries[top].endOfCatch = this.headIsReachable()
+    } else this._tries[top].endOfTry = this.headIsReachable()
+    this._tries[top].part = Part.Finally
+    if (this._isEmpty(returned) && this._isEmpty(thrown) && this._isEmpty(jumped)) return
+    const count = this._count()
+    const normal = this._next(this._fork, false)
+    const made = this.groups.slice(normal as i64, (normal + count) as i64).map(x => x)
+    for (let i = 0; i < count as i64; i++) {
+      this._some.clear()
+      this._some.push(this.groups[leaving as i64 + i])
+      for (const fork of [returned, thrown, jumped]) {
+        for (let at = this._forks[fork as i64].items.first as i64; at != 0; at = this._items[at].next as i64) this._some.push(this.groups[this._items[at].group as i64 + i])
+      }
+      made.push(this._segment(true))
+    }
+    const group = this._group(made)
+    this._enterFork(2)
+    this._add(this._fork, group, count * 2)
+  }
+  mut leaveTry(): void {
+    const lastOne = this._tries.pop()
+    if (lastOne == null) return
+    const { part, returned, thrown, jumped, endOfTry, endOfCatch } = lastOne
+    const index = this._tries.length as u32
+    if (part == Part.Catch) { this._leaveFork(); return }
+    const isReturned = !this._isEmpty(returned)
+    const isThrown = !this._isEmpty(thrown)
+    if (!isReturned && !isThrown && this._isEmpty(jumped)) return
+    const normal = this._head()
+    const half = this._count() / 2
+    const leaving = normal + half
+    this._fork = this._upper()
+    if (isReturned) this._leave(leaving, half, false)
+    if (isThrown) this._leave(leaving, half, true)
+    let own: Jump[] = []
+    let others: Jump[] = []
+    while (true) {
+      const jump = this._jumps.pop()
+      if (jump == null) break
+      if (jump.from == index) own.push(jump)
+      else others.push(jump)
+    }
+    while (true) { const jump = others.pop(); if (jump == null) break; this._jumps.push(jump) }
+    while (true) {
+      const jump = own.pop()
+      if (jump == null) break
+      if (jump.isContinue) this._continue(jump.label, leaving, half)
+      else this._break(jump.label, leaving, half)
+    }
+    this._replace(normal, half)
+    // ESLint makes segments here that nothing uses. Only so do the later ones have the same numbers.
+    if (!endOfTry && !endOfCatch) for (let i = 0; i < half as i64; i++) this.all.push({ isReachable: false, _isUsed: true })
+  }
+  /// Leaves the code, or goes to the `finally` or `catch` in between.
+  mut _leave(group: u32, count: u32, isThrow: bool): void {
+    for (let i = this._tries.length - 1; i >= 0; i--) {
+      const { hasFinally, part, returned, thrown } = this._tries[i]
+      if (isThrow ? part == Part.Try || hasFinally && part == Part.Catch : hasFinally && part != Part.Finally) { this._add(isThrow ? thrown : returned, group, count); return }
+    }
+    for (let i = group as i64; i < (group + count) as i64; i++) if (isThrow) this.thrown.push(this.groups[i]); else this.returned.push(this.groups[i])
+  }
+  mut goReturn(): void { if (this.headIsReachable()) { this._leave(this._head(), this._count(), false); this._stop() } }
+  mut goThrow(): void { if (this.headIsReachable()) { this._leave(this._head(), this._count(), true); this._stop() } }
+  /// Who waits may never go on.
+  mut goYield(): void {
+    if (!this.headIsReachable()) return
+    const head = this._head()
+    this._leave(head, this._count(), false)
+    this._leave(head, this._count(), true)
+    this._go(this._next(this._fork, false))
+  }
+  /// In a `try`, the first thing that can fail is where a way to `catch` or `finally` begins.
+  mut canThrow(): void {
+    if (this._tries.length == 0 || !this.headIsReachable()) return
+    for (let i = this._tries.length - 1; i >= 0; i--) {
+      const { hasFinally, part, thrown } = this._tries[i]
+      if (part != Part.Try && !(hasFinally && part == Part.Catch)) continue
+      if (!this._isEmpty(thrown)) return
+      this._add(thrown, this._head(), this._count())
+      this._go(this._next(this._fork, false))
+      return
+    }
+  }
+
+  // `break` and `continue`
+
+  mut enterBreak(canBreak: bool, own label: string): void {
+    const broken = this._newFork()
+    this._breaks.push({ canBreak, label, broken })
+  }
+  mut leaveBreak(): u32 {
+    const lastOne = this._breaks.pop()
+    if (lastOne == null) return 0
+    const { canBreak, label: _, broken } = lastOne
+    if (!canBreak && !this._isEmpty(broken)) {
+      this._add(broken, this._head(), this._count())
+      this._go(this._next(broken, true))
+    }
+    return broken
+  }
+  mut goBreak(label: string): void {
+    if (!this.headIsReachable()) return
+    this._break(label, this._head(), this._count())
+    this._stop()
+  }
+  mut goContinue(label: string): void {
+    if (!this.headIsReachable()) return
+    this._continue(label, this._head(), this._count())
+    this._stop()
+  }
+  mut _break(label: string, group: u32, count: u32): void {
+    let to = this._breaks.length - 1
+    while (to >= 0 && !(label == "" ? this._breaks[to].canBreak : this._breaks[to].label == label)) to--
+    if (to < 0 || this._throughFinally(to, false, label, group, count)) return
+    this._add(this._breaks[to].broken, group, count)
+  }
+  mut _continue(label: string, group: u32, count: u32): void {
+    let to = this._loops.length - 1
+    while (to >= 0 && label != "" && this._loops[to].label != label) to--
+    if (to < 0 || this._throughFinally(to, true, label, group, count)) return
+    const { kind, broken, continued, again } = this._loops[to]
+    if (again < 0) { this._add(continued, group, count); return }
+    this._loop(group, count, again, this._forks[broken as i64].count)
+    if (kind == Kind.ForIn || kind == Kind.ForOf) this._add(broken, group, count)
+  }
+  /// Whether a `finally` is between here and the loop or block with this number.
+  mut _throughFinally(to: i64, isContinue: bool, label: string, group: u32, count: u32): bool {
+    for (let i = this._tries.length - 1; i >= 0; i--) {
+      const { hasFinally, part, jumped, breaks, loops } = this._tries[i]
+      if ((isContinue ? loops : breaks) as i64 <= to) return false
+      if (!hasFinally || part == Part.Finally) continue
+      this._add(jumped, group, count)
+      if (!this._jumps.some(jump => jump.from as i64 == i && jump.isContinue == isContinue && jump.label == label)) this._jumps.push({ from: i as u32, isContinue, label: label.clone() })
+      return true
+    }
+    return false
+  }
+
+  // Loops
+
+  mut enterLoop(kind: Kind, own label: string): void {
+    this.enterBreak(true, label.clone())
+    const { broken } = this._breaks[this._breaks.length - 1]
+    if (kind != Kind.ForIn && kind != Kind.ForOf) this.choose(Choice.Loop, false)
+    const continued = this._newFork()
+    this._loops.push({ kind, label, broken, continued })
+  }
+  mut leaveLoop(): void {
+    const lastOne = this._loops.pop()
+    if (lastOne == null) return
+    const { kind, label: _, broken: _, continued: _, isEndless, again, start } = lastOne
+    const broken = this.leaveBreak()
+    const count = this._count()
+    if (kind == Kind.While || kind == Kind.For) {
+      this.chosen()
+      this._loop(this._head(), count, again, count)
+    } else if (kind == Kind.DoWhile) {
+      const lastOne = this._choices.pop()
+      if (lastOne == null) return
+      const { isDone, yes, no } = lastOne
+      if (!isDone) {
+        this._add(yes, this._head(), count)
+        this._add(no, this._head(), count)
+      }
+      if (!isEndless) this._addAll(broken, no)
+      for (let at = this._forks[yes as i64].items.first as i64; at != 0; at = this._items[at].next as i64) this._loop(this._items[at].group, count, start, count)
+    } else {
+      this._add(broken, this._head(), count)
+      this._loop(this._head(), count, start, count)
+    }
+    if (this._isEmpty(broken)) this._stop()
+    else this._go(this._next(broken, true))
+  }
+  /// The last condition of a loop was read: true goes on, false leaves it.
+  mut _tested(): u32 {
+    const { broken, isEndless } = this._loops[this._loops.length - 1]
+    const top = this._choices.length - 1
+    const { isDone, yes, no, nullish } = this._choices[top]
+    if (!isDone) {
+      this._add(yes, this._head(), this._count())
+      this._add(no, this._head(), this._count())
+      this._add(nullish, this._head(), this._count())
+    }
+    if (!isEndless) this._addAll(broken, no)
+    return this._next(yes, true)
+  }
+  mut whileTest(isEndless: bool): void {
+    const top = this._loops.length - 1
+    const group = this._next(this._fork, true)
+    this._loops[top].isEndless = isEndless
+    this._loops[top].again = group as i32
+    this._go(group)
+  }
+  mut whileBody(): void { this._go(this._tested()) }
+  mut doBody(): void {
+    const group = this._next(this._fork, false)
+    this._loops[this._loops.length - 1].start = group as i32
+    this._go(group)
+  }
+  mut doTest(isEndless: bool): void {
+    const top = this._loops.length - 1
+    this._loops[top].isEndless = isEndless
+    const { continued } = this._loops[top]
+    if (this._isEmpty(continued)) return
+    this._add(continued, this._head(), this._count())
+    this._go(this._next(continued, true))
+  }
+  mut forTest(isEndless: bool): void {
+    const top = this._loops.length - 1
+    this._loops[top].isEndless = isEndless
+    this._loops[top].before = this._head() as i32
+    const group = this._next(this._fork, false)
+    this._loops[top].test = group as i32
+    this._loops[top].again = group as i32
+    this._go(group)
+  }
+  mut forUpdate(): void {
+    const top = this._loops.length - 1
+    if (this._loops[top].test >= 0) { const body = this._tested(); this._loops[top].endOfTest = body as i32 }
+    else this._loops[top].before = this._head() as i32
+    const group = this._apart()
+    this._loops[top].update = group as i32
+    this._loops[top].again = group as i32
+    this._go(group)
+  }
+  mut forBody(): void {
+    const top = this._loops.length - 1
+    const { test, update } = this._loops[top]
+    const head = this._head()
+    const count = this._count()
+    if (update >= 0) {
+      this._loops[top].endOfUpdate = head as i32
+      if (test >= 0) this._loop(head, count, test, count)
+    } else if (test >= 0) { const body = this._tested(); this._loops[top].endOfTest = body as i32 }
+    else this._loops[top].before = head as i32
+    let body = this._loops[top].endOfTest
+    if (body < 0) {
+      const both = this._newFork()
+      this._add(both, this._loops[top].before as u32, count)
+      if (this._loops[top].endOfUpdate >= 0) this._add(both, this._loops[top].endOfUpdate as u32, count)
+      body = this._next(both, true) as i32
+    }
+    if (this._loops[top].again < 0) this._loops[top].again = body
+    this._go(body as u32)
+  }
+  mut eachLeft(): void {
+    const top = this._loops.length - 1
+    const group = this._apart()
+    this._loops[top].before = this._head() as i32
+    this._loops[top].start = group as i32
+    this._loops[top].again = group as i32
+    this._go(group)
+  }
+  mut _behind(group: i32): u32 {
+    const only = this._newFork()
+    this._add(only, group as u32, this._count())
+    return this._next(only, false)
+  }
+  mut eachRight(): void {
+    const top = this._loops.length - 1
+    const group = this._behind(this._loops[top].before)
+    this._loops[top].endOfLeft = this._head() as i32
+    this._go(group)
+  }
+  mut eachBody(): void {
+    const { broken, start, endOfLeft } = this._loops[this._loops.length - 1]
+    const group = this._behind(endOfLeft)
+    this._loop(this._head(), this._count(), start, this._count())
+    this._add(broken, this._head(), this._count())
+    this._go(group)
+  }
+}

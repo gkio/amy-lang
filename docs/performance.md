@@ -1328,6 +1328,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 Tried without a gain: not leaving a number at names behind a dot, which mean nothing (the same within 0.5 %). Not tried: a map of our own. The one of the library keeps bits of the hash beside each place already, and its
 random numbers keep it fast for names that somebody chose to be slow.
 
+### Ways through code skip what has no branch ([#284](https://github.com/gkio/amy-lang/issues/284))
+
+`apps/jsmodel/flow.amy` finds the ways through a function as ESLint does. All 21,689 functions of `typescript.js`, best of 10, three times in turns, M1 Max: 32.4 ms at first, 16.3 now.
+
+- **Most expressions have no branch,** so nothing in them has to be looked at. One pass counts for each node how many before it can branch. If a node and the one in front of its first part have the same count, the whole
+  node is skipped: 25.0 to 16.3 ms, for 4 bytes for each node. In a `try` this does not hold, since whatever can fail is a branch there.
+- **Without lists that end at once:** 420,000 allocations became 7,500, and leaves get no entry on the stack of open nodes: 32.4 to 25.7 ms.
+- **Nodes that begin together are linked once,** from the outside to the inside. So a list in which parts come before their node can be walked from the outside without calling itself.
+
+Oxc needs 8.4 ms for its simpler graph, in a pass that it makes anyway. Not taken: the same here, since then all who ask for names would pay for it.
+
 ### Source maps are read once and joined side by side
 
 `apps/jsprint` keeps a map as one array of marks with 20 bytes each and one of where the lines begin, instead of an array for each line. Numbers are of the map of `typescript.js` with 696,000 marks, best of 12, three times, M1 Max.

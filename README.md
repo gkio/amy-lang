@@ -881,5 +881,5 @@ pseudo-terminals and hundreds of random programs that move, borrow and free valu
 
 MIT licensed. The function that finds the digits of a float follows code under the
 [Boost Software License](LICENSES/Drachennest.txt), the parser for JavaScript in `apps/jsparse` has
-[notices of its own](LICENSES/jsparse.txt), and so have the [layout of style sheets](LICENSES/taffy.txt) and the
-[lists of globals](LICENSES/globals.txt) in `apps/jsmodel`.
+[notices of its own](LICENSES/jsparse.txt), and so have the [layout of style sheets](LICENSES/taffy.txt), and the
+[lists of globals](LICENSES/globals.txt) and the [ways through code](LICENSES/eslint.txt) in `apps/jsmodel`.
