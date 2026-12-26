@@ -1,0 +1,77 @@
+import { currentFolder, env } from "process"
+import { run, start } from "programs"
+import { Atomic } from "shared"
+import { Group } from "tasks"
+import { now } from "clock"
+
+print(`${env("PATH") != null} ${env("AMY_NOT_THERE") == null} ${(try currentFolder()).startsWith("/")}`)
+//= true true true
+
+// Words arrive as they are, and nothing is escaped.
+const said = try run("printf", ["%s|", "two words", "$HOME", "'\"\\", ""])
+print(`${said.code} ${said.output}`)
+//= 0 two words|$HOME|'"\||
+
+const failed = try run("sh", ["-c", "echo out; echo wrong >&2; exit 3"])
+print(`${failed.code} ${failed.output.trim()} ${failed.errors.trim()} ${(try run("sh", ["-c", "kill -9 $$"])).code}`)
+//= 3 out wrong 137
+
+for (const [name, words] of [["amy-no-such-program", ["x"]], ["echo", ["a\0b"]]] as [string, string[]][]) {
+  try { run(name, words) } catch (e) { print(`${e.code}: ${e}`) }
+}
+//= ENOENT: cannot start amy-no-such-program: No such file or directory
+//= EINVAL: cannot start echo: a word has a 0 in it
+
+print((try run("sh", ["-c", "pwd; echo $AMY_ONE"], "", { folder: "/usr", env: ["AMY_ONE=1"] })).output.trim())
+print((try run("/usr/bin/env", [], "", { env: ["ONLY=this"], onlyEnv: true })).output.trim())
+//= /usr
+//= 1
+//= ONLY=this
+
+// More than fits into a pipe, in all three directions at the same time.
+const large = "0123456789abcdef".repeat(1 << 17)
+const back = try run("sh", ["-c", "tee /dev/stderr"], large)
+print(`${back.output == large} ${back.errors == large}`)
+// It does not read any of it.
+print((try run("true", [], large)).code)
+//= true true
+//= 0
+
+// One that goes on, and answers more than once.
+{
+  let cat = try start("cat")
+  let { input, output, errors } = try cat.takePipes()
+  for (const word of ["one", "two"]) {
+    try input.write(word)
+    let answer = ""
+    try output.read(mut answer)
+    print(answer)
+  }
+  try { cat.takePipes() } catch (e) { print(e.code) }
+  cat.stop()
+  print(try cat.wait())
+}
+//= one
+//= two
+//= EINVAL
+//= 143
+
+// A time limit ends it, and with `group` also what it started.
+const start1 = now()
+try {
+  const group = new Group()
+  try group.limit(100)
+  try group.task(() => { try run("sh", ["-c", "sleep 30 & echo $! > /tmp/amy-process-case; wait"], "", { group: true }) })
+} catch (e) { print(`${e.code} ${now() - start1 < 5000000000}`) }
+print((try run("sh", ["-c", "sleep 0.1; kill -0 $(cat /tmp/amy-process-case) 2>/dev/null; echo $?; rm /tmp/amy-process-case"])).output.trim())
+//= TIMEOUT true
+//= 1
+
+// Many at once, each in a light task.
+const sum = new Atomic(0)
+{
+  const group = new Group()
+  for (let i = 0; i < 40; i++) try group.task((own n) => { sum.add((try run("sh", ["-c", `exit ${n}`])).code) }, i)
+}
+print(sum.load())
+//= 780

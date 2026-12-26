@@ -1780,7 +1780,28 @@ Errors from the operating system say what failed and why, as in `cannot open not
 code is the name C has for the reason, here `ENOENT`. `systemError(what, name)` from `"system"` makes such an error after a
 C function has failed.
 
-`"process"`: `args(): string[]`, `quit(code)`.
+`"process"`: `args(): string[]`, `quit(code)`, `env(name): string | null`, `currentFolder(): string throws`.
+
+`"programs"` starts others:
+
+```ts
+import { run } from "programs"
+
+const { code, output } = try run("tr", ["a-z", "A-Z"], "loud")
+print(`${code} ${output}`)   // 0 LOUD
+```
+
+| | |
+| --- | --- |
+| `run(name, words, input, options): Output throws` | runs a program to its end. `code` is its status, or 128 and the number of the signal that ended it. A status that is not 0 is no error |
+| `start(name, words, options): Program throws` | starts one that goes on next to this one |
+| `program.takePipes(): Pipes throws` | `input`, `output` and `errors`, which are [sockets](#connections), once. Dropping `input` tells the program that nothing more comes |
+| `program.wait(): i64 throws` | the `code`, once it has ended |
+| `program.stop(signal)` | asks it to end, with SIGTERM or another signal |
+
+The words reach the program as they are: no shell sees them, so nothing has to be escaped. Whoever waits here only waits alone, as for a connection. A `Program` that is dropped
+ends at once, so a time limit of a `Group` ends it too. `options` can have a `folder`, variables such as `["LANG=C"]` in `env`, and `onlyEnv`, `shared` to use the input and output of
+this program, and `group` to end also what the program has started itself. A program gets none of the open files of this one.
 
 `"log"`: messages on standard error for whoever runs the program, and values as text for whoever writes it.
 

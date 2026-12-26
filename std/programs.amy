@@ -1,0 +1,211 @@
+//! Other programs that this one starts. Whoever waits here only waits alone, as in `net`.
+import { Socket, watched } from "net";
+import { File } from "net/sockets";
+import { ONLY_GIVEN, endOf, kept, moveUp, openPipe, share, variablesHere } from "programs/system";
+import { errorFor, systemError } from "system";
+import { lastError } from "system/errors";
+import { Group, sleep } from "tasks";
+
+extern function strlen(text: Ptr<u8>): i64;
+extern function close(file: i32): i32;
+extern function kill(id: i32, signal: i32): i32;
+extern function waitpid(id: i32, status: Ptr<i32>, options: i32): i32;
+extern function waitid(kind: i32, id: i32, news: Ptr<i32>, options: i32): i32;
+extern function signal(number: i32, handler: i64): i64;
+/// Defined by the compiler.
+extern function amy_neverWait(file: i32): i32;
+extern function posix_spawnp(id: Ptr<i32>, name: Ptr<u8>, files: Ptr<u64>, options: Ptr<u64>, words: Ptr<Ptr<u8>>, variables: Ptr<Ptr<u8>>): i32;
+extern function posix_spawn_file_actions_init(files: Ptr<u64>): i32;
+extern function posix_spawn_file_actions_addopen(files: Ptr<u64>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32;
+extern function posix_spawn_file_actions_adddup2(files: Ptr<u64>, from: i32, to: i32): i32;
+extern function posix_spawn_file_actions_addchdir_np(files: Ptr<u64>, path: Ptr<u8>): i32;
+extern function posix_spawn_file_actions_destroy(files: Ptr<u64>): i32;
+extern function posix_spawnattr_init(options: Ptr<u64>): i32;
+extern function posix_spawnattr_setflags(options: Ptr<u64>, flags: i16): i32;
+extern function posix_spawnattr_setsigmask(options: Ptr<u64>, signals: Ptr<u64>): i32;
+extern function posix_spawnattr_setsigdefault(options: Ptr<u64>, signals: Ptr<u64>): i32;
+extern function posix_spawnattr_setpgroup(options: Ptr<u64>, group: i32): i32;
+extern function posix_spawnattr_destroy(options: Ptr<u64>): i32;
+
+export struct ProgramOptions {
+  /// Where the program runs, instead of the folder of this one.
+  folder: string = ""
+  /// Variables such as `LANG=C`, besides those of this program or instead of them.
+  env: string[] = []
+  /// The program gets only the variables in `env`.
+  onlyEnv: bool = false
+  /// It uses the input, output and errors of this program, such as an editor in the terminal. Then there is nothing to read here.
+  shared: bool = false
+  /// All that it starts itself ends with it. Then Ctrl-C in the terminal only reaches this program, and the other one cannot read from there.
+  group: bool = false
+}
+
+/// What a program that has ended left behind.
+export struct Output {
+  /// 0 if it did what it should. After a signal, 128 and the number of the signal, as in a shell.
+  code: i64
+  output: string
+  errors: string
+}
+
+/// Runs a program to its end, with `input` as all that it can read. `name` is looked up in `PATH`, unless there is a `/` in it. No shell sees the words, so
+/// nothing in them has to be escaped. Fails if it cannot start. If it only says that something is wrong, that is its `code`.
+export function run(name: string, words: string[] = [], input: string = "", options: ProgramOptions = {}): Output throws {
+  let program = try start(name, words, options);
+  if (options.shared) return { code: try program.wait(), output: "", errors: "" };
+  let output = "";
+  let errors = "";
+  {
+    let { input: to, output: from, errors: wrong } = try program.takePipes();
+    // All at once: a program that cannot get rid of what it writes does not read or end either.
+    const group = new Group();
+    try group.task(() => { while (try wrong.read(mut errors) > 0) { } });
+    try group.task((own end) => { try feed(end, input); }, to);
+    while (try from.read(mut output) > 0) { }
+  }
+  return { code: try program.wait(), output, errors };
+}
+
+/// Many programs end without reading all, such as `head`. That is no mistake.
+function feed(own to: Socket, input: string) throws {
+  try { to.write(input); } catch (e) { if (e.code != "EPIPE") throw e; }
+}
+
+/// Starts a program that goes on next to this one. It ends when nobody has the result any more, also because of an error or a time limit.
+export function start(name: string, words: string[] = [], options: ProgramOptions = {}): Program throws {
+  for (const word of [name, options.folder]) try check(word, name);
+  for (const word of words) try check(word, name);
+  for (const word of options.env) try check(word, name);
+  let texts = [`${name}\0`];
+  for (const word of words) texts.push(`${word}\0`);
+  const settings = options.env.map(word => `${word}\0`);
+  const folder = `${options.folder}\0`;
+  let ends: File[] = [];
+  let theirs: File[] = [];
+  let id: i32 = 0;
+  unsafe {
+    // Larger than what the system keeps in them anywhere.
+    let files: u64[64];
+    let how: u64[64];
+    let none: u64[16];
+    let usual: u64[16];
+    for (let i = 0; i < 16; i++) { none[i] = 0; usual[i] = 0; }
+    // SIGPIPE, which this program may ignore, and a program that is started would do so too.
+    usual[0] = 1 << 12;
+    if (!options.shared) for (let i: i32 = 0; i < 3; i++) {
+      let pair: i32[2];
+      if (openPipe(__address(pair[0])) != 0) throw systemError("cannot start", name);
+      for (let j = 0; j < 2; j++) if (pair[j] < 3) { const low: File = { number: pair[j] }; pair[j] = moveUp(pair[j]); }
+      const mine = i == 0 ? 1 : 0;
+      ends.push({ number: pair[mine] });
+      theirs.push({ number: pair[1 - mine] });
+      amy_neverWait(pair[mine]);
+    }
+    let starts: Ptr<u8>[] = texts.map(text => text._bytes._items);
+    starts.push(null);
+    let variables: Ptr<u8>[] = settings.map(text => text._bytes._items);
+    const here = variablesHere();
+    if (!options.onlyEnv) for (let i = 0; here[i] != null; i++) {
+      const line = __text(here[i], strlen(here[i]));
+      const size = (line.indexOf("=") ?? line.length - 1) + 1;
+      if (!options.env.some(one => one.length >= size && line.startsWith(one.slice(0, size)))) variables.push(here[i]);
+    }
+    variables.push(null);
+
+    const actions = __address(files[0]);
+    const attributes = __address(how[0]);
+    posix_spawn_file_actions_init(actions);
+    for (let i: i32 = 0; i < 3; i++) if (options.shared) share(actions, i); else posix_spawn_file_actions_adddup2(actions, theirs[i].number as i32, i);
+    if (options.folder != "") posix_spawn_file_actions_addchdir_np(actions, folder._bytes._items);
+    posix_spawnattr_init(attributes);
+    posix_spawnattr_setsigmask(attributes, __address(none[0]));
+    posix_spawnattr_setsigdefault(attributes, __address(usual[0]));
+    if (options.group) posix_spawnattr_setpgroup(attributes, 0);
+    // POSIX_SPAWN_SETSIGDEF, SETSIGMASK and SETPGROUP.
+    posix_spawnattr_setflags(attributes, (12 | ONLY_GIVEN | (options.group ? 2 : 0)) as i16);
+    const failed = posix_spawnp(__address(id), starts[0], actions, attributes, __address(starts[0]), __address(variables[0]));
+    posix_spawn_file_actions_destroy(actions);
+    posix_spawnattr_destroy(attributes);
+    if (failed != 0) throw errorFor(failed, "cannot start", options.folder == "" ? name : `${name} in ${options.folder}`);
+    // Writing to a program that is gone is an error from now on, and not the end of this one.
+    signal(13, 1);
+  }
+  let program: Program = { id: id as i64, _pipes: [], _isGroup: options.group, _code: -1 };
+  if (!options.shared) {
+    const errors = watched(ends.pop() ?? panic("no pipe"));
+    const output = watched(ends.pop() ?? panic("no pipe"));
+    program._pipes.push({ input: watched(ends.pop() ?? panic("no pipe")), output, errors });
+  }
+  return program;
+}
+
+/// The system ends a text at the first 0. So the program would get another word than the one that was checked here.
+function check(word: string, name: string) throws { if (word.includes("\0")) throw new Error(`cannot start ${name.replaceAll("\0", "\\0")}: a word has a 0 in it`, "EINVAL"); }
+
+/// The ends of a program's input, output and errors on this side. Different tasks can use them. Dropping `input` tells the program that nothing more comes.
+export struct Pipes { input: Socket, output: Socket, errors: Socket }
+
+/// A program that was started. Dropping it ends it at once.
+export struct Program {
+  id: i64
+  /// None once they were taken.
+  _pipes: Pipes[]
+  _isGroup: bool
+  /// What `wait` returned, or -1.
+  _code: i64
+
+  /// Fails the second time, and for a program that shares those of this one.
+  mut takePipes(): Pipes throws {
+    const pipes = this._pipes.pop();
+    if (pipes == null) throw new Error("the program has no pipes, or they were taken", "EINVAL");
+    return pipes;
+  }
+
+  /// Waits until it has ended, and returns the same as `code` of `Output`. A light task lets others go on meanwhile. Fails if its group is cancelled.
+  mut wait(): i64 throws {
+    if (this._code >= 0) return this._code;
+    const file = endOf(this.id as i32);
+    // Only news end the wait below, so whoever looks at the program begins with those.
+    let news = file < 0 ? null : watched({ number: file });
+    let pause = 1;
+    while (true) {
+      const seen = news == null ? 0 : news._news();
+      if (this._look(1)) return this._code;
+      if (news != null) { try news._wait(seen); continue; }
+      try sleep(pause);
+      if (pause < 50) pause *= 2;
+    }
+  }
+
+  /// Asks it to end, with SIGTERM or another signal. It can still finish what it does, so `wait` for it.
+  stop(signal: i64 = 15) { if (this._code < 0) unsafe { kill((this._isGroup ? -this.id : this.id) as i32, signal as i32); } }
+
+  /// Whether it has ended. With WNOHANG, which is 1, it does not wait for that.
+  mut _look(how: i32): bool {
+    let status: i32 = 0;
+    unsafe {
+      if (this._isGroup) {
+        // Until it is collected below, its number belongs to this group and to no other. So this is when the rest of the group has to go. WEXITED, WNOWAIT and
+        // P_PID; the first word is SIGCHLD if there is news.
+        let news: i32[64];
+        news[0] = 0;
+        const failed = waitid(1, this.id as i32, __address(news[0]), 4 | kept() | how);
+        if (failed == 0 && news[0] == 0 || failed != 0 && lastError() == 4) return false;
+        kill(-this.id as i32, 9);
+      }
+      const id = waitpid(this.id as i32, __address(status), how);
+      if (id == 0 || id < 0 && lastError() == 4) return false;
+      // ECHILD: this program told the system that it does not want to know.
+      if (id < 0) status = 0;
+    }
+    const signal = (status & 127) as i64;
+    this._code = signal != 0 ? 128 + signal : (status >> 8 & 255) as i64;
+    return true;
+  }
+
+  mut drop() {
+    if (this._code >= 0) return;
+    unsafe { kill((this._isGroup ? -this.id : this.id) as i32, 9); }
+    while (this._code < 0 && !this._look(0)) { }
+  }
+}

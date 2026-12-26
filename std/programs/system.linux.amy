@@ -1,0 +1,27 @@
+//! What starting programs needs of Linux. `system.macos.amy` has the same functions for macOS.
+
+extern function pipe2(ends: Ptr<i32>, flags: i32): i32;
+extern function fcntl(file: i32, action: i32, ...): i32;
+extern function syscall(number: i64, ...): i64;
+/// Defined by the compiler.
+extern function amy_environment(): Ptr<Ptr<u8>>;
+
+/// All files that the library opens are closed in other programs anyway.
+export const ONLY_GIVEN = 0;
+
+/// A pipe that other programs do not get, reading end first. Less than 0 if there are too many open files.
+export function openPipe(ends: Ptr<i32>): i32 { unsafe { return pipe2(ends, 0x80000); } }
+
+/// The same file under a number above 2, F_DUPFD_CLOEXEC. Those below belong to the input, output and errors.
+export function moveUp(file: i32): i32 { unsafe { return fcntl(file, 1030, 3 as i32); } }
+
+/// Lets the program have a file of this one under the same number. It has it already.
+export function share(files: Ptr<u64>, file: i32) { }
+
+export function variablesHere(): Ptr<Ptr<u8>> { unsafe { return amy_environment(); } }
+
+/// A file that can be read once a program has ended. Less than 0 before Linux 5.3, which has no `pidfd_open`.
+export function endOf(id: i32): i32 { unsafe { return syscall(434, id as i64, 0) as i32; } }
+
+/// WNOWAIT: `waitid` only looks, and somebody else collects the program.
+export function kept(): i32 { return 0x1000000; }

@@ -14,7 +14,9 @@ extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
 extern function connect(file: i32, address: Ptr<u8>, size: i32): i32;
 extern function getpeername(file: i32, address: Ptr<u8>, mut size: i32): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
-extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
+/// These two also work for a pipe, unlike `recv` and `send`.
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64;
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64;
 extern function writev(file: i32, parts: Ptr<Two>, count: i32): i64;
 extern function shutdown(file: i32, how: i32): i32;
 /// Defined by the compiler.
@@ -121,7 +123,7 @@ export struct Socket {
           text._outside(this._room);
           mut bytes = text._bytes;
           const room = bytes._room - bytes.length;
-          const count = recv(this._file.number as i32, __address(bytes._items[bytes.length]), room, 0);
+          const count = read(this._file.number as i32, __address(bytes._items[bytes.length]), room);
           if (count >= 0) {
             if (count < room) this._empty = seen; else if (this._room < 65536) this._room *= 2;
             bytes.length += count;
@@ -147,7 +149,7 @@ export struct Socket {
         text._outside(this._room);
         mut bytes = text._bytes;
         const room = bytes._room - bytes.length;
-        const count = recv(this._file.number as i32, __address(bytes._items[bytes.length]), room, 0);
+        const count = read(this._file.number as i32, __address(bytes._items[bytes.length]), room);
         if (count >= 0) {
           if (count < room) this._empty = seen; else if (this._room < 65536) this._room *= 2;
           bytes.length += count;
@@ -171,7 +173,7 @@ export struct Socket {
       let sent = 0;
       while (sent < bytes.length) {
         const seen = signalsOf(side);
-        const count = send(this._file.number as i32, __address(bytes._items[sent]), bytes.length - sent, 0);
+        const count = write(this._file.number as i32, __address(bytes._items[sent]), bytes.length - sent);
         if (count >= 0) { sent += count; continue; }
         const why = lastError();
         if (why == 4) continue;
@@ -193,6 +195,10 @@ export struct Socket {
 
   /// Tells the other side that nothing more comes. This one can still read.
   mut finish() { unsafe { shutdown(this._file.number as i32, 1); } }
+
+  /// How often there was something to read so far, and a wait until that is more often. For files that say something by that alone.
+  _news(): i64 { unsafe { return signalsOf(__address(this._source[0].read)); } }
+  mut _wait(seen: i64) throws { unsafe { try waitFor(mut this, __address(this._source[0].read), seen); } }
 
   // The file is closed after this. News that are still on their way then wake nobody, or somebody who looks again.
   mut drop() { unsafe { freeSource(usePool(), this._source); } }

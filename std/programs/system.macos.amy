@@ -1,0 +1,49 @@
+//! What starting programs needs of macOS. `system.linux.amy` has the same functions for Linux.
+
+extern function pipe(ends: Ptr<i32>): i32;
+extern function fcntl(file: i32, action: i32, ...): i32;
+extern function close(file: i32): i32;
+extern function kqueue(): i32;
+extern function kevent64(poller: i32, changes: Ptr<Event>, changed: i32, events: Ptr<Event>, room: i32, flags: u32, time: Ptr<u8>): i32;
+extern function _NSGetEnviron(): Ptr<Ptr<Ptr<u8>>>;
+extern function posix_spawn_file_actions_addinherit_np(files: Ptr<u64>, file: i32): i32;
+
+struct Event { file: i64, what: i64, data: i64, source: i64, more: i64, most: i64 }
+
+/// Added to the flags of `posix_spawn`: the program gets only the files that it is given, POSIX_SPAWN_CLOEXEC_DEFAULT. So it does not matter that another
+/// thread can start one between `pipe` and `fcntl`.
+export const ONLY_GIVEN = 0x4000;
+
+/// A pipe that other programs do not get, reading end first. Less than 0 if there are too many open files.
+export function openPipe(ends: Ptr<i32>): i32 {
+  unsafe {
+    if (pipe(ends) != 0) return -1;
+    for (let i = 0; i < 2; i++) fcntl(ends[i], 2, 1 as i32);
+    return 0;
+  }
+}
+
+/// The same file under a number above 2, F_DUPFD_CLOEXEC. Those below belong to the input, output and errors.
+export function moveUp(file: i32): i32 { unsafe { return fcntl(file, 67, 3 as i32); } }
+
+/// Lets the program have a file of this one under the same number.
+export function share(files: Ptr<u64>, file: i32) { unsafe { posix_spawn_file_actions_addinherit_np(files, file); } }
+
+export function variablesHere(): Ptr<Ptr<u8>> { unsafe { return _NSGetEnviron()[0]; } }
+
+/// A file that can be read once a program has ended, or less than 0 if that is so already.
+export function endOf(id: i32): i32 {
+  unsafe {
+    const queue = kqueue();
+    if (queue < 0) return -1;
+    fcntl(queue, 2, 1 as i32);
+    // EVFILT_PROC, EV_ADD, EV_ONESHOT and NOTE_EXIT. A queue can be watched like a socket.
+    let end: Event = { file: id, what: 0xfffb | 0x110000 | 0x80000000 << 32, data: 0, source: 0, more: 0, most: 0 };
+    if (kevent64(queue, __address(end), 1, null, 0, 0, null) == 0) return queue;
+    close(queue);
+    return -1;
+  }
+}
+
+/// WNOWAIT: `waitid` only looks, and somebody else collects the program.
+export function kept(): i32 { return 0x20; }

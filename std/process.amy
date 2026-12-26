@@ -1,4 +1,5 @@
-//! The running program.
+//! The running program. Starting others is in `programs`, since that needs tasks, and every program with arguments would pay for them.
+import { systemError } from "system";
 
 /// Defined by the compiler, next to the entry point.
 extern function amy_argument(i: i64): Ptr<u8>;
@@ -25,5 +26,28 @@ export function quit(code: i32): never {
     // For ever, so that no other thread is in the middle of a line at the end.
     if (__threaded()) holdOutput();
     exit(code);
+  }
+}
+
+extern function getenv(name: Ptr<u8>): Ptr<u8>;
+extern function getcwd(to: Ptr<u8>, size: i64): Ptr<u8>;
+
+/// What a variable of the environment says, or `null` if there is none.
+export function env(name: string): string | null {
+  const whole = `${name}\0`;
+  unsafe {
+    const text = getenv(whole._bytes._items);
+    return text == null ? null : __text(text, strlen(text)).clone();
+  }
+}
+
+/// The folder that paths without a `/` in front begin at.
+export function currentFolder(): string throws {
+  unsafe {
+    const text = getcwd(null, 0);
+    if (text == null) throw systemError("cannot find", "the current folder");
+    const folder = __text(text, strlen(text)).clone();
+    free(text);
+    return folder;
   }
 }

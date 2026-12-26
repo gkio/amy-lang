@@ -1,7 +1,7 @@
 # The library
 
 [Everywhere](#everywhere) · [Arrays](#arrays) · [Text](#text) · [Maps](#maps) · [JSON](#json) · [`"fs"`](#fs) ·
-[`"process"`](#process) · [`"log"`](#log) · [`"math"`](#math) · [`"bits"`](#bits) · [`"clock"`](#clock) · [`"terminal"`](#terminal) ·
+[`"process"`](#process) · [`"programs"`](#programs) · [`"log"`](#log) · [`"math"`](#math) · [`"bits"`](#bits) · [`"clock"`](#clock) · [`"terminal"`](#terminal) ·
 [`"audio"`](#audio) · [`"ui"`](ui.md) · [Other modules](#other-modules) · [Not there](#not-there)
 
 This is all there is. A name in quotes is a module: `import { readFile } from "fs"`. What `throws` needs a `try`.
@@ -128,7 +128,17 @@ Error codes are those of C, such as `ENOENT` and `EACCES`.
 ## `"process"`
 
 `args(): string[]`, without the name of the program. `quit(status)` ends it at once, after `atEnd` and after what was
-printed is written.
+printed is written. `env("HOME"): string | null`, `currentFolder(): string throws`.
+
+## `"programs"`
+
+| | |
+| --- | --- |
+| `run(name, words, input, options): Output throws` | runs a program to its end; `output`, `errors`, and `code`, which is not 0 if the program complains: look at it, since that is no error. Never a shell: `run("git", ["log", "-n", "1"])` |
+| `start(name, words, options): Program throws` | one that goes on: `const { input, output, errors } = try program.takePipes()`, its `Pipes`, are sockets with `read` and `write`, `wait()` returns its code, `stop()` sends SIGTERM. Dropping it kills it |
+| `ProgramOptions` | `{ folder: "/x", env: ["LANG=C"], onlyEnv: true, shared: true, group: true }`: `shared` uses the terminal of this program, `group` also ends what it started itself |
+
+Read `output` and `errors` in two tasks, or the program can get stuck when one of them is full. `run` does.
 
 ## `"log"`
 
@@ -217,7 +227,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
   `Socket`, `watched`; `"http"`: `serve`, `App`, `Server`, `Request`, `Response`, `Reply`, `files`, `cookie`: see [concurrency.md](concurrency.md).
 - `"bench"`: `compare("a", n => ..., "b", n => ...)` for `amy bench`, see [tools.md](tools.md#commands).
 - `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).
-- `"system"`: `systemError("cannot open", path)` makes an `Error` right after a C function has failed, see [unsafe.md](unsafe.md).
+- `"system"`: `systemError("cannot open", path)` makes an `Error` right after a C function has failed, and `errorFor(number, "cannot open", path)` if the function returned the number of the reason; see [unsafe.md](unsafe.md).
 
 ## Not there
 
@@ -278,4 +288,4 @@ print(random.below(6) < 6 && unixTime() > 1700000000 && environment("NO_SUCH_NAM
 
 - A set is a `Map<string, bool>`. A queue is an array and an index of its first item.
 - Regular expressions: go through the bytes with an index, or use `indexOf` and `split`.
-- Starting programs, dates, sockets by name, TLS: call C, see [unsafe.md](unsafe.md), or do that part outside of Amy.
+- Dates, sockets by name, TLS: call C, see [unsafe.md](unsafe.md), or do that part outside of Amy.

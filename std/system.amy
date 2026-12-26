@@ -6,8 +6,10 @@ extern function strlen(text: Ptr<u8>): i64;
 
 /// Why the last call of a C function failed, as in `cannot open notes.txt: No such file or directory`. The code
 /// of the error is the name C has for the reason, here "ENOENT". Nothing may be called in between.
-export function systemError(what: string, name: string): Error {
-  const number = lastError();
+export function systemError(what: string, name: string): Error { return errorFor(lastError(), what, name); }
+
+/// The same for functions that return the number of the reason, such as those of threads.
+export function errorFor(number: i32, what: string, name: string): Error {
   unsafe {
     // What `strerror` returns can change when another thread calls it.
     const room = __threaded() ? malloc(256) : null;
