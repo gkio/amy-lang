@@ -1,0 +1,98 @@
+//! What several programs write, as a real terminal shows it.
+
+import { test } from "test"
+import { Changed, End, Item, Order, Ran, Result, Step, Watch, runAll, withoutColors } from "./execute"
+import { realTime } from "./stamp"
+import { Board, State } from "./screen"
+import { Pane, columnsOf } from "./vt"
+
+function shown(pane: Pane, rows: i64): string[] { return pane.show(pane.columns, rows, 0).map(line => line.trimEnd()) }
+
+test("a pane shows what a terminal would", t => {
+  let pane = new Pane(12, 4)
+  // A bar that is drawn over itself, as Vite and Next do it, in pieces that end anywhere.
+  for (const part of ["wait 1/3\r", "wait 2/3\r\x1b[", "2Kdone\r\n", "a\r\nb\x1b[1A\rA\x1b[1B\rB", "\x1b]0;title\x07"]) pane.feed(part)
+  t.is(shown(pane, 4), ["done", "A", "B", ""])
+  // Longer than the pane is wide, and then more lines than it has.
+  pane.feed("\r\n0123456789abXY\r\nlast")
+  t.is(shown(pane, 4), ["B", "0123456789ab", "XY", "last"])
+  t.is([pane.above(), pane.show(12, 4, 2).map(line => line.trimEnd()).length], [2, 4])
+  t.is(pane.show(12, 2, 4).map(line => line.trimEnd()), ["done", "A"])
+  // Colors end where the line does, and no sequence that moves the cursor gets out.
+  let colors = new Pane(8, 2)
+  colors.feed("\x1b[1;32mok\x1b[0m \x1b[38;2;1;2;3mx\x1b[2J\x1b[H\x1b[31mred")
+  t.is(colors.show(8, 2, 0), ["\x1b[0;38;5;1mred\x1b[0m     ", "        "])
+  // Wide characters, one of them cut in two by the end of a piece, and one that has no room any more.
+  let wide = new Pane(5, 2)
+  const three = "日本語"
+  wide.feed(three.slice(0, 4)); wide.feed(three.slice(4, 9))
+  t.is(wide.show(5, 2, 0), ["日本 ", "語   "])
+  t.is(wide.show(3, 1, 1), ["日 "])
+  t.is(wide.feed("\x1b[6n"), "\x1b[2;3R")
+  wide.resize(8, 1)
+  t.is([shown(wide, 1), wide.show(8, 1, 1)], [["語"], ["日本    "]])
+})
+
+test("on the screen, nothing moves when a task starts, ends or fails, and all rows are aligned", t => {
+  let board: Board = { columns: 90, rows: 8 }
+  for (const id of ["web:dev", "a-project-with-a-long-name:build", "ui:build"]) board.list.push({ id, isService: id == "web:dev", pane: new Pane(1, 1) })
+  board.resize(90, 8)
+  const before = edges(board)
+  t.is(before, `${[90, 90, 90, 90, 90, 90, 90, 90]} ${[30, 30, 30, 30, 30, 30, 30]}`)
+  board.list[0].pane.feed("日本\r\n\x1b[31mred text that is much longer than the pane is wide, so that it goes on in the next line")
+  for (const [state, ms] of [[State.Runs, 0], [State.Good, 61000], [State.Bad, 1234], [State.Restored, 0]] as [State, i64][]) {
+    for (mut one of board.list) { one.state = state; one.ms = ms; one.status = 143 }
+    board.choose(board.chosen + 1)
+    t.is(edges(board), before)
+  }
+  board.resize(60, 8)
+  t.is(board.draw(0).map(row => columnsOf(withoutColors(row))), [60, 60, 60, 60, 60, 60, 60, 60])
+})
+struct Nobody {
+  mut idle(so: Ran) { }
+  mut again(changed: i64[], isRunning: bool[]): Changed { return {} }
+  mut watch(): Watch | null { return null }
+}
+/// Waits long for its next look, until something comes that it has to show at once.
+struct Sleepy {
+  heard: i64 = 0
+  hasEnded: bool = false
+  /// It could look at the news before anything else happened.
+  isPrompt: bool = false
+  mut plan(items: Item[]) { }
+  mut restored(id: string, output: string, logs: string) { }
+  isLive(): bool { return false }
+  room(): [i64, i64] { return [80, 24] }
+  mut started(at: i64) { }
+  mut said(at: i64, text: string): string { this.heard = realTime(); return "" }
+  mut ended(result: Result) { this.hasEnded = true }
+  mut pressed(text: string): Order[] { return [] }
+  mut resized() { }
+  mut look(): i64 {
+    if (this.heard == 0 || this.hasEnded) return 60000
+    const left = 10 - (realTime() - this.heard) / 1000000
+    if (left > 0) return left
+    this.isPrompt = true
+    return 60000
+  }
+  stays(): bool { return false }
+  mut rested(so: Ran) { }
+  mut finish() { }
+}
+
+test("news is shown at once, also by a view that waits for something later", t => {
+  const steps: Step[] = [
+    { command: { text: "echo hello; exec sleep 60", folder: "/" }, needs: [], ms: 0, isService: true },
+    { command: { text: "sleep 1", folder: "/" }, needs: [], ms: 0 }
+  ]
+  let view: Sleepy = {}
+  let nobody: Nobody = {}
+  const { ends } = try runAll("/", steps, 2, false, false, mut view, mut nobody)
+  t.ok(ends[1] == End.Good && view.isPrompt)
+})
+
+/// Where the line between both sides is, in each row but the last one, and how wide the rows are.
+function edges(board: Board): string {
+  const rows = board.draw(100000000000).map(row => withoutColors(row))
+  return `${rows.map(row => columnsOf(row))} ${rows.slice(0, 7).map(row => columnsOf(row.slice(0, row.indexOf("│") ?? 0)))}`
+}

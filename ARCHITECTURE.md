@@ -628,7 +628,7 @@ rest.
 which both the linker and `object.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
 that the program can call are named, so `import` alone makes no program larger or slower to start.
 
-**`Security` and `CoreFoundation` wait for the first call.** Loading them takes longer than everything else in the start of a small
+**`Security`, `CoreFoundation` and `AudioToolbox` wait for the first call.** Loading them takes longer than everything else in the start of a small
 program. So `amy build` has the linker put a check in front of each such call (`-delay_framework`). The system still looks at the start
 whether they and all that is called in them are there, so what is missing is reported as before. A constant found with `dlsym` is not
 ready yet, so if a name is missing, `@amy.dlsym` loads both and asks again.

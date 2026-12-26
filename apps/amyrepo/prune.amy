@@ -1,0 +1,84 @@
+//! A copy of the workspace with only some projects and what they need, so that a container has nothing else in it: `amyrepo prune web --docker`.
+
+import { exists, readFolder } from "fs"
+import { makeFolders } from "./cache"
+import { Filter, copyOf, filterIn, filtered } from "./filter"
+import { Json, copyOf as copyJson, parseJson, write } from "./json"
+import { lockName, lockOfSome } from "./locked"
+import { folderOf } from "./path"
+import { Part, Picture } from "./picture"
+import { copyInto, putText } from "./store"
+
+/// How many projects and files there are in it, and what people should know, or "".
+export struct Pruned { projects: string[], files: i64, note: string }
+
+/// Writes it into `out`. With `isDocker` there are two folders: `json` has only what an installation reads, so that a container installs again only if
+/// that changed, and `full` has everything.
+export function prune(ws: Picture, names: string[], out: string, isDocker: bool): Pruned throws {
+  const filters: Filter[] = []
+  for (const name of names) {
+    const filter = filterIn(`${name}...`)
+    if (filter == null || filtered(ws, [copyOf(filter)]).length == 0) throw new Error(`there is no project ${name}`, "NO_PROJECT")
+    filters.push(filter)
+  }
+  const folder = `${ws.root}/${out}`
+  if (exists(folder) && (try readFolder(folder)).length > 0) throw new Error(`${out} is not empty`, "NOT_EMPTY")
+  const some = filtered(ws, filters)
+  const folders = some.map(i => ws.folder(i).clone())
+  const full = isDocker ? `${folder}/full` : folder
+  let files = 0
+  let note = ""
+  for (let i = 0; i < ws.count(Part.Paths); i++) {
+    const path = ws.text(Part.Paths, i)
+    const owner = ws.int(Part.Owners, i)
+    const isTop = !path.includes("/")
+    // What belongs to nobody stays away, but for settings at the top and what package managers want from there.
+    const isShared = isTop || path.startsWith("patches/") || path.startsWith(".yarn/")
+    if (!(isShared || owner >= 0 && ws.folder(owner) != "." && some.includes(owner)) || path == lockName(ws) || path.startsWith(`${out}/`)) continue
+    if (path == "package.json") {
+      const text = try topFor(ws, folders)
+      for (const place of isDocker ? [full, `${folder}/json`] : [full]) try putText(`${place}/${path}`, text)
+      files++
+      continue
+    }
+    try copyInto(`${ws.root}/${path}`, `${full}/${path}`)
+    files++
+    const isForInstall = isShared && !isTop || path.endsWith("/package.json") && folders.includes(folderOf(path)) || ["pnpm-workspace.yaml", ".npmrc", ".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(path)
+    if (isDocker && isForInstall) try copyInto(`${ws.root}/${path}`, `${folder}/json/${path}`)
+  }
+  const name = lockName(ws)
+  if (name != "") {
+    const lock = lockOfSome(ws, folders)
+    if (lock == null) note = `${name} is there as it was, since AmyRepo is not certain what these projects need of it`
+    for (const place of isDocker ? [full, `${folder}/json`] : [full]) if (lock == null) try copyInto(`${ws.root}/${name}`, `${place}/${name}`); else try putText(`${place}/${name}`, lock)
+    files++
+  }
+  makeFolders(full)
+  return { projects: some.map(i => ws.name(i).clone()), files, note }
+}
+
+/// The `package.json` at the top. A folder that `workspaces` names without a pattern has to be there.
+function topFor(ws: Picture, folders: string[]): string throws {
+  const text = try ws.read("package.json")
+  const json = try parseJson(text)
+  const at = json.place("workspaces")
+  if (at < 0) return text.clone()
+  // The list itself, or `packages` in it.
+  const holder = json.items[at].place("packages")
+  let some = copyJson(json)
+  let isSame = true
+  if (holder < 0) some.items[at].items = left(json.items[at], folders, mut isSame); else some.items[at].items[holder].items = left(json.items[at].items[holder], folders, mut isSame)
+  if (isSame) return text.clone()
+  let out = ""
+  write(some, mut out)
+  return `${out}\n`
+}
+function left(list: Json, folders: string[], mut isSame: bool): Json[] {
+  const all: Json[] = []
+  for (const one of list.items) {
+    const { text } = one
+    if (text.includes("*") || text.startsWith("!") || folders.includes(text.startsWith("./") ? text.slice(2, text.length) : text)) all.push(copyJson(one))
+    else isSame = false
+  }
+  return all
+}

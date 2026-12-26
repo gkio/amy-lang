@@ -1,0 +1,29 @@
+//! The graph as a page for a browser: one file that needs nothing else and asks nobody.
+
+import { embedText } from "fs"
+import { Cause, Why } from "./affected"
+import { quote } from "./json"
+import { Picture } from "./picture"
+import { projectsJson } from "./report"
+
+const PAGE = embedText("./graph.html")
+
+/// `whys` say for each project what a change means for it, or there are none.
+export function graphPage(ws: Picture, whys: Why[]): string {
+  const json = projectsJson(ws, true)
+  let out = json.slice(0, json.length - 1).clone()
+  for (const isChanged of [true, false]) {
+    out += isChanged ? ",\"changed\":[" : ",\"reached\":["
+    let isFirst = true
+    for (let i = 0; i < whys.length; i++) {
+      const { cause } = whys[i]
+      if (cause == Cause.None || (cause == Cause.File) != isChanged) continue
+      if (!isFirst) out += ","
+      isFirst = false
+      quote(ws.name(i), mut out)
+    }
+    out += "]"
+  }
+  // Nothing in a name ends the script.
+  return PAGE.replaceAll("/*DATA*/", `${out}}`.replaceAll("<", "\\u003c"))
+}

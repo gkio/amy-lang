@@ -1,0 +1,389 @@
+//! What a program shows in a terminal, from the bytes that it writes: colors, a cursor that goes back to draw a bar again, and lines that move out at
+//! the top. So several programs can share one screen, and none of them can do anything to the rest of it. Pure.
+
+/// One place on the screen. `code` is a character, or 0 for the right half of a wide one. `style` has 8 bits for bold and the like, and then 26 each
+/// for the color of the text and the one behind it: 2 bits for its kind (none, one of 256, or red, green and blue) and 24 for which.
+export struct Cell { code: u32, style: u64 }
+const BLANK: Cell = { code: 32, style: 0 }
+
+const BOLD: u64 = 1
+const DIM: u64 = 2
+const ITALIC: u64 = 4
+const UNDERLINE: u64 = 8
+const INVERSE: u64 = 16
+const STRIKE: u64 = 32
+const FRONT: u64 = 8
+const BEHIND: u64 = 34
+const COLOR: u64 = 0x3ffffff
+
+/// A line that left the screen. `marks` say from which byte on which style counts.
+struct Line { text: string, marks: Mark[] }
+struct Mark { at: i64, style: u64 }
+
+/// So many lines are kept, and then the older half goes.
+const LINES = 10000
+
+enum Mode { Text, Escape, Sequence, Title, TitleEnd, Skip }
+
+export struct Pane {
+  columns: i64
+  rows: i64
+  _cells: Cell[]
+  _old: Line[] = []
+  _x: i64 = 0
+  _y: i64 = 0
+  _style: u64 = 0
+  /// The last column has a character, and the next one goes into a new line.
+  _isFull: bool = false
+  _top: i64 = 0
+  _bottom: i64
+  _keptX: i64 = 0
+  _keptY: i64 = 0
+  _isOther: bool = false
+  _mode: Mode = Mode.Text
+  _numbers: string = ""
+  /// The start of a character whose rest did not come yet.
+  _part: u32 = 0
+  _missing: i64 = 0
+
+  static new(columns: i64, rows: i64): Pane { return { columns, rows, _cells: blanks(columns * rows), _bottom: rows - 1 } }
+
+  /// How many lines there are above the screen.
+  above(): i64 { return this._old.length }
+
+  /// Takes what a program wrote. Returns what it has to be told, if it asked for something.
+  mut feed(text: string): string {
+    let answer = ""
+    for (const c of text.bytes()) {
+      switch (this._mode) {
+        case Mode.Text: this._byte(c)
+        case Mode.Escape: {
+          this._mode = Mode.Text
+          if (c == "[") { this._mode = Mode.Sequence; this._numbers = "" }
+          else if (c == "]" || c == "P" || c == "_" || c == "^") this._mode = Mode.Title
+          else if (c == "(" || c == ")" || c == "#") this._mode = Mode.Skip
+          else if (c == "7") { this._keptX = this._x; this._keptY = this._y }
+          else if (c == "8") this._go(this._keptX, this._keptY)
+          else if (c == "D") this._down()
+          else if (c == "E") { this._x = 0; this._down() }
+          else if (c == "M") { if (this._y == this._top) this._scroll(this._top, -1); else this._go(this._x, this._y - 1) }
+          else if (c == "c") { this._style = 0; this._erase(0, this._cells.length); this._go(0, 0) }
+        }
+        case Mode.Sequence: {
+          if (c >= 0x40 && c <= 0x7e) { this._mode = Mode.Text; answer += this._sequence(c) }
+          else if (c == 27) this._mode = Mode.Escape
+          // Nobody means one that is longer.
+          else if (c >= 0x20 && this._numbers.length < 100) addCode(mut this._numbers, c as u32)
+        }
+        case Mode.Title: { if (c == 7) this._mode = Mode.Text; else if (c == 27) this._mode = Mode.TitleEnd }
+        case Mode.TitleEnd: this._mode = c == "\\" ? Mode.Text : Mode.Title
+        case Mode.Skip: this._mode = Mode.Text
+      }
+    }
+    return answer
+  }
+
+  mut _byte(c: u8) {
+    if (this._missing > 0) {
+      if ((c & 0xc0) == 0x80) {
+        this._part = this._part << 6 | c as u32 & 0x3f
+        this._missing--
+        if (this._missing == 0) this._put(this._part)
+        return
+      }
+      this._missing = 0
+      this._put(0xfffd)
+    }
+    if (c == 27) this._mode = Mode.Escape
+    else if (c == "\n" || c == 11 || c == 12) this._down()
+    else if (c == "\r") { this._x = 0; this._isFull = false }
+    else if (c == 8) { if (this._x > 0) this._x--; this._isFull = false }
+    else if (c == "\t") { this._x = (this._x / 8 + 1) * 8; if (this._x >= this.columns) this._x = this.columns - 1 }
+    else if (c < 32 || c == 127) return
+    else if (c < 0x80) this._put(c as u32)
+    else if (c >= 0xf0) { this._part = c as u32 & 7; this._missing = 3 }
+    else if (c >= 0xe0) { this._part = c as u32 & 15; this._missing = 2 }
+    else if (c >= 0xc0) { this._part = c as u32 & 31; this._missing = 1 }
+    else this._put(0xfffd)
+  }
+
+  mut _put(code: u32) {
+    const width = widthOf(code)
+    if (width == 0 || width > this.columns) return
+    if (this._isFull || this._x + width > this.columns) { this._x = 0; this._down() }
+    const at = this._y * this.columns + this._x
+    // Half of a wide one is nothing.
+    if (this._cells[at].code == 0 && this._x > 0) this._cells[at - 1] = { code: 32, style: 0 }
+    if (this._x + width < this.columns && this._cells[at + width].code == 0) this._cells[at + width] = { code: 32, style: 0 }
+    this._cells[at] = { code, style: this._style }
+    if (width == 2) this._cells[at + 1] = { code: 0, style: this._style }
+    this._x += width
+    if (this._x == this.columns) { this._x--; this._isFull = true }
+  }
+
+  mut _go(x: i64, y: i64) {
+    this._x = within(x, this.columns)
+    this._y = within(y, this.rows)
+    this._isFull = false
+  }
+
+  mut _down() {
+    this._isFull = false
+    if (this._y == this._bottom) this._scroll(this._top, 1)
+    else if (this._y < this.rows - 1) this._y++
+  }
+
+  /// Moves the lines from `top` to the end of the part that moves, up by so many, or down if it is negative.
+  mut _scroll(top: i64, count: i64) {
+    const height = this._bottom - top + 1
+    const lines = count > height ? height : count < -height ? -height : count
+    if (top == 0 && !this._isOther) for (let i = 0; i < lines; i++) this._keep(i)
+    const from = top * this.columns
+    const to = (this._bottom + 1) * this.columns
+    const by = lines * this.columns
+    if (lines > 0) { for (let i = from; i < to; i++) this._cells[i] = i + by < to ? this._cells[i + by] : { code: 32, style: 0 } }
+    else for (let i = to - 1; i >= from; i--) this._cells[i] = i + by >= from ? this._cells[i + by] : { code: 32, style: 0 }
+  }
+
+  /// Puts a line of the screen behind those that left it.
+  mut _keep(row: i64) {
+    let end = this.columns
+    while (end > 0 && this._cells[row * this.columns + end - 1].code == 32 && this._cells[row * this.columns + end - 1].style == 0) end--
+    let line: Line = { text: "", marks: [] }
+    let style: u64 = 0
+    for (let i = 0; i < end; i++) {
+      const cell = this._cells[row * this.columns + i]
+      if (cell.code == 0) continue
+      if (cell.style != style) { style = cell.style; line.marks.push({ at: line.text.length, style }) }
+      addCode(mut line.text, cell.code)
+    }
+    if (this._old.length >= LINES) {
+      const rest: Line[] = []
+      for (let i = LINES / 2; i < LINES; i++) rest.push({ text: this._old[i].text.clone(), marks: this._old[i].marks.map(one => one) })
+      this._old = rest
+    }
+    this._old.push(line)
+  }
+
+  mut _erase(from: i64, to: i64) { for (let i = from; i < to; i++) this._cells[i] = { code: 32, style: 0 } }
+
+  mut _sequence(what: u8): string {
+    const isOwn = this._numbers.startsWith("?")
+    const parts = (isOwn ? this._numbers.slice(1, this._numbers.length) : this._numbers.slice(0, this._numbers.length)).split(";").map(one => one.clone())
+    const first = parseInt(parts[0]) ?? 0
+    const count = first < 1 ? 1 : first > 10000 ? 10000 : first
+    const second = parts.length > 1 ? parseInt(parts[1]) ?? 0 : 0
+    const line = this._y * this.columns
+    switch (what) {
+      case "m": { if (!isOwn && !this._numbers.startsWith(">")) this._color(parts) }
+      case "A": this._go(this._x, this._y - count)
+      case "B": case "e": this._go(this._x, this._y + count)
+      case "C": case "a": this._go(this._x + count, this._y)
+      case "D": this._go(this._x - count, this._y)
+      case "E": this._go(0, this._y + count)
+      case "F": this._go(0, this._y - count)
+      case "G": case "`": this._go(count - 1, this._y)
+      case "d": this._go(this._x, count - 1)
+      case "H": case "f": this._go((second < 1 ? 1 : second) - 1, count - 1)
+      case "J": {
+        if (first == 0) this._erase(line + this._x, this._cells.length)
+        else if (first == 1) this._erase(0, line + this._x + 1)
+        else if (first == 2) this._erase(0, this._cells.length)
+        else if (first == 3) this._old = []
+      }
+      case "K": this._erase(first == 0 ? line + this._x : line, first == 1 ? line + this._x + 1 : line + this.columns)
+      case "X": this._erase(line + this._x, line + within(this._x + count - 1, this.columns) + 1)
+      case "P": for (let i = this._x; i < this.columns; i++) this._cells[line + i] = i + count < this.columns ? this._cells[line + i + count] : { code: 32, style: 0 }
+      case "@": for (let i = this.columns - 1; i >= this._x; i--) this._cells[line + i] = i - count >= this._x ? this._cells[line + i - count] : { code: 32, style: 0 }
+      case "L": if (this._y >= this._top && this._y <= this._bottom) this._scroll(this._y, -count)
+      case "M": { if (this._y > 0 && this._y >= this._top && this._y <= this._bottom) this._scroll(this._y, count) }
+      case "S": this._scroll(this._top, count)
+      case "T": this._scroll(this._top, -count)
+      case "r": {
+        const bottom = second < 1 || second > this.rows ? this.rows : second
+        if (count < bottom) { this._top = count - 1; this._bottom = bottom - 1; this._go(0, 0) }
+      }
+      case "s": { this._keptX = this._x; this._keptY = this._y }
+      case "u": { if (this._numbers == "") this._go(this._keptX, this._keptY) }
+      case "h": case "l": {
+        // Another screen, as editors have it. What is on it leaves nothing behind.
+        if (isOwn && parts.some(one => one == "1049" || one == "47" || one == "1047")) { this._isOther = what == "h"; this._erase(0, this._cells.length); this._go(0, 0) }
+      }
+      case "n": return first == 6 ? `\x1b[${this._y + 1};${this._x + 1}R` : first == 5 ? "\x1b[0n" : ""
+      case "c": return this._numbers == "" || this._numbers == "0" ? "\x1b[?1;2c" : ""
+      default: return ""
+    }
+    return ""
+  }
+
+  mut _color(parts: string[]) {
+    let i = 0
+    while (i < parts.length) {
+      // `38:2::1:2:3` is one part, and the one between `2` and red names a kind of color that nobody uses.
+      let numbers = parts[i].split(":").map(one => parseInt(one) ?? 0)
+      const code = numbers[0]
+      if ((code == 38 || code == 48) && numbers.length == 1) { for (let k = i + 1; k < parts.length && k < i + 5; k++) numbers.push(parseInt(parts[k]) ?? 0) }
+      else if (numbers.length == 6) numbers = [numbers[0], numbers[1], numbers[3], numbers[4], numbers[5]]
+      const isLong = !parts[i].includes(":")
+      i++
+      if (code == 38 || code == 48) {
+        const shift = code == 38 ? FRONT : BEHIND
+        if (numbers.length >= 3 && numbers[1] == 5) { this._paint(shift, 1, numbers[2] & 255); if (isLong) i += 2 }
+        else if (numbers.length >= 5 && numbers[1] == 2) { this._paint(shift, 2, (numbers[2] & 255) << 16 | (numbers[3] & 255) << 8 | numbers[4] & 255); if (isLong) i += 4 }
+        else return
+        continue
+      }
+      if (code == 0) this._style = 0
+      else if (code == 1) this._style |= BOLD
+      else if (code == 2) this._style |= DIM
+      else if (code == 3) this._style |= ITALIC
+      else if (code == 4) { if (numbers.length > 1 && numbers[1] == 0) this._style &= ~UNDERLINE; else this._style |= UNDERLINE }
+      else if (code == 7) this._style |= INVERSE
+      else if (code == 9) this._style |= STRIKE
+      else if (code == 22) this._style &= ~(BOLD | DIM)
+      else if (code == 23) this._style &= ~ITALIC
+      else if (code == 24) this._style &= ~UNDERLINE
+      else if (code == 27) this._style &= ~INVERSE
+      else if (code == 29) this._style &= ~STRIKE
+      else if (code >= 30 && code <= 37) this._paint(FRONT, 1, code - 30)
+      else if (code >= 90 && code <= 97) this._paint(FRONT, 1, code - 82)
+      else if (code == 39) this._paint(FRONT, 0, 0)
+      else if (code >= 40 && code <= 47) this._paint(BEHIND, 1, code - 40)
+      else if (code >= 100 && code <= 107) this._paint(BEHIND, 1, code - 92)
+      else if (code == 49) this._paint(BEHIND, 0, 0)
+    }
+  }
+  mut _paint(shift: u64, kind: i64, which: i64) { this._style = this._style & ~(COLOR << shift) | (kind << 24 | which) as u64 << shift }
+
+  /// Gives it another size. Lines that find no room go to those above, and none is broken anew: programs draw their screen again themselves.
+  mut resize(columns: i64, rows: i64) {
+    if (columns == this.columns && rows == this.rows || columns < 1 || rows < 1) return
+    let first = this._y - rows + 1
+    if (first < 0) first = 0
+    if (!this._isOther) for (let i = 0; i < first; i++) this._keep(i)
+    let cells = blanks(columns * rows)
+    for (let y = 0; y < rows && y + first < this.rows; y++) for (let x = 0; x < columns && x < this.columns; x++) cells[y * columns + x] = this._cells[(y + first) * this.columns + x]
+    this._cells = cells
+    this.columns = columns
+    this.rows = rows
+    this._top = 0
+    this._bottom = rows - 1
+    this._go(this._x, this._y - first)
+  }
+
+  /// The lines from `up` lines above the last ones, each exactly so many columns wide, and with the colors off at its end.
+  show(columns: i64, rows: i64, up: i64): string[] {
+    const all: string[] = []
+    // While the screen is not full, what is on it starts at the top.
+    let start = this._old.length + this.rows - rows - up
+    if (start < 0) start = 0
+    for (let i = start; i < start + rows; i++) {
+      if (i < this._old.length) all.push(this._lineText(this._old[i], columns))
+      else if (i - this._old.length < this.rows) all.push(this._rowText(i - this._old.length, columns))
+      else all.push(" ".repeat(columns))
+    }
+    return all
+  }
+  _rowText(row: i64, columns: i64): string {
+    let out = ""
+    let style: u64 = 0
+    let used = 0
+    for (let x = 0; x < columns && x < this.columns; x++) {
+      const cell = this._cells[row * this.columns + x]
+      if (cell.code == 0) continue
+      const width = widthOf(cell.code)
+      if (used + width > columns) break
+      if (cell.style != style) { style = cell.style; out += styleText(style) }
+      addCode(mut out, cell.code)
+      used += width
+    }
+    return `${out}${style == 0 ? "" : "\x1b[0m"}${" ".repeat(columns - used)}`
+  }
+  _lineText(line: Line, columns: i64): string {
+    let out = ""
+    let mark = 0
+    let used = 0
+    let at = 0
+    while (at < line.text.length) {
+      const [code, length] = codeAt(line.text, at)
+      const width = widthOf(code)
+      if (used + width > columns) break
+      if (mark < line.marks.length && line.marks[mark].at == at) { out += styleText(line.marks[mark].style); mark++ }
+      out += line.text.slice(at, at + length)
+      used += width
+      at += length
+    }
+    return `${out}${mark == 0 ? "" : "\x1b[0m"}${" ".repeat(columns - used)}`
+  }
+}
+
+function blanks(count: i64): Cell[] {
+  let cells: Cell[] = Array.withRoom(count)
+  for (let i = 0; i < count; i++) cells.push(BLANK)
+  return cells
+}
+function within(at: i64, count: i64): i64 { return at < 0 ? 0 : at >= count ? count - 1 : at }
+
+/// The sequence that turns a style on, whatever was on before.
+function styleText(style: u64): string {
+  let out = "\x1b[0"
+  const flags: [u64, i64][] = [[BOLD, 1], [DIM, 2], [ITALIC, 3], [UNDERLINE, 4], [INVERSE, 7], [STRIKE, 9]]
+  for (const [bit, code] of flags) if ((style & bit) != 0) out += `;${code}`
+  for (const [shift, code] of [[FRONT, 38], [BEHIND, 48]] as [u64, u64][]) {
+    const color = style >> shift & COLOR
+    if (color >> 24 == 1) out += `;${code};5;${color & 255}`
+    else if (color >> 24 == 2) out += `;${code};2;${color >> 16 & 255};${color >> 8 & 255};${color & 255}`
+  }
+  return `${out}m`
+}
+
+function addCode(mut out: string, code: u32) {
+  let bytes: u8[4]
+  let count = 1
+  if (code < 0x80) bytes[0] = code as u8
+  else if (code < 0x800) { bytes[0] = (0xc0 | code >> 6) as u8; bytes[1] = (0x80 | code & 63) as u8; count = 2 }
+  else if (code < 0x10000) { bytes[0] = (0xe0 | code >> 12) as u8; bytes[1] = (0x80 | code >> 6 & 63) as u8; bytes[2] = (0x80 | code & 63) as u8; count = 3 }
+  else { bytes[0] = (0xf0 | code >> 18 & 7) as u8; bytes[1] = (0x80 | code >> 12 & 63) as u8; bytes[2] = (0x80 | code >> 6 & 63) as u8; bytes[3] = (0x80 | code & 63) as u8; count = 4 }
+  unsafe { out += __text(__address(bytes[0]), count) }
+}
+
+/// The character at a byte of a text that is right, and how many bytes it has.
+function codeAt(text: string, at: i64): [u32, i64] {
+  const first = text[at] as u32
+  if (first < 0x80) return [first, 1]
+  const length = first >= 0xf0 ? 4 : first >= 0xe0 ? 3 : 2
+  let code: u32 = length == 4 ? first & 7 : length == 3 ? first & 15 : first & 31
+  for (let i = at + 1; i < at + length && i < text.length; i++) code = code << 6 | text[i] as u32 & 0x3f
+  return [code, at + length > text.length ? text.length - at : length]
+}
+
+/// How many columns a character takes: none if it only changes the one before, and two for those of East Asia and small pictures.
+export function widthOf(code: u32): i64 {
+  if (code < 0x300) return 1
+  if (code <= 0x36f || code >= 0x200b && code <= 0x200f || code == 0x2060 || code >= 0x20d0 && code <= 0x20ff || code >= 0xfe00 && code <= 0xfe0f || code == 0xfeff) return 0
+  if (code >= 0x1100 && code <= 0x115f || code >= 0x2e80 && code <= 0x303e || code >= 0x3041 && code <= 0xa4cf || code >= 0xac00 && code <= 0xd7a3 || code >= 0xf900 && code <= 0xfaff) return 2
+  if (code >= 0xfe30 && code <= 0xfe6f || code >= 0xff00 && code <= 0xff60 || code >= 0xffe0 && code <= 0xffe6 || code >= 0x20000 && code <= 0x3fffd) return 2
+  if (code >= 0x1f300 && code <= 0x1f64f || code >= 0x1f680 && code <= 0x1f6ff || code >= 0x1f900 && code <= 0x1f9ff || code >= 0x1fa70 && code <= 0x1faff) return 2
+  return [0x231a, 0x231b, 0x23e9, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615, 0x26a1, 0x26d4, 0x2705, 0x2728, 0x274c, 0x274e, 0x2753, 0x2757, 0x2795, 0x2796, 0x2797, 0x27b0, 0x2b50, 0x2b55].includes(code as i64) ? 2 : 1
+}
+
+/// How many columns a text takes that has no sequences in it.
+export function columnsOf(text: string): i64 {
+  let used = 0
+  let at = 0
+  while (at < text.length) { const [code, length] = codeAt(text, at); used += widthOf(code); at += length }
+  return used
+}
+
+/// The start of a text that fits into so many columns, filled up with spaces.
+export function fitted(text: string, columns: i64): string {
+  let used = 0
+  let at = 0
+  while (at < text.length) {
+    const [code, length] = codeAt(text, at)
+    if (used + widthOf(code) > columns) break
+    used += widthOf(code)
+    at += length
+  }
+  return `${text.slice(0, at)}${" ".repeat(columns - used)}`
+}

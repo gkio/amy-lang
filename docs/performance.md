@@ -1138,7 +1138,7 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 
 - **Why:** before the first thread starts, `findSleep` looked for two functions of the system in all libraries there are, which took 17 of the 28 µs that making the pool takes.
 - **Decision:** `RTLD_NEXT` instead of `RTLD_DEFAULT`, which only asks the libraries of the program: 7 µs.
-- **Not taken:** `dlopen` of the one library is as fast, but a program that names `dlopen` loads [`Security` and `CoreFoundation`](#security-and-corefoundation-are-loaded-by-their-first-call-103) at its start.
+- **Not taken:** `dlopen` of the one library is as fast, but a program that names `dlopen` loads [`Security` and `CoreFoundation`](#security-corefoundation-and-audiotoolbox-are-loaded-by-their-first-call-103) at its start.
 - **Where the rest goes:** the system needs about 28 µs for the first thread and 10 to 13 for each other one, of which up to 5 are `mprotect` for the stack. The same in C, seven threads and nothing around the work, is the floor:
   148 µs when this took 173 (with the random numbers left out as well, see [Tried and dropped](#tried-and-dropped)). Rayon starts its threads before the clock.
 - **Numbers** (busy M1 Max, 80 rounds in turns, eight threads, the first map of 100 items of 1.9 µs): median 152 → 142 µs, least 124 → 119. That is little more than the noise. The 10 µs were measured alone, 100 times.
@@ -1155,6 +1155,48 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Not taken:** following the chain of who waits for whom, 5 % faster in an earlier try. Light tasks do not look elsewhere, since their stacks are too small for many parts inside of each other.
 - **Cost:** 100,000 cheap items: at most 1 % more instructions.
 - **Numbers** (busy M1 Max, eight threads, in turns): 10,000 items, the last 100 take 1,000 times as long: 25 rounds 4.15 → 3.14 ms, Rayon 3.80; 31 rounds on a busier computer 5.03 → 3.73, Rayon 5.51. The least 3.77 → 3.03, Rayon 3.28.
+
+### AmyRepo runs tasks, and mostly does not ([#118](https://github.com/gkio/amy-lang/issues/118))
+
+- **Why:** starting the programs is nearly all of a run in which everything has to be done, and no design gets below that. What differs by orders of magnitude is a run in which little or nothing has to be done. Bun and
+  `pnpm -r run` then do all of it again, and moon and Turborepo work out again what each task depends on.
+- **Decision:** the cheapest question first. The dates of all files are known from opening the workspace. If they give the same number as when all of it was done, only the dates of the outputs are asked for, and nothing
+  is read or hashed. Otherwise each task gets one number for all that it depends on, with Git's hashes from its index, so only files that changed are opened.
+- **Running:** a thread for each program starts it and waits for it. With one thread for all, 1,000 programs took longer in every round of a test in C, since `posix_spawn` keeps its thread for milliseconds. Output
+  goes straight into a file. The task with the longest way behind it starts first.
+- **What it costs to be right:** a second look at all dates after tasks ran, since a file that changed meanwhile is not what they saw. If a file was edited less than 20 ms before, its content is hashed again, and a very short run waits
+  25 ms.
+- **If everything has to run:** 300 tiny builds took 517 ms, and now 420, in turns, with 2,528 instead of 2,955 ms of processor time. A program in C that only starts them, in no order, takes 414 ms through `/bin/sh` and 358 without it.
+  - `/bin/sh` of macOS looks which shell was chosen and starts that one, so each task cost one more program. Now the chosen one is started at once, under the same name. It behaves the same: the variables, options and version are equal.
+  - Outputs that were just written had to wait 25 ms until their dates could be trusted. Now their content is kept instead if it is less than 4 MB, and the next run takes their dates.
+  - What each task runs is read by all threads: 4 instead of 6 ms. All of it together needs 3 % more allocations, 122,690 instead of 119,151, and 4.8 MB at once as before.
+  - **What is left:** 42 ms until the first task starts, of which 23 are for reading 3,000 source files the first time. They say what depends on what, so nothing can start before. Then 10 ms behind the last task. The rest is macOS: 1,200 programs that do
+    nothing take 1,635 ms one after the other, 298 with 8 threads, and 247 with 10 as with 16. More or fewer tasks at once gave nothing: 469 ms with 10, 491 with 8, 509 with 14.
+- **Result:** 300 projects on an M1 Max, in turns with the others: 10 ms if nothing changed, where Turborepo needs 160, Bun 862 and pnpm 1,855. After one edit 48 against 146, 666 and 1,372 ms. If everything has to run
+  466 ms, and Bun as the next one 736. With 1,000 projects and nothing changed 71 against 707 and 5,688 ms, on a busier computer. Starting any program takes 3 ms.
+- **Threads for dates:** six instead of four take 74 instead of 95 ms for 120,000 places in C, and 220 instead of 269 ms for `projects` with 10,000 projects on a very busy Mac, with 13 % more processor time. With 1,000 projects there was no gain, so only large ones get them.
+- **Not taken: asking macOS what changed since the last run (FSEvents with `sinceWhen`).** It would not depend on the number of files, but it loses changes. Of 40 edits right before the question, 40 were missing. With a file of our own that is
+  written last, and whose event we wait for, as Watchman does it, 1,870 of 6,000 edits still came after it, and the wait was 11 ms in the middle and 45 to 250 ms at p95. Going back a million events took 1.3 to 1.6 s.
+- **Memory:** each task had its own copy of all variables. Now they share one list, and only what differs is their own: 119,151 instead of 132,088 allocations and 43.4 instead of 48.2 MB for a first run with 300 projects. A run
+  without work needs 5,458 allocations and 1.1 MB at once, as before.
+- **What was built is kept, and nobody waits longer for it:** 900 tiny tasks took 655 to 692 ms before and 663 to 687 with it, and 59 to 66 ms if all outputs were deleted. A run needs 157,000 instead of 140,000 allocations for it, and as before
+  4.8 MB at once.
+  - Rejected: one file for each result, 659 → 750 ms, since making files is what APFS is slow at. Small results of one run now go into one file.
+  - Small ones are packed and large ones cloned. In C, 300 results took 24.5 ms packed and 47 cloned. 4 results of 40 files with 20 MB each took 650 ms packed and 3 cloned.
+  - The names of results were made digit by digit, and each link was asked for twice. Once each saves 1 % of the allocations, and no time that repeats.
+- **Results of others** are asked for all at once, by one `curl` for all of them, and only if this computer does not have them. If the server does not answer, the next minute goes without it, so that nobody waits for each run. They are sent
+  at the very end, 256 MB at a time, since all of a batch is in memory: what is done is written down before, and a live screen never waits for an upload.
+- **Source files stay closed** if the settings say that imports do not count, as they never do for Turborepo ([#227](https://github.com/gkio/amy-lang/issues/227)): a first run with 1,000 projects takes 138 → 86 ms
+  and 519 → 293 ms of processor time, 12 rounds in turns.
+- **Another version of a package** made everything run again, since the whole lockfile counted. Now it is read as a graph, and each project has a number for all that it reaches. Real lockfiles with up to 305 projects take 6 ms or less, and only
+  when they changed: the numbers are kept. Runs without a change of the lockfile take as long as before.
+- **While it watches,** the system says that something changed, and the dates say what. 300 projects on an M1 Max, 8 edits, from saving a file until its project is built: 32 ms, and 330 with `turbo watch`. Waiting takes no processor time. After 300 edits
+  it had 29 MB and as many open files as at the start.
+  - At first each event read all contents and all commands again: 49 ms for an edit. If the picture is the same, only files with other dates are read now, and commands only if a `.json` or `.env` file changed.
+  - Where the system cannot watch all files, looking once a second took 30 % of a processor for the same reason, and 43 % while refused files were asked for again each time. Now it is 2 %.
+  - It waits 15 ms until no more changes come, since going to another branch changes many files.
+- **A screen that waits for its next second** hid news for as long: only one alarm could be set, and a shorter one that came later was dropped. Now the newest one counts. Our own checks pressed a key first, which hid it.
+- **What misled us:** two versions with a cache each and one folder for both. Each one saw that the other had written its outputs, and built everything again.
 
 ### Other work of the same days
 
@@ -1264,6 +1306,8 @@ Do not start again without new facts.
 | Telling LLVM in every function that a length is not negative | blending two pictures 179 → 335 M cycles, copying what is not clear 160 → 235, `sieve` 566 → 598 with 19 % fewer instructions. In blending, LLVM turns the check of `top[i * 4 + 3]` into `i != length / 4` and no longer sees that it covers `top[i * 4 + k]`. Rust with plain indexes takes 394 as well. `llvm.assume`, a parameter with the highest bit cleared, and `-disable-lftr` lose as well, or most of the gain. An upper limit adds nothing |
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
 | Opening files by a short path, `openat` or `chdir`, or with ten threads instead of four | 5,000 files take 46 to 51 ms either way |
+| Asking for dates by a short path: `fstatat`, `chdir` or `getattrlistat` | 120,000 places take 95 ms with four threads by whole paths, and 129, 100 and 128 ms so |
+| Asking FSEvents which files changed since the last run | it [loses changes](#amyrepo-runs-tasks-and-mostly-does-not-118), also with a file that is written last |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
