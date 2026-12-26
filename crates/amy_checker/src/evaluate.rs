@@ -253,7 +253,7 @@ impl Checker<'_> {
             Exit::Stop(Some(d)) if self.in_library(d.span) && !self.in_library(span) => {
                 let msg = match &*self.instances[id].name {
                     _ if !d.msg.ends_with(LATER) => d.msg,
-                    "format" => format!("putting a text together {LATER}"),
+                    "format" | "_formatShown" => format!("putting a text together {LATER}"),
                     name => format!("`{name}` {LATER}"),
                 };
                 Exit::Stop(Some(Diag { span, msg, ..d }))

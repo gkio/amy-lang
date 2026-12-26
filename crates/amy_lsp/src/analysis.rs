@@ -75,7 +75,7 @@ impl Job {
         match self.task {
             Task::Check => {
                 let errors = match loader.read(&root) {
-                    Ok(files) => amy_checker::check(&files.modules, files.sources, &files.entries, None).err().unwrap_or_default(),
+                    Ok(files) => files.checked().err().unwrap_or_default(),
                     Err(d) => vec![d],
                 };
                 places.mistakes(&errors, &loader.sources, read(&loader))
@@ -121,7 +121,7 @@ struct Program {
 
 impl Desk {
     pub fn new() -> Desk {
-        let mut loader = Loader::default();
+        let mut loader = Loader::with(HashMap::new());
         let library = loader.library().leak();
         let sources = Box::leak(Box::new(loader.sources.clone()));
         Desk { loader, kept: Kept::new(library, sources), program: None, read: 0, imported: 0 }

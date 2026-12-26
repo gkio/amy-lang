@@ -125,7 +125,7 @@ outside: pass everything else as a parameter, or make it a field of a struct wit
 
 ## Does not exist
 
-- **In the language**: spread, `finally`, classes, closures that change what they keep, `Shape[]` for an interface, printing a struct without a `format` method (`inspect(value)` from `"log"` shows any value).
+- **In the language**: spread, `finally`, classes, closures that change what they keep, `Shape[]` for an interface.
 - **In the library**: sets (use `Map<string, bool>`), regular expressions, upper and lower case beyond ASCII, random numbers,
   time of day, environment variables, starting other programs, HTTP requests to others, HTTPS, appending to files.
   [library.md](references/library.md#not-there) has short replacements for most of these.

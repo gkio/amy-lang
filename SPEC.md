@@ -630,7 +630,8 @@ print(4.isEven())
 print([1, 2, 3].last())
 ```
 
-A type can be printed and used in templates if it has a method `format(mut out: string)`.
+A method `format(mut out: string)` says how a type is printed and put into templates. Without one, it looks as
+[`inspect`](#standard-library) shows it.
 
 An `extend` for a certain type goes before one for more types, such as `extend<T> T[]`, if it is written first. A method that nobody could
 call, because the type already has one with its name, is an error. That also goes for methods in other files and in the library.

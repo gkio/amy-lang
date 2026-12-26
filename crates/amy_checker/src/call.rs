@@ -413,6 +413,17 @@ impl Checker<'_> {
                 self.types.rollback(before);
             }
         }
+        // As `inspect` shows it. A tuple and a union have a `format` that asks what they are made of.
+        let shown = match self.types.kind(ty) {
+            T::Struct(id, _) => *id != TUPLE && !self.types.borrows(ty),
+            T::Function(..) | T::Closure(..) | T::Ptr(_) => true,
+            _ => false,
+        };
+        if shown && found.is_none() && private.is_none() && name.text() == "format" {
+            let inspected = self.find(ty, Name::new("_formatShown"), at)?;
+            self.needs_inspector |= inspected.is_none();
+            return Ok(inspected);
+        }
         Ok(found.or(private))
     }
 

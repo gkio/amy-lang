@@ -9,7 +9,6 @@ function h<T extends Shape, U extends Shape>(a: T, b: U) { const all: T[] = [] ;
 function i<T extends Shape>(a: T): i64 { return a.area() }
 function j<T extends Shape>(): T { return {} }
 function k<T extends Shape>(a: T) { const m = new Map<T, i64>(); print(m.size) }
-function l<T extends Shape>(a: T) { print(a) }
 function m<T extends Shape>(a: T): f64 { return a.radius }
 function n<T extends Shape>(a: T) { a = a + a }
 //! 6: T has no method `volume`
@@ -18,6 +17,5 @@ function n<T extends Shape>(a: T) { a = a + a }
 //! 9: expected i64, found f64; convert it with `as`
 //! 10: nobody knows the fields of this type, only the methods of its interface
 //! 11: T cannot be the key of a map: T can be a type that has something in it that cannot be compared
-//! 12: T has no method `format`
-//! 13: T has no field `radius`
-//! 14: `a` is borrowed; declare it as `mut` to change it
+//! 12: T has no field `radius`
+//! 13: `a` is borrowed; declare it as `mut` to change it

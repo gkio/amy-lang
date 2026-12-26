@@ -86,7 +86,6 @@ const REJECTED: &[(&str, &str, &str, &str)] = &[
     ("M10", "struct P { x: i64, x: i64 }", "1:20", "this struct already has a field `x`"),
     ("M13", "struct P { p: P } ⏎ const m = new Map<P, i64>()", "1:8", "`P` contains itself, so it would have infinite size"),
     ("M13", "struct P { p: P } ⏎ struct Q { ps: P[2] } ⏎ function f(q: Q) { const r = q }", "1:8", "`P` contains itself, so it would have infinite size"),
-    ("M14", "struct P { x: i64 } ⏎ print({ x: 1 } as P)", "2:1", "P has no method `format` (in `print` with T = P)"),
     ("M20", "enum A { X = 5 }", "1:12", "expected `}`, found `=`"),
     ("M20", "enum A { X, Y, X }", "1:16", "`A` already has a member `X`"),
     ("M26", r#"type A = "a" | "b""#, "1:10", "expected a name, found a string"),

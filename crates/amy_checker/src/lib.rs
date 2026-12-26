@@ -54,6 +54,7 @@ use group::Work;
 use join::Maker;
 use std::collections::hash_map;
 use std::ops::Range;
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -78,6 +79,9 @@ const MAX_LEAVES: usize = 1 << 12;
 
 /// The modules that every program can use without importing them. They are loaded first, in this order.
 pub const EVERYWHERE: [&str; 2] = ["core", "json"];
+
+/// The module that shows a value without a `format`. Only a program that prints one needs it, and an editor.
+pub const INSPECTOR: &str = "log";
 
 /// The functions of `std/core/memory.web.amy`, which only programs for the web have, and what they stand for: functions of C, and a table.
 const INSTEAD_OF_C: [(&str, &str); 10] = [
@@ -301,20 +305,26 @@ impl Entry {
 }
 
 /// Checks a program whose first modules are those in `EVERYWHERE`, and that runs `entries`. `tests` is the module that has to
-/// hear when a file got to its end, if there is one.
+/// hear when a file got to its end, if there is one. `inspector` reads the module `INSPECTOR`, if it turns out to be missing.
 ///
 /// What it leaves unsaid only shows on the way: that a function changes a parameter, or that a text needs a
 /// copy. By then, code that depends on it may be done. So everything is checked again, until nothing new shows.
-pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>) -> Result<Program, Vec<Diag>> {
+pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Option<usize>, inspector: impl Fn() -> Loaded) -> Result<Program, Vec<Diag>> {
+    let late = OnceCell::new();
+    let all = || modules.iter().chain(late.get());
     let mut implied = Set::default();
     let (mut copied, mut spared) = (Map::default(), Map::default());
     let (mut c, [report, flush, finish, take_box, free_box, panic, outside, watch], mains) = loop {
         let round = |_: &_| format!("with {} things implied", implied.len());
         let (mut c, needed, mut mains) = timed("round of checking*", round, || {
-            let mut c = Checker::new(modules.iter().collect(), sources, implied.clone());
+            let mut c = Checker::new(all().collect(), sources, implied.clone());
             let (needed, mains) = c.run(entries, tests);
             (c, needed, mains)
         });
+        if c.needs_inspector && late.get().is_none() {
+            late.get_or_init(&inspector);
+            continue;
+        }
         let outcome = c.outcome(&mut spared);
         copied.extend(std::mem::take(&mut c.copied));
         match outcome {
@@ -327,9 +337,9 @@ pub fn check(modules: &[Loaded], sources: &Sources, entries: &[Entry], tests: Op
         }
     };
     // The standard library starts threads only with functions that it passes on, and `starts_threads` knows about those.
-    let own = |e: &Extern| !modules[e.module].standard && e.name.text() == "pthread_create";
+    let own = |e: &Extern| !c.modules[e.module].standard && e.name.text() == "pthread_create";
     let starts_threads = c.starts_threads || c.externs.iter().any(own);
-    let libraries = modules.iter().map(|m| m.module.libraries.clone()).collect();
+    let libraries = all().map(|m| m.module.libraries.clone()).collect();
     let structs = c.structs.iter().map(|s| s.decl.name).collect();
     let (unions, enums) = (c.unions.iter().map(|(u, _)| u.name).collect(), c.enums.iter().map(|e| e.name).collect());
     let instead = std::mem::take(&mut c.instead);
@@ -383,6 +393,8 @@ struct Checker<'a> {
     extends: Vec<Group<&'a Extend>>,
     /// The names of all methods that are generators.
     generators: Set<Name>,
+    /// Whether a value without a `format` is printed, and `INSPECTOR` is not there.
+    needs_inspector: bool,
     /// How the body of the last loop over a generator can be left.
     jumped: Option<iterate::Jump>,
     shapes: Shapes,
@@ -730,6 +742,7 @@ impl<'a> Checker<'a> {
             spend: None,
             extends: Vec::new(),
             generators: Set::default(),
+            needs_inspector: false,
             jumped: None,
             shapes: Shapes::default(),
             externs: Vec::new(),
