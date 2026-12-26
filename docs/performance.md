@@ -329,6 +329,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
 - **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
 
+### What a program leaves unsaid is looked for in its own functions first
+
+- **Why:** whether a function changes a parameter, or a text needs a copy, only shows while the code is checked. Then all of it was checked again, with the library: 9,304 functions for a program of AmyRepo that needs 146, in four rounds.
+  A small program with one text to copy checked its 381 functions twice, nearly all of them from the library, where nothing ever shows.
+- **Decision:** each round checks the functions of the program first, also those that only turn up while the library is checked, and ends there if something new came up. If that is nothing but texts to copy, only the functions around these
+  are checked again right away. The last round still checks everything with all that is known, so nothing depends on the shortcuts being complete.
+- **Not taken:** keeping the results of the last round for functions that nothing changed for. It would save up to another two thirds, but each question of the checker about something unsaid would have to be noted, also those behind its caches.
+- **Cost:** none found. What is spared and what a function changes is only decided after a complete round, or texts would be copied for functions that nobody looked into yet.
+- **Numbers**, million instructions of `amy ir`: `affected.amy` of AmyRepo 3,494 → 2,281, AmyKanban 802 → 643, AmyGit 938 → 803, `light.amy` 575 → 463, `log.amy` 275 → 212, `hello` the same. Of 1,308 programs in this repository, 1,307 get the same
+  code. The other one copies one text less.
+
 ### One walk finds all types that contain themselves
 
 - **Why:** a struct that holds a box of its own type, and a type without end, are found by going through what a type stores. The compiler did that once for each type, so types in layers (`struct S2 { a: S1[], b: S1 | null }`) cost the
