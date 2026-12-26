@@ -7,6 +7,11 @@
 extern function memset(to: Ptr<u8>, byte: i32, size: i64): Ptr<u8>;
 /// How many of the 16 bytes at `text` are in front of the first that cannot simply be copied.
 extern function amy_plainText(text: Ptr<u8>): i64;
+/// Which of the 16 bytes at `text` cannot simply be copied: a bit for each.
+extern function amy_escapes(text: Ptr<u8>): u64;
+/// Copies 16 bytes with a backslash in front of each that `special` has a bit for, and says how many those were. Or it does nothing
+/// and answers -1: where the processor has no quick way for that, or if a byte takes more than a letter behind the backslash.
+extern function amy_widen(to: Ptr<u8>, from: Ptr<u8>, special: u64): i64;
 /// How many of the 16 bytes at `text` are spaces in front of the first that is none.
 extern function amy_spaces(text: Ptr<u8>): i64;
 /// The same number, but what comes next does not wait for it: the processor goes on with the one it expects.
@@ -670,35 +675,54 @@ struct Writer {
   }
 
   /// Finishes a text of which the first `plain` bytes are copied already, and there is room for the others.
+  ///
+  /// It goes on by 16 bytes, however many of them need an escape: if it went on behind the first of those, the processor would have
+  /// to wait each time until it knows where that is. Where `amy_widen` cannot help, it goes from one to the next inside of the
+  /// 16. The last bytes, which are too few, are looked up one by one.
   mut escaped(text: string, plain: i64) {
     __noInline();
     unsafe {
       const from = text._bytes._items;
-      this.length += 1 + plain;
+      const length = text.length;
+      const table = amy_escaped();
       let at = plain;
-      while (at < text.length) {
-        const byte = from[at];
-        if (byte < " " || byte == "\"" || byte == "\\") {
-          // Up to six bytes instead of one.
-          this.reserve(text.length - at + 5);
-          const letter = byte < " " ? "uuuuuuuubtnufruuuuuuuuuuuuuuuuuu"[byte] : byte;
-          this.byte("\\");
-          this.byte(letter);
-          if (letter == "u") {
-            this.add(byte < 16 ? "000" : "001");
-            this.byte("0123456789abcdef"[byte & 15]);
+      // The byte at `at` goes to `at + ahead`.
+      let ahead = this.length + 1;
+      while (length - at >= 16) {
+        const to = __address(this.bytes[ahead]);
+        let special = amy_escapes(__address(from[at]));
+        let more = amy_widen(__address(to[at]), __address(from[at]), special);
+        if (more < 0) {
+          // This reads up to 16 bytes behind these.
+          if (length - at < 32) break;
+          more = 0;
+          memcpy(__address(to[at]), __address(from[at]), 16);
+          for (; special != 0; special &= special - 1) {
+            const place = at + trailingZeros(special);
+            const written = table[from[place]];
+            putEight(__address(to[place + more]), written);
+            more += (written >> 56) as i64;
+            memcpy(__address(to[place + 1 + more]), __address(from[place + 1]), 16);
           }
-          at++;
-        } else if (text.length - at >= 16) {
-          memcpy(this.end(), __address(from[at]), 16);
-          const more = amy_plainText(__address(from[at]));
-          this.length += more;
-          at += more;
-        } else {
-          this.byte(byte);
-          at++;
+        }
+        at += 16;
+        ahead += more;
+        // What 16 bytes can become, 96, fits into the spare ones.
+        if (this.room - ahead < length + SPARE) {
+          this.length = at + ahead;
+          this.reserve(length - at);
         }
       }
+      this.length = at + ahead;
+      // Up to six bytes for each of the last ones.
+      this.reserve(6 * (length - at));
+      const to = this.bytes;
+      for (; at < length; at++) {
+        const written = table[from[at]];
+        putEight(__address(to[at + ahead]), written);
+        ahead += (written >> 56) as i64;
+      }
+      this.length = length + ahead;
       this.byte("\"");
     }
   }

@@ -1,0 +1,109 @@
+//! What a source file imports, in whatever way. Pure: text in, list out, so that many threads can do it at once.
+
+import { unescaped } from "../jsparse/characters"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { Kind, Tree } from "../jsparse/tree"
+
+export struct Import { spec: string, line: i64, dynamic: bool }
+/// `error` says why the file could not be read as a program. Then nobody knows what it needs.
+export struct Imports { list: Import[] = [], error: string = "", line: i64 = 0 }
+
+const endings = [".ts", ".js", ".tsx", ".jsx", ".mts", ".mjs", ".cjs", ".cts", ".vue"]
+export function isSource(path: string): bool { return endings.some(end => path.endsWith(end)) }
+
+/// The comment that takes the import in the next line out of the graph.
+const IGNORE = "nx-ignore-next-line"
+
+/// `tree` is what the file is read into.
+export function importsOf(path: string, own text: string, mut tree: Tree): Imports {
+  const found: Imports = {}
+  if (!text.includes("import") && !text.includes("require") && !text.includes("from")) return found
+  const isVue = path.endsWith(".vue")
+  const language = path.endsWith(".tsx") || isVue ? Language.Tsx : path.endsWith(".d.ts") ? Language.Declarations : path.endsWith("ts") ? Language.TypeScript : Language.Jsx
+  // ponytail: takes new memory for each file. `parseAgain` uses the old one again, once a `mut` parameter can be refilled (L15 in #168).
+  tree = parse(isVue ? scriptsOf(text) : text, language, Goal.Either)
+  const problem = tree.problem
+  if (problem != null) {
+    found.error = problem.message
+    let counter: Lines = {}
+    found.line = counter.at(tree.text, problem.at)
+    return found
+  }
+  const ignores = tree.text.includes(IGNORE)
+  let lines: Lines = {}
+  for (let node = 1; node < tree.nodes.length; node++) {
+    let from = 0
+    let dynamic = false
+    switch (tree.kind(node)) {
+      case Kind.Import: case Kind.ExportAll: case Kind.ExportNamed: from = lastText(tree, node)
+      case Kind.ExternalModule: from = tree.last(node)
+      case Kind.ImportType: from = tree.firstPart(node)
+      case Kind.ImportCall: from = tree.firstPart(node); dynamic = true
+      case Kind.Call: {
+        const callee = tree.source(tree.firstPart(node))
+        if (callee == "require" || callee == "require.resolve") from = tree.last(node)
+      }
+      default: {}
+    }
+    if (from == 0 || tree.kind(from) != Kind.String && !isPlainTemplate(tree, from)) continue
+    const line = lines.at(tree.text, tree.start(from))
+    if (ignores && lines.before(tree.text).includes(IGNORE)) continue
+    const source = tree.source(from)
+    const spec = source.slice(1, source.length - 1)
+    if (spec != "") found.list.push({ spec: spec.includes("\\") ? unescaped(spec) : spec.clone(), line, dynamic })
+  }
+  return found
+}
+
+function isPlainTemplate(tree: Tree, node: i64): bool { return tree.kind(node) == Kind.Template && tree.kind(node - 1) == Kind.TemplateElement && tree.firstPart(node) == node - 1 }
+
+/// The text that says where an `import` or `export` comes from, or 0. Attributes can follow it.
+function lastText(tree: Tree, node: i64): i64 {
+  let part = tree.last(node)
+  while (part != 0 && tree.kind(part) == Kind.ImportAttribute) part = tree.before(node, part)
+  return part != 0 && tree.kind(part) == Kind.String ? part : 0
+}
+
+/// Counts lines from where it was the last time.
+struct Lines {
+  _at: i64 = 0
+  _line: i64 = 1
+  /// Where the line begins.
+  _start: i64 = 0
+
+  mut at(text: string, place: i64): i64 {
+    if (place < this._at) { this._at = 0; this._line = 1; this._start = 0 }
+    while (true) {
+      const next = text.indexOf("\n", this._at)
+      if (next == null || next >= place) break
+      this._at = next + 1
+      this._start = next + 1
+      this._line += 1
+    }
+    return this._line
+  }
+  /// The line above.
+  before(text: string): ref string {
+    if (this._start == 0) return text.slice(0, 0)
+    let from = this._start - 1
+    while (from > 0 && text[from - 1] != "\n") from--
+    return text.slice(from, this._start - 1)
+  }
+}
+
+/// Only what is in `<script>`, with everything else as empty lines, so that the numbers of the lines stay.
+function scriptsOf(text: string): string {
+  let out = ""
+  let at = 0
+  while (true) {
+    const open = text.indexOf("<script", at)
+    const start = open == null ? null : text.indexOf(">", open)
+    const end = start == null ? null : text.indexOf("</script>", start)
+    if (start == null || end == null) return out
+    for (const c of text.slice(at, start + 1).bytes()) if (c == "\n") out += "\n"
+    out += text.slice(start + 1, end)
+    out += ";"
+    at = end
+  }
+}
