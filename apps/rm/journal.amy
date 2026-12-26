@@ -121,9 +121,11 @@ export function isOutOfReach(system: System, thing: Thing): bool {
   const handle = openPath(system, thing.folder)
   if (handle >= 0) {
     const above = entryOfFile(system, handle)
+    // Linux opens a folder also for somebody who may not look for names in it.
+    const canLook = entryIn(system, handle, ".").kind != Kind.None
     closeFile(handle)
     // Without its disk, there can be a folder of the same name on the one below.
-    return above.device != thing.at.device
+    return !canLook || above.device != thing.at.device
   }
   if (!["ENOENT", "ENOTDIR"].includes(reason().code)) return true
   // If what is above is on the disk of the thing, somebody has deleted the folder with the thing in it.

@@ -42,8 +42,10 @@ export function examine(system: System, paths: string[]): Examined {
     const [folder, name] = splitPath(path)
     const realFolder = name == "" ? null : realPath(folder)
     const handle = name == "" ? -1 : openPath(system, folder)
-    const closed = handle < 0 && name != "" ? reason() : null
+    const unopened = handle < 0 && name != "" ? reason() : null
     const entry = handle < 0 ? entryAt(system, "") : entryIn(system, handle, name)
+    // Linux opens a folder also for somebody who may not look for names in it, and only then says so.
+    const closed = handle >= 0 && entry.kind == Kind.None ? reason() : unopened
     const above = placeOf(entryOfFile(system, handle))
     const thing: Thing = {
       at: placeOf(entry), isFolder: entry.kind == Kind.Folder,
