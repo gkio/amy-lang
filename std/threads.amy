@@ -70,35 +70,30 @@ function mapRange<T, U, E>(me: Ptr<Worker>, mapping: Ptr<Mapping<T, U>>, change:
     const results = mapping[0].results;
     const many = end - from >= MANY;
     let before = many ? now() : 0;
-    let size = 1;
-    let slow = false;
+    // Few items are one block, in which this thread looks before each of them.
+    let size = many ? 1 : MANY;
+    let slow = !many;
     while (true) {
       // Nobody can take anything from this thread.
-      if (hasNone(me)) amy_rarely(__code(giveAway(null, null)), me as Ptr<u8>, null);
+      if (!slow && hasNone(me)) amy_rarely(__code(giveAway(null, null)), me as Ptr<u8>, null);
       let at = range[0].next;
       const left = range[0].end - at;
       if (left <= 0) break;
-      if (__needsDrop<E>()) {
-        // Only errors need dropping, so this asks whether the function can fail. Items before the first error still run,
-        // because one of them could be the first.
-        const stopped = isCancelled(me[0].group);
-        if (stopped || amy_peek(__address(mapping[0].failed)) < at) {
-          leaveOut(mapping, range, at, stopped ? keepError(cancellation()) : null);
-          break;
-        }
-      }
+      // Only errors need dropping, so this asks whether the function can fail.
+      if (!slow && __needsDrop<E>() && isOver(me, mapping, range, at)) break;
       // Never a large part of what is left: the next items can take much longer than the last ones did.
-      const most = left / 16 + 1;
+      const most = many || isEarly ? left / 16 + 1 : left;
       const from = at;
       const stop = at + (size < most ? size : most);
-      range[0].next = stop;
+      if (!slow) range[0].next = stop;
       try {
         for (; at < stop; at++) {
           if (slow) {
             // What an item calls can give away the next ones too.
-            if (at >= range[0].end) break;
-            range[0].next = at + 1;
             if (hasNone(me)) amy_rarely(__code(giveAway(null, null)), me as Ptr<u8>, null);
+            if (at >= range[0].end) break;
+            if (__needsDrop<E>() && isOver(me, mapping, range, at)) break;
+            range[0].next = at + 1;
           }
           __write(results[at], change(items[at], at));
         }
@@ -253,6 +248,17 @@ function finishParts(me: Ptr<Worker>, range: Ptr<Range>) {
     waitForOthers(me, __address(range[0].group));
     // Parts of the ranges further out may be in the places after those of this one, so not every place is free yet.
     trim(me, range[0].group.base);
+  }
+}
+
+/// Whether the items from `at` on should not run any more. Those before the first error still do, because one of them could
+/// be the first.
+function isOver<T, U>(me: Ptr<Worker>, mapping: Ptr<Mapping<T, U>>, range: Ptr<Range>, at: i64): bool {
+  unsafe {
+    const stopped = isCancelled(me[0].group);
+    if (!stopped && amy_peek(__address(mapping[0].failed)) >= at) return false;
+    leaveOut(mapping, range, at, stopped ? keepError(cancellation()) : null);
+    return true;
   }
 }
 

@@ -1042,6 +1042,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Watch out:** the same comparison gave 2.8 times for 50,000 files at a load of 115, and 1.1 at 3. Four threads get more of a busy computer than one, which is no merit of the program.
 - **Still open:** `--wait` was meant to be twice as fast for 50,000 files. On APFS it is not. Linux is not measured.
 
+### Few items are one block, also when maps are nested
+
+- **Why:** `parallelMap` works in blocks, never larger than a sixteenth of what is left. Of ten items, each was a block of its own, with all that belongs to one around it: 35 instructions for an item that takes 4. That was
+  the largest part of Skynet, where a million items are maps of ten.
+- **Decision:** fewer than 32 items are one block. In it, a thread only looks before each item whether somebody needs work, as it already did for slow items. The first map of all goes on item by item while
+  it does not know yet whether calling others was in vain.
+- **Safe because** nobody else reads a range, so there is no order in memory to keep. The thread looks before it takes the next item, not after: of two items, the second one would otherwise never be given away.
+- **Not taken:** leaving out the group of a range until something is given away (some 8 of about 150 instructions for a map). A second loop for one thread, since its code would be there twice for one case.
+- **Numbers** (busy M1 Max, 31 rounds in turns, the median): Skynet with `parallelMap`, one thread: 4.57 → 2.20 ms and 83 → 61 M instructions, Rayon 2.62 ms and 68 M. Eight threads: 0.94 → 0.64 ms, Rayon 2.28.
+  Ten cheap items: 13 % fewer instructions.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
