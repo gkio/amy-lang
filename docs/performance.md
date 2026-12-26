@@ -394,6 +394,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** instructions for one picture of 400 cards with 1,605 nodes: hover of a card 6.87 → 4.43 M, of the box around all of them 17.9 → 4.44 M, with 6,407 → 0 boxes laid out. With 6,405 nodes 27.3 → 17.7 and 71.5 → 17.7 M.
 - **Needs** the fix for rows on one baseline from [#180](https://github.com/gkio/amy-lang/pull/180): the more answers are kept, the more often that bug showed.
 - **Still open:** the rest is the body that runs again, and the walk over all nodes for their styles and places.
+### The language server keeps the imports of a file
+
+- **Why:** what a program leaves unsaid, such as that a function changes its parameter, turns out while it is checked. If that is about an import, the imports are checked once more, and if it is about the library, which is kept,
+  the whole program is checked from nothing. The place of the first module in the list told the two apart. But a file has its place before those that it imports and comes after them in the list, so nearly all that turned out about
+  imports counted as the library's. Then each key checked all files.
+- **Decision:** the smallest place of all imports is where they begin (`settled` in `keep.rs`). And what turned out about them is forgotten when one of them changes, which hardly mattered before: a function that no longer changes its
+  parameter would still count as if it did, and each key would start from nothing again.
+- **Numbers:** a key in all 264 files of `apps/` 142.9 → 19.7 G instructions, 47 → 11 files with more than 250 M. `amybrew/install.amy` (5 KB) 8,006 → 12 M and 1,106 → 2 ms, `amybuild/css.amy` 1,828 → 29 M and 148 → 3 ms,
+  `amybrew/recipe.amy` 2,409 → 346 M and 376 → 30 ms (M1 Max, least of 7 in turns on a busy computer). Same mistakes in all of them.
+- **Still open:** nine of the 11 others start from nothing at each key as before, `amybuild/project.amy` with 3 G instructions. A generic function, or one that takes a function, is only checked for those who call it, so what it leaves
+  unsaid only turns out with the file that is edited. If no import calls it, nothing that is kept depends on it, and only that file would have to be checked again.
 
 ### Light tasks share their work, and leave no trace while they wait
 
@@ -726,7 +737,7 @@ No need to look again, unless something there has changed.
 | The allocator | no jumps, no page faults between rounds, memory comes back |
 | Windows without CSS | 75 ns for each node. A `list` of 100,000 rows costs as much as one of 100 |
 | Many CSS rules | 3,000 cost as much for an event as one |
-| The language server | 21 to 55 ms after a key in files of 3,000 to 12,000 lines |
+| The language server | 21 to 55 ms after a key in files of 3,000 to 12,000 lines without imports. With imports it could be 0.15 to 1.1 s until [this](#the-language-server-keeps-the-imports-of-a-file) |
 | Start of a program | 6.6 to 7.5 M cycles, an empty C program 6.1 |
 | Ten realistic programs at up to 1.28 million rows | level with Go and Bun or ahead, and with less memory. Only an interpreter that makes a map for each call is 1.3 times behind Go |
 
