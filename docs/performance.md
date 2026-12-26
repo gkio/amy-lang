@@ -102,7 +102,10 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   folder and asking for bare names, or `getattrlistbulk`: 76 and 48 % more time in the kernel than `lstat`.
 - **Also fixed:** a relative `core.excludesfile` starts at the worktree, also when `status` runs in a folder of it.
 - **Numbers:** 180 rounds in turns, git 67.1 ms: 79.9 → 61.4 ms, in the kernel 292 → 229 ms. Plain `status` opens only folders, of which there are few: the same.
-- **Also for `-uno`:** folders are only put together for those who look for new files. 408 rounds in turns: 1.2 ms less of 56.6, and the peak of live memory 7.4 → 6.4 MB.
+- **Also for `-uno`:** folders are only put together for those who look for new files. 408 rounds in turns: 1.2 ms less of 56.6, and the peak of live memory 7.4 → 6.4 MB. And a path goes to macOS
+  as it is in the index, where git writes a zero behind it: 58,200 → 8,204 allocations and 2 ms less processor time outside of the kernel, which is too little to see in the time.
+- **No gain that repeats:** parts of 48 or 120 files instead of 384: 0.8 ms more and 0.9 less in 322 rounds.
+- **All together** in 314 rounds: git 60.6 ms, before 69.9, now 53.0. In the kernel 314, 344 and 257 ms. About 4 ms are left to the C program.
 
 ### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
 

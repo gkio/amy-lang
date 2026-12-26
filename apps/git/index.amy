@@ -27,6 +27,8 @@ export struct Index {
     const length = ((this.text[at + 60] & 15) as i64 << 8) | this.text[at + 61] as i64
     return length < 4095 ? length : (this.text.indexOf("\0", at + 62) ?? this.text.length) - at - 62
   }
+  /// The path with the zero that git writes behind it, as macOS needs it.
+  endedPath(entry: i64): ref string { return this.text.slice(this.starts[entry] + 62, this.starts[entry] + 63 + this.pathLength(entry)) }
   /// The last part of the path of an entry of `folder`.
   fileName(folder: Folder, entry: i64): ref string {
     const path = this.path(entry)
@@ -91,6 +93,7 @@ extend Index {
       this.starts.push(at)
       let length = (flags & 15) as i64 << 8 | bytes[at + 61] as i64
       if (length == 4095) length = (this.text.indexOf("\0", at + 62) ?? end) - at - 62
+      if (at + 62 + length >= end || bytes[at + 62 + length] != 0) throw new Error("the index is broken")
       at += (62 + length + 8) & ~7
     }
     while (at + 8 <= end) {

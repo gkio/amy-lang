@@ -224,9 +224,9 @@ export struct Listing {
 /// What the system says about one file.
 export struct About { kind: Kind, modified: i64, modifiedRest: i64, changed: i64, changedRest: i64, owner: i64, group: i64, mode: i64, inode: i64, size: i64 }
 
-/// `null` if there is none, or if a link leads there.
-export function askAbout(path: string): About | null {
-  const name = `${path}\0`
+/// `null` if there is none, or if a link leads there. `name` is a path with a zero at its end, so that nothing is copied.
+export function askAbout(name: string): About | null {
+  if (!name.endsWith("\0")) panic("a path without its end")
   let found: i64[18]
   // AT_SYMLINK_NOFOLLOW_ANY.
   unsafe { if (fstatat(HERE, __address(name.bytes()[0]), __address(found[0]) as Ptr<u8>, 0x800) != 0) return null }
