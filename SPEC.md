@@ -2092,7 +2092,12 @@ the current folder, stays changed.
 If that takes a while, others help it, one process for each fast processor. They only run files that calculate and print. As soon as
 a file can reach files, the network, other processes, the terminal, sound, a window, the time, threads or a C function that
 the compiler does not know, also through what it imports, it runs after the others of that kind and never next to them. So tests
-can share a port or a file, and nothing has to be marked. What is printed is the same either way.
+can share a port or a file, and nothing has to be marked. What is printed is the same either way. `amy test --one-by-one` never runs
+two files at the same time.
+
+On macOS, the system makes sure of that too: it ends such a helper before that does anything that others could notice. If a file
+fails next to others and that may be the reason, it runs again alone at the end. On macOS that is so if its process was killed, on
+Linux after any failure. If all its tests pass then, they count as passed, and the report says so.
 
 Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and for files that use a C library or something else that needs
 `clang`, are there executables. They are kept as those of `amy run` are.

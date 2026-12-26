@@ -48,7 +48,8 @@ enum Built {
     Not(String),
 }
 
-pub fn test(path: Option<&str>, mode: Mode) -> Result<ExitCode, String> {
+/// `alone` says that no two files run at the same time.
+pub fn test(path: Option<&str>, mode: Mode, alone: bool) -> Result<ExitCode, String> {
     let start = Instant::now();
     heap::start();
     let found = find::find(path).and_then(|found| match found.is_empty() {
@@ -62,7 +63,7 @@ pub fn test(path: Option<&str>, mode: Mode) -> Result<ExitCode, String> {
             return Ok(NOTHING.into());
         }
     };
-    run_all(&found, mode, start).map_err(|e| look::error(&format!("cannot run tests: {e}")))
+    run_all(&found, mode, alone, start).map_err(|e| look::error(&format!("cannot run tests: {e}")))
 }
 
 // ---- compiling ----
@@ -332,7 +333,7 @@ fn together(loader: &Loader, units: Vec<Unit>) -> Vec<Vec<Unit>> {
 // ---- running ----
 
 /// Compiles all files, runs them in order and reports.
-fn run_all(found: &[Found], mode: Mode, start: Instant) -> std::io::Result<ExitCode> {
+fn run_all(found: &[Found], mode: Mode, alone: bool, start: Instant) -> std::io::Result<ExitCode> {
     let mark = run::mark();
     // SAFETY: this is still the only thread, so nothing reads the environment meanwhile.
     unsafe { std::env::set_var("AMY_TEST", &mark) };
@@ -342,7 +343,10 @@ fn run_all(found: &[Found], mode: Mode, start: Instant) -> std::io::Result<ExitC
     let pieces = pieces::divide(found, if mode.checks() { 1 } else { processors });
     let orders = if mode.checks() { None } else { Orders::new(pieces.len()) };
     let tests = Tests { pieces: &pieces, paths, mark, runner: std::process::id() };
-    let mut processes = Processes::new(found, &tests, orders.as_ref(), processors);
+    // Each process has so much of the memory for itself.
+    const SHARE: u64 = 2 << 30;
+    let most = if alone { 1 } else { processors.min((memory::size() / SHARE) as usize) };
+    let mut processes = Processes::new(found, &tests, orders.as_ref(), most);
     let mut wake = None;
     if orders.is_some() {
         let (news, waker) = std::io::pipe()?;

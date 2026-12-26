@@ -3,6 +3,7 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const IMPORT: &str = "import { test } from \"test\"\n";
 
@@ -415,6 +416,36 @@ export function open(): Store {
     let lines = ran.out.lines().filter(|line| ["start", "end", "  ✖ 4"].iter().any(|start| line.starts_with(start)) && !line.contains('›'));
     assert_eq!(lines.map(|line| line.to_string() + "\n").collect::<String>(), wanted);
     has(&ran, &["  46 passed   1 failed   2 files incomplete   47 total   TIME\n"]);
+    let alone = project.run(&["test", "--one-by-one"]);
+    assert!((alone.out, alone.err, alone.status) == (ran.out, ran.err, ran.status), "it prints something else one by one");
+}
+
+/// Whatever ends a file that runs next to others, such as a system without memory: alone, it passes.
+#[test]
+fn a_file_that_only_fails_next_to_others_passes() {
+    let project = Project::new("killed");
+    for name in ["a", "b"] {
+        project.tests(&format!("{name}.test.amy"), "test(\"calculates\", t => { let s = 1; for (let i = 0; i < 100000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) })");
+    }
+    // The first process runs `a`, and its helper `b`, which it has to be doing when it is killed. On a busy computer it needs longer
+    // to begin, but `b` takes many times as long as that. If it had not begun, all passes without a word.
+    let killed_after = |time: u64| {
+        let mut running = project.command(&["test"]).stdout(Stdio::piped()).spawn().unwrap();
+        let helper = loop {
+            let children = Command::new("pgrep").args(["-P", &running.id().to_string()]).output().unwrap();
+            if let Some(helper) = String::from_utf8(children.stdout).unwrap().lines().nth(1) {
+                break helper.to_string();
+            }
+            assert!(running.try_wait().unwrap().is_none(), "it had no helper");
+        };
+        std::thread::sleep(Duration::from_millis(time));
+        Command::new("kill").args(["-9", &helper]).output().unwrap();
+        let output = running.wait_with_output().unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success() && out.contains("\n  2 passed   2 total"), "{out}");
+        out.contains("b.test.amy\n    It failed next to other files, but passes alone")
+    };
+    assert!([100, 500, 2500].into_iter().any(killed_after), "nothing says that a file failed");
 }
 
 /// Several threads compile a big file, each a part of it. Nobody can tell. A block at the end keeps the same file in one piece.

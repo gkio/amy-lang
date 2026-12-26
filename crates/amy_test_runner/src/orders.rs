@@ -137,6 +137,11 @@ impl Orders {
         self.all[piece * NUMBERS + TAKEN].compare_exchange(0, process as u64 + 1, Ordering::AcqRel, Ordering::Relaxed).is_ok()
     }
 
+    /// Whether this one may run next to others.
+    pub fn is_beside(&self, piece: usize) -> bool {
+        self.kind(piece) == RUN_BESIDE
+    }
+
     /// Whether a helper could take this one.
     pub fn is_left(&self, piece: usize) -> bool {
         matches!(self.state(piece), State::Left { beside: true })
@@ -150,6 +155,16 @@ impl Orders {
     /// From now on, the first process has help. Only for when all orders are there.
     pub fn help(&self) {
         self.helped.store(1, Ordering::Release);
+    }
+
+    pub fn is_helped(&self) -> bool {
+        self.helped.load(Ordering::Acquire) != 0
+    }
+
+    /// Has the first process run a file again, now without help. Only for when no process is left.
+    pub fn again(&self, piece: usize) {
+        self.helped.store(0, Ordering::Release);
+        self.all[piece * NUMBERS + TAKEN].store(0, Ordering::Release);
     }
 
     /// Runs files that nobody has taken, beginning with the piece `next`, and helpers only those that run next to others. Returns
@@ -183,7 +198,7 @@ impl Orders {
             next += of;
             let kind = self.kind(start);
             let is_mine = match kind {
-                RUN_BESIDE if process != FIRST || self.helped.load(Ordering::Acquire) == 0 => true,
+                RUN_BESIDE if process != FIRST || !self.is_helped() => true,
                 RUN_BESIDE => {
                     let is_for_me = |piece: &usize| matches!(self.kind(*piece), RUN | RUN_WITH_LOG | STOP);
                     Some(start) > *last.get_or_insert_with(|| (start..pieces.len()).rfind(is_for_me))

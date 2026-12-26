@@ -2,19 +2,30 @@
 //!
 //! The first one starts right away and runs everything in order. If that takes long, it gets helpers for the files that nothing
 //! outside of their program notices, one for each fast processor. All others still run one after another.
+//!
+//! `reach.rs` in the checker says which files those are. On macOS, nothing depends on that being right: the system ends a helper
+//! before it does anything that others could notice. Everywhere, a file that may have failed because of others runs again alone.
 use super::find::Found;
 use super::log::Log;
 use super::orders::{Orders, State, Tests, FIRST};
-use super::report::Report;
+use super::report::{Counts, Report};
 use super::run::{nonsense, Event, Running, LONGEST_WAIT, SHORTEST};
 use super::{Builder, Built};
 use amy_system::memory;
 use std::io::{Error, PipeReader, PipeWriter, Read, Result};
+use std::os::unix::process::ExitStatusExt;
+use std::process::ExitStatus;
 use std::thread::ScopedJoinHandle;
 use std::time::{Duration, Instant};
 
-/// Most tests are over sooner than helpers could start.
-const LONG: Duration = Duration::from_millis(5);
+/// Most tests are over sooner than helpers could start, which takes them about as long.
+const LONG: Duration = Duration::from_millis(10);
+
+/// Whether helpers cannot do anything that others could notice, whatever they run.
+const SHUT_IN: bool = cfg!(target_os = "macos");
+
+/// The signal that ends a process in any case.
+const KILLED: i32 = 9;
 
 pub struct Processes<'a, 'scope> {
     found: &'a [Found],
@@ -32,16 +43,17 @@ pub struct Processes<'a, 'scope> {
     /// open there. So there are no copies before they are done.
     pub threads: Vec<ScopedJoinHandle<'scope, ()>>,
     done: Option<Instant>,
-    /// Whether the first process has or had help, and whether no file is left for more.
-    helped: bool,
+    /// Whether there are enough processes, or no file is left for more.
     enough: bool,
+    /// Files that failed next to others, and maybe because of that, with the counts before and after them.
+    doubtful: Vec<(usize, Counts, Counts)>,
 }
 
 impl<'a> Processes<'a, '_> {
     pub fn new(found: &'a [Found], tests: &'a Tests<'a>, orders: Option<&'a Orders>, most: usize) -> Self {
         let starts = tests.pieces.iter().enumerate().filter(|(_, piece)| piece.part == 0).map(|(start, _)| start).collect();
         let most = if orders.is_some() { most.clamp(1, found.len()) } else { 1 };
-        Processes { found, tests, orders, starts, running: (0..=most).map(|_| None).collect(), logs: vec![None; most], alive: None, threads: Vec::new(), done: None, helped: false, enough: most == 1 }
+        Processes { found, tests, orders, starts, running: (0..=most).map(|_| None).collect(), logs: vec![None; most], alive: None, threads: Vec::new(), done: None, enough: most == 1, doubtful: Vec::new() }
     }
 
     /// Starts one that runs what is left from `file` on.
@@ -63,6 +75,12 @@ impl<'a> Processes<'a, '_> {
                     let _ = end.read(&mut [0]);
                     memory::exit_now(1)
                 });
+                // Without help, the first one runs everything.
+                #[cfg(target_os = "macos")]
+                if !memory::shut_in() {
+                    return 0;
+                }
+                orders.help();
             }
             // SAFETY: this is a new process.
             unsafe { orders.follow(process, self.starts[file], self.tests, news) }
@@ -83,12 +101,28 @@ impl<'a> Processes<'a, '_> {
                 State::Taken(process) => {
                     let logs = self.orders.is_some_and(|orders| orders.logs(piece));
                     self.running(process).use_log(logs);
-                    return self.read(process, file, report);
+                    let before = report.counts();
+                    let status = self.read(process, file, report)?;
+                    let may_be_disturbed = self.orders.is_some_and(|orders| orders.is_beside(piece) && orders.is_helped());
+                    // Whoever is shut in and does more than it may is killed. Then all other failures are its own.
+                    let may_be_why = !SHUT_IN || status.is_some_and(|status| status.signal() == Some(KILLED));
+                    if may_be_disturbed && may_be_why && report.counts().bad() > before.bad() {
+                        self.doubtful.push((file, before, report.counts()));
+                    }
+                    return Ok(());
                 }
                 State::Broken | State::Elsewhere => break,
                 // The first one may be ahead already.
-                State::Left { beside: true } if self.helped => {
+                State::Left { beside: true } if self.orders.is_some_and(Orders::is_helped) => {
                     std::thread::sleep(SHORTEST);
+                    // One can end between two files, such as if the system has no memory left. In this order, since it could
+                    // have begun with this one just before.
+                    for process in FIRST + 1..self.logs.len() {
+                        let is_over = self.running[process].as_mut().is_some_and(Running::is_over);
+                        if is_over && matches!(state(self.orders), State::Left { .. }) {
+                            self.drain(process, report)?;
+                        }
+                    }
                     self.help(file, report)?;
                 }
                 now @ (State::Left { .. } | State::Unknown) => match (&mut self.running[FIRST], now) {
@@ -149,8 +183,6 @@ impl<'a> Processes<'a, '_> {
         if self.alive.is_none() {
             self.alive = Some(std::io::pipe()?);
         }
-        self.helped = true;
-        orders.help();
         // SAFETY: all other threads have ended.
         missing.into_iter().take(left).try_for_each(|process| unsafe { self.start(process, file, None, || {}) })
     }
@@ -161,8 +193,8 @@ impl<'a> Processes<'a, '_> {
         }
     }
 
-    /// Reports what a process says until a file is over.
-    fn read(&mut self, process: usize, file: usize, report: &mut Report) -> Result<()> {
+    /// Reports what a process says until a file is over. Returns how the process ended, if it did.
+    fn read(&mut self, process: usize, file: usize, report: &mut Report) -> Result<Option<ExitStatus>> {
         let path = &self.found[file].path;
         // Whether it got to the end of the file, and why nothing more it says can be trusted.
         let (mut complete, mut damaged) = (false, None);
@@ -187,7 +219,7 @@ impl<'a> Processes<'a, '_> {
             };
             match event {
                 Event::Output(bytes) => report.output(&bytes)?,
-                Event::Over if complete => return Ok(()),
+                Event::Over if complete => return Ok(None),
                 event if complete || matches!(event, Event::Over) => {
                     damaged = Some(nonsense());
                     break self.running(process).kill();
@@ -210,7 +242,7 @@ impl<'a> Processes<'a, '_> {
             let why = damaged.map_or(status.to_string(), |e| e.to_string());
             report.stopped(path, complete, &why)?;
         }
-        Ok(())
+        Ok(Some(status))
     }
 
     fn running(&mut self, process: usize) -> &mut Running {
@@ -230,14 +262,45 @@ impl<'a> Processes<'a, '_> {
         Ok(())
     }
 
-    /// Waits for all of them, after the last file.
+    /// Waits for all of them, after the last file, and looks again at what may have failed only because others ran.
     pub fn end(&mut self, report: &mut Report) -> Result<()> {
         for process in 0..self.running.len() {
             while self.running[process].is_some() {
                 self.drain(process, report)?;
             }
         }
+        for (file, before, after) in std::mem::take(&mut self.doubtful) {
+            if let Some(passed) = self.passes_alone(file)? {
+                report.passes_alone(&self.found[file].path, before, after, passed)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Runs a file as if there were no others, and without a report. Returns how many tests passed if nothing failed.
+    fn passes_alone(&mut self, file: usize) -> Result<Option<usize>> {
+        self.join();
+        self.orders.expect("only these have helpers").again(self.starts[file]);
+        // SAFETY: all other threads have ended.
+        unsafe { self.start(FIRST, file, None, || {})? };
+        let running = self.running(FIRST);
+        let (mut passed, mut complete, mut failed) = (0, false, false);
+        loop {
+            match running.next() {
+                Ok(None) => break,
+                Ok(Some(Event::Output(_) | Event::Begin { .. } | Event::Over)) => {}
+                Ok(Some(Event::Done { checks: 1.. })) => passed += 1,
+                Ok(Some(Event::Complete)) => complete = true,
+                Ok(Some(_)) => failed = true,
+                Err(_) => {
+                    failed = true;
+                    break running.kill();
+                }
+            }
+        }
+        let status = running.end()?;
+        self.running[FIRST] = None;
+        Ok((status.success() && complete && !failed).then_some(passed))
     }
 }
 

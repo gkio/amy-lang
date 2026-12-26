@@ -175,6 +175,13 @@ impl Running {
         Ok(!self.waits() || self.output.get_mut().hears(time)?)
     }
 
+    /// Whether the process has ended. There can still be something to read.
+    pub fn is_over(&mut self) -> bool {
+        let output = self.output.get_mut();
+        // It cannot be read any more if it fails.
+        output.hears(Duration::ZERO).is_err() || output.ended
+    }
+
     /// What happens next, or `None` when the program has ended. Fails if a message makes no sense.
     pub fn next(&mut self) -> Result<Option<Event>> {
         let bytes = self.output.fill_buf()?;

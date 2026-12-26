@@ -393,16 +393,20 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 ### `amy test` runs files side by side that nothing outside notices
 
 - **Why:** one process ran all files, one after another, whatever they did. The other processors only compiled.
-- **Decision:** `reach.rs` goes through all that a file can reach: calls, functions whose address is taken, kept ones, and what frees a value. If that leads only to C functions that calculate, print or shape letters, the
+- **Decision:** `reach.rs` goes through all that a file can reach: calls, functions whose address is taken, kept ones, and what frees a value. If that leads only to C functions that calculate or print, each of them named in a list, the
   file can run next to others, and nobody has to say so. All others keep their one process and their order: files, network, processes, terminal, sound, windows, the time, threads, and each C function that is not on the list. `processes.rs`
-  starts helpers, up to one process for each fast processor, once everything is compiled and tests still run 5 ms later. Each process takes files in their order, and the report reads them in that order. So it keeps nothing: a process whose log
+  starts helpers, up to one process for each fast processor and 2 GB of memory, once everything is compiled and tests still run 10 ms later. Each process takes files in their order, and the report reads them in that order. So it keeps nothing: a process whose log
   is full waits until it is its turn. Go prints packages in the same way, but keeps the output.
+- **If the list is wrong:** on macOS, each helper shuts itself in with `sandbox_init`, and the system ends it as soon as it opens a file, uses the network, or starts or signals a process. With a list that
+  named every C function harmless, 24 files that share a path and a port and start processes still all passed, as they do one by one. If a helper cannot shut itself in, such as inside another sandbox, all run in one row. Linux has no such net yet, only
+  the list. A file that was killed next to others, and on Linux one that failed in any way, runs again alone at the end, and the report says if it passes then.
 - **Also:** the first process no longer ends in front of a file that has an executable or that does not compile, nor where a file writes to the pipe instead of the log. Each time, a new one had to wait until everything was compiled.
 - **Not taken:** a flag, as Bun and Deno have it, since nobody would know which files are safe. A process for each test, as cargo-nextest does it: starting them takes longer than most tests. Helpers from the start: a copy of the process takes about
-  0.4 ms, and 1,000 quick tests are done after 24. By what a file imports: `"ui"` imports windows, but most tests of it never open one.
-- **Cost:** 1.3 to 1.7 % more instructions to compile many files, none for a single one. 1 MiB at most for the output of each helper.
-- **Numbers** (M1 Max with 8 fast cores, load 14 to 27, old and new in turns): 96 files that calculate 1.38 → 0.34 s (median of 7; the least 1.33 → 0.22), with 41 → 61 MiB for all processes. `apps`, where most of the time goes to files that need the system: 9.6 → 6.9 s. The tests of
-  `"ui"` 1.24 → 0.98. 1,000 quick tests in 100 files stay at 24 ms, a single file at 14.
+  0.4 ms, and 1,000 quick tests are done after 24. By what a file imports, since the compiler knows better what it calls. Whole files of the library as harmless: then a new C function
+  in them would be so as well. Fonts: macOS asks another process for them, so tests of `"ui"` stay in the row (they took 0.98 instead of 1.24 s next to each other).
+- **Cost:** 1.3 to 1.7 % more instructions to compile many files, none for a single one. 1 MiB at most for the output of each helper, and 11 ms of processor time to shut one in.
+- **Numbers** (M1 Max with 8 fast cores, load 14 to 27, old and new in turns): 96 files that calculate 1.38 → 0.34 s (median of 7; the least 1.33 → 0.22), with 41 → 61 MiB for all processes. `apps`, where most of the time goes to files that need the system: 9.6 → 6.9 s. 1,000 quick
+  tests in 100 files stay at 24 ms, a single file at 14. Helpers did not shut themselves in yet then. Since they do: 10.8 → 1.6 s for the 96 files, on a computer with a load of 260 (median of 5, in turns).
 - **Left:** helpers wait until the last file is compiled, also if that is one for `clang`. `amy test --sanitize` still runs one after another.
 
 ### LSP tests reuse their large-stack workers

@@ -3,6 +3,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_short, c_void};
 use std::fs::File;
 use std::io::{Error, ErrorKind};
 use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -46,6 +48,8 @@ mod system {
     /// All libraries of this process.
     pub const EVERYWHERE: *mut c_void = -2isize as *mut c_void;
     pub const SIGBUS: c_int = 10;
+    pub const PAGES: c_int = 200;
+    pub const PAGE_SIZE: c_int = 29;
     pub type PollCount = c_uint;
 }
 #[cfg(target_os = "linux")]
@@ -55,9 +59,11 @@ mod system {
     pub const UNRESERVED: c_int = 0x4000;
     pub const EVERYWHERE: *mut c_void = std::ptr::null_mut();
     pub const SIGBUS: c_int = 7;
+    pub const PAGES: c_int = 85;
+    pub const PAGE_SIZE: c_int = 30;
     pub type PollCount = c_ulong;
 }
-use system::{ANONYMOUS, EVERYWHERE, PollCount, SIGBUS, UNRESERVED};
+use system::{ANONYMOUS, EVERYWHERE, PAGES, PAGE_SIZE, PollCount, SIGBUS, UNRESERVED};
 
 /// Rust ignores SIGPIPE, and has its own actions for SIGSEGV and SIGBUS. Programs start with the defaults.
 const CHANGED: [c_int; 3] = [13, 11, SIGBUS];
@@ -316,6 +322,38 @@ pub fn is_running(process: u32) -> bool {
     unsafe { kill(process as c_int, NOTHING) == 0 || Error::last_os_error().kind() == ErrorKind::PermissionDenied }
 }
 
+/// From now on, the system ends this process as soon as it uses a file, the network, another process or anything else outside of
+/// itself, instead of doing that. It can still use its memory, and what is open. Returns whether that works: not inside of
+/// another sandbox.
+#[cfg(target_os = "macos")]
+pub fn shut_in() -> bool {
+    // The last one is for `sandbox_init` itself.
+    const RULES: &CStr = c"(version 1)(deny default (with send-signal SIGKILL))(allow signal (target self))(allow mach-priv-host-port)";
+    // Apple advises against it, so it may be gone one day.
+    let Some(address) = function(c"sandbox_init") else { return false };
+    // If it does not work, it also prints that, which nobody wants to know.
+    let (Ok(nothing), Ok(errors)) = (File::options().write(true).open("/dev/null"), std::io::stderr().as_fd().try_clone_to_owned()) else { return false };
+    let mut problem: *mut c_char = std::ptr::null_mut();
+    // SAFETY: that is its type in `sandbox.h`, and the text ends with a zero. The files are open.
+    unsafe {
+        let start: unsafe extern "C" fn(*const c_char, u64, *mut *mut c_char) -> c_int = std::mem::transmute(address);
+        dup2(nothing.as_raw_fd(), 2);
+        let works = start(RULES.as_ptr(), 0, &mut problem) == 0;
+        dup2(errors.as_raw_fd(), 2);
+        works
+    }
+}
+
+/// How much memory this computer has, in bytes.
+pub fn size() -> u64 {
+    unsafe extern "C" {
+        fn sysconf(name: c_int) -> std::ffi::c_long;
+    }
+    // SAFETY: these only ask.
+    let (pages, page) = unsafe { (sysconf(PAGES), sysconf(PAGE_SIZE)) };
+    pages.max(0) as u64 * page.max(0) as u64
+}
+
 /// Ends this process at once, whatever its other threads are doing.
 pub fn exit_now(status: i32) -> ! {
     // SAFETY: nothing comes after it.
@@ -395,4 +433,24 @@ pub fn wait_for(file: BorrowedFd, time: Duration) -> Result<bool, Error> {
         -1 if Error::last_os_error().kind() != ErrorKind::Interrupted => Err(Error::last_os_error()),
         found => Ok(found > 0),
     }
+}
+
+/// `amy test` relies on this: a helper that does more than calculate ends, and nobody else notices anything.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_that_is_shut_in_cannot_open_files() {
+    let ends = |run: fn()| {
+        let shut_in = || {
+            if !shut_in() {
+                return 2;
+            }
+            run();
+            0
+        };
+        // SAFETY: the copy only needs memory, which macOS makes sure of when it copies a process with threads.
+        let copy = unsafe { fork_and(std::io::stdout().as_fd(), shut_in) };
+        copy.and_then(|mut copy| copy.wait()).unwrap()
+    };
+    assert_eq!(ends(|| drop(std::hint::black_box(vec![1; 1 << 20]))).code(), Some(0));
+    assert_eq!(ends(|| drop(File::open("/dev/null"))).signal(), Some(KILLED));
 }

@@ -1497,7 +1497,6 @@ impl<'a> Checker<'a> {
         let standard = self.modules[self.decls[decl].module].standard;
         let mathematics = !func.params.is_empty() && by_value.chain([ret]).all(|t| self.types.is_float(t));
         let name = func.symbol.text();
-        let declared = self.modules[self.decls[decl].module].source;
         let quiet = MEMORY.contains(&name) || SPECIAL_NAMES.contains(&name) || QUIET.iter().any(|group| group.contains(&name));
         self.externs.push(Extern {
             name: func.symbol,
@@ -1506,7 +1505,7 @@ impl<'a> Checker<'a> {
             variadic: func.variadic,
             noticeable: !standard && !mathematics && !quiet,
             pure: standard && mathematics,
-            inward: reach::is_inward(standard, self.sources.path(declared), name),
+            inward: reach::is_inward(standard, mathematics, name),
             module: self.decls[decl].module,
         });
         // Whoever calls it finds it above, and has nothing to add to what is wrong here.

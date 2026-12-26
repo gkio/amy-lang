@@ -2,6 +2,7 @@
 //! survives the program. Each process that runs tests has its own.
 use amy_system::memory;
 use std::io::{ErrorKind, Result, Write};
+use std::os::unix::process::parent_id;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -70,7 +71,8 @@ impl Log {
             let used = written.wrapping_sub(self.read.load(Ordering::Acquire)) as usize;
             let room = SIZE.saturating_sub(used);
             if room == 0 {
-                if !memory::is_running(self.reader) {
+                // A helper may not ask about other processes, but whose child it is.
+                if parent_id() != self.reader && !memory::is_running(self.reader) {
                     std::process::exit(1);
                 }
                 std::thread::sleep(PAUSE);

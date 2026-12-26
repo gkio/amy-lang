@@ -9,17 +9,20 @@ use amy_ast::intern::{Map, Set};
 use amy_hir::types::{Ty, T};
 use amy_hir::{Callee, Function, E, K, SPECIAL_NAMES};
 
-/// The files of the standard library whose functions of C only calculate, print, end the program, or ask macOS to shape and
-/// draw letters in memory. Files, the network, windows, sound, the terminal and the time are missing, and so are threads:
-/// they use all processors by themselves, and wait for a time.
-const INWARD_FILES: [&str; 14] = [
-    "std/core.amy", "std/json.amy", "std/log.amy", "std/math.amy", "std/process.amy", "std/test.amy", "std/ui.amy", "std/ui/css/box.amy",
-    "std/ui/css/color.amy", "std/ui/fonts.amy", "std/ui/image.amy", "std/ui/paint.amy", "std/ui/state.amy", "std/ui/text.amy",
+/// What the library calls besides memory and numbers when a program prints, fails, ends, or runs tests. Each one is named here, so
+/// that no file runs next to others because somebody gave the library a new function of C. In doubt it is missing, which only costs
+/// time: threads, since they use all processors by themselves, whatever asks for the time, and fonts. `getenv` is here, since
+/// nothing here changes the environment.
+const HARMLESS: [&str; 25] = [
+    "_exit", "amy_add", "amy_argument", "amy_call", "amy_calls", "amy_cleanUp", "amy_counts", "amy_failure", "amy_frame", "amy_output", "amy_places",
+    "amy_program", "amy_rest", "amy_settings", "amy_share", "amy_shared", "amy_spent", "amy_try", "amy_units", "amy_window", "exit", "getenv",
+    "isatty", "pthread_self", "write",
 ];
 
-/// Whether nobody outside of the program notices what a function of C does, and that notices nothing there.
-pub(crate) fn is_inward(standard: bool, path: &str, name: &str) -> bool {
-    standard && INWARD_FILES.contains(&path) || MEMORY.contains(&name) || SPECIAL_NAMES.contains(&name) || INWARD.contains(&name)
+/// Whether nobody outside of the program notices what a function of C does, and that notices nothing there. `mathematics` says that
+/// it only takes and returns fractions. On macOS, the system checks this too: see `shut_in` in `amy_system`.
+pub(crate) fn is_inward(standard: bool, mathematics: bool, name: &str) -> bool {
+    standard && (mathematics || HARMLESS.contains(&name)) || MEMORY.contains(&name) || SPECIAL_NAMES.contains(&name) || INWARD.contains(&name)
 }
 
 /// What code can lead to.
