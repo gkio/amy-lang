@@ -135,18 +135,19 @@ impl Checker<'_> {
         Ok(node(K::Catch(body.into(), handler.into()), ty, span))
     }
 
-    /// The answer to `__hasDrop<T>()` as a condition of the standard library: whether freeing a `T` runs a `drop` that does more
-    /// than freeing arrays, texts and maps. It is known here already, so that nothing at all is made of the other way.
-    pub(super) fn asks_for_drop(&mut self, cond: Id<Expr>) -> Res<Option<bool>> {
+    /// The answer to a condition of the standard library that only depends on a type. It is known here already, so that nothing at
+    /// all is made of the other way, and the two sides of a `?:` can have different types. `__hasDrop<T>()` is whether freeing a
+    /// `T` runs a `drop` that does more than freeing arrays, texts and maps, and `__hasManyFields<T>()` whether it has more than 256.
+    pub(super) fn known_by_type(&mut self, cond: Id<Expr>) -> Res<Option<bool>> {
         let ast = self.ast();
         if self.modules[self.module].standard
             && let ExprKind::Call(callee, _) = ast.exprs[cond].kind
             && let ExprKind::Generic(name, types) = ast.exprs[callee].kind
             && let (ExprKind::Ident(name), Some(ty)) = (ast.exprs[name].kind, types.ids().next())
-            && name.text() == "__hasDrop"
+            && let asked @ ("__hasDrop" | "__hasManyFields") = name.text()
         {
             let ty = self.ty(ast.types[ty])?;
-            return self.has_drop(ty).map(Some);
+            return Ok(Some(if asked == "__hasDrop" { self.has_drop(ty)? } else { self.fields(ty)?.len() > 256 }));
         }
         Ok(None)
     }
@@ -180,7 +181,7 @@ impl Checker<'_> {
         let stmts: Vec<_> = handler.ids().map(|stmt| ast.stmts[stmt].kind).collect();
         let (Some(name), [StmtKind::If(cond, _, other), StmtKind::Throw(thrown)]) = (name, &stmts[..]) else { return Ok(false) };
         let (ExprKind::Ident(name), ExprKind::Ident(thrown)) = (ast.exprs[name].kind, ast.exprs[*thrown].kind) else { return Ok(false) };
-        Ok(name == thrown && other.ids().next().is_none() && self.asks_for_drop(*cond)? == Some(false))
+        Ok(name == thrown && other.ids().next().is_none() && self.known_by_type(*cond)? == Some(false))
     }
 
     /// Takes the error out of the local it arrived in.

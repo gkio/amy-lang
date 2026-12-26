@@ -297,6 +297,31 @@ print(pictures.length)\n",
     }
 }
 
+/// JSON notes which fields were there: for up to 256 in place, for more elsewhere.
+#[test]
+fn json_has_any_number_of_fields() {
+    let mut code = String::from("struct Part { id: i64\n  mut drop() { print(`free ${this.id}`) } }\n");
+    code += "function read<T>(text: string): T | null { try { return try JSON.parse<T>(text) } catch (error) { print(error.message); return null } }\n";
+    let mut expected = String::new();
+    for n in [256, 257, 1000] {
+        let last = n - 1;
+        let fields = |ty: &str| (0..last).map(|i| format!("  f{i}: i64\n")).chain([format!("  f{last}: {ty}\n")]).collect::<String>();
+        let values = (0..last).map(|i| format!("\"f{i}\":{i}")).collect::<Vec<_>>().join(",");
+        code += &format!("struct Plain{n} {{\n{}}}\nstruct Parts{n} {{\n{}}}\n", fields("string"), fields("Part"));
+        // All of them with the last one twice, and without it. Then the same with a `drop`, where the last thing is wrong.
+        code += &format!("const plain{n} = read<Plain{n}>(`{{{values},\"f{last}\":\"a\",\"f{last}\":\"b\"}}`)\n");
+        code += &format!("if (plain{n} != null) print(`${{plain{n}.f0}} ${{plain{n}.f{}}} ${{plain{n}.f{last}}}`)\n", last - 1);
+        code += &format!("print(read<Plain{n}>(`{{{values}}}`) == null)\n");
+        code += &format!("print(read<Parts{n}>(`{{{values}}}`) == null)\n");
+        code += &format!("print(read<Parts{n}>(`{{{values},\"f{last}\":{{\"id\":1}},\"f{last}\":{{\"id\":2}},\"f0\":[]}}`) == null)\n");
+        let missing = format!("line 1, column 1: `f{last}` is missing in this object\ntrue\n");
+        let column = values.len() + format!("{{,\"f{last}\":{{\"id\":1}},\"f{last}\":{{\"id\":2}},\"f0\":[").len();
+        expected += &format!("0 {} b\n{missing}{missing}free 1\nfree 2\nline 1, column {column}: expected a whole number, found `[`\ntrue\n", last - 1);
+    }
+    let output = amy().args(["run", "--sanitize"]).arg(source("fields", &code)).output().unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), expected, "{}", String::from_utf8_lossy(&output.stderr));
+}
+
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the
 /// readers of JSON, that took up to a quarter longer.
 #[cfg(target_os = "macos")]

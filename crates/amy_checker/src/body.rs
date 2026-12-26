@@ -126,7 +126,7 @@ impl Checker<'_> {
                 self.f.in_unsafe = outer;
                 block?
             }
-            StmtKind::If(cond, then, other) if let Some(holds) = self.asks_for_drop(cond)? => self.block(if holds { then } else { other }, span)?,
+            StmtKind::If(cond, then, other) if let Some(holds) = self.known_by_type(cond)? => self.block(if holds { then } else { other }, span)?,
             StmtKind::If(cond, then, other) => {
                 let (cond, yes, no) = self.test(cond)?;
                 self.f.known = yes;
@@ -1807,6 +1807,7 @@ impl Checker<'_> {
                 }
                 e
             }
+            ExprKind::Cond(cond, a, b) if let Some(holds) = self.known_by_type(cond)? => self.expr(if holds { a } else { b }, hint)?,
             ExprKind::Cond(cond, a, b) => {
                 let before = self.f.known.clone();
                 let (cond, yes, no) = self.test(cond)?;

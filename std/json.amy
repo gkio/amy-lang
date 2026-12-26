@@ -880,7 +880,7 @@ function readEight(bytes: u64): u64 {
   return ((pairs & 0xff000000ff) * 0xf424000000064 + (pairs >> 16 & 0xff000000ff) * 0x271000000001) >> 32;
 }
 
-/// Which fields of an object were there.
+/// Which fields of an object were there, for up to 256.
 struct Seen {
   a: u64
   b: u64
@@ -897,6 +897,20 @@ struct Seen {
   has(i: i64): bool {
     unsafe { return ((__address(this) as Ptr<u64>)[i >> 6] >> (i as u64) & 1) == 1; }
   }
+}
+
+/// The same for more than 256 fields, which need memory.
+struct ManySeen {
+  all: bool[]
+
+  mut add(i: i64): bool {
+    const before = this.has(i);
+    while (this.all.length <= i) this.all.push(false);
+    this.all[i] = true;
+    return before;
+  }
+
+  has(i: i64): bool { return i < this.all.length && this.all[i]; }
 }
 
 // ---- types ----
@@ -1061,7 +1075,7 @@ extend<V> Map<string, V> {
 /// Any struct.
 extend<T> T {
   mut _readJson(mut json: Reader) throws {
-    let seen: Seen = { a: 0, b: 0, c: 0, d: 0 };
+    let seen = __hasManyFields<T>() ? ({ all: [] } as ManySeen) : ({ a: 0, b: 0, c: 0, d: 0 } as Seen);
     try {
       try json.next();
       const first = json.place();
@@ -1123,7 +1137,7 @@ extend<T> T {
   }
 
   /// Frees the fields that were read when an error ends the rest.
-  mut _dropSeen(seen: Seen) {
+  mut _dropSeen<S>(seen: S) {
     let i = 0;
     for (const key in this) { if (seen.has(i)) unsafe { __drop(this[key]); } i++; }
   }
