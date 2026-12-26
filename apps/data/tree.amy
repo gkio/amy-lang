@@ -1,0 +1,301 @@
+//! What stands in a data file, as one list of small nodes, whether it is JSON or YAML. What belongs to a list or an object comes right behind it, each
+//! with its own parts, and in an object keys and values take turns. So nothing needs a list of its parts. Pure.
+import { Lines } from "../problems/lines"
+
+/// `Alias` is `*name` of YAML and leads to another node.
+export enum Kind { Null, Bool, Number, Text, List, Object, Alias }
+
+/// How a value was written. JSON has `Double`, `Plain` and `Flow`, which is `[ ]` and `{ }`. `Pair` is an object without braces in a list, as in `[a: b]`,
+/// and `Empty` a value that is not there, as behind `key:`.
+export enum Style { Empty, Plain, Single, Double, Literal, Folded, Flow, Block, Pair }
+
+export struct Node {
+  start: u32
+  end: u32
+  /// Of a list or an object, the node behind all that belongs to it. As long as it is being read, the one around it.
+  /// Of an alias, the node it leads to. Of all others, the number of its text in `made`, or 0 if it stands in the file as it is.
+  link: u32
+  kind: Kind
+  style: Style
+  /// Whether it is in `marks`.
+  isMarked: bool
+}
+
+/// `&name` and `!tag` in front of a node. The places are 0 if there is none.
+export struct Marked {
+  node: u32
+  anchor: u32 = 0
+  anchorEnd: u32 = 0
+  tag: u32 = 0
+  tagEnd: u32 = 0
+  /// What a tag stands for, if it is not only a name.
+  full: string = ""
+}
+
+export struct Comment { start: u32, end: u32 }
+
+/// What is wrong at a place, in bytes.
+export struct Mistake { start: i64, end: i64, message: string }
+
+/// A key that an object has twice.
+export struct Double { first: i64, second: i64 }
+
+/// A key and its value.
+export struct Pair { key: i64, value: i64 }
+
+/// One step to a value: a key, or a position in a list.
+export type Step = string | i64
+
+/// The first node stands for nothing, so 0 is no node.
+export struct Data {
+  text: string
+  nodes: Node[]
+  /// One for each document. JSON has one, and YAML any number.
+  roots: i64[]
+  comments: Comment[]
+  marks: Marked[]
+  /// Texts that are not in the file as they are, one behind the other, and where each ends. The first one stands for nothing.
+  made: string
+  ends: u32[]
+  /// If there is one, `nodes` has what was understood in spite of it.
+  mistakes: Mistake[]
+
+  static of(own text: string): Data {
+    return { text, nodes: [{ start: 0, end: 0, link: 0, kind: Kind.Null, style: Style.Empty, isMarked: false }], roots: [], comments: [], marks: [], made: "", ends: [0], mistakes: [] }
+  }
+
+  /// Closes a list or an object that a mistake left open, so that every key has a value and the tree can be used.
+  mut mend(node: i64, end: i64): void {
+    let count = 0
+    for (let part = node + 1; part < this.nodes.length; part = this.next(part)) count++
+    if (this.nodes[node].kind == Kind.Object && count % 2 == 1) this.nothing(end)
+    this.nodes[node].link = this.nodes.length as u32
+    this.nodes[node].end = end as u32
+  }
+  /// The last document needs a value, even if there is only a mistake.
+  mut mendRoot(end: i64): void { if (this.roots.length > 0 && this.roots[this.roots.length - 1] >= this.nodes.length) this.nothing(end) }
+  mut nothing(at: i64): void { this.nodes.push({ start: at as u32, end: at as u32, link: 0, kind: Kind.Null, style: Style.Empty, isMarked: false }) }
+
+  /// The value of the first document, or 0 if there is none.
+  root(): i64 { return this.roots.length > 0 ? this.roots[0] : 0 }
+  start(node: i64): i64 { return this.nodes[node].start as i64 }
+  end(node: i64): i64 { return this.nodes[node].end as i64 }
+  style(node: i64): Style { return this.nodes[node].style }
+  /// What it is, or what an alias leads to.
+  kind(node: i64): Kind { return this.nodes[this.real(node)].kind }
+  isAlias(node: i64): bool { return this.nodes[node].kind == Kind.Alias }
+  /// The node an alias leads to, and any other node itself.
+  real(node: i64): i64 { return this.nodes[node].kind == Kind.Alias ? this.nodes[node].link as i64 : node }
+  /// What stands in the file, with quotes.
+  source(node: i64): ref string { return this.text.slice(this.start(node), this.end(node)) }
+
+  /// The value of a text, and a number or `true` as it was written.
+  text(node: i64): ref string {
+    const { start, end, link, kind, style } = this.nodes[this.real(node)]
+    if (kind == Kind.List || kind == Kind.Object) return ""
+    if (link != 0) return this.madeText(link as i64)
+    const quote = style == Style.Double || style == Style.Single ? 1 : 0
+    return this.text.slice(start as i64 + quote, end as i64 - quote)
+  }
+  madeText(number: i64): ref string { return this.made.slice(this.ends[number - 1] as i64, this.ends[number] as i64) }
+  /// What was put into `made` since the last time is one text. Returns its number.
+  mut finish(): i64 {
+    this.ends.push(this.made.length as u32)
+    return this.ends.length - 1
+  }
+  isTrue(node: i64): bool { return this.kind(node) == Kind.Bool && (this.text(node)[0] | 32) == "t" }
+  /// Numbers of YAML can be `0x1f`, `0o17`, `.inf` or `.nan`.
+  number(node: i64): f64 | null {
+    if (this.kind(node) != Kind.Number) return null
+    const text = this.text(node)
+    if (text.startsWith("0x")) return whole(text, 16)
+    if (text.startsWith("0o")) return whole(text, 8)
+    const at = text[0] == "-" || text[0] == "+" ? 1 : 0
+    if (text.length == at + 4 && text[at] == ".") {
+      if ((text[at + 1] | 32) == "i") return text[0] == "-" ? -1.0 / 0.0 : 1.0 / 0.0
+      if ((text[at + 1] | 32) == "n") return 0.0 / 0.0
+    }
+    return parseFloat(text[0] == "+" ? text.slice(1, text.length) : text)
+  }
+
+  /// The parts of a list or an object are from here to `behind`, each `next` to the one before.
+  first(node: i64): i64 { return this.real(node) + 1 }
+  behind(node: i64): i64 {
+    const { link, kind } = this.nodes[this.real(node)]
+    return kind == Kind.List || kind == Kind.Object ? link as i64 : this.first(node)
+  }
+  next(node: i64): i64 {
+    const { link, kind } = this.nodes[node]
+    return kind == Kind.List || kind == Kind.Object ? link as i64 : node + 1
+  }
+
+  /// All values of a list.
+  items(list: i64): i64[] {
+    const items: i64[] = []
+    if (this.kind(list) == Kind.List) for (let node = this.first(list); node < this.behind(list); node = this.next(node)) items.push(node)
+    return items
+  }
+  /// All keys of an object with their values.
+  pairs(object: i64): Pair[] {
+    const pairs: Pair[] = []
+    if (this.kind(object) != Kind.Object) return pairs
+    for (let key = this.first(object); key < this.behind(object);) {
+      const value = this.next(key)
+      pairs.push({ key, value })
+      key = this.next(value)
+    }
+    return pairs
+  }
+
+  /// The value at a key, or 0. If the key is there twice, the last one counts, as in JavaScript.
+  get(object: i64, key: string): i64 {
+    if (this.kind(object) != Kind.Object) return 0
+    let found = 0
+    const behind = this.behind(object)
+    for (let at = this.first(object); at < behind;) {
+      const value = this.next(at)
+      if (this._isKey(at, key)) found = value
+      at = this.next(value)
+    }
+    return found
+  }
+  _isKey(node: i64, key: string): bool {
+    const { kind, style, start, end, link } = this.nodes[node]
+    if (kind == Kind.List || kind == Kind.Object) return false
+    // Most keys have another length.
+    if (kind != Kind.Alias && link == 0 && (end - start) as i64 != key.length + (style == Style.Double || style == Style.Single ? 2 : 0)) return false
+    return this.text(node) == key
+  }
+
+  /// The value that these steps lead to, or 0: `data.at(["packages", 1])`.
+  at(path: Step[]): i64 {
+    let node = this.root()
+    for (const step of path) {
+      switch (step) {
+        case string: node = this.get(node, step)
+        case i64: {
+          if (this.kind(node) != Kind.List || step < 0) return 0
+          const behind = this.behind(node)
+          node = this.first(node)
+          for (let i = 0; i < step && node < behind; i++) node = this.next(node)
+          if (node >= behind) return 0
+        }
+      }
+      if (node == 0) return 0
+    }
+    return node
+  }
+
+  /// The keys of an object together with those that `<<` takes from others. A key of its own counts more, and then the first one that was named.
+  merged(object: i64): Pair[] {
+    const pairs: Pair[] = []
+    let known = new Map<string, bool>()
+    let seen = new Map<i64, bool>()
+    // Sources of sources come right behind their own, so the list is worked off from its end.
+    const waiting: i64[] = [this.real(object)]
+    while (waiting.length > 0) {
+      const one = waiting.pop() ?? 0
+      // What was there before cannot add anything. So a few lines that name each other many times take no longer.
+      if (seen.has(one)) continue
+      seen.set(one, true)
+      const sources: i64[] = []
+      for (const { key, value } of this.pairs(one)) {
+        const isText = this.kind(key) != Kind.List && this.kind(key) != Kind.Object
+        if (isText && this.style(key) == Style.Plain && this.text(key) == "<<") {
+          if (this.kind(value) == Kind.List) for (const item of this.items(value)) sources.push(this.real(item))
+          else sources.push(this.real(value))
+          continue
+        }
+        if (isText) {
+          if (known.has(this.text(key))) continue
+          known.set(this.text(key).clone(), true)
+        }
+        pairs.push({ key, value })
+      }
+      while (sources.length > 0) waiting.push(sources.pop() ?? 0)
+    }
+    return pairs
+  }
+
+  /// All keys that an object has twice, in the order of the file.
+  doubles(): Double[] {
+    const doubles: Double[] = []
+    for (let object = 1; object < this.nodes.length; object++) {
+      if (this.nodes[object].kind != Kind.Object) continue
+      const behind = this.behind(object)
+      let known = new Map<string, i64>()
+      for (let key = object + 1; key < behind; key = this.next(this.next(key))) {
+        const kind = this.kind(key)
+        if (kind == Kind.List || kind == Kind.Object) continue
+        const first = known.get(this.text(key))
+        if (first == null) known.set(this.text(key).clone(), key)
+        else if (this.kind(first) == kind) doubles.push({ first, second: key })
+      }
+    }
+    return doubles
+  }
+
+  /// The name behind `&`, or "".
+  anchor(node: i64): ref string {
+    const at = this._mark(node)
+    return at < 0 || this.marks[at].anchor == 0 && this.marks[at].anchorEnd == 0 ? "" : this.text.slice(this.marks[at].anchor as i64 + 1, this.marks[at].anchorEnd as i64)
+  }
+  /// The whole name of a tag, such as `tag:yaml.org,2002:str` for `!!str`, or "".
+  tag(node: i64): ref string {
+    const at = this._mark(node)
+    return at < 0 ? "" : this.marks[at].full
+  }
+  /// Its place in `marks`, or -1.
+  _mark(node: i64): i64 {
+    if (!this.nodes[node].isMarked) return -1
+    let low = 0
+    let high = this.marks.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if ((this.marks[middle].node as i64) < node) low = middle + 1
+      else high = middle
+    }
+    return low
+  }
+
+  /// What is wrong first, with its line and column, both from 1.
+  said(): string {
+    if (this.mistakes.length == 0) return ""
+    let lines = Lines.of(this.text)
+    const { line, column } = lines.position(this.text, this.mistakes[0].start)
+    return `line ${line}, column ${column}: ${this.mistakes[0].message}`
+  }
+}
+
+function whole(text: string, base: i64): f64 {
+  let number = 0.0
+  for (let i = 2; i < text.length; i++) number = number * (base as f64) + (digitOf(text[i]) as f64)
+  return number
+}
+
+/// The value of a hexadecimal digit, or -1.
+export function digitOf(byte: u8): i64 {
+  if (byte >= "0" && byte <= "9") return (byte - "0") as i64
+  const small = byte | 32
+  return small >= "a" && small <= "f" ? (small - "a") as i64 + 10 : -1
+}
+
+/// Adds a character. What is none becomes U+FFFD.
+export function character(code: i64, mut out: string): void {
+  unsafe {
+    let bytes: u8[4] = __uninit()
+    const length = encode(code, __address(bytes[0]))
+    out += __text(__address(bytes[0]), length)
+  }
+}
+/// Writes the bytes of a character, and returns how many these are.
+export function encode(code: i64, to: Ptr<u8>): i64 {
+  unsafe {
+    let rest = code > 0x10ffff || code >> 11 == 0xd800 >> 11 ? 0xfffd : code
+    if (rest < 0x80) { to[0] = rest as u8; return 1 }
+    const length = rest < 0x800 ? 2 : rest < 0x10000 ? 3 : 4
+    for (let i = length - 1; i > 0; i--) { to[i] = (0x80 | rest & 63) as u8; rest >>= 6 }
+    to[0] = (0xf00 >> length & 0xff | rest) as u8
+    return length
+  }
+}

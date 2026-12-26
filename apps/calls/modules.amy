@@ -1,11 +1,13 @@
 //! Finds the file that an import means, as TypeScript does: a path from the file itself, one from the `paths` in
 //! `tsconfig.json`, or a package that is a part of the project.
 import { exists, readFile } from "fs"
+import { WITH_COMMENTS, readJson } from "../data/json"
+import { Data, Kind } from "../data/tree"
 import { Files, endings } from "./files"
-import { Json, noJson, parseJson } from "./json"
 
 /// Names of modules with what they stand for, relative to a folder. A `*` stands for any text.
-struct Table { folder: string, patterns: Json }
+/// `patterns` is their node in the file, or 0.
+struct Table { folder: string, file: Data, patterns: i64 }
 
 export struct Modules {
   /// The number of each source file, by its path without the ending.
@@ -26,9 +28,10 @@ export struct Modules {
     }
     for (const path of files.settings) modules._paths.set(folderOf(path), try readPaths(path))
     for (const path of files.packages) {
-      const settings = parseJson(try readFile(path))
-      const name = settings.take("name") ?? noJson()
-      modules._packages.set(name.text, { folder: folderOf(path), patterns: settings.take("exports") ?? noJson() })
+      let file = readJson(try readFile(path), WITH_COMMENTS)
+      const name = file.text(file.at(["name"])).clone()
+      const patterns = file.at(["exports"])
+      modules._packages.set(name, { folder: folderOf(path), file, patterns })
     }
     return modules
   }
@@ -70,33 +73,40 @@ export struct Modules {
     const table = this._packages.get(source.slice(0, end))
     if (table == null) return null
     const part = `.${source.slice(end, source.length)}`
-    if (table.patterns.items.length == 0 && table.patterns.text == "") return this._file(join(table.folder, part))
+    const { file, patterns } = table
+    if (patterns == 0 || file.kind(patterns) != Kind.Object && file.kind(patterns) != Kind.List && file.text(patterns) == "") return this._file(join(table.folder, part))
     // Without names of parts, it is all about the package itself.
-    if (!table.patterns.items.some(item => item.key.startsWith("."))) {
-      return part == "." ? this._firstFile(table.patterns, table.folder, "") : null
+    if (!file.pairs(patterns).some(one => file.text(one.key).startsWith("."))) {
+      return part == "." ? this._firstFile(file, patterns, table.folder, "") : null
     }
     return this._inTable(table, part)
   }
 
   /// The longest pattern counts.
   _inTable(table: Table, name: string): i64 | null {
+    const { file } = table
+    const pairs = file.pairs(table.patterns)
     let best = -1
-    for (let i = 0; i < table.patterns.items.length; i++) {
-      const pattern = table.patterns.items[i].key
-      if (matches(pattern, name) && (best < 0 || pattern.length > table.patterns.items[best].key.length)) best = i
+    for (let i = 0; i < pairs.length; i++) {
+      const pattern = file.text(pairs[i].key)
+      if (matches(pattern, name) && (best < 0 || pattern.length > file.text(pairs[best].key).length)) best = i
     }
     if (best < 0) return null
-    const pattern = table.patterns.items[best].key
+    const pattern = file.text(pairs[best].key)
     const star = pattern.indexOf("*")
     const middle = star == null ? "" : name.slice(star, name.length - (pattern.length - star - 1))
-    return this._firstFile(table.patterns.items[best], table.folder, middle)
+    return this._firstFile(file, pairs[best].value, table.folder, middle)
   }
 
-  /// The first of the paths in `value` that is a source file.
-  _firstFile(value: Json, folder: string, middle: string): i64 | null {
-    if (value.text != "") return this._file(join(folder, value.text.replaceAll("*", middle)))
-    for (const item of value.items) {
-      const found = this._firstFile(item, folder, middle)
+  /// The first of the paths at `node` that is a source file.
+  _firstFile(file: Data, node: i64, folder: string, middle: string): i64 | null {
+    if (file.kind(node) == Kind.Text) return this._file(join(folder, file.text(node).replaceAll("*", middle)))
+    for (const item of file.items(node)) {
+      const found = this._firstFile(file, item, folder, middle)
+      if (found != null) return found
+    }
+    for (const { value } of file.pairs(node)) {
+      const found = this._firstFile(file, value, folder, middle)
       if (found != null) return found
     }
     return null
@@ -113,18 +123,17 @@ function matches(pattern: string, name: string): bool {
 /// The `paths` of a `tsconfig.json`, or of the one it extends.
 function readPaths(path: string): Table throws {
   const folder = folderOf(path)
-  const settings = parseJson(try readFile(path))
-  const options = settings.take("compilerOptions") ?? noJson()
-  const paths = options.take("paths")
-  if (paths != null) {
-    const base = options.take("baseUrl") ?? noJson()
-    return { folder: join(folder, base.text), patterns: paths }
+  let file = readJson(try readFile(path), WITH_COMMENTS)
+  const patterns = file.at(["compilerOptions", "paths"])
+  if (patterns != 0) {
+    const base = join(folder, file.text(file.at(["compilerOptions", "baseUrl"])))
+    return { folder: base, file, patterns }
   }
-  const outer = settings.take("extends") ?? noJson()
-  if (!outer.text.startsWith(".")) return { folder: folder, patterns: noJson() }
-  const next = join(folder, outer.text.endsWith(".json") ? outer.text : `${outer.text}.json`)
+  const outer = file.text(file.at(["extends"])).clone()
+  if (!outer.startsWith(".")) return { folder: folder, file, patterns: 0 }
+  const next = join(folder, outer.endsWith(".json") ? outer : `${outer}.json`)
   // TypeScript says so as well, and goes on.
-  if (!exists(next)) { printError(`${path} extends ${outer.text}, which is not there`); return { folder: folder, patterns: noJson() } }
+  if (!exists(next)) { printError(`${path} extends ${outer}, which is not there`); return { folder: folder, file, patterns: 0 } }
   return try readPaths(next)
 }
 

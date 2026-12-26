@@ -38,6 +38,8 @@ export struct Index {
   within: u64
   word: u64
   wide: bool
+  /// Behind the last backslash that was found. Texts that start later have none so far.
+  slash: i64 = 0
   /// 64 bytes, for what is not that long. The three in front of them can be read as well.
   block: Ptr<u8>
 
@@ -132,6 +134,7 @@ export struct Index {
   /// backslashes to the group carries to its end, and says whether that is an even or an odd number of bytes away.
   mut escapesIn(from: Ptr<u8>, block: Ptr<u8>, at: i64, slashes: u64): u64 {
     __noInline()
+    this.slash = at + 64
     const even: u64 = 0x5555555555555555
     const escaping = slashes & ~this.escapes
     const after = escaping << 1 | this.escapes

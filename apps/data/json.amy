@@ -1,0 +1,430 @@
+//! Reads JSON, also with comments and commas at the end. It needs no memory for what is open, however deep that is, and goes on after a mistake where it is
+//! clear what was meant. Pure.
+import { AHEAD, Index, indexOf, isPlain } from "../jsonfmt/index"
+import { byteAt } from "../jsonfmt/scan"
+import { Data, Kind, Style, digitOf, encode } from "./tree"
+
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+/// How many of the 16 bytes at `text` are in front of the first that cannot simply be copied.
+extern function amy_plainText(text: Ptr<u8>): i64
+
+/// Texts with escapes are put together in a page of so many bytes, and appended as a whole.
+const PAGE = 4096
+/// What the letter behind a backslash means, or 0.
+const ESCAPES = makeEscapes()
+function makeEscapes(): u8[] {
+  const escapes: u8[] = []
+  for (let i = 0; i < 256; i++) {
+    const byte = i as u8
+    escapes.push(byte == "n" ? 10 : byte == "t" ? 9 : byte == "r" ? 13 : byte == "b" ? 8 : byte == "f" ? 12 : byte == "\"" || byte == "\\" || byte == "/" ? byte : 0)
+  }
+  return escapes
+}
+
+/// What is allowed beside the standard.
+export struct Allow { comments: bool = false, commas: bool = false }
+/// `tsconfig.json` and the settings of many tools.
+export const WITH_COMMENTS: Allow = { comments: true, commas: true }
+
+/// After so many mistakes, the file is something else.
+const MOST = 100
+
+export function readJson(own text: string, allow: Allow = {}): Data {
+  let reader: Reader = { data: Data.of(text), allow }
+  reader.size = reader.data.text.length
+  if (reader.size >= 0xffffffff) reader.wrong(0, 0, "files of 4 GB and more cannot be read")
+  else if (!reader.quick()) {
+    reader.forget()
+    reader.all()
+  }
+  return reader.data
+}
+
+struct Reader {
+  data: Data
+  size: i64 = 0
+  at: i64 = 0
+  /// The list or object that is being read, or 0. Its `link` leads to the one around it.
+  open: i64 = 0
+  allow: Allow
+  isOver: bool = false
+  page: u8[] = []
+
+  // ---- What has no mistake ----
+
+  /// Reads what follows the standard, and returns whether it does. All places are found first, 64 bytes at once, so the processor need not wait for the
+  /// end of a text to know where the next one starts. What this gives up on is read again with care.
+  mut quick(): bool {
+    if (this.size == 0) return false
+    unsafe {
+      const size = this.size
+      const from = __address(this.data.text.bytes()[0])
+      let index = indexOf(0, size)
+      return this.quickly(from, size, mut index) && !index.wrong
+    }
+  }
+  mut quickly(from: Ptr<u8>, size: i64, mut index: Index): bool {
+    __inline()
+    unsafe {
+      index.fill(from, 0)
+      // The next place.
+      let next = 0
+      let isObject = false
+      while (true) {
+        if (next + AHEAD > index.count) { index.fill(from, next); next = 0 }
+        const start = index.places[next]
+        const end = index.places[next + 1]
+        const first = byteAt(from, size, start)
+        if (first == "\"") {
+          this.quickText(start, end, index.slash)
+          next += 2
+        } else if (first == "{" || first == "[") {
+          isObject = first == "{"
+          this.data.nodes.push({ start: start as u32, end: 0, link: this.open as u32, kind: isObject ? Kind.Object : Kind.List, style: Style.Flow, isMarked: false })
+          this.open = this.data.nodes.length - 1
+          next++
+          const byte = byteAt(from, size, end)
+          if (byte != (isObject ? "}" : "]")) {
+            if (!isObject) continue
+            if (byte != "\"" || byteAt(from, size, index.places[next + 2]) != ":") return false
+            this.quickText(end, index.places[next + 1], index.slash)
+            next += 3
+            continue
+          }
+        } else {
+          if (start >= size || !isPlain(from, size, start, end)) return false
+          const kind = first == "t" || first == "f" ? Kind.Bool : first == "n" ? Kind.Null : Kind.Number
+          this.data.nodes.push({ start: start as u32, end: end as u32, link: 0, kind, style: Style.Plain, isMarked: false })
+          next++
+          // The end of a word is a place of its own if a space comes next.
+          if (end < size && from[end] <= " ") next++
+        }
+
+        while (true) {
+          if (next + AHEAD > index.count) { index.fill(from, next); next = 0 }
+          const place = index.places[next]
+          if (this.open == 0) { this.data.roots.push(1); return place >= size }
+          const byte = byteAt(from, size, place)
+          next++
+          if (byte == ",") {
+            if (!isObject) break
+            const key = index.places[next]
+            if (byteAt(from, size, key) != "\"" || byteAt(from, size, index.places[next + 2]) != ":") return false
+            this.quickText(key, index.places[next + 1], index.slash)
+            next += 3
+            break
+          }
+          if (byte != (isObject ? "}" : "]")) return false
+          this.at = place + 1
+          this.close()
+          isObject = this.open != 0 && this.data.nodes[this.open].kind == Kind.Object
+        }
+      }
+    }
+  }
+  /// A text whose quotes are at `start` and `end`. `slash` is behind the last backslash that is known.
+  mut quickText(start: i64, end: i64, slash: i64): void {
+    __inline()
+    if (start < slash && end < this.size && this.data.text.slice(start, end).includes("\\")) {
+      this.escaped(start)
+    } else this.data.nodes.push({ start: start as u32, end: (end + 1) as u32, link: 0, kind: Kind.Text, style: Style.Double, isMarked: false })
+  }
+  mut forget(): void {
+    __noInline()
+    while (this.data.nodes.length > 1) this.data.nodes.pop()
+    this.data.made = ""
+    this.data.ends = [0]
+    this.data.roots = []
+    this.data.mistakes = []
+    this.open = 0
+    this.at = 0
+    this.isOver = false
+  }
+
+  // ---- With care ----
+
+  mut wrong(start: i64, end: i64, message: string): void {
+    __apart()
+    if (this.isOver) return
+    this.data.mistakes.push({ start, end: end > this.size ? this.size : end, message: message.clone() })
+    if (this.data.mistakes.length >= MOST) this.isOver = true
+  }
+  /// The rest makes no sense.
+  mut stop(message: string): void {
+    this.wrong(this.at, this.at + 1, message)
+    this.isOver = true
+  }
+
+  /// The byte at a place, or 0 behind the end.
+  byte(at: i64): u8 { return at < this.size ? this.data.text[at] : 0 }
+
+  /// Goes to what comes next, and returns its first byte.
+  mut next(): u8 {
+    while (true) {
+      const byte = this.byte(this.at)
+      if (byte == " " || byte == "\n" || byte == "\r" || byte == "\t") this.at++
+      else if (byte == "/" && this.byte(this.at + 1) == "/") {
+        const start = this.at
+        while (this.at < this.size && this.data.text[this.at] != "\n" && this.data.text[this.at] != "\r") this.at++
+        this.comment(start)
+      } else if (byte == "/" && this.byte(this.at + 1) == "*") {
+        const start = this.at
+        const end = this.data.text.indexOf("*/", start + 2)
+        if (end == null) this.wrong(start, start + 2, "this comment never ends")
+        this.at = end == null ? this.size : end + 2
+        this.comment(start)
+      } else return byte
+    }
+  }
+  mut comment(start: i64): void {
+    if (!this.allow.comments) this.wrong(start, this.at, "this file cannot have comments")
+    this.data.comments.push({ start: start as u32, end: this.at as u32 })
+  }
+
+  mut add(kind: Kind, style: Style, start: i64, link: u32): void {
+    this.data.nodes.push({ start: start as u32, end: this.at as u32, link, kind, style, isMarked: false })
+  }
+
+  mut all(): void {
+    if (this.data.text.startsWith("\u{feff}")) this.at = 3
+    if (this.next() == 0 && this.at >= this.size) { this.stop("there is nothing in this file"); return }
+    this.data.roots.push(1)
+    this.values()
+    while (this.open != 0) {
+      const { start } = this.data.nodes[this.open]
+      this.wrong(start as i64, start as i64 + 1, this.data.nodes[this.open].kind == Kind.List ? "this `[` is never closed" : "this `{` is never closed")
+      const around = this.data.nodes[this.open].link as i64
+      this.data.mend(this.open, this.at < this.size ? this.at : this.size)
+      this.open = around
+    }
+    this.data.mendRoot(this.size)
+    if (this.isOver) return
+    if (this.next() != 0 || this.at < this.size) this.wrong(this.at, this.at + 1, "the file goes on behind its value")
+  }
+
+  mut values(): void {
+    while (!this.isOver) {
+      const byte = this.next()
+      if (byte == "\"") this.string()
+      else if (byte == "{" || byte == "[") {
+        const start = this.at
+        this.at++
+        const around = this.open as u32
+        this.open = this.data.nodes.length
+        this.add(byte == "{" ? Kind.Object : Kind.List, Style.Flow, start, around)
+        const next = this.next()
+        if (next == (byte == "{" ? "}" : "]")) { this.at++; this.close() }
+        else if (byte == "{") { if (this.key()) continue }
+        else continue
+      } else if (!this.word(byte)) return
+      if (!this.after()) return
+    }
+  }
+
+  /// Goes behind a value, to the next one. Returns whether there is one.
+  mut after(): bool {
+    while (this.open != 0 && !this.isOver) {
+      const isList = this.data.nodes[this.open].kind == Kind.List
+      let byte = this.next()
+      if (byte == ",") {
+        const comma = this.at
+        this.at++
+        byte = this.next()
+        if (byte != "]" && byte != "}") {
+          if (isList || this.key()) return true
+          continue
+        }
+        if (!this.allow.commas) this.wrong(comma, comma + 1, "nothing comes behind this comma")
+      }
+      if (byte == (isList ? "]" : "}")) { this.at++; this.close() }
+      else if (this.at >= this.size) { this.data.nodes[this.open].end = this.size as u32; return false }
+      else if (byte == "]" || byte == "}") { this.stop(isList ? "this list needs a `]`" : "this object needs a `}`"); return false }
+      else if (isStart(byte)) {
+        this.wrong(this.at, this.at + 1, "a comma is missing in front of this")
+        if (isList || this.key()) return true
+      } else { this.stop(isList ? "`,` or `]` has to be here" : "`,` or `}` has to be here"); return false }
+    }
+    return false
+  }
+
+  mut close(): void {
+    const around = this.data.nodes[this.open].link as i64
+    this.data.nodes[this.open].link = this.data.nodes.length as u32
+    this.data.nodes[this.open].end = this.at as u32
+    this.open = around
+  }
+
+  /// Reads a key and its colon. Returns whether its value can follow.
+  mut key(): bool {
+    const byte = this.next()
+    if (byte == "\"") this.string()
+    else if (!isStart(byte) || byte == "{" || byte == "[") { this.stop("a key in double quotes has to be here"); return false }
+    else {
+      const start = this.at
+      let style = Style.Plain
+      if (byte == "'") style = this.quoted()
+      else while (this.at < this.size && isWord(this.data.text[this.at])) this.at++
+      if (this.at == start) this.at++
+      this.wrong(start, this.at, "a key needs double quotes")
+      this.add(Kind.Text, style, start, 0)
+    }
+    if (this.next() == ":") { this.at++; return true }
+    if (this.isOver) return false
+    this.wrong(this.at, this.at + 1, "a `:` is missing behind the key")
+    if (isStart(this.byte(this.at))) return true
+    // There is no value either.
+    this.add(Kind.Null, Style.Empty, this.at, 0)
+    return false
+  }
+
+  mut string(): void {
+    const start = this.at
+    this.at++
+    while (this.byte(this.at) >= " " && this.data.text[this.at] != "\"" && this.data.text[this.at] != "\\") this.at++
+    if (this.byte(this.at) == "\"") { this.at++; this.add(Kind.Text, Style.Double, start, 0); return }
+    this.escaped(start)
+  }
+
+  /// A text with escapes, or with something wrong.
+  mut escaped(start: i64): void {
+    __noInline()
+    if (this.page.length == 0) for (let i = 0; i < PAGE + 64; i++) this.page.push(0)
+    unsafe {
+      const page = __address(this.page[0])
+      const from = __address(this.data.text.bytes()[0])
+      // How much of the page is used.
+      let used = 0
+      let style = Style.Double
+      let at = start + 1
+      while (true) {
+        if (used > PAGE) { this.data.made += __text(page, used); used = 0 }
+        if (at + 64 <= this.size) {
+          // All are copied, and those that belong to it are counted.
+          const plain = amy_plainText(__address(from[at]))
+          memcpy(__address(page[used]), __address(from[at]), 16)
+          used += plain
+          at += plain
+          if (plain == 16) continue
+          // Often several escapes follow each other, such as a line break and tabs.
+          for (let i = 0; i < 16 && from[at] == "\\"; i++) {
+            const meant = ESCAPES[from[at + 1] as i64]
+            if (meant == 0) break
+            page[used] = meant
+            used++
+            at += 2
+          }
+          if (from[at] >= " " && from[at] != "\\" && from[at] != "\"") continue
+        }
+        this.at = at
+        const byte = this.byte(this.at)
+        if (byte == "\"") break
+        if (this.at >= this.size || byte == "\n" || byte == "\r") {
+          this.wrong(start, this.at, "this text has no `\"` at its end")
+          // It counts as plain, since there is only one quote.
+          style = Style.Plain
+          break
+        }
+        if (byte != "\\") {
+          if (byte < " ") this.wrong(this.at, this.at + 1, byte == "\t" ? "a tab in a text has to be `\\t`" : "this character has to be written as `\\u` and four digits")
+          page[used] = byte
+          used++
+          at++
+          continue
+        }
+        const here = this.at
+        const kind = this.byte(here + 1)
+        const meant = ESCAPES[kind as i64]
+        if (meant != 0) {
+          page[used] = meant
+          used++
+          this.at += 2
+        } else if (kind == "u") {
+          this.at += 2
+          let code = this.hex()
+          // Two halves of one character.
+          if (code >> 10 == 0xd800 >> 10 && this.byte(this.at) == "\\" && this.byte(this.at + 1) == "u") {
+            const back = this.at
+            this.at += 2
+            const low = this.hex()
+            if (low >> 10 == 0xdc00 >> 10) code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00
+            else this.at = back
+          }
+          if (code < 0) this.wrong(here, this.at, "`\\u` needs four hexadecimal digits")
+          else used += encode(code, __address(page[used]))
+        } else {
+          this.at++
+          this.wrong(here, here + 2, "there is no such escape; a backslash itself is `\\\\`")
+        }
+        at = this.at
+      }
+      this.data.made += __text(page, used)
+      if (style == Style.Double) this.at++
+      this.add(Kind.Text, style, start, this.data.finish() as u32)
+    }
+  }
+  /// Four digits, or -1.
+  mut hex(): i64 {
+    let code = 0
+    for (let i = 0; i < 4; i++) {
+      const digit = digitOf(this.byte(this.at))
+      if (digit < 0) return -1
+      code = code * 16 + digit
+      this.at++
+    }
+    return code
+  }
+  /// Goes over a text in single quotes, which is wrong anyway. Without the second quote, it counts as plain.
+  mut quoted(): Style {
+    this.at++
+    while (this.byte(this.at) >= " " && this.data.text[this.at] != "'") this.at += this.data.text[this.at] == "\\" ? 2 : 1
+    if (this.byte(this.at) == "'") { this.at++; return Style.Single }
+    if (this.at > this.size) this.at = this.size
+    return Style.Plain
+  }
+
+  /// A number, `true`, `false` or `null`. Returns whether it goes on.
+  mut word(first: u8): bool {
+    const start = this.at
+    if (first == "-" || first >= "0" && first <= "9") {
+      if (first == "-") this.at++
+      const isZero = this.byte(this.at) == "0"
+      const digits = this.at
+      let isRight = this.digits() && !(isZero && this.at > digits + 1)
+      if (this.byte(this.at) == ".") { this.at++; isRight = this.digits() && isRight }
+      if ((this.byte(this.at) | 32) == "e") {
+        this.at++
+        if (this.byte(this.at) == "+" || this.byte(this.at) == "-") this.at++
+        isRight = this.digits() && isRight
+      }
+      if (isRight && !isWord(this.byte(this.at))) { this.add(Kind.Number, Style.Plain, start, 0); return true }
+    }
+    if (first == "'") {
+      const style = this.quoted()
+      this.wrong(start, this.at, "a text needs double quotes")
+      this.add(Kind.Text, style, start, 0)
+      return true
+    }
+    while (this.at < this.size && isWord(this.data.text[this.at])) this.at++
+    if (this.at == start) {
+      this.stop(this.at >= this.size ? "a value is missing at the end" : "a value has to be here")
+      return false
+    }
+    const word = this.data.text.slice(start, this.at)
+    const kind = word == "true" || word == "false" ? Kind.Bool : word == "null" ? Kind.Null : Kind.Text
+    if (kind == Kind.Text) this.wrong(start, this.at, first == "-" || first >= "0" && first <= "9" ? "this is no number of JSON" : "a text needs double quotes")
+    this.add(kind, Style.Plain, start, 0)
+    return true
+  }
+  mut digits(): bool {
+    const start = this.at
+    while (this.byte(this.at) >= "0" && this.data.text[this.at] <= "9") this.at++
+    return this.at > start
+  }
+}
+
+/// Whether a value or a key can start with this, also a wrong one.
+function isStart(byte: u8): bool { return byte == "\"" || byte == "{" || byte == "[" || byte == "'" || isWord(byte) }
+function isWord(byte: u8): bool {
+  const small = byte | 32
+  return small >= "a" && small <= "z" || byte >= "0" && byte <= "9" || byte == "-" || byte == "+" || byte == "." || byte == "_" || byte == "$" || byte > 127
+}

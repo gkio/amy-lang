@@ -45,7 +45,7 @@ test("JSON keeps where a value stands, and reads what people write", t => {
   t.is(json.items[0].at, 15)
   let message = ""
   try { parseJson("{\n\"a\" 1}") } catch (e) { message = e.message }
-  t.is(message, "line 2: invalid JSON")
+  t.is(message, "line 2, column 5: a `:` is missing behind the key")
 })
 
 test("a project needs another for the first reason that is found", t => {

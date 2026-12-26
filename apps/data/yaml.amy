@@ -1,0 +1,1045 @@
+//! Reads YAML 1.2 with its core schema, so `on`, `yes` and `no` are texts. What is open stands in a list of its own and not on the stack, so depth cannot
+//! crash it. It stops at the first mistake, since after a wrong indent nobody knows what belongs where. Pure.
+import { Data, Kind, Style, character, digitOf } from "./tree"
+
+extern function amy_trailingZeros(n: u64): i64
+/// Which of the 64 bytes at `text` are this one, one of these four after setting `bits`, or from `first` to `last`, as a bit for each.
+extern function amy_same(text: Ptr<u8>, byte: u8): u64
+extern function amy_marks(text: Ptr<u8>, bits: u8, a: u8, b: u8, c: u8, d: u8): u64
+extern function amy_between(text: Ptr<u8>, first: u8, last: u8): u64
+
+/// What is open. A `Pair` is an object without braces in a list, as in `[a: b]`.
+enum Shape { List, Object, FlowList, FlowObject, FlowPair }
+/// What comes next in it. `Item` and `Key` can also be its end, except behind a comma. `Explicit` is the key behind `?`, `Colon` the place behind a key,
+/// and `Comma` the one behind a complete part.
+enum State { Item, Key, Explicit, Colon, Value, Comma }
+
+struct Open {
+  node: i64
+  /// Its column. In flow, that of the block around it.
+  indent: i64
+  shape: Shape
+  state: State
+  /// Where the part that is being read begins, the line of that, and its node.
+  begin: i64 = 0
+  line: i64 = 0
+  part: i64 = 0
+  /// Whether a colon can stand right behind the key, as in `{"a":1}`.
+  isTight: bool = false
+}
+
+/// What stands in front of a node. The places are 0 if there is none.
+struct Props { start: i64 = -1, anchor: i64 = -1, anchorEnd: i64 = 0, tag: i64 = -1, tagEnd: i64 = 0, full: string = "" }
+
+/// What a byte can be in a plain text.
+const PART: u8 = 0
+const SPACE: u8 = 1
+const COLON: u8 = 2
+const HASH: u8 = 3
+const FLOW: u8 = 4
+const END: u8 = 5
+const CLASSES = makeClasses()
+function makeClasses(): u8[] {
+  const classes: u8[] = []
+  for (let i = 0; i < 256; i++) {
+    const byte = i as u8
+    classes.push(byte == " " || byte == "\t" ? SPACE : byte == ":" ? COLON : byte == "#" ? HASH : byte == "," || byte == "[" || byte == "]" || byte == "{" || byte == "}" ? FLOW : byte < " " || byte == 127 ? END : PART)
+  }
+  return classes
+}
+
+/// A key without `?` in front has to end within so many bytes.
+const LONGEST = 1024
+const CORE = "tag:yaml.org,2002:"
+
+export function readYaml(own text: string): Data {
+  let reader: Reader = { data: Data.of(text), text: null, early: {}, anchors: new Map(), handles: new Map() }
+  reader.size = reader.data.text.length
+  if (reader.size >= 0xffffffff) reader.stop(0, 0, "files of 4 GB and more cannot be read")
+  else if (reader.size > 0) {
+    unsafe { reader.text = __address(reader.data.text.bytes()[0]) }
+    reader.all()
+    if (reader.isOver) {
+      for (let i = reader.stack.length - 1; i >= 0; i--) reader.data.mend(reader.stack[i].node, reader.at < reader.size ? reader.at : reader.size)
+      reader.data.mendRoot(reader.size)
+    }
+  }
+  return reader.data
+}
+
+struct Reader {
+  data: Data
+  /// The bytes of its text.
+  text: Ptr<u8>
+  size: i64 = 0
+  at: i64 = 0
+  /// Where the line begins, and how many spaces it begins with.
+  line: i64 = 0
+  indent: i64 = 0
+  /// Whether nothing stands in front in this line, or only `-`, `?` and `:`, so that a list or an object can begin.
+  isFirst: bool = true
+  isCompact: bool = false
+  /// Whether a tab is in front.
+  hasTab: bool = false
+  /// The end of what was read last.
+  behind: i64 = 0
+  stack: Open[] = []
+  /// Whether the document has its value.
+  isDone: bool = false
+  isOver: bool = false
+  /// What stood in a line of its own in front of a node.
+  early: Props
+  anchors: Map<string, i64>
+  handles: Map<string, string>
+
+  mut stop(start: i64, end: i64, message: string): void {
+    __apart()
+    if (this.isOver) return
+    this.isOver = true
+    this.data.mistakes.push({ start, end: end > this.size ? this.size : end, message: message.clone() })
+  }
+  mut wrong(message: string): void { this.stop(this.at, this.at + 1, message) }
+
+  /// The byte at a place, or 0 behind the end.
+  byte(at: i64): u8 {
+    __inline()
+    unsafe { return at < this.size ? this.text[at] : 0 }
+  }
+  isBreak(at: i64): bool { const byte = this.byte(at); return byte == "\n" || byte == "\r" || at >= this.size }
+  /// A space, the end of the line or the end of the file.
+  isGap(at: i64): bool { const byte = this.byte(at); return byte == " " || byte == "\t" || this.isBreak(at) }
+  /// The same in flow, where also a comma or a bracket ends something.
+  isEnd(at: i64, inFlow: bool): bool { return this.isGap(at) || inFlow && CLASSES[this.byte(at) as i64] == FLOW }
+  /// `---` or `...` at the start of a line.
+  isMarker(at: i64): bool {
+    const byte = this.byte(at)
+    return (byte == "-" || byte == ".") && this.byte(at + 1) == byte && this.byte(at + 2) == byte && this.isGap(at + 3)
+  }
+
+  /// Goes over a line break.
+  mut newLine(): void {
+    if (this.byte(this.at) == "\r" && this.byte(this.at + 1) == "\n") this.at++
+    this.at++
+    this.line = this.at
+  }
+  mut spaces(): void {
+    let at = this.at
+    while (true) {
+      const byte = this.byte(at)
+      if (byte == "\t") this.hasTab = true
+      else if (byte != " ") break
+      at++
+    }
+    this.at = at
+  }
+  /// Goes over spaces and a comment, to the end of the line or to what stands there.
+  mut rest(): void {
+    this.spaces()
+    if (this.byte(this.at) != "#") return
+    if (this.at > this.line && !this.isGap(this.at - 1)) { this.wrong("a comment needs a space in front of its `#`"); return }
+    const start = this.at
+    while (!this.isBreak(this.at)) this.at++
+    this.data.comments.push({ start: start as u32, end: this.at as u32 })
+  }
+  /// Goes to what comes next, also in another line. Returns whether there is something.
+  mut skip(): bool {
+    while (!this.isOver) {
+      this.rest()
+      if (this.at >= this.size) return false
+      if (!this.isBreak(this.at)) return true
+      this.newLine()
+      this.isFirst = true
+      this.isCompact = false
+      this.hasTab = false
+      while (this.byte(this.at) == " ") this.at++
+      this.indent = this.at - this.line
+    }
+    return false
+  }
+  /// What stands behind a value has to be nothing or a comment.
+  mut lineEnds(): void {
+    this.rest()
+    if (!this.isBreak(this.at)) this.wrong("this has to be in a line of its own, or in the quotes in front of it")
+  }
+
+  // ---- Documents ----
+
+  mut all(): void {
+    let canDirect = true
+    while (!this.isOver) {
+      if (this.data.text.slice(this.at, this.size).startsWith("\u{feff}")) { this.at += 3; this.line = this.at }
+      this.isFirst = true
+      this.hasTab = false
+      const from = this.at
+      while (this.byte(this.at) == " ") this.at++
+      this.indent = this.at - from
+      if (!this.skip()) return
+      this.handles.clear()
+      let hasDirective = false
+      let hasVersion = false
+      while (canDirect && this.byte(this.at) == "%" && this.at == this.line) {
+        hasDirective = true
+        if (this.data.text.slice(this.at, this.size).startsWith("%YAML")) {
+          if (hasVersion) this.wrong("`%YAML` is here twice")
+          hasVersion = true
+        }
+        this.directive()
+        if (!this.skip()) { this.wrong("behind `%` lines, a `---` is needed"); return }
+      }
+      const isMarked = this.at == this.line && this.isMarker(this.at)
+      if (isMarked && this.byte(this.at) == "." || !isMarked && hasDirective) {
+        if (hasDirective) { this.wrong("behind `%` lines, a `---` is needed"); return }
+        this.at += 3
+        this.lineEnds()
+        continue
+      }
+      if (isMarked) { this.at += 3; this.isFirst = false; this.behind = this.at }
+      else this.behind = this.at
+      this.document()
+      if (this.isOver || this.at >= this.size) return
+      // It ended at a marker.
+      canDirect = this.byte(this.at) == "."
+      if (canDirect) { this.at += 3; this.lineEnds() }
+    }
+  }
+
+  mut directive(): void {
+    const start = this.at
+    while (!this.isBreak(this.at) && !(this.byte(this.at) == "#" && this.isGap(this.at - 1))) this.at++
+    const words = this.data.text.slice(start, this.at).replaceAll("\t", " ").split(" ").filter(word => word != "")
+    if (words[0] == "%YAML") {
+      const parts = words.length == 2 ? words[1].split(".") : []
+      if (parts.length != 2 || !isWhole(parts[0]) || !isWhole(parts[1])) this.stop(start, this.at, "this has to be `%YAML 1.2`")
+      else if (parts[0] != "1") this.stop(start, this.at, `YAML ${words[1]} is not known`)
+    } else if (words[0] == "%TAG") {
+      if (words.length != 3 || !words[1].startsWith("!") || !words[1].endsWith("!")) this.stop(start, this.at, "this has to be like `%TAG !e! tag:example.com,2000:`")
+      else if (this.handles.has(words[1])) this.stop(start, this.at, `\`${words[1]}\` is here twice`)
+      else this.handles.set(words[1].clone(), words[2].clone())
+    }
+    this.rest()
+  }
+
+  mut document(): void {
+    this.data.roots.push(this.data.nodes.length)
+    this.anchors.clear()
+    this.isDone = false
+    this.isCompact = false
+    while (!this.isOver) {
+      const isThere = this.skip()
+      if (this.isOver) return
+      if (!isThere || this.at == this.line && this.isMarker(this.at)) {
+        while (this.stack.length > 0) this.closeBlock()
+        if (!this.isDone) this.empty()
+        return
+      }
+      if (this.isFirst && !this.unwind()) return
+      if (this.stack.length == 0 || isWaiting(this.stack[this.stack.length - 1].state)) this.node(false)
+      else this.entry()
+    }
+  }
+
+  // ---- Blocks ----
+
+  /// Closes what ends in front of this line. What is left either waits for this, or has the same column.
+  mut unwind(): bool {
+    while (this.stack.length > 0) {
+      const { indent, shape, state } = this.stack[this.stack.length - 1]
+      if (indent < this.indent) {
+        if (isWaiting(state)) return true
+        this.wrong(this.hasTab ? "a tab cannot indent" : shape == Shape.List ? "this is indented further than the list it is in" : "this is indented further than the keys above it")
+        return false
+      }
+      if (indent == this.indent) {
+        const isItem = this.byte(this.at) == "-" && this.isGap(this.at + 1)
+        if (shape == Shape.List) {
+          if (state == State.Item) this.empty()
+          if (isItem) return true
+        } else {
+          // A list can have the column of its key.
+          if (isWaiting(state) && !isItem) this.empty()
+          return true
+        }
+      }
+      this.closeBlock()
+    }
+    if (!this.isDone) return true
+    this.wrong("this belongs to nothing; a second document needs `---` in front")
+    return false
+  }
+
+  mut closeBlock(): void {
+    const { state } = this.stack[this.stack.length - 1]
+    if (isWaiting(state)) this.empty()
+    if (this.stack[this.stack.length - 1].state == State.Colon) this.empty()
+    this.close()
+  }
+  mut close(): void {
+    const { node } = this.stack[this.stack.length - 1]
+    this.stack.pop()
+    this.data.nodes[node].link = this.data.nodes.length as u32
+    this.data.nodes[node].end = this.behind as u32
+    this.complete()
+  }
+  /// A part of what is open is complete.
+  mut complete(): void {
+    if (this.stack.length == 0) { this.isDone = true; return }
+    const top = this.stack.length - 1
+    const { shape, state } = this.stack[top]
+    const isFlow = shape != Shape.List && shape != Shape.Object
+    this.stack[top].state = state == State.Item ? State.Comma : state == State.Key || state == State.Explicit ? State.Colon : isFlow ? State.Comma : State.Key
+  }
+
+  mut add(kind: Kind, style: Style, start: i64, link: i64): void {
+    this.data.nodes.push({ start: start as u32, end: this.at as u32, link: link as u32, kind, style, isMarked: false })
+    this.behind = this.at
+  }
+  /// What should be here is not. It can still have an anchor and a tag.
+  mut empty(): void {
+    const props = this.takeEarly()
+    const node = this.data.nodes.length
+    const kind = props.tag < 0 || props.full == `${CORE}null` ? Kind.Null : Kind.Text
+    this.data.nodes.push({ start: this.behind as u32, end: this.behind as u32, link: 0, kind, style: Style.Empty, isMarked: false })
+    this.mark(node, props)
+    this.complete()
+  }
+
+  /// The next item or key, in the column of the others.
+  mut entry(): void {
+    if (this.hasTab) { this.wrong("a tab cannot indent"); return }
+    const top = this.stack.length - 1
+    const { shape, state } = this.stack[top]
+    if (shape == Shape.List) { this.sign(State.Item); return }
+    if (state == State.Colon) {
+      if (this.byte(this.at) == ":" && this.isGap(this.at + 1)) { this.sign(State.Value); return }
+      this.empty()
+    }
+    if (this.byte(this.at) == "?" && this.isGap(this.at + 1)) this.sign(State.Explicit)
+    else this.node(true)
+  }
+  /// Goes over `-`, `?` or the `:` of such a key. Behind it, another list or object can begin in the same line.
+  mut sign(state: State): void {
+    this.at++
+    this.behind = this.at
+    this.stack[this.stack.length - 1].state = state
+    this.isFirst = false
+    this.isCompact = true
+    this.hasTab = false
+  }
+
+  /// Reads a value, or the key of an object, which begins with it unless it `isEntry` of one that is open.
+  mut node(isEntry: bool): void {
+    const start = this.at
+    const line = this.line
+    const column = this.isFirst ? this.indent : this.at - this.line
+    const canOpen = (this.isFirst || this.isCompact) && !this.hasTab
+    const isTabbed = (this.isFirst || this.isCompact) && this.hasTab
+    const around = this.stack.length == 0 ? -1 : this.stack[this.stack.length - 1].indent
+    let first = this.byte(start)
+    if ((first == "-" || first == "?") && this.isGap(start + 1)) {
+      if (isEntry) this.wrong("a list cannot be between keys")
+      else if (isTabbed) this.wrong("only spaces can be in front of this, no tab")
+      else if (!canOpen) this.wrong(first == "-" ? "a list has to begin in a line of its own" : "an object has to begin in a line of its own")
+      else {
+        this.open(first == "-" ? Shape.List : Shape.Object, start, column, this.takeEarly())
+        this.sign(first == "-" ? State.Item : State.Explicit)
+      }
+      return
+    }
+    let props: Props = {}
+    if (first == "&" || first == "!") {
+      props = this.props(false)
+      if (this.isOver) return
+      this.rest()
+      this.isFirst = false
+      this.isCompact = false
+      if (this.isBreak(this.at)) {
+        // It belongs to what the next lines bring.
+        if (isEntry) this.wrong("a key has to be in the same line")
+        else this.early = this.joined(this.takeEarly(), props)
+        return
+      }
+      first = this.byte(this.at)
+      if ((first == "-" || first == "?") && this.isGap(this.at + 1)) { this.wrong("this has to be in a line of its own, behind the anchor or tag"); return }
+    }
+
+    const node = this.data.nodes.length
+    const from = this.at
+    // What is known only once the whole key was read.
+    let kind = Kind.Text
+    let style = Style.Plain
+    let link = 0
+    const isKeyless = first == ":" && this.isGap(from + 1)
+    if (isKeyless) { }
+    else if (first == "|" || first == ">") {
+      if (isEntry) { this.wrong("a key has to be in one line"); return }
+      const all = this.joined(this.takeEarly(), props)
+      this.blockText(around)
+      if (this.isOver) return
+      this.data.nodes[node].kind = kindOf(all, "", Style.Literal)
+      this.mark(node, all)
+      this.complete()
+      return
+    } else if (first == "[" || first == "{") {
+      // Its parts come behind it, so what stands in front of it is needed now. For a key, it is put right below.
+      this.flow(around, props)
+    } else if (first == "*") link = this.alias(false)
+    else if (first == "\"" || first == "'") { style = first == "\"" ? Style.Double : Style.Single; link = this.quoted(around) }
+    else {
+      if (!this.canStart(from, false)) { this.wrong(first == "%" || first == "@" || first == "`" ? "a text that starts with this needs quotes" : "this cannot be here"); return }
+      this.plainPart(false)
+    }
+    if (this.isOver) return
+    const end = this.at
+    const isFlow = first == "[" || first == "{"
+
+    this.spaces()
+    if (this.byte(this.at) == ":" && this.isGap(this.at + 1)) {
+      const colon = this.at
+      if (this.line != line) { this.stop(from, end, "a key has to be in one line, or behind `? `"); return }
+      if (!isEntry && !canOpen) { this.stop(colon, colon + 1, isTabbed ? "only spaces can be in front of a key, no tab" : "a key cannot be here; a text with `: ` needs quotes"); return }
+      if (colon - start > LONGEST) { this.stop(start, end, "a key as long as this needs `? ` in front"); return }
+      this.at = end
+      if (isKeyless) {
+        this.behind = start
+        this.data.nodes.push({ start: from as u32, end: from as u32, link: 0, kind: props.tag < 0 || props.full == `${CORE}null` ? Kind.Null : Kind.Text, style: Style.Empty, isMarked: false })
+      } else if (first == "*") {
+        if (props.start >= 0) { this.stop(start, end, "an alias cannot have an anchor or a tag"); return }
+        this.add(Kind.Alias, Style.Plain, from, link)
+      } else if (!isFlow) this.add(kindOf(props, style == Style.Plain ? this.data.text.slice(from, end) : "", style), style, from, link)
+      if (!isFlow && props.start >= 0) this.mark(node, props)
+      if (!isEntry) {
+        this.insert(node, start, Style.Block)
+        if (this.early.start >= 0) this.mark(node, this.takeEarly())
+        this.stack.push({ node, indent: column, shape: Shape.Object, state: State.Value })
+      } else this.stack[this.stack.length - 1].state = State.Value
+      this.at = colon + 1
+      this.behind = this.at
+      this.isFirst = false
+      this.isCompact = false
+      this.hasTab = false
+      return
+    }
+
+    if (isEntry) { this.stop(end, end + 1, "a `:` is missing behind this key"); return }
+    this.at = end
+    if (isFlow) {
+      const early = this.takeEarly()
+      if (early.start >= 0) {
+        if (props.start >= 0) { this.joined(early, props); if (this.isOver) return }
+        this.mark(node, this.joined(early, props))
+      }
+    } else if (first == "*") {
+      if (props.start >= 0 || this.early.start >= 0) { this.stop(from, end, "an alias cannot have an anchor or a tag"); return }
+      this.add(Kind.Alias, Style.Plain, from, link)
+    } else if (props.start < 0 && this.early.start < 0) {
+      if (style == Style.Plain) link = this.plainMore(from, around, false)
+      if (this.isOver) return
+      this.add(style != Style.Plain ? Kind.Text : kindOfPlain(link != 0 ? this.data.madeText(link) : this.data.text.slice(from, this.at)), style, from, link)
+    } else {
+      const all = this.joined(this.takeEarly(), props)
+      if (style == Style.Plain) link = this.plainMore(from, around, false)
+      if (this.isOver) return
+      this.add(kindOf(all, style != Style.Plain ? "" : link != 0 ? this.data.madeText(link) : this.data.text.slice(from, this.at), style), style, from, link)
+      this.mark(node, all)
+    }
+    this.complete()
+    this.lineEnds()
+  }
+
+  mut open(shape: Shape, start: i64, indent: i64, props: Props): void {
+    const node = this.data.nodes.length
+    const isList = shape == Shape.List || shape == Shape.FlowList
+    const style = shape == Shape.FlowPair ? Style.Pair : shape == Shape.List || shape == Shape.Object ? Style.Block : Style.Flow
+    this.data.nodes.push({ start: start as u32, end: start as u32, link: 0, kind: isList ? Kind.List : Kind.Object, style, isMarked: false })
+    if (props.start >= 0) this.mark(node, props)
+    this.stack.push({ node, indent, shape, state: isList ? State.Item : State.Key })
+  }
+  /// Puts an object in front of its first key, which is the last thing that was read.
+  mut insert(node: i64, start: i64, style: Style): void {
+    this.data.nodes.push({ start: 0, end: 0, link: 0, kind: Kind.Null, style: Style.Empty, isMarked: false })
+    for (let i = this.data.nodes.length - 1; i > node; i--) {
+      this.data.nodes[i] = this.data.nodes[i - 1]
+      const { kind, link } = this.data.nodes[i]
+      if (kind == Kind.List || kind == Kind.Object || kind == Kind.Alias && link as i64 >= node) this.data.nodes[i].link = link + 1
+    }
+    this.data.nodes[node] = { start: start as u32, end: start as u32, link: 0, kind: Kind.Object, style, isMarked: false }
+    for (let i = this.data.marks.length - 1; i >= 0 && this.data.marks[i].node as i64 >= node; i--) {
+      const { node: old, anchor, anchorEnd } = this.data.marks[i]
+      this.data.marks[i].node = old + 1
+      if (anchorEnd == 0) continue
+      const name = this.data.text.slice(anchor as i64 + 1, anchorEnd as i64)
+      if (this.anchors.get(name) == old as i64) this.anchors.set(name.clone(), old as i64 + 1)
+    }
+  }
+
+  // ---- Anchors, tags and aliases ----
+
+  mut takeEarly(): Props {
+    if (this.early.start < 0) return {}
+    const { start, anchor, anchorEnd, tag, tagEnd } = this.early
+    const full = this.early.full.clone()
+    this.early = {}
+    return { start, anchor, anchorEnd, tag, tagEnd, full }
+  }
+  /// Both together, which cannot be two of the same.
+  mut joined(one: Props, two: Props): Props {
+    if (one.anchor >= 0 && two.anchor >= 0) this.stop(two.anchor, two.anchorEnd, "a value can have only one anchor")
+    if (one.tag >= 0 && two.tag >= 0) this.stop(two.tag, two.tagEnd, "a value can have only one tag")
+    const hasAnchor = one.anchor >= 0
+    const hasTag = one.tag >= 0
+    return {
+      start: one.start >= 0 ? one.start : two.start,
+      anchor: hasAnchor ? one.anchor : two.anchor, anchorEnd: hasAnchor ? one.anchorEnd : two.anchorEnd,
+      tag: hasTag ? one.tag : two.tag, tagEnd: hasTag ? one.tagEnd : two.tagEnd, full: hasTag ? one.full.clone() : two.full.clone()
+    }
+  }
+  /// Gives a node its anchor and tag. `marks` stays in the order of the nodes.
+  mut mark(node: i64, props: Props): void {
+    if (props.start < 0) return
+    this.data.nodes[node].isMarked = true
+    const { anchor, anchorEnd, tag, tagEnd } = props
+    this.data.marks.push({
+      node: node as u32, anchor: (anchor < 0 ? 0 : anchor) as u32, anchorEnd: anchorEnd as u32, tag: (tag < 0 ? 0 : tag) as u32, tagEnd: tagEnd as u32, full: props.full.clone()
+    })
+    for (let i = this.data.marks.length - 1; i > 0 && this.data.marks[i - 1].node as i64 > node; i--) this.data.marks.swap(i, i - 1)
+    if (anchor >= 0) this.anchors.set(this.data.text.slice(anchor + 1, anchorEnd).clone(), node)
+  }
+
+  /// Reads anchors and tags in this line.
+  mut props(inFlow: bool): Props {
+    let props: Props = { start: this.at }
+    while (!this.isOver) {
+      const start = this.at
+      const first = this.byte(start)
+      let one: Props = { start }
+      if (first == "&") {
+        const end = this.name()
+        if (end == start + 1) this.stop(start, end, "an anchor needs a name")
+        one.anchor = start
+        one.anchorEnd = end
+      } else if (first == "!") {
+        one.full = this.tag()
+        one.tag = start
+        one.tagEnd = this.at
+      } else return props
+      if (!this.isEnd(this.at, inFlow)) { this.wrong("a space is missing here"); return props }
+      props = this.joined(props, one)
+      this.behind = this.at
+      this.spaces()
+    }
+    return props
+  }
+  /// Goes over the name behind `&` or `*`, and returns its end.
+  mut name(): i64 {
+    this.at++
+    while (CLASSES[this.byte(this.at) as i64] < FLOW && CLASSES[this.byte(this.at) as i64] != SPACE) this.at++
+    return this.at
+  }
+  mut tag(): string {
+    const start = this.at
+    this.at++
+    if (this.byte(this.at) == "<") {
+      while (!this.isGap(this.at) && this.byte(this.at) != ">") this.at++
+      if (this.byte(this.at) != ">") { this.wrong("a `>` is missing at the end of this tag"); return "" }
+      this.at++
+      return this.data.text.slice(start + 2, this.at - 1).clone()
+    }
+    let handle = 1
+    while (CLASSES[this.byte(this.at) as i64] < FLOW && CLASSES[this.byte(this.at) as i64] != SPACE) {
+      this.at++
+      if (handle == 1 && this.byte(this.at - 1) == "!") handle = this.at - start
+    }
+    const name = this.data.text.slice(start, start + handle)
+    const isKnown = this.handles.has(name)
+    if (!isKnown && handle > 2) { this.stop(start, start + handle, "this file has no `%TAG` line for this"); return "" }
+    if (handle > 1 && this.at == start + handle) { this.stop(start, this.at, "this tag has no name"); return "" }
+    let full = (this.handles.get(name) ?? (handle == 2 ? CORE : "!")).clone()
+    let from = start + handle
+    for (let i = from; i < this.at; i++) {
+      if (this.data.text[i] != "%") continue
+      const high = digitOf(this.byte(i + 1))
+      const low = digitOf(this.byte(i + 2))
+      if (high < 0 || low < 0) { this.stop(i, i + 3, "`%` needs two hexadecimal digits"); return "" }
+      full += this.data.text.slice(from, i)
+      const bytes = [(high * 16 + low) as u8]
+      unsafe { full += __text(__address(bytes[0]), 1) }
+      from = i + 3
+      i += 2
+    }
+    full += this.data.text.slice(from, this.at)
+    return full
+  }
+
+  /// Reads `*name`, and returns the node it leads to.
+  mut alias(inFlow: bool): i64 {
+    const start = this.at
+    const end = this.name()
+    if (end == start + 1) { this.stop(start, end, "an alias needs a name"); return 0 }
+    const node = this.anchors.get(this.data.text.slice(start + 1, end))
+    if (node == null) { this.stop(start, end, "no anchor in front of this has this name"); return 0 }
+    const { kind, link } = this.data.nodes[node]
+    if ((kind == Kind.List || kind == Kind.Object) && link == 0) { this.stop(start, end, "this contains itself"); return 0 }
+    if (!this.isEnd(end, inFlow)) this.wrong("a space is missing here")
+    return node
+  }
+
+  // ---- Flow ----
+
+  /// Reads `[ ]` or `{ }` with all that is in it. `around` is the column of the block around it.
+  mut flow(around: i64, props: Props): void {
+    const base = this.stack.length
+    const early = this.takeEarly()
+    // Whether this is a value or a key is not known yet, so nothing around it is complete.
+    const isDone = this.isDone
+    const state = base > 0 ? this.stack[base - 1].state : State.Item
+    this.openFlow(around, props)
+    while (this.stack.length > base && !this.isOver) this.flowStep(around)
+    if (base > 0) this.stack[base - 1].state = state
+    this.isDone = isDone
+    this.early = early
+  }
+  mut openFlow(around: i64, props: Props): void {
+    this.open(this.byte(this.at) == "[" ? Shape.FlowList : Shape.FlowObject, this.at, around, props)
+    this.at++
+  }
+
+  mut flowStep(around: i64): void {
+    const line = this.line
+    if (!this.skip()) {
+      const { node } = this.stack[this.stack.length - 1]
+      const start = this.data.nodes[node].start as i64
+      if (!this.isOver) this.stop(start, start + 1, "this bracket is never closed")
+      return
+    }
+    const byte = this.byte(this.at)
+    if (this.line != line) {
+      // Many files have the last bracket in the column of the key, which others read as well.
+      if (this.indent <= around && !((byte == "]" || byte == "}") && this.indent == around && !this.hasTab)) {
+        this.wrong(this.hasTab ? "a tab cannot indent" : "this has to be indented further than the key in front of the bracket")
+        return
+      }
+      if (this.at == this.line && this.isMarker(this.at)) { this.wrong("the document ends inside of a bracket"); return }
+    }
+    const { shape, state, isTight } = this.stack[this.stack.length - 1]
+    const isEnd = byte == "," || byte == "]" || byte == "}"
+    const isColon = byte == ":" && (this.isEnd(this.at + 1, true) || state == State.Colon && isTight)
+    // Only an anchor or a tag, and no value.
+    if (this.early.start >= 0 && (isEnd || isColon)) { this.empty(); this.pair(); return }
+
+    if (isEnd) {
+      if (state == State.Explicit) { this.empty(); this.empty() }
+      else if (state == State.Colon || state == State.Value) this.empty()
+      else if (byte == "," && state != State.Comma) { this.wrong("nothing stands in front of this comma"); return }
+      if (shape == Shape.FlowPair) { this.close(); return }
+      if (byte != "," && byte != (shape == Shape.FlowList ? "]" : "}")) { this.wrong(shape == Shape.FlowList ? "this list needs a `]`" : "this object needs a `}`"); return }
+      this.at++
+      this.behind = this.at
+      if (byte == ",") this.stack[this.stack.length - 1].state = shape == Shape.FlowList ? State.Item : State.Key
+      else { this.close(); this.pair() }
+      return
+    }
+    if (state == State.Comma) { this.wrong("a comma is missing in front of this"); return }
+    if (byte == "?" && this.isEnd(this.at + 1, true) && (state == State.Item || state == State.Key)) {
+      if (state == State.Item) this.open(Shape.FlowPair, this.at, around, {})
+      this.at++
+      this.behind = this.at
+      this.stack[this.stack.length - 1].state = State.Explicit
+      return
+    }
+    if (isColon) {
+      if (state == State.Value) { this.wrong("this has two colons"); return }
+      if (state == State.Item) this.open(Shape.FlowPair, this.at, around, {})
+      if (state != State.Colon) {
+        this.behind = this.at
+        this.empty()
+      }
+      this.at++
+      this.behind = this.at
+      this.stack[this.stack.length - 1].state = State.Value
+      return
+    }
+    if (state == State.Colon) { this.wrong("a `:` or a comma is missing in front of this"); return }
+
+    const top = this.stack.length - 1
+    if (this.early.start < 0) { this.stack[top].begin = this.at; this.stack[top].line = this.line; this.stack[top].part = this.data.nodes.length }
+    if (byte == "&" || byte == "!") { this.early = this.joined(this.takeEarly(), this.props(true)); return }
+    const start = this.at
+    const node = this.data.nodes.length
+    if (byte == "*") {
+      if (this.early.start >= 0) { this.wrong("an alias cannot have an anchor or a tag"); return }
+      const link = this.alias(true)
+      this.add(Kind.Alias, Style.Plain, start, link)
+    } else if (byte == "[" || byte == "{") {
+      this.openFlow(around, this.takeEarly())
+      return
+    } else {
+      const props = this.takeEarly()
+      const style = byte == "\"" ? Style.Double : byte == "'" ? Style.Single : Style.Plain
+      let link = 0
+      if (style != Style.Plain) link = this.quoted(around)
+      else {
+        if (!this.canStart(start, true)) { this.wrong("a text that starts with this needs quotes"); return }
+        this.plainPart(true)
+        link = this.plainMore(start, around, true)
+      }
+      if (this.isOver) return
+      this.add(kindOf(props, style != Style.Plain ? "" : link != 0 ? this.data.madeText(link) : this.data.text.slice(start, this.at), style), style, start, link)
+      this.mark(node, props)
+    }
+    this.complete()
+    this.pair()
+  }
+
+  /// What was just read can be the key of a pair in a list, and the colon of any key can stand right behind quotes and brackets.
+  mut pair(): void {
+    if (this.stack.length == 0 || this.isOver) return
+    const top = this.stack.length - 1
+    const { shape, state, begin, line, part: key } = this.stack[top]
+    const last = this.byte(this.at - 1)
+    const isTight = last == "\"" || last == "'" || last == "]" || last == "}"
+    if (state == State.Colon) { this.stack[top].isTight = isTight; return }
+    if (shape != Shape.FlowList || state != State.Comma) return
+    const end = this.at
+    this.spaces()
+    if (this.byte(this.at) != ":" || !isTight && !this.isEnd(this.at + 1, true)) { this.at = end; return }
+    if (this.line != line) { this.wrong("in a list, a key and its colon have to be in one line"); return }
+    if (this.at - begin > LONGEST) { this.stop(begin, end, "a key as long as this needs `? ` in front"); return }
+    this.insert(key, begin, Style.Pair)
+    this.stack[top].state = State.Item
+    this.stack.push({ node: key, indent: this.stack[top].indent, shape: Shape.FlowPair, state: State.Value })
+    this.at++
+    this.behind = this.at
+  }
+  // ---- Texts ----
+
+  /// Whether a plain text can start here.
+  canStart(at: i64, inFlow: bool): bool {
+    const byte = this.byte(at)
+    if (byte == "-" || byte == "?" || byte == ":") return !this.isEnd(at + 1, inFlow)
+    const kind = CLASSES[byte as i64]
+    return kind == PART && byte != "&" && byte != "*" && byte != "!" && byte != "|" && byte != ">" && byte != "'" && byte != "\"" && byte != "%" && byte != "@" && byte != "`"
+  }
+  /// Goes to the end of a plain text in this line.
+  mut plainPart(inFlow: bool): void {
+    let at = this.at
+    unsafe {
+      while (at + 64 <= this.size) {
+        const block = __address(this.text[at])
+        // With this bit, brackets are braces.
+        let stops = amy_between(block, 0, 31) | amy_marks(block, 32, "{", "}", ",", ":") | amy_same(block, "#") | amy_same(block, 127)
+        for (; stops != 0; stops &= stops - 1) {
+          const place = at + amy_trailingZeros(stops)
+          const kind = CLASSES[this.text[place] as i64]
+          if (kind == END || kind == COLON && this.isEnd(place + 1, inFlow) || kind == FLOW && inFlow || kind == HASH && this.isGap(place - 1)) {
+            let end = place
+            while (end > this.at && this.isGap(end - 1)) end--
+            this.at = end
+            if (kind == END && !this.isBreak(place)) this.badCharacter(place)
+            return
+          }
+        }
+        at += 64
+      }
+    }
+    let end = at
+    while (end > this.at && this.isGap(end - 1)) end--
+    while (true) {
+      // Behind the end is a 0, which is an END as well.
+      const kind = CLASSES[this.byte(at) as i64]
+      if (kind == PART) { at++; end = at; continue }
+      if (kind == SPACE) { at++; continue }
+      if (kind == END || kind == COLON && this.isEnd(at + 1, inFlow) || kind == HASH && end < at || kind == FLOW && inFlow) break
+      at++
+      end = at
+    }
+    this.at = end
+    if (CLASSES[this.byte(at) as i64] == END && !this.isBreak(at)) this.badCharacter(at)
+  }
+  mut badCharacter(at: i64): void { this.stop(at, at + 1, "this character can only be in double quotes, as an escape") }
+  /// Goes over line breaks and empty lines to a text that goes on in another line. Returns how many breaks these are.
+  mut breaks(): i64 {
+    let count = 0
+    while (this.at < this.size && this.isBreak(this.at)) {
+      this.newLine()
+      count++
+      while (this.byte(this.at) == " ") this.at++
+      this.indent = this.at - this.line
+      while (this.byte(this.at) == "\t" || this.byte(this.at) == " ") this.at++
+    }
+    return count
+  }
+  /// The other lines of a plain text that starts at `start`. Returns the number of its text, or 0 if it has only one line.
+  mut plainMore(start: i64, around: i64, inFlow: bool): i64 {
+    let isMade = false
+    while (!this.isOver) {
+      const end = this.at
+      const line = this.line
+      const indent = this.indent
+      this.spaces()
+      const count = this.isBreak(this.at) ? this.breaks() : 0
+      const byte = this.byte(this.at)
+      const goesOn = count > 0 && this.at < this.size && this.indent > around && byte != "#" && !(this.at == this.line && this.isMarker(this.at)) && !(byte == ":" && this.isEnd(this.at + 1, inFlow))
+        && !(inFlow && CLASSES[byte as i64] == FLOW)
+      if (!goesOn) { this.at = end; this.line = line; this.indent = indent; break }
+      if (!isMade) this.data.made += this.data.text.slice(start, end)
+      isMade = true
+      this.data.made += count == 1 ? " " : "\n".repeat(count - 1)
+      const from = this.at
+      this.plainPart(inFlow)
+      this.data.made += this.data.text.slice(from, this.at)
+      if (inFlow) continue
+      const last = this.at
+      this.spaces()
+      if (this.byte(this.at) == ":" && this.isGap(this.at + 1)) this.stop(from, last, "a key cannot be inside of a text; it needs less indent, or the text needs quotes")
+      this.at = last
+    }
+    if (!isMade) return 0
+    return this.data.finish()
+  }
+
+  /// Goes over a text in quotes. Returns the number of its text, or 0 if it stands there as it is.
+  mut quoted(around: i64): i64 {
+    const start = this.at
+    const quote = this.byte(start)
+    const isDouble = quote == "\""
+    this.at++
+    let from = this.at
+    // Spaces in front of this came from escapes, so they stay at the end of a line.
+    let keep = this.at
+    let isMade = false
+    while (!this.isOver) {
+      unsafe {
+        while (this.at + 64 <= this.size) {
+          const block = __address(this.text[this.at])
+          const stops = amy_same(block, quote) | amy_same(block, "\\") | amy_between(block, 0, 31)
+          this.at += stops == 0 ? 64 : amy_trailingZeros(stops)
+          if (stops != 0) break
+        }
+      }
+      const byte = this.byte(this.at)
+      if (byte == quote) {
+        if (isDouble || this.byte(this.at + 1) != "'") break
+        this.data.made += this.data.text.slice(from, this.at + 1)
+        this.at += 2
+        from = this.at
+        keep = from
+        isMade = true
+      } else if (byte == "\\" && isDouble) {
+        this.data.made += this.data.text.slice(from, this.at)
+        isMade = true
+        if (this.isBreak(this.at + 1) && this.at + 1 < this.size) {
+          this.at++
+          if (!this.nextLine(around, start)) return 0
+          const count = this.quotedBreaks
+          this.data.made += "\n".repeat(count - 1)
+        } else this.escape()
+        from = this.at
+        keep = from
+      } else if (this.at >= this.size) this.stop(start, start + 1, isDouble ? "this text has no `\"` at its end" : "this text has no `'` at its end")
+      else if (byte == "\n" || byte == "\r") {
+        let end = this.at
+        while (end > keep && this.isGap(end - 1)) end--
+        this.data.made += this.data.text.slice(from, end)
+        isMade = true
+        if (!this.nextLine(around, start)) return 0
+        const count = this.quotedBreaks
+        this.data.made += count == 1 ? " " : "\n".repeat(count - 1)
+        from = this.at
+        keep = from
+      } else if (byte < " " && byte != "\t") this.badCharacter(this.at)
+      else this.at++
+    }
+    if (this.isOver) return 0
+    const end = this.at
+    this.at++
+    if (!isMade) return 0
+    this.data.made += this.data.text.slice(from, end)
+    return this.data.finish()
+  }
+  quotedBreaks: i64 = 0
+  /// Goes to the next line of a text in quotes. Returns whether it can stand there.
+  mut nextLine(around: i64, start: i64): bool {
+    this.quotedBreaks = this.breaks()
+    if (this.at >= this.size) this.stop(start, start + 1, "this text has no quote at its end")
+    else if (this.at == this.line && this.isMarker(this.at)) this.wrong("the document ends inside of a text")
+    else if (this.indent <= around) this.wrong(this.at > this.line + this.indent ? "a tab cannot indent" : "this line of the text has to be indented further than its key")
+    return !this.isOver
+  }
+  mut escape(): void {
+    const start = this.at
+    const kind = this.byte(start + 1)
+    this.at += 2
+    const digits = kind == "x" ? 2 : kind == "u" ? 4 : kind == "U" ? 8 : 0
+    if (digits > 0) {
+      let code = 0
+      for (let i = 0; i < digits; i++) {
+        const digit = digitOf(this.byte(this.at))
+        if (digit < 0) { this.stop(start, this.at, `\`\\${this.data.text.slice(start + 1, start + 2)}\` needs ${digits} hexadecimal digits`); return }
+        code = code * 16 + digit
+        this.at++
+      }
+      // Two halves of one character, as JSON writes them.
+      if (code >> 10 == 0xd800 >> 10 && this.byte(this.at) == "\\" && this.byte(this.at + 1) == "u") {
+        let low = 0
+        for (let i = 2; i < 6; i++) { const digit = digitOf(this.byte(this.at + i)); low = digit < 0 ? -1 : low * 16 + digit; if (low < 0) break }
+        if (low >> 10 == 0xdc00 >> 10) { code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00; this.at += 6 }
+      }
+      character(code, mut this.data.made)
+      return
+    }
+    switch (kind) {
+      case "\"": case "\\": case "/": case " ": case "\t": this.data.made += this.data.text.slice(start + 1, start + 2)
+      case "n": this.data.made += "\n"
+      case "t": this.data.made += "\t"
+      case "r": this.data.made += "\r"
+      case "0": character(0, mut this.data.made)
+      case "a": character(7, mut this.data.made)
+      case "b": character(8, mut this.data.made)
+      case "v": character(11, mut this.data.made)
+      case "f": character(12, mut this.data.made)
+      case "e": character(27, mut this.data.made)
+      case "N": character(0x85, mut this.data.made)
+      case "_": character(0xa0, mut this.data.made)
+      case "L": character(0x2028, mut this.data.made)
+      case "P": character(0x2029, mut this.data.made)
+      default: this.stop(start, start + 2, "there is no such escape; a backslash itself is `\\\\`, or use single quotes")
+    }
+  }
+
+  /// Reads the text behind `|` or `>`.
+  mut blockText(around: i64): void {
+    const start = this.at
+    const isFolded = this.byte(start) == ">"
+    this.at++
+    let end: u8 = 0
+    let indent = -1
+    while (!this.isGap(this.at)) {
+      const byte = this.data.text[this.at]
+      if ((byte == "+" || byte == "-") && end == 0) end = byte
+      else if (byte >= "1" && byte <= "9" && indent < 0) indent = (around < 0 ? 0 : around) + (byte - "0") as i64
+      else { this.wrong(byte == "#" ? "a comment needs a space in front of its `#`" : "behind `|` and `>` can only be `+` or `-` and a digit from 1 to 9"); return }
+      this.at++
+    }
+    this.behind = this.at
+    this.rest()
+    if (this.isOver) return
+    if (!this.isBreak(this.at)) { this.wrong("this text has to begin in the next line"); return }
+    let last = this.at
+    let lastLine = this.line
+    if (this.at < this.size) this.newLine()
+    if (indent < 0) {
+      indent = this.contentIndent(around)
+      if (this.isOver) return
+    }
+
+    let waiting = 0
+    let isAny = false
+    let wasDeep = false
+    while (this.at < this.size) {
+      let at = this.at
+      while (at < this.size && at - this.line < indent && this.data.text[at] == " ") at++
+      if (this.isBreak(at)) {
+        // Spaces without a line break at the end of the file are a line as well.
+        waiting++
+        if (end == "+") { last = at; lastLine = this.line }
+        this.at = at
+        if (at < this.size) this.newLine()
+        continue
+      }
+      if (at - this.line < indent || at == this.line && this.isMarker(at)) break
+      const isDeep = this.isGap(at)
+      if (!isFolded || !isAny || isDeep || wasDeep) this.data.made += "\n".repeat(waiting)
+      else this.data.made += waiting == 1 ? " " : "\n".repeat(waiting - 1)
+      const from = at
+      at += this.data.text.slice(at, this.size).indexOf("\n") ?? this.size - at
+      if (this.data.text[at - 1] == "\r") at--
+      this.data.made += this.data.text.slice(from, at)
+      isAny = true
+      wasDeep = isDeep
+      last = at
+      lastLine = this.line
+      this.at = at
+      waiting = 0
+      if (at < this.size) { waiting = 1; this.newLine() }
+    }
+    if (end == "+") this.data.made += "\n".repeat(waiting)
+    else if (end == 0 && isAny) this.data.made += "\n"
+    this.at = last
+    this.line = lastLine
+    this.add(Kind.Text, isFolded ? Style.Folded : Style.Literal, start, this.data.finish())
+  }
+  /// The column of the first line that is not empty.
+  mut contentIndent(around: i64): i64 {
+    let most = 0
+    let at = this.at
+    let line = at
+    while (true) {
+      while (this.byte(at) == " ") at++
+      const indent = at - line
+      if (at >= this.size) return indent > around && indent > most ? indent : most > around ? most : around + 1
+      if (this.isBreak(at)) {
+        if (indent > most) most = indent
+        at += this.byte(at) == "\r" && this.byte(at + 1) == "\n" ? 2 : 1
+        line = at
+        continue
+      }
+      if (indent <= around || at == line && this.isMarker(at)) {
+        if (this.byte(at) == "\t") this.stop(at, at + 1, "a tab cannot indent")
+        return most > around ? most : around + 1
+      }
+      if (most > indent) this.stop(line, at, "an empty line above has more spaces than this first line")
+      return indent
+    }
+  }
+}
+
+/// Whether a value is missing in it.
+function isWaiting(state: State): bool { return state == State.Item || state == State.Explicit || state == State.Value }
+function isWhole(text: string): bool { return text != "" && text.bytes().every(byte => byte >= "0" && byte <= "9") }
+
+/// What a value is. A plain one without a tag is what it looks like, and a tag decides otherwise.
+function kindOf(props: Props, text: string, style: Style): Kind {
+  if (props.tag < 0) return style == Style.Plain ? kindOfPlain(text) : Kind.Text
+  if (props.full == `${CORE}null`) return Kind.Null
+  if (style == Style.Plain && (props.full == `${CORE}int` || props.full == `${CORE}float` || props.full == `${CORE}bool`)) return kindOfPlain(text)
+  return Kind.Text
+}
+
+/// Null, true or false, a number or a text, as the core schema says.
+export function kindOfPlain(text: string): Kind {
+  if (text == "") return Kind.Null
+  const first = text[0]
+  if (first >= "0" && first <= "9" || first == "-" || first == "+" || first == ".") return isNumber(text) ? Kind.Number : Kind.Text
+  if (text.length > 5) return Kind.Text
+  switch (text) {
+    case "~": case "null": case "Null": case "NULL": return Kind.Null
+    case "true": case "True": case "TRUE": case "false": case "False": case "FALSE": return Kind.Bool
+    default: return Kind.Text
+  }
+}
+function isNumber(text: string): bool {
+  if (text.length > 2 && text[0] == "0" && (text[1] == "x" || text[1] == "o")) {
+    for (let i = 2; i < text.length; i++) { const digit = digitOf(text[i]); if (digit < 0 || text[1] == "o" && digit > 7) return false }
+    return true
+  }
+  if (text == ".nan" || text == ".NaN" || text == ".NAN") return true
+  let at = text[0] == "-" || text[0] == "+" ? 1 : 0
+  const rest = text.slice(at, text.length)
+  if (rest == ".inf" || rest == ".Inf" || rest == ".INF") return true
+  const start = at
+  while (at < text.length && text[at] >= "0" && text[at] <= "9") at++
+  let digits = at - start
+  if (at < text.length && text[at] == ".") {
+    at++
+    while (at < text.length && text[at] >= "0" && text[at] <= "9") { at++; digits++ }
+  }
+  if (digits == 0) return false
+  if (at < text.length && (text[at] | 32) == "e") {
+    at++
+    if (at < text.length && (text[at] == "-" || text[at] == "+")) at++
+    const from = at
+    while (at < text.length && text[at] >= "0" && text[at] <= "9") at++
+    if (at == from) return false
+  }
+  return at == text.length
+}

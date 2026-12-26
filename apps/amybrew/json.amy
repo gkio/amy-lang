@@ -1,5 +1,8 @@
 //! JSON of any shape, for what has no fixed one: a dependency is a text or an object, and receipts of old versions lack fields.
 
+import { readJson } from "../data/json"
+import { Data, Kind } from "../data/tree"
+
 export enum Type { Null, Bool, Number, Text, List, Object }
 
 /// `text` is a text without its escapes, or a number or `true` as it was written. `items` belong to a list, or to the `keys` of
@@ -66,93 +69,37 @@ export function copyOf(json: Json): Json {
 }
 
 export function parseJson(text: string): Json throws {
-  let reader: Reader = { text, at: 0 }
-  const value = try reader.value(0)
-  reader.space()
-  if (reader.at != text.length) throw reader.wrong()
-  return value
+  const data = readJson(text.clone())
+  if (data.mistakes.length > 0) throw new Error(`invalid JSON in ${data.said()}`, "BAD_JSON")
+  return try valueOf(data, data.root(), 0)
 }
 
 /// Nobody nests receipts or packages deeper than this.
 const DEPTH = 200
 
-struct Reader {
-  text: string
-  at: i64
-
-  wrong(): Error { return new Error(`invalid JSON at byte ${this.at}`, "BAD_JSON") }
-
-  mut space() {
-    while (this.at < this.text.length) {
-      const c = this.text[this.at]
-      if (c != " " && c != "\n" && c != "\t" && c != "\r") return
-      this.at += 1
+function valueOf(data: Data, node: i64, depth: i64): Json throws {
+  if (depth > DEPTH) throw new Error(`invalid JSON: more than ${DEPTH} lists and objects in each other`, "BAD_JSON")
+  switch (data.kind(node)) {
+    case Kind.Null: case Kind.Alias: return { type: Type.Null }
+    case Kind.Bool: return { type: Type.Bool, text: data.text(node) }
+    case Kind.Number: return { type: Type.Number, text: data.text(node) }
+    case Kind.Text: return { type: Type.Text, text: data.text(node) }
+    case Kind.List: {
+      const json: Json = { type: Type.List }
+      for (let item = data.first(node); item < data.behind(node); item = data.next(item)) json.items.push(try valueOf(data, item, depth + 1))
+      return json
+    }
+    case Kind.Object: {
+      const json: Json = { type: Type.Object }
+      for (let key = data.first(node); key < data.behind(node);) {
+        const value = data.next(key)
+        json.keys.push(data.text(key))
+        json.items.push(try valueOf(data, value, depth + 1))
+        key = data.next(value)
+      }
+      return json
     }
   }
-
-  mut take(c: u8): bool {
-    if (this.at >= this.text.length || this.text[this.at] != c) return false
-    this.at += 1
-    return true
-  }
-
-  mut value(depth: i64): Json throws {
-    this.space()
-    if (this.at >= this.text.length || depth > DEPTH) throw this.wrong()
-    const c = this.text[this.at]
-    if (c == "\"") return { type: Type.Text, text: try this.string() }
-    if (c == "{") return try this.object(depth)
-    if (c == "[") return try this.list(depth)
-    const start = this.at
-    while (this.at < this.text.length && isWord(this.text[this.at])) this.at += 1
-    const word = this.text.slice(start, this.at)
-    if (word == "null") return { type: Type.Null }
-    if (word == "true" || word == "false") return { type: Type.Bool, text: word }
-    if (parseFloat(word) == null) throw this.wrong()
-    return { type: Type.Number, text: word }
-  }
-
-  mut object(depth: i64): Json throws {
-    const json: Json = { type: Type.Object }
-    this.at += 1
-    this.space()
-    if (this.take("}")) return json
-    while (true) {
-      this.space()
-      if (this.at >= this.text.length || this.text[this.at] != "\"") throw this.wrong()
-      json.keys.push(try this.string())
-      this.space()
-      if (!this.take(":")) throw this.wrong()
-      json.items.push(try this.value(depth + 1))
-      this.space()
-      if (this.take("}")) return json
-      if (!this.take(",")) throw this.wrong()
-    }
-  }
-
-  mut list(depth: i64): Json throws {
-    const json: Json = { type: Type.List }
-    this.at += 1
-    this.space()
-    if (this.take("]")) return json
-    while (true) {
-      json.items.push(try this.value(depth + 1))
-      this.space()
-      if (this.take("]")) return json
-      if (!this.take(",")) throw this.wrong()
-    }
-  }
-
-  mut string(): string throws {
-    const end = try plainEnd(this.text, this.at + 1)
-    const text = this.text.slice(this.at + 1, end)
-    this.at = end + 1
-    return try unescaped(text)
-  }
-}
-
-function isWord(c: u8): bool {
-  return c >= "0" && c <= "9" || c >= "a" && c <= "z" || c == "-" || c == "+" || c == "." || c == "E"
 }
 
 /// Where the text that starts at `from` has its closing quote.

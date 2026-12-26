@@ -1328,6 +1328,25 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 Tried without a gain: not leaving a number at names behind a dot, which mean nothing (the same within 0.5 %). Not tried: a map of our own. The one of the library keeps bits of the hash beside each place already, and its
 random numbers keep it fast for names that somebody chose to be slow.
 
+### Data files: find all places first, then follow them ([#285](https://github.com/gkio/amy-lang/issues/285))
+
+`apps/data` reads JSON and YAML into one tree. Best of 20, in turns, M1 Max:
+
+| | At first | Now |
+| --- | --- | --- |
+| Six `package-lock.json`, 6.8 MB | 10.5 ms | 2.8 |
+| `pnpm-lock.yaml`, 2.1 MB | 5.3 ms | 3.4 |
+| JSON with 5 MB of source text | 11.9 ms | 6.1 |
+
+- **JSON waited for itself.** Where a text ends has to be known before the processor can look at the next one, about 105 cycles for each value. `apps/jsonfmt/index.amy` finds all quotes and signs 64 bytes at once, and `apps/data` now follows
+  these places. What has comments or mistakes is read again by a reader that goes byte by byte and explains itself. So the fast one never has to know why something is wrong.
+- **Plain and quoted texts of YAML** are looked through 64 bytes at once. Hashes in lockfiles are long, and spaces no longer stop it.
+- **Texts with escapes** are put together in a page of 4 KB, and all are behind each other in one text instead of one allocation for each. Escapes that follow each other, such as a line break and tabs, have a loop of their own: 9.8 → 6.3 ms.
+- **The tree has no lists:** what belongs to a value comes right behind it, and it knows where that ends. 16 bytes for each value, 10 allocations for a file.
+- **AmyRepo and AmyCalls** take as long as before, AmyBrew reads JSON 15 % faster.
+- **Without a gain:** a copy of the last bytes with zeros behind it, so that nobody asks whether the text has ended (4 %, and gone with the places), reading YAML through a pointer (nothing), and one text for all escapes alone (3 %).
+- **Still open:** sonic-rs reads texts full of escapes in 3.4 ms. We check the escapes when the places are found and read them again later.
+
 ### Code is written without spaces 64 bytes at once ([#278](https://github.com/gkio/amy-lang/issues/278))
 
 `apps/jsprint/output.amy` writes JavaScript from its text and not from its tree, so what nobody changed is copied. `typescript.js` with 9.1 MB, best of 10, three times in turns, M1 Max:

@@ -1,8 +1,8 @@
 //! Settings as they were written: JSON with comments and commas at the end, where each value knows the file and the place it
 //! comes from. So after three layers were merged, everything can still say who set it.
 
-import { plainEnd, unescaped } from "../amybrew/json"
-import { lineOf } from "../problems/lines"
+import { WITH_COMMENTS, readJson } from "../data/json"
+import { Data, Kind } from "../data/tree"
 
 /// `Unknown` is a value that only running code of the repository could tell.
 export enum Type { Null, Bool, Number, Text, List, Object, Unknown }
@@ -86,102 +86,44 @@ export function same(a: Json, b: Json): bool {
 /// Nobody nests settings deeper than this.
 const DEPTH = 200
 
-/// Fails with `BAD_JSON` and the line. `from` is the number of the source. If a rule `made` the text, no place in it counts.
+/// Fails with `BAD_JSON`, the line and the reason. `from` is the number of the source. If a rule `made` the text, no place in it counts.
 export function parseJson(text: string, from: i64 = -1, made: bool = false): Json throws {
-  let reader: Reader = { text, at: text.startsWith("\u{feff}") ? 3 : 0, from: from as i32, made }
-  const value = try reader.value(0)
-  try reader.space()
-  if (reader.at != text.length) throw reader.wrong()
-  return value
+  const data = readJson(text.clone(), WITH_COMMENTS)
+  if (data.mistakes.length > 0) throw new Error(data.said(), "BAD_JSON")
+  return try valueOf(data, data.root(), from as i32, made, 0)
 }
 
-struct Reader {
-  text: string
-  at: i64
-  from: i32
-  made: bool
-
-  wrong(): Error { return new Error(`line ${lineOf(this.text, this.at)}: invalid JSON`, "BAD_JSON") }
-
-  mut space() throws {
-    while (this.at < this.text.length) {
-      const c = this.text[this.at]
-      if (c == " " || c == "\n" || c == "\t" || c == "\r") { this.at += 1; continue }
-      if (c != "/" || this.at + 1 >= this.text.length) return
-      const next = this.text[this.at + 1]
-      if (next == "/") this.at = this.text.indexOf("\n", this.at) ?? this.text.length
-      else if (next == "*") {
-        const end = this.text.indexOf("*/", this.at + 2)
-        if (end == null) throw this.wrong()
-        this.at = end + 2
-      } else return
+function valueOf(data: Data, node: i64, from: i32, made: bool, depth: i64): Json throws {
+  if (depth > DEPTH) throw new Error(`more than ${DEPTH} lists and objects in each other`, "BAD_JSON")
+  const at = made ? -1 : data.start(node) as i32
+  switch (data.kind(node)) {
+    case Kind.Null: case Kind.Alias: return { type: Type.Null, from, at }
+    case Kind.Bool: return { type: Type.Bool, text: data.text(node), from, at }
+    case Kind.Number: return { type: Type.Number, text: data.text(node), from, at }
+    case Kind.Text: return { type: Type.Text, text: data.text(node), from, at }
+    case Kind.List: {
+      const json: Json = { type: Type.List, from, at }
+      for (let item = data.first(node); item < data.behind(node); item = data.next(item)) json.items.push(try valueOf(data, item, from, made, depth + 1))
+      return json
+    }
+    case Kind.Object: {
+      const json: Json = { type: Type.Object, from, at }
+      // Asking for each key whether it is there already takes too long in a lockfile with thousands of them.
+      const pairs = data.pairs(node)
+      let known = new Map<string, i64>()
+      for (const { key, value } of pairs) {
+        const name = data.text(key)
+        const one = try valueOf(data, value, from, made, depth + 1)
+        if (pairs.length < 16) { json.set(name, one); continue }
+        const place = known.get(name)
+        if (place != null) { json.items[place] = one; continue }
+        known.set(name.clone(), json.keys.length)
+        json.keys.push(name)
+        json.items.push(one)
+      }
+      return json
     }
   }
-
-  mut take(c: u8): bool {
-    if (this.at >= this.text.length || this.text[this.at] != c) return false
-    this.at += 1
-    return true
-  }
-
-  mut value(depth: i64): Json throws {
-    try this.space()
-    if (this.at >= this.text.length || depth > DEPTH) throw this.wrong()
-    const c = this.text[this.at]
-    const at = this.made ? -1 : this.at as i32
-    const from = this.from
-    if (c == "\"") return { type: Type.Text, text: try this.string(), from, at }
-    if (c == "{") return try this.object(depth)
-    if (c == "[") return try this.list(depth)
-    const start = this.at
-    while (this.at < this.text.length && isWord(this.text[this.at])) this.at += 1
-    const word = this.text.slice(start, this.at)
-    if (word == "null") return { type: Type.Null, from, at }
-    if (word == "true" || word == "false") return { type: Type.Bool, text: word, from, at }
-    if (parseFloat(word) == null) throw this.wrong()
-    return { type: Type.Number, text: word, from, at }
-  }
-
-  mut object(depth: i64): Json throws {
-    const json: Json = { type: Type.Object, from: this.from, at: this.made ? -1 : this.at as i32 }
-    this.at += 1
-    while (true) {
-      try this.space()
-      if (this.take("}")) return json
-      if (this.at >= this.text.length || this.text[this.at] != "\"") throw this.wrong()
-      const key = try this.string()
-      try this.space()
-      if (!this.take(":")) throw this.wrong()
-      json.set(key, try this.value(depth + 1))
-      try this.space()
-      if (this.take("}")) return json
-      if (!this.take(",")) throw this.wrong()
-    }
-  }
-
-  mut list(depth: i64): Json throws {
-    const json: Json = { type: Type.List, from: this.from, at: this.made ? -1 : this.at as i32 }
-    this.at += 1
-    while (true) {
-      try this.space()
-      if (this.take("]")) return json
-      json.items.push(try this.value(depth + 1))
-      try this.space()
-      if (this.take("]")) return json
-      if (!this.take(",")) throw this.wrong()
-    }
-  }
-
-  mut string(): string throws {
-    const end = try plainEnd(this.text, this.at + 1)
-    const text = this.text.slice(this.at + 1, end)
-    this.at = end + 1
-    return try unescaped(text)
-  }
-}
-
-function isWord(c: u8): bool {
-  return c >= "0" && c <= "9" || c >= "a" && c <= "z" || c == "-" || c == "+" || c == "." || c == "E"
 }
 
 export function quote(text: string, mut out: string) {
