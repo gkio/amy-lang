@@ -817,7 +817,7 @@ impl Gen {
             0 => format!("text = {a};"),
             1 => format!("words.push({a}); words.push({b});"),
             2 => format!("words[0] = {a};"),
-            3 => format!("const {name} = {a}; words[0] = {b}; text = {b}; n += {name}.length;"),
+            3 => format!("{} {name} = {a}; words[0] = {b}; text = {b}; n += {name}.length;", ["const", "let"][self.rng.below(2)]),
             4 => format!("let {name} = {a}; {name} += {b}; note = {name}; n += {name}.length;"),
             5 => format!("n += store(words, {a}, {b});"),
             6 => format!("for (let {name} = 0; {name} < 2; {name}++) {{ words.push({a}); n += once(() => {{ words.push({b}); return words.length; }}); }}"),

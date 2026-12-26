@@ -5,7 +5,7 @@
 [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
 `benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/jsparse/run.py` [parsing JavaScript and TypeScript](#parsing-javascript-and-typescript),
 `benchmarks/log/run.py` messages
-and failures, `benchmarks/tree/run.py` printing what is in a folder, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/game/run.py`
+and failures, `benchmarks/tree/run.py` printing what is in a folder, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/rm/run.py` [deleting folders](apps/rm/README.md#how-fast-it-is), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);

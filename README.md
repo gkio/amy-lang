@@ -182,6 +182,19 @@ amybrew install ripgrep
   <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
 </picture>
 
+### amyrm
+
+<img align="right" alt="Amy holds a green shovel" src="assets/mascot/shovel.webp" width="128" height="150">
+
+[amyrm](apps/rm/README.md) deletes folders without the wait: with 50,000 files you can go on after 9 ms instead of 4.2 s. The space
+follows in the background, and `--bury` keeps what you may want back:
+
+```sh
+target/release/amy build apps/rm/main.amy -o ~/.local/bin/amyrm
+amyrm node_modules
+amyrm --bury old-project && amyrm --undo
+```
+
 ### Amy Equalizer
 
 <img align="right" alt="Amy plays an electric guitar" src="assets/mascot/rocker.webp" width="135" height="150">

@@ -1,0 +1,54 @@
+import { test } from "test"
+import { Guarded, Place, refusal, splitPath, Thing } from "./refusal"
+
+const root: Place = { device: 1, inode: 2 }
+const users: Place = { device: 1, inode: 10 }
+const home: Place = { device: 1, inode: 11 }
+const project: Place = { device: 1, inode: 12 }
+const work: Place = { device: 1, inode: 13 }
+
+function guarded(): Guarded { return { root, homes: [home, users, root], current: [work, project, home, users, root] } }
+function folder(at: Place, mounted: bool = false): Thing { return { at, isFolder: true, mounted } }
+function why(path: string, thing: Thing | null): string { return refusal(path, thing, guarded()) ?? "" }
+
+const other: Place = { device: 1, inode: 99 }
+
+test("an empty path, and only slashes", t => {
+  t.is(why("", null), "the path is empty")
+  t.is(why("/", folder(other)), "it is the whole disk")
+  t.is(why("///", null), "it is the whole disk")
+})
+
+test("a dot or two at the end, also if nothing is there", t => {
+  for (const path of [".", "..", "a/.", "a/..", "./", "../", "a/..//", "/.", "/.."]) t.is(why(path, null), "the path ends with . or ..")
+  for (const path of ["...", ".a", "a.", "..a", "../a", "./a"]) t.is(why(path, folder(other)), "")
+})
+
+test("the root under another name", t => { t.is(why("/tmp/x", folder(root)), "it is the whole disk") })
+
+test("the home folder and all above it, whatever the path", t => {
+  t.is(why("/Users/x/../x", folder(home)), "it is a home folder, or contains one")
+  t.is(why("anything", folder(users)), "it is a home folder, or contains one")
+})
+
+test("the current folder and all above it", t => {
+  t.is(why("../work", folder(work)), "it is the current folder, or contains it")
+  t.is(why("/a/project", folder(project)), "it is the current folder, or contains it")
+})
+
+test("where another disk is mounted", t => { t.is(why("disk", folder(other, true)), "another disk is mounted there") })
+
+test("the same inode on another disk is another folder", t => { t.is(why("a", folder({ device: 2, inode: 11 })), "") })
+
+test("links and files, whatever they lead to, and what is not there", t => {
+  t.is(why("link/", { at: other, isFolder: false, mounted: false }), "")
+  t.is(why("nothing", null), "")
+})
+
+test("takes a path apart", t => {
+  const parts = (path: string): string => { const [folder, name] = splitPath(path); return `${folder} ${name}` }
+  t.is(parts("a"), ". a")
+  t.is(parts("/a"), "/ a")
+  t.is(parts("a/b//"), "a/ b")
+  t.is(parts("../a b"), "../ a b")
+})

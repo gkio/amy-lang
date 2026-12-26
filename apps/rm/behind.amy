@@ -1,0 +1,78 @@
+//! Makes names free at once, and deletes what they stood for in a process that outlives the terminal.
+import { addFailure, find, forget, isOutOfReach, nameNear, Record, Thing, write } from "./journal"
+import { closeFile, entryIn, entryOfFile, goBehind, openPath, renameIn, Side, System } from "./system"
+import { Target } from "./target"
+import { removeAll, Voice } from "./tree"
+
+const DELETING = "deleting"
+
+/// Gives all targets another name in the folder that they are in: that is always the same disk, and needs no right that deleting does
+/// not need too. Returns the record of it, and those for which it did not work.
+export function moveAway(system: System, state: string, own targets: Target[]): [Record | null, Target[]] {
+  const things: Thing[] = []
+  // If the system cannot say where something is without links, nobody could find it again.
+  for (const target of targets) things.push({ at: target.at, folder: (target.realFolder ?? "/").clone(), name: target.name.clone() })
+  const record = write(system, state, DELETING, things)
+  if (record == null) return [null, targets]
+  const left: Target[] = []
+  for (let i = targets.length - 1; i >= 0; i--) {
+    const target = targets.pop()
+    if (target != null && !rename(system, target, nameNear(record.id, i))) left.push(target)
+  }
+  return [record, left]
+}
+
+function rename(system: System, target: Target, name: string): bool {
+  const real = target.realFolder
+  if (real == null) return false
+  const folder = openPath(system, real)
+  const above = entryOfFile(system, folder)
+  let done = folder >= 0 && above.device == target.above.device && above.inode == target.above.inode && renameIn(system, folder, target.name, folder, name)
+  if (done) {
+    // Something else can have got the name since somebody looked. Then that is what was renamed, and it gets its name back.
+    const entry = entryIn(system, folder, name)
+    if (entry.device != target.at.device || entry.inode != target.at.inode) { renameIn(system, folder, name, folder, target.name); done = false }
+  }
+  if (folder >= 0) closeFile(folder)
+  return done
+}
+
+/// Makes a second process that deletes what is in the records. This one goes on at once, and may start threads only after this.
+/// False if there can be none. Then the records stay, for the next start.
+export function deleteBehind(system: System, state: string, records: Record[]): bool {
+  switch (goBehind(system, records.map(record => record.file))) {
+    case Side.Failed: return false
+    case Side.Before: return true
+    case Side.Behind: { deleteRecords(system, state, records); leave() }
+  }
+}
+
+extern function _exit(status: i32): never
+function leave(): never { unsafe { _exit(0) } }
+
+/// Deletes what is in the records, and then these. What could not be deleted is noted there. Returns how many things that were.
+export function deleteRecords(system: System, state: string, records: Record[]): i64 {
+  const targets: Target[] = []
+  const owners: i64[] = []
+  const waits: bool[] = records.map(record => false)
+  for (let i = 0; i < records.length; i++) {
+    for (let k = 0; k < records[i].things.length; k++) {
+      const target = find(system, state, records[i], k)
+      if (target != null) { targets.push(target); owners.push(i) }
+      // The next start tries it again.
+      else if (isOutOfReach(system, records[i].things[k])) waits[i] = true
+    }
+  }
+  const results = targets.length == 0 ? [] : removeAll(system, targets, Voice.Never)
+  const failed: bool[] = records.map(record => false)
+  let count = 0
+  for (let i = 0; i < results.length; i++) {
+    if (results[i].failed == 0) continue
+    count += results[i].failed
+    failed[owners[i]] = true
+    const more = results[i].failed - 1
+    addFailure(records[owners[i]], `${results[i].lines[0]}${more > 0 ? `, and ${more} more` : ""}`)
+  }
+  for (let i = 0; i < records.length; i++) if (!failed[i] && !waits[i]) forget(state, DELETING, records[i].id)
+  return count
+}

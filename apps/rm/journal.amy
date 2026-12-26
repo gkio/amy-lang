@@ -1,0 +1,149 @@
+//! What amyrm has given another name, so that nothing is forgotten: things that are still to be deleted, and things that are buried.
+//!
+//! A command writes one record before it renames the first thing. It is a file with a random name, the id, in `deleting` or `buried`
+//! in the state folder of the user. The id is also in the new names. So from the record alone everybody can tell where a thing is now,
+//! if it was renamed at all, and nothing has to be written after that. Whoever works on a record holds its lock, which the system lets
+//! go of when that process is gone, whatever ended it.
+import { readFolder, remove } from "fs"
+import { Place } from "./refusal"
+import {
+  append, closeFile, createLocked, entryAt, entryIn, entryOfFile, environment, homeInList, Kind, makeFolders, newId, openLocked, openPath, readAll, reason,
+  System, unixTime, userNumber,
+} from "./system"
+import { Target } from "./target"
+
+/// Something that got another name.
+export struct Thing { at: Place, folder: string, name: string }
+
+export struct Record {
+  id: string
+  /// Nanoseconds since 1970.
+  time: i64
+  things: Thing[]
+  /// What the process that wanted to delete them could not delete: one line for each thing in question.
+  failures: string[]
+  /// The open file with the lock.
+  file: i32
+}
+
+const VERSION = "amyrm 1"
+
+/// Where the records are, or `null` if there is no place for them. It is not made yet.
+export function stateFolder(system: System): string | null {
+  // With `sudo`, these can still be those of the user, in whose folders nothing should begin to belong to root.
+  const isRoot = userNumber() == 0
+  const home = isRoot ? homeInList(system, 0) : environment("HOME")
+  let named = environment("XDG_STATE_HOME")
+  if (isRoot && named != null && entryAt(system, named).owner != 0) named = null
+  const folder = named != null && named.startsWith("/") ? named : home != null && home.startsWith("/") ? `${home}/.local/state` : ""
+  return folder == "" ? null : `${folder}/amyrm`
+}
+
+/// Makes a record of things that are about to get another name. `null` if that does not work: then nothing may be renamed.
+export function write(system: System, state: string, kind: string, own things: Thing[]): Record | null {
+  if (!makeFolders(system, `${state}/${kind}`) || entryAt(system, state).owner != userNumber()) return null
+  const time = unixTime()
+  let text = `${VERSION}\0${time}\0${things.length}\0`
+  for (const thing of things) text += `${thing.at.device as i64}\0${thing.at.inode as i64}\0${thing.folder}\0${thing.name}\0`
+  // Somebody who starts at the same moment can take an empty record for one that a crash has left.
+  for (let i = 0; i < 3; i++) {
+    const id = newId()
+    const file = createLocked(system, `${state}/${kind}/${id}`)
+    if (file < 0) continue
+    if (append(file, text)) return { id, time, things, failures: [], file }
+    closeFile(file)
+    forget(state, kind, id)
+    return null
+  }
+  return null
+}
+
+/// Adds what could not be deleted, for the next start to tell.
+export function addFailure(record: Record, line: string) { append(record.file, `${line}\0`) }
+
+/// Lets go of the lock.
+export function closeRecord(record: Record) { closeFile(record.file) }
+
+export function forget(state: string, kind: string, id: string) { try { remove(`${state}/${kind}/${id}`) } catch { } }
+
+/// All records that nobody works on, with their locks, the oldest first. What a crash left before anything was renamed is thrown away.
+export function read(system: System, state: string, kind: string): Record[] {
+  const records: Record[] = []
+  if (entryAt(system, state).owner != userNumber()) return records
+  try {
+    for (const entry of readFolder(`${state}/${kind}`)) {
+      if (!isId(entry.name)) continue
+      const file = openLocked(system, `${state}/${kind}/${entry.name}`)
+      if (file < 0) continue
+      const record = parse(entry.name, readAll(file), file)
+      if (record != null) records.push(record)
+      else { forget(state, kind, entry.name); closeFile(file) }
+    }
+  } catch { }
+  records.sort((a, b) => a.time != b.time ? (a.time < b.time ? -1 : 1) : a.id < b.id ? -1 : 1)
+  return records
+}
+
+export function parse(id: string, text: string, file: i32): Record | null {
+  const parts = text.split("\0")
+  const time = parseInt(parts.at(1) ?? "")
+  const count = parseInt(parts.at(2) ?? "")
+  // The last part is empty, since each one ends with a zero byte.
+  if (parts[0] != VERSION || time == null || count == null || count < 0 || count > parts.length || parts.length < 4 + count * 4) return null
+  const record: Record = { id: id.clone(), time, things: [], failures: [], file }
+  for (let i = 3; i < 3 + count * 4; i += 4) {
+    const device = parseInt(parts[i])
+    const inode = parseInt(parts[i + 1])
+    if (device == null || inode == null || !parts[i + 2].startsWith("/") || parts[i + 3] == "" || parts[i + 3].includes("/")) return null
+    record.things.push({ at: { device: device as u64, inode: inode as u64 }, folder: parts[i + 2].clone(), name: parts[i + 3].clone() })
+  }
+  for (let i = 3 + count * 4; i < parts.length - 1; i++) record.failures.push(parts[i].clone())
+  return record
+}
+
+function isId(name: string): bool { return name.length == 32 && name.bytes().every(byte => byte >= "0" && byte <= "9" || byte >= "a" && byte <= "f") }
+
+/// What a thing of a record is called next to where it was, and in the folder for buried things.
+export function nameNear(id: string, index: i64): string { return `.amyrm-${id}-${index}` }
+export function nameBuried(id: string, index: i64): string { return `${id}-${index}` }
+export function buriedFolder(state: string): string { return `${state}/things` }
+
+/// Where a thing of a record is now, or `null` if it is not there: then it was never renamed, or it is gone. It has to have the name
+/// that only this record can have given it, and has to be the same file or folder.
+export function find(system: System, state: string, record: Record, index: i64): Target | null {
+  const thing = record.things[index]
+  return look(system, thing, thing.folder, nameNear(record.id, index)) ?? look(system, thing, buriedFolder(state), nameBuried(record.id, index))
+}
+
+/// Whether a thing that `find` does not find can still be there: on a disk that is not there now, or in a folder that nobody may look into.
+/// Who forgets its record then loses it, since only that says what it was called and where it was.
+export function isOutOfReach(system: System, thing: Thing): bool {
+  const handle = openPath(system, thing.folder)
+  if (handle >= 0) {
+    const above = entryOfFile(system, handle)
+    closeFile(handle)
+    // Without its disk, there can be a folder of the same name on the one below.
+    return above.device != thing.at.device
+  }
+  if (!["ENOENT", "ENOTDIR"].includes(reason().code)) return true
+  // If what is above is on the disk of the thing, somebody has deleted the folder with the thing in it.
+  for (let end = thing.folder.length - 1; end >= 0; end--) {
+    if (thing.folder[end] != "/") continue
+    const above = entryAt(system, end == 0 ? "/" : thing.folder.slice(0, end))
+    if (above.kind != Kind.None) return above.device != thing.at.device
+  }
+  return true
+}
+
+function look(system: System, thing: Thing, folder: string, name: string): Target | null {
+  const handle = openPath(system, folder)
+  if (handle < 0) return null
+  const entry = entryIn(system, handle, name)
+  const above = entryOfFile(system, handle)
+  closeFile(handle)
+  if (entry.kind == Kind.None || entry.device != thing.at.device || entry.inode != thing.at.inode) return null
+  return {
+    path: `${folder}/${name}`, folder: folder.clone(), realFolder: folder.clone(), above: { device: above.device, inode: above.inode }, name: name.clone(),
+    at: thing.at, isFolder: entry.kind == Kind.Folder, size: entry.size,
+  }
+}

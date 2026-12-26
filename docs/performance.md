@@ -986,6 +986,7 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Why:** The collision check compared each public file with all earlier public files, even though their paths are distinct.
 - **Decision:** Check only the prefix of outputs that were generated before the public directory walk. Generated files still win on matching paths.
 - **Measured:** Full build with 10,000 public files: 397 to 117 ms on Linux x86-64 and 1,112 to 917 ms on Apple Silicon. Eight alternating measured runs after two warm-ups. Four fixtures emitted identical files, including generated files that collide with public files at the root and in a subdirectory.
+
 ### AmyRepo opens a workspace by its dates ([#118](https://github.com/gkio/amy-lang/issues/118))
 
 - **Why:** every run read all settings and source files again and made the same graph. 97 % of a run was the system: opening a file costs macOS ten times as much as telling its date, and with more than
@@ -1009,6 +1010,18 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **On Linux the costs are elsewhere:** 5,000 files are open and read in 18 ms with 4 threads, and a first run needs 330 M instructions of its own against 280 M of the system, with no function above 3 %. A new worktree takes 1,247 → 883 M cycles, and too little
   of that shows in the time of a shared server. There the same work took 534 to 3,489 ms of processor time, so count instructions (`perf stat`) and not time.
 - **Still open:** `readFile` asks for the size with two `lseek` for each file, where one `fstat` would do.
+
+### Folders are renamed first, and deleted by several threads behind ([#206](https://github.com/gkio/amy-lang/issues/206))
+
+- **Why:** `rm -rf` of 50,000 files takes 4.2 s, and nearly all of it is the kernel changing folders. No program can do that much faster, but nobody has to wait for it.
+- **Decision:** `amyrm` renames the folder, and a second process deletes it. The unit of work for a thread is what one read of a folder gives, not a folder, so one huge
+  folder is shared too. A folder counts what is left in it, and who deletes the last of that removes it, so nobody waits. The first 100 files need no threads.
+- **Rejected:** a unit for each folder. The C program that does so has one thread for 20,000 files in one folder, and needs 1,652 ms there instead of 1,138. Buffers of 64 KB: the same time as
+  16 KB, and more memory.
+- **Numbers** (M1 Max, load 3, 10 rounds in turns, before = `/bin/rm -rf`): 50,000 files return after 4,176 → 8.5 ms, and the space is free after 3,777. With `--wait` 10,000 files take
+  948 → 565 ms, 50,000 take 4,176 → 3,691, where C needs 3,498. The processor works 1.5 to 3 times as long. One file takes 2.8 → 4.1 ms. [All results](../benchmarks/rm/RESULTS.md).
+- **Watch out:** the same comparison gave 2.8 times for 50,000 files at a load of 115, and 1.1 at 3. Four threads get more of a busy computer than one, which is no merit of the program.
+- **Still open:** `--wait` was meant to be twice as fast for 50,000 files. On APFS it is not. Linux is not measured.
 
 ### Other work of the same days
 
@@ -1135,6 +1148,10 @@ Do not start again without new facts.
 | Let threads without work stop after a time instead of a number of rounds | nothing left to gain with the stands of [#176](https://github.com/gkio/amy-lang/pull/176) |
 | Keep the value next to the index in `if (xs[j] < xs[least]) least = j` | selection sort 516 → 192 ms by hand, but the compiler would have to know this one pattern; C from Apple's clang is as slow (553 ms), so people write it by hand |
 | More threads than processors, larger reads, the largest files first, `mmap` | rarely a gain, see `CLAUDE.md` |
+| Delete folders with more than 4 threads on APFS | the kernel lets one at a time change a disk's folders for most of the work. 10,000 files took 559 ms with 4 threads and 911 with 8, for 2.3 times the processor time |
+| Delete files in the order of their inodes, or read each folder into a larger buffer | no gain on APFS: 20,000 files took 1408 ms as they come, 1483 with the buffer, and 2035 with both |
+| `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
+| Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
