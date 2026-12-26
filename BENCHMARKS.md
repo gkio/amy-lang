@@ -365,9 +365,15 @@ one [below](#light-tasks), without channels.
 fast with `parallelMap`. Skynet does not get faster from four threads to eight: at 5 ms, waking the others is a large part of it.
 A program normally starts goroutines and not threads in Go, so that row is empty there.
 
-Since this table, a thread on Apple's processors finds out which one it is without a call. In turns with the version before, Fibonacci takes 8 % less
-time on one thread and 11 % less on eight, on a busy computer. Most of what is left is that `join` does not know which function it runs, so LLVM cannot
-put it in place; for Rayon's `join`, that is a part of the type.
+Since this table, a thread on Apple's processors finds out which one it is without a call, `join` calls the function of a task directly, and `parallelMap`
+goes through few items in one block. 31 rounds in turns on 2026-12-26, on a busy computer, the median in ms:
+
+| Work | Threads | Before the last two | Now | Rayon |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci of 27, a task for each call | 1 | 3.36 | 2.61 | 2.55 |
+| | 8 | 0.72 | 0.60 | 0.54 |
+| Skynet, `parallelMap` | 1 | 4.57 | 2.20 | 2.62 |
+| | 8 | 0.94 | 0.64 | 2.28 |
 
 ### The items of an array
 
@@ -405,9 +411,10 @@ A cheap item is one multiplication and one addition.
 **Where Amy loses:**
 
 - *A few cheap items on several threads.* For 1,000 of them, `map` is the right choice in both languages.
-- *A lot of work at the very end*, on eight threads. Who waits for a part helps only the thread that took it. If that gave the work to a third one, there
-  is nothing to help with. Looking further along that chain as well makes this case another 5 % faster, which is too little for what it adds.
-- *The first time.* Amy starts its threads when the first map takes long enough, and Rayon had them before the clock started.
+- *The first time*, 142 µs. Amy starts its threads when the first map takes long enough, and Rayon had them before the clock started.
+
+*A lot of work at the very end* was on this list too. Who waits for a part now takes other parts of the same array from any thread: 4.15 → 3.14 ms on eight threads,
+Rayon 3.80, 25 rounds in turns on 2026-12-26.
 
 ## Light tasks
 

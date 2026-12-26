@@ -1076,6 +1076,19 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   148 µs when this took 173 (with the random numbers left out as well, see [Tried and dropped](#tried-and-dropped)). Rayon starts its threads before the clock.
 - **Numbers** (busy M1 Max, 80 rounds in turns, eight threads, the first map of 100 items of 1.9 µs): median 152 → 142 µs, least 124 → 119. That is little more than the noise. The 10 µs were measured alone, 100 times.
 
+### Who waits for a part of an array takes other parts of it
+
+- **Why:** a thread that waits for a part only took work from the thread that has it. If that one had given everything on, there was nothing to take. With nearly all the work at the end of an array, the first thread was
+  done after 0.6 of 4.3 ms and only waited from then on.
+- **Decision:** it takes parts of the same array from any thread. The array needs all of them, so the wait does not get longer through something unrelated. Rayon takes anything there. Nobody may read a task before it has taken
+  it, so the place says which array a part is of, in 15 bits above the address.
+- **It looks elsewhere only after 8 µs,** and waits as long again after a part that took less than 2 µs. Looking at once, 100,000 cheap items took up to 4 % more instructions, because the last ones went back and forth.
+- **Safe because** the mark is written and exchanged together with the address, in the same steps as before: a release fence before the place is written, and one atomic exchange that only one thread wins. If two arrays have the
+  same mark, a thread takes work that it need not, and nothing else happens. `top` stays where it is if a task of something else was passed, since others still have to find that.
+- **Not taken:** following the chain of who waits for whom, 5 % faster in an earlier try. Light tasks do not look elsewhere, since their stacks are too small for many parts inside of each other.
+- **Cost:** 100,000 cheap items: at most 1 % more instructions.
+- **Numbers** (busy M1 Max, eight threads, in turns): 10,000 items, the last 100 take 1,000 times as long: 25 rounds 4.15 → 3.14 ms, Rayon 3.80; 31 rounds on a busier computer 5.03 → 3.73, Rayon 5.51. The least 3.77 → 3.03, Rayon 3.28.
+
 ### Other work of the same days
 
 | Change | Commit | Result |

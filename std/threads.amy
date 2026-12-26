@@ -6,7 +6,7 @@
 //! because more work is in it.
 import {
   Child, LATER, NEVER, NOW, Part, Range, Worker, amy_pause, amy_peek, amy_rarely, amy_set, callThreads, cancellation, finishTask, giveBlock, hold,
-  isCancelled, keepError, offer, put, release, takeBlock, thisWorker, trim, usePool, waitFor, waitForOthers,
+  isCancelled, keepError, offer, put, release, markOf, takeBlock, thisWorker, trim, usePool, waitForOthers, waitForPart,
 } from "threads/pool";
 import { now } from "threads/system";
 
@@ -230,7 +230,7 @@ function give(me: Ptr<Worker>, range: Ptr<Range>, quietly: bool) {
     range[0].end = from;
     range[0].given = part;
     range[0].group.open += 1;
-    if (quietly) put(me, part as Ptr<Child>); else offer(me, part as Ptr<Child>);
+    if (put(me, part as Ptr<Child>, markOf(range[0].whole)) && !quietly) callThreads(me[0].pool, 1);
   }
 }
 
@@ -241,7 +241,7 @@ function finishParts(me: Ptr<Worker>, range: Ptr<Range>) {
       const part = range[0].given;
       // Others can go on with the ranges further out, while this thread waits for the one inside.
       if (hasNone(me)) giveAway(me, null);
-      waitFor(me, part as Ptr<Child>, part[0].child.code);
+      waitForPart(me, part);
       range[0].given = part[0].before;
       giveBlock(me, part as Ptr<u8>);
     }
