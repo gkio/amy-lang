@@ -1081,6 +1081,11 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   - At first each event read all contents and all commands again: 49 ms for an edit. If the picture is the same, only files with other dates are read now, and commands only if a `.json` or `.env` file changed.
   - Where the system cannot watch all files, looking once a second took 30 % of a processor for the same reason, and 43 % while refused files were asked for again each time. Now it is 2 %.
   - It waits 15 ms until no more changes come, since going to another branch changes many files.
+- **A service that writes very much** kept the screen busy: 28.5 MB of a log took 2.24 s until its last line was shown, and now 0.25, with 0.36 instead of 2.39 s of processor time (medians of 3 in turns on an M1 Max). Nearly all of it was the
+  terminal that each task has.
+  - Each new line copied all cells of the screen one row up. Now the rows have numbers, and only these move.
+  - Letters went through the whole reader one by one. Now all up to the next sequence are written at once.
+  - Each line that left the screen had two pieces of memory of its own. Now 1,000 lines share one text, and the oldest go together. So 50,000 lines are kept instead of 5,000 to 10,000, for 16 to 18 instead of 8 MB.
 - **A screen that waits for its next second** hid news for as long: only one alarm could be set, and a shorter one that came later was dropped. Now the newest one counts. Our own checks pressed a key first, which hid it.
 - **What misled us:** two versions with a cache each and one folder for both. Each one saw that the other had written its outputs, and built everything again.
 

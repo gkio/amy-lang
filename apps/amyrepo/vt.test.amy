@@ -4,6 +4,7 @@ import { test } from "test"
 import { Changed, End, Item, Order, Ran, Result, Step, Watch, runAll, withoutColors } from "./execute"
 import { realTime } from "./stamp"
 import { Board, State } from "./screen"
+import { Mouse, typedIn } from "./typed"
 import { Pane, columnsOf } from "./vt"
 
 function shown(pane: Pane, rows: i64): string[] { return pane.show(pane.columns, rows, 0).map(line => line.trimEnd()) }
@@ -30,11 +31,48 @@ test("a pane shows what a terminal would", t => {
   t.is(wide.show(3, 1, 1), ["日 "])
   t.is(wide.feed("\x1b[6n"), "\x1b[2;3R")
   wide.resize(8, 1)
-  t.is([shown(wide, 1), wide.show(8, 1, 1)], [["語"], ["日本    "]])
+  // With more room, a line that was broken is whole again.
+  t.is([shown(wide, 1), [`${wide.above()}`]], [["日本語"], ["0"]])
+})
+
+test("a log stays whole in any width, and can be copied, searched and scrolled with the mouse", t => {
+  let board = new Board(60, 6)
+  for (const id of ["web:dev", "api:dev"]) board.list.push({ id, isService: true, state: State.Runs, pane: new Pane(1, 1) })
+  board.resize(60, 6)
+  const text = "\x1b[32mfirst\x1b[0m line that has no room in one row, so it goes on\r\n日本語 second\r\nthird\r\nfourth\r\nfifth\r\n"
+  const plain = "first line that has no room in one row, so it goes on\n日本語 second\nthird\nfourth\nfifth\n"
+  board.said(0, text)
+  for (const columns of [40, 31, 90, 60]) { board.resize(columns, 6); t.is(board.list[0].pane.all(), plain) }
+  t.is(logOf(board), ["third", "fourth", "fifth", ""])
+  // The wheel goes up, and what is written meanwhile moves nothing.
+  board.mouse(Mouse.WheelUp, 40, 3)
+  const before = logOf(board)
+  t.is(before, ["first line that has no room in one row", ", so it goes on", "日本語 second", "third"])
+  board.said(0, "sixth\r\n")
+  t.is(logOf(board), before)
+  // From the second row to the first letters of the last one. The first two rows are one line.
+  const left = 60 - board.room()[0]
+  board.mouse(Mouse.Down, left, 1)
+  board.mouse(Mouse.Drag, left + 1, 4)
+  t.is(board.mouse(Mouse.Up, left + 1, 4), `${plain.split("\n").slice(0, 2).join("\n")}\nth`)
+  // It is found although it stands in two rows, whatever the size of its letters.
+  board.query = "ROW, so"
+  board.scroll(-100)
+  board.find(true)
+  t.ok(board.note == "" && logOf(board).includes(before[1]))
+  board.mouse(Mouse.Down, 4, 2)
+  t.is(board.chosen, 1)
+})
+
+test("keys and wheels that come together are all taken, also in pieces", t => {
+  const [all, part] = typedIn("\x1b[A\x1b[<64;5;7Mé\x1b[<0;1;2m\x1b[<6")
+  t.is(all.map(one => one.mouse == null ? one.key : `${one.x} ${one.y}`), ["\x1b[A", "4 6", "é", "0 1"])
+  t.is([part, typedIn(`${part}5;3;3M`)[0].map(one => one.mouse == Mouse.WheelDown).join(" ")], ["\x1b[<6", "true"])
+  t.is(typedIn("\x1b")[0].map(one => one.key), ["\x1b"])
 })
 
 test("on the screen, nothing moves when a task starts, ends or fails, and all rows are aligned", t => {
-  let board: Board = { columns: 90, rows: 8 }
+  let board = new Board(90, 8)
   for (const id of ["web:dev", "a-project-with-a-long-name:build", "ui:build"]) board.list.push({ id, isService: id == "web:dev", pane: new Pane(1, 1) })
   board.resize(90, 8)
   const before = edges(board)
@@ -90,6 +128,9 @@ test("news is shown at once, also by a view that waits for something later", t =
   const { ends } = try runAll("/", steps, 2, false, false, mut view, mut nobody)
   t.ok(ends[1] == End.Good && view.isPrompt)
 })
+
+/// The right side without its colors.
+function logOf(board: Board): string[] { return board.draw(0).slice(1, board.rows - 1).map(row => withoutColors(row)).map(row => row.slice((row.indexOf("│") ?? 0) + 4, row.length).trimEnd()) }
 
 /// Where the line between both sides is, in each row but the last one, and how wide the rows are.
 function edges(board: Board): string {

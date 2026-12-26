@@ -1,0 +1,44 @@
+//! What comes from a terminal, taken apart: keys, and what the mouse does. Fast fingers and wheels send many at once. Pure.
+
+export enum Mouse { Down, Drag, Up, WheelUp, WheelDown }
+/// Either a key as the terminal sent it, or the mouse, whose place starts at 0.
+export struct Typed { key: string = "", mouse: Mouse | null = null, x: i64 = 0, y: i64 = 0 }
+
+/// Turns mice on that tell where they are, also while a button is down, and off again.
+export const MOUSE_ON = "\x1b[?1002h\x1b[?1006h"
+export const MOUSE_OFF = "\x1b[?1006l\x1b[?1002l"
+
+/// All that is whole, and the start of something whose rest did not come yet.
+export function typedIn(text: string): [Typed[], string] {
+  const all: Typed[] = []
+  let at = 0
+  while (at < text.length) {
+    let end = at + 1
+    if (text[at] == 27) {
+      // Alone, it is the key.
+      if (end == text.length) { if (at > 0) return [all, text.slice(at, end).clone()]; all.push({ key: "\x1b" }); break }
+      if (text[end] == "[") {
+        end++
+        while (end < text.length && text[end] >= 0x20 && text[end] < 0x40) end++
+        if (end == text.length) return [all, text.slice(at, end).clone()]
+        end++
+      } else if (text[end] == "O") {
+        if (end + 1 >= text.length) return [all, text.slice(at, text.length).clone()]
+        end += 2
+      }
+    } else if (text[at] >= 0xc0) {
+      end = at + (text[at] >= 0xf0 ? 4 : text[at] >= 0xe0 ? 3 : 2)
+      if (end > text.length) return [all, text.slice(at, text.length).clone()]
+    }
+    const one = text.slice(at, end)
+    at = end
+    if (!one.startsWith("\x1b[<")) { all.push({ key: one.clone() }); continue }
+    const numbers = one.slice(3, one.length - 1).split(";").map(part => parseInt(part) ?? 0)
+    if (numbers.length < 3) continue
+    // 4, 8 and 16 are the keys that are held.
+    const button = numbers[0] & ~28
+    const mouse = button == 64 ? Mouse.WheelUp : button == 65 ? Mouse.WheelDown : one.endsWith("m") && button == 0 ? Mouse.Up : button == 0 ? Mouse.Down : button == 32 ? Mouse.Drag : null
+    if (mouse != null) all.push({ mouse, x: numbers[1] - 1, y: numbers[2] - 1 })
+  }
+  return [all, ""]
+}

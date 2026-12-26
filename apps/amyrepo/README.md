@@ -99,12 +99,18 @@ In a terminal you see them on one screen: on the left all tasks with their state
 
 | | |
 | --- | --- |
-| `↑` `↓` | choose a task |
+| `↑` `↓`, or a click | choose a task |
+| wheel, `page up`, `page down`, `g`, `G` | go through what it said. New lines move nothing while you read further up |
+| drag with the mouse | copies what you mark |
+| `y` | copies all that the task said |
+| `/`, then `n` and `N` | finds a text further up and further down, and `esc` ends it |
 | `enter`, then `ctrl-z` | type into it, and come back |
 | `r` | start it again |
 | `f` | only its output, on the whole width |
-| `page up`, `page down`, `g`, `G` | what it said before |
 | `q` or `ctrl-c` | stop everything |
+
+The last 50,000 lines of each task are kept, and lines that had no room in one row are copied as one. If you work over SSH or on Linux, your terminal puts the text into the clipboard. Most can do that (OSC 52), and in some
+you have to allow it.
 
 ### Again when files change
 
@@ -245,5 +251,5 @@ There is no daemon. You can delete the cache at any time, and `AMYREPO_CACHE=` w
 | `turbo.amy`, `variables.amy` | what a `turbo.json` means, and which variables a task gets |
 | `store.amy`, `outputs.amy` | what was built, and bringing it back |
 | `remote.amy`, `serve.amy`, `sha256.amy` | sharing it with others |
-| `plain.amy`, `screen.amy`, `vt.amy` | what a run looks like, as lines or on a screen |
+| `plain.amy`, `screen.amy`, `vt.amy`, `typed.amy`, `clipboard.amy` | what a run looks like, as lines or on a screen |
 | `page.amy`, `graph.html` | the graph in the browser |

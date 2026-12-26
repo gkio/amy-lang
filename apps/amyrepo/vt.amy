@@ -15,13 +15,41 @@ const STRIKE: u64 = 32
 const FRONT: u64 = 8
 const BEHIND: u64 = 34
 const COLOR: u64 = 0x3ffffff
+/// In the last place of a row: the line did not end here, but goes on in the next row, since there was no more room.
+const GOES_ON: u64 = 64
+/// Nobody wrote this one. It is only there since a wide character had no room any more.
+const LEFT_OVER: u64 = 128
+const SEEN: u64 = ~(GOES_ON | LEFT_OVER)
 
-/// A line that left the screen. `marks` say from which byte on which style counts.
-struct Line { text: string, marks: Mark[] }
+/// Lines that left the screen, one behind the other. `ends` say where each one ends in `text`, and `marks` from which byte on which style counts.
+struct Part {
+  /// The number of its first line, from the start of the program on.
+  first: i64
+  text: string = ""
+  ends: i64[] = []
+  marks: Mark[] = []
+  markEnds: i64[] = []
+  /// Whether a line goes on in the next one.
+  goesOn: bool[] = []
+  /// No line has more bytes, and so not more columns either.
+  longest: i64 = 0
+
+  /// The line ends here that began at this byte.
+  mut close(from: i64, goesOn: bool) {
+    this.ends.push(this.text.length)
+    this.markEnds.push(this.marks.length)
+    this.goesOn.push(goesOn)
+    if (this.text.length - from > this.longest) this.longest = this.text.length - from
+  }
+}
 struct Mark { at: i64, style: u64 }
 
-/// So many lines are kept, and then the older half goes.
-const LINES = 10000
+/// Lines in one part, and how many are kept at least.
+const PART = 1000
+const LINES = 50000
+
+/// Some columns of a line, by its number.
+export struct Span { row: i64, from: i64, to: i64 }
 
 enum Mode { Text, Escape, Sequence, Title, TitleEnd, Skip }
 
@@ -29,7 +57,13 @@ export struct Pane {
   columns: i64
   rows: i64
   _cells: Cell[]
-  _old: Line[] = []
+  /// Which cells each row has. So nothing is copied when all of them move up.
+  _slots: i64[]
+  /// Behind the last cell that something was written to, for each slot.
+  _used: i64[]
+  _parts: Part[] = []
+  /// The number of the first row on the screen, from the start of the program on.
+  _first: i64 = 0
   _x: i64 = 0
   _y: i64 = 0
   _style: u64 = 0
@@ -46,15 +80,26 @@ export struct Pane {
   _part: u32 = 0
   _missing: i64 = 0
 
-  static new(columns: i64, rows: i64): Pane { return { columns, rows, _cells: blanks(columns * rows), _bottom: rows - 1 } }
+  static new(columns: i64, rows: i64): Pane { return { columns, rows, _cells: blanks(columns * rows), _slots: numbersTo(rows), _used: zeros(rows), _bottom: rows - 1 } }
 
   /// How many lines there are above the screen.
-  above(): i64 { return this._old.length }
+  above(): i64 { return this._parts.length == 0 ? 0 : this._first - this._parts[0].first }
+  /// The number of the first line on the screen. Numbers stay the same while more is written, and only another width changes them.
+  first(): i64 { return this._first }
 
   /// Takes what a program wrote. Returns what it has to be told, if it asked for something.
   mut feed(text: string): string {
     let answer = ""
-    for (const c of text.bytes()) {
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i]
+      if (this._mode == Mode.Text && c >= 32 && c < 127 && this._missing == 0) {
+        // Nearly all that programs write.
+        let end = i + 1
+        while (end < text.length && text[end] >= 32 && text[end] < 127) end++
+        this._run(text, i, end)
+        i = end - 1
+        continue
+      }
       switch (this._mode) {
         case Mode.Text: this._byte(c)
         case Mode.Escape: {
@@ -67,7 +112,7 @@ export struct Pane {
           else if (c == "D") this._down()
           else if (c == "E") { this._x = 0; this._down() }
           else if (c == "M") { if (this._y == this._top) this._scroll(this._top, -1); else this._go(this._x, this._y - 1) }
-          else if (c == "c") { this._style = 0; this._erase(0, this._cells.length); this._go(0, 0) }
+          else if (c == "c") { this._style = 0; this._empty(0, this.rows); this._go(0, 0) }
         }
         case Mode.Sequence: {
           if (c >= 0x40 && c <= 0x7e) { this._mode = Mode.Text; answer += this._sequence(c) }
@@ -107,17 +152,49 @@ export struct Pane {
     else this._put(0xfffd)
   }
 
+  /// Letters that take one column each.
+  mut _run(text: string, from: i64, to: i64) {
+    let i = from
+    while (i < to) {
+      if (this._isFull) this._break(false)
+      const row = this._slots[this._y]
+      const at = row * this.columns + this._x
+      const room = this.columns - this._x
+      const count = to - i < room ? to - i : room
+      if (this._cells[at].code == 0 && this._x > 0) this._cells[at - 1] = BLANK
+      if (count < room && this._cells[at + count].code == 0) this._cells[at + count] = BLANK
+      const style = this._style
+      for (let k = 0; k < count; k++) this._cells[at + k] = { code: text[i + k] as u32, style }
+      i += count
+      this._x += count
+      if (this._x > this._used[row]) this._used[row] = this._x
+      if (this._x == this.columns) { this._x--; this._isFull = true }
+    }
+  }
+  /// The line goes on in the next row.
+  mut _break(isLeftOver: bool) {
+    const row = this._slots[this._y]
+    const last = (row + 1) * this.columns - 1
+    this._cells[last].style |= isLeftOver ? GOES_ON | LEFT_OVER : GOES_ON
+    this._used[row] = this.columns
+    this._x = 0
+    this._down()
+  }
+
   mut _put(code: u32) {
     const width = widthOf(code)
     if (width == 0 || width > this.columns) return
-    if (this._isFull || this._x + width > this.columns) { this._x = 0; this._down() }
-    const at = this._y * this.columns + this._x
+    if (this._isFull) this._break(false)
+    else if (this._x + width > this.columns) this._break(this._used[this._slots[this._y]] < this.columns)
+    const row = this._slots[this._y]
+    const at = row * this.columns + this._x
     // Half of a wide one is nothing.
-    if (this._cells[at].code == 0 && this._x > 0) this._cells[at - 1] = { code: 32, style: 0 }
-    if (this._x + width < this.columns && this._cells[at + width].code == 0) this._cells[at + width] = { code: 32, style: 0 }
+    if (this._cells[at].code == 0 && this._x > 0) this._cells[at - 1] = BLANK
+    if (this._x + width < this.columns && this._cells[at + width].code == 0) this._cells[at + width] = BLANK
     this._cells[at] = { code, style: this._style }
     if (width == 2) this._cells[at + 1] = { code: 0, style: this._style }
     this._x += width
+    if (this._x > this._used[row]) this._used[row] = this._x
     if (this._x == this.columns) { this._x--; this._isFull = true }
   }
 
@@ -138,34 +215,67 @@ export struct Pane {
     const height = this._bottom - top + 1
     const lines = count > height ? height : count < -height ? -height : count
     if (top == 0 && !this._isOther) for (let i = 0; i < lines; i++) this._keep(i)
-    const from = top * this.columns
-    const to = (this._bottom + 1) * this.columns
-    const by = lines * this.columns
-    if (lines > 0) { for (let i = from; i < to; i++) this._cells[i] = i + by < to ? this._cells[i + by] : { code: 32, style: 0 } }
-    else for (let i = to - 1; i >= from; i--) this._cells[i] = i + by >= from ? this._cells[i + by] : { code: 32, style: 0 }
+    for (let i = 0; i < (lines < 0 ? -lines : lines); i++) {
+      const from = lines > 0 ? top : this._bottom
+      const slot = this._slots[from]
+      if (lines > 0) for (let k = top; k < this._bottom; k++) this._slots[k] = this._slots[k + 1]
+      else for (let k = this._bottom; k > top; k--) this._slots[k] = this._slots[k - 1]
+      const to = lines > 0 ? this._bottom : top
+      this._slots[to] = slot
+      this._erase(to, 0, this.columns)
+    }
   }
 
   /// Puts a line of the screen behind those that left it.
   mut _keep(row: i64) {
-    let end = this.columns
-    while (end > 0 && this._cells[row * this.columns + end - 1].code == 32 && this._cells[row * this.columns + end - 1].style == 0) end--
-    let line: Line = { text: "", marks: [] }
+    const slot = this._slots[row]
+    const start = slot * this.columns
+    let end = this._used[slot]
+    while (end > 0 && this._cells[start + end - 1].code == 32 && this._cells[start + end - 1].style == 0) end--
+    let part = this._last()
+    let goesOn = false
     let style: u64 = 0
-    for (let i = 0; i < end; i++) {
-      const cell = this._cells[row * this.columns + i]
-      if (cell.code == 0) continue
-      if (cell.style != style) { style = cell.style; line.marks.push({ at: line.text.length, style }) }
-      addCode(mut line.text, cell.code)
+    const from = part.text.length
+    for (let i = start; i < start + end; i++) {
+      const cell = this._cells[i]
+      if ((cell.style & GOES_ON) != 0) goesOn = true
+      if (cell.code == 0 || (cell.style & LEFT_OVER) != 0) continue
+      const own = cell.style & SEEN
+      if (own != style) { style = own; part.marks.push({ at: part.text.length, style }) }
+      addCode(mut part.text, cell.code)
     }
-    if (this._old.length >= LINES) {
-      const rest: Line[] = []
-      for (let i = LINES / 2; i < LINES; i++) rest.push({ text: this._old[i].text.clone(), marks: this._old[i].marks.map(one => one) })
-      this._old = rest
+    part.close(from, goesOn)
+    this._parts.push(part)
+    this._first++
+  }
+  /// The part that takes the next line, which has to be put back.
+  mut _last(): Part {
+    const last = this._parts.length - 1
+    if (last >= 0 && this._parts[last].ends.length < PART) return this._parts.pop() ?? { first: this._first }
+    if (last > 0 && this._first - this._parts[1].first >= LINES) {
+      let rest = this._takeAll()
+      rest.pop()
+      while (rest.length > 0) { const part = rest.pop(); if (part != null) this._parts.push(part) }
     }
-    this._old.push(line)
+    return { first: this._first }
   }
 
-  mut _erase(from: i64, to: i64) { for (let i = from; i < to; i++) this._cells[i] = { code: 32, style: 0 } }
+  /// All parts, the last one first. None is copied.
+  mut _takeAll(): Part[] {
+    let all: Part[] = []
+    while (this._parts.length > 0) { const part = this._parts.pop(); if (part != null) all.push(part) }
+    return all
+  }
+
+  /// Some places of a row.
+  mut _erase(row: i64, from: i64, to: i64) {
+    const slot = this._slots[row]
+    const end = to < this._used[slot] ? to : this._used[slot]
+    for (let i = from; i < end; i++) this._cells[slot * this.columns + i] = BLANK
+    if (to >= this._used[slot] && from < this._used[slot]) this._used[slot] = from
+  }
+  /// Some rows.
+  mut _empty(from: i64, to: i64) { for (let row = from; row < to; row++) this._erase(row, 0, this.columns) }
 
   mut _sequence(what: u8): string {
     const isOwn = this._numbers.startsWith("?")
@@ -173,7 +283,8 @@ export struct Pane {
     const first = parseInt(parts[0]) ?? 0
     const count = first < 1 ? 1 : first > 10000 ? 10000 : first
     const second = parts.length > 1 ? parseInt(parts[1]) ?? 0 : 0
-    const line = this._y * this.columns
+    const slot = this._slots[this._y]
+    const line = slot * this.columns
     switch (what) {
       case "m": { if (!isOwn && !this._numbers.startsWith(">")) this._color(parts) }
       case "A": this._go(this._x, this._y - count)
@@ -186,15 +297,15 @@ export struct Pane {
       case "d": this._go(this._x, count - 1)
       case "H": case "f": this._go((second < 1 ? 1 : second) - 1, count - 1)
       case "J": {
-        if (first == 0) this._erase(line + this._x, this._cells.length)
-        else if (first == 1) this._erase(0, line + this._x + 1)
-        else if (first == 2) this._erase(0, this._cells.length)
-        else if (first == 3) this._old = []
+        if (first == 0) { this._erase(this._y, this._x, this.columns); this._empty(this._y + 1, this.rows) }
+        else if (first == 1) { this._empty(0, this._y); this._erase(this._y, 0, this._x + 1) }
+        else if (first == 2) this._empty(0, this.rows)
+        else if (first == 3) this._parts = []
       }
-      case "K": this._erase(first == 0 ? line + this._x : line, first == 1 ? line + this._x + 1 : line + this.columns)
-      case "X": this._erase(line + this._x, line + within(this._x + count - 1, this.columns) + 1)
-      case "P": for (let i = this._x; i < this.columns; i++) this._cells[line + i] = i + count < this.columns ? this._cells[line + i + count] : { code: 32, style: 0 }
-      case "@": for (let i = this.columns - 1; i >= this._x; i--) this._cells[line + i] = i - count >= this._x ? this._cells[line + i - count] : { code: 32, style: 0 }
+      case "K": this._erase(this._y, first == 0 ? this._x : 0, first == 1 ? this._x + 1 : this.columns)
+      case "X": this._erase(this._y, this._x, within(this._x + count - 1, this.columns) + 1)
+      case "P": { this._used[slot] = this.columns; for (let i = this._x; i < this.columns; i++) this._cells[line + i] = i + count < this.columns ? this._cells[line + i + count] : BLANK }
+      case "@": { this._used[slot] = this.columns; for (let i = this.columns - 1; i >= this._x; i--) this._cells[line + i] = i - count >= this._x ? this._cells[line + i - count] : BLANK }
       case "L": if (this._y >= this._top && this._y <= this._bottom) this._scroll(this._y, -count)
       case "M": { if (this._y > 0 && this._y >= this._top && this._y <= this._bottom) this._scroll(this._y, count) }
       case "S": this._scroll(this._top, count)
@@ -207,7 +318,7 @@ export struct Pane {
       case "u": { if (this._numbers == "") this._go(this._keptX, this._keptY) }
       case "h": case "l": {
         // Another screen, as editors have it. What is on it leaves nothing behind.
-        if (isOwn && parts.some(one => one == "1049" || one == "47" || one == "1047")) { this._isOther = what == "h"; this._erase(0, this._cells.length); this._go(0, 0) }
+        if (isOwn && parts.some(one => one == "1049" || one == "47" || one == "1047")) { this._isOther = what == "h"; this._empty(0, this.rows); this._go(0, 0) }
       }
       case "n": return first == 6 ? `\x1b[${this._y + 1};${this._x + 1}R` : first == 5 ? "\x1b[0n" : ""
       case "c": return this._numbers == "" || this._numbers == "0" ? "\x1b[?1;2c" : ""
@@ -255,68 +366,342 @@ export struct Pane {
   }
   mut _paint(shift: u64, kind: i64, which: i64) { this._style = this._style & ~(COLOR << shift) | (kind << 24 | which) as u64 << shift }
 
-  /// Gives it another size. Lines that find no room go to those above, and none is broken anew: programs draw their screen again themselves.
-  mut resize(columns: i64, rows: i64) {
-    if (columns == this.columns && rows == this.rows || columns < 1 || rows < 1) return
-    let first = this._y - rows + 1
-    if (first < 0) first = 0
-    if (!this._isOther) for (let i = 0; i < first; i++) this._keep(i)
-    let cells = blanks(columns * rows)
-    for (let y = 0; y < rows && y + first < this.rows; y++) for (let x = 0; x < columns && x < this.columns; x++) cells[y * columns + x] = this._cells[(y + first) * this.columns + x]
-    this._cells = cells
+  /// Gives it another size, and breaks lines anew where they were broken or have no room any more. Returns the number that line `seen` has then.
+  mut resize(columns: i64, rows: i64, seen: i64 = 0): i64 {
+    if (columns == this.columns && rows == this.rows || columns < 1 || rows < 1) return seen
+    if (this._isOther) {
+      // Whatever draws a whole screen draws it again.
+      this._size(columns, rows)
+      this._go(0, 0)
+      return seen
+    }
+    let last = this._y
+    for (let row = this._y; row < this.rows; row++) if (this._used[this._slots[row]] > 0) last = row
+    const cursor = this._first + this._y
+    const x = this._x
+    for (let row = 0; row <= last; row++) this._keep(row)
+    const old = this._takeAll()
+    const start = old[old.length - 1].first
+    let places: Places = { seen: seen < start ? start : seen, cursor, x, newSeen: 0, newCursor: 0, newX: x }
+    this._first = start
+    this._size(columns, rows)
+    let line: Broken = {}
+    for (let i = old.length - 1; i >= 0; i--) this._again(old[i], mut line, mut places)
+    this._breakAgain(mut line, mut places)
+    // The last ones are on the screen again.
+    const count = this._first - start
+    const shown = count < rows ? count : rows
+    const first = this._first - shown
+    for (let row = 0; row < shown; row++) this._restore(first + row, row)
+    this._cut(first)
+    this._go(places.newX, places.newCursor - first)
+    return places.newSeen
+  }
+  mut _size(columns: i64, rows: i64) {
+    this._cells = blanks(columns * rows)
+    this._slots = numbersTo(rows)
+    this._used = zeros(rows)
     this.columns = columns
     this.rows = rows
     this._top = 0
     this._bottom = rows - 1
-    this._go(this._x, this._y - first)
+  }
+  /// Puts the lines of a part behind the others, broken for the width that it has now.
+  mut _again(part: Part, mut line: Broken, mut places: Places) {
+    if (line.starts.length == 0 && part.longest <= this.columns && !part.goesOn.includes(true)) {
+      const more = this._first - part.first
+      this._parts.push({ first: this._first, text: part.text.clone(), ends: part.ends.map(one => one), marks: part.marks.map(one => one), markEnds: part.markEnds.map(one => one), goesOn: part.goesOn.map(one => one), longest: part.longest })
+      this._first += part.ends.length
+      const end = part.first + part.ends.length
+      if (places.seen >= part.first && places.seen < end) places.newSeen = places.seen + more
+      if (places.cursor >= part.first && places.cursor < end) places.newCursor = places.cursor + more
+      return
+    }
+    for (let i = 0; i < part.ends.length; i++) {
+      const from = i == 0 ? 0 : part.ends[i - 1]
+      if (line.starts.length == 0) line.first = part.first + i
+      line.starts.push(line.text.length)
+      const mark = i == 0 ? 0 : part.markEnds[i - 1]
+      // Each row begins without a style.
+      if (line.marks.length > 0 && (mark == part.markEnds[i] || part.marks[mark].at > from)) line.marks.push({ at: line.text.length, style: 0 })
+      for (let k = mark; k < part.markEnds[i]; k++) line.marks.push({ at: part.marks[k].at - from + line.text.length, style: part.marks[k].style })
+      line.text += part.text.slice(from, part.ends[i])
+      if (!part.goesOn[i]) this._breakAgain(mut line, mut places)
+    }
+  }
+  mut _breakAgain(mut line: Broken, mut places: Places) {
+    if (line.starts.length == 0) return
+    const { text, marks, starts, first } = line
+    const seen = places.seen >= first && places.seen < first + starts.length ? starts[places.seen - first] : -1
+    // The cursor can be behind the text.
+    const hasCursor = places.cursor >= first && places.cursor < first + starts.length
+    const cursor = hasCursor ? columnsOf(text.slice(0, starts[places.cursor - first])) + places.x : 0
+    let at = 0
+    let mark = 0
+    let style: u64 = 0
+    let before = 0
+    while (true) {
+      let part = this._last()
+      const from = part.text.length
+      const begin = at
+      if (style != 0) part.marks.push({ at: from, style })
+      let used = 0
+      while (at < text.length) {
+        const [code, length] = codeAt(text, at)
+        const width = widthOf(code)
+        if (used + width > this.columns && used > 0) break
+        while (mark < marks.length && marks[mark].at <= at) { style = marks[mark].style; part.marks.push({ at: from + at - begin, style }); mark++ }
+        used += width
+        at += length
+      }
+      part.text += text.slice(begin, at)
+      const goesOn = at < text.length
+      if (seen >= begin && (seen < at || !goesOn)) places.newSeen = this._first
+      if (hasCursor && cursor >= before && (cursor < before + this.columns && cursor < before + used || !goesOn)) { places.newCursor = this._first; places.newX = cursor - before }
+      before += used
+      part.close(from, goesOn)
+      this._parts.push(part)
+      this._first++
+      if (!goesOn) break
+    }
+    line = {}
+  }
+  /// Writes a line into the cells of a row again.
+  mut _restore(number: i64, row: i64) {
+    const [part, i] = this._find(number)
+    const own = this._parts[part]
+    const slot = this._slots[row]
+    const start = slot * this.columns
+    let mark = i == 0 ? 0 : own.markEnds[i - 1]
+    let style: u64 = 0
+    let used = 0
+    let at = i == 0 ? 0 : own.ends[i - 1]
+    while (at < own.ends[i]) {
+      while (mark < own.markEnds[i] && own.marks[mark].at <= at) { style = own.marks[mark].style; mark++ }
+      const [code, length] = codeAt(own.text, at)
+      const width = widthOf(code)
+      if (width > 0 && used + width <= this.columns) {
+        this._cells[start + used] = { code, style }
+        if (width == 2) this._cells[start + used + 1] = { code: 0, style }
+        used += width
+      }
+      at += length
+    }
+    if (own.goesOn[i]) {
+      this._cells[start + this.columns - 1].style |= used < this.columns ? GOES_ON | LEFT_OVER : GOES_ON
+      used = this.columns
+    }
+    this._used[slot] = used
+  }
+  /// Forgets the kept lines from this number on.
+  mut _cut(number: i64) {
+    while (this._parts.length > 0 && this._parts[this._parts.length - 1].first >= number) this._parts.pop()
+    this._first = number
+    const last = this._parts.length - 1
+    if (last < 0) return
+    const count = number - this._parts[last].first
+    if (count == this._parts[last].ends.length) return
+    const { text, ends, marks, markEnds, goesOn, longest, first } = this._parts[last]
+    this._parts[last] = { first, text: text.slice(0, ends[count - 1]).clone(), ends: ends.slice(0, count).map(one => one), marks: marks.slice(0, markEnds[count - 1]).map(one => one), markEnds: markEnds.slice(0, count).map(one => one), goesOn: goesOn.slice(0, count).map(one => one), longest }
   }
 
-  /// The lines from `up` lines above the last ones, each exactly so many columns wide, and with the colors off at its end.
-  show(columns: i64, rows: i64, up: i64): string[] {
+  // ---- Reading it ----
+
+  /// In which part a kept line is, and its place there.
+  _find(number: i64): [i64, i64] {
+    let low = 0
+    let high = this._parts.length - 1
+    while (low < high) { const middle = (low + high + 1) / 2; if (this._parts[middle].first <= number) low = middle; else high = middle - 1 }
+    return [low, number - this._parts[low].first]
+  }
+  _start(): i64 { return this._first - this.above() }
+  /// Behind the last line that has something in it.
+  _end(): i64 {
+    for (let row = this.rows - 1; row >= 0; row--) if (this._used[this._slots[row]] > 0) return this._first + row + 1
+    return this._first
+  }
+  /// Adds what stands in a line, without styles. Returns whether it goes on in the next one.
+  _plain(number: i64, mut out: string): bool {
+    if (number < this._first) {
+      const [part, i] = this._find(number)
+      const own = this._parts[part]
+      out += own.text.slice(i == 0 ? 0 : own.ends[i - 1], own.ends[i])
+      return own.goesOn[i]
+    }
+    const slot = this._slots[number - this._first]
+    const start = slot * this.columns
+    let end = this._used[slot]
+    while (end > 0 && this._cells[start + end - 1].code == 32 && (this._cells[start + end - 1].style & GOES_ON) == 0) end--
+    let goesOn = false
+    for (let i = start; i < start + end; i++) {
+      const cell = this._cells[i]
+      if ((cell.style & GOES_ON) != 0) goesOn = true
+      if (cell.code != 0 && (cell.style & LEFT_OVER) == 0) addCode(mut out, cell.code)
+    }
+    return goesOn
+  }
+  /// From a place to a place behind it, both with it. Lines that were only broken for the screen are whole again.
+  textOf(from: [i64, i64], to: [i64, i64]): string {
+    let out = ""
+    const first = from[0] < this._start() ? this._start() : from[0]
+    const end = this._end()
+    for (let row = first; row <= to[0] && row < end; row++) {
+      let line = ""
+      const goesOn = this._plain(row, mut line)
+      const begin = row == from[0] ? bytesFor(line, from[1]) : 0
+      const stop = row == to[0] ? bytesFor(line, to[1] + 1) : line.length
+      if (begin < stop) out += line.slice(begin, stop)
+      if (row < to[0] && !goesOn) out += "\n"
+    }
+    return out
+  }
+  /// All that is kept.
+  all(): string {
+    const end = this._end()
+    return end == this._start() ? "" : `${this.textOf([this._start(), 0], [end - 1, this.columns])}\n`
+  }
+
+  /// The number of the line in which a line begins that was broken for the screen.
+  _begin(number: i64): i64 {
+    let at = number
+    let line = ""
+    while (at > this._start() && this._plain(at - 1, mut line)) at--
+    return at
+  }
+  /// Where a text stands that is asked for in small letters, in the line that begins at this number, and the number of the next line. `find` looks through very many, so
+  /// it only asks whether there is one.
+  _matchesIn(number: i64, query: string, mut spans: Span[]): i64 {
+    let text = ""
+    const starts: i64[] = []
+    let row = number
+    const end = this._first + this.rows
+    while (row < end) { starts.push(text.length); row++; if (!this._plain(row - 1, mut text)) break }
+    const small = lowered(text)
+    let at = small.indexOf(query)
+    while (at != null) {
+      const stop = at + query.length
+      for (let i = 0; i < starts.length; i++) {
+        const from = starts[i]
+        const to = i + 1 < starts.length ? starts[i + 1] : text.length
+        if (at < to && stop > from) spans.push({ row: number + i, from: columnsOf(text.slice(from, at > from ? at : from)), to: columnsOf(text.slice(from, stop < to ? stop : to)) })
+      }
+      at = small.indexOf(query, stop)
+    }
+    return row
+  }
+  /// All places of a text in so many lines from a number on.
+  matches(query: string, from: i64, rows: i64): Span[] {
+    let spans: Span[] = []
+    if (query == "") return spans
+    const small = lowered(query)
+    let row = this._begin(from < this._start() ? this._start() : from)
+    while (row < from + rows && row < this._first + this.rows) row = this._matchesIn(row, small, mut spans)
+    return spans
+  }
+  /// The number of the next line above or below this one that has a text in it, or -1.
+  find(query: string, from: i64, isUp: bool): i64 {
+    const small = lowered(query)
+    if (small == "") return -1
+    const step = isUp ? -1 : 1
+    for (let row = from + step; row >= this._start() && row < this._first + this.rows; row += step) {
+      let line = ""
+      const goesOn = this._plain(row, mut line)
+      if (lowered(line).includes(small)) return row
+      if (!goesOn) continue
+      // It can stand on both sides of a break.
+      let spans: Span[] = []
+      this._matchesIn(this._begin(row), small, mut spans)
+      if (spans.some(one => one.row == row)) return row
+    }
+    return -1
+  }
+
+  /// The lines from `up` lines above the last ones, each exactly so many columns wide, and with the colors off at its end. What is in `spans` is marked.
+  show(columns: i64, rows: i64, up: i64, spans: Span[] = []): string[] {
     const all: string[] = []
     // While the screen is not full, what is on it starts at the top.
-    let start = this._old.length + this.rows - rows - up
-    if (start < 0) start = 0
+    let start = this._first + this.rows - rows - up
+    if (start < this._start()) start = this._start()
     for (let i = start; i < start + rows; i++) {
-      if (i < this._old.length) all.push(this._lineText(this._old[i], columns))
-      else if (i - this._old.length < this.rows) all.push(this._rowText(i - this._old.length, columns))
+      const own = spans.filter(one => one.row == i)
+      if (i < this._first) all.push(this._lineText(i, columns, own))
+      else if (i - this._first < this.rows) all.push(this._rowText(i - this._first, columns, own))
       else all.push(" ".repeat(columns))
     }
     return all
   }
-  _rowText(row: i64, columns: i64): string {
+  _rowText(row: i64, columns: i64, spans: Span[]): string {
     let out = ""
     let style: u64 = 0
     let used = 0
-    for (let x = 0; x < columns && x < this.columns; x++) {
-      const cell = this._cells[row * this.columns + x]
+    const slot = this._slots[row]
+    for (let x = 0; x < columns && x < this._used[slot]; x++) {
+      const cell = this._cells[slot * this.columns + x]
       if (cell.code == 0) continue
       const width = widthOf(cell.code)
       if (used + width > columns) break
-      if (cell.style != style) { style = cell.style; out += styleText(style) }
+      const own = marked(cell.style & SEEN, used, spans)
+      if (own != style) { style = own; out += styleText(style) }
       addCode(mut out, cell.code)
       used += width
     }
     return `${out}${style == 0 ? "" : "\x1b[0m"}${" ".repeat(columns - used)}`
   }
-  _lineText(line: Line, columns: i64): string {
+  _lineText(number: i64, columns: i64, spans: Span[]): string {
+    const [place, i] = this._find(number)
+    const part = this._parts[place]
     let out = ""
-    let mark = 0
+    let mark = i == 0 ? 0 : part.markEnds[i - 1]
+    let plain: u64 = 0
+    let style: u64 = 0
     let used = 0
-    let at = 0
-    while (at < line.text.length) {
-      const [code, length] = codeAt(line.text, at)
+    let at = i == 0 ? 0 : part.ends[i - 1]
+    while (at < part.ends[i]) {
+      const [code, length] = codeAt(part.text, at)
       const width = widthOf(code)
       if (used + width > columns) break
-      if (mark < line.marks.length && line.marks[mark].at == at) { out += styleText(line.marks[mark].style); mark++ }
-      out += line.text.slice(at, at + length)
+      while (mark < part.markEnds[i] && part.marks[mark].at <= at) { plain = part.marks[mark].style; mark++ }
+      const own = marked(plain, used, spans)
+      if (own != style) { style = own; out += styleText(style) }
+      out += part.text.slice(at, at + length)
       used += width
       at += length
     }
-    return `${out}${mark == 0 ? "" : "\x1b[0m"}${" ".repeat(columns - used)}`
+    return `${out}${style == 0 ? "" : "\x1b[0m"}${" ".repeat(columns - used)}`
   }
 }
 
+/// A line that is put together again from the rows that it had, and where each of them began.
+struct Broken { first: i64 = 0, text: string = "", marks: Mark[] = [], starts: i64[] = [] }
+/// What has to be found again when lines have other numbers.
+struct Places { seen: i64, cursor: i64, x: i64, newSeen: i64, newCursor: i64, newX: i64 }
+
+function marked(style: u64, column: i64, spans: Span[]): u64 {
+  for (const { from, to } of spans) if (column >= from && column < to) return style ^ INVERSE
+  return style
+}
+/// Small letters instead of large ones from A to Z, so that nothing gets another length.
+function lowered(text: string): string {
+  let out = ""
+  let from = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] < "A" || text[i] > "Z") continue
+    out += text.slice(from, i)
+    addCode(mut out, (text[i] + 32) as u32)
+    from = i + 1
+  }
+  return from == 0 ? text.clone() : `${out}${text.slice(from, text.length)}`
+}
+/// How many bytes the characters have that begin before a column.
+function bytesFor(text: string, column: i64): i64 {
+  let used = 0
+  let at = 0
+  while (at < text.length && used < column) { const [code, length] = codeAt(text, at); used += widthOf(code); at += length }
+  return at
+}
+
+function zeros(count: i64): i64[] { const all: i64[] = []; for (let i = 0; i < count; i++) all.push(0); return all }
+function numbersTo(count: i64): i64[] { const all: i64[] = []; for (let i = 0; i < count; i++) all.push(i); return all }
 function blanks(count: i64): Cell[] {
   let cells: Cell[] = Array.withRoom(count)
   for (let i = 0; i < count; i++) cells.push(BLANK)
