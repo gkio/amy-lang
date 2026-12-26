@@ -1,5 +1,5 @@
 //! Makes names free at once, and deletes what they stood for in a process that outlives the terminal.
-import { addFailure, find, forget, nameNear, Record, Thing, write } from "./journal"
+import { addFailure, find, forget, isOutOfReach, nameNear, Record, Thing, write } from "./journal"
 import { closeFile, entryIn, entryOfFile, goBehind, openPath, renameIn, Side, System } from "./system"
 import { Target } from "./target"
 import { removeAll, Voice } from "./tree"
@@ -54,10 +54,13 @@ function leave(): never { unsafe { _exit(0) } }
 export function deleteRecords(system: System, state: string, records: Record[]): i64 {
   const targets: Target[] = []
   const owners: i64[] = []
+  const waits: bool[] = records.map(record => false)
   for (let i = 0; i < records.length; i++) {
     for (let k = 0; k < records[i].things.length; k++) {
       const target = find(system, state, records[i], k)
       if (target != null) { targets.push(target); owners.push(i) }
+      // The next start tries it again.
+      else if (isOutOfReach(system, records[i].things[k])) waits[i] = true
     }
   }
   const results = targets.length == 0 ? [] : removeAll(system, targets, Voice.Never)
@@ -70,6 +73,6 @@ export function deleteRecords(system: System, state: string, records: Record[]):
     const more = results[i].failed - 1
     addFailure(records[owners[i]], `${results[i].lines[0]}${more > 0 ? `, and ${more} more` : ""}`)
   }
-  for (let i = 0; i < records.length; i++) if (!failed[i]) forget(state, DELETING, records[i].id)
+  for (let i = 0; i < records.length; i++) if (!failed[i] && !waits[i]) forget(state, DELETING, records[i].id)
   return count
 }

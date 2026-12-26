@@ -491,6 +491,21 @@ fn bury_and_undo() {
     ok(&["--bury", "folder.restored"]);
     ok(&["--undo"]);
     assert!(place.0.join("folder.restored").exists() && !place.0.join("folder").exists());
+    // What nobody can reach now, as on a disk that is not there, stays noted. This cannot leave its folder, so that one can be closed.
+    fs::create_dir_all(place.0.join("away/held")).unwrap();
+    fs::set_permissions(place.0.join("away/held"), fs::Permissions::from_mode(0o555)).unwrap();
+    ok(&["--bury", "away/held"]);
+    fs::set_permissions(place.0.join("away"), fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(ok(&["--buried"]).contains("away/held  (cannot be reached now)"));
+    let undone = place.run(&["--undo"]);
+    let closed = place.run(&["-f", "away/other"]);
+    fs::set_permissions(place.0.join("away"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(undone.status.code(), Some(1));
+    // Without the right to look, nobody knows whether it is gone.
+    assert_eq!(closed.status.code(), Some(2));
+    ok(&["--undo"]);
+    assert!(place.0.join("away/held").exists());
+    ok(&["--bury", "away"]);
     ok(&["--empty", "--wait"]);
     assert_eq!(ok(&["--buried"]), "");
     assert_eq!(fs::read_dir(place.0.join("state/amyrm/things")).unwrap().count(), 0);

@@ -11,19 +11,14 @@
 
 ## Install
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/gkio/amy-lang/main/apps/rm/install.sh | sh
-```
-
-You need a Mac with Apple silicon and macOS 15 or later. The [script](install.sh) checks the download and puts one file into `~/.local/bin`, or
-into the folder that `AMYRM_BIN` names. It does not change `rm`. To get rid of it, delete that file.
-
-On Linux, or to build it yourself, with this repository and Rust:
+With this repository and Rust, on a Mac or on Linux:
 
 ```sh
 cargo build --release
 target/release/amy build apps/rm/main.amy -o ~/.local/bin/amyrm
 ```
+
+It does not change `rm`. To get rid of it, delete that file. There is no release to download yet; [install.sh](install.sh) is for the first one.
 
 > [!NOTE]
 > **This is an early version**, and what it deletes without `--bury` is gone. It is tested on macOS and Linux.

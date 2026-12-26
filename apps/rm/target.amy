@@ -1,7 +1,7 @@
 //! Finds out what is at the paths that somebody wants to delete, and changes nothing.
 import { Guarded, Place, refusal, splitPath, Thing } from "./refusal"
 import {
-  closeFile, Entry, entryAt, entryIn, entryOfFile, environment, homeInList, isMounted, Kind, openAbove, openPath, realPath, System, userNumber,
+  closeFile, Entry, entryAt, entryIn, entryOfFile, environment, homeInList, isMounted, Kind, openAbove, openPath, realPath, reason, System, userNumber,
 } from "./system"
 
 /// Something that shall be deleted.
@@ -42,6 +42,7 @@ export function examine(system: System, paths: string[]): Examined {
     const [folder, name] = splitPath(path)
     const realFolder = name == "" ? null : realPath(folder)
     const handle = name == "" ? -1 : openPath(system, folder)
+    const closed = handle < 0 && name != "" ? reason() : null
     const entry = handle < 0 ? entryAt(system, "") : entryIn(system, handle, name)
     const above = placeOf(entryOfFile(system, handle))
     const thing: Thing = {
@@ -56,6 +57,8 @@ export function examine(system: System, paths: string[]): Examined {
     }
     const why = refusal(path, entry.kind == Kind.None ? null : thing, guarded)
     if (why != null) result.refused.push(`${shown(path)}: ${why}`)
+    // It can be there, so also with `-f` nobody may believe that it is gone.
+    else if (closed != null && !["ENOENT", "ENOTDIR"].includes(closed.code)) result.refused.push(`${shown(path)}: ${closed.message}`)
     else if (entry.kind == Kind.None) result.missing.push(path)
     else result.targets.push({ path, folder, realFolder, above, name, at: thing.at, isFolder: thing.isFolder, size: entry.size })
   }

@@ -1,5 +1,5 @@
 //! Keeps things instead of deleting them, and brings them back.
-import { buriedFolder, find, forget, nameBuried, nameNear, read, Record, Thing, write } from "./journal"
+import { buriedFolder, find, forget, isOutOfReach, nameBuried, nameNear, read, Record, Thing, write } from "./journal"
 import {
   closeFile, dateOf, entryIn, entryOfFile, makeFolders, moveFile, openPath, reason, renameIn, System,
 } from "./system"
@@ -62,18 +62,25 @@ function move(system: System, target: Target, record: Record, index: i64, grave:
 
 export struct Undone { restored: string[], problems: string[] }
 
-/// Brings back all that the last `bury` took. What cannot come back stays buried.
+/// Brings back all that the last `bury` took. What cannot come back stays buried. If nothing of it can be reached now, this says so and
+/// goes on to the one before, which could not come back until then otherwise.
 export function undo(system: System, state: string): Undone {
   const result: Undone = { restored: [], problems: [] }
   const records = read(system, state, BURIED)
   while (true) {
     const record = records.pop()
     if (record == null) return result
-    let kept = false
+    let [kept, reached] = [false, false]
     for (let i = 0; i < record.things.length; i++) {
-      const target = find(system, state, record, i)
-      if (target == null) continue
       const thing = record.things[i]
+      const target = find(system, state, record, i)
+      if (target == null) {
+        if (!isOutOfReach(system, thing)) continue
+        kept = true
+        result.problems.push(`${shown(pathOf(thing.folder, thing.name))}: cannot come back now, since its disk or folder cannot be reached. It is still noted, so try again when it can`)
+        continue
+      }
+      reached = true
       const name = bringBack(system, target, thing)
       if (name != null) result.restored.push(`${shown(pathOf(thing.folder, name))}${name == thing.name ? "" : `, since ${shown(thing.name)} is there again`}`)
       else { kept = true; result.problems.push(`${shown(pathOf(thing.folder, thing.name))}: cannot come back, and is still in ${shown(target.path)}`) }
@@ -81,7 +88,7 @@ export function undo(system: System, state: string): Undone {
     if (!kept) forget(state, BURIED, record.id)
     closeFile(record.file)
     // One of which nothing is left is no step to undo.
-    if (result.restored.length + result.problems.length > 0) return result
+    if (reached) return result
   }
 }
 
@@ -110,7 +117,9 @@ export function list(system: System, state: string): string[] {
   for (let r = records.length - 1; r >= 0; r--) {
     const record = records[r]
     for (let i = 0; i < record.things.length; i++) {
-      if (find(system, state, record, i) != null) lines.push(`${dateOf(record.time)}  ${shown(pathOf(record.things[i].folder, record.things[i].name))}`)
+      const thing = record.things[i]
+      const isHere = find(system, state, record, i) != null
+      if (isHere || isOutOfReach(system, thing)) lines.push(`${dateOf(record.time)}  ${shown(pathOf(thing.folder, thing.name))}${isHere ? "" : "  (cannot be reached now)"}`)
     }
     closeFile(record.file)
   }
