@@ -1,0 +1,17 @@
+//! Gives a window 1,000 widths. `widths.c` counts what Core Text has to do for that.
+import { Screen, css, text } from "ui"
+
+function resize() throws {
+  let screen = new Screen(500, 500)
+  try screen.real()
+  for (let i = 0; i < 1000; i++) {
+    screen.resize(150 + i * 7 % 300, 500)
+    screen.show(() => {
+      css("text { font-size: 15px }")
+      text("日本語の文章はどこでも改行できます。もう少し長い文章です。")
+      text("שלום עולם, זה טקסט ארוך with English in it")
+      text(`${i / 100} times the quick brown fox jumps over the lazy dog 👨‍👩‍👧`)
+    })
+  }
+}
+try resize()

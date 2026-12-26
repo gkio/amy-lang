@@ -51,7 +51,7 @@ function findNeeds(mut nodes: Node[], letters: string, mut texts: Texts) {
     let ideal = 0.0;
     const node = nodes[i];
     if (node.shape == Shape.Text) {
-      const at = texts.find(letters.slice(node.from, node.to), node.size, node.bold, node.mono, NO_LIMIT);
+      const at = texts.find(letters.slice(node.from, node.to), node.size, node.bold, node.mono, NO_LIMIT, 0, true);
       nodes[i].paragraph = at;
       // Rounded up, so that a text always fits into the width that it asks for.
       least = ceil(texts.items[at].least);

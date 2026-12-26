@@ -263,6 +263,21 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   what the layout keeps. Random windows with it found a mistake that was there before, see [below](#wrong-results-that-came-up).
 - **Numbers:** a menu that opens or closes in front of 1,605 nodes 17.7 → 4.2 million instructions and 6,409 → 10 boxes laid out, with 6,405 nodes 70.4 → 16.5 million.
   The worst of 260 passes in which nothing changes 18.2 → 4.2 million. A letter in a text of 23,000 letters, with 1,606 nodes around it, 29.3 → 15.1 million, and 6,421 → 5 boxes.
+### A text is shaped once for all widths
+
+- **Why:** each new width of a window shaped every text that wraps from the start. Core Text takes about 1.1 M instructions for 60 words, nearly all to find the glyphs (`CTTypesetterCreateWithAttributedString`)
+  and little to end the lines. The first picture did it three times for each text: in one line, one word on each line only to learn how narrow it can get, and at its width.
+- **Decision:** the paragraph without a limit keeps the typesetter, and all widths of the same text take their lines from it. It is freed with that paragraph (`Breaker` in `std/ui/text.amy`). A box that is only asked how wide it is
+  answers with what the paragraph in one line knows, without lines.
+- **Cost:** 1.5 KB for each text and 24 bytes for each letter, for up to 1,000,000 letters (24 MB) in a window. Texts after that are shaped for each width, as before. `nowrap`, canvases and single words keep nothing. The window below
+  still needs less memory than before, since the paragraphs with one word on each line are gone.
+- **Never one that is gone or of another text:** only the paragraph owns it, and its `drop` frees it. One that is not as long as the text is not used, so a doubt only costs time. The test `a_text_is_shaped_once_for_all_widths`
+  counts between the program and Core Text: 1,000 widths make 12 typesetters instead of 2,444, all are freed, and none is asked after that.
+- **Not taken:** cutting lines out of the glyphs of the long line ourselves. It only holds for plain Latin text, since kerning, ligatures and the order of glyphs can change at the end of a line.
+- **Left:** `fonts.web.amy` still shapes for each width, but not for the one that is only asked. `fonts.linux.amy` has no real letters yet.
+- **Numbers** (400 cards with 60 words each, the letters of the system, no window, median of 5 in turns on a busy M1 Max): one step of a resize 564 → 119 M instructions, 116 → 15 ms. The first picture 2,690 → 598 M,
+  369 → 66 ms. Memory 58 → 52 MB. The layout is the same in 1,500 random windows at three widths each, also with Hebrew, Japanese and emoji. With 1.4 million letters, more than are kept: 5,978 → 3,110 M, and 409 → 382 MB.
+  One key in an input with 46 KB in a single line that wraps: 27.8 → 2.4 G instructions. That still grows with the square, inside of Core Text, which looks for the end of each line. See [14](#14-one-key-in-a-long-text-shapes-all-of-it).
 
 ### The server says "go on" ([#82](https://github.com/gkio/amy-lang/pull/82))
 
