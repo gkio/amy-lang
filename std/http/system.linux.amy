@@ -64,6 +64,10 @@ export function watcher(): Watcher throws {
   }
 }
 
+/// So many milliseconds a connection keeps the memory of a large request for the next one. Whoever sends many of them goes on by then.
+/// Without that, each request takes new pages from the system.
+export function soon(): i64 { return 100; }
+
 /// Where the family is in the address of a socket.
 export function familyAt(): i64 { return 0; }
 
