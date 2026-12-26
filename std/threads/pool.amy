@@ -64,6 +64,12 @@ export extern function amy_pause(): void;
 extern function amy_runtime(): Ptr<Ptr<Threads>>;
 /// Calls the function at `code`, which `__code` returned.
 extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
+/// The same for a function that never waits. A task without a stack cannot use `amy_call`.
+extern function amy_tell(code: Ptr<u8>, a: Ptr<u8>, b: Ptr<u8>): void;
+/// Has a light task wait by the function `code`. A task without a stack returns instead.
+extern function amy_park(code: Ptr<u8>, me: Ptr<Worker>): void;
+/// Says that whoever calls this needs a stack.
+extern function amy_onStack(): void;
 
 const STACK = THREAD_STACK;
 /// What lies below a stack. Whoever runs into it stops there, and does not change what belongs to somebody else. This
@@ -84,6 +90,9 @@ const TRIES = 160;
 const PAUSE = 50000;
 /// A task that takes fewer nanoseconds than this is not worth taking from another thread.
 const CRUMB = 2000;
+/// How often a thread that waits for a part of an array looks at the one that took it before it looks at all others too, which
+/// is about 8 microseconds. Looking at once took up to 4 % more instructions for cheap items, since the last ones went back and forth.
+const ELSEWHERE = 16;
 /// How often the time between two looks doubles while there are only such tasks.
 const PATIENCE = 5;
 
@@ -244,6 +253,9 @@ export struct Child {
   /// 1 if its memory is a variable of the function that started it.
   inFrame: i64
 }
+
+/// What `at` is for a light task without a stack. No task of a thread has this number.
+export const FLAT = -3;
 
 const STOPPED = 1;
 const TOLD = 2;
@@ -624,10 +636,17 @@ export function rest(me: Ptr<Worker>) {
     if (me[0].waits != null) {
       // Whoever wakes it does so exactly once, also if that is before it waits.
       release(me[0].pool);
-      amy_call(me[0].waits[0].park, me as Ptr<u8>, null);
+      amy_park(me[0].waits[0].park, me);
       hold(me[0].pool);
       return;
     }
+    restAsThread(me);
+  }
+}
+
+/// The same for whoever knows that it is no light task.
+export function restAsThread(me: Ptr<Worker>) {
+  unsafe {
     while (!me[0].ready) pthread_cond_wait(__address(me[0].signal), __address(me[0].pool[0].lock));
     me[0].ready = false;
   }
@@ -644,7 +663,7 @@ function restShortly(me: Ptr<Worker>, nanoseconds: i64): bool {
 /// Wakes a thread that rests, or is about to. The lock is held. For a light task, it must not be.
 export function wake(worker: Ptr<Worker>) {
   unsafe {
-    if (worker[0].waits != null) { amy_call(worker[0].waits[0].wake, worker as Ptr<u8>, null); return; }
+    if (worker[0].waits != null) { amy_tell(worker[0].waits[0].wake, worker as Ptr<u8>, null); return; }
     worker[0].ready = true;
     pthread_cond_signal(__address(worker[0].signal));
   }
@@ -758,12 +777,14 @@ function placesOf(ring: Ptr<Ring>): Ptr<i64> { unsafe { return __address(ring[1]
 
 /// Lets other threads take a task, until this one wants it back.
 export function offer(me: Ptr<Worker>, child: Ptr<Child>) {
-  unsafe { if (put(me, child)) amy_rarely(__code(callForTask(null, null)), me[0].pool as Ptr<u8>, null); }
+  unsafe { if (put(me, child, 0)) amy_rarely(__code(callForTask(null, null)), me[0].pool as Ptr<u8>, null); }
 }
 
-/// The same without calling a thread. Returns whether one should be.
-export function put(me: Ptr<Worker>, child: Ptr<Child>): bool {
+/// The same without calling a thread. Returns whether one should be. `mark` is that of the array for a part, or 0.
+export function put(me: Ptr<Worker>, child: Ptr<Child>, mark: i64): bool {
   unsafe {
+    // Whoever waits for it runs it, or others meanwhile.
+    amy_onStack();
     const at = me[0].end;
     child[0].at = at;
     if (at - amy_peek(__address(me[0].top)) > me[0].mask || amy_peek(__address(me[0].places[at & me[0].mask])) != 0) {
@@ -771,7 +792,7 @@ export function put(me: Ptr<Worker>, child: Ptr<Child>): bool {
     }
     me[0].end = at + 1;
     amy_pause();
-    amy_publish(__address(me[0].places[at & me[0].mask]), child as i64);
+    amy_publish(__address(me[0].places[at & me[0].mask]), child as i64 | mark);
     amy_set(__address(me[0].bottom), at + 1);
     // Whoever took the last one left it behind that, and then this task is the only one here.
     let top = amy_peek(__address(me[0].top));
@@ -817,8 +838,14 @@ function makeRoom(me: Ptr<Worker>, unused: Ptr<u8>) {
   }
 }
 
-/// The oldest task that another thread has not begun with, which this one now has to run, or null.
-export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>): Ptr<Child> {
+/// What a place holds next to the address of a part, in bits that no address uses, so that others see which array it is of
+/// before they take it: until then, they must not read the part. Now and then, two arrays have the same.
+export function markOf(whole: Ptr<u8>): i64 { return ((whole as i64 >> 3) * 40503 >> 12 & 32767) << 48; }
+const ADDRESS = 281474976710655;
+
+/// The oldest task that another thread has not begun with, which this one now has to run, or null. If `mark` is not 0, only
+/// one that has it.
+export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>, mark: i64 = 0): Ptr<Child> {
   unsafe {
     const top = amy_load(__address(other[0].top));
     const bottom = amy_load(__address(other[0].bottom));
@@ -827,15 +854,17 @@ export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>): Ptr<Child> {
     // A light task that never had any.
     if (ring == null) return null;
     const mask = ring[0].mask;
+    let passed = false;
     for (let at = top > bottom - mask ? top : bottom - mask - 1; at < bottom; at++) {
       const place = __address(placesOf(ring)[at & mask]);
       const found = amy_peek(place);
       if (found == 0) continue;
+      if (mark != 0 && (found & ~ADDRESS) != mark) { passed = true; continue; }
       amy_pause();
       if (amy_replace(place, found, 0) == 0) continue;
       amy_pause();
-      amy_replace(__address(other[0].top), top, at + 1);
-      const child = amy_pointer(found) as Ptr<Child>;
+      if (!passed) amy_replace(__address(other[0].top), top, at + 1);
+      const child = amy_pointer(found & ADDRESS) as Ptr<Child>;
       amy_store(__address(child[0].taker), me as i64);
       return child;
     }
@@ -843,15 +872,15 @@ export function takeFrom(me: Ptr<Worker>, other: Ptr<Worker>): Ptr<Child> {
   }
 }
 
-/// A task of any other thread, or null. The first look is at the one that had some the last time.
-export function findTask(me: Ptr<Worker>): Ptr<Child> {
+/// A task of any other thread, or null. The first look is at the one that had some the last time. `mark` as in `takeFrom`.
+export function findTask(me: Ptr<Worker>, mark: i64 = 0): Ptr<Child> {
   unsafe {
     const last = amy_pointer(amy_load(__address(me[0].pool[0].stands))) as Ptr<Stand>;
     const start = me[0].victim == null ? last : me[0].victim;
     let stand = start;
     while (true) {
       const other = amy_pointer(amy_load(__address(stand[0].worker))) as Ptr<Worker>;
-      const child = other == null || other == me ? null : takeFrom(me, other);
+      const child = other == null || other == me ? null : takeFrom(me, other, mark);
       if (child != null) { me[0].victim = stand; return child; }
       stand = stand[0].next == null ? last : stand[0].next;
       if (stand == start) break;
@@ -958,14 +987,14 @@ export function shouldStop(): bool {
   }
 }
 
-/// Runs a task that this thread started.
-function runOwn(me: Ptr<Worker>, child: Ptr<Child>) {
+/// Runs a task that this thread started, by calling `run`.
+function runOwn(me: Ptr<Worker>, child: Ptr<Child>, run: Ptr<u8>) {
   unsafe {
     const before = me[0].group;
     const group = child[0].group;
     group[0].open -= 1;
     me[0].group = group;
-    amy_call(child[0].code, child as Ptr<u8>, child[0].captured);
+    amy_call(run, child as Ptr<u8>, child[0].captured);
     me[0].group = before;
   }
 }
@@ -979,40 +1008,85 @@ export function runTaken(me: Ptr<Worker>, child: Ptr<Child>) {
     me[0].group = group;
     amy_call(child[0].code, child as Ptr<u8>, child[0].captured);
     me[0].group = before;
+    tellOver(group, owner);
+  }
+}
+
+/// Tells the thread that a group belongs to that a task is over which ran elsewhere.
+export function tellOver(group: Ptr<State>, owner: Ptr<Worker>) {
+  unsafe {
     amy_pause();
     if (amy_add(__address(group[0].over), 1) == -1) amy_rarely(__code(wakeFor(null, null)), owner as Ptr<u8>, null);
   }
 }
 
 /// Waits until a task is over. If nobody has begun with it, this thread does, so one thread is always enough.
-/// `me` is this thread.
-export function waitFor(me: Ptr<Worker>, child: Ptr<Child>) {
+/// `me` is this thread, and `run` the function that it then calls.
+export function waitFor(me: Ptr<Worker>, child: Ptr<Child>, run: Ptr<u8>) {
+  // Without a stack, it has only started light tasks, which are never in a place.
+  if (__hasStack() && takeBack(me, child, 0)) runOwn(me, child, run);
+  else unsafe { amy_rarely(__code(waitForTaker(null, null)), me as Ptr<u8>, child as Ptr<u8>); }
+}
+
+/// The same for a part of an array.
+export function waitForPart(me: Ptr<Worker>, part: Ptr<Part>) {
+  unsafe {
+    const child = part as Ptr<Child>;
+    const mark = markOf(part[0].whole);
+    if (takeBack(me, child, mark)) runOwn(me, child, child[0].code); else waitForOther(me, child, mark);
+  }
+}
+
+/// Takes a task that this thread started out of its place. Returns false if another thread was first.
+function takeBack(me: Ptr<Worker>, child: Ptr<Child>, mark: i64): bool {
   unsafe {
     const at = child[0].at;
-    const place = __address(me[0].places[at & me[0].mask]);
     amy_pause();
-    if (amy_take(place, child as i64) == 1) {
-      if (me[0].end == at + 1) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
-      runOwn(me, child);
-      return;
+    if (amy_take(__address(me[0].places[at & me[0].mask]), child as i64 | mark) == 0) return false;
+    if (me[0].end == at + 1) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
+    return true;
+  }
+}
+
+function waitForTaker(me: Ptr<Worker>, child: Ptr<Child>) { waitForOther(me, child, 0); }
+
+/// Waits until a task is over that another thread took.
+function waitForOther(me: Ptr<Worker>, child: Ptr<Child>, mark: i64) {
+  unsafe {
+    if (amy_load(__address(child[0].state)) != OVER) help(me, child, mark);
+    if (__hasStack()) {
+      // Its place may belong to a newer task by now.
+      const at = child[0].at;
+      if (me[0].end == at + 1 && amy_peek(__address(me[0].places[at & me[0].mask])) <= 0) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
     }
-    if (amy_load(__address(child[0].state)) != OVER) amy_rarely(__code(help(null, null)), me as Ptr<u8>, child as Ptr<u8>);
-    // Its place may belong to a newer task by now.
-    if (me[0].end == at + 1 && amy_peek(place) <= 0) { me[0].end = at; amy_set(__address(me[0].bottom), at); }
   }
 }
 
 /// Waits for a task that another thread took, and runs tasks of that thread meanwhile. Those are parts of the one that
-/// this waits for, so it cannot end up behind work that has nothing to do with it.
-function help(me: Ptr<Worker>, child: Ptr<Child>) {
+/// this waits for, so it cannot end up behind work that has nothing to do with it. While it waits for a part of an array, it
+/// takes any other part as well, whoever has it, since the array needs them all. The stack of a light task is too small for
+/// many of these inside of each other.
+function help(me: Ptr<Worker>, child: Ptr<Child>, mark: i64) {
   unsafe {
     // The thread of a light task has others to go on with.
     let tries = me[0].waits == null ? 0 : TRIES;
     let pause = PAUSE;
     while (amy_load(__address(child[0].state)) != OVER) {
-      const taker = amy_pointer(amy_load(__address(child[0].taker))) as Ptr<Worker>;
-      const part = taker == null ? null : takeFrom(me, taker);
-      if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; pause = PAUSE; continue; }
+      if (__hasStack()) {
+        const taker = amy_pointer(amy_load(__address(child[0].taker))) as Ptr<Worker>;
+        const part = taker == null ? null : takeFrom(me, taker);
+        if (part != null) { runTaken(me, part); if (me[0].waits == null) tries = 0; pause = PAUSE; continue; }
+        if (mark != 0 && tries >= ELSEWHERE && me[0].waits == null) {
+          const other = findTask(me, mark);
+          if (other != null) {
+            const start = now();
+            runTaken(me, other);
+            tries = now() - start < CRUMB ? 0 : ELSEWHERE;
+            pause = PAUSE;
+            continue;
+          }
+        }
+      }
       tries += 1;
       if (tries < TRIES) { waitBefore(tries); continue; }
       if (me[0].waits == null) flush();
@@ -1043,21 +1117,24 @@ export function finishTasks(group: Ptr<State>, early: bool) {
 function runRest(group: Ptr<State>, unused: Ptr<u8>) {
   unsafe {
     const me = group[0].worker;
-    let at = me[0].end - 1;
-    // Another group of the same block may have tasks in between.
-    while (at >= group[0].base && at >= me[0].end - me[0].mask - 1) {
-      const place = __address(me[0].places[at & me[0].mask]);
-      me[0].end = at;
-      amy_set(__address(me[0].bottom), at);
-      amy_pause();
-      const child = amy_peek(place) <= 0 ? 0 : amy_swap(place, 0);
-      if (child != 0) runOwn(me, amy_pointer(child) as Ptr<Child>);
-      at = me[0].end - 1;
+    // Without a stack, it has only started light tasks, and none of them is here.
+    if (__hasStack()) {
+      let at = me[0].end - 1;
+      // Another group of the same block may have tasks in between.
+      while (at >= group[0].base && at >= me[0].end - me[0].mask - 1) {
+        const place = __address(me[0].places[at & me[0].mask]);
+        me[0].end = at;
+        amy_set(__address(me[0].bottom), at);
+        amy_pause();
+        const child = amy_pointer(amy_peek(place) <= 0 ? 0 : amy_swap(place, 0) & ADDRESS) as Ptr<Child>;
+        if (child != null) runOwn(me, child, child[0].code);
+        at = me[0].end - 1;
+      }
     }
     waitForOthers(me, group);
     me[0].end = group[0].base;
     amy_set(__address(me[0].bottom), group[0].base);
-    if (group[0].limit != null) amy_call(group[0].limit[0].end, group as Ptr<u8>, null);
+    if (group[0].limit != null) amy_tell(group[0].limit[0].end, group as Ptr<u8>, null);
   }
 }
 
@@ -1109,7 +1186,7 @@ function stopTasks(group: Ptr<State>) {
 function endWaits(group: Ptr<State>) {
   unsafe {
     const lights = amy_pointer(amy_load(__address(group[0].worker[0].pool[0].lights))) as Ptr<Waits>;
-    if (lights != null) amy_call(lights[0].cancel, lights as Ptr<u8>, null);
+    if (lights != null) amy_tell(lights[0].cancel, lights as Ptr<u8>, null);
   }
 }
 

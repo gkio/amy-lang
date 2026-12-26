@@ -1,0 +1,70 @@
+//! Which connections of `serve` say nothing, and for how long. One task looks through all of them from time to time, since a time limit
+//! for each would cost something for each request.
+import { Socket } from "net";
+import { LATE, Source, endWait } from "threads/light";
+import { Worker, amy_load, amy_pointer } from "threads/pool";
+import { now } from "threads/system";
+
+/// What is known of the connection whose socket has a number. The system always gives out the lowest free one.
+struct Place {
+  /// What its task waits with, a `Source`, or 0 if there is no such connection.
+  source: i64
+  /// The number of its wait when somebody last looked, or 0 if it did something else, and since when it is known to be silent,
+  /// in milliseconds.
+  wait: i64
+  since: i64
+}
+
+/// A wait that takes too long.
+export struct Late { worker: i64, wait: i64 }
+
+export struct Silence {
+  _places: Place[]
+  _count: i64
+  /// Whether nobody looks after them, because there were none.
+  _unwatched: bool
+
+  /// Has to know each connection before it has a task. Returns whether somebody has to begin to look after them.
+  mut enter(socket: Socket): bool {
+    const at = socket._file.number;
+    while (this._places.length <= at) this._places.push({ source: 0, wait: 0, since: 0 });
+    this._places[at] = { source: socket._source as i64, wait: 0, since: 0 };
+    this._count += 1;
+    const first = this._unwatched;
+    this._unwatched = false;
+    return first;
+  }
+
+  /// Forgets a connection. Its socket must still be open, since the next one can have the same number.
+  mut leave(at: i64) {
+    this._places[at].source = 0;
+    this._count -= 1;
+  }
+
+  /// Finds those that wait for their client for longer than `patience` milliseconds. Returns false if there are no connections at all:
+  /// then nobody has to look before `enter` says so.
+  mut look(patience: i64, mut late: Late[]): bool {
+    const time = now() / 1000000;
+    for (mut place of this._places) {
+      if (place.source == 0) continue;
+      unsafe {
+        const side = __address((amy_pointer(place.source) as Ptr<Source>)[0].read);
+        const worker = amy_load(__address(side[0].waiter));
+        const wait = worker == 0 ? 0 : amy_load(__address(side[0].wait));
+        if (wait != 0 && wait == place.wait) {
+          if (time - place.since >= patience) late.push({ worker: worker, wait: wait });
+          continue;
+        }
+        place.wait = wait;
+        place.since = time;
+      }
+    }
+    this._unwatched = this._count == 0;
+    return this._count > 0;
+  }
+}
+
+export function silence(): Silence { return { _places: [], _count: 0, _unwatched: true }; }
+
+/// Lets a task go on whose wait took too long, unless it did already.
+export function tell(late: Late) { unsafe { endWait(amy_pointer(late.worker) as Ptr<Worker>, late.wait, LATE); } }

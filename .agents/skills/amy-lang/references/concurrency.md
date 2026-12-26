@@ -242,5 +242,6 @@ while (true) {
   server answers only a few requests at a time.
 - **`sleep` from `"clock"` waits to the end, also if the group is cancelled.** The one from `"tasks"` ends then. Both let others go on.
 - A light task has 256 KiB of stack, so no deep recursion in it: `the stack of 256 KB is full`. A `group.thread` has 8 MB.
+- **100,000 waiting tasks are fine:** each takes about 1.7 KB. But it is 17 KB if the task can wait inside of a function that calls itself, or of one that was kept, or if it uses `run` or `parallelMap`.
 - If all tasks wait for each other, the program hangs without a message.
 - A server does not end by itself. When you test one, start it in the background and stop it by its process number.

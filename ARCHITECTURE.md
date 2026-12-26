@@ -471,7 +471,9 @@ slower with each thread. `std/threads/pool.amy` explains the details. What they 
   them. Workers stay until the program ends, so whoever still looks at one that left finds nothing there, or a new task that it may take.
 - *Waiting.* A thread that waits for a task runs others meanwhile, but only from the thread that took it. Those belong to what it
   waits for, so the wait cannot get longer through something unrelated. It works with one thread as well, since a
-  task that nobody took is run by whoever joins it.
+  task that nobody took is run by whoever joins it. For the same reason, a thread that waits for a part of an array takes other parts
+  of that array from anyone: the array needs them all. Nobody may read a task before it has taken it, so the place says which array a
+  part is of, in 15 bits that no address uses.
 - *Sleeping.* A thread looks for work for 0.1 to 0.2 ms before it sleeps. It says that it is going to and looks once more
   before it does, and who adds a task looks at that after adding it, so one of the two sees the other.
   Before that, it writes out what was printed. That can take as long as nobody reads it, so a thread for light tasks does it
@@ -489,9 +491,23 @@ items. If the first item was over within 5 µs, it was in vain, and does not hap
 those that were called look for work. Whoever takes something calls the next thread if there is more, as in Go, so that a
 thread that is busy with a long item does not have to.
 
-**A light task is a stack.** A function that waits needs its variables afterwards, and other tasks may have borrowed them, so they
-must not move. That rules out stacks that grow by moving, as in Go. Turning such functions into objects, as Rust does for
-`async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
+**A light task that waits has no stack, if the compiler knows all that it calls.** A function that waits needs its variables afterwards, and
+other tasks may have borrowed them, so they must not move. That rules out stacks that grow by moving, as in Go. So the compiler generates each function
+between the task and `park` of `threads/light` a second time, as one that returns when it has to wait: it leaves what it needs in a frame, and goes on there when it is
+called again. That is what Rust does for `async`, but nobody writes it: which functions these are follows from who calls `park`, and all other callers use the ordinary one.
+`tasks.rs` of `amy_codegen` finds them, and `steps.rs` makes them of their LLVM code.
+
+- *Who runs it.* The first stack of each thread, `root`. When the task waits, all of its functions return to there, so nothing of it is left on that stack.
+- *What is in a frame.* A number for the wait, the values that somebody reads after it, all variables that somebody has the address of, and one frame for whatever it calls.
+  The compiler knows the size, so a task is one small block that never moves.
+- *When a task keeps a stack.* If a function that waits calls itself, or can be between the task and its wait although only its address is known: a function that is kept, one of C,
+  or the end of a value. The same if the task gives work to other threads by `run` or `parallelMap`, since whoever waits for that work does some of it.
+- *A stack for a moment.* `onStack` lends a task one of its thread for a call of something unknown. That takes no lock and no queue. `serve` does so for its handlers.
+- *`__hasStack()`* is false in the functions for such tasks, so a library can leave out there what needs a stack.
+- *Why not LLVM's coroutines.* It has two kinds. Those of C++ can keep the address of a variable that is on a stack which is gone, see
+  [llvm#236815](https://github.com/llvm/llvm-project/issues/236815): a reduced program printed wrong results with Apple's clang 21. Those of Swift copy the task for each wait.
+
+**Other light tasks have a stack each.** Such a task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
 stacks for the next tasks. It gets them from the system 64 at a time, opens 16 at once while no other thread does, and those it does not keep only lose their memory,
 not their addresses. They go to a list from which every thread takes, since a task often ends on another thread than it began on.
@@ -564,18 +580,13 @@ waits for more requests. A connection begins with room for 2 KiB, which doubles 
 - *Chunks* are checked as they arrive and put together where they are once the last one is there. What is refused in the middle of a body closes the connection, since nobody
   knows where the next request would begin.
 
-**A silent connection has no task.** A light task that waits keeps at least one page of stack, 16 KB on a Mac, and most connections are silent
-most of the time. So if there are more than 256 and `serve` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
-the list of `http/resting`. When the client goes on, it gets a new task. With fewer connections, each waits in its task with a time limit.
+**A connection has a stack only while there is a request.** Its task waits for the client without one, since the compiler knows all that happens until then. A handler can call
+anything, so `attend` borrows a stack of its thread for it with `onStack`, answers all requests that are there, and gives it back. An idle connection takes 2 to 4 KB that way, from the
+first moment on.
 
-- *Who notices.* One task looks through all connections each second, from the moment there are more than 256 until there are none. Whether connections may
-  rest only changes under the lock that also says whether somebody looks, so none ever waits without a time limit and without somebody who looks.
-  If one is in the same wait as the last time, that wait
+- *Who ends silence.* One task looks through all connections, sixteen times within `patience`, as long as there are any. If one is in the same wait for longer than that, the wait
   is ended with `LATE`. A time limit for each connection would cost something for each request, and one that runs out looks at every light task of the program.
-- *Why no request is lost.* The socket is put into the list first and then registered in a second `kqueue` or `epoll`, which reports it once, also if
-  something had arrived before. The first queue has that one as one more file. A connection that is found wrongly gets a task, hears nothing, and rests again.
-- *Without it.* If the system has no more files or cannot watch a socket, the connection keeps its task and waits with a time limit. The same if
-  `patience` is less than 0.8 seconds.
+- *What stays with the connection* are its socket and the text of the date. All else is made for each stay on a stack.
 
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
@@ -617,7 +628,7 @@ rest.
 which both the linker and `object.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
 that the program can call are named, so `import` alone makes no program larger or slower to start.
 
-**`Security` and `CoreFoundation` wait for the first call.** Loading them takes longer than everything else in the start of a small
+**`Security`, `CoreFoundation` and `AudioToolbox` wait for the first call.** Loading them takes longer than everything else in the start of a small
 program. So `amy build` has the linker put a check in front of each such call (`-delay_framework`). The system still looks at the start
 whether they and all that is called in them are there, so what is missing is reported as before. A constant found with `dlsym` is not
 ready yet, so if a name is missing, `@amy.dlsym` loads both and asks again.

@@ -331,7 +331,10 @@ On macOS, Amy got two events for each request, one of them only to say that the 
 events 0.30 times per request, `hyper` 0.08 times. Now it is one event, and 0.20 times. In turns with the version before, that is
 11.0 instead of 12.3 µs on one thread (`hyper` in the same rounds: 12.2), and 18.0 instead of 20.9 µs on eight, on a busy computer.
 
-**Where Amy loses:** on one thread, `answer` needs more processor time than `next`. Bun needs half the memory for an idle connection, and `next` a fiftieth. How long the slowest answers take changes more between runs
+**Since then, a connection only has a stack while there is a request.** In turns with the version before, on 2026-12-26: 300 idle connections take 2.6 instead of 20.3 KB each, where Bun takes 9.0 in the table above, and 512 busy ones
+5.0 instead of 12.6 MB in all. Processor time for each request is 10.4 instead of 10.8 µs on one thread and 13.1 instead of 15.3 on eight, on a busy computer.
+
+**Where Amy loses:** on one thread, `answer` needs more processor time than `next`, and `next` needs a ninth of the memory for an idle connection. How long the slowest answers take changes more between runs
 than between servers.
 
 ## Work on several threads
@@ -365,9 +368,15 @@ one [below](#light-tasks), without channels.
 fast with `parallelMap`. Skynet does not get faster from four threads to eight: at 5 ms, waking the others is a large part of it.
 A program normally starts goroutines and not threads in Go, so that row is empty there.
 
-Since this table, a thread on Apple's processors finds out which one it is without a call. In turns with the version before, Fibonacci takes 8 % less
-time on one thread and 11 % less on eight, on a busy computer. Most of what is left is that `join` does not know which function it runs, so LLVM cannot
-put it in place; for Rayon's `join`, that is a part of the type.
+Since this table, a thread on Apple's processors finds out which one it is without a call, `join` calls the function of a task directly, and `parallelMap`
+goes through few items in one block. 31 rounds in turns on 2026-12-26, on a busy computer, the median in ms:
+
+| Work | Threads | Before the last two | Now | Rayon |
+| --- | ---: | ---: | ---: | ---: |
+| Fibonacci of 27, a task for each call | 1 | 3.36 | 2.61 | 2.55 |
+| | 8 | 0.72 | 0.60 | 0.54 |
+| Skynet, `parallelMap` | 1 | 4.57 | 2.20 | 2.62 |
+| | 8 | 0.94 | 0.64 | 2.28 |
 
 ### The items of an array
 
@@ -405,9 +414,10 @@ A cheap item is one multiplication and one addition.
 **Where Amy loses:**
 
 - *A few cheap items on several threads.* For 1,000 of them, `map` is the right choice in both languages.
-- *A lot of work at the very end*, on eight threads. Who waits for a part helps only the thread that took it. If that gave the work to a third one, there
-  is nothing to help with. Looking further along that chain as well makes this case another 5 % faster, which is too little for what it adds.
-- *The first time.* Amy starts its threads when the first map takes long enough, and Rayon had them before the clock started.
+- *The first time*, 142 µs. Amy starts its threads when the first map takes long enough, and Rayon had them before the clock started.
+
+*A lot of work at the very end* was on this list too. Who waits for a part now takes other parts of the same array from any thread: 4.15 → 3.14 ms on eight threads,
+Rayon 3.80, 25 rounds in turns on 2026-12-26.
 
 ## Light tasks
 
@@ -459,13 +469,23 @@ What all threads needed together says more about a computer that has other thing
 
 **Where Amy loses:**
 
-- *Many tasks that wait.* Each has a stack of its own that must stay where it is, since other tasks may have borrowed what is on it. It
-  takes at least one page, which is 16 KB on this computer and 4 KB on Linux, where a waiting task needs 5.1 KB, and one of Go 3.1.
-  Getting that page from the system and giving it back is also most of the time that such a task takes to start and end. Go moves
-  small stacks to larger ones, and Tokio has objects instead of stacks.
+- *Memory of a waiting task* is still six times that of Tokio, but see below.
 - *Processor time of starting tasks on eight threads* is 1.1 times that of Tokio: threads without work look for some. Since this table, a task takes
   128 instead of 192 bytes. In pairs, starting 300,000 of them on one thread takes 12 % less time, and 44 instead of 64 MB.
 - *Bun starts tasks fastest.* Its tasks begin as function calls on the same thread.
+
+**Since this table, a light task that waits has no stack,** see [performance](docs/performance.md#a-light-task-that-waits-has-no-stack). Five rounds in turns on 2026-12-26, load average 18 to 22, without Go:
+
+| | Threads | Amy before | Amy | Tokio | Bun | Node.js |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Memory of a waiting task, KB | 8 | 17.1 | 1.60 | 0.26 | 1.34 | 2.36 |
+| Processor time to start a task that waits, µs | 8 | 45.2 | 2.61 | 4.00 | 3.45 | 5.81 |
+| Two tasks, a value there and back, ns | 1 | 101 | 75.5 | 242 | 203 | 319 |
+| | 8 | 100 | 76.2 | 206 | 199 | 317 |
+| Skynet, ms | 1 | 167 | 119 | 446 | 371 | 539 |
+| | 8 | 32.8 | 27.0 | 398 | 405 | 555 |
+
+"Before" is from the table above, so from another day. A task that calls itself while it waits, or uses `run` or `parallelMap`, still takes 17 KB. Starting tasks that end at once did not get faster: 95.5 ns with one thread, and Bun 52.6.
 
 `amy profile` found what made several threads slow. Before that, Skynet took 124 ms on eight threads, longer than on four:
 71 % of the processor time went to asking whether another thread looks for work, in a way that took that number away from all
@@ -797,6 +817,8 @@ input, each drawn and with its sound mixed. All four draw the same 8,781,064 byt
 | 60,000 steps, peak memory | 7.9 MiB | 3.9 MiB | 10.9 MiB | 64.5 MiB |
 | size, bytes | 91,656 | 515,624 | 2,564,994 | 138,704,976 |
 
+Since this table, the sound library of macOS is only loaded for a sound, which this run has none of: 600 steps take 2.73 instead of 5.56 MiB, and Rust 2.62, measured on 2026-12-26.
+
 For Bun, the size is that of Bun itself. A step takes 4.95 allocations in Amy and 2.94 in Rust. In 60,000 steps, Amy's
 memory grows from 6.8 to 7.9 MiB and Rust's from 2.9 to 3.9.
 
@@ -923,6 +945,9 @@ A counter in C goes up when a block ends, in ns per block, and then the time fro
 **Amy takes about seven times as long as Rust and Go for one `atEnd`.** Its list is what a panic and
 `quit` go through, so each needs memory and a place in it. `Drop` in Rust, `defer` in Go and `finally` in JavaScript
 only unwind their own thread. In a program that C calls back, Amy also takes a lock, and it is 23 ns.
+
+The numbers above are from 23 December 2026. On 26 December, next to other programs: one `atEnd` 4.2 ns, 12 in a program with
+threads, and Rust 2.1. Mixing 8 voices with 512 frames takes 750 ns, and 1,000 in Rust.
 
 ### What a feature adds to a program
 
@@ -1064,6 +1089,10 @@ edit, and 51 ms without a change.
 | Added by 20 edits | **0** / **0** | 79 / 119 | 104 / 104 | 3.7 / 0 | **0** / **0** |
 
 Bun needs the least memory: it does all on one core, while Amy compiles on all of them, each with memory of its own.
+
+Measured again after [Amy came to hold less](docs/performance.md#amy-test-holds-less-at-a-time-217), only Amy and Bun, on macOS 27, medians of 7 in turns, for 1,000 tests
+in 1 file and in 100: Amy before 43 / 68, Amy now 30 / 32, Bun 31 / 31. With 10,000 tests in 100 files, Amy went from 159 to 111, and Bun needs 54. These numbers are higher than those in the table for
+Bun as well, so do not compare the two.
 
 **What Amy's time goes to.** With a single test, about 1 ms to find it and to start the process that runs it, 1.5 for reading the standard
 library, 2 for checking, 2 for making machine code, and the rest for starting and ending processes. Most of that is for the standard library that

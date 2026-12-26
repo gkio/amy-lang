@@ -16,6 +16,9 @@ pub struct E {
     pub span: Span,
 }
 
+/// A program is mostly made of these, so each byte more shows in the memory of the compiler.
+const _: () = assert!(size_of::<E>() == 64);
+
 /// `Local`, `Field`, `Index`, `Member` and `Deref` are places. Using a place as a value copies
 /// it, or moves it when its type owns memory; `Borrow` takes its address instead.
 #[derive(Clone)]
@@ -97,9 +100,16 @@ pub enum K {
 }
 
 #[derive(Clone)]
+pub struct Pending {
+    pub decl: usize,
+    pub targs: Vec<Ty>,
+}
+
+#[derive(Clone)]
 pub enum Callee {
-    /// A generic call whose type arguments may still contain variables.
-    Pending { decl: usize, targs: Vec<Ty> },
+    /// A generic call whose type arguments may still contain variables. In a box, since only few are there at a time, and this
+    /// would make every `E` larger.
+    Pending(Box<Pending>),
     /// Index into `Program::functions`.
     Fn(usize),
     /// Index into `Program::externs`.
@@ -141,8 +151,12 @@ pub enum Intrinsic {
     Code,
     /// The same, if having the address is no reason to expect other threads.
     CodeHere,
+    /// The address of what runs a light task without a stack of its own, or null if it needs one. See `tasks.rs` in `amy_codegen`.
+    Flat,
     /// Whether the program can start threads. What it asks for is left out of all others.
     Threaded,
+    /// Whether this runs on a stack of its own, and not as a part of a light task without one.
+    Stack,
 }
 
 #[derive(Clone, Copy)]
