@@ -10,7 +10,8 @@ use std::io::{BufRead, BufReader};
 use std::process::{ExitCode, Stdio};
 use std::time::SystemTime;
 
-/// Less can come from where the code happens to be in memory.
+/// Less can come from where the code happens to be in memory. So all of the interval has to be beyond it, as in Criterion: a middle beyond
+/// it with an end below is what two equal functions show now and then.
 const THRESHOLD: f64 = 0.02;
 
 pub fn bench(file: &str, args: &[&str]) -> Result<ExitCode, String> {
@@ -69,14 +70,10 @@ fn report(measured: &Value) -> String {
         }
     }
     let judged = judge(a, b, THRESHOLD);
-    let [low, high] = [0, 1].map(|end| judged["change_95"][end].as_f64().unwrap_or(0.0) * 100.0);
+    let [low, high] = [0, 1].map(|end| judged["change_95"][end].as_f64().unwrap_or(0.0));
     let change = judged["change"].as_f64().unwrap_or(0.0) * 100.0;
-    let said = match judged["verdict"].as_str() {
-        Some("improved") => format!("{} needs {:.1} % less", names[1], -change),
-        Some("regressed") => format!("{} needs {change:.1} % more", names[1]),
-        Some("unchanged") => "both need the same".into(),
-        _ => "not clear, the numbers differ too much each time".into(),
-    };
+    let said = said(names[1].as_ref(), low, change, high);
+    let [low, high] = [low, high].map(|end| end * 100.0);
     let _ = writeln!(text, "{INDENT}{BOLD}{said}{RESET} {MUTED}({low:+.1} % to {high:+.1} %, 95 % sure){RESET}");
     for name in nothing {
         let _ = writeln!(text, "{INDENT}{name} takes no longer than a function that does nothing, so LLVM may have removed its work");
@@ -84,8 +81,39 @@ fn report(measured: &Value) -> String {
     text
 }
 
+/// What the interval of a change means, whose middle is `change` percent.
+fn said(name: &str, low: f64, change: f64, high: f64) -> String {
+    if high <= -THRESHOLD {
+        format!("{name} needs {:.1} % less", -change)
+    } else if low >= THRESHOLD {
+        format!("{name} needs {change:.1} % more")
+    } else if low > -THRESHOLD && high < THRESHOLD {
+        "both need the same".into()
+    } else if low > 0.0 || high < 0.0 {
+        "not clear, so small a difference can come from where the code is in memory".into()
+    } else {
+        "not clear, the numbers differ too much each time".into()
+    }
+}
+
 /// Three digits that say something.
 fn number(n: f64) -> String {
     let digits = (2 - n.max(1e-3).log10().floor() as i32).clamp(0, 3) as usize;
     format!("{n:.digits$}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::said;
+
+    /// The ends are those of two equal functions, measured on computers of others. Each middle is beyond the threshold.
+    #[test]
+    fn equal_functions_are_not_called_different() {
+        for (low, change, high) in [(0.019, 3.2, 0.042), (0.007, 3.2, 0.055), (0.014, 3.4, 0.053), (-0.039, -2.4, -0.01), (-0.049, -2.8, -0.008)] {
+            assert!(said("other", low, change, high).starts_with("not clear"));
+        }
+        assert_eq!(said("two", 1.365, 137.6, 1.386), "two needs 137.6 % more");
+        assert_eq!(said("two", -0.06, -5.0, -0.04), "two needs 5.0 % less");
+        assert_eq!(said("other", -0.01, 0.5, 0.012), "both need the same");
+    }
 }

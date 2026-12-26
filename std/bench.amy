@@ -65,8 +65,15 @@ function start<T>(name: string, work: (n: i64) => T): Side {
   while (true) {
     side.nanoseconds = [];
     side.cycles = [];
-    measure(mut side, work);
-    if (side.nanoseconds[0] >= 1000000 || side.calls >= 1 << 40) return side;
+    // The fastest of a few, or all batches would stay too short because the system interrupted this one.
+    let least = 1 << 40;
+    for (let i = 0; i < 5; i++) {
+      measure(mut side, work);
+      if (side.nanoseconds[i] < least) least = side.nanoseconds[i];
+      if (least < 1000000) break;
+    }
+    side.nanoseconds[0] = least;
+    if (least >= 1000000 || side.calls >= 1 << 40) return side;
     side.calls *= 2;
   }
   return side;

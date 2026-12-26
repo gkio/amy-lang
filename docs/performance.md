@@ -1119,6 +1119,15 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and 394 after 400. A server that gets 160,000 connections, 50 at
   a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
 
+### `amy bench` does not call equal functions different ([#48](https://github.com/gkio/amy-lang/issues/48))
+
+- **Why:** on a busy computer without counters for cycles, one of two equal functions was "3.2 % more (+1.9 % to +4.2 %, 95 % sure)". CI failed for it now and then.
+- **Decision:** two things. All of the interval has to be beyond the threshold of 2 %, [as in Criterion](https://github.com/bheisler/criterion.rs/blob/master/src/report.rs), and not only its middle. And the size of a batch comes from the
+  fastest of five: before, one that the system interrupted made all 101 too short.
+- **Rejected:** judging the differences within the pairs. No wrong answer either, but 250 of 400 were not clear, since a pair is spoiled if one of its two batches is.
+- **Cost:** a difference of 2 to 3 % that is real is more often "not clear". The same time.
+- **Numbers:** 400 runs, 14 at a time on 8 processors of a Linux container: equal functions called different 10 → 0 times, not clear 45 → 13, a function that is really slower found 389 → 400 times.
+
 ### Zeros in front of a JSON number are no digits
 
 - **Why:** a number of up to 19 digits is made at once, and one with more goes to `strtod`. The zeros of `0.0012…` counted as digits, so small numbers with 17 of their own, as most programs write them, took the slow way.
