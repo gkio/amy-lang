@@ -1,7 +1,7 @@
 //! What a task reads, as `inputs` and `namedInputs` say it. Tasks with the same inputs share one `Reads`, since in most
 //! workspaces a handful of lists stand for thousands of tasks.
 
-import { Glob, readGlob } from "./glob"
+import { Glob, readGlob, readGlobIn } from "./glob"
 import { Type } from "./json"
 import { varies } from "./pack"
 import { Part, Picture } from "./picture"
@@ -21,12 +21,19 @@ export struct Reads {
   outputs: bool = false
   /// It names the packages from elsewhere that it uses, and there are none.
   alone: bool = false
+  /// Variables whose value counts.
+  environment: string[] = []
+  /// What a program answers counts, and nobody asks it here.
+  asks: bool = false
   /// The first input that nobody understands here, or "". Then any change counts.
   open: string = ""
 
   /// The pattern that lets a file in, or nothing. `inner` is its path below the project, if it belongs to that.
   whyOwn(inner: string): string | null { return why(this.own, this.notOwn, inner) }
   whyShared(path: string): string | null { return why(this.shared, this.notShared, path) }
+  /// The same without the pattern, for whoever goes over all files.
+  hasOwn(inner: string): bool { return this.own.some(one => one.fits(inner)) && !this.notOwn.some(one => one.fits(inner)) }
+  hasShared(path: string): bool { return this.shared.some(one => one.fits(path)) && !this.notShared.some(one => one.fits(path)) }
 }
 
 function why(yes: Glob[], no: Glob[], path: string): string | null {
@@ -89,8 +96,10 @@ function addItem(ws: Picture, project: i64, item: i64, mut reads: Reads, depth: 
   else if (ws.get(item, "dependentTasksOutputFiles") >= 0) reads.outputs = true
   // One key of a JSON file. The whole file is more than that, never less.
   else if (ws.get(item, "json") >= 0) add(ws, project, ws.textAt(item, "json"), mut reads, depth)
-  // A change of a file cannot change these. They count when results are kept.
-  else if (ws.get(item, "env") >= 0 || ws.get(item, "runtime") >= 0 || ws.get(item, "workingDirectory") >= 0) { }
+  // A change of a file cannot change these. They only count for what is kept from an earlier run.
+  else if (ws.get(item, "env") >= 0) reads.environment.push(ws.textAt(item, "env").clone())
+  else if (ws.get(item, "runtime") >= 0) reads.asks = true
+  else if (ws.get(item, "workingDirectory") >= 0) { }
   else if (reads.open == "") ws.write(item, mut reads.open)
 }
 
@@ -102,9 +111,8 @@ function add(ws: Picture, project: i64, text: string, mut reads: Reads, depth: i
   if (isOwn || path.startsWith("{workspaceRoot}")) {
     let inner = path.slice(isOwn ? 13 : 15, path.length)
     if (inner.startsWith("/")) inner = inner.slice(1, inner.length)
-    let pattern = inner == "" ? "**/*" : inner.replaceAll("{projectName}", ws.name(project))
-    if (!isOwn) pattern = pattern.replaceAll("{projectRoot}", ws.folder(project))
-    const glob = readGlob(pattern)
+    const pattern = inner == "" ? "**/*" : inner.replaceAll("{projectName}", ws.name(project))
+    const glob = isOwn ? readGlob(pattern) : readGlobIn(pattern, "{projectRoot}", ws.folder(project))
     if (isOwn && not) reads.notOwn.push(glob)
     else if (isOwn) reads.own.push(glob)
     else if (not) reads.notShared.push(glob)

@@ -1337,7 +1337,8 @@ Nothing interrupts a task that calculates. Tasks of the other threads go on, but
 keep all others waiting. If something takes long, start it with `group.thread` and join it, which leaves the thread to
 others. `group.run` is not enough for that: if no thread is free, whoever joins calculates.
 
-A light task has a stack of 256 KiB, of which only what it used takes memory: a waiting one needs about 17 KB on macOS and
+A light task that waits needs about 1 KB, if the compiler knows everything that it calls until then. If a function that waits calls itself, or is one that was kept, or if the
+task uses `run` or `parallelMap`, it keeps its stack while it waits: that has 256 KiB, of which only what it used takes memory, about 17 KB on macOS and
 5 KB on Linux. One that needs more than 256 KiB ends the program with [a report](#panics), as with any other thread. So does starting more than the
 system has room for. Linux allows about half as many waiting tasks as `/proc/sys/vm/max_map_count` says, which is 32,000
 or 500,000 on most computers. After waiting, a task can go on on another thread. Amy code does not notice that, but a C library

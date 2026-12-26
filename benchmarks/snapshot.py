@@ -242,6 +242,8 @@ def page(more=()):
     if built.returncode:
         sys.exit(built.returncode)
     shutil.copy(source / "index.html", to)
+    # The other languages were measured on a Mac, by hand: `run.sh` made this page.
+    shutil.copy(compare.root / "benchmarks/report.html", to / "languages.html")
     (to / "snapshots.json").write_text(json.dumps(data, separators=(",", ":")))
     print(f"\n{to}", file=sys.stderr)
 

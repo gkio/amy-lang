@@ -7,9 +7,10 @@ import { run } from "../amyshrink/host"
 import { affectedProjects, affectedTasks, toRun } from "./affected"
 import { makeFolders } from "./cache"
 import { changesOf, inOrder as sorted } from "./changes"
+import { Filter, filterIn, filtered } from "./filter"
 import { openPicture } from "./open"
 import { folderOf } from "./path"
-import { Picture } from "./picture"
+import { Part, Picture } from "./picture"
 import { projectsJson } from "./report"
 import { Tasks, circleIn, idOf, inOrder, tasksFor } from "./tasks"
 import { trackedChanges } from "./tracked"
@@ -125,6 +126,20 @@ test("a project is reached through what it needs, and an unknown plugin leaves n
   try run(["rm", "-rf", root])
 })
 
+test("a filter means what it means for Turborepo", t => {
+  const root = try makeExample("filter")
+  const { picture: ws } = try openPicture(root, "")
+  const meant = (texts: string[]): string => {
+    const filters: Filter[] = []
+    for (const text of texts) { const one = filterIn(text); if (one == null) return "?"; filters.push(one) }
+    return filtered(ws, filters).map(i => ws.name(i).replaceAll("@example/", "")).join(" ")
+  }
+  t.is(["ui", "shop...", "shop^...", "...ui", "...^api", "./apps/*", "!./apps/*", "[main"].map(one => meant([one])).join("\n"),
+    "ui\napi ui shop\napi ui\nui admin e2e shop\ne2e shop\nadmin shop\napi ui e2e\n?")
+  t.is(meant(["...api", "!e2e"]), "api shop")
+  try run(["rm", "-rf", root])
+})
+
 test("tasks that wait for each other are found with their way", t => {
   const root = try makeExample("circle")
   try writeFile(`${root}/libs/ui/package.json`, "{\"name\":\"@example/ui\",\"scripts\":{\"build\":\"\"},\"nx\":{\"targets\":{\"build\":{\"dependsOn\":[\"shop:build\"]}}}}")
@@ -225,4 +240,35 @@ test("a new worktree opens only what no other one had", t => {
   t.ok(second.read >= 2 && second.read < first.read)
   t.is(projectsJson(second.picture, true), projectsJson((try openPicture(two, "")).picture, true))
   try run(["rm", "-rf", root, two, cache])
+})
+
+/// What Turborepo 2.11 makes of the same files, as `turbo run build test --dry-run=json` says it.
+test("a turbo.json means what it means for Turborepo", t => {
+  let root = ""
+  unsafe { root = `/tmp/amyrepo-turbo-${getpid()}` }
+  const scripts = "\"scripts\":{\"build\":\"b\",\"test\":\"t\",\"other\":\"o\"}"
+  const files: [string, string][] = [
+    ["package.json", "{\"name\":\"top\",\"private\":true,\"workspaces\":[\"apps/*\",\"libs/*\"],\"scripts\":{\"build\":\"never\",\"lint\":\"l\"}}"],
+    [".gitignore", ".env*\n"],
+    ["turbo.json", "{ // so\n\"globalEnv\":[\"STAGE\"],\"tasks\":{\"build\":{\"dependsOn\":[\"^build\"],\"inputs\":[\"$TURBO_DEFAULT$\",\".env*\",\"!**/*.md\"],\"outputs\":[\"dist/**\",\"!dist/cache/**\"]},\"test\":{\"dependsOn\":[\"build\",\"//#lint\"],\"cache\":false},\"web#test\":{\"dependsOn\":[\"^build\"]},\"//#lint\":{}}}"],
+    ["apps/web/package.json", `{"name":"web",${scripts},"dependencies":{"ui":"*","next":"1"}}`], ["apps/web/.env.local", "A=1\n"],
+    ["apps/docs/package.json", `{"name":"docs",${scripts},"dependencies":{"ui":"*"}}`],
+    ["apps/docs/turbo.json", "{\"extends\":[\"//\"],\"tasks\":{\"build\":{\"outputs\":[\"$TURBO_EXTENDS$\",\"site/**\"]},\"test\":{\"extends\":false}}}"],
+    ["libs/ui/package.json", `{"name":"ui",${scripts}}`]
+  ]
+  for (const [path, text] of files) { makeFolders(folderOf(`${root}/${path}`)); try writeFile(`${root}/${path}`, text) }
+  try git(root, ["init", "-q"])
+  const { picture: ws } = try openPicture(root, "")
+  const all: i64[] = []
+  for (let i = 0; i < ws.projects(); i++) all.push(i)
+  const tasks = tasksFor(ws, all, ["build", "test", "other"])
+  const lines = tasks.list.map(task => `${idOf(ws, task)} ${task.cache} ${task.outputs.join(" ")} < ${task.needs.map(need => idOf(ws, tasks.list[need.to])).join(" ")}`)
+  lines.sort()
+  t.is(lines, [
+    "//:lint true  < ", "docs:build true apps/docs/dist/** !apps/docs/dist/cache/** apps/docs/site/** < ui:build", "ui:build true libs/ui/dist/** !libs/ui/dist/cache/** < ",
+    "ui:test false  < ui:build //:lint", "web:build true apps/web/dist/** !apps/web/dist/cache/** < ui:build", "web:test true  < ui:build"
+  ])
+  // Git leaves it out, and the task names it.
+  t.is(ws.count(Part.Paths), files.length)
+  try run(["rm", "-rf", root])
 })

@@ -49,8 +49,9 @@ impl Checker<'_> {
         let (mut changes, mut known) = (Map::default(), Map::default());
         for Spared { texts, why, to } in std::mem::take(&mut self.spared) {
             let mut is_changed = |steps: &[Step]| to.is_some_and(|to| self.is_changed_by((to, steps.to_vec()), &mut changes, &mut known));
-            // The others may be parts of the first one, and then of its copy.
-            if let Some((place, _)) = texts.iter().find(|(_, steps)| is_changed(steps)) {
+            // The others may be parts of the first one, and then of its copy. Where not every function was checked, nobody knows yet
+            // what they change.
+            if !self.ended_early && let Some((place, _)) = texts.iter().find(|(_, steps)| is_changed(steps)) {
                 self.copy_text(*place, why);
             }
             for (place, _) in texts {

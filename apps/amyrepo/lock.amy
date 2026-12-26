@@ -1,0 +1,495 @@
+//! What a lockfile means for each project: one number for all packages that it uses, and those that these use. So another version of a package only
+//! touches who has it. npm (2 and 3), pnpm (5 to 9), yarn (1 and later ones) and bun (`bun.lock`) can be read. Pure.
+//!
+//! Nothing here is a guess. If a package is named that is not there, whoever uses it has the number 0, which says that nobody knows.
+
+import { groupsOf } from "./graph"
+import { mix, mixText } from "./hash"
+import { Json, Type, copyOf, parseJson, write } from "./json"
+
+/// `rest` is what counts for everybody: settings, overrides, and what the package at the top uses, since its tools are there for all.
+export struct Lock {
+  rest: u64
+  folders: string[]
+  hashes: u64[]
+  /// 0 if nobody can tell.
+  of(folder: string): u64 { const at = this.folders.indexOf(folder); return at == null ? 0 : this.hashes[at] }
+}
+
+/// A project and the packages that its package.json names. Only the lockfile of yarn 1 does not say this itself.
+export struct Member { folder: string, name: string, needs: [string, string][] }
+
+/// Nothing if this is no lockfile that can be read.
+export function readLock(name: string, text: string, members: Member[]): Lock | null {
+  const net = netIn(name, text, members, false)
+  return net == null ? null : net.close()
+}
+
+/// The same lockfile for only these projects, or nothing if that is not certain. All that the top uses stays as well. `members` are these projects.
+export function lockFor(name: string, text: string, members: Member[], folders: string[]): string | null {
+  const net = netIn(name, text, members, true)
+  if (net == null) return null
+  let isIn = net.own.map(_ => false)
+  const queue: i64[] = []
+  for (let i = 0; i < net.folders.length; i++) if (net.folders[i] == "." || folders.includes(net.folders[i])) { isIn[net.places[i]] = true; queue.push(net.places[i]) }
+  if (!net.folders.includes(".")) return null
+  for (let i = 0; i < queue.length; i++) {
+    if (net.isBad[queue[i]]) return null
+    for (const to of net.needs[queue[i]]) if (!isIn[to]) { isIn[to] = true; queue.push(to) }
+  }
+  // Another project than those would lack its folder.
+  for (let i = 0; i < net.folders.length; i++) if (isIn[net.places[i]] && net.folders[i] != "." && !folders.includes(net.folders[i])) return null
+  if (net.spans.length == net.own.length) {
+    let out = ""
+    let from = 0
+    // For each one that stays, the ranges of others that stay as well.
+    let used = new Map<string, bool>()
+    for (const { from: one, version } of net.ranges) if (isIn[one]) used.set(version.clone(), true)
+    for (const folder of folders) used.set(`@workspace:${folder}`, true)
+    for (let i = 0; i < net.spans.length; i++) {
+      const [start, end] = net.spans[i]
+      if (isIn[i]) {
+        if (net.ranges.length == 0 || !text.slice(start, end).startsWith("\"")) continue
+        const line = text.indexOf("\n", start) ?? end
+        const all = text.slice(start + 1, line - 2).split(", ")
+        const some = all.filter(one => used.has(one) || used.has(one.slice(one.indexOf("@workspace:") ?? 0, one.length)))
+        // Nobody asked for it with a range that stands there, such as with `resolutions`.
+        if (some.length == 0 || some.length == all.length) continue
+        out += `${text.slice(from, start)}"${some.join(", ")}":`
+        from = line
+        continue
+      }
+      out += text.slice(from, start)
+      from = end
+    }
+    out += text.slice(from, text.length)
+    // The empty line before the last one that is gone.
+    while (out.endsWith("\n\n") && !text.endsWith("\n\n")) out = out.slice(0, out.length - 1).clone()
+    return out
+  }
+  if (name == "yarn.lock") return null
+  try {
+    // From version 13 on, pnpm has JSON below its first part.
+    const isPnpm = name == "pnpm-lock.yaml"
+    const start = isPnpm ? (text.indexOf("\n{") ?? -1) + 1 : 0
+    let json = parseJson(text.slice(start, text.length))
+    // The projects come first, but are packages like all others in npm's.
+    let at = 0
+    for (const key of isPnpm ? ["projects", "packages"] : name == "bun.lock" ? ["workspaces", "packages"] : ["packages"]) {
+      const place = json.place(key)
+      let some = empty()
+      for (let i = 0; i < json.items[place].keys.length; i++) {
+        const one = json.items[place].items[i]
+        // npm links each project from `node_modules`, also if no other one needs it.
+        if (isIn[at] || one.isTrue("link") && folders.includes(one.textAt("resolved"))) some.set(json.items[place].keys[i].clone(), copyOf(one))
+        at++
+      }
+      json.items[place] = some
+    }
+    if (!isPnpm && name != "bun.lock") json = without(json, "dependencies")
+    let out = text.slice(0, start).clone()
+    write(json, mut out)
+    return `${out}\n`
+  } catch { return null }
+}
+function without(json: Json, key: string): Json {
+  let some = empty()
+  for (let i = 0; i < json.keys.length; i++) if (json.keys[i] != key) some.set(json.keys[i].clone(), copyOf(json.items[i]))
+  return some
+}
+
+function netIn(name: string, text: string, members: Member[], keepsRanges: bool): Net | null {
+  let net: Net = { keepsRanges }
+  try {
+    switch (name) {
+      case "package-lock.json": case "npm-shrinkwrap.json": if (!npm(parseJson(text), mut net)) return null
+      case "pnpm-lock.yaml": if (!pnpm(text, mut net)) return null
+      case "bun.lock": if (!bun(parseJson(text), mut net)) return null
+      case "yarn.lock": if (!yarn(text, members, mut net)) return null
+      default: return null
+    }
+  } catch { return null }
+  return net
+}
+
+/// All packages and projects, and what each one needs.
+struct Net {
+  own: u64[] = []
+  needs: i64[][] = []
+  isBad: bool[] = []
+  folders: string[] = []
+  places: i64[] = []
+  /// Where each one stands in the text, if that has a line for each value.
+  spans: [i64, i64][] = []
+  /// With which range each one asks for another. Only `lockFor` wants to know, and only yarn from version 2 on writes them down with what they lead to.
+  keepsRanges: bool = false
+  ranges: Wanted[] = []
+  rest: u64 = 7
+
+  mut add(hash: u64): i64 { this.own.push(hash); this.needs.push([]); this.isBad.push(false); return this.own.length - 1 }
+  mut project(folder: string, place: i64) { this.folders.push(folder == "" ? "." : folder.clone()); this.places.push(place) }
+  /// The one that was added last begins here, and the one before it ends here.
+  mut begins(at: i64) { this.ends(at); this.spans.push([at, at]) }
+  mut ends(at: i64) { const last = this.spans.length - 1; if (last >= 0 && this.spans[last][0] == this.spans[last][1]) this.spans[last] = [this.spans[last][0], at] }
+  /// `to` is -1 if it is not there.
+  mut link(from: i64, to: i64) { if (to < 0) this.isBad[from] = true; else this.needs[from].push(to) }
+
+  close(): Lock | null {
+    const groups = groupsOf(this.needs)
+    let group: i64[] = this.own.map(_ => 0)
+    for (let k = 0; k < groups.length; k++) for (const one of groups[k]) group[one] = k
+    let total: u64[] = this.own.map(_ => 0 as u64)
+    // What is needed comes before whoever needs it.
+    for (let k = 0; k < groups.length; k++) {
+      let hash: u64 = 11
+      for (const one of groups[k]) hash = hash == 0 || this.isBad[one] ? 0 : mix(hash, this.own[one])
+      for (const one of groups[k]) for (const to of this.needs[one]) if (group[to] != k) hash = hash == 0 || total[to] == 0 ? 0 : mix(hash, total[to])
+      for (const one of groups[k]) total[one] = hash
+    }
+    const top = this.folders.indexOf(".")
+    if (top == null || total[this.places[top]] == 0) return null
+    return { rest: mix(this.rest, total[this.places[top]]), folders: this.folders.map(one => one), hashes: this.places.map(place => total[place]) }
+  }
+}
+
+function hashOf(json: Json): u64 { let text = ""; write(json, mut text); return mixText(13, text) }
+function empty(): Json { return { type: Type.Object } }
+
+// ---- npm ----
+
+function npm(json: Json, mut net: Net): bool {
+  const packages = json.get("packages")
+  if (packages == null) return false
+  // `dependencies` says the same again for old versions of npm.
+  for (let i = 0; i < json.keys.length; i++) if (!["packages", "dependencies", "name", "version"].includes(json.keys[i])) net.rest = mix(mixText(net.rest, json.keys[i]), hashOf(json.items[i]))
+  let places = new Map<string, i64>()
+  for (let i = 0; i < packages.keys.length; i++) places.set(packages.keys[i].clone(), net.add(hashOf(packages.items[i])))
+  for (let i = 0; i < packages.keys.length; i++) {
+    const path = packages.keys[i]
+    const isInside = path.startsWith("node_modules/") || path.includes("/node_modules/")
+    if (!isInside) net.project(path, i)
+    if (packages.items[i].isTrue("link")) { net.link(i, places.get(packages.items[i].textAt("resolved")) ?? -1); continue }
+    for (const kind of ["dependencies", "optionalDependencies", "devDependencies", "peerDependencies"]) {
+      // Nobody installs what a package from elsewhere needs for its own development.
+      if (kind == "devDependencies" && isInside) continue
+      const list = packages.items[i].get(kind)
+      if (list == null) continue
+      for (const name of list.keys) {
+        const to = above(places, path, name)
+        if (to >= 0 || kind == "dependencies" && !hasKey(packages.items[i], "optionalDependencies", name) || kind == "devDependencies") net.link(i, to)
+      }
+    }
+  }
+  return true
+}
+function hasKey(json: Json, kind: string, name: string): bool { const list = json.get(kind); return list != null && list.has(name) }
+/// Where Node would find a package: in the next `node_modules` on the way up.
+function above(places: Map<string, i64>, from: string, name: string): i64 {
+  let end = from.length
+  while (true) {
+    const place = places.get(end == 0 ? `node_modules/${name}` : `${from.slice(0, end)}/node_modules/${name}`)
+    if (place != null) return place
+    if (end == 0) return -1
+    const slash = slashBefore(from, end)
+    end = slash < 0 ? 0 : slash
+  }
+}
+
+// ---- bun ----
+
+function bun(json: Json, mut net: Net): bool {
+  const packages = json.get("packages")
+  const projects = json.get("workspaces")
+  if (packages == null || projects == null) return false
+  for (let i = 0; i < json.keys.length; i++) if (json.keys[i] != "packages" && json.keys[i] != "workspaces") net.rest = mix(mixText(net.rest, json.keys[i]), hashOf(json.items[i]))
+  let places = new Map<string, i64>()
+  let folders = new Map<string, i64>()
+  for (let i = 0; i < projects.keys.length; i++) {
+    const at = net.add(hashOf(projects.items[i]))
+    net.project(projects.keys[i], at)
+    folders.set(projects.keys[i].clone(), at)
+  }
+  for (let i = 0; i < packages.keys.length; i++) places.set(packages.keys[i].clone(), net.add(hashOf(packages.items[i])))
+  for (let i = 0; i < projects.keys.length; i++) bunNeeds(projects.items[i], projects.items[i].textAt("name"), i, places, mut net)
+  for (let i = 0; i < packages.keys.length; i++) {
+    const at = projects.keys.length + i
+    const { items } = packages.items[i]
+    if (items.length == 0) return false
+    const from = items[0].text.indexOf("@workspace:")
+    if (from != null) { net.link(at, folders.get(items[0].text.slice(from + 11, items[0].text.length)) ?? -1); continue }
+    for (const item of items) if (item.type == Type.Object) bunNeeds(item, packages.keys[i], at, places, mut net)
+  }
+  return true
+}
+function bunNeeds(info: Json, path: string, at: i64, places: Map<string, i64>, mut net: Net) {
+  for (const kind of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const list = info.get(kind)
+    if (list == null) continue
+    for (const name of list.keys) {
+      const to = bunAbove(places, path, name)
+      if (to >= 0 || kind == "dependencies" || kind == "devDependencies") net.link(at, to)
+    }
+  }
+}
+/// `a/b` is the `b` that only `a` has. A name with an `@` has a `/` of its own.
+function bunAbove(places: Map<string, i64>, from: string, name: string): i64 {
+  let end = from.length
+  while (true) {
+    const place = places.get(end == 0 ? name : `${from.slice(0, end)}/${name}`)
+    if (place != null) return place
+    if (end == 0) return -1
+    const slash = slashBefore(from, end)
+    const before = slashBefore(from, slash)
+    end = slash < 0 ? 0 : from[before + 1] != "@" ? slash : before < 0 ? 0 : before
+  }
+}
+/// The last `/` before `end`, or -1.
+function slashBefore(text: string, end: i64): i64 {
+  for (let i = end - 1; i >= 0; i--) if (text[i] == "/") return i
+  return -1
+}
+
+// ---- YAML, as far as lockfiles have it ----
+
+/// Goes from line to line. A line is a key with a value or without one, and how far it is to the right.
+struct Lines {
+  _text: string
+  _at: i64 = 0
+  /// Where the line begins.
+  start: i64 = 0
+  depth: i64 = 0
+  key: string = ""
+  value: string = ""
+  line: string = ""
+
+  mut next(): bool {
+    while (this._at < this._text.length) {
+      const end = this._text.indexOf("\n", this._at) ?? this._text.length
+      const last = end > this._at && this._text[end - 1] == "\r" ? end - 1 : end
+      const start = this._at
+      let from = start
+      this.line = this._text.slice(start, last).clone()
+      this._at = end + 1
+      while (from < last && this._text[from] == " ") from++
+      if (from == last || this._text[from] == "#") continue
+      this.depth = from - start
+      this.start = start
+      // A key that is very long has a line of its own, with a `?` before it and a `:` below.
+      const isLong = last - from > 2 && this._text[from] == "?" && this._text[from + 1] == " "
+      if (last - from == 1 && this._text[from] == ":") continue
+      this._split(this._text.slice(isLong ? from + 2 : from, last).clone(), isLong)
+      return true
+    }
+    return false
+  }
+  mut _split(own rest: string, isLong: bool) {
+    this.value = ""
+    const quote = rest[0]
+    if (quote == "\"" || quote == "'") {
+      const end = rest.indexOf(quote == "'" ? "'" : "\"", 1) ?? rest.length
+      this.key = rest.slice(1, end).clone()
+      if (end + 1 < rest.length && rest[end + 1] == ":") { this.value = plainText(rest.slice(end + 2, rest.length)); return }
+      // yarn 1 has several names in quotes, one after the other, and a value without a colon.
+      if (!isLong) { this.key = rest; if (rest.endsWith(":")) this.key = rest.slice(0, rest.length - 1).clone(); else { this.key = rest.slice(1, end).clone(); this.value = plainText(rest.slice(end + 1 < rest.length ? end + 1 : rest.length, rest.length)) } }
+      return
+    }
+    const colon = rest.indexOf(": ")
+    if (colon != null) { this.key = rest.slice(0, colon).clone(); this.value = plainText(rest.slice(colon + 2, rest.length)); return }
+    if (rest.endsWith(":")) { this.key = rest.slice(0, rest.length - 1).clone(); return }
+    // `version "1.2.3"`, as yarn 1 writes it.
+    const space = rest.indexOf(" ") ?? rest.length
+    this.key = rest.slice(0, space).clone()
+    this.value = space < rest.length ? plainText(rest.slice(space + 1, rest.length)) : ""
+  }
+}
+function plainText(text: string): string {
+  const plain = text.trim()
+  return plain.length > 1 && (plain[0] == "\"" || plain[0] == "'") && plain[plain.length - 1] == plain[0] ? plain.slice(1, plain.length - 1).clone() : plain.clone()
+}
+
+// ---- pnpm ----
+
+struct Wanted { from: i64, name: string, version: string }
+
+function pnpm(all: string, mut net: Net): bool throws {
+  // The last document is about the projects. Another one before it is about pnpm itself.
+  let start = 0
+  while (true) { const next = all.indexOf("\n---\n", start); if (next == null) break; start = next + 5 }
+  const text = all.slice(start, all.length)
+  net.rest = mixText(net.rest, all.slice(0, start))
+  if (text.trim().startsWith("{")) return try pnpmJson(parseJson(text), mut net)
+  let packages = new Map<string, i64>()
+  let snapshots = new Map<string, i64>()
+  let folders = new Map<string, i64>()
+  let owners = new Map<i64, string>()
+  const wanted: Wanted[] = []
+  // What a snapshot is made from.
+  const made: Wanted[] = []
+  let lines: Lines = { _text: text.clone() }
+  let top = ""
+  let section = ""
+  let name = ""
+  let node = -1
+  while (lines.next()) {
+    const { depth, key, value } = lines
+    if (depth == 0) { net.ends(start + lines.start); top = key.clone(); node = -1; if (top != "importers" && top != "packages" && top != "snapshots") net.rest = mixText(net.rest, lines.line); continue }
+    if (top != "importers" && top != "packages" && top != "snapshots") { net.rest = mixText(net.rest, lines.line); continue }
+    if (depth == 2) {
+      node = net.add(17)
+      net.begins(start + lines.start)
+      section = ""
+      if (top == "importers") { net.project(key, node); folders.set(key.clone(), node); owners.set(node, key.clone()) }
+      else if (top == "packages") packages.set(key.clone(), node)
+      else { snapshots.set(key.clone(), node); made.push({ from: node, name: key.slice(0, key.indexOf("(") ?? key.length).clone(), version: "" }) }
+    }
+    if (node < 0) return false
+    net.own[node] = mixText(net.own[node], lines.line)
+    if (depth == 4) { section = key.clone(); continue }
+    if (!["dependencies", "devDependencies", "optionalDependencies"].includes(section)) continue
+    if (depth == 6) { name = key.clone(); if (value != "") wanted.push({ from: node, name: key.clone(), version: value.clone() }) }
+    else if (depth == 8 && key == "version" && top == "importers") wanted.push({ from: node, name: name.clone(), version: value.clone() })
+  }
+  net.ends(all.length)
+  // Without `importers` it is for a single package.
+  if (folders.size == 0) return false
+  const isNew = snapshots.size > 0
+  for (const { from, name } of made) net.link(from, packages.get(name) ?? -1)
+  for (const { from, name, version } of wanted) {
+    if (version.startsWith("link:")) {
+      const folder = owners.get(from)
+      net.link(from, folder == null ? -1 : folders.get(within(folder, version.slice(5, version.length))) ?? -1)
+      continue
+    }
+    let to = -1
+    for (const key of [`${name}@${version}`, version, `/${name}@${version}`, `/${name}/${version}`, `/${version}`]) if (to < 0) to = (isNew ? snapshots.get(key) : packages.get(key)) ?? -1
+    net.link(from, to)
+  }
+  return true
+}
+/// From version 13 on. What was in `snapshots` is in `packages` there.
+function pnpmJson(json: Json, mut net: Net): bool {
+  const projects = json.get("projects")
+  const packages = json.get("packages")
+  if (projects == null || packages == null) return false
+  for (let i = 0; i < json.keys.length; i++) if (json.keys[i] != "packages" && json.keys[i] != "projects") net.rest = mix(mixText(net.rest, json.keys[i]), hashOf(json.items[i]))
+  let folders = new Map<string, i64>()
+  let places = new Map<string, i64>()
+  for (let i = 0; i < projects.keys.length; i++) {
+    const at = net.add(hashOf(projects.items[i]))
+    net.project(projects.keys[i], at)
+    folders.set(projects.keys[i].clone(), at)
+  }
+  for (let i = 0; i < packages.keys.length; i++) places.set(packages.keys[i].clone(), net.add(hashOf(packages.items[i])))
+  let names = new Map<string, i64>()
+  for (let i = 0; i < projects.keys.length; i++) { const name = projects.items[i].textAt("name"); if (name != "") names.set(name, i) }
+  for (let i = 0; i < projects.keys.length; i++) pnpmNeeds(projects.items[i], projects.keys[i], i, places, folders, names, mut net)
+  for (let i = 0; i < packages.keys.length; i++) {
+    const at = projects.keys.length + i
+    pnpmNeeds(packages.items[i], "", at, places, folders, names, mut net)
+    // The same package with other ones beside it. Who has which is not looked at, so all of them count.
+    const others = packages.items[i].get("snapshots")
+    if (others != null) for (const other of others.items) pnpmNeeds(other, "", at, places, folders, names, mut net)
+  }
+  return true
+}
+/// `folder` is that of a project, or "" for a package, whose links start at the top.
+function pnpmNeeds(item: Json, folder: string, at: i64, places: Map<string, i64>, folders: Map<string, i64>, names: Map<string, i64>, mut net: Net) {
+  for (const kind of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    const list = item.get(kind)
+    if (list == null) continue
+    for (let k = 0; k < list.keys.length; k++) {
+      const all = list.items[k].type == Type.Object ? list.items[k].textAt("version") : list.items[k].text
+      const isPeer = kind == "peerDependencies"
+      // Only a range: whoever uses this package has one of its own that fits, and that one counts there.
+      if (isPeer && (all == "" || list.items[k].type != Type.Object)) continue
+      const version = all.startsWith("npm:") ? all.slice(4, all.length) : all
+      if (version.startsWith("link:")) net.link(at, folders.get(within(folder, version.slice(5, version.length))) ?? -1)
+      else if (version.startsWith("workspace:")) net.link(at, names.get(list.keys[k]) ?? -1)
+      else net.link(at, places.get(`${list.keys[k]}@${version}`) ?? places.get(version) ?? (isPeer ? names.get(list.keys[k]) : null) ?? -1)
+    }
+  }
+}
+/// `path` as it is meant from a folder.
+function within(folder: string, path: string): string {
+  const parts: string[] = []
+  for (const part of `${folder}/${path}`.split("/")) {
+    if (part == "" || part == ".") continue
+    if (part == ".." && parts.length > 0 && parts[parts.length - 1] != "..") parts.pop()
+    else parts.push(part.clone())
+  }
+  return parts.length == 0 ? "." : parts.join("/")
+}
+
+// ---- yarn ----
+
+function yarn(text: string, members: Member[], mut net: Net): bool {
+  const isNew = text.includes("\n__metadata:")
+  let places = new Map<string, i64>()
+  // All that has a name, whatever its version.
+  let named = new Map<string, i64[]>()
+  let owners = new Map<i64, string>()
+  const wanted: Wanted[] = []
+  let lines: Lines = { _text: text.clone() }
+  let node = -1
+  let isMeta = false
+  let section = ""
+  while (lines.next()) {
+    const { depth, key, value } = lines
+    if (depth == 0) {
+      net.ends(lines.start)
+      isMeta = key == "__metadata"
+      section = ""
+      if (isMeta) { node = -1; net.rest = mixText(net.rest, lines.line); continue }
+      // Which ranges lead to it is no part of it.
+      node = net.add(19)
+      net.begins(lines.start)
+      for (const part of key.split(",")) {
+        const one = plainText(part)
+        const at = one.indexOf("@", 1) ?? one.length
+        places.set(one.clone(), node)
+        const name = one.slice(0, at).clone()
+        const old = named.get(name)
+        const list: i64[] = old == null ? [] : old.map(one => one)
+        if (!list.includes(node)) list.push(node)
+        named.set(name, list)
+      }
+      continue
+    }
+    if (isMeta) { net.rest = mixText(net.rest, lines.line); continue }
+    if (node < 0) return false
+    net.own[node] = mixText(net.own[node], lines.line)
+    if (depth == 2) {
+      section = value == "" ? key.clone() : ""
+      const from = isNew && key == "resolution" ? value.indexOf("@workspace:") : null
+      if (from != null) { net.project(value.slice(from + 11, value.length), node); owners.set(node, value.clone()) }
+    }
+    if (depth == 4 && section == "dependencies") wanted.push({ from: node, name: key.clone(), version: value.clone() })
+    // `?` says that it may be missing.
+    if (depth == 4 && section == "optionalDependencies") wanted.push({ from: node, name: key.clone(), version: `?${value}` })
+  }
+  net.ends(text.length)
+  let names = new Map<string, i64>()
+  if (!isNew) for (const { folder, name, needs } of members) {
+    let hash: u64 = 23
+    for (const [name, range] of needs) hash = mixText(mixText(hash, name), range)
+    const at = net.add(hash)
+    // It does not stand there at all.
+    net.spans.push([text.length, text.length])
+    net.project(folder, at)
+    names.set(name.clone(), at)
+    for (const [name, range] of needs) wanted.push({ from: at, name: name.clone(), version: range.clone() })
+  }
+  for (const { from, name, version } of wanted) {
+    const isOptional = version.startsWith("?")
+    const range = isOptional ? version.slice(1, version.length) : version
+    let to = places.get(`${name}@${range}`) ?? places.get(`${name}@npm:${range}`) ?? names.get(name) ?? -1
+    if (net.keepsRanges && isNew) for (const one of [`${name}@${range}`, `${name}@npm:${range}`]) if (places.has(one)) net.ranges.push({ from, name: "", version: one })
+    if (to < 0 && range.includes(":")) { const owner = owners.get(from); if (owner != null) to = places.get(`${name}@${range}::locator=${owner.replaceAll("@", "%40").replaceAll("/", "%2F").replaceAll(":", "%3A")}`) ?? -1 }
+    if (to >= 0) { net.link(from, to); continue }
+    // Something at the top gave it another range: `resolutions` or a catalog. Then it is one of those with this name, so all of them count.
+    const others = named.get(name)
+    if (others != null) for (const one of others) net.link(from, one)
+    else if (!isOptional) net.link(from, -1)
+  }
+  return true
+}

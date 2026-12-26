@@ -1,0 +1,163 @@
+//! Shows a run as lines: one for each task that ended with what it said, and each line of a service behind its name. In a terminal, what runs just now
+//! stands below them if it takes a moment.
+
+import { writeOutput } from "fs"
+import { quit } from "process"
+import { End, Item, Order, Ran, Result, View, Wants } from "./execute"
+import { realTime } from "./stamp"
+import { columnsOf, fitted } from "./vt"
+
+/// Before this many milliseconds, nobody wants to know what runs.
+const MOMENT = 500
+const FRAME = 100
+/// So many names stand there at most.
+const NAMES = 8
+const shades = [36, 35, 32, 33, 34, 96, 95, 92]
+
+export struct Plain {
+  /// 0 if nobody looks at a terminal.
+  columns: i64
+  rows: i64
+  /// For tests.
+  isQuiet: bool = false
+  _items: Item[] = []
+  _width: i64 = 0
+  _since: i64 = 0
+  _done: i64 = 0
+  /// How many have something to run.
+  _all: i64 = 0
+  /// Steps that run now, and since when.
+  _running: i64[] = []
+  _times: i64[] = []
+  /// What each service began to write and did not end yet.
+  _parts: string[] = []
+  /// How many lines there are below the last one that stays.
+  _height: i64 = 0
+  _drawn: i64 = 0
+
+  static new(columns: i64, rows: i64, isQuiet: bool = false): Plain { return { columns, rows, isQuiet } }
+
+  mut plan(items: Item[]) {
+    this._items = items.map(item => { return { id: item.id.clone(), isService: item.isService, logs: item.logs.clone(), isEmpty: item.isEmpty } as Item })
+    this._since = realTime()
+    for (const item of items) if (!item.isEmpty) this._all++
+    this._parts = this._items.map(_ => "")
+    const names = namesOf(this._items, this._items.some(item => item.isService))
+    for (const name of names) if (columnsOf(name) > this._width) this._width = columnsOf(name)
+  }
+  /// A line that stays.
+  mut say(text: string) {
+    if (this.isQuiet) return
+    out(`${this._gone()}${text.endsWith("\n") ? text : `${text}\n`}`)
+  }
+  mut restored(id: string, output: string, logs: string) { this.say(textOf(id, "restored", output, logs == "new-only" ? "none" : logs, false)) }
+  mut rested(so: Ran) {
+    let bad = 0
+    let left = 0
+    for (let i = 0; i < so.ends.length; i++) if (so.ends[i] == End.Bad) bad++; else if (so.ends[i] == End.Left && !this._items[i].isService) left++
+    this.say(`${bad == 0 ? "all done" : `${bad} failed`}${left == 0 ? "" : `, ${left} left out behind ${bad == 1 ? "it" : "them"}`}, waits for changes`)
+    this._all = 0
+    this._done = 0
+  }
+  mut finish() { const gone = this._gone(); if (gone != "") out(gone) }
+
+  isLive(): bool { return false }
+  room(): [i64, i64] { return this.columns == 0 ? [0, 0] : [this.columns - this._width - 3 > 20 ? this.columns - this._width - 3 : 20, this.rows] }
+  mut started(at: i64) {
+    if (this._running.length == 0) this._since = realTime()
+    if (this._done + this._running.length >= this._all) this._all = this._done + this._running.length + 1
+    if (!this._items[at].isService) { this._running.push(at); this._times.push(realTime()) }
+  }
+
+  mut said(at: i64, text: string): string {
+    const all = `${this._parts[at]}${text}`
+    let from = 0
+    let lines = ""
+    while (true) {
+      const end = all.indexOf("\n", from)
+      if (end == null) break
+      lines += this._line(at, all.slice(from, end))
+      from = end + 1
+    }
+    this._parts[at] = all.slice(from, all.length).clone()
+    if (lines != "") this.say(lines)
+    return ""
+  }
+  _line(at: i64, text: string): string {
+    let line = text.endsWith("\r") ? text.slice(0, text.length - 1) : text
+    // What was drawn over is not there any more.
+    let last = line.length - 1
+    while (last >= 0 && line[last] != "\r") last--
+    line = line.slice(last + 1, line.length)
+    const name = fitted(this._items[at].id, this._width)
+    return this.columns == 0 ? `${name} | ${line}\n` : `\x1b[${shades[at % shades.length]}m${name}\x1b[0m │ ${line}\x1b[0m\n`
+  }
+
+  mut ended(result: Result) {
+    const { at, end, status, ms, output } = result
+    const { id, isService, logs } = this._items[at]
+    const isBad = end == End.Bad
+    const isStopped = end == End.Left
+    if (isService) {
+      if (this._parts[at] != "") this.say(this._line(at, this._parts[at]))
+      this._parts[at] = ""
+      this.say(isBad ? `failed ${id}  ended with ${status}` : `${id}  ended`)
+      return
+    }
+    if (!isStopped) this._done++
+    const place = this._running.indexOf(at)
+    if (place != null) { this._running.swap(place, this._running.length - 1); this._running.pop(); this._times.swap(place, this._times.length - 1); this._times.pop() }
+    if (isStopped) { this.say(`${id}  files changed, so it starts over`); return }
+    this.say(textOf(isBad ? `failed ${id}` : id, isBad ? `${timeText(ms)}, ended with ${status}` : timeText(ms), output, logs, isBad))
+  }
+
+  mut pressed(text: string): Order[] { return [] }
+  mut resized() { }
+  stays(): bool { return false }
+
+  mut look(): i64 {
+    if (this.columns == 0 || this.isQuiet || this._running.length == 0 || this._items.some(item => item.isService)) return 0
+    const now = realTime()
+    const wait = MOMENT - (now - this._since) / 1000000
+    if (wait > 0) return wait
+    const next = FRAME - (now - this._drawn) / 1000000
+    if (this._height > 0 && next > 0) return next
+    this._drawn = now
+    out(`${this._gone()}${this._below(now)}`)
+    return FRAME
+  }
+  /// The same height until the end, so that nothing jumps.
+  mut _below(now: i64): string {
+    let text = ""
+    const count = this._all < NAMES ? this._all : NAMES
+    const width = this._width < this.columns - 12 ? this._width : this.columns - 12
+    for (let i = 0; i < count; i++) {
+      const isMore = i == count - 1 && this._running.length > count
+      if (isMore) text += `\x1b[2m  and ${this._running.length - count + 1} more\x1b[0m\n`
+      else if (i < this._running.length) text += `\x1b[2m  ${fitted(this._items[this._running[i]].id, width)}  ${toRight(timeText((now - this._times[i]) / 1000000), 7)}\x1b[0m\n`
+      else text += "\n"
+    }
+    this._height = count + 1
+    return `${text}\x1b[2m  ${this._done} of ${this._all} done, ${this._running.length} running\x1b[0m\n`
+  }
+  /// Takes away what is below the last line that stays.
+  mut _gone(): string {
+    const height = this._height
+    this._height = 0
+    return height == 0 ? "" : `\x1b[${height}F\x1b[J`
+  }
+}
+function namesOf(items: Item[], isOnlyServices: bool): string[] { const names: string[] = []; for (const item of items) if (!item.isEmpty && (!isOnlyServices || item.isService)) names.push(item.id.clone()); return names }
+
+/// Nobody reads what is left, for example `amyrepo run build | head`.
+function out(text: string) { try { writeOutput(text) } catch { quit(0) } }
+
+export function textOf(id: string, what: string, output: string, logs: string, isBad: bool): string {
+  const head = `${id}  ${what}`
+  const shows = isBad ? logs != "none" : logs != "none" && logs != "errors-only" && logs != "hash-only"
+  return output == "" || !shows ? head : `${head}\n${output}`
+}
+
+export function timeText(ms: i64): string { return ms < 1000 ? `${ms} ms` : ms < 60000 ? `${ms / 1000}.${ms / 100 % 10} s` : `${ms / 60000}:${ms / 1000 % 60 < 10 ? "0" : ""}${ms / 1000 % 60} m` }
+/// With spaces before it, so that numbers end in the same column.
+export function toRight(text: string, columns: i64): string { return text.length < columns ? `${" ".repeat(columns - text.length)}${text}` : text.clone() }

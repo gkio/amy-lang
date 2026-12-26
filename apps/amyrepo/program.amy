@@ -1,0 +1,333 @@
+//! Starts other programs: which file a name stands for, what each one gets, and where what it says goes. Finite ones write into a file, so nobody has
+//! to carry it from one to the other while they run. Those that somebody watches get a terminal of their own, or a pipe if nobody looks.
+
+import { exists } from "fs"
+import { Atomic, Mutex } from "shared"
+import { Group } from "tasks"
+import { environment, realPath } from "../amyshrink/host"
+import { folderOf } from "./path"
+import { environmentLines } from "./variables"
+
+extern function access(path: Ptr<u8>, how: i32): i32
+extern function close(file: i32): i32
+extern function ftruncate(file: i32, size: i64): i32
+extern function grantpt(file: i32): i32
+extern function ioctl(file: i32, what: u64, ...): i32
+extern function kill(id: i32, signal: i32): i32
+extern function lseek(file: i32, to: i64, from: i32): i64
+extern function mkstemp(path: Ptr<u8>): i32
+extern function fcntl(file: i32, what: i32, ...): i32
+extern function open(path: Ptr<u8>, flags: i32, ...): i32
+extern function pipe(files: Ptr<i32>): i32
+extern function poll(files: Ptr<Watched>, count: u64, milliseconds: i32): i32
+extern function posix_openpt(flags: i32): i32
+extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64
+extern function ptsname(file: i32): Ptr<u8>
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function sigaddset(set: Ptr<u64>, signal: i32): i32
+extern function sigemptyset(set: Ptr<u64>): i32
+extern function strlen(text: Ptr<u8>): i64
+extern function unlink(path: Ptr<u8>): i32
+extern function unlockpt(file: i32): i32
+extern function waitpid(id: i32, status: Ptr<i32>, options: i32): i32
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function posix_spawn(to: Ptr<i32>, path: Ptr<u8>, files: Ptr<u64>, options: Ptr<u64>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function posix_spawn_file_actions_init(files: Ptr<u64>): i32
+extern function posix_spawn_file_actions_addopen(files: Ptr<u64>, file: i32, path: Ptr<u8>, flags: i32, mode: i32): i32
+extern function posix_spawn_file_actions_adddup2(files: Ptr<u64>, from: i32, to: i32): i32
+extern function posix_spawn_file_actions_addchdir_np(files: Ptr<u64>, path: Ptr<u8>): i32
+extern function posix_spawn_file_actions_destroy(files: Ptr<u64>): i32
+extern function posix_spawnattr_init(options: Ptr<u64>): i32
+extern function posix_spawnattr_setflags(options: Ptr<u64>, flags: i16): i32
+extern function posix_spawnattr_setsigmask(options: Ptr<u64>, set: Ptr<u64>): i32
+extern function posix_spawnattr_setsigdefault(options: Ptr<u64>, set: Ptr<u64>): i32
+extern function posix_spawnattr_destroy(options: Ptr<u64>): i32
+
+extern struct Watched { file: i32, wanted: i16, found: i16 }
+
+/// What one program needs. `log` is the file that it writes to, unless it has a `terminal`, which is the path of one. `input` is a file that it reads,
+/// or -1: such a program works for this one, and ends with it when somebody presses Ctrl-C.
+export struct Start { words: string[], text: string, folder: string, environment: string[], log: i32, terminal: string = "", input: i32 = -1 }
+
+export const GOING = 0
+export const STOPPING = 1
+export const OVER = 2
+
+/// The program in each slot, or 0.
+export struct Programs {
+  ids: Mutex<i32[]>
+  state: Atomic<i64>
+
+  static of(slots: i64): Programs {
+    const none: i32[] = []
+    for (let i = 0; i < slots; i++) none.push(0)
+    return { ids: new Mutex(none), state: new Atomic(GOING) }
+  }
+  /// Each program is the first of a group, with all that it starts itself.
+  started(slot: i64, id: i32) {
+    this.ids.use(list => { list[slot] = id })
+    // It was not in the list yet when all others were told to end.
+    if (id > 0 && this.state.load() == STOPPING) unsafe { kill(-id, 15) }
+  }
+  end(signal: i32) { this.ids.use(list => { for (const id of list) if (id > 0) unsafe { kill(-id, signal) } }) }
+  endOne(slot: i64, signal: i32) { this.ids.use(list => { if (list[slot] > 0) unsafe { kill(-list[slot], signal) } }) }
+  /// Nothing starts any more, and all that runs is told to end. Whoever asks twice means it.
+  stop() { this.end(this.state.exchange(STOPPING) == STOPPING ? 9 : 15) }
+}
+
+/// Runs a program until its end. Returns its status, as a shell counts it.
+export function finished(start: Start, base: string[], shell: string, programs: Programs, slot: i64): i64 {
+  const id = begun(start, base, shell)
+  programs.started(slot, id)
+  const status = statusOf(id)
+  programs.started(slot, 0)
+  return status
+}
+function begun(start: Start, base: string[], shell: string): i32 {
+  const id = started(start, base, shell, start.words)
+  // It has no line that says what runs it, or it is gone. A shell knows what to do, or says it better.
+  return id < 0 && start.words.length > 0 ? started(start, base, shell, []) : id
+}
+function statusOf(id: i32): i64 {
+  let status: i32 = 127 << 8
+  // A signal can end the waiting, and not the program.
+  if (id > 0) unsafe { while (waitpid(id, __address(status), 0) < 0 && kill(id, 0) == 0) { } }
+  const signal = (status & 127) as i64
+  return signal != 0 ? 128 + signal : (status >> 8 & 255) as i64
+}
+
+/// What a program writes that gets a text to read, and its status. Fails if there is no such program.
+export function answerOf(words: string[], input: string): [string, i64] throws {
+  const logs = try Logs.open(2)
+  const program = programAt(words[0], "/", environment("PATH") ?? "/usr/bin:/bin")
+  if (program == "") throw new Error(`${words[0]} is not installed, or not in PATH`, "NO_PROGRAM")
+  const lines = environmentLines()
+  const all = words.map(word => word)
+  all[0] = program
+  let done = 0
+  unsafe {
+    while (done < input.length) { const size = write(logs.files[0], __address(input.bytes()[done]), input.length - done); if (size <= 0) throw new Error("the disk is full", "ENOSPC"); done += size }
+    lseek(logs.files[0], 0, 0)
+  }
+  const status = finished({ words: all, text: "", folder: "/", environment: [], log: logs.files[1], input: logs.files[0] }, lines, SHELL, Programs.of(1), 0)
+  return [logs.take(1), status]
+}
+
+/// The same for one that somebody watches: `heard` gets all that it writes as soon as it does. `file` is where that arrives. `mine` is what the
+/// program got of it, to be closed here once it runs, or -1. `isService`: what it leaves behind ends with it.
+export function watched(start: Start, base: string[], shell: string, programs: Programs, slot: i64, file: i32, mine: i32, isService: bool, heard: (text: string) => void): i64 {
+  const id = begun(start, base, shell)
+  if (mine >= 0) unsafe { close(mine) }
+  programs.started(slot, id)
+  const [ended, tells] = newPipe()
+  let status = 127
+  const group = new Group()
+  group.thread(() => {
+    let code: i64[1]
+    code[0] = statusOf(id)
+    unsafe { write(tells, __address(code[0]) as Ptr<u8>, 8) }
+  })
+  let isOpen = true
+  let isGone = false
+  while (!isGone || isOpen) {
+    // Something that it started can hold on to the file for ever. So once it is gone, what is there now is all.
+    const [hasText, hasEnd] = ready(isOpen ? file : -1, isGone ? -1 : ended, isGone ? 20 : -1)
+    if (hasText) { const text = readSome(file); if (text == "") isOpen = false; else heard(text) }
+    else if (isGone) break
+    if (hasEnd) {
+      let code: i64[1]
+      unsafe { read(ended, __address(code[0]) as Ptr<u8>, 8) }
+      status = code[0]
+      isGone = true
+      programs.started(slot, 0)
+      if (isService && id > 0) unsafe { kill(-id, 15) }
+    }
+  }
+  unsafe { close(ended); close(tells) }
+  return status
+}
+
+/// Two ends of a pipe, to read from and to write to. No other program gets them.
+export function newPipe(): [i32, i32] {
+  let ends: i32[2]
+  unsafe {
+    if (pipe(__address(ends[0])) != 0) panic("the system has no files left")
+    for (let i = 0; i < 2; i++) fcntl(ends[i], 2, 1 as i32)
+  }
+  return [ends[0], ends[1]]
+}
+export function closeFile(file: i32) { if (file >= 0) unsafe { close(file) } }
+
+/// Waits until one of two files has something to read, or is closed. -1 stands for none, and as a time for ever.
+export function ready(a: i32, b: i32, milliseconds: i64): [bool, bool] {
+  let files: Watched[2] = [{ file: a, wanted: 1, found: 0 }, { file: b, wanted: 1, found: 0 }]
+  unsafe { poll(__address(files[0]), 2, milliseconds as i32) }
+  return [files[0].found != 0, files[1].found != 0]
+}
+/// "" at its end.
+export function readSome(file: i32): string {
+  unsafe {
+    let room: u8[65536] = __uninit()
+    const size = read(file, __address(room[0]), 65536)
+    return size <= 0 ? "" : __text(__address(room[0]), size).clone()
+  }
+}
+/// Writes what there is room for at once. Nobody waits for a program that does not read.
+export function typeInto(file: i32, text: string) { if (file >= 0 && text != "") unsafe { write(file, address(text), text.length) } }
+
+/// A new terminal: the file that shows what is written to it, the path that programs open, and that path opened. Without the last one, it would have no size
+/// and be over before the program starts. The files are -1 if there is none.
+export function newTerminal(columns: i64, rows: i64): [i32, string, i32] {
+  unsafe {
+    const isLinux = exists("/proc/self")
+    // O_RDWR and O_NOCTTY.
+    const file = posix_openpt(isLinux ? 0x102 : 0x20002)
+    if (file < 0) return [-1, "", -1]
+    if (grantpt(file) != 0 || unlockpt(file) != 0) { close(file); return [-1, "", -1] }
+    const name = ptsname(file)
+    if (name == null) { close(file); return [-1, "", -1] }
+    fcntl(file, 2, 1 as i32)
+    // F_SETFL and O_NONBLOCK.
+    fcntl(file, 4, (isLinux ? 0x800 : 4) as i32)
+    const other = open(name, isLinux ? 0x102 : 0x20002, 0 as i32)
+    if (other < 0) { close(file); return [-1, "", -1] }
+    fcntl(other, 2, 1 as i32)
+    resizeTerminal(other, columns, rows)
+    return [file, __text(name, strlen(name)).clone(), other]
+  }
+}
+export function resizeTerminal(file: i32, columns: i64, rows: i64) {
+  let size: u16[4]
+  size[0] = rows as u16
+  size[1] = columns as u16
+  // TIOCSWINSZ.
+  if (file >= 0) unsafe { ioctl(file, exists("/proc/self") ? 0x5414 : 0x80087467, __address(size[0])) }
+}
+
+/// Programs of the packages that a project uses come first: those in its own folder, and then in each one around it.
+export function pathFor(root: string, folder: string, path: string): string {
+  let all = ""
+  let at = folder.clone()
+  while (true) {
+    all += `${at}/node_modules/.bin:`
+    if (at == root || at == "/" || at == ".") return `${all}${path}`
+    at = folderOf(at)
+  }
+}
+
+/// Where a program is, or "" if a shell has to say what is wrong with its name.
+export function programAt(name: string, folder: string, paths: string): string {
+  if (name.includes("/")) return name.startsWith("/") ? name.clone() : `${folder}/${name}`
+  for (const one of paths.split(":")) {
+    if (one == "" || !one.startsWith("/")) continue
+    const path = `${one}/${name}\0`
+    // 1 is X_OK.
+    unsafe { if (access(__address(path.bytes()[0]), 1) == 0) return path.slice(0, path.length - 1).clone() }
+  }
+  return ""
+}
+
+const SHELL = "/bin/sh"
+
+/// On macOS, `/bin/sh` only looks which shell was chosen there, and starts that one under its own name. Whoever does that without it saves
+/// a program for each task.
+export function shellBehind(): string {
+  const chosen = realPath("/private/var/select/sh") ?? ""
+  return ["/bin/bash", "/bin/dash", "/bin/zsh"].includes(chosen) ? chosen : SHELL.clone()
+}
+
+/// Those of one task, which take the place of others with the same name.
+export function withPath(variables: string[], path: string): string[] {
+  const lines = variables.map(line => `${line}\0`)
+  lines.push(`PATH=${path}\0`)
+  return lines
+}
+function hasName(lines: string[], line: string): bool {
+  const name = line.slice(0, (line.indexOf("=") ?? 0) + 1)
+  return lines.some(one => one.startsWith(name))
+}
+
+/// The number of the program, or -1. Without words, a shell gets the text.
+function started(job: Start, base: string[], shell: string, words: string[]): i32 {
+  const texts = (words.length == 0 ? [SHELL.clone(), "-c", job.text.clone()] : words.map(word => word)).map(word => `${word}\0`)
+  const folder = `${job.folder}\0`
+  const nothing = "/dev/null\0"
+  const terminal = `${job.terminal}\0`
+  const hasTerminal = job.terminal != ""
+  const program = `${words.length == 0 || words[0] == SHELL ? shell : words[0]}\0`
+  let id: i32 = 0
+  // Larger than these types are anywhere.
+  let files: u64[64]
+  let options: u64[64]
+  let none: u64[16]
+  let usual: u64[16]
+  unsafe {
+    const list: Ptr<u8>[] = texts.map(text => address(text))
+    list.push(null)
+    const variables: Ptr<u8>[] = job.environment.map(line => address(line))
+    for (const line of base) if (!hasName(job.environment, line)) variables.push(address(line))
+    variables.push(null)
+    posix_spawn_file_actions_init(__address(files[0]))
+    if (hasTerminal) for (const file of [0 as i32, 1, 2]) posix_spawn_file_actions_addopen(__address(files[0]), file, address(terminal), 2, 0)
+    else {
+      if (job.input >= 0) posix_spawn_file_actions_adddup2(__address(files[0]), job.input, 0)
+      else posix_spawn_file_actions_addopen(__address(files[0]), 0, address(nothing), 0, 0)
+      posix_spawn_file_actions_adddup2(__address(files[0]), job.log, 1)
+      posix_spawn_file_actions_adddup2(__address(files[0]), job.log, 2)
+    }
+    posix_spawn_file_actions_addchdir_np(__address(files[0]), address(folder))
+    // Nothing is held back or ignored in it, whatever is in this program: 13 is SIGPIPE.
+    sigemptyset(__address(none[0]))
+    sigemptyset(__address(usual[0]))
+    for (const signal of [1 as i32, 2, 13, 15]) sigaddset(__address(usual[0]), signal)
+    posix_spawnattr_init(__address(options[0]))
+    posix_spawnattr_setsigmask(__address(options[0]), __address(none[0]))
+    posix_spawnattr_setsigdefault(__address(options[0]), __address(usual[0]))
+    // POSIX_SPAWN_SETPGROUP, SETSIGDEF and SETSIGMASK. With a terminal, SETSID instead of the first: it is the first of a group then as well.
+    posix_spawnattr_setflags(__address(options[0]), hasTerminal ? (exists("/proc/self") ? 0x8c : 0x40c) : job.input >= 0 ? 12 : 14)
+    const failed = posix_spawn(__address(id), address(program), __address(files[0]), __address(options[0]), __address(list[0]), __address(variables[0]))
+    posix_spawn_file_actions_destroy(__address(files[0]))
+    posix_spawnattr_destroy(__address(options[0]))
+    if (failed != 0) return -1
+  }
+  return id
+}
+function address(text: string): Ptr<u8> { unsafe { return __address(text.bytes()[0]) } }
+
+/// A file without a name for each slot, that programs write to one after the other.
+export struct Logs {
+  files: i32[] = []
+
+  static open(count: i64): Logs throws {
+    let logs: Logs = {}
+    const folder = environment("TMPDIR") ?? "/tmp"
+    for (let i = 0; i < count; i++) {
+      const path = `${folder}/amyrepo.XXXXXX\0`
+      unsafe {
+        const file = mkstemp(address(path))
+        if (file < 0) throw new Error(`cannot write into ${folder}`, "NO_LOG")
+        unlink(address(path))
+        // F_SETFD and FD_CLOEXEC: only the program of this slot gets it.
+        fcntl(file, 2, 1 as i32)
+        logs.files.push(file)
+      }
+    }
+    return logs
+  }
+  /// What is in one, which is empty afterwards.
+  take(slot: i64): string {
+    let text = ""
+    let room: u8[4096]
+    unsafe {
+      while (true) {
+        const size = pread(this.files[slot], __address(room[0]), 4096, text.length)
+        if (size <= 0) break
+        text += __text(__address(room[0]), size)
+      }
+      ftruncate(this.files[slot], 0)
+      lseek(this.files[slot], 0, 0)
+    }
+    return text
+  }
+  mut drop() { for (const file of this.files) unsafe { close(file) } }
+}

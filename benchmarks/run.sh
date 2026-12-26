@@ -25,9 +25,14 @@ has() { command -v "$1" > /dev/null; }
   rustc --version
   ! has zig || echo "zig $(zig version)"
   ! has go || go version
+  ! has nim || nim --version | head -1
+  ! has odin || odin version
+  ! has crystal || crystal --version | head -1
+  ! has blood || blood --version
   ! has swiftc || swiftc --version 2>/dev/null | head -1
   ! has "$mojo" || "$mojo" --version 2>/dev/null
   ! has java || java --version | head -1
+  ! has dotnet || echo "dotnet $(dotnet --version)"
   ! has bun || echo "bun $(bun --version)"
   ! has node || echo "node $(node --version)"
   uptime | sed 's/.*load/load/'
@@ -48,12 +53,18 @@ build() {
     zig build-exe -O ReleaseSafe -femit-bin=$program-zig-safe $source.zig && echo "zig-safe $program-zig-safe"
   fi
   ! has go || { go build -o $program-go $source.go && echo "go $program-go"; }
+  ! has nim || { nim c -d:release --hints:off --nimcache:$out/nim-$1 -o:$program-nim $source.nim && echo "nim $program-nim"; }
+  ! has odin || { odin build $source.odin -file -o:speed -out:$program-odin && echo "odin $program-odin"; }
+  ! has crystal || { crystal build --release -o $program-crystal $source.cr && echo "crystal $program-crystal"; }
+  ! has blood || { benchmarks/blood.sh $source.blood $program-blood && echo "blood $program-blood"; }
   # Swift has no version of `text`: BENCHMARKS.md says why.
   if has swiftc && [ -f $source.swift ]; then
     swiftc -O -o $program-swift $source.swift && echo "swift $program-swift"
   fi
   ! has "$mojo" || { "$mojo" build -o $program-mojo $source.mojo 2>/dev/null && echo "mojo $program-mojo"; }
   ! has javac || { javac -d $out/java $source.java && echo "java java -cp $out/java $1"; }
+  # As usual, for the machine of .NET and not `PublishAot`.
+  ! has dotnet || { dotnet build $source.cs -c Release -o $out/cs-$1 -p:PublishAot=false > /dev/null && echo "cs $out/cs-$1/$1"; }
   ! has bun || echo "bun bun $source.js"
   ! has node || echo "node node $source.js"
 }
@@ -65,10 +76,12 @@ for name; do
     [ -f $input ] || python3 benchmarks/$name/input.py > $input
   fi
   build $name > $out/$name.versions
-  expected=$($out/$name-rust $input)
+  $out/$name-rust $input > $out/expected
   set --
   while read -r language command; do
-    [ "$($command $input)" = "$expected" ] || { echo "$command prints something else"; exit 1; }
+    # Through a file, since Node loses some of `lines` now and then if a shell reads it.
+    $command $input > $out/printed
+    [ "$(cat $out/printed)" = "$(cat $out/expected)" ] || { echo "$command prints something else"; exit 1; }
     set -- "$@" --command-name "$language" "$command $input"
   done < $out/$name.versions
   hyperfine --shell=none --output pipe --warmup 1 --runs "${RUNS:-10}" --export-json $results/$name.json "$@" > /dev/null 2>&1

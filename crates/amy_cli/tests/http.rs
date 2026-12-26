@@ -799,8 +799,8 @@ fn idle_connections_keep_no_large_buffers() {
     server.stop();
 }
 
-/// If there are many connections, those that say nothing for a while have no task any more. So the next ones use the same stacks again, of
-/// which the handler needs 190 KB here. That changes nothing for the clients: some go on, some leave, and some take too long.
+/// Connections that say nothing have no stack. So the next ones use the same stacks again, of which the handler needs 190 KB here. That
+/// changes nothing for the clients: some go on, some leave, and some take too long.
 #[test]
 fn silent_connections_need_no_stack() {
     let deep = "function deep(n: i64): i64 {\n  if (n == 0) return 1;\n  const parts = [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7];\n  return parts[deep(n - 1) % 8] % 8;\n}\n";
@@ -810,23 +810,17 @@ fn silent_connections_need_no_stack() {
     allow_many_files();
     let before = server.memory();
     let ask = |stream: &mut BufReader<TcpStream>, path: &str| {
-        // In one piece. Linux holds a second one back for 40 ms, and then the others would be silent for too long.
+        // In one piece. Linux holds a second one back for 40 ms.
         stream.get_mut().write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).unwrap();
         read_answer(stream);
     };
-    // More than 256, or all keep their tasks.
     let mut streams: Vec<_> = (0..300).map(|_| BufReader::new(server.connect())).collect();
     streams.iter_mut().for_each(|stream| ask(stream, "/"));
-    std::thread::sleep(Duration::from_millis(1000));
-    let mut start = Instant::now();
-    for some in streams.chunks_mut(100) {
-        start = Instant::now();
-        some.iter_mut().for_each(|stream| ask(stream, "/deep"));
-        std::thread::sleep(Duration::from_millis(1000));
-    }
-    // 100 deep stacks are 20 MB, and 300 would be 59.
+    let start = Instant::now();
+    streams.iter_mut().for_each(|stream| ask(stream, "/deep"));
+    // 300 deep stacks would be 59 MB.
     let grown = server.memory().saturating_sub(before);
-    assert!(grown < 40_000, "{grown} KB for 300 connections that say nothing");
+    assert!(grown < 10_000, "{grown} KB for 300 connections that say nothing");
 
     let mut late = streams.split_off(260);
     drop(streams.split_off(230));

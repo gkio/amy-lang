@@ -91,6 +91,22 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **No gain:** in the decoder, tables of 9 or 11 bits instead of 10, no index checks while making them, and sorting codes without a branch. Making tables is 40 % of the time for texts of 700 bytes, and stays that.
 - **Numbers:** in the [README of the app](../apps/git/README.md).
 
+### `amygit status -uno` asks from the current folder, not from an open one
+
+- **Why:** it took 12 % longer than git and 15 % more time in the kernel, for the same 50,001 questions on half as many threads. All threads named the files from one open folder (`fstatat(root, path)`). For that,
+  macOS looks up the descriptor and takes and gives back a reference to that folder, each time under its lock ([`nameiat`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c)), so ten
+  threads wait for one another. An open folder for each thread does not help, since the lock belongs to the folder and not to the descriptor. Git goes to the worktree and uses `lstat`.
+- **Decision:** go to the worktree as git does, and back at the end, since the real git may have to run from where we were. The rest of `status` names its files the same way.
+- **Floor:** a C program with nothing but these questions, 10 threads, medians in turns: from an open folder 62.8 ms (311 in the kernel), the same with one for each thread 61.2 (303), from the current folder 49.5 (236).
+- **Not taken:** `pthread_fchdir_np`, a current folder for each thread: 49.6, and it is no public function. 6, 8 or 20 threads: 54.9, 50.3 and 49.9 ms. As many parts as threads, as git has them, instead of 384 files each: 52.9. Opening each
+  folder and asking for bare names, or `getattrlistbulk`: 76 and 48 % more time in the kernel than `lstat`.
+- **Also fixed:** a relative `core.excludesfile` starts at the worktree, also when `status` runs in a folder of it.
+- **Numbers:** 180 rounds in turns, git 67.1 ms: 79.9 → 61.4 ms, in the kernel 292 → 229 ms. Plain `status` opens only folders, of which there are few: the same.
+- **Also for `-uno`:** folders are only put together for those who look for new files. 408 rounds in turns: 1.2 ms less of 56.6, and the peak of live memory 7.4 → 6.4 MB. And a path goes to macOS
+  as it is in the index, where git writes a zero behind it: 58,200 → 8,204 allocations and 2 ms less processor time outside of the kernel, which is too little to see in the time.
+- **No gain that repeats:** parts of 48 or 120 files instead of 384: 0.8 ms more and 0.9 less in 322 rounds.
+- **All together** in 314 rounds: git 60.6 ms, before 69.9, now 53.0. In the kernel 314, 344 and 257 ms. About 4 ms are left to the C program.
+
 ### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** for each `import()`, two tables say which modules it needs and which are there already. With a byte for each module they were the largest memory of a build with thousands of `import()`s, and
@@ -330,6 +346,47 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Why:** The completion pass searched an ever-growing list on each revisit.
 - **Decision:** Reuse an interned-type set for membership, clearing it between containment queries. The field traversal and diagnostic order are unchanged.
 - **Measured:** Full `amy ir` on 512 layered types: 3,370 to 408 ms on Linux x86-64 and 1,648 to 273 ms on Apple Silicon. Six alternating measured runs after two warm-ups. Recursive-type diagnostics were identical.
+
+### What a program leaves unsaid is looked for in its own functions first
+
+- **Why:** whether a function changes a parameter, or a text needs a copy, only shows while the code is checked. Then all of it was checked again, with the library: 9,304 functions for a program of AmyRepo that needs 146, in four rounds.
+  A small program with one text to copy checked its 381 functions twice, nearly all of them from the library, where nothing ever shows.
+- **Decision:** each round checks the functions of the program first, also those that only turn up while the library is checked, and ends there if something new came up. If that is nothing but texts to copy, only the functions around these
+  are checked again right away. The last round still checks everything with all that is known, so nothing depends on the shortcuts being complete.
+- **Not taken:** keeping the results of the last round for functions that nothing changed for. It would save up to another two thirds, but each question of the checker about something unsaid would have to be noted, also those behind its caches.
+- **Cost:** none found. What is spared and what a function changes is only decided after a complete round, or texts would be copied for functions that nobody looked into yet.
+- **Numbers**, million instructions of `amy ir`: `affected.amy` of AmyRepo 3,494 → 2,281, AmyKanban 802 → 643, AmyGit 938 → 803, `light.amy` 575 → 463, `log.amy` 275 → 212, `hello` the same. Of 1,308 programs in this repository, 1,307 get the same
+  code. The other one copies one text less.
+
+### One walk finds all types that contain themselves
+
+- **Why:** a struct that holds a box of its own type, and a type without end, are found by going through what a type stores. The compiler did that once for each type, so types in layers (`struct S2 { a: S1[], b: S1 | null }`) cost the
+  square of their number, or worse.
+- **Decision:** one walk finds all circles, as Tarjan did it, without recursion. It does not go into types that were finished before, since those store only finished ones. After a mistake that need not be so, and it goes into all of them.
+- **Not taken:** the one walk without leaving out what is finished. 512 layers then needed 832 million instructions, twice as many as now, and it still grew with the square, since each struct of a file is finished on its own, and real programs took 0.3 to 1.2 % more
+  instructions.
+- **Bugs that came up:** 3,000 random programs with types that hold each other, given to both compilers, found that the old one overflowed its stack for types without end if another mistake came first, or if two were found at once. Both are
+  noted now, and all are named.
+- **Numbers:** 512 layers 2,274 → 424 million instructions for `amy ir`. 2,048 layers 30,856 → 1,220 million, 16 → 0.15 s. Real programs are the same (3,502 million for AmyRepo), and so is the code for all that are valid.
+
+### What only frees memory at the end of the program is left out
+
+- **Why:** a program that builds data and ends freed each text and each box one after the other, right before the system takes all of it back at once. With 2 million structs that was 10 to 20 % of the cycles.
+- **Decision:** the frees that come last at the top level are left out, up to the first thing from the end that somebody could notice: a `drop` of the program that does more than to free, a file, a group that waits for its tasks, or a
+  function that was kept, since nobody knows what it took along. What comes before that is freed as before, or tasks that still run would have less memory. `crates/amy_checker/src/end.rs` does it on the finished program.
+- **Only for ordinary programs:** not with `--sanitize`, which looks for leaks, not for `amy profile run`, which counts what is freed, and not for tests, libraries and pages, which go on after that.
+- **Not taken:** the same for a function that is called last. Only one of our programs is written like that.
+- **Cost:** none found. Rust and C++ free all of it, unless somebody writes `mem::forget`.
+- **Numbers**, in turns on a busy M1 Max: 2 million structs with two texts each and a map, 2,991 → 2,624 million instructions and 1,625 → 1,462 million cycles (median of 7), as few as with `quit` in front of the end (1,471). Median of 11: `text` 230 → 218, `strings`
+  128 → 124, `sort` 1,189 → 1,188.
+
+### A long line is measured once, not for each check in it
+
+- **Why:** an optimized program carries the piece of source that it shows when an index is out of bounds. For each check and each of the widths, the compiler looked whether all of the line is plain ASCII. If it was not, it made a text for
+  each character. So a line with many checks, such as a generated table, cost the square of its length.
+- **Decision:** the last line is kept with where each of its characters starts. The start and the end of a piece are found by halving, and only what is shown is made.
+- **Cost:** 16 bytes for each character of one line, if it has anything but plain ASCII.
+- **Numbers**, `amy ir` with the same result: 8,000 checks in one line 28,209 → 1,508 million instructions, 1.9 → 0.12 s. 2,000 with a few letters of other scripts 132,508 → 683 million, 6.9 → 0.05 s. AmyRepo 0.3 % fewer.
 
 ### A constant is worked out once for each type ([#93](https://github.com/gkio/amy-lang/pull/93))
 
@@ -619,6 +676,34 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 500 times through 4,000 parts, in cycles: 29.6 → 13.5 M for parts of 2 bytes, 56.4 → 17.7 M for 18, 197 → 41.8 M for 85, where 4,000,503 allocations became 3. `name.split("/")[2]` and `name.split("@")[0]`, 200,000 times: 56.0 → 5.9 M,
   800,002 → 2 allocations. Parts that are all kept: 77.9 → 47.4 M, half the allocations. A separator of four bytes: 53.9 → 49.3 M. Least of 5 runs each on a busy M1 Max.
 
+### A light task that waits has no stack
+
+- **Why:** each light task had a stack, of which at least a page is used: 16 KB on a Mac. So 10,000 waiting tasks took 178 MB, and getting the page, protecting the end of the stack and giving the memory back took most of the
+  14 to 16 µs of a processor that such a task needed. Tokio takes about 0.3 KB and Go 2.8.
+- **Decision:** the compiler generates each function between a task and its wait once more, as one that returns when it has to wait and goes on there when it is called again (`tasks.rs` and `steps.rs` of `amy_codegen`). What it needs is in a
+  block of exactly the size that this task can need. That is what `async` is in Rust, but nobody writes it. A task that calls itself while it can wait, waits in something that is only known by its address, or gives work away by `run` or
+  `parallelMap` keeps its stack. Groups, time limits, `join`, channels, sockets and `Mutex` need none. `onStack` lends a task a stack for one call.
+- **Not taken:**
+  - *Tasks that share a few stacks and copy what they used* (libco). Two tasks with the same addresses never run at the same time. If one waits in C, or for the other one, both stand still, and only sometimes.
+  - *Coroutines of LLVM as C++ has them.* Fast, and 86 KB more for a program with eleven tasks. But LLVM can move the address of a variable out of a loop with a wait, and then it points into a stack that is gone:
+    [llvm#236815](https://github.com/llvm/llvm-project/issues/236815). A reduced program printed wrong results with Apple's clang 21. No test of ours had noticed.
+  - *Those of Swift* (`retcon`) are right, but copy the whole task for each wait: 420 KB more for the same program. Each version of clang wants them declared in another way.
+  - *Building all functions of a task into one,* which both of these need. Now each is there once for all tasks: 18 KB more.
+- **Cost:** a task goes back into the function that waited through all that called it, a few instructions for each. Programs with light tasks are a few percent larger. A block has room for every variable that somebody has the address of, also those that
+  are not needed at the wait.
+- **Numbers** (busy M1 Max, median of 7 runs in turns, `benchmarks/light`): 10,000 waiting tasks 178 → 17 MB, 0.13 → 0.01 s of a processor, 410 → 53 million instructions. Two tasks that answer each other, for each round, 102 → 75 ns with one thread and
+  103 → 76 with 8. Tasks that wait before they are joined 103 → 75 ns, and with 8 threads 106 → 77. Skynet, a million tasks that start others: 158 → 119 ms with one thread, 32 → 18.5 with 8.
+- **What it must not cost:** tasks that end without a wait gain nothing from this. In the first version they went this way too, each through the loop of its thread, and starting 300,000 took 28 → 37 ms with 8 threads. Now
+  a task that cannot wait shares a stack with others of its kind as before, and a fiber whose task is over takes the next one itself. What is left is 6 % more instructions: 24.5 → 25.8 ms with one thread and 39.0 → 41.0 with 8,
+  where the quartiles overlap (31 rounds).
+- **Smaller since then: 1.7 → 0.86 KB for each waiting task.** 10,000 of them take 17.5 → 8.6 MB and 54 → 46 million instructions (busy M1 Max, 3 runs in turns for each step).
+  - *Variables that no wait can follow* are not kept any more (13.3 → 9.3 MB). Three errors of 88 bytes were most of what a task kept: a `catch` at its end needs its variable only until the function returns, whoever
+    has its address. So a variable stays on the ordinary stack if none of the blocks that mention it leads to a wait. What a task keeps went from 464 to 112 bytes.
+  - *The `Shelf`* (17.5 → 13.4 MB, and 8.9 → 8.6 with the condition variable): where others find the tasks of a worker, with 384 bytes that keep threads apart, and the condition variable of a thread are now in a block of their own. Only a worker that has offered a task gets one. An idle connection of
+    `serve` takes 2.7 → 1.8 KB with both.
+  - *Cost:* one more load for each `run`: 1.7 % more instructions and 0.6 % more cycles for Fibonacci of 35 with a task for each call, median of 21 rounds.
+- **Still open:** variables that are used at different times could share their room. A task has 368 bytes that are its own, and 184 for its result and what it was given.
+
 ### Light tasks share their work, and leave no trace while they wait
 
 - **Why:** the first `parallelMap` of a light task ran on one thread, since a task had no place where others could take something. Later ones were as fast as elsewhere: the end of the first one made the task offer
@@ -644,6 +729,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** 1.8 KB of code in programs with both. On macOS a light task wakes up about a tenth of the time too late, 1.0 instead of 0.05 ms for 10 ms, as with `sleep` of `"tasks"`: the exact timer costs an open file for each wait.
 - **Numbers** on a busy M1 Max: 1,000 tasks that sleep 100 ms 10.07 → 0.26 s. A server with 40 requests that sleep 500 ms each: the last one is done after 2,015 → 521 ms, and other requests meanwhile take
   488 → 1.3 ms (median), and 13 ms at most.
+
+### The end of a block with `atEnd` takes the lock twice, not three times
+
+- **Why:** in a program with threads, one `atEnd` took 23 ns, and in one without 4. Its list has one lock, and each use took it three times: to get into the list, to begin with the action, and to leave. On an M1, a swap that
+  follows the store which gave the lock back waits for that store, so each time costs 3 to 7 ns, although nobody else wants the lock. Half of that was an order for all memory (`seq_cst`) that a lock does not need.
+- **Decision:** taking the lock is `acquire` (`amy_hold`). Who begins with an action is decided without it, by one `cmpxchg` on the node, which costs 1.3 ns. `run` claims the node and then looks whether the program ends. The thread that ends
+  it says so first and then claims. All four are `seq_cst`, so one of them always sees the other: a claim from before the end is waited for, and one from after it is given back before anything was done. Whoever lost its claim to the end
+  does not return, since its caller would free the node. `disarm` claims too, or it could take out a node that somebody has begun with.
+- **Not taken:** looking for the end first and claiming then. It has one store less, and the node is freed under the thread that uses it (`ending.amy` finds that in 11 of 48 runs). A list for each thread: the newest comes first in all
+  of the program, and a light task can end its block on another thread. Leaving a node that is done to the next `atEnd` would save the second lock too, about 3 ns, but nodes below one that stays would pile up.
+- **Cost:** none found. Without threads there is one check less, and the time is the same.
+- **Numbers** on a busy M1 Max, in turns: one `atEnd` with threads 28.0 → 14.4 ns (least 23.9 → 12.3, of which 2 are the action), four 110 → 60. Eight threads that do nothing else: 89 → 50 ns each. Without threads 4.2, Rust's `Drop` 2.1.
+  Not measured on x86-64. Little may be gained there: a swap is the same instruction for every order, and `cmpxchg` takes as long.
 
 ### Four small ones: bytes at once, lines in sight, and open files
 
@@ -850,6 +948,35 @@ Hardly anybody has one like these yet.
   tests in 100 files stay at 24 ms, a single file at 14. Helpers did not shut themselves in yet then. Since they do: 10.8 → 1.6 s for the 96 files, on a computer with a load of 260 (median of 5, in turns).
 - **Left:** helpers wait until the last file is compiled, also if that is one for `clang`. `amy test --sanitize` still runs one after another.
 
+### `amy test` holds less at a time ([#217](https://github.com/gkio/amy-lang/issues/217))
+
+- **Why:** 1,000 small tests in 100 files took 65 MiB. Eight threads had 8 MiB each, and nearly all of that was the standard library, which each of them checks and compiles for itself.
+- **Decision**, from the largest part to the smallest:
+  - **As many threads as have enough to do**, one for each 40 KB. A small file can test a large program, so the largest test file is read first with all that it imports, and the others are taken to be like it. All threads go on with what was read.
+  - **The IR is never there as a whole.** `generate_for_memory` hands it on in parts of 32 KB, `Translation` makes machine code of each, and the text is used again. If a file of the program names a library that only the linker finds, the text is kept until it is
+    clear whether that is needed, and the generator stops as soon as it is.
+  - **Small blocks are cut from large free ones** (`heap.rs`). A table or text that doubles left blocks behind that only something of the same size could use. The thread that reads the standard library leaves its own to the others.
+  - **An `E` has 64 bytes instead of 80.** Only calls whose types are not settled yet were that large, and they have a box now. The arguments of a call and the statements of a block get room for exactly as many as there are.
+  - **Type variables are not in the index of types**, where nobody looks for them. Most types are such variables.
+  - `amy ir` and `amy build` ask for 4 KB for each function before they write IR. What is not used takes no memory.
+- **Not taken:** two threads for the 100 files: 30 instead of 65 MiB with the old compiler, but 76 instead of 60 ms. Fewer threads for the parts of one file: 3 ms longer. Asking after each function whether another library is needed, if the parts are translated anyway: no gain.
+  Translating all parts before the libraries are known: 10 % more instructions for tests of windows.
+- **Cost:** 100 files with 1,000 tests took 27.6 instead of 27.0 ms in the last comparison, and 28.6 instead of 30.1 in an earlier one, before the last changes, so count that as the same. If the largest file imports little and others much, there are too few threads. `amy ir` of AmyBuild has a larger footprint,
+  46 to 52 MiB, although 70 to 55 are resident: the allocator of macOS gives less back on the way.
+- **Numbers** (M1 Max with 8 fast cores, other programs running, old and new in turns, medians of 9 or more): the footprint of all processes, in MiB, and M instructions:
+
+| | Before | After | Instructions |
+| --- | ---: | ---: | ---: |
+| an empty test | 8.7 | 5.9 | 112 → 110 |
+| 1 test | 9.6 | 6.4 | 127 → 125 |
+| 1,000 tests, 1 file | 39.8 | 27.2 | 605 → 594 |
+| 1,000 tests, 100 files | 65.1 | 28.4 | 1,057 → 716 |
+| 10,000 tests, 100 files | 155.9 | 107.0 | 4,897 → 4,802 |
+
+  `amy ir`, resident: AmyBrew 169 → 136, AmyBuild 70 → 55, `calls` 17.7 → 13.8, with 2 to 2.5 % fewer instructions. The IR of all 436 programs in `apps`, `benchmarks` and `examples` is the same.
+- **Not measured:** Linux, where large pages can hide a part of this.
+- **Left:** each thread still checks the standard library for itself, about 2 MiB. Bun needs 20 MiB for the 1,000 tests, on one core.
+
 ### LSP tests reuse their large-stack workers
 
 - **Why:** The fixture sweep started a new large-stack OS thread for each query or file, inside workers that were already scoped.
@@ -868,18 +995,18 @@ Hardly anybody has one like these yet.
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
 
-### Of many connections, silent ones have no task
+### A connection has a stack only while there is a request
 
-- **Why:** each connection of `serve` had a light task that waited for the next request. That keeps at least one page of stack, 16 KB on a Mac, and all that the deepest call of the handler ever used.
-- **Decision:** if there are more than 256 connections, the task of one ends after 1 to 2 seconds of silence, and only the socket stays, in a list. The system reports when it can be read again, and then it gets a new task. One task looks through
-  all connections each second, instead of a time limit for each of them. With fewer, whose tasks take about 5 MB, all is as before.
-- **Rejected:** *resting in every server*: with few connections it saves little, and each request after a pause costs more. *Resting after 0.1 s*, with a time limit for each wait. It saves memory sooner, but a request after such a pause takes twice the processor time, and clients that ask twice a second are common. *Accepting in a light task too*:
-  not needed for this.
-- **Numbers** (M1 Max, busy, one to three runs each, both with [shared stacks](#threads-share-the-stacks-they-are-done-with)): 16,000 idle connections 322 → 32 to 45 MB of footprint (`ps` still counts pages that were given back on a Mac), 8,000 that came one after another 162 → 10 to 13. 300 whose handler used 190 KB of stack 59 → 20. Requests one after
-  another, with a pause of 1 ms, and with new connections need the same instructions within 3 %.
-- **What it costs:** a request after 2 to 3 seconds of silence takes 57 to 65 → 81 to 116 µs of a processor if there are more than 256 clients, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes up to 0.3 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
-  of `patience` later than before, at most about 2 s, never earlier. A server is 34 KB larger. If `patience` is less than 0.8 s, nothing rests.
-- **Not measured:** Linux. A page is 4 KB there, so it should be about 8 KB for each connection with a small handler.
+- **Why:** each connection of `serve` had a light task that waited for the next request, with a stack: 16 KB on a Mac, and all that the deepest call of the handler ever used. An earlier version put connections into a list after 1 to 2 seconds of silence,
+  but only if there were more than 256. So 300 connections took 20 KB each, and Bun needs 9.
+- **Decision:** the task that waits for a client needs [no stack](#a-light-task-that-waits-has-no-stack). `onStack` lends it one of the same thread for the handlers, until all requests that have arrived are answered. The list, its queue of the system, and the
+  task that gave out new tasks are gone. One task still looks for those that are silent for longer than `patience`.
+- **Not taken:** *a light task for each request*, which the connection joins. That is simple, but it goes through a queue and a lock, and often to another thread: 20 → 26 µs of a processor for each request with 8 threads. *Making the date for each stay
+  on a stack*: 2,000 instructions more for each request, so it stays with the connection.
+- **Cost:** a connection can be closed up to a sixteenth of `patience` late, 4 s for the usual 60, where it was 2. As long as there is a connection, the server wakes up as often, also if there are only few.
+- **Numbers** (busy M1 Max, median of 5 runs in turns, a handler that returns a short text): 300 idle connections 20.3 → 2.6 KB each, 6,000 connections 15.0 → 2.2, and after 3 s of silence 5.0 → 2.2. Processor time for each request: one thread 10.3 → 10.1 µs,
+  8 threads 20.6 → 20.1, and with 512 connections 21.2 → 20.9. The most memory with 512 busy ones: 12.7 → 5.1 MB.
+- **Earlier numbers** for the list, with 16,000 idle connections: 322 → 32 to 45 MB.
 
 ### Comparing with what can be `null` copies nothing
 
@@ -905,13 +1032,13 @@ Hardly anybody has one like these yet.
   `out[i] = bytes[i] > 100` 0.41 → 0.03, `f64` 0.68 → 0.35. In Node, 0.66 → 0.03, 0.37 → 0.06 and 0.65 → 0.06 for the first three. The two cases above have the same machine code as
   before, and so have all benchmarks but `sieve`, which takes 19 % less.
 
-### `Security` and `CoreFoundation` are loaded by their first call ([#103](https://github.com/gkio/amy-lang/issues/103))
+### `Security`, `CoreFoundation` and `AudioToolbox` are loaded by their first call ([#103](https://github.com/gkio/amy-lang/issues/103))
 
 - **Why:** a program that names a framework of macOS loaded it at each start, with some 280 libraries that it needs, also if it never called it. For AmyBrew that was half of the start.
 - **Decision:** `amy build` passes `-delay_framework` to clang, so the linker puts a check in front of each call. `dlsym` finds constants as before: if a name is missing, the frameworks are loaded and it is asked again.
   Every doubt means loading at the start, with the same code as before: another library, Objective-C, a function that finds things by name (`dlopen`, `CFBundle…`), Intel, a macOS before 15, or a
   linker that did not write the checks, which `amy build` looks for in the finished program. Of 602 programs in the repository, none got other code. AmyBrew qualifies since it asks `dlsym` without `dlopen`.
-- **Not taken:** `-lazy_framework` saves another half a millisecond, but only in programs built for macOS 27, and AmyBrew is built for 15. The option in the module, next to `-framework`: the linker takes it, but makes no checks, and the first call crashes. All frameworks of the system: only AmyBrew gains, and it needs these two.
+- **Not taken:** `-lazy_framework` saves another half a millisecond, but only in programs built for macOS 27, and AmyBrew is built for 15. The option in the module, next to `-framework`: the linker takes it, but makes no checks, and the first call crashes. All frameworks of the system: each has to be C and nothing else, and somebody has to look at that.
 - **Cost:** a program that does call them starts slower, since loading them later is more work: 14.4 → 17.0 M cycles, 6.9 → 7.2 ms. Where the linker cannot do it, such a program is built twice. `amy run` and `amy profile run` load them at the start as before.
 - **Numbers:** least of 40 starts in turns on a busy M1 Max with macOS 27, cycles least of 7:
 
@@ -920,6 +1047,9 @@ Hardly anybody has one like these yet.
 | `amybrew --version` | 5.4 → 3.0 ms | 12.7 → 8.6 M | 5.2 → 2.2 MB |
 | `amybrew list`, 60 packages | 5.7 → 3.4 ms | 12.8 → 9.0 M | 5.7 → 2.7 MB |
 | `amybrew info jq` | 7.2 → 4.4 ms | 16.0 → 10.9 M | 7.0 → 4.0 MB |
+
+- **`AudioToolbox`:** a game loaded it with 650 libraries at the start, also without a sound. 600 steps of `examples/dungeon.amy`: 5.56 → 2.73 MiB resident (Rust, whose version has no sound: 2.62), 57.0 → 52.6 M cycles. A program that opens
+  the device takes 25.4 instead of 23.4 MiB, and opening it 94 and 111 ms, median of 7 on a busy M1 Max with times from 82 to 171.
 
 ### LLVM knows that a length is never negative
 
@@ -1007,6 +1137,14 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and 394 after 400. A server that gets 160,000 connections, 50 at
   a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
 
+### Zeros in front of a JSON number are no digits
+
+- **Why:** a number of up to 19 digits is made at once, and one with more goes to `strtod`. The zeros of `0.0012…` counted as digits, so small numbers with 17 of their own, as most programs write them, took the slow way.
+- **Decision:** the zeros are counted only where a number would be too long, in the function that calls `strtod` otherwise. So the usual way stays as it was.
+- **Rejected:** counting them in front and going on in the usual way. The reader then kept less in registers, and usual numbers took 11 to 18 % more instructions.
+- **Numbers**, median of 9 in turns for each number read: `0.00` and 17 digits 131 → 50 cycles, 636 → 280 instructions. 16 digits 197 instructions and 38 cycles, three and three 199 and 46, both as before. 400,000 random numbers are the same
+  as with `strtod`.
+
 ### JSON is checked for UTF-8 once, when it is finished ([#61](https://github.com/gkio/amy-lang/issues/61))
 
 - **Why:** a `string` can hold any bytes, and JSON may not. This costs time and is no gain: without it, other programs refuse what Amy writes.
@@ -1060,6 +1198,100 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Watch out:** the same comparison gave 2.8 times for 50,000 files at a load of 115, and 1.1 at 3. Four threads get more of a busy computer than one, which is no merit of the program.
 - **Still open:** `--wait` was meant to be twice as fast for 50,000 files. On APFS it is not. Linux is not measured.
 
+### Few items are one block, also when maps are nested
+
+- **Why:** `parallelMap` works in blocks, never larger than a sixteenth of what is left. Of ten items, each was a block of its own, with all that belongs to one around it: 35 instructions for an item that takes 4. That was
+  the largest part of Skynet, where a million items are maps of ten.
+- **Decision:** fewer than 32 items are one block. In it, a thread only looks before each item whether somebody needs work, as it already did for slow items. The first map of all goes on item by item while
+  it does not know yet whether calling others was in vain.
+- **Safe because** nobody else reads a range, so there is no order in memory to keep. The thread looks before it takes the next item, not after: of two items, the second one would otherwise never be given away.
+- **Not taken:** leaving out the group of a range until something is given away (some 8 of about 150 instructions for a map). A second loop for one thread, since its code would be there twice for one case.
+- **Numbers** (busy M1 Max, 31 rounds in turns, the median): Skynet with `parallelMap`, one thread: 4.57 → 2.20 ms and 83 → 61 M instructions, Rayon 2.62 ms and 68 M. Eight threads: 0.94 → 0.64 ms, Rayon 2.28.
+  Ten cheap items: 13 % fewer instructions.
+
+### `join` calls the function of a task directly
+
+- **Why:** `join` read the address of the function from the memory of the task. Others can have that address, so LLVM could not know what it is, and called it through the pointer. For Rayon's `join`, the function is a part
+  of the type.
+- **Decision:** `Task` holds the address of the function as well. Where `join` comes after `run` in the same function, LLVM puts both in place, follows the value and sees a constant. What a task needs that somebody else took
+  has moved out of `join`, so that it is small enough for that. A task that its own thread runs in `join` no longer notes that it is over, since nobody asks.
+- **Safe because** no order in memory has changed: who runs a task is still decided by the one exchange of its place. If this thread wins it, no other has seen the task.
+- **Not taken:** keeping tasks to oneself until somebody asks, as Spice does and chili with 63 of 64 tasks. Between two looks, all others would find nothing while this thread is in a long task. A type for each function in `Task`:
+  the same code, but `[group.run(a), group.run(b)]` would no longer be an array.
+- **The ceiling:** without the fence in `put`, Fibonacci takes 1 % fewer cycles, and without the atomic exchange 6 %. A store with `release` instead of the fence takes 17 % more.
+- **Cost:** 8 bytes more for each `Task`.
+- **Numbers** (busy M1 Max, in turns): Fibonacci of 35, one thread, 15 rounds: 160 → 121 ms and 504 → 382 M cycles, Rayon 116 ms and 367. Fibonacci of 27, 31 rounds: one thread 3.36 → 2.61 ms, Rayon 2.55; eight threads
+  0.72 → 0.60, Rayon 0.54. Skynet with `group.run`, 21 rounds: one thread 12.6 → 11.0 ms.
+
+### The first `parallelMap` looks for one function in fewer libraries
+
+- **Why:** before the first thread starts, `findSleep` looked for two functions of the system in all libraries there are, which took 17 of the 28 µs that making the pool takes.
+- **Decision:** `RTLD_NEXT` instead of `RTLD_DEFAULT`, which only asks the libraries of the program: 7 µs.
+- **Not taken:** `dlopen` of the one library is as fast, but a program that names `dlopen` loads [`Security` and `CoreFoundation`](#security-corefoundation-and-audiotoolbox-are-loaded-by-their-first-call-103) at its start.
+- **Where the rest goes:** the system needs about 28 µs for the first thread and 10 to 13 for each other one, of which up to 5 are `mprotect` for the stack. The same in C, seven threads and nothing around the work, is the floor:
+  148 µs when this took 173 (with the random numbers left out as well, see [Tried and dropped](#tried-and-dropped)). Rayon starts its threads before the clock.
+- **Numbers** (busy M1 Max, 80 rounds in turns, eight threads, the first map of 100 items of 1.9 µs): median 152 → 142 µs, least 124 → 119. That is little more than the noise. The 10 µs were measured alone, 100 times.
+
+### Who waits for a part of an array takes other parts of it
+
+- **Why:** a thread that waits for a part only took work from the thread that has it. If that one had given everything on, there was nothing to take. With nearly all the work at the end of an array, the first thread was
+  done after 0.6 of 4.3 ms and only waited from then on.
+- **Decision:** it takes parts of the same array from any thread. The array needs all of them, so the wait does not get longer through something unrelated. Rayon takes anything there. Nobody may read a task before it has taken
+  it, so the place says which array a part is of, in 15 bits above the address.
+- **It looks elsewhere only after 8 µs,** and waits as long again after a part that took less than 2 µs. Looking at once, 100,000 cheap items took up to 4 % more instructions, because the last ones went back and forth.
+- **Safe because** the mark is written and exchanged together with the address, in the same steps as before: a release fence before the place is written, and one atomic exchange that only one thread wins. If two arrays have the
+  same mark, a thread takes work that it need not, and nothing else happens. `top` stays where it is if a task of something else was passed, since others still have to find that.
+- **Not taken:** following the chain of who waits for whom, 5 % faster in an earlier try. Light tasks do not look elsewhere, since their stacks are too small for many parts inside of each other.
+- **Cost:** 100,000 cheap items: at most 1 % more instructions.
+- **Numbers** (busy M1 Max, eight threads, in turns): 10,000 items, the last 100 take 1,000 times as long: 25 rounds 4.15 → 3.14 ms, Rayon 3.80; 31 rounds on a busier computer 5.03 → 3.73, Rayon 5.51. The least 3.77 → 3.03, Rayon 3.28.
+
+### AmyRepo runs tasks, and mostly does not ([#118](https://github.com/gkio/amy-lang/issues/118))
+
+- **Why:** starting the programs is nearly all of a run in which everything has to be done, and no design gets below that. What differs by orders of magnitude is a run in which little or nothing has to be done. Bun and
+  `pnpm -r run` then do all of it again, and moon and Turborepo work out again what each task depends on.
+- **Decision:** the cheapest question first. The dates of all files are known from opening the workspace. If they give the same number as when all of it was done, only the dates of the outputs are asked for, and nothing
+  is read or hashed. Otherwise each task gets one number for all that it depends on, with Git's hashes from its index, so only files that changed are opened.
+- **Running:** a thread for each program starts it and waits for it. With one thread for all, 1,000 programs took longer in every round of a test in C, since `posix_spawn` keeps its thread for milliseconds. Output
+  goes straight into a file. The task with the longest way behind it starts first.
+- **What it costs to be right:** a second look at all dates after tasks ran, since a file that changed meanwhile is not what they saw. If a file was edited less than 20 ms before, its content is hashed again, and a very short run waits
+  25 ms.
+- **If everything has to run:** 300 tiny builds took 517 ms, and now 420, in turns, with 2,528 instead of 2,955 ms of processor time. A program in C that only starts them, in no order, takes 414 ms through `/bin/sh` and 358 without it.
+  - `/bin/sh` of macOS looks which shell was chosen and starts that one, so each task cost one more program. Now the chosen one is started at once, under the same name. It behaves the same: the variables, options and version are equal.
+  - Outputs that were just written had to wait 25 ms until their dates could be trusted. Now their content is kept instead if it is less than 4 MB, and the next run takes their dates.
+  - What each task runs is read by all threads: 4 instead of 6 ms. All of it together needs 3 % more allocations, 122,690 instead of 119,151, and 4.8 MB at once as before.
+  - **What is left:** 42 ms until the first task starts, of which 23 are for reading 3,000 source files the first time. They say what depends on what, so nothing can start before. Then 10 ms behind the last task. The rest is macOS: 1,200 programs that do
+    nothing take 1,635 ms one after the other, 298 with 8 threads, and 247 with 10 as with 16. More or fewer tasks at once gave nothing: 469 ms with 10, 491 with 8, 509 with 14.
+- **Result:** 300 projects on an M1 Max, in turns with the others: 10 ms if nothing changed, where Turborepo needs 160, Bun 862 and pnpm 1,855. After one edit 48 against 146, 666 and 1,372 ms. If everything has to run
+  466 ms, and Bun as the next one 736. With 1,000 projects and nothing changed 71 against 707 and 5,688 ms, on a busier computer. Starting any program takes 3 ms.
+- **Threads for dates:** six instead of four take 74 instead of 95 ms for 120,000 places in C, and 220 instead of 269 ms for `projects` with 10,000 projects on a very busy Mac, with 13 % more processor time. With 1,000 projects there was no gain, so only large ones get them.
+- **Not taken: asking macOS what changed since the last run (FSEvents with `sinceWhen`).** It would not depend on the number of files, but it loses changes. Of 40 edits right before the question, 40 were missing. With a file of our own that is
+  written last, and whose event we wait for, as Watchman does it, 1,870 of 6,000 edits still came after it, and the wait was 11 ms in the middle and 45 to 250 ms at p95. Going back a million events took 1.3 to 1.6 s.
+- **Memory:** each task had its own copy of all variables. Now they share one list, and only what differs is their own: 119,151 instead of 132,088 allocations and 43.4 instead of 48.2 MB for a first run with 300 projects. A run
+  without work needs 5,458 allocations and 1.1 MB at once, as before.
+- **What was built is kept, and nobody waits longer for it:** 900 tiny tasks took 655 to 692 ms before and 663 to 687 with it, and 59 to 66 ms if all outputs were deleted. A run needs 157,000 instead of 140,000 allocations for it, and as before
+  4.8 MB at once.
+  - Rejected: one file for each result, 659 → 750 ms, since making files is what APFS is slow at. Small results of one run now go into one file.
+  - Small ones are packed and large ones cloned. In C, 300 results took 24.5 ms packed and 47 cloned. 4 results of 40 files with 20 MB each took 650 ms packed and 3 cloned.
+  - The names of results were made digit by digit, and each link was asked for twice. Once each saves 1 % of the allocations, and no time that repeats.
+- **Results of others** are asked for all at once, by one `curl` for all of them, and only if this computer does not have them. If the server does not answer, the next minute goes without it, so that nobody waits for each run. They are sent
+  at the very end, 256 MB at a time, since all of a batch is in memory: what is done is written down before, and a live screen never waits for an upload.
+- **Source files stay closed** if the settings say that imports do not count, as they never do for Turborepo ([#227](https://github.com/gkio/amy-lang/issues/227)): a first run with 1,000 projects takes 138 → 86 ms
+  and 519 → 293 ms of processor time, 12 rounds in turns.
+- **Another version of a package** made everything run again, since the whole lockfile counted. Now it is read as a graph, and each project has a number for all that it reaches. Real lockfiles with up to 305 projects take 6 ms or less, and only
+  when they changed: the numbers are kept. Runs without a change of the lockfile take as long as before.
+- **While it watches,** the system says that something changed, and the dates say what. 300 projects on an M1 Max, 8 edits, from saving a file until its project is built: 32 ms, and 330 with `turbo watch`. Waiting takes no processor time. After 300 edits
+  it had 29 MB and as many open files as at the start.
+  - At first each event read all contents and all commands again: 49 ms for an edit. If the picture is the same, only files with other dates are read now, and commands only if a `.json` or `.env` file changed.
+  - Where the system cannot watch all files, looking once a second took 30 % of a processor for the same reason, and 43 % while refused files were asked for again each time. Now it is 2 %.
+  - It waits 15 ms until no more changes come, since going to another branch changes many files.
+- **A service that writes very much** kept the screen busy: 28.5 MB of a log took 2.24 s until its last line was shown, and now 0.25, with 0.36 instead of 2.39 s of processor time (medians of 3 in turns on an M1 Max). Nearly all of it was the
+  terminal that each task has.
+  - Each new line copied all cells of the screen one row up. Now the rows have numbers, and only these move.
+  - Letters went through the whole reader one by one. Now all up to the next sequence are written at once.
+  - Each line that left the screen had two pieces of memory of its own. Now 1,000 lines share one text, and the oldest go together. So 50,000 lines are kept instead of 5,000 to 10,000, for 16 to 18 instead of 8 MB.
+- **A screen that waits for its next second** hid news for as long: only one alarm could be set, and a shorter one that came later was dropped. Now the newest one counts. Our own checks pressed a key first, which hid it.
+- **What misled us:** two versions with a cache each and one folder for both. Each one saw that the other had written its outputs, and built everything again.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -1112,18 +1344,12 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 | # | What | Size | Risk of a fix | Checked |
 | ---: | --- | --- | --- | --- |
-| 12 | [Compiler: types in layers, and many index checks on one line](#12-the-compiler-types-in-layers-and-long-lines) | cubic, quadratic | low | run |
 | 13 | [`amy run` of a small program after an edit](#13-amy-run-after-an-edit) | about 10 times slower than `amy test` starts | high | known, #151 |
 | 14 | [One key in a long text](#14-one-key-in-a-long-text-shapes-all-of-it) | 13 to 36 times | high | code |
 | 15 | [Memory: unions, empty files, stacks](#15-memory) | 22 to 55 times | low to medium | run |
 | 16 | [`amy tla` with one thread](#16-amy-tla-with-one-thread) | 4.5 times | medium | code |
 
 
-
-### 12. The compiler: types in layers, and long lines
-
-- **Types:** `struct S2 { a: S1[], b: S1 | null }` and so on: `amy ir` takes 0.14 s for 128 layers and 5.0 s for 512. `complete` calls `contains` for each type, which searches a list of all types it has seen. Finding the circles once
-  with Tarjan's algorithm takes about 60 lines, and 512 layers took 1 % of the instructions with it.
 
 ### 13. `amy run` after an edit
 
@@ -1141,8 +1367,7 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 ### 15. Memory
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
-- **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls. Silent connections of `serve` do not any more, since they have no task.
-- **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
+- **A light task that keeps a stack while it waits keeps all that it ever used:** 126 KB instead of 17 after a recursion of 800 calls. Most have none, see [above](#a-light-task-that-waits-has-no-stack), but nothing says which ones do.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
 ### 16. `amy tla` with one thread
@@ -1154,7 +1379,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 - **The main thread and a light task** need 12,000 cycles for a question and its answer, two light tasks 360, Go 930. It is the price of waking a system thread, C needs as long. Put the asking side into a `group.task`.
 - **Inserting into the middle of an array** by hand is 4 to 5 times slower than `memmove`. There is no `insert` in the library.
 - **JSON objects whose fields come in another order** than in the struct: 1.3 times slower with 10 fields, 4 with 50, 9 with 200.
-- **JSON floats below 0.01 with 17 digits** take 41 instead of 12 ns, since `number` counts the zeros in front.
 - **`log.info` with 200 KB** in one message takes 3.2 times as long as C, because it looks at each byte.
 - **A number that changes inside of a `css()` text** of 300 rules costs 90 times an inline `css`. More than 2,000 nodes with an inline style of their own: 2.6 times the instructions.
 
@@ -1168,6 +1392,8 @@ Do not start again without new facts.
 | Telling LLVM in every function that a length is not negative | blending two pictures 179 → 335 M cycles, copying what is not clear 160 → 235, `sieve` 566 → 598 with 19 % fewer instructions. In blending, LLVM turns the check of `top[i * 4 + 3]` into `i != length / 4` and no longer sees that it covers `top[i * 4 + k]`. Rust with plain indexes takes 394 as well. `llvm.assume`, a parameter with the highest bit cleared, and `-disable-lftr` lose as well, or most of the gain. An upper limit adds nothing |
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
 | Opening files by a short path, `openat` or `chdir`, or with ten threads instead of four | 5,000 files take 46 to 51 ms either way |
+| Asking for dates by a short path: `fstatat`, `chdir` or `getattrlistat` | 120,000 places take 95 ms with four threads by whole paths, and 129, 100 and 128 ms so. With `fstatat`, all threads [wait for one lock](#amygit-status--uno-asks-from-the-current-folder-not-from-an-open-one) |
+| Asking FSEvents which files changed since the last run | it [loses changes](#amyrepo-runs-tasks-and-mostly-does-not-118), also with a file that is written last |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
 | `clang -O1`, or `llvm-split`, for a faster `amy run` | see [13](#13-amy-run-after-an-edit). Our own [units](#a-large-program-is-compiled-in-units-6) work, since they copy small functions |
@@ -1189,6 +1415,10 @@ Do not start again without new facts.
 | Delete files in the order of their inodes, or read each folder into a larger buffer | no gain on APFS: 20,000 files took 1408 ms as they come, 1483 with the buffer, and 2035 with both |
 | `F_BARRIERFSYNC` for a record that has to survive a crash of the program | 0.94 ms instead of 0.11 with `fsync`. It is only for a loss of power |
 | Hand every deletion to a second process | `fork` takes about as long as deleting 20 small files, so `amyrm` deletes the first 24 things itself |
+| Let the mixer clear only as much of its room as a block needs | 1 voice with 128 frames 102 → 92 M cycles, but 1.4 % more with 512, which is what macOS and Linux are asked for |
+| An inbox for light tasks that other threads start, instead of the lock of the thread that takes them: a chain by atomic exchange, or a list that is swapped as a whole | starting 300,000 tasks took 22 → 27 and 36 ms with one thread, 30 → 41 and 39 with 4, 31 → 39 and 37 with 8 (median of 31), though the best runs of the chain were faster. The profile shows a line at the lock, but that only holds back who starts tasks. Without it, more tasks are there at the same time, and the memory takes the time |
+| New threads that start the others, so that the first one goes on with its work | the first `parallelMap` 119.5 µs if the first thread starts all, 137.5 if one new thread does, and 156 if each helps. A new thread only runs 15 to 30 µs after it was made, and those that wait for it lose more than the first one gains |
+| Finding the random numbers of the hashes with the first map instead of with the first thread | 9 µs less, but then a map waits for a thread that prints while nobody reads. `maps_do_not_wait_for_the_output` found it |
 
 [speed.md](research/speed.md#what-did-not-help) has more, about JSON, floats and sound.
 
@@ -1212,6 +1442,9 @@ No need to look again, unless something there has changed.
 | Doing nothing | 12 to 24 µs of processor time in 4 s for sleeping tasks and idle servers |
 | A mutex with 1 to 40 threads | within 2.5 times of the best of Rust and Go |
 | The allocator | no jumps, no page faults between rounds, memory comes back |
+| Trees of small boxes, `benchmarks/expressions` | 169 M cycles, Rust tuned by hand 142. That one has all parts in one array and frees them at once. The same program in Amy takes 146 where Rust takes 145, so what is left is going through the tree to free it |
+| Tables of constants, and structs that leave fields out | the same time as Rust within 2 %, for tables with the same instructions in the loop |
+| Mixing sound | 8 voices with 512 frames 750 ns, Rust 1,000, since the two sides are [added up apart](research/speed.md) |
 | Windows without CSS | 75 ns for each node. A `list` of 100,000 rows costs as much as one of 100 |
 | Many CSS rules | 3,000 cost as much for an event as one |
 | The language server | 21 to 55 ms after a key in files of 3,000 to 12,000 lines without imports. With imports it could be 0.15 to 1.1 s until [this](#the-language-server-keeps-the-imports-of-a-file) |

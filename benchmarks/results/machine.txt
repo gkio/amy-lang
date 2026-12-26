@@ -1,16 +1,18 @@
-2026-12-23
-Darwin 27.0.0 arm64
+2026-12-26
+Darwin 27.3.0 arm64
 Apple M1 Max
-amy d5b5d03, Apple clang version 21.0.0 (clang-2100.3.34.2)
-rustc 1.100.0 (0ef1bc386 2026-11-09)
+amy 584f4181, Apple clang version 21.0.0 (clang-2100.5.3.3)
+rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)
 zig 0.17.1
 go version go1.26.4 darwin/arm64
-Apple Swift version 6.4 (swiftlang-6.4.0.34.1 clang-2100.3.34.1)
+Nim Compiler Version 2.4.4 [MacOSX: arm64]
+odin version dev-2026-12-nightly:0cb00f8
+Crystal 1.22.3 [3462c0774] (2026-11-13)
+blood 0.0.23 (#d1b78d0b, store vintage #ce5d0f30)
+Apple Swift version 6.4.4 (swiftlang-6.4.4.3.6 clang-2100.5.3.3)
 Mojo 1.3.0 (421b1046)
-openjdk 21.0.12.1 2026-08-18
+openjdk 21.0.13.1 2026-11-17 LTS
+dotnet 11.0.101
 bun 1.5.0
-node v26.10.0
-load averages: 5.87 6.61 13.71
-strings: measured again with amy 1724fe9, load averages: 36.35 18.90 14.82
-sieve, matrix, wc: measured again with amy 8ccd8a6, load averages: 128.39 116.48 98.49
-strings, lines, text: measured again with amy 00899f1, load averages: 8.66 21.58 31.41
+node v26.15.1
+load averages: 10.36 6.79 7.55

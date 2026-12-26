@@ -25,11 +25,13 @@ export struct Glob {
   forms: string[]
   /// Nothing in it is special.
   exact: bool
+  /// So much of the start is a name that was filled in. `forms` say what comes behind it.
+  plain: i64 = 0
 
   fits(path: string): bool {
     if (!path.startsWith(this.start)) return false
     if (this.exact) return path.length == this.start.length || path[this.start.length] == "/"
-    return this.forms.some(form => fitsPath(form, 0, path, 0))
+    return this.forms.some(form => fitsPath(form, 0, path, this.plain))
   }
 }
 
@@ -41,6 +43,18 @@ export function readGlob(text: string): Glob {
   let special = 0
   while (!isSpecial(pattern, special)) special++
   return { text: text.clone(), start: pattern.slice(0, special).clone(), forms: alternatives(pattern), exact: false }
+}
+
+/// `pattern` with a folder in place of the first `mark`. Nothing in the name of the folder is special, such as in `[id]`.
+export function readGlobIn(pattern: string, mark: string, folder: string): Glob {
+  const at = pattern.indexOf(mark)
+  if (at == null || isPattern(pattern.slice(0, at))) return readGlob(pattern.replaceAll(mark, folder))
+  const start = `${pattern.slice(0, at)}${folder}`
+  let glob = readGlob(pattern.slice(at + mark.length, pattern.length).replaceAll(mark, folder))
+  glob.text = `${start}${glob.text}`
+  glob.start = `${start}${glob.start}`
+  glob.plain = start.length
+  return glob
 }
 
 export function readGlobs(patterns: string[]): Globs {

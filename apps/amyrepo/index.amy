@@ -2,6 +2,7 @@
 
 import { FileInfo, fileInfo, readFile } from "fs"
 import { folderOf, joined } from "./path"
+import { mix } from "./hash"
 
 /// Where Git has its files: those of this worktree, and those that all worktrees share.
 export struct Place { own: string, shared: string, top: string }
@@ -100,4 +101,13 @@ export function addId(index: string, at: i64, mut to: string) {
     to += digits.slice(byte >> 4, (byte >> 4) + 1)
     to += digits.slice(byte & 15, (byte & 15) + 1)
   }
+}
+
+/// What stands for the content of an entry, as `blobStamp` makes it from a file. 0 for a link, which has the hash of where it leads.
+export function contentAt(index: string, at: i64, size: i64): u64 {
+  const mode = word(index, at + 24)
+  if (mode >> 12 != 8) return 0
+  let hash = mix(size as u64, (mode & 0o111) != 0 ? 1 : 2)
+  for (let i = 0; i < 5; i++) hash = mix(hash, word(index, at + 40 + i * 4) as u64)
+  return hash
 }

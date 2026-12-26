@@ -13,16 +13,53 @@ pub struct Excerpt {
     pub count: usize,
 }
 
-/// Shows a line in up to `columns` cells, of which there should be at least 16, without the spaces it starts with.
-/// `marked` are its bytes to mark.
-pub fn excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
-    let spaces = (line.len() - line.trim_start().len()).min(marked.start);
-    let (line, marked) = (&line[spaces..], marked.start - spaces..marked.end - spaces);
-    // On printable ASCII, byte offsets are terminal columns.
-    if line.as_bytes().iter().all(|&b| (b' '..=b'~').contains(&b)) {
-        return plain_excerpt(line, marked, columns);
+/// The line that was shown last. Often the next one is the same, and a line can be long.
+#[derive(Default)]
+pub struct Excerpts<'a> {
+    /// Without the spaces it starts with.
+    line: &'a str,
+    starts: Option<Vec<Start>>,
+}
+
+/// Where a character of a line starts: at which byte, and in which cell.
+struct Start {
+    byte: usize,
+    cell: usize,
+}
+
+impl<'a> Excerpts<'a> {
+    /// Shows a line in up to `columns` cells, of which there should be at least 16, without the spaces it starts with.
+    /// `marked` are its bytes to mark.
+    pub fn show(&mut self, line: &'a str, marked: Range<usize>, columns: usize) -> Excerpt {
+        let spaces = (line.len() - line.trim_start().len()).min(marked.start);
+        let (line, marked) = (&line[spaces..], marked.start - spaces..marked.end - spaces);
+        if !std::ptr::eq(line, self.line) {
+            *self = Self { line, starts: starts(line) };
+        }
+        match &self.starts {
+            None => plain_excerpt(line, marked, columns),
+            Some(starts) => wide_excerpt(line, starts, marked, columns),
+        }
     }
-    wide_excerpt(line, marked, columns)
+}
+
+/// Where each character starts, and the end of the line. On printable ASCII, for which this is `None`, byte offsets are terminal columns.
+fn starts(line: &str) -> Option<Vec<Start>> {
+    if line.as_bytes().iter().all(|&b| (b' '..=b'~').contains(&b)) {
+        return None;
+    }
+    Some(all_starts(line))
+}
+
+fn all_starts(line: &str) -> Vec<Start> {
+    let mut starts = Vec::with_capacity(line.len() + 1);
+    let mut cell = 0;
+    for (byte, c) in line.char_indices() {
+        starts.push(Start { byte, cell });
+        cell += cells(c).unwrap_or_else(|| show(c, cell).1);
+    }
+    starts.push(Start { byte: line.len(), cell });
+    starts
 }
 
 fn plain_excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
@@ -42,28 +79,20 @@ fn plain_excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
     Excerpt { text, start: start - left, count: count.min(inner.end.max(start + 1) - start) }
 }
 
-fn wide_excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
-    // What is shown for each character, and in which cells.
-    let mut pieces: Vec<(Range<usize>, String)> = Vec::new();
-    let mut end = 0;
-    let (mut from, mut to) = (None, None);
-    for (at, c) in line.char_indices() {
-        if at >= marked.start {
-            from = from.or(Some(end));
-        }
-        if at >= marked.end {
-            to = to.or(Some(end));
-        }
-        let (shown, cells) = show(c, end);
-        pieces.push((end..end + cells, shown));
-        end += cells;
-    }
-    let start = from.unwrap_or(end);
-    let count = to.unwrap_or(end).saturating_sub(start).max(1);
+fn wide_excerpt(line: &str, starts: &[Start], marked: Range<usize>, columns: usize) -> Excerpt {
+    let end = starts[starts.len() - 1].cell;
+    let cell_of = |byte| starts.get(starts.partition_point(|start| start.byte < byte)).map_or(end, |start| start.cell);
+    let start = cell_of(marked.start);
+    let count = cell_of(marked.end).saturating_sub(start).max(1);
     // A mark can be right behind the line.
     let total = end.max(start + 1);
+    // What is shown for the characters from the one at `first` on that end in or before the cell `last`, and in which cells.
+    let pieces = |first: usize, last: usize| {
+        let all = line[starts[first].byte..].chars().zip(starts[first..].windows(2)).map(|(c, at)| (at[0].cell..at[1].cell, c));
+        all.take_while(move |(cells, _)| cells.end <= last).map(|(cells, c)| (show(c, cells.start).0, cells))
+    };
     if total <= columns {
-        return Excerpt { text: pieces.into_iter().map(|(_, shown)| shown).collect(), start, count };
+        return Excerpt { text: pieces(0, end).map(|(shown, _)| shown).collect(), start, count };
     }
 
     // The part of the line around the marks, with a dot in place of what is cut off.
@@ -72,10 +101,10 @@ fn wide_excerpt(line: &str, marked: Range<usize>, columns: usize) -> Excerpt {
     let inner = left + usize::from(left > 0)..right - usize::from(right < total);
     let mut text = String::from(if left > 0 { "…" } else { "" });
     let mut at = inner.start;
-    for (cells, shown) in pieces.iter().filter(|(cells, _)| cells.start >= inner.start && cells.end <= inner.end) {
+    for (shown, cells) in pieces(starts.partition_point(|start| start.cell < inner.start), inner.end) {
         // Something wide may have been cut in half.
         text.extend(std::iter::repeat_n(' ', cells.start - at));
-        text += shown;
+        text += &shown;
         at = cells.end;
     }
     if right < total {
@@ -143,7 +172,7 @@ mod tests {
         let (before, rest) = line.split_once('[').unwrap();
         let (marked, after) = rest.split_once(']').unwrap();
         let line = [before, marked, after].concat();
-        let Excerpt { text, start, count } = excerpt(&line, before.len()..before.len() + marked.len(), columns);
+        let Excerpt { text, start, count } = Excerpts::default().show(&line, before.len()..before.len() + marked.len(), columns);
         (text, " ".repeat(start) + &"^".repeat(count))
     }
 
@@ -179,7 +208,7 @@ mod tests {
             for start in 0..=line.len() {
                 for end in start..=line.len() {
                     let marked = start..end;
-                    assert_eq!(plain_excerpt(&line, marked.clone(), columns), wide_excerpt(&line, marked, columns));
+                    assert_eq!(plain_excerpt(&line, marked.clone(), columns), wide_excerpt(&line, &all_starts(&line), marked, columns));
                 }
             }
         }
@@ -192,7 +221,7 @@ mod tests {
         for columns in 16..80 {
             for (from, _) in line.char_indices() {
                 for (to, _) in line.char_indices().filter(|(to, _)| *to >= from) {
-                    let Excerpt { text, start, count } = excerpt(line, from..to, columns);
+                    let Excerpt { text, start, count } = Excerpts::default().show(line, from..to, columns);
                     let mut width = 0;
                     for c in text.chars() {
                         width += cells(c).expect("nothing uncertain is shown");
