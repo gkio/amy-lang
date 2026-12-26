@@ -28,6 +28,7 @@ use super::change::{Spared, Way};
 use super::iterate::ITEM;
 use super::body::WHOLE;
 use super::group::Work;
+use super::update::UNCHANGED;
 use super::{node, Checker, Implied, Why};
 pub(super) use confirm::{numbered, Need};
 use confirm::Fact;
@@ -958,8 +959,9 @@ impl Pass<'_, '_> {
         let why = "what it is a part of can change while it is in use";
         let loans = self.conflicts(path, |_| true).cloned().collect();
         let Some(loan) = self.in_the_way(loans, given, why, at) else { return Ok(()) };
-        // If what borrows is a text, it can have a copy instead.
+        // If what borrows is a text, it can have a copy instead. See `update.rs` for the other one that is no mistake.
         let copied = match loan.holder {
+            Some(l) if self.locals[l].name.text() == UNCHANGED => self.c.imply(Implied::Copied(self.locals[l].span)),
             Some(l) if !self.borrows_text(self.locals[l].ty) => false,
             holder => {
                 let place = holder.map_or(loan.span, |l| self.locals[l].span);

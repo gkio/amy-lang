@@ -520,6 +520,12 @@ test(\"a text behind another\", t => {
     texts[0] = texts[0] + \"and one\"
     texts[texts.length - 1] = `${texts[texts.length - 1]}${1.5} of ${texts.length}`
   })
+  const found = new Map<string, string>()
+  found.set(\"a\", texts.pop() ?? \"\")
+  t.within({ allocations: 0, copies: 0 }, () => {
+    found.set(\"a\", (found.get(\"a\") ?? \"\") + \", \" + found.size)
+    found.set(\"a\", `${found.get(\"a\") ?? \"\"}, and ${1.5}`)
+  })
 })
 
 test(\"counts without a list\", t => {

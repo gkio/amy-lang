@@ -179,7 +179,8 @@ end by itself: `--timeout 10`.
 | Looks harmless | Instead |
 | --- | --- |
 | `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
-| `m.set(k, (m.get(k) ?? "") + x)`, `out = (out ?? "") + x`: the same | `m.getOrInsert(k, "") += x`, `if (out == null) out = x; else out += x` |
+| `out = (out ?? "") + x`: the same | `if (out == null) out = x; else out += x` |
+| `const old = m.get(k) ?? ""` and then `m.set(k, old + x)`: the same, and two lookups | `m.getOrInsert(k, "") += x`, or `m.set(k, (m.get(k) ?? "") + x)` in one line |
 | `xs.reduce((out, x) => out + x, "")`: the same | `xs.join("")`, or a loop with `out += x` |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | a loop of your own that leaves at the first number that fits, as in `if (x == 5) return i` | `indexOf`, `includes` and `==` look at 8 to 16 numbers at once: 3 times faster for `i64`, 15 for `u8` |

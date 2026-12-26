@@ -26,6 +26,7 @@ pub mod stack;
 mod iterate;
 pub mod layout;
 mod limit;
+mod update;
 mod whole;
 
 use amy_ast::*;
