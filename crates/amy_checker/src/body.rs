@@ -1367,7 +1367,7 @@ impl Checker<'_> {
     }
 
     /// Whether both are the same variable, or the same field or item of one, if nothing changes in between.
-    fn same_path(&self, a: Id<Expr>, b: Id<Expr>) -> bool {
+    pub(super) fn same_path(&self, a: Id<Expr>, b: Id<Expr>) -> bool {
         match (self.ast().exprs[a].kind, self.ast().exprs[b].kind) {
             (ExprKind::Ident(a), ExprKind::Ident(b)) => a == b,
             (ExprKind::Int(a), ExprKind::Int(b)) => a == b,
@@ -1394,7 +1394,7 @@ impl Checker<'_> {
     }
 
     /// Looks up now which items `place` goes through, so that it stays the same place.
-    fn settle(&mut self, place: &mut E, code: &mut Vec<E>) {
+    pub(super) fn settle(&mut self, place: &mut E, code: &mut Vec<E>) {
         match &mut place.k {
             K::Index(array, at) => {
                 self.settle(array, code);
