@@ -69,6 +69,9 @@ const DOUBTS = 50
 const WATCHES = 128
 /// How many files to look at when nothing is said to have changed. It should never find any.
 const GLANCES = 256
+/// The same if the system refused to watch some: at least so many, and all of them within so many looks.
+const DEAF_GLANCES = 512
+const DEAF_LOOKS = 40
 
 const PAGE = "/@amybuild/page"
 /// In front of the whole path of a file that is not below the root, such as a package.
@@ -697,15 +700,16 @@ export struct Project {
 
   // ---- changes ----
 
-  /// Looks at what the system says has changed, or at every file if it says nothing, and says what that means.
+  /// Looks at what the system says has changed, or at some files in turn if it says nothing, and says what that means.
   mut poll(changed: i64[]): Change {
     let change: Change = {}
     let ids = this.waiting.map(x => x)
     this.waiting.clear()
     if (ids.length == 0 && changed.length == 0 && this.unwatched.length == 0) {
       const count = this.states.length
-      for (let i = 0; i < count && (i < GLANCES || this.deaf); i++) ids.push((this.cursor + i) % count)
-      if (count > 0) this.cursor = (this.cursor + GLANCES) % count
+      const most = !this.deaf ? GLANCES : count / DEAF_LOOKS > DEAF_GLANCES ? count / DEAF_LOOKS : DEAF_GLANCES
+      for (let i = 0; i < count && i < most; i++) ids.push((this.cursor + i) % count)
+      if (count > 0) this.cursor = (this.cursor + most) % count
     }
     let around = false
     for (const watch of changed) {

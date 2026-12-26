@@ -16,6 +16,7 @@ extern function open(path: Ptr<u8>, flags: i32): i32;
 extern function close(file: i32): i32;
 extern function getrlimit(kind: i32, limit: Ptr<i64>): i32;
 extern function setrlimit(kind: i32, limit: Ptr<i64>): i32;
+extern function sysctlbyname(name: Ptr<u8>, to: Ptr<u8>, size: Ptr<i64>, from: Ptr<u8>, length: i64): i32;
 
 /// Lets the program open as many files as the system allows without asking anybody. Programs may open 256 to start with, and
 /// every connection and every watched file is one. 8 is RLIMIT_NOFILE. More than 10,240 can be refused.
@@ -34,6 +35,31 @@ export function newQueue(): i32 {
   unsafe { return kqueue(); }
 }
 
+/// Whether the rest of the program still has files to open if this one stays open to be watched. The system gives the lowest
+/// number that is free. So whoever stays away from the last 1,024 never takes what it needs to read, write or answer, or from
+/// the last eighth, if there are few.
+///
+/// Without that room, this asks for twice as many files. Not for all at once: programs that are started from here get the same
+/// limit, and old ones close every number below it when they start. It ends at a quarter of what one program may have, since
+/// the system has room for only so many files that are in use, whoever uses them.
+function leavesRoom(file: i32): bool {
+  let limit: i64[2];
+  let most: i32 = 0;
+  let size = 4;
+  unsafe {
+    if (sysctlbyname("kern.maxfilesperproc\0"._bytes._items, __address(most) as Ptr<u8>, __address(size), null, 0) != 0) most = 10240;
+    while (true) {
+      if (getrlimit(8, __address(limit[0])) != 0) return false;
+      // Somebody can have set a limit that is higher than what the system then allows.
+      const count = limit[0] < most as i64 ? limit[0] : most as i64;
+      if (file as i64 < count - (count / 8 < 1024 ? count / 8 : 1024)) return true;
+      const wanted = count * 2 < most as i64 / 4 ? count * 2 : most as i64 / 4;
+      limit[0] = wanted < limit[1] ? wanted : limit[1];
+      if (limit[0] <= count || setrlimit(8, __address(limit[0])) != 0) return false;
+    }
+  }
+}
+
 /// Watches the file or folder that has this name now. Returns what to close when that is over, or -1.
 export function watchPath(queue: i32, name: Ptr<u8>, old: i32, folder: bool): i32 {
   unsafe {
@@ -42,6 +68,7 @@ export function watchPath(queue: i32, name: Ptr<u8>, old: i32, folder: bool): i3
     // O_EVTONLY: does not keep a volume from being ejected.
     const file = open(name, 0x8000);
     if (file < 0) return -1;
+    if (!leavesRoom(file)) { close(file); return -1; }
     // ident; EVFILT_VNODE, EV_ADD | EV_CLEAR and what to tell of: delete, write, extend, attrib, rename; data; udata.
     let change: i64[4];
     change[0] = file as i64;
