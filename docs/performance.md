@@ -427,6 +427,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Safe because** the one report of the race detector was another mistake, at the end of the program, which [#201](https://github.com/gkio/amy-lang/pull/201) fixed. With that fix, 10,000 schedules
   passed. A model of three tasks in nested groups never hangs in any order of steps, and does if one of the two conditions is wrong.
 
+### Threads share the stacks they are done with
+
+- **Why:** each thread had its own list of stacks without a task. A task often ends on another thread than it began on, so one thread made new stacks for ever while others kept more and more. None is freed before
+  the program ends, and whoever cancels looks at all of them.
+- **Decision:** one list for all threads, with a short lock. A thread asks it only if none of its own 64 is left, and gives to it only if it has 64.
+- **Not taken:** moving 32 at a time, as Go does (`gfput` and `gfget` in `runtime/proc.go`). Giving back the memory of a stack is a call of the system and costs far more than the lock.
+- **Cost:** if 8,000 tasks that do nothing end at once, again and again, each takes 5.6 → 6.0 µs of processor time with 4 threads and 6.1 → 6.3 with 10, but 8 and 14 % fewer instructions.
+- **Numbers** (busy M1 Max): 200 tasks at a time that begin on some threads and end on others, 4 threads: 1,800 to 3,100 → 393 stacks after 40 rounds, and still 393 after 400. A server that gets 160,000 connections, 50 at
+  a time: 59 → 14 MB. Cancelling one task after 80,000 others: 1,065 → 98 µs.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
