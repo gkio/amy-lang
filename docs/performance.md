@@ -110,6 +110,24 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** Keep the ordered file list and index exact paths by file ID. Resolution and evaluation order are unchanged.
 - **Measured:** For a full 4,000-import CLI run, Linux x86-64 took 38.8 to 20.2 ms and Apple Silicon took 198 to 169 ms. Ten alternating samples after two warm-ups. Small controls were noisy; CSS and error output were identical.
 
+### Sass looks at a map where it is
+
+- **Why:** each `map.get($theme, key)` copied the whole map twice: when the variable was read, and when the arguments became the list for the built-in function. So a use cost as much as the theme is large.
+- **Decision:** `map.get`, `map.has-key`, `map.keys`, `map.values`, `nth`, `length` and `index` look at their first argument where it stands, if that is a variable. All built-in functions get their arguments moved, not copied.
+  If a later argument calls a function of the sheet, that could assign the variable, so then it is copied as before.
+- **Not taken:** a table of the keys. The search for a key still passes all before it, since `1in` and `96px` are the same key, and a copy of the map would have to copy the table too.
+- **Still copied:** a map that is given to a mixin or a function of a sheet, or that `@each` goes through, and the inner map of `map.get(map.get($theme, colors), primary)`, once.
+- **Numbers:** M instructions, M1 Max, with the same CSS. The least time of runs in turns fell from 55 to 8.7 ms for the first row, and from 15.1 to 0.43 s for the third.
+
+| | Before | After |
+| --- | ---: | ---: |
+| 300 keys, 5,000 uses | 630 | 91 |
+| 1,000 keys, 5,000 uses | 1,947 | 191 |
+| 16,000 keys, 16,000 uses | 98,497 | 6,571 |
+| 300 keys in an inner map, 5,000 uses | 1,204 | 377 |
+| `nth` in a list of 300, 5,000 uses | 313 | 45 |
+| 3 keys, 20,000 uses among other functions | 511 | 459 |
+
 ### Equal parts of a key do not cancel each other out ([#81](https://github.com/gkio/amy-lang/pull/81))
 
 - **Why:** the hash of a key `[i, i]` was `mix(hash ^ next, ...)`, a product with 0 for equal parts. All such keys had one place in the map. Who can choose the keys of a server could use

@@ -6,7 +6,7 @@
 import { round } from "math"
 import { selectorIn } from "./selector"
 import { COMMA, DEFAULT, GLOBAL, Kind, LITERAL, Node, PLAIN, REST, SLASH, Sheet, THROUGH } from "./sheet"
-import { DIVISION, Type, Value, builtIn, converted, copy, countOf, isBlank, isTrue, itemOf, named, nothing, numberOf, numeric, operate, shown, textOf, truth, valueIn, word, write } from "./value"
+import { DIVISION, Type, Value, builtIn, converted, copy, countOf, isBlank, isTrue, itemOf, named, nothing, numberOf, numeric, onlyLooks, operate, shown, textOf, truth, valueIn, word, write } from "./value"
 
 /// A sheet, and which of the files each of its `needs` leads to. -1 for the modules of Sass itself.
 export struct SassFile { sheet: Sheet, targets: i64[] }
@@ -561,7 +561,7 @@ extend Runner {
           return
         }
       }
-      if (spot.at >= 0 && (spot.module < 0 ? this.variables[spot.at].value.type : this.modules[spot.module].variables[spot.at].value.type) != Type.Null) return
+      if (spot.at >= 0 && this.valueAt(spot).type != Type.Null) return
     }
     const value = this.certain(files, node.child as i64)
     if (spot.at >= 0 && spot.module < 0) this.variables[spot.at].value = value
@@ -736,12 +736,33 @@ extend Runner {
     return nothing()
   }
 
+  /// The value of a variable, where it stands.
+  valueAt(spot: Spot): ref Value { return spot.module < 0 ? this.variables[spot.at].value : this.modules[spot.module].variables[spot.at].value }
+
+  /// The variable that is the argument `at`, if its value can be looked at where it stands while the arguments behind it are worked out.
+  held(files: SassFile[], at: i64): Spot {
+    const sheet = files[this.file].sheet
+    const node = sheet.nodes[at]
+    if (node.kind != Kind.Argument || node.flags != 0 || node.start != node.end || sheet.nodes[node.child as i64].kind != Kind.Get) return NOWHERE
+    for (let other = node.next as i64; other != 0; other = sheet.nodes[other].next as i64) if (this.canAssign(sheet, other)) return NOWHERE
+    const spot = this.find(nameOf(sheet.source(sheet.nodes[node.child as i64])))
+    // That one is a mistake, see `certain`.
+    return spot.at >= 0 && (this.valueAt(spot).flags & SLASH) != 0 ? NOWHERE : spot
+  }
+  /// Whether a function of a sheet is called in it, which could give any variable another value.
+  canAssign(sheet: Sheet, at: i64): bool {
+    const node = sheet.nodes[at]
+    if (node.kind == Kind.Call && this.definition(nameOf(sheet.source(node)), false) != null) return true
+    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) if (this.canAssign(sheet, child)) return true
+    return false
+  }
+
   mut variable(files: SassFile[], node: Node): Value {
     const source = files[this.file].sheet.source(node)
     // `space.$name`
     const name = nameOf(source)
     const spot = this.find(name)
-    if (spot.at >= 0) return copy(spot.module < 0 ? this.variables[spot.at].value : this.modules[spot.module].variables[spot.at].value)
+    if (spot.at >= 0) return copy(this.valueAt(spot))
     const dot = name.indexOf(".")
     const module = dot == null ? -1 : this.moduleOf(name.slice(0, dot))
     if (module >= 0 && this.modules[module].builtIn == "math") {
@@ -792,7 +813,11 @@ extend Runner {
       this.fail(`there should be a space behind this -`, node)
       return nothing()
     }
-    const args = this.values(files, node.child as i64)
+    const dot = name.indexOf(".")
+    const module = dot == null ? -1 : this.moduleOf(name.slice(0, dot))
+    const own = dot == null ? name.clone() : module < 0 ? "" : named(this.modules[module].builtIn, name.slice(dot + 1, name.length))
+    const spot = found == null && onlyLooks(own) ? this.held(files, node.child as i64) : NOWHERE
+    const args = this.values(files, spot.at < 0 ? node.child as i64 : sheet.nodes[node.child as i64].next as i64)
     if (this.problem != "") return nothing()
     if (found != null) {
       const isCalled = this.isCalled
@@ -806,24 +831,26 @@ extend Runner {
       if (value == null) this.fail(`${name}() ended without @return`, node)
       return value ?? nothing()
     }
-    let own = name.clone()
-    const dot = name.indexOf(".")
-    if (dot != null) {
-      const module = this.moduleOf(name.slice(0, dot))
-      own = module < 0 || this.modules[module].builtIn == "" ? "" : named(this.modules[module].builtIn, name.slice(dot + 1, name.length))
-      if (own == "") {
-        this.fail(module >= 0 && this.modules[module].builtIn != "" ? `the function ${name}() is not supported yet` : `there is no function ${name}()`, node)
-        return nothing()
-      }
+    if (own == "") {
+      this.fail(module >= 0 && this.modules[module].builtIn != "" ? `the function ${name}() is not supported yet` : `there is no function ${name}()`, node)
+      return nothing()
     }
     const list: Value[] = []
+    // In the place of the one that is held, so that the others keep their numbers.
+    if (spot.at >= 0) list.push(nothing())
     let hasNames = false
-    for (const one of args) {
+    // From the end, since only `pop` gives a value away.
+    for (let i = 0; i < args.length / 2; i++) args.swap(i, args.length - 1 - i)
+    while (true) {
+      let one = args.pop()
+      if (one == null) break
       if (one.name != "") hasNames = true
-      list.push(copy(one.value))
+      list.push(one.value)
     }
     let problem = ""
-    const made = hasNames ? null : builtIn(own, list, mut problem)
+    const none = nothing()
+    const first = spot.at >= 0 ? this.valueAt(spot) : list.length > 0 ? list[0] : none
+    const made = hasNames ? null : builtIn(own, first, list, mut problem)
     if (hasNames) problem = `${name}() cannot be called with names yet`
     if (problem != "") this.fail(problem, node)
     if (made != null) return made
