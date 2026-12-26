@@ -160,11 +160,18 @@ fn read(ir: &str) -> (Vec<Item<'_>>, String) {
     (items, common)
 }
 
-/// Every name in a text, with its `@`.
+/// Every name in a text, with its `@`. What stands in the bytes of a constant is none, such as the `@main` in a list of words.
 fn names(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
-        rest = &rest[rest.find('@')?..];
+        let mut at = rest.find('@')?;
+        // LLVM writes a quote inside of them as `\22`.
+        while let Some(bytes) = rest[..at].find(" c\"") {
+            rest = &rest[bytes + 3..];
+            rest = &rest[rest.find('"')? + 1..];
+            at = rest.find('@')?;
+        }
+        rest = &rest[at..];
         let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$' | '-');
         let end = if rest[1..].starts_with('"') { rest[2..].find('"').map(|at| at + 3) } else { rest[1..].find(|c| !is_part(c)).map(|at| at + 1) };
         let (name, after) = rest.split_at(end.unwrap_or(rest.len()));
@@ -306,4 +313,14 @@ fn tell_tables(items: &mut [Item], count: usize) {
 fn tables(own: usize, count: usize) -> String {
     let others: String = (0..count).filter(|unit| *unit != own).map(|unit| format!("declare hidden ptr @amy_calls.{unit}()\n")).collect();
     others + &super::CALLS.replace("internal ptr @amy_calls(i64 %unit)", &format!("hidden ptr @amy_calls.{own}()")).replace("ATTRIBUTES", "nounwind")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_text_that_looks_like_a_name_is_none() {
+        let line = "@words = private constant [2 x ptr] [ptr @one, ptr @two], c\"@main @three\", ptr @\"four five\"";
+        assert_eq!(super::names(line).collect::<Vec<_>>(), ["@words", "@one", "@two", "@\"four five\""]);
+        assert_eq!(super::names("@text = constant [5 x i8] c\"@main\"").count(), 1);
+    }
 }
