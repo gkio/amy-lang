@@ -22,6 +22,9 @@ export function openMoreFiles() {
   }
 }
 
+/// Would make a new file that shares what is in another one, as on macOS. Only some file systems of Linux can do that.
+export function cloneFile(from: Ptr<u8>, to: Ptr<u8>): bool { return false; }
+
 // ---- watching, with inotify ----
 
 extern function inotify_init1(flags: i32): i32;
