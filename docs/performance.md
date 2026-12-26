@@ -340,6 +340,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   noted now, and all are named.
 - **Numbers:** 512 layers 2,274 → 424 million instructions for `amy ir`. 2,048 layers 30,856 → 1,220 million, 16 → 0.15 s. Real programs are the same (3,502 million for AmyRepo), and so is the code for all that are valid.
 
+### What only frees memory at the end of the program is left out
+
+- **Why:** a program that builds data and ends freed each text and each box one after the other, right before the system takes all of it back at once. With 2 million structs that was 10 to 20 % of the cycles.
+- **Decision:** the frees that come last at the top level are left out, up to the first thing from the end that somebody could notice: a `drop` of the program that does more than to free, a file, a group that waits for its tasks, or a
+  function that was kept, since nobody knows what it took along. What comes before that is freed as before, or tasks that still run would have less memory. `crates/amy_checker/src/end.rs` does it on the finished program.
+- **Only for ordinary programs:** not with `--sanitize`, which looks for leaks, not for `amy profile run`, which counts what is freed, and not for tests, libraries and pages, which go on after that.
+- **Not taken:** the same for a function that is called last. Only one of our programs is written like that.
+- **Cost:** none found. Rust and C++ free all of it, unless somebody writes `mem::forget`.
+- **Numbers**, in turns on a busy M1 Max: 2 million structs with two texts each and a map, 2,991 → 2,624 million instructions and 1,625 → 1,462 million cycles (median of 7), as few as with `quit` in front of the end (1,471). Median of 11: `text` 230 → 218, `strings`
+  128 → 124, `sort` 1,189 → 1,188.
+
 ### A long line is measured once, not for each check in it
 
 - **Why:** an optimized program carries the piece of source that it shows when an index is out of bounds. For each check and each of the widths, the compiler looked whether all of the line is plain ASCII. If it was not, it made a text for
@@ -1320,7 +1331,6 @@ Sizes are from the hunt, on an M1 Max unless it says otherwise. Roughly, the bes
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
 - **A light task that keeps a stack while it waits keeps all that it ever used:** 126 KB instead of 17 after a recursion of 800 calls. Most have none, see [above](#a-light-task-that-waits-has-no-stack), but nothing says which ones do.
-- **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
 ### 16. `amy tla` with one thread

@@ -64,6 +64,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `iterate.rs` | loops over generators, and chains such as `xs.values().map(f)` |
 | `again.rs` | a loop for each function that calls itself last |
 | `stack.rs` | short arrays that need no memory of their own |
+| `end.rs` | leaves out what would only free memory at the end of the program |
 | `facts.rs` | what a function can do besides returning a value |
 | `reach.rs` | which test files nothing outside of their program notices, so that they can run next to others |
 | `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
