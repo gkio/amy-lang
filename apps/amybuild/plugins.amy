@@ -1,0 +1,92 @@
+//! What the plugins of a project want to see, and how to ask them. Without any, nothing here costs more than a look at an
+//! empty list.
+
+import { Channel, Sender } from "channels"
+import { News, Question } from "./news"
+import { Looks, Settings, looksOf } from "./settings"
+
+/// What a plugin says besides the text. `calm` is a module that nobody needs whose names nobody uses.
+export struct Notes { deps: string[] = [], type: string = "", calm: bool = false }
+
+export struct Plugins {
+  settings: Settings = {}
+  resolves: Looks = {}
+  loads: Looks = {}
+  transforms: Looks = {}
+  /// Nobody is there to ask if this is nothing.
+  to: Sender<Question> | null = null
+
+  /// Whether they do anything with modules.
+  isBusy(): bool { return this.resolves.any(true) || this.resolves.any(false) || this.touch() || this.isNarrow() }
+  /// Whether they want to say what an edit is about.
+  isNarrow(): bool { return this.has("hotUpdate") || this.has("handleHotUpdate") || this.has("watchChange") }
+  touch(): bool { return this.loads.any(true) || this.loads.any(false) || this.transforms.any(true) || this.transforms.any(false) }
+  /// Whether one of them may want the module `id`, whatever is in it.
+  want(id: string): bool { return this.loads.wants(id, true) || this.loads.wants(id, false) || this.transforms.wants(id, true) || this.transforms.wants(id, false) }
+
+  /// Whether there is a hook of this kind.
+  has(kind: string): bool { return this.settings.hooks.some(hook => hook.kind == kind) }
+
+  /// Keeps the answers for the next run, once `isLast` or while others go on.
+  keep(isLast: bool) {
+    if (this.settings.configFile == "") return
+    if (isLast) { try { try this.wait("keep", []) } catch {}; return }
+    let nobody = new Channel<News>(1)
+    this.ask("keep", [], 0, nobody.sender())
+  }
+
+  /// The answer goes to `to`. False if nobody is there to give one.
+  ask(op: string, own parts: string[], tag: i64, own to: Sender<News>): bool {
+    const host = this.to
+    if (host == null) return false
+    try { try host.send({ op: op.clone(), parts, tag, to }) } catch { return false }
+    return true
+  }
+
+  /// Asks many things at once, and waits for all answers. They come in the order of the questions.
+  all(op: string, own asked: string[][]): string[][] throws {
+    let answers = new Channel<News>(asked.length + 1)
+    const got: string[][] = asked.map(_ => [])
+    const count = asked.length
+    let tag = count
+    while (tag > 0) {
+      const parts = asked.pop()
+      tag--
+      if (parts == null || !this.ask(op, parts, tag, answers.sender())) throw new Error("this project has plugins, but nothing runs them")
+    }
+    for (let i = 0; i < count; i++) {
+      const news = try answers.receive()
+      if (news == null) break
+      let { reply } = news
+      if (reply == null) break
+      let { tag: at, problem, parts } = reply
+      if (problem != "") throw new Error(problem)
+      got[at] = parts
+    }
+    return got
+  }
+
+  /// Asks, and waits for the answer.
+  wait(op: string, own parts: string[]): string[] throws {
+    let answers = new Channel<News>(1)
+    if (!this.ask(op, parts, 0, answers.sender())) throw new Error("this project has plugins, but nothing runs them")
+    const news = try answers.receive()
+    if (news == null) throw new Error("the plugins of this project ended without a word")
+    let { reply } = news
+    if (reply == null) throw new Error("the plugins of this project ended without a word")
+    let { problem, parts: got } = reply
+    if (problem != "") throw new Error(problem)
+    return got
+  }
+}
+
+export function pluginsOf(own settings: Settings, own to: Sender<Question> | null): Plugins {
+  const resolves = looksOf(settings.hooks, "resolveId")
+  const loads = looksOf(settings.hooks, "load")
+  const transforms = looksOf(settings.hooks, "transform")
+  return { settings, resolves, loads, transforms, to }
+}
+
+export function notesOf(text: string): Notes {
+  try { return try JSON.parse(text) } catch { return {} }
+}

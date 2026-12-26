@@ -1,0 +1,47 @@
+//! Puts what the setting `define` says into JavaScript: `__VERSION__` or `process.env.NAME` as another piece of code. Pure.
+
+import { Goal, Language } from "../jsparse/scan"
+import { parse } from "../jsparse/parse"
+import { Kind } from "../jsparse/tree"
+import { replaceUses } from "./scope"
+import { Edit } from "./script"
+import { Define } from "./settings"
+
+/// `text` with all of `defines`. Most files have none of them, and are not even parsed for it.
+export function defined(own text: string, defines: Define[]): string {
+  const names: string[] = []
+  const values: string[] = []
+  const chains: i64[] = []
+  for (let i = 0; i < defines.length; i++) {
+    if (!text.includes(defines[i].name)) continue
+    if (defines[i].name.includes(".")) chains.push(i)
+    else { names.push(defines[i].name.clone()); values.push(valueOf(defines[i].value)) }
+  }
+  if (names.length == 0 && chains.length == 0) return text
+  let edits: Edit[] = []
+  if (names.length > 0) replaceUses(text, names, values, mut edits)
+  if (chains.length > 0) {
+    const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+    for (let node = 1; node < tree.nodes.length; node++) {
+      if (tree.kind(node) != Kind.Member) continue
+      for (const i of chains) if (tree.source(node) == defines[i].name) edits.push({ start: tree.start(node), end: tree.end(node), text: valueOf(defines[i].value) })
+    }
+    edits.sort((a, b) => a.start - b.start)
+  }
+  let out = ""
+  let done = 0
+  for (const edit of edits) {
+    if (edit.start < done) continue
+    out.push(text.slice(done, edit.start))
+    out.push(edit.text)
+    done = edit.end
+  }
+  out.push(text.slice(done, text.length))
+  return out
+}
+
+/// An object is no expression where a line starts, and a negative number none in front of a dot.
+function valueOf(value: string): string {
+  const first = value.length > 0 ? value[0] : 0
+  return first == "{" || first == "-" || value.includes(" ") && first != "\"" && first != "'" ? `(${value})` : value.clone()
+}

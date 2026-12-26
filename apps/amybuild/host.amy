@@ -1,0 +1,333 @@
+//! The JavaScript next to AmyBuild: starts Node with `host/host.mjs`, which runs the config and the plugins of a project, and asks it.
+//! Nobody pays for it who has neither, and it only starts with the first question.
+//!
+//! All questions go over one pair of sockets and have a number, so any number of them can be on their way. An answer goes to
+//! the channel that its question names. That way nobody waits for JavaScript who has something else to do.
+
+import { Channel, Sender } from "channels"
+import { embedText, readFile, writeFile } from "fs"
+import { Socket, watched } from "net"
+import { Mutex } from "shared"
+import { Group } from "tasks"
+import { makeFolder } from "./folders"
+import { News, Question } from "./news"
+import { notesOf } from "./plugins"
+import { Answers, clock, keepText, openAnswers, questionOf, recallText } from "./remember"
+import { Hook, Settings } from "./settings"
+import { hashOf } from "./stamp"
+
+extern function socketpair(family: i32, kind: i32, protocol: i32, ends: Ptr<i32>): i32
+extern function fcntl(file: i32, what: i32, ...): i32
+extern function close(file: i32): i32
+extern function dup(file: i32): i32
+extern function signal(number: i32, handler: i64): i64
+extern function setenv(name: Ptr<u8>, value: Ptr<u8>, replace: i32): i32
+extern function dlsym(library: i64, name: Ptr<u8>): Ptr<Ptr<Ptr<u8>>>
+extern function posix_spawnp(to: Ptr<i32>, name: Ptr<u8>, files: Ptr<u64>, options: Ptr<u64>, words: Ptr<Ptr<u8>>, environment: Ptr<Ptr<u8>>): i32
+extern function posix_spawn_file_actions_init(files: Ptr<u64>): i32
+extern function posix_spawn_file_actions_adddup2(files: Ptr<u64>, from: i32, to: i32): i32
+extern function posix_spawn_file_actions_destroy(files: Ptr<u64>): i32
+extern function amy_neverWait(file: i32): i32
+
+const HOST = embedText("./host/host.mjs")
+const CONFIG = embedText("./host/config.mjs")
+const GONE = "the plugins of this project ended without a word"
+
+/// What Node is started with. `folder` keeps the script and what Node has compiled of the plugins.
+export struct Start { folder: string, project: string, command: string, mode: string, config: string, isPreview: bool, given: string }
+
+/// Something that JavaScript asks or tells by itself.
+export struct Event { op: string, parts: string[] }
+
+struct Message { id: i64, op: string, parts: string[] }
+/// With a `question` the answer is kept, which follows from what is in `file`.
+struct Waiting { tag: i64, to: Sender<News>, question: string = "", file: string = "", began: i64 = 0 }
+
+/// What is known without asking.
+struct Memory {
+  place: string
+  key: string
+  answers: Answers
+  hooks: Hook[] = []
+
+  /// Whether the same question always has the same answer.
+  isPure(op: string): bool {
+    // Names and groups of chunks come from the config alone, and the question says which.
+    if (op == "style" || op == "names" || op == "groups") return true
+    const isBundle = op == "bundle"
+    if (op != "load" && op != "transform" && op != "resolve" && op != "page" && !isBundle) return false
+    const kind = op == "page" ? "transformIndexHtml" : op == "resolve" ? "resolveId" : op
+    // What the others have given out is part of the result.
+    return this.hooks.every(hook => hook.pure || (isBundle ? hook.kind != "generateBundle" && hook.kind != "load" && hook.kind != "transform" : hook.kind != kind))
+  }
+  /// What a question is kept as, or nothing if it has to be asked each time.
+  named(op: string, parts: string[]): string {
+    if (op == "settings") return op
+    // A page can take in others, of which nobody hears.
+    if (!this.isPure(op) || op == "page" && parts.some(part => part.includes("include("))) return ""
+    return questionOf(op, parts)
+  }
+  mut get(question: string): string[] | null {
+    if (question != "settings") return this.answers.get(question)
+    const text = recallText(`${this.place}.settings`, this.key)
+    if (text == null) return null
+    this.know(text)
+    return [text]
+  }
+  mut know(text: string) {
+    try {
+      const settings: Settings = try JSON.parse(text)
+      this.hooks = settings.hooks
+      this.answers = openAnswers(this.place == "" ? "" : `${this.place}.answers`, hashOf(text))
+    } catch {}
+  }
+  mut learn(question: string, file: string, parts: string[], began: i64) {
+    if (question != "settings") {
+      // Only these say what else they have read.
+      let files = parts.length > 0 && parts[0].startsWith("{") ? notesOf(parts[0]).deps.map(x => x.clone()) : []
+      if (file != "") files.push(file.clone())
+      this.answers.put(question, parts, files, began)
+      return
+    }
+    if (parts.length == 0) return
+    this.know(parts[0])
+    try {
+      const settings: Settings = try JSON.parse(parts[0])
+      if (settings.isSteady && settings.configFile != "") keepText(`${this.place}.settings`, this.key, parts[0], settings.sources, settings.names, began)
+    } catch {}
+  }
+}
+
+function memoryOf(start: Start): Memory {
+  const key = hashOf(`${HOST}${CONFIG}${start.project}\0${start.command}\0${start.mode}\0${start.config}\0${start.isPreview}\0${start.given}`)
+  // One for each app and way to run it.
+  const name = hashOf(`${start.project}\0${start.command}\0${start.mode}\0${start.isPreview}`)
+  return { place: `${start.folder}/${name}`, key, answers: openAnswers("", "") }
+}
+
+/// The file that a question is about.
+function fileIn(op: string, parts: string[]): string {
+  if (op != "load" || parts.length == 0 || !parts[0].startsWith("/")) return ""
+  return parts[0].slice(0, parts[0].indexOf("?") ?? parts[0].length).clone()
+}
+
+/// Who waits for an answer. The number of a question is its place here, which is free again after the answer.
+struct Desk {
+  places: (Waiting | null)[] = []
+  free: i64[] = []
+  isOver: bool = false
+
+  mut enter(own one: Waiting): i64 {
+    const old = this.free.pop()
+    if (old == null) { this.places.push(one); return this.places.length }
+    this.places[old - 1] = one
+    return old
+  }
+  mut leave(id: i64): Waiting | null {
+    if (id < 1 || id > this.places.length) return null
+    this.places.push(null)
+    this.places.swap(id - 1, this.places.length - 1)
+    this.free.push(id)
+    return this.places.pop() ?? null
+  }
+}
+
+/// Hands out answers until nobody asks any more. `answer` is for what JavaScript asks itself. What has been answered before,
+/// and would be again, needs no JavaScript at all.
+export function runHost(start: Start, mut questions: Channel<Question>, answer: (event: Event) => string[]) {
+  const memory = new Mutex(memoryOf(start))
+  let waiting: Question[] = []
+  // What is known comes at once.
+  while (true) {
+    let next: Question | null = null
+    try { next = try questions.receive() } catch {}
+    if (next == null) return
+    const isFirst = next.op == "settings"
+    const left = recalled(next, memory)
+    if (left != null) { waiting.push(left); break }
+    // The rest will need it, and it takes its time to start.
+    if (isFirst && memory.use(all => all.hooks.some(hook => !hook.pure))) break
+  }
+  let ends: Socket[] = []
+  let problem = ""
+  try { ends = try open(start) } catch (error) { problem = error.message.clone() }
+  const ours = ends.pop()
+  const other = ends.pop()
+  if (ours == null || other == null) {
+    const first = waiting.pop()
+    if (first != null) refuse(first, problem)
+    while (true) {
+      let next: Question | null = null
+      try { next = try questions.receive() } catch {}
+      if (next == null) return
+      const left = recalled(next, memory)
+      if (left != null) refuse(left, problem)
+    }
+  }
+  const out = new Mutex(ours)
+  const desk = new Mutex({} as Desk)
+  const group = new Group()
+  group.thread(own => listen(own, out, desk, memory, answer), other)
+  while (true) {
+    let question = waiting.pop()
+    if (question == null) {
+      let next: Question | null = null
+      try { next = try questions.receive() } catch {}
+      if (next == null) break
+      question = recalled(next, memory)
+      if (question == null) continue
+    }
+    if (desk.use(all => all.isOver)) { refuse(question, GONE); continue }
+    let { op, parts, tag, to } = question
+    const name = memory.use(all => all.named(op, parts))
+    // A function can take it out of a list, but not away from here.
+    let box: Waiting[] = [{ tag, to, question: name, file: fileIn(op, parts), began: clock() }]
+    const id = desk.use(all => {
+      const one = box.pop()
+      return one == null ? 0 : all.enter(one)
+    })
+    // If that fails, the one who listens tells everybody.
+    try { try out.use(socket => { try send(mut socket, id, op, parts) }) } catch {}
+  }
+  // The other side ends when it hears nothing more, and then so does whoever listens to it.
+  out.use(socket => { socket.finish() })
+}
+
+function known(mut all: Memory, question: Question, isKeep: bool): string[] | null {
+  if (isKeep) { all.answers.store(); return [] }
+  const name = all.named(question.op, question.parts)
+  return name == "" ? null : all.get(name)
+}
+
+/// Answers what is known. Gives the question back if it is not.
+function recalled(own question: Question, memory: Mutex<Memory>): Question | null {
+  const isKeep = question.op == "keep"
+  const parts = memory.use(all => known(mut all, question, isKeep))
+  if (parts == null) return question
+  let { tag, to } = question
+  try { try to.send({ reply: { tag, parts } }) } catch {}
+  return null
+}
+
+function refuse(own question: Question, problem: string) {
+  let { tag, to } = question
+  try { try to.send({ reply: { tag, problem: problem.clone() } }) } catch {}
+}
+
+/// Reads all that comes from the other side.
+function listen(own socket: Socket, out: Mutex<Socket>, desk: Mutex<Desk>, memory: Mutex<Memory>, answer: (event: Event) => string[]) {
+  let rest = ""
+  let done = 0
+  try {
+    while (true) {
+      let { id, op, parts } = try receive(mut socket, mut rest, mut done)
+      if (id < 0) {
+        const reply = answer({ op, parts })
+        try out.use(socket => { try send(mut socket, id, "ok", reply) })
+        continue
+      }
+      const asked = desk.use(all => all.leave(id))
+      if (asked == null) continue
+      let { tag, to, question, file, began } = asked
+      const isGood = op == "ok"
+      if (isGood && question != "") memory.use(all => { all.learn(question, file, parts, began) })
+      const problem = isGood ? "" : parts.length > 0 ? parts[0].clone() : GONE
+      try { try to.send({ reply: { tag, problem, parts: isGood ? parts : [] } }) } catch {}
+    }
+  } catch {}
+  // Whoever still waits hears that nothing will come.
+  const count = desk.use(all => { all.isOver = true; return all.places.length })
+  for (let id = 1; id <= count; id++) {
+    const asked = desk.use(all => all.leave(id))
+    if (asked == null) continue
+    let { tag, to } = asked
+    try { try to.send({ reply: { tag, problem: GONE } }) } catch {}
+  }
+}
+
+function send(mut socket: Socket, id: i64, op: string, parts: string[]) throws {
+  let out = `${id} ${op}`
+  for (const part of parts) out += ` ${part.length}`
+  out.push("\n")
+  for (const part of parts) out.push(part)
+  try socket.write(out)
+}
+
+/// `rest` has been read, and is used up to `done`.
+function receive(mut socket: Socket, mut rest: string, mut done: i64): Message throws {
+  if (done == rest.length) { rest.clear(); done = 0 }
+  // One that was large does not keep its room, and many small ones are not moved each time.
+  else if (done > 65536) { rest = rest.slice(done, rest.length).clone(); done = 0 }
+  let end = rest.indexOf("\n", done)
+  while (end == null) {
+    if (try socket.read(mut rest) == 0) throw new Error(GONE)
+    end = rest.indexOf("\n", done)
+  }
+  const words = rest.slice(done, end).split(" ")
+  const id = parseInt(words[0]) ?? 0
+  const op = words[1].clone()
+  const sizes: i64[] = []
+  let all = end + 1
+  for (let i = 2; i < words.length; i++) {
+    sizes.push(parseInt(words[i]) ?? 0)
+    all += sizes[sizes.length - 1]
+  }
+  while (rest.length < all) if (try socket.read(mut rest) == 0) throw new Error(GONE)
+  const parts: string[] = []
+  let at = end + 1
+  for (const size of sizes) {
+    parts.push(rest.slice(at, at + size).clone())
+    at += size
+  }
+  done = all
+  return { id, op, parts }
+}
+
+/// The same connection twice, since one thread reads while another writes.
+function open(start: Start): Socket[] throws {
+  makeFolder(start.folder)
+  for (const [name, text] of [["host.mjs", HOST], ["config.mjs", CONFIG]] as [string, string][]) {
+    const place = `${start.folder}/${name}`
+    const old = try readFile(place) catch ""
+    if (old != text) try writeFile(place, text)
+  }
+  const words = ["node", "--no-warnings", `${start.folder}/host.mjs`, start.project, start.command, start.mode, start.config, start.isPreview ? "1" : "0", start.given]
+  const texts = words.map(word => `${word}\0`)
+  let failed: i32 = 0
+  let ours: i32 = -1
+  unsafe {
+    const cache = `${start.folder}/compiled\0`
+    const name = "NODE_COMPILE_CACHE\0"
+    setenv(address(name), address(cache), 0)
+    signal(13, 1)
+    let ends: i32[2]
+    if (socketpair(1, 1, 0, __address(ends[0])) != 0) throw new Error("there are too many open files")
+    ours = ends[0]
+    fcntl(ends[0], 2, 1 as i32)
+    fcntl(ends[1], 2, 1 as i32)
+    amy_neverWait(ends[0])
+    const arguments: Ptr<u8>[] = texts.map(text => address(text))
+    arguments.push(null)
+    let files: u64[64]
+    posix_spawn_file_actions_init(__address(files[0]))
+    posix_spawn_file_actions_adddup2(__address(files[0]), ends[1], 3)
+    const names = "environ\0"
+    // What stands for "in any library" is 0 on Linux, and -2 on macOS.
+    let outside = dlsym(0, address(names))
+    if (outside == null) outside = dlsym(-2, address(names))
+    let id: i32 = 0
+    failed = posix_spawnp(__address(id), arguments[0], __address(files[0]), null, __address(arguments[0]), outside == null ? null : outside[0])
+    posix_spawn_file_actions_destroy(__address(files[0]))
+    close(ends[1])
+    if (failed != 0) close(ends[0])
+  }
+  if (failed != 0) throw new Error("this project has a config or plugins in JavaScript, which need Node, and `node` is not in PATH")
+  unsafe {
+    const again = dup(ours)
+    fcntl(again, 2, 1 as i32)
+    return [watched({ number: again as i64 }), watched({ number: ours as i64 })]
+  }
+}
+
+/// Of a text that ends with a zero, and stays where it is.
+function address(text: string): Ptr<u8> { unsafe { return __address(text.bytes()[0]) } }

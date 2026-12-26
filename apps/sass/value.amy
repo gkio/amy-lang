@@ -1,452 +1,669 @@
-//! Values of Sass: what they are, what operators and functions make of them, and how they look in CSS. Pure.
+//! Values of Sass: what they are, how they look in CSS, and what operators make of them. Pure.
 //!
-//! A function that can fail puts the reason into `problem`, and what it returns then means nothing.
-import { floor, round, ceil, abs } from "math"
-import { BRACKETS, COMMA, SLASH } from "./sheet"
-import { isDigit, numberEnd } from "./parse"
+//! A value never changes. It is a few numbers that point into a `Heap`, so it is copied for free, also if it is a map with
+//! a thousand entries. All of the heap is freed at once, at the end.
+//!
+//! What fails puts the reason into `problem`, and what it returns then means nothing.
+import { round } from "math"
+import { ARGS, BRACKETS, COMMA, SLASH, SPACE } from "./sheet"
+import { Paint, SPACES, Space, inGamut, isLegacy, rgbName, spaceName, toSpace } from "./color"
+import { factor, halves, isClose, isFinite, isLess, isNaN, isWhole, modulo, writeNumber } from "./number"
+import { lower } from "./text"
+import { HEX, writeQuoted, writeWord } from "./quote"
 
-export enum Type { Null, True, False, Number, Text, Quoted, List, Map }
-
-export struct Value {
-  type: Type
-  number: f64 = 0
-  /// The text, or the unit of a number.
-  text: string = ""
-  /// Of a map, each key is followed by its value.
-  items: Value[] = []
-  /// COMMA SLASH BRACKETS
-  flags: u8 = 0
+export enum Type {
+  Null, True, False,
+  /// `unit`, and if it was written as `a/b`, `start` is the place of both behind each other, plus one.
+  Number,
+  /// `start` and `end` are in `chars`. What is quoted has no escapes any more.
+  Text, Quoted,
+  /// `start` and `end` are in `items`. With ARGS, the map of the names is behind the end.
+  List,
+  /// Each key is followed by its value.
+  Map,
+  /// `unit` is the space, `items` has the channels and how opaque it is, where `Null` is `none`. With ORIGINAL, the text of it follows.
+  Color,
+  /// The name, then the values: `calc(1px + 1em)`.
+  Calc,
+  /// Two values in `items`, and the sign is in `flags`.
+  Operation,
+  /// `start` is the number of its definition. Those of Sass itself have a name instead: `start` and `end`, and BUILTIN.
+  Function, Mixin,
 }
+
+export struct Value { type: Type, flags: u8 = 0, unit: u16 = 0, start: u32 = 0, end: u32 = 0, number: f64 = 0 }
+
+/// The color is written as in the style sheet.
+export const ORIGINAL = 1
+/// It came out of `rgb()`, and is written so again.
+export const RGB = 2
+export const BUILTIN = 1
+/// A function of CSS, for `meta.get-function`.
+export const PLAINCSS = 2
+
+/// How a value is written: for CSS, without quotes as `#{}` does, or for people, who also want to see what CSS does not know.
+export enum Look { Css, Bare, Inspect }
+
+export struct Heap {
+  chars: string = ""
+  items: Value[] = []
+  /// Where lists are put together. Whoever pushes something also takes it away.
+  stack: Value[] = []
+  units: string[] = []
+  problem: string = ""
+  /// Where random numbers are at.
+  random: u64 = 0
+}
+
+export function newHeap(): Heap { return { units: ["", "px", "%", "em", "rem", "deg", "s", "ms"] } }
 
 export function nothing(): Value { return { type: Type.Null } }
 export function truth(is: bool): Value { return { type: is ? Type.True : Type.False } }
-export function numeric(number: f64, unit: string = ""): Value { return { type: Type.Number, number, text: unit.clone() } }
-export function word(own text: string): Value { return { type: Type.Text, text } }
-
-export function copy(value: Value): Value {
-  return { type: value.type, number: value.number, text: value.text.clone(), items: value.items.map(x => copy(x)), flags: value.flags }
-}
-
+export function numeric(number: f64, unit: u16 = 0): Value { return { type: Type.Number, number, unit } }
 export function isTrue(value: Value): bool { return value.type != Type.Null && value.type != Type.False }
-
-/// Nothing of it would be seen.
-export function isBlank(value: Value): bool {
-  return value.type == Type.Null || value.type == Type.Text && value.text == "" || value.type == Type.List && (value.flags & BRACKETS) == 0 && value.items.every(x => isBlank(x))
+export function isWord(value: Value): bool { return value.type == Type.Text || value.type == Type.Quoted }
+/// Without the `a/b` that it was written as.
+export function plainNumber(value: Value): Value {
+  if (value.type != Type.Number || value.start == 0) return value
+  return numeric(value.number, value.unit)
 }
 
-/// A number as it is written in a style sheet.
-export function numberOf(text: string): Value {
-  const end = numberEnd(text, 0)
-  let digits = text.slice(text[0] == "+" ? 1 : 0, end)
-  const number = parseFloat(digits) ?? parseFloat(digits.replaceAll(".", "0.")) ?? 0.0
-  return numeric(number, text.slice(end, text.length))
-}
+/// These units have the same number in every heap.
+export const PERCENT: u16 = 2
+export const DEG: u16 = 5
 
-/// A text without Sass in it as a value: a word, a number, or a list if there are spaces or commas outside of parentheses.
-export function valueIn(text: string): Value {
-  if (text == "null" || text == "") return nothing()
-  if (text == "true" || text == "false") return truth(text == "true")
-  let depth = 0
-  let hasComma = false
-  let hasSpace = false
-  let hasSlash = false
-  for (let i = 0; i < text.length; i++) {
-    const byte = text[i]
-    if (byte == "(") depth++
-    if (byte == ")") depth--
-    if (byte == "\"" || byte == "'") i = quoteEnd(text, i)
-    else if (depth == 0 && byte == ",") hasComma = true
-    else if (depth == 0 && byte <= " ") hasSpace = true
-    else if (depth == 0 && byte == "/") hasSlash = true
-  }
-  if (hasComma || hasSpace && !hasSlash) {
-    const items: Value[] = []
-    let from = 0
-    depth = 0
-    for (let i = 0; i <= text.length; i++) {
-      const byte = i < text.length ? text[i] : 0
-      if (byte == "(") depth++
-      if (byte == ")") depth--
-      if (byte == "\"" || byte == "'") { i = quoteEnd(text, i); continue }
-      if (i < text.length && (depth > 0 || (hasComma ? byte != "," : byte > " "))) continue
-      const part = text.slice(from < i ? from : i, i).trim()
-      if (part != "") items.push(valueIn(part))
-      from = i + 1
-    }
-    return { type: Type.List, items, flags: hasComma ? COMMA : 0 }
-  }
-  if ((text[0] == "\"" || text[0] == "'") && quoteEnd(text, 0) == text.length - 1) return { type: Type.Quoted, text: text.slice(1, text.length - 1).clone() }
-  const sign = text[0] == "-" || text[0] == "+" ? 1 : 0
-  if (sign < text.length && (isDigit(text[sign]) || text[sign] == "." && sign + 1 < text.length && isDigit(text[sign + 1]))) {
-    const slash = text.indexOf("/")
-    if (slash == null) return numberOf(text)
-    // `12px/16px`
-    return { type: Type.List, items: [valueIn(text.slice(0, slash).trim()), valueIn(text.slice(slash + 1, text.length).trim())], flags: SLASH }
-  }
-  return word(text.clone())
-}
-function quoteEnd(text: string, at: i64): i64 {
-  let i = at + 1
-  while (i < text.length && text[i] != text[at]) i += text[i] == "\\" ? 2 : 1
-  return i < text.length ? i : text.length - 1
-}
-
-// ---- as CSS ----
-
-/// Adds the value to `out`. `isBare` leaves out quotes, as `#{}` does.
-export function write(value: Value, mut out: string, isBare: bool) {
-  switch (value.type) {
-    case Type.Null: {}
-    case Type.True: out += "true"
-    case Type.False: out += "false"
-    case Type.Number: {
-      writeNumber(value.number, mut out)
-      out.push(value.text)
-    }
-    case Type.Text: out.push(value.text)
-    case Type.Quoted: {
-      const quote = isBare ? "" : value.text.includes("\"") && !value.text.includes("\\\"") ? "'" : "\""
-      out.push(quote)
-      out.push(value.text)
-      out.push(quote)
-    }
-    case Type.List: {
-      const hasBrackets = (value.flags & BRACKETS) != 0
-      if (hasBrackets) out.push("[")
-      let isNext = false
-      for (const item of value.items) {
-        if (isBlank(item)) continue
-        if (isNext) out.push((value.flags & COMMA) != 0 ? ", " : (value.flags & SLASH) != 0 ? "/" : " ")
-        write(item, mut out, isBare)
-        isNext = true
-      }
-      if (hasBrackets) out.push("]")
-    }
-    case Type.Map: {
-      out.push("(")
-      for (let i = 0; i < value.items.length; i++) {
-        if (i > 0) out.push(i % 2 == 0 ? ", " : ": ")
-        write(value.items[i], mut out, isBare)
-      }
-      out.push(")")
-    }
-  }
-}
-
-/// With at most 10 digits behind the point, as the original does.
-function writeNumber(number: f64, mut out: string) {
-  const size = abs(number)
-  if (!(size < 100000000.0)) {
-    out += number.toString()
-    return
-  }
-  const all = round(size * 10000000000.0) as i64
-  if (all == 0) { out.push("0"); return }
-  if (number < 0.0) out.push("-")
-  out += (all / 10000000000).toString()
-  let rest = all % 10000000000
-  if (rest == 0) return
-  let digits = 10
-  while (rest % 10 == 0) { rest /= 10; digits-- }
-  const text = rest.toString()
-  out.push(".")
-  for (let i = text.length; i < digits; i++) out.push("0")
-  out += text
-}
-
-export function textOf(value: Value): string {
-  let out = ""
-  write(value, mut out, true)
-  return out
-}
-/// For messages.
-export function shown(value: Value): string {
-  let out = ""
-  write(value, mut out, false)
-  return out == "" ? "null" : out
-}
-
-// ---- operators ----
-
-/// How many of the first unit of its kind one of these is: `px`, `s`, `deg`, `Hz` or `dppx`. 0 if it is no such unit.
-function scale(unit: string): [i64, f64] {
-  switch (unit) {
-    case "px": return [1, 1.0]
-    case "in": return [1, 96.0]
-    case "cm": return [1, 96.0 / 2.54]
-    case "mm": return [1, 96.0 / 25.4]
-    case "q": return [1, 96.0 / 101.6]
-    case "pt": return [1, 96.0 / 72.0]
-    case "pc": return [1, 16.0]
-    case "s": return [2, 1.0]
-    case "ms": return [2, 0.001]
-    case "deg": return [3, 1.0]
-    case "grad": return [3, 0.9]
-    case "rad": return [3, 57.29577951308232]
-    case "turn": return [3, 360.0]
-    default: return [0, 1.0]
-  }
-}
-
-/// `right` in the unit of `left`, or `null` if that is not possible.
-export function converted(left: Value, right: Value): f64 | null {
-  if (left.text == right.text || left.text == "" || right.text == "") return right.number
-  const [kind, one] = scale(left.text)
-  const [other, two] = scale(right.text)
-  return kind == 0 || kind != other ? null : right.number * two / one
-}
-
-export function same(a: Value, b: Value): bool {
-  const isWord = a.type == Type.Text || a.type == Type.Quoted
-  if (isWord) return (b.type == Type.Text || b.type == Type.Quoted) && a.text == b.text
-  if (a.type != b.type) return false
-  if (a.type == Type.Number) {
-    const other = converted(a, b)
-    return other != null && (a.text == "") == (b.text == "") && isClose(a.number, other)
-  }
-  if (a.items.length != b.items.length || a.items.length > 1 && a.flags != b.flags) return false
-  if (a.type == Type.Map) {
-    for (let i = 0; i < a.items.length; i += 2) {
-      const at = keyAt(b, a.items[i])
-      if (at < 0 || !same(a.items[i + 1], b.items[at + 1])) return false
-    }
-    return true
-  }
-  for (let i = 0; i < a.items.length; i++) if (!same(a.items[i], b.items[i])) return false
-  return true
-}
-function isClose(a: f64, b: f64): bool { return abs(a - b) < 0.00000000001 }
-
-/// Where a key is in a map, or -1.
-export function keyAt(map: Value, key: Value): i64 {
-  if (map.type == Type.Map) for (let i = 0; i < map.items.length; i += 2) if (same(map.items[i], key)) return i
-  return -1
-}
-
-/// Sass 1 divides where Sass 2 does not, so whoever writes this has to say what they mean.
-export const DIVISION = "`/` may or may not divide here; write math.div(a, b) for a division, and \"#{a}/#{b}\" for the text"
-
-export function operate(sign: string, left: Value, right: Value, mut problem: string): Value {
-  if (sign == "==") return truth(same(left, right))
-  if (sign == "!=") return truth(!same(left, right))
-  if (left.type == Type.Number && right.type == Type.Number) return calculate(sign, left, right, mut problem)
-  if (sign == "+" || sign == "-" || sign == "/") {
-    if (left.type != Type.Map && right.type != Type.Map && !(isColor(left) && (isColor(right) || right.type == Type.Number))) {
-      // Texts are put together.
-      let text = ""
-      write(left, mut text, left.type == Type.Quoted && sign == "+")
-      if (sign != "+") text.push(sign)
-      write(right, mut text, right.type == Type.Quoted && sign == "+")
-      const isQuoted = sign == "+" && (left.type == Type.Quoted || left.type != Type.Text && right.type == Type.Quoted)
-      return { type: isQuoted ? Type.Quoted : Type.Text, text }
-    }
-  }
-  problem = `cannot calculate ${shown(left)} ${sign} ${shown(right)}`
-  return nothing()
-}
-function isColor(value: Value): bool { return value.type == Type.Text && value.text.startsWith("#") }
-
-function calculate(sign: string, left: Value, right: Value, mut problem: string): Value {
-  const a = left.number
-  if (sign == "*") {
-    if (left.text == "" || right.text == "") return numeric(a * right.number, left.text == "" ? right.text : left.text)
-  } else if (sign == "/") {
-    if (right.text == "") return numeric(a / right.number, left.text)
-    const b = converted(left, right)
-    if (left.text != "" && b != null) return numeric(a / b)
-  } else {
-    const other = converted(left, right)
-    if (other != null) {
-      const b = other
-      const unit = left.text == "" ? right.text : left.text
-      switch (sign) {
-        case "+": return numeric(a + b, unit)
-        case "-": return numeric(a - b, unit)
-        // With the sign of the right side.
-        case "%": return numeric(b == 0.0 ? b / b : a - b * floor(a / b), unit)
-        case "<": return truth(a < b && !isClose(a, b))
-        case ">": return truth(a > b && !isClose(a, b))
-        case "<=": return truth(a < b || isClose(a, b))
-        case ">=": return truth(a > b || isClose(a, b))
-        default: {}
-      }
-    }
-  }
-  problem = `the units of ${shown(left)} ${sign} ${shown(right)} do not fit together`
-  return nothing()
-}
-
-// ---- functions ----
-
-/// What the functions of the modules are called here. Without a module, only those with the same name exist.
-const NAMES: [string, string, string][] = [
-  ["math", "div", "math.div"], ["math", "round", "round"], ["math", "ceil", "ceil"], ["math", "floor", "floor"], ["math", "abs", "abs"],
-  ["math", "percentage", "percentage"], ["math", "unit", "unit"], ["math", "is-unitless", "unitless"], ["math", "min", "math.min"], ["math", "max", "math.max"],
-  ["map", "get", "map-get"], ["map", "has-key", "map-has-key"], ["map", "keys", "map-keys"], ["map", "values", "map-values"], ["map", "merge", "map-merge"],
-  ["list", "nth", "nth"], ["list", "length", "length"], ["list", "index", "index"], ["list", "append", "append"],
-  ["string", "quote", "quote"], ["string", "unquote", "unquote"],
-]
-
-/// What the function `name` of a module is called for `builtIn`, or nothing.
-export function named(module: string, name: string): string {
-  for (const [home, its, own] of NAMES) if (home == module && its == name) return own.clone()
-  return ""
-}
-
-/// Functions that CSS does not have, so that calling them does not end up in a style sheet.
-const UNKNOWN = [
-  "adjust-color", "adjust-hue", "change-color", "complement", "darken", "desaturate", "fade-in", "fade-out", "ie-hex-str", "lighten", "mix", "opacify", "scale-color",
-  "transparentize", "red", "green", "blue", "hue", "saturation", "lightness", "alpha", "is-bracketed", "list-separator", "join", "set-nth", "zip", "map-remove", "comparable",
-  "random", "unique-id", "str-index", "str-insert", "str-length", "str-slice", "to-lower-case", "to-upper-case", "selector-append", "selector-nest", "selector-replace",
-  "selector-unify", "selector-extend", "selector-parse", "simple-selectors", "is-superselector", "call", "content-exists", "feature-exists", "function-exists",
-  "get-function", "global-variable-exists", "inspect", "keywords", "mixin-exists", "variable-exists", "type-of",
-]
-
-/// Whether a function only looks at its first value. That can be a whole theme, so it is not copied for these.
-export function onlyLooks(name: string): bool {
-  switch (name) {
-    case "map-get": case "map-has-key": case "map-keys": case "map-values": case "nth": case "length": case "index": return true
-    default: return false
-  }
-}
-
-/// Calls a function of Sass itself. `null` if it is one of CSS. Those that only look at their first value find it in `first`.
-export function builtIn(name: string, first: Value, args: Value[], mut problem: string): Value | null {
-  switch (name) {
-    case "math.div": {
-      if (!has(args, 2, name, mut problem)) return nothing()
-      return operate("/", args[0], args[1], mut problem)
-    }
-    case "round": case "ceil": case "floor": case "abs": {
-      // CSS has some of them too.
-      if (args.length != 1 || args[0].type != Type.Number) return null
-      const x = args[0].number
-      return numeric(name == "round" ? floor(x + 0.5) : name == "ceil" ? ceil(x) : name == "floor" ? floor(x) : abs(x), args[0].text)
-    }
-    case "percentage": {
-      if (!has(args, 1, name, mut problem) || !isNumber(args[0], mut problem)) return nothing()
-      return numeric(args[0].number * 100.0, "%")
-    }
-    case "unit": case "unitless": {
-      if (!has(args, 1, name, mut problem) || !isNumber(args[0], mut problem)) return nothing()
-      return name == "unitless" ? truth(args[0].text == "") : { type: Type.Quoted, text: args[0].text.clone() }
-    }
-    case "math.min": case "math.max": {
-      if (args.length == 0) { problem = `${name}() needs a number`; return nothing() }
-      let best = 0
-      for (let i = 0; i < args.length; i++) {
-        const isBetter = operate(name == "math.min" ? "<" : ">", args[i], args[best], mut problem)
-        if (problem != "") return nothing()
-        if (isBetter.type == Type.True) best = i
-      }
-      return copy(args[best])
-    }
-    case "map-get": case "map-has-key": {
-      if (!has(args, 2, name, mut problem) || !isMap(first, mut problem)) return nothing()
-      const at = keyAt(first, args[1])
-      if (name == "map-has-key") return truth(at >= 0)
-      return at < 0 ? nothing() : copy(first.items[at + 1])
-    }
-    case "map-keys": case "map-values": {
-      if (!has(args, 1, name, mut problem) || !isMap(first, mut problem)) return nothing()
-      const items: Value[] = []
-      for (let i = name == "map-keys" ? 0 : 1; i < first.items.length; i += 2) items.push(copy(first.items[i]))
-      return { type: Type.List, items, flags: COMMA }
-    }
-    case "map-merge": {
-      if (!has(args, 2, name, mut problem) || !isMap(args[0], mut problem) || !isMap(args[1], mut problem)) return nothing()
-      let merged = copy(args[0])
-      merged.type = Type.Map
-      for (let i = 0; i < args[1].items.length; i += 2) {
-        const at = keyAt(merged, args[1].items[i])
-        if (at >= 0) { merged.items[at + 1] = copy(args[1].items[i + 1]); continue }
-        merged.items.push(copy(args[1].items[i]))
-        merged.items.push(copy(args[1].items[i + 1]))
-      }
-      return merged
-    }
-    case "nth": {
-      if (!has(args, 2, name, mut problem) || !isNumber(args[1], mut problem)) return nothing()
-      const count = countOf(first)
-      const at = args[1].number as i64
-      if (at == 0 || at > count || at < -count) { problem = `there is no item ${at} in a list of ${count}`; return nothing() }
-      return itemOf(first, at < 0 ? count + at : at - 1)
-    }
-    case "length": {
-      if (!has(args, 1, name, mut problem)) return nothing()
-      return numeric(countOf(first) as f64)
-    }
-    case "index": {
-      if (!has(args, 2, name, mut problem)) return nothing()
-      for (let i = 0; i < countOf(first); i++) if (first.type == Type.List ? same(first.items[i], args[1]) : same(itemOf(first, i), args[1])) return numeric((i + 1) as f64)
-      return nothing()
-    }
-    case "append": {
-      if (args.length != 2 && args.length != 3) { problem = "append() needs a list and a value"; return nothing() }
-      const items: Value[] = []
-      for (let i = 0; i < countOf(args[0]); i++) items.push(itemOf(args[0], i))
-      items.push(copy(args[1]))
-      const how = args.length == 3 ? args[2].text : "auto"
-      const flags = how == "comma" ? COMMA as u8 : how == "space" ? 0 : how == "slash" ? SLASH as u8 : args[0].type == Type.List ? args[0].flags : 0
-      return { type: Type.List, items, flags }
-    }
-    case "quote": case "unquote": {
-      if (!has(args, 1, name, mut problem)) return nothing()
-      return { type: name == "quote" ? Type.Quoted : Type.Text, text: textOf(args[0]) }
-    }
-    case "rgb": case "rgba": {
-      if (args.length != 2 || args[0].type != Type.Text || args[0].text.includes("(")) return null
-      return faded(args[0].text, args[1], mut problem)
-    }
-    default: {
-      if (UNKNOWN.includes(name)) problem = `the function ${name}() is not supported yet`
-      return null
-    }
-  }
-}
-
-function has(args: Value[], count: i64, name: string, mut problem: string): bool {
-  if (args.length != count) problem = `${name}() needs ${count} values and got ${args.length}`
-  return args.length == count
-}
-function isNumber(value: Value, mut problem: string): bool {
-  if (value.type != Type.Number) problem = `${shown(value)} is not a number`
-  return value.type == Type.Number
-}
-function isMap(value: Value, mut problem: string): bool {
-  const is = value.type == Type.Map || value.type == Type.List && value.items.length == 0
-  if (!is) problem = `${shown(value)} is not a map`
-  return is
-}
-
-/// A map is a list of pairs, and anything else a list of itself.
-export function countOf(value: Value): i64 { return value.type == Type.List ? value.items.length : value.type == Type.Map ? value.items.length / 2 : 1 }
-export function itemOf(value: Value, at: i64): Value {
-  if (value.type == Type.List) return copy(value.items[at])
-  if (value.type != Type.Map) return copy(value)
-  return { type: Type.List, items: [copy(value.items[at * 2]), copy(value.items[at * 2 + 1])] }
-}
-
-/// `rgba(#123456, 0.5)`, which CSS does not know.
-function faded(color: string, alpha: Value, mut problem: string): Value {
-  let digits = color == "black" ? "000" : color == "white" ? "fff" : color.startsWith("#") ? color.slice(1, color.length) : ""
-  if (digits.length != 3 && digits.length != 6) {
-    problem = `the color ${color} cannot get another opacity; write it as #123456`
+extend Heap {
+  mut fail(message: string): Value {
+    if (this.problem == "") this.problem = message.clone()
     return nothing()
   }
-  let out = "rgba("
-  for (let i = 0; i < 3; i++) {
-    const high = hexOf(digits[digits.length == 3 ? i : i * 2])
-    const low = hexOf(digits[digits.length == 3 ? i : i * 2 + 1])
-    if (high < 0 || low < 0) { problem = `${color} is not a color`; return nothing() }
-    out += `${high * 16 + low}, `
+
+  // ---- making and reading ----
+
+  mut word(text: string): Value { return this.letters(text, Type.Text) }
+  mut quoted(text: string): Value { return this.letters(text, Type.Quoted) }
+  mut letters(text: string, type: Type): Value {
+    const start = this.chars.length as u32
+    this.chars.push(text)
+    return { type, start, end: this.chars.length as u32 }
   }
-  write(alpha, mut out, false)
-  out.push(")")
-  return word(out)
+  item(at: i64): Value { return this.items[at] }
+  text(value: Value): ref string { return this.chars.slice(value.start as i64, value.end) }
+
+  /// All that is on the stack from `from` on.
+  mut taken(from: i64, flags: i64): Value { return this.takenAs(from, flags, Type.List) }
+  mut takenAs(from: i64, flags: i64, type: Type): Value {
+    const start = this.items.length as u32
+    for (let i = from; i < this.stack.length; i++) this.items.push(this.stack[i])
+    while (this.stack.length > from) this.stack.pop()
+    return { type, flags: flags as u8, start, end: this.items.length as u32 }
+  }
+  /// Takes away what is on the stack from `from` on, and gives `value` back.
+  mut leave(from: i64, value: Value): Value {
+    while (this.stack.length > from) this.stack.pop()
+    return value
+  }
+  mut pair(a: Value, b: Value, flags: i64): Value { return this.pairAs(a, b, flags, Type.List) }
+  mut pairAs(a: Value, b: Value, flags: i64, type: Type): Value {
+    const start = this.items.length as u32
+    this.items.push(a)
+    this.items.push(b)
+    return { type, flags: flags as u8, start, end: start + 2 }
+  }
+
+  /// A map is a list of pairs, and anything else a list of itself.
+  countOf(value: Value): i64 {
+    if (value.type == Type.List) return (value.end - value.start) as i64
+    return value.type == Type.Map ? (value.end - value.start) as i64 / 2 : 1
+  }
+  mut itemOf(value: Value, at: i64): Value {
+    if (value.type == Type.List) return this.item(value.start as i64 + at)
+    if (value.type != Type.Map) return value
+    const spot = value.start as i64 + at * 2
+    return this.pair(this.item(spot), this.item(spot + 1), SPACE)
+  }
+  /// COMMA, SLASH, SPACE, or 0 if there is nothing to be separated.
+  separatorOf(value: Value): i64 {
+    if (value.type == Type.List) return (value.flags & (COMMA | SLASH | SPACE)) as i64
+    return value.type == Type.Map && value.end > value.start ? COMMA : 0
+  }
+  hasBrackets(value: Value): bool { return value.type == Type.List && (value.flags & BRACKETS) != 0 }
+  isMap(value: Value): bool { return value.type == Type.Map || value.type == Type.List && value.start == value.end }
+
+  /// Nothing of it would be seen.
+  isBlank(value: Value): bool {
+    if (value.type == Type.Null) return true
+    if (value.type == Type.Text) return value.start == value.end
+    if (value.type != Type.List || (value.flags & BRACKETS) != 0) return false
+    for (let i = value.start; i < value.end; i++) if (!this.isBlank(this.item(i))) return false
+    return true
+  }
+
+  /// Whether this is a text such as `var(--a)`, whose value only the browser knows. It could be any number of values if that `isVariable`.
+  isSpecial(value: Value, isVariable: bool): bool {
+    if (value.type == Type.Calc) return !isVariable
+    if (value.type != Type.Text || value.end - value.start < 6) return false
+    const text = this.text(value)
+    const open = text.indexOf("(")
+    if (open == null || open < 2 || open > 5) return false
+    switch (lower(text.slice(0, open))) {
+      case "var": case "attr": case "if": return true
+      case "calc": case "clamp": case "env": case "min": case "max": return !isVariable
+      default: return false
+    }
+  }
+
+  // ---- units ----
+
+  unitOf(value: Value): ref string { return this.units[value.unit as i64] }
+  mut unit(name: string): u16 {
+    for (let i = 0; i < this.units.length; i++) if (this.units[i] == name) return i as u16
+    this.units.push(name.clone())
+    return (this.units.length - 1) as u16
+  }
+  isComplex(unit: u16): bool { return unit > 7 && (this.units[unit as i64].includes("*") || this.units[unit as i64].includes("/")) }
+
+  /// What a number has to be multiplied with to be in another unit.
+  ratio(from: u16, to: u16): f64 | null {
+    if (from == to) return 1.0
+    if (!this.isComplex(from) && !this.isComplex(to)) return from == 0 || to == 0 ? null : factor(this.units[from as i64], this.units[to as i64])
+    const [above, below] = halves(this.units[from as i64])
+    const [up, down] = halves(this.units[to as i64])
+    if (above.length != up.length || below.length != down.length) return null
+    let all = 1.0
+    for (let half = 0; half < 2; half++) {
+      const others = half == 0 ? up : down
+      let used: bool[] = others.map(_ => false)
+      for (const one of half == 0 ? above : below) {
+        let found = false
+        for (let i = 0; i < others.length && !found; i++) {
+          if (used[i]) continue
+          const next = factor(one, others[i])
+          if (next == null) continue
+          if (half == 0) all *= next
+          else all /= next
+          used[i] = true
+          found = true
+        }
+        if (!found) return null
+      }
+    }
+    return all
+  }
+  /// The number of `value` in the unit `to`. If one of both has none, it stays.
+  inUnit(value: Value, to: u16): f64 | null {
+    if (value.unit == to || value.unit == 0 || to == 0) return value.number
+    const times = this.ratio(value.unit, to)
+    return times == null ? null : value.number * times
+  }
+
+  /// `a * b` or `a / b`, where units can cancel each other.
+  mut product(a: Value, b: Value, isDivision: bool): Value {
+    let number = isDivision ? a.number / b.number : a.number * b.number
+    if (b.unit == 0) return numeric(number, a.unit)
+    if (a.unit == 0 && !isDivision) return numeric(number, b.unit)
+    if (a.unit == b.unit && isDivision) return numeric(number)
+    const [above, below] = halves(this.units[a.unit as i64])
+    const [up, down] = halves(this.units[b.unit as i64])
+    const others = isDivision ? down : up
+    const under = isDivision ? up : down
+    const top: string[] = []
+    const bottom: string[] = []
+    let usedUnder: bool[] = under.map(_ => false)
+    let usedBelow: bool[] = below.map(_ => false)
+    for (const one of above) {
+      let found = false
+      for (let i = 0; i < under.length && !found; i++) {
+        const times = usedUnder[i] ? null : factor(one, under[i])
+        if (times == null) continue
+        number *= times
+        usedUnder[i] = true
+        found = true
+      }
+      if (!found) top.push(one)
+    }
+    for (const one of others) {
+      let found = false
+      for (let i = 0; i < below.length && !found; i++) {
+        const times = usedBelow[i] ? null : factor(one, below[i])
+        if (times == null) continue
+        number *= times
+        usedBelow[i] = true
+        found = true
+      }
+      if (!found) top.push(one)
+    }
+    for (let i = 0; i < below.length; i++) if (!usedBelow[i]) bottom.push(below[i])
+    for (let i = 0; i < under.length; i++) if (!usedUnder[i]) bottom.push(under[i])
+    return numeric(number, this.unit(bottom.length == 0 ? top.join("*") : `${top.join("*")}/${bottom.join("*")}`))
+  }
+
+  /// As `math.unit()` says it.
+  unitText(value: Value): string {
+    const [above, below] = halves(this.units[value.unit as i64])
+    if (below.length == 0) return above.join("*")
+    if (above.length == 0) return below.length == 1 ? `${below[0]}^-1` : `(${below.join("*")})^-1`
+    return `${above.join("*")}/${below.length == 1 ? below[0].clone() : `(${below.join("*")})`}`
+  }
+
+  // ---- as CSS ----
+
+  /// The value as CSS in a new text.
+  mut css(value: Value): string {
+    let out = ""
+    this.write(value, mut out, Look.Css)
+    return out
+  }
+  mut bare(value: Value): string {
+    let out = ""
+    this.write(value, mut out, Look.Bare)
+    return out
+  }
+  /// For messages, and for `meta.inspect`.
+  mut shown(value: Value): string {
+    let out = ""
+    this.write(value, mut out, Look.Inspect)
+    return out
+  }
+
+  mut write(value: Value, mut out: string, look: Look) {
+    switch (value.type) {
+      case Type.Null: if (look == Look.Inspect) out.push("null")
+      case Type.True: out.push("true")
+      case Type.False: out.push("false")
+      case Type.Number: {
+        if (value.start != 0) {
+          this.write(this.item(value.start as i64 - 1), mut out, look)
+          out.push("/")
+          this.write(this.item(value.start), mut out, look)
+          return
+        }
+        if (!isFinite(value.number) || this.isComplex(value.unit)) {
+          out.push("calc(")
+          this.writeSum(value, mut out, look)
+          out.push(")")
+          return
+        }
+        writeNumber(value.number, mut out, look == Look.Inspect)
+        const unit = this.units[value.unit as i64]
+        // `1e3` would be another number.
+        const after = unit.length > 2 && unit[1] == "-" ? 2 : 1
+        if (unit.length > 1 && (unit[0] | 32) == "e" && unit[after] >= "0" && unit[after] <= "9") {
+          out.push("\\65 ")
+          out.push(unit.slice(1, unit.length))
+        } else out.push(unit)
+      }
+      case Type.Text: writeWord(this.text(value), mut out)
+      case Type.Quoted: {
+        if (look == Look.Bare) writeWord(this.text(value), mut out)
+        else writeQuoted(this.text(value), mut out)
+      }
+      case Type.List: this.writeList(value, mut out, look)
+      case Type.Map: {
+        if (look != Look.Inspect) {
+          this.fail(`${this.shown(value)} is no value for CSS`)
+          return
+        }
+        out.push("(")
+        for (let i = value.start; i < value.end; i++) {
+          if (i > value.start) out.push((i - value.start) % 2 == 0 ? ", " : ": ")
+          const item = this.item(i)
+          const needs = item.type == Type.List && (item.flags & COMMA) != 0 && (item.flags & BRACKETS) == 0
+          if (needs) out.push("(")
+          this.write(item, mut out, look)
+          if (needs) out.push(")")
+        }
+        out.push(")")
+      }
+      case Type.Color: this.writeColor(value, mut out, look == Look.Inspect)
+      case Type.Calc: {
+        out.push(this.text(this.item(value.start)))
+        out.push("(")
+        for (let i = value.start + 1; i < value.end; i++) {
+          if (i > value.start + 1) out.push(", ")
+          this.writeSum(this.item(i), mut out, look)
+        }
+        out.push(")")
+      }
+      case Type.Operation: this.writeSum(value, mut out, look)
+      case Type.Function: case Type.Mixin: {
+        const what = value.type == Type.Mixin ? "mixin" : "function"
+        if (look != Look.Inspect) this.fail(`a ${what} is no value for CSS`)
+        else {
+          out += `get-${what}("${this.text(this.item(value.end))}")`
+        }
+      }
+    }
+  }
+
+  mut writeList(value: Value, mut out: string, look: Look) {
+    const hasBrackets = (value.flags & BRACKETS) != 0
+    const isInspect = look == Look.Inspect
+    if (value.start == value.end && !hasBrackets) {
+      if (!isInspect) this.fail("() is no value for CSS")
+      out.push("()")
+      return
+    }
+    const separator = (value.flags & (COMMA | SLASH | SPACE)) as i64
+    const isSingle = isInspect && value.end - value.start == 1 && (separator == COMMA || separator == SLASH)
+    if (hasBrackets) out.push("[")
+    else if (isSingle) out.push("(")
+    let isNext = false
+    for (let i = value.start; i < value.end; i++) {
+      const item = this.item(i)
+      if (!isInspect && this.isBlank(item)) continue
+      if (isNext) out.push(separator == COMMA ? ", " : separator == SLASH ? " / " : separator == SPACE ? " " : "")
+      isNext = true
+      let needs = false
+      if (isInspect && item.type == Type.List && item.end - item.start > 1 && (item.flags & BRACKETS) == 0) {
+        const inner = (item.flags & (COMMA | SLASH | SPACE)) as i64
+        needs = separator == COMMA ? inner == COMMA : separator == SLASH ? inner == COMMA || inner == SLASH : inner != 0
+      }
+      if (needs) out.push("(")
+      this.write(item, mut out, look)
+      if (needs) out.push(")")
+    }
+    if (isSingle) out.push(separator == COMMA ? "," : "/")
+    if (hasBrackets) out.push("]")
+    else if (isSingle) out.push(")")
+  }
+
+  /// A part of a `calc()`.
+  mut writeSum(value: Value, mut out: string, look: Look) {
+    if (value.type == Type.Number && (!isFinite(value.number) || this.isComplex(value.unit))) {
+      const [above, below] = halves(this.units[value.unit as i64])
+      let first = 0
+      if (!isFinite(value.number)) out.push(isNaN(value.number) ? "NaN" : value.number > 0.0 ? "infinity" : "-infinity")
+      else {
+        writeNumber(value.number, mut out, look == Look.Inspect)
+        if (above.length > 0) { out.push(above[0]); first = 1 }
+      }
+      for (let i = first; i < above.length; i++) out += ` * 1${above[i]}`
+      for (const one of below) out += ` / 1${one}`
+      return
+    }
+    if (value.type != Type.Operation) {
+      this.write(value, mut out, look)
+      return
+    }
+    const sign = value.flags
+    const left = this.item(value.start)
+    const right = this.item(value.start as i64 + 1)
+    const isStrong = sign == "*" || sign == "/"
+    const leftNeeds = left.type == Type.Operation && isStrong && (left.flags == "+" || left.flags == "-")
+    if (leftNeeds) out.push("(")
+    this.writeSum(left, mut out, look)
+    if (leftNeeds) out.push(")")
+    out.push(sign == "+" ? " + " : sign == "-" ? " - " : sign == "*" ? " * " : " / ")
+    let rightNeeds = false
+    if (right.type == Type.Operation) rightNeeds = sign == "/" || sign != "+" && (right.flags == "+" || right.flags == "-")
+    else if (sign == "/" && right.type == Type.Number) rightNeeds = isFinite(right.number) ? this.isComplex(right.unit) : right.unit != 0
+    if (rightNeeds) out.push("(")
+    this.writeSum(right, mut out, look)
+    if (rightNeeds) out.push(")")
+  }
+
+  // ---- colors ----
+
+  mut color(paint: Paint, flags: i64 = 0): Value {
+    const start = this.items.length as u32
+    this.items.push(paint.hasA ? numeric(paint.a) : nothing())
+    this.items.push(paint.hasB ? numeric(paint.b) : nothing())
+    this.items.push(paint.hasC ? numeric(paint.c) : nothing())
+    this.items.push(paint.hasAlpha ? numeric(paint.alpha) : nothing())
+    return { type: Type.Color, flags: flags as u8, unit: paint.space as i64 as u16, start, end: start + 4 }
+  }
+  /// One that is written as `text`.
+  mut colorAs(paint: Paint, text: string): Value {
+    let value = this.color(paint, ORIGINAL)
+    const own = this.word(text)
+    this.items.push(own)
+    return value
+  }
+  paint(value: Value): Paint {
+    const at = value.start as i64
+    const a = this.item(at)
+    const b = this.item(at + 1)
+    const c = this.item(at + 2)
+    const alpha = this.item(at + 3)
+    return {
+      space: SPACES[value.unit as i64], a: a.number, b: b.number, c: c.number, alpha: alpha.number,
+      hasA: a.type == Type.Number, hasB: b.type == Type.Number, hasC: c.type == Type.Number, hasAlpha: alpha.type == Type.Number,
+    }
+  }
+
+  mut writeColor(value: Value, mut out: string, isInspect: bool) {
+    const paint = this.paint(value)
+    const { space, a, b, c, alpha, hasA, hasB, hasC, hasAlpha } = paint
+    const isOpaque = hasAlpha && isClose(alpha, 1.0)
+    if (isLegacy(space) && hasA && hasB && hasC && hasAlpha) {
+      if (!inGamut(paint) && !isInspect || space == Space.Hsl) return writeHsl(paint, mut out)
+      if (isInspect && space == Space.Hwb) {
+        out.push("hwb(")
+        writeChannel(a, "", mut out)
+        out.push(" ")
+        writeChannel(b, "%", mut out)
+        out.push(" ")
+        writeChannel(c, "%", mut out)
+        if (!isOpaque) { out.push(" / "); writeNumber(alpha, mut out) }
+        out.push(")")
+        return
+      }
+      if ((value.flags & RGB) != 0) return writeRgb(paint, mut out)
+      if ((value.flags & ORIGINAL) != 0) { out.push(this.text(this.item(value.end))); return }
+      const rgb = toSpace(paint, Space.Rgb)
+      if (isOpaque && isHex(rgb.a) && isHex(rgb.b) && isHex(rgb.c)) {
+        const all = (round(rgb.a) as i64) << 16 | (round(rgb.b) as i64) << 8 | round(rgb.c) as i64
+        const name = rgbName(all)
+        if (name != "") out.push(name)
+        else {
+          out.push("#")
+          for (let shift = 20; shift >= 0; shift -= 4) out.push(HEX.slice(all >> shift & 15, (all >> shift & 15) + 1))
+        }
+        return
+      }
+      if (space == Space.Hwb) writeHsl(paint, mut out)
+      else writeRgb(paint, mut out)
+      return
+    }
+    const isLab = space == Space.Lab || space == Space.Oklab
+    const isLch = space == Space.Lch || space == Space.Oklch
+    if (isLegacy(space) || isLab || isLch) {
+      const most = space == Space.Oklab || space == Space.Oklch ? 1.0 : 100.0
+      if (!isInspect && (isLab || isLch)) {
+        const isOutside = !(a >= 0.0 || isClose(a, 0.0)) || !(a <= most || isClose(a, most))
+        const isNegative = isLch && isLess(b, 0.0)
+        if (isOutside && hasB && hasC || isNegative && hasA && hasB) {
+          out += `color-mix(in ${spaceName(space)}, `
+          writeFunction(toSpace(paint, Space.XyzD65), mut out)
+          out.push(" 100%, black)")
+          return
+        }
+      }
+      out += `${spaceName(space)}(`
+      if (!isInspect && (isLab || isLch) && (isLess(a, 0.0) || isLess(100.0, a) || isLch && isLess(b, 0.0))) out.push("from black ")
+      const isAngle = space == Space.Hsl || space == Space.Hwb
+      if (!hasA) out.push("none")
+      else if (isLab || isLch) { writeNumber(a * 100.0 / most, mut out); out.push("%") }
+      else writeChannel(a, isAngle ? "deg" : "", mut out)
+      out.push(" ")
+      if (hasB) writeChannel(b, isAngle ? "%" : "", mut out)
+      else out.push("none")
+      out.push(" ")
+      if (hasC) writeChannel(c, isAngle ? "%" : isLch ? "deg" : "", mut out)
+      else out.push("none")
+      writeAlpha(paint, mut out)
+      out.push(")")
+      return
+    }
+    writeFunction(paint, mut out)
+  }
+
+  // ---- operators ----
+
+  same(a: Value, b: Value): bool {
+    if (isWord(a)) return isWord(b) && a.end - a.start == b.end - b.start && (a.start == b.start || this.text(a) == this.text(b))
+    if (a.type != b.type) return this.isMap(a) && this.isMap(b) && a.start == a.end && b.start == b.end && !this.hasBrackets(a) && !this.hasBrackets(b)
+    switch (a.type) {
+      case Type.Number: {
+        if (a.unit == b.unit) return isClose(a.number, b.number)
+        if (a.unit == 0 || b.unit == 0) return false
+        const times = this.ratio(b.unit, a.unit)
+        return times != null && isClose(a.number, b.number * times)
+      }
+      case Type.List: case Type.Calc: case Type.Operation: {
+        if (a.end - a.start != b.end - b.start || a.flags != b.flags && (a.flags & ~ARGS) != (b.flags & ~ARGS)) return false
+        if (a.start == b.start) return true
+        for (let i = 0; i < (a.end - a.start) as i64; i++) if (!this.same(this.item(a.start as i64 + i), this.item(b.start as i64 + i))) return false
+        return true
+      }
+      case Type.Map: {
+        if (a.end - a.start != b.end - b.start) return false
+        if (a.start == b.start) return true
+        for (let i = a.start as i64; i < a.end as i64; i += 2) {
+          const at = this.keyAt(b, this.item(i))
+          if (at < 0 || !this.same(this.item(i + 1), this.item(at + 1))) return false
+        }
+        return true
+      }
+      case Type.Color: {
+        const one = this.paint(a)
+        const two = this.paint(b)
+        if (isLegacy(one.space) && isLegacy(two.space)) {
+          if (one.space != two.space && (!one.hasA || !one.hasB || !one.hasC || !two.hasA || !two.hasB || !two.hasC)) return false
+          const x = toSpace(one, Space.Rgb)
+          const y = toSpace(two, Space.Rgb)
+          if (one.space == two.space && (one.hasA != two.hasA || one.hasB != two.hasB || one.hasC != two.hasC)) return false
+          return isClose(x.a, y.a) && isClose(x.b, y.b) && isClose(x.c, y.c) && x.hasAlpha == y.hasAlpha && isClose(x.alpha, y.alpha)
+        }
+        return one.space == two.space && one.hasA == two.hasA && one.hasB == two.hasB && one.hasC == two.hasC && one.hasAlpha == two.hasAlpha
+          && isClose(one.a, two.a) && isClose(one.b, two.b) && isClose(one.c, two.c) && isClose(one.alpha, two.alpha)
+      }
+      case Type.Function: case Type.Mixin: return a.start == b.start && a.flags == b.flags && this.text(this.item(a.end)) == this.text(this.item(b.end))
+      default: return true
+    }
+  }
+
+  /// Where a key is in `items`, or -1.
+  keyAt(map: Value, key: Value): i64 {
+    if (map.type != Type.Map) return -1
+    if (isWord(key)) {
+      const text = this.text(key)
+      const size = key.end - key.start
+      if (size == 0) {
+        for (let i = map.start as i64; i < map.end as i64; i += 2) if (this.items[i].start == this.items[i].end && isWord(this.items[i])) return i
+        return -1
+      }
+      // Names in one map often differ only at their end.
+      const last = text[text.length - 1]
+      for (let i = map.start as i64; i < map.end as i64; i += 2) {
+        const { start, end, type } = this.items[i]
+        if (end - start == size && (type == Type.Text || type == Type.Quoted) && this.chars[end as i64 - 1] == last && this.text(this.items[i]) == text) return i
+      }
+      return -1
+    }
+    for (let i = map.start as i64; i < map.end as i64; i += 2) if (this.same(this.item(i), key)) return i
+    return -1
+  }
+
+  /// The signs are those of the style sheet, and `=` for that of old filters.
+  mut operate(sign: string, left: Value, right: Value): Value {
+    if (sign == "==") return truth(this.same(left, right))
+    if (sign == "!=") return truth(!this.same(left, right))
+    if (left.type == Type.Number && right.type == Type.Number && sign != "=") return this.calculate(sign, left, right)
+    if (sign == "+" || sign == "-" || sign == "/" || sign == "=") {
+      const isOdd = (type: Type, other: Type) => type == Type.Color && (other == Type.Color || other == Type.Number) || type == Type.Number && other == Type.Color
+      const isCalc = (left.type == Type.Calc || right.type == Type.Calc) && sign != "/" && sign != "="
+        && !(sign == "+" && (isWord(left) || isWord(right))) && (left.type == Type.Calc || left.type == Type.Number)
+      if (sign == "=" || !isOdd(left.type, right.type) && !isCalc) {
+        // Texts are put together.
+        let text = ""
+        if (sign == "+" && isWord(left)) text.push(this.text(left))
+        else this.write(left, mut text, Look.Css)
+        if (sign != "+") text.push(sign)
+        if (sign == "+" && isWord(right)) text.push(this.text(right))
+        else this.write(right, mut text, Look.Css)
+        const isQuoted = sign == "+" && (left.type == Type.Quoted || left.type != Type.Text && right.type == Type.Quoted)
+        return this.letters(text, isQuoted ? Type.Quoted : Type.Text)
+      }
+    }
+    return this.fail(`cannot calculate ${this.shown(left)} ${sign} ${this.shown(right)}`)
+  }
+
+  mut calculate(sign: string, left: Value, right: Value): Value {
+    const a = left.number
+    if (sign == "*") return this.product(left, right, false)
+    if (sign == "/") return this.product(left, right, true)
+    const unit = left.unit == 0 ? right.unit : left.unit
+    const b = this.inUnit(right, left.unit)
+    if (b == null) return this.fail(`the units of ${this.shown(left)} ${sign} ${this.shown(right)} do not fit together`)
+    switch (sign) {
+      case "+": return numeric(a + b, unit)
+      case "-": return numeric(a - b, unit)
+      case "%": return numeric(modulo(a, b), unit)
+      case "<": return truth(isLess(a, b))
+      case ">": return truth(isLess(b, a))
+      case "<=": return truth(a < b || isClose(a, b))
+      default: return truth(a > b || isClose(a, b))
+    }
+  }
 }
-function hexOf(byte: u8): i64 {
-  if (isDigit(byte)) return byte as i64 - 48
-  const letter = (byte | 32) as i64 - 87
-  return letter >= 10 && letter < 16 ? letter : -1
+
+function isHex(channel: f64): bool { return isWhole(channel) && !isLess(channel, 0.0) && isLess(channel, 256.0) }
+
+function writeChannel(channel: f64, unit: string, mut out: string) {
+  if (isFinite(channel)) {
+    writeNumber(channel, mut out)
+    out.push(unit)
+    return
+  }
+  out.push("calc(")
+  out.push(isNaN(channel) ? "NaN" : channel > 0.0 ? "infinity" : "-infinity")
+  if (unit != "") out += ` * 1${unit}`
+  out.push(")")
+}
+function writeAlpha(paint: Paint, mut out: string) {
+  if (paint.hasAlpha && isClose(paint.alpha, 1.0)) return
+  out.push(" / ")
+  if (paint.hasAlpha) writeChannel(paint.alpha, "", mut out)
+  else out.push("none")
+}
+/// `color(srgb 1 0 0)`
+function writeFunction(paint: Paint, mut out: string) {
+  out += `color(${spaceName(paint.space)} `
+  if (paint.hasA) writeChannel(paint.a, "", mut out)
+  else out.push("none")
+  out.push(" ")
+  if (paint.hasB) writeChannel(paint.b, "", mut out)
+  else out.push("none")
+  out.push(" ")
+  if (paint.hasC) writeChannel(paint.c, "", mut out)
+  else out.push("none")
+  writeAlpha(paint, mut out)
+  out.push(")")
+}
+function writeRgb(paint: Paint, mut out: string) {
+  const { a, b, c } = toSpace(paint, Space.Rgb)
+  const isOpaque = isClose(paint.alpha, 1.0)
+  out.push(isOpaque ? "rgb(" : "rgba(")
+  const isInt = isFinite(a) && isFinite(b) && isFinite(c) && round(a) == a && round(b) == b && round(c) == c
+  writeChannel(isInt ? a : a * 100.0 / 255.0, isInt ? "" : "%", mut out)
+  out.push(", ")
+  writeChannel(isInt ? b : b * 100.0 / 255.0, isInt ? "" : "%", mut out)
+  out.push(", ")
+  writeChannel(isInt ? c : c * 100.0 / 255.0, isInt ? "" : "%", mut out)
+  if (!isOpaque) { out.push(", "); writeNumber(paint.alpha, mut out) }
+  out.push(")")
+}
+function writeHsl(paint: Paint, mut out: string) {
+  const { a, b, c } = toSpace(paint, Space.Hsl)
+  const isOpaque = isClose(paint.alpha, 1.0)
+  out.push(isOpaque ? "hsl(" : "hsla(")
+  writeChannel(a, "", mut out)
+  out.push(", ")
+  writeChannel(b, "%", mut out)
+  out.push(", ")
+  writeChannel(c, "%", mut out)
+  if (!isOpaque) { out.push(", "); writeNumber(paint.alpha, mut out) }
+  out.push(")")
 }

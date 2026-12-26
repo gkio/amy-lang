@@ -1,0 +1,129 @@
+//! Selectors as values: `&`, and the functions of `sass:selector`. Pure.
+import { newExtender } from "./extend"
+import { Do } from "./functions"
+import { piecesOf } from "./media"
+import { Sort, newBook } from "./selector"
+import { COMMA, SPACE } from "./sheet"
+import { Heap, Type, Value, isWord, nothing, truth } from "./value"
+
+extend Heap {
+  /// A list with commas of lists with spaces.
+  mut selectorValue(text: string): Value {
+    const mark = this.stack.length
+    for (const one of piecesOf(text, ",")) {
+      const row = this.stack.length
+      for (const piece of piecesOf(one, 32)) {
+        if (piece == "") continue
+        const own = this.word(piece)
+        this.stack.push(own)
+      }
+      const made = this.taken(row, SPACE)
+      this.stack.push(made)
+    }
+    return this.taken(mark, COMMA)
+  }
+  /// The selector that a value stands for.
+  mut selectorText(value: Value, name: string): string {
+    if (isWord(value)) return this.text(value).clone()
+    let out = ""
+    let isFine = value.type == Type.List && value.start != value.end
+    const separator = this.separatorOf(value)
+    if (isFine) for (let i = value.start; i < value.end; i++) {
+      const one = this.item(i)
+      if (i > value.start) out.push(separator == COMMA ? ", " : " ")
+      if (isWord(one)) out.push(this.text(one))
+      else if (separator == COMMA && one.type == Type.List && this.separatorOf(one) == SPACE) {
+        for (let k = one.start; k < one.end; k++) {
+          const part = this.item(k)
+          if (!isWord(part)) { isFine = false; continue }
+          if (k > one.start) out.push(" ")
+          out.push(this.text(part))
+        }
+      } else isFine = false
+    }
+    if (!isFine) this.fail(`$${name}: ${this.shown(value)} is no selector`)
+    return out
+  }
+
+  /// Those functions whose values are on the stack from `from` on.
+  mut selecting(job: Do, from: i64): Value {
+    const count = this.stack.length - from
+    const a = this.stack[from]
+    const b = count > 1 ? this.stack[from + 1] : nothing()
+    const c = count > 2 ? this.stack[from + 2] : nothing()
+    let extender = newExtender(newBook())
+    if (job == Do.SelectorNest || job == Do.SelectorAppend) {
+      if (this.countOf(a) == 0) return this.fail("$selectors: this needs at least one selector")
+      let all: i64[] = []
+      for (let i = 0; i < this.countOf(a); i++) {
+        const text = this.selectorText(this.item(a.start as i64 + i), "selectors")
+        extender.book.mayHaveParent = job == Do.SelectorNest
+        const own = extender.book.read(text)
+        if (extender.book.problem != "") return this.fail(`$selectors: ${extender.book.problem}`)
+        if (job == Do.SelectorNest || i == 0) { all = extender.book.nest(own, all, true); continue }
+        const joined: i64[] = []
+        for (const one of own) {
+          const { signs } = extender.book.complexes[one]
+          const parts = extender.book.partsOf(one)
+          const simples = parts.length == 0 ? [] : extender.book.compounds[parts[0].compound].simples.map(x => x)
+          const { sort, spaceKind } = extender.book.simples[simples.length == 0 ? 0 : simples[0]]
+          if (signs > 0 || parts.length == 0 || sort == Sort.Universal || sort == Sort.Type && spaceKind > 0) return this.fail(`${text} cannot be added to something`)
+          const more: i64[] = []
+          const suffix = sort == Sort.Type ? extender.book.simples[simples[0]].name.clone() : ""
+          more.push(extender.book.simpleOf({ sort: Sort.Parent, text: `&${suffix}`, name: suffix }))
+          for (let k = sort == Sort.Type ? 1 : 0; k < simples.length; k++) more.push(simples[k])
+          parts[0] = { compound: extender.book.compoundOf(more), signs: parts[0].signs }
+          joined.push(extender.book.complexOf(0, parts))
+        }
+        all = extender.book.nest(joined, all, true)
+      }
+      if (extender.book.problem != "") return this.fail(`$selectors: ${extender.book.problem}`)
+      return this.selectorValue(extender.book.written(all, true))
+    }
+
+    extender.book.mayHaveParent = false
+    const names = job == Do.IsSuperselector ? ["super", "sub", ""] : job == Do.SelectorUnify ? ["selector1", "selector2", ""]
+      : job == Do.SelectorExtend ? ["selector", "extendee", "extender"] : ["selector", "original", "replacement"]
+    const lists: i64[][] = []
+    for (let i = 0; i < count; i++) {
+      const text = this.selectorText(i == 0 ? a : i == 1 ? b : c, names[i])
+      if (job == Do.SimpleSelectors) lists.push([extender.book.readCompound(text)])
+      else lists.push(extender.book.read(text))
+      if (extender.book.problem != "") return this.fail(`$${names[i]}: ${extender.book.problem}`)
+    }
+    switch (job) {
+      case Do.SelectorParse: return this.selectorValue(extender.book.written(lists[0], true))
+      case Do.IsSuperselector: return truth(extender.book.covers(lists[0], lists[1]))
+      case Do.SimpleSelectors: {
+        const mark = this.stack.length
+        for (const at of extender.book.compounds[lists[0][0]].simples) {
+          const own = this.word(extender.book.simples[at].text)
+          this.stack.push(own)
+        }
+        return this.taken(mark, COMMA)
+      }
+      case Do.SelectorUnify: {
+        const all: i64[] = []
+        for (const one of lists[0]) for (const two of lists[1]) {
+          const made = extender.book.unify([one, two])
+          if (made != null) for (const id of made) all.push(id)
+        }
+        return all.length == 0 ? nothing() : this.selectorValue(extender.book.written(all, true))
+      }
+      default: {
+        const own = lists[0].map(x => x)
+        const made = extender.extended(own, lists[1], lists[2], job == Do.SelectorReplace)
+        if (extender.book.problem != "") return this.fail(extender.book.problem)
+        return this.selectorValue(extender.book.written(made, true))
+      }
+    }
+  }
+}
+
+/// Whether `selecting` answers it.
+export function isSelecting(job: Do): bool {
+  switch (job) {
+    case Do.IsSuperselector: case Do.SimpleSelectors: case Do.SelectorParse: case Do.SelectorNest: case Do.SelectorAppend: case Do.SelectorExtend: case Do.SelectorReplace: case Do.SelectorUnify: return true
+    default: return false
+  }
+}

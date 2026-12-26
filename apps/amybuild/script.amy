@@ -3,7 +3,7 @@
 
 import { unescaped } from "../jsparse/characters"
 import { check } from "../jsparse/check"
-import { parse } from "../jsparse/parse"
+import { DEEPEST, parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
 import { AWAIT, AWAIT_USING, CONST, HAS_DECLARATION, HAS_NAME, Kind, Tree } from "../jsparse/tree"
 
@@ -15,7 +15,7 @@ export enum Use { Static, Dynamic, Accept, Require, Whole }
 export struct Request { start: i64, end: i64, spec: string, use: Use }
 
 /// `import.meta.glob(patterns, { eager, import, query })`.
-export struct Glob { start: i64, end: i64, patterns: string[], eager: bool = false, name: string = "", query: string = "" }
+export struct Glob { start: i64, end: i64, patterns: string[], eager: bool = false, name: string = "", query: string = "", base: string = "" }
 
 /// A place in the text of a module.
 export struct Span {
@@ -36,6 +36,10 @@ export struct Export { request: i64, name: Span, local: Span, whole: bool, live:
 /// With a symbol, its name.
 export struct Edit { start: i64, end: i64, text: string, request: i64 = -1, symbol: i64 = -1 }
 
+/// Something that a module exports and that never changes, as JavaScript. If it has `writers`, these functions of the module can
+/// change it, so it only holds if nobody else asks for one of them.
+export struct Fixed { name: string, value: string, writers: string[] = [] }
+
 export struct Script {
   requests: Request[] = []
   imports: Import[] = []
@@ -52,14 +56,22 @@ export struct Script {
   accepts: bool = false
   /// It has only functions and constants, so nobody can tell whether it ran once or twice.
   plain: bool = false
+  /// It has decorators or `accessor`, which no browser knows.
+  decorated: bool = false
   /// It is written for Node: `require` and `module.exports`.
   common: bool = false
   /// It does what a module must not, such as `010` or `with`.
   loose: bool = false
   /// It was TypeScript.
   typed: bool = false
+  /// For a build: what others can use without asking.
+  fixed: Fixed[] = []
+  /// Values stand where there were names, so some of its branches may never run.
+  folds: bool = false
   /// Empty if there is nothing wrong.
   error: string = ""
+  /// Where it may fail in a browser that it is built for.
+  doubt: string = ""
 }
 
 /// `text`, with `line:column` in front of the reason and the line below it.
@@ -79,15 +91,15 @@ export function problemAt(text: string, at: i64, message: string): string {
   return `${line}:${column}: ${message}\n\n${text.slice(start, end)}\n${" ".repeat(at - start)}^`
 }
 
-export function readScript(text: string): Script {
+export function readScript(text: string, deepest: i64 = DEEPEST): Script {
   let script: Script = {}
-  let tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  let tree = parse(text.clone(), Language.JavaScript, Goal.Module, deepest)
   let problem = check(tree, Language.JavaScript)
   if (problem != null) {
     script.error = problemAt(text, problem.at, problem.message)
     // Old code for Node may do what a module must not.
     if (!text.includes("exports")) return script
-    tree = parse(text.clone(), Language.JavaScript, Goal.Script)
+    tree = parse(text.clone(), Language.JavaScript, Goal.Script, deepest)
     if (check(tree, Language.JavaScript) != null) return script
     script.error = ""
     script.loose = true
@@ -130,6 +142,7 @@ export function describe(tree: Tree, dead: Span[], mut script: Script) {
         bound(tree, tree.firstPart(node), mut assigned)
         if (tree.has(node, AWAIT)) mayWait = true
       case Kind.Await: mayWait = true
+      case Kind.Decorator: case Kind.Accessor: script.decorated = true
       case Kind.Variables: if ((tree.flags(node) & 7) == AWAIT_USING) mayWait = true
       default: {}
     }
@@ -365,6 +378,8 @@ function readImportCall(tree: Tree, node: i64, mut script: Script) {
 function readAccept(tree: Tree, node: i64, mut script: Script) {
   const callee = tree.firstPart(node)
   const name = tree.source(callee)
+  // Whoever takes a new version of some exports takes the module.
+  if (name == "import.meta.hot.acceptExports" || name == "import.meta.hot?.acceptExports") { script.accepts = true; return }
   if (name != "import.meta.hot.accept" && name != "import.meta.hot?.accept") return
   const parts = tree.parts(node)
   const first = parts.length > 1 ? parts[1] : 0
@@ -380,15 +395,21 @@ function readGlob(tree: Tree, node: i64, mut script: Script) {
   if (parts.length < 2) return
   let glob: Glob = { start: tree.start(node), end: tree.end(node), patterns: [] }
   const all = tree.kind(parts[1]) == Kind.Array ? tree.parts(parts[1]) : [parts[1]]
-  for (const one of all) if (tree.kind(one) == Kind.String) glob.patterns.push(content(tree, one))
+  for (const one of all) {
+    const isPlain = tree.kind(one) == Kind.String || tree.kind(one) == Kind.Template && tree.parts(one).length == 1
+    if (isPlain) glob.patterns.push(content(tree, one))
+    else if (script.error == "") script.error = problemAt(tree.text, tree.start(one), "this pattern has to be a text as it is, since the files are looked for before the script runs")
+  }
   if (parts.length > 2 && tree.kind(parts[2]) == Kind.Object) {
     for (const part of tree.parts(parts[2])) {
       if (tree.kind(part) != Kind.Property) continue
       const key = tree.source(tree.firstPart(part))
       const value = part - 1
       const text = tree.kind(value) == Kind.String ? content(tree, value) : ""
+      if (!["eager", "import", "base", "query", "as", "exhaustive", "caseSensitive"].includes(key) && script.error == "") script.error = problemAt(tree.text, tree.start(part), `import.meta.glob knows no option ${key}`)
       if (key == "eager") glob.eager = tree.kind(value) == Kind.True
       if (key == "import") glob.name = text
+      if (key == "base") glob.base = text
       if (key == "query") glob.query = text.startsWith("?") ? text : `?${text}`
       if (key == "as") { glob.query = `?${text}`; glob.name = "default" }
     }
@@ -398,15 +419,23 @@ function readGlob(tree: Tree, node: i64, mut script: Script) {
   script.globs.push(glob)
 }
 
+/// `file`, which is seen from the folder `base`, as the module itself would import it.
+export function within(base: string, file: string): string {
+  if (base == "") return file.clone()
+  const start = base.startsWith("/") || base.startsWith("./") || base.startsWith("../") ? base.clone() : `./${base}`
+  return `${start}${start.endsWith("/") ? "" : "/"}${file.startsWith("./") ? file.slice(2, file.length) : file}`
+}
+
 /// Puts an object with all that a glob has found in its place. `files` are as the script would import them.
 export function expand(mut script: Script, at: i64, files: string[]) {
   const { start, end, eager } = script.globs[at]
   const name = script.globs[at].name.clone()
   const query = script.globs[at].query.clone()
+  const base = script.globs[at].base.clone()
   const field = name == "" || name == "*" ? "" : `[${JSON.stringify(name)}]`
   script.edits.push({ start, end, text: "({" })
   for (const file of files) {
-    script.requests.push({ start, end: start, spec: `${file}${query}`, use: eager ? Use.Whole : Use.Dynamic })
+    script.requests.push({ start, end: start, spec: `${within(base, file)}${query}`, use: eager ? Use.Whole : Use.Dynamic })
     const to = script.requests.length - 1
     script.edits.push({ start: end, end, text: `${JSON.stringify(file)}:${eager ? "__e.ns(" : "()=>__e.load("}` })
     script.edits.push({ start: end, end, text: "", request: to })

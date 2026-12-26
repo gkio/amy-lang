@@ -1,72 +1,314 @@
 import { args, quit } from "process"
+import { Channel, Sender } from "channels"
 import { now } from "clock"
-import { build, store } from "./build"
-import { EnvPlan, filledIn } from "./env"
-import { openProject } from "./project"
+import { LibraryPlan, build, store } from "./build"
+import { EnvPlan, copyOf, filledIn } from "./env"
+import { Event, Start, runHost } from "./host"
+import { News, Question } from "./news"
+import { Plugins, pluginsOf } from "./plugins"
+import { preview } from "./preview"
+import { Project, openProject } from "./project"
+import { watchFiles } from "fs"
 import { routesOf } from "./proxy"
+import { realOf } from "./real"
+import { EMPTY, Resolver, Way, folderOf, newResolver } from "./resolve"
 import { serve } from "./server"
+import { Input, Settings, configIn } from "./settings"
+import { Mutex } from "shared"
+import { Group } from "tasks"
+import { keptAt } from "./folders"
 
-const USAGE = "usage: amybuild dev [folder] [--port N] [--host 0.0.0.0] [--proxy /api/=http://127.0.0.1:4300/]... [--proxy-header '/api/=Name: $VALUE']... [env]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap] [env]\n  env: [--mode name] [--env-dir folder] [--env-prefix VITE_]..."
+/// Defined by the compiler.
+extern function amy_argument(i: i64): Ptr<u8>
+extern function fcntl(file: i32, what: i32, ...): i32
+extern function execvp(path: Ptr<u8>, words: Ptr<Ptr<u8>>): i32
 
-const words = args()
-let folder = "."
-let port = 5173
-let host = "localhost"
-const proxies: string[] = []
-const headers: string[] = []
-let out = "dist"
-let base = "/"
-const pages: string[] = []
-let minify = true
-let maps = false
-let env: EnvPlan = {}
+const USAGE = "usage: amybuild dev [folder] [--port N] [--host 0.0.0.0] [--proxy /api/=http://127.0.0.1:4300/]... [--proxy-header '/api/=Name: $VALUE']... [env] [config]\n       amybuild build [folder] [--out dist] [--base /] [--page index.html]... [--no-minify] [--sourcemap] [--css-target safari15] [--css-names camelCase] [env] [config]\n       amybuild preview [folder] [--out dist] [--base /] [--port N] [--host 0.0.0.0]\n  env: [--mode name] [--env-dir folder] [--env-prefix VITE_]...\n  config: [--config vite.config.ts] [--no-config]"
+
+/// What the command line says. Nothing, or -1, leaves it to the config.
+struct Wish {
+  command: string
+  folder: string = "."
+  port: i64 = -1
+  host: string = ""
+  proxies: string[] = []
+  headers: string[] = []
+  out: string = ""
+  base: string = ""
+  pages: string[] = []
+  assets: string = ""
+  /// Bytes, or -1.
+  small: i64 = -1
+  manifest: string = ""
+  license: string = ""
+  open: string = ""
+  isStrict: bool = false
+  isOpen: bool = false
+  isWatching: bool = false
+  isEager: bool = false
+  /// `true`, `false` or nothing.
+  emptied: string = ""
+  mapKind: string = ""
+  /// What to build for a server, or as a library.
+  server: string = ""
+  library: string[] = []
+  formats: string[] = []
+  name: string = ""
+  serverList: string = ""
+  target: string = ""
+  cssTarget: string = ""
+  cssNames: string = ""
+  minify: bool = true
+  maps: bool = false
+  env: EnvPlan = {}
+  config: string = ""
+}
+
+/// The words of Vite for the same things, so that a script only has to name another program.
+const SPELLINGS = [["--outDir", "--out"], ["--assetsDir", "--assets-dir"], ["--assetsInlineLimit", "--inline-limit"], ["--emptyOutDir", "--empty-out"], ["--strictPort", "--strict-port"], ["-w", "--watch"], ["-m", "--mode"], ["-c", "--config"], ["--clearScreen", ""], ["--force", ""], ["--app", ""], ["-l", "--log-level"], ["--logLevel", "--log-level"], ["--configLoader", "--log-level"]] as [string, string][]
+function spelled(all: string[]): string[] {
+  const out: string[] = []
+  for (const word of all) {
+    // `--port=80` is the same as `--port 80`.
+    const cut = word.startsWith("--") ? word.indexOf("=") : null
+    const name = word.slice(0, cut ?? word.length)
+    const own = SPELLINGS.find(one => one[0] == name)
+    if (own == null) out.push(name.clone())
+    else if (own[1] != "") out.push(own[1].clone())
+    if (cut != null && (own == null || own[1] != "")) out.push(word.slice(cut + 1, word.length).clone())
+  }
+  // Without a command it is `dev`, maybe with a folder.
+  const isNamed = out.length > 0 && ["dev", "serve", "build", "preview"].includes(out[0])
+  if (isNamed && out[0] == "serve") out[0] = "dev"
+  if (isNamed || out.length > 0 && !out[0].startsWith("-") && realOf(out[0]) == null || out.length > 0 && ["--help", "-h"].includes(out[0])) return out
+  const with: string[] = ["dev"]
+  for (const word of out) with.push(word.clone())
+  return with
+}
+
+const words = spelled(args())
+let wish: Wish = { command: words.length == 0 ? "" : words[0].clone() }
 let named = false
-let wrong = words.length == 0 || words[0] != "dev" && words[0] != "build"
+let wrong = wish.command != "dev" && wish.command != "build" && wish.command != "preview"
 for (let i = 1; i < words.length; i++) {
   const word = words[i]
   const hasMore = i + 1 < words.length
-  if (word == "--port" && hasMore) { i++; port = parseInt(words[i]) ?? -1 }
-  else if (word == "--host" && hasMore) { i++; host = words[i].clone() }
-  else if (word == "--proxy" && hasMore) { i++; proxies.push(words[i].clone()) }
-  else if (word == "--proxy-header" && hasMore) { i++; headers.push(words[i].clone()) }
-  else if (word == "--out" && hasMore) { i++; out = words[i].clone() }
-  else if (word == "--base" && hasMore) { i++; base = words[i].clone() }
-  else if (word == "--page" && hasMore) { i++; pages.push(words[i].clone()) }
-  else if (word == "--mode" && hasMore) { i++; env.mode = words[i].clone() }
-  else if (word == "--env-dir" && hasMore) { i++; env.folder = words[i].clone() }
+  if (word == "--port" && hasMore) { i++; wish.port = parseInt(words[i]) ?? 65536 }
+  else if (word == "--host") { if (hasMore && !words[i + 1].startsWith("-") && words[i + 1] != wish.folder) { i++; wish.host = words[i].clone() } else wish.host = "0.0.0.0" }
+  else if (word == "--strict-port") wish.isStrict = true
+  else if (word == "--open") { wish.isOpen = true; if (hasMore && words[i + 1].startsWith("/")) { i++; wish.open = words[i].clone() } }
+  else if (word == "--assets-dir" && hasMore) { i++; wish.assets = words[i].clone() }
+  else if (word == "--inline-limit" && hasMore) { i++; wish.small = parseInt(words[i]) ?? 4096 }
+  else if (word == "--manifest") { wish.manifest = ".vite/manifest.json"; if (hasMore && words[i + 1].endsWith(".json")) { i++; wish.manifest = words[i].clone() } }
+  else if (word == "--license") { wish.license = ".vite/license.md"; if (hasMore && (words[i + 1].endsWith(".md") || words[i + 1].endsWith(".json"))) { i++; wish.license = words[i].clone() } }
+  else if (word == "--empty-out") wish.emptied = "true"
+  else if (word == "--watch") wish.isWatching = true
+  else if (word == "--log-level" && hasMore) i++
+  else if (word == "--minify") { if (hasMore && ["true", "false", "esbuild", "terser", "oxc"].includes(words[i + 1])) { i++; wish.minify = words[i] != "false" } }
+  else if (word == "--proxy" && hasMore) { i++; wish.proxies.push(words[i].clone()) }
+  else if (word == "--proxy-header" && hasMore) { i++; wish.headers.push(words[i].clone()) }
+  else if (word == "--out" && hasMore) { i++; wish.out = words[i].clone() }
+  else if (word == "--base" && hasMore) { i++; wish.base = words[i].clone() }
+  else if (word == "--page" && hasMore) { i++; wish.pages.push(words[i].clone()) }
+  else if (word == "--mode" && hasMore) { i++; wish.env.mode = words[i].clone() }
+  else if (word == "--target" && hasMore) { i++; wish.target = words[i].clone() }
+  else if (word == "--env-dir" && hasMore) { i++; wish.env.folder = words[i].clone() }
   // An empty one would put all secrets of this computer into the page.
-  else if (word == "--env-prefix" && hasMore && words[i + 1] != "") { i++; env.prefixes.push(words[i].clone()) }
-  else if (word == "--no-minify") minify = false
-  else if (word == "--sourcemap") maps = true
-  else if (!word.startsWith("-") && !named) { folder = word.clone(); named = true }
+  else if (word == "--env-prefix" && hasMore && words[i + 1] != "") { i++; wish.env.prefixes.push(words[i].clone()) }
+  else if (word == "--config" && hasMore) { i++; wish.config = words[i].clone() }
+  else if (word == "--css-target" && hasMore) { i++; wish.cssTarget = words[i].clone() }
+  else if (word == "--css-names" && hasMore && ["camelCase", "camelCaseOnly", "dashes", "dashesOnly"].includes(words[i + 1])) { i++; wish.cssNames = words[i].clone() }
+  else if ((word == "--ssr" || word == "--server") && hasMore) { i++; wish.server = words[i].clone() }
+  else if (word == "--ssrManifest" || word == "--server-list") { wish.serverList = ".vite/ssr-manifest.json"; if (hasMore && words[i + 1].endsWith(".json")) { i++; wish.serverList = words[i].clone() } }
+  else if (word == "--lib" && hasMore) { i++; wish.library.push(words[i].clone()) }
+  else if (word == "--name" && hasMore) { i++; wish.name = words[i].clone() }
+  else if (word == "--format" && hasMore && ["es", "cjs", "iife", "umd"].includes(words[i + 1])) { i++; wish.formats.push(words[i].clone()) }
+  else if (word == "--no-config") wish.config = "-"
+  else if (word == "--eager") wish.isEager = true
+  else if (word == "--no-minify") wish.minify = false
+  else if (word == "--sourcemap") { wish.maps = true; if (hasMore && (words[i + 1] == "inline" || words[i + 1] == "hidden")) { i++; wish.mapKind = words[i].clone() } }
+  else if (!word.startsWith("-") && !named) { wish.folder = word.clone(); named = true }
   else wrong = true
 }
-if (wrong || port < 0 || port > 65535) {
+if (wrong || wish.port > 65535) {
   printError(USAGE)
   quit(2)
 }
-try {
-  if (words[0] == "dev") {
-    const { folder: from, prefixes, mode } = env
-    const project = openProject(folder, { folder: from.clone(), prefixes: prefixes.map(x => x), mode: mode.clone() })
-    const routes = routesOf(proxies, headers, text => filledIn(env, project.root, text))
-    serve(project, port, host, routes)
+
+/// The same program with the same words, in the place of this one. Its connections end, and pages connect again.
+function startAgain() {
+  unsafe {
+    const words: Ptr<u8>[] = []
+    for (let i = 0; amy_argument(i) != null; i++) words.push(amy_argument(i))
+    words.push(null)
+    // FD_CLOEXEC, so that the port is free.
+    for (let file = 3; file < 1024; file++) fcntl(file as i32, 2, 1 as i32)
+    // Finds it as the shell has: by its path, or by a name in PATH.
+    execvp(words[0], __address(words[0]))
   }
-  else {
-    const start = now()
-    if (pages.length == 0) pages.push("index.html")
-    const built = build({ folder, pages, base, minify, maps, env })
-    store(built, out.startsWith("/") ? out : `${built.root}/${out}`)
-    let total = 0
-    for (const output of built.outputs) {
-      total += output.size
-      print(`${out}/${output.path}  ${(output.size as f64 / 1000.0).toString()} kB`)
-    }
-    print(`${built.modules} modules in ${built.outputs.length} files, ${total / 1000} kB, ${(now() - start) / 1000000} ms`)
-    // The system frees all of it at once.
-    quit(0)
-  }
-} catch (e) {
-  printError(e)
   quit(1)
 }
+
+/// The path of a base, which can be a whole address or nothing at all.
+function pathIn(base: string): string {
+  const at = base.indexOf("://")
+  const path = at == null ? base : base.slice(base.indexOf("/", at + 3) ?? base.length, base.length)
+  if (!path.startsWith("/")) return "/"
+  return path.endsWith("/") ? path.clone() : `${path}/`
+}
+
+/// Until a file of the project changes.
+function waitFor(project: Project) {
+  try {
+    let watcher = try watchFiles()
+    const seen = new Map<string, bool>()
+    for (const file of project.plugins.settings.sources) watcher.add(file)
+    for (const state of project.states) {
+      if (state.file == "" || state.file.includes("/node_modules/") || seen.has(state.file)) continue
+      seen.set(state.file.clone(), true)
+      watcher.add(state.file)
+      const folder = folderOf(state.file)
+      if (!seen.has(folder)) { seen.set(folder.clone(), true); watcher.addFolder(folder) }
+    }
+    print("waiting for changes")
+    let changed: i64[] = []
+    while (changed.length == 0) watcher.signal().wait(-1, mut changed)
+    // An editor or Git may write more than one.
+    watcher.signal().wait(20, mut changed)
+  } catch (error) { printError(error.message); quit(1) }
+}
+
+/// The same for the plugins, as a config says it.
+struct GivenLibrary { entry: string[], name: string | null, formats: string[] | null }
+struct GivenBuild { outDir: string | null, ssr: string | null, lib: GivenLibrary | null }
+struct GivenServer { port: i64 | null, host: string | null }
+struct Given { base: string | null, build: GivenBuild, server: GivenServer, preview: GivenServer }
+function libraryIn(wish: Wish): GivenLibrary | null {
+  if (wish.library.length == 0) return null
+  return { entry: wish.library.map(x => x.clone()), name: wish.name == "" ? null : wish.name.clone(), formats: wish.formats.length > 0 ? wish.formats.map(x => x.clone()) : wish.name == "" ? ["es"] : null }
+}
+function serverOf(wish: Wish): GivenServer { return { port: wish.port < 0 ? null : wish.port, host: wish.host == "" ? null : wish.host.clone() } }
+function givenOf(wish: Wish): Given { return { server: serverOf(wish), preview: serverOf(wish), base: wish.base == "" ? null : wish.base.clone(), build: { outDir: wish.out == "" ? null : wish.out.clone(), ssr: wish.server == "" ? null : wish.server.clone(), lib: libraryIn(wish) } } }
+
+/// What JavaScript asks by itself.
+function answered(op: string, parts: string[], resolver: Mutex<Resolver>, events: Sender<Event>, isDev: bool): string[] {
+  if (op != "resolve" || parts.length < 3) {
+    // Nobody listens while building.
+    if (isDev) try { try events.send({ op: op.clone(), parts: parts.map(x => x.clone()) }) } catch {}
+    return []
+  }
+  const spec = parts[0].slice(0, parts[0].indexOf("?") ?? parts[0].length)
+  const kind = parts[2]
+  return [resolver.use(one => {
+    if (kind == "alias") return one.renamed(spec)
+    const found = one.find(parts[1], one.whole(spec), kind == "style" ? Way.Style : Way.Import) ?? (kind == "style" ? one.sheet(parts[1], one.whole(spec)) : null)
+    return found == null || found == EMPTY ? "" : found
+  })]
+}
+
+/// Does what was asked for. `to` leads to the plugins of the project, if it has any.
+function run(wish: Wish, hasConfig: bool, resolver: Mutex<Resolver>, mut events: Channel<Event>, own to: Sender<Question> | null) {
+  try {
+    // Once for here, and once for those that the plugins belong to.
+    let all: Settings = {}
+    let plugins = pluginsOf({}, to)
+    if (hasConfig) {
+      const got = try plugins.wait("settings", [])
+      const settings: Settings = try JSON.parse(got[0])
+      for (const warning of settings.warnings) printError(`${settings.configFile}: ${warning}`)
+      all = try JSON.parse(got[0])
+      let { to: own } = plugins
+      plugins = pluginsOf(settings, own)
+    }
+    // What is said here wins over the config.
+    let { settings: mine } = plugins
+    if (wish.isStrict) mine.strictPort = true
+    if (wish.isOpen) mine.open = wish.open == "" ? "/" : wish.open.clone()
+    if (wish.assets != "") mine.assetsDir = wish.assets.clone()
+    if (wish.small >= 0) mine.inlineLimit = wish.small
+    if (wish.manifest != "") mine.manifest = wish.manifest.clone()
+    if (wish.license != "") mine.license = wish.license.clone()
+    if (wish.mapKind != "") mine.sourcemap = wish.mapKind.clone()
+    if (wish.serverList != "") mine.serverList = wish.serverList.clone()
+    if (wish.emptied != "") mine.emptyOutDir = wish.emptied.clone()
+    let { to: host } = plugins
+    plugins = pluginsOf(mine, host)
+    const top = realOf(all.root != "" ? all.root : wish.folder) ?? wish.folder
+    resolver.use(one => { one.configure(all, top) })
+    let plan = copyOf(wish.env)
+    if (plan.folder == "") plan.folder = all.envDir.clone()
+    if (plan.prefixes.length == 0) plan.prefixes = all.envPrefix.map(x => x.clone())
+    if (plan.mode == "") plan.mode = all.mode.clone()
+    const start = "import.meta.env."
+    for (const one of all.define) if (one.name.startsWith(start)) plan.more.push({ name: one.name.slice(start.length, one.name.length).clone(), value: one.value.clone() })
+    const place = wish.base != "" ? wish.base.clone() : all.base != "" ? all.base.clone() : "/"
+    const target = wish.out != "" ? wish.out.clone() : all.outDir
+    const project = all.root != "" ? all.root.clone() : wish.folder.clone()
+    const isPreview = wish.command == "preview"
+    const number = wish.port >= 0 ? wish.port : all.port > 0 ? all.port : isPreview ? 4173 : 5173
+    const name = wish.host != "" ? wish.host.clone() : all.host != "" ? all.host.clone() : "localhost"
+    const names = wish.cssNames != "" ? wish.cssNames.clone() : all.locals.clone()
+    if (wish.command == "dev") {
+      let opened = try openProject(project, copyOf(plan), null, plugins)
+      opened.base = pathIn(place)
+      opened.cssNames = names
+      opened.isLazy = !wish.isEager
+      const routes = try routesOf(wish.proxies, wish.headers, text => filledIn(plan, opened.root, text))
+      try serve(opened, number, name, routes, plan, mut events, () => { print("the config has changed, so all starts again"); startAgain() })
+    }
+    else if (isPreview) try preview(target.startsWith("/") ? target : `${project}/${target}`, number, name == "localhost" ? "127.0.0.1" : name, pathIn(place), plugins)
+    else {
+      const began = now()
+      const chosen = wish.pages.map(x => x.clone())
+      if (chosen.length == 0) for (const input of all.inputs) if (input.file.startsWith(`${top}/`)) chosen.push(input.file.slice(top.length + 1, input.file.length).clone())
+      if (chosen.length == 0) chosen.push("index.html")
+      const small = wish.minify && all.minify
+      const marked = wish.maps || all.sourcemap != ""
+      const { lib } = all
+      const formats = lib == null ? 1 : lib.formats.length
+      const held: Plugins[] = [plugins]
+      for (let form = 0; form < formats; form++) {
+        const part: LibraryPlan | null = lib == null ? null : { isServer: all.isServer, format: lib.formats[form].clone(), name: lib.name.clone(), entries: lib.entries.map(one => ({ name: one.name.clone(), file: one.file.clone() } as Input)), files: lib.files[form].map(x => x.clone()), styles: lib.styles.clone() }
+        const built = try build({ lib: part, folder: project, pages: chosen.map(x => x.clone()), base: place, minify: small, maps: marked, env: copyOf(plan), target: wish.target != "" ? wish.target.clone() : all.target, cssTarget: wish.cssTarget != "" ? wish.cssTarget.clone() : wish.target != "" ? "" : all.cssTarget, cssNames: names.clone() }, held.pop() ?? {})
+        const emptied = wish.emptied != "" ? wish.emptied == "true" : all.emptyOutDir == "true"
+        try store(built, target.startsWith("/") ? target : `${built.root}/${target}`, emptied && form == 0, form > 0)
+        if (built.project.plugins.has("writeBundle") || built.project.plugins.has("closeBundle")) try built.project.plugins.wait("written", [])
+        built.project.plugins.keep(true)
+        let total = 0
+        for (const output of built.outputs) {
+          total += output.size
+          print(`${target}/${output.path}  ${(output.size as f64 / 1000.0).toString()} kB`)
+      }
+        for (const doubt of built.doubts) printError(doubt)
+        for (const warning of built.warnings) printError(`warning: ${warning}`)
+        print(`${built.modules} modules in ${built.outputs.length} files, ${total / 1000} kB, ${(now() - began) / 1000000} ms`)
+        if (form == formats - 1) {
+          if (wish.isWatching || all.watch) { waitFor(built.project); startAgain() }
+          break
+        }
+        let { project: whole } = built
+        let { plugins: again } = whole
+        held.push(again)
+      }
+      // The system frees all of it at once.
+      quit(0)
+    }
+  } catch (e) {
+    printError(e)
+    quit(1)
+  }
+}
+
+const place = realOf(wish.folder) ?? wish.folder
+// What a library or a server is, the same code says as for a config.
+const hasConfig = wish.library.length > 0 || wish.server != "" || wish.config != "-" && (wish.config != "" || configIn(place))
+const kept = keptAt(place, "host")
+const start: Start = { folder: kept == "" ? `${place}/.amybuild` : kept, project: place, command: wish.command == "build" ? "build" : "serve", mode: wish.env.mode.clone(), config: hasConfig && (wish.config != "" || configIn(place)) ? wish.config.clone() : "-", isPreview: wish.command == "preview", given: JSON.stringify(givenOf(wish)) }
+const resolver = new Mutex(newResolver(wish.command == "build" ? "production" : "development"))
+let questions = new Channel<Question>(1024)
+let events = new Channel<Event>(256)
+const heard = events.sender()
+const group = new Group()
+group.thread(to => run(wish, hasConfig, resolver, mut events, to), questions.sender())
+// Node only starts if there is a question.
+runHost(start, mut questions, event => answered(event.op, event.parts, resolver, heard, wish.command == "dev"))

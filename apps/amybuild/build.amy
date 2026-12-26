@@ -1,24 +1,42 @@
 //! `amybuild build`: reads a project, lets `bundle` make the chunks, and writes files that any server can hand out. Everything
 //! but the pages has a hash of its content in its name, so browsers can keep it for ever.
 
+import { base64 } from "./websocket"
+import { licences, manifest, serverList } from "./report"
+import { Input, Settings, Test, testOf } from "./settings"
 import { copyFile, exists, fileInfo, openFile, readFile, readFolder, remove, writeFile } from "fs"
-import { Chunk, bundle, closure, fileOf } from "./bundle"
-import { shrinkStyle } from "./css"
+import { Chunk, Shape, bundle, closure, fileOf, hasNoText } from "./bundle"
+import { styleTargets, targetsOf } from "./browsers"
+import { settle } from "./constants"
+import { Known as Browsers, knownOf, shrinkTree } from "./cssmin"
+import { Older, lowerTree, olderOf } from "./csstargets"
+import { printTree, treeOf } from "./csstree"
+import { dataOf, mimeOf } from "./data"
+import { isFolder, keptAt, makeFolder } from "./folders"
 import { Type } from "./graph"
-import { Form } from "./link"
+import { Form, Unit, WORKER_PAGE, workerOf } from "./link"
 import { Spot, mapOf } from "./maps"
-import { EnvPlan, environment } from "./env"
-import { Project, find, isFolder, keptAt, makeFolder, openProject } from "./project"
-import { readJs } from "./read"
-import { folderOf, realOf } from "./resolve"
+import { isOld, lacksOf } from "./lower"
+import { EnvPlan, copyOf, environment } from "./env"
+import { Plugins, pluginsOf } from "./plugins"
+import { MOCKS_PATH, OUTSIDE, Project, WORKER, find, openProject } from "./project"
+import { Read, read, readJs, typeOf } from "./read"
+import { realOf } from "./real"
+import { folderOf } from "./resolve"
 import { Part, scanPage } from "./scan"
+import { Use } from "./script"
 import { Known } from "./source"
-import { ASSETS, Hashes, assetOf, filled, hashOf, hashesOf, printOf } from "./stamp"
-import { addressOf, sheetOf } from "./style"
-import { isExternal, joinPath } from "./url"
+import { Hashes, Naming, assetOf, between, filled, hashOf, hashesOf, markOf, mentionsIn, nameBy, printOf } from "./stamp"
+import { Sheet, addressOf, joinSheets, sheetOf, spelled } from "./style"
+import { isExternal, joinPath, plain, urlOf } from "./url"
+import { now } from "clock"
 
 /// `pages` are files below `folder`, and `base` is where the result will stand on its server.
-export struct Plan { folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false, env: EnvPlan = {} }
+/// `target` names browsers, as `targetsOf` reads them, and `cssTarget` those for style sheets, if they are others. `cssNames` is
+/// for `spelled`.
+/// `lib` is for a library instead of pages.
+/// `worker` is a script that runs by itself, instead of pages, and `trail` are those that have asked for it.
+export struct Plan { lib: LibraryPlan | null = null, worker: string = "", trail: string[] = [], folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false, env: EnvPlan = {}, target: string = "", cssTarget: string = "", cssNames: string = "" }
 
 /// A file of the result, below its folder.
 /// `named` says that the name has a hash of the whole content in it. Instead of `text` it can have the file that it is a copy of.
@@ -26,16 +44,38 @@ export struct Output { path: string, text: string, named: bool = false, from: st
 
 /// From so many bytes on, a file does not have to be in memory. For smaller ones that would only be more work.
 const LARGE = 65536
+/// `project` is only there so that whoever ends the program right after does not have to free it first.
+/// `doubts` are the places that may fail in one of the browsers.
+/// `warnings` are for style sheets.
+/// `entry` is the file of a worker.
+export struct Built { entry: string = "", root: string, outputs: Output[], modules: i64, project: Project, doubts: string[] = [], warnings: string[] = [] }
 
-export struct Built { root: string, outputs: Output[], modules: i64 }
+/// A module as JavaScript, and its rules if it is a style sheet.
+/// How style sheets are written in the end: `cssNames` as `spelled` reads it, and `scopedName` as `sheetOf` does.
+struct Look { minify: bool, cssNames: string, scopedName: string, browsers: Browsers, older: Older }
+
+struct Translated { read: Read, rules: string, warnings: string[] = [] }
 
 struct Builder {
   project: Project
   base: string
   minify: bool
+  /// What the browsers that this is for know of CSS, and what has to be rewritten for them.
+  look: Look
+  warnings: string[] = []
   outputs: Output[] = []
   /// What each file that keeps its content is called now, by its module, and the same for the style sheets of pages.
   assets: Map<i64, string>
+  naming: Naming = {}
+  /// Below so many bytes, asking for a file costs more than having it in a script or a style sheet.
+  small: i64 = 4096
+  /// The result works in any folder, so nothing in it says where that is.
+  isLoose: bool = false
+  /// What each chunk and its style sheet is called, still with the mark of its hash.
+  scripts: string[] = []
+  styles: string[] = []
+  /// Small files that scripts and style sheets have in them, so that nobody has to ask for them.
+  inlined: Map<i64, string>
 
   mut put(path: string, own text: string) {
     const size = text.length
@@ -56,52 +96,137 @@ struct Builder {
 
   /// Hands out all files that only their address matters of.
   mut collect() throws {
+    // What a page itself names stays a file.
+    const named = new Map<i64, bool>()
+    for (const unit of this.project.units) if (unit.path.endsWith(".html")) for (const to of unit.targets) named.set(to, true)
     for (let id = 0; id < this.project.units.length; id++) {
-      if (this.project.units[id].form != Form.Url) continue
+      if (this.project.units[id].form != Form.Url || this.project.units[id].targets.length > 0) continue
       const file = this.project.fileOf(this.project.units[id].path)
       const text = try readFile(file)
-      const name = assetOf(file, text)
+      // The parts of a picture that `#name` means are only found in a file.
+      if (text.length < this.small && !this.project.units[id].path.endsWith("?no-inline") && !(file.endsWith(".svg") && text.includes(" id=")) && !file.endsWith(".html")) {
+        this.inlined.set(id, dataOf(mimeOf(file), text))
+        if (!named.has(id)) continue
+      }
+      const name = assetOf(file, text, this.naming)
       // The same file can be two modules, `a.svg` and `a.svg?url`.
       if (!this.outputs.some(one => one.path == name)) this.put(name, text)
       this.assets.set(id, name)
     }
   }
 
-  /// The rules of style sheets, one behind the other. They stand beside all that they show.
-  sheets(ids: i64[]): string {
-    const units = this.project.units
-    const assets = this.assets
-    let text = ""
-    for (const id of ids) text += `${sheetOf(units, id, this.base, to => `./${(assets.get(to) ?? "").slice(ASSETS.length, (assets.get(to) ?? "").length)}`).text}\n`
-    return this.minify ? shrinkStyle(text) : text
+  /// The same for style sheets that somebody wants as a file. They can show others.
+  mut collectSheets() {
+    for (let id = 0; id < this.project.units.length; id++) if (this.project.units[id].form == Form.Url && this.project.units[id].targets.length > 0) {
+      const to = this.project.units[id].targets[0]
+      this.show(to)
+      const name = (this.assets.get(to) ?? "").clone()
+      this.assets.set(id, name)
+    }
   }
 
-  /// Gives all modules that are no JavaScript a text that is some.
-  mut translate(known: Known | null) throws {
-    const texts: string[] = []
+  /// Builds each worker by itself, as it runs. What it is made of cannot be shared with a page.
+  mut startWorkers(plan: Plan) throws {
+    const done = new Map<string, string>()
     for (let id = 0; id < this.project.units.length; id++) {
-      const unit = this.project.units[id]
+      if (this.project.units[id].form != Form.Worker) continue
+      const path = plain(this.project.units[id].path)
+      if (!done.has(path)) {
+        if (plan.trail.includes(path)) throw new Error(`${path} starts itself as a worker, which has no end`)
+        const trail = plan.trail.map(x => x.clone())
+        trail.push(path.clone())
+        const settings: Settings = try JSON.parse(JSON.stringify(this.project.plugins.settings))
+        settings.hooks = []
+        settings.inputs = []
+        const built = try build({ worker: path, trail, folder: this.project.root, pages: [], base: this.base, minify: plan.minify, maps: plan.maps, env: copyOf(plan.env), target: plan.target.clone(), cssTarget: plan.cssTarget.clone(), cssNames: plan.cssNames.clone() }, pluginsOf(settings, null))
+        const entry = built.entry.clone()
+        let { outputs } = built
+        while (outputs.length > 0) {
+          const one = outputs.pop()
+          if (one != null && !this.outputs.some(old => old.path == one.path)) this.outputs.push(one)
+        }
+        done.set(path.clone(), entry)
+      }
+      const name = (done.get(path) ?? "").clone()
+      const whole = this.project.units[id].path.clone()
+      const at = this.outputs.findIndex(one => one.path == name)
+      if (at == null) continue
+      if (!whole.includes("&inline")) { this.assets.set(id, name); continue }
+      // It has to be whole, since there is no folder around it.
+      if (this.outputs[at].text.includes("import{") || this.outputs[at].text.includes("from\"./")) throw new Error(`${whole}: this worker is made of several files, so it cannot be inline`)
+      this.inlined.set(id, this.outputs[at].text.clone())
+    }
+    // Nobody asks for the file of one that is only inline.
+    for (const [path, entry] of done) if (!this.project.units.some((unit, id) => unit.form == Form.Worker && plain(unit.path) == path && this.assets.has(id))) {
+      const at = this.outputs.findIndex(one => one.path == entry)
+      if (at == null) continue
+      this.outputs.swap(at, this.outputs.length - 1)
+      this.outputs.pop()
+    }
+  }
+
+  sheet(id: i64): Sheet { return sheetIn(this.project.units, id, this.base, this.look, this.assets, this.inlined, this.naming) }
+
+  /// Gives all modules that are no JavaScript a text that is some. Returns the rules of all style sheets that scripts ask for.
+  mut translate(known: Known | null): string[] throws {
+    const others: i64[] = []
+    for (let id = 0; id < this.project.units.length; id++) {
+      const form = this.project.units[id].form
+      if (form != Form.Script && form != Form.Common && form != Form.None) others.push(id)
+    }
+    const units = this.project.units
+    const base = this.base.clone()
+    const look = this.look
+    const assets = this.assets
+    const inlined = this.inlined
+    const naming = this.naming
+    const isLoose = this.isLoose
+    let made = others.parallelMap(id => {
+      const unit = units[id]
       let text = ""
+      let rules = ""
+      let warnings: string[] = []
       switch (unit.form) {
         case Form.Json: text = `export default ${unit.text}`
         case Form.Text: text = `export default ${JSON.stringify(unit.text)}`
         case Form.Empty: text = "export default {}"
-        case Form.Url: text = `export default ${JSON.stringify(`${this.base}${this.assets.get(id) ?? ""}`)}`
-        case Form.Style: text = `export default ${JSON.stringify(sheetOf(this.project.units, id, "", _ => "").names)}`
+        case Form.Sheet: text = `export default ${JSON.stringify(sheetIn(units, unit.targets[0], base, look, assets, inlined, naming).text.trim())}`
+        case Form.Worker:
+          const file = assets.get(id) ?? ""
+          const code = inlined.get(id)
+          const url = code != null ? "URL.createObjectURL(new Blob([t],{type:\"text/javascript\"}))" : isLoose ? `new URL(${JSON.stringify(between(nameBy(naming.chunk, "a", "a", "js"), file))}, import.meta.url).href` : JSON.stringify(`${base}${file}`)
+          text = `${code == null ? "" : `const t=${JSON.stringify(code)};`}export default ${workerOf(unit.path, url)}`
+        case Form.Url:
+          const name = assets.get(id) ?? ""
+          // Where that is, only the script itself knows then.
+          if (isLoose && inlined.get(id) == null) text = `export default new URL(${JSON.stringify(between(nameBy(naming.chunk, "a", "a", "js"), name))}, import.meta.url).href`
+          else text = `export default ${JSON.stringify(inlined.get(id) ?? `${base}${name}`)}`
+        case Form.Style:
+          const sheet = sheetIn(units, id, base, look, assets, inlined, naming)
+          text = `export default ${JSON.stringify(sheet.names)}`
+          rules = sheet.text.clone()
+          warnings = sheet.warnings.map(x => `${unit.path}: ${x}`)
         default: {}
       }
-      texts.push(text)
-    }
-    for (let id = 0; id < texts.length; id++) {
+      return { read: readJs(text, known), rules, warnings } as Translated
+    })
+    const sheets = this.project.units.map(_ => "")
+    for (let i = others.length - 1; i >= 0; i--) {
+      const id = others[i]
+      const one = made.pop()
+      if (one == null) break
       const form = this.project.units[id].form
-      if (form == Form.Script || form == Form.Common || form == Form.None) continue
-      let { text, script, source } = readJs(texts[id].clone(), known)
+      let { read, rules, warnings } = one
+      for (const text of warnings) this.warnings.push(text)
+      sheets[id] = rules
+      let { text, script, source } = read
       if (script.error != "") throw new Error(`${this.project.units[id].path}:${script.error}`)
       this.project.units[id].text = text
       this.project.units[id].script = script
       this.project.units[id].source = source
       this.project.units[id].calm = form != Form.Style && form != Form.External
     }
+    return sheets
   }
 
   /// The page with its scripts and style sheets as they are called now.
@@ -111,12 +236,15 @@ struct Builder {
     const targets = this.project.units[id].targets.map(x => x)
     let tags = ""
     const chunk = chunks.findIndex(one => one.page == id)
+    // One for all.
+    const sheet = this.project.plugins.settings.cssCodeSplit ? -1 : chunks.findIndex(one => one.styles.length > 0) ?? -1
     if (chunk != null) {
-      const place = `${this.base}${ASSETS}`
+      const place = this.isLoose ? up(path) : this.base.clone()
       const all = closure(chunks, chunk)
-      tags += `<script type="module" crossorigin src="${place}${fileOf(chunks, chunk, false)}"></script>`
-      for (const one of all) if (one != chunk) tags += `<link rel="modulepreload" crossorigin href="${place}${fileOf(chunks, one, false)}">`
-      for (const one of all) if (chunks[one].styles.length > 0) tags += `<link rel="stylesheet" crossorigin href="${place}${fileOf(chunks, one, true)}">`
+      tags += `<script type="module" crossorigin src="${place}${this.scripts[chunk]}"></script>`
+      for (const one of all) if (one != chunk && !hasNoText(chunks, one)) tags += `<link rel="modulepreload" crossorigin href="${place}${this.scripts[one]}">`
+      for (const one of all) if (chunks[one].styles.length > 0 && sheet < 0) tags += `<link rel="stylesheet" crossorigin href="${place}${this.styles[one]}">`
+      if (sheet >= 0) tags += `<link rel="stylesheet" crossorigin href="${place}${this.styles[sheet]}">`
     }
     let out = ""
     let done = 0
@@ -133,13 +261,89 @@ struct Builder {
       }
       out.push(text.slice(done, ref.start))
       done = ref.end
-      if (ref.part == Part.Style && targets[i] >= 0) this.sheet(targets[i])
+      if (ref.part == Part.Style && targets[i] >= 0) this.show(targets[i])
       const name = targets[i] < 0 ? null : this.assets.get(targets[i])
-      out.push(addressOf(path, ref.spec, name == null ? "" : `${this.base}${name}`, this.base))
+      const start = this.isLoose ? up(path) : this.base.clone()
+      out.push(addressOf(path, ref.spec, name == null ? "" : `${start}${name}`, start))
     }
     out.push(text.slice(done, text.length))
     const head = out.indexOf("</head>") ?? first
     return tags == "" || head < 0 ? out : `${out.slice(0, head)}${tags}${out.slice(head, out.length)}`
+  }
+
+  /// Gives all chunks their names, and changes what they call each other.
+  mut christen(mut chunks: Chunk[], lib: LibraryPlan | null, extra: Wanted[]) throws {
+    const settings = this.project.plugins.settings
+    const patterns = chunks.map(chunk => chunk.page >= 0 ? this.naming.entry.clone() : this.naming.chunk.clone())
+    const sheets = chunks.map(_ => this.naming.asset.clone())
+    for (const [kind, wanted] of [["entry", settings.entryNames], ["chunk", settings.chunkNames], ["asset", settings.assetNames]] as [string, string][]) {
+      if (wanted != "=") continue
+      const which: i64[] = []
+      for (let c = 0; c < chunks.length; c++) if (kind == "asset" || kind == "entry" == chunks[c].page >= 0) which.push(c)
+      const facts = which.map(c => factsOf(this, chunks, c, ""))
+      const got = try this.project.plugins.wait("names", [versionOf(settings), kind.clone(), JSON.stringify(facts)])
+      for (let i = 0; i < which.length && i < got.length; i++) {
+        if (kind == "asset") sheets[which[i]] = got[i].clone()
+        else patterns[which[i]] = got[i].clone()
+      }
+    }
+    // What they call each other so far.
+    const names = chunks.map(chunk => chunk.name.clone())
+    for (const input of settings.inputs) if (input.name != "") {
+      const c = chunks.findIndex(chunk => chunk.page >= 0 && unentered(this.project.fileOf(this.project.units[chunk.page].path)) == input.file)
+      if (c != null) chunks[c].name = input.name.clone()
+    }
+    for (const one of extra) {
+      const c = chunks.findIndex(chunk => chunk.page >= 0 && this.project.units[chunk.page].path == one.file)
+      if (c != null && one.name != "") chunks[c].name = one.name.clone()
+      if (c != null && one.fileName != "") patterns[c] = one.fileName.clone()
+    }
+    const taken = new Map<string, bool>()
+    const only = (path: string, hasMark: bool): string => {
+      if (hasMark || !taken.has(path)) { taken.set(path.clone(), true); return path.clone() }
+      const dot = path.length - (path.endsWith(".css") ? 4 : path.endsWith(".js") ? 3 : 0)
+      let i = 2
+      while (taken.has(`${path.slice(0, dot)}${i}${path.slice(dot, path.length)}`)) i++
+      const other = `${path.slice(0, dot)}${i}${path.slice(dot, path.length)}`
+      taken.set(other.clone(), true)
+      return other
+    }
+    if (lib != null) {
+      let stopped = this.naming.entry.length
+      while (stopped > 0 && this.naming.entry[stopped - 1] != ".") stopped--
+      for (let c = 0; c < chunks.length; c++) {
+        if (!lib.isServer) sheets[c] = lib.styles.clone()
+        const at = chunks[c].entry < 0 ? null : lib.entries.findIndex(one => this.project.units[chunks[c].entry].path == facadeOf(one.name))
+        if (at != null) patterns[c] = lib.files[at].clone()
+        else {
+          const parts = lib.files[0].split(".")
+          patterns[c] = `${lib.isServer ? this.naming.folder : ""}[name]-[hash].${parts[parts.length - 1]}`
+        }
+      }
+    } else if (!settings.cssCodeSplit) for (let c = 0; c < chunks.length; c++) if (chunks[c].styles.length > 0) sheets[c] = sheets[c].replaceAll("[name]", "style")
+    for (let c = 0; c < chunks.length; c++) {
+      this.scripts.push(only(nameBy(patterns[c], chunks[c].name, markOf(c, false), "js"), patterns[c].includes("[hash")))
+      const sheet = nameBy(sheets[c], chunks[c].name, markOf(c, true), "css")
+      this.styles.push(chunks[c].styles.length == 0 ? sheet : only(sheet, sheets[c].includes("[hash")))
+    }
+    // They call each other as if all were in one folder, which is mostly so.
+    if (chunks.every((chunk, c) => chunk.name == names[c] && this.scripts[c] == `${this.naming.folder}${fileOf(chunks, c, false)}` && this.styles[c] == `${this.naming.folder}${fileOf(chunks, c, true)}`)) return
+    for (let c = 0; c < chunks.length; c++) {
+      const mentions = mentionsIn(chunks[c].text, names)
+      if (mentions.length == 0) continue
+      let out = ""
+      let done = 0
+      let spot = 0
+      for (const one of mentions) {
+        out.push(chunks[c].text.slice(done, one.start))
+        while (spot < chunks[c].spots.length && chunks[c].spots[spot].start <= one.start) { chunks[c].spots[spot].start += out.length - one.start; spot++ }
+        out.push(between(this.scripts[c], one.isStyle ? this.styles[one.chunk] : this.scripts[one.chunk]))
+        done = one.end
+      }
+      while (spot < chunks[c].spots.length) { chunks[c].spots[spot].start += out.length - done; spot++ }
+      out.push(chunks[c].text.slice(done, chunks[c].text.length))
+      chunks[c].text = out
+    }
   }
 
   map(text: string, spots: Spot[]): string {
@@ -151,30 +355,146 @@ struct Builder {
   }
 
   /// A style sheet of a page becomes a file of its own.
-  mut sheet(id: i64) {
+  mut show(id: i64) {
     if (this.assets.has(id)) return
-    const text = this.sheets([id])
-    const name = assetOf(this.project.units[id].path, text)
+    let { text, warnings } = this.sheet(id)
+    for (const one of warnings) this.warnings.push(`${this.project.units[id].path}: ${one}`)
+    const name = assetOf(this.project.units[id].path, text, this.naming)
     this.assets.set(id, name)
     this.put(name, text)
   }
 }
 
-export function build(plan: Plan): Built throws {
+/// How a page gets to the folder of the result.
+function up(path: string): string {
+  const depth = path.split("/").length - 2
+  return depth <= 0 ? "./" : "../".repeat(depth)
+}
+
+/// The rules of a style sheet, which name all that they show from where they are.
+function sheetIn(units: Unit[], id: i64, base: string, look: Look, assets: Map<i64, string>, inlined: Map<i64, string>, naming: Naming): Sheet {
+  const here = nameBy(naming.asset, "a", "a", "css")
+  const isPlain = !hasDeepName(naming.asset)
+  let sheet = sheetOf(units, id, base == "./" ? between(here, "a").slice(0, between(here, "a").length - 1) : base, to => inlined.get(to) ?? (isPlain || base == "./" ? between(here, assets.get(to) ?? "") : `${base}${assets.get(to) ?? ""}`), look.scopedName)
+  let tree = treeOf(sheet.text)
+  lowerTree(mut tree, look.older, mut sheet.warnings)
+  if (look.minify) shrinkTree(mut tree, look.browsers)
+  sheet.text = `${printTree(tree, look.minify)}\n`
+  if (look.cssNames != "") sheet.names = spelled(sheet.names, look.cssNames)
+  return sheet
+}
+
+/// Stands for a page that nobody sees, with an entry that has none.
+export const ENTRY_PAGE = ".entry.html"
+
+function copyIn(all: Map<string, string>): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const [name, value] of all) out.set(name.clone(), value.clone())
+  return out
+}
+
+function unentered(path: string): string { return (path.endsWith(ENTRY_PAGE) ? path.slice(0, path.length - ENTRY_PAGE.length) : path).clone() }
+
+/// Whether the folder of a style sheet has something in it that only its content says.
+function hasDeepName(pattern: string): bool {
+  const parts = pattern.split("/")
+  return parts.slice(0, parts.length - 1).some(part => part.includes("[name]") || part.includes("[hash"))
+}
+
+/// As the config wants it. What a function makes is asked for later.
+function namingOf(settings: Settings): Naming {
+  let folder = settings.assetsDir
+  while (folder.endsWith("/")) folder = folder.slice(0, folder.length - 1).clone()
+  if (folder != "") folder += "/"
+  const or = (own: string, usual: string): string => own == "" || own == "=" ? `${folder}${usual}` : own.clone()
+  return { folder, entry: or(settings.entryNames, "[name]-[hash].js"), chunk: or(settings.chunkNames, "[name]-[hash].js"), asset: or(settings.assetNames, "[name]-[hash].[ext]") }
+}
+
+export function build(plan: Plan, own plugins: Plugins = {}): Built throws {
   const root = realOf(plan.folder)
   if (root == null) throw new Error(`${plan.folder} is not a folder`)
   const base = plan.base.endsWith("/") ? plan.base.clone() : `${plan.base}/`
-  const known: Known | null = { env: environment(plan.env, root, false, base), minify: plan.minify, maps: plan.maps }
+  const isSmall = plan.minify && plugins.settings.cssMinify
+  const scopedName = plugins.settings.scopedName.clone()
+  const css = try styleTargets(try targetsOf(plan.cssTarget == "" ? plan.target : plan.cssTarget))
+  const lacks = try lacksOf(plan.target)
+  const isLoose = base == "./"
+  const small = plugins.settings.inlineLimit
+  const naming = namingOf(plugins.settings)
+  const isServer = plan.lib != null && plan.lib.isServer
+  const env = environment(plan.env, root, false, base)
+  if (isServer) env.set("SSR", "true")
+  // Who uses a library says what it runs as.
+  const isOpen = plan.lib != null
+  const known: Known | null = { env: copyIn(env), minify: plan.minify, maps: plan.maps, target: plan.target.clone(), lacks, isOpen }
   let builder: Builder = {
-    project: try openProject(plan.folder, {}, { env: environment(plan.env, root, false, base), minify: plan.minify, maps: plan.maps }), base, minify: plan.minify, assets: new Map(),
+    project: try openProject(plan.folder, copyOf(plan.env), { env, minify: plan.minify, maps: plan.maps, target: plan.target.clone(), lacks, isOpen }, plugins), base, minify: plan.minify, assets: new Map(), inlined: new Map(), naming, small, isLoose,
+    look: { minify: isSmall, cssNames: plan.cssNames.clone(), scopedName, browsers: knownOf(css.copy()), older: olderOf(css.copy(), false) },
   }
+  builder.project.base = base.clone()
   let pages: i64[] = []
-  for (const page of plan.pages) {
+  const { lib } = plan
+  if (lib != null) {
+    let starts = ""
+    for (const one of lib.entries) {
+      const file = one.file.startsWith(`${root}/`) ? one.file.slice(root.length, one.file.length).clone() : `${OUTSIDE}${one.file}`
+      let own = ""
+      try { own = try readFile(one.file) } catch { throw new Error(`cannot read ${one.file}, an entry of the library`) }
+      const seen = read(one.file, own, { runtime: "automatic" }, known)
+      const hasDefault = seen.script.exports.some(x => x.name.of(seen.text) == "")
+      builder.project.told(facadeOf(one.name).slice(10, facadeOf(one.name).length - 5), "", `export * from ${JSON.stringify(file)};${hasDefault ? `export { default } from ${JSON.stringify(file)};` : ""}`)
+      starts += `globalThis.x=import(${JSON.stringify(facadeOf(one.name))});`
+    }
+    const id = builder.project.idOf(`/library${ENTRY_PAGE}`)
+    let next: i64[] = []
+    builder.project.startPage(id, `<script type="module">${starts}</script>`, mut next)
+    builder.project.crawl(next)
+    pages.push(id)
+  }
+  if (lib == null) for (const page of plan.pages) {
     const path = joinPath("/", page) ?? ""
+    // A script or a style sheet without a page, for a server that writes the pages.
+    if (typeOf(path) != Type.Page && find(root, path) != null) {
+      const id = builder.project.idOf(`${path}${ENTRY_PAGE}`)
+      let next: i64[] = []
+      const file = urlOf(path, 0)
+      builder.project.startPage(id, typeOf(path) == Type.Style ? `<link rel="stylesheet" href="${file}">` : `<script type="module" src="${file}"></script>`, mut next)
+      builder.project.crawl(next)
+      pages.push(id)
+      continue
+    }
     if (find(root, path) == null) throw new Error(`there is no page ${page} in ${root}`)
     pages.push(builder.project.idOf(path))
   }
-  builder.project.crawl(pages.map(x => x))
+  if (plan.worker != "") {
+    const id = builder.project.idOf(`${plan.worker}${WORKER_PAGE}`)
+    let next: i64[] = []
+    builder.project.workerPage(id, plan.worker, mut next)
+    // It is small, and what the last run has left belongs to the whole.
+    builder.project.unpacked = true
+    builder.project.crawl(next)
+    pages.push(id)
+  }
+  if (builder.project.plugins.has("buildStart")) try builder.project.plugins.wait("begin", [])
+  if (plan.worker == "") builder.project.crawl(pages.filter(id => !builder.project.units[id].path.endsWith(ENTRY_PAGE)))
+  // The chunks that a plugin asks for. They can lead to more.
+  const extra: Wanted[] = []
+  const mayAsk = plan.worker == "" && lib == null && builder.project.plugins.settings.hooks.some(hook => !hook.pure && ["load", "transform", "buildStart", "resolveId"].includes(hook.kind))
+  while (mayAsk) {
+    const got = try builder.project.plugins.wait("wanted", [])
+    const all: Wanted[] = try JSON.parse(got[0])
+    if (all.length == extra.length) break
+    for (let i = extra.length; i < all.length; i++) {
+      const path = builder.project.pathOf(all[i].file)
+      const id = builder.project.idOf(`${path}${ENTRY_PAGE}`)
+      let next: i64[] = []
+      builder.project.startPage(id, `<script type="module" src="${urlOf(path, 0)}"></script>`, mut next)
+      builder.project.crawl(next)
+      if (!pages.includes(id)) pages.push(id)
+      extra.push({ reference: all[i].reference.clone(), file: `${path}${ENTRY_PAGE}`, name: all[i].name.clone(), fileName: all[i].fileName.clone() })
+    }
+  }
+  if (builder.project.plugins.has("buildEnd")) try builder.project.plugins.wait("end", [])
   let wrong = builder.project.problems()
   for (let id = 0; id < builder.project.units.length; id++) {
     const gap = builder.project.gap(id)
@@ -182,38 +502,230 @@ export function build(plan: Plan): Built throws {
   }
   if (wrong != "") throw new Error(wrong)
 
+  if (known != null) settle(mut builder.project.units, known)
+  // Then `color-scheme` has to say which of the two it is.
+  builder.look.older.hasLightDark = builder.project.units.some(unit => unit.form == Form.Style && unit.text.includes("light-dark("))
   try builder.collect()
+  builder.collectSheets()
+  try builder.startWorkers(plan)
   const texts = builder.project.units.map(unit => unit.form == Form.Style ? unit.text.clone() : "")
-  try builder.translate(known)
-  let { chunks, problems } = bundle(builder.project.units, pages, plan.minify, plan.maps)
+  const sheets = try builder.translate(known)
+  const wish: Settings = try JSON.parse(JSON.stringify(builder.project.plugins.settings))
+  let shape: Shape = { oneSheet: !wish.cssCodeSplit || lib != null, isLibrary: lib != null }
+  if (lib != null) { shape.format = lib.format.clone(); shape.name = lib.name.clone(); shape.globals = wish.globals.map(one => ({ name: one.name.clone(), file: one.file.clone() } as Input)) }
+  if (plan.worker == "" && lib == null && wish.manualChunks) shape.groups = try builder.project.plugins.wait("groups", [versionOf(wish), JSON.stringify(membersOf(builder.project, pages))])
+  if (wish.isWhole && pages.length == 1 && lib == null) shape.whole = pages[0]
+  if (lib != null && (lib.format == "iife" || lib.format == "umd")) shape.whole = builder.project.idOf(facadeOf(lib.entries[0].name))
+  // Each kind of build replaces what the last one of its kind has left.
+  const kept = keptAt(root, `small-${hashOf(root)}${plan.worker == "" ? "" : `-${hashOf(plan.worker)}`}${lib == null ? "" : `-${lib.isServer ? "server" : lib.format}`}`)
+  let { chunks, problems } = bundle(builder.project.units, pages, plan.minify, plan.maps, kept, isOld(lacks), shape)
   if (problems != "") throw new Error(problems)
   // From here on, a style sheet is one again.
   for (let id = 0; id < texts.length; id++) if (builder.project.units[id].form == Form.Style) builder.project.units[id].text = texts[id].clone()
 
-  const styles = chunks.map(chunk => chunk.styles.length == 0 ? "" : builder.sheets(chunk.styles))
+  if (plan.worker != "") for (let c = 0; c < chunks.length; c++) {
+    chunks[c].text = chunks[c].text.replaceAll("document.querySelector('link[href=", "!globalThis.document||document.querySelector('link[href=")
+    if (chunks[c].page < 0) continue
+    const parts = plan.worker.split("/")
+    const name = parts[parts.length - 1]
+    const own = name.slice(0, name.indexOf(".") ?? name.length)
+    const mark = `./${chunks[c].name}-~`
+    for (let i = 0; i < chunks.length; i++) chunks[i].text = chunks[i].text.replaceAll(mark, `./${own}-~`)
+    chunks[c].name = own.clone()
+  }
+  try builder.christen(mut chunks, lib, extra)
+  if (extra.length > 0) {
+    const told: string[] = []
+    for (const one of extra) {
+      const c = chunks.findIndex(chunk => chunk.page >= 0 && builder.project.units[chunk.page].path == one.file)
+      if (c != null) { told.push(one.reference.clone()); told.push(builder.scripts[c].clone()) }
+    }
+    try builder.project.plugins.wait("placed", told)
+  }
+  const isShaped = ["renderChunk", "banner", "footer", "intro", "outro"].some(kind => builder.project.plugins.has(kind))
+  const shaped: i64[] = []
+  for (let c = 0; c < chunks.length; c++) if (isShaped || builder.project.plugins.touch() && chunks[c].text.includes("ROLLUP_FILE_URL_")) shaped.push(c)
+  if (shaped.length > 0) {
+    // A name still has the mark in it that its hash comes to later.
+    const got = try builder.project.plugins.all("chunk", shaped.map(c => [JSON.stringify(factsOf(builder, chunks, c, builder.scripts[c])), chunks[c].text.clone()]))
+    for (let i = 0; i < shaped.length; i++) if (got[i].length > 0) chunks[shaped[i]].text = got[i][0].clone()
+  }
+  if (wish.banner != "" || wish.footer != "") for (let c = 0; c < chunks.length; c++) {
+    if (wish.footer != "") chunks[c].text += `${wish.footer}\n`
+    if (wish.banner == "") continue
+    const more = wish.banner.length + 1
+    chunks[c].text = `${wish.banner}\n${chunks[c].text}`
+    for (let i = 0; i < chunks[c].spots.length; i++) chunks[c].spots[i].start += more
+  }
+
+  const styles = chunks.map(chunk => joinSheets(chunk.styles.map(id => sheets[id].clone())))
   const hashes = hashesOf(chunks.map(chunk => printOf(chunk.text)), styles)
-  for (const page of pages) {
+  const asksPages = builder.project.plugins.has("transformIndexHtml")
+  if (plan.worker == "" && lib == null) for (const page of pages) {
     const path = builder.project.units[page].path.clone()
-    builder.put(path.slice(1, path.length), filled(builder.page(page, chunks), hashes))
+    if (path.endsWith(ENTRY_PAGE)) { builder.page(page, chunks); continue }
+    let text = filled(builder.page(page, chunks), hashes)
+    if (asksPages) {
+      const names: string[] = []
+      for (let c = 0; c < chunks.length; c++) names.push(filled(builder.scripts[c], hashes))
+      const got = try builder.project.plugins.wait("page", ["post", path.clone(), builder.project.fileOf(path), text, JSON.stringify(names)])
+      text = got[0].clone()
+    }
+    builder.put(path.slice(1, path.length), text)
   }
   for (let c = 0; c < chunks.length; c++) {
-    if (chunks[c].text.trim() != "" || chunks[c].entry >= 0) {
-      const name = filled(fileOf(chunks, c, false), hashes)
+    // It has only started the library.
+    if (lib != null && chunks[c].page >= 0) continue
+    if (chunks[c].text.trim() != "" || chunks[c].entry >= 0 && !(chunks[c].page >= 0 && builder.project.units[chunks[c].page].path.endsWith(`.css${ENTRY_PAGE}`))) {
+      const path = filled(builder.scripts[c], hashes)
+      const name = path.slice(folderIn(path).length, path.length)
       let text = filled(chunks[c].text, hashes)
       if (plan.maps) {
-        builder.put(`${ASSETS}${name}.map`, builder.map(text, chunks[c].spots))
-        text += `//# sourceMappingURL=${name}.map\n`
+        const map = builder.map(text, chunks[c].spots)
+        if (wish.sourcemap == "inline") text += `//# sourceMappingURL=data:application/json;charset=utf-8;base64,${base64(map.bytes())}\n`
+        else {
+          builder.put(`${path}.map`, map)
+          if (wish.sourcemap != "hidden") text += `//# sourceMappingURL=${name}.map\n`
+        }
       }
-      builder.put(`${ASSETS}${name}`, text)
-      builder.outputs[builder.outputs.length - 1].named = true
+      builder.put(path, text)
+      builder.outputs[builder.outputs.length - 1].named = builder.scripts[c].includes("~")
     }
-    if (styles[c] != "") builder.put(`${ASSETS}${filled(fileOf(chunks, c, true), hashes)}`, styles[c].clone())
+    if (styles[c] != "") builder.put(filled(builder.styles[c], hashes), styles[c].clone())
+  }
+  if (wish.manifest != "" && plan.worker == "") builder.put(wish.manifest, manifest(builder.project, chunks, chunks.map((_, c) => filled(builder.scripts[c], hashes)), chunks.map((_, c) => styles[c] == "" ? "" : filled(builder.styles[c], hashes)), builder.assets))
+  if (wish.serverList != "" && plan.worker == "" && lib == null) builder.put(wish.serverList, serverList(builder.project, chunks, chunks.map((_, c) => filled(builder.scripts[c], hashes)), chunks.map((_, c) => styles[c] == "" ? "" : filled(builder.styles[c], hashes)), builder.assets, base))
+  if (wish.license != "" && plan.worker == "") builder.put(wish.license, licences(builder.project, chunks, wish.license.endsWith(".json")))
+  // Whoever loads the mocks needs the worker of MSW, beside the page.
+  const mocks = builder.project.graph.ids.get(MOCKS_PATH)
+  if (mocks != null && chunks.some(chunk => chunk.modules.includes(mocks))) try builder.share(WORKER, builder.project.worker)
+  if (extra.length > 0) {
+    const told: string[] = []
+    for (const one of extra) {
+      const c = chunks.findIndex(chunk => chunk.page >= 0 && builder.project.units[chunk.page].path == one.file)
+      if (c != null) { told.push(one.reference.clone()); told.push(filled(builder.scripts[c], hashes)) }
+    }
+    try builder.project.plugins.wait("placed", told)
+  }
+  if (builder.project.plugins.has("generateBundle") || builder.project.plugins.settings.hooks.some(hook => !hook.pure && (hook.kind == "load" || hook.kind == "transform"))) try reshape(mut builder, chunks, hashes)
+  const included: i64[] = []
+  for (const chunk of chunks) for (const id of chunk.modules) included.push(id)
+  // The build for the browser writes these.
+  if (isServer) for (let i = builder.outputs.length - 1; i >= 0; i--) if (![".js", ".mjs", ".cjs", ".map"].some(end => builder.outputs[i].path.endsWith(end))) {
+    builder.outputs.swap(i, builder.outputs.length - 1)
+    builder.outputs.pop()
   }
   const generated = builder.outputs.length
-  copyPublic(`${root}/public`, "", generated, mut builder)
-  let { outputs, project } = builder
+  const open = wish.publicDir
+  if (wish.copyPublicDir && open != "" && plan.worker == "") copyPublic(open.startsWith("/") ? open : `${root}/${open}`, "", generated, mut builder)
+  const names = builder.scripts.map(x => x.clone())
+  let { outputs, project, warnings } = builder
+  // The browsers that nobody has chosen are no reason to complain.
+  if (plan.target == "" && plan.cssTarget == "") warnings.clear()
+  for (const one of project.hints) warnings.push(one.clone())
+  warnings.sort((a, b) => a < b ? -1 : 1)
   outputs.sort((a, b) => a.path < b.path ? -1 : 1)
-  return { root: root.clone(), outputs, modules: project.units.length }
+  const modules = project.units.length
+  const doubts: string[] = []
+  for (const id of included) if (project.units[id].script.doubt != "") doubts.push(`${project.units[id].path}:${project.units[id].script.doubt}`)
+  const at = plan.worker == "" ? null : chunks.findIndex(chunk => chunk.page >= 0)
+  return { entry: at == null ? "" : filled(names[at], hashes), root: root.clone(), outputs, modules, project, doubts, warnings }
+}
+
+/// A chunk that a plugin asks for.
+struct Wanted { reference: string, file: string, name: string, fileName: string }
+
+/// One format of a library. `files` are what the entries are called, and `styles` is the name of its style sheet.
+export struct LibraryPlan { isServer: bool = false, format: string, name: string, entries: Input[], files: string[], styles: string }
+
+/// What stands for an entry of a library. It only sends on what that exports.
+function facadeOf(name: string): string { return `/@amybuild/lib/${name}?told` }
+
+/// A module as rules for chunks see it: what it imports at once and later, by their places.
+struct Member { id: string, size: i64, isEntry: bool = false, to: i64[] = [], later: i64[] = [] }
+
+function membersOf(project: Project, pages: i64[]): Member[] {
+  const { units } = project
+  return units.map((unit, id) => {
+    let one: Member = { id: project.nameOf(unit.path), size: unit.text.length }
+    if (pages.includes(id)) return one
+    one.isEntry = pages.some(page => units[page].deps.includes(id))
+    for (let i = 0; i < unit.script.requests.length && i < unit.targets.length; i++) {
+      const to = unit.targets[i]
+      if (to < 0) continue
+      if (unit.script.requests[i].use == Use.Dynamic) { if (!one.later.includes(to)) one.later.push(to) }
+      else if (!one.to.includes(to)) one.to.push(to)
+    }
+    return one
+  })
+}
+
+/// Which state of the config an answer comes from.
+function versionOf(settings: Settings): string {
+  if (!settings.isSteady) return `${now()}`
+  let out = ""
+  for (const file of settings.sources) {
+    const info = fileInfo(file)
+    if (info != null) out += `${file} ${info.size} ${info.modified};`
+  }
+  return out
+}
+
+/// What a plugin hears of a file of the result.
+struct Piece { id: string, size: i64 }
+struct Facts { path: string, kind: string, name: string, isEntry: bool = false, isDynamic: bool = false, facade: string = "", imports: string[] = [], dynamicImports: string[] = [], modules: Piece[] = [], css: string[] = [], assets: string[] = [] }
+
+/// As `renderChunk` wants it, with the usual names.
+struct ChunkFacts { fileName: string, name: string, isEntry: bool, isDynamicEntry: bool, facadeModuleId: string, imports: string[], moduleIds: string[] }
+
+function factsOf(builder: Builder, chunks: Chunk[], c: i64, name: string): ChunkFacts {
+  const entry = chunks[c].entry
+  const project = builder.project
+  return { fileName: name.clone(), name: chunks[c].name.clone(), isEntry: chunks[c].page >= 0, isDynamicEntry: chunks[c].page < 0 && entry >= 0, facadeModuleId: entry < 0 ? "" : project.nameOf(project.units[entry].path),
+    imports: chunks[c].imports.map(to => to < builder.scripts.length ? builder.scripts[to].clone() : chunks[to].name.clone()), moduleIds: chunks[c].modules.map(id => project.nameOf(project.units[id].path)) }
+}
+
+/// `js/` of `js/a.js`.
+function folderIn(path: string): string {
+  const parts = path.split("/")
+  return path.slice(0, path.length - parts[parts.length - 1].length)
+}
+
+/// Lets plugins change the files of the result, and add some.
+function reshape(mut builder: Builder, chunks: Chunk[], hashes: Hashes) throws {
+  const facts: Facts[] = []
+  const parts: string[] = [""]
+  if (builder.project.plugins.has("generateBundle")) {
+    const which = new Map<string, i64>()
+    for (let c = 0; c < chunks.length; c++) which.set(filled(builder.scripts[c], hashes), c)
+    // Those that say what they look for do not see the rest, which can be megabytes.
+    let looks: Test[] = []
+    for (const hook of builder.project.plugins.settings.hooks) if (hook.kind == "generateBundle") for (const rule of hook.include) looks.push(testOf(rule))
+    if (builder.project.plugins.settings.hooks.some(hook => hook.kind == "generateBundle" && hook.include.length == 0)) looks.clear()
+    for (const output of builder.outputs) {
+      if (looks.length > 0 && !looks.some(one => one.hits(output.path, true))) continue
+      const c = which.get(output.path)
+      if (c == null) facts.push({ path: output.path.clone(), kind: "asset", name: output.path.clone() })
+      else {
+        const all = factsOf(builder, chunks, c, "")
+        facts.push({ path: output.path.clone(), kind: "chunk", name: all.name.clone(), isEntry: all.isEntry, isDynamic: all.isDynamicEntry, facade: all.facadeModuleId.clone(), imports: chunks[c].imports.map(to => filled(builder.scripts[to], hashes)),
+          modules: chunks[c].modules.map(id => ({ id: builder.project.nameOf(builder.project.units[id].path), size: builder.project.units[id].text.length } as Piece)) })
+      }
+      parts.push(output.from == "" ? output.text.clone() : try readFile(output.from))
+    }
+  }
+  parts[0] = JSON.stringify(facts)
+  const got = try builder.project.plugins.wait("bundle", parts)
+  for (let i = 0; i + 1 < got.length; i += 2) {
+    const isGone = got[i].startsWith("-")
+    const name = isGone ? got[i].slice(1, got[i].length).clone() : got[i].clone()
+    const at = builder.outputs.findIndex(one => one.path == name)
+    if (at != null) {
+      builder.outputs.swap(at, builder.outputs.length - 1)
+      builder.outputs.pop()
+    }
+    if (!isGone) builder.put(name, got[i + 1].clone())
+  }
 }
 
 /// What is in `public` goes along as it is, unless a page has the same name.
@@ -230,17 +742,76 @@ function copyPublic(folder: string, path: string, generated: i64, mut builder: B
   } catch {}
 }
 
+extern function rmdir(path: Ptr<u8>): i32
+
+/// Removes all below `folder` that is not in `kept`. Git may keep its own folder in there.
+/// What a link leads to belongs to somebody else.
+function sweep(folder: string, path: string, kept: Map<string, bool>) throws {
+  for (const entry of try readFolder(`${folder}${path}`)) {
+    const inner = `${path}/${entry.name}`
+    if (inner == "/.git") continue
+    if (entry.isFolder) {
+      try sweep(folder, inner, kept)
+      if (!kept.has(`${folder}${inner}`)) {
+        const name = `${folder}${inner}\0`
+        // It stays if somebody has put something in there meanwhile.
+        unsafe { rmdir(__address(name.bytes()[0])) }
+      }
+    } else if (!kept.has(inner.slice(1, inner.length))) try remove(`${folder}${inner}`)
+  }
+}
+
 /// Which files the last build has written, if there are no `node_modules` to remember it in.
 const LIST = ".amybuild"
 
+/// Whether something is below `folder` that is not in `ours`, by its path in there.
+function hasOthers(folder: string, path: string, ours: Map<string, bool>): bool {
+  try {
+    for (const entry of try readFolder(`${folder}${path}`)) {
+      const inner = `${path}/${entry.name}`
+      if (inner == "/.git") continue
+      if (entry.isFolder ? hasOthers(folder, inner, ours) : !ours.has(inner.slice(1, inner.length))) return true
+    }
+  } catch {}
+  return false
+}
+
+/// Refuses to empty a folder that has something of the project in it, by whatever path it is called. `out`, `.`, `../app` and a
+/// link can all be the same one.
+function mayEmpty(built: Built, folder: string) throws {
+  const real = realOf(folder)
+  // What is not there is empty.
+  if (real == null) return
+  const start = real == "/" ? "/" : `${real}/`
+  const settings = built.project.plugins.settings
+  const files = [`${realOf(built.root) ?? built.root}/index.html`]
+  for (const state of built.project.states) if (state.file != "") files.push(state.file.clone())
+  for (const file of settings.sources) files.push(file.clone())
+  const open = settings.publicDir
+  if (open != "") files.push(`${open.startsWith("/") ? open : `${built.root}/${open}`}/file`)
+  const seen = new Map<string, bool>()
+  for (const file of files) {
+    const own = folderOf(file)
+    if (seen.getOrInsert(own, false)) continue
+    seen.set(own.clone(), true)
+    const parent = realOf(own) ?? own.clone()
+    if (`${parent}/`.startsWith(start)) throw new Error(`${folder} is not emptied, since ${file} is in it: choose another folder for the result`)
+  }
+}
+
 /// Writes the files into `folder`, and removes those of the last time that are none any more.
-export function store(built: Built, folder: string) throws {
+/// With `isEmptied`, nothing else stays in there, whoever has made it.
+export function store(built: Built, folder: string, isEmptied: bool = false, isMore: bool = false) throws {
   const kept = keptAt(built.root, `out-${hashOf(folder)}`)
   const list = kept == "" ? `${folder}/${LIST}` : kept
   let before: string[] = []
   if (exists(list)) for (const line of (try readFile(list)).split("\n")) if (line != "") before.push(line.clone())
   const old = new Map<string, bool>()
   for (const name of before) old.set(name.clone(), true)
+  old.set(LIST, true)
+  // Mostly there is only what the last build has written, and then nobody else can lose anything.
+  const isSwept = isEmptied && hasOthers(folder, "", old)
+  if (isSwept) try mayEmpty(built, folder)
   let names = ""
   let made = new Map<string, bool>()
   makeFolder(folder)
@@ -267,7 +838,9 @@ export function store(built: Built, folder: string) throws {
     return true
   })
   // Only what this program has written itself, and nothing that leads out.
-  for (const name of before) if (!made.has(name) && !name.startsWith("/") && !name.includes("..") && exists(`${folder}/${name}`)) try remove(`${folder}/${name}`)
+  if (isMore) for (const name of before) { if (!made.has(name)) names += `${name}\n` }
+  else for (const name of before) if (!made.has(name) && !name.startsWith("/") && !name.includes("..") && exists(`${folder}/${name}`)) try remove(`${folder}/${name}`)
+  if (isSwept) try sweep(folder, "", made)
   makeFolder(folderOf(list))
   try writeFile(list, names)
 }

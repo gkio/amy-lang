@@ -1,0 +1,1194 @@
+//! Shorter ways to write one expression. Each function takes a node whose parts are done already, and gives what stands in its
+//! place, or 0 for nothing. Only what follows from the node itself is used here, nothing about the statements around it. Pure.
+
+import { Token } from "../jsparse/token"
+import { ASYNC, COMPUTED, HAS_BODY, Kind, METHOD, OPTIONAL, SHORTHAND } from "../jsparse/tree"
+import { Ast, CALM, READ, Sort, Type, WRITE, isExact, numberIn } from "./ast"
+
+/// Calls of these make the same as `new`.
+const MAKERS = ["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "EvalError", "URIError", "AggregateError", "Array", "Object", "Function"]
+
+extend Ast {
+  /// Makes a node shorter, and says what stands there now.
+  mut tidy(node: i64): i64 {
+    switch (this.kind(node)) {
+      case Kind.Unary: return this.tidyUnary(node)
+      case Kind.Binary: return this.tidyBinary(node)
+      case Kind.Logical: return this.tidyLogical(node)
+      case Kind.Conditional: return this.choose(node)
+      case Kind.Sequence: return this.tidySequence(node)
+      case Kind.Assign: return this.tidyAssign(node)
+      case Kind.Call: case Kind.New: return this.tidyCall(node)
+      case Kind.Index: return this.tidyIndex(node)
+      case Kind.Member: return this.tidyMember(node)
+      case Kind.Template: return this.tidyTemplate(node)
+      case Kind.Array: this.spreadLists(node, this.child(node)); return node
+      case Kind.Object:
+        this.spreadObjects(node)
+        // `{ ["a"]: b }`
+        for (let part = this.child(node); part != 0; part = this.next(part)) if (this.has(part, COMPUTED) && this.kind(part) == Kind.Property && this.kind(this.child(part)) == Kind.String && !this.source(this.child(part)).includes("__proto__")) this.items[part].flags &= ~COMPUTED
+        return node
+      default: return node
+    }
+  }
+
+  // ---- one value ----
+
+  /// `!a`, or something that says the same. `loose` is for a place that only asks whether it counts as true.
+  mut negate(a: i64, loose: bool = false): i64 {
+    const truth = this.truthOf(a)
+    if (truth >= 0 && this.isPure(a)) {
+      this.forget(a)
+      return this.truth(truth == 0)
+    }
+    if (this.kind(a) == Kind.Sequence) {
+      const last = this.last(a)
+      let before = this.child(a)
+      while (this.next(before) != last) before = this.next(before)
+      const other = this.negate(last, loose)
+      this.items[before].next = other as i32
+      this.items[other].next = 0
+      return a
+    }
+    // `!(a && b)` has three characters more than `a && b`.
+    return this.kind(a) != Kind.Logical || this.flipCost(a, loose) < 3 ? this.flip(a, loose) : this.not(a)
+  }
+
+  /// How many characters more `flip` would write.
+  flipCost(a: i64, loose: bool): i64 {
+    const token = this.token(a)
+    switch (this.kind(a)) {
+      case Kind.Unary: return token == Token.Bang as u8 && (loose || this.typeOf(this.child(a)) == Type.Bool) ? -1 : 1
+      case Kind.Binary: return token >= Token.Equal as u8 && token <= Token.NotSame as u8 ? 0 : 3
+      case Kind.Logical:
+        if (token == Token.Coalesce as u8) return 3
+        const left = this.child(a)
+        const right = this.next(left)
+        const other = token == Token.Both as u8 ? Token.Either : Token.Both
+        // `a && b || c` becomes `(a || b) && c`.
+        const brackets = (this.is(left, Kind.Logical, other) ? 2 : 0) + (this.is(right, Kind.Logical, other) ? 2 : 0)
+        return this.flipCost(left, loose) + this.flipCost(right, loose) + (other == Token.Both ? brackets : -brackets)
+      case Kind.Conditional: case Kind.Assign: case Kind.Sequence: case Kind.Yield: case Kind.Arrow: return 3
+      default: return 1
+    }
+  }
+  /// Turns `&&`, `||` and what they compare around, which gives the opposite.
+  mut flip(a: i64, loose: bool): i64 {
+    const token = this.token(a)
+    switch (this.kind(a)) {
+      case Kind.Unary: if (token == Token.Bang as u8 && (loose || this.typeOf(this.child(a)) == Type.Bool)) return this.child(a)
+      case Kind.Binary:
+        const other = token == Token.Equal as u8 ? Token.NotEqual : token == Token.NotEqual as u8 ? Token.Equal : token == Token.Same as u8 ? Token.NotSame : token == Token.NotSame as u8 ? Token.Same : Token.End
+        if (other != Token.End) {
+          this.items[a].flags = other as u8
+          return a
+        }
+      case Kind.Logical:
+        if (token != Token.Coalesce as u8) {
+          const right = this.second(a)
+          const left = this.flip(this.child(a), loose)
+          const other = this.flip(right, loose)
+          return this.binary(token == Token.Both as u8 ? Token.Either : Token.Both, left, other)
+        }
+      default: {}
+    }
+    return this.not(a)
+  }
+
+  /// The same in a place that only asks whether it counts as true.
+  mut truthy(a: i64): i64 {
+    switch (this.kind(a)) {
+      case Kind.Unary:
+        if (this.token(a) == Token.Bang as u8) {
+          const plain = this.truthy(this.child(a))
+          return this.negate(plain, true)
+        }
+      case Kind.Binary:
+        // `(a & 1) !== 0`. Nothing but numbers can stand beside a number there, and the result is never `NaN`.
+        const token = this.token(a)
+        const left = this.child(a)
+        if (token < Token.Equal as u8 || token > Token.NotSame as u8 || this.kind(left) != Kind.Binary) return a
+        const inner = this.token(left)
+        const isBits = inner >= Token.Or as u8 && inner <= Token.And as u8 || inner >= Token.ShiftLeft as u8 && inner <= Token.ShiftRightZero as u8
+        if (!isBits || this.kind(this.child(left)) != Kind.Number && this.kind(this.second(left)) != Kind.Number && inner != Token.ShiftRightZero as u8) return a
+        const zero = this.next(left)
+        if (this.kind(zero) != Kind.Number || this.source(zero) != "0") return a
+        this.items[left].next = 0
+        return token == Token.NotSame as u8 || token == Token.NotEqual as u8 ? left : this.not(left)
+      case Kind.Logical:
+        const token = this.token(a)
+        if (token == Token.Coalesce as u8) return a
+        const second = this.second(a)
+        const left = this.truthy(this.child(a))
+        const isObject = this.isKnownObject(left, second, token)
+        const inner = isObject ? this.child(second) : 0
+        const right = !isObject ? this.truthy(second) : token == Token.Both as u8 ? inner : this.not(inner)
+        const known = this.isPure(right) ? this.truthOf(right) : -1
+        if (known == (token == Token.Both as u8 ? 1 : 0)) {
+          this.forget(right)
+          return left
+        }
+        this.items[left].next = right as i32
+        this.items[right].next = 0
+        this.items[a].child = left as i32
+        return a
+      case Kind.Conditional:
+        const test = this.child(a)
+        const second = this.next(test)
+        const third = this.next(second)
+        const yes = this.truthy(second)
+        const no = this.truthy(third)
+        const yesKnown = this.isPure(yes) ? this.truthOf(yes) : -1
+        const noKnown = this.isPure(no) ? this.truthOf(no) : -1
+        if (yesKnown >= 0) {
+          this.forget(yes)
+          return yesKnown == 1 ? this.chain(Token.Either, test, no) : this.chain(Token.Both, this.negate(test), no)
+        }
+        if (noKnown >= 0) {
+          this.forget(no)
+          return noKnown == 1 ? this.chain(Token.Either, this.negate(test), yes) : this.chain(Token.Both, test, yes)
+        }
+        this.items[test].next = yes as i32
+        this.items[yes].next = no as i32
+        this.items[no].next = 0
+        return a
+      case Kind.Sequence:
+        const last = this.last(a)
+        let before = this.child(a)
+        while (this.next(before) != last) before = this.next(before)
+        const other = this.truthy(last)
+        this.items[before].next = other as i32
+        this.items[other].next = 0
+        return a
+      case Kind.True: case Kind.False: return a
+      default:
+        const truth = this.truthOf(a)
+        if (truth >= 0 && this.isPure(a)) {
+          this.forget(a)
+          return this.truth(truth == 1)
+        }
+    }
+    return a
+  }
+
+  /// `typeof a == "object" && a !== null`, or `typeof a != "object" || a === null`: the second question is whether it counts as true.
+  isKnownObject(left: i64, right: i64, token: u8): bool {
+    if (token == Token.Coalesce as u8 || !this.asksForNull(right, token)) return false
+    return this.asksForObject(this.is(left, Kind.Logical, token == Token.Both as u8 ? Token.Both : Token.Either) ? this.second(left) : left, this.child(right), token)
+  }
+  asksForNull(node: i64, token: u8): bool {
+    if (this.kind(node) != Kind.Binary || this.kind(this.second(node)) != Kind.Null || !this.isLocal(this.child(node))) return false
+    return token == Token.Both as u8 ? this.token(node) == Token.NotSame as u8 || this.token(node) == Token.NotEqual as u8 : this.token(node) == Token.Same as u8 || this.token(node) == Token.Equal as u8
+  }
+  asksForObject(node: i64, name: i64, token: u8): bool {
+    if (this.kind(node) != Kind.Binary) return false
+    if (token == Token.Both as u8 ? this.token(node) != Token.Equal as u8 && this.token(node) != Token.Same as u8 : this.token(node) != Token.NotEqual as u8 && this.token(node) != Token.NotSame as u8) return false
+    const type = this.child(node)
+    const word = this.next(type)
+    return this.is(type, Kind.Unary, Token.Typeof) && this.kind(word) == Kind.String && this.source(word).slice(1, this.lengthOf(word) - 1) == "object" && this.same(this.child(type), name)
+  }
+
+  mut tidyUnary(node: i64): i64 {
+    const inner = this.child(node)
+    switch (this.token(node)) {
+      case Token.Bang as u8:
+        const plain = this.truthy(inner)
+        return this.negate(plain)
+      case Token.Void as u8:
+        if (this.kind(inner) != Kind.Number && this.isPure(inner)) {
+          this.forget(inner)
+          return this.nothing()
+        }
+      case Token.Plus as u8: if (this.kind(inner) == Kind.Number) return inner
+      default: {}
+    }
+    return node
+  }
+
+  // ---- two values ----
+
+  mut tidyBinary(node: i64): i64 {
+    const left = this.child(node)
+    const right = this.next(left)
+    const token = this.token(node)
+    const a = this.kind(left)
+    const b = this.kind(right)
+    if (token >= Token.Equal as u8 && token <= Token.NotSame as u8) {
+      if (this.isFixed(left) && !this.isFixed(right)) {
+        this.items[right].next = left as i32
+        this.items[left].next = 0
+        this.items[node].child = right as i32
+        return this.compare(node, right, left)
+      }
+      return this.compare(node, left, right)
+    }
+    if (a == Kind.Number && b == Kind.Number) {
+      const x = numberIn(this.source(left))
+      const y = numberIn(this.source(right))
+      if (x == null || y == null) return node
+      let value = 0.0
+      switch (token) {
+        case Token.Plus as u8: value = x + y
+        case Token.Minus as u8: value = x - y
+        case Token.Star as u8: value = x * y
+        case Token.Slash as u8:
+          if (y == 0.0) return node
+          value = x / y
+        case Token.ShiftLeft as u8:
+          if (x > 2147483647.0 || y > 31.0) return node
+          value = ((x as i64 << (y as i64)) as i32) as f64
+        case Token.Or as u8: case Token.And as u8: case Token.Xor as u8:
+          if (x > 2147483647.0 || y > 2147483647.0) return node
+          const m = x as i64
+          const n = y as i64
+          value = (token == Token.Or as u8 ? m | n : token == Token.And as u8 ? m & n : m ^ n) as f64
+        default: return node
+      }
+      if (value - value != 0.0) return node
+      if (value < 0.0) {
+        const text = shortest(`${-value}`)
+        return text.length < this.lengthOf(left) + this.lengthOf(right) + 1 ? this.minus(text) : node
+      }
+      const text = shortest(`${value}`)
+      return text.length <= this.lengthOf(left) + this.lengthOf(right) + 1 ? this.literal(Kind.Number, text) : node
+    }
+    if (token == Token.Plus as u8) {
+      if (this.isText(left) && this.isText(right)) return this.glue(left, right)
+      // `a + "b" + "c"`
+      if (this.isText(right) && this.is(left, Kind.Binary, Token.Plus) && this.isText(this.second(left))) {
+        const whole = this.glue(this.second(left), right)
+        return this.binary(Token.Plus, this.child(left), whole)
+      }
+      if (this.kind(right) == Kind.String && this.lengthOf(right) == 2 && this.typeOf(left) == Type.String) return left
+      if (this.kind(left) == Kind.String && this.lengthOf(left) == 2 && this.typeOf(right) == Type.String) return right
+    }
+    return node
+  }
+
+  lengthOf(node: i64): i64 { return (this.items[node].to - this.items[node].from) as i64 }
+  mut minus(text: string): i64 {
+    const inner = this.literal(Kind.Number, text)
+    return this.one(Kind.Unary, Token.Minus as u8, inner)
+  }
+
+  /// A value that is written out.
+  isFixed(node: i64): bool {
+    switch (this.kind(node)) {
+      case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.String: case Kind.BigInt: return true
+      case Kind.Unary:
+        const token = this.token(node)
+        return (token == Token.Void as u8 || token == Token.Minus as u8) && this.kind(this.child(node)) == Kind.Number
+      default: return false
+    }
+  }
+
+  /// A string, or a number that is one digit after the other, so its text is the one that it has as a string.
+  isText(node: i64): bool { return this.kind(node) == Kind.String }
+  mut glue(a: i64, b: i64): i64 {
+    const first = this.source(a)
+    const second = this.source(b)
+    let text = first.slice(0, first.length - 1).clone()
+    if (first[0] == second[0]) text.push(second.slice(1, second.length))
+    else {
+      // The other kind of quote. What it had to escape may stay escaped.
+      const quote = first[0]
+      for (let i = 1; i < second.length - 1; i++) {
+        if (second[i] == "\\") {
+          text.push(second.slice(i, i + 2))
+          i++
+          continue
+        }
+        if (second[i] == quote) text.push("\\")
+        text.push(second.slice(i, i + 1))
+      }
+      text.push(first.slice(0, 1))
+    }
+    // `"\0" + "1"` must not become one character.
+    const isNumber = second.length > 2 && second[1] >= "0" && second[1] <= "9"
+    if (isNumber && first.length > 2) {
+      let at = first.length - 2
+      while (at > 0 && first[at] >= "0" && first[at] <= "9") at--
+      if (first[at] == "\\" && at < first.length - 2) return this.binary(Token.Plus, a, b)
+    }
+    return this.literal(Kind.String, text)
+  }
+
+  mut compare(node: i64, left: i64, right: i64): i64 {
+    let token = this.token(node)
+    const isNot = token == Token.NotSame as u8 || token == Token.NotEqual as u8
+    if (token == Token.Same as u8 || token == Token.NotSame as u8) {
+      const a = this.typeOf(left)
+      if (isExact(a) && a == this.typeOf(right)) {
+        token = isNot ? Token.NotEqual as u8 : Token.Equal as u8
+        this.items[node].flags = token
+      }
+    }
+    const isLoose = token == Token.Equal as u8 || token == Token.NotEqual as u8
+    // `a == undefined` is `a == null`.
+    if (isLoose && this.isVoid(right) && this.kind(left) != Kind.Null) {
+      const now1 = this.put(Kind.Null, 0, right, 0)
+      this.items[left].next = now1 as i32
+      return node
+    }
+    if (this.kind(right) == Kind.String && this.lengthOf(right) == 11 && this.is(left, Kind.Unary, Token.Typeof)) {
+      const text = this.source(right)
+      if (text.slice(1, 10) == "undefined") {
+        const value = this.child(left)
+        // Of a name that is declared, there is no need to be careful.
+        if (this.isLocal(value)) {
+          const nothing = this.nothing()
+          return this.two(Kind.Binary, isNot ? Token.NotSame as u8 : Token.Same as u8, value, nothing)
+        }
+        // No other type comes behind that letter.
+        const letter = this.literal(Kind.String, "\"u\"")
+        return this.two(Kind.Binary, isNot ? Token.Less as u8 : Token.Greater as u8, left, letter)
+      }
+    }
+    if (this.kind(left) == Kind.String && this.kind(right) == Kind.String && !this.source(left).includes("\\") && !this.source(right).includes("\\")) {
+      const isEqual = this.source(left).slice(1, this.lengthOf(left) - 1) == this.source(right).slice(1, this.lengthOf(right) - 1)
+      return this.truth(isEqual != isNot)
+    }
+    if (this.kind(left) == Kind.Number && this.kind(right) == Kind.Number) {
+      const x = numberIn(this.source(left))
+      const y = numberIn(this.source(right))
+      if (x != null && y != null) return this.truth((x == y) != isNot)
+    }
+    return node
+  }
+
+  mut tidyLogical(node: i64): i64 {
+    const left = this.child(node)
+    const right = this.next(left)
+    const token = this.token(node)
+    if (token == Token.Coalesce as u8) {
+      const type = this.typeOf(left)
+      if (type == Type.Null || type == Type.Undefined) {
+        if (!this.isPure(left)) return this.comma(left, right)
+        this.forget(left)
+        return right
+      }
+      if (isExact(type) || this.truthOf(left) == 1) {
+        this.forget(right)
+        return left
+      }
+    } else {
+      const known = this.truthOf(left)
+      if (known >= 0) {
+        if (known == (token == Token.Both as u8 ? 0 : 1)) {
+          this.forget(right)
+          return left
+        }
+        if (this.isPure(left)) {
+          this.forget(left)
+          return right
+        }
+        return this.comma(left, right)
+      }
+      // `a === null || a === undefined`, also behind another `||`.
+      const before = this.is(left, Kind.Logical, token == Token.Both as u8 ? Token.Both : Token.Either) ? this.second(left) : left
+      if (this.isBothEmpty(before, right, token)) {
+        this.forget(right)
+        const value = this.child(before)
+        const now2 = this.put(Kind.Null, 0, value, 0)
+        this.items[value].next = now2 as i32
+        this.items[before].flags = token == Token.Both as u8 ? Token.NotEqual as u8 : Token.Equal as u8
+        return left
+      }
+    }
+    // `a || (a = b)`
+    if (this.is(right, Kind.Assign, Token.Assign)) {
+      const target = this.child(right)
+      if (this.same(target, left) && this.isPlace(target)) {
+        this.forget(left)
+        this.assign(target, READ | WRITE)
+        this.items[right].flags = (token == Token.Both as u8 ? Token.BothAssign : token == Token.Either as u8 ? Token.EitherAssign : Token.CoalesceAssign) as u8
+        return right
+      }
+    }
+    // `a && (b(), a = c)` is `a &&= (b(), c)`
+    if (this.kind(right) == Kind.Sequence) {
+      const last = this.last(right)
+      if (this.is(last, Kind.Assign, Token.Assign) && this.same(this.child(last), left) && (this.kind(left) == Kind.Name || this.isPlace(left) && this.isSteadyPlace(left))) {
+        const target = this.child(last)
+        const value = this.next(target)
+        let before = this.child(right)
+        while (this.next(before) != last) before = this.next(before)
+        this.items[before].next = value as i32
+        this.items[value].next = 0
+        this.forget(left)
+        this.assign(target, READ | WRITE)
+        return this.two(Kind.Assign, (token == Token.Both as u8 ? Token.BothAssign : token == Token.Either as u8 ? Token.EitherAssign : Token.CoalesceAssign) as u8, target, right)
+      }
+    }
+    if (this.isKnownObject(left, right, token)) {
+      const value = this.child(right)
+      const inner = this.not(value)
+      if (token == Token.Either as u8) return this.binary(Token.Either, left, inner)
+      const whole = this.not(inner)
+      return this.binary(Token.Both, left, whole)
+    }
+    // The other way round, the first one becomes shorter.
+    if (token != Token.Coalesce as u8 && this.asksForNull(left, token) && this.asksForObject(right, this.child(left), token)) {
+      const whole = this.binary(token == Token.Both as u8 ? Token.Both : Token.Either, right, left)
+      return this.tidyLogical(whole)
+    }
+    if (this.kind(right) == Kind.Logical && this.token(right) == token) {
+      const inner = token == Token.Both as u8 ? Token.Both : token == Token.Either as u8 ? Token.Either : Token.Coalesce
+      return this.chain(inner, left, right)
+    }
+    return node
+  }
+
+  /// Something that can get a value, where asking for it again right away gives the same place.
+  isPlace(node: i64): bool {
+    const kind = this.kind(node)
+    if (kind == Kind.Name) return true
+    if (kind != Kind.Member && kind != Kind.Index || this.has(node, OPTIONAL)) return false
+    return this.isPlain(this.child(node)) && (kind == Kind.Member || this.isPlain(this.second(node)) || this.isFixed(this.second(node)))
+  }
+  isPlain(node: i64): bool { return this.kind(node) == Kind.Name || this.kind(node) == Kind.This }
+  /// The same, whatever ran in between.
+  isSteadyPlace(node: i64): bool { return this.isSteady(this.child(node)) && (this.kind(node) == Kind.Member || this.isSteady(this.second(node)) || this.isFixed(this.second(node))) }
+
+  /// `a === null` and `a === undefined` about the same variable, in any order. The first may give it its value.
+  isBothEmpty(a: i64, b: i64, token: u8): bool {
+    const wanted = token == Token.Both as u8 ? Token.NotSame as u8 : Token.Same as u8
+    if (this.kind(a) != Kind.Binary || this.kind(b) != Kind.Binary || this.token(a) != wanted || this.token(b) != wanted) return false
+    const x = this.child(a)
+    const y = this.child(b)
+    if (this.kind(y) != Kind.Name) return false
+    const isFirst = this.kind(x) == Kind.Name && this.same(x, y) || this.is(x, Kind.Assign, Token.Assign) && this.kind(this.child(x)) == Kind.Name && this.same(this.child(x), y)
+    if (!isFirst) return false
+    const m = this.next(x)
+    const n = this.next(y)
+    return this.kind(m) == Kind.Null && this.isVoid(n) || this.isVoid(m) && this.kind(n) == Kind.Null
+  }
+
+  // ---- a ? b : c ----
+
+  mut choice(test: i64, yes: i64, no: i64): i64 {
+    const node = this.three(Kind.Conditional, 0, test, yes, no)
+    return this.choose(node)
+  }
+
+  /// Whether a test is shorter, or as common as the others, if its answers change places.
+  isUpsideDown(test: i64): bool {
+    return this.is(test, Kind.Binary, Token.NotEqual) || this.is(test, Kind.Binary, Token.NotSame) || this.flipCost(test, true) < 0
+  }
+
+  mut choose(node: i64): i64 {
+    let yes = this.second(node)
+    let no = this.next(yes)
+    let test = this.truthy(this.child(node))
+    if (this.kind(test) == Kind.Sequence) {
+      const last = this.last(test)
+      let before = this.child(test)
+      while (this.next(before) != last) before = this.next(before)
+      this.items[before].next = 0
+      const inner = this.choice(last, yes, no)
+      const rest = this.next(this.child(test)) == 0 ? this.child(test) : test
+      return this.comma(rest, inner)
+    }
+    if (this.isUpsideDown(test)) {
+      test = this.flip(test, true)
+      const other = yes
+      yes = no
+      no = other
+    }
+    const known = this.truthOf(test)
+    if (known >= 0) {
+      const chosen = known == 1 ? yes : no
+      this.forget(known == 1 ? no : yes)
+      if (!this.isPure(test)) return this.comma(test, chosen)
+      this.forget(test)
+      return chosen
+    }
+    if (this.kind(test) == Kind.Name) {
+      if (this.same(test, yes)) {
+        this.forget(yes)
+        return this.chain(Token.Either, test, no)
+      }
+      if (this.same(test, no)) {
+        this.forget(no)
+        return this.chain(Token.Both, test, yes)
+      }
+    }
+    // `a ? b ? c : d : d`, and `a ? b : c ? b : d`
+    if (this.kind(yes) == Kind.Conditional && this.same(this.third(yes), no)) {
+      this.forget(no)
+      const inner = this.child(yes)
+      const c = this.next(inner)
+      const d = this.next(c)
+      const both = this.chain(Token.Both, test, inner)
+      return this.choice(both, c, d)
+    }
+    if (this.kind(no) == Kind.Conditional && this.same(this.second(no), yes)) {
+      this.forget(yes)
+      const inner = this.child(no)
+      const c = this.next(inner)
+      const d = this.next(c)
+      const both = this.chain(Token.Either, test, inner)
+      return this.choice(both, c, d)
+    }
+    // `a ? b || c : c`, and `a ? c : b && c`
+    if (this.is(yes, Kind.Logical, Token.Either) && this.same(this.second(yes), no)) {
+      this.forget(no)
+      const b = this.child(yes)
+      const c = this.next(b)
+      const both = this.chain(Token.Both, test, b)
+      return this.binary(Token.Either, both, c)
+    }
+    if (this.is(no, Kind.Logical, Token.Both) && this.same(this.second(no), yes)) {
+      this.forget(yes)
+      const b = this.child(no)
+      const c = this.next(b)
+      const both = this.chain(Token.Either, test, b)
+      return this.binary(Token.Both, both, c)
+    }
+    if (this.same(yes, no)) {
+      this.forget(no)
+      if (!this.isPure(test)) return this.comma(test, yes)
+      this.forget(test)
+      return yes
+    }
+    // `a ? (b, c) : c` is `a && b, c`.
+    const endOfYes = this.kind(yes) == Kind.Sequence ? this.last(yes) : yes
+    const endOfNo = this.kind(no) == Kind.Sequence ? this.last(no) : no
+    if ((endOfYes != yes || endOfNo != no) && this.same(endOfYes, endOfNo)) {
+      const some = endOfYes == yes ? 0 : this.withoutLast(yes)
+      const others = endOfNo == no ? 0 : this.withoutLast(no)
+      this.forget(endOfNo)
+      const before = some == 0 ? this.when(test, others, false) : others == 0 ? this.when(test, some, true) : this.choice(test, some, others)
+      return this.comma(before, endOfYes)
+    }
+    // `a ? f(b, d) : f(c, d)` is `f(a ? b : c, d)`.
+    if ((this.kind(yes) == Kind.Call || this.kind(yes) == Kind.New) && this.canMerge(test, yes, no)) {
+      const callee = this.child(yes)
+      const x = this.next(callee)
+      const rest = this.next(x)
+      const y = this.second(no)
+      const more = this.next(y)
+      this.forget(this.child(no))
+      for (let one = more; one != 0; one = this.next(one)) this.forget(one)
+      const isSpread = this.kind(x) == Kind.Spread
+      let chosen = this.choice(test, isSpread ? this.child(x) : x, isSpread ? this.child(y) : y)
+      if (isSpread) chosen = this.one(Kind.Spread, 0, chosen)
+      this.items[callee].next = chosen as i32
+      this.items[chosen].next = rest as i32
+      return yes
+    }
+    // `a ? b = c : b = d` is `b = a ? c : d`.
+    if (this.kind(yes) == Kind.Assign && this.kind(no) == Kind.Assign && this.token(yes) == this.token(no) && this.same(this.child(yes), this.child(no)) && (this.kind(this.child(yes)) == Kind.Name ? this.isLocal(this.child(yes)) || this.isPure(test) : this.isPlace(this.child(yes)) && (this.isPure(test) || this.isSteadyPlace(this.child(yes))))) {
+      const token = this.token(yes)
+      if (token == Token.Assign as u8) {
+        const target = this.child(yes)
+        const value = this.next(target)
+        this.forget(this.child(no))
+        const chosen = this.choice(test, value, this.second(no))
+        const whole = this.two(Kind.Assign, token, target, chosen)
+        return whole
+      }
+    }
+    if (this.is(test, Kind.Binary, Token.Equal) && this.kind(this.second(test)) == Kind.Null) {
+      const value = this.child(test)
+      const name = this.is(value, Kind.Assign, Token.Assign) ? this.child(value) : value
+      if (this.isLocal(name)) {
+        // `a == null ? b : a` is `a ?? b`.
+        if (this.same(name, no) && this.kind(no) == Kind.Name) {
+          this.forget(no)
+          return this.binary(Token.Coalesce, value, yes)
+        }
+        // `a == null ? undefined : a.b` is `a?.b`.
+        if (this.isVoid(yes)) {
+          const link = this.linkTo(no, name)
+          if (link != 0) {
+            this.forget(yes)
+            return this.maybe(no, link, value)
+          }
+        }
+      }
+    }
+    if (this.isFixed(yes) || this.isFixed(no)) {
+      const first = this.kind(yes)
+      const second = this.kind(no)
+      if (first == Kind.True && second == Kind.False) {
+        if (this.typeOf(test) == Type.Bool) return test
+        const inner = this.not(test)
+        return this.not(inner)
+      }
+      if (first == Kind.False && second == Kind.True) return this.negate(test)
+      if (this.typeOf(test) == Type.Bool) {
+        if (first == Kind.True) return this.chain(Token.Either, test, no)
+        if (second == Kind.False) return this.chain(Token.Both, test, yes)
+      }
+      // `!a` is what they would give if `a` counts as true or as false.
+      if (first == Kind.False) { const other = this.negate(test); return this.chain(Token.Both, other, no) }
+      if (second == Kind.True) { const other = this.negate(test); return this.chain(Token.Either, other, yes) }
+    }
+    this.items[test].next = yes as i32
+    this.items[yes].next = no as i32
+    this.items[no].next = 0
+    this.items[node].child = test as i32
+    return node
+  }
+
+  mut withoutLast(node: i64): i64 {
+    const last = this.last(node)
+    let before = this.child(node)
+    while (this.next(before) != last) before = this.next(before)
+    this.items[before].next = 0
+    return before == this.child(node) ? before : node
+  }
+
+  canMerge(test: i64, yes: i64, no: i64): bool {
+    if (this.kind(yes) != this.kind(no) || this.flags(yes) != this.flags(no) || this.items[yes].role != this.items[no].role || (this.kind(yes) == Kind.Call && this.has(yes, OPTIONAL))) return false
+    const a = this.child(yes)
+    const b = this.child(no)
+    if (!this.same(a, b) || !this.isPure(test) || !this.isPure(a)) return false
+    let x = this.next(a)
+    let y = this.next(b)
+    if (x == 0 || y == 0 || (this.kind(x) == Kind.Spread) != (this.kind(y) == Kind.Spread)) return false
+    x = this.next(x)
+    y = this.next(y)
+    while (x != 0 && y != 0) {
+      if (!this.same(x, y)) return false
+      x = this.next(x)
+      y = this.next(y)
+    }
+    return x == y
+  }
+
+  /// The first link of `name.a.b(c)`, or 0 if it does not begin with that name.
+  linkTo(node: i64, name: i64): i64 {
+    let at = this.kind(node) == Kind.Chain ? this.child(node) : node
+    while (this.kind(at) == Kind.Member || this.kind(at) == Kind.Index || this.kind(at) == Kind.Call) {
+      const object = this.child(at)
+      if (this.kind(object) == Kind.Name && this.same(object, name)) return at
+      at = object
+    }
+    return 0
+  }
+  /// Puts `value` in the place of the name at the start, and `?.` behind it.
+  mut maybe(node: i64, link: i64, value: i64): i64 {
+    const name = this.child(link)
+    this.forget(name)
+    this.items[value].next = this.items[name].next
+    this.items[link].child = value as i32
+    this.items[link].flags |= OPTIONAL
+    return this.kind(node) == Kind.Chain ? node : this.one(Kind.Chain, 0, node)
+  }
+
+  // ---- lists ----
+
+  mut tidySequence(node: i64): i64 {
+    let first = 0
+    let end = 0
+    let part = this.child(node)
+    while (part != 0) {
+      const next = this.next(part)
+      let one = next == 0 ? part : this.unused(part)
+      if (one != 0) {
+        // `a = b, a` is `a = b`.
+        if (next == 0 && end != 0 && this.isLocal(one) && this.is(end, Kind.Assign, Token.Assign) && this.same(this.child(end), one)) {
+          this.forget(one)
+          one = 0
+        }
+      }
+      if (one != 0) {
+        const inner = this.kind(one) == Kind.Sequence ? this.child(one) : one
+        if (inner == one) this.items[one].next = 0
+        if (end == 0) first = inner
+        else this.items[end].next = inner as i32
+        end = inner
+        while (this.next(end) != 0) end = this.next(end)
+      }
+      part = next
+    }
+    if (first == end) return first
+    this.items[node].child = first as i32
+    return node
+  }
+
+  /// `[a, ...[b, c]]` is `[a, b, c]`.
+  mut spreadLists(node: i64, from: i64) {
+    let before = 0
+    let part = this.child(node)
+    while (part != 0) {
+      const next = this.next(part)
+      if (this.kind(part) == Kind.Spread && this.kind(this.child(part)) == Kind.Array) {
+        const inner = this.child(this.child(part))
+        let hasHole = false
+        let end = 0
+        for (let one = inner; one != 0; one = this.next(one)) {
+          if (this.kind(one) == Kind.Hole) hasHole = true
+          end = one
+        }
+        if (!hasHole) {
+          if (inner != 0) this.items[end].next = next as i32
+          const after = inner == 0 ? next : inner
+          if (before == 0) this.items[node].child = after as i32
+          else this.items[before].next = after as i32
+          if (inner != 0) before = end
+          part = next
+          continue
+        }
+      }
+      before = part
+      part = next
+    }
+  }
+
+  /// `{ ...a ? { b } : {} }` is `{ ...a && { b } }`: whatever counts as false has nothing to give.
+  mut spreadObjects(node: i64) {
+    let before = 0
+    let part = this.child(node)
+    while (part != 0) {
+      const next = this.next(part)
+      if (this.kind(part) == Kind.Spread) {
+        const value = this.child(part)
+        if (this.kind(value) == Kind.Conditional) {
+          const test = this.child(value)
+          const yes = this.next(test)
+          const no = this.next(yes)
+          if (this.isEmptyObject(no)) { const now3 = this.chain(Token.Both, test, yes); this.items[part].child = now3 as i32 }
+          else if (this.isEmptyObject(yes)) { const now4 = this.chain(Token.Both, this.negate(test), no); this.items[part].child = now4 as i32 }
+        } else if (this.kind(value) == Kind.Logical && this.token(value) != Token.Both as u8 && this.isEmptyObject(this.second(value))) {
+          const left = this.child(value)
+          this.items[left].next = 0
+          this.items[part].child = left as i32
+        } else if (this.kind(value) == Kind.Object && this.isPlainObject(value)) {
+          const inner = this.child(value)
+          const end = inner == 0 ? 0 : this.last(value)
+          if (inner != 0) this.items[end].next = next as i32
+          const after = inner == 0 ? next : inner
+          if (before == 0) this.items[node].child = after as i32
+          else this.items[before].next = after as i32
+          if (inner != 0) before = end
+          part = next
+          continue
+        }
+      }
+      before = part
+      part = next
+    }
+  }
+  isEmptyObject(node: i64): bool { return this.kind(node) == Kind.Object && this.child(node) == 0 }
+  /// Without getters and `__proto__`, which would mean something else in another object.
+  isPlainObject(node: i64): bool {
+    for (let part = this.child(node); part != 0; part = this.next(part)) {
+      if (this.kind(part) != Kind.Property) continue
+      const kind = this.flags(part) & 3
+      if (kind != 0 && kind != METHOD) return false
+      if (kind == METHOD) return false
+      if (!this.has(part, SHORTHAND) && this.source(this.child(part)).includes("__proto__")) return false
+    }
+    return true
+  }
+
+  mut tidyMember(node: i64): i64 {
+    const name = this.source(this.second(node))
+    if (this.kind(this.child(node)) == Kind.String && name == "length" && this.isAscii(this.child(node))) return this.literal(Kind.Number, `${this.lengthOf(this.child(node)) - 2}`)
+    if (!this.isFree(this.child(node), "Number") || this.has(node, OPTIONAL)) return node
+    if (name == "MAX_SAFE_INTEGER") {
+      const base = this.literal(Kind.Number, "2")
+      const power = this.literal(Kind.Number, "53")
+      const whole = this.binary(Token.Power, base, power)
+      const one = this.literal(Kind.Number, "1")
+      return this.binary(Token.Minus, whole, one)
+    }
+    if (name != "POSITIVE_INFINITY" && name != "NEGATIVE_INFINITY") return node
+    const one = name == "POSITIVE_INFINITY" ? this.literal(Kind.Number, "1") : this.minus("1")
+    const zero = this.literal(Kind.Number, "0")
+    return this.binary(Token.Slash, one, zero)
+  }
+
+  isAscii(node: i64): bool {
+    for (const byte of this.source(node).bytes()) if (byte > 126 || byte == "\\") return false
+    return true
+  }
+
+  mut tidyIndex(node: i64): i64 {
+    const object = this.child(node)
+    const key = this.next(object)
+    if (this.kind(key) != Kind.String) return node
+    const text = this.source(key).slice(1, this.lengthOf(key) - 1).clone()
+    if (isName(text) && this.kind(object) != Kind.Super) {
+      const name = this.literal(Kind.Name, text)
+      return this.two(Kind.Member, this.flags(node), object, name)
+    }
+    if (isCount(text)) {
+      const number = this.literal(Kind.Number, text)
+      return this.two(Kind.Index, this.flags(node), object, number)
+    }
+    return node
+  }
+
+  /// `a${"b"}c` is `abc`.
+  mut tidyTemplate(node: i64): i64 {
+    let hasFixed = false
+    for (let part = this.next(this.child(node)); part != 0; part = this.next(this.next(part))) if (this.isInline(part)) hasFixed = true
+    if (hasFixed) {
+      let first = this.child(node)
+      let text = this.source(first).clone()
+      let end = 0
+      let part = this.next(first)
+      while (part != 0) {
+        const element = this.next(part)
+        const next = this.next(element)
+        if (this.isInline(part)) {
+          const value = this.source(part)
+          const inner = this.kind(part) == Kind.String ? inTemplate(value.slice(1, value.length - 1)) : value.clone()
+          if (inner[0] == "{" && text.endsWith("$") && !text.endsWith("\\$")) text = `${text.slice(0, text.length - 1)}\\$`
+          text += inner
+          text += this.source(element)
+        } else {
+          const done = this.literal(Kind.TemplateElement, text)
+          if (end == 0) this.items[node].child = done as i32
+          else this.items[end].next = done as i32
+          this.items[done].next = part as i32
+          end = part
+          text = this.source(element).clone()
+        }
+        part = next
+      }
+      const done = this.literal(Kind.TemplateElement, text)
+      if (end == 0) this.items[node].child = done as i32
+      else this.items[end].next = done as i32
+    }
+    const only = this.child(node)
+    if (this.next(only) != 0) return node
+    // Without a value in it, it is a string. The one that prints it finds the best quotes.
+    const raw = this.source(only)
+    if (raw.includes("\r")) return node
+    let text = "\""
+    for (let i = 0; i < raw.length; i++) {
+      const byte = raw[i]
+      if (byte == "\\" && i + 1 < raw.length) {
+        text.push(raw.slice(i, i + 2))
+        i++
+      } else if (byte == "\"") text.push("\\\"")
+      else if (byte == "\n") text.push("\\n")
+      else text.push(raw.slice(i, i + 1))
+    }
+    text.push("\"")
+    return this.literal(Kind.String, text)
+  }
+  /// Something whose text is known, and short enough to stand there.
+  isInline(node: i64): bool {
+    if (this.kind(node) == Kind.String) {
+      // `\0` could meet a digit, and `\1` is a mistake there.
+      const text = this.source(node)
+      for (let i = 1; i < text.length - 1; i++) if (text[i] == "\\") {
+        i++
+        if (text[i] >= "0" && text[i] <= "9") return false
+      }
+      return text.length > 2
+    }
+    return this.kind(node) == Kind.Number && isCount(this.source(node))
+  }
+
+  // ---- a = b ----
+
+  mut tidyAssign(node: i64): i64 {
+    const target = this.child(node)
+    const value = this.next(target)
+    const token = this.token(node)
+    if (this.kind(target) == Kind.Name && this.items[target].symbol >= 0 && !this.sealed) {
+      const one = this.vars[this.items[target].symbol]
+      // Nobody reads it.
+      if (one.reads == 0 && !one.shared && one.sort != Sort.Constant && token == Token.Assign as u8) {
+        this.forget(target)
+        this.changed = true
+        return value
+      }
+    }
+    if (token == Token.MinusAssign as u8 && this.kind(value) == Kind.Number && this.source(value) == "1") return this.one(Kind.Update, 2, target)
+    if (token != Token.Assign as u8) return node
+    // `a = a + b` is `a += b`.
+    const isLogical = this.kind(value) == Kind.Logical
+    if (this.kind(value) != Kind.Binary && !isLogical) return node
+    // `a ||= b` does not always write, but what fails or runs with each write has to.
+    if (isLogical ? !this.isLocal(target) || this.vars[this.items[target].symbol].sort == Sort.Constant : !this.isPlace(target)) return node
+    const first = this.child(value)
+    if (!this.same(target, first)) return node
+    const short = assignOf(this.token(value))
+    if (short == Token.End) return node
+    const second = this.next(first)
+    this.forget(first)
+    this.assign(target, READ | WRITE)
+    if (short == Token.MinusAssign && this.kind(second) == Kind.Number && this.source(second) == "1") return this.one(Kind.Update, 2, target)
+    return this.two(Kind.Assign, short as u8, target, second)
+  }
+
+  // ---- calls ----
+
+  mut tidyCall(node: i64): i64 {
+    const callee = this.child(node)
+    const isNew = this.kind(node) == Kind.New
+    if (this.next(callee) != 0) this.spreadLists(node, this.next(callee))
+    if (this.isLocal(callee) && this.vars[this.items[callee].symbol].hollow && !this.sealed && !isNew && !this.hasSpread(this.next(callee))) {
+      const rest = this.all(this.next(callee))
+      this.forget(callee)
+      const none = this.nothing()
+      return this.comma(rest, none)
+    }
+    if (this.kind(callee) == Kind.Name && this.items[callee].symbol < 0 && !this.has(node, OPTIONAL) && !this.sealed) {
+      const name = this.source(callee)
+      const first = this.next(callee)
+      const isEmpty = first == 0
+      if (isEmpty && name == "Object") return this.put(Kind.Object, 0, node, 0)
+      if (name == "Array" && !this.hasSpread(first) && (isEmpty || this.next(first) != 0)) return this.put(Kind.Array, 0, node, first)
+      if (isNew && (MAKERS.includes(name) || name == "RegExp" && !isEmpty && this.typeOf(first) == Type.String)) {
+        this.items[node].kind = Kind.Call
+        this.items[node].flags = 0
+        return node
+      }
+      if (!isNew && name == "Boolean" && !isEmpty && this.next(first) == 0 && this.kind(first) != Kind.Spread) {
+        const plain = this.truthy(first)
+        const inner = this.negate(plain)
+        return this.negate(inner)
+      }
+    }
+    if (isNew) return node
+    // `(() => a)()` is `a`.
+    if (this.kind(callee) == Kind.Arrow && (this.flags(callee) & (HAS_BODY | ASYNC)) == 0 && this.next(callee) == 0 && this.next(this.child(callee)) == 0) return this.child(callee)
+    // `"a".concat(b)` is `a${b}`.
+    if (this.kind(callee) == Kind.Member && !this.has(callee, OPTIONAL) && this.isInline(this.child(callee)) && this.kind(this.child(callee)) == Kind.String && this.source(this.second(callee)) == "concat" && !this.hasSpread(this.next(callee))) {
+      const text = this.source(this.child(callee))
+      const first = this.literal(Kind.TemplateElement, inTemplate(text.slice(1, text.length - 1)))
+      let end = first
+      let part = this.next(callee)
+      while (part != 0) {
+        const next = this.next(part)
+        const element = this.literal(Kind.TemplateElement, "")
+        this.items[end].next = part as i32
+        this.items[part].next = element as i32
+        end = element
+        part = next
+      }
+      const template = this.put(Kind.Template, 0, node, first)
+      return this.tidyTemplate(template)
+    }
+    // `Math.pow(a, b)`
+    if (this.kind(callee) == Kind.Member && !this.has(callee, OPTIONAL) && this.isFree(this.child(callee), "Math") && this.source(this.second(callee)) == "pow") {
+      const a = this.next(callee)
+      if (a != 0 && this.next(a) != 0 && this.next(this.next(a)) == 0 && !this.hasSpread(a)) return this.two(Kind.Binary, Token.Power as u8, a, this.next(a))
+    }
+    return node
+  }
+  hasSpread(first: i64): bool {
+    for (let part = first; part != 0; part = this.next(part)) if (this.kind(part) == Kind.Spread) return true
+    return false
+  }
+
+  // ---- what nobody asks for ----
+
+  /// What remains of an expression whose value is not used, or 0.
+  mut unused(node: i64): i64 {
+    if (node == 0) return 0
+    if (this.isPure(node)) {
+      this.forget(node)
+      return 0
+    }
+    switch (this.kind(node)) {
+      case Kind.Unary:
+        const token = this.token(node)
+        if (token == Token.Bang as u8 || token == Token.Void as u8 || token == Token.Typeof as u8) return this.unused(this.child(node))
+      case Kind.Binary:
+        const left = this.child(node)
+        const right = this.next(left)
+        const token = this.token(node)
+        if (token == Token.Same as u8 || token == Token.NotSame as u8 || (token == Token.Equal as u8 || token == Token.NotEqual as u8) && this.isEmptyValue(right)) return this.all(left)
+      case Kind.Logical:
+        const left = this.child(node)
+        const token = this.token(node)
+        const right = this.unused(this.next(left))
+        if (right == 0) return this.unused(left)
+        if (token == Token.Coalesce as u8) return this.binary(Token.Coalesce, left, right)
+        return this.when(left, right, token == Token.Both as u8)
+      case Kind.Conditional:
+        const test = this.child(node)
+        const second = this.next(test)
+        const third = this.next(second)
+        const yes = this.unused(second)
+        const no = this.unused(third)
+        if (yes == 0) return no == 0 ? this.unused(test) : this.when(test, no, false)
+        return no == 0 ? this.when(test, yes, true) : this.choice(test, yes, no)
+      case Kind.Sequence: return this.all(this.child(node))
+      case Kind.Array: if (!this.hasSpread(this.child(node))) return this.all(this.child(node))
+      case Kind.Object:
+        for (let part = this.child(node); part != 0; part = this.next(part)) if (this.kind(part) != Kind.Property || this.has(part, COMPUTED)) return node
+        let rest = 0
+        let part = this.child(node)
+        while (part != 0) {
+          const next = this.next(part)
+          const value = this.unused(this.last(part))
+          rest = this.comma(rest, value)
+          part = next
+        }
+        return rest
+      case Kind.Call: case Kind.New:
+        if (this.items[node].role == CALM && !this.hasSpread(this.second(node))) {
+          const callee = this.child(node)
+          const first = this.next(callee)
+          this.forget(callee)
+          return this.all(first)
+        }
+      case Kind.Update:
+        // Nobody asks for the value from before.
+        this.items[node].flags &= ~(2 as u8)
+      default: {}
+    }
+    return node
+  }
+  /// The same for a list, from `first` on.
+  mut all(first: i64): i64 {
+    let rest = 0
+    let part = first
+    while (part != 0) {
+      const next = this.next(part)
+      const one = this.kind(part) == Kind.Hole ? 0 : this.unused(part)
+      rest = this.comma(rest, one)
+      part = next
+    }
+    return rest
+  }
+
+  /// `test && then` or `test || then`, where nobody asks for the value.
+  mut when(own test: i64, then: i64, whenTrue: bool): i64 {
+    let asked = this.truthy(test)
+    if (this.kind(asked) == Kind.Sequence) {
+      const last = this.last(asked)
+      let before = this.child(asked)
+      while (this.next(before) != last) before = this.next(before)
+      this.items[before].next = 0
+      const inner = this.when(last, then, whenTrue)
+      return this.comma(this.next(this.child(asked)) == 0 ? this.child(asked) : asked, inner)
+    }
+    let isTrue = whenTrue
+    // `(a || !b) && c()` is `!a && b || c()`.
+    if (this.flipCost(asked, true) < (isTrue && this.is(asked, Kind.Logical, Token.Either) ? 2 : !isTrue && this.is(asked, Kind.Logical, Token.Both) ? -2 : 0)) {
+      asked = this.flip(asked, true)
+      isTrue = !isTrue
+    }
+    const known = this.truthOf(asked)
+    if (known >= 0) {
+      if ((known == 1) != isTrue) {
+        this.forget(then)
+        return this.unused(asked)
+      }
+      const rest = this.unused(asked)
+      return this.comma(rest, then)
+    }
+    if (this.kind(asked) == Kind.Binary && (this.token(asked) == Token.Equal as u8 || this.token(asked) == Token.NotEqual as u8) && this.kind(this.second(asked)) == Kind.Null) {
+      const isEmpty = (this.token(asked) == Token.Equal as u8) == isTrue
+      const value = this.child(asked)
+      // `a != null && a.b()` is `a?.b()`.
+      if (!isEmpty && this.isLocal(value)) {
+        const link = this.linkTo(then, value)
+        if (link != 0) return this.maybe(then, link, value)
+      }
+      // `a == null && (a = b)` is `a ??= b`.
+      if (isEmpty) {
+        if (this.is(then, Kind.Assign, Token.Assign) && this.same(this.child(then), value) && this.isPlace(value)) {
+          this.forget(value)
+          this.assign(this.child(then), READ | WRITE)
+          this.items[then].flags = Token.CoalesceAssign as u8
+          return then
+        }
+        return this.binary(Token.Coalesce, value, then)
+      }
+    }
+    const token = isTrue ? Token.Both : Token.Either
+    const node = this.two(Kind.Logical, token as u8, asked, then)
+    return this.tidyLogical(node)
+  }
+}
+
+/// `+` for `+=`, and so on.
+function assignOf(token: u8): Token {
+  switch (token) {
+    case Token.Plus as u8: return Token.PlusAssign
+    case Token.Minus as u8: return Token.MinusAssign
+    case Token.Star as u8: return Token.StarAssign
+    case Token.Slash as u8: return Token.SlashAssign
+    case Token.Percent as u8: return Token.PercentAssign
+    case Token.Power as u8: return Token.PowerAssign
+    case Token.ShiftLeft as u8: return Token.ShiftLeftAssign
+    case Token.ShiftRight as u8: return Token.ShiftRightAssign
+    case Token.ShiftRightZero as u8: return Token.ShiftRightZeroAssign
+    case Token.And as u8: return Token.AndAssign
+    case Token.Or as u8: return Token.OrAssign
+    case Token.Xor as u8: return Token.XorAssign
+    case Token.Both as u8: return Token.BothAssign
+    case Token.Either as u8: return Token.EitherAssign
+    case Token.Coalesce as u8: return Token.CoalesceAssign
+    default: return Token.End
+  }
+}
+
+export function isName(text: string): bool {
+  if (text == "" || text[0] >= "0" && text[0] <= "9") return false
+  for (const byte of text.bytes()) if (!((byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$")) return false
+  return true
+}
+/// A whole number as it would be written.
+export function isCount(text: string): bool {
+  if (text == "" || text.length > 15 || text[0] == "0" && text.length > 1) return false
+  for (const byte of text.bytes()) if (byte < "0" || byte > "9") return false
+  return true
+}
+
+/// What stands between the quotes of a string, as a part of a template.
+function inTemplate(text: string): string {
+  let out = ""
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte == "\\" && i + 1 < text.length) {
+      out.push(text.slice(i, i + 2))
+      i++
+    } else {
+      if (byte == "`" || byte == "$" && i + 1 < text.length && text[i + 1] == "{") out.push("\\")
+      out.push(text.slice(i, i + 1))
+    }
+  }
+  // A `$` at the end could meet a `{`.
+  if (out.endsWith("$")) out = `${out.slice(0, out.length - 1)}\\$`
+  return out
+}
+
+/// The shortest way to write a number, from the way that JavaScript shows it or that somebody wrote it.
+export function shortest(text: string): string {
+  if (text.length < 2) return text.clone()
+  if (text[0] == "0" && text[1] > ".") {
+    if (text.length > 14) return text.clone()
+    const value = numberIn(text)
+    if (value == null) return text.clone()
+    const plain = shortest(`${value}`)
+    return plain.length <= text.length ? plain : text.clone()
+  }
+  let digits = text.replaceAll("_", "")
+  let power = 0
+  const e = digits.indexOf("e") ?? digits.indexOf("E")
+  if (e != null) {
+    const sign = digits[e + 1] == "+" ? e + 2 : e + 1
+    power = parseInt(digits.slice(sign, digits.length)) ?? 0
+    digits = digits.slice(0, e).clone()
+  }
+  const dot = digits.indexOf(".")
+  if (dot != null) {
+    power -= digits.length - dot - 1
+    digits = `${digits.slice(0, dot)}${digits.slice(dot + 1, digits.length)}`
+  }
+  let from = 0
+  while (from < digits.length - 1 && digits[from] == "0") from++
+  let to = digits.length
+  while (to > from + 1 && digits[to - 1] == "0") { to--; power++ }
+  digits = digits.slice(from, to).clone()
+  if (digits == "0") return "0"
+  if (power >= 0) return power < 3 ? `${digits}${"0".repeat(power)}` : `${digits}e${power}`
+  const point = digits.length + power
+  const plain = point > 0 ? `${digits.slice(0, point)}.${digits.slice(point, digits.length)}` : `.${"0".repeat(-point)}${digits}`
+  const other = `${digits}e${power}`
+  return other.length < plain.length ? other : plain
+}

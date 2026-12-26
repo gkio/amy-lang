@@ -1,0 +1,497 @@
+//! Which browsers a project is built for, and what they know. Pure: `targetsOf` reads names such as `chrome111, safari16.4`
+//! or `es2020`, and `supports` says whether all of them know something. For JavaScript and for CSS.
+//!
+//! The tables at the end come from the public data of MDN: `node apps/amybuild/browsers.mjs` makes them again.
+
+/// The order of the tables. `Ios` is Safari on phones, `Android` the view inside of apps.
+export enum Browser { Chrome, Edge, Firefox, Safari, Ios, Opera, Samsung, Android, Ie, Node, Deno }
+
+/// The oldest version of each browser, by `Browser`: 1000 times the first number and the second, so 16.4 is 16004. 0 if
+/// nobody asked for that browser. `year` is the standard of JavaScript, 0 for none and 9999 for `esnext`.
+export struct Targets { year: i64 = 0, versions: i64[] 
+  copy(): Targets { return { year: this.year, versions: this.versions.map(x => x) } }
+}
+
+struct Prefixed { name: string, prefix: string, from: i64[], plain: i64[] }
+
+/// What Vite 8 builds for if a project says nothing.
+export const BASELINE = "chrome111,edge111,firefox114,safari16.4,ios16.4"
+
+const NAMES = ["chrome", "edge", "firefox", "safari", "ios", "opera", "samsung", "android", "ie", "node", "deno"]
+/// Which browsers a year of JavaScript means for CSS, from 2015 on. The same as in Vite.
+const YEAR_BROWSERS = [
+  "chrome49,edge13,safari10,ios10,firefox44,opera36", "chrome50,edge13,safari10,ios10,firefox43,opera37",
+  "chrome58,edge15,safari11,ios11,firefox52,opera45", "chrome63,edge79,safari12,ios12,firefox58,opera50",
+  "chrome73,edge79,safari12.1,ios12.1,firefox64,opera60", "chrome80,edge80,safari14.1,ios14.5,firefox80,opera67",
+  "chrome85,edge85,safari14.1,ios14.5,firefox80,opera71", "chrome94,edge94,safari16.4,ios16.4,firefox93,opera80",
+  "chrome110,edge110,safari16.4,ios16.4,firefox146,opera96", "chrome119,edge119,safari17.4,ios17.4,firefox145,opera105",
+  "chrome136,edge136,safari26.0,ios26.0,firefox138,opera121",
+]
+const NEXT = 9999
+
+/// Reads a list with commas. Nothing at all means what Vite 8 builds for.
+export function targetsOf(text: string): Targets throws {
+  let targets: Targets = { versions: NAMES.map(_ => 0) }
+  for (const part of (text.trim() == "" ? BASELINE : text).split(",")) {
+    const name = part.trim()
+    if (name == "") continue
+    if (name == "baseline-widely-available") {
+      for (const one of BASELINE.split(",")) try add(one, mut targets)
+    } else try add(name, mut targets)
+  }
+  return targets
+}
+
+function add(name: string, mut targets: Targets) throws {
+  if (name == "esnext") {
+    if (targets.year == 0) targets.year = NEXT
+    return
+  }
+  let digits = 0
+  while (digits < name.length && !(name[digits] >= "0" && name[digits] <= "9")) digits++
+  const word = name.slice(0, digits)
+  const number = name.slice(digits, name.length)
+  if (word == "es") {
+    const year = parseInt(number) ?? 0
+    const full = year == 6 ? 2015 : year
+    if (year == 3 || year == 5) throw new Error(`cannot build for ${name}: es2015 is the oldest target`)
+    if (full < 2015 || full > 2100) throw new Error(`unknown target ${name}`)
+    if (targets.year == 0 || full < targets.year) targets.year = full
+    return
+  }
+  const place = NAMES.indexOf(word)
+  const version = versionOf(number)
+  if (place == null || version == 0) throw new Error(`unknown target ${name}: write a browser and its version, such as chrome111 or safari16.4, or es2020`)
+  if (targets.versions[place] == 0 || version < targets.versions[place]) targets.versions[place] = version
+}
+
+/// 0 if it is none.
+function versionOf(text: string): i64 {
+  const parts = text.split(".")
+  if (parts.length > 3) return 0
+  for (const part of parts) if (parseInt(part) == null) return 0
+  return (parseInt(parts[0]) ?? 0) * 1000 + (parts.length > 1 ? parseInt(parts[1]) ?? 0 : 0)
+}
+
+/// Whether all targets know it. Year and browsers both have to, and for CSS a year means the browsers of that time.
+export function supports(targets: Targets, feature: Feature): bool {
+  const place = feature as i64
+  if (place >= YEARS.length) return knows(targets.versions, SINCE[place])
+  if (targets.year != 0 && (YEARS[place] == 0 || YEARS[place] > targets.year)) return false
+  return knows(targets.versions, SINCE[place])
+}
+
+function knows(versions: i64[], since: i64[]): bool {
+  for (let i = 0; i < versions.length; i++) if (versions[i] != 0 && (since[i] == 0 || versions[i] < since[i])) return false
+  return true
+}
+
+/// The same targets for CSS, where a year means the browsers of that time. `supports` and `prefixesOf` then see only these.
+export function styleTargets(targets: Targets): Targets throws {
+  let out: Targets = { versions: targets.versions.map(x => x) }
+  // Neither of them shows a style sheet.
+  out.versions[Browser.Node as i64] = 0
+  out.versions[Browser.Deno as i64] = 0
+  if (targets.year >= 2015 && targets.year - 2015 < YEAR_BROWSERS.length) for (const one of YEAR_BROWSERS[targets.year - 2015].split(",")) try add(one, mut out)
+  return out
+}
+
+/// The first target that does not know it, for messages: `safari 15.0`. Nothing if all do.
+export function lacking(targets: Targets, feature: Feature): string {
+  const since = SINCE[feature as i64]
+  for (let i = 0; i < NAMES.length; i++) {
+    const version = targets.versions[i]
+    if (version != 0 && (since[i] == 0 || version < since[i])) return `${NAMES[i]} ${version / 1000}.${version % 1000}`
+  }
+  return targets.year != 0 && !supports(targets, feature) ? `es${targets.year}` : ""
+}
+
+/// A property that some browser needs or needed with a prefix.
+export struct Prefix { name: string, prefix: string, isNeeded: bool }
+
+/// Every property that ever had a prefix, and whether one of the targets knows it only with that.
+export function prefixesOf(targets: Targets): Prefix[] {
+  return PREFIXES.map(one => ({
+    name: one.name.clone(), prefix: one.prefix.clone(),
+    isNeeded: targets.versions.some((version, i) => version != 0 && one.from[i] != 0 && version >= one.from[i] && (one.plain[i] == 0 || version < one.plain[i])),
+  } as Prefix))
+}
+
+// Made by browsers.mjs from the data of MDN of 2026-12-17, version 8.1.14. Do not change by hand.
+
+/// The first 56 are JavaScript, the others CSS.
+export enum Feature {
+  ArrowFunctions, Classes, DefaultParameters, Destructuring, ForOf, Generators, LetConst, NewTarget, ObjectExtensions,
+  RestParameters, SpreadInArrays, SpreadInCalls, TemplateLiterals, UnicodeEscapes, RegexUnicode, RegexSticky, Exponent,
+  AsyncFunctions, TrailingCommaInParameters, AsyncGenerators, ForAwait, ObjectRest, ObjectSpread, TemplateRevision,
+  RegexDotAll, RegexLookbehind, RegexNamedGroups, RegexUnicodeProperties, OptionalCatch, BigInt, DynamicImport,
+  ExportStarAs, ImportMeta, NullishCoalescing, OptionalChaining, LogicalAssignment, NumericSeparators, ClassFields,
+  ClassStaticFields, ClassStaticBlocks, PrivateFields, PrivateMethods, PrivateIn, TopLevelAwait, ArbitraryModuleNames,
+  RegexIndices, Hashbang, RegexSets, ImportAttributes, RegexModifiers, RegexDuplicateNames, Using, AwaitUsing,
+  ImportDefer, ImportSource, Decorators, Nesting, IsSelector, WhereSelector, HasSelector, NotList, DirSelector, LangList,
+  FocusVisible, FocusWithin, AnyLink, PartSelector, Fullscreen, Placeholder, Backdrop, Autofill, ReadOnly,
+  FileSelectorButton, Selection, PlaceholderShown, Marker, Host, Slotted, Defined, Modal, PopoverOpen, UserValid,
+  OpenSelector, State, CaseInsensitive, Keyframes, MediaRange, MediaResolution, Supports, Layer, Container, Scope,
+  StartingStyle, CustomMedia, HexAlpha, SpaceColors, Hwb, Lab, Oklab, ColorFunction, ColorMix, RelativeColors, LightDark,
+  ViewportUnits, ContainerUnits, MinMax, Trigonometry, Rounding, Clamp, Calc, CustomProperties, TwoPlaceGradients,
+  ConicGradients, Gradients, ImageSet, CrossFade, Inset, LogicalInset, LogicalMargin, LogicalMarginShorthand,
+  LogicalPadding, LogicalPaddingShorthand, LogicalBorder, LogicalBorderShorthand, LogicalRadius, LogicalSize,
+  LogicalTextAlign, FlexGap, Gap, PlaceContent, PlaceItems, PlaceSelf, OverflowTwoValues, OverflowClip,
+  BackgroundClipText, BorderImage, DisplayTwoValues, Flex, AspectRatio, IndividualTransforms, MaskComposite, Mask,
+  FontWeightNumber, SystemUi, Sticky, FitContent, MinMaxContent, Stretch, TextDecorationShorthand,
+  TextDecorationThickness, TransitionBehavior
+}
+/// Year of the standard for each feature of JavaScript, 0 if there is none.
+const YEARS: i64[] = [2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2015, 2016, 2017, 2017, 2018,
+  2018, 2018, 2018, 2018, 2018, 2018, 2018, 2018, 2019, 2020, 2020, 2020, 2020, 2020, 2020, 2021, 2021, 2022, 2022, 2022,
+  2022, 2022, 2022, 2022, 2022, 2022, 2023, 2024, 2025, 2025, 2025, 2026, 2026, 0, 0, 0]
+/// The first version of each `Browser` that knows a feature, 0 if none does.
+const SINCE: i64[][] = [
+  [45000,12000,22000,10000,10000,32000,5000,45000,0,4000,1000], // ArrowFunctions
+  [49000,13000,45000,9000,9000,36000,5000,49000,0,6000,1000], // Classes
+  [49000,14000,15000,10000,10000,36000,5000,49000,0,6000,1000], // DefaultParameters
+  [49000,14000,41000,8000,8000,36000,5000,49000,0,6000,1000], // Destructuring
+  [38000,12000,13000,7000,7000,25000,3000,38000,0,12,1000], // ForOf
+  [39000,13000,26000,10000,10000,26000,4000,39000,0,4000,1000], // Generators
+  [49000,14000,44000,10000,10000,17000,5000,49000,0,6000,1000], // LetConst
+  [46000,13000,41000,11000,11000,33000,5000,46000,0,5000,1000], // NewTarget
+  [47000,12000,34000,9000,9000,34000,5000,47000,0,4000,1000], // ObjectExtensions
+  [47000,12000,15000,10000,10000,34000,5000,47000,0,6000,1000], // RestParameters
+  [46000,12000,16000,8000,8000,37000,5000,46000,0,5000,1000], // SpreadInArrays
+  [46000,12000,27000,8000,8000,37000,5000,46000,0,5000,1000], // SpreadInCalls
+  [41000,12000,34000,9000,9000,28000,4000,41000,0,4000,1000], // TemplateLiterals
+  [44000,12000,40000,9000,9000,31000,4000,44000,0,4000,1000], // UnicodeEscapes
+  [50000,12000,46000,10000,10000,37000,5000,50000,0,6000,1000], // RegexUnicode
+  [49000,13000,3000,10000,10000,36000,5000,49000,0,6000,1000], // RegexSticky
+  [52000,14000,52000,10001,10003,39000,6000,51000,0,7000,1000], // Exponent
+  [55000,15000,52000,10001,10003,42000,6000,55000,0,7006,1000], // AsyncFunctions
+  [58000,14000,52000,10000,10000,45000,7000,58000,0,8000,1000], // TrailingCommaInParameters
+  [63000,79000,57000,12000,12000,50000,8000,63000,0,10000,1000], // AsyncGenerators
+  [63000,79000,57000,12000,12000,50000,8000,63000,0,10000,1000], // ForAwait
+  [60000,79000,55000,11001,11003,47000,8000,60000,0,8003,1000], // ObjectRest
+  [60000,79000,55000,11001,11003,47000,8002,60000,0,8003,1000], // ObjectSpread
+  [62000,79000,53000,11000,11000,49000,8000,62000,0,8010,1000], // TemplateRevision
+  [62000,79000,78000,11001,11003,49000,8000,62000,0,8010,1000], // RegexDotAll
+  [62000,79000,78000,16004,16004,49000,8000,62000,0,8010,1000], // RegexLookbehind
+  [64000,79000,78000,11001,11003,51000,9000,64000,0,10000,1000], // RegexNamedGroups
+  [64000,79000,78000,11001,11003,51000,9000,64000,0,10000,1000], // RegexUnicodeProperties
+  [66000,79000,58000,11001,11003,53000,9000,66000,0,10000,1000], // OptionalCatch
+  [67000,79000,68000,14000,14000,54000,9000,67000,0,10004,1000], // BigInt
+  [63000,79000,67000,11001,11003,50000,8000,63000,0,13002,1000], // DynamicImport
+  [72000,79000,80000,14001,14005,60000,11000,72000,0,13002,1000], // ExportStarAs
+  [64000,79000,62000,11001,12000,51000,9000,64000,0,10004,1000], // ImportMeta
+  [80000,80000,72000,13001,13004,67000,13000,80000,0,14000,1000], // NullishCoalescing
+  [80000,80000,74000,13001,13004,67000,13000,80000,0,14000,1000], // OptionalChaining
+  [85000,85000,79000,14000,14000,71000,14000,85000,0,15000,1002], // LogicalAssignment
+  [75000,79000,70000,13000,13000,62000,11000,75000,0,12005,1002], // NumericSeparators
+  [72000,79000,69000,16000,16000,60000,11000,72000,0,12000,1000], // ClassFields
+  [72000,79000,75000,14001,14005,60000,11000,72000,0,12000,1000], // ClassStaticFields
+  [94000,94000,93000,16004,16004,80000,17000,94000,0,16011,1014], // ClassStaticBlocks
+  [74000,79000,90000,14001,14005,62000,11000,74000,0,12000,1000], // PrivateFields
+  [84000,84000,90000,15000,15000,70000,14000,84000,0,14006,1000], // PrivateMethods
+  [91000,91000,90000,15000,15000,77000,16000,91000,0,16004,1009], // PrivateIn
+  [89000,89000,89000,15000,15000,75000,15000,89000,0,14008,1000], // TopLevelAwait
+  [88000,88000,87000,14001,14005,74000,15000,88000,0,16000,1006], // ArbitraryModuleNames
+  [90000,90000,88000,15000,15000,76000,15000,90000,0,16000,1008], // RegexIndices
+  [74000,79000,67000,13001,13004,62000,11000,74000,0,10,1000], // Hashbang
+  [112000,112000,116000,17000,17000,98000,23000,112000,0,20000,1032], // RegexSets
+  [123000,123000,138000,17002,17002,109000,27000,123000,0,20010,1037], // ImportAttributes
+  [125000,125000,132000,26000,26000,111000,27000,125000,0,23000,1044], // RegexModifiers
+  [125000,125000,129000,17000,17000,111000,27000,125000,0,23000,1044], // RegexDuplicateNames
+  [134000,134000,141000,27003,27003,119000,29000,134000,0,24000,1037], // Using
+  [134000,134000,141000,27003,27003,119000,29000,134000,0,24000,2002], // AwaitUsing
+  [0,0,0,27003,27003,0,0,0,0,0,0], // ImportDefer
+  [0,0,153000,0,0,0,0,0,0,0,0], // ImportSource
+  [0,0,0,0,0,0,0,0,0,0,0], // Decorators
+  [120000,120000,117000,17002,17002,106000,25000,120000,0,0,0], // Nesting
+  [88000,88000,78000,14000,14000,74000,15000,88000,0,0,0], // IsSelector
+  [88000,88000,78000,14000,14000,74000,15000,88000,0,0,0], // WhereSelector
+  [105000,105000,121000,15004,15004,91000,20000,105000,0,0,0], // HasSelector
+  [88000,88000,84000,9000,9000,74000,15000,88000,0,0,0], // NotList
+  [120000,120000,49000,16004,16004,106000,25000,120000,0,0,0], // DirSelector
+  [0,0,114000,9000,9000,0,0,0,0,0,0], // LangList
+  [86000,86000,85000,15004,15004,72000,14000,86000,0,0,0], // FocusVisible
+  [60000,79000,52000,10001,10003,47000,8000,60000,0,0,0], // FocusWithin
+  [65000,79000,50000,9000,9000,52000,9000,65000,0,0,0], // AnyLink
+  [73000,79000,72000,13001,13004,60000,11000,73000,0,0,0], // PartSelector
+  [71000,12000,64000,16004,0,58000,10000,71000,0,0,0], // Fullscreen
+  [57000,79000,51000,10001,10003,44000,7000,57000,0,0,0], // Placeholder
+  [37000,79000,47000,15004,15004,24000,3000,37000,0,0,0], // Backdrop
+  [110000,110000,0,15000,15000,96000,21000,110000,0,0,0], // Autofill
+  [1000,13000,78000,4000,3002,9000,1000,4004,0,0,0], // ReadOnly
+  [89000,89000,82000,14001,14005,75000,15000,89000,0,0,0], // FileSelectorButton
+  [1000,12000,62000,1001,0,9005,1000,37000,9000,0,0], // Selection
+  [47000,79000,51000,9000,9000,34000,5000,47000,0,0,0], // PlaceholderShown
+  [86000,86000,68000,27003,27003,72000,14000,86000,0,0,0], // Marker
+  [54000,79000,63000,10000,10000,41000,6000,54000,0,0,0], // Host
+  [50000,79000,63000,10000,10000,37000,5000,50000,0,0,0], // Slotted
+  [54000,79000,63000,10000,10000,41000,6000,54000,0,0,0], // Defined
+  [105000,105000,103000,15006,15006,91000,20000,105000,0,0,0], // Modal
+  [114000,114000,125000,17000,17000,100000,23000,114000,0,0,0], // PopoverOpen
+  [119000,119000,88000,16005,16005,105000,25000,119000,0,0,0], // UserValid
+  [133000,133000,136000,26005,26005,118000,29000,133000,0,0,0], // OpenSelector
+  [125000,125000,126000,17004,17004,111000,27000,125000,0,0,0], // State
+  [49000,79000,47000,9000,9000,36000,5000,49000,0,0,0], // CaseInsensitive
+  [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0], // Keyframes
+  [104000,104000,102000,16004,16004,90000,20000,104000,0,0,0], // MediaRange
+  [29000,12000,8000,16000,16000,16000,2000,4004,9000,0,0], // MediaResolution
+  [28000,12000,22000,9000,9000,12001,1005,4004,0,0,0], // Supports
+  [99000,99000,97000,15004,15004,85000,18000,99000,0,0,0], // Layer
+  [105000,105000,110000,16000,16000,91000,20000,105000,0,0,0], // Container
+  [118000,118000,146000,26004,26004,104000,25000,118000,0,0,0], // Scope
+  [117000,117000,129000,17005,17005,103000,24000,117000,0,0,0], // StartingStyle
+  [0,0,0,0,0,0,0,0,0,0,0], // CustomMedia
+  [62000,79000,49000,10000,9003,49000,8000,62000,0,0,0], // HexAlpha
+  [65000,79000,52000,12001,12002,52000,9000,65000,0,0,0], // SpaceColors
+  [101000,101000,96000,15000,15000,87000,19000,101000,0,0,0], // Hwb
+  [111000,111000,113000,15000,15000,97000,22000,111000,0,0,0], // Lab
+  [111000,111000,113000,15004,15004,97000,22000,111000,0,0,0], // Oklab
+  [111000,111000,113000,15000,15000,97000,22000,111000,0,0,0], // ColorFunction
+  [111000,111000,113000,16002,16002,97000,22000,111000,0,0,0], // ColorMix
+  [122000,122000,128000,18000,18000,108000,26000,122000,0,0,0], // RelativeColors
+  [123000,123000,120000,17005,17005,109000,27000,123000,0,0,0], // LightDark
+  [108000,108000,101000,15004,15004,94000,21000,108000,0,0,0], // ViewportUnits
+  [105000,105000,110000,16000,16000,91000,20000,105000,0,0,0], // ContainerUnits
+  [79000,79000,75000,11001,11003,66000,12000,79000,0,0,0], // MinMax
+  [120000,120000,118000,15004,15004,106000,25000,120000,0,0,0], // Trigonometry
+  [125000,125000,118000,15004,15004,111000,27000,125000,0,0,0], // Rounding
+  [79000,79000,75000,13001,13004,66000,12000,79000,0,0,0], // Clamp
+  [26000,12000,16000,7000,7000,15000,1005,4004,9000,0,0], // Calc
+  [49000,15000,31000,9001,9003,36000,5000,49000,0,0,0], // CustomProperties
+  [71000,79000,64000,12001,12002,58000,10000,71000,0,0,0], // TwoPlaceGradients
+  [69000,79000,83000,12001,12002,56000,10000,69000,0,0,0], // ConicGradients
+  [26000,12000,16000,7000,7000,12001,1005,4004,10000,0,0], // Gradients
+  [113000,113000,89000,17000,17000,99000,23000,113000,0,0,0], // ImageSet
+  [0,0,0,10000,9003,0,0,0,0,0,0], // CrossFade
+  [87000,87000,66000,14001,14005,73000,14000,87000,0,0,0], // Inset
+  [87000,87000,63000,14001,14005,73000,14000,87000,0,0,0], // LogicalInset
+  [69000,79000,41000,12001,12002,56000,10000,87000,0,0,0], // LogicalMargin
+  [87000,87000,66000,14001,14005,73000,14000,87000,0,0,0], // LogicalMarginShorthand
+  [69000,79000,41000,12001,12002,56000,10000,87000,0,0,0], // LogicalPadding
+  [87000,87000,66000,14001,14005,73000,14000,87000,0,0,0], // LogicalPaddingShorthand
+  [69000,79000,41000,12001,12002,56000,10000,69000,0,0,0], // LogicalBorder
+  [87000,87000,66000,14001,14005,73000,14000,87000,0,0,0], // LogicalBorderShorthand
+  [89000,89000,66000,15000,15000,75000,15000,89000,0,0,0], // LogicalRadius
+  [57000,79000,41000,12001,12002,44000,7000,57000,0,0,0], // LogicalSize
+  [1000,79000,1000,3001,2000,15000,1000,37000,0,0,0], // LogicalTextAlign
+  [84000,84000,63000,14001,14005,70000,14000,84000,0,0,0], // FlexGap
+  [57000,16000,52000,10001,10003,44000,7000,57000,0,0,0], // Gap
+  [59000,79000,45000,9000,9000,46000,7000,59000,0,0,0], // PlaceContent
+  [59000,79000,45000,11000,11000,46000,7000,59000,0,0,0], // PlaceItems
+  [59000,79000,45000,11000,11000,46000,7000,59000,0,0,0], // PlaceSelf
+  [68000,79000,61000,13001,13004,55000,10000,68000,0,0,0], // OverflowTwoValues
+  [90000,90000,81000,16000,16000,76000,15000,90000,0,0,0], // OverflowClip
+  [120000,120000,0,14000,14000,106000,25000,120000,0,0,0], // BackgroundClipText
+  [16000,12000,15000,6000,6000,11000,1000,4004,11000,0,0], // BorderImage
+  [115000,115000,70000,15000,15000,101000,23000,115000,0,0,0], // DisplayTwoValues
+  [29000,12000,20000,9000,9000,16000,2000,4004,0,0,0], // Flex
+  [88000,88000,89000,15000,15000,74000,15000,88000,0,0,0], // AspectRatio
+  [104000,104000,72000,14001,14005,90000,20000,104000,0,0,0], // IndividualTransforms
+  [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0], // MaskComposite
+  [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0], // Mask
+  [62000,17000,61000,11000,11000,49000,8000,62000,0,0,0], // FontWeightNumber
+  [56000,79000,92000,11000,11000,43000,6000,56000,0,0,0], // SystemUi
+  [56000,16000,32000,13000,13000,43000,6000,56000,0,0,0], // Sticky
+  [46000,79000,94000,11000,11000,33000,5000,46000,0,0,0], // FitContent
+  [46000,79000,66000,11000,11000,44000,5000,46000,0,0,0], // MinMaxContent
+  [138000,138000,0,27000,27000,122000,0,138000,0,0,0], // Stretch
+  [57000,79000,6000,26002,26002,44000,7000,57000,0,0,0], // TextDecorationShorthand
+  [87000,87000,70000,26002,26002,73000,14000,87000,0,0,0], // TextDecorationThickness
+  [117000,117000,0,17004,17004,103000,24000,117000,0,0,0], // TransitionBehavior
+]
+/// Properties with a prefix: the first version that knows them with it, and without it.
+const PREFIXES: Prefixed[] = [
+  { name: "align-content", prefix: "-webkit-", from: [21000,0,49000,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,28000,9000,9000,16000,2000,4004,11000,0,0] },
+  { name: "align-items", prefix: "-webkit-", from: [21000,0,49000,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,20000,9000,9000,16000,2000,4004,11000,0,0] },
+  { name: "align-self", prefix: "-webkit-", from: [21000,0,49000,7000,7000,0,1005,0,0,0,0], plain: [29000,12000,20000,9000,9000,12001,2000,4004,10000,0,0] },
+  { name: "animation", prefix: "-webkit-", from: [3000,0,49000,4000,3002,15000,1000,2000,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-delay", prefix: "-webkit-", from: [3000,0,49000,4000,3002,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-delay", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-delay", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-direction", prefix: "-webkit-", from: [3000,0,49000,4000,3002,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-direction", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-direction", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-duration", prefix: "-webkit-", from: [3000,0,49000,4000,4002,15000,1000,2000,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,0,0,0] },
+  { name: "animation-duration", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,0,0,0] },
+  { name: "animation-duration", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,0,0,0] },
+  { name: "animation-fill-mode", prefix: "-webkit-", from: [3000,0,49000,5000,4000,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-fill-mode", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-fill-mode", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-iteration-count", prefix: "-webkit-", from: [3000,0,49000,4000,3002,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-iteration-count", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-iteration-count", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-name", prefix: "-webkit-", from: [3000,0,49000,4000,3002,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-name", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-name", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-play-state", prefix: "-webkit-", from: [3000,0,49000,4000,2000,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-play-state", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-play-state", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-timing-function", prefix: "-webkit-", from: [3000,0,49000,4000,3002,15000,1000,4004,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-timing-function", prefix: "-moz-", from: [0,0,5000,0,0,0,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "animation-timing-function", prefix: "-o-", from: [0,0,0,0,0,12000,0,0,0,0,0], plain: [43000,12000,16000,9000,9000,30000,4000,43000,10000,0,0] },
+  { name: "appearance", prefix: "-webkit-", from: [1000,12000,64000,3000,1000,15000,1000,4004,0,0,0], plain: [84000,84000,80000,15004,15004,70000,14000,84000,0,0,0] },
+  { name: "appearance", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [84000,84000,80000,15004,15004,70000,14000,84000,0,0,0] },
+  { name: "backdrop-filter", prefix: "-webkit-", from: [0,17000,0,9000,9000,0,0,0,0,0,0], plain: [76000,79000,103000,18000,18000,63000,12000,76000,0,0,0] },
+  { name: "backface-visibility", prefix: "-webkit-", from: [12000,0,49000,5001,5000,15000,1000,3000,0,0,0], plain: [36000,12000,16000,15004,15004,23000,3000,37000,10000,0,0] },
+  { name: "backface-visibility", prefix: "-moz-", from: [0,0,10000,0,0,0,0,0,0,0,0], plain: [36000,12000,16000,15004,15004,23000,3000,37000,10000,0,0] },
+  { name: "background-clip", prefix: "-webkit-", from: [0,0,49000,3000,1000,15000,0,0,0,0,0], plain: [1000,12000,4000,5000,5000,10005,1000,4004,9000,0,0] },
+  { name: "background-clip", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [1000,12000,4000,5000,5000,10005,1000,4004,9000,0,0] },
+  { name: "background-origin", prefix: "-webkit-", from: [0,0,49000,0,0,15000,0,0,0,0,0], plain: [1000,12000,4000,3000,1000,10005,1000,4000,9000,0,0] },
+  { name: "background-origin", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [1000,12000,4000,3000,1000,10005,1000,4000,9000,0,0] },
+  { name: "background-size", prefix: "-webkit-", from: [1000,0,49000,3000,1000,15000,0,0,0,0,0], plain: [3000,12000,4000,5000,4002,10000,1000,4004,9000,0,0] },
+  { name: "background-size", prefix: "-moz-", from: [0,0,3006,0,0,0,0,0,0,0,0], plain: [3000,12000,4000,5000,4002,10000,1000,4004,9000,0,0] },
+  { name: "background-size", prefix: "-o-", from: [0,0,0,0,0,9005,0,0,0,0,0], plain: [3000,12000,4000,5000,4002,10000,1000,4004,9000,0,0] },
+  { name: "border-bottom-left-radius", prefix: "-webkit-", from: [1000,0,49000,3000,1000,15000,0,0,0,0,0], plain: [4000,12000,4000,5000,4002,10005,1000,4004,9000,0,0] },
+  { name: "border-bottom-right-radius", prefix: "-webkit-", from: [1000,0,49000,3000,1000,15000,0,0,0,0,0], plain: [4000,12000,4000,5000,4002,10005,1000,4004,9000,0,0] },
+  { name: "border-image", prefix: "-webkit-", from: [7000,0,0,3000,2000,0,0,2000,0,0,0], plain: [16000,12000,15000,6000,6000,11000,1000,4004,11000,0,0] },
+  { name: "border-image", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [16000,12000,15000,6000,6000,11000,1000,4004,11000,0,0] },
+  { name: "border-image", prefix: "-o-", from: [0,0,0,0,0,10005,0,0,0,0,0], plain: [16000,12000,15000,6000,6000,11000,1000,4004,11000,0,0] },
+  { name: "border-image-slice", prefix: "-webkit-", from: [0,0,0,0,0,0,0,4000,0,0,0], plain: [15000,12000,15000,6000,6000,15000,1000,4004,11000,0,0] },
+  { name: "border-radius", prefix: "-webkit-", from: [1000,0,0,3000,1000,0,0,2000,0,0,0], plain: [4000,12000,4000,5000,4002,10005,1000,4004,9000,0,0] },
+  { name: "border-radius", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [4000,12000,4000,5000,4002,10005,1000,4004,9000,0,0] },
+  { name: "border-top-left-radius", prefix: "-webkit-", from: [1000,0,49000,3000,1000,15000,0,0,0,0,0], plain: [4000,12000,4000,5000,4002,10005,1000,4004,9000,0,0] },
+  { name: "border-top-right-radius", prefix: "-webkit-", from: [1000,0,49000,3000,1000,15000,0,0,0,0,0], plain: [4000,12000,4000,5000,4002,10005,1000,4004,9000,0,0] },
+  { name: "box-align", prefix: "-webkit-", from: [1000,12000,49000,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-align", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-decoration-break", prefix: "-webkit-", from: [22000,79000,0,7000,7000,15000,1005,4004,0,0,0], plain: [130000,130000,32000,0,0,115000,28000,130000,0,0,0] },
+  { name: "box-direction", prefix: "-webkit-", from: [1000,12000,49000,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-direction", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-flex", prefix: "-webkit-", from: [1000,12000,49000,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-flex", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-flex-group", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-lines", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-ordinal-group", prefix: "-webkit-", from: [1000,12000,49000,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-ordinal-group", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-orient", prefix: "-webkit-", from: [1000,12000,49000,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-orient", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-pack", prefix: "-webkit-", from: [1000,12000,49000,3000,1000,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-pack", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "box-shadow", prefix: "-webkit-", from: [1000,0,49000,3000,1000,0,0,0,0,0,0], plain: [10000,12000,4000,5001,5000,10005,1000,4004,9000,0,0] },
+  { name: "box-shadow", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [10000,12000,4000,5001,5000,10005,1000,4004,9000,0,0] },
+  { name: "box-sizing", prefix: "-webkit-", from: [1000,0,49000,3000,1000,0,0,2000,0,0,0], plain: [10000,12000,29000,5001,6000,7000,1000,4000,8000,0,0] },
+  { name: "box-sizing", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [10000,12000,29000,5001,6000,7000,1000,4000,8000,0,0] },
+  { name: "clip-path", prefix: "-webkit-", from: [23000,0,0,7000,7000,15000,1005,4004,0,0,0], plain: [55000,79000,3005,9001,9003,42000,6000,55000,0,0,0] },
+  { name: "column-count", prefix: "-webkit-", from: [1000,0,0,3000,2000,15000,1000,4004,0,0,0], plain: [50000,12000,52000,9000,9000,37000,5000,50000,10000,0,0] },
+  { name: "column-count", prefix: "-moz-", from: [0,0,1005,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,37000,5000,50000,10000,0,0] },
+  { name: "column-fill", prefix: "-webkit-", from: [0,0,0,8000,8000,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,37000,5000,50000,10000,0,0] },
+  { name: "column-fill", prefix: "-moz-", from: [0,0,17000,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,37000,5000,50000,10000,0,0] },
+  { name: "column-rule", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule-color", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule-color", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule-style", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule-style", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule-width", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-rule-width", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-span", prefix: "-webkit-", from: [6000,0,0,5001,5000,15000,1000,4004,0,0,0], plain: [50000,12000,71000,9000,9000,37000,5000,50000,10000,0,0] },
+  { name: "column-width", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [50000,12000,50000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "column-width", prefix: "-moz-", from: [0,0,1005,0,0,0,0,0,0,0,0], plain: [50000,12000,50000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "columns", prefix: "-webkit-", from: [0,0,0,3000,3002,15000,0,2000,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "columns", prefix: "-moz-", from: [0,0,9000,0,0,0,0,0,0,0,0], plain: [50000,12000,52000,9000,9000,11001,5000,50000,10000,0,0] },
+  { name: "filter", prefix: "-webkit-", from: [18000,0,49000,6000,6000,15000,1000,4004,0,0,0], plain: [53000,12000,35000,9001,9003,40000,6000,53000,0,0,0] },
+  { name: "flex", prefix: "-webkit-", from: [21000,0,49000,7000,7000,0,1005,0,0,0,0], plain: [29000,12000,22000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,10000,0,0], plain: [29000,12000,22000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex-basis", prefix: "-webkit-", from: [22000,0,49000,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,22000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex-direction", prefix: "-webkit-", from: [21000,0,49000,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,22000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex-direction", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,10000,0,0], plain: [29000,12000,22000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex-flow", prefix: "-webkit-", from: [21000,0,49000,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,28000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex-grow", prefix: "-webkit-", from: [22000,0,0,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,20000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "flex-shrink", prefix: "-webkit-", from: [22000,0,49000,8000,8000,15000,1005,0,0,0,0], plain: [29000,12000,20000,9000,9000,12001,2000,4004,10000,0,0] },
+  { name: "flex-wrap", prefix: "-webkit-", from: [21000,0,0,7000,7000,15000,1005,0,0,0,0], plain: [29000,12000,28000,9000,9000,16000,2000,4004,0,0,0] },
+  { name: "font-feature-settings", prefix: "-webkit-", from: [16000,0,129000,0,0,15000,1000,0,0,0,0], plain: [48000,12000,34000,9001,9003,35000,5000,4004,10000,0,0] },
+  { name: "font-feature-settings", prefix: "-moz-", from: [0,0,15000,0,0,0,0,0,0,0,0], plain: [48000,12000,34000,9001,9003,35000,5000,4004,10000,0,0] },
+  { name: "font-kerning", prefix: "-webkit-", from: [29000,0,0,6000,6000,16000,1000,0,0,0,0], plain: [33000,79000,32000,9000,9000,20000,2000,4004,0,0,0] },
+  { name: "font-language-override", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [143000,143000,34000,0,0,127000,30000,143000,0,0,0] },
+  { name: "font-variant-ligatures", prefix: "-webkit-", from: [31000,0,0,7000,7000,18000,0,4004,0,0,0], plain: [34000,79000,34000,9001,9003,21000,2000,37000,0,0,0] },
+  { name: "hyphenate-character", prefix: "-webkit-", from: [6000,79000,0,5001,5000,15000,1000,4004,0,0,0], plain: [106000,106000,98000,17000,17000,92000,20000,106000,0,0,0] },
+  { name: "hyphenate-limit-lines", prefix: "-webkit-", from: [16000,0,0,6000,6000,15000,1000,0,0,0,0], plain: [0,0,0,27003,27003,0,0,0,0,0,0] },
+  { name: "hyphens", prefix: "-webkit-", from: [13000,0,0,5001,4002,15000,1000,4004,0,0,0], plain: [55000,79000,43000,17000,17000,42000,6000,55000,0,0,0] },
+  { name: "hyphens", prefix: "-moz-", from: [0,0,6000,0,0,0,0,0,0,0,0], plain: [55000,79000,43000,17000,17000,42000,6000,55000,0,0,0] },
+  { name: "hyphens", prefix: "-ms-", from: [0,12000,0,0,0,0,0,0,10000,0,0], plain: [55000,79000,43000,17000,17000,42000,6000,55000,0,0,0] },
+  { name: "ime-mode", prefix: "-ms-", from: [0,12000,0,0,0,0,0,0,8000,0,0], plain: [0,0,3000,0,0,0,0,0,5000,0,0] },
+  { name: "initial-letter", prefix: "-webkit-", from: [0,0,0,9000,9000,0,0,0,0,0,0], plain: [110000,110000,0,0,0,96000,21000,110000,0,0,0] },
+  { name: "justify-content", prefix: "-webkit-", from: [21000,0,49000,7000,7000,0,1005,0,0,0,0], plain: [29000,12000,20000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "line-break", prefix: "-webkit-", from: [1000,0,0,3000,1000,15000,1000,4004,0,0,0], plain: [58000,14000,69000,11000,11000,45000,7000,58000,5005,0,0] },
+  { name: "line-break", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,8000,0,0], plain: [58000,14000,69000,11000,11000,45000,7000,58000,5005,0,0] },
+  { name: "line-clamp", prefix: "-webkit-", from: [6000,79000,68000,5000,4002,15000,1000,4004,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "mask", prefix: "-webkit-", from: [1000,79000,0,3001,2000,15000,1000,2000,0,0,0], plain: [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0] },
+  { name: "mask-clip", prefix: "-webkit-", from: [1000,79000,0,4000,3002,15000,1000,2000,0,0,0], plain: [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0] },
+  { name: "mask-image", prefix: "-webkit-", from: [1000,79000,0,4000,3002,15000,1000,2000,0,0,0], plain: [120000,120000,53000,15004,15004,0,25000,120000,0,0,0] },
+  { name: "mask-origin", prefix: "-webkit-", from: [1000,79000,0,4000,3002,15000,1000,2000,0,0,0], plain: [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0] },
+  { name: "mask-position", prefix: "-webkit-", from: [1000,79000,0,3001,2000,15000,1000,2000,0,0,0], plain: [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0] },
+  { name: "mask-repeat", prefix: "-webkit-", from: [1000,79000,0,3001,2000,15000,1000,2000,0,0,0], plain: [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0] },
+  { name: "mask-size", prefix: "-webkit-", from: [4000,79000,0,4000,2000,15000,1000,4004,0,0,0], plain: [120000,120000,53000,15004,15004,106000,25000,120000,0,0,0] },
+  { name: "max-inline-size", prefix: "-webkit-", from: [0,0,0,10001,10003,0,0,0,0,0,0], plain: [57000,79000,41000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "object-fit", prefix: "-o-", from: [0,0,0,0,0,11006,0,0,0,0,0], plain: [32000,79000,36000,10000,10000,19000,2000,4004,0,0,0] },
+  { name: "object-position", prefix: "-o-", from: [0,0,0,0,0,11006,0,0,0,0,0], plain: [32000,79000,36000,10000,10000,19000,2000,4004,0,0,0] },
+  { name: "order", prefix: "-webkit-", from: [21000,0,49000,7000,7000,0,1005,0,0,0,0], plain: [29000,12000,20000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "order", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,10000,0,0], plain: [29000,12000,20000,9000,9000,12001,2000,4004,11000,0,0] },
+  { name: "outline", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [94000,94000,88000,16004,16004,80000,1000,94000,8000,0,0] },
+  { name: "outline-color", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [1000,12000,1005,1002,1000,7000,1000,4004,8000,0,0] },
+  { name: "outline-style", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [1000,12000,1005,1002,1000,7000,1000,2000,8000,0,0] },
+  { name: "outline-width", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [1000,12000,1005,1002,1000,7000,1000,4004,8000,0,0] },
+  { name: "overflow-x", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,8000,0,0], plain: [1000,12000,3005,3000,1000,9005,1000,4004,5000,0,0] },
+  { name: "overflow-y", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,8000,0,0], plain: [1000,12000,3005,3000,1000,9005,1000,4004,5000,0,0] },
+  { name: "perspective", prefix: "-webkit-", from: [12000,0,49000,4000,2000,15000,1000,3000,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "perspective", prefix: "-moz-", from: [0,0,10000,0,0,0,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "perspective-origin", prefix: "-webkit-", from: [12000,0,49000,4000,2000,15000,1000,3000,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "perspective-origin", prefix: "-moz-", from: [0,0,10000,0,0,0,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "print-color-adjust", prefix: "-webkit-", from: [17000,79000,0,6000,6000,15000,1000,4004,0,0,0], plain: [136000,136000,97000,15004,15004,121000,29000,136000,0,0,0] },
+  { name: "ruby-position", prefix: "-webkit-", from: [1000,79000,0,7000,7000,15000,0,4004,0,0,0], plain: [84000,84000,38000,18002,18002,70000,14000,84000,0,0,0] },
+  { name: "scroll-snap-type", prefix: "-webkit-", from: [0,0,0,9000,9000,0,0,0,0,0,0], plain: [69000,79000,99000,11000,11000,56000,10000,69000,0,0,0] },
+  { name: "scroll-snap-type", prefix: "-ms-", from: [0,12000,0,0,0,0,0,0,10000,0,0], plain: [69000,79000,99000,11000,11000,56000,10000,69000,0,0,0] },
+  { name: "tab-size", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [21000,79000,91000,7000,7000,15000,1005,4004,0,0,0] },
+  { name: "tab-size", prefix: "-o-", from: [0,0,0,0,0,10005,0,0,0,0,0], plain: [21000,79000,91000,7000,7000,15000,1005,4004,0,0,0] },
+  { name: "text-align-last", prefix: "-moz-", from: [0,0,12000,0,0,0,0,0,0,0,0], plain: [47000,12000,49000,16000,16000,34000,5000,47000,0,0,0] },
+  { name: "text-decoration-color", prefix: "-webkit-", from: [0,0,0,8000,8000,0,0,0,0,0,0], plain: [57000,79000,36000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "text-decoration-color", prefix: "-moz-", from: [0,0,6000,0,0,0,0,0,0,0,0], plain: [57000,79000,36000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "text-decoration-line", prefix: "-webkit-", from: [0,0,0,8000,8000,0,0,0,0,0,0], plain: [57000,79000,36000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "text-decoration-line", prefix: "-moz-", from: [0,0,6000,0,0,0,0,0,0,0,0], plain: [57000,79000,36000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "text-decoration-skip", prefix: "-webkit-", from: [0,0,0,7000,7000,0,0,0,0,0,0], plain: [0,0,0,12001,12002,0,0,0,0,0,0] },
+  { name: "text-decoration-style", prefix: "-webkit-", from: [0,0,0,8000,8000,0,0,0,0,0,0], plain: [57000,79000,36000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "text-decoration-style", prefix: "-moz-", from: [0,0,6000,0,0,0,0,0,0,0,0], plain: [57000,79000,36000,12001,12002,44000,7000,57000,0,0,0] },
+  { name: "text-emphasis", prefix: "-webkit-", from: [25000,79000,0,0,0,15000,1005,4004,0,0,0], plain: [99000,99000,46000,7000,7000,85000,18000,99000,0,0,0] },
+  { name: "text-emphasis-color", prefix: "-webkit-", from: [25000,79000,0,0,0,15000,1005,4004,0,0,0], plain: [99000,99000,46000,7000,7000,85000,18000,99000,0,0,0] },
+  { name: "text-emphasis-position", prefix: "-webkit-", from: [25000,79000,0,0,0,15000,1005,4004,0,0,0], plain: [99000,99000,46000,7000,7000,85000,18000,99000,0,0,0] },
+  { name: "text-emphasis-style", prefix: "-webkit-", from: [25000,79000,0,0,0,15000,1005,4004,0,0,0], plain: [99000,99000,46000,7000,7000,85000,18000,99000,0,0,0] },
+  { name: "text-orientation", prefix: "-webkit-", from: [12000,0,0,5001,5000,15000,1000,4004,0,0,0], plain: [48000,79000,41000,14000,14000,35000,5000,48000,0,0,0] },
+  { name: "text-overflow", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,8000,0,0], plain: [1000,12000,7000,1003,1000,11000,1000,4004,6000,0,0] },
+  { name: "text-overflow", prefix: "-o-", from: [0,0,0,0,0,9000,0,0,0,0,0], plain: [1000,12000,7000,1003,1000,11000,1000,4004,6000,0,0] },
+  { name: "text-size-adjust", prefix: "-webkit-", from: [0,12000,0,0,1000,0,0,0,0,0,0], plain: [54000,79000,0,0,0,41000,6000,54000,0,0,0] },
+  { name: "text-underline-position", prefix: "-webkit-", from: [0,0,0,9000,9000,0,0,0,0,0,0], plain: [33000,12000,74000,12001,12002,20000,2000,4004,6000,0,0] },
+  { name: "touch-action", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,10000,0,0], plain: [36000,12000,52000,13000,9003,23000,3000,37000,11000,0,0] },
+  { name: "transform", prefix: "-webkit-", from: [1000,0,49000,3001,3002,15000,1000,2000,11000,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "transform", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "transform", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,9000,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "transform", prefix: "-o-", from: [0,0,0,0,0,10005,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,10000,0,0] },
+  { name: "transform-origin", prefix: "-webkit-", from: [1000,0,49000,2000,1000,15000,1000,4004,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,37000,10000,0,0] },
+  { name: "transform-origin", prefix: "-moz-", from: [0,0,3005,0,0,0,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,37000,10000,0,0] },
+  { name: "transform-origin", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,9000,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,37000,10000,0,0] },
+  { name: "transform-origin", prefix: "-o-", from: [0,0,0,0,0,10005,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,37000,10000,0,0] },
+  { name: "transform-style", prefix: "-webkit-", from: [12000,0,49000,4000,2000,15000,1000,3000,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,0,0,0] },
+  { name: "transform-style", prefix: "-moz-", from: [0,0,10000,0,0,0,0,0,0,0,0], plain: [36000,12000,16000,9000,9000,23000,3000,4004,0,0,0] },
+  { name: "transition", prefix: "-webkit-", from: [1000,0,49000,3001,2000,15000,1000,2000,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition", prefix: "-o-", from: [0,0,0,0,0,10001,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-delay", prefix: "-webkit-", from: [1000,0,49000,4000,2000,15000,1000,2000,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-delay", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-delay", prefix: "-o-", from: [0,0,0,0,0,11006,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-duration", prefix: "-webkit-", from: [1000,0,49000,3001,2000,15000,1000,2000,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-duration", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-duration", prefix: "-o-", from: [0,0,0,0,0,10000,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-property", prefix: "-webkit-", from: [1000,0,49000,3001,2000,15000,1000,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-property", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-property", prefix: "-o-", from: [0,0,0,0,0,11006,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-timing-function", prefix: "-webkit-", from: [1000,0,49000,3001,2000,15000,1000,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-timing-function", prefix: "-moz-", from: [0,0,4000,0,0,0,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "transition-timing-function", prefix: "-o-", from: [0,0,0,0,0,11006,0,0,0,0,0], plain: [26000,12000,16000,9000,9000,12001,1005,4004,10000,0,0] },
+  { name: "user-modify", prefix: "-webkit-", from: [1000,12000,0,3000,5000,15000,1000,37000,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "user-modify", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [0,0,0,0,0,0,0,0,0,0,0] },
+  { name: "user-select", prefix: "-webkit-", from: [1000,12000,49000,3000,3000,15000,1000,4004,0,0,0], plain: [54000,79000,69000,27003,27003,41000,6000,54000,0,0,0] },
+  { name: "user-select", prefix: "-moz-", from: [0,0,1000,0,0,0,0,0,0,0,0], plain: [54000,79000,69000,27003,27003,41000,6000,54000,0,0,0] },
+  { name: "user-select", prefix: "-ms-", from: [0,12000,0,0,0,0,0,0,10000,0,0], plain: [54000,79000,69000,27003,27003,41000,6000,54000,0,0,0] },
+  { name: "word-break", prefix: "-ms-", from: [0,0,0,0,0,0,0,0,8000,0,0], plain: [1000,12000,15000,3000,2000,15000,1000,4004,5005,0,0] },
+  { name: "writing-mode", prefix: "-webkit-", from: [8000,0,0,5001,5000,15000,1000,3000,0,0,0], plain: [48000,12000,41000,10001,10003,35000,5000,48000,9000,0,0] }
+]

@@ -1,0 +1,152 @@
+//! What JavaScript has answered in earlier runs, as long as all that it followed from is still the same. Starting Node alone
+//! takes longer than a whole build, so it only starts if there is something new to ask.
+
+import { fileInfo, readFile, writeFile } from "fs"
+import { outside } from "./env"
+import { folderOf } from "./resolve"
+import { makeFolder } from "./folders"
+import { hashOf } from "./stamp"
+
+extern function time(to: Ptr<i64>): i64
+extern function getpid(): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+
+/// A file and how it was, or that it was not there.
+export struct Stamp { file: string, state: string }
+struct Fact { name: string, value: string | null }
+struct Kept { key: string, stamps: Stamp[], env: Fact[], text: string }
+
+function stateOf(file: string): string {
+  const info = fileInfo(file)
+  return info == null ? "-" : `${info.size} ${info.modified} ${info.changed}`
+}
+
+export function stampsOf(files: string[]): Stamp[] { return files.map(file => ({ file: file.clone(), state: stateOf(file) } as Stamp)) }
+export function holds(stamps: Stamp[]): bool { return stamps.every(one => stateOf(one.file) == one.state) }
+
+/// In seconds. A file that is younger than two before a question may have changed after somebody read it.
+export function clock(): i64 { unsafe { return time(null) } }
+function isOlder(files: string[], began: i64): bool {
+  return files.every(file => {
+    const info = fileInfo(file)
+    return info == null || info.changed < (began - 2) * 1000000000
+  })
+}
+
+/// The settings that a config has made the last time, if it would make the same now.
+export function recallText(path: string, key: string): string | null {
+  if (path == "") return null
+  try {
+    const kept: Kept = try JSON.parse(try readFile(path))
+    if (kept.key != key || !holds(kept.stamps)) return null
+    const now = outside()
+    for (const fact of kept.env) if (now.has(fact.name) != (fact.value != null) || (now.get(fact.name) ?? "") != (fact.value ?? "")) return null
+    return kept.text.clone()
+  } catch { return null }
+}
+
+/// Keeps them. `names` are those of the environment that somebody has looked at.
+export function keepText(path: string, key: string, text: string, files: string[], names: string[], began: i64) {
+  if (path == "" || !isOlder(files, began)) return
+  const now = outside()
+  const env: Fact[] = names.map(name => ({ name: name.clone(), value: now.get(name) == null ? null : (now.get(name) ?? "").clone() } as Fact))
+  put(path, JSON.stringify({ key: key.clone(), stamps: stampsOf(files), env, text: text.clone() } as Kept))
+}
+
+/// Writes a file so that nobody ever sees half of it. It only saves time, so nobody hears of it if that fails.
+function put(path: string, text: string) {
+  let own = path.clone()
+  unsafe { own += `.${getpid()}` }
+  makeFolder(folderOf(path))
+  try {
+    try writeFile(own, text)
+    const from = `${own}\0`
+    const to = `${path}\0`
+    unsafe { rename(__address(from.bytes()[0]), __address(to.bytes()[0])) }
+  } catch {}
+}
+
+struct Answer { parts: string[], stamps: Stamp[], used: bool }
+
+/// The answers of plugins that always say the same to the same question.
+export struct Answers {
+  path: string = ""
+  /// The settings that they belong to.
+  key: string = ""
+  _known: Map<string, i64>
+  _all: Answer[] = []
+  _isNew: bool = false
+
+  mut get(question: string): string[] | null {
+    const at = this._known.get(question)
+    if (at == null || !holds(this._all[at].stamps)) return null
+    this._all[at].used = true
+    return this._all[at].parts.map(x => x.clone())
+  }
+  mut put(question: string, parts: string[], files: string[], began: i64) {
+    if (question == "" || !isOlder(files, began)) return
+    const one: Answer = { parts: parts.map(x => x.clone()), stamps: stampsOf(files), used: true }
+    this._isNew = true
+    const at = this._known.get(question)
+    if (at != null) { this._all[at] = one; return }
+    this._known.set(question.clone(), this._all.length)
+    this._all.push(one)
+  }
+
+  /// Without those that nobody has asked for this time.
+  mut store() {
+    if (!this._isNew || this.path == "") return
+    this._isNew = false
+    let out = `${this.key}\n`
+    for (const [question, at] of this._known) {
+      const one = this._all[at]
+      if (!one.used) continue
+      out += `${question} ${one.stamps.length} ${one.parts.length}`
+      for (const part of one.parts) out += ` ${part.length}`
+      out.push("\n")
+      for (const stamp of one.stamps) out += `${stamp.file}\t${stamp.state}\n`
+      for (const part of one.parts) out.push(part)
+      out.push("\n")
+    }
+    put(this.path, `${out}end`)
+  }
+}
+
+export function openAnswers(path: string, key: string): Answers {
+  let answers: Answers = { path: path.clone(), key: key.clone(), _known: new Map() }
+  let text = ""
+  try { text = try readFile(path) } catch { return answers }
+  const first = text.indexOf("\n") ?? 0
+  if (text.slice(0, first) != key || !text.endsWith("\nend")) return answers
+  let at = first + 1
+  while (at < text.length - 3) {
+    const end = text.indexOf("\n", at) ?? text.length
+    const words = text.slice(at, end).split(" ")
+    if (words.length < 3) break
+    const stamps: Stamp[] = []
+    at = end + 1
+    for (let i = parseInt(words[1]) ?? 0; i > 0; i--) {
+      const stop = text.indexOf("\n", at) ?? text.length
+      const tab = text.indexOf("\t", at) ?? stop
+      stamps.push({ file: text.slice(at, tab).clone(), state: text.slice(tab + 1, stop).clone() })
+      at = stop + 1
+    }
+    const parts: string[] = []
+    for (let i = 3; i < words.length; i++) {
+      const size = parseInt(words[i]) ?? 0
+      parts.push(text.slice(at, at + size).clone())
+      at += size
+    }
+    at++
+    answers._known.set(words[0].clone(), answers._all.length)
+    answers._all.push({ parts, stamps, used: false })
+  }
+  return answers
+}
+
+/// What a question is called. Two hashes of it, since one alone could be the same for two of very many.
+export function questionOf(op: string, parts: string[]): string {
+  let all = op.clone()
+  for (const part of parts) all += `\0${part.length}\0${part}`
+  return `${hashOf(all)}${hashOf(`${all.length}\0${all}\0again`)}`
+}

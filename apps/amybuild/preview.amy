@@ -1,0 +1,60 @@
+//! `amybuild preview`: hands out what `build` has written, as the server of the finished app would.
+
+import { exists } from "fs"
+import { decodeURIComponent, files, serve } from "http"
+import { listen } from "net"
+import { Mutex } from "shared"
+import { Plugins } from "./plugins"
+import { Settings } from "./settings"
+import { Rules, openBrowser } from "./server"
+
+/// `base` is the one that it was built with. An address that only the router of the page knows gets the page. What the config
+/// has for that server beyond files, such as proxies, stands in front of it.
+export function preview(folder: string, port: i64, address: string, base: string, own plugins: Plugins) throws {
+  if (!exists(`${folder}/index.html`)) throw new Error(`there is no index.html in ${folder}: run \`amybuild build\` first`)
+  const settings: Settings = try JSON.parse(JSON.stringify(plugins.settings))
+  const isFront = settings.isFront
+  const asked = new Mutex(plugins)
+  const rules: Rules = { hosts: settings.allowedHosts.map(x => x.clone()), isSingle: settings.appType == "spa" }
+  const headers: [string, string][] = []
+  for (const line of settings.headers) {
+    const at = line.indexOf(":") ?? line.length
+    headers.push([line.slice(0, at).clone(), line.slice(at + 1, line.length).trim().clone()])
+  }
+  if (settings.cors) headers.push(["access-control-allow-origin", "*"])
+  const shownFolder = folder.clone()
+  const shownBase = base.clone()
+  let place = settings.assetsDir.clone()
+  if (place != "" && !place.endsWith("/")) place += "/"
+  const start = settings.isHttps ? "https" : "http"
+  const page = settings.open.clone()
+  try serve(isFront ? 0 : settings.strictPort ? port : freePort(port, address), app => {
+      app.get("/*", request => {
+        const host = request.header("host") ?? ""
+        if (!rules.allows(host)) return { status: 403, body: `"${host}" may not ask this server. Add it to preview.allowedHosts of the config to allow that.` }
+        const path = decodeURIComponent(request.path())
+        const isPage = (request.header("accept") ?? "").includes("text/html")
+        const name = path.startsWith(base) ? path.slice(base.length, path.length) : ""
+        let answer = files(folder, name == "" ? "index.html" : name)
+        if (answer.status == 404 && isPage && rules.isSingle) answer = files(folder, "index.html")
+        // The name of these has a hash of the content in it.
+        else if (answer.status == 200 && place != "" && name.startsWith(place)) answer.headers.push(["cache-control", "public, max-age=31536000, immutable"])
+        for (const [key, value] of headers) answer.headers.push([key.clone(), value.clone()])
+        return answer
+      })
+    }, { address: isFront ? "127.0.0.1" : address.clone(), listening: own => {
+    let shown = own
+    if (isFront) try { shown = parseInt((try asked.use(all => try all.wait("serve", [`${own}`])))[2]) ?? own } catch (error) { printError(error.message) }
+    print(`amybuild shows ${shownFolder} at ${start}://localhost:${shown}${shownBase}`)
+    if (page != "") openBrowser(page.includes("://") ? page : `${start}://localhost:${shown}${shownBase.slice(0, shownBase.length - 1)}${page}`)
+    } })
+}
+
+/// The first port from this one on that nobody listens on.
+function freePort(port: i64, address: string): i64 {
+  if (port != 0) for (let i = 0; i < 50; i++) try {
+    try listen(port + i, address)
+    return port + i
+  } catch (error) { if (error.code != "EADDRINUSE") return port + i }
+  return port
+}

@@ -1,0 +1,136 @@
+//! Numbers and units as Sass sees them, and how a number looks in CSS. Pure.
+import { PI, abs, floor, round } from "math"
+
+// Only the first ten digits behind the point count.
+
+export function isClose(a: f64, b: f64): bool {
+  if (a == b) return true
+  return abs(a - b) <= 0.00000000001 && round(a * 100000000000.0) == round(b * 100000000000.0)
+}
+export function isLess(a: f64, b: f64): bool { return a < b && !isClose(a, b) }
+export function isFinite(x: f64): bool { return x - x == 0.0 }
+export function isNaN(x: f64): bool { return x != x }
+export function isWhole(x: f64): bool { return isFinite(x) && isClose(x, round(x)) }
+export function isMinusZero(x: f64): bool { return x == 0.0 && 1.0 / x < 0.0 }
+/// With the sign of the right side.
+export function modulo(a: f64, b: f64): f64 {
+  if (!isFinite(a) || isNaN(b)) return 0.0 / 0.0
+  if (!isFinite(b)) return (a < 0.0 || isMinusZero(a)) == (b < 0.0) ? a : 0.0 / 0.0
+  if (b == 0.0) return 0.0 / 0.0
+  const rest = a - b * floor(a / b)
+  // The floor of a large quotient is not exact.
+  return rest == b ? 0.0 : rest
+}
+
+/// With at most 10 digits behind the point, unless it is for people.
+export function writeNumber(number: f64, mut out: string, isExact: bool = false) {
+  const size = abs(number)
+  if (size == 0.0) {
+    out.push(1.0 / number < 0.0 && !isExact ? "-0" : "0")
+    return
+  }
+  if (!isFinite(number)) {
+    out += `calc(${isNaN(number) ? "NaN" : number > 0.0 ? "infinity" : "-infinity"})`
+    return
+  }
+  if (size < 1000000000.0 && (size == floor(size) || isExact && isWhole(number))) {
+    out += (round(number) as i64).toString()
+    return
+  }
+  // All digits of these fit into a whole number.
+  if (size < 10000.0 && !isExact) {
+    const all = round(size * 10000000000.0) as i64
+    if (all == 0) { out.push("0"); return }
+    if (number < 0.0) out.push("-")
+    out += (all / 10000000000).toString()
+    let rest = all % 10000000000
+    if (rest == 0) return
+    let digits = 10
+    while (rest % 10 == 0) { rest /= 10; digits-- }
+    const text = rest.toString()
+    out.push(".")
+    for (let i = text.length; i < digits; i++) out.push("0")
+    out += text
+    return
+  }
+  let text = number.toString()
+  const e = text.indexOf("e")
+  if (e != null) {
+    const power = parseInt(text.slice(text[e + 1] == "+" ? e + 2 : e + 1, text.length)) ?? 0
+    const digits = text.slice(text[0] == "-" ? 1 : 0, e).replaceAll(".", "")
+    text = (number < 0.0 ? "-" : "") + (power > 0 ? digits + "0".repeat(power + 1 - digits.length) : "0." + "0".repeat(-power - 1) + digits)
+  }
+  const dot = text.indexOf(".")
+  if (isExact || dot == null || text.length - dot <= 11) { out.push(text); return }
+  // Only large ones come here, where the whole part and the rest fit on their own.
+  let whole = parseInt(text.slice(text[0] == "-" ? 1 : 0, dot)) ?? 0
+  let rest = (parseInt(text.slice(dot + 1, dot + 12)) ?? 0) + 5
+  rest /= 10
+  if (rest >= 10000000000) { whole++; rest -= 10000000000 }
+  if (number < 0.0) out.push("-")
+  out += whole.toString()
+  if (rest == 0) return
+  let digits = rest.toString()
+  digits = "0".repeat(10 - digits.length) + digits
+  let end = digits.length
+  while (digits[end - 1] == "0") end--
+  out.push(".")
+  out.push(digits.slice(0, end))
+}
+
+// ---- units ----
+
+/// How many of the first of its kind a unit is. The kind is 0 if it is of none.
+function scale(unit: string): [i64, f64] {
+  switch (unit) {
+    case "px": return [1, 1.0 / 96.0]
+    case "in": return [1, 1.0]
+    case "cm": return [1, 1.0 / 2.54]
+    case "mm": return [1, 1.0 / 25.4]
+    case "q": return [1, 1.0 / 101.6]
+    case "pt": return [1, 1.0 / 72.0]
+    case "pc": return [1, 1.0 / 6.0]
+    case "s": return [2, 1.0]
+    case "ms": return [2, 0.001]
+    case "deg": return [3, 1.0]
+    case "grad": return [3, 0.9]
+    case "rad": return [3, 180.0 / PI]
+    case "turn": return [3, 360.0]
+    case "Hz": return [4, 1.0]
+    case "kHz": return [4, 1000.0]
+    case "dpi": return [5, 1.0]
+    case "dpcm": return [5, 2.54]
+    case "dppx": return [5, 96.0]
+    default: return [0, 1.0]
+  }
+}
+/// What a number in the unit `from` has to be multiplied with to be in `to`.
+export function factor(from: string, to: string): f64 | null {
+  if (from == to) return 1.0
+  const [kind, one] = scale(from)
+  const [other, two] = scale(to)
+  return kind == 0 || kind != other ? null : one / two
+}
+/// The kind of a unit of CSS in small letters: 1 for a length, which can depend on the font or the window. 0 if nobody knows it.
+export function kindOf(unit: string): i64 {
+  switch (unit) {
+    case "em": case "rem": case "ex": case "rex": case "cap": case "rcap": case "ch": case "rch": case "ic": case "ric": case "lh": case "rlh": return 1
+    case "vw": case "lvw": case "svw": case "dvw": case "vh": case "lvh": case "svh": case "dvh": case "vi": case "lvi": case "svi": case "dvi": return 1
+    case "vb": case "lvb": case "svb": case "dvb": case "vmin": case "lvmin": case "svmin": case "dvmin": case "vmax": case "lvmax": case "svmax": case "dvmax": return 1
+    case "cqw": case "cqh": case "cqi": case "cqb": case "cqmin": case "cqmax": return 1
+    case "q": case "Q": return 1
+    case "hz": case "khz": return 4
+    default: {
+      const [kind, _] = scale(unit)
+      return kind
+    }
+  }
+}
+
+/// `a*b/c*d` as what is above and what is below.
+export function halves(unit: string): [string[], string[]] {
+  const slash = unit.indexOf("/")
+  const above = slash == null ? unit : unit.slice(0, slash)
+  const below = slash == null ? "" : unit.slice(slash + 1, unit.length)
+  return [above == "" ? [] : above.split("*"), below == "" ? [] : below.split("*")]
+}

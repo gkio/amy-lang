@@ -1,0 +1,111 @@
+//! Constants of other modules, such as `export const DEV = false`, in the places where they are used. Only then is it known which
+//! branches never run, and what these need goes away with them. Libraries keep their messages for developers behind such ones.
+
+import { Form, Unit } from "./link"
+import { replaceUses } from "./scope"
+import { Edit, Script, Use } from "./script"
+import { Known, Source, readSource } from "./source"
+
+/// The value of what a module exports as `name`, or nothing. It can come from yet another one.
+function valueOf(units: Unit[], id: i64, name: string, asked: Map<string, bool>, depth: i64): string {
+  if (depth > 8 || id < 0 || units[id].form != Form.Script) return ""
+  const script = units[id].script
+  for (const one of script.fixed) if (one.name == name) return one.writers.some(writer => asked.has(`${id} ${writer}`) || asked.has(`${id} *`)) ? "" : one.value.clone()
+  const text = units[id].text
+  for (const one of script.exports) {
+    if (one.request < 0 || one.whole || nameOr(one.name.of(text)) != name) continue
+    return valueOf(units, units[id].targets[one.request], nameOr(one.local.of(text)), asked, depth + 1)
+  }
+  if (name != "default") for (const star of script.stars) {
+    const value = valueOf(units, units[id].targets[star], name, asked, depth + 1)
+    if (value != "") return value
+  }
+  return ""
+}
+
+function nameOr(name: string): string { return name == "" ? "default" : name.clone() }
+
+/// Which functions that change something others want, as the module and the name, or `*` for all of them.
+function askedOf(units: Unit[]): Map<string, bool> {
+  const asked = new Map<string, bool>()
+  const watched = units.map(unit => unit.script.fixed.some(one => one.writers.length > 0))
+  if (!watched.includes(true)) return asked
+  for (const unit of units) {
+    for (let i = 0; i < unit.targets.length && i < unit.script.requests.length; i++) {
+      const to = unit.targets[i]
+      if (to < 0 || !watched[to]) continue
+      const use = unit.script.requests[i].use
+      if (use != Use.Static && use != Use.Whole || unit.script.stars.includes(i)) asked.set(`${to} *`, true)
+      for (const one of unit.script.imports) if (one.request == i) asked.set(one.whole ? `${to} *` : `${to} ${one.name.of(unit.text)}`, true)
+      for (const one of unit.script.exports) if (one.request == i) asked.set(one.whole ? `${to} *` : `${to} ${one.local.of(unit.text)}`, true)
+    }
+  }
+  return asked
+}
+
+struct Settled { text: string, script: Script, source: Source | null, targets: i64[] }
+
+/// A module with the constants that it imports in their places, or nothing if it cannot be read like that.
+function again(all: Unit[], id: i64, asked: Map<string, bool>, known: Known): Settled | null {
+  const unit = all[id]
+  const names: string[] = []
+  const values: string[] = []
+  for (const one of unit.script.imports) {
+    if (one.whole) continue
+    const value = valueOf(all, unit.targets[one.request], nameOr(one.name.of(unit.text)), asked, 0)
+    if (value == "") continue
+    names.push(one.local.of(unit.text).clone())
+    values.push(value)
+  }
+  let edits: Edit[] = []
+  replaceUses(unit.text, names, values, mut edits)
+  let text = ""
+  let done = 0
+  for (const edit of edits) {
+    text.push(unit.text.slice(done, edit.start))
+    // `return DEV` and `case A` keep their space, and `A.b` its meaning.
+    text.push(edit.text)
+    done = edit.end
+  }
+  text.push(unit.text.slice(done, unit.text.length))
+  let script: Script = { folds: true, typed: unit.script.typed }
+  let source = readSource(text, known, mut script)
+  if (source == null || script.error != "") return null
+  const old = unit.source
+  if (old != null) source.moves = old.moves.map(x => x)
+  const targets: i64[] = []
+  for (const request of script.requests) {
+    const at = unit.script.requests.findIndex(old => old.spec == request.spec && old.use == request.use) ?? unit.script.requests.findIndex(old => old.spec == request.spec)
+    if (at == null) return null
+    targets.push(unit.targets[at])
+  }
+  return { text, script, source, targets } as Settled
+}
+
+/// Reads those modules again that import a constant. Few do, and all others stay as they are.
+export function settle(mut units: Unit[], known: Known) {
+  const all = units
+  const asked = askedOf(all)
+  const chosen: i64[] = []
+  for (let id = 0; id < all.length; id++) {
+    const script = all[id].script
+    if (all[id].form != Form.Script || script.globs.length > 0 || script.loose || all[id].source == null) continue
+    const text = all[id].text
+    if (script.imports.some(one => !one.whole && valueOf(all, all[id].targets[one.request], nameOr(one.name.of(text)), asked, 0) != "")) chosen.push(id)
+  }
+  if (chosen.length == 0) return
+  let made = chosen.parallelMap(id => again(all, id, asked, known))
+  while (chosen.length > 0) {
+    const id = chosen.pop() ?? 0
+    const one = made.pop() ?? null
+    if (one == null) continue
+    let { text, script, source, targets } = one
+    const deps: i64[] = []
+    for (let i = 0; i < targets.length; i++) if ((script.requests[i].use == Use.Static || script.requests[i].use == Use.Whole) && !deps.includes(targets[i])) deps.push(targets[i])
+    units[id].text = text
+    units[id].script = script
+    units[id].source = source
+    units[id].targets = targets
+    units[id].deps = deps
+  }
+}

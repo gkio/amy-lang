@@ -1,0 +1,291 @@
+//! What style sheets offer each other: variables, mixins and functions, and where a name leads to. Pure.
+import { BUILTINS, builtinNamed } from "./functions"
+import { HIDE, SHOW } from "./sheet"
+import { Value, numeric } from "./value"
+
+/// A mixin or a function. It sees what is in its own module, and what the file uses where it stands. `scope` is the block around it, or -1.
+export struct Definition { name: i64, file: i64, table: i64, node: i64, module: i64, view: i64, scope: i64 = -1 }
+/// Something that can be called: one of `definitions`, or one of Sass itself. Both are -1 if there is none.
+export struct Found { definition: i64 = -1, builtin: i64 = -1 }
+
+struct Used { name: i64, module: i64 }
+/// `@forward … as prefix* show names`. The names of variables have their `$`.
+struct Forwarded { module: i64, prefix: string, names: string[], mode: i64, isImported: bool }
+
+export struct Module {
+  file: i64
+  /// For one of Sass itself, its name.
+  builtIn: string = ""
+  /// Where each name is in `globals` and in `definitions`.
+  variables: Map<i64, i64>
+  mixins: Map<i64, i64>
+  functions: Map<i64, i64>
+  forwards: Forwarded[] = []
+  /// Those that are `!default`.
+  configurable: Map<i64, bool>
+  /// All that it uses or forwards.
+  uses: i64[] = []
+  /// Its settings when it was loaded, for `load-css`.
+  config: i64 = -1
+  isRunning: bool = false
+  store: i64 = -1
+}
+
+/// A value that comes from outside, with `with`. `parent` is the one that it was before a `@forward`.
+export struct Setting { name: i64, value: Value, isUsed: bool = false, parent: i64 = -1, file: i64 = 0, at: i64 = 0 }
+
+export struct World {
+  ids: Map<string, i64>
+  words: string[] = []
+  modules: Module[] = []
+  /// What a file can see of others. An imported one has its own.
+  views: Used[][] = []
+  globals: Value[] = []
+  definitions: Definition[] = []
+  settings: Setting[] = []
+  /// The settings that belong together.
+  configs: i64[][] = []
+  /// The number of `*`.
+  all: i64 = 0
+}
+export function newWorld(): World {
+  let world: World = { ids: new Map() }
+  world.id("*")
+  return world
+}
+
+extend World {
+  /// The number of a name. `a_b` and `a-b` have the same.
+  mut id(text: string): i64 {
+    const known = this.ids.get(text)
+    if (known != null) return known
+    if (text.includes("_")) {
+      const same = this.id(text.replaceAll("_", "-"))
+      this.ids.set(text, same)
+      return same
+    }
+    const id = this.words.length
+    this.words.push(text.clone())
+    this.ids.set(text, id)
+    return id
+  }
+  isPrivate(name: i64): bool { return this.words[name].startsWith("-") }
+
+  mut add(file: i64, builtIn: string): i64 {
+    this.modules.push({ file, builtIn: builtIn.clone(), variables: new Map(), mixins: new Map(), functions: new Map(), configurable: new Map() })
+    const id = this.modules.length - 1
+    if (builtIn == "math") {
+      this.give(id, "e", 2.718281828459045)
+      this.give(id, "pi", 3.141592653589793)
+      this.give(id, "epsilon", 2.220446049250313e-16)
+      this.give(id, "max-safe-integer", 9007199254740991.0)
+      this.give(id, "min-safe-integer", -9007199254740991.0)
+      this.give(id, "max-number", 1.7976931348623157e308)
+      this.give(id, "min-number", 5e-324)
+    }
+    return id
+  }
+  mut give(module: i64, name: string, value: f64) {
+    const id = this.id(name)
+    this.set(module, id, numeric(value))
+  }
+  /// Gives a variable of the module a value, also if it is new.
+  mut set(module: i64, name: i64, value: Value) {
+    const slot = this.globals.length
+    const own = this.modules[module].variables.getOrInsert(name, slot)
+    if (own == slot) this.globals.push(value)
+    else this.globals[own] = value
+  }
+
+  /// The module that `name` stands for in a view, or -1.
+  moduleOf(view: i64, name: i64): i64 {
+    for (const one of this.views[view]) if (one.name == name) return one.module
+    return -1
+  }
+
+  // ---- what a module offers ----
+
+  /// What the module behind a `@forward` calls something that has the name `name` here, or -1 if it is not for others.
+  inner(forward: Forwarded, name: i64, isVariable: bool): i64 {
+    if (forward.mode == 0 && forward.prefix == "") return name
+    const text = this.words[name]
+    if (!text.startsWith(forward.prefix)) return -1
+    if (forward.mode != 0) {
+      const isNamed = forward.names.some(one => isVariable ? one.length == text.length + 1 && one[0] == "$" && one.endsWith(text) : one == text)
+      if (isNamed != (forward.mode == SHOW)) return -1
+    }
+    return forward.prefix == "" ? name : this.ids.get(text.slice(forward.prefix.length, text.length)) ?? -1
+  }
+  /// The place of a variable in `globals`, or -1.
+  variableIn(module: i64, name: i64, isOutside: bool = true): i64 {
+    if (isOutside && this.isPrivate(name)) return -1
+    const own = this.modules[module].variables.get(name)
+    if (own != null) return own
+    for (const forward of this.modules[module].forwards) {
+      if (!isOutside && !forward.isImported) continue
+      const other = this.inner(forward, name, true)
+      const slot = other < 0 ? -1 : this.variableIn(forward.module, other)
+      if (slot >= 0) return slot
+    }
+    return -1
+  }
+  /// Where `space.$name: value` goes. What a file forwards comes before its own.
+  assignedIn(module: i64, name: i64): i64 {
+    for (const forward of this.modules[module].forwards) {
+      const other = this.inner(forward, name, true)
+      const slot = other < 0 ? -1 : this.variableIn(forward.module, other)
+      if (slot >= 0) return slot
+    }
+    return this.variableIn(module, name)
+  }
+  /// A variable that both modules have, or an empty text.
+  sharedVariable(module: i64, other: i64): string {
+    for (const [name, _] of this.modules[module].variables) if (this.variableIn(other, name) >= 0) return this.words[name].clone()
+    return ""
+  }
+  callableIn(module: i64, name: i64, isMixin: bool, isOutside: bool = true): Found {
+    if (isOutside && this.isPrivate(name)) return {}
+    const own = isMixin ? this.modules[module].mixins.get(name) : this.modules[module].functions.get(name)
+    if (own != null) return { definition: own }
+    if (this.modules[module].builtIn != "") {
+      const text = this.words[name]
+      const isMeta = this.modules[module].builtIn == "meta"
+      if (isMixin) return { builtin: isMeta && text == "load-css" ? LOADCSS : isMeta && text == "apply" ? APPLY : -1 }
+      return { builtin: builtinNamed(this.modules[module].builtIn, text) }
+    }
+    for (const forward of this.modules[module].forwards) {
+      if (!isOutside && !forward.isImported) continue
+      const other = this.inner(forward, name, false)
+      const found: Found = other < 0 ? {} : this.callableIn(forward.module, other, isMixin)
+      if (found.definition >= 0 || found.builtin >= 0) return found
+    }
+    return {}
+  }
+  /// The same for the module itself and what it uses without a name. -2 if several of these have it.
+  variableFrom(module: i64, view: i64, name: i64): i64 {
+    const own = this.variableIn(module, name, false)
+    if (own >= 0) return own
+    let slot = -1
+    for (const one of this.views[view]) {
+      if (one.name != this.all) continue
+      const other = this.variableIn(one.module, name)
+      if (other >= 0 && slot >= 0 && other != slot) return -2
+      if (other >= 0) slot = other
+    }
+    return slot
+  }
+  callableFrom(module: i64, view: i64, name: i64, isMixin: bool): Found {
+    const own = this.callableIn(module, name, isMixin, false)
+    if (own.definition >= 0) return own
+    let found: Found = {}
+    for (const one of this.views[view]) {
+      if (one.name != this.all) continue
+      const other = this.callableIn(one.module, name, isMixin)
+      if (other.definition < 0 && other.builtin < 0 || other.definition == found.definition && other.builtin == found.builtin) continue
+      if (found.definition >= 0 || found.builtin >= 0) return { definition: -2 }
+      found = other
+    }
+    return found
+  }
+
+  /// The names that others can see, in their order.
+  mut names(module: i64, what: i64): i64[] {
+    const all: i64[] = []
+    const own: i64[] = []
+    if (what == VARIABLES) for (const [name, _] of this.modules[module].variables) own.push(name)
+    else if (what == MIXINS) for (const [name, _] of this.modules[module].mixins) own.push(name)
+    else for (const [name, _] of this.modules[module].functions) own.push(name)
+    for (let i = 0; i < this.modules[module].forwards.length; i++) {
+      const target = this.modules[module].forwards[i].module
+      const prefix = this.modules[module].forwards[i].prefix.clone()
+      for (const name of this.names(target, what)) {
+        const outer = prefix == "" ? name : this.id(prefix + this.words[name])
+        if (!all.includes(outer) && this.inner(this.modules[module].forwards[i], outer, what == VARIABLES) >= 0) all.push(outer)
+      }
+    }
+    for (const name of own) if (!this.isPrivate(name) && !all.includes(name)) all.push(name)
+    return all
+  }
+
+  /// Adds a `@forward`. Returns a name that two of them have, or an empty text.
+  mut forward(module: i64, to: i64, prefix: string, own names: string[], mode: i64, isImported: bool): string {
+    this.modules[module].uses.push(to)
+    const forwarded: Forwarded = { module: to, prefix: prefix.clone(), names, mode, isImported }
+    // What a module of Sass has is only looked for by its name.
+    if (this.modules[to].builtIn != "") for (const one of BUILTINS) if (one.module == this.modules[to].builtIn) this.id(one.name)
+    if (this.modules[module].forwards.length > 0 && !isImported) {
+      for (let what = VARIABLES; what <= FUNCTIONS; what++) for (const name of this.names(to, what)) {
+        const outer = prefix == "" ? name : this.id(prefix + this.words[name])
+        if (this.inner(forwarded, outer, what == VARIABLES) < 0) continue
+        for (const other of this.modules[module].forwards) {
+          if (other.isImported) continue
+          const inside = this.inner(other, outer, what == VARIABLES)
+          if (inside < 0) continue
+          const isOther = what == VARIABLES ? this.differs(this.variableIn(other.module, inside), this.variableIn(to, name))
+            : this.differs(this.callableIn(other.module, inside, what == MIXINS).definition, this.callableIn(to, name, what == MIXINS).definition)
+          if (isOther) return this.words[outer].clone()
+        }
+      }
+    }
+    this.modules[module].forwards.push(forwarded)
+    return ""
+  }
+  differs(a: i64, b: i64): bool { return a >= 0 && b >= 0 && a != b }
+
+  /// Whether one of the names could have been set with `with`.
+  mut couldSet(module: i64, name: i64): bool {
+    if (this.modules[module].configurable.has(name)) return true
+    for (let i = 0; i < this.modules[module].forwards.length; i++) {
+      const inside = this.inner(this.modules[module].forwards[i], name, true)
+      if (inside >= 0 && this.couldSet(this.modules[module].forwards[i].module, inside)) return true
+    }
+    return false
+  }
+
+  // ---- settings ----
+
+  mut config(own settings: Setting[]): i64 {
+    const all: i64[] = []
+    for (const one of settings) { all.push(this.settings.length); this.settings.push(one) }
+    this.configs.push(all)
+    return this.configs.length - 1
+  }
+  /// The setting of this name that nobody has used, or -1.
+  settingOf(config: i64, name: i64): i64 {
+    if (config < 0) return -1
+    for (const at of this.configs[config]) if (this.settings[at].name == name && !this.settings[at].isUsed) return at
+    return -1
+  }
+  mut useSetting(at: i64) {
+    let one = at
+    while (one >= 0) { this.settings[one].isUsed = true; one = this.settings[one].parent }
+  }
+  /// The settings as the module behind a `@forward` sees them.
+  mut through(config: i64, forwarded: Forwarded): i64 {
+    const settings: Setting[] = []
+    if (config >= 0) for (const at of this.configs[config].map(x => x)) {
+      const one = this.settings[at]
+      if (one.isUsed) continue
+      let name = one.name
+      if (forwarded.prefix != "" || forwarded.mode != 0) {
+        // It may be a name that nobody has seen yet.
+        const text = this.words[name].clone()
+        if (!text.startsWith(forwarded.prefix)) continue
+        const isNamed = forwarded.names.includes(`$${text}`)
+        if (forwarded.mode == SHOW && !isNamed || forwarded.mode == HIDE && isNamed) continue
+        name = this.id(text.slice(forwarded.prefix.length, text.length))
+      }
+      settings.push({ name, value: one.value, parent: at, file: one.file, at: one.at })
+    }
+    return this.config(settings)
+  }
+}
+export function forwardedAs(module: i64, prefix: string, own names: string[], mode: i64): Forwarded { return { module, prefix: prefix.clone(), names, mode, isImported: false } }
+
+export const VARIABLES = 0
+export const MIXINS = 1
+export const FUNCTIONS = 2
+
+/// The mixins of `sass:meta`, which are not in `BUILTINS`.
+export const LOADCSS = 100000
+export const APPLY = 100001

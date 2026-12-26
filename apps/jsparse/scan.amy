@@ -218,10 +218,14 @@ export struct Parser {
     this.end = end
     this.token = Token.Name
     let escaped = false
-    for (let at = from; at < end; at++) if (this.byteAt(at) == "\\") escaped = true
+    let isAscii = true
+    for (let at = from; at < end; at++) {
+      if (this.byteAt(at) == "\\") escaped = true
+      if (this.byteAt(at) >= 128) isAscii = false
+    }
     if (escaped) this.token = Token.EscapedName
-    // No word that means something is longer.
-    if (!escaped && end - from > 11) return
+    // No word that means something is longer, or has other letters.
+    if (!escaped && (end - from > 11 || !isAscii)) return
     const name = this.tree.text.slice(from, end)
     const plain = escaped ? unescaped(name) : name
     for (const word of words) {

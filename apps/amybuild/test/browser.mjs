@@ -28,6 +28,7 @@ fs.mkdirSync(file('public/data'), { recursive: true })
 // So large that it is copied without being read before.
 const plain = 'as it is\n'.repeat(10000)
 fs.writeFileSync(file('public/data/plain.txt'), plain)
+fs.writeFileSync(file('public/between.js'), `window.log.push('between')\n`)
 const write = (name, text) => fs.writeFileSync(file(name), text)
 
 const running = []
@@ -63,7 +64,8 @@ process.on('uncaughtException', (error) => {
 const kinds = { html: 'text/html', js: 'text/javascript', css: 'text/css' }
 const builds = [['--no-minify'], []].map((flags, i) => {
   const out = path.join(temporary, `dist${i}`)
-  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', '--page', 'short/index.html', '--page', 'waits/index.html', ...flags])
+  execFileSync(program, ['build', root, '--out', out, '--page', 'index.html', '--page', 'forms/index.html', '--page', 'typed/index.html', '--page', 'short/index.html', '--page', 'waits/index.html', '--page', 'mocks/index.html', ...flags])
+  assert.equal(fs.readFileSync(path.join(out, 'mockServiceWorker.js'), 'utf8'), '// The worker.\n')
   const short = fs.readFileSync(path.join(out, 'short/index.html'), 'utf8').match(/src="\/?(.*?)"/)[1]
   const run = (from) => execFileSync(process.execPath, ['--input-type=module', '-'], { input: fs.readFileSync(from), encoding: 'utf8' })
   assert.equal(run(path.join(out, short)), run(file('short/main.js')))
@@ -271,6 +273,10 @@ assert.match(names.box, /^box(_\w{5}) base_\w{5} wide$/)
 assert.equal(await typed(`document.querySelector('style[data-amybuild="/typed/box.module.css"]').textContent`),
   `.${own('box')}:hover > .${own('in')}:not(.${own('out')}), .${own('box')} {   animation: 1s ${own('turn')} }\n`
   + `@media print { .${own('late')} { color: red } }\n@keyframes ${own('turn')} { 12.5% { left: 0.5em } }\n.wide .${own('in')} { content: ".text" }\n`)
+// Scripts run in their places, the same one only once, and MSW gets the module that its plugin for Vite would make.
+const mocks = await openPage(`http://localhost:${port}/mocks/`)
+await until(mocks, `[document.title, ...window.log].join()`, 'open %VITE_NOBODY%,plain,inline,between,mocks at /mockServiceWorker.js,inline')
+assert.equal(await (await fetch(`http://localhost:${port}/mockServiceWorker.js`)).text(), '// The worker.\n')
 const pages = `window.pages().then((all) => JSON.stringify(all))`
 assert.equal(await typed(pages), '[{"./pages/note.txt":"a note\\n"},["./pages/deep/two.js","two"],["./pages/one.ts","one"]]')
 const drawn = '<h1 id="title">typed typed</h1><i id="a">a</i><i id="b">b</i><p id="text">two   words &amp; "more" in lines</p><b>many</b>'
@@ -280,7 +286,7 @@ assert.equal(await typed(`getComputedStyle(document.querySelector('#title')).col
 // What was built does the same, with all in few files that say in their names what is in them.
 for (const built of builds) {
   const site = `http://localhost:${built.address().port}`
-  const [plain, all, app, waits] = await Promise.all(['/', '/forms/', '/typed/', '/waits/'].map((name) => openPage(site + name)))
+  const [plain, all, app, waits, mocked] = await Promise.all(['/', '/forms/', '/typed/', '/waits/', '/mocks/'].map((name) => openPage(site + name)))
   await until(waits, `window.finished ?? ''`, 'late ready,ready,2')
   await until(plain, `[${text('out')}, ${text('self')}, ${text('cycle')}].join('|')`, 'hello world|self 1|a1b1')
   assert.equal(await plain(color), 'rgb(0, 0, 255)')
@@ -291,13 +297,23 @@ for (const built of builds) {
   assert.deepEqual(same(JSON.parse(await all(`JSON.stringify(window.log)`))), same(native))
   await until(app, `document.querySelector('main')?.innerHTML`, drawn)
   const log = JSON.parse(await app(`JSON.stringify(window.log)`))
-  assert.match(log.pop(), /^\/assets\/shape-\w{9}\.ts$/)
+  // A small file is in the script itself.
+  assert.equal(log.pop(), `data:application/octet-stream;base64,${fs.readFileSync(file('typed/shape.ts')).toString('base64')}`)
   assert.deepEqual(log, said.slice(0, -1).map((one) => one === 'development' ? 'production' : one))
   assert.equal(await app(`getComputedStyle(document.querySelector('#title')).color`), 'rgb(1, 2, 3)')
   assert.equal(await app(`window.pages().then((all) => JSON.stringify(all))`), '[{"./pages/note.txt":"a note\\n"},["./pages/deep/two.js","two"],["./pages/one.ts","one"]]')
   assert.deepEqual(JSON.parse(await app(`JSON.stringify(Object.keys(window.styles))`)), ['box', 'in', 'out', 'late', 'turn'])
+  await until(mocked, `[document.title, ...window.log.toSorted()].join()`, 'open %VITE_NOBODY%,between,inline,inline,mocks at /mockServiceWorker.js,plain')
   built.close()
 }
+
+// The finished app, as its server would hand it out: a page for each address that only its router knows, and nothing for a lost file.
+const shown = await start(program, ['preview', root, '--out', path.join(temporary, 'dist1'), '--port', '0'], /localhost:(\d+)/)
+const ask = (name, accept) => fetch(`http://localhost:${shown.found[1]}${name}`, { headers: { accept } })
+const script = (await (await ask('/', 'text/html')).text()).match(/src="(.*?)"/)[1]
+const answers = await Promise.all([ask(script, '*/*'), ask('/some/where', 'text/html'), ask('/assets/lost.js', '*/*')])
+assert.deepEqual(answers.map((one) => [one.status, one.headers.get('cache-control')]), [[200, 'public, max-age=31536000, immutable'], [200, null], [404, null]])
+shown.child.kill()
 
 // Components, hooks and style sheets are replaced while the page goes on. Other hooks mean that the state cannot be kept.
 await typed(`window.marker = 1`)

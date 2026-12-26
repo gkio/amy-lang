@@ -13,10 +13,29 @@ export function isElsewhere(spec: string): bool {
   return false
 }
 
+/// What a file can be wanted as, behind its path. `?place` is what `new URL(...)` becomes.
+const QUERIES = ["?raw", "?url", "?inline", "?no-inline", "?place", "?init", "?worker", "?worker&inline", "?worker&url", "?sharedworker", "?sharedworker&inline", "?sharedworker&url"]
+
 /// A path without `?raw` and the like.
-export function plain(path: string): string {
-  for (const query of ["?raw", "?url", "?inline"]) if (path.endsWith(query)) return path.slice(0, path.length - query.length).clone()
-  return path.clone()
+export function plain(path: string): string { return path.slice(0, path.length - queryOf(path).length).clone() }
+
+/// The one of `QUERIES` that a path ends with, or nothing.
+export function queryOf(path: string): string {
+  const at = path.indexOf("?")
+  if (at == null) return ""
+  const rest = path.slice(at, path.length)
+  return QUERIES.includes(rest) ? rest.clone() : ""
+}
+
+/// The same for what a script says, where the order does not matter: `?inline&worker`.
+export function wantedAs(spec: string): string {
+  const at = spec.indexOf("?")
+  if (at == null) return ""
+  const words = spec.slice(at + 1, spec.length).split("&")
+  const what = words.includes("sharedworker") ? "?sharedworker" : words.includes("worker") ? "?worker" : ""
+  if (what != "") return `${what}${words.includes("inline") ? "&inline" : words.includes("url") ? "&url" : ""}`
+  for (const query of QUERIES) if (words.includes(query.slice(1, query.length))) return query.clone()
+  return ""
 }
 
 /// The path from the root, starting with `/`, that `spec` means in the file `from`. `null` if it leaves the root.

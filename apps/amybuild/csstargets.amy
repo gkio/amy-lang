@@ -1,0 +1,1435 @@
+//! New CSS for browsers that do not know it, as `--target` or `--css-target` names them: nested rules, ranges in `@media`,
+//! new colors, logical properties, prefixes in both directions, and `@custom-media`, which no browser knows. Pure.
+//!
+//! What cannot be said in older CSS, or is not understood, stays as it was written, with a warning.
+
+import { Browser, Feature, Prefix, Targets, lacking, prefixesOf, supports } from "./browsers"
+import { Rgb, Wide, convert, decimal, fromRgb, hexColor, mix, namedColor, printRgb, squeezed, toRgb } from "./csscolors"
+import { add, turned } from "./cssmin"
+import { hasElement, isJoined, lastCompound, shrinkSelector, splitList, strange, unnested } from "./cssselect"
+import { Decl, Kind, Rule, Tree, isWord, lower, nameEnd, over, printTree, treeOf } from "./csstree"
+import { Mark, Value, angleOf, callName, hasVar, isOpen, numberOf, pastSpace, plainOf, readValue, sumOf } from "./cssvalues"
+
+/// What has to be rewritten, asked once for a whole build. `hasLightDark` says whether `light-dark()` is used anywhere.
+export struct Older {
+  targets: Targets
+  hasLightDark: bool
+  nesting: bool
+  range: bool
+  resolution: bool
+  dir: bool
+  langs: bool
+  nots: bool
+  group: bool
+  hexAlpha: bool
+  spaces: bool
+  hwb: bool
+  lab: bool
+  oklab: bool
+  color: bool
+  /// Whether some target shows the colors of P3 without knowing `lab()`: Safari before 15.
+  p3: bool
+  mix: bool
+  relative: bool
+  lightDark: bool
+  clamp: bool
+  places: bool
+  inset: bool
+  logicalInset: bool
+  margin: bool
+  margins: bool
+  padding: bool
+  paddings: bool
+  border: bool
+  borders: bool
+  radius: bool
+  size: bool
+  align: bool
+  overflow: bool
+  placeContent: bool
+  placeItems: bool
+  placeSelf: bool
+  systemUi: bool
+  clipText: bool
+  sticky: bool
+  flex: bool
+  fitContent: bool
+  stretch: bool
+  imageSet: bool
+  keyframes: bool
+  hasAny: bool
+  /// Whether more is missing than what `concerns` asks for one by one.
+  isOld: bool = false
+  layer: bool
+  /// Whether Internet Explorer or the first Edge is asked for.
+  isMicrosoft: bool
+  /// By the name with its prefix: `needed` if a target needs it, and else it can go.
+  prefixes: Map<string, bool>
+  /// By the plain name: the prefixes that some target needs.
+  wanted: Map<string, string>
+}
+
+export function olderOf(own targets: Targets, hasLightDark: bool): Older {
+  const lacks = (feature: Feature) => !supports(targets, feature)
+  const prefixes = new Map<string, bool>()
+  const wanted = new Map<string, string>()
+  for (const one of prefixesOf(targets)) {
+    prefixes.set(`${one.prefix}${one.name}`, one.isNeeded)
+    // These are other properties of an old draft, or do nothing alone.
+    if (!one.isNeeded || one.name.startsWith("box-") && one.name != "box-shadow" && one.name != "box-sizing" && one.name != "box-decoration-break" || one.name == "line-clamp" || one.name == "user-modify" || one.name == "ime-mode" || one.name == "initial-letter" || one.name == "font-smooth" || one.name == "writing-mode") continue
+    wanted.getOrInsert(one.name, "") += `${one.prefix} `
+  }
+  const edge = targets.versions[Browser.Edge as i64]
+  const safari = targets.versions[Browser.Safari as i64]
+  const ios = targets.versions[Browser.Ios as i64]
+  if (lacks(Feature.MaskComposite)) {
+    wanted.set("mask-composite", "-webkit- ")
+    wanted.set("mask-mode", "-webkit- ")
+  }
+  if (lacks(Feature.TextDecorationShorthand)) wanted.set("text-decoration", "-webkit- ")
+  let older: Older = {
+    hasLightDark, nesting: lacks(Feature.Nesting), range: lacks(Feature.MediaRange), resolution: lacks(Feature.MediaResolution), dir: lacks(Feature.DirSelector), langs: lacks(Feature.LangList), nots: lacks(Feature.NotList), group: lacks(Feature.IsSelector),
+    hexAlpha: lacks(Feature.HexAlpha), spaces: lacks(Feature.SpaceColors), hwb: lacks(Feature.Hwb), lab: lacks(Feature.Lab), oklab: lacks(Feature.Oklab), color: lacks(Feature.ColorFunction), p3: safari != 0 && safari < 15000 && safari >= 10001 || ios != 0 && ios < 15000 && ios >= 10003,
+    mix: lacks(Feature.ColorMix), relative: lacks(Feature.RelativeColors), lightDark: lacks(Feature.LightDark), clamp: lacks(Feature.Clamp), places: lacks(Feature.TwoPlaceGradients), inset: lacks(Feature.Inset), logicalInset: lacks(Feature.LogicalInset),
+    margin: lacks(Feature.LogicalMargin), margins: lacks(Feature.LogicalMarginShorthand), padding: lacks(Feature.LogicalPadding), paddings: lacks(Feature.LogicalPaddingShorthand), border: lacks(Feature.LogicalBorder), borders: lacks(Feature.LogicalBorderShorthand),
+    radius: lacks(Feature.LogicalRadius), size: lacks(Feature.LogicalSize), align: lacks(Feature.LogicalTextAlign), overflow: lacks(Feature.OverflowTwoValues), placeContent: lacks(Feature.PlaceContent), placeItems: lacks(Feature.PlaceItems), placeSelf: lacks(Feature.PlaceSelf),
+    systemUi: lacks(Feature.SystemUi), clipText: lacks(Feature.BackgroundClipText), sticky: lacks(Feature.Sticky), flex: lacks(Feature.Flex), fitContent: lacks(Feature.FitContent), stretch: lacks(Feature.Stretch), imageSet: lacks(Feature.ImageSet), keyframes: lacks(Feature.Keyframes),
+    layer: lacks(Feature.Layer), isMicrosoft: targets.versions[Browser.Ie as i64] != 0 || edge != 0 && edge < 79000, hasAny: targets.versions.some(x => x != 0), prefixes, wanted, targets,
+  }
+  older.isOld = [older.clamp, older.places, older.inset, older.logicalInset, older.margin, older.margins, older.padding, older.paddings, older.border, older.borders, older.radius, older.size, older.align, older.overflow, older.placeContent, older.placeItems, older.placeSelf, older.systemUi, older.sticky, older.flex, older.fitContent].includes(true)
+  return older
+}
+
+/// Rewrites a whole sheet. `warnings` gets what some target does not know and what cannot be rewritten.
+export function lowerTree(mut tree: Tree, older: Older, mut warnings: string[]) {
+  media(mut tree.rules)
+  if (!older.hasAny) return
+  warn(tree.rules, older, warnings)
+  if (older.lightDark && older.hasLightDark && hasScheme(tree.rules)) {
+    // Nobody has to say that a page is light. A layer in front of all others changes none of them.
+    const decls: Decl[] = [{ name: "--amy-light", value: "initial" }, { name: "--amy-dark", value: "" }]
+    let at = 0
+    while (at < tree.rules.length && tree.rules[at].kind == Kind.Statement) at++
+    if (older.layer) insertRule({ kind: Kind.Style, head: "html", decls }, at, mut tree.rules)
+    else insertRule({ kind: Kind.Group, name: "layer", head: "amy", rules: [{ kind: Kind.Style, head: ":root", decls }] }, at, mut tree.rules)
+  }
+  let out: Rule[] = []
+  let rules = turned(mut tree.rules)
+  while (rules.length > 0) {
+    const rule = rules.pop()
+    if (rule != null) lowerRule(rule, [], false, false, older, mut out)
+  }
+  tree.rules = out
+  dropPrefixed(mut tree.rules, older)
+}
+
+function insertRule(own rule: Rule, at: i64, mut rules: Rule[]) {
+  rules.push(rule)
+  for (let i = rules.length - 1; i > at; i--) rules.swap(i, i - 1)
+}
+
+function hasScheme(rules: Rule[]): bool {
+  return rules.some(rule => rule.decls.some(x => x.name == "color-scheme" || x.value.includes("light-dark(")) || hasScheme(rule.rules))
+}
+
+/// `parents` are the selectors around, if nested rules are taken apart. `isNested` says that rules may stay in each other.
+/// `isAsked` is true inside of a `@supports` that asks for colors.
+function lowerRule(own rule: Rule, parents: string[], isNested: bool, isAsked: bool, older: Older, mut out: Rule[]) {
+  switch (rule.kind) {
+    case Kind.Group: {
+      if (rule.name == "media") rule.head = lowerMedia(rule.head, older)
+      if (rule.name == "supports") rule.head = lowerSupports(rule.head, older)
+      const isColor = isAsked || rule.name == "supports" && rule.head.includes("color")
+      let inner: Rule[] = []
+      let rules = turned(mut rule.rules)
+      // In a scope, `&` is the element that it begins with, and only its condition can mean the rule around.
+      const isScope = rule.name == "scope"
+      const scope = [":scope"]
+      if (isScope && older.nesting && parents.length > 0) rule.head = rule.head.replaceAll("&", parents.length == 1 ? parents[0] : `:is(${parents.join(",")})`)
+      while (rules.length > 0) {
+        const one = rules.pop()
+        if (one == null) continue
+        if (isScope) lowerRule(one, scope, isNested, isColor, older, mut inner)
+        else lowerRule(one, parents, isNested, isColor, older, mut inner)
+      }
+      out.push({ kind: Kind.Group, name: rule.name.clone(), head: rule.head.clone(), rules: inner })
+    }
+    case Kind.Frames: {
+      let inner: Rule[] = []
+      let rules = turned(mut rule.rules)
+      while (rules.length > 0) {
+        const one = rules.pop()
+        if (one == null) continue
+        let extra: Extra = {}
+        const decls = lowerDecls(one.decls, older, true, mut extra)
+        inner.push({ kind: Kind.Frame, head: one.head.clone(), decls })
+      }
+      if (older.keyframes && rule.name == "keyframes") out.push({ kind: Kind.Frames, name: "-webkit-keyframes", head: rule.head.clone(), rules: inner.map(x => copyRule(x)) })
+      out.push({ kind: Kind.Frames, name: rule.name.clone(), head: rule.head.clone(), rules: inner })
+    }
+    case Kind.Style: {
+      // Without a selector it is for nothing.
+      if (rule.head == "") return
+      let selectors = splitList(rule.head)
+      if (older.nesting && isNested) {
+        const made: string[] = []
+        for (const one of selectors) for (const whole of unnested(shrinkSelector(one), parents, !older.group)) made.push(shrinkSelector(whole))
+        selectors = made
+      } else if (older.nesting) selectors = selectors.map(x => x.includes("&") ? shrinkSelector(unnested(shrinkSelector(x), [], !older.group)[0]) : x.clone())
+      styleRule(rule, selectors, isNested, isAsked, older, mut out)
+    }
+    case Kind.Loose: {
+      if (older.nesting && isNested && parents.length > 0) {
+        styleRule(rule, parents.map(x => x.clone()), isNested, isAsked, older, mut out)
+        return
+      }
+      let extra: Extra = {}
+      const decls = lowerDecls(rule.decls, older, isAsked, mut extra)
+      out.push({ kind: Kind.Loose, decls })
+    }
+    default: {
+      // Something unknown, such as `@apply`, can mean the rule around.
+      if (older.nesting && isNested && parents.length > 0 && (rule.kind == Kind.Raw || rule.kind == Kind.Statement)) out.push({ kind: Kind.Style, head: parents.join(","), rules: [rule] })
+      else out.push(rule)
+    }
+  }
+}
+
+function copyRule(rule: Rule): Rule {
+  return { kind: rule.kind, name: rule.name.clone(), head: rule.head.clone(), decls: rule.decls.map(x => copyDecl(x)), rules: rule.rules.map(x => copyRule(x)) }
+}
+
+function copyDecl(decl: Decl): Decl { return { name: decl.name.clone(), value: decl.value.clone(), important: decl.important } }
+
+/// What needs a rule of its own behind the one it stands in.
+struct Extra {
+  /// Conditions for `@supports`, and what stands in each.
+  asks: string[] = []
+  asked: Decl[][] = []
+  /// Only for text from left to right, and from right to left.
+  left: Decl[] = []
+  right: Decl[] = []
+  /// For those who like it dark.
+  dark: Decl[] = []
+}
+
+function styleRule(own rule: Rule, selectors: string[], isNested: bool, isAsked: bool, older: Older, mut out: Rule[]) {
+  const ready = selectors.map(x => older.group ? shrinkSelector(lowerSelector(x, older, false)) : lowerSelector(x, older, false))
+  let extra: Extra = {}
+  const isTouched = rule.decls.some(x => concerns(x, older))
+  let { decls: own, rules: nested } = rule
+  let decls = isTouched ? lowerDecls(own, older, isAsked, mut extra) : own
+  const count = decls.length
+  // Selectors that some target does not know would take the others with them.
+  const keys: string[] = []
+  const groups: string[] = []
+  for (const one of ready) {
+    let key = ready.length > 1 ? strange(one, older.targets) : ""
+    // Prefixes and the like are the business of whoever wrote them.
+    if (key.includes("-webkit-") || key.includes("-moz-") || key.includes("-ms-") || key.includes("-o-") || key.includes("?")) key = ""
+    const place = keys.indexOf(key)
+    if (place == null) {
+      keys.push(key)
+      groups.push(one.clone())
+    } else groups[place] += `,${one}`
+  }
+  if (groups.length > 0 && (count > 0 || nested.length == 0)) {
+    for (let i = 0; i + 1 < groups.length; i++) plainRule(groups[i], decls, older, mut out)
+    const head = groups[groups.length - 1].clone()
+    for (const old of oldNames(head, older)) out.push({ kind: Kind.Style, head: old.clone(), decls: decls.map(x => copyDecl(x)) })
+    out.push({ kind: Kind.Style, head, decls })
+  }
+  let hasDirs = false
+  if (older.dir && count > 0) for (const group of groups) if (group.includes(":dir(")) {
+    // The language says as much in most pages, but only those who cannot know better have to rely on it.
+    const other = splitList(group).map(x => lowerSelector(x, older, true)).join(",")
+    if (other == group) continue
+    hasDirs = true
+    let same = out.length - 1
+    while (same >= 0 && out[same].head != group) same--
+    if (same >= 0) out.push({ kind: Kind.Group, name: "supports", head: "not selector(:dir(rtl))", rules: [{ kind: Kind.Style, head: other, decls: out[same].decls.map(x => copyDecl(x)) }] })
+  }
+  for (const group of groups) {
+    if (extra.left.length > 0) plainRule(splitList(group).map(x => turnedTo(x, false, older)).join(","), extra.left, older, mut out)
+    if (extra.right.length > 0) plainRule(splitList(group).map(x => turnedTo(x, true, older)).join(","), extra.right, older, mut out)
+    if (extra.dark.length > 0) out.push({ kind: Kind.Group, name: "media", head: "(prefers-color-scheme: dark)", rules: [{ kind: Kind.Style, head: group.clone(), decls: extra.dark.map(x => copyDecl(x)) }] })
+    for (let i = 0; i < extra.asks.length; i++) out.push({ kind: Kind.Group, name: "supports", head: extra.asks[i].clone(), rules: [{ kind: Kind.Style, head: group.clone(), decls: extra.asked[i].map(x => copyDecl(x)) }] })
+  }
+  if (nested.length == 0) return
+  let inner: Rule[] = []
+  let rules = turned(mut nested)
+  while (rules.length > 0) {
+    const one = rules.pop()
+    if (one == null) continue
+    if (older.nesting) lowerRule(one, selectors, true, isAsked, older, mut out)
+    else lowerRule(one, [], true, isAsked, older, mut inner)
+  }
+  if (older.nesting) return
+  const last = out.length - 1
+  // Its own declarations can stay with those that are nested, if nothing had to come between.
+  if (count > 0 && !hasDirs && groups.length == 1 && extra.left.length + extra.right.length + extra.dark.length + extra.asks.length == 0) {
+    let back = turned(mut inner)
+    add(mut back, mut out[last].rules)
+    return
+  }
+  for (const group of groups) out.push({ kind: Kind.Style, head: group.clone(), rules: inner.map(x => copyRule(x)) })
+}
+
+/// A rule, and in front of it the same with the older names of what its selector asks for.
+function plainRule(head: string, decls: Decl[], older: Older, mut out: Rule[]) {
+  for (const old of oldNames(head, older)) out.push({ kind: Kind.Style, head: old.clone(), decls: decls.map(x => copyDecl(x)) })
+  out.push({ kind: Kind.Style, head: head.clone(), decls: decls.map(x => copyDecl(x)) })
+}
+
+// Selectors
+
+const RTL = ["ae", "ar", "arc", "bcc", "bqi", "ckb", "dv", "fa", "glk", "he", "ku", "mzn", "nqo", "pnb", "ps", "sd", "ug", "ur", "yi"]
+
+/// Text that runs from right to left, for browsers without `:dir()`. Only Safari takes several languages in one `:lang()`.
+function rightToLeft(): string { return `:is(${RTL.map(x => `:lang(${x})`).join(",")})` }
+
+function leftToRight(older: Older): string { return older.nots ? `:not(${rightToLeft()})` : `:not(${RTL.map(x => `:lang(${x})`).join(",")})` }
+
+/// `selector`, but only for text that runs from right to left, or only for the other.
+function turnedTo(selector: string, isRight: bool, older: Older): string {
+  // `::before` stays the last.
+  const from = lastCompound(selector)
+  let at = from
+  while (at < selector.length && !(selector[at] == ":" && hasElement(selector.slice(at, selector.length)) && hasElement(selector.slice(at, nameEnd(selector, at + 2 < selector.length && selector[at + 1] == ":" ? at + 2 : at + 1))))) at = over(selector, at)
+  return `${selector.slice(0, at)}${!older.dir ? (isRight ? ":dir(rtl)" : ":not(:dir(rtl))") : isRight ? rightToLeft() : leftToRight(older)}${selector.slice(at, selector.length)}`
+}
+
+/// `hasDir` says whether `:dir()` goes too.
+function lowerSelector(selector: string, older: Older, hasDir: bool): string {
+  if (!(hasDir && older.dir && selector.includes(":dir(")) && !(older.langs && selector.includes(":lang(")) && !(older.nots && selector.includes(":not("))) return selector.clone()
+  let out = ""
+  let at = 0
+  while (at < selector.length) {
+    if (selector[at] != ":") {
+      const end = selector[at] == "(" ? at + 1 : over(selector, at)
+      out.push(selector.slice(at, end))
+      at = end
+      continue
+    }
+    const end = nameEnd(selector, at + 1)
+    const name = selector.slice(at + 1, end)
+    const close = end < selector.length && selector[end] == "(" ? over(selector, end) : end
+    const inner = close > end ? selector.slice(end + 1, close - 1).trim() : ""
+    // A browser passes over what it does not know in these lists, so somebody has thought of the others already.
+    if (hasDir && (name == "is" || name == "where") && !older.group && splitList(inner).length > 1) {
+      out.push(selector.slice(at, close))
+      at = close
+    } else if (name == "dir" && hasDir && older.dir && inner != "") {
+      out += inner == "rtl" ? rightToLeft() : leftToRight(older)
+      at = close
+    } else if (name == "lang" && older.langs && inner.includes(",")) {
+      out += `:is(${splitList(inner).map(x => `:lang(${x})`).join(",")})`
+      at = close
+    } else if (name == "not" && older.nots && splitList(inner).length > 1) {
+      if (older.group) for (const one of splitList(inner)) out += `:not(${lowerSelector(one, older, hasDir)})`
+      else out += `:not(:is(${lowerSelector(inner, older, hasDir)}))`
+      at = close
+    } else {
+      out.push(selector.slice(at, end > at + 1 ? end : at + 1))
+      at = end > at + 1 ? end : at + 1
+    }
+  }
+  return out
+}
+
+struct Old { name: string, feature: Feature, others: string[] }
+const OLD: Old[] = [
+  { name: "::placeholder", feature: Feature.Placeholder, others: ["::-webkit-input-placeholder", "::-moz-placeholder", ":-ms-input-placeholder", "::-ms-input-placeholder", ":-moz-placeholder"] },
+  { name: ":fullscreen", feature: Feature.Fullscreen, others: [":-webkit-full-screen", ":-moz-full-screen", ":-ms-fullscreen"] },
+  { name: "::file-selector-button", feature: Feature.FileSelectorButton, others: ["::-webkit-file-upload-button", "::-ms-browse"] },
+  { name: "::backdrop", feature: Feature.Backdrop, others: ["::-webkit-backdrop", "::-ms-backdrop"] },
+  { name: ":autofill", feature: Feature.Autofill, others: [":-webkit-autofill"] },
+  { name: ":any-link", feature: Feature.AnyLink, others: [":-webkit-any-link", ":-moz-any-link"] },
+  { name: ":read-only", feature: Feature.ReadOnly, others: [":-moz-read-only"] },
+  { name: ":read-write", feature: Feature.ReadOnly, others: [":-moz-read-write"] },
+  { name: "::selection", feature: Feature.Selection, others: ["::-moz-selection"] },
+]
+
+/// Which browser a prefix is for: 0 for those with WebKit in them, 1 for Firefox, 2 for Internet Explorer.
+function isAsking(name: string, older: Older): bool {
+  const versions = older.targets.versions
+  if (name.includes("-moz-")) return versions[Browser.Firefox as i64] != 0
+  if (name.includes("-ms-")) return versions[Browser.Ie as i64] != 0
+  return versions.some((version, i) => version != 0 && i != Browser.Firefox as i64 && i != Browser.Ie as i64)
+}
+
+/// The same selectors with the names that older browsers have for something, each for a rule of its own.
+function oldNames(head: string, older: Older): string[] {
+  const out: string[] = []
+  if (!head.includes(":")) return out
+  if (older.group && head.includes(":is(")) {
+    out.push(head.replaceAll(":is(", ":-webkit-any("))
+    if (isAsking("-moz-", older)) out.push(head.replaceAll(":is(", ":-moz-any("))
+  }
+  for (const old of OLD) {
+    if (!head.includes(old.name) || supports(older.targets, old.feature)) continue
+    const at = head.indexOf(old.name) ?? 0
+    if (nameEnd(head, at + old.name.length) != at + old.name.length) continue
+    for (let i = 0; i < old.others.length && i < 3; i++) if (isAsking(old.others[i], older)) out.push(head.replaceAll(old.name, old.others[i]))
+  }
+  return out
+}
+
+/// Takes rules and `@keyframes` with a prefix away, if the next ones say the same without it to all targets.
+function dropPrefixed(mut rules: Rule[], older: Older) {
+  const frames = new Map<string, bool>()
+  if (!older.keyframes) for (const rule of rules) if (rule.kind == Kind.Frames && rule.name == "keyframes") frames.set(rule.head.clone(), true)
+  for (let i = 0; i < rules.length; i++) {
+    if (rules[i].kind == Kind.Group) { dropPrefixed(mut rules[i].rules, older); continue }
+    if (rules[i].kind == Kind.Frames && rules[i].name != "keyframes" && !older.keyframes) {
+      if (frames.has(rules[i].head)) rules[i] = { kind: Kind.Style }
+      continue
+    }
+    if (rules[i].kind != Kind.Style || rules[i].rules.length > 0) continue
+    const plain = plainNames(rules[i].head, older)
+    if (plain == "") continue
+    for (let k = i + 1; k < rules.length && rules[k].kind == Kind.Style; k++) {
+      if (rules[k].decls != rules[i].decls) break
+      if (shrinkSelector(rules[k].head) == plain) { rules[i] = { kind: Kind.Style }; break }
+    }
+  }
+}
+
+function plainNames(head: string, older: Older): string {
+  if (!head.includes(":-")) return ""
+  let out = shrinkSelector(head)
+  for (const old of OLD) {
+    if (!supports(older.targets, old.feature)) continue
+    for (const other of old.others) if (out.includes(other)) return out.replaceAll(other, old.name)
+  }
+  return ""
+}
+
+// Declarations
+
+function lowerDecls(decls: Decl[], older: Older, isAsked: bool, mut extra: Extra): Decl[] {
+  let out: Decl[] = []
+  for (let i = 0; i < decls.length; i++) {
+    const decl = decls[i]
+    if (decl.name == "" ) { out.push(copyDecl(decl)); continue }
+    if (decl.name.startsWith("-ms-flex") && !older.isMicrosoft) continue
+    // `-webkit-x` for nobody, with `x` behind it.
+    if (decl.name[0] == "-" && decl.name[1] != "-") {
+      const isNeeded = older.prefixes.get(decl.name)
+      const plain = decl.name.slice((decl.name.indexOf("-", 1) ?? 0) + 1, decl.name.length)
+      if (isNeeded != null && !isNeeded && !(plain == "background-clip" && older.clipText) && !(plain == "text-decoration" && older.wanted.has(plain)) && decls.slice(i + 1, decls.length).some(x => x.name == plain && x.important == decl.important)) continue
+      if (isNeeded == null && isForNobody(decl.name, older) && decls.slice(i + 1, decls.length).some(x => x.name == plain && x.important == decl.important)) continue
+      out.push(copyDecl(decl))
+      continue
+    }
+    const from = out.length
+    const left = extra.left.length
+    const right = extra.right.length
+    const counts = extra.asked.map(x => x.length)
+    if (!logical(decl, older, out, mut extra) && !shorter(decl, older, out)) {
+      if (decl.name == "color-scheme" && older.lightDark && older.hasLightDark) scheme(decl, mut out, mut extra)
+      const value = lowerValue(decl.name, decl.value, older)
+      colored(decl, value, older, isAsked, i, decls, out, mut extra)
+    }
+    follow(out, from, left, extra.left)
+    follow(out, from, right, extra.right)
+    for (let k = 0; k < counts.length; k++) follow(out, from, counts[k], extra.asked[k])
+  }
+  return out
+}
+
+/// Whether anything has to be done for a declaration at all. For most, nothing has.
+function concerns(decl: Decl, older: Older): bool {
+  const { name, value } = decl
+  if (name == "") return false
+  if (hasNewColor(value, older)) return true
+  if (name[0] == "-") return name.length > 1 && name[1] != "-"
+  return older.isOld || older.wanted.has(name) || name.startsWith("background") || name.startsWith("transition") || name == "color-scheme" || value == "stretch" || older.imageSet && value.includes("image-set(")
+}
+
+/// Whether two properties can set the same.
+function isRelated(one: string, other: string): bool {
+  if (one.startsWith("--") || other.startsWith("--")) return one == other
+  return familyOf(one) == familyOf(other)
+}
+
+function familyOf(name: string): string {
+  if (name == "left" || name == "right" || name == "top" || name == "bottom") return "inset"
+  return name.slice(0, name.indexOf("-", 1) ?? name.length).clone()
+}
+
+/// What comes behind one that moved into a rule of its own has to go there too, as it would lose against it now.
+function follow(out: Decl[], from: i64, count: i64, list: Decl[]) {
+  if (list.length != count || count == 0) return
+  for (let i = from; i < out.length; i++) if (list.some(x => isRelated(x.name, out[i].name))) list.push(copyDecl(out[i]))
+}
+
+/// Whether the prefix belongs to browsers that are not asked for.
+function isForNobody(name: string, older: Older): bool {
+  const versions = older.targets.versions
+  const opera = versions[Browser.Opera as i64]
+  if (name.startsWith("-ms-")) return !older.isMicrosoft
+  if (name.startsWith("-moz-")) return versions[Browser.Firefox as i64] == 0
+  return name.startsWith("-o-") && (opera == 0 || opera >= 15000)
+}
+
+function push(name: string, value: string, important: bool, out: Decl[]) { out.push({ name: name.clone(), value: value.clone(), important }) }
+
+/// Whether a value may have a color in it that some target does not know.
+function hasNewColor(value: string, older: Older): bool {
+  if (older.hexAlpha && value.includes("#")) return true
+  if (!value.includes("(")) return false
+  return older.lightDark && value.includes("light-dark(") || older.relative && value.includes("from ") || older.oklab && value.includes("okl") || older.lab && (value.includes("lab(") || value.includes("lch("))
+    || older.color && value.includes("color(") || older.mix && value.includes("color-mix(") || older.hwb && value.includes("hwb(") || older.spaces && (value.includes("rgb") || value.includes("hsl"))
+}
+
+/// Writes a declaration with what older browsers need in front of it: another color, and a prefix.
+function colored(decl: Decl, value: string, older: Older, isAsked: bool, at: i64, decls: Decl[], out: Decl[], mut extra: Extra) {
+  const levels = !isAsked && hasNewColor(value, older) ? colorsOf(value, older) : []
+  if (levels.length == 0 || !isOpen(levels[0].value) && decls.slice(0, at).some(x => x.name == decl.name)) { prefixed(decl.name, value, decl.important, older, decls, out); return }
+  if (!isOpen(levels[0].value) && !decl.name.startsWith("--")) {
+    for (const level of levels) prefixed(decl.name, level.value, decl.important, older, decls, out)
+    return
+  }
+  // A browser takes `var()` and custom properties whatever is in them, so they need a question.
+  for (const level of levels) {
+    if (level.ask == "") { prefixed(decl.name, level.value, decl.important, older, decls, out); continue }
+    const place = extra.asks.indexOf(level.ask)
+    const group = place ?? extra.asks.length
+    if (place == null) {
+      extra.asks.push(level.ask.clone())
+      extra.asked.push([])
+    }
+    prefixed(decl.name, level.value, decl.important, older, decls, extra.asked[group])
+  }
+}
+
+/// Writes a declaration, and in front of it those with a prefix that some target needs and nobody has written.
+function prefixed(name: string, value: string, important: bool, older: Older, decls: Decl[], out: Decl[]) {
+  const wanted = older.wanted.get(name)
+  if (wanted != null && !(name == "text-decoration" && !value.trim().includes(" ") && !isOpen(value))) {
+    for (const prefix of wanted.split(" ")) {
+      if (prefix == "" || decls.some(x => x.name == `${prefix}${name}`)) continue
+      if (name == "mask-mode") push("-webkit-mask-source-type", value.replaceAll("match-source", "auto"), important, out)
+      else if (name == "mask" && older.wanted.has("mask-composite") && !decls.some(x => x.name.startsWith("-webkit-mask-"))) oldMask(value, important, out)
+      else push(`${prefix}${name}`, name == "mask-composite" ? value.split(",").map(x => oldComposite(x.trim())).join(",") : value, important, out)
+    }
+  }
+  if (name == "background" && older.clipText && value.endsWith(" text") && !value.includes(",")) {
+    push(name, value.slice(0, value.length - 5), important, out)
+    push("-webkit-background-clip", "text", important, out)
+    push("background-clip", "text", important, out)
+    return
+  }
+  if (name == "background-clip" && older.clipText && value == "text" && !decls.some(x => x.name == "-webkit-background-clip")) push("-webkit-background-clip", value, important, out)
+  // Values with a prefix.
+  if (name == "position" && value == "sticky" && older.sticky) push(name, "-webkit-sticky", important, out)
+  if (name == "display" && older.flex && (value == "flex" || value == "inline-flex") && !decls.some(x => x.name == name && x.value.startsWith("-"))) {
+    push(name, value == "flex" ? "-webkit-box" : "-webkit-inline-box", important, out)
+    push(name, `-webkit-${value}`, important, out)
+  }
+  if (name.endsWith("width") || name.endsWith("height") || name.endsWith("-size")) {
+    if (value == "fit-content" && older.fitContent && older.targets.versions[Browser.Firefox as i64] != 0) push(name, "-moz-fit-content", important, out)
+    if (value == "stretch" && older.stretch) {
+      push(name, "-webkit-fill-available", important, out)
+      if (older.targets.versions[Browser.Firefox as i64] != 0) push(name, "-moz-available", important, out)
+    }
+  }
+  if (older.imageSet && value.includes("image-set(") && !value.includes("-webkit-image-set(") && !decls.some(x => x.name == name && x.value.includes("-webkit-image-set("))) push(name, value.replaceAll("image-set(", "-webkit-image-set("), important, out)
+  push(name, value, important, out)
+}
+
+function oldComposite(word: string): string {
+  switch (word) {
+    case "add": return "source-over"
+    case "subtract": return "source-out"
+    case "intersect": return "source-in"
+    case "exclude": return "xor"
+    default: return word.clone()
+  }
+}
+
+/// `-webkit-mask` takes neither how its layers are put together nor what of them counts: these have properties of their own.
+function oldMask(value: string, important: bool, out: Decl[]) {
+  const layers: string[] = []
+  const composites: string[] = []
+  const modes: string[] = []
+  for (const layer of splitList(value)) {
+    const rest: string[] = []
+    let composite = "source-over"
+    let mode = "auto"
+    for (const word of joinedWords(layer)) {
+      if (oldComposite(word) != word) composite = oldComposite(word)
+      else if (word == "luminance" || word == "alpha") mode = word.clone()
+      else if (word != "match-source") rest.push(word.clone())
+    }
+    layers.push(rest.join(" "))
+    composites.push(composite)
+    modes.push(mode)
+  }
+  push("-webkit-mask", layers.join(", "), important, out)
+  if (composites.some(x => x != "source-over")) push("-webkit-mask-composite", composites.join(", "), important, out)
+  if (modes.some(x => x != "auto")) push("-webkit-mask-source-type", modes.join(", "), important, out)
+}
+
+/// `color-scheme` also sets the two switches that `light-dark()` became.
+function scheme(decl: Decl, mut out: Decl[], mut extra: Extra) {
+  const words = decl.value.split(" ")
+  const isLight = words.includes("light")
+  const isDark = words.includes("dark")
+  if (!isLight && !isDark) return
+  const add = (mut list: Decl[], isOn: bool) => {
+    list.push({ name: "--amy-light", value: isOn ? "initial" : "", important: decl.important })
+    list.push({ name: "--amy-dark", value: isOn ? "" : "initial", important: decl.important })
+  }
+  add(mut out, isLight)
+  if (isLight && isDark) add(mut extra.dark, false)
+}
+
+/// Each way of a value: the one for older browsers first. `ask` is what tells whether the next one is known.
+struct Level { value: string, ask: string = "" }
+
+/// Nothing if all targets know the colors in a value.
+function colorsOf(text: string, older: Older): Level[] {
+  const out: Level[] = []
+  const value = readValue(text)
+  if (!value.isWhole) return out
+  let found: Found = {}
+  const plain = recolored(value, 0, value.tokens.length, older, "srgb", mut found)
+  if (!found.isChanged) return out
+  if (!found.isWider) {
+    // The same color in an older way of writing.
+    out.push({ value: plain })
+    return out
+  }
+  out.push({ value: plain })
+  if (older.p3) {
+    let more: Found = {}
+    const wide = recolored(value, 0, value.tokens.length, older, "display-p3", mut more)
+    if (wide != out[0].value) out.push({ value: wide, ask: "(color: color(display-p3 0 0 0))" })
+  }
+  let last: Found = {}
+  out.push({ value: recolored(value, 0, value.tokens.length, older, "", mut last), ask: found.ask })
+  return out
+}
+
+struct Found { isChanged: bool = false, isWider: bool = false, ask: string = "" }
+
+/// A value with its new colors written in another way: for `srgb` all as older browsers know them, for nothing only those that
+/// lose nothing by it.
+function recolored(value: Value, from: i64, to: i64, older: Older, space: string, mut found: Found): string {
+  let out = ""
+  let i = from
+  while (i < to) {
+    const token = value.tokens[i]
+    const word = value.text.slice(token.start, token.end)
+    if (token.mark == Mark.Hash && older.hexAlpha && (word.length == 5 || word.length == 9)) {
+      const color = hexColor(word)
+      if (color != null) {
+        out += rgbText(color, older)
+        found.isChanged = true
+        i++
+        continue
+      }
+    }
+    if (token.mark != Mark.Call && token.mark != Mark.Open) { out.push(token.mark == Mark.Space ? " " : word); i++; continue }
+    const name = token.mark == Mark.Call ? callName(value, i) : ""
+    if (name == "light-dark" && older.lightDark) {
+      const cut = commaIn(value, i + 1, token.close)
+      if (cut > 0) {
+        const light = recolored(value, i + 1, cut, older, space, mut found).trim().clone()
+        const dark = recolored(value, cut + 1, token.close, older, space, mut found).trim().clone()
+        out += twice(light, dark, space, mut found)
+        i = token.close + 1
+        continue
+      }
+    }
+    if (older.lightDark && (isColorName(name) || name == "color-mix" || name == "alpha")) {
+      // A color made of others is made twice.
+      const light = oneSide(value, i, true)
+      if (light != "") {
+        const dark = oneSide(value, i, false)
+        const first = readValue(light)
+        const second = readValue(dark)
+        const one = recolored(first, 0, first.tokens.length, older, space, mut found)
+        const other = recolored(second, 0, second.tokens.length, older, space, mut found)
+        out += twice(one, other, space, mut found)
+        i = token.close + 1
+        continue
+      }
+    }
+    const isRelative = isColorName(name) && startsWithFrom(value, i)
+    const isOlder = isRelative ? older.relative : name == "oklch" || name == "oklab" ? older.oklab : name == "lab" || name == "lch" ? older.lab : name == "color" ? older.color : name == "color-mix" ? older.mix : name == "hwb" ? older.hwb
+      : (name == "rgb" || name == "rgba" || name == "hsl" || name == "hsla") && older.spaces && commaIn(value, i + 1, token.close) < 0
+    if (isOlder) {
+      const color = wideOf(value, i, 0)
+      if (color != null) {
+        found.isChanged = true
+        const isNarrow = color.space == "srgb" || color.space == "hsl" || color.space == "hwb"
+        if (isNarrow) out += rgbText(toRgb(color), older)
+        else {
+          found.isWider = true
+          if (found.ask == "" || color.space == "display-p3" && found.ask != ASK_DARK) found.ask = color.space.startsWith("ok") ? "(color: oklab(0% 0 0))" : color.space == "lab" || color.space == "lch" ? "(color: lab(0% 0 0))" : `(color: color(${color.space} 0 0 0))`
+          if (space == "srgb") out += rgbText(toRgb(color), older)
+          else if (space == "display-p3") {
+            const { a, b, c, alpha } = squeezed(color, "display-p3")
+            out += `color(display-p3 ${decimal(a)} ${decimal(b)} ${decimal(c)}${alpha < 1.0 ? ` / ${decimal(alpha)}` : ""})`
+          } else if (isRelative || name == "color-mix") out += wideText(color)
+          else out.push(value.text.slice(token.start, value.tokens[token.close].end))
+        }
+        i = token.close + 1
+        continue
+      }
+    }
+    const old = older.spaces && (name == "rgb" || name == "hsl" || name == "rgba" || name == "hsla") ? withCommas(value, i, name) : ""
+    if (old != "") {
+      out += old
+      found.isChanged = true
+      i = token.close + 1
+      continue
+    }
+    out.push(word)
+    out += recolored(value, i + 1, token.close, older, space, mut found)
+    out.push(value.text.slice(value.tokens[token.close].start, value.tokens[token.close].end))
+    i = token.close + 1
+  }
+  return out
+}
+
+const ASK_DARK = "(color: light-dark(red, red))"
+
+/// Two colors, one of which counts. Whoever knows `light-dark()` gets it, since scripts can choose between them as well.
+function twice(light: string, dark: string, space: string, mut found: Found): string {
+  found.isChanged = true
+  found.isWider = true
+  found.ask = ASK_DARK
+  return space == "" ? `light-dark(${light}, ${dark})` : `var(--amy-light, ${light}) var(--amy-dark, ${dark})`
+}
+
+/// The call at `at` with only one of the two colors of each `light-dark()` in it, or nothing if there is none.
+function oneSide(value: Value, at: i64, isLight: bool): string {
+  let out = ""
+  let hasSome = false
+  const close = value.tokens[at].close
+  let from = value.tokens[at].start
+  let i = at + 1
+  while (i < close) {
+    if (value.tokens[i].mark == Mark.Call && callName(value, i) == "light-dark") {
+      const end = value.tokens[i].close
+      const cut = commaIn(value, i + 1, end)
+      if (cut < 0) return ""
+      out.push(value.text.slice(from, value.tokens[i].start))
+      out.push(value.text.slice(value.tokens[isLight ? i : cut].end, value.tokens[isLight ? cut : end].start).trim())
+      from = value.tokens[end].end
+      hasSome = true
+      i = end
+    }
+    i++
+  }
+  if (!hasSome) return ""
+  out.push(value.text.slice(from, value.tokens[close].end))
+  return out
+}
+
+/// `rgb(1 2 3 / var(--a))` as `rgba(1, 2, 3, var(--a))`, if only how much shines through is left open.
+function withCommas(value: Value, at: i64, name: string): string {
+  const close = value.tokens[at].close
+  const parts: string[] = []
+  let i = pastSpace(value, at + 1, close)
+  while (i < close && value.tokens[i].mark != Mark.Slash) {
+    const token = value.tokens[i]
+    const word = value.text.slice(token.start, token.end)
+    if (token.mark != Mark.Number && token.mark != Mark.Percent && token.mark != Mark.Size) return ""
+    // Percent and numbers may not be mixed there.
+    if (token.mark == Mark.Percent && name.startsWith("rgb")) parts.push(decimal(numberOf(value, i) * 2.55))
+    else parts.push(token.mark == Mark.Number && name.startsWith("hsl") && parts.length > 0 ? `${word}%` : word.clone())
+    i = pastSpace(value, i + 1, close)
+  }
+  if (parts.length != 3 || i >= close) return ""
+  return `${name.slice(0, 3)}a(${parts.join(", ")}, ${value.text.slice(value.tokens[i].end, value.tokens[close].start).trim()})`
+}
+
+function isColorName(name: string): bool {
+  switch (name) {
+    case "rgb": case "rgba": case "hsl": case "hsla": case "hwb": case "lab": case "lch": case "oklab": case "oklch": case "color": return true
+    default: return false
+  }
+}
+
+function startsWithFrom(value: Value, at: i64): bool {
+  const first = pastSpace(value, at + 1, value.tokens[at].close)
+  return first < value.tokens[at].close && value.tokens[first].mark == Mark.Name && isWord(value.text.slice(value.tokens[first].start, value.tokens[first].end), "from")
+}
+
+/// The first comma between two tokens, or -1.
+function commaIn(value: Value, from: i64, to: i64): i64 {
+  let i = from
+  while (i < to) {
+    if (value.tokens[i].mark == Mark.Comma) return i
+    i = value.tokens[i].mark == Mark.Call || value.tokens[i].mark == Mark.Open ? value.tokens[i].close + 1 : i + 1
+  }
+  return -1
+}
+
+function rgbText(color: Rgb, older: Older): string {
+  if (color.alpha >= 1.0 || !older.hexAlpha) return printRgb(color, !older.hexAlpha)
+  return `rgba(${color.red}, ${color.green}, ${color.blue}, ${decimal(color.alpha)})`
+}
+
+function wideText(color: Wide): string {
+  const part = (x: f64) => x != x ? "none" : decimal(x)
+  const { a, b, c } = color
+  const alpha = color.alpha < 1.0 ? ` / ${part(color.alpha)}` : ""
+  switch (color.space) {
+    case "lab": case "lch": return `${color.space}(${part(a)}% ${part(b)} ${part(c)}${alpha})`
+    case "oklab": case "oklch": return `${color.space}(${part(a * 100.0)}% ${part(b)} ${part(c)}${alpha})`
+    default: return `color(${color.space} ${part(a)} ${part(b)} ${part(c)}${alpha})`
+  }
+}
+
+/// A color with fixed numbers, also one that is made of others. Null if anything in it is only known to the browser.
+export function wideOf(value: Value, at: i64, depth: i64): Wide | null {
+  if (depth > 8) return null
+  const token = value.tokens[at]
+  const word = value.text.slice(token.start, token.end)
+  if (token.mark == Mark.Hash) {
+    const color = hexColor(word)
+    return color == null ? null : fromRgb(color)
+  }
+  if (token.mark == Mark.Name) {
+    if (isWord(word, "transparent")) return { space: "srgb", a: 0.0, b: 0.0, c: 0.0, alpha: 0.0 }
+    const named = namedColor(word)
+    return named < 0 ? null : fromRgb({ red: named / 65536, green: named / 256 % 256, blue: named % 256 })
+  }
+  if (token.mark != Mark.Call || hasVar(value, at, token.close)) return null
+  const name = callName(value, at)
+  if (name == "color-mix") return mixed(value, at, depth)
+  if (!isColorName(name)) return null
+  let space = name == "rgb" || name == "rgba" ? "srgb" : name == "hsla" ? "hsl" : name.clone()
+  let first = pastSpace(value, at + 1, token.close)
+  let names: string[] = []
+  let sizes: f64[] = []
+  if (startsWithFrom(value, at)) {
+    first = pastSpace(value, first + 1, token.close)
+    if (first >= token.close) return null
+    const base = wideOf(value, first, depth + 1)
+    if (base == null) return null
+    first = (value.tokens[first].mark == Mark.Call ? value.tokens[first].close : first) + 1
+    first = pastSpace(value, first, token.close)
+    if (name == "color" && first < token.close) space = spaceName(value.text.slice(value.tokens[first].start, value.tokens[first].end))
+    const made = convert(base, space)
+    const scale = name == "rgb" || name == "rgba" ? 255.0 : 1.0
+    names = name == "rgb" || name == "rgba" ? ["r", "g", "b"] : name == "hsl" || name == "hsla" ? ["h", "s", "l"] : name == "hwb" ? ["h", "w", "b"] : name.endsWith("lab") ? ["l", "a", "b"] : name.endsWith("lch") ? ["l", "c", "h"] : space.startsWith("xyz") ? ["x", "y", "z"] : ["r", "g", "b"]
+    names.push("alpha")
+    sizes = [made.a * scale, made.b * scale, made.c * scale, made.alpha]
+  } else if (name == "color") {
+    if (first >= token.close || value.tokens[first].mark != Mark.Name) return null
+    space = spaceName(value.text.slice(value.tokens[first].start, value.tokens[first].end))
+  }
+  if (name == "color") {
+    if (space == "") return null
+    first++
+  }
+  const parts: f64[] = []
+  let isAlpha = false
+  let i = first
+  while (i < token.close) {
+    const mark = value.tokens[i].mark
+    if (mark == Mark.Space || mark == Mark.Comma) { i++; continue }
+    if (mark == Mark.Slash) {
+      if (parts.length != 3) return null
+      i++
+      continue
+    }
+    if (parts.length > 3) return null
+    const part = partOf(value, i, name, parts.length, names, sizes)
+    if (part == null) return null
+    parts.push(part)
+    i = mark == Mark.Call || mark == Mark.Open ? value.tokens[i].close + 1 : i + 1
+  }
+  if (parts.length < 3) return null
+  const alpha = parts.length > 3 ? parts[3] : names.length > 0 ? sizes[3] : 1.0
+  const scale = name == "rgb" || name == "rgba" ? 1.0 / 255.0 : 1.0
+  return { space, a: parts[0] * scale, b: parts[1] * scale, c: parts[2] * scale, alpha: alpha < 0.0 ? 0.0 : alpha > 1.0 ? 1.0 : alpha }
+}
+
+function spaceName(word: string): string {
+  const name = lower(word)
+  switch (name) {
+    case "srgb": case "srgb-linear": case "display-p3": case "a98-rgb": case "prophoto-rgb": case "rec2020": case "xyz-d50": case "xyz": return name
+    case "xyz-d65": return "xyz"
+    default: return ""
+  }
+}
+
+/// One number of a color, in the size that its function counts in. `names` are the parts of the color it is made from.
+function partOf(value: Value, at: i64, name: string, place: i64, names: string[], sizes: f64[]): f64 | null {
+  const token = value.tokens[at]
+  const word = lower(value.text.slice(token.start, token.end))
+  const none: f64 = 0.0 / 0.0
+  // What 100% is.
+  let whole = 1.0
+  if (place < 3) switch (name) {
+    case "rgb": case "rgba": whole = 255.0
+    case "hsl": case "hsla": case "hwb": whole = 100.0
+    case "lab": whole = place == 0 ? 100.0 : 125.0
+    case "lch": whole = place == 0 ? 100.0 : 150.0
+    case "oklab": case "oklch": whole = place == 0 ? 1.0 : 0.4
+    default: {}
+  }
+  const isAngle = (name.startsWith("hsl") || name == "hwb") && place == 0 || name.endsWith("lch") && place == 2
+  switch (token.mark) {
+    case Mark.Name: {
+      if (word == "none") return none
+      const known = names.indexOf(word)
+      return known == null ? null : sizes[known]
+    }
+    case Mark.Number: return numberOf(value, at)
+    case Mark.Percent: return isAngle ? null : numberOf(value, at) / 100.0 * whole
+    case Mark.Size: return isAngle ? angleOf(value, at) : null
+    case Mark.Call: {
+      if (callName(value, at) != "calc") return null
+      // The names of parts become their numbers.
+      let text = ""
+      for (let i = at; i <= token.close; i++) {
+        const one = value.text.slice(value.tokens[i].start, value.tokens[i].end)
+        const known = value.tokens[i].mark == Mark.Name ? names.indexOf(lower(one)) : null
+        if (known == null) text.push(one)
+        else text += sizes[known] != sizes[known] ? "0" : decimal(sizes[known])
+      }
+      const made = readValue(text)
+      const sum = sumOf(made, 1, made.tokens.length - 1, 0)
+      if (sum == null || sum.units.length != 1) return null
+      if (sum.units[0] == "") return sum.sizes[0]
+      return sum.units[0] == "%" && !isAngle ? sum.sizes[0] / 100.0 * whole : sum.units[0] == "deg" && isAngle ? sum.sizes[0] : null
+    }
+    default: return null
+  }
+}
+
+function mixed(value: Value, at: i64, depth: i64): Wide | null {
+  const close = value.tokens[at].close
+  const first = commaIn(value, at + 1, close)
+  const second = first < 0 ? -1 : commaIn(value, first + 1, close)
+  if (second < 0 || commaIn(value, second + 1, close) >= 0) return null
+  const words: string[] = []
+  for (let i = at + 1; i < first; i++) if (value.tokens[i].mark == Mark.Name) words.push(lower(value.text.slice(value.tokens[i].start, value.tokens[i].end)))
+  if (words.length < 2 || words[0] != "in") return null
+  const x = shareOf(value, first + 1, second, depth)
+  const y = shareOf(value, second + 1, close, depth)
+  if (x == null || y == null) return null
+  let from = x.share
+  let to = y.share
+  if (from < 0.0 && to < 0.0) { from = 0.5; to = 0.5 }
+  else if (from < 0.0) from = 1.0 - to
+  else if (to < 0.0) to = 1.0 - from
+  const total = from + to
+  if (total <= 0.0) return null
+  const space = words[1] == "hsl" || words[1] == "hwb" || words[1].endsWith("lab") || words[1].endsWith("lch") ? words[1].clone() : spaceName(words[1])
+  if (space == "") return null
+  return mix(x.color, y.color, to / total, total < 1.0 ? total : 1.0, space, words.length > 2 ? words[2] : "shorter")
+}
+
+/// A color, and how much of it: below zero if nothing says so.
+struct Share { color: Wide, share: f64 }
+
+function shareOf(value: Value, from: i64, to: i64, depth: i64): Share | null {
+  let share = -1.0
+  let color: Wide | null = null
+  let i = from
+  while (i < to) {
+    const mark = value.tokens[i].mark
+    if (mark == Mark.Percent) share = numberOf(value, i) / 100.0
+    else if (mark != Mark.Space) {
+      if (color != null) return null
+      color = wideOf(value, i, depth + 1)
+      if (color == null) return null
+      if (mark == Mark.Call) i = value.tokens[i].close
+    }
+    i++
+  }
+  if (color == null || share > 1.0) return null
+  return { color, share }
+}
+
+/// Everything about a value that is no color.
+function lowerValue(name: string, text: string, older: Older): string {
+  if (name.startsWith("--")) return text.clone()
+  let out = text.clone()
+  if (name == "transition" || name == "transition-property") out = moving(out, older)
+  if (older.clamp && out.includes("clamp(")) out = clamped(out)
+  if (older.places && out.includes("gradient(")) out = onePlace(out)
+  if (older.systemUi && (name == "font-family" || name == "font") && out.includes("system-ui") && !out.includes("-apple-system") && !out.includes("BlinkMacSystemFont")) out = out.replaceAll("system-ui", "system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Noto Sans, Ubuntu, Cantarell, Helvetica Neue")
+  return out
+}
+
+/// Properties that change slowly are named as they are written elsewhere: with a prefix, or by their side.
+function moving(text: string, older: Older): string {
+  const parts = splitList(text)
+  const out: string[] = []
+  for (const part of parts) {
+    const words = joinedWords(part)
+    const place = words.findIndex(x => x.includes("-") && !x.includes("(") || older.wanted.has(x))
+    if (place == null) { out.push(part.clone()); continue }
+    const name = words[place]
+    const names: string[] = []
+    const wanted = older.wanted.get(name)
+    if (wanted != null) for (const prefix of wanted.split(" ")) if (prefix != "" && !text.includes(`${prefix}${name}`)) names.push(`${prefix}${name}`)
+    const sides = physical(name, older)
+    if (sides.length == 0) names.push(name.clone())
+    for (const side of sides) names.push(side.clone())
+    for (const one of names) out.push(words.map((x, i) => i == place ? one.clone() : x.clone()).join(" "))
+  }
+  return out.join(", ")
+}
+
+/// The sides that a logical property can be, for browsers that do not know it.
+function physical(name: string, older: Older): string[] {
+  if (older.radius && name.startsWith("border-") && name.endsWith("-radius")) {
+    const parts = name.split("-")
+    if (parts.length != 4 || parts[1] != "start" && parts[1] != "end") return []
+    const high = parts[1] == "start" ? "top" : "bottom"
+    return [`border-${high}-left-radius`, `border-${high}-right-radius`]
+  }
+  if (older.size) {
+    const cut = name.startsWith("min-") || name.startsWith("max-") ? 4 : 0
+    if (name.slice(cut, name.length) == "inline-size") return [`${name.slice(0, cut)}width`]
+    if (name.slice(cut, name.length) == "block-size") return [`${name.slice(0, cut)}height`]
+  }
+  const isLacking = name.startsWith("margin-") ? older.margin : name.startsWith("padding-") ? older.padding : name.startsWith("inset-") ? older.logicalInset : name.startsWith("border-") && older.border
+  const at = name.indexOf("-inline") ?? name.indexOf("-block")
+  if (!isLacking || at == null) return []
+  const isInline = name.slice(at, name.length).startsWith("-inline")
+  let tail = name.slice(at + (isInline ? 7 : 6), name.length)
+  const isStart = tail.startsWith("-start")
+  const isEnd = tail.startsWith("-end")
+  if (isStart) tail = tail.slice(6, tail.length)
+  if (isEnd) tail = tail.slice(4, tail.length)
+  const front = name.startsWith("inset") ? "" : name.slice(0, at + 1)
+  if (isInline) return [`${front}left${tail}`, `${front}right${tail}`]
+  if (isStart || isEnd) return [`${front}${isStart ? "top" : "bottom"}${tail}`]
+  return [`${front}top${tail}`, `${front}bottom${tail}`]
+}
+
+/// `clamp(a, b, c)` as `max(a, min(b, c))`.
+function clamped(text: string): string {
+  const at = text.indexOf("clamp(")
+  if (at == null || at > 0 && text[at - 1] != " " && text[at - 1] != "(" && text[at - 1] != ",") return text.clone()
+  const end = over(text, at + 5)
+  const parts = splitList(text.slice(at + 6, end - 1))
+  if (parts.length != 3) return text.clone()
+  return `${text.slice(0, at)}max(${parts[0]}, min(${clamped(parts[1])}, ${parts[2]}))${clamped(text.slice(end, text.length))}`
+}
+
+/// `red 10% 20%` in a gradient as `red 10%, red 20%`.
+function onePlace(text: string): string {
+  const at = text.indexOf("gradient(")
+  if (at == null) return text.clone()
+  const end = over(text, at + 8)
+  const parts: string[] = []
+  for (const part of splitList(text.slice(at + 9, end - 1))) {
+    const words = joinedWords(part)
+    const isPlace = (word: string) => word[0] >= "0" && word[0] <= "9" || word[0] == "." || word[0] == "-" || word.startsWith("calc(")
+    if (words.length == 3 && !isPlace(words[0]) && isPlace(words[1]) && isPlace(words[2]) && words[0] != "from" && words[0] != "at") {
+      parts.push(`${words[0]} ${words[1]}`)
+      parts.push(`${words[0]} ${words[2]}`)
+    } else parts.push(part.clone())
+  }
+  return `${text.slice(0, at)}gradient(${parts.join(", ")})${onePlace(text.slice(end, text.length))}`
+}
+
+/// The words between spaces outside of all brackets.
+function joinedWords(text: string): string[] {
+  const out: string[] = []
+  let from = 0
+  let at = 0
+  while (at < text.length) {
+    if (text[at] <= " ") {
+      if (at > from) out.push(text.slice(from, at).clone())
+      from = at + 1
+      at++
+    } else at = over(text, at)
+  }
+  if (at > from) out.push(text.slice(from, text.length).clone())
+  return out
+}
+
+/// Shorthands that a target does not know, as what they stand for.
+function shorter(decl: Decl, older: Older, out: Decl[]): bool {
+  let names: string[] = []
+  switch (decl.name) {
+    case "place-content": if (older.placeContent) names = ["align-content", "justify-content"]
+    case "place-items": if (older.placeItems) names = ["align-items", "justify-items"]
+    case "place-self": if (older.placeSelf) names = ["align-self", "justify-self"]
+    case "overflow": if (older.overflow) names = ["overflow-x", "overflow-y"]
+    default: {}
+  }
+  if (names.length == 0 || isOpen(decl.value)) return false
+  const words = joinedWords(decl.value)
+  if (words.length > 2 || words.length == 1 && decl.name == "overflow") return false
+  push(names[0], words[0], decl.important, out)
+  push(names[1], words[words.length - 1], decl.important, out)
+  return true
+}
+
+// Logical properties
+
+/// Rewrites what depends on the direction of the text. True if nothing more has to be written.
+function logical(decl: Decl, older: Older, out: Decl[], mut extra: Extra): bool {
+  const name = decl.name
+  const value = lowerValue(name, decl.value, older)
+  const important = decl.important
+  if (name.endsWith("-size")) {
+    if (!older.size) return false
+    const cut = name.startsWith("min-") || name.startsWith("max-") ? 4 : 0
+    const rest = name.slice(cut, name.length)
+    if (rest != "inline-size" && rest != "block-size") return false
+    prefixed(`${name.slice(0, cut)}${rest == "inline-size" ? "width" : "height"}`, value, important, older, [], out)
+    return true
+  }
+  if (name == "text-align" && older.align && (value == "start" || value == "end")) {
+    extra.left.push({ name: "text-align", value: value == "start" ? "left" : "right", important })
+    extra.right.push({ name: "text-align", value: value == "start" ? "right" : "left", important })
+    return true
+  }
+  if (name == "inset") {
+    if (!older.inset) return false
+    const words = joinedWords(value)
+    if (words.length > 4 || isOpen(value) && words.length == 1 && value.startsWith("var(")) {
+      for (const side of ["top", "right", "bottom", "left"]) push(side, value, important, out)
+      if (words.length <= 4) push(name, value, important, out)
+      return true
+    }
+    const sides = ["top", "right", "bottom", "left"]
+    for (let i = 0; i < 4; i++) push(sides[i], words[i < words.length ? i : i == 3 && words.length > 1 ? 1 : words.length > 2 ? i - 2 : i == 2 ? 0 : words.length - 1], important, out)
+    return true
+  }
+  // `margin`, `block` or `inline`, `start`, `end` or nothing, and for lines `-width` and the like.
+  let base = ""
+  let isLacking = false
+  let isShortLacking = false
+  if (name.startsWith("margin-")) { base = "margin"; isLacking = older.margin; isShortLacking = older.margins }
+  else if (name.startsWith("padding-")) { base = "padding"; isLacking = older.padding; isShortLacking = older.paddings }
+  else if (name.startsWith("inset-")) { base = "inset"; isLacking = older.logicalInset; isShortLacking = older.logicalInset }
+  else if (name.startsWith("border-")) {
+    if (name.endsWith("-radius")) return corner(name, value, important, older, out, mut extra)
+    base = "border"
+    isLacking = older.border
+    isShortLacking = older.borders
+  } else return false
+  if (!isShortLacking) return false
+  const rest = name.slice(base.length + 1, name.length)
+  const isInline = rest.startsWith("inline")
+  if (!isInline && !rest.startsWith("block")) return false
+  let tail = rest.slice(isInline ? 6 : 5, rest.length)
+  const isStart = tail.startsWith("-start")
+  const isEnd = tail.startsWith("-end")
+  if ((isStart || isEnd) && !isLacking) return false
+  if (isStart) tail = tail.slice(6, tail.length)
+  if (isEnd) tail = tail.slice(4, tail.length)
+  const front = base == "inset" ? "" : `${base}-`
+  if (isStart || isEnd) {
+    if (!isInline) push(`${front}${isStart ? "top" : "bottom"}${tail}`, value, important, out)
+    else {
+      extra.left.push({ name: `${front}${isStart ? "left" : "right"}${tail}`, value: value.clone(), important })
+      extra.right.push({ name: `${front}${isStart ? "right" : "left"}${tail}`, value: value.clone(), important })
+    }
+    return true
+  }
+  // Both sides at once. A line has one value for both, unless it is only a part of one.
+  const words = base == "border" && tail == "" ? [value.clone()] : joinedWords(value)
+  if (words.length > 2) return false
+  const from = words[0]
+  const to = words[words.length - 1]
+  if (!isLacking) {
+    push(`${name.slice(0, name.length - tail.length)}-start${tail}`, from, important, out)
+    push(`${name.slice(0, name.length - tail.length)}-end${tail}`, to, important, out)
+  } else if (!isInline || from == to) {
+    push(`${front}${isInline ? "left" : "top"}${tail}`, from, important, out)
+    push(`${front}${isInline ? "right" : "bottom"}${tail}`, to, important, out)
+  } else {
+    extra.left.push({ name: `${front}left${tail}`, value: from.clone(), important })
+    extra.left.push({ name: `${front}right${tail}`, value: to.clone(), important })
+    extra.right.push({ name: `${front}left${tail}`, value: to.clone(), important })
+    extra.right.push({ name: `${front}right${tail}`, value: from.clone(), important })
+  }
+  // One `var()` could be two values, which only the property itself can take apart.
+  if (words.length == 1 && value.startsWith("var(") && tail == "" && base != "border") push(name, value, important, out)
+  return true
+}
+
+function corner(name: string, value: string, important: bool, older: Older, out: Decl[], mut extra: Extra): bool {
+  if (!older.radius) return false
+  const parts = name.split("-")
+  if (parts.length != 4 || parts[1] != "start" && parts[1] != "end" || parts[2] != "start" && parts[2] != "end") return false
+  const high = parts[1] == "start" ? "top" : "bottom"
+  extra.left.push({ name: `border-${high}-${parts[2] == "start" ? "left" : "right"}-radius`, value: value.clone(), important })
+  extra.right.push({ name: `border-${high}-${parts[2] == "start" ? "right" : "left"}-radius`, value: value.clone(), important })
+  return true
+}
+
+// Conditions
+
+/// Rewrites `(width >= 40rem)` as `(min-width: 40rem)`, and asks for the density of the screen in the way of old Safaris too.
+function lowerMedia(head: string, older: Older): string {
+  let out = head.clone()
+  if (older.range && head.includes("(")) {
+    const parts: string[] = []
+    // Whoever knows no ranges knows no `or` either.
+    for (const query of splitList(head)) for (const part of alternatives(query)) parts.push(ranges(part))
+    out = parts.join(", ")
+  }
+  if (older.resolution && out.includes("resolution")) {
+    const parts: string[] = []
+    for (const query of splitList(out)) {
+      const old = oldResolution(query)
+      if (old != "") parts.push(old)
+      parts.push(query.clone())
+    }
+    out = parts.join(", ")
+  }
+  return out
+}
+
+/// The parts of `(a) or (b)`, each a query of its own.
+function alternatives(query: string): string[] {
+  const out: string[] = []
+  let from = 0
+  let at = 0
+  while (at < query.length) {
+    if (query[at] == " " && query.slice(at, query.length).startsWith(" or ")) {
+      out.push(query.slice(from, at).trim().clone())
+      at += 4
+      from = at
+    } else at = over(query, at)
+  }
+  out.push(query.slice(from, query.length).trim().clone())
+  return out
+}
+
+/// Asks for a property by the name with its prefix too, if a target knows only that.
+function lowerSupports(head: string, older: Older): string {
+  let out = ""
+  let at = 0
+  while (at < head.length) {
+    const end = over(head, at)
+    if (head[at] != "(") {
+      out.push(head.slice(at, end))
+      at = end
+      continue
+    }
+    const inner = head.slice(at + 1, end - 1).trim()
+    const behind = nameEnd(inner, 0)
+    const isDecl = behind > 0 && behind < inner.length && inner.slice(behind, inner.length).trim().startsWith(":")
+    const wanted = isDecl ? older.wanted.get(inner.slice(0, behind)) : null
+    if (wanted != null) {
+      const parts = wanted.split(" ").filter(x => x != "" && !head.includes(`${x}${inner.slice(0, behind)}`)).map(x => `(${x}${inner})`)
+      parts.push(`(${inner})`)
+      out += parts.length == 1 ? parts[0] : `(${parts.join(" or ")})`
+    } else if (!isDecl && inner.startsWith("(") || inner.startsWith("not ")) out += `(${lowerSupports(inner, older)})`
+    else out.push(head.slice(at, end))
+    at = end
+  }
+  return out
+}
+
+function oldResolution(query: string): string {
+  let out = query.clone()
+  for (const side of ["min", "max"]) {
+    const name = `(${side}-resolution:`
+    const at = out.indexOf(name)
+    if (at == null) continue
+    const end = over(out, at)
+    const word = out.slice(at + name.length, end - 1).trim()
+    let number = 0
+    while (number < word.length && (word[number] >= "0" && word[number] <= "9" || word[number] == ".")) number++
+    const size = parseFloat(word.slice(0, number))
+    const unit = lower(word.slice(number, word.length))
+    if (size == null) return ""
+    const by = unit == "dpi" ? 96.0 : unit == "dpcm" ? 96.0 / 2.54 : 1.0
+    out = `${out.slice(0, at)}(-webkit-${side}-device-pixel-ratio: ${decimal(size / by)})${out.slice(end, out.length)}`
+  }
+  return out == query ? "" : out
+}
+
+function ranges(query: string): string {
+  // `not (a)` as `not all and (a)`, or the other way round if it is a range.
+  if (query.startsWith("not (") && over(query, 4) == query.length) {
+    const inner = query.slice(5, query.length - 1)
+    const parts = isRange(inner) ? range(inner, true) : inner.includes("(") ? ranges(inner) : `(${inner})`
+    if (parts.startsWith("not all and ")) return parts.slice(12, parts.length).clone()
+    return `not all and ${parts}`
+  }
+  let out = ""
+  let at = 0
+  const isAlone = query.startsWith("(") && over(query, 0) == query.length
+  const isMixed = query.includes(" or ") || query.trim().startsWith("not ")
+  while (at < query.length) {
+    const end = over(query, at)
+    if (query[at] != "(") out.push(query.slice(at, end))
+    else {
+      const inner = query.slice(at + 1, end - 1)
+      if (isRange(inner)) {
+        const made = range(inner, isAlone)
+        out += isMixed && over(made, 0) < made.length ? `(${made})` : made
+      } else if (inner.includes("(")) out += `(${ranges(inner)})`
+      else out.push(query.slice(at, end))
+    }
+    at = end
+  }
+  return out
+}
+
+function isRange(inner: string): bool {
+  let at = 0
+  while (at < inner.length) {
+    if (inner[at] == "<" || inner[at] == ">" || inner[at] == "=") return true
+    at = over(inner, at)
+  }
+  return false
+}
+
+/// One feature with `<`, `>` or `=` as one or two of the older kind.
+function range(inner: string, isAlone: bool): string {
+  const parts: string[] = []
+  const signs: string[] = []
+  let from = 0
+  let at = 0
+  while (at < inner.length) {
+    if (inner[at] == "<" || inner[at] == ">" || inner[at] == "=") {
+      parts.push(inner.slice(from, at).trim().clone())
+      const end = at + 1 < inner.length && inner[at + 1] == "=" ? at + 2 : at + 1
+      signs.push(inner.slice(at, end).clone())
+      from = end
+      at = end
+    } else at = over(inner, at)
+  }
+  parts.push(inner.slice(from, inner.length).trim().clone())
+  if (signs.length == 0 || signs.length > 2 || parts.includes("")) return `(${inner})`
+  if (signs.length == 1) {
+    const isFirst = isFeature(parts[0])
+    if (!isFirst && !isFeature(parts[1])) return `(${inner})`
+    return side(isFirst ? parts[0] : parts[1], isFirst ? signs[0] : flipped(signs[0]), isFirst ? parts[1] : parts[0], isAlone)
+  }
+  if (!isFeature(parts[1])) return `(${inner})`
+  return `${side(parts[1], flipped(signs[0]), parts[0], false)} and ${side(parts[1], signs[1], parts[2], false)}`
+}
+
+function isFeature(word: string): bool { return word != "" && nameEnd(word, 0) == word.length && !(word[0] >= "0" && word[0] <= "9") }
+
+function flipped(sign: string): string { return sign == "<" ? ">" : sign == "<=" ? ">=" : sign == ">" ? "<" : sign == ">=" ? "<=" : "=" }
+
+/// Browsers without ranges only know `not` in front of a whole query, with `all`. So inside of a longer one, more than 40rem
+/// is at least 40.001rem.
+function side(name: string, sign: string, size: string, isAlone: bool): string {
+  if (sign == ">=" || sign == "<=") return `(${sign == ">=" ? "min" : "max"}-${name}: ${size})`
+  if (sign == "=") return `(${name}: ${size})`
+  if (isAlone) return `not all and (${sign == ">" ? "max" : "min"}-${name}: ${size})`
+  const value = readValue(size)
+  const by = sign == ">" ? 1.0 : -1.0
+  if (value.tokens.length == 1 && value.tokens[0].mark == Mark.Size) return `(${sign == ">" ? "min" : "max"}-${name}: ${decimal(numberOf(value, 0) + by * 0.001)}${size.slice(value.tokens[0].unit, size.length)})`
+  if (value.tokens.length == 1 && value.tokens[0].mark == Mark.Number && !name.includes("ratio")) return `(${sign == ">" ? "min" : "max"}-${name}: ${decimal(numberOf(value, 0) + by * (name == "width" || name == "height" ? 0.001 : 1.0))})`
+  return `(${sign == ">" ? "min" : "max"}-${name}: calc(${size} ${sign == ">" ? "+" : "-"} 0.001px))`
+}
+
+/// Puts what `@custom-media` names into the conditions that ask for it, wherever it stands, and takes the names away.
+export function media(mut rules: Rule[]) {
+  const names = new Map<string, string>()
+  collect(mut rules, names)
+  if (names.size == 0) return
+  insertAll(mut rules, names)
+}
+
+/// The same for a text.
+export function insertMedia(text: string): string {
+  let tree = treeOf(text)
+  media(mut tree.rules)
+  return printTree(tree, false)
+}
+
+function collect(mut rules: Rule[], names: Map<string, string>) {
+  for (let i = 0; i < rules.length; i++) {
+    if (rules[i].kind == Kind.Statement && rules[i].name == "custom-media") {
+      const end = nameEnd(rules[i].head, 0)
+      names.set(rules[i].head.slice(0, end).clone(), rules[i].head.slice(end, rules[i].head.length).trim().clone())
+      rules[i] = { kind: Kind.Style }
+    } else if (rules[i].kind == Kind.Group) collect(mut rules[i].rules, names)
+  }
+}
+
+function insertAll(mut rules: Rule[], names: Map<string, string>) {
+  for (mut rule of rules) {
+    if (rule.kind == Kind.Group && rule.name == "media" && rule.head.includes("--")) rule.head = splitList(rule.head).map(x => inserted(x, names, 0)).join(", ")
+    insertAll(mut rule.rules, names)
+  }
+}
+
+/// One query with the names in it replaced. One that nobody has defined stays, and is never true.
+function inserted(query: string, names: Map<string, string>, depth: i64): string {
+  const at = query.indexOf("(--")
+  if (at == null || depth > 20) return query.clone()
+  const end = over(query, at)
+  const name = query.slice(at + 1, end - 1).trim()
+  const known = names.get(name)
+  if (known == null) return query.clone()
+  const parts = splitList(known).map(x => inserted(x, names, depth + 1))
+  const before = query.slice(0, at)
+  const after = query.slice(end, query.length)
+  const isNot = before.trim() == "not" && after.trim() == ""
+  // With several, each one is a query of its own, unless they stand deeper or behind `not`.
+  if (parts.length > 1) {
+    if (parts.every(x => x.startsWith("(")) && (before.includes("not ") || before.trim().startsWith("(") && !before.trim().endsWith("and"))) return inserted(`${before}(${parts.map(x => x.includes(" and ") || x.includes(" or ") ? `(${x})` : x.clone()).join(" or ")})${after}`, names, depth + 1)
+    if (before.includes("not ")) return query.clone()
+    return parts.map(x => combined(before, x, after, names, depth)).join(", ")
+  }
+  if (isNot) {
+    if (parts[0].startsWith("not ")) return parts[0].slice(4, parts[0].length).trim().clone()
+    return parts[0].startsWith("(") && (parts[0].includes(" and ") || parts[0].includes(" or ")) ? `not (${parts[0]})` : `not ${parts[0]}`
+  }
+  return combined(before, parts[0], after, names, depth)
+}
+
+function combined(own before: string, part: string, own after: string, names: Map<string, string>, depth: i64): string {
+  // `((--print))`: brackets around a whole query.
+  if (before.trim() == "(" && after.trim() == ")") return part.clone()
+  const isAlone = before.trim() == "" && after.trim() == ""
+  if (isAlone) return part.clone()
+  const isType = !part.startsWith("(") && !part.startsWith("not (")
+  if (isType) {
+    // `print` has to be the first, and once.
+    const type = part.split(" and ")[0]
+    if (before.trim() == `${type} and`) return inserted(`${part}${after}`, names, depth + 1)
+    if (before.trim() == "") return inserted(`${part}${after}`, names, depth + 1)
+    if (before.trim().startsWith("(") && before.trim().endsWith(" and")) return inserted(`${part} and ${before.trim().slice(0, before.trim().length - 4)}${after}`, names, depth + 1)
+    return `${before}${part}${after}`
+  }
+  const needs = part.startsWith("not ") || part.includes(" or ") || part.includes(" and ") && (before.includes(" or") || after.includes("or "))
+  return inserted(`${before}${needs ? `(${part})` : part}${after}`, names, depth + 1)
+}
+
+// Warnings
+
+function tell(feature: Feature, name: string, older: Older, warnings: string[]) {
+  if (supports(older.targets, feature)) return
+  const text = `${lacking(older.targets, feature)} does not know ${name}, and it cannot be rewritten`
+  if (!warnings.includes(text)) warnings.push(text)
+}
+
+function warn(rules: Rule[], older: Older, warnings: string[]) {
+  for (const rule of rules) {
+    if (rule.kind == Kind.Group) {
+      switch (rule.name) {
+        case "layer": tell(Feature.Layer, "@layer", older, warnings)
+        case "container": tell(Feature.Container, "@container", older, warnings)
+        case "scope": tell(Feature.Scope, "@scope", older, warnings)
+        case "starting-style": tell(Feature.StartingStyle, "@starting-style", older, warnings)
+        default: {}
+      }
+      warn(rule.rules, older, warnings)
+    } else if (rule.kind == Kind.Style) {
+      if (rule.head.includes(":has(")) tell(Feature.HasSelector, ":has()", older, warnings)
+      if (rule.head.includes(":where(")) tell(Feature.WhereSelector, ":where()", older, warnings)
+      warn(rule.rules, older, warnings)
+    }
+  }
+}

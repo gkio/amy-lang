@@ -1,0 +1,939 @@
+//! Writes a tree of `ast.amy` as text without spaces, and says where in it each name goes. The names themselves come last, when
+//! all of a chunk is known: a name never changes anything around it. Pure.
+//!
+//! Variables inside of functions get a slot. Those that never see each other can share one, also if one is inside of the other's
+//! function and nothing there uses it. So a few dozen slots are enough for any program, the ones used most get the shortest
+//! names, and the same few names everywhere are what gzip likes best. oxc does it like this.
+
+import { Token, operatorText } from "../jsparse/token"
+import { ASYNC, AWAIT, COMPUTED, CONST, DELEGATE, GENERATOR, GET, HAS_BODY, HAS_INIT, HAS_NAME, HAS_PARAMETER, HAS_PARENT, HAS_TEST, HAS_UPDATE, HAS_VALUE, INCREMENT, Kind, OPTIONAL, PREFIX, SET, STATIC, USING, VAR } from "../jsparse/tree"
+import { Ast, Sort } from "./ast"
+import { isCount, isName, shortest } from "./fold"
+import { Mark } from "./maps"
+
+/// A place for a name. `name` is a slot, or below 0 the variable -1 - `name` of the chunk. If it is `short`, its key stands before
+/// it, `{ a: b }`, and is not needed if both are the same.
+export struct Spot { at: u32, name: i32, short: bool }
+
+/// A variable of the chunk that is used here, how often, and a bit for each slot whose name it must not have.
+export struct Seen { global: i32, count: i32, taken: u64[] }
+
+export struct Compact {
+  text: string
+  spots: Spot[]
+  /// How often each slot is used.
+  slots: i32[]
+  seen: Seen[]
+  marks: Mark[]
+  /// Whether it begins with a list of `var`s, and ends with one.
+  opens: bool = false
+  closes: bool = false
+}
+
+struct Scope { parent: i32, depth: i32, isFunction: bool }
+
+// How tightly something holds together. Where at least this much is needed, it stands in parentheses.
+const LOWEST = 0
+const COMMA = 1
+const YIELD = 3
+const ASSIGN = 4
+const CHOICE = 5
+const EITHER = 7
+const PREFIXED = 18
+const POSTFIXED = 19
+const NEW = 20
+
+struct Writer {
+  out: string = ""
+  /// The last byte. For a name it is a letter.
+  last: u8 = 0
+  /// A semicolon that is only written if something other than `}` follows.
+  pending: bool = false
+  /// Where something begins that must not begin with `{`, `function` or `class`, and where a body of an arrow does.
+  start: i64 = -1
+  body: i64 = -1
+  /// `in` would end the head of a loop.
+  noIn: bool = false
+  spots: Spot[] = []
+  /// The scope of each spot.
+  within: i32[] = []
+  scopes: Scope[] = []
+  scope: i32 = 0
+  marks: Mark[] = []
+  /// Where the next text comes from, or -1.
+  waiting: i64 = -1
+  isName: bool = false
+  marked: bool = false
+  /// The text is only that of a file up to here.
+  original: i64 = 0
+}
+
+/// `marked` asks for marks, which lead to places in the text that the tree was made of.
+export function write(ast: Ast, marked: bool, original: i64): Compact {
+  let writer: Writer = { marked, original }
+  writer.scopes.push({ parent: -1, depth: 0, isFunction: true })
+  writer.list(ast, ast.child(ast.root))
+  if (writer.pending) writer.out.push(";")
+  let code = finish(ast, mut writer)
+  const first = ast.child(ast.root)
+  if (first != 0) {
+    code.opens = isVar(ast, first)
+    code.closes = isVar(ast, ast.last(ast.root))
+  }
+  return code
+}
+function isVar(ast: Ast, node: i64): bool { return ast.kind(node) == Kind.Variables && (ast.flags(node) & 7) == VAR }
+
+extend Writer {
+  mut raw(text: string) {
+    if (text == "") return
+    this.set()
+    this.out.push(text)
+    this.last = text[text.length - 1]
+  }
+  mut put(text: string) {
+    if (this.last != 0 && isApart(this.last, text[0])) this.out.push(" ")
+    this.raw(text)
+  }
+  mut mark(ast: Ast, node: i64, isName: bool) {
+    if (!this.marked) return
+    const from = ast.items[node].from
+    if (from as i64 >= this.original) return
+    this.waiting = from as i64
+    this.isName = isName
+  }
+  /// The mark goes where the next text starts, which can be behind a space.
+  mut set() {
+    if (this.waiting < 0) return
+    this.marks.push({ to: this.out.length as u32, from: this.waiting as u32, isName: this.isName })
+    this.waiting = -1
+  }
+  mut open() {
+    this.scopes.push({ parent: this.scope, depth: this.scopes[this.scope].depth + 1, isFunction: false })
+    this.scope = this.scopes.length as i32 - 1
+  }
+  mut openFunction() {
+    this.open()
+    this.scopes[this.scope].isFunction = true
+  }
+  mut close() { this.scope = this.scopes[this.scope].parent }
+
+  mut name(ast: Ast, node: i64, isShort: bool) {
+    const symbol = ast.items[node].symbol
+    if (symbol < 0 || ast.sealed && ast.vars[symbol].global < 0) {
+      this.mark(ast, node, false)
+      this.put(ast.source(node))
+      return
+    }
+    if (isWord(this.last)) this.out.push(" ")
+    this.mark(ast, node, true)
+    this.set()
+    this.spots.push({ at: this.out.length as u32, name: symbol, short: isShort })
+    this.within.push(this.scope)
+    this.last = "a"
+    // What follows is at no start any more, although nothing was written.
+    this.start = -1
+    this.body = -1
+  }
+
+  // ---- statements ----
+
+  mut list(ast: Ast, first: i64) { for (let node = first; node != 0; node = ast.next(node)) this.statement(ast, node) }
+
+  mut block(ast: Ast, node: i64) {
+    this.raw("{")
+    this.open()
+    this.list(ast, ast.child(node))
+    this.close()
+    this.pending = false
+    this.raw("}")
+  }
+
+  mut begin() {
+    if (this.pending) this.raw(";")
+    this.pending = false
+  }
+
+  mut statement(ast: Ast, node: i64) {
+    this.begin()
+    const first = ast.child(node)
+    this.mark(ast, node, false)
+    switch (ast.kind(node)) {
+      case Kind.Empty: this.raw(";")
+      case Kind.ExpressionStatement:
+        this.start = this.out.length
+        this.expression(ast, first, LOWEST)
+        this.pending = true
+      case Kind.Block: this.block(ast, node)
+      case Kind.Variables:
+        this.variables(ast, node)
+        this.pending = true
+      case Kind.Function: this.functionOf(ast, node, true)
+      case Kind.Class: this.classOf(ast, node)
+      case Kind.If:
+        const second = ast.next(first)
+        const third = ast.next(second)
+        this.put("if")
+        this.head(ast, first)
+        if (third != 0 && dangles(ast, second)) {
+          this.raw("{")
+          this.statement(ast, second)
+          this.pending = false
+          this.raw("}")
+        } else this.statement(ast, second)
+        if (third != 0) {
+          this.begin()
+          this.put("else")
+          this.statement(ast, third)
+        }
+      case Kind.For:
+        this.put("for")
+        this.raw("(")
+        this.open()
+        let part = first
+        if (ast.has(node, HAS_INIT)) {
+          this.noIn = true
+          if (ast.kind(part) == Kind.Variables) this.variables(ast, part)
+          else this.expression(ast, part, LOWEST)
+          this.noIn = false
+          part = ast.next(part)
+        }
+        this.raw(";")
+        if (ast.has(node, HAS_TEST)) {
+          this.expression(ast, part, LOWEST)
+          part = ast.next(part)
+        }
+        this.raw(";")
+        if (ast.has(node, HAS_UPDATE)) {
+          this.expression(ast, part, LOWEST)
+          part = ast.next(part)
+        }
+        this.raw(")")
+        this.statement(ast, part)
+        this.close()
+      case Kind.ForIn: case Kind.ForOf:
+        const isOf = ast.kind(node) == Kind.ForOf
+        const list = ast.next(first)
+        this.put("for")
+        if (isOf && ast.has(node, AWAIT)) this.put("await")
+        this.raw("(")
+        this.open()
+        this.noIn = true
+        if (ast.kind(first) == Kind.Variables) this.variables(ast, first)
+        else this.expression(ast, first, POSTFIXED)
+        this.noIn = false
+        this.put(isOf ? "of" : "in")
+        this.expression(ast, list, isOf ? COMMA : LOWEST)
+        this.raw(")")
+        this.statement(ast, ast.next(list))
+        this.close()
+      case Kind.While:
+        this.put("while")
+        this.head(ast, first)
+        this.statement(ast, ast.next(first))
+      case Kind.DoWhile:
+        this.put("do")
+        this.statement(ast, first)
+        this.begin()
+        this.put("while")
+        this.head(ast, ast.next(first))
+        this.pending = true
+      case Kind.Return: case Kind.Throw:
+        this.put(ast.kind(node) == Kind.Return ? "return" : "throw")
+        if (first != 0) this.expression(ast, first, LOWEST)
+        this.pending = true
+      case Kind.Break: case Kind.Continue:
+        this.put(ast.kind(node) == Kind.Break ? "break" : "continue")
+        if (first != 0) this.put(ast.source(first))
+        this.pending = true
+      case Kind.Debugger:
+        this.put("debugger")
+        this.pending = true
+      case Kind.Labeled:
+        this.put(ast.source(first))
+        this.raw(":")
+        this.statement(ast, ast.next(first))
+      case Kind.With:
+        this.put("with")
+        this.head(ast, first)
+        this.statement(ast, ast.next(first))
+      case Kind.Switch:
+        this.put("switch")
+        this.head(ast, first)
+        this.raw("{")
+        this.open()
+        for (let one = ast.next(first); one != 0; one = ast.next(one)) {
+          this.begin()
+          let from = ast.child(one)
+          if (ast.has(one, HAS_TEST)) {
+            this.put("case")
+            this.expression(ast, from, LOWEST)
+            from = ast.next(from)
+          } else this.put("default")
+          this.raw(":")
+          this.list(ast, from)
+        }
+        this.close()
+        this.pending = false
+        this.raw("}")
+      case Kind.Try:
+        this.put("try")
+        this.block(ast, first)
+        for (let part = ast.next(first); part != 0; part = ast.next(part)) {
+          if (ast.kind(part) != Kind.Catch) {
+            this.put("finally")
+            this.block(ast, part)
+            continue
+          }
+          this.put("catch")
+          this.open()
+          let inner = ast.child(part)
+          if (ast.has(part, HAS_PARAMETER)) {
+            this.raw("(")
+            this.expression(ast, inner, LOWEST)
+            this.raw(")")
+            inner = ast.next(inner)
+          }
+          // What it gets and the variables of its block must not have the same name.
+          this.raw("{")
+          this.list(ast, ast.child(inner))
+          this.pending = false
+          this.raw("}")
+          this.close()
+        }
+      default: panic(`no statement: ${ast.kind(node) as i64}`)
+    }
+  }
+
+  mut head(ast: Ast, node: i64) {
+    this.raw("(")
+    this.expression(ast, node, LOWEST)
+    this.raw(")")
+  }
+
+  mut variables(ast: Ast, node: i64) {
+    const how = ast.flags(node) & 7
+    this.put(how == VAR ? "var" : how == CONST ? "const" : how == USING ? "using" : how > USING ? "await using" : "let")
+    for (let one = ast.child(node); one != 0; one = ast.next(one)) {
+      if (one != ast.child(node)) this.raw(",")
+      const target = ast.child(one)
+      this.expression(ast, target, COMMA)
+      if (!ast.has(one, HAS_VALUE)) continue
+      this.raw("=")
+      this.expression(ast, ast.next(target), COMMA)
+    }
+  }
+
+  // ---- functions and classes ----
+
+  mut functionOf(ast: Ast, node: i64, isDeclared: bool) {
+    let part = ast.child(node)
+    if (ast.has(node, ASYNC)) this.put("async")
+    this.put("function")
+    if (ast.has(node, GENERATOR)) this.raw("*")
+    if (isDeclared) {
+      this.name(ast, part, false)
+      this.openFunction()
+      part = ast.next(part)
+    } else {
+      this.openFunction()
+      if (ast.has(node, HAS_NAME)) {
+        this.name(ast, part, false)
+        part = ast.next(part)
+      }
+    }
+    this.rest(ast, part)
+    this.close()
+  }
+  /// Parameters and body.
+  mut rest(ast: Ast, first: i64) {
+    const isOuter = this.noIn
+    this.noIn = false
+    this.raw("(")
+    let part = first
+    while (ast.next(part) != 0) {
+      if (part != first) this.raw(",")
+      this.expression(ast, part, COMMA)
+      part = ast.next(part)
+    }
+    this.raw(")")
+    this.raw("{")
+    this.list(ast, ast.child(part))
+    this.pending = false
+    this.raw("}")
+    this.noIn = isOuter
+  }
+  mut arrow(ast: Ast, node: i64) {
+    let part = ast.child(node)
+    if (ast.has(node, ASYNC)) this.put("async")
+    this.openFunction()
+    const second = ast.next(part)
+    if (second != 0 && ast.next(second) == 0 && ast.kind(part) == Kind.Name) {
+      this.name(ast, part, false)
+      part = second
+    } else {
+      this.raw("(")
+      const isOuter = this.noIn
+      this.noIn = false
+      const first = part
+      while (ast.next(part) != 0) {
+        if (part != first) this.raw(",")
+        this.expression(ast, part, COMMA)
+        part = ast.next(part)
+      }
+      this.noIn = isOuter
+      this.raw(")")
+    }
+    this.raw("=>")
+    if (ast.has(node, HAS_BODY)) {
+      const isOuter = this.noIn
+      this.noIn = false
+      this.raw("{")
+      this.list(ast, ast.child(part))
+      this.pending = false
+      this.raw("}")
+      this.noIn = isOuter
+    } else {
+      this.body = this.out.length
+      this.expression(ast, part, COMMA)
+    }
+    this.close()
+  }
+
+  mut classOf(ast: Ast, node: i64) {
+    let part = ast.child(node)
+    const isExpression = ast.kind(node) == Kind.ClassExpression
+    const isOuter = this.noIn
+    this.noIn = false
+    this.put("class")
+    if (isExpression) this.open()
+    if (ast.has(node, HAS_NAME)) {
+      this.name(ast, part, false)
+      part = ast.next(part)
+    }
+    if (ast.has(node, HAS_PARENT)) {
+      this.put("extends")
+      this.expression(ast, part, NEW - 1)
+      part = ast.next(part)
+    }
+    this.raw("{")
+    for (let one = ast.child(part); one != 0; one = ast.next(one)) {
+      this.begin()
+      const flags = ast.flags(one)
+      const first = ast.child(one)
+      if (ast.kind(one) == Kind.StaticBlock) {
+        this.put("static")
+        this.raw("{")
+        this.openFunction()
+        this.list(ast, first)
+        this.close()
+        this.pending = false
+        this.raw("}")
+        continue
+      }
+      this.mark(ast, one, false)
+      if ((flags & STATIC) != 0) this.put("static")
+      if (ast.kind(one) == Kind.Method) {
+        this.method(ast, first, flags)
+        continue
+      }
+      if (ast.kind(one) == Kind.Accessor) this.put("accessor")
+      this.key(ast, first, (flags & COMPUTED) != 0)
+      if ((flags & HAS_VALUE) != 0) {
+        this.raw("=")
+        this.openFunction()
+        this.expression(ast, ast.next(first), COMMA)
+        this.close()
+      }
+      this.pending = true
+    }
+    if (isExpression) this.close()
+    this.pending = false
+    this.raw("}")
+    this.noIn = isOuter
+  }
+
+  mut method(ast: Ast, key: i64, flags: u8) {
+    const value = ast.next(key)
+    if ((flags & 3) == GET) this.put("get")
+    else if ((flags & 3) == SET) this.put("set")
+    if (ast.has(value, ASYNC)) this.put("async")
+    if (ast.has(value, GENERATOR)) this.raw("*")
+    this.key(ast, key, (flags & COMPUTED) != 0)
+    this.openFunction()
+    this.rest(ast, ast.child(value))
+    this.close()
+  }
+
+  mut key(ast: Ast, node: i64, isComputed: bool) {
+    if (isComputed) {
+      this.raw("[")
+      this.expression(ast, node, COMMA)
+      this.raw("]")
+      return
+    }
+    switch (ast.kind(node)) {
+      case Kind.String:
+        const text = ast.source(node)
+        const inner = text.slice(1, text.length - 1)
+        // This one has a meaning of its own.
+        if (isName(inner) && inner != "__proto__" || isCount(inner)) this.put(inner)
+        else this.text(inner, false)
+      case Kind.Number: this.put(shortest(ast.source(node)))
+      default: this.put(ast.source(node))
+    }
+  }
+
+  // ---- expressions ----
+
+  mut items(ast: Ast, first: i64) {
+    for (let one = first; one != 0; one = ast.next(one)) {
+      if (one != first) this.raw(",")
+      this.expression(ast, one, COMMA)
+    }
+  }
+
+  /// `level` is what the place needs, see above.
+  mut expression(ast: Ast, node: i64, level: i64) {
+    const kind = ast.kind(node)
+    // Most of them.
+    if (kind == Kind.Name) { this.name(ast, node, false); return }
+    const first = ast.child(node)
+    const flags = ast.flags(node)
+    switch (kind) {
+      case Kind.PrivateName: this.put(ast.source(node))
+      case Kind.This: this.put("this")
+      case Kind.Super: this.put("super")
+      case Kind.Null: this.put("null")
+      case Kind.True: case Kind.False:
+        if (level >= PREFIXED) this.raw("(")
+        this.put(kind == Kind.True ? "!0" : "!1")
+        if (level >= PREFIXED) this.raw(")")
+      case Kind.Number: this.put(shortest(ast.source(node)))
+      case Kind.BigInt: this.put(ast.source(node))
+      case Kind.String: this.text(ast.source(node).slice(1, ast.source(node).length - 1), true)
+      case Kind.Regex:
+        // `a / /b/`, and `</script`.
+        if (this.last == "/" || this.last == "<") this.raw(" ")
+        this.put(ast.source(node))
+      case Kind.Template: this.template(ast, node)
+      case Kind.Tagged:
+        this.expression(ast, first, POSTFIXED)
+        this.template(ast, ast.next(first))
+      case Kind.Hole: {}
+      case Kind.Array: case Kind.ArrayPattern:
+        const isOuter = this.noIn
+        this.noIn = false
+        this.raw("[")
+        this.items(ast, first)
+        // `[a,,]` has a hole.
+        if (first != 0 && ast.kind(ast.last(node)) == Kind.Hole) this.raw(",")
+        this.raw("]")
+        this.noIn = isOuter
+      case Kind.Object: case Kind.ObjectPattern: this.object(ast, node)
+      case Kind.Spread: case Kind.Rest:
+        this.raw("...")
+        this.expression(ast, first, COMMA)
+      case Kind.Default:
+        this.expression(ast, first, COMMA)
+        this.raw("=")
+        this.expression(ast, ast.next(first), COMMA)
+      case Kind.FunctionExpression:
+        const isStart = this.start == this.out.length
+        if (isStart) this.raw("(")
+        this.mark(ast, node, false)
+        this.functionOf(ast, node, false)
+        if (isStart) this.raw(")")
+      case Kind.ClassExpression:
+        const isStart = this.start == this.out.length
+        if (isStart) this.raw("(")
+        this.classOf(ast, node)
+        if (isStart) this.raw(")")
+      case Kind.Arrow: this.wrapped(ast, node, level >= ASSIGN)
+      case Kind.Unary:
+        if (flags == Token.Void as u8 || flags == Token.Typeof as u8 || flags == Token.Delete as u8) { this.wrapped(ast, node, level >= PREFIXED); return }
+        this.wrapped(ast, node, level >= PREFIXED)
+      case Kind.Update: this.wrapped(ast, node, level >= ((flags & PREFIX) != 0 ? PREFIXED : POSTFIXED))
+      case Kind.Await: this.wrapped(ast, node, level >= PREFIXED)
+      case Kind.Yield: this.wrapped(ast, node, level >= ASSIGN)
+      case Kind.Binary: case Kind.Logical: this.wrapped(ast, node, level >= rankOf(flags) || flags == Token.In as u8 && this.noIn)
+      case Kind.Assign: this.wrapped(ast, node, level >= ASSIGN || this.start == this.out.length && ast.kind(first) == Kind.ObjectPattern || this.body == this.out.length && ast.kind(first) == Kind.ObjectPattern)
+      case Kind.Conditional: this.wrapped(ast, node, level >= CHOICE)
+      case Kind.Sequence: this.wrapped(ast, node, level >= COMMA)
+      case Kind.Chain: this.wrapped(ast, node, level >= POSTFIXED)
+      case Kind.Call: this.wrapped(ast, node, level >= NEW)
+      case Kind.New:
+        this.mark(ast, node, false)
+        this.put("new")
+        const isWrapped = holdsCall(ast, first)
+        if (isWrapped) this.raw("(")
+        this.expression(ast, first, isWrapped ? LOWEST : NEW)
+        if (isWrapped) this.raw(")")
+        if (ast.next(first) != 0 || level >= POSTFIXED) this.list2(ast, ast.next(first))
+      case Kind.Member: case Kind.Index:
+        const isNumber = ast.kind(first) == Kind.Number
+        if (isNumber) this.raw("(")
+        this.expression(ast, first, POSTFIXED)
+        if (isNumber) this.raw(")")
+        if (kind == Kind.Member) {
+          this.raw((flags & OPTIONAL) != 0 ? "?." : ".")
+          this.mark(ast, ast.next(first), false)
+          this.raw(ast.source(ast.next(first)))
+        } else {
+          const isOuter = this.noIn
+          this.noIn = false
+          this.raw((flags & OPTIONAL) != 0 ? "?.[" : "[")
+          this.expression(ast, ast.next(first), LOWEST)
+          this.raw("]")
+          this.noIn = isOuter
+        }
+      case Kind.ImportCall:
+        this.put("import")
+        this.list2(ast, first)
+      case Kind.ImportMeta: this.put("import.meta")
+      case Kind.NewTarget: this.put("new.target")
+      default: panic(`no expression: ${kind as i64}`)
+    }
+  }
+
+  /// Arguments.
+  mut list2(ast: Ast, first: i64) {
+    const isOuter = this.noIn
+    this.noIn = false
+    this.raw("(")
+    this.items(ast, first)
+    this.raw(")")
+    this.noIn = isOuter
+  }
+
+  mut wrapped(ast: Ast, node: i64, isWrapped: bool) {
+    if (!isWrapped) { this.operation(ast, node); return }
+    const isOuter = this.noIn
+    this.noIn = false
+    this.raw("(")
+    this.operation(ast, node)
+    this.raw(")")
+    this.noIn = isOuter
+  }
+
+  mut operation(ast: Ast, node: i64) {
+    const kind = ast.kind(node)
+    const first = ast.child(node)
+    const flags = ast.flags(node)
+    switch (kind) {
+      case Kind.Arrow: this.arrow(ast, node)
+      case Kind.Unary:
+        this.put(operatorOf(flags))
+        this.expression(ast, first, PREFIXED - 1)
+      case Kind.Update:
+        const sign = (flags & INCREMENT) != 0 ? "++" : "--"
+        if ((flags & PREFIX) != 0) this.put(sign)
+        this.expression(ast, first, PREFIXED)
+        if ((flags & PREFIX) == 0) this.raw(sign)
+      case Kind.Await:
+        this.put("await")
+        this.expression(ast, first, PREFIXED - 1)
+      case Kind.Yield:
+        this.put("yield")
+        if ((flags & DELEGATE) != 0) this.raw("*")
+        if (first != 0) this.expression(ast, first, YIELD)
+      case Kind.Binary: case Kind.Logical:
+        const rank = rankOf(flags)
+        const isPower = flags == Token.Power as u8
+        const isCoalesce = flags == Token.Coalesce as u8
+        this.side(ast, first, isPower ? PREFIXED : rank - 1, isCoalesce)
+        this.put(operatorOf(flags))
+        this.side(ast, ast.next(first), isPower ? rank - 1 : rank, isCoalesce)
+      case Kind.Assign:
+        this.expression(ast, first, POSTFIXED)
+        this.raw(operatorOf(flags))
+        this.expression(ast, ast.next(first), ASSIGN - 1)
+      case Kind.Conditional:
+        const yes = ast.next(first)
+        this.expression(ast, first, CHOICE)
+        this.raw("?")
+        const isOuter = this.noIn
+        this.noIn = false
+        this.expression(ast, yes, YIELD)
+        this.noIn = isOuter
+        this.raw(":")
+        this.expression(ast, ast.next(yes), YIELD)
+      case Kind.Sequence: this.items(ast, first)
+      case Kind.Chain: this.expression(ast, first, LOWEST)
+      case Kind.Call:
+        this.mark(ast, node, false)
+        this.expression(ast, first, POSTFIXED)
+        if ((flags & OPTIONAL) != 0) this.raw("?.")
+        this.list2(ast, ast.next(first))
+      default: {}
+    }
+  }
+  /// `a ?? (b || c)` is a mistake without parentheses.
+  mut side(ast: Ast, node: i64, level: i64, isCoalesce: bool) {
+    const isMixed = isCoalesce && ast.kind(node) == Kind.Logical && ast.token(node) != Token.Coalesce as u8
+    this.expression(ast, node, isMixed ? PREFIXED : level)
+  }
+
+  mut object(ast: Ast, node: i64) {
+    const isStart = this.start == this.out.length || this.body == this.out.length
+    const isOuter = this.noIn
+    this.noIn = false
+    if (isStart) this.raw("(")
+    this.raw("{")
+    for (let one = ast.child(node); one != 0; one = ast.next(one)) {
+      if (one != ast.child(node)) this.raw(",")
+      if (ast.kind(one) != Kind.Property) { this.expression(ast, one, COMMA); continue }
+      const key = ast.child(one)
+      const value = ast.next(key)
+      const flags = ast.flags(one)
+      if ((flags & 3) != 0) { this.method(ast, key, flags); continue }
+      const isComputed = (flags & COMPUTED) != 0
+      const target = ast.kind(value) == Kind.Default ? ast.child(value) : value
+      if (!isComputed && ast.kind(key) == Kind.Name && ast.kind(target) == Kind.Name && (ast.items[target].symbol < 0 || ast.sealed && ast.vars[ast.items[target].symbol].global < 0) && ast.source(key) == ast.source(target)) {
+        this.expression(ast, value, COMMA)
+        continue
+      }
+      this.key(ast, key, isComputed)
+      this.raw(":")
+      if (!isComputed && ast.kind(target) == Kind.Name) {
+        this.name(ast, target, ast.kind(key) == Kind.Name)
+        if (target != value) {
+          this.raw("=")
+          this.expression(ast, ast.next(target), COMMA)
+        }
+      } else this.expression(ast, value, COMMA)
+    }
+    this.raw("}")
+    if (isStart) this.raw(")")
+    this.noIn = isOuter
+  }
+
+  mut template(ast: Ast, node: i64) {
+    const isOuter = this.noIn
+    this.noIn = false
+    this.raw("`")
+    let isText = true
+    for (let part = ast.child(node); part != 0; part = ast.next(part)) {
+      if (isText) this.raw(ast.source(part))
+      else {
+        this.raw("${")
+        this.expression(ast, part, LOWEST)
+        this.raw("}")
+      }
+      isText = !isText
+    }
+    this.raw("`")
+    this.noIn = isOuter
+  }
+
+  /// A string, by what stands between its quotes. A backtick is as good as the others, and gzip has met it before.
+  mut text(inner: string, isAnywhere: bool) {
+    let ticks = 0
+    let doubles = 0
+    let singles = 0
+    let lines = 0
+    let hasEscape = false
+    for (let i = 0; i < inner.length; i++) {
+      const byte = inner[i]
+      if (byte == "`" || byte == "$" && i + 1 < inner.length && inner[i + 1] == "{") ticks++
+      else if (byte == "\"") doubles++
+      else if (byte == "'") singles++
+      else if (byte == "\\") {
+        hasEscape = true
+        i++
+        if (inner[i] == "`") ticks++
+        else if (inner[i] == "\"") doubles++
+        else if (inner[i] == "'") singles++
+        else if (inner[i] == "n") lines++
+        // In a template these are a mistake.
+        else if (inner[i] >= "1" && inner[i] <= "9" || inner[i] == "0" && i + 1 < inner.length && inner[i + 1] >= "0" && inner[i + 1] <= "9") ticks += 1000
+      }
+    }
+    const quote = isAnywhere && ticks - lines <= doubles && ticks - lines <= singles ? "`" : doubles <= singles ? "\"" : "'"
+    this.put(quote)
+    if (!hasEscape && (quote == "`" ? ticks : quote == "\"" ? doubles : singles) == 0) this.raw(inner)
+    else {
+      let from = 0
+      for (let i = 0; i < inner.length; i++) {
+        const byte = inner[i]
+        if (byte == "\\") {
+          const next = inner[i + 1]
+          if (next == "`" || next == "\"" || next == "'") {
+            this.out.push(inner.slice(from, i))
+            from = next == quote[0] ? i : i + 1
+          } else if (next == "n" && quote == "`") {
+            this.out.push(inner.slice(from, i))
+            this.out.push("\n")
+            from = i + 2
+          } else if (next == "\n" && quote != "`") {
+            // A line that goes on.
+            this.out.push(inner.slice(from, i))
+            from = i + 2
+          }
+          i++
+        } else if (byte == quote[0] || quote == "`" && byte == "$" && i + 1 < inner.length && inner[i + 1] == "{") {
+          this.out.push(inner.slice(from, i))
+          this.out.push("\\")
+          from = i
+        }
+      }
+      this.out.push(inner.slice(from, inner.length))
+    }
+    this.raw(quote)
+  }
+}
+
+/// Whether an `else` behind it would belong to something in it.
+function dangles(ast: Ast, node: i64): bool {
+  let at = node
+  while (true) {
+    switch (ast.kind(at)) {
+      case Kind.If: if (ast.third(at) == 0) return true
+      case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.Labeled: case Kind.With: {}
+      default: return false
+    }
+    at = ast.last(at)
+  }
+}
+
+/// `new (a().b)`, whose first parentheses would be those of `new`.
+function holdsCall(ast: Ast, node: i64): bool {
+  let at = node
+  while (true) {
+    switch (ast.kind(at)) {
+      case Kind.Call: case Kind.ImportCall: case Kind.Chain: return true
+      case Kind.Member: case Kind.Index: case Kind.Tagged: at = ast.child(at)
+      default: return false
+    }
+  }
+}
+
+function operatorOf(token: u8): string { return OPERATORS[token as i64] }
+/// `operatorText` by its number.
+const OPERATORS = operators()
+function operators(): string[] {
+  const all: string[] = []
+  for (let i = 0; i < 160; i++) all.push("")
+  for (const token of [Token.Tilde, Token.Bang, Token.Assign, Token.PlusAssign, Token.MinusAssign, Token.StarAssign, Token.SlashAssign, Token.PercentAssign, Token.PowerAssign, Token.ShiftLeftAssign, Token.ShiftRightAssign,
+    Token.ShiftRightZeroAssign, Token.AndAssign, Token.OrAssign, Token.XorAssign, Token.BothAssign, Token.EitherAssign, Token.CoalesceAssign, Token.Coalesce, Token.Either, Token.Both, Token.Or, Token.Xor, Token.And,
+    Token.Equal, Token.NotEqual, Token.Same, Token.NotSame, Token.Less, Token.Greater, Token.LessEqual, Token.GreaterEqual, Token.ShiftLeft, Token.ShiftRight, Token.ShiftRightZero, Token.Plus, Token.Minus, Token.Star,
+    Token.Slash, Token.Percent, Token.Power, Token.In, Token.Instanceof, Token.Typeof, Token.Void, Token.Delete]) all[token as i64] = operatorText(token)
+  return all
+}
+
+function rankOf(token: u8): i64 {
+  if (token == Token.Coalesce as u8) return 6
+  if (token == Token.Either as u8) return EITHER
+  if (token == Token.Both as u8) return EITHER + 1
+  if (token <= Token.And as u8) return 9 + (token - Token.Or as u8) as i64
+  if (token <= Token.NotSame as u8) return 12
+  if (token <= Token.GreaterEqual as u8 || token > Token.Power as u8) return 13
+  return token <= Token.ShiftRightZero as u8 ? 14 : token <= Token.Minus as u8 ? 15 : token <= Token.Percent as u8 ? 16 : 17
+}
+
+/// Whether two bytes next to each other would mean something else than apart. In old scripts, `<!--` begins a comment.
+function isApart(a: u8, b: u8): bool {
+  if (isWord(a)) return isWord(b) || b == "#" || b == "\\"
+  return a == b && (a == "+" || a == "-") || a == "!" && b == "-"
+}
+function isWord(byte: u8): bool {
+  return (byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$" || byte > 127
+}
+
+// ---- slots ----
+
+/// Gives each variable the first slot that nobody else has in any scope between its declaration and its uses.
+function finish(ast: Ast, mut writer: Writer): Compact {
+  const { scopes, within } = writer
+  // Where each variable lives: the closest scope around all of its uses, and for a `var` the function around that.
+  const homes: i32[] = ast.vars.map(_ => -1 as i32)
+  for (let i = 0; i < within.length; i++) {
+    const symbol = writer.spots[i].name
+    if (ast.vars[symbol].global >= 0) continue
+    let a = within[i]
+    let b = homes[symbol]
+    if (b < 0) b = a
+    while (a != b) {
+      if (scopes[a].depth >= scopes[b].depth) a = scopes[a].parent
+      else b = scopes[b].parent
+    }
+    if (ast.vars[symbol].sort == Sort.Var) while (!scopes[a].isFunction) a = scopes[a].parent
+    homes[symbol] = a
+  }
+  // The uses of each variable, and the variables of each scope, as chains.
+  const last: i32[] = ast.vars.map(_ => -1 as i32)
+  const former: i32[] = Array.withRoom(within.length)
+  for (let i = 0; i < within.length; i++) {
+    const symbol = writer.spots[i].name
+    former.push(last[symbol])
+    last[symbol] = i as i32
+  }
+  const first: i32[] = scopes.map(_ => -1 as i32)
+  const other: i32[] = ast.vars.map(_ => -1 as i32)
+  const room: i32[] = scopes.map(_ => 0 as i32)
+  // In the order in which they come in the text, from the end.
+  for (let use = within.length - 1; use >= 0; use--) {
+    const i = writer.spots[use].name
+    if (former[use] >= 0 || homes[i] < 0) continue
+    other[i] = first[homes[i]]
+    first[homes[i]] = i
+    room[homes[i]] += 1
+  }
+  let most = 1
+  for (let i = 0; i < scopes.length; i++) {
+    if (i > 0) room[i] += room[scopes[i].parent]
+    if (room[i] as i64 > most) most = room[i] as i64
+  }
+  const words = (most + 63) / 64
+  const taken: u64[] = Array.withRoom(words * scopes.length)
+  const own: u64[] = Array.withRoom(words * scopes.length)
+  for (let i = 0; i < words * scopes.length; i++) { taken.push(0); own.push(0) }
+  const slots: i32[] = ast.vars.map(_ => -1 as i32)
+  const counts: i32[] = []
+  for (let i = 0; i < scopes.length; i++) {
+    if (i > 0) for (let w = 0; w < words; w++) own[i * words + w] = own[scopes[i].parent as i64 * words + w]
+    for (let symbol = first[i]; symbol >= 0; symbol = other[symbol]) {
+      let slot = 0
+      while (taken[i * words + (slot >> 6)] == ~(0 as u64)) slot += 64
+      while ((taken[i * words + (slot >> 6)] >> ((slot & 63) as u64) & 1) != 0) slot++
+      slots[symbol] = slot as i32
+      while (counts.length <= slot) counts.push(0)
+      const word = slot >> 6
+      const bit = (1 as u64) << ((slot & 63) as u64)
+      taken[i * words + word] |= bit
+      own[i * words + word] |= bit
+      for (let use = last[symbol]; use >= 0; use = former[use]) {
+        counts[slot] += 1
+        // What is marked already has all above it marked too.
+        let scope = within[use] as i64
+        while (scope != i && (taken[scope * words + word] & bit) == 0) {
+          taken[scope * words + word] |= bit
+          scope = scopes[scope].parent as i64
+        }
+      }
+    }
+  }
+  // A variable of the chunk must not have the name of one that stands between it and its use.
+  const seen: Seen[] = []
+  const places: i32[] = ast.vars.map(_ => -1 as i32)
+  for (let i = 0; i < within.length; i++) {
+    const symbol = writer.spots[i].name
+    const global = ast.vars[symbol].global
+    if (global < 0) {
+      writer.spots[i].name = slots[symbol]
+      continue
+    }
+    writer.spots[i].name = -1 - global
+    if (places[symbol] < 0) {
+      places[symbol] = seen.length as i32
+      const none: u64[] = []
+      for (let w = 0; w < words; w++) none.push(0)
+      seen.push({ global, count: 0, taken: none })
+    }
+    mut one = seen[places[symbol]]
+    one.count += 1
+    for (let w = 0; w < words; w++) one.taken[w] |= own[within[i] as i64 * words + w]
+  }
+  // It grew by doubling. A copy takes only what it needs, and thousands of these wait for their chunk.
+  return { text: writer.out.clone(), spots: writer.spots.map(x => x), slots: counts, seen, marks: writer.marks.map(x => x) }
+}

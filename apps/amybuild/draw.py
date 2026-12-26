@@ -18,7 +18,7 @@ DEV = [
 BUILD = [
     ("Time of a build", [38, 42, 62, 273, 211], lambda n: f"{n} ms"),
     ("Memory of a build", [27, 73, 131, 244, 195], lambda n: f"{n} MiB"),
-    ("Size of the result", [417, 405, 482, 498, 423], lambda n: f"{n} kB"),
+    ("Size of the result", [413, 405, 482, 498, 423], lambda n: f"{n} kB"),
 ]
 # What happens, step by step: a title and two lines below it.
 STEPS = [

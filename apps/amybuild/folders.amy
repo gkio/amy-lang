@@ -1,0 +1,38 @@
+//! Folders, and the place for what stays between runs.
+
+import { fileInfo } from "fs"
+
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+
+export function isFolder(path: string): bool {
+  return fileInfo(`${path}/.`) != null
+}
+
+/// `/a` for `/a/b`.
+export function above(path: string): ref string {
+  let end = path.length
+  while (end > 0 && path[end - 1] != "/") end--
+  return path.slice(0, end > 1 ? end - 1 : end)
+}
+
+/// Also those that it is in.
+export function makeFolder(path: string) {
+  const whole = `${path}\0`
+  let failed = false
+  unsafe { failed = mkdir(__address(whole.bytes()[0]), 0o777) != 0 }
+  const outer = above(path)
+  if (!failed || outer.length <= 1 || isFolder(outer)) return
+  makeFolder(outer)
+  unsafe { mkdir(__address(whole.bytes()[0]), 0o777) }
+}
+
+/// Where a file called `name` can stay for the next run, or nothing if there are no `node_modules`.
+export function keptAt(root: string, name: string): string {
+  // An app of a workspace often has none of its own.
+  let place = root.clone()
+  while (!isFolder(`${place}/node_modules`)) {
+    if (place.length <= 1) return ""
+    place = above(place).clone()
+  }
+  return `${place}/node_modules/.amybuild/${name}`
+}

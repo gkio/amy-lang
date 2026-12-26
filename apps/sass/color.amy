@@ -1,0 +1,844 @@
+//! Colors in all the spaces of CSS, and how to get from one to another. Pure.
+import { PI, abs, atan2, cos, hypot, max, min, pow, sin, sqrt } from "math"
+import { isClose, isFinite, isLess, isNaN, modulo } from "./number"
+
+export enum Space { Rgb, Hsl, Hwb, Srgb, SrgbLinear, DisplayP3, DisplayP3Linear, A98Rgb, ProphotoRgb, Rec2020, XyzD65, XyzD50, Lab, Lch, Oklab, Oklch }
+const NAMES = ["rgb", "hsl", "hwb", "srgb", "srgb-linear", "display-p3", "display-p3-linear", "a98-rgb", "prophoto-rgb", "rec2020", "xyz", "xyz-d50", "lab", "lch", "oklab", "oklch"]
+export const SPACES: Space[] = [
+  Space.Rgb, Space.Hsl, Space.Hwb, Space.Srgb, Space.SrgbLinear, Space.DisplayP3, Space.DisplayP3Linear, Space.A98Rgb, Space.ProphotoRgb, Space.Rec2020, Space.XyzD65, Space.XyzD50, Space.Lab,
+  Space.Lch, Space.Oklab, Space.Oklch,
+]
+
+/// A color. One that `has` no channel says `none` there, and calculates with 0.
+export struct Paint {
+  space: Space
+  a: f64 = 0.0
+  b: f64 = 0.0
+  c: f64 = 0.0
+  alpha: f64 = 1.0
+  hasA: bool = true
+  hasB: bool = true
+  hasC: bool = true
+  hasAlpha: bool = true
+}
+
+/// What gets lost on the way from one space to another.
+struct Lost { lightness: bool = false, chroma: bool = false, hue: bool = false, a: bool = false, b: bool = false }
+
+export function spaceName(space: Space): string { return NAMES[space as i64] }
+/// `null` if there is none with this name.
+export function spaceNamed(name: string): Space | null {
+  const at = NAMES.indexOf(name == "xyz-d65" ? "xyz" : name)
+  return at == null ? null : SPACES[at]
+}
+export function isLegacy(space: Space): bool { return space as i64 <= 2 }
+/// Whether one of its channels is an angle.
+export function isPolar(space: Space): bool { return space == Space.Hsl || space == Space.Hwb || space == Space.Lch || space == Space.Oklch }
+/// Whether there are colors that it cannot show.
+export function isBounded(space: Space): bool { return space as i64 <= 9 }
+
+/// A channel: its smallest and its largest usual value. An angle has none.
+export struct Channel { name: string, low: f64 = 0.0, high: f64 = 1.0, isAngle: bool = false, needsPercent: bool = false, isPercent: bool = false, clampsLow: bool = false, clampsHigh: bool = false }
+
+export function channel(space: Space, at: i64): Channel {
+  switch (space) {
+    case Space.Rgb: return { name: at == 0 ? "red" : at == 1 ? "green" : "blue", high: 255.0, clampsLow: true, clampsHigh: true }
+    case Space.Hsl: {
+      if (at == 0) return { name: "hue", isAngle: true }
+      return { name: at == 1 ? "saturation" : "lightness", high: 100.0, needsPercent: true, isPercent: true, clampsLow: at == 1 }
+    }
+    case Space.Hwb: {
+      if (at == 0) return { name: "hue", isAngle: true }
+      return { name: at == 1 ? "whiteness" : "blackness", high: 100.0, needsPercent: true, isPercent: true }
+    }
+    case Space.XyzD65: case Space.XyzD50: return { name: at == 0 ? "x" : at == 1 ? "y" : "z" }
+    case Space.Lab: case Space.Oklab: {
+      const isOk = space == Space.Oklab
+      if (at == 0) return { name: "lightness", high: isOk ? 1.0 : 100.0, isPercent: true, clampsLow: true, clampsHigh: true }
+      return { name: at == 1 ? "a" : "b", low: isOk ? -0.4 : -125.0, high: isOk ? 0.4 : 125.0 }
+    }
+    case Space.Lch: case Space.Oklch: {
+      const isOk = space == Space.Oklch
+      if (at == 0) return { name: "lightness", high: isOk ? 1.0 : 100.0, isPercent: true, clampsLow: true, clampsHigh: true }
+      return at == 1 ? { name: "chroma", high: isOk ? 0.4 : 150.0, clampsLow: true } : { name: "hue", isAngle: true }
+    }
+    default: return { name: at == 0 ? "red" : at == 1 ? "green" : "blue" }
+  }
+}
+
+/// With all channels where they belong: an angle is from 0 to 360, and nothing is `-0`.
+export function tidy(paint: Paint): Paint {
+  let one = paint
+  const { space } = paint
+  if (space == Space.Hsl) {
+    one.a = angle(one.a, one.hasB && isLess(one.b, 0.0))
+    one.b = plain(abs(one.b))
+  } else if (space == Space.Hwb) {
+    one.a = angle(one.a, false)
+    one.b = plain(one.b)
+  } else {
+    one.a = plain(one.a)
+    one.b = plain(one.b)
+  }
+  if (space == Space.Lch || space == Space.Oklch) {
+    one.c = angle(one.c, one.hasB && isLess(one.b, 0.0))
+    one.b = abs(one.b)
+  } else one.c = plain(one.c)
+  one.alpha = plain(one.alpha)
+  if (!one.hasA) one.a = 0.0
+  if (!one.hasB) one.b = 0.0
+  if (!one.hasC) one.c = 0.0
+  if (!one.hasAlpha) one.alpha = 0.0
+  return one
+}
+function plain(x: f64): f64 { return isNaN(x) || x == 0.0 ? 0.0 : x }
+function angle(x: f64, isOpposite: bool): f64 { return x == 0.0 || !isFinite(x) ? 0.0 : modulo(modulo(x, 360.0) + 360.0 + (isOpposite ? 180.0 : 0.0), 360.0) }
+
+export function inGamut(paint: Paint): bool {
+  const { space } = paint
+  if (!isBounded(space)) return true
+  const most = space == Space.Rgb ? 255.0 : isLegacy(space) ? 100.0 : 1.0
+  const fits = (x: f64) => (x >= 0.0 || isClose(x, 0.0)) && (x <= most || isClose(x, most))
+  return (isPolar(space) || fits(paint.a)) && fits(paint.b) && fits(paint.c)
+}
+
+/// The nearest value of each channel that can be shown.
+export function clipped(paint: Paint): Paint {
+  let one = paint
+  if (!isBounded(paint.space)) return one
+  const most = paint.space == Space.Rgb ? 255.0 : isLegacy(paint.space) ? 100.0 : 1.0
+  const fit = (x: f64) => isNaN(x) ? 0.0 : max(0.0, min(most, x))
+  if (!isPolar(paint.space)) one.a = fit(one.a)
+  one.b = fit(one.b)
+  one.c = fit(one.c)
+  return tidy(one)
+}
+/// The color that can be shown and looks most like this one: the chroma gets smaller until the difference is.
+export function mapped(paint: Paint): Paint {
+  if (inGamut(paint)) return paint
+  const origin = toSpace(paint, Space.Oklch)
+  if (origin.a >= 1.0 || isClose(origin.a, 1.0)) {
+    let white: Paint = { space: isLegacy(paint.space) ? Space.Rgb : paint.space, a: 1.0, b: 1.0, c: 1.0, alpha: paint.alpha, hasAlpha: paint.hasAlpha }
+    if (isLegacy(paint.space)) { white.a = 255.0; white.b = 255.0; white.c = 255.0 }
+    return toSpace(white, paint.space)
+  }
+  if (origin.a <= 0.0 || isClose(origin.a, 0.0)) return toSpace({ space: Space.Rgb, alpha: paint.alpha, hasAlpha: paint.hasAlpha }, paint.space)
+  let near = clipped(paint)
+  if (difference(near, paint) < 0.02) return near
+  let low = 0.0
+  let high = origin.b
+  let isInside = true
+  while (high - low > 0.0001) {
+    const chroma = (low + high) / 2.0
+    let next = origin
+    next.b = chroma
+    next.hasB = true
+    const current = toSpace(next, paint.space)
+    if (isInside && inGamut(current)) { low = chroma; continue }
+    near = clipped(current)
+    const e = difference(near, current)
+    if (e < 0.02) {
+      if (0.02 - e < 0.0001) return near
+      isInside = false
+      low = chroma
+    } else high = chroma
+  }
+  return near
+}
+function difference(one: Paint, two: Paint): f64 {
+  const x = toSpace(one, Space.Oklab)
+  const y = toSpace(two, Space.Oklab)
+  return sqrt((x.a - y.a) * (x.a - y.a) + (x.b - y.b) * (x.b - y.b) + (x.c - y.c) * (x.c - y.c))
+}
+
+export enum Way { Shorter, Longer, Increasing, Decreasing }
+
+/// `weight` of the first color, and the rest of the second, mixed in `space`. The result is in the space of the first.
+export function mix(one: Paint, two: Paint, space: Space, way: Way, weight: f64, keepsNone: bool): Paint {
+  if (isClose(weight, 0.0)) return two
+  if (isClose(weight, 1.0)) return one
+  let a = toSpace(one, space)
+  let b = toSpace(two, space)
+  // What one of them does not have comes from the other.
+  if (!a.hasA) { a.a = b.a; a.hasA = b.hasA } else if (!b.hasA) { b.a = a.a; b.hasA = true }
+  if (!a.hasB) { a.b = b.b; a.hasB = b.hasB } else if (!b.hasB) { b.b = a.b; b.hasB = true }
+  if (!a.hasC) { a.c = b.c; a.hasC = b.hasC } else if (!b.hasC) { b.c = a.c; b.hasC = true }
+  const rest = 1.0 - weight
+  const hasAlpha = one.hasAlpha || two.hasAlpha
+  const alpha = (one.hasAlpha ? one.alpha : two.alpha) * weight + (two.hasAlpha ? two.alpha : one.alpha) * rest
+  const mine = (one.hasAlpha ? one.alpha : 1.0) * weight
+  const other = (two.hasAlpha ? two.alpha : 1.0) * rest
+  const all = hasAlpha ? alpha : 1.0
+  let made: Paint = {
+    space, a: (a.a * mine + b.a * other) / all, b: (a.b * mine + b.b * other) / all, c: (a.c * mine + b.c * other) / all, alpha,
+    hasA: a.hasA, hasB: a.hasB, hasC: a.hasC, hasAlpha,
+  }
+  if (space == Space.Hsl || space == Space.Hwb) made.a = turned(a.a, b.a, way, weight)
+  else if (isPolar(space)) made.c = turned(a.c, b.c, way, weight)
+  let result = toSpace(tidy(made), one.space)
+  if (!keepsNone && isLegacy(result.space) && result.space != space) {
+    result.hasA = true
+    result.hasB = true
+    result.hasC = true
+    result.hasAlpha = true
+  }
+  return result
+}
+function turned(from: f64, to: f64, way: Way, weight: f64): f64 {
+  let a = from
+  let b = to
+  const by = b - a
+  switch (way) {
+    case Way.Shorter: {
+      if (by > 180.0) a += 360.0
+      else if (by < -180.0) b += 360.0
+    }
+    case Way.Longer: {
+      if (by > 0.0 && by < 180.0) b += 360.0
+      else if (by > -180.0 && by <= 0.0) a += 360.0
+    }
+    case Way.Increasing: if (b < a) b += 360.0
+    case Way.Decreasing: if (a < b) a += 360.0
+  }
+  return a * weight + b * (1.0 - weight)
+}
+
+// ---- from one space to another ----
+
+export function toSpace(paint: Paint, space: Space): Paint {
+  if (paint.space == space) return paint
+  let from = paint
+  from.hasAlpha = true
+  if (!paint.hasAlpha) from.alpha = 0.0
+  return tidy(convert(from, space, {}))
+}
+
+/// Only with how opaque it is.
+function empty(space: Space, alpha: f64): Paint { return { space, alpha, hasA: false, hasB: false, hasC: false } }
+
+function convert(from: Paint, to: Space, gone: Lost): Paint {
+  let one = from
+  let lost = gone
+  switch (from.space) {
+    case Space.Rgb: {
+      one.space = Space.Srgb
+      one.a /= 255.0
+      one.b /= 255.0
+      one.c /= 255.0
+      return fromSrgb(one, to, lost)
+    }
+    case Space.Hsl: {
+      const hue = modulo(one.a / 360.0, 1.0)
+      const saturation = one.b / 100.0
+      const lightness = one.c / 100.0
+      const high = lightness <= 0.5 ? lightness * (saturation + 1.0) : lightness + saturation - lightness * saturation
+      const low = lightness * 2.0 - high
+      const third = 1.0 / 3.0
+      return fromSrgb({ space: Space.Srgb, a: ofHue(low, high, hue + third), b: ofHue(low, high, hue), c: ofHue(low, high, hue - third), alpha: one.alpha }, to,
+        { lightness: !one.hasC, chroma: !one.hasB, hue: !one.hasA })
+    }
+    case Space.Hwb: {
+      if (!one.hasB && !one.hasC) {
+        if (!one.hasA) return empty(to, one.alpha)
+        one.hasB = true
+        one.hasC = true
+        let made = convert(one, to, {})
+        if (to == Space.Hsl) { made.hasB = false; made.hasC = false }
+        if (to == Space.Lch || to == Space.Oklch) { made.hasA = false; made.hasB = false }
+        return made
+      }
+      const hue = modulo(one.a, 360.0) / 360.0
+      let white = one.b / 100.0
+      let black = one.c / 100.0
+      const sum = white + black
+      if (sum > 1.0) { white /= sum; black /= sum }
+      const rest = 1.0 - white - black
+      const third = 1.0 / 3.0
+      return fromSrgb({
+        space: Space.Srgb, a: ofHue(0.0, 1.0, hue + third) * rest + white, b: ofHue(0.0, 1.0, hue) * rest + white, c: ofHue(0.0, 1.0, hue - third) * rest + white, alpha: one.alpha,
+      }, to, { hue: !one.hasA })
+    }
+    case Space.Srgb: return fromSrgb(one, to, lost)
+    case Space.Lch: case Space.Oklch: {
+      const radians = one.c * PI / 180.0
+      const next: Paint = { space: one.space == Space.Lch ? Space.Lab : Space.Oklab, a: one.a, hasA: one.hasA, b: one.b * cos(radians), c: one.b * sin(radians), alpha: one.alpha }
+      return convert(next, to, { chroma: !one.hasB, hue: !one.hasC })
+    }
+    case Space.Lab: {
+      if (lost.chroma && lost.hue) {
+        one.hasB = false
+        one.hasC = false
+      } else if (!one.hasB && !one.hasC) {
+        lost.chroma = true
+        lost.hue = true
+      }
+      if (!one.hasB) one.b = 0.0
+      if (!one.hasC) one.c = 0.0
+      if (to == Space.Lab) {
+        if (!one.hasA || isClose(one.a, 0.0)) { one.hasB = false; one.hasC = false }
+        return one
+      }
+      if (to == Space.Lch) return toPolar(one, to, {})
+      const y = (one.a + 16.0) / 116.0
+      const next: Paint = {
+        space: Space.XyzD50, a: cubed(one.b / 500.0 + y) * D50[0], b: one.a > KAPPA * EPSILON ? pow(y, 3.0) : one.a / KAPPA, c: cubed(y - one.c / 200.0) * D50[2], alpha: one.alpha,
+      }
+      return linear(next, to, { lightness: !one.hasA, chroma: lost.chroma, hue: lost.hue, a: !one.hasB, b: !one.hasC })
+    }
+    case Space.Oklab: {
+      if (to == Space.Oklch) return toPolar(one, to, lost)
+      if (!one.hasB && !one.hasC) {
+        lost.chroma = true
+        lost.hue = true
+      } else if (lost.chroma && lost.hue) {
+        one.hasB = false
+        one.hasC = false
+        one.b = 0.0
+        one.c = 0.0
+      }
+      const [x, y, z] = times(OKLAB_LMS, one.a, one.b, one.c)
+      const lms = { alpha: one.alpha, lost: { lightness: !one.hasA, chroma: lost.chroma, hue: lost.hue, a: !one.hasB, b: !one.hasC } as Lost } as Rest
+      return ofLms(x * x * x, y * y * y, z * z * z, lms, to)
+    }
+    default: {
+      if (to == Space.DisplayP3Linear && one.space == Space.DisplayP3) {
+        one.space = to
+        one.a = toLinear(Space.Srgb, one.a)
+        one.b = toLinear(Space.Srgb, one.b)
+        one.c = toLinear(Space.Srgb, one.c)
+        return one
+      }
+      const isOwn = one.space == Space.DisplayP3Linear && to == Space.DisplayP3 || one.space == Space.SrgbLinear && (isLegacy(to) || to == Space.Srgb)
+      if (isOwn) {
+        one.space = to == Space.DisplayP3 ? to : Space.Srgb
+        one.a = fromLinear(Space.Srgb, one.a)
+        one.b = fromLinear(Space.Srgb, one.b)
+        one.c = fromLinear(Space.Srgb, one.c)
+        return to == Space.DisplayP3 ? one : fromSrgb(one, to, {})
+      }
+      return linear(one, to, lost)
+    }
+  }
+}
+struct Rest { alpha: f64, lost: Lost }
+
+function ofHue(low: f64, high: f64, turn: f64): f64 {
+  const hue = turn < 0.0 ? turn + 1.0 : turn > 1.0 ? turn - 1.0 : turn
+  if (hue < 1.0 / 6.0) return low + (high - low) * hue * 6.0
+  if (hue < 0.5) return high
+  return hue < 2.0 / 3.0 ? low + (high - low) * (2.0 / 3.0 - hue) * 6.0 : low
+}
+
+function fromSrgb(one: Paint, to: Space, lost: Lost): Paint {
+  if (!one.hasA && !one.hasB && !one.hasC || lost.lightness && lost.chroma && lost.hue) return empty(to, one.alpha)
+  let made = one
+  made.space = to
+  const { a: red, b: green, c: blue, alpha } = one
+  switch (to) {
+    case Space.Srgb: return one
+    case Space.Rgb: {
+      made.a *= 255.0
+      made.b *= 255.0
+      made.c *= 255.0
+      return made
+    }
+    case Space.SrgbLinear: {
+      made.a = toLinear(Space.Srgb, red)
+      made.b = toLinear(Space.Srgb, green)
+      made.c = toLinear(Space.Srgb, blue)
+      return made
+    }
+    case Space.Hsl: case Space.Hwb: {
+      const high = max(max(red, green), blue)
+      const low = min(min(red, green), blue)
+      const by = high - low
+      let hue = high == low ? 0.0 : high == red ? 60.0 * (green - blue) / by + 360.0 : high == green ? 60.0 * (blue - red) / by + 120.0 : 60.0 * (red - green) / by + 240.0
+      if (to == Space.Hwb) {
+        const white = low * 100.0
+        const black = 100.0 - high * 100.0
+        const isGray = white + black >= 100.0 || isClose(white + black, 100.0)
+        const isLost = lost.chroma && lost.lightness
+        return { space: to, a: modulo(hue, 360.0), b: white, c: black, alpha, hasA: !lost.hue && !isGray, hasB: !isLost, hasC: !isLost }
+      }
+      const lightness = (low + high) / 2.0
+      let saturation = lightness == 0.0 || lightness == 1.0 ? 0.0 : 100.0 * (high - lightness) / min(lightness, 1.0 - lightness)
+      if (saturation < 0.0) {
+        hue += 180.0
+        saturation = -saturation
+      }
+      return { space: to, a: modulo(hue, 360.0), b: saturation, c: lightness * 100.0, alpha, hasA: !lost.hue && !isClose(saturation, 0.0), hasB: !lost.chroma, hasC: !lost.lightness }
+    }
+    default: return linear(one, to, lost)
+  }
+}
+
+/// `lab` as `lch`, and `oklab` as `oklch`.
+function toPolar(one: Paint, to: Space, lost: Lost): Paint {
+  const isGray = !one.hasB && !one.hasC
+  const chroma = hypot(one.b, one.c)
+  const hue = atan2(one.c, one.b) * 180.0 / PI
+  return {
+    space: to, a: one.a, b: chroma, c: hue < 0.0 ? hue + 360.0 : hue, alpha: one.alpha, hasA: one.hasA, hasB: !isGray && !lost.chroma,
+    hasC: !isGray && !lost.hue && !isClose(chroma, 0.0),
+  }
+}
+
+/// From a space with a matrix into any other, over that of all light.
+function linear(one: Paint, to: Space, gone: Lost): Paint {
+  let lost = gone
+  if (lost.a && lost.b) { lost.chroma = true; lost.hue = true }
+  else if (lost.chroma && lost.hue) { lost.a = true; lost.b = true }
+  if (lost.lightness && lost.chroma && lost.hue || !one.hasA && !one.hasB && !one.hasC) return empty(to, one.alpha)
+  const a = toLinear(one.space, one.a)
+  const b = toLinear(one.space, one.b)
+  const c = toLinear(one.space, one.c)
+  if (one.space == Space.XyzD50 && (to == Space.Lab || to == Space.Lch)) return toLab(a, b, c, { alpha: one.alpha, lost }, to)
+  const [x, y, z] = one.space == Space.XyzD65 ? triple(a, b, c) : times(toLight(one.space), a, b, c)
+  switch (to) {
+    case Space.Hsl: case Space.Hwb: case Space.Rgb: case Space.Srgb: {
+      const [r, g, u] = times(XYZ_SRGB, x, y, z)
+      const isWhole = to == Space.Hsl || to == Space.Hwb
+      return fromSrgb({
+        space: Space.Srgb, a: fromLinear(Space.Srgb, r), b: fromLinear(Space.Srgb, g), c: fromLinear(Space.Srgb, u), alpha: one.alpha,
+        hasA: isWhole || one.hasA, hasB: isWhole || one.hasB, hasC: isWhole || one.hasC,
+      }, to, lost)
+    }
+    case Space.Lab: case Space.Lch: {
+      const [p, q, r] = times(XYZ_D50, x, y, z)
+      return toLab(p, q, r, { alpha: one.alpha, lost }, to)
+    }
+    case Space.Oklab: case Space.Oklch: {
+      const [p, q, r] = times(XYZ_LMS, x, y, z)
+      return ofLms(p, q, r, { alpha: one.alpha, lost }, to)
+    }
+    default: {
+      const [p, q, r] = to == Space.XyzD65 ? triple(x, y, z) : times(fromLight(to), x, y, z)
+      return { space: to, a: fromLinear(to, p), b: fromLinear(to, q), c: fromLinear(to, r), alpha: one.alpha, hasA: one.hasA, hasB: one.hasB, hasC: one.hasC }
+    }
+  }
+}
+
+function toLab(x: f64, y: f64, z: f64, rest: Rest, to: Space): Paint {
+  const { alpha, lost } = rest
+  const f = lightOf(x / D50[0])
+  const g = lightOf(y / D50[1])
+  const h = lightOf(z / D50[2])
+  const lab: Paint = { space: Space.Lab, a: 116.0 * g - 16.0, b: 500.0 * (f - g), c: 200.0 * (g - h), alpha, hasA: !lost.lightness }
+  if (to == Space.Lch) return toPolar(lab, to, lost)
+  return { space: Space.Lab, a: lab.a, b: lab.b, c: lab.c, alpha, hasA: lab.hasA, hasB: !lost.a, hasC: !lost.b }
+}
+
+/// From what the three kinds of cones in the eye see, into any other space.
+function ofLms(l: f64, m: f64, s: f64, rest: Rest, to: Space): Paint {
+  const { alpha } = rest
+  let { lost } = rest
+  if (lost.a && lost.b) { lost.chroma = true; lost.hue = true }
+  else if (lost.chroma && lost.hue) { lost.a = true; lost.b = true }
+  if (lost.lightness && lost.chroma && lost.hue) return empty(to, alpha)
+  if (to == Space.Oklab || to == Space.Oklch) {
+    const [x, y, z] = times(LMS_OKLAB, powered(l, 1.0 / 3.0), powered(m, 1.0 / 3.0), powered(s, 1.0 / 3.0))
+    const lab: Paint = { space: Space.Oklab, a: x, b: y, c: z, alpha, hasA: !lost.lightness }
+    if (to == Space.Oklch) return toPolar(lab, to, lost)
+    return { space: to, a: x, b: y, c: z, alpha, hasA: !lost.lightness, hasB: !lost.a, hasC: !lost.b }
+  }
+  const [x, y, z] = times(LMS_XYZ, l, m, s)
+  return linear({ space: Space.XyzD65, a: x, b: y, c: z, alpha }, to, lost)
+}
+
+const KAPPA = 24389.0 / 27.0
+const EPSILON = 216.0 / 24389.0
+const D50: f64[] = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585]
+function cubed(x: f64): f64 {
+  const all = x * x * x
+  return all > EPSILON ? all : (116.0 * x - 16.0) / KAPPA
+}
+function lightOf(x: f64): f64 { return x > EPSILON ? pow(x, 1.0 / 3.0) : (KAPPA * x + 16.0) / 116.0 }
+
+// From and to all light, `xyz-d65`.
+const SRGB_XYZ: f64[] = [0.4123907992659595, 0.35758433938387796, 0.1804807884018343, 0.21263900587151036, 0.7151686787677559, 0.07219231536073371, 0.01933081871559185, 0.11919477979462598, 0.9505321522496606]
+const XYZ_SRGB: f64[] = [3.2409699419045213, -1.5373831775700935, -0.4986107602930033, -0.9692436362808798, 1.8759675015077206, 0.04155505740717561, 0.0556300796969936, -0.20397695888897657, 1.0569715142428786]
+const P3_XYZ: f64[] = [0.48657094864821626, 0.26566769316909294, 0.1982172852343625, 0.22897456406974884, 0.6917385218365062, 0.079286914093745, 0.0, 0.04511338185890257, 1.0439443689009757]
+const XYZ_P3: f64[] = [2.4934969119414245, -0.9313836179191236, -0.40271078445071684, -0.8294889695615749, 1.7626640603183468, 0.02362468584194359, 0.03584583024378433, -0.0761723892680417, 0.9568845240076873]
+const A98_XYZ: f64[] = [0.5766690429101308, 0.18555823790654627, 0.18822864623499472, 0.29734497525053616, 0.627363566255466, 0.07529145849399789, 0.02703136138641237, 0.07068885253582714, 0.9913375368376389]
+const XYZ_A98: f64[] = [2.041587903810746, -0.5650069742788596, -0.3447313507783295, -0.9692436362808798, 1.8759675015077206, 0.04155505740717561, 0.01344428063203102, -0.11836239223101823, 1.0151749943912054]
+const PROPHOTO_XYZ: f64[] = [0.755590742296921, 0.11271984265940525, 0.0821453420953454, 0.2683218435785719, 0.7151152566617912, 0.01656289975963685, 0.0039159727624258, -0.01293344283684181, 1.0980752208342945]
+const XYZ_PROPHOTO: f64[] = [1.4031904633774979, -0.22301514479051668, -0.1016066850741379, -0.5262384021633072, 1.4816319629234644, 0.01701879027252688, -0.0112022652862215, 0.01824640347962099, 0.9112472274915048]
+const REC_XYZ: f64[] = [0.6369580483012913, 0.14461690358620838, 0.16888097516417205, 0.26270021201126703, 0.677998071518871, 0.05930171646986194, 0.0, 0.0280726930490875, 1.0609850577107909]
+const XYZ_REC: f64[] = [1.7166511879712676, -0.3556707837763924, -0.2533662813736598, -0.666684351832489, 1.616481236634939, 0.01576854581391113, 0.01763985744531091, -0.04277061325780865, 0.942103121235474]
+const D50_XYZ: f64[] = [0.9554734214880752, -0.02309845494876452, 0.06325924320057065, -0.02836970933386358, 1.0099953980813041, 0.0210414411919173, 0.01231401486448199, -0.02050764929889898, 1.330365926242124]
+const XYZ_D50: f64[] = [1.0479297925449966, 0.02294687060160952, -0.05019226628920519, 0.02962780877005567, 0.99043442675388, -0.01707379906341879, -0.00924304064620452, 0.01505519149029816, 0.751874281428137]
+const LMS_XYZ: f64[] = [1.2268798758459243, -0.5578149944602171, 0.2813910456659646, -0.04057574521480084, 1.1122868032803173, -0.07171105806551635, -0.07637293667466007, -0.42149333240224324, 1.5869240198367818]
+const XYZ_LMS: f64[] = [0.819022437996703, 0.36190626005289034, -0.12887378152098788, 0.03298365393238846, 0.9292868615863433, 0.03614466635064235, 0.0481771893596242, 0.2642395317527308, 0.6335478284694308]
+const LMS_OKLAB: f64[] = [0.210454268309314, 0.7936177747023054, -0.0040720430116193, 1.9779985324311684, -2.42859224204858, 0.450593709617411, 0.0259040424655478, 0.7827717124575296, -0.8086757549230774]
+const OKLAB_LMS: f64[] = [1.0000000000000002, 0.3963377773761749, 0.2158037573099136, 0.9999999999999998, -0.10556134581565854, -0.06385417282581334, 0.9999999999999999, -0.0894841775298118, -1.2914855480194094]
+
+function triple(a: f64, b: f64, c: f64): [f64, f64, f64] { return [a, b, c] }
+function times(m: f64[], a: f64, b: f64, c: f64): [f64, f64, f64] {
+  return [m[0] * a + m[1] * b + m[2] * c, m[3] * a + m[4] * b + m[5] * c, m[6] * a + m[7] * b + m[8] * c]
+}
+
+/// `pow` that keeps the sign.
+function powered(x: f64, by: f64): f64 { return x < 0.0 ? -pow(-x, by) : pow(x, by) }
+
+/// How much light a channel stands for.
+function toLinear(space: Space, x: f64): f64 {
+  switch (space) {
+    case Space.Srgb: case Space.DisplayP3: return abs(x) <= 0.04045 ? x / 12.92 : x < 0.0 ? -pow((0.055 - x) / 1.055, 2.4) : pow((x + 0.055) / 1.055, 2.4)
+    case Space.A98Rgb: return powered(x, 563.0 / 256.0)
+    case Space.ProphotoRgb: return abs(x) <= 16.0 / 512.0 ? x / 16.0 : powered(x, 1.8)
+    case Space.Rec2020: return powered(x, 2.4)
+    default: return x
+  }
+}
+function fromLinear(space: Space, x: f64): f64 {
+  switch (space) {
+    case Space.Srgb: case Space.DisplayP3: return abs(x) <= 0.0031308 ? x * 12.92 : x < 0.0 ? 0.055 - 1.055 * pow(-x, 1.0 / 2.4) : 1.055 * pow(x, 1.0 / 2.4) - 0.055
+    case Space.A98Rgb: return powered(x, 256.0 / 563.0)
+    case Space.ProphotoRgb: return abs(x) >= 1.0 / 512.0 ? powered(x, 1.0 / 1.8) : 16.0 * x
+    case Space.Rec2020: return powered(x, 1.0 / 2.4)
+    default: return x
+  }
+}
+
+function toLight(space: Space): ref f64[] {
+  switch (space) {
+    case Space.DisplayP3: case Space.DisplayP3Linear: return P3_XYZ
+    case Space.A98Rgb: return A98_XYZ
+    case Space.ProphotoRgb: return PROPHOTO_XYZ
+    case Space.Rec2020: return REC_XYZ
+    case Space.XyzD50: return D50_XYZ
+    default: return SRGB_XYZ
+  }
+}
+function fromLight(space: Space): ref f64[] {
+  switch (space) {
+    case Space.DisplayP3: case Space.DisplayP3Linear: return XYZ_P3
+    case Space.A98Rgb: return XYZ_A98
+    case Space.ProphotoRgb: return XYZ_PROPHOTO
+    case Space.Rec2020: return XYZ_REC
+    case Space.XyzD50: return XYZ_D50
+    default: return XYZ_SRGB
+  }
+}
+
+// ---- names ----
+
+/// `null` if it is no name of a color. Capital letters are the same as small ones.
+export function colorNamed(name: string): Paint | null {
+  if (name.length < 3 || name.length > 20) return null
+  let small = ""
+  let done = 0
+  for (let i = 0; i < name.length; i++) {
+    if (name[i] >= "a" && name[i] <= "z") continue
+    if (name[i] < "A" || name[i] > "Z") return null
+    small.push(name.slice(done, i))
+    const at = name[i] as i64 - 65
+    small.push("abcdefghijklmnopqrstuvwxyz".slice(at, at + 1))
+    done = i + 1
+  }
+  if (done > 0) small.push(name.slice(done, name.length))
+  const rgb = named(done == 0 ? name : small)
+  if (rgb >= 0) return fromNumber(rgb)
+  return (done == 0 ? name : small) == "transparent" ? { space: Space.Rgb, alpha: 0.0 } : null
+}
+export function fromNumber(rgb: i64): Paint { return { space: Space.Rgb, a: (rgb >> 16) as f64, b: (rgb >> 8 & 255) as f64, c: (rgb & 255) as f64 } }
+
+function named(name: string): i64 {
+  switch (name) {
+    case "aliceblue": return 0xf0f8ff
+    case "antiquewhite": return 0xfaebd7
+    case "aqua": return 0x00ffff
+    case "aquamarine": return 0x7fffd4
+    case "azure": return 0xf0ffff
+    case "beige": return 0xf5f5dc
+    case "bisque": return 0xffe4c4
+    case "black": return 0x000000
+    case "blanchedalmond": return 0xffebcd
+    case "blue": return 0x0000ff
+    case "blueviolet": return 0x8a2be2
+    case "brown": return 0xa52a2a
+    case "burlywood": return 0xdeb887
+    case "cadetblue": return 0x5f9ea0
+    case "chartreuse": return 0x7fff00
+    case "chocolate": return 0xd2691e
+    case "coral": return 0xff7f50
+    case "cornflowerblue": return 0x6495ed
+    case "cornsilk": return 0xfff8dc
+    case "crimson": return 0xdc143c
+    case "cyan": return 0x00ffff
+    case "darkblue": return 0x00008b
+    case "darkcyan": return 0x008b8b
+    case "darkgoldenrod": return 0xb8860b
+    case "darkgray": return 0xa9a9a9
+    case "darkgreen": return 0x006400
+    case "darkgrey": return 0xa9a9a9
+    case "darkkhaki": return 0xbdb76b
+    case "darkmagenta": return 0x8b008b
+    case "darkolivegreen": return 0x556b2f
+    case "darkorange": return 0xff8c00
+    case "darkorchid": return 0x9932cc
+    case "darkred": return 0x8b0000
+    case "darksalmon": return 0xe9967a
+    case "darkseagreen": return 0x8fbc8f
+    case "darkslateblue": return 0x483d8b
+    case "darkslategray": return 0x2f4f4f
+    case "darkslategrey": return 0x2f4f4f
+    case "darkturquoise": return 0x00ced1
+    case "darkviolet": return 0x9400d3
+    case "deeppink": return 0xff1493
+    case "deepskyblue": return 0x00bfff
+    case "dimgray": return 0x696969
+    case "dimgrey": return 0x696969
+    case "dodgerblue": return 0x1e90ff
+    case "firebrick": return 0xb22222
+    case "floralwhite": return 0xfffaf0
+    case "forestgreen": return 0x228b22
+    case "fuchsia": return 0xff00ff
+    case "gainsboro": return 0xdcdcdc
+    case "ghostwhite": return 0xf8f8ff
+    case "gold": return 0xffd700
+    case "goldenrod": return 0xdaa520
+    case "gray": return 0x808080
+    case "green": return 0x008000
+    case "greenyellow": return 0xadff2f
+    case "grey": return 0x808080
+    case "honeydew": return 0xf0fff0
+    case "hotpink": return 0xff69b4
+    case "indianred": return 0xcd5c5c
+    case "indigo": return 0x4b0082
+    case "ivory": return 0xfffff0
+    case "khaki": return 0xf0e68c
+    case "lavender": return 0xe6e6fa
+    case "lavenderblush": return 0xfff0f5
+    case "lawngreen": return 0x7cfc00
+    case "lemonchiffon": return 0xfffacd
+    case "lightblue": return 0xadd8e6
+    case "lightcoral": return 0xf08080
+    case "lightcyan": return 0xe0ffff
+    case "lightgoldenrodyellow": return 0xfafad2
+    case "lightgray": return 0xd3d3d3
+    case "lightgreen": return 0x90ee90
+    case "lightgrey": return 0xd3d3d3
+    case "lightpink": return 0xffb6c1
+    case "lightsalmon": return 0xffa07a
+    case "lightseagreen": return 0x20b2aa
+    case "lightskyblue": return 0x87cefa
+    case "lightslategray": return 0x778899
+    case "lightslategrey": return 0x778899
+    case "lightsteelblue": return 0xb0c4de
+    case "lightyellow": return 0xffffe0
+    case "lime": return 0x00ff00
+    case "limegreen": return 0x32cd32
+    case "linen": return 0xfaf0e6
+    case "magenta": return 0xff00ff
+    case "maroon": return 0x800000
+    case "mediumaquamarine": return 0x66cdaa
+    case "mediumblue": return 0x0000cd
+    case "mediumorchid": return 0xba55d3
+    case "mediumpurple": return 0x9370db
+    case "mediumseagreen": return 0x3cb371
+    case "mediumslateblue": return 0x7b68ee
+    case "mediumspringgreen": return 0x00fa9a
+    case "mediumturquoise": return 0x48d1cc
+    case "mediumvioletred": return 0xc71585
+    case "midnightblue": return 0x191970
+    case "mintcream": return 0xf5fffa
+    case "mistyrose": return 0xffe4e1
+    case "moccasin": return 0xffe4b5
+    case "navajowhite": return 0xffdead
+    case "navy": return 0x000080
+    case "oldlace": return 0xfdf5e6
+    case "olive": return 0x808000
+    case "olivedrab": return 0x6b8e23
+    case "orange": return 0xffa500
+    case "orangered": return 0xff4500
+    case "orchid": return 0xda70d6
+    case "palegoldenrod": return 0xeee8aa
+    case "palegreen": return 0x98fb98
+    case "paleturquoise": return 0xafeeee
+    case "palevioletred": return 0xdb7093
+    case "papayawhip": return 0xffefd5
+    case "peachpuff": return 0xffdab9
+    case "peru": return 0xcd853f
+    case "pink": return 0xffc0cb
+    case "plum": return 0xdda0dd
+    case "powderblue": return 0xb0e0e6
+    case "purple": return 0x800080
+    case "rebeccapurple": return 0x663399
+    case "red": return 0xff0000
+    case "rosybrown": return 0xbc8f8f
+    case "royalblue": return 0x4169e1
+    case "saddlebrown": return 0x8b4513
+    case "salmon": return 0xfa8072
+    case "sandybrown": return 0xf4a460
+    case "seagreen": return 0x2e8b57
+    case "seashell": return 0xfff5ee
+    case "sienna": return 0xa0522d
+    case "silver": return 0xc0c0c0
+    case "skyblue": return 0x87ceeb
+    case "slateblue": return 0x6a5acd
+    case "slategray": return 0x708090
+    case "slategrey": return 0x708090
+    case "snow": return 0xfffafa
+    case "springgreen": return 0x00ff7f
+    case "steelblue": return 0x4682b4
+    case "tan": return 0xd2b48c
+    case "teal": return 0x008080
+    case "thistle": return 0xd8bfd8
+    case "tomato": return 0xff6347
+    case "turquoise": return 0x40e0d0
+    case "violet": return 0xee82ee
+    case "wheat": return 0xf5deb3
+    case "white": return 0xffffff
+    case "whitesmoke": return 0xf5f5f5
+    case "yellow": return 0xffff00
+    case "yellowgreen": return 0x9acd32
+    default: return -1
+  }
+}
+
+/// The first in the alphabet.
+export function rgbName(rgb: i64): string {
+  switch (rgb) {
+    case 0xf0f8ff: return "aliceblue"
+    case 0xfaebd7: return "antiquewhite"
+    case 0x00ffff: return "aqua"
+    case 0x7fffd4: return "aquamarine"
+    case 0xf0ffff: return "azure"
+    case 0xf5f5dc: return "beige"
+    case 0xffe4c4: return "bisque"
+    case 0x000000: return "black"
+    case 0xffebcd: return "blanchedalmond"
+    case 0x0000ff: return "blue"
+    case 0x8a2be2: return "blueviolet"
+    case 0xa52a2a: return "brown"
+    case 0xdeb887: return "burlywood"
+    case 0x5f9ea0: return "cadetblue"
+    case 0x7fff00: return "chartreuse"
+    case 0xd2691e: return "chocolate"
+    case 0xff7f50: return "coral"
+    case 0x6495ed: return "cornflowerblue"
+    case 0xfff8dc: return "cornsilk"
+    case 0xdc143c: return "crimson"
+    case 0x00008b: return "darkblue"
+    case 0x008b8b: return "darkcyan"
+    case 0xb8860b: return "darkgoldenrod"
+    case 0xa9a9a9: return "darkgray"
+    case 0x006400: return "darkgreen"
+    case 0xbdb76b: return "darkkhaki"
+    case 0x8b008b: return "darkmagenta"
+    case 0x556b2f: return "darkolivegreen"
+    case 0xff8c00: return "darkorange"
+    case 0x9932cc: return "darkorchid"
+    case 0x8b0000: return "darkred"
+    case 0xe9967a: return "darksalmon"
+    case 0x8fbc8f: return "darkseagreen"
+    case 0x483d8b: return "darkslateblue"
+    case 0x2f4f4f: return "darkslategray"
+    case 0x00ced1: return "darkturquoise"
+    case 0x9400d3: return "darkviolet"
+    case 0xff1493: return "deeppink"
+    case 0x00bfff: return "deepskyblue"
+    case 0x696969: return "dimgray"
+    case 0x1e90ff: return "dodgerblue"
+    case 0xb22222: return "firebrick"
+    case 0xfffaf0: return "floralwhite"
+    case 0x228b22: return "forestgreen"
+    case 0xff00ff: return "fuchsia"
+    case 0xdcdcdc: return "gainsboro"
+    case 0xf8f8ff: return "ghostwhite"
+    case 0xffd700: return "gold"
+    case 0xdaa520: return "goldenrod"
+    case 0x808080: return "gray"
+    case 0x008000: return "green"
+    case 0xadff2f: return "greenyellow"
+    case 0xf0fff0: return "honeydew"
+    case 0xff69b4: return "hotpink"
+    case 0xcd5c5c: return "indianred"
+    case 0x4b0082: return "indigo"
+    case 0xfffff0: return "ivory"
+    case 0xf0e68c: return "khaki"
+    case 0xe6e6fa: return "lavender"
+    case 0xfff0f5: return "lavenderblush"
+    case 0x7cfc00: return "lawngreen"
+    case 0xfffacd: return "lemonchiffon"
+    case 0xadd8e6: return "lightblue"
+    case 0xf08080: return "lightcoral"
+    case 0xe0ffff: return "lightcyan"
+    case 0xfafad2: return "lightgoldenrodyellow"
+    case 0xd3d3d3: return "lightgray"
+    case 0x90ee90: return "lightgreen"
+    case 0xffb6c1: return "lightpink"
+    case 0xffa07a: return "lightsalmon"
+    case 0x20b2aa: return "lightseagreen"
+    case 0x87cefa: return "lightskyblue"
+    case 0x778899: return "lightslategray"
+    case 0xb0c4de: return "lightsteelblue"
+    case 0xffffe0: return "lightyellow"
+    case 0x00ff00: return "lime"
+    case 0x32cd32: return "limegreen"
+    case 0xfaf0e6: return "linen"
+    case 0x800000: return "maroon"
+    case 0x66cdaa: return "mediumaquamarine"
+    case 0x0000cd: return "mediumblue"
+    case 0xba55d3: return "mediumorchid"
+    case 0x9370db: return "mediumpurple"
+    case 0x3cb371: return "mediumseagreen"
+    case 0x7b68ee: return "mediumslateblue"
+    case 0x00fa9a: return "mediumspringgreen"
+    case 0x48d1cc: return "mediumturquoise"
+    case 0xc71585: return "mediumvioletred"
+    case 0x191970: return "midnightblue"
+    case 0xf5fffa: return "mintcream"
+    case 0xffe4e1: return "mistyrose"
+    case 0xffe4b5: return "moccasin"
+    case 0xffdead: return "navajowhite"
+    case 0x000080: return "navy"
+    case 0xfdf5e6: return "oldlace"
+    case 0x808000: return "olive"
+    case 0x6b8e23: return "olivedrab"
+    case 0xffa500: return "orange"
+    case 0xff4500: return "orangered"
+    case 0xda70d6: return "orchid"
+    case 0xeee8aa: return "palegoldenrod"
+    case 0x98fb98: return "palegreen"
+    case 0xafeeee: return "paleturquoise"
+    case 0xdb7093: return "palevioletred"
+    case 0xffefd5: return "papayawhip"
+    case 0xffdab9: return "peachpuff"
+    case 0xcd853f: return "peru"
+    case 0xffc0cb: return "pink"
+    case 0xdda0dd: return "plum"
+    case 0xb0e0e6: return "powderblue"
+    case 0x800080: return "purple"
+    case 0x663399: return "rebeccapurple"
+    case 0xff0000: return "red"
+    case 0xbc8f8f: return "rosybrown"
+    case 0x4169e1: return "royalblue"
+    case 0x8b4513: return "saddlebrown"
+    case 0xfa8072: return "salmon"
+    case 0xf4a460: return "sandybrown"
+    case 0x2e8b57: return "seagreen"
+    case 0xfff5ee: return "seashell"
+    case 0xa0522d: return "sienna"
+    case 0xc0c0c0: return "silver"
+    case 0x87ceeb: return "skyblue"
+    case 0x6a5acd: return "slateblue"
+    case 0x708090: return "slategray"
+    case 0xfffafa: return "snow"
+    case 0x00ff7f: return "springgreen"
+    case 0x4682b4: return "steelblue"
+    case 0xd2b48c: return "tan"
+    case 0x008080: return "teal"
+    case 0xd8bfd8: return "thistle"
+    case 0xff6347: return "tomato"
+    case 0x40e0d0: return "turquoise"
+    case 0xee82ee: return "violet"
+    case 0xf5deb3: return "wheat"
+    case 0xffffff: return "white"
+    case 0xf5f5f5: return "whitesmoke"
+    case 0xffff00: return "yellow"
+    case 0x9acd32: return "yellowgreen"
+    default: return ""
+  }
+}

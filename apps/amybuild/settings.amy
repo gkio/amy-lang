@@ -1,0 +1,170 @@
+//! What a config of Vite says, as far as AmyBuild follows it. `host/host.mjs` makes it, and it stays for the next run.
+
+import { exists } from "fs"
+import { Pattern, patternOf } from "./pattern"
+
+/// A regular expression, or with the flags `-` or `=` a text: one that has to be inside, or be all of it.
+export struct Rule { source: string, flags: string }
+export struct Alias { find: Rule, replacement: string }
+export struct Define { name: string, value: string }
+export struct Input { name: string, file: string }
+/// Which modules a hook wants to see. Nothing at all means every one.
+/// A `pure` one always says the same to the same question.
+export struct Hook { kind: string, plugin: string, early: bool, pure: bool, include: Rule[], exclude: Rule[], code: Rule[] }
+/// `files` are the names of the result for each format, in the order of the entries, and `styles` that of the style sheet.
+export struct Library { entries: Input[], name: string, formats: string[], files: string[][], styles: string }
+
+export struct Settings {
+  configFile: string = ""
+  /// The result is for Node: packages stay outside, but for those in `inside`. With `apart` even linked ones do.
+  isServer: bool = false
+  inside: Rule[] = []
+  isInside: bool = false
+  apart: Rule[] = []
+  /// The name of the list that says which files each module needs in the browser.
+  serverList: string = ""
+  /// The files that all of this follows from.
+  sources: string[] = []
+  root: string = ""
+  base: string = ""
+  mode: string = ""
+  isProduction: bool = false
+  /// Nothing if there is none.
+  publicDir: string = "public"
+  /// `-` if no file is read.
+  envDir: string = ""
+  envPrefix: string[] = []
+  define: Define[] = []
+  alias: Alias[] = []
+  conditions: string[] = []
+  mainFields: string[] = []
+  extensions: string[] = []
+  dedupe: string[] = []
+  preserveSymlinks: bool = false
+  port: i64 = 0
+  strictPort: bool = false
+  host: string = ""
+  allowedHosts: string[] = []
+  headers: string[] = []
+  open: string = ""
+  cors: bool = false
+  isHttps: bool = false
+  /// The plugins' server has to stand in front of this one.
+  isFront: bool = false
+  proxies: Rule[] = []
+  overlay: bool = true
+  outDir: string = "dist"
+  assetsDir: string = "assets"
+  inlineLimit: i64 = 4096
+  sourcemap: string = ""
+  minify: bool = true
+  cssMinify: bool = true
+  emptyOutDir: string = ""
+  copyPublicDir: bool = true
+  target: string = ""
+  cssTarget: string = ""
+  manifest: string = ""
+  license: string = ""
+  watch: bool = false
+  inputs: Input[] = []
+  external: Rule[] = []
+  externalCode: bool = false
+  /// Patterns such as `js/[name]-[hash].js`, or `=` if a function makes them.
+  entryNames: string = ""
+  chunkNames: string = ""
+  assetNames: string = ""
+  cssCodeSplit: bool = true
+  banner: string = ""
+  footer: string = ""
+  /// A function or rules of the config put modules into chunks, or everything is one.
+  manualChunks: bool = false
+  isWhole: bool = false
+  /// What libraries that are not part of the result are called on a page.
+  globals: Input[] = []
+  lib: Library | null = null
+  jsxImportSource: string = ""
+  inject: string = ""
+  jsxRuntime: string = ""
+  jsxFactory: string = ""
+  jsxFragment: string = ""
+  scopedName: string = ""
+  locals: string = ""
+  additionalData: string = ""
+  loadPaths: string[] = []
+  postcss: bool = false
+  hooks: Hook[] = []
+  /// Whether the same config would say the same again, and which names of the environment it has looked at.
+  isSteady: bool = false
+  names: string[] = []
+  warnings: string[] = []
+  assetsInclude: Rule[] = []
+  appType: string = "spa"
+}
+
+/// A rule that is ready to be asked. `null` stands for one that only JavaScript can decide.
+export struct Test { source: string, flags: string, pattern: Pattern | null }
+
+export function testOf(rule: Rule): Test {
+  const isText = rule.flags == "-" || rule.flags == "="
+  // `/\.svg/` only means that this text is inside, which is a lot cheaper to find.
+  const plain = rule.flags == "" ? plainOf(rule.source) : null
+  if (plain != null) return { source: plain, flags: "-", pattern: null }
+  return { source: rule.source.clone(), flags: rule.flags.clone(), pattern: isText ? null : patternOf(rule.source, rule.flags) }
+}
+
+/// The text that a regular expression means, if it means only one.
+function plainOf(source: string): string | null {
+  let out = ""
+  for (let i = 0; i < source.length; i++) {
+    let byte = source[i]
+    if (byte == "\\") {
+      i++
+      if (i == source.length) return null
+      byte = source[i]
+      if (byte != "." && byte != "/" && byte != "-" && byte != "?" && byte != "+" && byte != "$" && byte != "*") return null
+    } else if (!((byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "/" || byte == "_" || byte == "-" || byte == ":" || byte == "@" || byte == "&" || byte == "=")) return null
+    out.push(source.slice(i, i + 1))
+  }
+  return out == "" ? null : out
+}
+
+extend Test {
+  /// Whether `text` fits, and `unsure` if nobody here can tell.
+  hits(text: string, unsure: bool): bool {
+    if (this.flags == "-") return text.includes(this.source)
+    if (this.flags == "=") return text == this.source
+    const pattern = this.pattern
+    return pattern == null ? unsure : pattern.matches(text)
+  }
+}
+
+struct Look { early: bool, include: Test[], exclude: Test[], code: Test[] }
+
+/// Which modules leave Amy, for one kind of hook.
+export struct Looks {
+  all: Look[] = []
+
+  /// Whether any hook wants to see the module. One too many costs time, and one too few would be wrong.
+  wants(id: string, early: bool, code: string | null = null): bool {
+    return this.all.some(look => look.early == early && !look.exclude.some(one => one.hits(id, false)) && (look.include.length == 0 || look.include.some(one => one.hits(id, true)))
+      && (code == null || look.code.length == 0 || look.code.some(one => one.hits(code, true))))
+  }
+  any(early: bool): bool { return this.all.some(look => look.early == early) }
+}
+
+export function looksOf(hooks: Hook[], kind: string): Looks {
+  const all: Look[] = []
+  for (const hook of hooks) {
+    if (hook.kind != kind) continue
+    all.push({ early: hook.early, include: hook.include.map(rule => testOf(rule)), exclude: hook.exclude.map(rule => testOf(rule)), code: hook.code.map(rule => testOf(rule)) })
+  }
+  return { all }
+}
+
+/// Whether a project has something in JavaScript that says how to build it.
+export function configIn(folder: string): bool {
+  for (const name of ["vite.config", "postcss.config", ".postcssrc"]) {
+    for (const ending of [".js", ".mjs", ".ts", ".cjs", ".mts", ".cts"]) if (exists(`${folder}/${name}${ending}`)) return true
+  }
+  return exists(`${folder}/.postcssrc`) || exists(`${folder}/.postcssrc.json`)
+}

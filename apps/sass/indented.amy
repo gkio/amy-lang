@@ -1,0 +1,432 @@
+//! The indented syntax (`.sass`): made into the other one, with everything on the line where it was. Pure.
+import { DEEPEST, parse } from "./parse"
+import { Sheet } from "./sheet"
+import { isLetter, isPart, lower } from "./text"
+
+/// A line that is open: what is deeper belongs to it.
+struct Open { indent: i64, inner: i64 = -1 }
+
+struct Lines {
+  text: string
+  out: string = ""
+  at: i64 = 0
+  hasBegun: bool = false
+  /// How far the line at `at` is moved in.
+  indent: i64 = 0
+  /// Where lines are moved in with it: a space, a tab, or 0 if there was none yet.
+  mark: u8 = 0
+  open: Open[] = []
+  problem: string = ""
+  problemAt: i64 = 0
+}
+
+export function parseIndented(own text: string): Sheet {
+  let lines: Lines = { text }
+  lines.run()
+  if (lines.problem == "") return parse(lines.out.clone())
+  let sheet: Sheet = { text: lines.text.clone() }
+  sheet.problem = lines.problem.clone()
+  sheet.at = lines.problemAt
+  return sheet
+}
+
+extend Lines {
+  byte(at: i64): u8 { return at < this.text.length ? this.text[at] : 0 }
+  mut fail(problem: string, at: i64) {
+    if (this.problem != "") return
+    this.problem = problem.clone()
+    this.problemAt = at
+  }
+  isEnd(at: i64): bool { return at >= this.text.length || this.text[at] == "\n" || this.text[at] == "\r" || this.text[at] == 12 }
+  isSpace(byte: u8): bool { return byte == " " || byte == "\t" }
+
+  /// Goes to the next line with something in it. The empty ones stay, for the numbers of the lines.
+  mut next(out: bool = true) {
+    let i = this.at
+    if (this.hasBegun) while (!this.isEnd(i)) i++
+    this.hasBegun = true
+    let start = i
+    while (i < this.text.length) {
+      const byte = this.text[i]
+      if (byte == "\n" || byte == "\r" || byte == 12) {
+        if (out && byte == "\n") this.out.push("\n")
+        i++
+        start = i
+      } else if (this.isSpace(byte)) i++
+      else break
+    }
+    this.at = i
+    this.indent = i >= this.text.length ? 0 : i - start
+    for (let k = start; k < i && i < this.text.length; k++) {
+      if (this.mark == 0) this.mark = this.text[k]
+      if (this.text[k] != this.mark) return this.fail("tabs and spaces are mixed here", k)
+    }
+  }
+
+  mut run() {
+    if (this.text.startsWith("\u{feff}")) this.text = this.text.slice(3, this.text.length).clone()
+    this.next()
+    if (this.indent > 0) return this.fail("the first line cannot be moved in", this.at)
+    while (this.at < this.text.length && this.problem == "") {
+      if (this.open.length > 0) {
+        const { inner } = this.open[this.open.length - 1]
+        if (inner < 0) this.open[this.open.length - 1].inner = this.indent
+        else if (inner != this.indent) return this.fail("this line is not moved in like those before it", this.at)
+      }
+      const indent = this.indent
+      const byte = this.text[this.at]
+      if (byte == "/" && this.byte(this.at + 1) == "/") this.quiet()
+      else if (byte == "/" && this.byte(this.at + 1) == "*") this.loud()
+      else this.line(indent)
+      while (this.open.length > 0 && this.open[this.open.length - 1].indent >= this.indent) { this.open.pop(); this.closing() }
+    }
+    while (this.open.length > 0) { this.open.pop(); this.closing() }
+  }
+  /// A `}` behind the last thing that is written, so that no line moves.
+  mut closing() {
+    let end = this.out.length
+    while (end > 0 && (this.out[end - 1] == "\n" || this.out[end - 1] == " ")) end--
+    const rest = this.out.slice(end, this.out.length).clone()
+    this.out = this.out.slice(0, end).clone()
+    this.out.push("}")
+    this.out.push(rest)
+  }
+
+  /// `// a comment`, with all that is moved in below it.
+  mut quiet() {
+    const { indent } = this
+    this.next()
+    while (this.at < this.text.length && this.indent > indent) this.next()
+  }
+  /// The same with a star, which ends with `*/` or as the other one.
+  mut loud() {
+    const { indent } = this
+    let isClosed = false
+    let isFirst = true
+    while (true) {
+      let i = this.at
+      while (!this.isEnd(i)) {
+        if (this.byte(i) == "*" && this.byte(i + 1) == "/" && (i > this.at + 1 || !isFirst)) {
+          isClosed = true
+          i += 2
+          break
+        }
+        i++
+      }
+      if (!isFirst && !(this.byte(this.at) == "*")) this.out.push(" * ")
+      this.out.push(this.text.slice(this.at, i))
+      if (isClosed) {
+        while (!this.isEnd(i)) {
+          if (this.byte(i) == "/" && (this.byte(i + 1) == "/" || this.byte(i + 1) == "*")) break
+          if (!this.isSpace(this.byte(i))) return this.fail("there cannot be anything behind this comment", i)
+          i++
+        }
+        this.at = i
+        this.next()
+        if (this.indent > indent && this.at < this.text.length) this.fail("nothing can be moved in here", this.at)
+        return
+      }
+      isFirst = false
+      const before = this.out.length
+      this.next()
+      if (this.at >= this.text.length || this.indent <= indent) {
+        const rest = this.out.slice(before, this.out.length).clone()
+        this.out = this.out.slice(0, before).clone()
+        this.out.push(" */")
+        this.out.push(rest)
+        return
+      }
+    }
+  }
+
+  /// A statement, which can go on in the next lines.
+  mut line(indent: i64) {
+    const start = this.at
+    const from = this.out.length
+    const byte = this.text[start]
+    let i = start
+    if (byte == "=" || byte == "+" && (isPart(this.byte(start + 1)) || this.byte(start + 1) == "\\" || this.byte(start + 1) == "#")) {
+      this.out.push(byte == "=" ? "@mixin " : "@include ")
+      i++
+      while (byte == "=" && this.isSpace(this.byte(i))) i++
+    }
+    if (byte == "}") return this.fail("there are no braces in this syntax", start)
+    const isImport = this.text.slice(start, this.text.length).startsWith("@import") && !isPart(this.byte(start + 7))
+    // Old sheets had `\:hover`, since `:hover` could have been a property.
+    if (byte == "\\" && this.byte(start + 1) == ":") i++
+    if (isImport) i = this.imports(start)
+    else i = this.piece(i, this.isOwn(start))
+    // Where it goes on: a list of selectors, or something that is not whole.
+    while (this.problem == "" && i < this.text.length && this.goesOn(from)) {
+      this.at = i
+      this.next()
+      if (this.at >= this.text.length) { i = this.at; break }
+      if (this.byte(this.at) == "/" && this.byte(this.at + 1) == "/") { i = this.at; while (!this.isEnd(i)) i++; continue }
+      i = this.piece(this.at, false)
+    }
+    if (this.problem != "") return
+    let end = this.out.length
+    while (end > from && (this.out[end - 1] <= " ")) end--
+    const hasSemicolon = end > from && this.out[end - 1] == ";"
+    if (hasSemicolon) end--
+    this.out = this.out.slice(0, end).clone()
+    const before = this.out.length
+    this.at = i
+    this.next(false)
+    if (this.problem != "") return
+    const isDeeper = this.at < this.text.length && this.indent > indent
+    if (isDeeper) {
+      if (this.isLeaf(from, before)) return this.fail("nothing can be moved in below this", this.at)
+      this.open.push({ indent })
+      if (this.open.length > DEEPEST) return this.fail("there are too many blocks inside of each other", start)
+    }
+    this.out.push(isDeeper ? " {" : this.isBlock(from, before) ? " {}" : ";")
+    for (let k = i; k < this.at; k++) if (this.text[k] == "\n") this.out.push("\n")
+  }
+  /// One line from `from` on, without a comment at its end. What is in parentheses can have more lines.
+  mut piece(from: i64, hasBraces: bool): i64 {
+    let i = from
+    let done = from
+    const closers: u8[] = []
+    while (i < this.text.length) {
+      const byte = this.text[i]
+      if (byte == "\n" || byte == "\r" || byte == 12) { if (closers.length == 0) break }
+      else if (byte == "\\") { i += 2; continue }
+      else if (byte == "\"" || byte == "'") {
+        const end = this.quoted(i)
+        if (end < 0) { this.fail("this text has no end on its line", i); return i }
+        i = end
+        continue
+      }
+      else if (byte == "(") {
+        const end = this.address(i)
+        if (end > 0) { i = end; continue }
+        closers.push(")")
+      }
+      else if (byte == ";" && closers.length == 0) {
+        let k = i
+        while (this.isSpace(this.byte(k)) || this.byte(k) == ";") k++
+        if (!this.isEnd(k) && this.byte(k) != "/") { this.fail("only one statement can be on a line", k); return i }
+      }
+      else if (byte == "[") closers.push("]")
+      else if (byte == "#" && this.byte(i + 1) == "{") { closers.push("}"); i++ }
+      else if (byte == ")" || byte == "]" || byte == "}") {
+        if (closers.length == 0 && byte == "}") { this.fail("there are no braces in this syntax", i); return i }
+        if (closers.length > 0 && closers[closers.length - 1] == byte) closers.pop()
+      }
+      else if (byte == "{" && hasBraces) closers.push("}")
+      else if (byte == "{") { if (closers.length == 0) { this.fail("there are no braces in this syntax", i); return i } }
+      else if (byte == "/" && this.byte(i + 1) == "/") {
+        this.out.push(this.text.slice(done, i))
+        while (!this.isEnd(i)) i++
+        done = i
+        continue
+      }
+      else if (byte == "/" && this.byte(i + 1) == "*") {
+        let end = i + 2
+        while (end < this.text.length && !(this.text[end] == "*" && this.byte(end + 1) == "/")) end++
+        if (end < this.text.length) { i = end + 2; continue }
+        // Without an end it goes to that of the line.
+        this.out.push(this.text.slice(done, i))
+        while (!this.isEnd(i)) i++
+        done = i
+        continue
+      }
+      i++
+    }
+    if (i > this.text.length) i = this.text.length
+    if (closers.length > 0) this.fail("there is no end to this", from)
+    if (i > done) this.out.push(this.text.slice(done, i))
+    return i
+  }
+  /// Behind the text in quotes at `at`, or -1.
+  quoted(at: i64): i64 {
+    const quote = this.text[at]
+    let i = at + 1
+    let depth = 0
+    while (i < this.text.length) {
+      const byte = this.text[i]
+      if (byte == "\\") { i += 2; continue }
+      if (depth == 0 && byte == quote) return i + 1
+      if (depth == 0 && this.isEnd(i)) return -1
+      if (byte == "#" && this.byte(i + 1) == "{") { depth++; i++ }
+      else if (depth > 0 && byte == "{") depth++
+      else if (depth > 0 && byte == "}") depth--
+      else if (depth > 0 && (byte == "\"" || byte == "'")) {
+        const end = this.quoted(i)
+        if (end < 0) return -1
+        i = end
+        continue
+      }
+      i++
+    }
+    return -1
+  }
+  /// `url(http://…)` without quotes: where it ends, or 0.
+  address(at: i64): i64 {
+    if (at < 3 || lower(this.text.slice(at - 3, at)) != "url" || at > 3 && isPart(this.text[at - 4]) && this.text[at - 4] != "-") return 0
+    let i = at + 1
+    while (this.isSpace(this.byte(i))) i++
+    if (this.byte(i) == "\"" || this.byte(i) == "'") return 0
+    while (!this.isEnd(i)) {
+      if (this.text[i] == ")") return i + 1
+      if (this.text[i] == "\\") i++
+      else if (this.text[i] == "$" || this.text[i] == "+" || this.text[i] == "#" && this.byte(i + 1) == "{") return 0
+      i++
+    }
+    return 0
+  }
+  /// `@import a, b` has no quotes.
+  mut imports(start: i64): i64 {
+    let i = start + 7
+    this.out.push("@import")
+    while (this.problem == "") {
+      while (this.isSpace(this.byte(i))) { this.out.push(" "); i++ }
+      const byte = this.byte(i)
+      if (byte == "\"" || byte == "'" || lower(this.text.slice(i, i + 4 < this.text.length ? i + 4 : this.text.length)) == "url(") {
+        // What is behind it can have a comma of its own.
+        const from = this.out.length
+        let end = i
+        if (byte == "\"" || byte == "'") {
+          end = this.quoted(i)
+          if (end < 0) { this.fail("this text has no end on its line", i); return i }
+          while (this.isSpace(this.byte(end))) end++
+          if (this.byte(end) == ",") {
+            this.out.push(this.text.slice(i, end + 1))
+            i = end + 1
+            while (this.isSpace(this.byte(i))) i++
+            if (this.isEnd(i)) { this.at = i; this.next(); i = this.at }
+            continue
+          }
+        }
+        end = this.piece(i, false)
+        if (this.out.length == from) return end
+        return end
+      }
+      let end = i
+      while (!this.isEnd(end) && this.text[end] != "," && this.text[end] != ";") end++
+      let to = end
+      while (to > i && this.isSpace(this.text[to - 1])) to--
+      if (to > i) {
+        const name = this.text.slice(i, to)
+        if (name.includes("\"") || name.includes("#{")) this.out.push(name)
+        else { this.out.push("\""); this.out.push(name); this.out.push("\"") }
+      }
+      i = end
+      if (this.byte(i) == ",") {
+        this.out.push(",")
+        i++
+        while (this.isSpace(this.byte(i))) i++
+        if (this.isEnd(i)) { this.at = i; this.next(); i = this.at }
+        continue
+      }
+      return this.piece(i, false)
+    }
+    return i
+  }
+
+  /// `--name: anything`, which can have braces.
+  isOwn(from: i64): bool {
+    if (this.byte(from) != "-" || this.byte(from + 1) != "-") return false
+    let i = from
+    while (isPart(this.byte(i))) i++
+    return this.byte(i) == ":"
+  }
+  /// Whether what is written from `from` on needs the next line.
+  goesOn(from: i64): bool {
+    let end = this.out.length
+    while (end > from && this.out[end - 1] <= " ") end--
+    while (end > from + 4 && this.out[end - 1] == "/" && this.out[end - 2] == "*") {
+      end -= 2
+      while (end > from && !(this.out[end - 1] == "*" && this.out[end - 2] == "/")) end--
+      end -= 2
+      while (end > from && this.out[end - 1] <= " ") end--
+    }
+    if (end <= from) return false
+    const last = this.out[end - 1]
+    if (this.out[from] == "@") {
+      const name = this.word(from)
+      const rest = this.out.slice(from + 1 + name.length, end)
+      const isEmpty = rest.trim() == ""
+      switch (name) {
+        case "use": case "forward": return isEmpty || last == "," || endsWith(rest, ["as", "with", "show", "hide"])
+        case "for": return !hasWord(rest, "from") || !hasWord(rest, "through") && !hasWord(rest, "to") || endsWith(rest, ["from", "through", "to"])
+        case "each": return !hasWord(rest, "in") || endsWith(rest, ["in"])
+        case "function": return !rest.includes("(")
+        case "mixin": return isEmpty
+        case "include": return isEmpty || endsWith(rest, ["using"])
+        case "else": return !isEmpty && (rest.trim() == "if" || isOpen(rest))
+        case "if": case "while": case "return": case "warn": case "debug": case "error": return isEmpty || isOpen(rest)
+        case "extend": return isEmpty
+        default: return last == ","
+      }
+    }
+    if (!this.isProperty(from, end)) return last == ","
+    if (this.out[from] == "-" && this.out[from + 1] == "-") return false
+    const whole = this.out.slice(from, end)
+    if (this.out[from] == "$") return !whole.includes(":") || last == ":" || isOpen(whole)
+    return last != ":" && isOpen(whole)
+  }
+  /// `name: value`, and no selector.
+  isProperty(from: i64, end: i64): bool {
+    if (this.out[from] == "$") return true
+    if (this.out[from] == "@") return false
+    let i = from
+    while (i < end && this.out[i] != ":") {
+      if (this.out[i] == "#" && i + 1 < end && this.out[i + 1] == "{") { while (i < end && this.out[i] != "}") i++; i++; continue }
+      if (!isPart(this.out[i]) && this.out[i] != "." && this.out[i] != "$") return false
+      i++
+    }
+    return i < end && (i + 1 == end || this.out[i + 1] <= " ")
+  }
+  /// Whether nothing can be in it.
+  isLeaf(from: i64, to: i64): bool {
+    if (this.out[from] == "$") return true
+    if (this.out[from] != "@") return this.isProperty(from, to) && this.out.slice(from, to).startsWith("--")
+    switch (this.word(from)) {
+      case "import": case "use": case "forward": case "extend": case "return": case "warn": case "debug": case "error": case "charset": return true
+      default: return false
+    }
+  }
+  /// Whether something without a line in it has to have braces.
+  isBlock(from: i64, to: i64): bool {
+    if (this.out[from] == "$") return false
+    if (this.out[from] == "@") {
+      switch (this.word(from)) {
+        case "include": return hasWord(this.out.slice(from, to), "using")
+        case "if": case "else": case "each": case "for": case "while": case "mixin": case "function": case "media": case "supports": case "at-root": case "keyframes": return true
+        default: return false
+      }
+    }
+    let i = from
+    while (i < to && this.out[i] != ":") i++
+    // At the top there are no properties.
+    if (i == to || this.open.length == 0) return !this.out.slice(from, to).includes(".$")
+    if (i + 1 == to || this.out[from] == "-" && this.out[from + 1] == "-") return false
+    // As in Dart Sass, `a:hover` is a selector, and so is `color:red`. A property has a space there or a value that is no name.
+    const next = this.out[i + 1]
+    return isLetter(next) || next == "-" && i + 2 < to && isLetter(this.out[i + 2]) || next == ":"
+  }
+  word(from: i64): string {
+    let end = from + 1
+    while (end < this.out.length && isPart(this.out[end])) end++
+    return lower(this.out.slice(from + 1, end))
+  }
+}
+
+/// Whether a value is not whole yet, since it ends with something like `+` or `and`.
+function isOpen(text: string): bool {
+  const last = text[text.length - 1]
+  if (last == "!" || last == "=" || last == "<" || last == ">") return true
+  return text.length > 1 && text[text.length - 2] <= " " && "+-*/%".includes(text.slice(text.length - 1, text.length)) || endsWith(text, ["and", "or", "not"])
+}
+function endsWith(text: string, words: string[]): bool {
+  return words.some(word => text.endsWith(word) && text.length > word.length && !isPart(text[text.length - word.length - 1]) && text[text.length - word.length - 1] != "$")
+}
+/// Whether the word is there, and not only in another one.
+function hasWord(text: string, word: string): bool {
+  for (let i = 1; i + word.length <= text.length; i++) {
+    if (text.slice(i, i + word.length) == word && !isPart(text[i - 1]) && text[i - 1] != "$" && (i + word.length == text.length || !isPart(text[i + word.length]))) return true
+  }
+  return false
+}

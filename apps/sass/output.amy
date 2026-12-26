@@ -1,0 +1,194 @@
+//! The CSS, while it is written. Pure.
+//!
+//! There is no tree of the result. CSS wants flat rules in the order of the text, so it is enough to know which blocks are open: `into` closes and
+//! opens what lies between those and the place of the next property. A rule without properties never opens.
+//!
+//! With `@extend`, a rule that comes later can change the selector of one that is written already. Then `blocks` says where they are, and `finished`
+//! puts the text together once more.
+
+/// A block of the result: a rule with all of its selectors, or something like `@media`.
+export struct Place {
+  /// The selector, also with those parts that only `@extend` can see. Of all others what is before the `{`.
+  text: string
+  /// What a browser should see of it, if that is not all. Empty if that is nothing.
+  shown: string = ""
+  isWhole: bool = true
+  parent: i64
+  /// No other place ever has the same.
+  number: i64 = 0
+  isRule: bool = false
+  isMedia: bool = false
+  /// From a file of CSS, which keeps its rules inside of each other.
+  isCss: bool = false
+  /// Its number in the `Extender`.
+  box: i64 = -1
+  /// Nothing of it or in it comes into the result.
+  isHidden: bool = false
+  /// Where its last `}` is written, or -1.
+  closedAt: i64 = -1
+}
+
+/// A block that is written: from its `{` at `open` to behind its `}` at `end`. `start` is where its selector should be.
+export struct Block { start: i64, open: i64, end: i64 = 0, box: i64, stays: bool = false }
+
+export struct Output {
+  text: string = ""
+  /// `@import` of CSS has to be in front of everything.
+  head: string = ""
+  places: Place[] = []
+  /// The numbers of the places whose `{` is written, from the outside to the inside, and which of the `blocks` they are.
+  open: i64[] = []
+  /// Which of the `places` these were when they were opened.
+  openPlaces: i64[] = []
+  /// While something is written further in front: where, what is behind it, and what is open there. See `resume`.
+  rest: string = ""
+  restAt: i64 = 0
+  restOpen: i64[] = []
+  openBlocks: i64[] = []
+  blocks: Block[] = []
+  hasBlocks: bool = false
+  count: i64 = 0
+}
+export function newOutput(hasBlocks: bool): Output { return { places: [{ text: "", parent: -1 }], hasBlocks } }
+
+extend Output {
+  mut add(own place: Place): i64 {
+    this.count++
+    let own = place
+    own.number = this.count
+    if (own.isRule && !own.isWhole && own.shown == "" && own.box < 0 || own.parent >= 0 && this.places[own.parent].isHidden) own.isHidden = true
+    this.places.push(own)
+    return this.places.length - 1
+  }
+  /// The same block once more, inside of another one.
+  mut copy(place: i64, parent: i64): i64 {
+    const { isRule, isMedia, isCss, isWhole, box } = this.places[place]
+    const text = this.places[place].text.clone()
+    const shown = this.places[place].shown.clone()
+    return this.add({ text, shown, isWhole, parent, isRule, isMedia, isCss, box })
+  }
+  /// Forgets all but the first places.
+  mut back(count: i64) { while (this.places.length > count) this.places.pop() }
+
+  /// The closest block around `place` that is no rule.
+  outer(place: i64): i64 {
+    let at = place
+    while (this.places[at].isRule) at = this.places[at].parent
+    return at
+  }
+
+  /// Makes `place` the innermost block that is open.
+  mut into(place: i64) {
+    if (this.places[place].isHidden) return
+    const last = this.open.length
+    if (last > 0 && this.open[last - 1] == this.places[place].number) return
+    if (this.rest != "") this.finishRest()
+    if (this.places[place].closedAt >= 0 && this.resume(place)) return
+    this.closeTo(this.reach(place))
+  }
+  /// `@media print { .a { b: c; @media (color) { … } d: e } }`: both queries become one, so its block stands behind the outer one and not in
+  /// it. Then `.a` is still the last rule of the outer one, and as in Dart Sass `d: e` goes there and not into a new block.
+  mut resume(place: i64): bool {
+    const { closedAt, number } = this.places[place]
+    // Nothing else can begin with a `}`.
+    if (closedAt + 2 >= this.text.length || this.text[closedAt + 2] != "}") return false
+    this.restAt = closedAt
+    this.rest = this.text.slice(closedAt, this.text.length).clone()
+    this.text = this.text.slice(0, closedAt).clone()
+    this.restOpen = this.open.map(x => x)
+    this.open = [number]
+    return true
+  }
+  /// Puts what was cut off behind the text again.
+  mut finishRest() {
+    const by = this.text.length - this.restAt
+    for (let i = 0; i < this.places.length; i++) if (this.places[i].closedAt >= this.restAt) this.places[i].closedAt += by
+    for (let i = 0; i < this.blocks.length; i++) {
+      if (this.blocks[i].end > this.restAt) this.blocks[i].end += by
+      if (this.blocks[i].start >= this.restAt) { this.blocks[i].start += by; this.blocks[i].open += by }
+    }
+    this.text += this.rest
+    this.rest = ""
+    this.open = this.restOpen.map(x => x)
+  }
+  /// Opens it and all around it. Returns how many that are.
+  mut reach(place: i64): i64 {
+    if (place == 0) return 0
+    const above = this.reach(this.places[place].parent)
+    const { number, box, isWhole } = this.places[place]
+    if (this.open.length > above && this.open[above] == number) return above + 1
+    this.closeTo(above)
+    const start = this.text.length
+    if (box < 0) this.text.push(isWhole ? this.places[place].text : this.places[place].shown)
+    if (this.hasBlocks) {
+      this.openBlocks.push(this.blocks.length)
+      this.blocks.push({ start, open: this.text.length, box })
+    }
+    this.text.push(" {\n")
+    this.open.push(number)
+    this.openPlaces.push(place)
+    return above + 1
+  }
+  /// Opens it, and leaves it there also if nothing comes into it.
+  mut keep(place: i64) {
+    if (this.places[place].isHidden) return
+    this.into(place)
+    if (this.hasBlocks) this.blocks[this.openBlocks[this.openBlocks.length - 1]].stays = true
+  }
+  mut closeTo(count: i64) {
+    if (this.rest != "") this.finishRest()
+    while (this.open.length > count) {
+      const place = this.openPlaces.pop() ?? 0
+      const number = this.open.pop() ?? 0
+      if (place < this.places.length && this.places[place].number == number) this.places[place].closedAt = this.text.length
+      this.text.push("}\n")
+      if (this.hasBlocks) {
+        const block = this.openBlocks.pop() ?? 0
+        this.blocks[block].end = this.text.length
+      }
+    }
+  }
+
+  /// All of it, where `selectors` has the text for each box. A rule without one goes, and so does what has nothing else in it.
+  mut finished(selectors: string[]): string {
+    this.closeTo(0)
+    if (!this.hasBlocks) return this.head + this.text
+    let out = this.head.clone()
+    let next = 0
+    let done = 0
+    // The blocks that are open here, and how many of them are written: the others may have nothing in them.
+    const open: i64[] = []
+    let count = 0
+    while (next < this.blocks.length || open.length > 0) {
+      const end = open.length > 0 ? this.blocks[open[open.length - 1]].end : this.text.length
+      const isNext = next < this.blocks.length && this.blocks[next].start < end
+      const stop = isNext ? this.blocks[next].start : open.length > 0 ? end - 2 : end
+      if (stop > done || !isNext && open.length > 0 && this.blocks[open[open.length - 1]].stays) {
+        for (; count < open.length; count++) this.header(open[count], selectors, mut out)
+        out.push(this.text.slice(done, stop))
+      }
+      if (!isNext) {
+        if (count == open.length) { out.push("}\n"); count-- }
+        open.pop()
+        done = end
+        continue
+      }
+      const block = this.blocks[next]
+      if (block.box >= 0 && selectors[block.box] == "") {
+        done = block.end
+        while (next < this.blocks.length && this.blocks[next].start < done) next++
+        continue
+      }
+      open.push(next)
+      done = block.open + 3
+      next++
+    }
+    out.push(this.text.slice(done, this.text.length))
+    return out
+  }
+  header(at: i64, selectors: string[], mut out: string) {
+    const { start, open, box } = this.blocks[at]
+    out.push(box >= 0 ? selectors[box] : this.text.slice(start, open))
+    out.push(" {\n")
+  }
+}

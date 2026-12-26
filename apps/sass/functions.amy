@@ -1,0 +1,1414 @@
+//! The functions of Sass that only need their values: those of `sass:color`, `sass:list`, `sass:map`, `sass:math` and `sass:string`,
+//! and how all functions get their values. Pure, but for the time that random numbers start with.
+import { now } from "clock"
+import { abs, ceil, floor, round, sqrt } from "math"
+import { Channel, Paint, Space, Way, channel, inGamut, isBounded, isLegacy, isPolar, clipped, mapped, mix, spaceName, spaceNamed, tidy, toSpace } from "./color"
+import { isClose, isLess, isWhole, modulo } from "./number"
+import { ARGS, BRACKETS, COMMA, SLASH, SPACE } from "./sheet"
+import { lower, upper } from "./text"
+import { DEG, Heap, Look, PERCENT, RGB, Type, Value, isTrue, isWord, nothing, numeric, plainNumber, truth } from "./value"
+
+export struct Builtin { module: string, name: string, takes: string, job: Do }
+export enum Do {
+  Abs, Adjust, AdjustHue, Alpha, Append, Channel, Call, Ceil, Change, Parts, Compatible, Complement, ContentExists, Darken, Desaturate,
+  Opacify, Transparentize, FeatureExists, Floor, FunctionExists, GetFunction, GlobalVariableExists, Grayscale, Hsl, IeHex, Index, Inspect,
+  Invert, IsBracketed, IsSuperselector, Join, Keywords, Length, Lighten, Separator, MapGet, MapHasKey, MapKeys, MapMerge, MapRemove,
+  MapValues, Max, Min, Mix, MixinExists, Nth, Opacity, Percentage, Quote, Random, Rgb, Round, Saturate, Scale, SelectorAppend,
+  SelectorExtend, SelectorNest, SelectorParse, SelectorReplace, SelectorUnify, SetNth, SimpleSelectors, StrIndex, StrInsert, StrLength,
+  StrSlice, ToLowerCase, ToUpperCase, TypeOf, UniqueId, Unit, IsUnitless, Unquote, VariableExists, Zip, Removed, ChannelOf, Hwb, IsInGamut,
+  IsLegacy, IsMissing, IsPowerless, Same, SpaceOf, ToGamut, ToSpace, Slash, MapDeepMerge, MapDeepRemove, MapSet, One, Atan2, Clamp, Div,
+  Hypot, Log, Pow, AcceptsContent, CalcArgs, CalcName, GetMixin, ModuleFunctions, ModuleMixins, ModuleVariables, StrSplit,
+}
+
+/// Sorted by the module and then by the name. What a function `takes` are the names of its values, and behind a `=` what it is if nobody
+/// says it: nothing stands for `null`. A `|` is between different ways to call it.
+export const BUILTINS: Builtin[] = [
+  { module: "", name: "abs", takes: "number", job: Do.Abs },
+  { module: "", name: "adjust-color", takes: "color kwargs...", job: Do.Adjust },
+  { module: "", name: "adjust-hue", takes: "color degrees", job: Do.AdjustHue },
+  { module: "", name: "alpha", takes: "color|args...", job: Do.Alpha },
+  { module: "", name: "append", takes: "list val separator=auto", job: Do.Append },
+  { module: "", name: "blue", takes: "color", job: Do.Channel },
+  { module: "", name: "call", takes: "function args...", job: Do.Call },
+  { module: "", name: "ceil", takes: "number", job: Do.Ceil },
+  { module: "", name: "change-color", takes: "color kwargs...", job: Do.Change },
+  { module: "", name: "color", takes: "description", job: Do.Parts },
+  { module: "", name: "comparable", takes: "number1 number2", job: Do.Compatible },
+  { module: "", name: "complement", takes: "color space=", job: Do.Complement },
+  { module: "", name: "content-exists", takes: "", job: Do.ContentExists },
+  { module: "", name: "darken", takes: "color amount", job: Do.Darken },
+  { module: "", name: "desaturate", takes: "color amount", job: Do.Desaturate },
+  { module: "", name: "fade-in", takes: "color amount", job: Do.Opacify },
+  { module: "", name: "fade-out", takes: "color amount", job: Do.Transparentize },
+  { module: "", name: "feature-exists", takes: "feature", job: Do.FeatureExists },
+  { module: "", name: "floor", takes: "number", job: Do.Floor },
+  { module: "", name: "function-exists", takes: "name module=", job: Do.FunctionExists },
+  { module: "", name: "get-function", takes: "name css=false module=", job: Do.GetFunction },
+  { module: "", name: "global-variable-exists", takes: "name module=", job: Do.GlobalVariableExists },
+  { module: "", name: "grayscale", takes: "color", job: Do.Grayscale },
+  { module: "", name: "green", takes: "color", job: Do.Channel },
+  { module: "", name: "hsl", takes: "hue saturation lightness alpha|hue saturation lightness|hue saturation|channels", job: Do.Hsl },
+  { module: "", name: "hsla", takes: "hue saturation lightness alpha|hue saturation lightness|hue saturation|channels", job: Do.Hsl },
+  { module: "", name: "hue", takes: "color", job: Do.Channel },
+  { module: "", name: "hwb", takes: "channels", job: Do.Parts },
+  { module: "", name: "ie-hex-str", takes: "color", job: Do.IeHex },
+  { module: "", name: "index", takes: "list value", job: Do.Index },
+  { module: "", name: "inspect", takes: "value", job: Do.Inspect },
+  { module: "", name: "invert", takes: "color weight=100% space=", job: Do.Invert },
+  { module: "", name: "is-bracketed", takes: "list", job: Do.IsBracketed },
+  { module: "", name: "is-superselector", takes: "super sub", job: Do.IsSuperselector },
+  { module: "", name: "join", takes: "list1 list2 separator=auto bracketed=auto", job: Do.Join },
+  { module: "", name: "keywords", takes: "args", job: Do.Keywords },
+  { module: "", name: "lab", takes: "channels", job: Do.Parts },
+  { module: "", name: "lch", takes: "channels", job: Do.Parts },
+  { module: "", name: "length", takes: "list", job: Do.Length },
+  { module: "", name: "lighten", takes: "color amount", job: Do.Lighten },
+  { module: "", name: "lightness", takes: "color", job: Do.Channel },
+  { module: "", name: "list-separator", takes: "list", job: Do.Separator },
+  { module: "", name: "map-get", takes: "map key keys...", job: Do.MapGet },
+  { module: "", name: "map-has-key", takes: "map key keys...", job: Do.MapHasKey },
+  { module: "", name: "map-keys", takes: "map", job: Do.MapKeys },
+  { module: "", name: "map-merge", takes: "map1 map2|map1 args...", job: Do.MapMerge },
+  { module: "", name: "map-remove", takes: "map|map key keys...", job: Do.MapRemove },
+  { module: "", name: "map-values", takes: "map", job: Do.MapValues },
+  { module: "", name: "max", takes: "numbers...", job: Do.Max },
+  { module: "", name: "min", takes: "numbers...", job: Do.Min },
+  { module: "", name: "mix", takes: "color1 color2 weight=50% method=", job: Do.Mix },
+  { module: "", name: "mixin-exists", takes: "name module=", job: Do.MixinExists },
+  { module: "", name: "nth", takes: "list n", job: Do.Nth },
+  { module: "", name: "oklab", takes: "channels", job: Do.Parts },
+  { module: "", name: "oklch", takes: "channels", job: Do.Parts },
+  { module: "", name: "opacify", takes: "color amount", job: Do.Opacify },
+  { module: "", name: "opacity", takes: "color", job: Do.Opacity },
+  { module: "", name: "percentage", takes: "number", job: Do.Percentage },
+  { module: "", name: "quote", takes: "string", job: Do.Quote },
+  { module: "", name: "random", takes: "limit=", job: Do.Random },
+  { module: "", name: "red", takes: "color", job: Do.Channel },
+  { module: "", name: "rgb", takes: "red green blue alpha|red green blue|color alpha|channels", job: Do.Rgb },
+  { module: "", name: "rgba", takes: "red green blue alpha|red green blue|color alpha|channels", job: Do.Rgb },
+  { module: "", name: "round", takes: "number", job: Do.Round },
+  { module: "", name: "saturate", takes: "amount|color amount", job: Do.Saturate },
+  { module: "", name: "saturation", takes: "color", job: Do.Channel },
+  { module: "", name: "scale-color", takes: "color kwargs...", job: Do.Scale },
+  { module: "", name: "selector-append", takes: "selectors...", job: Do.SelectorAppend },
+  { module: "", name: "selector-extend", takes: "selector extendee extender", job: Do.SelectorExtend },
+  { module: "", name: "selector-nest", takes: "selectors...", job: Do.SelectorNest },
+  { module: "", name: "selector-parse", takes: "selector", job: Do.SelectorParse },
+  { module: "", name: "selector-replace", takes: "selector original replacement", job: Do.SelectorReplace },
+  { module: "", name: "selector-unify", takes: "selector1 selector2", job: Do.SelectorUnify },
+  { module: "", name: "set-nth", takes: "list n value", job: Do.SetNth },
+  { module: "", name: "simple-selectors", takes: "selector", job: Do.SimpleSelectors },
+  { module: "", name: "str-index", takes: "string substring", job: Do.StrIndex },
+  { module: "", name: "str-insert", takes: "string insert index", job: Do.StrInsert },
+  { module: "", name: "str-length", takes: "string", job: Do.StrLength },
+  { module: "", name: "str-slice", takes: "string start-at end-at=-1", job: Do.StrSlice },
+  { module: "", name: "to-lower-case", takes: "string", job: Do.ToLowerCase },
+  { module: "", name: "to-upper-case", takes: "string", job: Do.ToUpperCase },
+  { module: "", name: "transparentize", takes: "color amount", job: Do.Transparentize },
+  { module: "", name: "type-of", takes: "value", job: Do.TypeOf },
+  { module: "", name: "unique-id", takes: "", job: Do.UniqueId },
+  { module: "", name: "unit", takes: "number", job: Do.Unit },
+  { module: "", name: "unitless", takes: "number", job: Do.IsUnitless },
+  { module: "", name: "unquote", takes: "string", job: Do.Unquote },
+  { module: "", name: "variable-exists", takes: "name", job: Do.VariableExists },
+  { module: "", name: "zip", takes: "lists...", job: Do.Zip },
+  { module: "color", name: "adjust", takes: "color kwargs...", job: Do.Adjust },
+  { module: "color", name: "adjust-hue", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "alpha", takes: "color|args...", job: Do.Alpha },
+  { module: "color", name: "blackness", takes: "color", job: Do.Channel },
+  { module: "color", name: "blue", takes: "color", job: Do.Channel },
+  { module: "color", name: "change", takes: "color kwargs...", job: Do.Change },
+  { module: "color", name: "channel", takes: "color channel space=", job: Do.ChannelOf },
+  { module: "color", name: "complement", takes: "color space=", job: Do.Complement },
+  { module: "color", name: "darken", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "desaturate", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "fade-in", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "fade-out", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "grayscale", takes: "color", job: Do.Grayscale },
+  { module: "color", name: "green", takes: "color", job: Do.Channel },
+  { module: "color", name: "hue", takes: "color", job: Do.Channel },
+  { module: "color", name: "hwb", takes: "hue whiteness blackness alpha=1|channels", job: Do.Hwb },
+  { module: "color", name: "ie-hex-str", takes: "color", job: Do.IeHex },
+  { module: "color", name: "invert", takes: "color weight=100% space=", job: Do.Invert },
+  { module: "color", name: "is-in-gamut", takes: "color space=", job: Do.IsInGamut },
+  { module: "color", name: "is-legacy", takes: "color", job: Do.IsLegacy },
+  { module: "color", name: "is-missing", takes: "color channel", job: Do.IsMissing },
+  { module: "color", name: "is-powerless", takes: "color channel space=", job: Do.IsPowerless },
+  { module: "color", name: "lighten", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "lightness", takes: "color", job: Do.Channel },
+  { module: "color", name: "mix", takes: "color1 color2 weight=50% method=", job: Do.Mix },
+  { module: "color", name: "opacify", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "opacity", takes: "color", job: Do.Opacity },
+  { module: "color", name: "red", takes: "color", job: Do.Channel },
+  { module: "color", name: "same", takes: "color1 color2", job: Do.Same },
+  { module: "color", name: "saturate", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "saturation", takes: "color", job: Do.Channel },
+  { module: "color", name: "scale", takes: "color kwargs...", job: Do.Scale },
+  { module: "color", name: "space", takes: "color", job: Do.SpaceOf },
+  { module: "color", name: "to-gamut", takes: "color space= method=", job: Do.ToGamut },
+  { module: "color", name: "to-space", takes: "color space", job: Do.ToSpace },
+  { module: "color", name: "transparentize", takes: "color amount", job: Do.Removed },
+  { module: "color", name: "whiteness", takes: "color", job: Do.Channel },
+  { module: "list", name: "append", takes: "list val separator=auto", job: Do.Append },
+  { module: "list", name: "index", takes: "list value", job: Do.Index },
+  { module: "list", name: "is-bracketed", takes: "list", job: Do.IsBracketed },
+  { module: "list", name: "join", takes: "list1 list2 separator=auto bracketed=auto", job: Do.Join },
+  { module: "list", name: "length", takes: "list", job: Do.Length },
+  { module: "list", name: "nth", takes: "list n", job: Do.Nth },
+  { module: "list", name: "separator", takes: "list", job: Do.Separator },
+  { module: "list", name: "set-nth", takes: "list n value", job: Do.SetNth },
+  { module: "list", name: "slash", takes: "elements...", job: Do.Slash },
+  { module: "list", name: "zip", takes: "lists...", job: Do.Zip },
+  { module: "map", name: "deep-merge", takes: "map1 map2", job: Do.MapDeepMerge },
+  { module: "map", name: "deep-remove", takes: "map key keys...", job: Do.MapDeepRemove },
+  { module: "map", name: "get", takes: "map key keys...", job: Do.MapGet },
+  { module: "map", name: "has-key", takes: "map key keys...", job: Do.MapHasKey },
+  { module: "map", name: "keys", takes: "map", job: Do.MapKeys },
+  { module: "map", name: "merge", takes: "map1 map2|map1 args...", job: Do.MapMerge },
+  { module: "map", name: "remove", takes: "map|map key keys...", job: Do.MapRemove },
+  { module: "map", name: "set", takes: "map key value|map args...", job: Do.MapSet },
+  { module: "map", name: "values", takes: "map", job: Do.MapValues },
+  { module: "math", name: "abs", takes: "number", job: Do.Abs },
+  { module: "math", name: "acos", takes: "number", job: Do.One },
+  { module: "math", name: "asin", takes: "number", job: Do.One },
+  { module: "math", name: "atan", takes: "number", job: Do.One },
+  { module: "math", name: "atan2", takes: "y x", job: Do.Atan2 },
+  { module: "math", name: "ceil", takes: "number", job: Do.Ceil },
+  { module: "math", name: "clamp", takes: "min number max", job: Do.Clamp },
+  { module: "math", name: "compatible", takes: "number1 number2", job: Do.Compatible },
+  { module: "math", name: "cos", takes: "number", job: Do.One },
+  { module: "math", name: "div", takes: "number1 number2", job: Do.Div },
+  { module: "math", name: "floor", takes: "number", job: Do.Floor },
+  { module: "math", name: "hypot", takes: "numbers...", job: Do.Hypot },
+  { module: "math", name: "is-unitless", takes: "number", job: Do.IsUnitless },
+  { module: "math", name: "log", takes: "number base=", job: Do.Log },
+  { module: "math", name: "max", takes: "numbers...", job: Do.Max },
+  { module: "math", name: "min", takes: "numbers...", job: Do.Min },
+  { module: "math", name: "percentage", takes: "number", job: Do.Percentage },
+  { module: "math", name: "pow", takes: "base exponent", job: Do.Pow },
+  { module: "math", name: "random", takes: "limit=", job: Do.Random },
+  { module: "math", name: "round", takes: "number", job: Do.Round },
+  { module: "math", name: "sin", takes: "number", job: Do.One },
+  { module: "math", name: "sqrt", takes: "number", job: Do.One },
+  { module: "math", name: "tan", takes: "number", job: Do.One },
+  { module: "math", name: "unit", takes: "number", job: Do.Unit },
+  { module: "meta", name: "accepts-content", takes: "mixin", job: Do.AcceptsContent },
+  { module: "meta", name: "calc-args", takes: "calc", job: Do.CalcArgs },
+  { module: "meta", name: "calc-name", takes: "calc", job: Do.CalcName },
+  { module: "meta", name: "call", takes: "function args...", job: Do.Call },
+  { module: "meta", name: "content-exists", takes: "", job: Do.ContentExists },
+  { module: "meta", name: "feature-exists", takes: "feature", job: Do.FeatureExists },
+  { module: "meta", name: "function-exists", takes: "name module=", job: Do.FunctionExists },
+  { module: "meta", name: "get-function", takes: "name css=false module=", job: Do.GetFunction },
+  { module: "meta", name: "get-mixin", takes: "name module=", job: Do.GetMixin },
+  { module: "meta", name: "global-variable-exists", takes: "name module=", job: Do.GlobalVariableExists },
+  { module: "meta", name: "inspect", takes: "value", job: Do.Inspect },
+  { module: "meta", name: "keywords", takes: "args", job: Do.Keywords },
+  { module: "meta", name: "mixin-exists", takes: "name module=", job: Do.MixinExists },
+  { module: "meta", name: "module-functions", takes: "module", job: Do.ModuleFunctions },
+  { module: "meta", name: "module-mixins", takes: "module", job: Do.ModuleMixins },
+  { module: "meta", name: "module-variables", takes: "module", job: Do.ModuleVariables },
+  { module: "meta", name: "type-of", takes: "value", job: Do.TypeOf },
+  { module: "meta", name: "variable-exists", takes: "name", job: Do.VariableExists },
+  { module: "selector", name: "append", takes: "selectors...", job: Do.SelectorAppend },
+  { module: "selector", name: "extend", takes: "selector extendee extender", job: Do.SelectorExtend },
+  { module: "selector", name: "is-superselector", takes: "super sub", job: Do.IsSuperselector },
+  { module: "selector", name: "nest", takes: "selectors...", job: Do.SelectorNest },
+  { module: "selector", name: "parse", takes: "selector", job: Do.SelectorParse },
+  { module: "selector", name: "replace", takes: "selector original replacement", job: Do.SelectorReplace },
+  { module: "selector", name: "simple-selectors", takes: "selector", job: Do.SimpleSelectors },
+  { module: "selector", name: "unify", takes: "selector1 selector2", job: Do.SelectorUnify },
+  { module: "string", name: "index", takes: "string substring", job: Do.StrIndex },
+  { module: "string", name: "insert", takes: "string insert index", job: Do.StrInsert },
+  { module: "string", name: "length", takes: "string", job: Do.StrLength },
+  { module: "string", name: "quote", takes: "string", job: Do.Quote },
+  { module: "string", name: "slice", takes: "string start-at end-at=-1", job: Do.StrSlice },
+  { module: "string", name: "split", takes: "string separator limit=", job: Do.StrSplit },
+  { module: "string", name: "to-lower-case", takes: "string", job: Do.ToLowerCase },
+  { module: "string", name: "to-upper-case", takes: "string", job: Do.ToUpperCase },
+  { module: "string", name: "unique-id", takes: "", job: Do.UniqueId },
+  { module: "string", name: "unquote", takes: "string", job: Do.Unquote },
+]
+
+/// The place in `BUILTINS`, or -1. The module of those that are there without `@use` is empty.
+export function builtinNamed(module: string, name: string): i64 {
+  let low = 0
+  let high = BUILTINS.length
+  while (low < high) {
+    const middle = (low + high) / 2
+    const one = BUILTINS[middle]
+    if (one.module < module || one.module == module && one.name < name) low = middle + 1
+    else high = middle
+  }
+  return low < BUILTINS.length && BUILTINS[low].module == module && BUILTINS[low].name == name ? low : -1
+}
+
+extend Heap {
+  // ---- giving a function its values ----
+
+  /// What is on the stack from `from` on are `count` values, and then names, each followed by its value. Puts all in the order that the function
+  /// takes them, and says which of its ways that is.
+  mut bind(takes: string, from: i64, count: i64): i64 {
+    const names = (this.stack.length - from - count) / 2
+    let way = 0
+    let best = 0
+    for (const one of takes.split("|")) {
+      if (this.suits(one, from, count, names)) { best = way; break }
+      way++
+    }
+    way = 0
+    for (const one of takes.split("|")) {
+      if (way == best) this.arrange(one, from, count, names)
+      way++
+    }
+    return best
+  }
+  suits(takes: string, from: i64, count: i64, names: i64): bool {
+    let at = 0
+    let used = 0
+    if (takes != "") {
+      for (const part of takes.split(" ")) {
+        if (part.endsWith("...")) return true
+        const equal = part.indexOf("=")
+        const isNamed = this.named(equal == null ? part : part.slice(0, equal), from + count, names) >= 0
+        if (at < count) { if (isNamed) return false }
+        else if (isNamed) used++
+        else if (equal == null) return false
+        at++
+      }
+    }
+    return count <= at && used == names
+  }
+  /// Where the value with this name is on the stack, or -1.
+  named(name: string, from: i64, names: i64): i64 {
+    for (let i = 0; i < names; i++) if (this.text(this.stack[from + i * 2]) == name) return from + i * 2 + 1
+    return -1
+  }
+  mut arrange(takes: string, from: i64, count: i64, names: i64) {
+    let at = 0
+    let used = 0
+    const start = this.stack.length
+    if (takes != "") {
+      for (const part of takes.split(" ")) {
+        if (part.endsWith("...")) {
+          const list = this.restOf(from + at, from + count, from + count, start, takes)
+          this.stack.push(list)
+          at++
+          used = names
+          if (count > at) at = count
+          break
+        }
+        const equal = part.indexOf("=")
+        const name = equal == null ? part : part.slice(0, equal)
+        const spot = names == 0 ? -1 : this.named(name, from + count, names)
+        if (at < count) {
+          if (spot >= 0) this.fail(`$${name} is there twice`)
+          const own = this.stack[from + at]
+          this.stack.push(own)
+        } else if (spot >= 0) {
+          const own = this.stack[spot]
+          this.stack.push(own)
+          used++
+        } else if (equal == null) {
+          this.fail(`$${name} is missing`)
+          this.stack.push(nothing())
+        } else {
+          const own = this.usual(part.slice(equal + 1, part.length))
+          this.stack.push(own)
+        }
+        at++
+      }
+    }
+    if (count > at) this.fail(`this takes ${at} value${at == 1 ? "" : "s"}, and got ${count}`)
+    else if (used < names) {
+      for (let i = 0; i < names; i++) {
+        const name = this.text(this.stack[from + count + i * 2])
+        if (!` ${takes.replaceAll("=", " ")} `.includes(` ${name} `)) { this.fail(`there is no $${name} here`); break }
+      }
+    }
+    this.moveDown(from, start)
+  }
+  /// Takes away what is on the stack between both.
+  mut moveDown(from: i64, start: i64) {
+    const more = this.stack.length - start
+    for (let i = 0; i < more; i++) {
+      const own = this.stack[start + i]
+      this.stack[from + i] = own
+    }
+    while (this.stack.length > from + more) this.stack.pop()
+  }
+  /// A list of what is on the stack between `from` and `to`, and behind it a map of the names that are between `names` and `end` and that the
+  /// function does not know: `takes` has those that it does.
+  mut restOf(from: i64, to: i64, names: i64, end: i64, takes: string): Value {
+    const mark = this.stack.length
+    for (let i = names; i < end; i += 2) {
+      const name = this.stack[i]
+      if (` ${takes} `.includes(` ${this.text(name)} `) || ` ${takes} `.includes(` ${this.text(name)}=`)) continue
+      const own = this.stack[i + 1]
+      this.stack.push(name)
+      this.stack.push(own)
+    }
+    const map = this.takenAs(mark, 0, Type.Map)
+    const start = this.items.length as u32
+    for (let i = from; i < to; i++) this.items.push(this.stack[i])
+    const list: Value = { type: Type.List, flags: (COMMA | ARGS) as u8, start, end: this.items.length as u32 }
+    this.items.push(map)
+    return list
+  }
+  mut usual(text: string): Value {
+    switch (text) {
+      case "": return nothing()
+      case "50%": return numeric(50.0, PERCENT)
+      case "100%": return numeric(100.0, PERCENT)
+      case "1": return numeric(1.0)
+      case "-1": return numeric(-1.0)
+      case "false": return truth(false)
+      default: return this.word(text)
+    }
+  }
+
+  // ---- what a value has to be ----
+
+  mut asNumber(value: Value, name: string): Value {
+    if (value.type != Type.Number) this.fail(`$${name}: ${this.shown(value)} is no number`)
+    return numeric(value.number, value.unit)
+  }
+  mut asWhole(value: Value, name: string): i64 {
+    const own = this.asNumber(value, name)
+    if (!isWhole(own.number)) this.fail(`$${name}: ${this.shown(value)} is no whole number`)
+    return isWhole(own.number) ? round(own.number) as i64 : 0
+  }
+  mut asBare(value: Value, name: string): f64 {
+    const own = this.asNumber(value, name)
+    if (own.unit != 0) this.fail(`$${name}: ${this.shown(value)} should have no unit`)
+    return own.number
+  }
+  mut asText(value: Value, name: string): string {
+    if (!isWord(value)) {
+      this.fail(`$${name}: ${this.shown(value)} is no text`)
+      return ""
+    }
+    return this.text(value).clone()
+  }
+  /// One without quotes, such as the name of a color space.
+  mut asWord(value: Value, name: string): string {
+    if (value.type == Type.Quoted) this.fail(`$${name}: ${this.shown(value)} should have no quotes`)
+    return this.asText(value, name)
+  }
+  mut asMap(value: Value, name: string): Value {
+    if (value.type == Type.Map) return value
+    if (!this.isMap(value)) this.fail(`$${name}: ${this.shown(value)} is no map`)
+    return { type: Type.Map }
+  }
+  mut asPaint(value: Value, name: string): Paint {
+    if (value.type == Type.Color) return this.paint(value)
+    this.fail(`$${name}: ${this.shown(value)} is no color`)
+    return { space: Space.Rgb }
+  }
+  mut asSpace(value: Value, name: string): Space {
+    const text = lower(this.asWord(value, name))
+    const space = spaceNamed(text)
+    if (space != null) return space
+    this.fail(`$${name}: there is no color space ${text}`)
+    return Space.Rgb
+  }
+  /// The number, which has to be from `low` to `high`.
+  mut between(value: Value, low: f64, high: f64, name: string): f64 {
+    const own = this.asNumber(value, name)
+    if (isClose(own.number, low)) return low
+    if (isClose(own.number, high)) return high
+    if (!(own.number >= low && own.number <= high)) this.fail(`$${name}: ${this.shown(value)} is not between ${low} and ${high}`)
+    return own.number
+  }
+
+  // ---- all of them ----
+
+  /// The result of `BUILTINS[id]` with the values that `bind` has put on the stack from `from` on, where `way` is what that has said.
+  mut answer(id: i64, from: i64, way: i64): Value {
+    const { job } = BUILTINS[id]
+    const isGlobal = BUILTINS[id].module == ""
+    const name = BUILTINS[id].name
+    const none = nothing()
+    const count = this.stack.length - from
+    const a = count > 0 ? this.stack[from] : none
+    const b = count > 1 ? this.stack[from + 1] : none
+    const c = count > 2 ? this.stack[from + 2] : none
+    const d = count > 3 ? this.stack[from + 3] : none
+    switch (job) {
+      // Colors
+      case Do.Channel: {
+        const paint = this.asPaint(a, "color")
+        if (!isLegacy(paint.space)) return this.fail(`${name}() only knows the colors of rgb(), hsl() and hwb(); use color.channel() for others`)
+        const space = name == "red" || name == "green" || name == "blue" ? Space.Rgb : name == "whiteness" || name == "blackness" ? Space.Hwb : Space.Hsl
+        const at = name == "red" || name == "hue" ? 0 : name == "green" || name == "saturation" || name == "whiteness" ? 1 : 2
+        const number = part(toSpace(paint, space), at)
+        return space == Space.Rgb ? numeric(round(number)) : numeric(number, name == "hue" ? DEG : PERCENT)
+      }
+      case Do.Mix: return this.mixed(a, b, c, d)
+      case Do.Rgb: {
+        if (way == 3) return this.parts(name, a, "channels", Space.Rgb)
+        return way == 2 ? this.withAlpha(name, from, a, b) : this.fromThree(name, from, Space.Rgb)
+      }
+      case Do.Hsl: {
+        if (way == 3) return this.parts(name, a, "channels", Space.Hsl)
+        if (way < 2) return this.fromThree(name, from, Space.Hsl)
+        return this.isSpecial(a, true) || this.isSpecial(b, true) ? this.asCss(name, from) : this.fail("$lightness is missing")
+      }
+      case Do.Parts: {
+        const space = spaceNamed(name)
+        return this.parts(name, a, name == "color" ? "description" : "channels", space)
+      }
+      case Do.Hwb: {
+        if (way == 1) return this.parts(name, a, "channels", Space.Hwb)
+        const mark = this.stack.length
+        this.stack.push(a)
+        this.stack.push(b)
+        this.stack.push(c)
+        const list = this.taken(mark, SPACE)
+        return this.parts(name, this.pair(list, d, SLASH), "channels", Space.Hwb)
+      }
+      case Do.Invert: return this.inverted(a, b, c, isGlobal, from)
+      case Do.Grayscale: {
+        if (a.type == Type.Number || isGlobal && this.isSpecial(a, false)) return this.asCss(name, from)
+        const paint = this.asPaint(a, "color")
+        let gray = toSpace(paint, isLegacy(paint.space) ? Space.Hsl : Space.Oklch)
+        gray.b = 0.0
+        gray.hasB = true
+        gray.hasAlpha = true
+        return this.color(isLegacy(paint.space) ? into(gray, paint.space) : toSpace(gray, paint.space))
+      }
+      case Do.AdjustHue: {
+        const by = this.degrees(b, "degrees")
+        return this.shifted(a, name, 0, by)
+      }
+      case Do.Lighten: return this.shifted(a, name, 2, this.between(b, 0.0, 100.0, "amount"))
+      case Do.Darken: return this.shifted(a, name, 2, 0.0 - this.between(b, 0.0, 100.0, "amount"))
+      case Do.Desaturate: return this.shifted(a, name, 1, 0.0 - this.between(b, 0.0, 100.0, "amount"))
+      case Do.Saturate: {
+        if (way == 1) return this.shifted(a, name, 1, this.between(b, 0.0, 100.0, "amount"))
+        if (!this.isSpecial(a, false)) this.asNumber(a, "amount")
+        return this.asCss(name, from)
+      }
+      case Do.Opacify: return this.shifted(a, name, 3, this.between(b, 0.0, 1.0, "amount"))
+      case Do.Transparentize: return this.shifted(a, name, 3, 0.0 - this.between(b, 0.0, 1.0, "amount"))
+      case Do.Removed: return this.fail(`there is no color.${name}(); use color.adjust() instead`)
+      case Do.Alpha: {
+        // `alpha(opacity=20)` is a filter of old browsers.
+        const all = way == 0 ? 1 : this.countOf(a)
+        let isFilter = all > 0
+        for (let i = 0; i < all; i++) {
+          const one = way == 0 ? a : this.item(a.start as i64 + i)
+          if (one.type != Type.Text || !isFilterPart(this.text(one))) isFilter = false
+        }
+        if (isFilter) {
+          if (way == 0) return this.asCss(name, from)
+          let text = ""
+          this.write(a, mut text, Look.Css)
+          return this.word(`${name}(${text})`)
+        }
+        if (way == 1) return this.fail(all == 0 ? "$color is missing" : `this takes 1 value, and got ${all}`)
+        const paint = this.asPaint(a, "color")
+        if (!isLegacy(paint.space)) return this.fail("alpha() only knows the colors of rgb(), hsl() and hwb(); use color.channel() for others")
+        return numeric(paint.alpha)
+      }
+      case Do.Opacity: {
+        if (a.type == Type.Number || isGlobal && this.isSpecial(a, false)) return this.asCss(name, from)
+        const paint = this.asPaint(a, "color")
+        return numeric(paint.alpha)
+      }
+      case Do.Complement: {
+        const paint = this.asPaint(a, "color")
+        const space = isLegacy(paint.space) && b.type == Type.Null ? Space.Hsl : this.asSpace(b, "space")
+        if (!isPolar(space)) return this.fail(`$space: ${spaceName(space)} has no hue`)
+        let own = b.type == Type.Null ? into(paint, space) : toSpace(paint, space)
+        const at = isLegacy(space) ? 0 : 2
+        if (!has(own, at)) return this.missing(own, "hue")
+        own = put(own, at, part(own, at) + 180.0)
+        return this.color(into(tidy(own), paint.space))
+      }
+      case Do.IeHex: {
+        const { a: red, b: green, c: blue, alpha } = mapped(toSpace(this.asPaint(a, "color"), Space.Rgb))
+        return this.word(upper(`#${twoDigits(alpha * 255.0)}${twoDigits(red)}${twoDigits(green)}${twoDigits(blue)}`))
+      }
+      case Do.Adjust: case Do.Scale: case Do.Change: return this.updated(job, a, b)
+      case Do.SpaceOf: {
+        const paint = this.asPaint(a, "color")
+        return this.word(spaceName(paint.space))
+      }
+      case Do.ToSpace: {
+        const paint = this.asPaint(a, "color")
+        const space = this.asSpace(b, "space")
+        return space == paint.space ? a : this.color(into(paint, space))
+      }
+      case Do.IsLegacy: {
+        const paint = this.asPaint(a, "color")
+        return truth(isLegacy(paint.space))
+      }
+      case Do.IsMissing: {
+        const paint = this.asPaint(a, "color")
+        const at = this.channelAt(paint, b)
+        return truth(at == 3 ? !paint.hasAlpha : !has(paint, at))
+      }
+      case Do.IsInGamut: return truth(inGamut(this.inSpace(a, b)))
+      case Do.IsPowerless: {
+        const paint = this.inSpace(a, c)
+        const at = this.channelAt(paint, b)
+        const { space } = paint
+        if (at == 0) return truth(space == Space.Hsl && isClose(paint.b, 0.0) || space == Space.Hwb && !isLess(paint.b + paint.c, 100.0))
+        return truth(at == 2 && (space == Space.Lch || space == Space.Oklch) && isClose(paint.b, 0.0))
+      }
+      case Do.ToGamut: {
+        const paint = this.asPaint(a, "color")
+        const space = b.type == Type.Null ? paint.space : this.asSpace(b, "space")
+        if (c.type == Type.Null) return this.fail("$method has to be there, such as `$method: local-minde`")
+        const method = this.asWord(c, "method")
+        if (method != "clip" && method != "local-minde") return this.fail(`$method: there is no ${method}`)
+        if (!isBounded(space)) return a
+        const own = toSpace(paint, space)
+        if (inGamut(own) && space == paint.space) return a
+        return this.color(into(inGamut(own) ? own : method == "clip" ? clipped(own) : mapped(own), paint.space))
+      }
+      case Do.ChannelOf: {
+        const paint = this.inSpace(a, c)
+        const at = this.channelAt(paint, b)
+        if (at == 3) return numeric(paint.alpha)
+        const one = channel(paint.space, at)
+        if (one.isPercent) return numeric(part(paint, at) * 100.0 / one.high, PERCENT)
+        return numeric(part(paint, at), one.isAngle ? DEG : 0)
+      }
+      case Do.Same: {
+        const one = this.asPaint(a, "color1")
+        const two = this.asPaint(b, "color2")
+        const x = one.space == two.space ? one : toSpace(filled(one), Space.XyzD65)
+        const y = one.space == two.space ? two : toSpace(filled(two), Space.XyzD65)
+        return truth(isClose(x.a, y.a) && isClose(x.b, y.b) && isClose(x.c, y.c) && isClose(x.alpha, y.alpha))
+      }
+
+      // Lists
+      case Do.Length: return numeric(this.countOf(a) as f64)
+      case Do.Nth: {
+        const at = this.placeIn(a, b)
+        return this.problem == "" ? this.itemOf(a, at) : none
+      }
+      case Do.SetNth: {
+        const at = this.placeIn(a, b)
+        if (this.problem != "") return none
+        const mark = this.stack.length
+        this.pushItems(a)
+        this.stack[mark + at] = c
+        return this.taken(mark, this.styleOf(a, this.separatorOf(a)))
+      }
+      case Do.Join: {
+        const separator = this.separatorOf(a) != 0 ? this.separatorOf(a) : this.separatorOf(b)
+        const style = this.separatorNamed(c, separator)
+        const isAuto = isWord(d) && this.text(d) == "auto"
+        const mark = this.stack.length
+        this.pushItems(a)
+        this.pushItems(b)
+        return this.taken(mark, style | ((isAuto ? this.hasBrackets(a) : isTrue(d)) ? BRACKETS : 0))
+      }
+      case Do.Append: {
+        const style = this.separatorNamed(c, this.separatorOf(a))
+        const mark = this.stack.length
+        this.pushItems(a)
+        this.stack.push(b)
+        return this.taken(mark, this.styleOf(a, style))
+      }
+      case Do.Zip: {
+        const lists = this.countOf(a)
+        let shortest = lists == 0 ? 0 : -1
+        for (let i = 0; i < lists; i++) {
+          const size = this.countOf(this.item(a.start as i64 + i))
+          if (shortest < 0 || size < shortest) shortest = size
+        }
+        const mark = this.stack.length
+        for (let i = 0; i < shortest; i++) {
+          const row = this.stack.length
+          for (let k = 0; k < lists; k++) {
+            const list = this.item(a.start as i64 + k)
+            const own = this.itemOf(list, i)
+            this.stack.push(own)
+          }
+          const made = this.taken(row, SPACE)
+          this.stack.push(made)
+        }
+        return this.taken(mark, COMMA)
+      }
+      case Do.Index: {
+        for (let i = 0; i < this.countOf(a); i++) {
+          const own = this.itemOf(a, i)
+          if (this.same(own, b)) return numeric((i + 1) as f64)
+        }
+        return none
+      }
+      case Do.IsBracketed: return truth(this.hasBrackets(a))
+      case Do.Separator: {
+        const separator = this.separatorOf(a)
+        return this.word(separator == COMMA ? "comma" : separator == SLASH ? "slash" : "space")
+      }
+      case Do.Slash: {
+        if (this.countOf(a) < 2) return this.fail("this needs at least two values")
+        return { type: Type.List, flags: SLASH as u8, start: a.start, end: a.end }
+      }
+
+      // Maps
+      case Do.MapGet: case Do.MapHasKey: {
+        let map = this.asMap(a, "map")
+        let key = b
+        for (let i = 0; i <= this.countOf(c); i++) {
+          if (i > 0) {
+            const at = this.keyAt(map, key)
+            const next = at < 0 ? none : this.item(at + 1)
+            if (next.type != Type.Map) return job == Do.MapGet ? none : truth(false)
+            map = next
+            key = this.item(c.start as i64 + i - 1)
+          }
+        }
+        const at = this.keyAt(map, key)
+        if (job == Do.MapHasKey) return truth(at >= 0)
+        return at < 0 ? none : this.item(at + 1)
+      }
+      case Do.MapSet: {
+        const map = this.asMap(a, "map")
+        if (way == 0) return this.withKey(map, b, c)
+        const keys = this.countOf(b) - 1
+        if (keys < 1) return this.fail(keys < 0 ? "there should be a key" : "there should be a value")
+        return this.modified(map, b.start as i64, keys, this.item(b.end as i64 - 1), Do.MapSet)
+      }
+      case Do.MapMerge: {
+        const map = this.asMap(a, "map1")
+        if (way == 0) return this.merged(map, this.asMap(b, "map2"), false)
+        const keys = this.countOf(b) - 1
+        if (keys < 1) return this.fail(keys < 0 ? "there should be a key" : "there should be a map")
+        return this.modified(map, b.start as i64, keys, this.asMap(this.item(b.end as i64 - 1), "map2"), Do.MapMerge)
+      }
+      case Do.MapDeepMerge: {
+        const one = this.asMap(a, "map1")
+        return this.merged(one, this.asMap(b, "map2"), true)
+      }
+      case Do.MapRemove: {
+        let map = this.asMap(a, "map")
+        if (way == 0) return map
+        map = this.withoutKey(map, b)
+        for (let i = c.start; i < c.end; i++) map = this.withoutKey(map, this.item(i))
+        return map
+      }
+      case Do.MapDeepRemove: {
+        const map = this.asMap(a, "map")
+        const mark = this.stack.length
+        this.stack.push(b)
+        this.pushItems(c)
+        const keys = this.taken(mark, COMMA)
+        return this.modified(map, keys.start as i64, this.countOf(keys) - 1, this.item(keys.end as i64 - 1), Do.MapDeepRemove)
+      }
+      case Do.MapKeys: case Do.MapValues: {
+        const map = this.asMap(a, "map")
+        const mark = this.stack.length
+        for (let i = map.start as i64 + (job == Do.MapKeys ? 0 : 1); i < map.end as i64; i += 2) this.stack.push(this.items[i])
+        return this.taken(mark, COMMA)
+      }
+
+      // Numbers
+      case Do.Abs: { const own = this.asNumber(a, "number"); return numeric(abs(own.number), own.unit) }
+      case Do.Ceil: { const own = this.asNumber(a, "number"); return numeric(ceil(own.number), own.unit) }
+      case Do.Floor: { const own = this.asNumber(a, "number"); return numeric(floor(own.number), own.unit) }
+      case Do.Round: { const own = this.asNumber(a, "number"); return numeric(round(own.number), own.unit) }
+      case Do.Max: case Do.Min: {
+        if (this.countOf(a) == 0) return this.fail("this needs at least one value")
+        let best = this.asNumber(this.item(a.start), "numbers")
+        for (let i = a.start + 1; i < a.end; i++) {
+          const one = this.asNumber(this.item(i), "numbers")
+          if (this.problem != "") return none
+          if (isTrue(this.calculate(job == Do.Max ? "<" : ">", best, one))) best = one
+        }
+        return best
+      }
+      case Do.Hypot: {
+        if (this.countOf(a) == 0) return this.fail("this needs at least one value")
+        const first = this.asNumber(this.item(a.start), "numbers")
+        let sum = 0.0
+        for (let i = a.start; i < a.end; i++) {
+          const one = this.asNumber(this.item(i), "numbers")
+          const number = this.inUnitOf(one, first)
+          sum += number * number
+        }
+        return numeric(sqrt(sum), first.unit)
+      }
+      case Do.Clamp: {
+        const low = this.asNumber(a, "min")
+        const own = this.asNumber(b, "number")
+        const high = this.asNumber(c, "max")
+        this.inUnitOf(own, low)
+        this.inUnitOf(high, low)
+        return this.problem == "" ? this.clamped(low, own, high) : none
+      }
+      case Do.Percentage: return numeric(this.asBare(a, "number") * 100.0, PERCENT)
+      case Do.Random: {
+        if (a.type == Type.Null) return numeric((this.chance() >> 11) as f64 / 9007199254740992.0)
+        const limit = this.asWhole(a, "limit")
+        if (limit < 1) return this.fail(`$limit: ${limit} has to be at least 1`)
+        return numeric((this.chance() % limit as u64 + 1) as f64)
+      }
+      case Do.Unit: {
+        const own = this.asNumber(a, "number")
+        return this.quoted(this.unitText(own))
+      }
+      case Do.Compatible: {
+        const one = this.asNumber(a, "number1")
+        const two = this.asNumber(b, "number2")
+        return truth(one.unit == 0 || two.unit == 0 || this.ratio(one.unit, two.unit) != null)
+      }
+      case Do.IsUnitless: { const own = this.asNumber(a, "number"); return truth(own.unit == 0) }
+      case Do.Div: return this.operate("/", plainNumber(a), plainNumber(b))
+      case Do.Log: {
+        const own = this.asNumber(a, "number")
+        return b.type == Type.Null ? this.logarithm(own, own, false) : this.logarithm(own, this.asNumber(b, "base"), true)
+      }
+      case Do.Pow: {
+        const base = this.asNumber(a, "base")
+        return this.power(base, this.asNumber(b, "exponent"))
+      }
+      case Do.One: return this.withOne(name, this.asNumber(a, "number"))
+      case Do.Atan2: {
+        const y = this.asNumber(a, "y")
+        const x = this.asNumber(b, "x")
+        if ((y.unit == 0) != (x.unit == 0)) return this.fail(`the units of ${this.shown(y)} and ${this.shown(x)} do not fit together`)
+        return this.angle(y, x)
+      }
+
+      // Texts
+      case Do.Unquote: { this.asText(a, "string"); return { type: Type.Text, start: a.start, end: a.end } }
+      case Do.Quote: { this.asText(a, "string"); return { type: Type.Quoted, start: a.start, end: a.end } }
+      case Do.ToUpperCase: return this.letters(upper(this.asText(a, "string")), a.type)
+      case Do.ToLowerCase: return this.letters(lower(this.asText(a, "string")), a.type)
+      case Do.UniqueId: {
+        let number = this.chance() % 2176782336
+        let text = ""
+        for (let i = 0; i < 6; i++) {
+          const digit = (number % 36) as i64
+          text = "0123456789abcdefghijklmnopqrstuvwxyz".slice(digit, digit + 1) + text
+          number /= 36
+        }
+        return this.word(`u${text}`)
+      }
+      case Do.StrLength: return numeric(lettersIn(this.asText(a, "string")) as f64)
+      case Do.StrInsert: {
+        const text = this.asText(a, "string")
+        const more = this.asText(b, "insert")
+        this.asBare(c, "index")
+        let at = this.asWhole(c, "index")
+        const size = lettersIn(text)
+        if (at < 0) at = size + at + 2 > 0 ? size + at + 2 : 0
+        const spot = byteAt(text, at == 0 ? 0 : at - 1 < size ? at - 1 : size)
+        return this.letters(`${text.slice(0, spot)}${more}${text.slice(spot, text.length)}`, a.type)
+      }
+      case Do.StrIndex: {
+        const text = this.asText(a, "string")
+        const at = text.indexOf(this.asText(b, "substring"))
+        return at == null ? none : numeric((lettersIn(text.slice(0, at)) + 1) as f64)
+      }
+      case Do.StrSlice: {
+        const text = this.asText(a, "string")
+        this.asBare(b, "start-at")
+        this.asBare(c, "end-at")
+        const start = this.asWhole(b, "start-at")
+        const end = this.asWhole(c, "end-at")
+        const size = lettersIn(text)
+        const first = start == 0 ? 0 : start > 0 ? (start - 1 < size ? start - 1 : size) : size + start > 0 ? size + start : 0
+        let last = end == 0 ? -1 : end > 0 ? (end - 1 < size ? end - 1 : size) : size + end
+        if (last == size) last--
+        if (last < first) return this.letters("", a.type)
+        return this.letters(text.slice(byteAt(text, first), byteAt(text, last + 1)), a.type)
+      }
+      case Do.StrSplit: {
+        const text = this.asText(a, "string")
+        const separator = this.asText(b, "separator")
+        const limit = c.type == Type.Null ? -1 : this.asWhole(c, "limit")
+        if (c.type != Type.Null && limit < 1) return this.fail(`$limit: ${limit} has to be at least 1`)
+        const mark = this.stack.length
+        let done = 0
+        let pieces = 0
+        while (text != "" && done <= text.length) {
+          let next = separator == "" ? (done < text.length ? done + byteAt(text.slice(done, text.length), 1) : text.length) : text.indexOf(separator, done) ?? text.length
+          if (separator != "" && pieces == limit) next = text.length
+          const own = this.letters(text.slice(done, next), a.type)
+          this.stack.push(own)
+          pieces++
+          if (next == text.length) break
+          done = next + separator.length
+        }
+        return this.taken(mark, COMMA | BRACKETS)
+      }
+
+      // Values
+      case Do.FeatureExists: {
+        const feature = this.asText(a, "feature")
+        return truth(feature == "global-variable-shadowing" || feature == "extend-selector-pseudoclass" || feature == "units-level-3" || feature == "at-error" || feature == "custom-property")
+      }
+      case Do.Inspect: return this.word(this.shown(a))
+      case Do.TypeOf: return this.word(typeName(a))
+      case Do.Keywords: {
+        if (a.type != Type.List || (a.flags & ARGS) == 0) return this.fail(`$args: ${this.shown(a)} did not come from a \`$rest...\``)
+        return this.item(a.end)
+      }
+      case Do.CalcName: {
+        if (a.type != Type.Calc) return this.fail(`$calc: ${this.shown(a)} is no calculation`)
+        const { start, end } = this.item(a.start)
+        return { type: Type.Quoted, start, end }
+      }
+      case Do.CalcArgs: {
+        if (a.type != Type.Calc) return this.fail(`$calc: ${this.shown(a)} is no calculation`)
+        const mark = this.stack.length
+        for (let i = a.start + 1; i < a.end; i++) {
+          const own = this.item(i)
+          const shown = own.type == Type.Operation ? this.word(this.shown(own)) : own
+          this.stack.push(shown)
+        }
+        return this.taken(mark, COMMA)
+      }
+      // The compiler answers these itself.
+      default: return none
+    }
+  }
+
+  // ---- lists and maps ----
+
+  mut pushItems(list: Value) {
+    for (let i = 0; i < this.countOf(list); i++) {
+      const own = this.itemOf(list, i)
+      this.stack.push(own)
+    }
+  }
+  styleOf(list: Value, separator: i64): i64 { return separator | (this.hasBrackets(list) ? BRACKETS : 0) }
+  mut separatorNamed(value: Value, usual: i64): i64 {
+    switch (this.asText(value, "separator")) {
+      case "auto": return usual == 0 ? SPACE : usual
+      case "space": return SPACE
+      case "comma": return COMMA
+      case "slash": return SLASH
+      default: {
+        this.fail("$separator should be space, comma, slash or auto")
+        return SPACE
+      }
+    }
+  }
+  /// The place of `$n`, where -1 is the last one.
+  mut placeIn(list: Value, n: Value): i64 {
+    const at = this.asWhole(n, "n")
+    const size = this.countOf(list)
+    if (this.problem == "" && (at == 0 || at > size || at < -size)) this.fail(`$n: there is no item ${at} in a list of ${size}`)
+    return at < 0 ? size + at : at - 1
+  }
+
+  mut withKey(map: Value, key: Value, value: Value): Value {
+    const at = this.keyAt(map, key)
+    const mark = this.stack.length
+    for (let i = map.start as i64; i < map.end as i64; i++) this.stack.push(this.items[i])
+    if (at >= 0) this.stack[mark + at + 1 - map.start as i64] = value
+    else { this.stack.push(key); this.stack.push(value) }
+    return this.takenAs(mark, 0, Type.Map)
+  }
+  mut withoutKey(map: Value, key: Value): Value {
+    const at = this.keyAt(map, key)
+    if (at < 0) return map
+    const mark = this.stack.length
+    for (let i = map.start as i64; i < map.end as i64; i++) if (i != at && i != at + 1) this.stack.push(this.items[i])
+    return this.takenAs(mark, 0, Type.Map)
+  }
+  mut merged(one: Value, two: Value, isDeep: bool): Value {
+    if (one.start == one.end) return two
+    if (two.start == two.end) return one
+    const mark = this.stack.length
+    for (let i = one.start as i64; i < one.end as i64; i++) this.stack.push(this.items[i])
+    for (let i = two.start as i64; i < two.end as i64; i += 2) {
+      const key = this.item(i)
+      let own = this.item(i + 1)
+      const at = this.keyAt(one, key)
+      if (at < 0) { this.stack.push(key); this.stack.push(own); continue }
+      const old = this.item(at + 1)
+      if (isDeep && this.isMap(old) && this.isMap(own)) own = this.merged(this.asMap(old, "map1"), this.asMap(own, "map2"), true)
+      this.stack[mark + at + 1 - one.start as i64] = own
+    }
+    return this.takenAs(mark, 0, Type.Map)
+  }
+  /// The map with something else at the end of `count` keys, which are in `items` from `keys` on.
+  mut modified(map: Value, keys: i64, count: i64, value: Value, job: Do): Value {
+    if (count == 0) return this.withoutKey(map, value)
+    const key = this.item(keys)
+    const at = this.keyAt(map, key)
+    const old = at < 0 ? nothing() : this.item(at + 1)
+    if (count == 1 && job == Do.MapSet) return this.withKey(map, key, value)
+    if (count == 1 && job == Do.MapMerge) return this.withKey(map, key, this.isMap(old) ? this.merged(this.asMap(old, "map"), value, false) : value)
+    if (!this.isMap(old) && job == Do.MapDeepRemove) return map
+    return this.withKey(map, key, this.modified(this.isMap(old) ? this.asMap(old, "map") : { type: Type.Map }, keys + 1, count - 1, value, job))
+  }
+
+  // ---- numbers ----
+
+  mut inUnitOf(value: Value, other: Value): f64 {
+    const number = (value.unit == 0) != (other.unit == 0) ? null : this.inUnit(value, other.unit)
+    if (number == null) this.fail(`the units of ${this.shown(value)} and ${this.shown(other)} do not fit together`)
+    return number ?? 0.0
+  }
+  /// Any number.
+  mut chance(): u64 {
+    if (this.random == 0) this.random = now() as u64
+    this.random += 0x9e3779b97f4a7c15
+    let z = this.random
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    return z ^ (z >> 31)
+  }
+
+  // ---- colors ----
+
+  /// The call as it is, for the browser.
+  mut asCss(name: string, from: i64): Value {
+    let out = `${name}(`
+    for (let i = from; i < this.stack.length; i++) {
+      if (i > from) out.push(", ")
+      const own = this.stack[i]
+      this.write(own, mut out, Look.Css)
+    }
+    out.push(")")
+    return this.word(out)
+  }
+  isNone(value: Value): bool { return value.type == Type.Text && value.end - value.start == 4 && lower(this.text(value)) == "none" }
+  mut missing(paint: Paint, name: string): Value {
+    const own = this.color(paint)
+    return this.fail(`$${name}: ${this.shown(own)} has none, and nobody has decided yet what this means`)
+  }
+  mut inSpace(value: Value, space: Value): Paint {
+    const paint = this.asPaint(value, "color")
+    return space.type == Type.Null ? paint : toSpace(paint, this.asSpace(space, "space"))
+  }
+  /// The number of a channel by its name, where 3 is how opaque a color is.
+  mut channelAt(paint: Paint, value: Value): i64 {
+    const name = this.asText(value, "channel")
+    if (value.type == Type.Text) this.fail(`$channel: ${name} should have quotes`)
+    if (name == "alpha") return 3
+    for (let i = 0; i < 3; i++) if (channel(paint.space, i).name == name) return i
+    this.fail(`$channel: ${spaceName(paint.space)} has no ${name}`)
+    return 0
+  }
+  mut degrees(value: Value, name: string): f64 {
+    const own = this.asNumber(value, name)
+    return this.inUnit(own, DEG) ?? own.number
+  }
+  mut portion(value: Value, most: f64, name: string): f64 {
+    if (value.unit == 0) return value.number
+    if (value.unit != PERCENT) this.fail(`$${name}: ${this.shown(value)} should have the unit % or none`)
+    return most * value.number / 100.0
+  }
+  /// The number of a channel. With `clamps`, those that cannot be so large are the largest one instead.
+  mut channelFrom(one: Channel, value: Value, clamps: bool): f64 {
+    if (one.isAngle) {
+      const own = this.inUnit(value, DEG)
+      if (own == null) this.fail(`$${one.name}: ${this.shown(value)} is no angle`)
+      return modulo(own ?? 0.0, 360.0)
+    }
+    if (one.needsPercent && value.unit != PERCENT) this.fail(`$${one.name}: ${this.shown(value)} should have the unit %`)
+    const number = this.portion(value, one.high, one.name)
+    if (!clamps) return number
+    if (one.clampsLow && !(number >= one.low)) return one.low
+    return one.clampsHigh && number > one.high ? one.high : number
+  }
+  /// A color of three values that are on the stack from `from` on, where `null` is `none`.
+  mut fromChannels(space: Space, from: i64, alpha: f64, hasAlpha: bool, clamps: bool, flags: i64): Value {
+    let paint: Paint = { space, alpha, hasAlpha }
+    for (let i = 0; i < 3; i++) {
+      let own = this.stack[from + i]
+      if (own.type == Type.Null) { paint = without(paint, i); continue }
+      const one = channel(space, i)
+      if (isLegacy(space) && one.isAngle) { paint = put(paint, i, this.degrees(own, one.name)); continue }
+      if (space == Space.Hsl) own = numeric(own.number, PERCENT)
+      paint = put(paint, i, this.channelFrom(one, own, clamps))
+    }
+    if (this.problem != "") return nothing()
+    if (space == Space.Hwb && paint.hasB && paint.hasC && paint.b + paint.c > 100.0) {
+      const sum = paint.b + paint.c
+      paint.b = paint.b / sum * 100.0
+      paint.c = paint.c / sum * 100.0
+    }
+    return this.color(tidy(paint), flags)
+  }
+  /// `rgb(1, 2, 3)` or `hsl(1, 2%, 3%, 0.5)`
+  mut fromThree(name: string, from: i64, space: Space): Value {
+    const count = this.stack.length - from
+    for (let i = from; i < this.stack.length; i++) if (this.isSpecial(this.stack[i], false)) return this.asCss(name, from)
+    for (let i = 0; i < 3; i++) {
+      const given = this.stack[from + i]
+      const own = this.asNumber(given, channel(space, i).name)
+      this.stack[from + i] = own
+    }
+    const last = count > 3 ? this.stack[from + 3] : numeric(1.0)
+    const alpha = limited(this.portion(this.asNumber(last, "alpha"), 1.0, "alpha"), 0.0, 1.0)
+    return this.fromChannels(space, from, alpha, true, true, space == Space.Rgb ? RGB : 0)
+  }
+  /// `rgba(red, 0.5)`
+  mut withAlpha(name: string, from: i64, first: Value, second: Value): Value {
+    if (this.isSpecial(first, true) || first.type != Type.Color && this.isSpecial(second, true)) return this.asCss(name, from)
+    const paint = this.asPaint(first, "color")
+    if (!isLegacy(paint.space)) return this.fail(`${name}() only knows the colors of rgb(), hsl() and hwb(); use color.change() for others`)
+    let own = toSpace(paint, Space.Rgb)
+    if (this.isSpecial(second, false)) {
+      let out = `${name}(`
+      this.write(numeric(own.a), mut out, Look.Css)
+      out.push(", ")
+      this.write(numeric(own.b), mut out, Look.Css)
+      out.push(", ")
+      this.write(numeric(own.c), mut out, Look.Css)
+      out.push(", ")
+      this.write(second, mut out, Look.Css)
+      return this.word(out + ")")
+    }
+    own.alpha = limited(this.portion(this.asNumber(second, "alpha"), 1.0, "alpha"), 0.0, 1.0)
+    own.hasAlpha = true
+    return this.color(own)
+  }
+
+  /// `lab(50% 20 30 / 0.5)`: all in one list. `name` is the function, and without a `space` the list starts with it.
+  mut parts(name: string, input: Value, param: string, known: Space | null): Value {
+    const from = this.stack.length
+    if (this.isSpecial(input, true)) return this.whole(name, input, from)
+    const separator = this.separatorOf(input)
+    if (separator == COMMA || this.hasBrackets(input)) return this.fail(`$${param}: ${this.shown(input)} should be a list with spaces, without brackets`)
+    let components = input
+    let alphaValue = nothing()
+    let hasAlpha = false
+    if (separator == SLASH) {
+      if (this.countOf(input) != 2) return this.fail(`$${param}: there should be only one / in ${this.shown(input)}`)
+      components = this.item(input.start)
+      alphaValue = this.item(input.start as i64 + 1)
+      hasAlpha = true
+      if (this.separatorOf(components) == COMMA || this.separatorOf(components) == SLASH || this.hasBrackets(components)) return this.fail(`$${param}: ${this.shown(components)} should be a list with spaces, without brackets`)
+      this.pushItems(components)
+    } else {
+      this.pushItems(input)
+      const last = this.stack.length > from ? this.stack[this.stack.length - 1] : nothing()
+      if (last.type == Type.Text) {
+        const text = this.text(last).clone()
+        const pieces = text.split("/")
+        if (pieces.length > 2) return this.whole(name, input, from)
+        if (pieces.length == 2) {
+          const before = this.numberOr(pieces[0])
+          this.stack[this.stack.length - 1] = before
+          alphaValue = this.numberOr(pieces[1])
+          hasAlpha = true
+        }
+      } else if (last.type == Type.Number && last.start != 0) {
+        const before = this.item(last.start as i64 - 1)
+        this.stack[this.stack.length - 1] = before
+        alphaValue = this.item(last.start)
+        hasAlpha = true
+      }
+    }
+    let first = from
+    if (this.stack.length == from) return this.fail(`$${param}: this should not be empty`)
+    const start = this.stack[from]
+    if (start.type == Type.Text && lower(this.text(start)) == "from") return this.whole(name, input, from)
+    let space = known
+    const isOpen = this.stack.length == from + 1 && this.isSpecial(start, true)
+    if (!isOpen) {
+      if (known == null) {
+        this.asWord(start, param)
+        if (!this.isSpecial(start, true)) {
+          const own = this.asSpace(start, param)
+          if (isLegacy(own) || own == Space.Lab || own == Space.Lch || own == Space.Oklab || own == Space.Oklch) return this.fail(`$${param}: color() does not know ${spaceName(own)}, use ${spaceName(own)}() instead`)
+          space = own
+        }
+        first++
+      }
+      for (let i = first; i < this.stack.length; i++) {
+        const own = this.stack[i]
+        if (own.type != Type.Number && !this.isSpecial(own, false) && !this.isNone(own)) return this.fail(`$${param}: ${this.shown(own)} is no number`)
+      }
+    }
+    const count = this.stack.length - first
+    const isSplit = count == 3 && (space == Space.Rgb || space == Space.Hsl)
+    let isSpecial = hasAlpha && this.isSpecial(alphaValue, false)
+    let alpha = 1.0
+    if (!isSpecial && hasAlpha && !this.isNone(alphaValue)) alpha = limited(this.portion(this.asNumber(alphaValue, param), 1.0, "alpha"), 0.0, 1.0)
+    if (!isSpecial && space == null) return this.whole(name, input, from)
+    for (let i = first; i < this.stack.length; i++) if (this.isSpecial(this.stack[i], false)) isSpecial = true
+    if (isSpecial) {
+      if (!isSplit) return this.whole(name, input, from)
+      if (hasAlpha) this.stack.push(alphaValue)
+      const made = this.asCss(name, first)
+      return this.leave(from, made)
+    }
+    if (count != 3) return this.fail(`$${param}: ${spaceName(space ?? Space.Rgb)} has 3 channels, and ${this.shown(input)} has ${count}`)
+    for (let i = first; i < this.stack.length; i++) if (this.stack[i].type != Type.Number) this.stack[i] = nothing()
+    const made = this.fromChannels(space ?? Space.Rgb, first, alpha, !hasAlpha || !this.isNone(alphaValue), true, space == Space.Rgb ? RGB : 0)
+    return this.leave(from, made)
+  }
+  mut whole(name: string, input: Value, from: i64): Value {
+    this.leave(from, input)
+    this.stack.push(input)
+    const made = this.asCss(name, from)
+    return this.leave(from, made)
+  }
+  /// A number with its unit, or the text itself.
+  mut numberOr(text: string): Value {
+    let end = text.length
+    while (end > 0 && !(text[end - 1] >= "0" && text[end - 1] <= "9")) end--
+    const number = end == 0 || text[0] >= "a" ? null : parseFloat(text.slice(0, end))
+    if (number == null) return this.word(text)
+    return numeric(number, this.unit(text.slice(end, text.length)))
+  }
+
+  mut mixed(first: Value, second: Value, weight: Value, method: Value): Value {
+    const one = this.asPaint(first, "color1")
+    const two = this.asPaint(second, "color2")
+    const share = this.between(weight, 0.0, 100.0, "weight") / 100.0
+    if (this.problem != "") return nothing()
+    if (method.type != Type.Null) {
+      if (this.separatorOf(method) == COMMA || this.separatorOf(method) == SLASH || this.hasBrackets(method) || this.countOf(method) == 0) return this.fail(`$method: ${this.shown(method)} is no way to mix colors`)
+      const space = this.asSpace(this.itemOf(method, 0), "method")
+      let way = Way.Shorter
+      const count = this.countOf(method)
+      if (count > 1) {
+        const name = lower(this.asWord(this.itemOf(method, 1), "method"))
+        if (name == "longer") way = Way.Longer
+        else if (name == "increasing") way = Way.Increasing
+        else if (name == "decreasing") way = Way.Decreasing
+        else if (name != "shorter") this.fail(`$method: there is no ${name} hue`)
+        if (count != 3 || lower(this.asWord(this.itemOf(method, count - 1), "method")) != "hue") this.fail(`$method: ${this.shown(method)} should end with \`hue\``)
+        if (!isPolar(space)) this.fail(`$method: ${spaceName(space)} has no hue`)
+      }
+      if (this.problem != "") return nothing()
+      if (isClose(share, 0.0)) return this.color(into(two, one.space))
+      return isClose(share, 1.0) ? first : this.color(mix(one, two, space, way, share, false))
+    }
+    if (!isLegacy(one.space) || !isLegacy(two.space)) return this.fail("$method has to be there, since one of the colors is not from rgb(), hsl() or hwb()")
+    return this.color(mixOld(one, two, share))
+  }
+
+  mut inverted(value: Value, weight: Value, space: Value, isGlobal: bool, from: i64): Value {
+    const part100 = this.asNumber(weight, "weight")
+    if (value.type == Type.Number || isGlobal && this.isSpecial(value, false)) {
+      if (part100.number != 100.0 || part100.unit != PERCENT) return this.fail("the invert() of CSS takes only one value")
+      while (this.stack.length > from + 1) this.stack.pop()
+      return this.asCss("invert", from)
+    }
+    const paint = this.asPaint(value, "color")
+    if (space.type == Type.Null) {
+      if (!isLegacy(paint.space)) return this.fail("$space has to be there, since the color is not from rgb(), hsl() or hwb()")
+      const share = this.between(weight, 0.0, 100.0, "weight") / 100.0
+      if (this.problem != "") return nothing()
+      let rgb = toSpace(paint, Space.Rgb)
+      if (!rgb.hasA || !rgb.hasB || !rgb.hasC) return this.missing(rgb, "color")
+      rgb.a = 255.0 - rgb.a
+      rgb.b = 255.0 - rgb.b
+      rgb.c = 255.0 - rgb.c
+      return this.color(toSpace(mixOld(rgb, paint, share), paint.space))
+    }
+    const own = this.asSpace(space, "space")
+    const share = this.between(weight, 0.0, 100.0, "weight") / 100.0
+    if (this.problem != "") return nothing()
+    if (isClose(share, 0.0)) return value
+    const inside = toSpace(paint, own)
+    let other = inside
+    if (own == Space.Hwb) { other.b = inside.c; other.hasB = inside.hasC; other.c = inside.b; other.hasC = inside.hasB }
+    for (let i = 0; i < 3; i++) {
+      const one = channel(own, i)
+      if (own == Space.Hwb && i > 0 || i == 1 && isPolar(own)) continue
+      if (!has(inside, i)) return this.missing(inside, one.name)
+      const old = part(inside, i)
+      other = put(other, i, one.isAngle ? modulo(old + 180.0, 360.0) : one.low < 0.0 ? 0.0 - old : one.high - old)
+    }
+    other = tidy(other)
+    return this.color(isClose(share, 1.0) ? into(other, paint.space) : mix(paint, other, own, Way.Shorter, 1.0 - share, false))
+  }
+
+  /// `lighten()` and the others of its kind: adds `by` to one channel of `hsl`, or to how opaque it is.
+  mut shifted(value: Value, name: string, at: i64, by: f64): Value {
+    const paint = this.asPaint(value, "color")
+    if (this.problem != "") return nothing()
+    if (!isLegacy(paint.space)) return this.fail(`${name}() only knows the colors of rgb(), hsl() and hwb(); use color.adjust() for others`)
+    if (at == 3) {
+      let own = paint
+      own.alpha = limited(paint.alpha + by, 0.0, 1.0)
+      own.hasAlpha = true
+      return this.color(own)
+    }
+    const hsl = filled(toSpace(paint, Space.Hsl))
+    const number = part(hsl, at) + by
+    return this.color(into(tidy(put(hsl, at, at == 0 ? number : limited(number, 0.0, 100.0))), paint.space))
+  }
+
+  /// `color.adjust()`, `color.scale()` and `color.change()`
+  mut updated(job: Do, value: Value, rest: Value): Value {
+    if (rest.start != rest.end) return this.fail("this takes only one value without a name")
+    const origin = this.asPaint(value, "color")
+    const names = this.item(rest.end)
+    let space = origin.space
+    let isGiven = false
+    let isFound = false
+    for (let i = names.start as i64; i < names.end as i64; i += 2) {
+      const name = this.text(this.item(i)).clone()
+      if (name == "space") { space = this.asSpace(this.item(i + 1), "space"); isGiven = true }
+      else if (!isGiven && !isFound && isLegacy(origin.space) && name != "alpha") {
+        isFound = name != "hue"
+        if (name == "red" || name == "green" || name == "blue") space = Space.Rgb
+        else if (name == "saturation" || name == "lightness" || name == "hue") space = Space.Hsl
+        else if (name == "whiteness" || name == "blackness") space = Space.Hwb
+        else isFound = false
+      }
+    }
+    if (this.problem != "") return nothing()
+    const color = isGiven ? toSpace(origin, space) : into(origin, space)
+    const mark = this.stack.length
+    for (let i = 0; i < 4; i++) this.stack.push(nothing())
+    let given: bool[4]
+    for (let i = names.start as i64; i < names.end as i64; i += 2) {
+      const name = this.text(this.item(i)).clone()
+      if (name == "space") continue
+      let at = name == "alpha" ? 3 : -1
+      for (let k = 0; k < 3; k++) if (channel(space, k).name == name) at = k
+      if (at < 0) return this.leave(mark, this.fail(`$${name}: ${spaceName(space)} has no such channel`))
+      const own = this.item(i + 1)
+      if (job == Do.Change && this.isNone(own)) this.stack[mark + at] = nothing()
+      else {
+        const number = this.asNumber(own, name)
+        this.stack[mark + at] = number
+      }
+      given[at] = true
+    }
+    if (this.problem != "") return this.leave(mark, nothing())
+    if (job == Do.Change) {
+      for (let i = 0; i < 3; i++) if (!given[i] && has(color, i)) this.stack[mark + i] = numeric(part(color, i), (space == Space.Hsl || space == Space.Hwb) && i > 0 ? PERCENT : 0)
+      let alpha = color.alpha
+      let hasAlpha = true
+      if (given[3]) {
+        const own = this.stack[mark + 3]
+        if (own.type == Type.Null) hasAlpha = false
+        else alpha = own.unit == PERCENT ? this.between(own, 0.0, 100.0, "alpha") / 100.0 : this.between(own, 0.0, 1.0, "alpha")
+      }
+      const made = this.fromChannels(space, mark, alpha, hasAlpha, false, 0)
+      if (this.problem != "") return this.leave(mark, made)
+      return this.leave(mark, space == origin.space ? made : this.color(into(this.paint(made), origin.space)))
+    }
+    let made = color
+    for (let i = 0; i < 4; i++) {
+      if (!given[i]) continue
+      const own = this.stack[mark + i]
+      const one: Channel = i == 3 ? { name: "alpha", clampsLow: true, clampsHigh: true } : channel(space, i)
+      if (i == 3 ? !color.hasAlpha : !has(color, i)) return this.leave(mark, this.missing(color, one.name))
+      const old = i == 3 ? color.alpha : part(color, i)
+      const number = job == Do.Scale ? this.scaled(one, old, own) : this.adjusted(space, one, old, own)
+      if (i == 3) made.alpha = limited(number, 0.0, 1.0)
+      else made = put(made, i, number)
+    }
+    if (this.problem != "") return this.leave(mark, nothing())
+    return this.leave(mark, this.color(into(tidy(made), origin.space)))
+  }
+  mut scaled(one: Channel, old: f64, by: Value): f64 {
+    if (one.isAngle) this.fail(`$${one.name}: an angle cannot be scaled`)
+    if (by.unit != PERCENT) this.fail(`$${one.name}: ${this.shown(by)} should have the unit %`)
+    const share = this.between(by, -100.0, 100.0, one.name) / 100.0
+    if (share > 0.0) return old >= one.high ? old : old + (one.high - old) * share
+    return share == 0.0 || old <= one.low ? old : old + (old - one.low) * share
+  }
+  mut adjusted(space: Space, one: Channel, old: f64, by: Value): f64 {
+    let own = by
+    if ((space == Space.Hsl || space == Space.Hwb) && one.isAngle) own = numeric(this.degrees(by, "hue"))
+    else if (space == Space.Hsl && one.name != "alpha") own = numeric(by.number, PERCENT)
+    else if (one.name == "alpha") own = numeric(by.number)
+    const result = old + this.channelFrom(one, own, false)
+    if (one.clampsLow && result < one.low) return old < one.low ? (old > result ? old : result) : one.low
+    if (one.clampsHigh && result > one.high) return old > one.high ? (old < result ? old : result) : one.high
+    return result
+  }
+}
+
+/// How CSS keeps a number between two others.
+function limited(x: f64, low: f64, high: f64): f64 { return !(x >= low) ? low : x > high ? high : x }
+function part(paint: Paint, at: i64): f64 { return at == 0 ? paint.a : at == 1 ? paint.b : paint.c }
+function has(paint: Paint, at: i64): bool { return at == 0 ? paint.hasA : at == 1 ? paint.hasB : paint.hasC }
+function put(paint: Paint, at: i64, number: f64): Paint {
+  let own = paint
+  if (at == 0) { own.a = number; own.hasA = true }
+  else if (at == 1) { own.b = number; own.hasB = true }
+  else { own.c = number; own.hasC = true }
+  return own
+}
+function without(paint: Paint, at: i64): Paint {
+  let own = put(paint, at, 0.0)
+  if (at == 0) own.hasA = false
+  else if (at == 1) own.hasB = false
+  else own.hasC = false
+  return own
+}
+function filled(paint: Paint): Paint {
+  let own = paint
+  own.hasA = true
+  own.hasB = true
+  own.hasC = true
+  own.hasAlpha = true
+  return own
+}
+/// In another space, where those of `rgb()`, `hsl()` and `hwb()` have all channels.
+function into(paint: Paint, space: Space): Paint {
+  if (paint.space == space) return paint
+  const own = toSpace(paint, space)
+  return isLegacy(space) ? filled(own) : own
+}
+function mixOld(one: Paint, two: Paint, share: f64): Paint {
+  const x = toSpace(one, Space.Rgb)
+  const y = toSpace(two, Space.Rgb)
+  const weight = share * 2.0 - 1.0
+  const apart = one.alpha - two.alpha
+  const both = weight * apart == -1.0 ? weight : (weight + apart) / (1.0 + weight * apart)
+  const first = (both + 1.0) / 2.0
+  const second = 1.0 - first
+  return tidy({
+    space: Space.Rgb, a: x.a * first + y.a * second, b: x.b * first + y.b * second, c: x.c * first + y.c * second,
+    alpha: x.alpha * share + y.alpha * (1.0 - share),
+  })
+}
+function twoDigits(number: f64): string {
+  const whole = round(number) as i64
+  const digits = "0123456789abcdef"
+  return digits.slice(whole / 16 & 15, (whole / 16 & 15) + 1) + digits.slice(whole & 15, (whole & 15) + 1)
+}
+/// `opacity=20`
+function isFilterPart(text: string): bool {
+  let i = 0
+  while (i < text.length && (text[i] | 32) >= "a" && (text[i] | 32) <= "z") i++
+  if (i == 0) return false
+  while (i < text.length && text[i] <= " ") i++
+  return i < text.length && text[i] == "="
+}
+
+function typeName(value: Value): string {
+  switch (value.type) {
+    case Type.Null: return "null"
+    case Type.True: case Type.False: return "bool"
+    case Type.Number: return "number"
+    case Type.Text: case Type.Quoted: return "string"
+    case Type.List: return (value.flags & ARGS) != 0 ? "arglist" : "list"
+    case Type.Map: return "map"
+    case Type.Color: return "color"
+    case Type.Calc: case Type.Operation: return "calculation"
+    case Type.Function: return "function"
+    case Type.Mixin: return "mixin"
+  }
+}
+
+function lettersIn(text: string): i64 {
+  let count = 0
+  for (let i = 0; i < text.length; i++) if ((text[i] & 0xc0) != 0x80) count++
+  return count
+}
+/// Where the letter number `at` starts.
+function byteAt(text: string, at: i64): i64 {
+  let i = 0
+  let left = at
+  while (i < text.length && left > 0) {
+    i++
+    while (i < text.length && (text[i] & 0xc0) == 0x80) i++
+    left--
+  }
+  return i
+}

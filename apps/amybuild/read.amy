@@ -1,40 +1,93 @@
 //! From the text of one file to all that others have to know about it. Pure: no files, no other modules.
 
+import { mistakeIn } from "./json"
+import { placed } from "./places"
+import { wasmText } from "./wasm"
+import { Group } from "tasks"
 import { Language } from "../jsparse/scan"
+import { DEEPEST } from "../jsparse/parse"
+import { parseIndented } from "../sass/indented"
 import { parse as parseSass } from "../sass/parse"
 import { Sheet } from "../sass/sheet"
+import { dataOf, mimeOf } from "./data"
+import { defined } from "./define"
 import { Type } from "./graph"
-import { Script, readScript } from "./script"
+import { Define } from "./settings"
+import { ALWAYS, composed, lowerText } from "./lower"
+import { problemAt, Script, readScript } from "./script"
 import { Known, Source, readSource } from "./source"
-import { Options, compile } from "./types"
+import { Ask, asksOf } from "./style"
+import { DEFINED, Fields, Options, compile } from "./types"
+import { plain } from "./url"
 
 /// `text` is JavaScript, if it was a script. Of `script` and `source`, a page that is developed needs the first, and a build
 /// both. If there is a mistake in the file, `script.error` says where. A style sheet in Sass only has a `sheet`: it becomes CSS
 /// when all that it uses is there.
-export struct Read { text: string = "", script: Script = {}, source: Source | null = null, sheet: Sheet | null = null }
+export struct Read { text: string = "", script: Script = {}, source: Source | null = null, sheet: Sheet | null = null, asks: Ask[] = [] }
+
+/// How deep the code of a file may be nested for a light task, which has little room on its stack.
+const SHALLOW = 250
 
 /// `known` is for a build.
-export function read(path: string, own text: string, options: Options, known: Known | null): Read {
-  if (isSass(path)) return { sheet: parseSass(text) }
-  if (path.endsWith(".sass") || path.endsWith(".less") || path.endsWith(".styl")) return { text, script: { error: "1:1: only CSS and .scss are supported" } }
+export function read(path: string, own text: string, options: Options, known: Known | null, defines: Define[] = []): Read {
+  let made = readWithin(path, text, options, known, defines, SHALLOW)
+  if (!made.script.error.endsWith("nested too deeply") && !made.script.error.includes("nested too deeply\n")) return made
+  // Hardly any file is as deep as that. A thread of its own has more room.
+  let { text: same } = made
+  const group = new Group()
+  const again = group.thread(() => readWithin(path, same.clone(), options, known, defines, DEEPEST))
+  return again.join()
+}
+
+function readWithin(path: string, own text: string, options: Options, known: Known | null, defines: Define[], deepest: i64): Read {
+  if (isSass(path)) {
+    const whole = options.inject == "" ? text : `${options.inject}${text}`
+    return { sheet: path.endsWith(".sass") ? parseIndented(whole) : parseSass(whole) }
+  }
+  if (path.endsWith(".less") || path.endsWith(".styl")) return { text, script: { error: "1:1: this needs Node, which is not there" } }
+  if (path.endsWith(".wasm") || path.endsWith(".wasm?init")) return readJs(wasmText(path, text), known)
+  if (path.endsWith("?inline") && typeOf(plain(path)) == Type.Other) return { text: dataOf(mimeOf(plain(path)), text) }
+  if (typeOf(path) == Type.Style) {
+    const asks = asksOf(path, text)
+    return { text, asks }
+  }
+  if (path.endsWith(".json")) {
+    const at = mistakeIn(text)
+    if (at >= 0) return { text, script: { error: problemAt(text, at, "this is no JSON") } }
+  }
   if (typeOf(path) != Type.Script) return { text }
   const language = languageOf(path)
-  if (language == null) return readJs(text, known)
-  let { text: made, error, moves } = compile(text, language, options, known != null && known.maps)
+  if (language == null) return readJs(placed(defines.length == 0 ? text : defined(text, defines), path, options.shorts), known, Fields.Defined, deepest)
+  let { text: made, error, moves, fields } = compile(text, language, options, known != null && known.maps, deepest)
   if (error != "") return { text, script: { error } }
-  let { text: own, script, source } = readJs(made, known)
+  let { text: own, script, source } = readJs(placed(`${defines.length == 0 ? made : defined(made, defines)}${options.inject == "" ? "" : `\n${options.inject}`}`, path, options.shorts), known, fields, deepest)
+  if (script.error.includes("nested too deeply")) return { text, script }
   script.typed = language != Language.Jsx
-  if (source != null) source.moves = moves
+  if (source != null) source.moves = source.lowered == "" ? moves : composed(source.moves, moves)
   return { text: own, script, source }
 }
 
-export function readJs(own text: string, known: Known | null): Read {
+/// Only the text without its types and JSX, for plugins that want to see it like that.
+export function plainRead(path: string, own text: string, options: Options): Read {
+  const language = typeOf(path) == Type.Script ? languageOf(path) : null
+  if (language == null) return { text }
+  let { text: made, error } = compile(text, language, options, false)
+  return error != "" ? { text, script: { error } } : { text: made }
+}
+
+/// `fields` is for old TypeScript, and `deepest` says how deep code may be.
+export function readJs(own text: string, known: Known | null, fields: Fields = DEFINED, deepest: i64 = DEEPEST): Read {
   if (known == null) {
-    const script = readScript(text)
-    return { text, script }
+    const script = readScript(text, deepest)
+    if (script.error != "" || fields != Fields.Given && !script.decorated) return { text, script }
+    const { text: made, error } = lowerText(text, ALWAYS, "", fields, deepest)
+    if (error != "") return { text, script: { error } }
+    const newer = readScript(made, deepest)
+    return { text: made, script: newer }
   }
   let script: Script = {}
-  const source = readSource(text, known, mut script)
+  let source = readSource(text, known, mut script, fields, deepest)
+  if (source != null && source.lowered != "") return { text: source.lowered.clone(), script, source }
   return { text, script, source }
 }
 
@@ -44,11 +97,11 @@ export function languageOf(path: string): Language | null {
   return path.endsWith(".tsx") ? Language.Tsx : path.endsWith(".jsx") ? Language.Jsx : null
 }
 
-export function isSass(path: string): bool { return path.endsWith(".scss") }
+export function isSass(path: string): bool { return path.endsWith(".scss") || path.endsWith(".sass") }
 
 export function typeOf(path: string): Type {
-  if (path.endsWith(".js") || path.endsWith(".mjs") || path.endsWith(".cjs") || languageOf(path) != null) return Type.Script
-  if (path.endsWith(".css") || isSass(path) || path.endsWith(".sass") || path.endsWith(".less") || path.endsWith(".styl")) return Type.Style
+  if (path.endsWith(".js") || path.endsWith(".mjs") || path.endsWith(".cjs") || languageOf(path) != null || path.endsWith(".wasm") || path.endsWith(".wasm?init")) return Type.Script
+  if (path.endsWith(".css") || isSass(path) || path.endsWith(".less") || path.endsWith(".styl")) return Type.Style
   if (path.endsWith(".html")) return Type.Page
   return Type.Other
 }

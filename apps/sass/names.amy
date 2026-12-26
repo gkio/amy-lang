@@ -1,12 +1,58 @@
 //! What the file can be called that `@use "a/b"` means, from the folder of who says it. Pure.
 
-/// In the order in which they are looked for. Nothing for a module of Sass itself.
-export function namesOf(spec: string): string[] {
+const TYPES = [".scss", ".sass"]
+
+/// In the order in which they are looked for. Nothing for a module of Sass itself. `isImport` is for `@import`, which prefers `a.import.scss`.
+/// If `isSame` for two of them, only one may be there.
+export function namesOf(spec: string, isImport: bool = false): string[] {
   if (spec.startsWith("sass:")) return []
   let slash = spec.length
   while (slash > 0 && spec[slash - 1] != "/") slash--
   const folder = spec.slice(0, slash)
   const name = spec.slice(slash, spec.length)
-  if (name.endsWith(".scss") || name.endsWith(".css")) return [spec.clone(), `${folder}_${name}`]
-  return [`${folder}_${name}.scss`, `${spec}.scss`, `${spec}.css`, `${spec}/_index.scss`, `${spec}/index.scss`]
+  let all: string[] = []
+  if (name == "" || name == "." || name == "..") {
+    put(name == "" ? folder : `${spec}/`, "index", TYPES, mut all)
+    return all
+  }
+  const dot = name.endsWith(".css") ? name.length - 4 : name.endsWith(".scss") || name.endsWith(".sass") ? name.length - 5 : name.length
+  const stem = name.slice(0, dot)
+  if (dot < name.length) {
+    const type = [name.slice(dot, name.length).clone()]
+    if (isImport) put(folder, `${stem}.import`, type, mut all)
+    put(folder, stem, type, mut all)
+    return all
+  }
+  if (isImport) put(folder, `${name}.import`, TYPES, mut all)
+  put(folder, name, TYPES, mut all)
+  put(folder, name, [".css"], mut all)
+  if (isImport) put(`${spec}/`, "index.import", TYPES, mut all)
+  put(`${spec}/`, "index", TYPES, mut all)
+  return all
+}
+function put(folder: string, name: string, types: string[], mut all: string[]) {
+  for (const type of types) {
+    all.push(`${folder}_${name}${type}`)
+    all.push(`${folder}${name}${type}`)
+  }
+}
+/// Whether two of these are only different in the `_` or in how they are written, as `_a.scss` and `a.sass`.
+export function isSame(a: string, b: string): bool { return plain(a) == plain(b) }
+function plain(name: string): string {
+  const parts = name.split("/")
+  const last = parts[parts.length - 1]
+  const from = name.length - last.length
+  const bare = `${name.slice(0, from)}${last.startsWith("_") ? last.slice(1, last.length) : last}`
+  return bare.endsWith(".sass") ? `${bare.slice(0, bare.length - 5)}.scss` : bare
+}
+
+/// The path without `.` and `..` in it, so that every file has only one.
+export function tidied(path: string): string {
+  const parts: string[] = []
+  for (const part of path.split("/")) {
+    if (part == "." || part == "" && parts.length > 0) continue
+    if (part == ".." && parts.length > 0 && parts[parts.length - 1] != ".." && parts[parts.length - 1] != "") parts.pop()
+    else parts.push(part.clone())
+  }
+  return parts.join("/")
 }

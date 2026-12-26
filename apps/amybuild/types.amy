@@ -1,14 +1,16 @@
 //! Makes JavaScript out of TypeScript and JSX. Pure: text in, text out. Types become spaces, so that all else stays in its line
 //! and mostly in its column too. The result is read again as JavaScript, so nobody else has to know what a type is.
 
+import { Short } from "./places"
 import { addPoint } from "../jsparse/characters"
 import { check } from "../jsparse/check"
 import { entity } from "../jsparse/estree"
-import { parse } from "../jsparse/parse"
+import { DEEPEST, parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
+import { Token } from "../jsparse/token"
 import {
-  ABSTRACT, ABSTRACT_MEMBER, COMPUTED, CONST, CONSTRUCTOR, DECLARE, DECLARED, DEFINITE, GLOBAL, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_PARENT,
-  HAS_VALUE, Kind, OPTIONAL, SHORTHAND, STATIC, Tree, TYPE
+  ABSTRACT, ABSTRACT_MEMBER, ASSERTS, ASYNC, COMPUTED, CONST, CONSTRUCTOR, DECLARE, DECLARED, DEFINITE, GET, GLOBAL, HAS_BODY, HAS_DECLARATION, HAS_NAME, HAS_PARENT,
+  HAS_VALUE, Kind, OPTIONAL, SET, SHORTHAND, STATIC, Tree, TYPE
 } from "../jsparse/tree"
 import { Mark } from "./maps"
 import { Edit, Span, bound, problemAt } from "./script"
@@ -19,18 +21,51 @@ export struct Options {
   define: bool = true
   /// Where `jsx` comes from.
   source: string = "react"
+  /// How JSX is written: `automatic`, `classic`, or nothing if nobody has said it.
+  runtime: string = ""
+  /// What `classic` calls for an element, and what it gives for `<>`.
+  factory: string = "React.createElement"
+  fragment: string = "React.Fragment"
+  /// Decorators are those of `experimentalDecorators`, and `metadata` tells them the types.
+  legacy: bool = false
+  metadata: bool = false
+  /// Imports stay unless they say `type`.
+  verbatim: bool = false
   /// Tells the page about the components, for React Refresh.
   refresh: bool = false
   /// Without what only helps to find mistakes.
   production: bool = false
+  /// What each file with JSX starts with.
+  inject: string = ""
+  /// Names that stand for a folder.
+  shorts: Short[] = []
 }
 
 /// Either the text or the reason why there is none.
-export struct Compiled { text: string = "", error: string = "", moves: Mark[] = [] }
+export struct Compiled { text: string = "", error: string = "", moves: Mark[] = [], fields: Fields = DEFINED }
+
+/// What a field with a value is once it has to be written in another way. Of those that are `Given`, a decorator can tell the
+/// difference, so they are always written with `=`.
+export enum Fields { Defined, Assigned, Given }
+export const DEFINED = Fields.Defined
 
 struct Work {
   define: bool
   production: bool
+  legacy: bool
+  metadata: bool
+  isClassic: bool = false
+  source: string = ""
+  factory: string = ""
+  fragment: string = ""
+  /// A field has decorators, which can put a setter in its place.
+  given: bool = false
+  /// How many keys of members have a variable, since they are needed twice.
+  keys: i64 = 0
+  /// Whether `import` or `export` is left when the types are gone.
+  isModule: bool = false
+  /// More imports, at the end.
+  tail: string = ""
   edits: Edit[] = []
   /// Nodes whose parent has written something for them already.
   done: i64[] = []
@@ -38,6 +73,7 @@ struct Work {
   imported: string[] = []
   used: bool[] = []
   jsx: bool = false
+  creates: bool = false
   decorators: bool = false
   at: i64 = -1
   message: string = ""
@@ -69,15 +105,20 @@ function blank(text: string, start: i64, end: i64, less: i64): string {
 }
 
 /// `moves` lead from the text that is made to this one, if they are wanted.
-export function compile(text: string, language: Language, options: Options, marked: bool = false): Compiled {
-  const tree = parse(text.clone(), language, Goal.Module)
+export function compile(text: string, language: Language, options: Options, marked: bool = false, deepest: i64 = DEEPEST): Compiled {
+  const tree = parse(text.clone(), language, Goal.Module, deepest)
   const problem = check(tree, language)
   if (problem != null) return { error: problemAt(text, problem.at, problem.message) }
   const typed = language != Language.Jsx
-  let work: Work = { define: options.define, production: options.production }
+  let work: Work = {
+    define: options.define, production: options.production, legacy: options.legacy, metadata: options.metadata, source: options.source.clone(),
+    factory: options.factory.clone(), fragment: options.fragment.clone(), isClassic: options.runtime == "classic",
+  }
+  if (language != Language.TypeScript && text.includes("@jsx")) comments(text, options.runtime, mut work)
   if (typed) {
     for (const one of tree.parts(tree.nodes.length - 1)) {
       if (tree.kind(one) == Kind.ImportEquals) work.imported.push(tree.source(tree.firstPart(one)).clone())
+      else if (tree.kind(one) as i64 >= Kind.Import as i64 && tree.kind(one) as i64 <= Kind.ExportAll as i64 && !isErased(tree, one)) work.isModule = true
       if (tree.kind(one) != Kind.Import) continue
       for (const part of tree.parts(one)) if (tree.kind(part) != Kind.String && tree.kind(part) != Kind.ImportAttribute) work.imported.push(tree.source(tree.last(part)).clone())
     }
@@ -85,18 +126,46 @@ export function compile(text: string, language: Language, options: Options, mark
   }
   const root = tree.nodes.length - 1
   walk(tree, root, 1, mut work)
-  if (typed) links(tree, mut work)
-  const end = options.refresh && options.source == "react" ? components(tree, mut work) : ""
+  if (typed) links(tree, options.verbatim, mut work)
+  const end = options.refresh && options.source == "react" && !work.isClassic ? components(tree, mut work) : ""
   if (work.at >= 0) return { error: problemAt(text, work.at, work.message) }
   // Imports run first wherever they are, and at the end this one moves nothing.
-  let tail = ""
-  if (work.jsx) tail = options.production ? `\nimport{jsx as __jsx,jsxs as __jsxs,Fragment as __Fragment}from"${options.source}/jsx-runtime";`
-    : `\nimport{jsxDEV as __jsx,Fragment as __Fragment}from"${options.source}/jsx-dev-runtime";`
+  let tail = work.tail == "" ? "" : `\n${work.tail}`
+  if (work.jsx && !work.isClassic) tail += options.production ? `\nimport{jsx as __jsx,jsxs as __jsxs,Fragment as __Fragment}from"${work.source}/jsx-runtime";`
+    : `\nimport{jsxDEV as __jsx,Fragment as __Fragment}from"${work.source}/jsx-dev-runtime";`
+  if (work.creates) tail += `\nimport{createElement as __create}from"${work.source}";`
   // ponytail: `#!` in a module that has decorators ends up in the middle of the line.
-  if (work.decorators) work.insert(0, HELPERS)
+  if (work.decorators) {
+    let start = `${HELPERS}${work.metadata ? METADATA : ""}`
+    for (let i = 0; i < work.keys; i++) start += `var __k${i};`
+    work.insert(0, start)
+  }
   let moves: Mark[] = []
   const made = applied(text, 0, text.length, mut work.edits, mut moves, marked) + end + tail
-  return { text: made, moves }
+  return { text: made, moves, fields: options.define ? Fields.Defined : work.given ? Fields.Given : Fields.Assigned }
+}
+
+/// `@jsx h`, `@jsxFrag f`, `@jsxRuntime classic` and `@jsxImportSource preact` in a comment count for this file.
+function comments(text: string, runtime: string, mut work: Work) {
+  let isSet = runtime != ""
+  let at = text.indexOf("@jsx") ?? text.length
+  while (at < text.length) {
+    let before = at - 1
+    while (before > 0 && (text[before] == " " || text[before] == "*")) before--
+    let end = wordEnd(text, at + 1)
+    const word = text.slice(at + 1, end)
+    while (end < text.length && text[end] == " ") end++
+    const from = end
+    while (end < text.length && text[end] > " " && text[end] != "*") end++
+    const value = text.slice(from, end)
+    if (value != "" && (text[before] == "/" || text[before] == "\n")) {
+      if (word == "jsx") { work.factory = value.clone(); if (!isSet) work.isClassic = true }
+      else if (word == "jsxFrag") work.fragment = value.clone()
+      else if (word == "jsxRuntime") { work.isClassic = value == "classic"; isSet = true }
+      else if (word == "jsxImportSource") { work.source = value.clone(); work.isClassic = false; isSet = true }
+    }
+    at = text.indexOf("@jsx", end) ?? text.length
+  }
 }
 
 /// The text between two places, with all that has to change in it.
@@ -235,7 +304,7 @@ function visit(tree: Tree, node: i64, mut work: Work): bool {
       let before = start
       while (before > 0 && text[before - 1] <= " ") before--
       // Without the word, this would go on with the line before.
-      const alone = (follows == "[" || follows == "*") && !text.slice(0, before).endsWith("static")
+      const alone = (follows == "[" || follows == "*") && !text.slice(0, before).endsWith("static") && tree.kind(node - 1) != Kind.Decorator
       work.put(tree, start, end, `${alone ? ";" : ""}${word}`)
     case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: signature(tree, node, mut work)
     case Kind.Class: case Kind.ClassExpression: classLike(tree, node, mut work)
@@ -244,12 +313,22 @@ function visit(tree: Tree, node: i64, mut work: Work): bool {
     case Kind.Module: namespace(tree, node, mut work)
     case Kind.ImportEquals:
       const from = node - 1
-      if (tree.kind(from) == Kind.ExternalModule) work.fail(tree, node, "`import a = require()` is not supported; use `import a from`")
-      else if (isUsed(work, tree.source(tree.firstPart(node))) || tree.kind(node + 1) == Kind.ExportNamed) work.put(tree, start, start + 6, "const")
+      const isGiven = tree.kind(node + 1) == Kind.ExportNamed
+      if (tree.kind(from) == Kind.ExternalModule) {
+        if (!isGiven && !isUsed(work, tree.source(tree.firstPart(node)))) { work.put(tree, start, end, ";"); return true }
+        if (work.isModule || isGiven) {
+          // Modules have no `require`. What is written for Node arrives as `default`.
+          const all = `__r${start}`
+          work.tail += `import*as ${all} from${tree.source(from - 1)};`
+          work.put(tree, start, end, `const ${tree.source(tree.firstPart(node))}="default"in ${all}&&!${all}.__esModule?${all}.default:${all};`)
+          return true
+        }
+        work.put(tree, start, start + 6, "const")
+      } else if (isUsed(work, tree.source(tree.firstPart(node))) || tree.kind(node + 1) == Kind.ExportNamed) work.put(tree, start, start + 6, "const")
       else { work.put(tree, start, end, ";"); return true }
       work.done.push(tree.firstPart(node))
       work.done.push(from)
-    case Kind.ExportAssignment: work.fail(tree, node, "`export =` is not supported; use `export default`")
+    case Kind.ExportAssignment: work.put(tree, start, tree.start(node - 1), work.isModule ? "export default " : "module.exports=")
     case Kind.JsxElement: case Kind.JsxFragment: element(tree, node, mut work)
     default: {}
   }
@@ -269,7 +348,7 @@ function isUsed(work: Work, name: string): bool {
 // ---- imports and exports ----
 
 /// Takes away the imports that only types need, and the exports of types.
-function links(tree: Tree, mut work: Work) {
+function links(tree: Tree, verbatim: bool, mut work: Work) {
   const statements = tree.parts(tree.nodes.length - 1)
   const types: string[] = []
   let values: Span[] = []
@@ -283,6 +362,7 @@ function links(tree: Tree, mut work: Work) {
       }
     }
     switch (tree.kind(inner)) {
+      case Kind.Import: for (const part of tree.parts(inner)) if (tree.kind(part) != Kind.String && tree.kind(part) != Kind.ImportAttribute && (isErased(tree, inner) || tree.kind(part) == Kind.ImportSpecifier && tree.has(part, TYPE))) types.push(tree.source(tree.last(part)).clone())
       case Kind.Variables: if (!isErased(tree, inner)) for (const part of tree.parts(inner)) bound(tree, tree.firstPart(part), mut values)
       case Kind.Interface: case Kind.TypeAlias: types.push(tree.source(tree.firstPart(inner)).clone())
       case Kind.Function: case Kind.Class: case Kind.Enum: case Kind.Module:
@@ -304,13 +384,13 @@ function links(tree: Tree, mut work: Work) {
     const own = !isImport && !tree.parts(one).some(part => tree.kind(part) == Kind.String)
     const names = tree.parts(one).filter(part => tree.kind(part) != Kind.String && tree.kind(part) != Kind.ImportAttribute)
     const stay = names.filter(part => {
-      if (isImport) return (tree.kind(part) != Kind.ImportSpecifier || !tree.has(part, TYPE)) && isUsed(work, tree.source(tree.last(part)))
+      if (isImport) return (tree.kind(part) != Kind.ImportSpecifier || !tree.has(part, TYPE)) && (verbatim || isUsed(work, tree.source(tree.last(part))))
       if (tree.has(part, TYPE)) return false
       const name = tree.source(tree.firstPart(part))
       return !own || !types.includes(name) || values.some(value => value.of(tree.text) == name)
     })
     if (stay.length == names.length) continue
-    if (stay.length == 0 && !own) { work.put(tree, tree.start(one), tree.end(one), ";"); continue }
+    if (stay.length == 0 && !own && !verbatim) { work.put(tree, tree.start(one), tree.end(one), ";"); continue }
     for (let i = 0; i < names.length; i++) {
       if (stay.includes(names[i])) continue
       const comma = next(tree.text, tree.end(names[i]))
@@ -438,6 +518,7 @@ function hooksOf(tree: Tree, node: i64): string {
 function signature(tree: Tree, node: i64, mut work: Work) {
   const text = tree.text
   const isArrow = tree.kind(node) == Kind.Arrow
+  if (!work.legacy) for (const part of tree.parts(node)) if (tree.kind(part) == Kind.Parameter && tree.kind(tree.firstPart(part)) == Kind.Decorator) work.fail(tree, part, "parameters can only have decorators with `experimentalDecorators` in `tsconfig.json`")
   for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
     const kind = tree.kind(part)
     if (kind == Kind.Typed) {
@@ -467,7 +548,8 @@ function classLike(tree: Tree, node: i64, mut work: Work) {
   const parts = tree.parts(node)
   let at = 0
   while (tree.kind(parts[at]) == Kind.Decorator) at++
-  decorate(tree, node, parts.slice(0, at), mut work)
+  if (work.legacy) decorate(tree, node, parts.slice(0, at), mut work)
+  if (!work.define) keep(tree, node, mut work)
   let from = at == 0 ? tree.start(node) : tree.end(parts[at - 1])
   if ((flags & ABSTRACT) != 0) {
     const word = tree.text.indexOf("abstract", from) ?? from
@@ -488,13 +570,14 @@ function classLike(tree: Tree, node: i64, mut work: Work) {
   properties(tree, node - 1, (flags & HAS_PARENT) != 0, mut work)
 }
 
-/// `export @a class C { @b c() { } }` becomes `export let C=__dec([a],class C { c() { } },C=>{__prop([b],C.prototype,"c",null);});`.
-/// These are the decorators of `experimentalDecorators`, the only ones that programs in the browser have used so far.
+/// `@a class C { @b c() { } }` becomes `let C;C=__dec(()=>[a],{C:class{static{C=this}c() { };static{__prop([b],this.prototype,"c",null);}}}.C);`.
+/// These are the decorators of `experimentalDecorators`. Those of JavaScript stay, and `lower.amy` sees to them.
 function decorate(tree: Tree, node: i64, decorators: i64[], mut work: Work) {
   let members = ""
   let statics = ""
   let own = ""
-  for (const one of tree.parts(node - 1)) {
+  const body = node - 1
+  for (const one of tree.parts(body)) {
     const kind = tree.kind(one)
     if (kind != Kind.Method && kind != Kind.Field && kind != Kind.Accessor) continue
     const parts = tree.parts(one)
@@ -519,26 +602,48 @@ function decorate(tree: Tree, node: i64, decorators: i64[], mut work: Work) {
         }
       }
     }
+    if (kind == Kind.Method && (tree.flags(one) & 3) == CONSTRUCTOR) {
+      own += list
+      if (work.metadata && tree.has(one - 1, HAS_BODY) && (own != "" || decorators.length > 0)) own += `__meta("design:paramtypes",${parameterTypes(tree, one - 1, mut work)}),`
+      continue
+    }
     if (list == "") continue
-    if (kind == Kind.Method && (tree.flags(one) & 3) == CONSTRUCTOR) { own.push(list); continue }
+    if (work.metadata) list += metadataOf(tree, one, parts, mut work)
     if (tree.kind(parts[at]) == Kind.Modifiers) at++
     const key = parts[at]
-    const name = tree.kind(key) == Kind.Name ? `"${tree.source(key)}"` : tree.source(key).clone()
+    let name = tree.kind(key) == Kind.Name ? `"${tree.source(key)}"` : tree.source(key).clone()
+    if (tree.has(one, COMPUTED) && tree.kind(key) != Kind.String && tree.kind(key) != Kind.Number) {
+      // It is worked out once.
+      name = `__k${work.keys}`
+      work.keys++
+      if (isGone(tree, one, work)) statics = `${name}=__key(${moved(tree, key, mut work)});${statics}`
+      else {
+        work.insert(tree.start(key), `${name}=__key(`)
+        work.insert(tree.end(key), ")")
+      }
+    }
     const end = `,${name},${kind == Kind.Field ? "void 0" : "null"});`
-    if (tree.has(one, STATIC)) statics += `__prop([${list}],C${end}`
-    else members += `__prop([${list}],C.prototype${end}`
+    if (tree.has(one, STATIC)) statics += `__prop([${list}],this${end}`
+    else members += `__prop([${list}],this.prototype${end}`
   }
   members.push(statics)
   if (members == "" && own == "" && decorators.length == 0) return
   work.decorators = true
-  if (tree.kind(node) != Kind.Class || !tree.has(node, HAS_NAME)) return work.fail(tree, node, "a class with decorators needs a name, and has to be a statement")
-  const name = tree.source(tree.parts(node)[decorators.length])
-  const isDefault = tree.kind(node + 1) == Kind.ExportDefault
-  const isExport = isDefault || tree.kind(node + 1) == Kind.ExportNamed && tree.last(node + 1) == node
+  if (members != "") work.insert(tree.end(body) - 1, `;static{${members}}`)
+  if (own == "" && decorators.length == 0) return
+  const name = tree.has(node, HAS_NAME) ? tree.source(tree.parts(node)[decorators.length]).clone() : ""
+  const isStatement = tree.kind(node) == Kind.Class
+  const isDefault = isStatement && tree.kind(node + 1) == Kind.ExportDefault
+  const isExport = isDefault || isStatement && tree.kind(node + 1) == Kind.ExportNamed && tree.last(node + 1) == node
   // `export` stands in front of the decorators, or behind them.
-  let at = tree.start(isExport ? node + 1 : node)
+  // In a namespace, `namespace` takes care of that.
+  const isInner = isExport && tree.kind(aboveOf(tree, node + 1)) == Kind.ModuleBlock
+  let at = tree.start(isExport && !isInner ? node + 1 : node)
   if (decorators.length > 0 && tree.start(decorators[0]) < at) at = tree.start(decorators[0])
-  let text = `${isExport && !isDefault ? "export " : ""}let ${name}=__dec([`
+  // The name means what the decorators make of the class, also in the class itself, and they see it when all of it is there.
+  const isPlain = isStatement && name != "" && members == "" && !tree.parts(body).some(one => tree.kind(one) == Kind.StaticBlock || tree.kind(one) != Kind.Method && tree.has(one, STATIC)) && !mentions(tree, node, name)
+  const start = `${isExport && !isDefault && !isInner ? "export " : ""}let ${name}`
+  let text = isPlain ? `${start}=__dec([` : !isStatement ? "__late(()=>[" : name == "" ? "export default __late(()=>[" : `${start};${name}=__late(()=>[`
   for (const one of decorators) {
     work.put(tree, at, tree.start(one) + 1, text)
     at = tree.end(one)
@@ -547,8 +652,204 @@ function decorate(tree: Tree, node: i64, decorators: i64[], mut work: Work) {
   }
   let word = next(tree.text, at)
   while (!tree.text.slice(word, tree.text.length).startsWith("class") && !tree.text.slice(word, tree.text.length).startsWith("abstract")) word = next(tree.text, wordEnd(tree.text, word))
-  work.put(tree, at, word, `${text}${own}],`)
-  work.insert(tree.end(node), `${members == "" ? "" : `,C=>{${members}}`});${isDefault ? `export{${name} as default};` : ""}`)
+  text = `${decorators.length > 0 ? "," : text}${own}],`
+  if (isPlain) {
+    work.put(tree, at, word, text)
+    work.insert(tree.end(node), `);${isDefault ? `export{${name} as default};` : ""}`)
+    return
+  }
+  if (!isStatement) {
+    work.put(tree, at, word, text)
+    work.insert(tree.end(node), ")")
+    return
+  }
+  // Without a name of its own, the class sees what the decorators have made of it.
+  const title = name == "" ? "default" : name
+  work.put(tree, at, word, `${text}{${title}:`)
+  if (name != "") {
+    const first = tree.parts(node)[decorators.length]
+    work.put(tree, tree.start(first), tree.end(first), "")
+    work.done.push(first)
+    work.insert(tree.start(body) + 1, `static{${name}=this}`)
+  }
+  work.insert(tree.end(node), `}.${title});${isDefault && name != "" ? `export{${name} as default};` : ""}`)
+}
+
+/// Whether a class uses its own name somewhere.
+function mentions(tree: Tree, node: i64, name: string): bool {
+  let found = 0
+  for (let at = tree.nodes[node].first as i64; at < node; at++) if (tree.kind(at) == Kind.Name && tree.source(at) == name) found++
+  return found > 1
+}
+
+/// Keys of fields that go away are worked out nevertheless.
+// ponytail: a field is not given with `=` because of a setter of the parent. TypeScript allows that only if a decorator has made it.
+function keep(tree: Tree, node: i64, mut work: Work) {
+  let waiting = ""
+  for (const one of tree.parts(node - 1)) {
+    const kind = tree.kind(one)
+    if (kind != Kind.Method && kind != Kind.Field && kind != Kind.Accessor) continue
+    const parts = tree.parts(one)
+    const isDecorated = tree.kind(parts[0]) == Kind.Decorator
+    if (kind == Kind.Field && tree.has(one, HAS_VALUE) && isDecorated && work.legacy) work.given = true
+    if (!tree.has(one, COMPUTED)) continue
+    let at = 0
+    while (tree.kind(parts[at]) == Kind.Decorator) at++
+    let isDeclared = false
+    if (tree.kind(parts[at]) == Kind.Modifiers) { isDeclared = (tree.flags(parts[at]) & (DECLARED | ABSTRACT_MEMBER)) != 0; at++ }
+    const key = parts[at]
+    if (isDeclared || isDecorated || tree.kind(key) == Kind.String || tree.kind(key) == Kind.Number || tree.kind(key) == Kind.Name || tree.kind(key) == Kind.Member) continue
+    if (isGone(tree, one, work)) waiting += `${moved(tree, key, mut work)},`
+    else if (waiting != "") {
+      work.insert(tree.start(key), `(${waiting}`)
+      work.insert(tree.end(key), ")")
+      waiting = ""
+    }
+  }
+  if (waiting != "") work.insert(tree.end(node) - 1, `;static{${waiting.slice(0, waiting.length - 1)}}`)
+}
+
+/// What `emitDecoratorMetadata` says about a member.
+function metadataOf(tree: Tree, node: i64, parts: i64[], mut work: Work): string {
+  if (tree.kind(node) != Kind.Method) return `__meta("design:type",${typeText(tree, annotationOf(tree, parts), 0, mut work)}),`
+  const inner = node - 1
+  const how = tree.flags(node) & 3
+  if (how == GET) {
+    const other = setterOf(tree, node)
+    const own = annotationOf(tree, tree.parts(inner))
+    const taken = other == 0 ? "[]" : parameterTypes(tree, other - 1, mut work)
+    return `__meta("design:type",${own == 0 && other != 0 ? taken.slice(1, taken.length - 1) : typeText(tree, own, 0, mut work)}),__meta("design:paramtypes",${taken}),`
+  }
+  const list = parameterTypes(tree, inner, mut work)
+  if (how == SET) return `__meta("design:type",${list.slice(1, list.length - 1)}),__meta("design:paramtypes",${list}),`
+  const result = annotationOf(tree, tree.parts(inner))
+  const text = result == 0 ? (tree.has(inner, ASYNC) ? "Promise" : "void 0") : typeText(tree, result, 0, mut work)
+  return `__meta("design:type",Function),__meta("design:paramtypes",${list}),__meta("design:returntype",${text}),`
+}
+
+/// The `set` of the same name as a `get`, or nothing.
+function setterOf(tree: Tree, getter: i64): i64 {
+  const own = tree.parts(getter)
+  const name = tree.source(own[own.length - 2])
+  for (const one of tree.parts(aboveOf(tree, getter))) {
+    if (tree.kind(one) != Kind.Method || (tree.flags(one) & 3) != SET || (tree.flags(one) & STATIC) != (tree.flags(getter) & STATIC)) continue
+    const parts = tree.parts(one)
+    if (tree.source(parts[parts.length - 2]) == name) return one
+  }
+  return 0
+}
+
+function annotationOf(tree: Tree, parts: i64[]): i64 { return parts.find(part => tree.kind(part) == Kind.TypeAnnotation) ?? 0 }
+
+function parameterTypes(tree: Tree, node: i64, mut work: Work): string {
+  let out = ""
+  for (const one of parametersOf(tree, node)) {
+    let at = one
+    let isRest = false
+    let type = 0
+    while (type == 0) {
+      const kind = tree.kind(at)
+      if (kind == Kind.Rest) isRest = true
+      if (kind == Kind.Typed) {
+        type = annotationOf(tree, tree.parts(at))
+        if (tree.kind(tree.firstPart(at)) == Kind.Rest) isRest = true
+      }
+      if (type != 0 || kind != Kind.Parameter && kind != Kind.Default && kind != Kind.Rest && kind != Kind.Typed) break
+      at = kind == Kind.Parameter ? tree.last(at) : tree.firstPart(at)
+    }
+    if (isRest && type != 0) {
+      const all = type - 1
+      type = tree.kind(all) == Kind.ArrayType ? all - 1 : tree.kind(all) == Kind.TypeReference && tree.kind(all - 1) == Kind.TypeArguments ? all - 2 : 0
+    }
+    out += `${out == "" ? "" : ","}${typeText(tree, type, 0, mut work)}`
+  }
+  return `[${out}]`
+}
+
+/// What stands for a type when the program runs, as TypeScript has it with `isolatedModules`.
+function typeText(tree: Tree, node: i64, depth: i64, mut work: Work): string {
+  if (node == 0 || depth > 20) return "Object"
+  switch (tree.kind(node)) {
+    case Kind.TypeAnnotation: case Kind.ParenType: case Kind.OptionalType: return typeText(tree, node - 1, depth + 1, mut work)
+    case Kind.TypeOperator: return tree.source(node).startsWith("readonly") ? typeText(tree, node - 1, depth + 1, mut work) : tree.source(node).startsWith("unique") ? "Symbol" : "Object"
+    case Kind.KeywordType: case Kind.LiteralType:
+      const word = tree.source(node)
+      switch (word) {
+        case "void": case "undefined": case "null": case "never": return "void 0"
+        case "boolean": case "true": case "false": return "Boolean"
+        case "string": return "String"
+        case "number": return "Number"
+        case "symbol": return "Symbol"
+        case "bigint": return "(typeof BigInt==\"undefined\"?Object:BigInt)"
+        default: {}
+      }
+      if (tree.kind(node) == Kind.KeywordType) return "Object"
+      if (word[0] == "\"" || word[0] == "'" || word[0] == "`") return "String"
+      return word.endsWith("n") ? "(typeof BigInt==\"undefined\"?Object:BigInt)" : "Number"
+    case Kind.TemplateType: return "String"
+    case Kind.FunctionType: case Kind.ConstructorType: return "Function"
+    case Kind.ArrayType: case Kind.TupleType: return "Array"
+    case Kind.TypePredicate: return tree.has(node, ASSERTS) ? "void 0" : "Boolean"
+    case Kind.Union: case Kind.Intersection: case Kind.ConditionalType:
+      let all = ""
+      const parts = tree.parts(node)
+      for (const part of tree.kind(node) == Kind.ConditionalType ? parts.slice(2, 4) : parts.slice(0, parts.length)) {
+        const text = typeText(tree, part, depth + 1, mut work)
+        // `null` and `undefined` do not count.
+        if (text == "void 0" || text == all) continue
+        if (all != "") return "Object"
+        all = text
+      }
+      return all == "" ? "void 0" : all
+    case Kind.TypeReference: return referenceText(tree, tree.firstPart(node), depth, mut work)
+    default: return "Object"
+  }
+}
+
+function referenceText(tree: Tree, name: i64, depth: i64, mut work: Work): string {
+  const text = tree.source(name)
+  if (tree.kind(name) == Kind.QualifiedName) {
+    let first = name
+    while (tree.kind(first) == Kind.QualifiedName) first = tree.firstPart(first)
+    if (isType(tree, tree.source(first))) return "Object"
+    use(tree, first, mut work)
+    return `(typeof ${tree.source(first)}!="undefined"&&typeof ${text}=="function"?${text}:Object)`
+  }
+  // What the file says about the name itself.
+  let isClass = false
+  for (let at = 1; at < tree.nodes.length; at++) {
+    const kind = tree.kind(at)
+    if (kind != Kind.Class && kind != Kind.Enum && kind != Kind.TypeAlias && kind != Kind.Interface && kind != Kind.TypeParameter) continue
+    if (!tree.parts(at).some(part => tree.kind(part) == Kind.Name && tree.source(part) == text)) continue
+    if (kind == Kind.Class) { isClass = true; continue }
+    if (kind == Kind.TypeAlias) return typeText(tree, at - 1, depth + 1, mut work)
+    if (kind == Kind.TypeParameter) { if (tree.source(tree.firstPart(at)) == text) return "Object"; continue }
+    if (kind == Kind.Interface) { if (!hasClass(tree, text)) return "Object"; continue }
+    let found = ""
+    for (const one of tree.parts(at - 1)) {
+      const own = tree.firstPart(one) != one - 1 && (tree.kind(one - 1) == Kind.String || tree.kind(one - 1) == Kind.Template) ? "String" : "Number"
+      if (found != "" && found != own) return "Object"
+      found = own
+    }
+    return found == "" ? "Number" : found
+  }
+  if (isType(tree, text)) return "Object"
+  use(tree, name, mut work)
+  return isClass ? text.clone() : `(typeof ${text}=="function"?${text}:Object)`
+}
+
+function hasClass(tree: Tree, name: string): bool {
+  for (let at = 1; at < tree.nodes.length; at++) if (tree.kind(at) == Kind.Class && tree.has(at, HAS_NAME) && tree.parts(at).some(part => tree.kind(part) == Kind.Name && tree.source(part) == name)) return true
+  return false
+}
+
+/// Whether an import says that it is only a type.
+function isType(tree: Tree, name: string): bool {
+  for (const one of tree.parts(tree.nodes.length - 1)) {
+    if (tree.kind(one) != Kind.Import) continue
+    for (const part of tree.parts(one)) if (tree.kind(part) != Kind.String && tree.kind(part) != Kind.ImportAttribute && tree.source(tree.last(part)) == name) return tree.has(one, TYPE) || tree.kind(part) == Kind.ImportSpecifier && tree.has(part, TYPE)
+  }
+  return false
 }
 
 function wordEnd(text: string, at: i64): i64 {
@@ -570,17 +871,29 @@ function parametersOf(tree: Tree, node: i64): i64[] {
   return parameters
 }
 
+/// Whether nothing is left of a member: it is only declared, or a field without a value that nobody defines.
+function isGone(tree: Tree, node: i64, work: Work): bool {
+  const parts = tree.parts(node)
+  let at = 0
+  while (tree.kind(parts[at]) == Kind.Decorator) at++
+  if (tree.kind(parts[at]) == Kind.Modifiers) {
+    if ((tree.flags(parts[at]) & (DECLARED | ABSTRACT_MEMBER)) != 0) return true
+    at++
+  }
+  if (tree.kind(node) == Kind.Method) return !tree.has(node - 1, HAS_BODY)
+  // Those of JavaScript give it a value.
+  return !work.define && !tree.has(node, HAS_VALUE) && tree.kind(parts[at]) != Kind.PrivateName && tree.kind(node) == Kind.Field && (work.legacy || at == 0 || tree.kind(parts[0]) != Kind.Decorator)
+}
+
 function member(tree: Tree, node: i64, mut work: Work): bool {
   const parts = tree.parts(node)
   const flags = tree.flags(node)
   const isMethod = tree.kind(node) == Kind.Method
   let at = 0
   while (tree.kind(parts[at]) == Kind.Decorator) at++
-  let modifiers: u8 = 0
-  if (tree.kind(parts[at]) == Kind.Modifiers) { modifiers = tree.flags(parts[at]); at++ }
+  if (tree.kind(parts[at]) == Kind.Modifiers) at++
   const key = parts[at]
-  const gone = (modifiers & (DECLARED | ABSTRACT_MEMBER)) != 0 || isMethod && !tree.has(node - 1, HAS_BODY)
-    || !isMethod && !work.define && (flags & HAS_VALUE) == 0 && tree.kind(key) != Kind.PrivateName
+  const gone = isGone(tree, node, work)
   if (gone) {
     work.put(tree, tree.start(node), tree.end(node), ";")
     return true
@@ -606,18 +919,22 @@ function properties(tree: Tree, body: i64, derived: bool, mut work: Work) {
   for (const one of members) if (tree.kind(one) == Kind.Method && (tree.flags(one) & 3) == CONSTRUCTOR && tree.has(one - 1, HAS_BODY)) make = one - 1
   if (make == 0) return
   let sets = ""
+  let fields = ""
   for (const part of tree.parts(make)) {
     if (tree.kind(part) != Kind.Parameter || !tree.parts(part).some(one => tree.kind(one) == Kind.Modifiers)) continue
     let name = part - 1
     while (tree.kind(name) == Kind.Default || tree.kind(name) == Kind.Typed) name = tree.firstPart(name)
     sets += `this.${tree.source(name)}=${tree.source(name)};`
+    fields += `${tree.source(name)};`
   }
   if (sets == "") return
+  // Fields of the language are there before the constructor runs, these too.
+  if (work.define) work.insert(tree.start(body) + 1, fields)
   // The fields may want to read them, but JavaScript makes the fields first. Then those become methods, which are called
   // once the parameters are there.
   let count = 0
   for (const one of members) {
-    if (tree.kind(one) != Kind.Field || !tree.has(one, HAS_VALUE) || tree.has(one, STATIC) || tree.has(one, COMPUTED)) continue
+    if (work.define || tree.kind(one) != Kind.Field || !tree.has(one, HAS_VALUE) || tree.has(one, STATIC) || tree.has(one, COMPUTED)) continue
     if (!tree.source(one - 1).includes("this")) continue
     const parts = tree.parts(one)
     let at = 0
@@ -649,7 +966,8 @@ function properties(tree: Tree, body: i64, derived: bool, mut work: Work) {
   work.insert(at, sets)
 }
 
-const HELPERS = "const __prop=(list,on,key,own)=>{let r=own===null?own=Object.getOwnPropertyDescriptor(on,key):own;for(let i=list.length;i--;)r=list[i](on,key,r)||r;if(r)Object.defineProperty(on,key,r)},__dec=(list,made,members)=>{members?.(made);for(let i=list.length;i--;)made=list[i](made)||made;return made},__param=(at,one)=>(on,key)=>one(on,key,at);"
+const HELPERS = "const __prop=(list,on,key,own)=>{let r=own===null?own=Object.getOwnPropertyDescriptor(on,key):own;for(let i=list.length;i--;)r=list[i](on,key,r)||r;if(r)Object.defineProperty(on,key,r)},__dec=(list,made)=>{for(let i=list.length;i--;)made=list[i](made)||made;return made},__param=(at,one)=>(on,key)=>one(on,key,at),__late=(list,made)=>__dec(list(),made),__key=k=>typeof k==\"symbol\"?k:k+\"\";"
+const METADATA = "const __meta=(k,v)=>typeof Reflect.metadata==\"function\"?Reflect.metadata(k,v):()=>{};"
 
 // ---- enums and namespaces ----
 
@@ -658,10 +976,11 @@ function enumeration(tree: Tree, node: i64, mut work: Work) {
   const text = tree.text
   const body = node - 1
   const name = tree.source(tree.firstPart(node))
-  opened(tree, node, name, `const __v=(k,v)=>{${name}[k]=v;if(typeof v!=="string")${name}[v]=k};`, mut work)
+  const end = opened(tree, node, name, name, `const __v=(k,v)=>{${name}[k]=v;if(typeof v!=="string")${name}[v]=k};`, mut work)
   work.done.push(tree.firstPart(node))
   let previous = ""
   const names: string[] = []
+  for (const other of before(tree, node, name)) if (tree.kind(other) == Kind.Enum) for (const one of tree.parts(other - 1)) names.push(keyText(tree, one))
   for (const one of tree.parts(body)) {
     const key = tree.firstPart(one)
     const isName = tree.kind(key) == Kind.Name
@@ -675,68 +994,235 @@ function enumeration(tree: Tree, node: i64, mut work: Work) {
       const value = one - 1
       work.put(tree, tree.start(one), tree.start(value), `__v(${field},`)
       // Other members can be used by their names alone.
-      for (let part = tree.nodes[value].first as i64; part <= value; part++) {
-        if (tree.kind(part) != Kind.Name || !names.includes(tree.source(part)) || text[tree.start(part) - 1] == ".") continue
-        work.edits.push({ start: tree.start(part), end: tree.end(part), text: `${name}.${tree.source(part)}` })
-      }
+      qualify(tree, tree.nodes[value].first as i64, value, name, names, mut work)
       work.put(tree, tree.end(value), to, ");")
       work.done.push(key)
     }
-    if (isName) names.push(tree.source(key).clone())
+    names.push(keyText(tree, one))
     previous = field
   }
-  work.put(tree, tree.end(body) - 1, tree.end(body), `return ${name}})(${name}||{});`)
+  work.put(tree, tree.end(body) - 1, tree.end(body), `return ${name}})(${end});`)
 }
 
-/// Writes the start of the function that fills `name`, up to the parenthesis. True if a class, enum or namespace above has
-/// the same name: then this adds to that.
-function opened(tree: Tree, node: i64, name: string, text: string, mut work: Work): bool {
-  let known = false
-  for (const one of tree.parts(tree.nodes.length - 1)) {
+function keyText(tree: Tree, member: i64): string {
+  const text = tree.source(tree.firstPart(member))
+  return tree.kind(tree.firstPart(member)) == Kind.String ? text.slice(1, text.length - 1).clone() : text.clone()
+}
+
+/// Writes `name.` in front of all of `names` between two nodes.
+function qualify(tree: Tree, from: i64, to: i64, name: string, names: string[], mut work: Work) {
+  if (names.length == 0) return
+  for (let part = from; part <= to; part++) {
+    if (tree.kind(part) != Kind.Name || !names.includes(tree.source(part)) || tree.text[tree.start(part) - 1] == "." && tree.text[tree.start(part) - 2] != ".") continue
+    const above = part + 1
+    const isShort = tree.kind(above) == Kind.Property && tree.has(above, SHORTHAND)
+    if (tree.kind(above) == Kind.Property && !isShort && tree.last(above) != part) continue
+    if (isKey(tree, part)) continue
+    work.edits.push({ start: tree.start(part), end: tree.end(part), text: `${isShort ? `${tree.source(part)}:` : ""}${name}.${tree.source(part)}` })
+  }
+}
+
+/// Whether a name is the key of a property or member, which no variable is meant with.
+function isKey(tree: Tree, node: i64): bool {
+  let above = node + 1
+  while (above < tree.nodes.length && tree.nodes[above].first as i64 > node) above++
+  if (above == tree.nodes.length) return false
+  const kind = tree.kind(above)
+  return (kind == Kind.Property || kind == Kind.Method || kind == Kind.Field || kind == Kind.Accessor) && !tree.has(above, COMPUTED) && !(kind == Kind.Property && tree.has(above, SHORTHAND)) && tree.last(above) != node
+}
+
+/// What stands around a node. From the root down, since only few parts of a file are on that way.
+export function aboveOf(tree: Tree, node: i64): i64 {
+  let above = tree.root()
+  while (true) {
+    let part = tree.last(above)
+    while (part > node && tree.nodes[part].first as i64 > node) part = tree.before(above, part)
+    if (part <= node) return above
+    above = part
+  }
+}
+
+/// The declarations with the same name in front of one, in the same block.
+function before(tree: Tree, node: i64, name: string): i64[] {
+  const found: i64[] = []
+  let above = aboveOf(tree, node)
+  if (tree.kind(above) == Kind.ExportNamed || tree.kind(above) == Kind.ExportDefault) above = aboveOf(tree, above)
+  for (const one of tree.parts(above)) {
     if (one >= node) break
-    const inner = tree.kind(one) == Kind.ExportNamed && tree.has(one, HAS_DECLARATION) ? tree.last(one) : one
+    const inner = (tree.kind(one) == Kind.ExportNamed && tree.has(one, HAS_DECLARATION) || tree.kind(one) == Kind.ExportDefault) ? tree.last(one) : one
     switch (tree.kind(inner)) {
       case Kind.Class: case Kind.Function: case Kind.Enum: case Kind.Module:
-        if (!isErased(tree, inner) && tree.parts(inner).some(part => tree.kind(part) == Kind.Name && tree.source(part) == name)) known = true
+        if (isErased(tree, inner)) continue
+        for (const part of tree.parts(inner)) {
+          if (tree.kind(part) == Kind.Decorator) continue
+          let first = part
+          while (tree.kind(first) == Kind.QualifiedName) first = tree.firstPart(first)
+          if (tree.kind(first) == Kind.Name && tree.source(first) == name) found.push(inner)
+          break
+        }
       default: {}
     }
   }
+  return found
+}
+
+/// The namespace that something is given to, or nothing.
+function spaceOf(tree: Tree, node: i64): string {
+  if (tree.kind(node + 1) != Kind.ExportNamed || tree.last(node + 1) != node) return ""
+  const block = aboveOf(tree, node + 1)
+  if (tree.kind(block) != Kind.ModuleBlock) return ""
+  const title = tree.firstPart(block + 1)
+  return tree.source(tree.kind(title) == Kind.QualifiedName ? tree.last(title) : title).clone()
+}
+
+/// Writes the start of the function that fills `name`, up to the parenthesis, and gives what it is called with. If a class, function,
+/// enum or namespace above has the same name, this adds to that.
+function opened(tree: Tree, node: i64, name: string, called: string, text: string, mut work: Work): string {
+  const known = before(tree, node, name).length > 0
   const isExport = tree.kind(node + 1) == Kind.ExportNamed && tree.last(node + 1) == node
-  work.put(tree, known && isExport ? tree.start(node + 1) : tree.start(node), tree.start(node - 1) + 1, `${known ? ";" : `var ${name}=`}((${name})=>{${text}`)
-  return known
+  let above = aboveOf(tree, node)
+  if (isExport) above = aboveOf(tree, above)
+  const isTop = tree.kind(above) == Kind.Program
+  const space = spaceOf(tree, node)
+  work.put(tree, known && isExport ? tree.start(node + 1) : tree.start(node), tree.start(node - 1) + 1, `${known ? ";" : `${isTop ? "var" : "let"} ${name}=`}((${called})=>{${text}`)
+  if (known) return name.clone()
+  return space != "" ? `${space}.${name}||{}` : isTop ? `${name}||{}` : "{}"
 }
 
 /// `namespace N { export const a = 1 }` becomes `var N=((N)=>{ const a = 1;N.a=a; return N})(N||{});`.
 function namespace(tree: Tree, node: i64, mut work: Work) {
   const body = node - 1
-  const title = tree.firstPart(node)
-  // ponytail: no `namespace A.B`, and no names from another part of the same namespace. Only old code has them.
-  if (tree.kind(title) != Kind.Name) return work.fail(tree, node, "a namespace with a dot in its name is not supported")
-  const name = tree.source(title)
-  const known = opened(tree, node, name, "", mut work)
-  work.done.push(title)
+  // `A.B.C` is one in the other.
+  const names = titleOf(tree, node)
+  // What stands in it can have the same name.
+  const last = names[names.length - 1]
+  const name = declares(tree, body, last) ? `${last}_1` : last.clone()
+  let start = ""
+  let shut = ""
+  for (let i = 1; i < names.length; i++) {
+    const called = i == names.length - 1 ? name : names[i]
+    start += `var ${names[i]}=((${called})=>{`
+    shut = `return ${called}})(${names[i - 1]}.${names[i]}||{});${names[i - 1]}.${names[i]}=${names[i]};${shut}`
+  }
+  const first = names.length == 1 ? name.clone() : names[0].clone()
+  const end = opened(tree, node, names[0], first, start, mut work)
+  work.done.push(tree.firstPart(node))
+  // `import a = A.B` in here stays only if somebody uses it.
+  for (const one of tree.parts(body)) if (tree.kind(one) == Kind.ImportEquals) { work.imported.push(tree.source(tree.firstPart(one)).clone()); work.used.push(false) }
+  others(tree, node, names, name, mut work)
   for (const one of tree.parts(body)) {
     if (tree.kind(one) != Kind.ExportNamed || isErased(tree, one)) continue
     if (!tree.has(one, HAS_DECLARATION)) { work.fail(tree, one, "this is not supported in a namespace"); continue }
     const inner = tree.last(one)
-    work.put(tree, tree.start(one), tree.start(inner), "")
-    let names: Span[] = []
-    if (tree.kind(inner) == Kind.Variables) for (const part of tree.parts(inner)) bound(tree, tree.firstPart(part), mut names)
-    else for (const part of tree.parts(inner)) if (tree.kind(part) == Kind.Name) { bound(tree, part, mut names); break }
+    let given: Span[] = []
+    if (tree.kind(inner) == Kind.Variables) for (const part of tree.parts(inner)) bound(tree, tree.firstPart(part), mut given)
+    else for (const part of tree.parts(inner)) {
+      if (tree.kind(part) == Kind.Decorator) continue
+      let first = part
+      while (tree.kind(first) == Kind.QualifiedName) first = tree.firstPart(first)
+      if (tree.kind(first) == Kind.Name) bound(tree, first, mut given)
+      break
+    }
+    const kind = tree.kind(inner)
+    const isKnown = (kind == Kind.Enum || kind == Kind.Module) && given.length > 0 && before(tree, inner, given[0].of(tree.text)).length > 0
+    if (!isKnown) work.put(tree, tree.start(one), tree.start(inner), "")
     let gives = ""
-    for (const part of names) {
+    for (const part of given) {
       const own = part.of(tree.text)
       gives += tree.kind(inner) == Kind.Variables && (tree.flags(inner) & 7) != CONST ? `Object.defineProperty(${name},"${own}",{enumerable:true,get:()=>${own},set:v=>{${own}=v}});` : `${name}.${own}=${own};`
     }
     work.insert(tree.end(one), `;${gives}`)
   }
-  work.put(tree, tree.end(body) - 1, tree.end(body), `return ${name}})(${name}${known ? "" : "||{}"});`)
+  work.put(tree, tree.end(body) - 1, tree.end(body), `${shut}return ${first}})(${end});`)
+}
+
+/// Whether a block itself declares a name.
+function declares(tree: Tree, block: i64, name: string): bool {
+  for (const one of tree.parts(block)) {
+    const inner = tree.kind(one) == Kind.ExportNamed && tree.has(one, HAS_DECLARATION) ? tree.last(one) : one
+    let spans: Span[] = []
+    switch (tree.kind(inner)) {
+      case Kind.Variables: for (const part of tree.parts(inner)) bound(tree, tree.firstPart(part), mut spans)
+      case Kind.Class: case Kind.Function: case Kind.Enum: case Kind.Module: case Kind.ImportEquals:
+        for (const part of tree.parts(inner)) if (tree.kind(part) == Kind.Name) { bound(tree, part, mut spans); break }
+      default: {}
+    }
+    if (spans.some(span => span.of(tree.text) == name)) return true
+  }
+  return false
+}
+
+/// What another part of the same namespace has exported can be used by its name alone.
+// ponytail: only if nothing in this part has the same name.
+function others(tree: Tree, node: i64, title: string[], called: string, mut work: Work) {
+  let own: Span[] = []
+  const first = tree.nodes[node - 1].first as i64
+  const taken: string[] = []
+  // Of `A.B`, both what `A.B` and what `A` has. The inner one wins.
+  for (let size = title.length; size > 0; size--) {
+    let given: string[] = []
+    for (const other of before(tree, node, title[0])) {
+      if (tree.kind(other) != Kind.Module) continue
+      const its = titleOf(tree, other)
+      if (its.length < size || !title.slice(0, size).every((name, i) => name == its[i])) continue
+      if (its.length > size) { given.push(its[size].clone()); continue }
+      for (const one of tree.parts(other - 1)) {
+        if (tree.kind(one) != Kind.ExportNamed || !tree.has(one, HAS_DECLARATION) || isErased(tree, one)) continue
+        let spans: Span[] = []
+        const inner = tree.last(one)
+        if (tree.kind(inner) == Kind.Variables) for (const part of tree.parts(inner)) bound(tree, tree.firstPart(part), mut spans)
+        else for (const part of tree.parts(inner)) if (tree.kind(part) == Kind.Name) { bound(tree, part, mut spans); break }
+        for (const span of spans) given.push(span.of(tree.text).clone())
+      }
+    }
+    if (given.length == 0) continue
+    if (own.length == 0) boundIn(tree, node, mut own)
+    const names: string[] = []
+    for (const one of given) if (!names.includes(one) && !taken.includes(one) && !title.slice(size, title.length).includes(one) && !own.some(span => span.of(tree.text) == one)) names.push(one.clone())
+    for (const one of names) taken.push(one.clone())
+    qualify(tree, first, node - 2, size == title.length ? called : title[size - 1], names, mut work)
+  }
+}
+
+/// All names that something in a namespace declares.
+function boundIn(tree: Tree, node: i64, mut own: Span[]) {
+  for (let at = tree.nodes[node - 1].first as i64; at < node; at++) {
+    switch (tree.kind(at)) {
+      case Kind.Declarator: bound(tree, tree.firstPart(at), mut own)
+      case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: case Kind.Class: case Kind.Enum: case Kind.Module:
+        for (const part of tree.parts(at)) if (part < at - 1 && tree.kind(part) as i64 < Kind.TypeAnnotation as i64 && tree.kind(part) != Kind.Decorator) bound(tree, part, mut own)
+      default: {}
+    }
+  }
+}
+
+/// `A.B.C` of a namespace, as its names.
+function titleOf(tree: Tree, node: i64): string[] {
+  const names: string[] = []
+  const title = tree.firstPart(node)
+  let at = title
+  while (tree.kind(at) == Kind.QualifiedName) at = tree.firstPart(at)
+  names.push(tree.source(at).clone())
+  for (; at != title; at = aboveOf(tree, at)) names.push(tree.source(tree.last(aboveOf(tree, at))).clone())
+  return names
 }
 
 // ---- JSX ----
 
 /// `<A b="c">{d}</A>` becomes `__jsx(A,{b:"c",children:d,},void 0,false)`.
 function element(tree: Tree, node: i64, mut work: Work) {
+  if (work.isClassic) return classic(tree, node, work.factory.clone(), mut work)
+  // Of `{...a} key="b"`, the last one counts, but `jsx` would take the key of `a`.
+  if (tree.kind(node) != Kind.JsxFragment) {
+    let isSpread = false
+    for (const one of tree.parts(tree.firstPart(node))) {
+      if (tree.kind(one) == Kind.JsxSpreadAttribute) isSpread = true
+      else if (isSpread && tree.kind(one) == Kind.JsxAttribute && tree.source(tree.firstPart(one)) == "key") {
+        work.creates = true
+        return classic(tree, node, "__create", mut work)
+      }
+    }
+  }
   work.jsx = true
   const text = tree.text
   const parts = tree.parts(node)
@@ -805,6 +1291,58 @@ function element(tree: Tree, node: i64, mut work: Work) {
   if (!closes) return
   work.put(tree, tree.start(last), tree.end(node), `${several ? "]" : ""}${end}`)
   work.done.push(last)
+}
+
+/// `<A b="c">{d}</A>` becomes `React.createElement(A,{b:"c"},d)`.
+function classic(tree: Tree, node: i64, factory: string, mut work: Work) {
+  const text = tree.text
+  const parts = tree.parts(node)
+  const isFragment = tree.kind(node) == Kind.JsxFragment
+  const opening = parts[0]
+  const last = parts[parts.length - 1]
+  const closes = isFragment || tree.kind(last) == Kind.JsxClosing && parts.length > 1
+  const start = tree.start(node)
+  const glue = start > 0 && (text[start - 1] | 32) >= "a" && (text[start - 1] | 32) <= "z" ? " " : ""
+  const shut = tree.end(opening) - (closes ? 1 : 2)
+  useText(factory, mut work)
+  let several = false
+  if (isFragment) {
+    useText(work.fragment, mut work)
+    work.edits.push({ start, end: tree.end(opening), text: `${glue}${factory}(${work.fragment},null` })
+  } else {
+    const inner = tree.parts(opening)
+    const name = inner[0]
+    const word = tree.source(name)
+    const isTag = tree.kind(name) == Kind.JsxNamespaced || tree.kind(name) == Kind.JsxName && word != "this" && (word[0] >= "a" && word[0] <= "z" || word.includes("-"))
+    if (!isTag) useText(word, mut work)
+    several = inner.some(one => tree.kind(one) == Kind.JsxAttribute || tree.kind(one) == Kind.JsxSpreadAttribute)
+    work.edits.push({ start, end: tree.end(name), text: `${glue}${factory}(${isTag ? `"${word}"` : word},${several ? "{" : "null"}` })
+    for (let i = 1; i < inner.length; i++) attribute(tree, inner[i], mut work)
+    work.edits.push({ start: shut, end: tree.end(opening), text: `${several ? "}" : ""}${closes ? "" : ")"}` })
+  }
+  work.done.push(opening)
+  for (let i = 1; i < parts.length - (closes ? 1 : 0); i++) {
+    const one = parts[i]
+    const kind = tree.kind(one)
+    const end = tree.end(one)
+    if (kind == Kind.JsxText || kind == Kind.JsxContainer && tree.kind(one - 1) == Kind.JsxEmpty) {
+      const words = kind == Kind.JsxText ? jsxText(tree.source(one)) : ""
+      work.put(tree, tree.start(one), end, words == "" ? "" : `,${JSON.stringify(words)}`)
+      work.done.push(one)
+    } else if (kind == Kind.JsxContainer || kind == Kind.JsxSpreadChild) {
+      work.edits.push({ start: tree.start(one), end: tree.start(one) + 1, text: "," })
+      work.edits.push({ start: end - 1, end, text: "" })
+    } else work.insert(tree.start(one), ",")
+  }
+  if (!closes) return
+  work.put(tree, tree.start(last), tree.end(node), ")")
+  work.done.push(last)
+}
+
+/// The first name of `React.createElement` is used, so its import stays.
+function useText(text: string, mut work: Work) {
+  const name = text.slice(0, text.indexOf(".") ?? text.length)
+  for (let i = 0; i < work.imported.length; i++) if (work.imported[i] == name) work.used[i] = true
 }
 
 function attribute(tree: Tree, node: i64, mut work: Work) {

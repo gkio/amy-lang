@@ -1,0 +1,382 @@
+//! Selectors: shorter ones, which browsers know them, and those of nested rules as if they were not nested. Pure.
+
+import { Feature, Targets, supports } from "./browsers"
+import { isNameByte, lower, nameEnd, over } from "./csstree"
+import { shortText } from "./cssvalues"
+
+/// The selectors between the commas outside of all brackets.
+export function splitList(text: string): string[] {
+  const parts: string[] = []
+  let from = 0
+  let at = 0
+  while (at < text.length) {
+    if (text[at] == ",") { parts.push(text.slice(from, at).trim().clone()); from = at + 1; at++ }
+    else at = over(text, at)
+  }
+  parts.push(text.slice(from, text.length).trim().clone())
+  return parts
+}
+
+/// All selectors of a list as short as possible, each once.
+export function shrinkList(text: string): string[] {
+  const out: string[] = []
+  const parts = splitList(text)
+  // Few are found faster without a map.
+  const seen = new Map<string, bool>()
+  for (const one of parts) {
+    const short = shrinkSelector(one)
+    if (parts.length <= 16 ? out.includes(short) : seen.has(short)) continue
+    if (parts.length > 16) seen.set(short.clone(), true)
+    out.push(short)
+  }
+  return out
+}
+
+function isSpace(text: string, at: i64): bool { return text[at] <= " " || text[at] == "/" && at + 1 < text.length && text[at + 1] == "*" }
+
+function isCombinator(byte: u8): bool { return byte == ">" || byte == "+" || byte == "~" }
+
+export function shrinkSelector(text: string): string {
+  let out = ""
+  let at = 0
+  while (at < text.length) {
+    const byte = text[at]
+    if (isSpace(text, at)) {
+      while (at < text.length && isSpace(text, at)) at = text[at] == "/" ? over(text, at) : at + 1
+      if (at < text.length && out != "" && !isCombinator(out[out.length - 1]) && !isCombinator(text[at])) out.push(" ")
+      continue
+    }
+    if (byte == "[") {
+      const end = over(text, at)
+      out += attribute(text.slice(at, end))
+      at = end
+    } else if (byte == ":") at = pseudo(text, at, mut out)
+    else if (byte == "*") {
+      const next: u8 = at + 1 < text.length ? text[at + 1] : 0x20
+      const isFirst = out == "" || out[out.length - 1] <= " " || isCombinator(out[out.length - 1])
+      if (!isFirst || next != "." && next != "#" && next != "[" && next != ":") out.push("*")
+      at++
+    } else if (isNameByte(byte)) {
+      const end = nameEnd(text, at)
+      out.push(text.slice(at, end))
+      at = end
+    } else {
+      const end = over(text, at)
+      out.push(text.slice(at, end))
+      at = end
+    }
+  }
+  return out
+}
+
+/// `[a="b" i]` as `[a=b i]`.
+function attribute(text: string): string {
+  const inner = text.slice(1, text.length - 1)
+  let quote = 0
+  while (quote < inner.length && inner[quote] != "\"" && inner[quote] != "'") quote++
+  let front = ""
+  for (const byte of inner.slice(0, quote).split(" ")) front += byte.trim()
+  if (quote == inner.length) {
+    // Without quotes, a space can stand in front of `i` or `s`.
+    return inner.trim().includes(" ") ? `[${inner.trim()}]` : `[${front}]`
+  }
+  const end = over(inner, quote)
+  const word = inner.slice(quote + 1, end - 1)
+  const flag = inner.slice(end, inner.length).trim()
+  if (isPlain(word)) return `[${front}${word}${flag == "" ? "" : " "}${flag}]`
+  return `[${front}${shortText(inner.slice(quote, end))}${flag}]`
+}
+
+/// Whether a text is a name without anything special in it.
+function isPlain(word: string): bool {
+  if (word == "" || word.includes("\\")) return false
+  const first = word[0] == "-" ? 1 : 0
+  if (first == word.length || word[first] >= "0" && word[first] <= "9" || first == 1 && word[1] == "-") return false
+  return nameEnd(word, 0) == word.length
+}
+
+/// Writes the pseudo-class or element at `at`, and returns what is behind it.
+function pseudo(text: string, at: i64, mut out: string): i64 {
+  const isElement = at + 1 < text.length && text[at + 1] == ":"
+  const from = isElement ? at + 2 : at + 1
+  const end = nameEnd(text, from)
+  const name = lower(text.slice(from, end))
+  const isOld = name == "before" || name == "after" || name == "first-line" || name == "first-letter"
+  out.push(isElement && !isOld ? "::" : ":")
+  if (end >= text.length || text[end] != "(") {
+    out.push(name)
+    return end
+  }
+  const close = over(text, end)
+  const inner = text.slice(end + 1, close - 1).trim()
+  if (name.startsWith("nth-")) {
+    const short = nth(inner)
+    if (short == "1") {
+      switch (name) {
+        case "nth-child": out.push("first-child")
+        case "nth-last-child": out.push("last-child")
+        case "nth-of-type": out.push("first-of-type")
+        case "nth-last-of-type": out.push("last-of-type")
+        default: out += `${name}(1)`
+      }
+      return close
+    }
+    out += `${name}(${short})`
+    return close
+  }
+  out.push(name)
+  out.push("(")
+  if (takesSelectors(name)) {
+    const list = shrinkList(inner)
+    // `a:is(.b)` is `a.b`.
+    if (name == "is" && list.length == 1 && isJoined(list[0])) {
+      out = `${out.slice(0, out.length - 4)}${list[0]}`
+      return close
+    }
+    out += list.join(",")
+  } else {
+    let isGap = false
+    let i = 0
+    while (i < inner.length) {
+      if (isSpace(inner, i)) { isGap = true; i = inner[i] == "/" ? over(inner, i) : i + 1; continue }
+      if (isGap && inner[i] != "," && out[out.length - 1] != ",") out.push(" ")
+      isGap = false
+      const next = over(inner, i)
+      out.push(inner.slice(i, next))
+      i = next
+    }
+  }
+  out.push(")")
+  return close
+}
+
+/// Whether a selector can stand right behind another one: classes and the like, without a name of an element or a space.
+export function isJoined(selector: string): bool { return selector != "" && !hasType(selector) && lastCompound(selector) == 0 && !hasElement(selector) && selector[0] != "&" && !isCombinator(selector[0]) }
+
+function takesSelectors(name: string): bool {
+  switch (name) {
+    case "is": case "not": case "where": case "has": case "matches": case "-webkit-any": case "-moz-any": case "any": case "host": case "host-context": case "slotted": case "cue": case "cue-region": return true
+    default: return false
+  }
+}
+
+/// `2n + 1` as `odd`, `even` as `2n`, with a selector behind `of` as it is.
+function nth(text: string): string {
+  const cut = text.indexOf(" of ")
+  if (cut != null) return `${nth(text.slice(0, cut))} of ${shrinkList(text.slice(cut + 4, text.length)).join(",")}`
+  let all = ""
+  for (const part of text.split(" ")) all += lower(part.trim())
+  if (all == "even") return "2n"
+  if (all == "2n+1" || all == "odd") return "odd"
+  const n = all.indexOf("n")
+  if (n == null) return all.startsWith("+") ? all.slice(1, all.length).clone() : all
+  const step = all.slice(0, n)
+  const rest = all.slice(n + 1, all.length)
+  if (parseInt(rest == "" ? "0" : rest.startsWith("+") ? rest.slice(1, rest.length) : rest) == null) return text.clone()
+  const by = step == "" || step == "+" || step == "1" || step == "+1" ? "" : step == "-1" ? "-" : step.startsWith("+") ? step.slice(1, step.length) : step
+  const plus = rest == "" || rest == "+0" || rest == "-0" ? "" : rest
+  if (by == "0") return plus == "" ? "0" : plus.startsWith("+") ? plus.slice(1, plus.length).clone() : plus.clone()
+  return `${by}n${plus}`
+}
+
+/// What a selector has that some target may not know, as a text that is the same for the same things. Such a selector makes
+/// all others in its list invalid, so it must not come to those of another rule.
+export function strange(selector: string, targets: Targets): string {
+  let out = ""
+  let at = 0
+  // Up to where a list goes that a browser reads without what it does not know, so the rest of the selector still counts.
+  let lenient = 0
+  while (at < selector.length) {
+    const byte = selector[at]
+    if (byte == "[" ) {
+      const end = over(selector, at)
+      if (selector.slice(at, end - 1).endsWith(" i") && !supports(targets, Feature.CaseInsensitive)) note("i", at < lenient, mut out)
+      at = end
+      continue
+    }
+    if (byte == "|" || byte == "&" || byte == "{" || byte == "%" || byte == "@") { note("?", at < lenient, mut out); at++; continue }
+    if (byte != ":") { at = byte == "(" ? at + 1 : over(selector, at); continue }
+    const from = at + 1 < selector.length && selector[at + 1] == ":" ? at + 2 : at + 1
+    const end = nameEnd(selector, from)
+    const name = lower(selector.slice(from, end))
+    const hasList = end < selector.length && selector[end] == "("
+    if (!isKnown(name, hasList ? selector.slice(end, over(selector, end)) : "", targets)) note(name, at < lenient, mut out)
+    if (hasList && at >= lenient && (name == "is" || name == "where")) lenient = over(selector, end)
+    // What stands in its brackets is looked at as well.
+    at = hasList ? takesSelectors(name) ? end + 1 : over(selector, end) : end
+  }
+  return out
+}
+
+/// Each of them once, so that a list of several has the same as one of them.
+function note(name: string, isLenient: bool, mut out: string) {
+  const one = isLenient ? `(${name};` : `${name};`
+  if (!`;${out}`.includes(`;${one}`)) out += one
+}
+
+function isKnown(name: string, inner: string, targets: Targets): bool {
+  switch (name) {
+    case "hover": case "active": case "focus": case "link": case "visited": case "first-child": case "last-child": case "only-child": case "nth-child": case "nth-last-child": case "nth-of-type": case "nth-last-of-type":
+      return !inner.includes(" of ")
+    case "first-of-type": case "last-of-type": case "only-of-type": case "empty": case "root": case "target": case "enabled": case "disabled": case "checked": case "before": case "after": case "first-line": case "first-letter":
+      return true
+    case "indeterminate": case "required": case "optional": case "valid": case "invalid": case "in-range": case "out-of-range": return true
+    case "not": return splitList(inner.slice(1, inner.length - 1)).length < 2 && !inner.includes(" ") && !inner.includes(">") || supports(targets, Feature.NotList)
+    case "lang": return !inner.includes(",") && !inner.includes("*") || supports(targets, Feature.LangList)
+    case "is": return supports(targets, Feature.IsSelector)
+    case "where": return supports(targets, Feature.WhereSelector)
+    case "has": return supports(targets, Feature.HasSelector)
+    case "dir": return supports(targets, Feature.DirSelector)
+    case "focus-visible": return supports(targets, Feature.FocusVisible)
+    case "focus-within": return supports(targets, Feature.FocusWithin)
+    case "any-link": return supports(targets, Feature.AnyLink)
+    case "part": return supports(targets, Feature.PartSelector)
+    case "fullscreen": return supports(targets, Feature.Fullscreen)
+    case "placeholder": return supports(targets, Feature.Placeholder)
+    case "placeholder-shown": return supports(targets, Feature.PlaceholderShown)
+    case "backdrop": return supports(targets, Feature.Backdrop)
+    case "autofill": return supports(targets, Feature.Autofill)
+    case "read-only": case "read-write": return supports(targets, Feature.ReadOnly)
+    case "file-selector-button": return supports(targets, Feature.FileSelectorButton)
+    case "selection": return supports(targets, Feature.Selection)
+    case "marker": return supports(targets, Feature.Marker)
+    case "host": return supports(targets, Feature.Host)
+    case "slotted": return supports(targets, Feature.Slotted)
+    case "defined": return supports(targets, Feature.Defined)
+    case "modal": return supports(targets, Feature.Modal)
+    case "popover-open": return supports(targets, Feature.PopoverOpen)
+    case "user-valid": case "user-invalid": return supports(targets, Feature.UserValid)
+    case "open": return supports(targets, Feature.OpenSelector)
+    case "state": return supports(targets, Feature.State)
+    default: return false
+  }
+}
+
+/// Whether a selector ends in something that is no element of the page, such as `::before`. `:is()` cannot have those.
+export function hasElement(selector: string): bool {
+  if (selector.includes("::")) return true
+  for (const one of [":before", ":after", ":first-line", ":first-letter"]) if (selector.includes(one)) return true
+  return false
+}
+
+/// How much a selector counts: a million for each id, a thousand for each class, one for each element.
+export function weight(selector: string): i64 {
+  let sum = 0
+  let at = 0
+  while (at < selector.length) {
+    const byte = selector[at]
+    if (byte == "#") { sum += 1000000; at = nameEnd(selector, at + 1); continue }
+    if (byte == ".") { sum += 1000; at = nameEnd(selector, at + 1); continue }
+    if (byte == "[") { sum += 1000; at = over(selector, at); continue }
+    if (byte == ":") {
+      const isElement = at + 1 < selector.length && selector[at + 1] == ":"
+      const from = isElement ? at + 2 : at + 1
+      const end = nameEnd(selector, from)
+      const name = selector.slice(from, end)
+      const hasList = end < selector.length && selector[end] == "("
+      const close = hasList ? over(selector, end) : end
+      if (name == "is" || name == "not" || name == "has" || name == "matches") {
+        let most = 0
+        if (hasList) for (const one of splitList(selector.slice(end + 1, close - 1))) if (weight(one) > most) most = weight(one)
+        sum += most
+      } else if (name != "where") sum += isElement || hasElement(selector.slice(at, end)) ? 1 : 1000
+      at = close
+      continue
+    }
+    if (isNameByte(byte)) { sum++; at = nameEnd(selector, at); continue }
+    at++
+  }
+  return sum
+}
+
+/// Where the last compound begins, behind the last space or combinator.
+export function lastCompound(selector: string): i64 {
+  let from = 0
+  let at = 0
+  while (at < selector.length) {
+    if (selector[at] <= " " || isCombinator(selector[at])) from = at + 1
+    at = over(selector, at)
+  }
+  return from
+}
+
+/// Whether a compound begins with the name of an element or `*`, which has to be the first.
+function hasType(compound: string): bool { return compound != "" && (isNameByte(compound[0]) || compound[0] == "*" || compound[0] == "|") }
+
+/// A nested selector as it reads outside of `parents`. Both are short already. Without `canGroup`, no browser may get `:is()`,
+/// so there can be several.
+export function unnested(child: string, parents: string[], canGroup: bool): string[] {
+  // An empty one makes the whole list wrong, and that has to stay so.
+  if (child == "") return [""]
+  const whole = isCombinator(child[0]) ? `&${child}` : hasParent(child) ? child.clone() : `& ${child}`
+  if (parents.length == 0) return [insert(whole, ":scope", false)]
+  if (whole == "&") return parents.map(x => x.clone())
+  if (parents.length == 1) return [insert(whole, parents[0], canGroup)]
+  if (canGroup && !parents.some(x => hasElement(x))) return [insert(whole, `:is(${parents.join(",")})`, true)]
+  return parents.map(x => insert(whole, x, canGroup))
+}
+
+export function hasParent(selector: string): bool {
+  let at = 0
+  while (at < selector.length) {
+    if (selector[at] == "&") return true
+    // Also in `:not(&)`, but not in a text.
+    at = selector[at] == "(" ? at + 1 : over(selector, at)
+  }
+  return false
+}
+
+function insert(child: string, parent: string, canGroup: bool): string {
+  const isSimple = lastCompound(parent) == 0
+  let out = ""
+  let at = 0
+  while (at < child.length) {
+    if (child[at] != "&") {
+      const end = child[at] == "(" ? at + 1 : over(child, at)
+      out.push(child.slice(at, end))
+      at = end
+      continue
+    }
+    at++
+    const start = lastOpen(out)
+    const before = out.slice(start, out.length)
+    let behind = at
+    while (behind < child.length && (isNameByte(child[behind]) || child[behind] == "*" || child[behind] == "|" && behind + 1 < child.length && child[behind + 1] != "|")) behind++
+    // `&div` is `div&`, since the element has to be the first.
+    if (behind > at && before == "") {
+      out.push(child.slice(at, behind))
+      out += hasType(parent) || !isSimple ? `:is(${parent})` : parent
+      at = behind
+      continue
+    }
+    const canStand = out == "" || isSimple
+    if (before == "" && canStand) out.push(parent)
+    else if (before != "" && isSimple && !hasType(parent)) out.push(parent)
+    else if (before != "" && isSimple && !hasType(before) && !canGroup) out = `${out.slice(0, start)}${parent}${before}`
+    // Without `:is()` there is no other way to say it.
+    else out += `:is(${parent})`
+  }
+  return out
+}
+
+/// Where the compound begins that is being written, also inside of a bracket.
+function lastOpen(out: string): i64 {
+  let i = out.length
+  while (i > 0) {
+    const byte = out[i - 1]
+    if (byte <= " " || isCombinator(byte) || byte == "," || byte == "(") break
+    // Go over what is closed.
+    if (byte == ")" || byte == "]") {
+      let depth = 0
+      while (i > 0) {
+        i--
+        if (out[i] == ")" || out[i] == "]") depth++
+        if (out[i] == "(" || out[i] == "[") depth--
+        if (depth == 0) break
+      }
+      continue
+    }
+    i--
+  }
+  return i
+}

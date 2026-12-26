@@ -1,0 +1,118 @@
+//! What the resolver has found out, for the next run: which file each import means. All of that follows from a few hundred
+//! facts, such as the names in a folder or what a link leads to. Whoever starts again only asks whether these still hold, on
+//! all processors at once, instead of listing every folder and following every link. If one does not hold, all is forgotten.
+//!
+//! The file has a line for each fact and each answer: what it is, a tab, and its value.
+import { now } from "clock"
+import { fileInfo, readFile, remove, writeFile } from "fs"
+import { realOf } from "./real"
+
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function getpid(): i32
+
+const VERSION = "amybuild paths 2"
+/// As in `pack`: a second change within one tick of the clock of a file system leaves the dates as they are.
+const YOUNG = 2000000000
+/// Stands for something that is not there.
+const NOTHING = "-"
+
+/// What a fact is about, the first letter of its key. The rest is a path.
+export const LISTED = "d"
+export const READ = "j"
+export const REAL = "r"
+export const THERE = "e"
+/// In front of the key of an answer.
+const ANSWER = "a"
+
+export struct Memory {
+  /// The value of a folder or of a file that was read is its dates, or empty as long as nobody asked for them.
+  facts: Map<string, string>
+  answers: Map<string, string>
+  began: i64
+  /// Something is in it that the file does not have.
+  isNew: bool = false
+
+  mut fact(kind: string, path: string, value: string) {
+    const key = `${kind}${path}`
+    if (this.facts.has(key)) return
+    this.facts.set(key, value.clone())
+    this.isNew = true
+  }
+  mut answer(key: string, value: string) {
+    this.answers.set(key.clone(), value.clone())
+    this.isNew = true
+  }
+}
+
+export function newMemory(): Memory { return { facts: new Map(), answers: new Map(), began: now() } }
+
+/// What the last run has left in `path`, if all of it still holds.
+export function recall(path: string): Memory {
+  let memory = newMemory()
+  let text = ""
+  try { text = try readFile(path) } catch { return memory }
+  const lines = text.split("\n")
+  if (lines.length < 2 || lines[0] != VERSION || lines[lines.length - 1] != VERSION) return memory
+  const facts = lines.filter(line => line != "" && line.slice(0, 1) != ANSWER && line != VERSION)
+  const holds = facts.parallelMap(line => {
+    const tab = line.indexOf("\t") ?? 0
+    return tab > 0 && line.slice(tab + 1, line.length) == valueOf(line.slice(0, 1), line.slice(1, tab))
+  })
+  if (holds.includes(false)) return memory
+  for (const line of lines.slice(1, lines.length - 1)) {
+    const tab = line.indexOf("\t") ?? -1
+    if (tab < 1) return newMemory()
+    const value = line.slice(tab + 1, line.length).clone()
+    if (line.slice(0, 1) == ANSWER) memory.answers.set(line.slice(1, tab).clone(), value)
+    else memory.facts.set(line.slice(0, tab).clone(), value)
+  }
+  return memory
+}
+
+/// The dates of a folder change with every name that comes or goes.
+function valueOf(kind: string, path: string): string {
+  if (kind == REAL) return realOf(path) ?? NOTHING
+  const info = fileInfo(path)
+  if (info == null) return NOTHING
+  return kind == THERE ? "+" : kind == LISTED ? `${info.modified} ${info.changed}` : `${info.size} ${info.modified} ${info.changed}`
+}
+
+extend Memory {
+  /// Writes it to `path`, if there is something new. It only saves time, so nobody hears of it if that fails.
+  mut keep(path: string) {
+    if (!this.isNew) return
+    let own = path.clone()
+    unsafe { own += `.${getpid()}` }
+    try {
+      try writeFile(own, "")
+      const made = fileInfo(own)
+      if (made == null) return
+      // When this run began, by the clock of the file system. What changed later may have been read before that.
+      const latest = made.changed - (now() - this.began) - YOUNG
+      const asked: string[] = []
+      for (const [key, value] of this.facts) if (value == "") asked.push(key.clone())
+      const values = asked.parallelMap(key => {
+        const info = fileInfo(key.slice(1, key.length))
+        return info != null && info.changed >= latest ? "" : valueOf(key.slice(0, 1), key.slice(1, key.length))
+      })
+      let whole = !values.includes("")
+      for (let i = 0; i < asked.length; i++) this.facts.set(asked[i].clone(), values[i].clone())
+      let text = `${VERSION}\n`
+      for (const [key, value] of this.facts) {
+        if (key.includes("\t") || key.includes("\n") || value.includes("\n")) whole = false
+        text += `${key}\t${value}\n`
+      }
+      for (const [key, value] of this.answers) {
+        if (key.includes("\t") || key.includes("\n") || value.includes("\n")) whole = false
+        text += `${ANSWER}${key}\t${value}\n`
+      }
+      if (whole) {
+        try writeFile(own, `${text}${VERSION}`)
+        const from = `${own}\0`
+        const to = `${path}\0`
+        unsafe { if (rename(__address(from.bytes()[0]), __address(to.bytes()[0])) == 0) return }
+      }
+    } catch {}
+    try { try remove(own) } catch {}
+  }
+}

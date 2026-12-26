@@ -2,18 +2,22 @@
 //! when they run, and what has to be written in another way. Pure: many threads do it at once.
 
 import { check } from "../jsparse/check"
-import { parse } from "../jsparse/parse"
+import { DEEPEST, parse } from "../jsparse/parse"
 import { Goal, Language } from "../jsparse/scan"
-import { COMPUTED, CONST, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING, DIRECTIVE, VAR } from "../jsparse/tree"
+import { ASYNC, COMPUTED, CONST, GENERATOR, HAS_DECLARATION, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, STATIC, Tree, USING, VAR } from "../jsparse/tree"
+import { fixedOf } from "./fixed"
+import { ALWAYS, lower, withHelpers } from "./lower"
 import { Mark } from "./maps"
 import { HEAD, LISTED, NameUse, Names, Places, QUIET, Role, WRITTEN, readNames, readPlaces } from "./names"
-import { Edit, Script, Span, Use, content, describe, problemAt, spanOf } from "./script"
-import { isFollowed, joins, shrink } from "./shrink"
+import { within, Edit, Script, Span, Use, content, describe, problemAt, spanOf } from "./script"
+import { DEFINED, Fields } from "./types"
 
 /// A statement of the module itself, with the comments before it, or one of the variables that it declares. `uses` are places in `names.uses`. A `pure` one does
-/// nothing that anybody could see, and one that is `gone` only linked modules. `joins` says which ones
-/// can share their `const`, `let` or `var`: neighbours with the same number, if it is not 0.
-export struct Part { from: i64, to: i64, uses: i64, usesEnd: i64, pure: bool, gone: bool, joins: u8 }
+/// nothing that anybody could see, and one that is `gone` only linked modules.
+export struct Part { from: i64, to: i64, uses: i64, usesEnd: i64, pure: bool, gone: bool }
+
+/// A statement that is pure but for giving a variable of the module a value, as in `if (a) b = 1`. Who needs `b` needs it as well.
+export struct Setter { symbol: i64, part: i64 }
 
 /// The symbols that every module has behind its own: the default export, the function around code for Node, what that
 /// gives to an `import`, and an object with all exports.
@@ -28,15 +32,16 @@ export struct Source {
   own: i64
   /// In the order of the text. One that starts inside of another does not count.
   edits: Edit[]
-  /// Where spaces mean something: regular expressions and templates.
-  raws: Span[]
   /// Where a statement ends without a semicolon.
   stops: i64[]
   parts: Part[]
+  setters: Setter[] = []
   /// Where in the file each place is, if types or JSX were taken out of it.
   moves: Mark[] = []
   /// `this` is somewhere in it.
   hasThis: bool
+  /// What was new in it is rewritten, so this is its text from now on, and it calls functions of `helpers.amy`.
+  lowered: string = ""
 }
 
 /// What is known before the program runs.
@@ -45,36 +50,60 @@ export struct Known {
   env: Map<string, string>
   minify: bool
   maps: bool = false
+  /// The browsers it is for, and what they lack, as `lower.amy` has it.
+  target: string = ""
+  lacks: u64 = ALWAYS
+  /// `process.env` stays as it is: Node has it when it runs, and who uses a library decides it.
+  isOpen: bool = false
 }
 
-export function readSource(text: string, known: Known, mut script: Script): Source | null {
-  let tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+/// `fields` is for old TypeScript, and `deepest` says how deep code may be.
+export function readSource(text: string, known: Known, mut script: Script, fields: Fields = DEFINED, deepest: i64 = DEEPEST): Source | null {
+  let tree = parse(text.clone(), Language.JavaScript, Goal.Module, deepest)
   const problem = check(tree, Language.JavaScript)
   if (problem != null) {
     script.error = problemAt(text, problem.at, problem.message)
     if (!text.includes("exports")) return null
-    tree = parse(text.clone(), Language.JavaScript, Goal.Script)
+    tree = parse(text.clone(), Language.JavaScript, Goal.Script, deepest)
     if (check(tree, Language.JavaScript) != null) return null
     script.error = ""
     script.loose = true
   }
+  const made = lower(tree, known.lacks, known.target, fields, known.maps)
+  if (made == null) return sourceOf(text, tree, known, mut script)
+  if (made.error != "") { script.error = made.error.clone(); return null }
+  script.doubt = made.doubt.clone()
+  // What runs through `eval` cannot see the functions of the chunk.
+  const newer = script.loose ? withHelpers(made) : made.text.clone()
+  const again = parse(newer.clone(), Language.JavaScript, script.loose ? Goal.Script : Goal.Module, deepest)
+  // Rewritten code is deeper than what it was made from.
+  const fault = check(again, Language.JavaScript)
+  if (fault != null) { script.error = problemAt(newer, fault.at, fault.message); return null }
+  let source = sourceOf(newer, again, known, mut script)
+  source.moves = made.moves.map(x => x)
+  source.lowered = newer
+  return source
+}
+
+function sourceOf(text: string, own tree: Tree, known: Known, mut script: Script): Source {
   let places = readPlaces(tree)
   let edits: Edit[] = []
   let dead: i64[] = []
-  if (text.includes("process.env.NODE_ENV") || text.includes("import.meta")) prune(tree, known, mut places, mut edits, mut dead)
+  if (script.folds || text.includes("process.env.NODE_ENV") || text.includes("import.meta")) prune(tree, known, mut places, mut edits, mut dead)
   describe(tree, dead.map(node => spanOf(tree, node)), mut script)
   script.edits.clear()
+  if (!script.common && !script.loose && !script.folds) script.fixed = fixedOf(tree)
   let names = readNames(tree, mut places, dead, script.common)
+  mistakes(text, names, mut script)
   // It runs through `eval`, away from the names of the chunk.
   if (script.loose) names.sealed = true
-  places.steady = names.steady
   const own = names.symbols.length
   for (const name of ["default", "require", "import", "exports"]) {
     names.names.push(name.clone())
     names.symbols.push({ name: names.names.length - 1 })
   }
 
-  let source: Source = { names, own, edits, raws: [], stops: [], parts: [], hasThis: false }
+  let source: Source = { names, own, edits, stops: [], parts: [], hasThis: false }
   const requests = new Map<i64, i64>()
   for (let i = 0; i < script.requests.length; i++) requests.set(script.requests[i].start, i)
   const imported = script.imports.map(one => source.names.top.get(one.local.of(text)) ?? -1)
@@ -90,12 +119,9 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
     const end = tree.end(node)
     const isOpen = end > 0 && (places.meanings[node] & (QUIET | HEAD)) == 0 && text[end - 1] != ";"
     switch (tree.kind(node)) {
-      case Kind.Regex: case Kind.TemplateElement: if (end > start) source.raws.push(spanOf(tree, node))
       case Kind.ExpressionStatement: case Kind.Return: case Kind.Throw: case Kind.Break: case Kind.Continue: case Kind.Debugger:
       case Kind.DoWhile: case Kind.Field: case Kind.Accessor: case Kind.Variables:
-        // `"use strict"` means nothing in a module, and all of the others nothing to a browser.
-        if (known.minify && !script.loose && tree.kind(node) == Kind.ExpressionStatement && tree.has(node, DIRECTIVE)) source.edits.push({ start, end, text: "" })
-        else if (isOpen) source.stops.push(end)
+        if (isOpen) source.stops.push(end)
       case Kind.ExportDefault:
         const inner = tree.last(node)
         if (text[end - 1] != ";" && tree.kind(inner) != Kind.Function && tree.kind(inner) != Kind.Class) source.stops.push(end)
@@ -116,20 +142,19 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
       case Kind.This: source.hasThis = true
       default: {}
     }
-    if (known.minify) shrink(tree, node, mut places, mut source.edits)
     node--
   }
-  for (let i = 0; i < source.raws.length / 2; i++) source.raws.swap(i, source.raws.length - 1 - i)
   const many = script.common ? [] : tree.parts(tree.root()).map(part => tree.kind(part) == Kind.ExportNamed && tree.has(part, HAS_DECLARATION) ? tree.last(part) : part).filter(part => tree.kind(part) == Kind.Variables && (tree.flags(part) & 7) < USING && tree.before(part, tree.last(part)) != 0)
   for (const node of many) {
     const kind = tree.flags(node) & 7
-    const word = kind == CONST && !(known.minify && places.steady) ? "const" : kind == VAR ? "var" : "let"
+    const word = kind == CONST ? "const" : kind == VAR ? "var" : "let"
     const all = tree.parts(node)
     for (let i = 1; i < all.length; i++) {
       source.stops.push(tree.end(all[i - 1]))
       source.edits.push({ start: tree.end(all[i - 1]), end: tree.start(all[i]), text: word })
     }
   }
+  if (known.minify) constants(tree, known, script.requests.length == 0, mut source.names)
   source.stops.sort((a, b) => a - b)
   sortEdits(mut source.edits)
 
@@ -144,7 +169,7 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
         const end = i == all.length - 1 ? tree.end(node) : tree.end(all[i])
         const first = use
         while (use < source.names.uses.length && source.names.uses[use].from as i64 < end) use++
-        source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: isPure(tree, all[i], known), gone: false, joins: joins(tree, inner, places.steady) })
+        source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: isPure(tree, all[i], known), gone: false })
         at = end
       }
       continue
@@ -154,10 +179,67 @@ export function readSource(text: string, known: Known, mut script: Script): Sour
     while (use < source.names.uses.length && source.names.uses[use].from as i64 < end) use++
     const gone = kind == Kind.Import || kind == Kind.ExportAll || kind == Kind.Hashbang || kind == Kind.Empty || kind == Kind.ExportNamed && !tree.has(node, HAS_DECLARATION)
       || kind == Kind.ExpressionStatement && tree.kind(node - 1) == Kind.String && !script.common
-    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure: gone || isPure(tree, node, known), gone, joins: joins(tree, inner, places.steady) })
+    let pure = gone || isPure(tree, node, known)
+    let targets: i64[] = []
+    if (!pure && !script.common && setsOnly(tree, node, known, mut targets)) {
+      const symbols: i64[] = []
+      for (const one of source.names.uses.slice(first, use)) {
+        const symbol = one.symbol as i64
+        if (targets.includes(one.from as i64) && symbol >= 0 && !source.names.symbols[symbol].fixed && !imported.includes(symbol)) symbols.push(symbol)
+      }
+      if (symbols.length == targets.length) {
+        pure = true
+        for (const symbol of symbols) source.setters.push({ symbol, part: source.parts.length })
+      }
+    }
+    source.parts.push({ from: at, to: end, uses: first, usesEnd: use, pure, gone })
     at = end
   }
   return source
+}
+
+/// What is wrong with the names of a module, although it can be read.
+export function mistakes(text: string, names: Names, mut script: Script) {
+  if (names.twice >= 0) script.error = problemAt(text, names.twice, "this name is declared twice")
+  if (!script.common && !script.loose && script.error == "") for (const one of script.exports) {
+    if (one.request >= 0 || one.local.isEmpty() || names.top.has(one.local.of(text))) continue
+    script.error = problemAt(text, one.local.from as i64, "nothing in this file has the name that is exported")
+    break
+  }
+  if (names.assigned >= 0 && script.doubt == "") script.doubt = problemAt(text, names.assigned, "a constant cannot get another value, so this fails when it runs").split("\n")[0].clone()
+}
+
+/// Finds `const a = 1`, so that other modules can have the 1 instead of the name. In a circle of modules, somebody could ask for
+/// a `var` before it has its value. One that `isFirst`, since it needs no other, is in none.
+function constants(tree: Tree, known: Known, isFirst: bool, mut names: Names) {
+  for (const part of tree.parts(tree.root())) {
+    const node = tree.kind(part) == Kind.ExportNamed && tree.has(part, HAS_DECLARATION) ? tree.last(part) : part
+    if (tree.kind(node) == Kind.Function && (tree.flags(node) & (ASYNC | GENERATOR)) == 0 && tree.firstPart(tree.last(node)) == 0 && tree.parts(node).every(one => tree.kind(one) == Kind.Name || tree.kind(one) == Kind.Block)) {
+      const symbol = tree.has(node, HAS_NAME) ? names.top.get(tree.source(tree.firstPart(node))) : null
+      if (symbol != null) names.symbols[symbol].hollow = true
+      continue
+    }
+    if (tree.kind(node) != Kind.Variables || (tree.flags(node) & 7) == VAR && !isFirst || (tree.flags(node) & 7) >= USING) continue
+    for (const one of tree.parts(node)) {
+      const name = tree.firstPart(one)
+      if (tree.kind(name) != Kind.Name) continue
+      const value = tree.last(one)
+      let text = ""
+      // `let a` that nothing ever sets.
+      if (!tree.has(one, HAS_VALUE)) text = "void 0"
+      else switch (tree.kind(value)) {
+        case Kind.Null: case Kind.Number: case Kind.String: text = tree.source(value).clone()
+        case Kind.Member: text = valueOf(tree, value, known) ?? ""
+        case Kind.True: case Kind.False: case Kind.Binary: case Kind.Unary:
+          const holds = decided(tree, value, known)
+          if (holds != null) text = holds ? "!0" : "!1"
+        default: {}
+      }
+      if (text == "" || text.length > 6) continue
+      const symbol = names.top.get(tree.source(name))
+      if (symbol != null) names.symbols[symbol].value = text
+    }
+  }
 }
 
 /// Puts an object with all that a glob has found in its place. A request stands for all that loads the module.
@@ -165,10 +247,11 @@ export function open(mut source: Source, mut script: Script, at: i64, files: str
   const { start, end, eager } = script.globs[at]
   const name = script.globs[at].name.clone()
   const query = script.globs[at].query.clone()
+  const base = script.globs[at].base.clone()
   const field = name == "" || name == "*" ? "" : `[${JSON.stringify(name)}]`
   source.edits.push({ start, end: start, text: "({" })
   for (const file of files) {
-    script.requests.push({ start, end: start, spec: `${file}${query}`, use: eager ? Use.Whole : Use.Dynamic })
+    script.requests.push({ start, end: start, spec: `${within(base, file)}${query}`, use: eager ? Use.Whole : Use.Dynamic })
     source.edits.push({ start, end: start, text: `${JSON.stringify(file)}:${eager ? "" : "()=>"}` })
     source.edits.push({ start, end: start, text: "", request: script.requests.length - 1 })
     source.edits.push({ start, end: start, text: eager ? `${field},` : field == "" ? "," : `.then(m=>m${field}),` })
@@ -180,6 +263,13 @@ export function open(mut source: Source, mut script: Script, at: i64, files: str
 /// Those at the same place in the order in which they came, but what only adds text first.
 export function sortEdits(mut edits: Edit[]) {
   edits.sort((a, b) => a.start != b.start ? a.start - b.start : (a.end > a.start ? 1 : 0) - (b.end > b.start ? 1 : 0))
+}
+
+/// Whether something is done with the value right away, as in `a.b`, `a()` or `a ** b`.
+function isFollowed(text: string, end: i64): bool {
+  let at = end
+  while (at < text.length && text[at] <= " ") at++
+  return at < text.length && (text[at] == "." || text[at] == "[" || text[at] == "(" || text[at] == "*" || text[at] == "?" || text[at] == "`")
 }
 
 /// `export default` becomes a declaration of the symbol for it, or goes if there is a name.
@@ -236,7 +326,7 @@ function valueOf(tree: Tree, node: i64, known: Known): string | null {
   const start = tree.text[tree.start(node)]
   if (size < 15 || size > 200 || start != "p" && start != "i") return null
   const text = tree.source(node)
-  if (text == "process.env.NODE_ENV") return `"production"`
+  if (text == "process.env.NODE_ENV") return known.isOpen ? null : `"production"`
   if (text == "import.meta.hot") return "void 0"
   if (text == "import.meta.env") {
     let all = ""
@@ -257,13 +347,17 @@ function decided(tree: Tree, node: i64, known: Known): bool | null {
       const inner = tree.text[tree.start(node)] == "!" ? decided(tree, node - 1, known) : null
       return inner == null ? null : !inner
     case Kind.Logical:
-      const second = tree.last(node)
-      const first = tree.before(node, second)
-      const left = decided(tree, first, known)
-      if (left == null) return null
-      const sign = signOf(tree, first, second)
-      if (sign == "&&") return left ? decided(tree, second, known) : false
-      return sign == "||" ? (left ? true : decided(tree, second, known)) : null
+      let at = tree.firstPart(node)
+      while (tree.kind(at) == Kind.Logical) at = tree.firstPart(at)
+      let holds = decided(tree, at, known)
+      while (at != node && holds != null) {
+        const above = around(tree, at)
+        const sign = signOf(tree, at, tree.last(above))
+        if (sign == "??") holds = null
+        else if ((sign == "&&") == holds) holds = decided(tree, tree.last(above), known)
+        at = above
+      }
+      return holds
     case Kind.Binary:
       const second = tree.last(node)
       const first = tree.before(node, second)
@@ -301,13 +395,22 @@ function remains(tree: Tree, node: i64, known: Known): i64 | null {
 /// Takes out what never runs.
 function prune(tree: Tree, known: Known, mut places: Places, mut edits: Edit[], mut dead: i64[]) {
   let node = tree.root()
+  // Of `a && b && c`, nothing is known if it is not of `a`. So a long row asks only once.
+  let open = 0
   while (node > 0) {
+    if (tree.kind(node) == Kind.Logical) {
+      if (node != open) {
+        let at = tree.firstPart(node)
+        while (tree.kind(at) == Kind.Logical) at = tree.firstPart(at)
+        if (decided(tree, at, known) == null) open = node
+      }
+      if (node == open) { open = tree.firstPart(node); node--; continue }
+    }
     const chosen = remains(tree, node, known)
     if (chosen == null) { node--; continue }
     const start = tree.start(node)
     const end = tree.end(node)
     places.meanings[node] |= QUIET
-    places.pruned = true
     for (const part of tree.parts(node)) if (part != chosen) dead.push(part)
     if (chosen == 0) edits.push({ start, end, text: (places.meanings[node] & LISTED) != 0 ? "" : ";" })
     else {
@@ -334,24 +437,22 @@ const CALM = ["Object", "Array", "Math", "Symbol", "Number", "String", "JSON", "
 /// Whether a statement or an expression has no effect that anybody could see. As in Rollup, texts and numbers made of
 /// values count as none, and a name that nobody declares does not either.
 function isPure(tree: Tree, node: i64, known: Known): bool {
-  const chosen = remains(tree, node, known)
+  // Whoever goes through a row asks this itself.
+  const chosen = tree.kind(node) == Kind.Logical ? null : remains(tree, node, known)
   if (chosen != null) return chosen == 0 || isPure(tree, chosen, known)
   switch (tree.kind(node)) {
     case Kind.Name: case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.BigInt:
     case Kind.String: case Kind.Regex: case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: case Kind.Empty:
     case Kind.TemplateElement: case Kind.Hole: case Kind.ImportMeta: return true
     case Kind.ExpressionStatement: case Kind.Paren: case Kind.ExportNamed: case Kind.ExportDefault: return isPure(tree, node - 1, known)
-    case Kind.Template: case Kind.Array: case Kind.Object: case Kind.Logical: case Kind.Conditional: case Kind.Sequence: case Kind.ClassBody:
+    case Kind.Logical: case Kind.Binary: return isPureRow(tree, node, known)
+    case Kind.Template: case Kind.Array: case Kind.Object: case Kind.Conditional: case Kind.Sequence: case Kind.ClassBody:
       return areParts(tree, node, known)
     case Kind.Property:
       const value = tree.last(node)
       const key = tree.before(node, value)
       return isPure(tree, value, known) && (key == 0 || !tree.has(node, COMPUTED) || isPure(tree, key, known))
     case Kind.Unary: return !tree.source(node).startsWith("delete") && isPure(tree, node - 1, known)
-    case Kind.Binary:
-      const right = tree.last(node)
-      const left = tree.before(node, right)
-      return !tree.text.slice(tree.end(left), tree.start(right)).includes("in") && isPure(tree, left, known) && isPure(tree, right, known)
     case Kind.Variables: return (tree.flags(node) & 7) < USING && areParts(tree, node, known)
     case Kind.Declarator:
       return tree.kind(tree.firstPart(node)) == Kind.Name && (!tree.has(node, HAS_VALUE) || isPure(tree, node - 1, known))
@@ -376,6 +477,64 @@ function isPure(tree: Tree, node: i64, known: Known): bool {
       for (let i = 1; i < parts.length; i++) if (!isPure(tree, parts[i], known)) return false
       return true
     default: return false
+  }
+}
+
+/// `a + b + c` and `a && b && c` are as deep as they are long, so this starts with the first and goes on to what stands around it.
+function isPureRow(tree: Tree, node: i64, known: Known): bool {
+  let at = firstOf(tree, node)
+  let pure = isPure(tree, at, known)
+  let holds = decided(tree, at, known)
+  while (at != node) {
+    const above = around(tree, at)
+    const right = tree.last(above)
+    if (tree.kind(above) == Kind.Logical) {
+      const sign = signOf(tree, at, right)
+      if (holds != null && sign != "??") {
+        // Only one of both remains.
+        if ((sign == "&&") == holds) {
+          pure = isPure(tree, right, known)
+          holds = decided(tree, right, known)
+        }
+      } else {
+        pure = pure && isPure(tree, right, known)
+        holds = null
+      }
+    } else {
+      pure = pure && !tree.text.slice(tree.end(at), tree.start(right)).includes("in") && isPure(tree, right, known)
+      holds = decided(tree, above, known)
+    }
+    at = above
+  }
+  return pure
+}
+
+/// The first value of `a + b + c`.
+function firstOf(tree: Tree, node: i64): i64 {
+  let at = node
+  while (tree.kind(at) == Kind.Logical || tree.kind(at) == Kind.Binary) at = tree.firstPart(at)
+  return at
+}
+
+/// What a node is the first part of. Between both is only what else belongs to that.
+function around(tree: Tree, node: i64): i64 {
+  let above = node + 1
+  while (tree.nodes[above].first as i64 > node) above++
+  return above
+}
+
+/// Whether a statement or an expression does nothing but give names a value. `targets` get the places of these names.
+function setsOnly(tree: Tree, node: i64, known: Known, mut targets: i64[]): bool {
+  switch (tree.kind(node)) {
+    case Kind.Assign: case Kind.Update:
+      const target = tree.firstPart(node)
+      if (tree.kind(target) != Kind.Name) return false
+      targets.push(tree.start(target))
+      return tree.kind(node) == Kind.Update || setsOnly(tree, tree.last(node), known, mut targets)
+    case Kind.ExpressionStatement: case Kind.Paren: case Kind.Block: case Kind.If: case Kind.Sequence: case Kind.Logical: case Kind.Conditional:
+      for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (!setsOnly(tree, part, known, mut targets)) return false
+      return true
+    default: return isPure(tree, node, known)
   }
 }
 

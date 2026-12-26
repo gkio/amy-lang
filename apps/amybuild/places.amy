@@ -1,0 +1,150 @@
+//! Files that a script names while it runs: `new URL("./a.png", import.meta.url)`, `new Worker(new URL(...))`, and
+//! `import(\`./pages/${name}.js\`)`, of which only a part is known. Each becomes an import or an `import.meta.glob`, so that all
+//! else can treat it like one. Pure: text in, text out, and every line stays where it was.
+
+import { Goal, Language } from "../jsparse/scan"
+import { Token } from "../jsparse/token"
+import { parse } from "../jsparse/parse"
+import { Kind, Tree } from "../jsparse/tree"
+import { content, Edit } from "./script"
+
+/// `[what a script writes, the path of a module that it means]`.
+export struct Short { name: string, path: string }
+
+/// `text` with these in their other form. `path` is the module itself. Most files have none, and are not even parsed for it.
+export function placed(own text: string, path: string, shorts: Short[]): string {
+  if (!(text.includes("import.meta.url") && text.includes("URL(")) && !hasPattern(text)) return text
+  const tree = parse(text.clone(), Language.JavaScript, Goal.Module)
+  let edits: Edit[] = []
+  let tail = ""
+  // What a worker is made of is no file to hand out as it is.
+  const workers: i64[] = []
+  const shared: i64[] = []
+  let count = 0
+  for (let node = tree.nodes.length - 1; node > 0; node--) {
+    const kind = tree.kind(node)
+    if (kind == Kind.New) {
+      const parts = tree.parts(node)
+      const callee = tree.source(parts[0])
+      if (parts.length < 2) continue
+      if (callee == "Worker" || callee == "window.Worker" || callee == "globalThis.Worker") { workers.push(parts[1]); continue }
+      if (callee == "SharedWorker") { shared.push(parts[1]); continue }
+      if (callee != "URL" && callee != "window.URL" && callee != "globalThis.URL" || parts.length < 3 || tree.source(parts[2]) != "import.meta.url") continue
+      const first = parts[1]
+      if (tree.kind(first) == Kind.String) {
+        const spec = content(tree, first)
+        if (spec == "" || spec.startsWith("/") || spec.includes(":") || spec.endsWith("/") || spec == "." || spec == "..") continue
+        const isNear = spec.startsWith("./") || spec.startsWith("../") || shorts.some(one => spec.startsWith(one.name))
+        const what = workers.includes(node) || shared.includes(node) ? "worker&url" : "place"
+        count++
+        const cut = spec.indexOf("?") ?? spec.indexOf("#") ?? spec.length
+        tail += `\nimport __place${count} from ${JSON.stringify(`${isNear ? "" : "./"}${spec.slice(0, cut)}?${what}`)};`
+        edits.push({ start: tree.start(first), end: tree.end(first), text: cut == spec.length ? `__place${count}` : `__place${count}+${JSON.stringify(spec.slice(cut, spec.length))}` })
+        continue
+      }
+      const { pattern, code } = patternOf(tree, first, path, shorts)
+      if (pattern != "") edits.push({ start: tree.start(first), end: tree.end(first), text: `(import.meta.glob(${JSON.stringify(pattern)},{eager:true,query:"?url",import:"default"}))[${code}]` })
+      continue
+    }
+    if (kind != Kind.ImportCall) continue
+    const parts = tree.parts(node)
+    if (parts.length == 0) continue
+    const { pattern, code } = patternOf(tree, parts[0], path, shorts)
+    if (pattern == "") continue
+    edits.push({ start: tree.start(node), end: tree.end(node), text: `((m,p)=>m[p]?m[p]():Promise.reject(new Error("Unknown variable dynamic import: "+p)))(import.meta.glob(${JSON.stringify(pattern)}),${code})` })
+  }
+  if (edits.length == 0) return text
+  edits.sort((a, b) => a.start - b.start)
+  let out = ""
+  let done = 0
+  for (const edit of edits) {
+    if (edit.start < done) continue
+    out.push(text.slice(done, edit.start))
+    out.push(edit.text)
+    // The lines of what was there.
+    for (let i = edit.start; i < edit.end; i++) if (text[i] == "\n") out.push("\n")
+    done = edit.end
+  }
+  out.push(text.slice(done, text.length))
+  return `${out}${tail}`
+}
+
+/// Whether there is an `import(...)` with something else in it than a text as it is.
+function hasPattern(text: string): bool {
+  let at = text.indexOf("import(")
+  while (at != null) {
+    let i = at + 7
+    while (i < text.length) {
+      if (text[i] <= " ") i++
+      else if (text[i] == "/" && i + 1 < text.length && text[i + 1] == "*") i = (text.indexOf("*/", i) ?? text.length) + 2
+      else break
+    }
+    if (i < text.length && text[i] == "`") return true
+    if (i < text.length && (text[i] == "\"" || text[i] == "'")) {
+      let end = i + 1
+      while (end < text.length && text[end] != text[i]) end++
+      end++
+      while (end < text.length && text[end] <= " ") end++
+      if (end < text.length && text[end] == "+") return true
+    }
+    at = text.indexOf("import(", at + 7)
+  }
+  return false
+}
+
+struct Pattern { pattern: string = "", code: string = "" }
+
+/// `./pages/*.js` for a text of which parts are only known later, and how to write it so that it starts like the pattern.
+function patternOf(tree: Tree, node: i64, path: string, shorts: Short[]): Pattern {
+  const kind = tree.kind(node)
+  if (kind != Kind.Template && kind != Kind.Binary) return {}
+  const source = tree.source(node)
+  let pattern = ""
+  if (kind == Kind.Template) {
+    // Text and code in turns.
+    const parts = tree.parts(node)
+    for (let i = 0; i < parts.length; i++) pattern += i % 2 == 0 ? tree.text.slice(tree.start(parts[i]), tree.end(parts[i])) : "*"
+  } else if (!joinedOf(tree, node, mut pattern)) return {}
+  while (pattern.includes("**")) pattern = pattern.replaceAll("**", "*")
+  if (!pattern.includes("*") || pattern.includes("\\")) return {}
+  let code = source.clone()
+  if (!pattern.startsWith("./") && !pattern.startsWith("../")) {
+    const short = shorts.find(one => pattern.startsWith(one.name))
+    if (short == null || kind != Kind.Template) return {}
+    const start = relativeTo(path.slice(0, path.length - nameOf(path).length - 1), short.path)
+    code = `\`${start}${source.slice(1 + short.name.length, source.length)}`
+    pattern = `${start}${pattern.slice(short.name.length, pattern.length)}`
+  }
+  // It has to say in which folder, and what kind of file: `./*` could be anything, also this one.
+  const parts = pattern.split("/")
+  const last = parts[parts.length - 1]
+  const dot = last.indexOf(".")
+  if (dot == null || last.slice(dot, last.length).includes("*") || last.endsWith(".")) return {}
+  return { pattern, code }
+}
+
+/// `"./a/" + name + ".js"`.
+function joinedOf(tree: Tree, node: i64, mut pattern: string): bool {
+  const kind = tree.kind(node)
+  if (kind == Kind.String) { pattern += content(tree, node); return true }
+  if (kind == Kind.Binary) {
+    const first = tree.firstPart(node)
+    if (tree.flags(node) != Token.Plus as u8) { pattern += "*"; return true }
+    return joinedOf(tree, first, mut pattern) && joinedOf(tree, tree.last(node), mut pattern)
+  }
+  pattern += "*"
+  return true
+}
+
+/// The name of a file without its folder.
+function nameOf(path: string): string { const parts = path.split("/"); return parts[parts.length - 1].clone() }
+
+/// `/src/b/` as a module in `/src/a` would say it.
+function relativeTo(folder: string, path: string): string {
+  const from = folder.split("/")
+  const to = path.split("/")
+  let same = 0
+  while (same < from.length && same < to.length - 1 && from[same] == to[same]) same++
+  const up = "../".repeat(from.length - same)
+  return `${up == "" ? "./" : up}${to.slice(same, to.length).join("/")}`
+}

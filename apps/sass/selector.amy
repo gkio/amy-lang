@@ -1,103 +1,1078 @@
-//! What a rule inside of another one is called. Pure.
+//! Selectors: what a rule inside of another one is called, and which selectors are inside of others. Pure.
+//!
+//! Most are simple and are put together as text (`nested`). For all others, and for `@extend`, a `Book` keeps each part of a
+//! selector once and gives it a number, so that they are compared and copied for free.
+import { isDigit, isHex, isLetter, isPart, lower, quoteEnd, unescaped, unprefixed, word } from "./text"
+import { writeQuoted } from "./quote"
 
-/// `problem` says why there is none.
-export struct Selector { text: string, problem: string = "" }
+export enum Sort { Type, Universal, Class, Id, Placeholder, Attribute, Pseudo, Parent }
 
-/// One selector of a list. `spots` are the `&` outside of parentheses, each of which stands for one of those around.
-struct Part { text: string, spots: i64[] = [], hasParent: bool = false }
+/// One part, such as `.name`. `text` is all of it.
+export struct Simple {
+  sort: Sort
+  text: string
+  name: string = ""
+  /// Of a type: what is before the `|`. With 0 there is no `|`, with 1 nothing before it, and with 2 a `*`.
+  space: string = ""
+  spaceKind: i64 = 0
+  /// Of a pseudo: `::before`, or one that is older than the second colon. Without that, `isElement` is only what is written.
+  isElement: bool = false
+  hasColons: bool = false
+  argument: string = ""
+  hasArgument: bool = false
+  /// The selectors in `:not(…)`.
+  inner: i64[] = []
+  hasInner: bool = false
+}
+
+/// `a.b` as numbers of its parts, and the signs behind it: `>` is 1, `+` is 2, `~` is 3, and each further one counts four times as much.
+export struct Component { compound: i64, signs: i64 = 0 }
+/// `a > b.c`. Two that look the same have the same `same`.
+export struct Complex { signs: i64, parts: Component[], same: i64 }
+struct Compound { simples: i64[], isHard: bool }
+
+export const CHILD = 1
+export const NEXT = 2
+export const FOLLOWING = 3
+
+export struct Book {
+  simples: Simple[] = []
+  names: Map<string, i64>
+  compounds: Compound[] = []
+  known: Map<i64[], i64>
+  complexes: Complex[] = []
+  same: Map<i64[], i64>
+  problem: string = ""
+
+  /// What is read at the moment.
+  text: string = ""
+  at: i64 = 0
+  isCss: bool = false
+  mayHaveParent: bool = true
+  depth: i64 = 0
+}
+export function newBook(): Book { return { names: new Map(), known: new Map(), same: new Map() } }
+
+// ---- as text ----
+
+/// Whether a selector is written as Sass would, has nothing in it that needs more than a look, and no `&` but at the start of a part.
+export function isPlainSelector(text: string): bool {
+  const [end, isTidy] = plainEnd(text, 0, text.length)
+  return isTidy && end == text.length
+}
+/// Where such a selector ends that begins at `from`: before a ` {` or at `to`. Otherwise -1. If it is
+/// not tidy, there is something else than a space behind a comma.
+export function plainEnd(text: string, from: i64, to: i64): [i64, bool] {
+  const no: [i64, bool] = [-1, false]
+  let isTidy = true
+  let i = from
+  let last: u8 = 32
+  // Whether a part has to follow, as behind a comma.
+  let isOpen = true
+  while (i < to) {
+    const byte = text[i]
+    const next = i + 1 < to ? text[i + 1] : 0
+    if (isLetter(byte) || byte == "-" && (isLetter(next) || next == "-")) {
+      if (last != " ") return no
+      i++
+      while (i < to && isPart(text[i])) i++
+      isOpen = false
+    } else if (byte == "." || byte == "#" || byte == ":") {
+      i++
+      if (byte == ":" && next == ":") i++
+      if (i >= to || !isLetter(text[i]) && !(text[i] == "-" && i + 1 < to && (isLetter(text[i + 1]) || text[i + 1] == "-"))) return no
+      while (i < to && isPart(text[i])) i++
+      if (byte == ":" && i < to && text[i] == "(") {
+        i = plainInner(text, i, to, i - from > 4)
+        if (i < 0) return no
+      }
+      isOpen = false
+    } else if (byte == "[") {
+      i = plainAttribute(text, i, to)
+      if (i < 0) return no
+      isOpen = false
+    } else if ((byte == ">" || byte == "+" || byte == "~") && i == from && next == " ") {
+      i += 2
+      if (i >= to || text[i] <= " " || text[i] == ",") return no
+    } else if (byte == "&") {
+      if (last != " ") return no
+      i++
+      while (i < to && isPart(text[i])) i++
+      isOpen = false
+    } else if (byte == "*") {
+      if (last != " ") return no
+      i++
+      isOpen = false
+    } else if (byte == "{") break
+    else if (byte == " ") {
+      if (next == "{") break
+      if (isOpen || next <= " ") return no
+      i++
+      if (next == ">" || next == "+" || next == "~") {
+        if (i + 1 >= to || text[i + 1] != " ") return no
+        isOpen = true
+        i += 2
+        if (i >= to || text[i] == " " || text[i] == ",") return no
+      }
+    } else if (byte == ",") {
+      if (isOpen) return no
+      isOpen = true
+      i++
+      while (i < to && text[i] <= " ") i++
+      if (next != " " || i > 1 && text[i - 2] != ",") isTidy = false
+      last = 32
+      if (i < to && (text[i] == ">" || text[i] == "+" || text[i] == "~")) return no
+      continue
+    } else return no
+    if (i > from) last = text[i - 1]
+    if (i < to && last != " " && (text[i] == "&" || text[i] == "*" || text[i] == "(" || text[i] == "|")) return no
+  }
+  return isOpen ? no : [i, isTidy]
+}
+
+/// Behind `(…)` at `at`, if there is one plain selector in it or a small word, or a number as in `:nth-child(2)`. Otherwise -1.
+function plainInner(text: string, at: i64, to: i64, mayBeNumber: bool): i64 {
+  let close = at + 1
+  let isWord = true
+  while (close < to && text[close] != ")") {
+    const byte = text[close]
+    if (byte == "(" || byte == "," || byte == "&" || byte == "{" || byte == "[" || byte <= " " && byte != " ") return -1
+    if (!isPart(byte) || byte < "0" && byte != "-") isWord = false
+    close++
+  }
+  if (close >= to || close == at + 1 || isSign(text[at + 1])) return -1
+  if (isDigit(text[at + 1])) return isWord && mayBeNumber && text.slice(0, at).endsWith("-child") ? close + 1 : -1
+  const [end, isTidy] = plainEnd(text, at + 1, close)
+  return end == close && isTidy ? close + 1 : -1
+}
+/// The same for `[name]` and for `[name="value"]`, which needs its quotes: without them, Sass writes some in another way.
+function plainAttribute(text: string, at: i64, to: i64): i64 {
+  let i = at + 1
+  if (i >= to || !isLetter(text[i])) return -1
+  while (i < to && isPart(text[i])) i++
+  if (i < to && text[i] == "]") return i + 1
+  if (i + 2 >= to || text[i] != "=" || text[i + 1] != "\"") return -1
+  const start = i + 2
+  let isWord = true
+  for (i = start; i < to && text[i] != "\""; i++) {
+    if (text[i] == "\\" || text[i] < " " || text[i] == "'" || text[i] == "#" || text[i] == "%") return -1
+    if (!isPart(text[i])) isWord = false
+  }
+  return i + 1 < to && text[i + 1] == "]" && !(isWord && i > start && !isDigit(text[start])) ? i + 2 : -1
+}
+
+/// The selector as Sass writes it, still with its `&`. Or what is wrong with it.
+export function cleaned(text: string, isCss: bool): [string, string] {
+  let book = newBook()
+  book.isCss = isCss
+  const list = book.read(text)
+  if (book.problem != "") return ["", book.problem]
+  return [book.written(list, true), ""]
+}
+
+/// `problem` says why there is none. What is `shown` is without placeholders and other things that no browser knows.
+export struct Selector { text: string, shown: string, problem: string = "" }
 
 /// `text` inside of the rule `around`, or on its own if that is empty. A loose one only has in it what `&` says.
-export function selectorIn(around: string, text: string, isLoose: bool): Selector {
+/// If `isClean`, it is written as `cleaned` does.
+export function nested(around: string, text: string, isLoose: bool, isClean: bool = false): Selector {
   const isAlone = around == "" || isLoose
-  if (!text.includes("&") && !text.includes("%") && !text.includes("/*") && (isAlone || !text.includes(",") && !around.includes(","))) {
-    return { text: isAlone ? text.clone() : `${around} ${text}` }
-  }
-  const parts = split(text)
-  const outer = split(around)
-  const counts: i64[] = []
-  let rounds = 0
-  for (const part of parts) {
-    if (part.hasParent && around == "") return { text: "", problem: "`&` only means something inside of another rule" }
-    let count = part.hasParent || isAlone ? 1 : outer.length
-    for (const _ of part.spots) count *= outer.length
-    // The original has no limit, but nobody wants a million selectors either.
-    if (count > 100000) return { text: "", problem: "this makes too many selectors" }
-    counts.push(count)
-    if (count > rounds) rounds = count
-  }
-  let out = ""
-  for (let round = 0; round < rounds; round++) {
-    for (let p = 0; p < parts.length; p++) {
-      if (round >= counts[p]) continue
-      const part = parts[p]
-      let one = ""
-      if (!part.hasParent) one = isAlone ? part.text.clone() : `${outer[round].text} ${part.text}`
-      else {
-        let done = 0
-        let rest = counts[p]
-        let next = 0
-        for (let i = 0; i < part.text.length; i++) {
-          if (part.text[i] == "\\") { i++; continue }
-          if (part.text[i] == "\"" || part.text[i] == "'") { i = quoted(part.text, i) - 1; continue }
-          if (part.text[i] != "&") continue
-          one.push(part.text.slice(done, i))
-          if (next < part.spots.length && part.spots[next] == i) {
-            next++
-            rest /= outer.length
-            one.push(outer[round / rest % outer.length].text)
-          } else one.push(around)
-          done = i + 1
-        }
-        one.push(part.text.slice(done, part.text.length))
+  if (isClean && isFlat(text) && !(isAlone && isSign(text[0])) || isPlainSelector(text)) {
+    const at = text.indexOf("&")
+    const hasComma = text.includes(",") || around.includes(",")
+    if (at == null) {
+      if (isAlone) return simple(text.clone())
+      if (!hasComma) return simple(`${around} ${text}`)
+    }
+    if (around == "" && at != null) return hard(around, text, isLoose)
+    if (at != null && !hasComma && text.indexOf("&", at + 1) == null && isSoft(around)) {
+      if (at + 1 == text.length || !isPart(text[at + 1]) || endsInName(around)) return simple(`${text.slice(0, at)}${around}${text.slice(at + 1, text.length)}`)
+    } else if (isSoft(around)) {
+      const outer = around.split(", ")
+      let out = ""
+      let isFine = true
+      let hasBoth = false
+      const parts = text.split(", ")
+      for (const part of parts) {
+        const at = part.indexOf("&")
+        if (at != null && part.indexOf("&", at + 1) != null) hasBoth = true
+        // What stands behind the `&` belongs to its name, which has to be one.
+        if (at != null && at + 1 < part.length && isPart(part[at + 1]) && !outer.every(one => endsInName(one))) isFine = false
       }
-      if (isPlaceholder(one)) continue
-      if (out != "") out.push(", ")
-      out += one
+      if (isFine && !(hasBoth && outer.length > 1)) {
+        // One of each part, then the next of each.
+        for (let i = 0; i < outer.length; i++) {
+          for (const part of parts) {
+            const at = part.indexOf("&")
+            if (at == null && isLoose && i > 0) continue
+            if (out != "") out.push(", ")
+            if (at == null) {
+              if (!isLoose) { out.push(outer[i]); out.push(" ") }
+              out.push(part)
+              continue
+            }
+            let done = 0
+            for (let k = 0; k < part.length; k++) {
+              if (part[k] != "&") continue
+              out.push(part.slice(done, k))
+              out.push(outer[i])
+              done = k + 1
+            }
+            out.push(part.slice(done, part.length))
+          }
+        }
+        return simple(out)
+      }
     }
   }
-  return { text: out }
+  return hard(around, text, isLoose)
 }
-
-function split(text: string): Part[] {
-  const parts: Part[] = []
-  let part: Part = { text: "" }
+function simple(own text: string): Selector {
+  if (text.includes("%") || hasBogus(text)) return hard("", text, true)
+  return { shown: text.clone(), text }
+}
+/// Whether `&` can be replaced by each of these as it is.
+function isSoft(text: string): bool {
+  let hasInner = false
+  let hasComma = false
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte == "\\") return false
+    if (byte == "(" || byte == "[" || byte == "\"") hasInner = true
+    if (byte == ",") hasComma = true
+  }
+  return !(hasInner && hasComma) && !hasBogus(text)
+}
+function isSign(byte: u8): bool { return byte == ">" || byte == "+" || byte == "~" }
+/// Whether each `&` and each comma is one of the selector itself, and not of something in parentheses or quotes.
+function isFlat(text: string): bool {
+  if (text == "") return false
   let depth = 0
-  let from = 0
-  let i = 0
-  while (from < text.length && text[from] <= " ") from++
-  i = from
-  while (true) {
-    const byte = i < text.length ? text[i] : 0
-    if (i >= text.length || byte == "," && depth == 0) {
-      part.text = text.slice(from, i < text.length ? i : text.length).trim().clone()
-      if (part.text != "") parts.push(part)
-      if (i >= text.length) return parts
-      part = { text: "" }
-      from = i + 1
-      while (from < text.length && text[from] <= " ") from++
-      i = from
-      continue
+  let isQuoted = false
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte == "\\" || byte == "%" || byte == "'") return false
+    if (byte == "\"") isQuoted = !isQuoted
+    // `:is(> a)` means nothing.
+    else if (byte == "(" && i + 1 < text.length && isSign(text[i + 1])) return false
+    else if (byte == "(" || byte == "[") depth++
+    else if (byte == ")" || byte == "]") depth--
+    else if ((byte == "&" || byte == ",") && (depth > 0 || isQuoted)) return false
+  }
+  return true
+}
+/// Whether two of `>`, `+` and `~` stand behind each other, or one at an end.
+function hasBogus(text: string): bool {
+  let wasSign = false
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i]
+    if (byte == "\\") { i++; wasSign = false }
+    else if (byte == ">" || byte == "~" || byte == "+" && i > 0 && text[i - 1] == " " || i == 0 && byte == "+") {
+      if (wasSign) return true
+      wasSign = true
+    } else if (byte == "," || byte == ")") {
+      if (wasSign) return true
+    } else if (byte != " ") wasSign = false
+  }
+  return wasSign
+}
+function endsInName(text: string): bool {
+  let i = text.length
+  while (i > 0 && isPart(text[i - 1])) i--
+  return i < text.length && (i == 0 || text[i - 1] == "." || text[i - 1] == "#" || text[i - 1] == " " || text[i - 1] == "%" || text[i - 1] == ":")
+}
+function hard(around: string, text: string, isLoose: bool): Selector {
+  let book = newBook()
+  const outer = around == "" ? [] : book.read(around)
+  const own = book.read(text)
+  const made = book.problem != "" ? [] : book.nest(own, outer, !isLoose)
+  if (book.problem != "") return { text: "", shown: "", problem: book.problem }
+  return { text: book.written(made, true), shown: book.written(made, false) }
+}
+
+// ---- reading ----
+
+extend Book {
+  mut fail(message: string) { if (this.problem == "") this.problem = message.clone() }
+
+  /// The numbers of the selectors in `text`.
+  mut read(text: string): i64[] {
+    this.text = text.clone()
+    this.at = 0
+    this.depth = 0
+    const list = this.list()
+    if (this.at < this.text.length) this.fail(`\`${this.text.slice(this.at, this.text.length)}\` is no selector`)
+    return list
+  }
+  /// The same for only one compound, without spaces in it.
+  mut readCompound(text: string): i64 {
+    this.text = text.clone()
+    this.at = 0
+    this.depth = 0
+    const compound = this.compound()
+    if (this.at < this.text.length) this.fail(`\`${text}\` is no single selector`)
+    return compound
+  }
+
+  byte(at: i64): u8 { return at < this.text.length ? this.text[at] : 0 }
+  mut skip() {
+    while (this.at < this.text.length) {
+      const byte = this.text[this.at]
+      if (byte <= " ") this.at++
+      else if (byte == "/" && this.byte(this.at + 1) == "*") this.at = (this.text.indexOf("*/", this.at + 2) ?? this.text.length - 2) + 2
+      else if (byte == "/" && this.byte(this.at + 1) == "/") this.at = this.text.indexOf("\n", this.at) ?? this.text.length
+      else return
     }
-    if (byte == "\\") { i += 2; continue }
-    if (byte == "\"" || byte == "'") { i = quoted(text, i); continue }
-    if (byte == "(" || byte == "[") depth++
-    if (byte == ")" || byte == "]") depth--
-    if (byte == "&") {
-      part.hasParent = true
-      if (depth == 0) part.spots.push(i - from)
+  }
+  startsName(): bool {
+    const byte = this.byte(this.at)
+    const next = this.byte(this.at + 1)
+    return isLetter(byte) || byte == "\\" || byte == "-" && (isLetter(next) || next == "\\" || next == "-")
+  }
+  /// The letters of a name, with an escape only where it needs one.
+  mut letters(isStart: bool): string {
+    const start = this.at
+    while (isPart(this.byte(this.at)) || this.byte(this.at) == "\\") {
+      if (this.byte(this.at) != "\\") { this.at++; continue }
+      this.at++
+      let count = 0
+      while (count < 6 && isHex(this.byte(this.at))) { this.at++; count++ }
+      if (count == 0) this.at++
+      else if (this.at < this.text.length && this.byte(this.at) <= " ") this.at++
     }
-    i++
+    if (this.at > this.text.length) this.at = this.text.length
+    return word(this.text.slice(start, this.at), isStart)
+  }
+  mut name(): string {
+    if (!this.startsName()) this.fail(this.at >= this.text.length ? "the selector ends too early" : `there should be a name before \`${this.text.slice(this.at, this.text.length)}\``)
+    return this.letters(true)
+  }
+
+  mut list(): i64[] {
+    const list: i64[] = []
+    this.depth++
+    if (this.depth > 100) this.fail("there are too many selectors inside of each other")
+    this.skip()
+    while (this.problem == "") {
+      list.push(this.complex())
+      this.skip()
+      let isOver = this.byte(this.at) != ","
+      while (this.byte(this.at) == ",") { this.at++; this.skip() }
+      if (isOver || this.at >= this.text.length) break
+    }
+    this.depth--
+    return list
+  }
+
+  mut complex(): i64 {
+    let first = 0
+    let signs = 0
+    let times = 1
+    let last = -1
+    const parts: Component[] = []
+    while (this.problem == "") {
+      this.skip()
+      const byte = this.byte(this.at)
+      const sign = byte == ">" ? CHILD : byte == "+" ? NEXT : byte == "~" ? FOLLOWING : 0
+      if (sign > 0) {
+        signs += sign * times
+        times *= 4
+        this.at++
+        continue
+      }
+      if (byte != "[" && byte != "." && byte != "#" && byte != "%" && byte != ":" && byte != "&" && byte != "*" && byte != "|" && !this.startsName()) break
+      if (last >= 0) parts.push({ compound: last, signs })
+      else first = signs
+      signs = 0
+      times = 1
+      last = this.compound()
+      if (this.byte(this.at) == "&") this.fail("`&` can only be at the start of a part")
+    }
+    if (signs > 0 && this.isCss) this.fail("the selector ends too early")
+    if (last >= 0) parts.push({ compound: last, signs })
+    else if (signs > 0) first = signs
+    else this.fail(this.at >= this.text.length ? "there should be a selector here" : `\`${this.text.slice(this.at, this.text.length)}\` is no selector`)
+    return this.complexOf(first, parts)
+  }
+
+  mut compound(): i64 {
+    const simples: i64[] = [this.simple(this.mayHaveParent)]
+    while (this.problem == "") {
+      const byte = this.byte(this.at)
+      if (byte != "[" && byte != "." && byte != "#" && byte != "%" && byte != ":" && byte != "*" && !(byte == "&" && this.isCss)) break
+      simples.push(this.simple(this.isCss))
+    }
+    if (this.problem != "") return 0
+    return this.compoundOf(simples)
+  }
+
+  mut simple(mayBeParent: bool): i64 {
+    const byte = this.byte(this.at)
+    switch (byte) {
+      case ".": case "#": case "%": {
+        this.at++
+        if (byte == "%" && this.isCss) this.fail("CSS has no `%name`")
+        const name = this.name()
+        const text = (byte == "." ? "." : byte == "#" ? "#" : "%") + name
+        return this.simpleOf({ sort: byte == "." ? Sort.Class : byte == "#" ? Sort.Id : Sort.Placeholder, text, name })
+      }
+      case "[": return this.attribute()
+      case ":": return this.pseudo()
+      case "&": {
+        this.at++
+        const suffix = isPart(this.byte(this.at)) || this.byte(this.at) == "\\" ? this.letters(false) : ""
+        if (!mayBeParent) this.fail("`&` is not allowed here")
+        if (this.isCss && suffix != "") this.fail("nothing can be added to `&` in CSS")
+        return this.simpleOf({ sort: Sort.Parent, text: `&${suffix}`, name: suffix })
+      }
+      default: {}
+    }
+    let space = ""
+    let kind = 0
+    if (byte == "*") {
+      this.at++
+      if (this.byte(this.at) != "|") return this.typeOf("", 0, "")
+      kind = 2
+      space = "*"
+    } else if (byte == "|") kind = 1
+    else {
+      space = this.name()
+      if (this.byte(this.at) != "|") return this.typeOf("", 0, space)
+      kind = 3
+    }
+    this.at++
+    if (this.byte(this.at) == "*") { this.at++; return this.typeOf(space, kind, "") }
+    return this.typeOf(space, kind, this.name())
+  }
+  /// `space|name`, or `*` without a name.
+  mut typeOf(space: string, kind: i64, name: string): i64 {
+    const text = `${space}${kind > 0 ? "|" : ""}${name == "" ? "*" : name}`
+    return this.simpleOf({ sort: name == "" ? Sort.Universal : Sort.Type, text, name, space, spaceKind: kind })
+  }
+
+  mut attribute(): i64 {
+    this.at++
+    this.skip()
+    let name = ""
+    if (this.byte(this.at) == "*") {
+      this.at++
+      if (this.byte(this.at) != "|") this.fail("there should be a `|` here")
+      this.at++
+      name = "*|" + this.name()
+    } else if (this.byte(this.at) == "|") {
+      this.at++
+      name = "|" + this.name()
+    } else {
+      name = this.name()
+      if (this.byte(this.at) == "|" && this.byte(this.at + 1) != "=") { this.at++; name = `${name}|${this.name()}` }
+    }
+    this.skip()
+    let text = `[${name}`
+    if (this.byte(this.at) != "]") {
+      const sign = this.byte(this.at)
+      const size = sign == "=" ? 1 : 2
+      if (sign != "=" && (sign != "~" && sign != "|" && sign != "^" && sign != "$" && sign != "*" || this.byte(this.at + 1) != "=")) {
+        this.fail("there should be a `]` here")
+        return 0
+      }
+      text += this.text.slice(this.at, this.at + size)
+      this.at += size
+      this.skip()
+      let value = ""
+      let isName = true
+      if (this.byte(this.at) == "\"" || this.byte(this.at) == "'") {
+        const end = quoteEnd(this.text, this.at)
+        if (end - 1 <= this.at || this.text[end - 1] != this.text[this.at]) { this.fail("this text never ends"); return 0 }
+        value = unescaped(this.text.slice(this.at + 1, end - 1))
+        this.at = end
+        isName = value != "" && !value.startsWith("--") && !isDigit(value[0]) && value != "-" && !(value[0] == "-" && isDigit(value[1]))
+        for (let i = 0; i < value.length && isName; i++) if (!isPart(value[i])) isName = false
+      } else {
+        const start = this.at
+        value = this.name()
+        if (value.includes("\\") || value.startsWith("--")) { value = unescaped(this.text.slice(start, this.at)); isName = false }
+      }
+      if (isName) text += value
+      else writeQuoted(value, mut text)
+      this.skip()
+      const modifier = this.byte(this.at)
+      if ((modifier | 32) >= "a" && (modifier | 32) <= "z") {
+        text += " " + this.text.slice(this.at, this.at + 1)
+        this.at++
+        this.skip()
+      }
+      if (this.byte(this.at) != "]") this.fail("there should be a `]` here")
+    }
+    this.at++
+    return this.simpleOf({ sort: Sort.Attribute, text: text + "]" })
+  }
+
+  mut pseudo(): i64 {
+    this.at++
+    const hasColons = this.byte(this.at) == ":"
+    if (hasColons) this.at++
+    const name = this.name()
+    if (this.byte(this.at) != "(") return this.pseudoOf(name, hasColons, "", false, [], false)
+    this.at++
+    this.skip()
+    const own = unprefixed(name)
+    let argument = ""
+    let hasArgument = false
+    let inner: i64[] = []
+    let hasInner = false
+    if (hasColons ? own == "slotted" : isAbout(own)) {
+      inner = this.list()
+      hasInner = true
+    } else if (!hasColons && (own == "nth-child" || own == "nth-last-child")) {
+      argument = this.counted()
+      hasArgument = true
+      const at = this.at
+      this.skip()
+      if (this.byte(this.at) != ")" && (this.at > at || at > 0 && this.byte(at - 1) <= " ")) {
+        if ((this.byte(this.at) | 32) != "o" || (this.byte(this.at + 1) | 32) != "f") this.fail("there should be `of` here")
+        this.at += 2
+        argument += " of"
+        inner = this.list()
+        hasInner = true
+      }
+    } else {
+      const start = this.at
+      let depth = 0
+      while (this.at < this.text.length && (depth > 0 || this.text[this.at] != ")")) {
+        const byte = this.text[this.at]
+        if (byte == "(" || byte == "[" || byte == "{") depth++
+        if (byte == ")" || byte == "]" || byte == "}") depth--
+        if (byte == "\"" || byte == "'") this.at = quoteEnd(this.text, this.at)
+        else this.at += byte == "\\" ? 2 : 1
+      }
+      if (this.at > this.text.length) this.at = this.text.length
+      const all = this.text.slice(start, this.at).trimEnd()
+      argument = spacedOnce(hasColons ? this.text.slice(start, this.at) : all)
+      hasArgument = true
+    }
+    this.skip()
+    if (this.byte(this.at) != ")") this.fail("there should be a `)` here")
+    this.at++
+    return this.pseudoOf(name, hasColons, argument, hasArgument, inner, hasInner)
+  }
+  /// `2n + 1`, without spaces.
+  mut counted(): string {
+    let out = ""
+    if (this.word("even")) return "even"
+    if (this.word("odd")) return "odd"
+    if (this.byte(this.at) == "+" || this.byte(this.at) == "-") { out += this.text.slice(this.at, this.at + 1); this.at++ }
+    const start = this.at
+    while (isDigit(this.byte(this.at))) this.at++
+    out += this.text.slice(start, this.at)
+    const hasDigits = this.at > start
+    const before = this.at
+    if (hasDigits) this.skip()
+    if ((this.byte(this.at) | 32) != "n") {
+      if (!hasDigits) this.fail("there should be a number or `n` here")
+      this.at = before
+      return out
+    }
+    this.at++
+    out += "n"
+    const after = this.at
+    this.skip()
+    const sign = this.byte(this.at)
+    if (sign != "+" && sign != "-") { this.at = after; return out }
+    out += this.text.slice(this.at, this.at + 1)
+    this.at++
+    this.skip()
+    const from = this.at
+    while (isDigit(this.byte(this.at))) this.at++
+    if (this.at == from) this.fail("there should be a number here")
+    return out + this.text.slice(from, this.at)
+  }
+  mut word(word: string): bool {
+    if (this.at + word.length > this.text.length || lower(this.text.slice(this.at, this.at + word.length)) != word || isPart(this.byte(this.at + word.length))) return false
+    this.at += word.length
+    return true
+  }
+
+  // ---- parts and their numbers ----
+
+  mut simpleOf(own one: Simple): i64 {
+    const known = this.names.get(one.text)
+    if (known != null) return known
+    const id = this.simples.length
+    this.names.set(one.text, id)
+    this.simples.push(one)
+    return id
+  }
+  mut pseudoOf(name: string, hasColons: bool, argument: string, hasArgument: bool, own inner: i64[], hasInner: bool): i64 {
+    let text = `${hasColons ? "::" : ":"}${name}`
+    if (hasArgument || hasInner) {
+      text += `(${argument}${hasArgument && hasInner ? " " : ""}`
+      if (hasInner) text += this.written(inner, true)
+      text += ")"
+    }
+    const small = lower(name)
+    const isElement = hasColons || small == "after" || small == "before" || small == "first-line" || small == "first-letter"
+    return this.simpleOf({ sort: Sort.Pseudo, text, name: name.clone(), isElement, hasColons, argument: argument.clone(), hasArgument, inner, hasInner })
+  }
+  /// The same pseudo with other selectors in it.
+  mut withInner(id: i64, own inner: i64[]): i64 {
+    const name = this.simples[id].name.clone()
+    const argument = this.simples[id].argument.clone()
+    return this.pseudoOf(name, this.simples[id].hasColons, argument, this.simples[id].hasArgument, inner, true)
+  }
+  mut compoundOf(own simples: i64[]): i64 {
+    const known = this.known.get(simples)
+    if (known != null) return known
+    const id = this.compounds.length
+    const isHard = simples.some(one => this.simples[one].sort == Sort.Pseudo && (this.simples[one].isElement || this.simples[one].hasInner))
+    this.known.set(simples.map(x => x), id)
+    this.compounds.push({ simples, isHard })
+    return id
+  }
+  /// A new one each time: `@extend` knows those that were written from those that it made.
+  mut complexOf(signs: i64, own parts: Component[]): i64 {
+    const key = [signs]
+    for (const part of parts) { key.push(part.compound); key.push(part.signs) }
+    const id = this.complexes.length
+    const same = this.same.getOrInsert(key, id)
+    this.complexes.push({ signs, parts, same })
+    return id
+  }
+  partsOf(id: i64): Component[] { return this.complexes[id].parts.map(x => x) }
+  isSame(a: i64, b: i64): bool { return this.complexes[a].same == this.complexes[b].same }
+  isSameList(a: i64[], b: i64[]): bool {
+    if (a.length != b.length) return false
+    for (let i = 0; i < a.length; i++) if (!this.isSame(a[i], b[i])) return false
+    return true
+  }
+
+  // ---- writing ----
+
+  /// All of them, or only those that a browser should see.
+  written(list: i64[], isAll: bool): string {
+    let out = ""
+    for (const id of list) {
+      if (!isAll && this.isHidden(id)) continue
+      if (out != "") out.push(", ")
+      this.write(id, mut out, isAll)
+    }
+    return out
+  }
+  write(id: i64, mut out: string, isAll: bool) {
+    const { signs, parts } = this.complexes[id]
+    writeSigns(signs, mut out)
+    if (signs > 0 && parts.length > 0) out.push(" ")
+    for (let i = 0; i < parts.length; i++) {
+      if (i > 0) out.push(" ")
+      this.writeCompound(parts[i].compound, mut out, isAll)
+      if (parts[i].signs > 0) out.push(" ")
+      writeSigns(parts[i].signs, mut out)
+    }
+  }
+  writeCompound(id: i64, mut out: string, isAll: bool) {
+    const start = out.length
+    for (const at of this.compounds[id].simples) {
+      const one = this.simples[at]
+      if (isAll || !one.hasInner) { out.push(one.text); continue }
+      if (one.name == "not" && one.inner.every(x => this.isHidden(x))) continue
+      out += `${one.hasColons ? "::" : ":"}${one.name}(${one.argument}${one.hasArgument ? " " : ""}${this.written(one.inner, false)})`
+    }
+    if (out.length == start) out.push("*")
+  }
+
+  // ---- what is no use ----
+
+  /// Whether nothing of it would be written.
+  isHidden(id: i64): bool {
+    const { parts } = this.complexes[id]
+    if (this.isBogus(id, false)) return true
+    return parts.some(part => this.compounds[part.compound].simples.some(at => {
+      const one = this.simples[at]
+      if (one.sort == Sort.Placeholder) return true
+      if (!one.hasInner) return false
+      return one.name == "not" ? one.inner.some(x => this.isBogus(x, true)) : one.inner.every(x => this.isHidden(x))
+    }))
+  }
+  /// Whether its signs mean nothing: `> a`, `a >` or `a > > b`. The first is allowed in some places.
+  isBogus(id: i64, isStrict: bool): bool {
+    const { signs, parts } = this.complexes[id]
+    if (parts.length == 0) return signs > 0
+    if (signs > (isStrict ? 0 : 3) || parts[parts.length - 1].signs > 0) return true
+    return parts.some(part => part.signs > 3 || this.compounds[part.compound].simples.some(at => this.hasBogus(at)))
+  }
+  hasBogus(simple: i64): bool {
+    const one = this.simples[simple]
+    return one.hasInner && one.inner.some(x => this.isBogus(x, one.name != "has"))
+  }
+  isUseless(id: i64): bool {
+    const { signs, parts } = this.complexes[id]
+    return signs > 3 || parts.some(part => part.signs > 3 || this.compounds[part.compound].simples.some(at => this.hasBogus(at)))
+  }
+
+  // ---- inside of another rule ----
+
+  hasParent(id: i64): bool {
+    return this.complexes[id].parts.some(part => this.compounds[part.compound].simples.some(at => this.isParent(at)))
+  }
+  isParent(simple: i64): bool {
+    const one = this.simples[simple]
+    return one.sort == Sort.Parent || one.hasInner && one.inner.some(x => this.hasParent(x))
+  }
+
+  /// `own` inside of the rule `outer`. If that `isImplicit`, one without `&` starts with it.
+  mut nest(own: i64[], outer: i64[], isImplicit: bool): i64[] {
+    if (outer.length == 0) {
+      for (const id of own) if (this.hasSuffix(id)) this.fail("there is no selector around this that `&` could add something to")
+      return own.map(x => x)
+    }
+    // One of each of the first, then one of each of the second, and so on.
+    const rows: i64[][] = []
+    for (const id of own) {
+      if (!this.hasParent(id)) {
+        if (isImplicit) {
+          const row: i64[] = []
+          for (const one of outer) row.push(this.joined(one, id))
+          rows.push(row)
+        } else rows.push([id])
+        continue
+      }
+      let made: i64[] = []
+      const first = this.complexes[id].signs
+      let isFirst = true
+      for (const part of this.partsOf(id)) {
+        const inner = this.resolved(part, outer)
+        if (this.problem != "") return []
+        const next: i64[] = []
+        if (inner == null) {
+          if (isFirst) next.push(this.complexOf(first, [part]))
+          else for (const one of made) next.push(this.longer(one, part))
+        } else if (isFirst) {
+          for (const one of inner) {
+            const parts = this.partsOf(one)
+            next.push(first == 0 ? one : this.complexOf(joinSigns(first, this.complexes[one].signs), parts))
+          }
+        } else for (const one of made) for (const other of inner) next.push(this.joined(one, other))
+        if (next.length > 100000) { this.fail("this makes too many selectors"); return [] }
+        made = next
+        isFirst = false
+      }
+      rows.push(made)
+    }
+    const all: i64[] = []
+    let hasMore = true
+    for (let i = 0; hasMore; i++) {
+      hasMore = false
+      for (const row of rows) if (i < row.length) { all.push(row[i]); hasMore = true }
+    }
+    return all
+  }
+  hasSuffix(id: i64): bool {
+    return this.complexes[id].parts.some(part => this.compounds[part.compound].simples.some(at => {
+      const one = this.simples[at]
+      return one.sort == Sort.Parent && one.name != "" || one.hasInner && one.inner.some(x => this.hasSuffix(x))
+    }))
+  }
+  /// A part with `&` in it with each of `outer` instead, or `null` if there is none.
+  mut resolved(part: Component, outer: i64[]): i64[] | null {
+    const simples = this.compounds[part.compound].simples.map(x => x)
+    const hasInner = simples.some(at => this.simples[at].hasInner && this.isParent(at))
+    const isParent = this.simples[simples[0]].sort == Sort.Parent
+    if (!hasInner && !isParent) return null
+    const suffix = isParent ? this.simples[simples[0]].name.clone() : ""
+    const own: i64[] = []
+    for (let i = isParent ? 1 : 0; i < simples.length; i++) {
+      const at = simples[i]
+      if (this.simples[at].hasInner && this.isParent(at)) {
+        const inner = this.simples[at].inner.map(x => x)
+        own.push(this.withInner(at, this.nest(inner, outer, false)))
+      } else own.push(at)
+    }
+    if (!isParent) return [this.complexOf(0, [{ compound: this.compoundOf(own), signs: part.signs }])]
+    const all: i64[] = []
+    for (const one of outer) {
+      const parts = this.partsOf(one)
+      const last = parts.pop()
+      if (last == null) {
+        // Only signs, which `&` alone can still stand for.
+        if (own.length > 0 || suffix != "") this.fail("`&` stands for a selector that ends with a sign, so nothing can follow")
+        all.push(this.complexOf(joinSigns(this.complexes[one].signs, part.signs), []))
+        continue
+      }
+      if (own.length == 0 && suffix == "") {
+        parts.push({ compound: last.compound, signs: joinSigns(last.signs, part.signs) })
+        all.push(this.complexOf(this.complexes[one].signs, parts))
+        continue
+      }
+      if (last.signs > 0) this.fail(`\`${this.written([one], true)}\` ends with a sign, so nothing can be added to it with \`&\``)
+      const mine = this.compounds[last.compound].simples.map(x => x)
+      if (suffix != "") {
+        const end = mine.pop() ?? 0
+        mine.push(this.suffixed(end, suffix))
+      }
+      for (const at of own) mine.push(at)
+      parts.push({ compound: this.compoundOf(mine), signs: part.signs })
+      all.push(this.complexOf(this.complexes[one].signs, parts))
+    }
+    return all
+  }
+  mut suffixed(id: i64, suffix: string): i64 {
+    const { sort, hasInner, hasArgument, hasColons, spaceKind } = this.simples[id]
+    const name = this.simples[id].name + suffix
+    if (sort == Sort.Pseudo && !hasInner && !hasArgument) return this.pseudoOf(name, hasColons, "", false, [], false)
+    if (sort == Sort.Type) {
+      const space = this.simples[id].space.clone()
+      return this.typeOf(space, spaceKind, name)
+    }
+    if (sort != Sort.Class && sort != Sort.Id && sort != Sort.Placeholder) {
+      this.fail(`\`${this.simples[id].text}${suffix}\` is no selector, but that is what \`&${suffix}\` means here`)
+      return id
+    }
+    const text = this.simples[id].text + suffix
+    return this.simpleOf({ sort, text, name })
+  }
+
+  /// `a` and then `b`.
+  mut joined(a: i64, b: i64): i64 {
+    const parts = this.partsOf(a)
+    let signs = this.complexes[a].signs
+    const more = this.complexes[b].signs
+    if (more > 0) {
+      const last = parts.pop()
+      if (last == null) signs = joinSigns(signs, more)
+      else parts.push({ compound: last.compound, signs: joinSigns(last.signs, more) })
+    }
+    for (const part of this.complexes[b].parts) parts.push(part)
+    return this.complexOf(signs, parts)
+  }
+  mut longer(id: i64, part: Component): i64 {
+    const parts = this.partsOf(id)
+    parts.push(part)
+    return this.complexOf(this.complexes[id].signs, parts)
+  }
+
+  // ---- which are inside of others ----
+
+  /// Whether every element that one of `b` selects is also selected by one of `a`.
+  mut covers(a: i64[], b: i64[]): bool {
+    for (const one of b) {
+      let isCovered = false
+      for (const other of a) {
+        if (this.coversComplex(other, one)) { isCovered = true; break }
+      }
+      if (!isCovered) return false
+    }
+    return true
+  }
+  mut coversComplex(a: i64, b: i64): bool {
+    if (this.complexes[a].signs > 0 || this.complexes[b].signs > 0) return false
+    const one = this.partsOf(a)
+    const two = this.partsOf(b)
+    return this.coversParts(one, two)
+  }
+  mut coversParts(a: Component[], b: Component[]): bool {
+    if (a.length == 0 || b.length == 0 || a[a.length - 1].signs > 0 || b[b.length - 1].signs > 0) return false
+    let i = 0
+    let k = 0
+    let before = 0
+    let hasBefore = false
+    while (true) {
+      const left = a.length - i
+      if (left == 0 || b.length == k || left > b.length - k) return false
+      const one = a[i]
+      if (one.signs > 3) return false
+      const isHard = this.compounds[one.compound].isHard
+      if (left == 1) {
+        if (b.some(part => part.signs > 3)) return false
+        const above: Component[] = []
+        if (isHard) for (let n = k; n < b.length - 1; n++) above.push(b[n])
+        return this.coversCompound(one.compound, b[b.length - 1].compound, above)
+      }
+      let end = k
+      while (true) {
+        const two = b[end]
+        if (two.signs > 3) return false
+        const above: Component[] = []
+        if (isHard) for (let n = k; n < end; n++) above.push(b[n])
+        if (this.coversCompound(one.compound, two.compound, above)) break
+        end++
+        if (end == b.length - 1) return false
+      }
+      // What was skipped has to fit to the sign before it.
+      if (hasBefore && before > 0 && end > k) {
+        if (before != FOLLOWING) return false
+        for (let n = k; n < end; n++) if (b[n].signs != FOLLOWING && b[n].signs != NEXT) return false
+      }
+      const sign = one.signs
+      if (!coversSign(sign, b[end].signs)) return false
+      i++
+      k = end + 1
+      before = sign
+      hasBefore = true
+      if (a.length - i == 1) {
+        if (sign == FOLLOWING) {
+          for (let n = k; n < b.length - 1; n++) if (!coversSign(sign, b[n].signs)) return false
+        } else if (sign > 0 && b.length - k > 1) return false
+      }
+    }
+  }
+
+  /// `parents` are the parts before `b`.
+  mut coversCompound(a: i64, b: i64, parents: Component[]): bool {
+    if (a == b && !this.compounds[a].isHard) return true
+    const one = this.compounds[a].simples.map(x => x)
+    const two = this.compounds[b].simples.map(x => x)
+    if (!this.compounds[a].isHard && !this.compounds[b].isHard) return one.length <= two.length && this.coversEach(one, two)
+    const x = this.elementAt(one)
+    const y = this.elementAt(two)
+    if (x >= 0 && y >= 0) {
+      return this.coversSimple(one[x], two[y]) && this.coversSome(some(one, 0, x), some(two, 0, y), parents)
+        && this.coversSome(some(one, x + 1, one.length), some(two, y + 1, two.length), parents)
+    }
+    if (x >= 0 || y >= 0) return false
+    for (const at of one) {
+      if (this.simples[at].hasInner) { if (!this.coversInner(at, b, parents)) return false }
+      else if (!this.coversEach([at], two)) return false
+    }
+    return true
+  }
+  mut coversEach(a: i64[], b: i64[]): bool {
+    for (const one of a) {
+      let isCovered = false
+      for (const two of b) if (this.coversSimple(one, two)) { isCovered = true; break }
+      if (!isCovered) return false
+    }
+    return true
+  }
+  elementAt(simples: i64[]): i64 { return simples.findIndex(at => this.simples[at].sort == Sort.Pseudo && this.simples[at].isElement) ?? -1 }
+  mut coversSome(own a: i64[], own b: i64[], parents: Component[]): bool {
+    if (a.length == 0) return true
+    if (b.length == 0) b.push(this.typeOf("*", 2, ""))
+    return this.coversCompound(this.compoundOf(a), this.compoundOf(b), parents)
+  }
+  mut coversSimple(a: i64, b: i64): bool {
+    if (a == b) return true
+    const { sort, spaceKind, hasInner, isElement } = this.simples[a]
+    const other = this.simples[b].sort
+    if (sort == Sort.Universal) {
+      if (spaceKind == 2) return true
+      if (other == Sort.Type || other == Sort.Universal) return spaceKind == this.simples[b].spaceKind && this.simples[a].space == this.simples[b].space
+      if (spaceKind == 0) return true
+    }
+    if (sort == Sort.Type && other == Sort.Type && this.simples[a].name == this.simples[b].name) {
+      if (spaceKind == 2 || spaceKind == this.simples[b].spaceKind && this.simples[a].space == this.simples[b].space) return true
+    }
+    if (other == Sort.Pseudo && !this.simples[b].isElement && this.simples[b].hasInner) {
+      const own = unprefixed(this.simples[b].name)
+      if (own == "is" || own == "matches" || own == "where" || own == "any" || own == "nth-child" || own == "nth-last-child") {
+        const inner = this.simples[b].inner.map(x => x)
+        let isInAll = true
+        for (const id of inner) {
+          const parts = this.partsOf(id)
+          if (parts.length == 0) { isInAll = false; break }
+          const simples = this.compounds[parts[parts.length - 1].compound].simples.map(x => x)
+          if (!this.coversEach([a], simples)) { isInAll = false; break }
+        }
+        if (isInAll) return true
+      }
+    }
+    if (sort != Sort.Pseudo || !hasInner) return false
+    if (isElement && other == Sort.Pseudo && this.simples[b].isElement && unprefixed(this.simples[a].name) == "slotted" && this.simples[a].name == this.simples[b].name) {
+      if (!this.simples[b].hasInner) return false
+      const one = this.simples[a].inner.map(x => x)
+      const two = this.simples[b].inner.map(x => x)
+      return this.covers(one, two)
+    }
+    return this.coversCompound(this.compoundOf([a]), this.compoundOf([b]), [])
+  }
+  /// Whether a pseudo with selectors in it covers a compound.
+  mut coversInner(a: i64, compound: i64, parents: Component[]): bool {
+    const inner = this.simples[a].inner.map(x => x)
+    const name = this.simples[a].name.clone()
+    const own = unprefixed(name)
+    const isElement = this.simples[a].isElement
+    const simples = this.compounds[compound].simples.map(x => x)
+    const alike: i64[][] = []
+    for (const at of simples) {
+      const one = this.simples[at]
+      if (one.sort == Sort.Pseudo && one.hasInner && one.name == name && one.isElement == isElement) alike.push(one.inner.map(x => x))
+    }
+    switch (own) {
+      case "is": case "matches": case "any": case "where": {
+        for (const other of alike) if (this.covers(inner, other)) return true
+        for (const id of inner) {
+          if (this.complexes[id].signs > 0) continue
+          const all = parents.map(x => x)
+          all.push({ compound })
+          const parts = this.partsOf(id)
+          if (this.coversParts(parts, all)) return true
+        }
+        return false
+      }
+      case "has": case "host": case "host-context": case "slotted": {
+        for (const other of alike) if (this.covers(inner, other)) return true
+        return false
+      }
+      case "not": {
+        for (const id of inner) {
+          if (this.isBogus(id, true)) return false
+          const parts = this.complexes[id].parts
+          const last = this.compounds[parts[parts.length - 1].compound].simples.map(x => x)
+          let isOut = false
+          for (const at of simples) {
+            const { sort, hasInner } = this.simples[at]
+            if (sort == Sort.Type || sort == Sort.Id) isOut = last.some(x => this.simples[x].sort == sort && x != at)
+            else if (hasInner && this.simples[at].name == name) {
+              const others = this.simples[at].inner.map(x => x)
+              isOut = this.covers(others, [id])
+            }
+            if (isOut) break
+          }
+          if (!isOut) return false
+        }
+        return true
+      }
+      case "current": return alike.some(other => this.isSameList(inner, other))
+      default: {
+        for (const at of simples) {
+          const one = this.simples[at]
+          if (one.sort != Sort.Pseudo || one.name != name || one.argument != this.simples[a].argument || !one.hasInner) continue
+          const others = one.inner.map(x => x)
+          if (this.covers(inner, others)) return true
+        }
+        return false
+      }
+    }
   }
 }
 
-function quoted(text: string, at: i64): i64 {
-  let i = at + 1
-  while (i < text.length && text[i] != text[at]) i += text[i] == "\\" ? 2 : 1
-  return i + 1
+function some(all: i64[], from: i64, to: i64): i64[] {
+  const out: i64[] = []
+  for (let i = from; i < to; i++) out.push(all[i])
+  return out
 }
-
-/// `%name` is only there for `@extend` and is never seen.
-function isPlaceholder(text: string): bool {
-  const at = text.indexOf("%")
-  return at != null && at + 1 < text.length && (at == 0 || text[at - 1] != "\\") && ((text[at + 1] | 32) >= "a" && (text[at + 1] | 32) <= "z" || text[at + 1] == "-" || text[at + 1] == "_") && !text.slice(0, at).includes("\"")
+function coversSign(a: i64, b: i64): bool { return a == b || a == 0 && b == CHILD || a == FOLLOWING && b == NEXT }
+export function joinSigns(a: i64, b: i64): i64 {
+  let times = 1
+  while (a / times > 0) times *= 4
+  return a + b * times
+}
+function writeSigns(signs: i64, mut out: string) {
+  let rest = signs
+  while (rest > 0) {
+    out.push(rest % 4 == CHILD ? ">" : rest % 4 == NEXT ? "+" : "~")
+    rest /= 4
+    if (rest > 0) out.push(" ")
+  }
+}
+function isAbout(name: string): bool {
+  return name == "not" || name == "is" || name == "matches" || name == "where" || name == "current" || name == "any" || name == "has" || name == "host" || name == "host-context"
+}
+function spacedOnce(text: string): string {
+  let out = ""
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] <= " ") {
+      if (i + 1 < text.length && text[i + 1] <= " ") continue
+      out.push(" ")
+    } else out.push(text.slice(i, i + 1))
+  }
+  return out
 }

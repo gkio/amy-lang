@@ -1,0 +1,41 @@
+//! What a file is, and a file as an address that has all of it. Pure: texts in, texts out.
+
+import { base64 } from "./websocket"
+
+/// A file for a script and for a style sheet, there also without quotes.
+export function dataOf(type: string, content: string): string {
+  if (type != "image/svg+xml") return `data:${type};base64,${base64(content.bytes())}`
+  // As text it is smaller, and gzip still sees what is in it. Between two tags, spaces mean nothing, unless there is a text.
+  const hasText = content.includes("<text") || content.includes("<style") || content.includes("<foreignObject")
+  const hex = "0123456789ABCDEF"
+  let out = "data:image/svg+xml,"
+  const text = content.trim()
+  let done = 0
+  for (let at = 0; at < text.length; at++) {
+    const byte = text[at]
+    if (byte > " " && byte < 127 && byte != "%" && byte != "#" && byte != "<" && byte != ">" && byte != "\"" && byte != "'" && byte != "(" && byte != ")" && byte != "\\") continue
+    out.push(text.slice(done, at))
+    done = at + 1
+    if (byte <= " " && !hasText) {
+      while (done < text.length && text[done] <= " ") done++
+      if (text[at - 1] != ">" || text[done] != "<") out.push("%20")
+      at = done - 1
+      continue
+    }
+    out += `%${hex.slice(byte as i64 / 16, byte as i64 / 16 + 1)}${hex.slice(byte as i64 % 16, byte as i64 % 16 + 1)}`
+  }
+  out.push(text.slice(done, text.length))
+  return out
+}
+
+/// What a file is, by its ending.
+export function mimeOf(path: string): string {
+  const types = [
+    [".html", "text/html; charset=utf-8"], [".js", "text/javascript; charset=utf-8"], [".mjs", "text/javascript; charset=utf-8"],
+    [".css", "text/css; charset=utf-8"], [".scss", "text/css; charset=utf-8"], [".sass", "text/css; charset=utf-8"], [".json", "application/json"], [".svg", "image/svg+xml"], [".png", "image/png"],
+    [".jpg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"], [".ico", "image/x-icon"], [".woff2", "font/woff2"],
+    [".wasm", "application/wasm"], [".avif", "image/avif"], [".woff", "font/woff"], [".ttf", "font/ttf"], [".mp3", "audio/mpeg"], [".mp4", "video/mp4"], [".txt", "text/plain; charset=utf-8"],
+  ]
+  for (let i = 0; i < types.length; i++) if (path.endsWith(types[i][0])) return types[i][1].clone()
+  return "application/octet-stream"
+}

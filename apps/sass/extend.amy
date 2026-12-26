@@ -1,0 +1,866 @@
+//! What `@extend` makes of selectors: `.a { @extend .b }` puts `.a` wherever a selector has `.b`. Pure.
+//!
+//! The rules for what comes out, and in which order, are those of Dart Sass: `extend/functions.dart` and `extend/extension_store.dart`.
+import { Book, CHILD, Component, FOLLOWING, NEXT, Sort, joinSigns } from "./selector"
+import { unprefixed } from "./text"
+
+/// `.extender { @extend target }`, where the extender is a complex selector and the target one of the parts of a selector.
+struct Extension { target: i64, extender: i64, isOptional: bool, media: string }
+/// The selector of a rule, which can still get longer, and the queries around it.
+struct Box { list: i64[], media: string, isAdopted: bool = false }
+/// One that nobody has fulfilled yet, and where it is.
+export struct Ask { target: i64, isOptional: bool, file: i64, at: i64 }
+
+/// What a module extends, and its rules. The numbers of parts are the keys.
+struct Store {
+  boxes: Map<i64, i64[]>
+  /// The extensions for each target, and where in `extensions` one of them is.
+  sources: Map<i64, i64[]>
+  known: Map<[i64, i64], i64>
+  byExtender: Map<i64, i64[]>
+  strength: Map<i64, i64>
+  /// The selectors that somebody has written.
+  originals: Map<i64, bool>
+  asks: Ask[] = []
+}
+function newStore(): Store {
+  return { boxes: new Map(), sources: new Map(), known: new Map(), byExtender: new Map(), strength: new Map(), originals: new Map() }
+}
+
+/// What can stand for a part of a selector: something that extends it, or that part itself.
+struct Option { complex: i64, isOriginal: bool, media: i64 = -1 }
+
+enum Mode { Normal, All, Replace }
+
+export struct Extender {
+  book: Book
+  extensions: Extension[] = []
+  boxes: Box[] = []
+  stores: Store[] = []
+  mode: Mode
+}
+export function newExtender(own book: Book): Extender { return { book, mode: Mode.Normal } }
+
+// ---- putting selectors together ----
+
+extend Book {
+  mut oneSimple(id: i64): i64 {
+    const compound = this.compoundOf([id])
+    return this.complexOf(0, [{ compound }])
+  }
+  strengthOf(complex: i64): i64 {
+    let sum = 0
+    for (const part of this.complexes[complex].parts) for (const at of this.compounds[part.compound].simples) sum += this.strengthOfSimple(at)
+    return sum
+  }
+  strengthOfSimple(id: i64): i64 {
+    const { sort, isElement, hasInner } = this.simples[id]
+    if (sort == Sort.Universal) return 0
+    if (sort == Sort.Type || isElement) return 1
+    if (sort == Sort.Id) return 1000000
+    if (sort != Sort.Pseudo || !hasInner) return 1000
+    const name = unprefixed(this.simples[id].name)
+    if (name == "where") return 0
+    const isCounted = name == "nth-child" || name == "nth-last-child"
+    if (!isCounted && name != "is" && name != "not" && name != "has" && name != "matches") return 1000
+    let most = 0
+    for (const one of this.simples[id].inner) {
+      const strength = this.strengthOf(one)
+      if (strength > most) most = strength
+    }
+    return most + (isCounted ? 1000 : 0)
+  }
+
+  isHost(id: i64): bool { return this.simples[id].sort == Sort.Pseudo && (this.simples[id].name == "host" || this.simples[id].name == "host-context") }
+  /// Everything that both compounds select, or `null` if there cannot be anything.
+  mut both(a: i64, b: i64): i64 | null {
+    const result = this.unified(this.compounds[a].simples.map(x => x), this.compounds[b].simples.map(x => x))
+    return result == null ? null : this.compoundOf(result)
+  }
+  mut unified(own a: i64[], b: i64[]): i64[] | null {
+    let result = a
+    let behind: i64[] = []
+    let hasElement = false
+    for (const id of b) {
+      const isPseudo = this.simples[id].sort == Sort.Pseudo
+      if (hasElement && isPseudo) {
+        const next = this.with(id, behind)
+        if (next == null) return null
+        behind = next
+      } else {
+        if (isPseudo && this.simples[id].isElement) hasElement = true
+        const next = this.with(id, result)
+        if (next == null) return null
+        result = next
+      }
+    }
+    for (const id of behind) result.push(id)
+    return result
+  }
+  /// The parts of a compound with one more.
+  mut with(id: i64, all: i64[]): i64[] | null {
+    const { sort, isElement } = this.simples[id]
+    const other = all.length > 0 ? this.simples[all[0]].sort : Sort.Parent
+    const isTyped = other == Sort.Type || other == Sort.Universal
+    if (sort == Sort.Type || sort == Sort.Universal) {
+      if (isTyped) {
+        const both = this.bothTypes(id, all[0])
+        if (both == null) return null
+        return all.map((x, i) => i == 0 ? both : x)
+      }
+      if (sort == Sort.Universal) {
+        if (all.length == 1 && this.isHost(all[0])) return null
+        if (all.length > 0 && (this.simples[id].spaceKind == 0 || this.simples[id].spaceKind == 2)) return all.map(x => x)
+      }
+      const out = [id]
+      for (const one of all) out.push(one)
+      return out
+    }
+    if (sort == Sort.Id && all.some(x => x != id && this.simples[x].sort == Sort.Id)) return null
+    if (sort == Sort.Pseudo && this.isHost(id)) {
+      if (!all.every(x => this.isHost(x) || this.simples[x].hasInner)) return null
+    } else if (all.length == 1 && (other == Sort.Universal || this.isHost(all[0]))) return this.with(all[0], [id])
+    if (all.includes(id)) return all.map(x => x)
+    const out: i64[] = []
+    let isIn = false
+    for (const one of all) {
+      const isPseudo = this.simples[one].sort == Sort.Pseudo
+      if (sort != Sort.Pseudo) {
+        if (!isIn && isPseudo) { out.push(id); isIn = true }
+      } else if (isPseudo && this.simples[one].isElement) {
+        if (isElement) {
+          // `:after` is `::after`.
+          if (this.simples[one].hasArgument || this.simples[id].hasArgument || this.simples[one].name != this.simples[id].name) return null
+          const best = this.simples[one].hasColons ? one : id
+          return all.map(x => x == one ? best : x)
+        }
+        out.push(id)
+        isIn = true
+      }
+      out.push(one)
+    }
+    if (!isIn) out.push(id)
+    return out
+  }
+  mut bothTypes(a: i64, b: i64): i64 | null {
+    const { spaceKind: kind, sort } = this.simples[a]
+    const { spaceKind: other, sort: otherSort } = this.simples[b]
+    const isSame = kind == other && this.simples[a].space == this.simples[b].space
+    if (!isSame && kind != 2 && other != 2) return null
+    if (sort == Sort.Type && otherSort == Sort.Type && this.simples[a].name != this.simples[b].name) return null
+    const from = isSame || other == 2 ? a : b
+    const space = this.simples[from].space.clone()
+    const name = this.simples[sort == Sort.Type ? a : b].name.clone()
+    return this.typeOf(space, this.simples[from].spaceKind, name)
+  }
+
+  /// All selectors for what every one of these selects, or `null` if there cannot be anything.
+  mut unify(all: i64[]): i64[] | null {
+    if (all.length == 1) return [all[0]]
+    let base = -1
+    let leading = 0
+    let trailing = 0
+    const rest: i64[] = []
+    for (const id of all) {
+      if (this.isUseless(id)) return null
+      const signs = this.complexes[id].signs
+      const parts = this.partsOf(id)
+      if (parts.length == 1 && signs > 0) {
+        if (leading > 0 && leading != signs) return null
+        leading = signs
+      }
+      const last = parts.pop() ?? { compound: 0 }
+      if (last.signs > 0) {
+        if (trailing > 0 && trailing != last.signs) return null
+        trailing = last.signs
+      }
+      if (base < 0) base = last.compound
+      else {
+        const both = this.both(base, last.compound)
+        if (both == null) return null
+        base = both
+      }
+      if (parts.length > 0) rest.push(this.complexOf(signs, parts))
+    }
+    const end = this.complexOf(leading, [{ compound: base, signs: trailing }])
+    const last = rest.pop()
+    if (last == null) return [end]
+    rest.push(this.joined(last, end))
+    return this.weave(rest)
+  }
+
+  /// `a b` and `c d` as all that has `d` at its end, and the rest in every order that is possible.
+  mut weave(all: i64[]): i64[] {
+    let starts = [all[0]]
+    for (let i = 1; i < all.length; i++) {
+      const next: i64[] = []
+      const parts = this.partsOf(all[i])
+      if (parts.length == 1) for (const one of starts) next.push(this.joined(one, all[i]))
+      else for (const one of starts) for (const made of this.weaveTwo(one, all[i])) next.push(this.longer(made, parts[parts.length - 1]))
+      starts = next
+    }
+    return starts
+  }
+  mut weaveTwo(prefix: i64, base: i64): i64[] {
+    const a = this.complexes[prefix].signs
+    const b = this.complexes[base].signs
+    if (a > 3 || b > 3 || a > 0 && b > 0 && a != b) return []
+    const signs = a > 0 ? a : b
+    let one = this.partsOf(prefix)
+    let two = this.partsOf(base)
+    two.pop()
+    const ends = this.ends(mut one, mut two)
+    if (ends == null) return []
+    const x = this.rootOf(one)
+    const y = this.rootOf(two)
+    if (x >= 0 && y >= 0) {
+      const root = this.both(x, y)
+      if (root == null) return []
+      one[0] = { compound: root, signs: one[0].signs }
+      two[0] = { compound: root, signs: two[0].signs }
+    } else if (x >= 0) two = joined([one[0]], two)
+    else if (y >= 0) one = joined([two[0]], one)
+
+    const mine = grouped(one)
+    const others = grouped(two)
+    const shared = this.shared(others, mine)
+    const choices: Component[][][] = []
+    let i = 0
+    let k = 0
+    for (const group of shared) {
+      const first: Component[] = []
+      const second: Component[] = []
+      while (i < mine.length && !this.isAbove(mine[i], group)) { for (const part of mine[i]) first.push(part); i++ }
+      while (k < others.length && !this.isAbove(others[k], group)) { for (const part of others[k]) second.push(part); k++ }
+      const both = eitherWay(first, second)
+      if (both.length > 0) choices.push(both)
+      choices.push([group.map(x => x)])
+      i++
+      k++
+    }
+    const first: Component[] = []
+    const second: Component[] = []
+    for (; i < mine.length; i++) for (const part of mine[i]) first.push(part)
+    for (; k < others.length; k++) for (const part of others[k]) second.push(part)
+    const both = eitherWay(first, second)
+    if (both.length > 0) choices.push(both)
+    for (let n = ends.length - 1; n >= 0; n--) choices.push(ends[n].map(x => x.map(y => y)))
+
+    let paths: Component[][] = [[]]
+    for (const choice of choices) {
+      const next: Component[][] = []
+      for (const option of choice) for (const path of paths) next.push(joined(path, option))
+      paths = next
+    }
+    const out: i64[] = []
+    for (const path of paths) out.push(this.complexOf(signs, path.map(x => x)))
+    return out
+  }
+  /// The compound of the first part if it can only be at the start, such as `:root`, or -1.
+  rootOf(parts: Component[]): i64 {
+    if (parts.length == 0) return -1
+    const isRoot = this.compounds[parts[0].compound].simples.some(at => {
+      const one = this.simples[at]
+      if (one.sort != Sort.Pseudo || one.isElement) return false
+      const name = unprefixed(one.name)
+      return name == "root" || name == "scope" || name == "host" || name == "host-context"
+    })
+    return isRoot ? parts[0].compound : -1
+  }
+  /// Takes the parts with a sign from the ends of both, and says what can stand there instead, the last one first.
+  mut ends(mut one: Component[], mut two: Component[]): Component[][][] | null {
+    const all: Component[][][] = []
+    while (true) {
+      const a = one.length > 0 ? one[one.length - 1] : { compound: -1 }
+      const b = two.length > 0 ? two[two.length - 1] : { compound: -1 }
+      if (a.signs == 0 && b.signs == 0) return all
+      if (a.signs > 3 || b.signs > 3) return null
+      if (a.signs == FOLLOWING && b.signs == FOLLOWING) {
+        one.pop()
+        two.pop()
+        if (this.coversCompound(a.compound, b.compound, [])) all.push([[b]])
+        else if (this.coversCompound(b.compound, a.compound, [])) all.push([[a]])
+        else {
+          const choices = [[a, b], [b, a]]
+          const both = this.both(a.compound, b.compound)
+          if (both != null) choices.push([{ compound: both, signs: FOLLOWING }])
+          all.push(choices)
+        }
+      } else if (a.signs == FOLLOWING && b.signs == NEXT || a.signs == NEXT && b.signs == FOLLOWING) {
+        one.pop()
+        two.pop()
+        const next = a.signs == NEXT ? a : b
+        const following = a.signs == NEXT ? b : a
+        if (this.coversCompound(following.compound, next.compound, [])) all.push([[next]])
+        else {
+          const choices = [[following, next]]
+          const both = this.both(following.compound, next.compound)
+          if (both != null) choices.push([{ compound: both, signs: NEXT }])
+          all.push(choices)
+        }
+      } else if (a.signs == CHILD && (b.signs == NEXT || b.signs == FOLLOWING)) {
+        two.pop()
+        all.push([[b]])
+      } else if (b.signs == CHILD && (a.signs == NEXT || a.signs == FOLLOWING)) {
+        one.pop()
+        all.push([[a]])
+      } else if (a.signs == b.signs) {
+        const both = this.both(a.compound, b.compound)
+        if (both == null) return null
+        one.pop()
+        two.pop()
+        all.push([[{ compound: both, signs: a.signs }]])
+      } else if (a.signs > 0) {
+        if (a.signs == CHILD && b.compound >= 0 && this.coversCompound(b.compound, a.compound, [])) two.pop()
+        one.pop()
+        all.push([[a]])
+      } else {
+        if (b.signs == CHILD && a.compound >= 0 && this.coversCompound(a.compound, b.compound, [])) one.pop()
+        two.pop()
+        all.push([[b]])
+      }
+    }
+  }
+  /// Whether `a` can be around all that `b` is around.
+  mut isAbove(a: Component[], b: Component[]): bool {
+    if (a.length > b.length) return false
+    const compound = this.compoundOf([this.simpleOf({ sort: Sort.Placeholder, text: "%<end>", name: "<end>" })])
+    return this.coversParts(joined(a, [{ compound }]), joined(b, [{ compound }]))
+  }
+  /// The longest list of groups that both have in the same order, or something that is in both of them.
+  mut shared(a: Component[][], b: Component[][]): Component[][] {
+    const wide = b.length + 1
+    let lengths: i64[] = []
+    for (let i = 0; i < (a.length + 1) * wide; i++) lengths.push(0)
+    const picks: (Component[] | null)[] = []
+    for (let i = 0; i < a.length; i++) {
+      for (let k = 0; k < b.length; k++) {
+        const pick = this.pick(a[i], b[k])
+        const up = lengths[i * wide + k + 1]
+        const left = lengths[(i + 1) * wide + k]
+        lengths[(i + 1) * wide + k + 1] = pick != null ? lengths[i * wide + k] + 1 : up > left ? up : left
+        picks.push(pick)
+      }
+    }
+    const back: Component[][] = []
+    let i = a.length - 1
+    let k = b.length - 1
+    while (i >= 0 && k >= 0) {
+      const pick = picks[i * b.length + k]
+      if (pick != null) { back.push(pick.map(x => x)); i--; k-- }
+      else if (lengths[(i + 1) * wide + k] > lengths[i * wide + k + 1]) k--
+      else i--
+    }
+    const out: Component[][] = []
+    for (let n = back.length - 1; n >= 0; n--) out.push(back[n].map(x => x))
+    return out
+  }
+  mut pick(a: Component[], b: Component[]): Component[] | null {
+    if (isSameParts(a, b)) return a.map(x => x)
+    if (this.isAbove(a, b)) return b.map(x => x)
+    if (this.isAbove(b, a)) return a.map(x => x)
+    // An id can only be there once.
+    let hasSame = false
+    for (const part of a) for (const at of this.compounds[part.compound].simples) {
+      if (this.simples[at].sort != Sort.Id && !(this.simples[at].sort == Sort.Pseudo && this.simples[at].isElement)) continue
+      if (b.some(other => this.compounds[other.compound].simples.includes(at))) hasSame = true
+    }
+    if (!hasSame) return null
+    const all = this.unify([this.complexOf(0, a.map(x => x)), this.complexOf(0, b.map(x => x))])
+    return all == null || all.length != 1 ? null : this.partsOf(all[0])
+  }
+}
+function isSameParts(a: Component[], b: Component[]): bool {
+  if (a.length != b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i].compound != b[i].compound || a[i].signs != b[i].signs) return false
+  return true
+}
+function joined(a: Component[], b: Component[]): Component[] {
+  const out = a.map(x => x)
+  for (const one of b) out.push(one)
+  return out
+}
+/// Parts that belong together, since there is a sign between them.
+function grouped(parts: Component[]): Component[][] {
+  const all: Component[][] = []
+  let group: Component[] = []
+  for (const part of parts) {
+    group.push(part)
+    if (part.signs > 0) continue
+    all.push(group)
+    group = []
+  }
+  if (group.length > 0) all.push(group)
+  return all
+}
+function eitherWay(a: Component[], b: Component[]): Component[][] {
+  if (a.length == 0) return b.length == 0 ? [] : [b.map(x => x)]
+  return b.length == 0 ? [a.map(x => x)] : [joined(a, b), joined(b, a)]
+}
+
+// ---- extending ----
+
+extend Extender {
+  /// The number of a module that is new.
+  mut store(): i64 {
+    this.stores.push(newStore())
+    return this.stores.length - 1
+  }
+  mut fail(message: string) { this.book.fail(message) }
+
+  /// `selector.extend()`, or `selector.replace()`: `by` wherever `list` has one of `targets`.
+  mut extended(own list: i64[], targets: i64[], by: i64[], isReplace: bool): i64[] {
+    this.mode = isReplace ? Mode.Replace : Mode.All
+    const store = this.store()
+    if (!this.areHidden(list)) for (const id of list) this.stores[store].originals.set(id, true)
+    let all = list
+    for (const target of targets) {
+      const { signs } = this.book.complexes[target]
+      const parts = this.book.partsOf(target)
+      if (signs > 0 || parts.length != 1 || parts[0].signs > 0) {
+        this.fail(`\`${this.book.written([target], true)}\` has more than one part, so nothing can extend it`)
+        return all
+      }
+      const news = new Map<i64, i64[]>()
+      for (const one of this.book.compounds[parts[0].compound].simples) {
+        const ids: i64[] = []
+        for (const extender of by) {
+          ids.push(this.extensions.length)
+          this.extensions.push({ target: one, extender, isOptional: true, media: "" })
+        }
+        news.set(one, ids)
+      }
+      const next = this.extendList(store, all, news, "")
+      if (next != null) all = next
+    }
+    return all
+  }
+
+  /// A rule with this selector. Returns the number of its box.
+  mut addRule(store: i64, own list: i64[], media: string): i64 {
+    if (!this.areHidden(list)) for (const id of list) this.stores[store].originals.set(id, true)
+    let own = list
+    if (this.stores[store].sources.size > 0) {
+      const next = this.extendAll(store, own, media)
+      if (next != null) own = next
+    }
+    const box = this.boxes.length
+    const all = own.map(x => x)
+    this.boxes.push({ list: own, media: media.clone() })
+    this.register(store, all, box)
+    return box
+  }
+  areHidden(list: i64[]): bool { return list.every(id => this.book.isHidden(id)) }
+  mut register(store: i64, list: i64[], box: i64) {
+    for (const id of list) for (const part of this.book.partsOf(id)) for (const at of this.book.compounds[part.compound].simples.map(x => x)) {
+      const boxes = this.stores[store].boxes.getOrInsert(at, [])
+      if (boxes.length == 0 || boxes[boxes.length - 1] != box && !boxes.includes(box)) boxes.push(box)
+      if (this.book.simples[at].hasInner) this.register(store, this.book.simples[at].inner.map(x => x), box)
+    }
+  }
+
+  /// `@extend target` in a rule with the selector `list`.
+  mut addExtend(store: i64, list: i64[], target: i64, isOptional: bool, media: string, file: i64, at: i64) {
+    this.stores[store].asks.push({ target, isOptional, file, at })
+    const hasBoxes = this.stores[store].boxes.has(target)
+    const old = listAt(this.stores[store].byExtender, target)
+    const news: i64[] = []
+    for (const id of list) {
+      if (this.book.isUseless(id)) continue
+      const extension: Extension = { target, extender: id, isOptional, media: media.clone() }
+      const same = this.book.complexes[id].same
+      const known = this.stores[store].known.get([target, same])
+      if (known != null) { this.merge(known, extension); continue }
+      const next = this.extensions.length
+      this.extensions.push(extension)
+      this.stores[store].known.set([target, same], next)
+      const sources = this.stores[store].sources.getOrInsert(target, [])
+      sources.push(next)
+      const strength = this.book.strengthOf(id)
+      for (const one of this.simplesOf(id)) {
+        const others = this.stores[store].byExtender.getOrInsert(one, [])
+        others.push(next)
+        this.stores[store].strength.getOrInsert(one, strength)
+      }
+      if (hasBoxes || old.length > 0) news.push(next)
+    }
+    if (news.length == 0) return
+    let all = new Map<i64, i64[]>()
+    all.set(target, news)
+    if (old.length > 0) this.extendExtensions(store, old, mut all)
+    const boxes = listAt(this.stores[store].boxes, target)
+    if (boxes.length > 0) this.extendBoxes(store, boxes, all)
+  }
+  /// The same extension once more.
+  mut merge(id: i64, extension: Extension) {
+    const old = this.extensions[id].media.clone()
+    if (old != "" && extension.media != "" && old != extension.media) this.fail("the same selector cannot be extended in different @media")
+    if (old == "" && extension.media != "") this.extensions[id].media = extension.media.clone()
+    this.extensions[id].isOptional = this.extensions[id].isOptional && extension.isOptional
+  }
+  simplesOf(id: i64): i64[] {
+    const all: i64[] = []
+    for (const part of this.book.complexes[id].parts) for (const at of this.book.compounds[part.compound].simples) {
+      all.push(at)
+      for (const inner of this.book.simples[at].inner) for (const one of this.simplesOf(inner)) all.push(one)
+    }
+    return all
+  }
+
+  /// What extends something can be extended itself. Adds what comes out of that to `news`.
+  mut extendExtensions(store: i64, old: i64[], mut news: Map<i64, i64[]>) {
+    const more: [i64, i64][] = []
+    for (const id of old) {
+      const { target, extender, isOptional } = this.extensions[id]
+      const media = this.extensions[id].media.clone()
+      const made = this.extendComplex(store, extender, news, media)
+      if (made == null) continue
+      for (let i = 0; i < made.length; i++) {
+        if (i == 0 && this.book.isSame(made[0], extender)) continue
+        const extension: Extension = { target, extender: made[i], isOptional, media: media.clone() }
+        const same = this.book.complexes[made[i]].same
+        const known = this.stores[store].known.get([target, same])
+        if (known != null) { this.merge(known, extension); continue }
+        const next = this.extensions.length
+        this.extensions.push(extension)
+        this.stores[store].known.set([target, same], next)
+        const sources = this.stores[store].sources.getOrInsert(target, [])
+        sources.push(next)
+        for (const part of this.book.partsOf(made[i])) for (const at of this.book.compounds[part.compound].simples.map(x => x)) {
+          const others = this.stores[store].byExtender.getOrInsert(at, [])
+          others.push(next)
+        }
+        if (news.has(target)) more.push([target, next])
+      }
+    }
+    for (const [target, next] of more) {
+      const list = news.getOrInsert(target, [])
+      list.push(next)
+    }
+  }
+  mut extendBoxes(store: i64, boxes: i64[], news: Map<i64, i64[]>) {
+    for (const box of boxes) {
+      const list = this.boxes[box].list.map(x => x)
+      const media = this.boxes[box].media.clone()
+      const made = this.extendList(store, list, news, media)
+      if (made == null) continue
+      const all = made.map(x => x)
+      this.boxes[box].list = made
+      this.register(store, all, box)
+    }
+  }
+
+  /// Placeholders that start with a dash are only for their own file.
+  isPrivate(simple: i64): bool {
+    const { sort } = this.book.simples[simple]
+    return sort == Sort.Placeholder && (this.book.simples[simple].name.startsWith("-") || this.book.simples[simple].name.startsWith("_"))
+  }
+
+  /// At the end: what the modules extend that use this one also counts for its own rules.
+  mut addStores(store: i64, others: i64[]) {
+    const extensions: i64[] = []
+    const boxes: i64[] = []
+    let news = new Map<i64, i64[]>()
+    for (const other of others) {
+      const strengths: [i64, i64][] = []
+      for (const [one, strength] of this.stores[other].strength) strengths.push([one, strength])
+      for (const [one, strength] of strengths) this.stores[store].strength.set(one, strength)
+      const targets: i64[] = []
+      for (const [target, _] of this.stores[other].sources) targets.push(target)
+      for (const target of targets) {
+        if (this.isPrivate(target)) continue
+        const mine = listAt(this.stores[store].byExtender, target)
+        for (const id of mine) extensions.push(id)
+        const own = listAt(this.stores[store].boxes, target)
+        for (const id of own) if (!boxes.includes(id)) boxes.push(id)
+        for (const id of listAt(this.stores[other].sources, target)) {
+          const { extender, isOptional } = this.extensions[id]
+          const media = this.extensions[id].media.clone()
+          const same = this.book.complexes[extender].same
+          let next = this.stores[store].known.get([target, same]) ?? -1
+          if (next >= 0) this.merge(next, { target, extender, isOptional, media })
+          else {
+            next = this.extensions.length
+            this.extensions.push({ target, extender, isOptional, media })
+            this.stores[store].known.set([target, same], next)
+            const sources = this.stores[store].sources.getOrInsert(target, [])
+            sources.push(next)
+          }
+          if (mine.length == 0 && own.length == 0) continue
+          const list = news.getOrInsert(target, [])
+          if (!list.includes(next)) list.push(next)
+        }
+      }
+    }
+    if (news.size == 0) return
+    if (extensions.length > 0) this.extendExtensions(store, extensions, mut news)
+    if (boxes.length > 0) this.extendBoxes(store, boxes, news)
+  }
+
+  // ---- one selector ----
+
+  mut extendAll(store: i64, list: i64[], media: string): i64[] | null {
+    const all = new Map<i64, i64[]>()
+    for (const [target, sources] of this.stores[store].sources) all.set(target, sources.map(x => x))
+    return this.extendList(store, list, all, media)
+  }
+  /// `null` if nothing changes.
+  mut extendList(store: i64, list: i64[], news: Map<i64, i64[]>, media: string): i64[] | null {
+    let all: i64[] = []
+    let hasChanged = false
+    for (const id of list) {
+      const made = this.extendComplex(store, id, news, media)
+      if (made == null) { all.push(id); continue }
+      hasChanged = true
+      for (const one of made) all.push(one)
+    }
+    return hasChanged ? this.trimmed(store, all, -1) : null
+  }
+
+  mut extendComplex(store: i64, id: i64, news: Map<i64, i64[]>, media: string): i64[] | null {
+    const { signs } = this.book.complexes[id]
+    if (signs > 3) return null
+    const parts = this.book.partsOf(id)
+    // Most have none of the targets.
+    let mayChange = false
+    for (const part of parts) for (const at of this.book.compounds[part.compound].simples) if (news.has(at) || this.book.simples[at].hasInner) mayChange = true
+    if (!mayChange) return null
+    const isOriginal = this.stores[store].originals.has(id)
+    const choices: i64[][] = []
+    let hasChanged = false
+    for (let i = 0; i < parts.length; i++) {
+      const made = this.extendCompound(store, parts[i], news, media, isOriginal)
+      if (made == null) {
+        if (hasChanged) choices.push([this.book.complexOf(0, [parts[i]])])
+        continue
+      }
+      if (!hasChanged && i > 0) choices.push([this.book.complexOf(signs, firstOf(parts, i))])
+      if (i == 0 && signs > 0) {
+        const fitting: i64[] = []
+        for (const one of made) {
+          const other = this.book.complexes[one].signs
+          if (other == 0 || other == signs) fitting.push(this.book.complexOf(signs, this.book.partsOf(one)))
+        }
+        choices.push(fitting)
+      } else choices.push(made)
+      hasChanged = true
+    }
+    if (!hasChanged) return null
+    const out: i64[] = []
+    for (const path of pathsOf(choices)) {
+      for (const one of this.book.weave(path)) {
+        // The first one is the selector itself.
+        if (out.length == 0 && isOriginal) this.stores[store].originals.set(one, true)
+        out.push(one)
+        if (out.length > 200000) { this.fail("this @extend makes too many selectors"); return out }
+      }
+    }
+    return out
+  }
+
+  mut extendCompound(store: i64, part: Component, news: Map<i64, i64[]>, media: string, isOriginal: bool): i64[] | null {
+    const simples = this.book.compounds[part.compound].simples.map(x => x)
+    let used: i64[] = []
+    const options: Option[][] = []
+    let hasChanged = false
+    for (let i = 0; i < simples.length; i++) {
+      const made = this.extendSimple(store, simples[i], news, media, mut used)
+      if (made == null) {
+        if (hasChanged) options.push([{ complex: this.book.oneSimple(simples[i]), isOriginal: true }])
+        continue
+      }
+      if (!hasChanged && i > 0) {
+        const before: i64[] = []
+        for (let k = 0; k < i; k++) before.push(simples[k])
+        const compound = this.book.compoundOf(before)
+        options.push([{ complex: this.book.complexOf(0, [{ compound }]), isOriginal: true }])
+      }
+      hasChanged = true
+      for (const option of made) options.push(option.map(x => x))
+    }
+    if (!hasChanged) return null
+    if (this.mode != Mode.Normal && news.size > 1 && used.length != news.size) return null
+
+    const out: i64[] = []
+    if (options.length == 1) {
+      for (const option of options[0].map(x => x)) {
+        this.checkMedia(option, media)
+        const complex = this.withSigns(option.complex, part.signs)
+        if (!this.book.isUseless(complex)) out.push(complex)
+      }
+      return out.length == 0 ? null : out
+    }
+    let paths: Option[][] = [[]]
+    for (const option of options) {
+      const next: Option[][] = []
+      for (const one of option) for (const path of paths) {
+        const longer = path.map(x => x)
+        longer.push(one)
+        next.push(longer)
+      }
+      paths = next
+      if (paths.length > 100000) { this.fail("this @extend makes too many selectors"); return out }
+    }
+    const isReplace = this.mode == Mode.Replace
+    if (!isReplace) {
+      const all: i64[] = []
+      for (const option of paths[0]) for (const last of this.book.partsOf(option.complex)) for (const at of this.book.compounds[last.compound].simples) all.push(at)
+      const compound = this.book.compoundOf(all)
+      out.push(this.book.complexOf(0, [{ compound, signs: part.signs }]))
+    }
+    for (let i = isReplace ? 0 : 1; i < paths.length; i++) {
+      const made = this.unifyOptions(paths[i].map(x => x), media)
+      for (const one of made) {
+        const complex = this.withSigns(one, part.signs)
+        if (!this.book.isUseless(complex)) out.push(complex)
+      }
+    }
+    return this.trimmed(-1 - store, out, isOriginal && !isReplace ? out[0] : -1)
+  }
+  mut withSigns(id: i64, signs: i64): i64 {
+    if (signs == 0) return id
+    const parts = this.book.partsOf(id)
+    const last = parts.pop()
+    const own = this.book.complexes[id].signs
+    if (last == null) return this.book.complexOf(joinSigns(own, signs), parts)
+    parts.push({ compound: last.compound, signs: joinSigns(last.signs, signs) })
+    return this.book.complexOf(own, parts)
+  }
+  mut unifyOptions(options: Option[], media: string): i64[] {
+    const own: i64[] = []
+    const all: i64[] = []
+    for (const option of options) {
+      if (option.isOriginal) {
+        const parts = this.book.partsOf(option.complex)
+        for (const at of this.book.compounds[parts[parts.length - 1].compound].simples) own.push(at)
+      } else if (this.book.isUseless(option.complex)) return []
+      else all.push(option.complex)
+    }
+    if (own.length > 0) {
+      const compound = this.book.compoundOf(own)
+      const first = this.book.complexOf(0, [{ compound }])
+      all.push(first)
+      for (let i = all.length - 1; i > 0; i--) all.swap(i, i - 1)
+    }
+    const made = this.book.unify(all)
+    if (made == null) return []
+    for (const option of options) this.checkMedia(option, media)
+    return made
+  }
+  mut checkMedia(option: Option, media: string) {
+    if (option.media < 0) return
+    const own = this.extensions[option.media].media
+    if (own != "" && own != media) this.fail("a rule inside of @media can only extend what is inside of the same @media")
+  }
+
+  mut extendSimple(store: i64, id: i64, news: Map<i64, i64[]>, media: string, mut used: i64[]): Option[][] | null {
+    if (this.book.simples[id].hasInner) {
+      const made = this.extendPseudo(store, id, news, media)
+      if (made != null) {
+        const all: Option[][] = []
+        for (const one of made) all.push(this.optionsFor(one, news, mut used) ?? [{ complex: this.book.oneSimple(one), isOriginal: true }])
+        return all
+      }
+    }
+    const own = this.optionsFor(id, news, mut used)
+    return own == null ? null : [own]
+  }
+  mut optionsFor(id: i64, news: Map<i64, i64[]>, mut used: i64[]): Option[] | null {
+    const all = news.get(id)
+    if (all == null) return null
+    if (!used.includes(id)) used.push(id)
+    const out: Option[] = []
+    if (this.mode != Mode.Replace) out.push({ complex: this.book.oneSimple(id), isOriginal: true })
+    for (const one of all) out.push({ complex: this.extensions[one].extender, isOriginal: false, media: one })
+    return out
+  }
+  /// `:not(.a)` and others with selectors in them.
+  mut extendPseudo(store: i64, id: i64, news: Map<i64, i64[]>, media: string): i64[] | null {
+    const inner = this.book.simples[id].inner.map(x => x)
+    const made = this.extendList(store, inner, news, media)
+    if (made == null) return null
+    const name = this.book.simples[id].name.clone()
+    const own = unprefixed(name)
+    const isNot = own == "not"
+    // Old browsers know no `:not(a b)`, so it only comes if there was one before.
+    const onlySingle = isNot && !inner.some(x => this.book.complexes[x].parts.length > 1) && made.some(x => this.book.complexes[x].parts.length == 1)
+    const all: i64[] = []
+    for (const one of made) {
+      const { signs, parts } = this.book.complexes[one]
+      if (onlySingle && parts.length > 1) continue
+      const isSingle = signs == 0 && parts.length == 1 && parts[0].signs == 0 && this.book.compounds[parts[0].compound].simples.length == 1
+      const at = isSingle ? this.book.compounds[parts[0].compound].simples[0] : 0
+      if (!isSingle || !this.book.simples[at].hasInner) { all.push(one); continue }
+      const other = this.book.simples[at]
+      let isIn = false
+      switch (own) {
+        case "not": {
+          const otherName = unprefixed(other.name)
+          isIn = otherName == "is" || otherName == "matches" || otherName == "where"
+        }
+        case "is": case "matches": case "where": case "any": case "current": case "nth-child": case "nth-last-child": isIn = other.name == name && other.argument == this.book.simples[id].argument
+        case "has": case "host": case "host-context": case "slotted": { all.push(one); continue }
+        default: {}
+      }
+      if (isIn) for (const deep of other.inner) all.push(deep)
+    }
+    if (!isNot || inner.length != 1) return [this.book.withInner(id, all)]
+    const out: i64[] = []
+    for (const one of all) out.push(this.book.withInner(id, [one]))
+    return out.length == 0 ? null : out
+  }
+
+  /// Without those that others cover. `original` stays, and so do all originals of the store if that is not below 0.
+  mut trimmed(from: i64, all: i64[], original: i64): i64[] {
+    if (all.length > 100) return all.map(x => x)
+    const store = from < 0 ? -1 - from : from
+    // The last one is the first in here.
+    const back: i64[] = []
+    let originals = 0
+    for (let i = all.length - 1; i >= 0; i--) {
+      const one = all[i]
+      const isOriginal = from < 0 ? original >= 0 && this.book.isSame(one, original) : this.stores[store].originals.has(one)
+      if (isOriginal) {
+        let found = -1
+        for (let k = 0; k < originals && found < 0; k++) if (this.book.isSame(back[back.length - 1 - k], one)) found = back.length - 1 - k
+        if (found >= 0) for (let k = found; k < back.length - 1; k++) back.swap(k, k + 1)
+        else { originals++; back.push(one) }
+        continue
+      }
+      let most = 0
+      for (const part of this.book.complexes[one].parts) for (const at of this.book.compounds[part.compound].simples) {
+        const strength = this.stores[store].strength.get(at) ?? 0
+        if (strength > most) most = strength
+      }
+      let isCovered = false
+      for (const other of back) if (this.book.strengthOf(other) >= most && this.book.coversComplex(other, one)) { isCovered = true; break }
+      for (let k = 0; k < i && !isCovered; k++) if (this.book.strengthOf(all[k]) >= most && this.book.coversComplex(all[k], one)) isCovered = true
+      if (!isCovered) back.push(one)
+    }
+    const out: i64[] = []
+    for (let i = back.length - 1; i >= 0; i--) out.push(back[i])
+    return out
+  }
+}
+function listAt(map: Map<i64, i64[]>, key: i64): i64[] {
+  const list = map.get(key)
+  return list == null ? [] : list.map(x => x)
+}
+function firstOf(parts: Component[], count: i64): Component[] {
+  const out: Component[] = []
+  for (let i = 0; i < count; i++) out.push(parts[i])
+  return out
+}
+function pathsOf(choices: i64[][]): i64[][] {
+  let paths: i64[][] = [[]]
+  for (const choice of choices) {
+    const next: i64[][] = []
+    for (const one of choice) for (const path of paths) {
+      const longer = path.map(x => x)
+      longer.push(one)
+      next.push(longer)
+    }
+    paths = next
+  }
+  return paths
+}

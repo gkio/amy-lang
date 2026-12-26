@@ -66,7 +66,7 @@ function sha1(text: string): u8[] {
   return out
 }
 
-function base64(bytes: u8[]): string {
+export function base64(bytes: u8[]): string {
   const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   let out = ""
   for (let i = 0; i < bytes.length; i += 3) {

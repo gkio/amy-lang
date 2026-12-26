@@ -1,0 +1,1026 @@
+//! Values of CSS: `readValue` splits one into tokens, and `shrinkValue` writes it as short as it gets without changing what
+//! a browser shows. Pure. What is not understood keeps its text. A custom property never comes here, since scripts read it.
+
+import { Rgb, decimal, hexColor, isExactAlpha, namedColor, printRgb } from "./csscolors"
+import { isNameByte, isWord, lower, nameEnd, over } from "./csstree"
+import { abs, floor, round } from "math"
+
+export enum Mark {
+  Name,
+  /// With its `(`. `close` is the token that ends it.
+  Call,
+  Number, Percent,
+  /// A number with a unit, which starts at `unit`.
+  Size,
+  Hash, Text,
+  /// `url(a)` without quotes, as a whole.
+  Url,
+  Comma, Slash,
+  /// `+`, `-`, `*`, `=` and the like.
+  Sign,
+  Open, Close, Space,
+}
+
+export struct Token { mark: Mark, start: i64, end: i64, unit: i64 = 0, close: i64 = 0 }
+
+export struct Value { text: string, tokens: Token[] = [], isWhole: bool = true }
+
+/// Splits a text into tokens. `isWhole` is false if a bracket or a quote is never closed.
+export function readValue(text: string): Value {
+  let value: Value = { text: text.clone() }
+  const open: i64[] = []
+  let at = 0
+  while (at < text.length) {
+    const byte = text[at]
+    const start = at
+    let mark = Mark.Sign
+    let unit = 0
+    if (byte <= " " || byte == "/" && at + 1 < text.length && text[at + 1] == "*") {
+      while (at < text.length && (text[at] <= " " || text[at] == "/" && at + 1 < text.length && text[at + 1] == "*")) at = text[at] <= " " ? at + 1 : over(text, at)
+      if (value.tokens.length > 0 && at < text.length) value.tokens.push({ mark: Mark.Space, start, end: at })
+      continue
+    }
+    if (byte == "\"" || byte == "'") {
+      at = over(text, at)
+      mark = Mark.Text
+      if (at - start < 2 || text[at - 1] != byte) value.isWhole = false
+    } else if (isNumber(text, at)) {
+      at = numberEnd(text, at)
+      mark = Mark.Number
+      if (at < text.length && text[at] == "%") { at++; mark = Mark.Percent }
+      else if (at < text.length && isNameByte(text[at]) && !(text[at] >= "0" && text[at] <= "9")) {
+        unit = at
+        at = nameEnd(text, at)
+        mark = Mark.Size
+      }
+    } else if (byte == "#" && at + 1 < text.length && isNameByte(text[at + 1])) {
+      at = nameEnd(text, at + 1)
+      mark = Mark.Hash
+    } else if (isNameByte(byte) && !(byte == "-" && (at + 1 == text.length || !isNameByte(text[at + 1])))) {
+      at = nameEnd(text, at)
+      mark = Mark.Name
+      if (at < text.length && text[at] == "(") {
+        const end = isWord(text.slice(start, at), "url") ? over(text, at) : at + 1
+        if (end > at + 1 && !hasQuote(text, at + 1)) { at = end; mark = Mark.Url; if (text[at - 1] != ")") value.isWhole = false }
+        else { at++; mark = Mark.Call; open.push(value.tokens.length) }
+      }
+    } else {
+      at++
+      if (byte == ",") mark = Mark.Comma
+      else if (byte == "/") mark = Mark.Slash
+      else if (byte == "(" || byte == "[" || byte == "{") { mark = Mark.Open; open.push(value.tokens.length) }
+      else if (byte == ")" || byte == "]" || byte == "}") {
+        mark = Mark.Close
+        const from = open.pop()
+        if (from == null) value.isWhole = false
+        else value.tokens[from].close = value.tokens.length
+      }
+    }
+    value.tokens.push({ mark, start, end: at, unit })
+  }
+  if (open.length > 0) value.isWhole = false
+  return value
+}
+
+function hasQuote(text: string, at: i64): bool {
+  let i = at
+  while (i < text.length && text[i] <= " ") i++
+  return i < text.length && (text[i] == "\"" || text[i] == "'")
+}
+
+function isDigit(text: string, at: i64): bool { return at < text.length && text[at] >= "0" && text[at] <= "9" }
+
+function isNumber(text: string, at: i64): bool {
+  const from = text[at] == "+" || text[at] == "-" ? at + 1 : at
+  return isDigit(text, from) || from < text.length && text[from] == "." && isDigit(text, from + 1)
+}
+
+function numberEnd(text: string, at: i64): i64 {
+  let i = text[at] == "+" || text[at] == "-" ? at + 1 : at
+  while (isDigit(text, i)) i++
+  if (i < text.length && text[i] == "." && isDigit(text, i + 1)) {
+    i++
+    while (isDigit(text, i)) i++
+  }
+  if (i < text.length && (text[i] | 32) == "e") {
+    const digits = i + 1 < text.length && (text[i + 1] == "+" || text[i + 1] == "-") ? i + 2 : i + 1
+    if (isDigit(text, digits)) {
+      i = digits
+      while (isDigit(text, i)) i++
+    }
+  }
+  return i
+}
+
+/// `+0.50` as `.5`: the same number in fewer digits.
+export function shortNumber(text: string): string {
+  if (text.includes("e") || text.includes("E")) {
+    const value = parseFloat(text.startsWith("+") ? text.slice(1, text.length) : text)
+    if (value == null) return text.clone()
+    const made = value.toString()
+    return made.includes("e") ? text.clone() : shortNumber(made)
+  }
+  const isMinus = text.startsWith("-")
+  let from = isMinus || text.startsWith("+") ? 1 : 0
+  let to = text.length
+  const point = text.indexOf(".")
+  if (point != null) {
+    while (text[to - 1] == "0") to--
+    if (text[to - 1] == ".") to--
+  }
+  while (from < to && text[from] == "0") from++
+  if (from >= to) return "0"
+  return isMinus ? `-${text.slice(from, to)}` : text.slice(from, to).clone()
+}
+
+/// Moves the point of a decimal number to the left, `150` by three as `.15`, without any rounding.
+function smaller(number: string, places: i64): string {
+  const isMinus = number.startsWith("-")
+  const plain = isMinus ? number.slice(1, number.length) : number
+  const point = plain.indexOf(".") ?? plain.length
+  const whole = `${"0".repeat(places)}${plain.slice(0, point)}`
+  const rest = point < plain.length ? plain.slice(point + 1, plain.length) : ""
+  const made = shortNumber(`${whole.slice(0, whole.length - places)}.${whole.slice(whole.length - places, whole.length)}${rest}`)
+  return isMinus && made != "0" ? `-${made}` : made
+}
+
+function thousandfold(number: string): string {
+  const isMinus = number.startsWith("-")
+  const plain = isMinus ? number.slice(1, number.length) : number
+  const point = plain.indexOf(".") ?? plain.length
+  const rest = `${point < plain.length ? plain.slice(point + 1, plain.length) : ""}000`
+  const made = shortNumber(`0${plain.slice(0, point)}${rest.slice(0, 3)}.${rest.slice(3, rest.length)}`)
+  return isMinus && made != "0" ? `-${made}` : made
+}
+
+export function isLength(unit: string): bool {
+  switch (lower(unit)) {
+    case "px": case "em": case "rem": case "ex": case "ch": case "vw": case "vh": case "vmin": case "vmax": case "cm": case "mm": case "q": case "in": case "pt": case "pc": return true
+    default: return isNewLength(unit)
+  }
+}
+
+function isNewLength(unit: string): bool {
+  switch (lower(unit)) {
+    case "cap": case "ic": case "lh": case "rlh": case "rcap": case "rch": case "rex": case "ric": return true
+    case "dvw": case "dvh": case "dvi": case "dvb": case "dvmin": case "dvmax": case "svw": case "svh": case "svi": case "svb": case "svmin": case "svmax": return true
+    case "lvw": case "lvh": case "lvi": case "lvb": case "lvmin": case "lvmax": case "vi": case "vb": return true
+    case "cqw": case "cqh": case "cqi": case "cqb": case "cqmin": case "cqmax": return true
+    default: return false
+  }
+}
+
+/// How a value is written. `hasHexAlpha` is what the browsers know.
+export struct Style {
+  hasHexAlpha: bool = true
+  /// Names such as `white` mean a color here.
+  isColor: bool = false
+  /// Inside of `calc()` and the like, where a zero needs its unit.
+  isMath: bool = false
+  /// Inside of something unknown, or of `var()`, which can stand anywhere.
+  isKept: bool = false
+  /// Inside of what counts on with a color, where `hsl()` is more exact than `#rrggbb`.
+  isExact: bool = false
+  /// A number below zero is no mistake here.
+  isSigned: bool = false
+}
+
+/// Functions with a result that is a number.
+function isMathCall(name: string): bool {
+  switch (name) {
+    case "calc": case "min": case "max": case "clamp": case "round": case "mod": case "rem": case "sin": case "cos": case "tan": case "asin": case "acos": case "atan": case "atan2":
+    case "pow": case "sqrt": case "hypot": case "log": case "exp": case "abs": case "sign": case "-webkit-calc": case "-moz-calc": case "calc-size": case "progress": return true
+    default: return false
+  }
+}
+
+/// Functions in which a zero needs no unit.
+function takesZero(name: string): bool {
+  switch (name) {
+    case "translate": case "translatex": case "translatey": case "translatez": case "translate3d": case "perspective": case "blur": case "drop-shadow": case "minmax": case "repeat": case "fit-content":
+    case "inset": case "circle": case "ellipse": case "polygon": case "rect": case "xywh": case "linear-gradient": case "radial-gradient": case "repeating-linear-gradient": case "repeating-radial-gradient":
+    case "-webkit-linear-gradient": case "-webkit-radial-gradient": return true
+    default: return false
+  }
+}
+
+export function isColorCall(name: string): bool {
+  switch (name) {
+    case "rgb": case "rgba": case "hsl": case "hsla": case "hwb": return true
+    default: return false
+  }
+}
+
+/// Whether a name is a property whose names of colors are colors.
+export function isColorProperty(name: string): bool {
+  if (name.endsWith("color") || name.endsWith("shadow") || name.startsWith("background") && name != "background-clip" || name == "fill" || name == "stroke") return true
+  if (name.startsWith("border") || name.startsWith("outline") || name.startsWith("column-rule") || name.startsWith("text-decoration") || name.startsWith("text-emphasis")) return true
+  return name == "filter" || name == "backdrop-filter" || name == "mask" || name == "mask-image" || name == "list-style" || name == "list-style-image" || name == "caret" || name == "text-stroke" || name.startsWith("-webkit-") && name.length > 8 && name[8] != "-" && isColorProperty(name.slice(8, name.length))
+}
+
+/// Writes the tokens from `from` up to `to`.
+export function writeTokens(value: Value, from: i64, to: i64, style: Style, mut out: string) {
+  const text = value.text
+  const tokens = value.tokens
+  let i = from
+  while (i < to) {
+    const token = tokens[i]
+    const word = text.slice(token.start, token.end)
+    switch (token.mark) {
+      case Mark.Space: {
+        const before = i > from ? tokens[i - 1].mark : Mark.Comma
+        const after = i + 1 < to ? tokens[i + 1].mark : Mark.Comma
+        if (!isTight(before, after, style.isMath, i + 1 < to ? text.slice(tokens[i + 1].start, tokens[i + 1].end) : "", i > from ? text.slice(tokens[i - 1].start, tokens[i - 1].end) : "")) out.push(" ")
+        // What was a function may be a number or `#fff` now, and those need a space.
+        else if (before == Mark.Close && out != "" && out[out.length - 1] != ")" && out[out.length - 1] != "]" && after != Mark.Comma && after != Mark.Slash && after != Mark.Close) out.push(" ")
+      }
+      case Mark.Number: out += shortNumber(word)
+      case Mark.Percent: {
+        out += shortNumber(text.slice(token.start, token.end - 1))
+        out.push("%")
+      }
+      case Mark.Size: out += shortSize(shortNumber(text.slice(token.start, token.unit)), text.slice(token.unit, token.end), style)
+      case Mark.Hash: {
+        const color = hexColor(word)
+        if (color == null) out.push(word)
+        else if (color.alpha < 1.0 && !isExactAlpha(color.alpha)) out += shortHex(word)
+        else out += printRgb(color, style.hasHexAlpha || color.alpha >= 1.0)
+      }
+      case Mark.Text: out += shortText(word)
+      case Mark.Url: writeUrl(word, mut out)
+      case Mark.Name: out += style.isColor && !style.isKept ? shortName(word, style) : word.clone()
+      case Mark.Call: {
+        writeCall(value, i, style, mut out)
+        i = token.close
+      }
+      case Mark.Open: {
+        out.push(word)
+        writeTokens(value, i + 1, token.close, { hasHexAlpha: style.hasHexAlpha, isColor: style.isColor, isMath: style.isMath, isKept: style.isKept || word == "[", isExact: style.isExact }, mut out)
+        out.push(text.slice(tokens[token.close].start, tokens[token.close].end))
+        i = token.close
+      }
+      default: out.push(word)
+    }
+    i++
+  }
+}
+
+/// Whether the space between two tokens means nothing.
+function isTight(before: Mark, after: Mark, isMath: bool, next: string, last: string): bool {
+  if (before == Mark.Comma || after == Mark.Comma || before == Mark.Slash || after == Mark.Slash) return true
+  if (isMath && (before == Mark.Sign && last == "*" || after == Mark.Sign && next == "*")) return true
+  if (before == Mark.Sign || after == Mark.Sign) return false
+  // A sign of its own begins the next number: that stays apart, so that nobody has to think about it.
+  if (isMath) return before == Mark.Open || after == Mark.Close
+  if (after == Mark.Open || before == Mark.Open && next != "" || after == Mark.Close) return before != Mark.Name || after != Mark.Open || next != "("
+  return before == Mark.Close || before == Mark.Text || before == Mark.Url || after == Mark.Text
+}
+
+/// `#AABBCC80` as `#abc8`, if its digits allow it.
+function shortHex(word: string): string {
+  const small = lower(word)
+  if (small.length != 9) return small
+  for (let i = 1; i < 9; i += 2) if (small[i] != small[i + 1]) return small
+  return `#${small.slice(1, 2)}${small.slice(3, 4)}${small.slice(5, 6)}${small.slice(7, 8)}`
+}
+
+function shortName(word: string, style: Style): string {
+  if (isWord(word, "transparent")) return style.hasHexAlpha ? "#0000" : word.clone()
+  const color = namedColor(word)
+  if (color < 0) return word.clone()
+  const made = printRgb({ red: color / 65536, green: color / 256 % 256, blue: color % 256 }, true)
+  return made.length <= word.length ? made : lower(word)
+}
+
+function shortSize(number: string, unit: string, style: Style): string {
+  const small = lower(unit)
+  if (number == "0" && !style.isMath && !style.isKept && isLength(small)) return "0"
+  if (small == "ms" || small == "s") {
+    const other = small == "ms" ? smaller(number, 3) : thousandfold(number)
+    const same = `${number}${small}`
+    const made = `${other}${small == "ms" ? "s" : "ms"}`
+    return made.length < same.length ? made : same
+  }
+  if (small == "dppx") return `${number}x`
+  return `${number}${small == "q" ? "Q" : small == "hz" || small == "khz" ? unit : small}`
+}
+
+/// With `"`, unless that needs more bytes.
+export function shortText(word: string): string {
+  if (word[0] == "\"") return word.clone()
+  const inner = word.slice(1, word.length - 1)
+  if (inner.includes("\"")) return word.clone()
+  return `"${inner}"`
+}
+
+function writeUrl(word: string, mut out: string) {
+  out.push("url(")
+  out.push(word.slice(4, word.length - 1).trim())
+  out.push(")")
+}
+
+export function hasVar(value: Value, from: i64, to: i64): bool {
+  for (let i = from; i < to; i++) if (value.tokens[i].mark == Mark.Call && isSubstitute(callName(value, i))) return true
+  return false
+}
+
+/// What stands for other tokens that only the browser knows.
+function isSubstitute(name: string): bool { return name == "var" || name == "env" || name == "attr" || name == "if" || name == "inherit" || name.startsWith("--") }
+
+/// The name of a function with small letters.
+export function callName(value: Value, at: i64): string { return lower(value.text.slice(value.tokens[at].start, value.tokens[at].end - 1)) }
+
+function writeCall(value: Value, at: i64, style: Style, mut out: string) {
+  const token = value.tokens[at]
+  const name = callName(value, at)
+  const from = at + 1
+  const to = token.close
+  if (name == "url" || name == "src") {
+    // One text in quotes, which may go.
+    if (name == "url" && to == from + 1 && value.tokens[from].mark == Mark.Text) {
+      const word = value.text.slice(value.tokens[from].start + 1, value.tokens[from].end - 1)
+      if (isBareUrl(word)) {
+        out.push("url(")
+        out.push(word)
+        out.push(")")
+        return
+      }
+    }
+    out.push(value.text.slice(token.start, token.end))
+    for (let i = from; i < to; i++) if (value.tokens[i].mark != Mark.Space || i > from && i + 1 < to) out.push(value.text.slice(value.tokens[i].start, value.tokens[i].end))
+    out.push(")")
+    return
+  }
+  if (isColorCall(name) && !style.isExact) {
+    const color = plainColor(value, at)
+    if (color != null && (style.hasHexAlpha && isExactAlpha(color.alpha) || color.alpha >= 1.0)) {
+      out += printRgb(color, true)
+      return
+    }
+  }
+  if (isMathCall(name)) {
+    if ((name == "calc" || name == "-webkit-calc" || name == "-moz-calc") && !hasVar(value, from, to)) {
+      const sum = sumOf(value, from, to, 0)
+      if (sum != null && writeSum(sum, style, mut out)) return
+    }
+    // One inside of another needs no name.
+    if (name == "calc" && style.isMath) out.push("(")
+    else out.push(value.text.slice(token.start, token.end))
+    const inner: Style = { hasHexAlpha: style.hasHexAlpha, isMath: true, isKept: style.isKept }
+    let start = from
+    for (let i = from; i <= to; i++) {
+      if (i < to && (value.tokens[i].mark == Mark.Call || value.tokens[i].mark == Mark.Open)) { i = value.tokens[i].close; continue }
+      if (i < to && value.tokens[i].mark != Mark.Comma) continue
+      argument(value, pastSpace(value, start, i), i > start && value.tokens[i - 1].mark == Mark.Space ? i - 1 : i, inner, mut out)
+      if (i < to) out.push(",")
+      start = i + 1
+    }
+    out.push(")")
+    return
+  }
+  // `rotate(0deg)`: an angle of zero needs no unit there, and only there.
+  if ((name.startsWith("rotate") || name.startsWith("skew")) && to == from + 1 && value.tokens[from].mark == Mark.Size && shortNumber(value.text.slice(value.tokens[from].start, value.tokens[from].unit)) == "0") {
+    out.push(value.text.slice(token.start, token.end))
+    out.push("0)")
+    return
+  }
+  if (isColorSpace(name)) {
+    writeColor(value, at, style, mut out)
+    return
+  }
+  if (writeMove(value, at, name, style, mut out)) return
+  out.push(value.text.slice(token.start, token.end))
+  const isSame = takesZero(name)
+  const isMask = name.endsWith("gradient") || name == "drop-shadow" || name == "color-mix" || name == "light-dark"
+  writeTokens(value, from, to, { hasHexAlpha: style.hasHexAlpha, isColor: isMask && !style.isKept, isMath: style.isMath && isSubstitute(name), isKept: style.isKept || !isSame, isExact: style.isExact || name == "color-mix" || isColorCall(name) || name.startsWith("ok") || name.endsWith("gradient") && value.text.includes(" in ") }, mut out)
+  // `var(--a,)` has an empty text to fall back to.
+  out.push(")")
+}
+
+function isColorSpace(name: string): bool { return name == "oklch" || name == "oklab" || name == "lch" || name == "lab" || name == "color" }
+
+/// `oklch(50% .1 20deg / 50%)` as `oklch(50% .1 20/.5)`.
+function writeColor(value: Value, at: i64, style: Style, mut out: string) {
+  const to = value.tokens[at].close
+  const inner: Style = { hasHexAlpha: style.hasHexAlpha, isKept: true, isExact: true }
+  out.push(value.text.slice(value.tokens[at].start, value.tokens[at].end))
+  if (numbersIn(value, callName(value, at) == "color" ? at + 2 : at + 1, to) == null) writeTokens(value, at + 1, to, inner, mut out)
+  else for (let i = at + 1; i < to; i++) {
+    const token = value.tokens[i]
+    const word = value.text.slice(token.start, token.end)
+    const isAlpha = token.mark == Mark.Percent && (value.tokens[i - 1].mark == Mark.Slash || i > at + 2 && value.tokens[i - 2].mark == Mark.Slash)
+    if (token.mark == Mark.Size && lower(value.text.slice(token.unit, token.end)) == "deg") out += shortNumber(value.text.slice(token.start, token.unit))
+    else if (isAlpha) out += smaller(shortNumber(word.slice(0, word.length - 1)), 2)
+    else writeTokens(value, i, i + 1, inner, mut out)
+    if (i + 2 < to && value.tokens[i + 1].mark == Mark.Space && token.mark != Mark.Slash && value.tokens[i + 2].mark != Mark.Slash) out.push(" ")
+  }
+  out.push(")")
+}
+
+/// `translate(2px,0)` as `translate(2px)`, and `scale(2,2)` as `scale(2)`: the same matrix. What has three dimensions stays,
+/// since that gives an element a layer of its own.
+function writeMove(value: Value, at: i64, name: string, style: Style, mut out: string): bool {
+  if (name != "translate" && name != "translatex" && name != "scale") return false
+  const to = value.tokens[at].close
+  if (hasVar(value, at + 1, to)) return false
+  let made = ""
+  writeTokens(value, at + 1, to, { hasHexAlpha: style.hasHexAlpha, isSigned: true, isKept: style.isKept }, mut made)
+  let cut = -1
+  let i = 0
+  while (i < made.length) {
+    if (made[i] == ",") cut = cut < 0 ? i : made.length
+    i = over(made, i)
+  }
+  if (cut == made.length) return false
+  if (cut < 0) { out += `${name == "scale" ? "scale" : "translate"}(${made})`; return true }
+  const x = made.slice(0, cut)
+  const y = made.slice(cut + 1, made.length)
+  if (name == "scale") out += x == y ? `scale(${x})` : y == "1" ? `scaleX(${x})` : x == "1" ? `scaleY(${y})` : `scale(${made})`
+  else out += y == "0" ? `translate(${x})` : x == "0" ? `translateY(${y})` : `translate(${made})`
+  return true
+}
+
+/// One part of `min()` and the like, which is a sum even without `calc()`.
+function argument(value: Value, from: i64, to: i64, style: Style, mut out: string) {
+  const isSingle = from < to && (value.tokens[from].mark == Mark.Open || value.tokens[from].mark == Mark.Call && callName(value, from) == "calc") && value.tokens[from].close == to - 1
+  if (isSingle) { argument(value, pastSpace(value, from + 1, to - 1), to - 1, style, mut out); return }
+  if (to > from + 1 && !hasVar(value, from, to)) {
+    const sum = sumOf(value, from, to, 0)
+    let made = ""
+    if (sum != null && writeSum(sum, style, mut made)) {
+      out.push(made.startsWith("(") ? made.slice(1, made.length - 1) : made)
+      return
+    }
+  }
+  writeTokens(value, from, to, style, mut out)
+}
+
+function isBareUrl(word: string): bool {
+  for (const byte of word.bytes()) if (byte <= " " || byte == "\"" || byte == "'" || byte == "(" || byte == ")" || byte == "\\" || byte == 127) return false
+  return word != ""
+}
+
+/// The parts between the spaces, commas and slashes of a color with fixed numbers. Null if there is anything else.
+export function numbersIn(value: Value, from: i64, to: i64): i64[] | null {
+  const parts: i64[] = []
+  for (let i = from; i < to; i++) {
+    const mark = value.tokens[i].mark
+    if (mark == Mark.Space || mark == Mark.Comma || mark == Mark.Slash) continue
+    if (mark != Mark.Number && mark != Mark.Percent && mark != Mark.Size && !(mark == Mark.Name && isWord(value.text.slice(value.tokens[i].start, value.tokens[i].end), "none"))) return null
+    parts.push(i)
+  }
+  return parts
+}
+
+export function numberOf(value: Value, at: i64): f64 {
+  const token = value.tokens[at]
+  const text = value.text.slice(token.start, token.mark == Mark.Percent ? token.end - 1 : token.mark == Mark.Size ? token.unit : token.end)
+  return parseFloat(text.startsWith("+") ? text.slice(1, text.length) : text) ?? 0.0
+}
+
+export function angleOf(value: Value, at: i64): f64 | null {
+  const token = value.tokens[at]
+  const number = numberOf(value, at)
+  if (token.mark == Mark.Number) return number
+  if (token.mark != Mark.Size) return null
+  switch (lower(value.text.slice(token.unit, token.end))) {
+    case "deg": return number
+    case "grad": return number * 0.9
+    case "turn": return number * 360.0
+    case "rad": return number * 180.0 / 3.141592653589793
+    default: return null
+  }
+}
+
+/// `rgb()`, `hsl()` and `hwb()` with fixed numbers that give whole eight bits, without any doubt about the rounding.
+export function plainColor(value: Value, at: i64): Rgb | null {
+  const name = callName(value, at)
+  const parts = numbersIn(value, at + 1, value.tokens[at].close)
+  if (parts == null || parts.length < 3 || parts.length > 4) return null
+  for (const part of parts) if (value.tokens[part].mark == Mark.Name) return null
+  let alpha = 1.0
+  if (parts.length == 4) {
+    const mark = value.tokens[parts[3]].mark
+    if (mark == Mark.Size) return null
+    alpha = numberOf(value, parts[3]) / (mark == Mark.Percent ? 100.0 : 1.0)
+    alpha = alpha < 0.0 ? 0.0 : alpha > 1.0 ? 1.0 : alpha
+  }
+  let made: f64[] = []
+  if (name == "rgb" || name == "rgba") {
+    for (let i = 0; i < 3; i++) {
+      if (value.tokens[parts[i]].mark == Mark.Size) return null
+      made.push(value.tokens[parts[i]].mark == Mark.Percent ? numberOf(value, parts[i]) * 2.55 : numberOf(value, parts[i]))
+    }
+  } else {
+    const hue = angleOf(value, parts[0])
+    if (hue == null) return null
+    const second = numberOf(value, parts[1]) / 100.0
+    const third = numberOf(value, parts[2]) / 100.0
+    if (value.tokens[parts[1]].mark == Mark.Size || value.tokens[parts[2]].mark == Mark.Size || second < 0.0 || second > 1.0 || third < 0.0 || third > 1.0) return null
+    made = name == "hwb" ? hwb(hue, second, third) : hsl(hue, second, third)
+  }
+  const whole: i64[] = []
+  for (const part of made) {
+    const within = part < 0.0 ? 0.0 : part > 255.0 ? 255.0 : part
+    // Browsers count with fewer digits, so close to a half it could be either.
+    if (abs(within - floor(within) - 0.5) < 0.001) return null
+    whole.push(round(within) as i64)
+  }
+  return { red: whole[0], green: whole[1], blue: whole[2], alpha }
+}
+
+function hsl(hue: f64, full: f64, light: f64): f64[] {
+  const part = (n: f64) => {
+    const all = n + hue / 30.0
+    const k = all - floor(all / 12.0) * 12.0
+    const near = k - 3.0 < 9.0 - k ? k - 3.0 : 9.0 - k
+    const within = near > 1.0 ? 1.0 : near < -1.0 ? -1.0 : near
+    return (light - full * (light < 1.0 - light ? light : 1.0 - light) * within) * 255.0
+  }
+  return [part(0.0), part(8.0), part(4.0)]
+}
+
+function hwb(hue: f64, white: f64, black: f64): f64[] {
+  if (white + black >= 1.0) {
+    const gray = white / (white + black) * 255.0
+    return [gray, gray, gray]
+  }
+  return hsl(hue, 1.0, 0.5).map(x => x * (1.0 - white - black) + white * 255.0)
+}
+
+/// Numbers by unit: `calc(1px + 2em)` has two. `%` is a unit too, and a plain number has none.
+export struct Sum { units: string[], sizes: f64[] }
+
+/// The sum between two tokens, or null if there is anything but fixed numbers.
+export function sumOf(value: Value, from: i64, to: i64, depth: i64): Sum | null {
+  if (depth > 20) return null
+  let total: Sum = { units: [], sizes: [] }
+  let at = from
+  let sign = 1.0
+  while (true) {
+    at = pastSpace(value, at, to)
+    // A product.
+    let product: Sum | null = null
+    let isDivided = false
+    while (true) {
+      at = pastSpace(value, at, to)
+      if (at >= to) return null
+      const token = value.tokens[at]
+      let factor: Sum = { units: [], sizes: [] }
+      if (token.mark == Mark.Number || token.mark == Mark.Percent || token.mark == Mark.Size) {
+        const unit = token.mark == Mark.Percent ? "%" : token.mark == Mark.Size ? lower(value.text.slice(token.unit, token.end)) : ""
+        factor.units.push(unit == "ms" ? "s" : unit.clone())
+        factor.sizes.push(numberOf(value, at) / (unit == "ms" ? 1000.0 : 1.0))
+        at++
+      } else if (token.mark == Mark.Open || token.mark == Mark.Call && callName(value, at) == "calc") {
+        const inner = sumOf(value, at + 1, token.close, depth + 1)
+        if (inner == null) return null
+        factor = inner
+        at = token.close + 1
+      } else return null
+      if (product == null) product = factor
+      else {
+        const joined = isDivided ? divided(product, factor) : multiplied(product, factor)
+        if (joined == null) return null
+        product = joined
+      }
+      at = pastSpace(value, at, to)
+      if (at >= to) break
+      const next = value.tokens[at]
+      const word = value.text.slice(next.start, next.end)
+      if (next.mark == Mark.Slash) isDivided = true
+      else if (next.mark == Mark.Sign && word == "*") isDivided = false
+      else break
+      at++
+    }
+    if (product == null) return null
+    for (let i = 0; i < product.units.length; i++) {
+      const place = total.units.indexOf(product.units[i])
+      if (place == null) {
+        total.units.push(product.units[i].clone())
+        total.sizes.push(product.sizes[i] * sign)
+      } else total.sizes[place] += product.sizes[i] * sign
+    }
+    if (at >= to) return total
+    const word = value.text.slice(value.tokens[at].start, value.tokens[at].end)
+    if (value.tokens[at].mark != Mark.Sign || word != "+" && word != "-") return null
+    sign = word == "+" ? 1.0 : -1.0
+    at++
+  }
+}
+
+export function pastSpace(value: Value, at: i64, to: i64): i64 { return at < to && value.tokens[at].mark == Mark.Space ? at + 1 : at }
+
+export function plainOf(sum: Sum): f64 | null { return sum.units.length == 1 && sum.units[0] == "" ? sum.sizes[0] : null }
+
+function scaled(sum: Sum, by: f64): Sum { return { units: sum.units.map(x => x.clone()), sizes: sum.sizes.map(x => x * by) } }
+
+function multiplied(a: Sum, b: Sum): Sum | null {
+  const left = plainOf(a)
+  if (left != null) return scaled(b, left)
+  const right = plainOf(b)
+  return right == null ? null : scaled(a, right)
+}
+
+function divided(a: Sum, b: Sum): Sum | null {
+  const by = plainOf(b)
+  return by == null || by == 0.0 ? null : { units: a.units.map(x => x.clone()), sizes: a.sizes.map(x => x / by) }
+}
+
+/// A number that has at most five digits behind the point, or null: then the browser counts more exactly than a text can say.
+function exactly(value: f64): string | null {
+  const text = decimal(value)
+  const back = parseFloat(text.startsWith(".") ? `0${text}` : text.startsWith("-.") ? `-0${text.slice(1, text.length)}` : text) ?? 0.0
+  return abs(back - value) <= abs(value) * 0.0000000001 && abs(value) < 10000000.0 && text.length - (text.indexOf(".") ?? text.length) <= 6 ? text : null
+}
+
+/// Writes what `calc()` gives. False if that cannot be said without it, or would be longer.
+function writeSum(sum: Sum, style: Style, mut out: string): bool {
+  const parts: string[] = []
+  for (let i = 0; i < sum.units.length; i++) {
+    const text = exactly(sum.sizes[i])
+    if (text == null) return false
+    const unit = sum.units[i]
+    if (unit != "" && unit != "%" && !isLength(unit) && unit != "deg" && unit != "s" && unit != "ms" && unit != "fr" && unit != "turn") return false
+    if (sum.sizes[i] == 0.0 && sum.units.length > 1 && (unit == "" || isLength(unit))) continue
+    parts.push(`${text}${unit}`)
+  }
+  if (parts.length == 0) parts.push(`0${sum.units[0]}`)
+  // `100% - 10px` is shorter than `-10px + 100%`.
+  if (parts[0].startsWith("-")) for (let i = 1; i < parts.length; i++) if (!parts[i].startsWith("-")) { parts.swap(0, i); break }
+  if (parts.length == 1) {
+    // Without `calc()`, a number below zero can be a mistake, and so can a fraction.
+    if (!style.isMath && (parts[0].startsWith("-") && !style.isSigned || sum.units[0] == "" && parts[0].includes("."))) {
+      out += `calc(${parts[0]})`
+      return true
+    }
+    out += parts[0] == `0${sum.units[0]}` && isLength(sum.units[0]) && !style.isMath && !style.isKept ? "0" : parts[0]
+    return true
+  }
+  let text = parts[0].clone()
+  for (let i = 1; i < parts.length; i++) text += parts[i].startsWith("-") ? ` - ${parts[i].slice(1, parts[i].length)}` : ` + ${parts[i]}`
+  out += style.isMath ? `(${text})` : `calc(${text})`
+  return true
+}
+
+/// The parts of a value that spaces separate, outside of all brackets, already written. `/` and `,` are parts of their own.
+export function partsOf(value: Value, style: Style): string[] {
+  const parts: string[] = []
+  let from = 0
+  let i = 0
+  while (i < value.tokens.length) {
+    const token = value.tokens[i]
+    if (token.mark == Mark.Call || token.mark == Mark.Open) { i = token.close + 1; continue }
+    if (token.mark == Mark.Space || token.mark == Mark.Comma || token.mark == Mark.Slash) {
+      if (i > from) parts.push(written(value, from, i, style))
+      if (token.mark != Mark.Space) parts.push(token.mark == Mark.Comma ? "," : "/")
+      from = i + 1
+    }
+    i++
+  }
+  if (i > from) parts.push(written(value, from, i, style))
+  return parts
+}
+
+function written(value: Value, from: i64, to: i64, style: Style): string {
+  let out = ""
+  writeTokens(value, from, to, style, mut out)
+  return out
+}
+
+/// Joins parts again, with a space only where one is needed.
+export function joined(parts: string[]): string {
+  let out = ""
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (i > 0 && part != "," && part != "/" && parts[i - 1] != "," && parts[i - 1] != "/") {
+      const last = parts[i - 1]
+      const byte = last[last.length - 1]
+      if (byte != ")" && byte != "]" && byte != "\"" && part[0] != "\"" && part[0] != "[") out.push(" ")
+    }
+    out.push(part)
+  }
+  return out
+}
+
+/// Whether a part is a text that another value can stand for, such as `var(--a)`.
+export function isOpen(text: string): bool { return text.includes("var(") || text.includes("env(") || text.includes("attr(") || text.includes("--") }
+
+/// `value` as short as possible, for a property with this name. `hasHexAlpha` says that all browsers know `#rrggbbaa`.
+export function shrinkValue(name: string, text: string, hasHexAlpha: bool): string {
+  const value = readValue(text)
+  // Old tricks for Internet Explorer, and what is broken.
+  if (!value.isWhole || name.length > 6 && name.endsWith("filter") && text.includes(":")) return calm(value)
+  if (name == "unicode-range") return ranges(text)
+  if (name == "" || name == "behavior" || name == "zoom") return calm(value)
+  const style: Style = { hasHexAlpha, isColor: isColorProperty(name), isKept: name == "flex" || name == "flex-basis" || name == "tab-size", isSigned: isSigned(name) }
+  if (isOpen(text) || value.tokens.length < 2 && name != "font-weight") {
+    let out = ""
+    writeTokens(value, 0, value.tokens.length, style, mut out)
+    return special(name, out, text)
+  }
+  return special(name, joined(shape(name, partsOf(value, style))), text)
+}
+
+function isSigned(name: string): bool {
+  switch (name) {
+    case "top": case "right": case "bottom": case "left": case "letter-spacing": case "word-spacing": case "text-indent": case "z-index": case "order": case "translate": case "background-position": case "outline-offset": return true
+    default: return name.startsWith("margin") || name.startsWith("inset")
+  }
+}
+
+/// `U+0025-00FF` as `U+25-FF`.
+function ranges(text: string): string {
+  const out: string[] = []
+  for (const part of text.split(",")) {
+    const word = part.trim()
+    if (word.length < 3 || (word[0] | 32) != "u" || word[1] != "+" || word.includes(" ")) return text.clone()
+    const ends: string[] = []
+    for (const end of word.slice(2, word.length).split("-")) {
+      let from = 0
+      while (from + 1 < end.length && end[from] == "0") from++
+      ends.push(end.slice(from, end.length).clone())
+    }
+    out.push(`U+${ends.join("-")}`)
+  }
+  return out.join(",")
+}
+
+/// What is only right as a whole.
+function special(name: string, value: string, text: string): string {
+  switch (name) {
+    case "opacity": return value.endsWith("%") && value[0] >= "0" && value[0] <= "9" ? smaller(value.slice(0, value.length - 1), 2) : value
+    case "font-weight": return value == "bold" ? "700" : value == "normal" ? "400" : value
+    case "transition": case "animation": case "-webkit-transition": case "-webkit-animation": return value == "" ? text.trim().clone() : value
+    default: return value
+  }
+}
+
+/// Only without comments, and with one space where there were more.
+function calm(value: Value): string {
+  let out = ""
+  for (const token of value.tokens) out.push(token.mark == Mark.Space ? " " : value.text.slice(token.start, token.end))
+  return out
+}
+
+/// Four sides, or fewer if the others are the same.
+export function sides(own parts: string[]): string[] {
+  if (parts.length == 4 && parts[3] == parts[1]) parts.pop()
+  if (parts.length == 3 && parts[2] == parts[0]) parts.pop()
+  if (parts.length == 2 && parts[1] == parts[0]) parts.pop()
+  return parts
+}
+
+function isSides(name: string): bool {
+  switch (name) {
+    case "margin": case "padding": case "inset": case "border-width": case "border-style": case "border-color": case "scroll-margin": case "scroll-padding": return true
+    default: return false
+  }
+}
+
+/// What the parts say in fewer of them.
+function shape(name: string, own parts: string[]): string[] {
+  const hasMark = parts.includes(",") || parts.includes("/")
+  if (isSides(name)) return hasMark || parts.length > 4 ? parts : sides(parts)
+  switch (name) {
+    case "overflow": case "gap": case "overscroll-behavior": case "margin-inline": case "margin-block": case "padding-inline": case "padding-block": case "inset-inline": case "inset-block":
+    case "border-spacing": case "place-self": case "scroll-margin-inline": case "scroll-margin-block": case "scroll-padding-inline": case "scroll-padding-block":
+    case "border-top-left-radius": case "border-top-right-radius": case "border-bottom-left-radius": case "border-bottom-right-radius":
+    case "border-inline-width": case "border-inline-color": case "border-inline-style": case "border-block-width": case "border-block-color": case "border-block-style":
+      if (parts.length == 2 && !hasMark && parts[0] == parts[1]) parts.pop()
+    case "border-radius": case "-webkit-border-radius": return radius(parts)
+    case "aspect-ratio": if (parts.length == 3 && parts[1] == "/" && parts[2] == "1") { parts.pop(); parts.pop() }
+    case "flex": return flex(parts)
+    case "transition": case "-webkit-transition": return layers(parts, transition)
+    case "animation": case "-webkit-animation": return layers(parts, animation)
+    case "background-position": case "object-position": case "mask-position": case "-webkit-mask-position": return layers(parts, position)
+    case "transform-origin": case "perspective-origin": return parts.length < 3 ? position(parts) : parts
+    case "background": return layers(parts, background)
+    case "grid-row": case "grid-column": if (parts.length == 3 && parts[1] == "/" && (parts[2] == "auto" && isPlainLine(parts[0]) || parts[2] == parts[0] && !isPlainLine(parts[0]))) { parts.pop(); parts.pop() }
+    case "grid-area": return area(parts)
+    case "box-shadow": case "-webkit-box-shadow": case "text-shadow": return layers(parts, shadow)
+    case "font": return font(parts)
+    case "font-family": return families(parts)
+    case "background-size": case "mask-size": case "-webkit-mask-size": if (parts.length == 2 && parts[1] == "auto") parts.pop()
+    case "display": return display(parts)
+    case "border": case "border-top": case "border-right": case "border-bottom": case "border-left": case "border-inline": case "border-block": case "border-inline-start": case "border-inline-end": case "border-block-start": case "border-block-end":
+      // The color of the text is what it has anyway.
+      if (parts.length > 1 && isWord(parts[parts.length - 1], "currentcolor")) parts.pop()
+    default: {}
+  }
+  return parts
+}
+
+function radius(own parts: string[]): string[] {
+  const cut = parts.indexOf("/")
+  if (cut == null) return parts.length > 4 ? parts : sides(parts)
+  if (parts.includes(",") || cut > 4 || parts.length - cut - 1 > 4) return parts
+  const first = sides(parts.slice(0, cut).map(x => x.clone()))
+  const second = sides(parts.slice(cut + 1, parts.length).map(x => x.clone()))
+  const out = first.map(x => x.clone())
+  if (first == second) return out
+  out.push("/")
+  for (const part of second) out.push(part.clone())
+  return out
+}
+
+function flex(own parts: string[]): string[] {
+  if (parts.length == 3) {
+    // A zero with a unit was kept until here: behind two numbers it needs none.
+    const basis = parts[2].length < 5 && parts[2][0] == "0" && isLength(parts[2].slice(1, parts[2].length)) ? "0" : parts[2].clone()
+    const all = `${parts[0]} ${parts[1]} ${basis}`
+    if (all == "1 1 auto") return ["auto"]
+    if (all == "0 0 auto") return ["none"]
+    if (all == "0 1 auto") return ["0 auto"]
+    if (basis == "0%") {
+      parts.pop()
+      if (parts[1] == "1") parts.pop()
+      return parts
+    }
+    if (parts[1] == "1" && basis != "0" && basis != "auto") return [parts[0].clone(), basis]
+    return [parts[0].clone(), parts[1].clone(), basis]
+  }
+  return parts
+}
+
+/// Does something with each part between two commas.
+function layers(own parts: string[], work: (own layer: string[]) => string[]): string[] {
+  const out: string[] = []
+  let layer: string[] = []
+  parts.push(",")
+  for (const part of parts) {
+    if (part != ",") { layer.push(part.clone()); continue }
+    if (out.length > 0) out.push(",")
+    let whole = layer
+    layer = []
+    for (const one of work(whole)) out.push(one.clone())
+  }
+  return out
+}
+
+function isTime(text: string): bool { return text.endsWith("s") && text.length > 1 && (text[0] >= "0" && text[0] <= "9" || text[0] == "." || text[0] == "-") }
+
+/// Leaves out `ease`, a delay of nothing and `all`, which are meant without them too.
+function transition(own layer: string[]): string[] {
+  if (layer.length < 2) return layer
+  const out: string[] = []
+  let times = 0
+  for (const part of layer) {
+    if (isTime(part)) {
+      times++
+      if (times == 2 && (part == "0s" || part == "0ms")) continue
+    }
+    if (part == "ease" || part == "all") continue
+    out.push(part.clone())
+  }
+  return out.length == 0 ? layer : out
+}
+
+/// Whether a line of a grid is a number or `auto`, and no name of the page.
+function isPlainLine(text: string): bool { return text == "auto" || text[0] >= "0" && text[0] <= "9" || text[0] == "-" && text.length > 1 && text[1] >= "0" && text[1] <= "9" }
+
+/// `a / b / a / b` as `a / b`: what is left out is `auto`, or the name on the other side.
+function area(own parts: string[]): string[] {
+  while (parts.length > 2 && parts.length % 2 == 1 && parts.length < 8) {
+    const last = parts[parts.length - 1]
+    const other = parts.length == 7 ? parts[2] : parts[0]
+    if (parts[parts.length - 2] != "/" || (isPlainLine(other) ? last != "auto" : last != other)) break
+    parts.pop()
+    parts.pop()
+  }
+  return parts
+}
+
+function isPlace(word: string): bool { return word == "left" || word == "right" || word == "top" || word == "bottom" || word == "center" }
+
+/// Two words for a place as numbers, if that is shorter: `center center` as `50%`.
+function position(own parts: string[]): string[] {
+  if (parts.length == 1) return parts[0] == "center" ? ["50%"] : parts[0] == "right" ? ["100%"] : parts[0] == "left" ? ["0%"] : parts
+  if (parts.length != 2 || !isPlace(parts[0]) && !isPlace(parts[1])) return parts
+  const isTurned = parts[0] == "top" || parts[0] == "bottom" || parts[1] == "left" || parts[1] == "right"
+  const x = parts[isTurned ? 1 : 0].clone()
+  const y = parts[isTurned ? 0 : 1].clone()
+  if (x == "center" && (y == "top" || y == "bottom")) return [y]
+  const left = x == "left" ? "0%" : x == "center" ? "50%" : x == "right" ? "100%" : x
+  if (y == "center" || y == "50%") return [left]
+  return [left, y == "top" ? "0%" : y == "bottom" ? "100%" : y]
+}
+
+/// Only the place of a picture, which stands together.
+function background(own layer: string[]): string[] {
+  const out: string[] = []
+  let i = 0
+  while (i < layer.length) {
+    if (!isPlace(layer[i]) && !(i + 1 < layer.length && isPlace(layer[i + 1]) && (isSize(layer[i]) || layer[i].startsWith("calc(")))) {
+      out.push(layer[i].clone())
+      // What stands behind it is a size.
+      if (layer[i] == "/") { i++; while (i < layer.length && (isSize(layer[i]) || layer[i] == "auto")) { out.push(layer[i].clone()); i++ } } else i++
+      continue
+    }
+    let end = i
+    while (end < layer.length && (isPlace(layer[end]) || isSize(layer[end]))) end++
+    const place = layer.slice(i, end).map(x => x.clone())
+    for (const one of end - i > 2 ? place : position(place)) out.push(one.clone())
+    i = end
+  }
+  return out
+}
+
+/// Leaves out what an animation does anyway, if its name is one that cannot be anything else.
+function animation(own layer: string[]): string[] {
+  const words = ["ease", "ease-in", "ease-out", "ease-in-out", "linear", "step-start", "step-end", "infinite", "normal", "reverse", "alternate", "alternate-reverse", "none", "forwards", "backwards", "both", "running", "paused", "auto"]
+  if (!layer.some(part => !words.includes(part) && !isTime(part) && !part.includes("(") && !(part[0] >= "0" && part[0] <= "9") && part[0] != "\"" && part[0] != ".")) return layer
+  const out: string[] = []
+  let times = 0
+  for (const part of layer) {
+    if (isTime(part)) {
+      times++
+      if (times == 2 && (part == "0s" || part == "0ms")) continue
+    }
+    if (part == "ease" || part == "normal" || part == "running" || part == "1" || part == "none") continue
+    out.push(part.clone())
+  }
+  return out
+}
+
+/// Without a blur and a spread of zero.
+function shadow(own layer: string[]): string[] {
+  let from = 0
+  while (from < layer.length && !isSize(layer[from])) from++
+  let to = from
+  while (to < layer.length && isSize(layer[to])) to++
+  let end = to
+  while (end - from > 2 && layer[end - 1] == "0") end--
+  const out: string[] = []
+  for (let i = 0; i < layer.length; i++) if (i < end || i >= to) out.push(layer[i].clone())
+  return out
+}
+
+function isSize(text: string): bool {
+  return text[0] >= "0" && text[0] <= "9" || text[0] == "." || text[0] == "-" && text.length > 1 && (text[1] >= "0" && text[1] <= "9" || text[1] == ".") || text.startsWith("calc(")
+}
+
+function font(own parts: string[]): string[] {
+  const out: string[] = []
+  // Up to the size: style, weight and the like. Behind it, the names.
+  let isBefore = true
+  let i = 0
+  while (i < parts.length) {
+    const part = parts[i]
+    if (isBefore && parts.length > 1) {
+      if (part == "normal") { i++; continue }
+      if (part == "bold") { out.push("700"); i++; continue }
+      if (part == "400" && i + 1 < parts.length) { i++; continue }
+      if (isSize(part) && !(part.length == 3 && part.endsWith("00") || part.length == 4 && part == "1000") || part.endsWith("large") || part.endsWith("small") && part != "small-caps" || part == "medium" || part.endsWith("er") && part != "lighter" && part != "bolder") {
+        isBefore = false
+        out.push(part.clone())
+        i++
+        if (i + 1 < parts.length && parts[i] == "/") {
+          if (parts[i + 1] != "normal") { out.push("/"); out.push(parts[i + 1].clone()) }
+          i += 2
+        }
+        for (const one of families(parts.slice(i, parts.length).map(x => x.clone()))) out.push(one.clone())
+        return out
+      }
+    }
+    out.push(part.clone())
+    i++
+  }
+  // Without a size it is something else.
+  return parts
+}
+
+const GENERIC = ["serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math", "emoji", "fangsong", "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "inherit", "initial", "unset", "revert", "revert-layer", "default", "none"]
+
+/// Names of fonts without quotes, if each word of them is a name.
+function families(own parts: string[]): string[] {
+  const out: string[] = []
+  for (const part of parts) {
+    if (part[0] != "\"") { out.push(part.clone()); continue }
+    const inner = part.slice(1, part.length - 1)
+    let isPlain = inner != "" && !inner.includes("\\") && !GENERIC.includes(lower(inner))
+    for (const word of inner.split(" ")) {
+      if (word == "" || word[0] >= "0" && word[0] <= "9" || word[0] == "-" || word.length != nameEnd(word, 0) || word[0] > 127) isPlain = false
+    }
+    if (!isPlain) { out.push(part.clone()); continue }
+    for (const word of inner.split(" ")) out.push(word.clone())
+  }
+  return out
+}
+
+function display(own parts: string[]): string[] {
+  if (parts.length != 2) return parts
+  switch (`${parts[0]} ${parts[1]}`) {
+    case "block flow": return ["block"]
+    case "block flow-root": return ["flow-root"]
+    case "inline flow": return ["inline"]
+    case "inline flow-root": return ["inline-block"]
+    case "block flex": return ["flex"]
+    case "inline flex": return ["inline-flex"]
+    case "block grid": return ["grid"]
+    case "inline grid": return ["inline-grid"]
+    case "block table": return ["table"]
+    case "inline table": return ["inline-table"]
+    default: return parts
+  }
+}

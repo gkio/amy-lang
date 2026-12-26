@@ -1,0 +1,50 @@
+//! `url(a.png)` in a sheet that others use: it stands for a file beside that sheet, and not beside the one that the browser gets. Pure.
+import { lower, quoteEnd } from "./text"
+
+/// How the files in `folder` are called from `from`: `../theme/` for `a/theme` from `a/pages`. Both without a `/` at the end.
+export function wayTo(from: string, folder: string): string {
+  const here = from == "" ? [] : from.split("/")
+  const there = folder == "" ? [] : folder.split("/")
+  let same = 0
+  while (same < here.length && same < there.length && here[same] == there[same]) same++
+  let out = ""
+  for (let i = same; i < here.length; i++) out.push("../")
+  for (let i = same; i < there.length; i++) { out.push(there[i]); out.push("/") }
+  return out
+}
+
+/// The text with `way` in front of each address in it that counts from the folder of its sheet.
+export function moved(text: string, way: string): string {
+  let out = ""
+  let done = 0
+  let i = 0
+  while (i < text.length) {
+    const byte = text[i]
+    if (byte == "\"" || byte == "'") { i = quoteEnd(text, i); continue }
+    if (byte == "\\") { i += 2; continue }
+    if (byte != "(" || i < 3 || lower(text.slice(i - 3, i)) != "url") { i++; continue }
+    i++
+    while (i < text.length && text[i] <= " ") i++
+    if (i < text.length && (text[i] == "\"" || text[i] == "'")) i++
+    // Without its end here there is a `#{}` in it.
+    const close = text.indexOf(")", i)
+    if (close == null) break
+    if (isBeside(text.slice(i, close))) {
+      out.push(text.slice(done, i))
+      out.push(way)
+      done = text.slice(i, close).startsWith("./") ? i + 2 : i
+    }
+    i = close
+  }
+  out.push(text.slice(done, text.length))
+  return out
+}
+/// Whether an address counts from a folder: not `/a`, `#a`, `data:…`, `https:…`, nor one that a package or a short name begins.
+export function isBeside(address: string): bool {
+  if (address == "" || "/#~@\"'".includes(address.slice(0, 1)) || address.includes("#{")) return false
+  for (let i = 0; i < address.length; i++) {
+    if (address[i] == ":") return false
+    if (address[i] == "/" || address[i] == "." || address[i] == "?") return true
+  }
+  return true
+}

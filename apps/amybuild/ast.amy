@@ -1,0 +1,529 @@
+//! A syntax tree that can be changed, for the minifier. `jsparse` puts all nodes of a tree in one list, where the place says what
+//! belongs to what. Here each node names its first part and the one behind it, so parts can move, and parentheses are gone.
+//! A new text, such as the result of `1 + 2`, goes to the end of the source, so every node is still a piece of one text. Pure.
+
+import { Token } from "../jsparse/token"
+import { COMPUTED, CONST, HAS_NAME, HAS_PARENT, HAS_VALUE, Kind, LET, OPTIONAL, SHORTHAND, STATIC, Tree, VAR } from "../jsparse/tree"
+import { Names, Places } from "./names"
+
+/// What a name does with its variable. Both `a += 1` and `a++` read and write.
+export const READ: u8 = 1
+export const WRITE: u8 = 2
+export const DECLARE: u8 = 4
+/// Of a call: whoever wrote it promises that it does nothing but give a value.
+export const CALM: u8 = 1
+
+/// `symbol` is a place in `vars`, or -1. `role` is what the constants above say.
+export struct Item { kind: Kind, flags: u8, role: u8, from: u32, to: u32, child: i32, next: i32, symbol: i32 }
+
+/// How a variable came to be: a `var` is seen in all of its function, and giving a `Constant` another value fails.
+export enum Sort { Near, Var, Constant }
+
+/// A variable. `global` is its number in the chunk, or -1 for one inside of a function. How often it is read, written and
+/// declared is right at any time, since whoever takes something out of the tree says so with `forget`. `value` is what it always is,
+/// if that is short, or 0. A `shared` one is used by code that is not here, nothing gives a `still` one another value, and calling
+/// a `hollow` one does nothing. While the walk is `inside` of a function, `own` counts how often that reads itself.
+export struct Var { global: i32, name: i32, reads: i32, writes: i32, declares: i32, value: i32, sort: Sort, shared: bool, still: bool, hollow: bool = false, inside: bool = false, own: i32 = 0 }
+
+export struct Ast {
+  text: string
+  items: Item[]
+  vars: Var[]
+  root: i64
+  /// `eval` or `with` can see every name, so variables stay as they are.
+  sealed: bool
+  isShallow: bool
+  /// Something got another form, so another round may find more.
+  changed: bool = false
+}
+
+/// The names of variables that all of a chunk can see are numbers behind this letter, until they get their final one.
+/// It is a letter that texts from a thousand years ago have once or twice, and no program.
+export const MARK = "ꙮ"
+
+/// Deeper trees are left alone, since each level takes room on the stack.
+const DEEPEST: u16 = 1500
+
+/// `places` and `names` say what each name means. Variables with a number behind `MARK` belong to the chunk.
+/// If the tree is too deep for functions that call themselves for each part, `isShallow` is false, and only the text is of use.
+export function plant(own tree: Tree, places: Places, names: Names): Ast {
+  const items: Item[] = Array.withRoom(tree.nodes.length * 5 / 4 + 16)
+  const vars: Var[] = Array.withRoom(names.symbols.length + 16)
+  for (let i = 0; i < names.symbols.length; i++) {
+    const name = names.names[names.symbols[i].name]
+    vars.push(variable(numberOf(name)))
+  }
+  const globals = new Map<i64, i32>()
+  for (let i = 0; i < vars.length; i++) if (vars[i].global >= 0) globals.set(vars[i].global as i64, i as i32)
+  const hasCalm = tree.text.includes("__PURE__")
+  let use = 0
+  let isShallow = true
+  const depths: u16[] = Array.withRoom(tree.nodes.length)
+  depths.push(0)
+  items.push({ kind: Kind.Nothing, flags: 0, role: 0, from: 0, to: 0, child: 0, next: 0, symbol: -1 })
+  for (let node = 1; node < tree.nodes.length; node++) {
+    const kind = tree.kind(node)
+    const start = tree.start(node)
+    const flags = tree.flags(node)
+    let item: Item = { kind, flags, role: 0, from: start as u32, to: tree.end(node) as u32, child: 0, next: 0, symbol: -1 }
+    let next = 0
+    let depth: u16 = 0
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) {
+      if (depths[part] > depth) depth = depths[part]
+      const inner = tree.kind(part) == Kind.Paren ? items[part].child as i64 : part
+      items[inner].next = next as i32
+      next = inner
+    }
+    if (depth >= DEEPEST) isShallow = false
+    depths.push(depth < DEEPEST ? depth + 1 : depth)
+    item.child = next as i32
+    if (kind == Kind.Name) {
+      while (use < names.uses.length && (names.uses[use].from as i64) < start) use++
+      if (use < names.uses.length && names.uses[use].from as i64 == start) {
+        let symbol = names.uses[use].symbol
+        const number = symbol < 0 ? numberOf(tree.source(node)) : -1
+        if (number >= 0) {
+          const known = globals.get((number >> 3) as i64)
+          symbol = known ?? vars.length as i32
+          if (known == null) {
+            globals.set((number >> 3) as i64, symbol)
+            vars.push(variable(number))
+          }
+        }
+        item.symbol = symbol
+        const meaning = places.meanings[node] & 7
+        item.role = meaning == 2 || meaning == 3 || meaning == 6 ? DECLARE : meaning == 5 ? WRITE : READ
+        if (symbol >= 0 && item.role == DECLARE) {
+          if (meaning == 3) vars[symbol].sort = Sort.Var
+          else if (meaning == 6) vars[symbol].sort = Sort.Constant
+        }
+        if (symbol >= 0) vars[symbol].name = node as i32
+      }
+    }
+    switch (kind) {
+      case Kind.Assign: case Kind.Update: case Kind.Unary:
+        const isCompound = kind == Kind.Update || kind == Kind.Assign && flags != Token.Assign as u8 || kind == Kind.Unary && flags == Token.Delete as u8
+        if (isCompound && items[next].kind == Kind.Name) items[next].role = READ | WRITE
+      case Kind.Function: case Kind.Class: case Kind.FunctionExpression: case Kind.ClassExpression: case Kind.Arrow:
+        if (kind != Kind.Arrow && (flags & HAS_NAME) != 0 && items[next].symbol >= 0 && vars[items[next].symbol].sort != Sort.Var)
+          vars[items[next].symbol].sort = kind == Kind.FunctionExpression || kind == Kind.ClassExpression ? Sort.Constant : Sort.Near
+      // If nothing changes a constant, it is a `let`, which is shorter.
+      case Kind.Variables: if ((flags & 7) == CONST && names.steady) item.flags = LET
+      case Kind.ForIn: case Kind.ForOf:
+        // Each round gives a `var` another value. Others are new ones each time.
+        if (items[next].kind == Kind.Variables && (items[next].flags & 7) == VAR) for (let one = tree.nodes[next].first as i64; one <= next; one++) if (items[one].role == DECLARE) items[one].role = DECLARE | WRITE
+      case Kind.Call: case Kind.New: if (hasCalm && isMarked(tree.text, start)) item.role = CALM
+      default: {}
+    }
+    items.push(item)
+  }
+  for (const item of items) if (item.kind == Kind.Name && item.symbol >= 0) {
+    mut one = vars[item.symbol]
+    if ((item.role & READ) != 0) one.reads += 1
+    if ((item.role & WRITE) != 0) one.writes += 1
+    if ((item.role & DECLARE) != 0) one.declares += 1
+  }
+  const root = tree.root()
+  let { text } = tree
+  let ast: Ast = { text, items, vars, root, sealed: names.sealed, isShallow }
+  // `{ a }` becomes `{ a: a }`, since the variable may get another name, or a value stand there.
+  for (let node = 1; node <= root; node++) if (ast.items[node].kind == Kind.Property && (ast.items[node].flags & SHORTHAND) != 0) {
+    const value = ast.child(node)
+    const name = ast.kind(value) == Kind.Default ? ast.child(value) : value
+    const key = ast.put(Kind.Name, 0, name, 0)
+    ast.items[key].to = ast.items[name].to
+    ast.items[key].next = value as i32
+    ast.items[node].child = key as i32
+    ast.items[node].flags &= ~SHORTHAND
+  }
+  return ast
+}
+
+/// What stands for a variable of the chunk. It is `shared` if code elsewhere uses it, `still` if nothing changes it,
+/// and `hollow` if it is a function that does nothing.
+export function markOf(global: i64, shared: bool, still: bool, hollow: bool): string { return `${MARK}${global << 3 | (shared ? 1 : 0) | (still ? 2 : 0) | (hollow ? 4 : 0)}` }
+function variable(number: i32): Var {
+  return { global: number < 0 ? number : number >> 3, name: -1, reads: 0, writes: 0, declares: 0, value: 0, sort: Sort.Near, shared: number >= 0 && (number & 1) != 0, still: number >= 0 && (number & 2) != 0, hollow: number >= 0 && (number & 4) != 0 }
+}
+
+/// The number behind `MARK`, or -1.
+export function numberOf(name: string): i32 {
+  if (name.length <= MARK.length || name[0] != MARK[0] || !name.startsWith(MARK)) return -1
+  let number: i32 = 0
+  for (let i = MARK.length; i < name.length; i++) {
+    if (name[i] < "0" || name[i] > "9") return -1
+    number = number * 10 + (name[i] - "0") as i32
+  }
+  return number
+}
+
+/// `/* @__PURE__ */` stands before it, also in front of parentheses around it.
+function isMarked(text: string, start: i64): bool {
+  let at = start
+  while (at > 0 && (text[at - 1] <= " " || text[at - 1] == "(")) at--
+  if (at < 4 || text[at - 1] != "/" || text[at - 2] != "*") return false
+  let from = at - 3
+  while (from > 1 && (text[from - 1] != "/" || text[from] != "*")) from--
+  const comment = text.slice(from, at)
+  return comment.includes("@__PURE__") || comment.includes("#__PURE__")
+}
+
+/// What kind of value something always has. `Simple` is any that is no object, `null` and `undefined` too.
+export enum Type { Unknown, Simple, Undefined, Null, Bool, Number, String, BigInt }
+
+/// Names of the browser and of JavaScript that are always there.
+const KNOWN = ["undefined", "NaN", "Infinity", "Object", "Array", "Math", "Symbol", "Number", "String", "JSON", "Reflect", "Promise", "Date", "Function", "Error", "TypeError", "RangeError", "RegExp", "Map", "Set",
+  "WeakMap", "WeakSet", "WeakRef", "Boolean", "BigInt", "Proxy", "Uint8Array", "Uint16Array", "Uint32Array", "Int8Array", "Int16Array", "Int32Array", "Float32Array", "Float64Array", "ArrayBuffer", "DataView", "globalThis",
+  "console", "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI", "setTimeout", "clearTimeout", "arguments"]
+
+extend Ast {
+  kind(node: i64): Kind { return this.items[node].kind }
+  flags(node: i64): u8 { return this.items[node].flags }
+  has(node: i64, flag: u8): bool { return (this.items[node].flags & flag) != 0 }
+  child(node: i64): i64 { return this.items[node].child as i64 }
+  next(node: i64): i64 { return this.items[node].next as i64 }
+  second(node: i64): i64 { return this.items[this.items[node].child].next as i64 }
+  third(node: i64): i64 { return this.items[this.items[this.items[node].child].next].next as i64 }
+  last(node: i64): i64 {
+    let part = this.child(node)
+    while (this.items[part].next != 0) part = this.items[part].next as i64
+    return part
+  }
+  source(node: i64): ref string { return this.text.slice(this.items[node].from as i64, this.items[node].to as i64) }
+  token(node: i64): u8 { return this.items[node].flags }
+  is(node: i64, kind: Kind, token: Token): bool { return this.items[node].kind == kind && this.items[node].flags == token as u8 }
+
+  // ---- making ----
+
+  mut put(kind: Kind, flags: u8, like: i64, child: i64): i64 {
+    const from = this.items[like].from
+    this.items.push({ kind, flags, role: 0, from, to: from, child: child as i32, next: 0, symbol: -1 })
+    return this.items.length - 1
+  }
+  mut one(kind: Kind, flags: u8, a: i64): i64 {
+    this.items[a].next = 0
+    return this.put(kind, flags, a, a)
+  }
+  mut two(kind: Kind, flags: u8, a: i64, b: i64): i64 {
+    this.items[b].next = 0
+    this.items[a].next = b as i32
+    return this.put(kind, flags, a, a)
+  }
+  mut three(kind: Kind, flags: u8, a: i64, b: i64, c: i64): i64 {
+    this.items[c].next = 0
+    this.items[b].next = c as i32
+    this.items[a].next = b as i32
+    return this.put(kind, flags, a, a)
+  }
+  /// A node whose text is `text`.
+  mut literal(kind: Kind, text: string): i64 {
+    const from = this.text.length as u32
+    this.text.push(text)
+    this.items.push({ kind, flags: 0, role: 0, from, to: this.text.length as u32, child: 0, next: 0, symbol: -1 })
+    return this.items.length - 1
+  }
+  mut truth(value: bool): i64 { return this.put(value ? Kind.True : Kind.False, 0, 0, 0) }
+  mut nothing(): i64 {
+    const zero = this.literal(Kind.Number, "0")
+    return this.one(Kind.Unary, Token.Void as u8, zero)
+  }
+  mut not(a: i64): i64 { return this.one(Kind.Unary, Token.Bang as u8, a) }
+  mut binary(token: Token, a: i64, b: i64): i64 { return this.two(token == Token.Coalesce || token == Token.Either || token == Token.Both ? Kind.Logical : Kind.Binary, token as u8, a, b) }
+
+  /// `a, b`, in one list if one of them is a list already.
+  mut comma(a: i64, b: i64): i64 {
+    if (a == 0) return b
+    if (b == 0) return a
+    const first = this.kind(a) == Kind.Sequence ? this.child(a) : a
+    const second = this.kind(b) == Kind.Sequence ? this.child(b) : b
+    const end = this.kind(a) == Kind.Sequence ? this.last(a) : a
+    if (second == b) this.items[b].next = 0
+    this.items[end].next = second as i32
+    if (this.kind(a) == Kind.Sequence) return a
+    return this.put(Kind.Sequence, 0, a, first)
+  }
+
+  /// `a && (b && c)` is `a && b && c`.
+  mut chain(token: Token, a: i64, b: i64): i64 {
+    if (this.is(b, Kind.Logical, token)) {
+      const left = this.child(b)
+      const right = this.next(left)
+      const inner = this.chain(token, a, left)
+      return this.binary(token, inner, right)
+    }
+    // `a && (b, c)` keeps its order as it is.
+    return this.binary(token, a, b)
+  }
+
+  // ---- taking out ----
+
+  /// This part of the tree goes, so its names are used less.
+  mut forget(node: i64) { this.count(node, -1) }
+  mut count(node: i64, by: i32) {
+    if (node == 0) return
+    const item = this.items[node]
+    if (item.kind == Kind.Name) {
+      if (item.symbol < 0) return
+      mut one = this.vars[item.symbol]
+      if ((item.role & READ) != 0) one.reads += by
+      if ((item.role & WRITE) != 0) one.writes += by
+      if ((item.role & DECLARE) != 0) one.declares += by
+      // Other places may be simpler now.
+      if (by < 0 && one.reads <= 1 && !one.shared) this.changed = true
+      return
+    }
+    for (let part = item.child as i64; part != 0; part = this.next(part)) this.count(part, by)
+  }
+  /// A name does something else with its variable than before.
+  mut assign(node: i64, role: u8) {
+    if (this.kind(node) != Kind.Name) return
+    this.count(node, -1)
+    this.items[node].role = role
+    this.count(node, 1)
+  }
+
+  // ---- asking ----
+
+  /// `undefined`, or `void` in front of something that does nothing.
+  isVoid(node: i64): bool { return this.is(node, Kind.Unary, Token.Void) && this.isPure(this.child(node)) }
+  isEmptyValue(node: i64): bool { return this.kind(node) == Kind.Null || this.isVoid(node) }
+  /// A name that nobody here declares.
+  isFree(node: i64, name: string): bool { return this.kind(node) == Kind.Name && this.items[node].symbol < 0 && this.source(node) == name }
+  isLocal(node: i64): bool { return this.kind(node) == Kind.Name && this.items[node].symbol >= 0 }
+  /// A variable that nothing gives another value while the code around it runs.
+  isSteady(node: i64): bool {
+    if (this.kind(node) == Kind.This) return true
+    if (!this.isLocal(node)) return false
+    const one = this.vars[this.items[node].symbol]
+    return (one.still || !one.shared) && one.writes == 0 && one.declares <= 1
+  }
+
+  /// A value that is the same wherever it is made: nothing it reads can change, and nobody notices when it is made.
+  isLasting(node: i64): bool {
+    switch (this.kind(node)) {
+      case Kind.Name: return this.isSteady(node) || this.items[node].symbol < 0 && this.isPure(node)
+      case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.BigInt: case Kind.String: case Kind.Regex:
+      case Kind.FunctionExpression: case Kind.Arrow: case Kind.TemplateElement: case Kind.Hole: return true
+      case Kind.Call: case Kind.New: case Kind.ClassExpression: return false
+      default:
+        if (!this.isPure(node)) return false
+        for (let part = this.child(node); part != 0; part = this.next(part)) if (this.kind(part) == Kind.Property ? !this.isLastingProperty(part) : !this.isLasting(part)) return false
+        return true
+    }
+  }
+  isLastingProperty(node: i64): bool { return !this.has(node, COMPUTED) && this.isLasting(this.last(node)) }
+
+  typeOf(node: i64): Type {
+    switch (this.kind(node)) {
+      case Kind.Null: return Type.Null
+      case Kind.True: case Kind.False: return Type.Bool
+      case Kind.Number: return Type.Number
+      case Kind.String: case Kind.Template: return Type.String
+      case Kind.BigInt: return Type.BigInt
+      case Kind.Update: return Type.Simple
+      case Kind.Unary:
+        const token = this.token(node)
+        if (token == Token.Void as u8) return Type.Undefined
+        if (token == Token.Typeof as u8) return Type.String
+        if (token == Token.Bang as u8 || token == Token.Delete as u8) return Type.Bool
+        if (token == Token.Plus as u8) return Type.Number
+        const inner = this.typeOf(this.child(node))
+        return inner == Type.BigInt ? inner : inner == Type.Unknown || inner == Type.Simple ? Type.Simple : Type.Number
+      case Kind.Conditional: return both(this.typeOf(this.second(node)), this.typeOf(this.third(node)))
+      case Kind.Logical:
+        const left = this.typeOf(this.child(node))
+        const right = this.typeOf(this.second(node))
+        if (this.token(node) != Token.Coalesce as u8) return both(left, right)
+        if (left == Type.Null || left == Type.Undefined) return right
+        if (left == Type.Unknown) return left
+        return left != Type.Simple ? left : right == Type.Unknown ? right : left
+      case Kind.Binary:
+        const token = this.token(node)
+        if (token >= Token.Equal as u8 && token <= Token.GreaterEqual as u8 || token == Token.In as u8 || token == Token.Instanceof as u8) return Type.Bool
+        if (token != Token.Plus as u8) return Type.Simple
+        const left = this.typeOf(this.child(node))
+        const right = this.typeOf(this.second(node))
+        if (left == Type.String || right == Type.String) return Type.String
+        return isNumeric(left) && isNumeric(right) ? Type.Number : Type.Simple
+      case Kind.Assign: return this.token(node) == Token.Assign as u8 ? this.typeOf(this.second(node)) : this.token(node) <= Token.XorAssign as u8 ? Type.Simple : Type.Unknown
+      case Kind.Sequence: return this.typeOf(this.last(node))
+      default: return Type.Unknown
+    }
+  }
+
+  /// Whether nobody would notice if the expression did not run.
+  isPure(node: i64): bool {
+    switch (this.kind(node)) {
+      case Kind.Name: return this.items[node].symbol >= 0 || KNOWN.includes(this.source(node))
+      case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.BigInt: case Kind.String: case Kind.Regex:
+      case Kind.FunctionExpression: case Kind.Arrow: case Kind.TemplateElement: case Kind.Hole: case Kind.ImportMeta: case Kind.NewTarget: return true
+      case Kind.Conditional: case Kind.Sequence: case Kind.Array: return this.areParts(node)
+      case Kind.Logical:
+        const left = this.child(node)
+        return this.isPure(left) && (this.isPure(this.next(left)) || this.isGuarded(left, this.next(left), this.token(node) == Token.Both as u8))
+      case Kind.Object:
+        for (let part = this.child(node); part != 0; part = this.next(part)) {
+          if (this.kind(part) != Kind.Property) return false
+          if (this.has(part, COMPUTED) && !isSimple(this.typeOf(this.child(part)))) return false
+          if (!this.areParts(part)) return false
+        }
+        return true
+      case Kind.Unary:
+        const inner = this.child(node)
+        const token = this.token(node)
+        if (token == Token.Typeof as u8 && this.kind(inner) == Kind.Name) return true
+        if (token == Token.Void as u8 || token == Token.Bang as u8 || token == Token.Typeof as u8) return this.isPure(inner)
+        return token != Token.Delete as u8 && this.typeOf(inner) != Type.BigInt && this.isPure(inner)
+      case Kind.Binary:
+        const left = this.child(node)
+        const right = this.next(left)
+        const token = this.token(node)
+        if (!this.isPure(left) || !this.isPure(right)) return false
+        // Whoever makes a number or a text of a value sees nothing but that. Only the kinds that do not go together fail.
+        return token != Token.In as u8 && token != Token.Instanceof as u8 && this.typeOf(left) != Type.BigInt && this.typeOf(right) != Type.BigInt
+      case Kind.Template:
+        return this.areParts(node)
+      case Kind.Member: return !this.has(node, OPTIONAL) && this.isBuiltIn(this.child(node))
+      case Kind.Call: case Kind.New: return this.items[node].role == CALM && this.areArguments(node) && this.isCalmCallee(this.child(node))
+      case Kind.ClassExpression: case Kind.Class: return this.isPureClass(node)
+      default: return false
+    }
+  }
+  /// `Math`, or `Array.prototype`.
+  isBuiltIn(node: i64): bool {
+    if (this.kind(node) == Kind.Member && !this.has(node, OPTIONAL) && this.source(this.second(node)) == "prototype") return this.isBuiltIn(this.child(node))
+    return this.kind(node) == Kind.Name && this.items[node].symbol < 0 && this.source(node) != "arguments" && KNOWN.includes(this.source(node))
+  }
+  areParts(node: i64): bool {
+    for (let part = this.child(node); part != 0; part = this.next(part)) if (!this.isPure(part)) return false
+    return true
+  }
+  /// In `a(b()).c()`, the promise says nothing about `b`.
+  isCalmCallee(node: i64): bool {
+    let at = node
+    while (true) {
+      switch (this.kind(at)) {
+        case Kind.Member: at = this.child(at)
+        case Kind.Call: case Kind.New:
+          if (!this.areArguments(at)) return false
+          at = this.child(at)
+        default: return this.kind(at) == Kind.Name || this.isPure(at)
+      }
+    }
+  }
+  areArguments(node: i64): bool {
+    for (let part = this.second(node); part != 0; part = this.next(part)) if (!this.isPure(part)) return false
+    return true
+  }
+  /// `typeof a !== "undefined" && a` cannot fail, although nobody knows `a`.
+  isGuarded(test: i64, value: i64, whenTrue: bool): bool {
+    if (this.kind(value) != Kind.Name || this.kind(test) != Kind.Binary) return false
+    const type = this.child(test)
+    const word = this.next(type)
+    if (!this.is(type, Kind.Unary, Token.Typeof) || this.kind(word) != Kind.String || this.kind(this.child(type)) != Kind.Name || this.source(this.child(type)) != this.source(value)) return false
+    const token = this.token(test)
+    const isShort = this.source(word).length == 3
+    if (token == Token.Less as u8 || token == Token.Greater as u8) return isShort && (token == Token.Less as u8) == whenTrue
+    if (token < Token.Equal as u8 || token > Token.NotSame as u8 || this.source(word).slice(1, this.source(word).length - 1) != "undefined") return false
+    return (token == Token.NotSame as u8 || token == Token.NotEqual as u8) == whenTrue
+  }
+  /// Whether making the class does nothing but make it.
+  isPureClass(node: i64): bool {
+    let part = this.child(node)
+    if (part != 0 && this.kind(part) == Kind.Decorator) return false
+    if (this.has(node, HAS_NAME)) part = this.next(part)
+    if (this.has(node, HAS_PARENT)) {
+      if (!this.isParent(part)) return false
+      part = this.next(part)
+    }
+    for (let member = this.child(part); member != 0; member = this.next(member)) {
+      const kind = this.kind(member)
+      if (kind == Kind.StaticBlock || this.kind(this.child(member)) == Kind.Decorator) return false
+      if (this.has(member, COMPUTED) && !isExact(this.typeOf(this.child(member)))) return false
+      if (kind != Kind.Method && this.has(member, STATIC) && this.has(member, HAS_VALUE) && !this.isPure(this.second(member))) return false
+    }
+    return true
+  }
+
+  /// `a` or `a.b`: whoever extends something knows that it is a class.
+  isParent(node: i64): bool {
+    let at = node
+    while (this.kind(at) == Kind.Member && !this.has(at, OPTIONAL)) at = this.child(at)
+    return this.kind(at) == Kind.Name && this.isPure(at)
+  }
+
+  /// Whether two expressions are written alike and always mean the same, if nothing runs between them.
+  same(a: i64, b: i64): bool {
+    const x = this.items[a]
+    const y = this.items[b]
+    if (x.kind != y.kind || x.flags != y.flags) return false
+    switch (x.kind) {
+      case Kind.Name: return x.symbol == y.symbol && (x.symbol >= 0 || this.source(a) == this.source(b))
+      case Kind.This: case Kind.Super: case Kind.Null: case Kind.True: case Kind.False: case Kind.Hole: case Kind.NewTarget: case Kind.ImportMeta: return true
+      case Kind.PrivateName: case Kind.Number: case Kind.BigInt: case Kind.String: case Kind.TemplateElement: case Kind.Regex: return this.source(a) == this.source(b)
+      // Two functions or classes may look alike, but have variables of their own.
+      case Kind.FunctionExpression: case Kind.Arrow: case Kind.ClassExpression: case Kind.Function: case Kind.Class: case Kind.Tagged: return false
+      default: {}
+    }
+    let i = x.child as i64
+    let j = y.child as i64
+    while (i != 0 && j != 0) {
+      if (!this.same(i, j)) return false
+      i = this.next(i)
+      j = this.next(j)
+    }
+    return i == j
+  }
+
+  /// 1 if a value always counts as true, 0 if as false, and -1 if nobody knows. It may still do something.
+  truthOf(node: i64): i64 {
+    switch (this.kind(node)) {
+      case Kind.True: case Kind.Regex: case Kind.FunctionExpression: case Kind.Arrow: case Kind.ClassExpression: case Kind.Object: case Kind.Array: case Kind.New: return 1
+      case Kind.False: case Kind.Null: return 0
+      case Kind.String: return this.source(node).length > 2 ? 1 : 0
+      case Kind.Number:
+        const value = numberIn(this.source(node))
+        return value == null ? -1 : value == 0.0 ? 0 : 1
+      case Kind.Unary:
+        const token = this.token(node)
+        if (token == Token.Void as u8) return 0
+        if (token == Token.Typeof as u8) return 1
+        if (token != Token.Bang as u8) return -1
+        const inner = this.truthOf(this.child(node))
+        return inner < 0 ? inner : 1 - inner
+      case Kind.Sequence: return this.truthOf(this.last(node))
+      case Kind.Logical:
+        const left = this.truthOf(this.child(node))
+        const right = this.truthOf(this.second(node))
+        if (this.token(node) == Token.Both as u8) return left == 0 || right == 0 ? 0 : left == 1 ? right : -1
+        if (this.token(node) == Token.Either as u8) return left == 1 || right == 1 ? 1 : left == 0 ? right : -1
+        return -1
+      default: return -1
+    }
+  }
+}
+
+function both(a: Type, b: Type): Type { return a == b ? a : a == Type.Unknown || b == Type.Unknown ? Type.Unknown : Type.Simple }
+function isSimple(type: Type): bool { return type != Type.Unknown }
+/// Its type is known, and it is no symbol, so it can become a text without an error.
+export function isExact(type: Type): bool { return type != Type.Unknown && type != Type.Simple }
+function isNumeric(type: Type): bool { return type == Type.Number || type == Type.Bool || type == Type.Null || type == Type.Undefined }
+
+/// What a number in the source means, or `null` if it is not that simple.
+export function numberIn(text: string): f64 | null {
+  if (text.length > 1 && text[0] == "0" && text[1] > ".") {
+    if (text[1] >= "0" && text[1] <= "9") return null
+    const base: f64 = (text[1] | 32) == "x" ? 16.0 : (text[1] | 32) == "o" ? 8.0 : (text[1] | 32) == "b" ? 2.0 : 0.0
+    if (base == 0.0) return parseFloat(text)
+    if (text.length > 14) return null
+    let value = 0.0
+    for (let i = 2; i < text.length; i++) {
+      const byte = text[i]
+      if (byte == "_") return null
+      value = value * base + (byte <= "9" ? byte - "0" : (byte | 32) - "a" + 10) as f64
+    }
+    return value
+  }
+  if (text.includes("_")) return null
+  return parseFloat(text[0] == "." ? `0${text}` : text[text.length - 1] == "." ? text.slice(0, text.length - 1) : text)
+}

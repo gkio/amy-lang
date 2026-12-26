@@ -1,0 +1,90 @@
+//! What rewritten code needs to run, for `lower.amy`. A chunk gets each function once, and only those that something in it calls.
+//! All of it is ES2015 itself.
+//!
+//! Many follow the runtime of esbuild (`internal/runtime/runtime.go`, Copyright (c) 2020 Evan Wallace, MIT license), since these
+//! have met more programs than any new ones could.
+
+/// The name and the value of each. A name stands in the text of others where they call it.
+export const HELPERS = [
+  ["__$symbol", `n=>Symbol[n]||Symbol.for("Symbol."+n)`],
+  ["__$type", `m=>{throw TypeError(m)}`],
+  ["__$pow", `(a,b)=>Math.pow(a,b)`],
+  // A field, which no setter of a parent may see.
+  ["__$field", `(o,k,v)=>k in o?Object.defineProperty(o,k,{enumerable:!0,configurable:!0,writable:!0,value:v}):o[k]=v`],
+  ["__$spread", `(o,f)=>{if(f!=null)for(let k of Reflect.ownKeys(f=Object(f)))Object.prototype.propertyIsEnumerable.call(f,k)&&__$field(o,k,f[k]);return o}`],
+  // The same with getters as they are.
+  ["__$props", `(o,f)=>{for(let k of Reflect.ownKeys(f))Object.defineProperty(o,k,Object.getOwnPropertyDescriptor(f,k));return o}`],
+  ["__$rest", `(f,x)=>{f==null&&__$type("Cannot destructure "+f);let o={};for(let k of Reflect.ownKeys(f=Object(f)))x.indexOf(k)<0&&Object.prototype.propertyIsEnumerable.call(f,k)&&__$field(o,k,f[k]);return o}`],
+  ["__$take", `(f,n)=>{let l=[];for(let x of f){l.push(x);if(l.length>=n)break}return l}`],
+  // What an expression is as the name of a property.
+  ["__$key", `k=>Reflect.ownKeys({[k]:0})[0]`],
+  ["__$async", `(t,a,g)=>new Promise((y,n)=>{let f=v=>{try{s(g.next(v))}catch(e){n(e)}},r=v=>{try{s(g.throw(v))}catch(e){n(e)}},s=x=>x.done?y(x.value):Promise.resolve(x.value).then(f,r);s((g=g.apply(t,a)).next())})`],
+  ["__$await", `function(p,s){this[0]=p;this[1]=s}`],
+  ["__$asyncGenerator", `(t,a,g)=>{let r=(k,v,y,n)=>{try{let x=g[k](v),w=(v=x.value)instanceof __$await,d=x.done;Promise.resolve(w?v[0]:v).then(z=>w?r(k==="return"?k:"next",v[1]?{done:z.done,value:z.value}:z,y,n):y({value:z,done:d})).catch(e=>r("throw",e,y,n))}catch(e){n(e)}},q,i={},m=k=>i[k]=x=>{let c=new Promise((y,n)=>{let u=()=>r(k,x,y,n);q?q.then(u):u()}),w,l=()=>{q===w&&(q=0)};q=w=c.then(l,l);return c};g=g.apply(t,a);i[__$symbol("asyncIterator")]=()=>i;m("next");m("throw");m("return");return i}`],
+  ["__$yieldAll", `v=>{let o=v[__$symbol("asyncIterator")],w=!1,m,i={};if(o==null){o=v[Symbol.iterator]();m=k=>i[k]=x=>o[k](x)}else{o=o.call(v);m=k=>i[k]=v=>{if(w){w=!1;if(k==="throw")throw v;return v}w=!0;return{done:!1,value:new __$await(new Promise(y=>{let x=o[k](v);x instanceof Object||__$type("Object expected");y(x)}),1)}}}i[Symbol.iterator]=()=>i;m("next");"throw"in o?m("throw"):i.throw=x=>{throw x};"return"in o&&m("return");return i}`],
+  ["__$forAwait", `(o,i,m)=>(i=o[__$symbol("asyncIterator")])?i.call(o):(o=o[Symbol.iterator](),i={},m=(k,f)=>(f=o[k])&&(i[k]=a=>new Promise((y,n)=>{a=f.call(o,a);let d=a.done;Promise.resolve(a.value).then(value=>y({value,done:d}),n)})),m("next"),m("return"),i)`],
+  // Private members. "Get" and "set" without a function mean a field, and with 0 something that cannot be done.
+  ["__$check", `(o,m,w)=>m.has(o)||__$type("Cannot "+w+" a private member of an object whose class did not declare it")`],
+  ["__$in", `(m,o)=>Object(o)!==o?__$type("Cannot use 'in' to look for a private member in "+String(o)):m.has(o)`],
+  ["__$get", `(o,m,g)=>(__$check(o,m,"read"),g===void 0?m.get(o):g?g.call(o):__$type("This private member has no getter"))`],
+  ["__$set", `(o,m,v,s)=>(__$check(o,m,"write"),s===void 0?m.set(o,v):s?s.call(o,v):__$type("This private member cannot be changed"),v)`],
+  ["__$add", `(o,m,v)=>m.has(o)?__$type("Cannot add the same private member twice"):m instanceof WeakSet?m.add(o):m.set(o,v)`],
+  ["__$method", `(o,m,f)=>(__$check(o,m,"call"),f)`],
+  ["__$wrap", `(o,m,s,g)=>({set _(v){__$set(o,m,v,s)},get _(){return __$get(o,m,g)}})`],
+  // `super.a` outside of the class. The first is what the method belongs to.
+  ["__$super", `(h,o,k)=>Reflect.get(Object.getPrototypeOf(h),k,o)`],
+  ["__$superSet", `(h,o,k,v)=>(Reflect.set(Object.getPrototypeOf(h),k,v,o)||__$type("Cannot change "+String(k)),v)`],
+  ["__$superWrap", `(h,o,k)=>({get _(){return __$super(h,o,k)},set _(v){__$superSet(h,o,k,v)}})`],
+  ["__$using", `(l,v,w)=>{if(v!=null){typeof v!="object"&&typeof v!="function"&&__$type("Object expected");let d,i;if(w)d=v[__$symbol("asyncDispose")];if(d==null){d=v[__$symbol("dispose")];if(w)i=d}typeof d!="function"&&__$type("Object not disposable");if(i)d=function(){try{i.call(this)}catch(e){return Promise.reject(e)}};l.push([w,d,v])}else if(w)l.push([w]);return v}`],
+  ["__$dispose", `(l,e,h)=>{let E=typeof SuppressedError=="function"?SuppressedError:function(e,s,m){let r=Error(m);r.name="SuppressedError";r.error=e;r.suppressed=s;return r},f=x=>e=h?new E(x,e,"An error was suppressed during disposal"):(h=!0,x),n=i=>{while(i=l.pop())try{let r=i[1]&&i[1].call(i[2]);if(i[0])return Promise.resolve(r).then(n,x=>(f(x),n()))}catch(x){f(x)}if(h)throw e};return n()}`],
+  ["__$template", `(c,r)=>Object.freeze(Object.defineProperty(c,"raw",{value:Object.freeze(r)}))`],
+  // Decorators. The list has the extra initializers of the class, its static methods and its other methods, then the metadata, and
+  // for each field its initializers and its extra ones. The flags are the kind, 8 for static and 16 for private.
+  ["__$decorators", `p=>[,,,Object.create(p!=null&&p[__$symbol("metadata")]||null)]`],
+  ["__$metadata", `(l,c)=>Object.defineProperty(c,__$symbol("metadata"),{enumerable:!0,configurable:!0,writable:!0,value:l[3]})`],
+  ["__$run", `(l,n,o,v)=>{for(let f of l[n>>1]||[])n&1?f.call(o):v=f.call(o,v);return v}`],
+  ["__$function", `f=>f!==void 0&&typeof f!="function"?__$type("Function expected"):f`],
+  ["__$decorate", `(l,f,name,d,t,x)=>{let g,r,o,c,a,k=f&7,s=!!(f&8),p=!!(f&16),j=k>3?l.length+1:k?s?1:2:0,w=["value","get","set"][k-1],b=k>3&&(l[j-1]=[]),e=l[j]||(l[j]=[]),q=k&&(!p&&!s&&(t=t.prototype),k<5&&(k>3||!p)&&Object.getOwnPropertyDescriptor(k<4?t:{get[name](){return __$get(this,x)},set[name](v){__$set(this,x,v)}},name));k==4&&(q.enumerable=!1);for(let i=d.length;i--;){o={};c={kind:["class","method","getter","setter","accessor","field"][k],name,metadata:l[3],addInitializer:(o=>f=>{o._&&__$type("Already initialized");e.push(__$function(f||null))})(o)};if(k){c.static=s;c.private=p;a=c.access={has:p?o=>__$in(t,o):o=>name in o};if(k!=3)a.get=p?o=>k==1?__$method(o,t,x):__$get(o,t,k==4?q.get:k==5?void 0:x):o=>o[name];if(k>2)a.set=p?(o,v)=>{__$set(o,t,v,k==4?q.set:k==5?void 0:x)}:(o,v)=>{o[name]=v}}r=(0,d[i])(k?k<4?p?x:q[w]:k>4?void 0:{get:q.get,set:q.set}:t,c);o._=1;if(k!=4||r===void 0)__$function(r)&&(k>4?b.unshift(r):k?p?x=r:q[w]=r:t=r);else if(typeof r!="object"||r===null)__$type("Object expected");else{__$function(g=r.get)&&(q.get=g);__$function(g=r.set)&&(q.set=g);__$function(g=r.init)&&b.unshift(g)}}k||__$metadata(l,t);q&&!p&&Object.defineProperty(t,name,q);return p?k==4?q:x:t}`],
+]
+
+/// The numbers of the helpers that `text` calls, and of those that they call.
+export function helpersIn(text: string): i64[] {
+  const found: i64[] = []
+  if (!text.includes("__$")) return found
+  let at = text.indexOf("__$") ?? text.length
+  while (at < text.length) {
+    let end = at + 3
+    while (end < text.length && (text[end] | 32) >= "a" && (text[end] | 32) <= "z") end++
+    const which = numberOf(text.slice(at, end))
+    if (which >= 0 && !found.includes(which)) found.push(which)
+    at = text.indexOf("__$", end) ?? text.length
+  }
+  for (let i = 0; i < found.length; i++) for (const one of helpersIn(HELPERS[found[i]][1])) if (!found.includes(one)) found.push(one)
+  return found
+}
+
+export function numberOf(name: string): i64 { return HELPERS.findIndex(one => one[0] == name) ?? -1 }
+
+/// Declares helpers, each by the name that it has in `names`, or its own.
+export function declared(which: i64[], names: string[]): string {
+  let out = ""
+  for (const one of which) out += `var ${names.length == 0 ? HELPERS[one][0] : names[one]}=${names.length == 0 ? HELPERS[one][1] : renamed(HELPERS[one][1], names)};`
+  return out
+}
+
+function renamed(text: string, names: string[]): string {
+  let out = ""
+  let from = 0
+  let at = text.indexOf("__$") ?? text.length
+  while (at < text.length) {
+    let end = at + 3
+    while (end < text.length && (text[end] | 32) >= "a" && (text[end] | 32) <= "z") end++
+    const which = numberOf(text.slice(at, end))
+    out.push(text.slice(from, at))
+    out.push(which < 0 ? text.slice(at, end) : names[which])
+    from = end
+    at = text.indexOf("__$", end) ?? text.length
+  }
+  out.push(text.slice(from, text.length))
+  return out
+}

@@ -12,7 +12,7 @@ export struct Origin { path: string, text: string, moves: Mark[] }
 
 const DIGITS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
-/// Goes through a text once and knows the line and the column, which counts as JavaScript does.
+/// Goes through a text and knows the line and the column, which counts as JavaScript does.
 struct Cursor {
   at: i64 = 0
   line: i64 = 0
@@ -27,6 +27,14 @@ struct Cursor {
         this.column = 0
       } else if (byte < 128 || byte >= 192) this.column += byte >= 240 ? 2 : 1
     }
+    if (this.at <= to) return
+    // Back to the start of the line where it is, and on from there.
+    while (this.at > to || this.at > 0 && text[this.at - 1] != "\n") {
+      this.at--
+      if (text[this.at] == "\n") this.line--
+    }
+    this.column = 0
+    this.go(text, to)
   }
 }
 
@@ -56,13 +64,16 @@ export function mapOf(made: string, spots: Spot[], originOf: (id: i64) => Origin
     let isNew = true
     for (const mark of marks) {
       let place = mark.from as i64
+      // Functions stand elsewhere now, so it can also go back.
+      while (move > 0 && moves[move].to > mark.from) move--
       while (move + 1 < moves.length && moves[move + 1].to <= mark.from) move++
       if (moves.length > 0 && moves[move].to <= mark.from) {
         place = moves[move].from as i64 + place - moves[move].to as i64
         // In a text that was put there.
-        if (move + 1 < moves.length && place > moves[move + 1].from as i64) place = moves[move + 1].from as i64
+        // What `lower.amy` has moved can be followed by something from further up.
+        if (move + 1 < moves.length && moves[move + 1].from >= moves[move].from && place > moves[move + 1].from as i64) place = moves[move + 1].from as i64
       }
-      if (place < from.at) continue
+      if (place > text.length) place = text.length
       from.go(text, place)
       to.go(made, start + mark.to as i64)
       if (!isNew && !mark.isName && to.line == line && from.line == lastLine && from.column == lastColumn) continue

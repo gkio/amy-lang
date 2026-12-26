@@ -84,3 +84,37 @@ export function isName(a: string, b: string): bool {
   for (let i = 0; i < a.length; i++) if ((a[i] | 32) != (b[i] | 32)) return false
   return true
 }
+
+/// Lets the server of the plugins answer a request, on `port` of this computer. If it does not want to, returns the address that is
+/// asked for then, which may be another one by now. Nothing if the answer is given.
+export function consult(mut socket: Socket, port: i64, head: string, body: string, length: i64): string throws {
+  let other = try connectTo(port, "127.0.0.1")
+  const lines = head.split("\r\n")
+  let out = `${lines[0]}\r\nConnection: close\r\n`
+  for (let i = 1; i < lines.length; i++) if (lines[i] != "" && !isName(lines[i].slice(0, lines[i].indexOf(":") ?? 0), "connection")) out.push(`${lines[i]}\r\n`)
+  try other.write(`${out}\r\n`)
+  let sent = body.length < length ? body.length : length
+  try other.write(body.slice(0, sent))
+  let part = ""
+  while (sent < length) {
+    part.clear()
+    const count = try socket.read(mut part)
+    if (count == 0) return ""
+    try other.write(part)
+    sent += count
+  }
+  let answer = ""
+  while (answer.indexOf("\r\n\r\n") == null) if (try other.read(mut answer) == 0) break
+  const mark = "\r\nx-amybuild-next: "
+  const at = answer.indexOf(mark)
+  if (at != null) return answer.slice(at + mark.length, answer.indexOf("\r\n", at + 2) ?? answer.length).clone()
+  try {
+    try socket.write(answer)
+    while (true) {
+      part.clear()
+      if (try other.read(mut part) == 0) return ""
+      try socket.write(part)
+    }
+  } catch (gone) {}
+  return ""
+}

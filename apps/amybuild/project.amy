@@ -4,26 +4,34 @@ import { Channel, Sender } from "channels"
 import { FileInfo, FileWatcher, fileInfo, openFile, readFile, readFolder, remove, watchFiles } from "fs"
 import { Group } from "tasks"
 import { client } from "./client"
-import { EnvPlan, environment } from "./env"
+import { mimeOf } from "./data"
+import { Memory, recall } from "./memory"
+import { EnvPlan, environment, withSettings } from "./env"
+import { isFolder, keptAt, makeFolder } from "./folders"
 import { Graph, Change, Type } from "./graph"
-import { Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
-import { allFrom, bundleOf, mapOf } from "./page"
+import { WORKER_PAGE, Form, Unit, findCircles, link, newUnit, shapeOf } from "./link"
+import { lackOf, allFrom, bundleOf, mapOf } from "./page"
+import { Loaded, News, Phase, Reply } from "./news"
 import { Pack, Packer, emptyPack, newPacker, openPack } from "./pack"
-import { SassFile, compile } from "../sass/compile"
+import { Notes, Plugins, notesOf } from "./plugins"
+import { Note, SassFile, compile } from "../sass/compile"
 import { namesOf } from "../sass/names"
-import { Sheet } from "../sass/sheet"
-import { Read, isSass, languageOf, read, readJs, typeOf } from "./read"
-import { EMPTY, Resolver, Way, filesOf, folderOf, joined, newResolver, realOf } from "./resolve"
+import { parse as parseSass } from "../sass/parse"
+import { Kind, Sheet } from "../sass/sheet"
+import { Read, isSass, languageOf, plainRead, read, readJs, typeOf } from "./read"
+import { realOf } from "./real"
+import { EMPTY, Resolver, isOfNode, Way, filesOf, folderOf, joined, newResolver } from "./resolve"
 import { Link, Part, scanPage } from "./scan"
 import { Glob, Script, Use, expand, problemAt } from "./script"
 import { Known, open } from "./source"
+import { Define, Test, testOf } from "./settings"
 import { hashOf } from "./stamp"
-import { asksOf, sheetOf } from "./style"
+import { Ask, asksOf, sheetOf, spelled } from "./style"
 import { Options } from "./types"
-import { decode, isElsewhere, isExternal, joinPath, plain, urlOf } from "./url"
+import { Short } from "./places"
+import { decode, isElsewhere, isExternal, joinPath, plain, queryOf, urlOf, wantedAs } from "./url"
 
 extern function getpid(): i32
-extern function mkdir(path: Ptr<u8>, mode: i32): i32
 
 /// What is known of the file of a module.
 struct State {
@@ -50,16 +58,29 @@ struct State {
   sheet: i64 = -1
   needs: i64[] = []
   styled: bool = false
+  /// What a plugin has made of it, such as `ts` for a file whose ending says nothing.
+  kind: string = ""
+  /// A plugin said that nobody needs it whose names nobody uses.
+  calm: bool = false
+  /// A script or a page wants it.
+  asked: bool = false
+  /// Its text comes from plugins, so only they can say what a change of the file means.
+  plugged: bool = false
 }
 
 /// A module as a page gets it later than the others.
 export struct Text { id: i64, path: string, text: string }
-struct Answer { id: i64, code: Text[] }
+struct Answer { id: i64, code: Text[], at: i64 = 0 }
 
-/// What many threads read at once.
-struct Job { id: i64, path: string, file: string, options: Options, to: Sender<Loaded> }
-/// `kept` says that the text comes from the pack. If a new one is made, `raw` is what is in the file.
-struct Loaded { id: i64, found: bool = false, content: Read = {}, info: FileInfo = { size: -1, modified: 0, changed: 0 }, kept: bool = false, raw: string = "" }
+/// What many threads read at once. A `text` that is there already is not read again.
+struct Job { id: i64, path: string, file: string, options: Options, text: string | null = null, until: Phase = Phase.Whole, to: Sender<News> }
+
+/// What a question to the plugins was about, the last digit of its number. The rest is the module.
+enum Step { Load, Early, Late, Find, FindLate, Style, Post, Page }
+const STEPS = 8
+
+/// A module that waits until plugins have said where its imports lead.
+struct Paused { id: i64, content: Read, specs: string[] }
 
 /// A few looks after a change, so that it covers the coarsest clock of a file system. Only if it does not tell itself.
 const RECHECKS = 4
@@ -75,7 +96,17 @@ const DEAF_LOOKS = 40
 
 const PAGE = "/@amybuild/page"
 /// In front of the whole path of a file that is not below the root, such as a package.
-const OUTSIDE = "/@fs"
+export const OUTSIDE = "/@fs"
+/// In front of what a plugin calls a module that is no file. A zero byte in it is written as a word.
+const VIRTUAL = "/@id/"
+const ZERO = "__x00__"
+const ENV = "import.meta.env."
+
+/// What MSW, which answers requests in the page itself, has as a plugin for Vite: `import { network } from "virtual:msw"`, and the
+/// script of its worker beside the page.
+const MOCKS = "virtual:msw"
+export const MOCKS_PATH = "/@amybuild/msw"
+export const WORKER = "mockServiceWorker.js"
 
 /// `path` is that of the page, if it is one.
 export struct Page { body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8", path: string = "" }
@@ -87,6 +118,28 @@ export struct Project {
   /// For a production build: what is the same in each run of the program.
   known: Known | null = null
   env: EnvPlan = {}
+  plugins: Plugins = {}
+  /// Where plugins have said that names lead, by the module and the name. As the host says it, or nothing if they do not know.
+  given: Map<string, string>
+  paused: Paused[] = []
+  /// Modules that a change goes back to the plugins for, and those that need a file that they do not import.
+  redone: i64[] = []
+  followers: Map<i64, i64[]>
+  /// What an edit is not about, and what else it is, as plugins see it.
+  quiet: i64[] = []
+  forced: i64[] = []
+  /// Files that only plugins wait for, and those that the settings come from.
+  outside: Map<i64, string>
+  /// What is not part of the result.
+  outsiders: Test[] = []
+  shorts: Short[] = []
+  /// Modules that somebody needs who cannot say so right then.
+  asked: i64[] = []
+  sources: i64[] = []
+  /// Scripts of pages that are still to be looked at.
+  later: Paused[] = []
+  /// How scripts write the names of CSS modules, for `spelled`.
+  cssNames: string = ""
   units: Unit[] = []
   states: State[] = []
   /// Mistakes in files, and names that lead nowhere.
@@ -121,8 +174,16 @@ export struct Project {
   cursor: i64 = 0
   /// Files that are gone or empty, but maybe only for a moment.
   waiting: i64[] = []
+  /// The script of the worker of MSW, if a module asked for it.
+  worker: string = ""
+  /// Where the page stands on its server.
+  base: string = "/"
   /// The files of the last run were looked at, which only helps once.
   unpacked: bool = false
+  /// What an `import()` leads to is only read when a page asks for it.
+  isLazy: bool = false
+  /// What may be a mistake, but maybe not.
+  hints: string[] = []
   /// The system refused to watch something, so only asking finds changes there.
   deaf: bool = false
 
@@ -148,11 +209,21 @@ export struct Project {
     if (path.startsWith(`${OUTSIDE}/`)) {
       const id = this.graph.ids.get(path)
       if (id == null || this.units[id].form != Form.Url || !readInto(this.states[id].file, mut this.buffer)) return { body: "Not found", status: 404 }
-      return { body: this.buffer.clone(), type: mime(path) }
+      return { body: this.buffer.clone(), type: mimeOf(path) }
     }
-    const found = find(this.root, path) ?? find(this.root, `/public${path}`)
-    if (found == null) return { body: "Not found", status: 404 }
-    const type = mime(found)
+    if (isBundle && path.endsWith(WORKER_PAGE)) {
+      const id = this.graph.ids.get(path)
+      if (id == null) return { body: "Not found", status: 404 }
+      if (isMap) return { body: this.sourceMap(id), type: "application/json" }
+      this.connect()
+      return { body: this.bundle(id), type: "text/javascript; charset=utf-8" }
+    }
+    // A script can want it as it is, although it is a module as well.
+    if (path.endsWith(".wasm") && find(this.root, path) != null && readInto(this.fileOf(path), mut this.buffer)) return { body: this.buffer.clone(), type: mimeOf(path) }
+    const open = this.plugins.settings.publicDir
+    const found = find(this.root, path) ?? (open == "" ? null : open.startsWith("/") ? this.lent(open, path) : find(this.root, `/${open}${path}`))
+    if (found == null) return path == `/${WORKER}` && this.worker != "" && readInto(this.worker, mut this.buffer) ? { body: this.buffer.clone(), type: mimeOf(path) } : { body: "Not found", status: 404 }
+    const type = mimeOf(found)
     if (typeOf(found) == Type.Page) {
       const id = this.prepare(found)
       if (isMap) return { body: this.sourceMap(id), type: "application/json" }
@@ -181,16 +252,39 @@ export struct Project {
     this.states[id].modified = info.modified
   }
 
+  /// What a page lacks to run the module `id`, which an `import()` leads to. `have` are the modules that it has.
+  mut opened(id: i64, have: u8[]): Page {
+    if (id < 0 || id >= this.units.length) return { body: "Not found", status: 404 }
+    if (this.units[id].asleep) this.wake([id])
+    this.connect()
+    const ids = lackOf(this.units, id, have)
+    // Those that offer more since then, because somebody asks for it now.
+    for (const one of this.fresh) if (!ids.includes(one)) ids.push(one)
+    return { body: JSON.stringify({ id, code: this.texts(ids), at: this.version } as Answer), type: "application/json" }
+  }
+
+  /// Reads modules that nobody has asked for until now, with all that they need.
+  mut wake(ids: i64[]) {
+    // The new ones no page can have in an older version.
+    const had = this.units.map(unit => unit.code.text != "")
+    for (const id of ids) this.units[id].asleep = false
+    this.crawl(ids.map(x => x))
+    this.connect()
+    this.fresh = this.fresh.filter(one => one < had.length && had[one])
+    // Whoever looks for changes sleeps now, and would only hear of the first edit much later.
+    for (let i = 0; i < WATCHES && this.known == null && this.unwatched.length > 0; i++) {
+      const id = this.unwatched.pop() ?? 0
+      this.watch(id)
+      this.waiting.push(id)
+    }
+  }
+
   /// Reads a page or a style sheet with all that it needs, if that has not happened yet.
   mut prepare(path: string): i64 {
     const id = this.idOf(path)
     this.graph.modules[id].entry = true
     if (this.states[id].loaded) return id
-    const known = this.states.length
-    this.crawl([id])
-    this.connect()
-    // The new ones no page can have in an older version.
-    this.fresh = this.fresh.filter(one => one < known && one != id)
+    this.wake([id])
     return id
   }
 
@@ -220,15 +314,44 @@ export struct Project {
   mut idOf(path: string): i64 {
     const id = this.graph.id(path, isExternal(path) ? Type.External : typeOf(path))
     if (id == this.states.length) {
-      this.states.push({ file: isExternal(path) ? "" : this.fileOf(path) })
+      const isFile = !isExternal(path) && !path.startsWith(VIRTUAL)
+      this.states.push({ file: isFile ? this.fileOf(path) : "" })
+      if (!isExternal(path) && this.isPlugged(path)) {
+        this.states[id].plugged = true
+        // Whatever it is, plugins make a script of it.
+        if (this.graph.modules[id].type == Type.Other) this.graph.modules[id].type = Type.Script
+      }
       this.units.push(newUnit(path))
     }
     return id
   }
 
+  /// What plugins call a module: its whole path with what is behind the `?`, or the name that they have given it.
+  nameOf(path: string): string {
+    if (path.startsWith(VIRTUAL)) return path.slice(VIRTUAL.length, path.length).replaceAll(ZERO, "\0")
+    return path.startsWith(`${OUTSIDE}/`) ? path.slice(OUTSIDE.length, path.length).clone() : `${this.root}${path}`
+  }
+  /// And back.
+  pathOfName(name: string): string {
+    return name.startsWith("/") && fileInfo(name.slice(0, name.indexOf("?") ?? name.length)) != null ? this.pathOf(name) : `${VIRTUAL}${name.replaceAll("\0", ZERO)}`
+  }
+  /// Whether plugins may want to have a say in it.
+  isPlugged(path: string): bool {
+    if (path.startsWith(VIRTUAL)) return true
+    if (path == EMPTY || path.includes("#")) return false
+    if (this.isForeign(path) || this.plugins.settings.postcss && typeOf(path) == Type.Style) return true
+    if (!this.plugins.touch()) return false
+    if (queryOf(path) != "") return false
+    return this.plugins.want(this.nameOf(path))
+  }
+
+  /// A style sheet in a language that only JavaScript knows here.
+  isForeign(path: string): bool { return path.endsWith(".less") || path.endsWith(".styl") || path.endsWith(".stylus") }
+
   /// Where the module is on disk, and back.
   fileOf(path: string): string {
-    const own = plain(path)
+    const all = plain(path)
+    const own = all.slice(0, all.indexOf("?") ?? all.length)
     return own.startsWith(`${OUTSIDE}/`) ? own.slice(OUTSIDE.length, own.length).clone() : `${this.root}${own}`
   }
   pathOf(file: string): string {
@@ -237,38 +360,103 @@ export struct Project {
 
   /// What a script says about its language, without the text of `buffer` being JavaScript already.
   mut optionsOf(file: string): Options {
-    if (languageOf(file) == null) return {}
+    if (languageOf(file) == null) return this.shorts.length == 0 ? {} : { shorts: this.shorts.map(one => ({ name: one.name.clone(), path: one.path.clone() } as Short)) }
     let options = this.resolver.options(file)
     options.production = this.known != null
+    if (this.plugins.settings.jsxImportSource != "") options.source = this.plugins.settings.jsxImportSource.clone()
     options.refresh = !options.production && !isPackaged(file)
+    const { settings } = this.plugins
+    for (const one of this.shorts) options.shorts.push({ name: one.name.clone(), path: one.path.clone() })
+    if (settings.jsxRuntime != "") options.runtime = settings.jsxRuntime.clone()
+    if (settings.jsxFactory != "") options.factory = settings.jsxFactory.clone()
+    if (settings.jsxFragment != "") options.fragment = settings.jsxFragment.clone()
+    if (settings.inject != "" && !isPackaged(file) && (file.endsWith(".jsx") || file.endsWith(".tsx"))) options.inject = settings.inject.clone()
+    return options
+  }
+  /// The same for a module. Only a sheet that is no part of another one starts with what the settings say.
+  mut optionsFor(id: i64): Options {
+    let options = this.optionsOf(this.states[id].file)
+    const more = this.plugins.settings.additionalData
+    if (more != "" && this.states[id].asked && isSass(this.units[id].path)) options.inject = more.includes("//") ? more.clone() : more.replaceAll("\n", " ")
     return options
   }
   /// The file in `buffer` as the browser understands it, or why it cannot.
-  mut made(id: i64): Read { return read(this.units[id].path, this.buffer.clone(), this.optionsOf(this.states[id].file), null) }
+  mut made(id: i64): Read {
+    const isPage = this.graph.modules[id].type == Type.Page
+    return read(this.units[id].path, isPage ? this.filled(this.buffer) : this.buffer.clone(), this.optionsOf(this.states[id].file), null, this.plugins.settings.define)
+  }
+  /// A file of a public folder that is somewhere else.
+  mut lent(open: string, path: string): string | null {
+    const inside = `${this.root}/`
+    if (open.startsWith(inside)) return find(this.root, `${open.slice(inside.length - 1, open.length)}${path}`)
+    if (find(open, path) == null) return null
+    const id = this.idOf(`${OUTSIDE}${open}${path}`)
+    this.units[id].form = Form.Url
+    return `${OUTSIDE}${open}${path}`
+  }
+
+  /// What a page says in vain.
+  mut doubtPage(id: i64, text: string) {
+    const path = this.units[id].path.clone()
+    for (const prefix of this.env.prefixes.length == 0 ? ["VITE_"] : this.env.prefixes.map(x => x.clone())) {
+      const at = text.indexOf(`%${prefix}`)
+      const end = at == null ? null : text.indexOf("%", at + 1)
+      if (at != null && end != null && end - at < 100) this.hint(`${path}: there is no setting ${text.slice(at + 1, end)}`)
+    }
+    const at = text.indexOf("<script src=")
+    if (at != null) {
+      const tag = text.slice(at, text.indexOf(">", at) ?? text.length)
+      const parts = tag.split(tag.includes("\"") ? "\"" : "'")
+      if (parts.length > 1 && !isExternal(parts[1]) && !tag.includes("module") && !this.isPublic(joinPath(path, parts[1]) ?? "/")) this.hint(`${path}: the script ${parts[1]} is only part of the result with type="module"`)
+    }
+  }
+
+  /// A page with its settings.
+  filled(text: string): string { return withSettings(text, this.env, this.root, this.known == null, this.base) }
 
   /// Reads modules and all that they import. Whatever is ready first is looked at first, so that nobody waits for a large
   /// file but those that need it. The numbers of modules differ from one time to the next.
   mut crawl(own ids: i64[]) {
     let wanted = ids
     const known = sharedOf(this.known)
-    let done = new Channel<Loaded>(256)
+    const defines: Define[] = []
+    for (const one of this.plugins.settings.define) if (!one.name.startsWith(ENV)) defines.push({ name: one.name.clone(), value: one.value.clone() })
+    let done = new Channel<News>(256)
     const place = this.unpacked ? "" : packOf(this.root, this.known == null)
     this.unpacked = true
-    const pack = place == "" ? emptyPack() : openPack(place)
+    let pack = emptyPack()
+    if (place != "") {
+      const isEmpty = this.resolver.memory.facts.size == 0
+      const sign = this.resolver.sign.clone()
+      let kept = [true, false].parallelMap(isPack => isPack ? ({ pack: openPack(place) } as Kept) : ({ memory: isEmpty ? recall(`${place}${sign}.paths`) : null } as Kept))
+      let { memory } = kept.pop() ?? {}
+      if (memory != null) this.resolver.memory = memory
+      let { pack: opened } = kept.pop() ?? {}
+      if (opened != null) pack = opened
+    }
     let packer: Packer | null = place != "" && pack.places.size == 0 ? newPacker() : null
     const isNew = packer != null
     let missed = 0
     let all = 0
     const group = new Group()
+    // How many files and answers are still to come.
     let open = 0
+    let jobs: Job[] = []
     while (true) {
       while (wanted.length > 0) {
         const id = wanted.pop() ?? 0
-        const file = this.states[id].file
-        this.enter(file)
-        const job: Job = { id, path: this.units[id].path.clone(), file: file.clone(), options: this.optionsOf(file), to: done.sender() }
-        group.task(own => load(own, known, pack, isNew), job)
-        open++
+        this.enter(this.states[id].file)
+        if (this.begin(id, done.sender(), mut jobs)) open++
+      }
+      while (this.later.length > 0) {
+        const one = this.later.pop()
+        if (one != null && this.connectNames(one, Step.Find, done.sender(), mut wanted)) open++
+      }
+      while (this.asked.length > 0) wanted.push(this.asked.pop() ?? 0)
+      if (wanted.length > 0) continue
+      while (jobs.length > 0) {
+        const job = jobs.pop()
+        if (job != null) group.task(own => load(own, known, defines, pack, isNew), job)
       }
       if (open == 0) {
         this.compileSheets(mut wanted)
@@ -279,26 +467,275 @@ export struct Project {
         }
         // The next run makes a new one.
         else if (place != "" && missed > 20 && missed > all / 10) try { try remove(place) } catch {}
+        this.plugins.keep(false)
+        // What an `import()` has asked for later is found again next time, too.
+        if (place != "" || this.isLazy) this.resolver.memory.keep(`${packOf(this.root, this.known == null)}${this.resolver.sign}.paths`)
         return
       }
       open--
-      all++
-      let next: Loaded | null = null
+      let next: News | null = null
       try { next = try done.receive() } catch {}
       if (next == null) return
-      const id = next.id
-      this.unwatched.push(id)
-      this.states[id].size = next.info.size
-      this.states[id].modified = next.info.modified
-      this.states[id].loaded = next.found
-      this.states[id].gone = !next.found
-      this.units[id].missing = !next.found
-      if (!next.found) continue
-      if (!next.kept) missed++
-      if (packer != null) packer.add(this.states[id].file, next.info, next.raw)
-      let { content } = next
-      this.accept(id, content, mut wanted)
+      let { loaded, reply } = next
+      if (reply != null) {
+        if (this.answered(reply, done.sender(), mut jobs, mut wanted)) open++
+        continue
+      }
+      if (loaded == null) continue
+      const id = loaded.id
+      // The first that is heard of the file. What comes later was made of its text.
+      if (loaded.info.size >= 0 || !loaded.found) {
+        all++
+        this.unwatched.push(id)
+        this.states[id].size = loaded.info.size
+        this.states[id].modified = loaded.info.modified
+        this.states[id].loaded = loaded.found
+        this.states[id].gone = !loaded.found
+        this.units[id].missing = !loaded.found
+        if (!loaded.found) continue
+        if (!loaded.kept) missed++
+        if (packer != null) packer.add(this.states[id].file, loaded.info, loaded.raw)
+      }
+      let { content, phase } = loaded
+      if (phase == Phase.Raw) {
+        if (this.early(id, content.text, done.sender(), mut jobs)) open++
+      } else if (phase == Phase.Plain && content.script.error == "") {
+        if (this.late(id, content.text, done.sender(), mut jobs)) open++
+      } else {
+        if (this.graph.modules[id].type == Type.Page) {
+          if (this.plugins.has("transformIndexHtml")) {
+            const parts = [this.known == null ? "all" : "pre", this.units[id].path.clone(), this.states[id].file.clone(), content.text.clone()]
+            this.paused.push({ id, content, specs: [] })
+            if (this.ask(id, "page", parts, Step.Page, done.sender())) open++
+            continue
+          }
+          content.text = this.filled(content.text)
+          this.doubtPage(id, content.text)
+        }
+        if (this.states[id].plugged && languageOf(this.units[id].path) != null) content.script.typed = true
+        if (this.connectNames({ id, content, specs: [] }, Step.Find, done.sender(), mut wanted)) open++
+      }
     }
+  }
+
+  // ---- plugins ----
+  //
+  // Each of these takes a module one step further, and says whether something is still to come for it: a file, or an answer.
+
+  /// Reads a module, or lets a plugin say what is in it.
+  mut begin(id: i64, own to: Sender<News>, mut jobs: Job[]): bool {
+    const file = this.states[id].file.clone()
+    if (!this.states[id].plugged) {
+      jobs.push({ id, path: this.units[id].path.clone(), file: file.clone(), options: this.optionsFor(id), to })
+      return true
+    }
+    const path = this.units[id].path.clone()
+    const name = this.nameOf(path)
+    this.states[id].kind = ""
+    this.states[id].loaded = true
+    const info = file == "" ? null : fileInfo(file)
+    if (info != null) {
+      this.states[id].size = info.size
+      this.states[id].modified = info.modified
+    }
+    // Pictures and the like are taken by Vite itself, before any plugin that does not want to be the first.
+    const isFirst = isShown(path)
+    if (this.plugins.loads.wants(name, true) || !isFirst && this.plugins.loads.wants(name, false)) {
+      this.unwatched.push(id)
+      return this.ask(id, "load", [name, isFirst ? "early" : "all"], Step.Load, to)
+    }
+    return this.readRaw(id, to, mut jobs)
+  }
+
+  mut readRaw(id: i64, own to: Sender<News>, mut jobs: Job[]): bool {
+    const file = this.states[id].file.clone()
+    if (file == "") return this.fail(id, `no plugin has said what is in "${this.nameOf(this.units[id].path).replaceAll("\0", "")}"`)
+    jobs.push({ id, path: this.units[id].path.clone(), file, options: {}, until: Phase.Raw, to })
+    return true
+  }
+
+  mut ask(id: i64, op: string, own parts: string[], step: Step, own to: Sender<News>): bool {
+    if (this.plugins.ask(op, parts, id * STEPS + step as i64, to)) return true
+    return this.fail(id, "this needs a plugin, but nothing runs them")
+  }
+
+  mut fail(id: i64, problem: string): bool {
+    this.errors.set(id, `${this.units[id].path}: ${problem}`)
+    this.states[id].loaded = true
+    this.states[id].broken = " "
+    this.units[id].stale = this.units[id].form == Form.None
+    this.dirty = true
+    return false
+  }
+
+  /// Whether only plugins know what this is.
+  isOdd(id: i64): bool { return typeOf(this.units[id].path) == Type.Other }
+
+  /// The text as it is, before anybody has looked at it.
+  mut early(id: i64, own text: string, own to: Sender<News>, mut jobs: Job[]): bool {
+    const name = this.nameOf(this.units[id].path)
+    const isOdd = this.isOdd(id)
+    if (this.plugins.transforms.wants(name, true, text) || isOdd && this.plugins.transforms.wants(name, false, text)) {
+      this.paused.push({ id, content: { text: text.clone() }, specs: [] })
+      return this.ask(id, "transform", [name, isOdd ? "all" : "early", text], Step.Early, to)
+    }
+    return this.compiled(id, text, to, mut jobs)
+  }
+
+  /// Without types, if a plugin wants to see it like that, or with all there is to know.
+  mut compiled(id: i64, own text: string, own to: Sender<News>, mut jobs: Job[]): bool {
+    const path = this.units[id].path.clone()
+    const file = this.states[id].file.clone()
+    if (this.isOdd(id)) {
+      const kind = this.states[id].kind.clone()
+      if (kind == "") {
+        // Nobody wanted it after all, so only its address matters.
+        this.graph.modules[id].type = Type.Other
+        this.units[id].form = Form.Url
+        if (this.known == null) this.units[id].text = this.base.slice(0, this.base.length - 1).clone()
+        this.states[id].plugged = false
+        this.dirty = true
+        this.units[id].stale = true
+        if (file != "") this.serve(id)
+        return false
+      }
+      if (kind == "css") this.graph.modules[id].type = Type.Style
+      const named = `${path}.${kind}`
+      jobs.push({ id, path: named, file, options: this.optionsOf(named), text: kind == "json" ? `export default ${text}` : text, to })
+      return true
+    }
+    const isScript = typeOf(path) == Type.Script
+    if (this.isForeign(path)) return this.ask(id, "style", [path.endsWith(".less") ? "less" : "styl", this.nameOf(path), text], Step.Style, to)
+    // What is Sass has to be CSS first.
+    if (this.plugins.settings.postcss && typeOf(path) == Type.Style && !isSass(path)) return this.ask(id, "postcss", [this.nameOf(path), text], Step.Post, to)
+    const until = isScript && this.plugins.transforms.wants(this.nameOf(path), false) ? Phase.Plain : Phase.Whole
+    jobs.push({ id, path, file, options: this.optionsOf(file == "" ? this.units[id].path : file), text, until, to })
+    return true
+  }
+
+  /// JavaScript, for the plugins that come after types are gone.
+  mut late(id: i64, own text: string, own to: Sender<News>, mut jobs: Job[]): bool {
+    const name = this.nameOf(this.units[id].path)
+    if (this.plugins.transforms.wants(name, false, text)) {
+      this.paused.push({ id, content: { text: text.clone() }, specs: [] })
+      return this.ask(id, "transform", [name, "late", text], Step.Late, to)
+    }
+    this.finish(id, text, to, mut jobs)
+    return true
+  }
+
+  mut finish(id: i64, own text: string, own to: Sender<News>, mut jobs: Job[]) {
+    jobs.push({ id, path: `${this.units[id].path}.js`, file: this.states[id].file.clone(), options: {}, text, to })
+  }
+
+  /// What plugins have said to a question of one of the steps above.
+  mut answered(own reply: Reply, own to: Sender<News>, mut jobs: Job[], mut next: i64[]): bool {
+    let { tag, problem, parts } = reply
+    const id = tag / STEPS
+    const step = tag % STEPS
+    let waited: Paused | null = null
+    const at = this.paused.findIndex(one => one.id == id)
+    if (at != null) {
+      this.paused.swap(at, this.paused.length - 1)
+      waited = this.paused.pop()
+    }
+    if (problem != "") return this.fail(id, problem)
+    if (step == Step.Find as i64 || step == Step.FindLate as i64) {
+      if (waited == null) return false
+      const path = this.units[id].path.clone()
+      for (let i = 0; i < waited.specs.length && i < parts.length; i++) this.given.set(`${path}\0${waited.specs[i]}`, parts[i].clone())
+      waited.specs.clear()
+      return this.connectNames(waited, step == Step.Find as i64 ? Step.FindLate : Step.Load, to, mut next)
+    }
+    if (step == Step.Page as i64) {
+      if (waited == null || parts.length == 0) return false
+      waited.content.text = this.filled(parts[0])
+      return this.connectNames(waited, Step.Find, to, mut next)
+    }
+    if (parts.length > 0) this.note(id, notesOf(parts[0]))
+    if (step == Step.Style as i64 || step == Step.Post as i64) {
+      if (parts.length < 2) return this.fail(id, "there is no style sheet")
+      if (step == Step.Style as i64 && this.plugins.settings.postcss) return this.ask(id, "postcss", [this.nameOf(this.units[id].path), parts[1].clone()], Step.Post, to)
+      jobs.push({ id, path: `${this.units[id].path}.css`, file: "", options: {}, text: parts[1].clone(), to })
+      return true
+    }
+    if (step == Step.Load as i64) {
+      if (parts.length < 2) return this.readRaw(id, to, mut jobs)
+      if (this.states[id].kind == "") this.states[id].kind = "js"
+      return this.early(id, parts[1].clone(), to, mut jobs)
+    }
+    const isNew = parts.length > 2 && parts[2] == "1"
+    if (isNew && this.states[id].kind == "") this.states[id].kind = "js"
+    const text = isNew ? parts[1].clone() : waited == null ? "" : waited.content.text.clone()
+    if (step == Step.Early as i64) return this.compiled(id, text, to, mut jobs)
+    this.finish(id, text, to, mut jobs)
+    return true
+  }
+
+  /// What plugins say besides the text.
+  mut note(id: i64, notes: Notes) {
+    if (notes.type != "") this.states[id].kind = notes.type.clone()
+    if (notes.calm) this.states[id].calm = true
+    if (this.known != null) return
+    for (const file of notes.deps) {
+      const watch = this.watcher.add(file)
+      if (watch >= 0) this.follow(watch, id)
+    }
+  }
+
+  /// A change of this file is one of the module too.
+  mut follow(watch: i64, id: i64) {
+    let ids = (this.followers.get(watch) ?? []).map(x => x)
+    if (ids.includes(id)) return
+    ids.push(id)
+    this.followers.set(watch, ids)
+  }
+
+  /// Asks where the names lead that the module imports, as far as plugins may know, and then takes it. `step` is the next
+  /// question: first those are asked who come before AmyBuild, and then the others about what it has not found.
+  mut connectNames(own one: Paused, step: Step, own to: Sender<News>, mut next: i64[]): bool {
+    const id = one.id
+    const path = this.units[id].path.clone()
+    const isStyle = this.graph.modules[id].type == Type.Style
+    let now = step
+    while (now != Step.Load) {
+      const isFirst = now == Step.Find
+      if (!this.plugins.resolves.any(isFirst)) {
+        now = isFirst ? Step.FindLate : Step.Load
+        continue
+      }
+      const specs: string[] = []
+      const all = isStyle ? one.content.asks.map(ask => ask.spec.clone()) : one.content.script.requests.map(request => request.spec.clone())
+      for (const spec of all) {
+        if (specs.includes(spec) || isElsewhere(spec) || !this.plugins.resolves.wants(this.resolver.renamed(spec), isFirst)) continue
+        const old = this.given.get(`${path}\0${spec}`)
+        if (old != null && old != "") continue
+        if (!isFirst && this.isKnown(path, spec, isStyle ? Way.Style : Way.Import)) continue
+        specs.push(spec)
+      }
+      if (specs.length == 0) {
+        now = isFirst ? Step.FindLate : Step.Load
+        continue
+      }
+      const parts = [path.startsWith("/@amybuild/") ? "" : this.nameOf(path), isFirst ? "early" : "late"]
+      for (const spec of specs) parts.push(this.resolver.renamed(spec))
+      one.specs = specs
+      this.paused.push(one)
+      return this.ask(id, "resolve", parts, now, to)
+    }
+    let { content } = one
+    const before = this.units[id].text.clone()
+    const isAgain = (this.states[id].plugged || this.plugins.isBusy()) && this.units[id].form != Form.None
+    const isGood = this.accept(id, content, mut next)
+    if (isGood && isAgain && before != this.units[id].text && !this.held.includes(id)) this.held.push(id)
+    return false
+  }
+
+  /// Whether AmyBuild finds this by itself.
+  mut isKnown(from: string, spec: string, way: Way): bool {
+    if (spec == MOCKS) return true
+    const name = way == Way.Style ? spec : spec.slice(0, spec.indexOf("?") ?? spec.length)
+    return this.resolver.find(this.fileOf(from), this.resolver.whole(name), way) != null
   }
 
   /// Takes a new version of a module, and puts what it imports for the first time into `next`. False, with an entry in
@@ -312,7 +749,7 @@ export struct Project {
     const type = this.graph.modules[id].type
     const path = this.graph.modules[id].path.clone()
     const before = shapeOf(this.units[id])
-    let { text, script, source } = content
+    let { text, script, source, asks } = content
     let problem = script.error == "" ? "" : `${path}:${script.error}`
     const targets: i64[] = []
     const accepts: i64[] = []
@@ -331,7 +768,15 @@ export struct Project {
     }
     if (type == Type.Script && problem == "") {
       for (const request of script.requests) {
-        let to = this.resolve(path, request.spec, request.use == Use.Require ? Way.Require : Way.Import, mut next)
+        let to = -1
+        if (request.use == Use.Dynamic && this.isLazy) {
+          let later: i64[] = []
+          to = this.seek(path, request.spec, Way.Import, mut later)
+          for (const one of later) {
+            if (one == to && !this.units[one].missing && this.units[one].form == Form.None) this.units[one].asleep = true
+            else next.push(one)
+          }
+        } else to = this.resolve(path, request.spec, request.use == Use.Require ? Way.Require : Way.Import, mut next)
         if (to < 0 && request.use == Use.Require) {
           // Code for Node looks whether something is there, and only needs an error if not.
           to = this.idOf(`${OUTSIDE}/missing/${request.spec}`)
@@ -373,7 +818,7 @@ export struct Project {
       }
       this.units[id].form = script.common ? Form.Common : Form.Script
     } else if (type == Type.Style) {
-      for (const ask of asksOf(path, text)) {
+      for (const ask of asks) {
         const to = isExternal(ask.spec) ? -1 : ask.link == Link.Address ? this.address(path, ask.spec) : this.resolve(path, ask.spec, Way.Style, mut next)
         targets.push(to)
         if (to < 0 || ask.link == Link.Address) continue
@@ -410,9 +855,10 @@ export struct Project {
     this.units[id].deps = deps
     this.units[id].script = script
     this.units[id].source = source
-    if (this.known != null && this.states[id].file != "") this.units[id].calm = this.resolver.isCalm(this.states[id].file)
+    if (this.known != null && this.states[id].file != "") this.units[id].calm = this.states[id].calm || this.resolver.isCalm(this.states[id].file)
     this.graph.link(id, imports, accepts, accepted)
     if (type == Type.Style) {
+      if (!isSass(path)) this.asSheet(id)
       let seen: i64[] = []
       this.repaint(id, mut seen)
     } else if (shapeOf(this.units[id]) != before) {
@@ -431,13 +877,13 @@ export struct Project {
     const needs: i64[] = []
     const imports: i64[] = []
     for (const need of sheet.needs) {
-      const to = need.spec.startsWith("sass:") ? -1 : this.needed(path, need.spec, mut next)
+      const to = need.spec.startsWith("sass:") ? -1 : this.needed(path, need.spec, sheet.nodes[need.node].kind == Kind.Import, mut next)
       needs.push(to)
       if (to >= 0 && !imports.includes(to)) imports.push(to)
     }
     const targets = needs.map(to => to < 0 ? -1 : this.placeOf(to))
     const place = this.placeOf(id)
-    this.sheets[place] = { sheet, targets }
+    this.sheets[place] = { sheet, targets, folder: folderOf(this.fileOf(path)).clone() }
     this.states[id].needs = needs
     this.states[id].gone = false
     this.units[id].missing = false
@@ -451,23 +897,42 @@ export struct Project {
     if (this.states[id].sheet < 0) {
       this.states[id].sheet = this.sheets.length
       this.owners.push(id)
-      this.sheets.push({ sheet: { problem: "only .scss can be used like this" }, targets: [] })
+      this.sheets.push({ sheet: { problem: "only Sass and CSS can be used like this" }, targets: [] })
+      this.asSheet(id)
     }
     return this.states[id].sheet
   }
 
+  /// For Sass that uses a file of CSS.
+  mut asSheet(id: i64) {
+    const path = this.units[id].path.clone()
+    if (this.states[id].sheet < 0 || !path.endsWith(".css") || !this.states[id].loaded) return
+    this.sheets[this.states[id].sheet] = { sheet: parseSass(this.units[id].text.clone(), true), targets: [], folder: folderOf(this.fileOf(path)).clone() }
+    let seen: i64[] = []
+    this.unstyle(id, mut seen)
+  }
+
   /// The module of the style sheet that `spec` means in `from`.
-  mut needed(from: string, spec: string, mut next: i64[]): i64 {
+  mut needed(from: string, spec: string, isImport: bool, mut next: i64[]): i64 {
     const file = this.fileOf(from)
-    const name = spec.startsWith("/") ? `${this.root}${spec}` : spec.clone()
+    const name = this.resolver.whole(spec)
     // If there is none, whoever makes that file later is heard.
-    const found = this.resolver.sheet(file, name) ?? joined(folderOf(file), namesOf(name)[0])
+    const found = this.resolver.sheet(file, name, isImport) ?? this.lentSheet(name, isImport) ?? joined(folderOf(file), namesOf(name)[0])
     const path = this.pathOf(found)
     const old = this.graph.ids.get(path)
     if (old != null) return old
     const id = this.idOf(path)
     next.push(id)
     return id
+  }
+
+  /// A sheet in one of the folders that the settings name for that.
+  mut lentSheet(name: string, isImport: bool): string | null {
+    for (const folder of this.plugins.settings.loadPaths.map(x => x.clone())) {
+      const found = this.resolver.sheet(`${folder}/a.scss`, name.startsWith(".") || name.startsWith("/") ? name : `./${name}`, isImport)
+      if (found != null) return found
+    }
+    return null
   }
 
   /// All that use it need new CSS as well.
@@ -501,12 +966,30 @@ export struct Project {
     }
     if (places.length == 0) return
     const sheets = this.sheets
-    const made = places.parallelMap(place => compile(sheets, place))
+    const paths = places.map(place => this.units[this.owners[place]].path.clone())
+    let made = places.map((place, i) => i).parallelMap(i => {
+      let { css, problem, file, at, notes } = compile(sheets, places[i])
+      const asks = problem == "" ? asksOf(paths[i], css) : []
+      return { css, problem, file, at, asks, notes } as Styled
+    })
+    if (this.plugins.settings.postcss) {
+      const asked: string[][] = []
+      for (let i = 0; i < places.length; i++) asked.push([this.nameOf(paths[i]), made[i].css.clone()])
+      try {
+        const got = try this.plugins.all("postcss", asked)
+        for (let i = 0; i < places.length; i++) {
+          if (got[i].length < 2 || made[i].problem != "") continue
+          made[i].css = got[i][1].clone()
+          made[i].asks = asksOf(paths[i], made[i].css)
+        }
+      } catch (error) { made[0].problem = error.message.clone() }
+    }
     for (let i = 0; i < places.length; i++) {
       const id = this.owners[places[i]]
       this.states[id].styled = true
+      for (const note of made[i].notes) printError(`${this.units[this.owners[note.file]].path}:${problemAt(this.sheets[note.file].sheet.text, note.at, `${note.isWarning ? "warning: " : ""}${note.text}`)}`)
       if (made[i].problem == "") {
-        this.accept(id, { text: made[i].css.clone() }, mut next)
+        this.accept(id, { text: made[i].css.clone(), asks: made[i].asks.map(ask => ({ spec: ask.spec.clone(), link: ask.link } as Ask)) }, mut next)
         continue
       }
       const wrong = made[i].file
@@ -525,14 +1008,16 @@ export struct Project {
     const root = this.root.clone()
     let names = ""
     for (const glob of script.globs) {
-      const files = filesOf(mut this.resolver, folder, root, glob.patterns)
-      const isWhole = glob.patterns.length > 0 && glob.patterns[0].startsWith("/")
+      const place = glob.base == "" ? folder.clone() : glob.base.startsWith("/") ? `${root}${glob.base}` : joined(folder, glob.base)
+      const patterns = glob.patterns.map(one => this.longer(one))
+      const files = filesOf(mut this.resolver, place, root, patterns)
+      const isWhole = glob.base == "" && patterns.length > 0 && patterns[0].startsWith("/")
       let count = 0
       let own = ""
       for (const file of files) {
         if (file == this.fileOf(path)) continue
         this.enter(file)
-        own += `${isWhole ? file.slice(root.length, file.length) : relative(folder, file)}\n`
+        own += `${isWhole ? file.slice(root.length, file.length) : relative(place, file)}\n`
         count++
       }
       names += `${count}\n${own}`
@@ -540,12 +1025,20 @@ export struct Project {
     return names
   }
 
+  /// A pattern without the short name that it starts with.
+  longer(pattern: string): string {
+    const isNot = pattern.startsWith("!")
+    const own = isNot ? pattern.slice(1, pattern.length) : pattern
+    const short = this.shorts.find(one => own.startsWith(one.name))
+    return short == null || !short.path.startsWith("/") || short.path.startsWith(OUTSIDE) ? pattern.clone() : `${isNot ? "!" : ""}${short.path}${own.slice(short.name.length, own.length)}`
+  }
+
   /// A style sheet as a module: puts its rules into the page, and gives the names of a CSS module.
   mut sheet(id: i64): string {
     const url = JSON.stringify(urlOf(this.units[id].path, 0))
     const units = this.units
-    const made = sheetOf(units, id, "/", to => urlOf(units[to].path, 0))
-    const names = made.names.size == 0 ? "" : JSON.stringify(made.names)
+    const made = sheetOf(units, id, "/", to => urlOf(units[to].path, 0), this.plugins.settings.scopedName)
+    const names = made.names.size == 0 ? "" : JSON.stringify(spelled(made.names, this.cssNames))
     if (names != this.states[id].names && this.states[id].names != "") this.graph.modules[id].renamed = true
     this.states[id].names = names.clone()
     return `__d[${id}]=[[${this.units[id].deps.join()}],(function(__e,__m){__m.sheet(${JSON.stringify(made.text)});const v=${names == "" ? "{}" : names};return{...v,default:v}}),4,${url}];\n`
@@ -556,6 +1049,7 @@ export struct Project {
     if (seen.includes(id)) return
     seen.push(id)
     this.units[id].stale = true
+    for (const one of this.graph.modules[id].importers) if (this.units[one].form == Form.Sheet) { this.units[one].stale = true; this.dirty = true }
     const importers = this.graph.modules[id].importers.filter(one => this.graph.modules[one].type == Type.Style)
     for (const importer of importers) this.repaint(importer, mut seen)
   }
@@ -579,45 +1073,106 @@ export struct Project {
     this.graph.modules[id].type = Type.Script
     this.states[id].loaded = true
     this.states[id].file = ""
-    this.accept(id, content, mut next)
+    if (this.plugins.isBusy()) this.later.push({ id, content, specs: [] })
+    else this.accept(id, content, mut next)
+    return id
+  }
+
+  /// The module `virtual:msw`, or -1 if there is no MSW that knows it.
+  mut mocks(mut next: i64[]): i64 {
+    const old = this.graph.ids.get(MOCKS_PATH)
+    if (old != null) return old
+    const plugin = this.resolver.find(this.fileOf("/index.html"), "msw/vite", Way.Import)
+    if (plugin == null) return -1
+    const folder = folderOf(plugin)
+    const id = this.idOf(MOCKS_PATH)
+    this.graph.modules[id].type = Type.Script
+    this.states[id].loaded = true
+    this.states[id].file = ""
+    this.worker = joined(folder, `../${WORKER}`)
+    const text = `import { createDefaultNetworkOptions } from "msw/browser"
+import { createNetwork } from ${JSON.stringify(relative(`${this.root}/@amybuild`, `${folder}/runtime.js`))}
+export const network = await createNetwork(createDefaultNetworkOptions(${JSON.stringify(`${this.base}${WORKER}`)}))
+`
+    this.accept(id, readJs(text, this.known), mut next)
     return id
   }
 
   /// The module of a file that only its address matters of. -1 if there is none, since it may be in `public`.
   mut address(from: string, spec: string): i64 {
-    const path = joinPath(from, spec)
+    let path = joinPath(from, spec)
+    const other = this.resolver.renamed(spec)
+    if (other != spec && other.startsWith("/")) path = this.pathOf(other)
     if (path == null || typeOf(path) != Type.Other || path.includes("/.")) return -1
     const file = this.fileOf(path)
-    if (fileInfo(file) == null || isFolder(file)) return -1
+    if (fileInfo(file) == null || isFolder(file)) {
+      if (!this.isPublic(path) && fileInfo(file) == null && !from.includes("/node_modules/")) this.hint(`${from}: there is no file ${spec}, so its address stays as it is`)
+      return -1
+    }
     const id = this.idOf(path)
     if (this.units[id].form == Form.Url) return id
     this.units[id].form = Form.Url
+    if (this.known == null) this.units[id].text = this.base.slice(0, this.base.length - 1).clone()
     this.serve(id)
     return id
   }
 
   /// The module that `spec` means in the file `from`, or -1 if there is no such package.
   mut resolve(from: string, spec: string, way: Way, mut next: i64[]): i64 {
+    const id = this.seek(from, spec, way, mut next)
+    if (id >= 0 && this.units[id].asleep) {
+      this.units[id].asleep = false
+      if (!next.includes(id)) next.push(id)
+    }
+    return id
+  }
+
+  /// The module that a name leads to. New ones go into `next`, to be read. -1 if there is none.
+  mut seek(from: string, spec: string, way: Way, mut next: i64[]): i64 {
     if (way == Way.Style ? isExternal(spec) && !spec.startsWith("#") : isElsewhere(spec)) {
       const id = this.idOf(spec)
       this.states[id].loaded = true
       this.units[id].form = Form.External
       return id
     }
+    // Only the finished page has to find these by itself.
+    if (this.known != null && way != Way.Style && this.outsiders.some(one => one.hits(spec, false))) return this.outsider(spec)
+    if (this.known != null && way != Way.Style && this.plugins.settings.isServer && this.isApart(from, spec, way)) return this.outsider(spec)
+    if (spec.endsWith("?told")) {
+      const known = this.graph.ids.get(spec)
+      if (known != null) return known
+    }
+    if (way != Way.Style && spec.endsWith("?place")) return this.placeFor(from, spec)
+    let told = ""
+    if (this.given.size > 0) told = (this.given.get(`${from}\0${spec}`) ?? "").clone()
+    const isTold = told != ""
     const key = `${folderOf(from)}\0${way as i64}${spec}`
-    const known = this.aliases.get(key)
+    const known = isTold ? null : this.aliases.get(key)
     if (known != null) return known
     const file = this.fileOf(from)
     // In a page or a style sheet it is a URL.
     let path = way == Way.Style ? joinPath(from, spec) : null
     if (path != null && find(this.root, path) == null) path = null
-    if (path == null) {
-      const name = way == Way.Style || spec.startsWith("#") ? spec : spec.slice(0, spec.indexOf("?") ?? spec.length)
-      const found = this.resolver.find(file, name.startsWith("/") ? `${this.root}${name}` : name, way)
-      // What a file is wanted as is a part of its name. Others only keep browsers from remembering it.
-      if (found != null) path = found == EMPTY ? EMPTY : `${this.pathOf(found)}${spec.slice(plain(spec).length, spec.length)}`
+    if (isTold) {
+      const name = told.slice(1, told.length)
+      if (told.startsWith("x")) {
+        return this.outsider(name)
+      }
+      path = this.pathOfName(name)
     }
     if (path == null) {
+      const name = way == Way.Style || spec.startsWith("#") ? spec : spec.slice(0, spec.indexOf("?") ?? spec.length)
+      const found = this.resolver.find(file, this.resolver.whole(name), way)
+      // What a file is wanted as is a part of its name. Others only keep browsers from remembering it.
+      if (found != null) {
+        const whole = way == Way.Style ? this.pathOf(found) : `${this.pathOf(found)}${spec.slice(spec.indexOf("?") ?? spec.length, spec.length)}`
+        path = found == EMPTY ? EMPTY : whole.includes("?") && this.isPlugged(whole) ? whole : `${this.pathOf(found)}${way == Way.Style ? "" : wantedAs(spec)}`
+      }
+    }
+    if (path == null) {
+      if (spec == MOCKS && way == Way.Import) return this.mocks(mut next)
+      // A file of `public` is found by its address, and stays where it is.
+      if (way != Way.Style && spec.startsWith("/") && this.isPublic(plain(spec))) return this.told(`/public${plain(spec)}`, `${this.base}${plain(spec).slice(1, plain(spec).length)}`)
       if (way != Way.Style && !spec.startsWith(".") && !spec.startsWith("/")) return -1
       // Whoever makes that file later is heard.
       const place = way == Way.Style ? joinPath(from, spec) : this.pathOf(spec.startsWith("/") ? `${this.root}${spec}` : joined(folderOf(file), decode(spec)))
@@ -625,22 +1180,137 @@ export struct Project {
       path = typeOf(place) == Type.Other && !place.endsWith(".json") && way != Way.Style ? `${place}.js` : place
     }
     const old = this.graph.ids.get(path)
+    if (old != null && !this.states[old].asked && isSass(path) && this.plugins.settings.additionalData != "") {
+      // Until now it was only a part of others.
+      this.states[old].asked = true
+      next.push(old)
+    }
     if (old != null) {
-      if (!this.units[old].missing) this.aliases.set(key, old)
+      if (!this.units[old].missing && !isTold) this.aliases.set(key, old)
       return old
     }
     const id = this.idOf(path)
+    this.states[id].asked = true
+    if (told.startsWith("c")) this.states[id].calm = true
+    if (path == EMPTY && !from.includes("/node_modules/")) this.hint(`${from}: browsers have no "${spec}", which belongs to Node, so nothing of it is there`)
     if (path == EMPTY) {
       this.units[id].form = Form.Empty
       this.states[id].loaded = true
       this.states[id].file = ""
-    } else if (typeOf(path) == Type.Other && !path.endsWith(".json") && !path.endsWith("?raw") && !path.endsWith("?inline")) {
+    } else if (this.stands(id, path, mut next)) {}
+    else if (this.states[id].plugged) next.push(id)
+    else if (typeOf(path) == Type.Other && !path.endsWith(".json") && !path.endsWith("?raw") && !path.endsWith("?inline")) {
       // Only its address matters.
       this.units[id].form = Form.Url
+      if (this.known == null) this.units[id].text = this.base.slice(0, this.base.length - 1).clone()
       this.serve(id)
     } else next.push(id)
-    this.aliases.set(key, id)
+    if (!isTold) this.aliases.set(key, id)
     return id
+  }
+
+  /// Says once what may be a mistake.
+  mut hint(text: string) {
+    if (this.hints.includes(text)) return
+    this.hints.push(text.clone())
+    if (this.known == null) printError(`warning: ${text}`)
+  }
+
+  /// Whether a server finds this by itself, in the packages beside it.
+  mut isApart(from: string, spec: string, way: Way): bool {
+    if (spec == "" || ".#/".includes(spec.slice(0, 1)) || this.resolver.renamed(spec) != spec || this.given.size > 0 && this.given.has(`${from}\0${spec}`)) return false
+    const { settings } = this.plugins
+    if (settings.isInside && !isOfNode(spec)) return false
+    const parts = spec.split("/")
+    const name = spec.startsWith("@") && parts.length > 1 ? `${parts[0]}/${parts[1]}` : parts[0]
+    for (const one of settings.inside) { const test = testOf(one); if (test.hits(spec, false) || test.hits(name, false)) return false }
+    for (const one of settings.apart) { const test = testOf(one); if (test.hits(spec, false) || test.hits(name, false)) return true }
+    const found = this.resolver.find(this.fileOf(from), spec, way)
+    if (found == null) return isOfNode(spec)
+    // One of the same repository, or of a kind that Node cannot run.
+    return found.includes("/node_modules/") && [".js", ".mjs", ".cjs", ".json", ".node"].some(end => found.endsWith(end)) && !spec.includes("?")
+  }
+
+  /// The module of something that is not part of the result.
+  mut outsider(name: string): i64 {
+    const id = this.graph.id(name, Type.External)
+    if (id == this.states.length) {
+      this.states.push({ file: "", loaded: true })
+      this.units.push(newUnit(name))
+    }
+    this.units[id].form = Form.External
+    return id
+  }
+
+  isPublic(path: string): bool {
+    const open = this.plugins.settings.publicDir
+    if (open == "" || path.includes("/.")) return false
+    const file = `${open.startsWith("/") ? open : `${this.root}/${open}`}${path}`
+    return fileInfo(file) != null && !isFolder(file)
+  }
+
+  /// A module that gives a text.
+  mut told(name: string, text: string, code: string = ""): i64 {
+    const id = this.idOf(`/@amybuild${name}?told`)
+    if (this.states[id].loaded) return id
+    this.graph.modules[id].type = Type.Script
+    this.states[id].loaded = true
+    this.states[id].file = ""
+    let none: i64[] = []
+    this.accept(id, readJs(code != "" ? code.clone() : `export default ${JSON.stringify(text)}`, this.known), mut none)
+    for (const one of none) this.asked.push(one)
+    return id
+  }
+
+  /// What `new URL("./a.png", import.meta.url)` means. If there is no such file, it stays as it is.
+  mut placeFor(from: string, spec: string): i64 {
+    const name = spec.slice(0, spec.indexOf("?") ?? spec.length)
+    const other = this.resolver.renamed(name)
+    const file = other.startsWith("/") && other != name ? other : joined(folderOf(this.fileOf(from)), decode(name))
+    if (fileInfo(file) == null && !from.includes("/node_modules/")) this.hint(`${from}: there is no file ${name} for "new URL", so its address stays as it is`)
+    if (fileInfo(file) == null || isFolder(file)) return this.told(`/place/${folderOf(from)}/${name}`, name)
+    const id = this.idOf(`${this.pathOf(file)}${typeOf(file) == Type.Other && !file.endsWith(".json") ? "" : "?url"}`)
+    let next: i64[] = []
+    if (this.units[id].form == Form.None && !this.stands(id, this.units[id].path.clone(), mut next)) this.shown(id)
+    for (const one of next) this.asked.push(one)
+    return id
+  }
+
+  /// Only the address of the module matters.
+  mut shown(id: i64) {
+    this.units[id].form = Form.Url
+    if (this.known == null) this.units[id].text = this.base.slice(0, this.base.length - 1).clone()
+    this.serve(id)
+  }
+
+  /// Whether the module only stands for another one: a worker, or a style sheet as a text or a file.
+  mut stands(id: i64, path: string, mut next: i64[]): bool {
+    const query = queryOf(path)
+    const own = plain(path)
+    const isWorker = query.startsWith("?worker") || query.startsWith("?sharedworker")
+    const isSheet = typeOf(own) == Type.Style && (query == "?inline" || query == "?url" && this.known != null)
+    if (!isWorker && !isSheet) return false
+    this.units[id].form = isWorker ? Form.Worker : query == "?url" ? Form.Url : Form.Sheet
+    this.states[id].loaded = true
+    this.units[id].stale = true
+    if (this.known == null) this.units[id].text = this.base.slice(0, this.base.length - 1).clone()
+    // In the end, a worker is built by itself.
+    if (isWorker && this.known != null) return true
+    const to = this.idOf(isWorker ? `${own}${WORKER_PAGE}` : own)
+    this.units[id].targets = [to]
+    if (isWorker && !this.states[to].loaded) this.workerPage(to, own, mut next)
+    else if (!isWorker && !this.states[to].loaded && !next.includes(to)) next.push(to)
+    if (isSheet) this.units[to].form = Form.Style
+    this.graph.link(id, [to], [], false)
+    return true
+  }
+
+  /// A page with nothing but the script of a worker.
+  mut workerPage(id: i64, path: string, mut next: i64[]) { this.startPage(id, `<script type="module" src="${urlOf(path, 0)}"></script>`, mut next) }
+  mut startPage(id: i64, text: string, mut next: i64[]) {
+    this.states[id].loaded = true
+    this.states[id].file = ""
+    this.accept(id, { text: text.clone() }, mut next)
   }
 
   /// All whose text depends on what `id` offers have to be linked again.
@@ -671,7 +1341,7 @@ export struct Project {
     if (this.rewired) findCircles(mut this.units)
     this.rewired = false
     const stale: i64[] = []
-    for (let id = 0; id < this.units.length; id++) if (this.units[id].stale) stale.push(id)
+    for (let id = 0; id < this.units.length; id++) if (this.units[id].stale && !this.units[id].asleep) stale.push(id)
     const units = this.units
     let codes = stale.parallelMap(id => link(units, id))
     while (stale.length > 0) {
@@ -679,6 +1349,7 @@ export struct Project {
       let code = codes.pop()
       if (code == null) break
       if (this.units[id].form == Form.Style) code.text = this.sheet(id)
+      if (this.units[id].form == Form.Sheet) code.text = `__d[${id}]=[[],(function(){return{default:${JSON.stringify(this.style(this.units[id].targets[0]))}}}),32,${JSON.stringify(urlOf(this.units[id].path, 0))}];\n`
       let problem = code.problem.clone()
       const type = this.graph.modules[id].type
       const gap = this.gap(id)
@@ -713,7 +1384,17 @@ export struct Project {
     }
     let around = false
     for (const watch of changed) {
+      if (this.sources.includes(watch)) change.restart = true
+      const told = this.outside.get(watch)
+      if (told != null) {
+        const file = told.clone()
+        this.wanted(file)
+        this.watchFor([file])
+      }
+      const others = this.followers.get(watch)
+      if (others != null) for (const one of others) if (!this.redone.includes(one)) this.redone.push(one)
       const id = this.watches.get(watch)
+      if (id == null && others != null) continue
       if (id == null) {
         around = true
         continue
@@ -737,17 +1418,67 @@ export struct Project {
     let next: i64[] = []
     for (const id of ids) if (this.look(id, mut next)) change.reload = true
     if (around || changed.length == 0 && this.errors.size > 0) this.retry(mut next)
+    if (this.redone.length > 0 && this.plugins.isNarrow()) {
+      const files: string[] = []
+      for (const id of this.redone) if (this.states[id].file != "" && !files.includes(this.states[id].file)) files.push(this.states[id].file.clone())
+      for (const file of files) this.wanted(file)
+    }
+    for (const id of this.redone) if (!next.includes(id)) next.push(id)
+    this.redone.clear()
     if (next.length > 0 || this.unstyled) this.crawl(next)
     this.connect()
     for (let id = 0; id < this.states.length && this.errors.size > 0; id++) if (this.graph.dropped(id)) this.errors.delete(id)
     for (const [id, _] of this.unlinked) if (!this.graph.dropped(id)) return change
+    if (this.quiet.length > 0) this.held = this.held.filter(id => !this.quiet.includes(id))
+    for (const id of this.forced) if (!this.held.includes(id)) this.held.push(id)
+    this.quiet.clear()
+    this.forced.clear()
+    // Some other reason, such as a page itself.
+    const isWhole = change.reload || this.repaired
     for (const id of this.held) this.graph.change(id, mut change)
+    if (!isWhole && !this.held.some(id => this.graph.modules[id].type != Type.Script)) change.about = this.held.map(x => x)
     if (this.held.length > 0) this.version++
     this.held.clear()
     if (this.repaired) change.reload = true
     this.repaired = false
-    if (change.reload) this.fresh.clear()
+    if (change.reload && change.about.length == 0) this.fresh.clear()
     return change
+  }
+
+  /// Asks plugins which modules an edit of a file is about.
+  mut wanted(file: string) {
+    const ids: i64[] = []
+    for (let id = 0; id < this.states.length; id++) if (this.states[id].file == file && this.states[id].loaded) ids.push(id)
+    const parts = ["update", file.clone()]
+    for (const id of ids) parts.push(this.nameOf(this.units[id].path))
+    try {
+      const got = try this.plugins.wait("changed", parts)
+      if (got.length == 0 || got[0] == "*") return
+      const left: i64[] = []
+      for (let i = 1; i < got.length; i++) {
+        const id = this.graph.ids.get(this.pathOfName(got[i]))
+        if (id == null) continue
+        left.push(id)
+        if (!ids.includes(id)) { this.forced.push(id); if (!this.redone.includes(id)) this.redone.push(id) }
+      }
+      for (const id of ids) if (!left.includes(id)) this.quiet.push(id)
+    } catch (error) { if (ids.length > 0) this.errors.set(ids[0], error.message.clone()) }
+  }
+
+  /// Plugins want to hear of these files, whoever else uses them.
+  mut watchFor(files: string[]) {
+    for (const file of files) {
+      const watch = isFolder(file) ? this.watcher.addFolder(file) : this.watcher.add(file)
+      if (watch >= 0) this.outside.set(watch, file.clone())
+    }
+  }
+
+  /// A change of one of these means another config.
+  mut watchSources() {
+    for (const file of this.plugins.settings.sources) {
+      const watch = this.watcher.add(file)
+      if (watch >= 0) this.sources.push(watch)
+    }
   }
 
   /// Asks again for what was not found, which may be there by now, maybe with another ending.
@@ -756,7 +1487,7 @@ export struct Project {
     for (const [id, _] of this.errors) if (this.states[id].broken != "" && !this.states[id].gone) again.push(id)
     for (let id = 0; id < this.units.length; id++) {
       if (this.units[id].script.globs.length == 0 || again.includes(id)) continue
-      const own: Script = { globs: this.units[id].script.globs.map(one => ({ start: 0, end: 0, patterns: one.patterns.map(x => x.clone()) } as Glob)) }
+      const own: Script = { globs: this.units[id].script.globs.map(one => ({ start: 0, end: 0, patterns: one.patterns.map(x => x.clone()), base: one.base.clone() } as Glob)) }
       if (this.globbed(id, own) != this.states[id].names) again.push(id)
     }
     for (let id = 0; id < this.units.length; id++) {
@@ -764,6 +1495,10 @@ export struct Project {
     }
     for (const id of again) {
       const file = this.states[id].file
+      if (this.states[id].plugged || this.plugins.isBusy()) {
+        if (!next.includes(id)) next.push(id)
+        continue
+      }
       if (file == "" || !readInto(file, mut this.buffer)) continue
       const content = this.made(id)
       if (content.script.error == "" && this.accept(id, content, mut next) && !this.held.includes(id)) this.held.push(id)
@@ -790,6 +1525,11 @@ export struct Project {
       this.states[id].gone = info == null
       if (!same) this.watch(id)
       return !same
+    }
+    if ((this.states[id].plugged || this.plugins.isBusy()) && info != null && !this.states[id].gone) {
+      if (!same && !this.redone.includes(id)) this.redone.push(id)
+      if (!same) this.watch(id)
+      return false
     }
     const gone = info == null || !readInto(this.states[id].file, mut this.buffer)
     if (this.units[id].missing) {
@@ -849,6 +1589,9 @@ export struct Project {
     // Nobody edits what npm has put there, and there can be thousands.
     if (file == "" || isPackaged(file)) return
     const watch = this.watcher.add(file)
+    const other = this.watches.get(watch)
+    // Plugins can make several modules of one file.
+    if (watch >= 0 && other != null && other != id) { this.follow(watch, other); this.follow(watch, id) }
     if (watch >= 0) this.watches.set(watch, id)
     else if (fileInfo(file) != null) this.deaf = true
   }
@@ -874,7 +1617,7 @@ export struct Project {
   // ---- what a browser gets ----
 
   /// The start of every script for a page, in one line more than `client` has.
-  head(): string { return `const __at="${this.at()}",__env=${objectOf(environment(this.env, this.root, true, "/"))};${client}` }
+  head(): string { return `const __at="${this.at()}",__base=${JSON.stringify(this.base)},__overlay=${this.plugins.settings.overlay},__env=${objectOf(environment(this.env, this.root, true, this.base))};${client}` }
 
   mut bundle(id: i64): string {
     const { text, ids } = bundleOf(this.units, id, this.head(), `${PAGE}${urlOf(this.units[id].path, 0)}.js.map`)
@@ -899,7 +1642,8 @@ export struct Project {
   /// A style sheet of a page.
   style(id: i64): string {
     const units = this.units
-    return sheetOf(units, id, "/", to => urlOf(units[to].path, 0)).text
+    const base = this.base.slice(0, this.base.length - 1).clone()
+    return sheetOf(units, id, this.base, to => `${base}${urlOf(units[to].path, 0)}`, this.plugins.settings.scopedName).text
   }
 }
 
@@ -911,27 +1655,37 @@ function objectOf(values: Map<string, string>): string {
 
 /// The answer for a page. It needs only that file, so a browser gets it while all others are still being read. `null` if the
 /// request is for something else.
-export function openPage(root: string, request: string): Page | null {
+export function openPage(root: string, request: string, base: string, shape: (path: string, text: string) => string): Page | null {
   const path = joinPath("/", request)
   if (path == null || path.includes("/.") || request.startsWith("/@amybuild/")) return null
   const found = find(root, path) ?? find(root, path == "/" ? "/index.html" : `${path}/index.html`)
   if (found == null || typeOf(found) != Type.Page) return null
   let text = ""
   if (!readInto(`${root}${found}`, mut text)) return null
-  return { body: pageWith(found, text), type: mime(found), path: found }
+  return { body: pageWith(found, shape(found, text), base), type: mimeOf(found), path: found }
 }
 
-/// A page with one script in the place of its module scripts.
-function pageWith(path: string, text: string): string {
+/// A page with one script in the place of its module scripts. The first loads all of them, and each other one runs its own.
+function pageWith(path: string, text: string, base: string): string {
   let out = ""
   let done = 0
-  const bundle = `${PAGE}${urlOf(path, 0)}.js`
+  const bundle = `${base.slice(0, base.length - 1)}${PAGE}${urlOf(path, 0)}.js`
   let placed = false
+  // The same script twice runs once.
+  const seen: string[] = []
   for (const ref of scanPage(text)) {
+    if ((ref.part == Part.Style || ref.part == Part.Asset) && base.length > 1 && ref.spec.startsWith("/") && !ref.spec.startsWith("//") && !ref.spec.startsWith(base)) {
+      out.push(text.slice(done, ref.start))
+      out += `${base.slice(0, base.length - 1)}${ref.spec}`
+      done = ref.end
+    }
     if (ref.part == Part.Style || ref.part == Part.Asset || ref.part == Part.Script && isExternal(ref.spec)) continue
     out.push(text.slice(done, ref.start))
-    if (ref.part == Part.Script) out.push(placed ? "data:text/javascript," : bundle)
-    else if (!placed) out += `import "${bundle}"`
+    const isAgain = ref.part == Part.Script && seen.includes(ref.spec)
+    if (ref.part == Part.Script) seen.push(ref.spec.clone())
+    if (!placed) out += ref.part == Part.Script ? bundle : `import "${bundle}"`
+    // Numbered, since a browser runs two modules with the same address once.
+    else out += `${ref.part == Part.Script ? "data:text/javascript," : ""}${isAgain ? "" : `globalThis.__amybuild(${ref.start})`}`
     placed = true
     done = ref.end
   }
@@ -940,7 +1694,7 @@ function pageWith(path: string, text: string): string {
   // Without a script, it still has to hear of changes.
   const head = out.indexOf("<head>")
   const at = head != null ? head + 6 : out.startsWith("<!") ? (out.indexOf(">") ?? -1) + 1 : 0
-  return `${out.slice(0, at)}<script type="module" src="/@amybuild/client.js"></script>${out.slice(at, out.length)}`
+  return `${out.slice(0, at)}<script type="module" src="${base}@amybuild/client.js"></script>${out.slice(at, out.length)}`
 }
 
 /// `path`, if it is a file that is really below the root.
@@ -952,13 +1706,20 @@ export function find(root: string, path: string): string | null {
 }
 
 /// A project of the files below `folder`, which has to exist.
-export function openProject(folder: string, own env: EnvPlan, own known: Known | null = null): Project throws {
+export function openProject(folder: string, own env: EnvPlan, own known: Known | null = null, own plugins: Plugins = {}): Project throws {
   const root = realOf(folder)
   if (root == null || !isFolder(folder)) throw new Error(`${folder} is not a folder`)
-  const mode = known == null ? "development" : "production"
+  let resolver = newResolver(known == null ? "development" : "production")
+  resolver.configure(plugins.settings, root)
+  const outsiders = plugins.settings.external.map(one => testOf(one))
+  const shorts: Short[] = []
+  for (const one of plugins.settings.alias) if (one.find.flags == "-" && one.replacement.startsWith("/")) {
+    const isInside = one.replacement.startsWith(`${root}/`)
+    shorts.push({ name: one.find.source.endsWith("/") ? one.find.source.clone() : `${one.find.source}/`, path: `${isInside ? one.replacement.slice(root.length, one.replacement.length) : `${OUTSIDE}${one.replacement}`}${one.replacement.endsWith("/") ? "" : "/"}` })
+  }
   return {
-    root, known, env, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
-    watches: new Map(), folders: new Map(), resolver: newResolver(mode),
+    root, known, env, plugins, given: new Map(), followers: new Map(), outside: new Map(), outsiders, shorts, graph: { ids: new Map() }, errors: new Map(), unlinked: new Map(), aliases: new Map(), watcher: try watchFiles(),
+    watches: new Map(), folders: new Map(), resolver,
   }
 }
 
@@ -966,44 +1727,36 @@ export function openProject(folder: string, own env: EnvPlan, own known: Known |
 /// modules are asked for while developing.
 function packOf(root: string, isDev: bool): string { return keptAt(root, `${isDev ? "dev" : "build"}-${hashOf(root)}`) }
 
-/// Where a file called `name` can stay for the next run, or nothing if there are no `node_modules`.
-export function keptAt(root: string, name: string): string {
-  // An app of a workspace often has none of its own.
-  let above = root.clone()
-  while (!isFolder(`${above}/node_modules`)) {
-    if (above.length <= 1) return ""
-    above = folderOf(above).clone()
-  }
-  return `${above}/node_modules/.amybuild/${name}`
-}
+/// What the last run has left.
+struct Kept { pack: Pack | null = null, memory: Memory | null = null }
 
-/// Also those that it is in.
-export function makeFolder(path: string) {
-  const whole = `${path}\0`
-  let failed = false
-  unsafe { failed = mkdir(__address(whole.bytes()[0]), 0o777) != 0 }
-  const above = folderOf(path)
-  if (!failed || above.length <= 1 || isFolder(above)) return
-  makeFolder(above)
-  unsafe { mkdir(__address(whole.bytes()[0]), 0o777) }
-}
+/// A sheet of Sass as CSS, or what is wrong in which file, and what that CSS asks for.
+struct Styled { css: string, problem: string, file: i64, at: i64, asks: Ask[], notes: Note[] }
 
-/// Reads and parses one file.
-function load(own job: Job, known: Known | null, pack: Pack, isNew: bool) {
+/// Reads and parses one file, or as much of that as is wanted.
+function load(own job: Job, known: Known | null, defines: Define[], pack: Pack, isNew: bool) {
   let loaded: Loaded = { id: job.id }
-  const info = fileInfo(job.file)
-  if (info != null) {
+  let { id, path, file, options, text: given, until, to } = job
+  if (given != null) loaded = { id, found: true, content: until == Phase.Plain ? plainRead(path, given, options) : read(path, given, options, known, defines), phase: until }
+  else {
+    const info = fileInfo(file)
     // Not with `readInto`: that leaves room for more, which a thousand files would keep.
-    try {
-      const old = pack.textOf(job.file, info)
+    if (info != null) try {
+      const old = pack.textOf(file, info)
       const kept = old != null
-      const text = try old ?? readFile(job.file)
+      const text = try old ?? readFile(file)
       const raw = isNew ? text.clone() : ""
-      loaded = { id: job.id, found: true, content: read(job.path, text, job.options, known), info, kept, raw }
+      loaded = { id, found: true, content: until == Phase.Raw ? { text } : read(path, text, options, known, defines), info, kept, raw, phase: until }
     } catch {}
   }
   // Nobody stops listening before all have come.
-  try { try job.to.send(loaded) } catch {}
+  try { try to.send({ loaded }) } catch {}
+}
+
+/// Pictures, sounds and fonts.
+function isShown(path: string): bool {
+  const type = mimeOf(path)
+  return type.startsWith("image/") || type.startsWith("font/") || type.startsWith("audio/") || type.startsWith("video/")
 }
 
 /// Of its own, since the project changes while others read.
@@ -1011,7 +1764,7 @@ function sharedOf(known: Known | null): Known | null {
   if (known == null) return null
   const env = new Map<string, string>()
   for (const [name, value] of known.env) env.set(name.clone(), value.clone())
-  return { env, minify: known.minify, maps: known.maps }
+  return { env, minify: known.minify, maps: known.maps, target: known.target.clone(), lacks: known.lacks, isOpen: known.isOpen }
 }
 
 /// `file` as an import in `folder` would say it.
@@ -1031,10 +1784,6 @@ function isBelow(root: string, path: string): bool {
   return path.length > root.length && path.startsWith(root) && path[root.length] == "/" && !path.slice(root.length, path.length).includes("/.")
 }
 
-export function isFolder(path: string): bool {
-  return fileInfo(`${path}/.`) != null
-}
-
 /// Reads a file into memory that is used again and again. False if it cannot be read.
 function readInto(path: string, mut text: string): bool {
   text.clear()
@@ -1043,15 +1792,4 @@ function readInto(path: string, mut text: string): bool {
     while (try file.read(mut text) > 0) {}
     return true
   } catch { return false }
-}
-
-function mime(path: string): string {
-  const types = [
-    [".html", "text/html; charset=utf-8"], [".js", "text/javascript; charset=utf-8"], [".mjs", "text/javascript; charset=utf-8"],
-    [".css", "text/css; charset=utf-8"], [".scss", "text/css; charset=utf-8"], [".json", "application/json"], [".svg", "image/svg+xml"], [".png", "image/png"],
-    [".jpg", "image/jpeg"], [".gif", "image/gif"], [".webp", "image/webp"], [".ico", "image/x-icon"], [".woff2", "font/woff2"],
-    [".wasm", "application/wasm"], [".avif", "image/avif"], [".woff", "font/woff"], [".ttf", "font/ttf"], [".mp3", "audio/mpeg"], [".mp4", "video/mp4"], [".txt", "text/plain; charset=utf-8"],
-  ]
-  for (let i = 0; i < types.length; i++) if (path.endsWith(types[i][0])) return types[i][1].clone()
-  return "application/octet-stream"
 }

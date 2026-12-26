@@ -5,9 +5,15 @@
 //! 2. Gives each module to a chunk, together with all that is loaded by the same pages and `import()`s.
 //! 3. Gives names, and lets all processors print the modules.
 
-import { Form, Unit } from "./link"
+import { MARK, markOf as globalOf } from "./ast"
+import { Keeper, Keepsake, Stamp, keep, openKeeper, pack, stampOf } from "./keep"
+import { keysOf } from "./json"
+import { Input } from "./settings"
+import { HELPERS as LOWERING, declared, helpersIn, numberOf } from "./helpers"
+import { Asked, FAR, Form, Unit, lacking } from "./link"
+import { Minified, RESERVED, minify, named, shortName } from "./minify"
 import { Role } from "./names"
-import { Spot } from "./maps"
+import { Mark, Spot } from "./maps"
 import { Printed, Words, print } from "./print"
 import { Use, problemAt } from "./script"
 import { DEFAULT, INTEROP, SPACE, WRAPPER, Source } from "./source"
@@ -22,6 +28,8 @@ export struct Chunk {
   modules: i64[]
   /// Style sheets, in their order.
   styles: i64[] = []
+  /// Nothing of it is left, since all that others needed stands there now.
+  isVoid: bool = false
   /// The chunks that have to run before.
   imports: i64[] = []
   text: string = ""
@@ -32,9 +40,12 @@ export struct Chunk {
 /// A name in another module: `member` is one of an object that is only known when it runs. No module, no such name.
 struct Want { module: i64, symbol: i64, member: string }
 function none(): Want { return { module: -1, symbol: 0, member: "" } }
+/// More than one module offers it, so it is nobody's, whatever else offers it further up.
+const AMBIGUOUS = -2
 
-/// A name in a chunk. `key` is the module and the symbol, or below 0 for one of `HELPERS`.
-struct Name { key: i64, text: string, count: i64 }
+/// A name in a chunk. `key` is the module and the symbol, or below 0 for one of `HELPERS`. `user` is the only module that uses
+/// it, `MANY` if there are more, or `CHUNK` if what stands between the modules does.
+struct Name { key: i64, text: string, count: i64, user: i64 }
 
 /// What a chunk needs to run others. Each has its own, since they are small.
 const HELPERS = [
@@ -51,6 +62,8 @@ const RUNTIME = ["jsx", "jsxs", "Fragment", "jsxDEV"]
 const REACT = ["useState", "useEffect", "useRef", "useMemo", "useCallback", "useContext", "useReducer", "useLayoutEffect", "useId", "createElement", "createContext", "forwardRef", "memo",
   "Fragment", "cloneElement", "isValidElement", "Children", "lazy", "Suspense", "startTransition", "useTransition", "useDeferredValue", "useImperativeHandle", "useSyncExternalStore"]
 const NOTHING: string[] = []
+/// The second one for browsers that lack `{...a}` or `?.`.
+const OLD_ESM = `m=>{let o={};if(m!==null&&(typeof m=="object"||typeof m=="function"))for(let k of Object.keys(m))o[k]=m[k];if(!m||!m.__esModule||!("default"in m))o.default=m;return o}`
 const CJS = 0
 const ESM = 1
 const NS = 2
@@ -120,6 +133,7 @@ struct Linker {
     else if (symbol == source.own + DEFAULT) {
       for (const edit of source.edits) if (edit.symbol == symbol) this.want(id, partAt(source, edit.start))
     } else if (symbol < source.own) {
+      for (const setter of source.setters) if (setter.symbol == symbol) this.want(id, setter.part)
       const declared = source.names.symbols[symbol]
       if (!declared.again) this.want(id, partAt(source, declared.at))
       else for (let part = 0; part < source.parts.length; part++) {
@@ -144,7 +158,7 @@ struct Linker {
     if (units[id].form == Form.Common || units[id].form == Form.External) this.need(units, id, ownOf(units[id]) + INTEROP)
     else if (units[id].form != Form.Script) this.need(units, id, ownOf(units[id]) + DEFAULT)
     else for (const name of namesOf(units, id)) {
-      const want = lookup(units, this.tables, id, name, 0)
+      const want = lookup(units, this.tables, id, name)
       if (want.module >= 0) this.use(units, id, want)
     }
   }
@@ -166,7 +180,11 @@ struct Linker {
         // What a CSS module composes from comes before it.
         if (unit.form == Form.Style) for (const to of unit.deps) { this.link(id, to); this.run(units, to) }
         const source = unit.source
-        if (source != null) for (let part = 0; part < source.parts.length; part++) if (!source.parts[part].pure || unit.form == Form.Common) this.want(id, part)
+        if (source != null) {
+          for (let part = 0; part < source.parts.length; part++) if (!source.parts[part].pure || unit.form == Form.Common) this.want(id, part)
+          // An `export default` that does something stays, also if nobody asks for it, and then it needs its name.
+          for (const edit of source.edits) if (edit.symbol == source.own + DEFAULT && !source.parts[partAt(source, edit.start)].pure) this.need(units, id, edit.symbol)
+        }
         continue
       }
       const place = this.parts.pop()
@@ -184,7 +202,7 @@ struct Linker {
     for (let use = part.uses; use < part.usesEnd; use++) {
       const name = source.names.uses[use]
       const symbol = name.symbol as i64
-      if (symbol < 0 || source.names.symbols[symbol].slot >= 0) continue
+      if (symbol < 0 || source.names.symbols[symbol].isInner) continue
       const from = this.imports[id].get(symbol)
       if (from == null) { this.need(units, id, symbol); continue }
       const one = unit.script.imports[from]
@@ -194,16 +212,17 @@ struct Linker {
       if (name.role == Role.Member && space >= 0) {
         const text = unit.text.slice(name.from as i64, name.to as i64)
         const member = text.slice((text.indexOf(".") ?? 0) + 1, text.length).trim()
-        const want = lookup(units, this.tables, space, member == "default" ? "" : member, 0)
+        const want = lookup(units, this.tables, space, member == "default" ? "" : member)
         if (want.module >= 0) this.use(units, id, want)
         this.members[id].set(use, want)
         continue
       }
-      if (module >= 0) this.use(units, id, { module, symbol: meant, member: "" })
+      const isJson = module >= 0 && units[module].form == Form.Json && inside != "" && !keysOf(units[module].text).includes(inside)
+      if (module >= 0 && !isJson) this.use(units, id, { module, symbol: meant, member: "" })
       else if (units[unit.targets[one.request]].missing) this.lost(unit, one.request)
-      else if (!unit.script.typed) {
-        const what = one.name.isEmpty() ? "default export" : `export \`${one.name.of(unit.text)}\``
-        this.blame(`${unit.path}:${problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, `${units[unit.targets[one.request]].path} has no ${what}`)}`)
+      // `export { T }` may be a type, which only shows in the other file.
+      else if (!unit.script.typed || !unit.text.slice(part.from, part.to).trimStart().startsWith("export {")) {
+        this.blame(`${unit.path}:${problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, lacking(units[isJson ? module : unit.targets[one.request]], isJson ? inside : one.name.of(unit.text)))}`)
       }
     }
     for (let i = 0; i < unit.script.requests.length; i++) {
@@ -266,9 +285,23 @@ function namesOf(units: Unit[], id: i64): string[] {
 
 export struct Bundle { chunks: Chunk[], problems: string }
 
-export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool): Bundle {
+/// `isOld` says that a browser lacks what `HELPERS` have.
+/// What the settings want of the chunks. `groups` names one for each module, or is empty. `whole` is a module: everything that
+/// is loaded goes to it. With `oneSheet`, all style sheets are one.
+/// A `format` other than `es` is for libraries: `cjs`, `iife` or `umd`, where the last two are called `name` and find others by
+/// `globals`.
+export struct Shape { groups: string[] = [], whole: i64 = -1, oneSheet: bool = false, isLibrary: bool = false, format: string = "es", name: string = "", globals: Input[] = [] }
+
+export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool, kept: string = "", isOld: bool = false, shape: Shape = {}): Bundle {
+  // Both only look at what is there.
+  const ids = units.map((_, id) => id)
+  const tables = ids.parallelMap(id => tableOf(units, id))
+  const bound = ids.parallelMap(id => units[id].source == null ? [] : units[id].script.imports.map(one => {
+    const to = units[id].targets[one.request]
+    return one.whole ? all(units, to) : lookup(units, tables, to, one.name.of(units[id].text))
+  }))
   let linker: Linker = {
-    tables: units.map((_, id) => tableOf(units, id)), included: units.map(_ => false), open: units.map(_ => false), runs: units.map(_ => false),
+    tables, bound, included: units.map(_ => false), open: units.map(_ => false), runs: units.map(_ => false),
     edges: units.map(_ => []), loaders: new Map(),
   }
   for (const unit of units) {
@@ -277,7 +310,6 @@ export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool):
     const used = source == null ? [] : source.names.symbols.map(_ => false)
     for (const _ of fixedOf(unit)) used.push(false)
     linker.used.push(used)
-    linker.bound.push([])
     linker.members.push(new Map())
     let symbols = new Map<i64, i64>()
     if (source != null) for (let i = 0; i < unit.script.imports.length; i++) {
@@ -286,21 +318,16 @@ export function bundle(units: Unit[], pages: i64[], minify: bool, mapped: bool):
     }
     linker.imports.push(symbols)
   }
-  for (let id = 0; id < units.length; id++) {
-    if (units[id].source == null) continue
-    const bound = units[id].script.imports.map(one => {
-      const to = units[id].targets[one.request]
-      return one.whole ? all(units, to) : lookup(units, linker.tables, to, one.name.of(units[id].text), 0)
-    })
-    linker.bound[id] = bound
-  }
   for (const page of pages) for (const to of units[page].deps) {
     linker.edges[page].push(to)
     linker.run(units, to)
   }
   linker.finish(units)
   if (linker.problems != "") return { chunks: [], problems: linker.problems }
-  return { chunks: divide(units, linker, pages, minify, mapped), problems: "" }
+  const chunks = divide(units, linker, pages, minify, mapped, kept, isOld, shape)
+  let problems = ""
+  if (shape.format == "iife" || shape.format == "umd") for (const chunk of chunks) if (chunk.page < 0 && chunk.imports.length > 0) problems = `${shape.format} has to be one file, but this needs several`
+  return { chunks, problems }
 }
 
 function tableOf(units: Unit[], id: i64): Table {
@@ -341,11 +368,18 @@ function fixedOf(unit: Unit): ref string[] {
 }
 
 /// What the export `name` of a module is. No name is the default one.
-function lookup(units: Unit[], tables: Table[], id: i64, name: string, depth: i64): Want {
+function lookup(units: Unit[], tables: Table[], id: i64, name: string): Want {
+  let asked: Asked[] = []
+  return search(units, tables, id, name, 0, mut asked)
+}
+
+/// Like ResolveExport of the language. `asked` are the ways that need no second look: whoever comes there again is in a circle, or
+/// finds what is found already.
+function search(units: Unit[], tables: Table[], id: i64, name: string, depth: i64, mut asked: Asked[]): Want {
   const unit = units[id]
   const source = unit.source
   // Two modules that only send each other on have no such name.
-  if (source == null || depth > 64) return none()
+  if (source == null || depth > FAR) return none()
   const fixed = fixedOf(unit).indexOf(name)
   if (fixed != null) return { module: id, symbol: source.own + SPACE + 1 + fixed, member: "" }
   if (unit.form == Form.Common || unit.form == Form.External) return { module: id, symbol: source.own + INTEROP, member: name == "" ? "default" : name.clone() }
@@ -356,27 +390,32 @@ function lookup(units: Unit[], tables: Table[], id: i64, name: string, depth: i6
     const one = unit.script.exports[at]
     if (one.request >= 0) {
       const to = unit.targets[one.request]
-      return one.whole ? all(units, to) : lookup(units, tables, to, one.local.of(unit.text), depth + 1)
+      return one.whole ? all(units, to) : search(units, tables, to, one.local.of(unit.text), depth + 1, mut asked)
     }
     return { module: id, symbol: one.local.isEmpty() ? source.own + DEFAULT : source.names.top.get(one.local.of(unit.text)) ?? -1, member: "" }
   }
-  if (name == "") return none()
+  if (name == "" || unit.script.stars.length == 0) return none()
+  for (const one of asked) if (one.module == id && one.name == name) return none()
+  asked.push({ module: id, name: name.clone() })
   if (unit.script.stars.length > 8) {
     const { behind, open } = tables[id]
     const to = behind.get(name)
-    if (to == null) return open < 0 ? none() : lookup(units, tables, open, name, depth + 1)
+    if (to == null) return open < 0 ? none() : search(units, tables, open, name, depth + 1, mut asked)
     if (to >= 0) {
-      const one = lookup(units, tables, to, name, depth + 1)
+      const before = asked.length
+      const one = search(units, tables, to, name, depth + 1, mut asked)
       if (open < 0 || one.module >= 0 && one.member == "") return one
+      while (asked.length > before) asked.pop()
     }
   }
   let result = none()
   for (const star of unit.script.stars) {
-    const one = lookup(units, tables, unit.targets[star], name, depth + 1)
+    const one = search(units, tables, unit.targets[star], name, depth + 1, mut asked)
+    if (one.module == AMBIGUOUS) return one
     if (one.module < 0) continue
     // What only a run can tell is worth less than what is certain.
     if (one.member != "" && result.module >= 0) continue
-    if (result.module >= 0 && result.member == "" && (result.module != one.module || result.symbol != one.symbol)) return none()
+    if (result.module >= 0 && result.member == "" && (result.module != one.module || result.symbol != one.symbol)) return { module: AMBIGUOUS, symbol: 0, member: "" }
     result = { module: one.module, symbol: one.symbol, member: one.member.clone() }
   }
   return result
@@ -400,7 +439,7 @@ function offered(units: Unit[], id: i64, mut seen: i64[], mut names: string[], m
 
 // ---- which module goes where ----
 
-function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mapped: bool): Chunk[] {
+function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mapped: bool, kept: string, isOld: bool, shape: Shape): Chunk[] {
   const count = units.length
   const entries = pages.map(x => x)
   for (const one of linker.lazy) entries.push(one)
@@ -478,17 +517,28 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
       sets++
     }
     if (first < 0) continue
+    const group = id < shape.groups.length && !pages.includes(id) ? shape.groups[id].clone() : ""
+    if (group != "") key = `=${group},`
     key += waits[id]
-    const isEntry = sets == 1 && waits[id] == waits[entries[first]]
+    let isEntry = group == "" && sets == 1 && waits[id] == waits[entries[first]]
+    // All that a page loads later is there at once, but what only starts a library is not part of it.
+    if (shape.whole >= 0 && !pages.includes(id) && (pages.includes(shape.whole) || !hasBit(reach[0], id))) {
+      first = entries.indexOf(shape.whole) ?? first
+      key = `${first},`
+      sets = 1
+      isEntry = true
+    }
     let at = known.get(key) ?? -1
     if (at < 0) {
       at = chunks.length
       known.set(key, at)
-      chunks.push({ name: sets > 1 ? "shared" : stem(units[entries[first]].path), entry: isEntry ? entries[first] : -1, page: isEntry && first < pages.length ? pages[first] : -1, modules: [] })
+      chunks.push({ name: group != "" ? group : sets > 1 ? "shared" : stem(units[entries[first]].path), entry: isEntry ? entries[first] : -1, page: isEntry && first < pages.length ? pages[first] : -1, modules: [] })
     }
     chunkOf[id] = at
     if (units[id].form == Form.Style) chunks[at].styles.push(id)
-    if (units[id].source != null) chunks[at].modules.push(id)
+    const { source } = units[id]
+    // Nobody asks a style sheet for its names.
+    if (source != null && (units[id].form != Form.Style || linker.alive[id].some(one => one) || linker.used[id][source.own + SPACE])) chunks[at].modules.push(id)
   }
   for (let c = 0; c < chunks.length; c++) {
     const from = chunks[c].modules.map(x => x)
@@ -497,7 +547,17 @@ function divide(units: Unit[], linker: Linker, pages: i64[], minify: bool, mappe
       if (chunkOf[to] >= 0 && chunkOf[to] != c && !chunks[c].imports.includes(chunkOf[to])) chunks[c].imports.push(chunkOf[to])
     }
   }
-  write(units, linker, mut chunks, chunkOf, minify, mapped)
+  if (shape.oneSheet) {
+    const all: i64[] = []
+    for (let c = 0; c < chunks.length; c++) {
+      for (const id of chunks[c].styles) if (!all.includes(id)) all.push(id)
+      chunks[c].styles.clear()
+    }
+    all.sort((a, b) => rank[a] - rank[b])
+    const first = chunks.findIndex(chunk => shape.isLibrary ? chunk.page < 0 : chunk.page >= 0)
+    if (first != null) chunks[first].styles = all
+  }
+  write(units, linker, mut chunks, chunkOf, minify, mapped, kept, isOld, shape)
   return chunks
 }
 
@@ -571,26 +631,25 @@ function keyOf(want: Want): i64 { return want.module << 32 | want.symbol }
 struct Tally {
   at: Map<i64, i64>
   names: Name[] = []
-  /// False if it is new. Then it needs a name.
-  mut more(key: i64, count: i64): bool {
+  /// False if it is new. Then it needs a name. `user` is as in `Name`.
+  mut more(key: i64, count: i64, user: i64): bool {
     const known = this.at.get(key)
-    if (known != null) this.names[known].count += count
+    if (known != null) {
+      this.names[known].count += count
+      if (this.names[known].user != user) this.names[known].user = user == CHUNK || this.names[known].user == CHUNK ? CHUNK : MANY
+    }
     return known != null
   }
-  mut add(key: i64, text: string, count: i64) {
-    if (this.more(key, count)) return
+  mut add(key: i64, text: string, count: i64, user: i64) {
+    if (this.more(key, count, user)) return
     this.at.set(key, this.names.length)
-    this.names.push({ key, text: text.clone(), count })
+    this.names.push({ key, text: text.clone(), count, user })
   }
   textOf(key: i64): string {
     const at = this.at.get(key)
     return at == null ? "" : this.names[at].text.clone()
   }
 }
-
-const RESERVED = ["do", "if", "in", "as", "is", "of", "for", "let", "new", "try", "var", "case", "else", "enum", "eval", "null", "this", "true", "void", "with", "await", "async", "break",
-  "catch", "class", "const", "false", "super", "throw", "while", "yield", "delete", "export", "import", "public", "return", "static", "switch", "typeof", "default", "extends", "finally",
-  "package", "private", "continue", "debugger", "function", "arguments", "interface", "protected", "implements", "instanceof", "undefined"]
 
 function originalName(unit: Unit, source: Source, symbol: i64): string {
   const own = symbol - source.own
@@ -600,24 +659,19 @@ function originalName(unit: Unit, source: Source, symbol: i64): string {
   return own == DEFAULT ? `${name}_default` : own == WRAPPER ? `require_${name}` : own == INTEROP ? `import_${name}` : `${name}_exports`
 }
 
-/// Short names, one after the other.
-function shortName(count: i64): string {
-  const letters = "etnriaoscludfpmhg_vybxSCwTEDOkAjMNPFILRzBVHUWGKqJYXZQ$0123456789"
-  let i = count
-  let name = letters.slice(i % 54, i % 54 + 1).clone()
-  i = i / 54
-  while (i > 0) {
-    i--
-    name.push(letters.slice(i % 64, i % 64 + 1))
-    i = i / 64
-  }
-  return name
-}
-
-struct Job { chunk: i64, module: i64, words: Words, opened: bool, open: bool, joins: u8 = 0 }
+/// So many names have one letter.
+const LETTERS = 54
+const MANY = -1
+const CHUNK = -2
+/// How often modules are made again because others need less of them.
+const ROUNDS = 20
+struct Job { chunk: i64, module: i64, early: bool }
 
 /// Where somebody else finds the file of a chunk, from another one.
 export function fileOf(chunks: Chunk[], at: i64, isStyle: bool): string { return `${chunks[at].name}-${markOf(at, isStyle)}.${isStyle ? "css" : "js"}` }
+
+/// Whether there are only style sheets in it, so that no script is written for it.
+export function hasNoText(chunks: Chunk[], c: i64): bool { return (chunks[c].modules.length == 0 || chunks[c].isVoid) && chunks[c].entry < 0 && chunks[c].imports.every(from => hasNoText(chunks, from)) }
 
 /// The chunk itself, and all that have to be there before it.
 export function closure(chunks: Chunk[], at: i64): i64[] {
@@ -628,12 +682,15 @@ export function closure(chunks: Chunk[], at: i64): i64[] {
 
 struct Writer {
   tallies: Tally[] = []
+  /// How often each chunk calls each function of `helpers.amy`, or nothing if none was rewritten.
+  helps: i64[][] = []
   /// What others want of each chunk, and under which name they get it.
   exports: Map<i64, string>[] = []
   chunkOf: i64[]
   /// Modules that need an object with all exports, and those that `import()` finds in the exports of their chunk.
   spaces: bool[]
   native: bool[]
+  minify: bool
 
   /// Counts what one module uses.
   mut count(units: Unit[], linker: Linker, id: i64) {
@@ -646,25 +703,37 @@ struct Writer {
       const part = source.parts[at]
       if (!part.gone) for (let use = part.uses; use < part.usesEnd; use++) {
         const symbol = source.names.uses[use].symbol as i64
-        if (symbol < 0 || source.names.symbols[symbol].slot >= 0) continue
+        if (symbol < 0 && source.lowered != "") this.help(c, unit.text.slice(source.names.uses[use].from as i64, source.names.uses[use].to as i64))
+        if (symbol < 0 || source.names.symbols[symbol].isInner) continue
         const from = linker.imports[id].get(symbol)
         const member = from == null ? null : linker.members[id].get(use)
-        if (from == null) this.tallies[c].add(id << 32 | symbol, source.names.names[source.names.symbols[symbol].name], 1)
-        else if (member != null) this.want(units, c, member, 1)
-        else this.want(units, c, linker.bound[id][from], 1)
+        if (from == null) this.tallies[c].add(id << 32 | symbol, source.names.names[source.names.symbols[symbol].name], 1, id)
+        else {
+          const meant = member ?? linker.bound[id][from]
+          if (!this.minify || constantOf(units, meant) == "") this.want(units, c, meant, 1, id)
+        }
       }
     }
-    for (let k = 0; source.own + k < linker.used[id].length; k++) if (linker.used[id][source.own + k]) this.tallies[c].add(id << 32 | (source.own + k), originalName(unit, source, source.own + k), 1)
+    for (let k = 0; source.own + k < linker.used[id].length; k++) if (linker.used[id][source.own + k]) this.tallies[c].add(id << 32 | (source.own + k), originalName(unit, source, source.own + k), 1, k == DEFAULT ? id : CHUNK)
     for (let i = 0; i < unit.script.requests.length; i++) {
       const use = unit.script.requests[i].use
-      if (use == Use.Require || use == Use.Whole) this.want(units, c, asked(units, unit.targets[i], use), 1)
+      if (use == Use.Require || use == Use.Whole) this.want(units, c, asked(units, unit.targets[i], use), 1, CHUNK)
     }
   }
 
-  mut want(units: Unit[], c: i64, want: Want, count: i64) {
+  mut help(c: i64, name: string) {
+    if (!name.startsWith("__$")) return
+    const which = numberOf(name)
+    if (which < 0) return
+    if (this.helps[c].length == 0) for (const _ of LOWERING) this.helps[c].push(0)
+    this.helps[c][which]++
+    if (this.helps[c][which] == 1) for (const one of helpersIn(LOWERING[which][1])) if (this.helps[c][one] == 0) this.helps[c][one] = 1
+  }
+
+  mut want(units: Unit[], c: i64, want: Want, count: i64, user: i64) {
     if (want.module < 0) return
     const source = units[want.module].source
-    if (source != null && !this.tallies[c].more(keyOf(want), count)) this.tallies[c].add(keyOf(want), originalName(units[want.module], source, want.symbol), count)
+    if (source != null && !this.tallies[c].more(keyOf(want), count, user)) this.tallies[c].add(keyOf(want), originalName(units[want.module], source, want.symbol), count, user)
   }
 
   /// The chunk of a module has to know all that the module offers.
@@ -672,14 +741,21 @@ struct Writer {
     const source = units[id].source
     if (source == null) return
     const own = all(units, id)
-    if (isObject) this.want(units, this.chunkOf[id], own, 1)
+    if (isObject) this.want(units, this.chunkOf[id], own, 1, CHUNK)
     if (own.symbol != source.own + SPACE) return
     if (isObject) {
       if (this.spaces[id]) return
       this.spaces[id] = true
     }
-    if (units[id].form == Form.Script) for (const name of namesOf(units, id)) this.want(units, this.chunkOf[id], lookup(units, linker.tables, id, name, 0), 1)
-    else this.want(units, this.chunkOf[id], { module: id, symbol: source.own + DEFAULT, member: "" }, 1)
+    if (units[id].form == Form.Script) for (const name of namesOf(units, id)) this.want(units, this.chunkOf[id], lookup(units, linker.tables, id, name), 1, CHUNK)
+    else this.want(units, this.chunkOf[id], { module: id, symbol: source.own + DEFAULT, member: "" }, 1, CHUNK)
+  }
+
+  /// Whether only the place that declares a name uses it.
+  isOnlyMade(key: i64): bool {
+    const c = this.chunkOf[key >> 32]
+    const at = this.tallies[c].at.get(key)
+    return at != null && this.tallies[c].names[at].count == 1 && !this.exports[c].has(key)
   }
 
   mut share() {
@@ -699,10 +775,11 @@ function asked(units: Unit[], id: i64, use: Use): Want {
   return { module: id, symbol: source.own + (form == Form.Common ? WRAPPER : form == Form.Script ? SPACE : form == Form.External ? INTEROP : DEFAULT), member: "" }
 }
 
-function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: i64[], minify: bool, mapped: bool) {
-  let writer: Writer = { chunkOf, spaces: units.map(_ => false), native: units.map(_ => false) }
+function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: i64[], minify: bool, mapped: bool, kept: string, isOld: bool, shape: Shape) {
+  let writer: Writer = { chunkOf, spaces: units.map(_ => false), native: units.map(_ => false), minify }
   for (const _ of chunks) {
     writer.tallies.push({ at: new Map() })
+    writer.helps.push([])
     writer.exports.push(new Map())
   }
   for (const chunk of chunks) for (const id of chunk.modules) writer.count(units, linker, id)
@@ -737,56 +814,28 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
   }
 
   // ---- names ----
-  const slots: string[][] = []
   const helpers: string[][] = []
   for (let c = 0; c < chunks.length; c++) {
-    let taken = new Map<string, bool>()
-    for (const word of RESERVED) taken.set(word.clone(), true)
-    const counts: i64[] = []
-    for (const id of chunks[c].modules) {
-      const source = units[id].source
-      if (source == null) continue
-      for (const name of source.names.free) if (!taken.has(name)) taken.set(name.clone(), true)
-      if (!minify || source.names.sealed) for (const symbol of source.names.symbols) if (symbol.slot >= 0 && !taken.has(source.names.names[symbol.name])) taken.set(source.names.names[symbol.name].clone(), true)
-      while (counts.length < source.names.slots) counts.push(0)
-      for (const symbol of source.names.symbols) if (symbol.slot >= 0) counts[symbol.slot] += symbol.count
-    }
-    for (const [key, _] of writer.exports[c]) if (writer.tallies[c].at.get(key) == null) {
+    for (const [key, _] of writer.exports[c]) {
       const id = key >> 32
       const source = units[id].source
-      if (source != null) writer.tallies[c].add(key, originalName(units[id], source, key & 0xffffffff), 1)
+      if (source != null) writer.tallies[c].add(key, originalName(units[id], source, key & 0xffffffff), 1, MANY)
     }
-    for (let i = 0; i < HELPERS.length; i++) writer.tallies[c].add(-1 - i, `__${HELPERS[i][0]}`, 0)
-    const names: string[] = counts.map(_ => "")
+    for (let i = 0; i < HELPERS.length; i++) writer.tallies[c].add(-1 - i, `__${HELPERS[i][0]}`, 0, CHUNK)
+    if (minify) for (let i = 0; i < writer.helps[c].length; i++) if (writer.helps[c][i] > 0) writer.tallies[c].add(-100 - i, LOWERING[i][0], writer.helps[c][i], CHUNK)
     if (minify) {
-      const all: Ranked[] = []
-      for (let i = 0; i < counts.length; i++) all.push({ slot: i, name: -1, count: counts[i] })
-      for (let i = 0; i < writer.tallies[c].names.length; i++) all.push({ slot: -1, name: i, count: writer.tallies[c].names[i].count })
-      all.sort((a, b) => b.count - a.count)
-      let next = 0
-      for (const one of all) {
-        let name = shortName(next)
-        while (taken.has(name)) {
-          next++
-          name = shortName(next)
-        }
-        next++
-        if (one.slot >= 0) names[one.slot] = name
-        else writer.tallies[c].names[one.name].text = name
-      }
+      // Each one is a number, until it is known how often it is used.
+      for (let i = 0; i < writer.tallies[c].names.length; i++) writer.tallies[c].names[i].text = numbered(units, writer.tallies[c].names[i], i)
     } else {
+      let taken = takenIn(units, chunks[c])
       for (mut one of writer.tallies[c].names) {
         let name = one.text.clone()
         for (let i = 1; taken.has(name); i++) name = `${one.text}$${i}`
         taken.set(name.clone(), true)
         one.text = name
       }
-      names.clear()
     }
-    slots.push(names)
-    const own: string[] = []
-    for (let i = 0; i < HELPERS.length; i++) own.push(writer.tallies[c].textOf(-1 - i))
-    helpers.push(own)
+    helpers.push(helpersOf(writer, c))
     let count = 0
     const keys: i64[] = []
     for (const [key, _] of writer.exports[c]) keys.push(key)
@@ -799,33 +848,59 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
   // ---- texts ----
   const everywhere: i64[] = []
   for (let c = 0; c < chunks.length; c++) if (chunks[c].page >= 0) for (const one of closure(chunks, c)) everywhere.push(one)
-  const jobs: Job[] = []
-  for (let c = 0; c < chunks.length; c++) for (const id of chunks[c].modules) jobs.push({ chunk: c, module: id, words: wordsOf(units, linker, writer, chunks, everywhere, helpers[c], id), opened: false, open: false })
-  // Two modules with a `const` where they meet share it.
-  let left = -1
-  for (let i = 0; i < jobs.length && minify; i++) {
-    const { chunk, module: id } = jobs[i]
-    const source = units[id].source
-    if (source == null || units[id].form == Form.External) continue
-    const first = linker.alive[id].findIndex((isAlive, part) => isAlive && !source.parts[part].gone)
-    if (first == null) continue
-    let last = source.parts.length - 1
-    while (!linker.alive[id][last] || source.parts[last].gone) last--
-    const isPlain = units[id].form == Form.Script || units[id].form != Form.Common && !writer.spaces[id]
-    const joins = isPlain ? source.parts[first].joins : 0
-    if (left >= 0 && jobs[left].chunk == chunk && joins != 0 && joins == jobs[left].joins) {
-      jobs[left].open = true
-      jobs[i].opened = true
+  let jobs: Job[] = []
+  for (let c = 0; c < chunks.length; c++) for (const id of chunks[c].modules) jobs.push({ chunk: c, module: id, early: false })
+  if (minify) findEarly(linker, chunks, writer.chunkOf, mut jobs)
+  let printed: Printed[] = []
+  /// Which helpers each chunk needs, as bits.
+  let asked: i64[] = chunks.map(_ => 0)
+  if (!minify) printed = jobs.parallelMap(job => textIn(units, linker, writer, chunks, everywhere, helpers, job, mapped))
+  else {
+    // What does not only depend on the text would be missing in it, and marks of a source map are not kept.
+    const keeper = openKeeper(mapped ? "" : kept)
+    let small = jobs.parallelMap(job => smallOf(units, linker, writer, chunks, everywhere, helpers, keeper, job, mapped))
+    let keepsakes: Keepsake[] = []
+    // What only dead code has used is known now, and can go as well.
+    for (let round = 0; round < ROUNDS; round++) {
+      let again = unshared(units, jobs, small, mut writer)
+      if (again.length == 0) break
+      let better = again.parallelMap(at => smallOf(units, linker, writer, chunks, everywhere, helpers, keeper, jobs[at], mapped))
+      while (true) {
+        let one = better.pop()
+        const at = again.pop()
+        if (one == null || at == null) break
+        // Both results are of use to the next build.
+        const { stamp, bytes } = small[at]
+        keepsakes.push({ stamp, bytes: bytes.clone() })
+        small[at] = one
+      }
     }
-    jobs[i].joins = isPlain ? source.parts[last].joins : 0
-    left = i
+    for (let i = 0; i < jobs.length; i++) if (small[i].code.problem != "") panic(`${units[jobs[i].module].path}: ${small[i].code.problem}`)
+    if (kept != "" && !mapped && (small.some(one => one.bytes.length > 0) || keepsakes.some(one => one.bytes.length > 0))) {
+      for (const { stamp, bytes } of small) keepsakes.push({ stamp, bytes: bytes.clone() })
+      keep(kept, keeper, keepsakes)
+    }
+    const slots = shortNames(small, mut writer.tallies, mut asked, mut writer.helps)
+    const globals = writer.tallies.map(tally => tally.names.map(name => name.text.clone()))
+    for (let c = 0; c < chunks.length; c++) helpers[c] = helpersOf(writer, c)
+    printed = small.parallelMap(one => {
+      let marks: Mark[] = []
+      const text = named(one.code.code, slots[one.chunk], globals[one.chunk], mut marks)
+      // From the text in between to the file.
+      let at = 0
+      for (mut mark of marks) {
+        while (at > 0 && one.marks[at].to > mark.from) at--
+        while (at + 1 < one.marks.length && one.marks[at + 1].to <= mark.from) at++
+        if (one.marks.length > 0 && one.marks[at].to <= mark.from) mark.from = one.marks[at].from + (one.marks[at].isName ? 0 : mark.from - one.marks[at].to)
+      }
+      return { text, legal: one.code.legal.clone(), marks, opens: one.code.code.opens, closes: one.code.code.closes } as Printed
+    })
   }
-  let printed = jobs.parallelMap(job => {
-    const unit = units[job.module]
-    const source = unit.source
-    if (source == null) return { text: "", legal: "", marks: [] } as Printed
-    return print(unit.text, source, unit.form == Form.Common, linker.alive[job.module], job.words, slots[job.chunk], minify, mapped, job.opened, job.open)
-  })
+  for (let c = 0; c < chunks.length; c++) chunks[c].isVoid = minify && chunks[c].page < 0 && writer.exports[c].size == 0
+  for (let i = 0; i < jobs.length; i++) {
+    const { chunk, module } = jobs[i]
+    if (printed[i].text != "" || units[module].form != Form.Script && units[module].source != null || writer.spaces[module]) chunks[chunk].isVoid = false
+  }
   // From the end, so that each can go once it is in its chunk.
   for (let i = 0; i < printed.length / 2; i++) printed.swap(i, printed.length - 1 - i)
   for (let c = 0; c < chunks.length; c++) {
@@ -834,6 +909,10 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
     // Objects that only know how to get each export. In a circle, others ask for them before their module has run.
     let spaces = ""
     let legal = ""
+    // What stands outside of a library.
+    const outer: string[] = []
+    /// The body ends with a list of `var`s.
+    let isOpen = false
     const line = minify ? "" : "\n"
     for (const id of chunks[c].modules) {
       const unit = units[id]
@@ -843,71 +922,160 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
       const { text, legal: comments, marks } = one
       const nameOf = (k: i64): string => writer.tallies[c].textOf(id << 32 | (source.own + k))
       if (comments != "" && !legal.includes(comments)) legal += comments
+      // One that only linked others does not come between two that can share a list.
+      if (minify && text == "" && unit.form == Form.Script && !writer.spaces[id]) continue
       if (unit.form == Form.External) {
-        head += `import*as ${nameOf(INTEROP)} from${JSON.stringify(unit.path)};${line}`
+        if (shape.format == "es") head += `import*as ${nameOf(INTEROP)} from${JSON.stringify(unit.path)};${line}`
+        else {
+          const place = outer.indexOf(unit.path) ?? outer.length
+          if (place == outer.length) outer.push(unit.path.clone())
+          head += `const ${nameOf(INTEROP)}=__outer(${shape.format == "cjs" ? `require(${JSON.stringify(unit.path)})` : `__given${place}`});${line}`
+        }
         continue
       }
       if (writer.spaces[id]) {
         let fields = ""
         if (unit.form == Form.Script) for (const name of namesOf(units, id)) {
-          const want = lookup(units, linker.tables, id, name, 0)
+          const want = lookup(units, linker.tables, id, name)
           if (want.module >= 0) fields += `${fields == "" ? "" : ","}${field(name)}:()=>${textOf(writer, c, want)}`
-        } else fields = `...${nameOf(DEFAULT)},default:${nameOf(DEFAULT)}`
+        } else fields = isOld ? `Object.assign({},${nameOf(DEFAULT)},{default:${nameOf(DEFAULT)}})` : `...${nameOf(DEFAULT)},default:${nameOf(DEFAULT)}`
         // Of data, a copy. It stands behind what it copies.
         if (unit.form == Form.Script) spaces += `var ${nameOf(SPACE)}=${helpers[c][NS]}({${fields}});${line}`
-        else body += `${text}var ${nameOf(SPACE)}={${fields}};${line}`
+        else {
+          if (isOpen) body += ";"
+          isOpen = false
+          body += `${text}var ${nameOf(SPACE)}=${isOld ? fields : `{${fields}}`};${line}`
+        }
       }
+      // `var a=1;` and `var b=2;` are one list.
+      const joins = isOpen && (unit.form == Form.Common || one.opens)
+      if (isOpen && !joins) body += ";"
+      isOpen = false
       let start = body.length
       if (unit.form == Form.Common) {
         const isEval = unit.script.loose
-        const before = `var ${nameOf(WRAPPER)}=${helpers[c][CJS]}(`
-        const parameters = isEval || source.names.sealed ? "exports,module" : `${minify ? slots[c][0] : "exports"},${minify ? slots[c][1] : "module"}`
-        const isFunction = source.hasThis || isEval
-        const top = isFunction ? `function(${parameters}){` : `(${parameters})=>{`
-        if (isEval) {
+        const only = minify && !isEval && linker.used[id][source.own + INTEROP] && writer.isOnlyMade(id << 32 | (source.own + WRAPPER))
+        const before = `${joins ? "," : "var "}${only ? `${nameOf(INTEROP)}=${helpers[c][ESM]}(` : `${nameOf(WRAPPER)}=`}`
+        const top = headOf(unit, helpers[c][CJS], "exports,module")
+        if (minify && !isEval) {
+          body += before
+          start = body.length
+          isOpen = linker.used[id][source.own + INTEROP] || !linker.runs[id]
+          body += isOpen ? text.slice(0, text.length - 1) : text
+        } else if (isEval) {
+          asked[c] |= 1 << CJS
           // A chunk is a module, and one place that is none would stop all of it.
           let all = ""
           for (let i = 0; i < unit.script.requests.length; i++) all += `()=>${requestOf(units, writer, chunks, everywhere, helpers[c], c, id, i)},`
-          body += `${before}(0,eval)(${JSON.stringify(`(__r=>${top}${text}\n})`)})([${all}]));${line}`
+          for (const i of [LOAD, LOST]) if (calls(all, helpers[c][i])) asked[c] |= 1 << i
+          body += `${before}${helpers[c][CJS]}((0,eval)(${JSON.stringify(`(__r=>function(exports,module){${text}\n})`)})([${all}]));${line}`
         } else {
           body += before + top
           start = body.length
-          body += text.endsWith(";") ? text.slice(0, text.length - 1) : text
-          body += `});${line}`
+          body += `${text}});${line}`
         }
         if (linker.used[id][source.own + INTEROP]) {
-          body += `var ${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}());${line}`
+          asked[c] |= 1 << ESM
+          const next = isOpen ? "," : "var "
+          const stop = isOpen ? "" : `;${line}`
+          body += only ? "())" : `${next}${nameOf(INTEROP)}=${helpers[c][ESM]}(${nameOf(WRAPPER)}())${stop}`
           const fixed = fixedOf(unit)
-          for (let i = 0; i < fixed.length; i++) if (linker.used[id][source.own + SPACE + 1 + i]) body += `var ${nameOf(SPACE + 1 + i)}=${nameOf(INTEROP)}.${fixed[i]};${line}`
+          for (let i = 0; i < fixed.length; i++) if (linker.used[id][source.own + SPACE + 1 + i]) body += `${next}${nameOf(SPACE + 1 + i)}=${nameOf(INTEROP)}.${fixed[i]}${stop}`
         }
         else if (linker.runs[id]) body += `${nameOf(WRAPPER)}();${line}`
-      } else if (!writer.spaces[id] || unit.form == Form.Script) body += text
+      } else if (!writer.spaces[id] || unit.form == Form.Script) {
+        isOpen = one.closes
+        // `var a` or `var{a}`
+        const from = !joins ? 0 : text[3] == " " ? 4 : 3
+        if (joins) {
+          body += ","
+          start = body.length - from
+        }
+        body += text.slice(from, isOpen ? text.length - 1 : text.length)
+      }
       if (mapped && (unit.form == Form.Script || unit.form == Form.Common && !unit.script.loose)) chunks[c].spots.push({ module: id, start, marks: marks.map(x => x) })
     }
+    if (isOpen) body += ";"
     // What others have made.
     for (const from of chunks[c].imports) {
+      if (hasNoText(chunks, from)) continue
       let list = ""
       for (const name of writer.tallies[c].names) {
         if (name.key < 0 || writer.chunkOf[name.key >> 32] != from) continue
+        // Nobody needs it after all.
+        if (minify && !writer.exports[from].has(name.key)) continue
         const theirs = writer.exports[from].get(name.key) ?? ""
         list += `${list == "" ? "" : ","}${theirs == name.text ? theirs.clone() : `${theirs} as ${name.text}`}`
       }
-      head += `import${list == "" ? "" : `{${list}}from`}"./${fileOf(chunks, from, false)}";${line}`
+      const file = JSON.stringify(`./${fileOf(chunks, from, false)}`)
+      if (shape.format == "es") head += `import${list == "" ? "" : `{${list}}from`}${file};${line}`
+      else head += `${list == "" ? "" : `const {${list.replaceAll(" as ", ":")}}=`}require(${file});${line}`
     }
-    for (let i = 0; i < HELPERS.length; i++) if (i == NS ? spaces != "" : calls(body, helpers[c][i])) head += `var ${helpers[c][i]}=${HELPERS[i][1]};${line}`
+    for (let i = 0; i < HELPERS.length; i++) if (i == NS ? spaces != "" : minify ? (asked[c] >> i & 1) != 0 : calls(body, helpers[c][i])) head += `var ${helpers[c][i]}=${i == ESM && isOld ? OLD_ESM : HELPERS[i][1]};${line}`
+    if (writer.helps[c].length > 0) {
+      const which: i64[] = []
+      const names: string[] = LOWERING.map((_, i) => writer.tallies[c].textOf(-100 - i))
+      for (let i = 0; i < LOWERING.length; i++) if (writer.helps[c][i] > 0) which.push(i)
+      head += `${declared(which, minify ? names : NOTHING)}${line}`
+    }
     head += spaces
     let given = ""
+    const others: [string, string][] = []
     for (const [key, name] of writer.exports[c]) {
       const own = writer.tallies[c].textOf(key)
+      others.push([own.clone(), name.clone()])
       given += `${given == "" ? "" : ","}${own == name ? own : `${own} as ${name}`}`
     }
     if (chunks[c].entry >= 0 && writer.native[chunks[c].entry]) for (const name of namesOf(units, chunks[c].entry)) {
-      const want = lookup(units, linker.tables, chunks[c].entry, name, 0)
+      const want = lookup(units, linker.tables, chunks[c].entry, name)
       if (want.module < 0) continue
       if (want.member != "") body += `const ${name == "" ? "default_" : `${name}_`}=${textOf(writer, c, want)};`
       const own = want.member != "" ? (name == "" ? "default_" : `${name}_`) : textOf(writer, c, want)
-      const outer = field(name)
-      given += `${given == "" ? "" : ","}${own == outer ? own : `${own} as ${outer}`}`
+      const asked = field(name)
+      others.push([own.clone(), name == "" ? "default" : name.clone()])
+      given += `${given == "" ? "" : ","}${own == asked ? own : `${own} as ${asked}`}`
+    }
+    if (shape.format != "es" && chunks[c].page < 0) {
+      if (outer.length > 0) head = `const __outer=e=>e&&e.__esModule?e:Object.assign({},e,{default:e});${line}${head}`
+      const isBundle = shape.format != "cjs"
+      const isOne = others.length == 1 && others[0][1] == "default"
+      if (isBundle) {
+        const asks: string[] = []
+        for (const one of outer) {
+          const at = shape.globals.findIndex(x => x.name == one)
+          asks.push(at == null ? one.clone() : shape.globals[at].file.clone())
+        }
+        const start = `(function(${isOne ? "" : "exports"}${outer.map((_, i) => `${i > 0 || !isOne ? "," : ""}__given${i}`).join("")}){${line}`
+        const from = asks.map(one => reachOf("globalThis", one))
+        const own = shape.name == "" ? "" : reachOf("globalThis", shape.name)
+        let before = ""
+        if (shape.format == "umd") {
+          const names = outer.map(one => JSON.stringify(one))
+          const comma = outer.length > 0 && !isOne ? "," : ""
+          before = `((g,f)=>{typeof exports==="object"&&typeof module!=="undefined"?${isOne ? "module.exports=" : ""}f(${isOne ? "" : "exports"}${comma}${names.map(one => `require(${one})`).join(",")}):typeof define==="function"&&define.amd?define([${isOne ? "" : `"exports"`}${comma}${names.join(",")}],f):(${own == "" ? "" : `${parentsOf(shape.name)}${own}=`}${isOne || own == "" ? `f(${isOne ? "" : "{}"}${comma}${from.join(",")})` : `(e=>(f(e${comma}${from.join(",")}),e))({})`})})(this,`
+        } else before = `${own == "" ? "" : `${shape.name.includes(".") ? `${parentsOf(shape.name)}${own}` : `var ${shape.name}`}=`}`
+        head = `${before}${start}"use strict";${line}${head}`
+        if (isOne) body += `return ${others[0][0]};${line}`
+        else {
+          body += "Object.defineProperty(exports,\"__esModule\",{value:true});"
+          for (const one of others) body += `Object.defineProperty(exports,${JSON.stringify(one[1])},{enumerable:true,get:function(){return ${one[0]}}});${line}`
+          if (shape.format == "iife") body += `return exports;${line}`
+        }
+        const comma = outer.length > 0 && !isOne ? "," : ""
+        body += shape.format == "umd" ? "}));" : `})(${isOne ? "" : "{}"}${comma}${from.join(",")});`
+      } else {
+        head = `"use strict";${line}${head}`
+        if (isOne) body += `module.exports=${others[0][0]};${line}`
+        else {
+          if (others.length > 0) body += `Object.defineProperties(exports,{__esModule:{value:true}});${line}`
+          for (const one of others) body += `Object.defineProperty(exports,${JSON.stringify(one[1])},{enumerable:true,get:function(){return ${one[0]}}});${line}`
+          // So that Node sees the names without running it.
+          const words = others.map(one => field(one[1])).filter(one => !one.startsWith("\"") && !RESERVED.includes(one))
+          if (words.length > 0) body += `0&&(module.exports={${words.join(",")}});${line}`
+        }
+        for (let i = 0; i < chunks.length; i++) body = body.replaceAll(`import("./${fileOf(chunks, i, false)}")`, `Promise.resolve().then(()=>require("./${fileOf(chunks, i, false)}"))`)
+      }
+      given = ""
     }
     for (mut spot of chunks[c].spots) spot.start += head.length
     // The largest piece comes last, so that the text gets the room it needs and not twice as much.
@@ -915,6 +1083,23 @@ function write(units: Unit[], linker: Linker, mut chunks: Chunk[], own chunkOf: 
     head.push(body)
     chunks[c].text = head
   }
+}
+
+/// `a.b` of an object, also where a part of the name is no word.
+function reachOf(from: string, name: string): string {
+  let out = from.clone()
+  for (const part of name.split(".")) out += `[${JSON.stringify(part)}]`
+  return out
+}
+/// Makes the objects that `a.b.c` is in.
+function parentsOf(name: string): string {
+  const parts = name.split(".")
+  let out = ""
+  for (let i = 1; i < parts.length; i++) {
+    const one = reachOf("globalThis", parts.slice(0, i).join("."))
+    out += `${one}=${one}||{},`
+  }
+  return out
 }
 
 /// Whether a function is called by this name somewhere, which may also be the end of another one.
@@ -929,7 +1114,252 @@ function calls(text: string, name: string): bool {
   return false
 }
 
-struct Ranked { slot: i64, name: i64, count: i64 }
+function textIn(units: Unit[], linker: Linker, writer: Writer, chunks: Chunk[], everywhere: i64[], helpers: string[][], job: Job, mapped: bool): Printed {
+  const unit = units[job.module]
+  const source = unit.source
+  if (source == null) return { text: "", legal: "", marks: [] }
+  return print(unit.text, source, unit.form == Form.Common, linker.alive[job.module], wordsOf(units, linker, writer, chunks, everywhere, helpers[job.chunk], job.module), mapped)
+}
+
+/// Finds the modules that others need which run before them. Only a circle does that.
+function findEarly(linker: Linker, chunks: Chunk[], chunkOf: i64[], mut jobs: Job[]) {
+  const place = chunkOf.map(_ => -1)
+  for (let i = 0; i < jobs.length; i++) place[jobs[i].module] = i
+  const needed = chunks.map((_, c) => closure(chunks, c))
+  for (let i = 0; i < jobs.length; i++) for (const to of linker.edges[jobs[i].module]) {
+    if (place[to] < 0) continue
+    const theirs = chunkOf[to]
+    if (theirs == jobs[i].chunk ? place[to] >= i : needed[theirs].includes(jobs[i].chunk)) jobs[place[to]].early = true
+  }
+}
+
+function smallOf(units: Unit[], linker: Linker, writer: Writer, chunks: Chunk[], everywhere: i64[], helpers: string[][], keeper: Keeper, job: Job, mapped: bool): Small {
+  const unit = units[job.module]
+  const { source, script, form } = unit
+  if (source == null || form == Form.External) return { chunk: job.chunk, marks: [], code: minify("", false, false, false), stamp: { one: 0, two: 0 }, bytes: "" }
+  // In the text, a module numbers the names of the chunk by itself. So it does not change with others.
+  let own: Own = { ids: new Map(), globals: [] }
+  const theirs = wordsOf(units, linker, writer, chunks, everywhere, helpers[job.chunk], job.module)
+  let words: Words = { symbols: new Map(), requests: theirs.requests.map(text => own.numbered(text)), members: new Map(), helpers: new Map() }
+  for (const [name, text] of theirs.helpers) words.helpers.set(name.clone(), own.numbered(text))
+  for (const [symbol, text] of theirs.symbols) words.symbols.set(symbol, own.numbered(text))
+  for (const [use, text] of theirs.members) words.members.set(use, own.numbered(text))
+  const isCommon = form == Form.Common && !script.loose
+  const head = isCommon ? headOf(unit, own.numbered(helpers[job.chunk][CJS]), "exports,module") : ""
+  let { text, marks } = print(unit.text, source, form == Form.Common, linker.alive[job.module], words, mapped)
+  if (isCommon) text = `${head}${text}\n})`
+  for (mut mark of marks) mark.to += head.length as u32
+  const stamp = stampOf(text, (script.loose ? 1 : 0) | (job.early ? 2 : 0))
+  const known = keeper.find(stamp)
+  const isKnown = known != null
+  let code = known ?? minify(text, script.loose, job.early, mapped)
+  const bytes = isKnown || mapped || code.problem != "" ? "" : pack(code)
+  for (mut spot of code.code.spots) if (spot.name < 0) spot.name = -1 - own.globals[-1 - spot.name as i64]
+  for (mut one of code.code.seen) one.global = own.globals[one.global as i64]
+  return { chunk: job.chunk, marks, code, stamp, bytes }
+}
+
+/// The names of the chunk that one module uses, in its own order.
+struct Own {
+  ids: Map<i64, i64>
+  globals: i32[]
+
+  mut numbered(text: string): string {
+    let from = text.indexOf(MARK) ?? -1
+    if (from < 0) return text.clone()
+    let out = text.slice(0, from).clone()
+    while (from >= 0) {
+      let end = from + MARK.length
+      let number = 0
+      while (end < text.length && text[end] >= "0" && text[end] <= "9") { number = number * 10 + (text[end] - "0") as i64; end++ }
+      const known = this.ids.get(number >> 3)
+      const id = known ?? this.globals.length
+      if (known == null) {
+        this.ids.set(number >> 3, id)
+        this.globals.push((number >> 3) as i32)
+      }
+      const next = text.indexOf(MARK, end) ?? -1
+      out += `${MARK}${id << 3 | number & 7}${text.slice(end, next < 0 ? text.length : next)}`
+      from = next
+    }
+    return out
+  }
+}
+
+/// What stands around a module for Node. `this` is something else in an arrow function.
+function headOf(unit: Unit, helper: string, parameters: string): string {
+  const source = unit.source
+  return source != null && source.hasThis ? `${helper}(function(${parameters}){` : `${helper}((${parameters})=>{`
+}
+
+/// A module without its names. `marks` lead from the text that was made small to the file.
+/// `stamp` tells its text from others, and `bytes` are what the next build gets, unless the last one had it already.
+struct Small { chunk: i64, marks: Mark[], code: Minified, stamp: Stamp, bytes: string }
+
+function helpersOf(writer: Writer, c: i64): string[] { return HELPERS.map((_, i) => writer.tallies[c].textOf(-1 - i)) }
+
+function isHollow(unit: Unit, symbol: i64): bool {
+  const source = unit.source
+  return source != null && symbol < source.own && source.names.symbols[symbol].hollow
+}
+function numbered(units: Unit[], name: Name, at: i64): string {
+  const owner = name.key < 0 ? -1 : name.key >> 32
+  const symbol = name.key & 0xffffffff
+  const still = owner < 0 || isStill(units, owner, symbol)
+  return globalOf(at, name.user < 0 || name.user != owner, still, still && owner >= 0 && isHollow(units[owner], symbol))
+}
+
+/// Finds variables that only their own module still uses, and says which jobs can leave out more now.
+function unshared(units: Unit[], jobs: Job[], small: Small[], mut writer: Writer): i64[] {
+  // The only module that uses each name, by chunk.
+  const users: i64[][] = writer.tallies.map(tally => tally.names.map(_ => NOBODY))
+  const jobOf = new Map<i64, i64>()
+  for (let i = 0; i < jobs.length; i++) {
+    const { chunk, module } = jobs[i]
+    jobOf.set(module, i)
+    for (const one of small[i].code.code.seen) {
+      const at = one.global as i64
+      users[chunk][at] = users[chunk][at] == NOBODY || users[chunk][at] == module ? module : MANY
+    }
+  }
+  for (let c = 0; c < users.length; c++) for (let i = 0; i < users[c].length; i++) {
+    const { key, user } = writer.tallies[c].names[i]
+    // Another chunk needs it.
+    if (key >= 0 && writer.chunkOf[key >> 32] != c && (user == CHUNK || users[c][i] != NOBODY)) {
+      const owner = writer.chunkOf[key >> 32]
+      const at = owner < 0 ? null : writer.tallies[owner].at.get(key)
+      if (at != null) users[owner][at] = MANY
+    }
+  }
+  const again: i64[] = []
+  for (let c = 0; c < users.length; c++) for (let i = 0; i < users[c].length; i++) {
+    const { key, user } = writer.tallies[c].names[i]
+    if (key < 0 || user == CHUNK) continue
+    const owner = key >> 32
+    if (writer.chunkOf[owner] != c || user == owner || users[c][i] != NOBODY && users[c][i] != owner) continue
+    // An object with all exports is asked for by name.
+    const source = units[owner].source
+    if (source == null || (key & 0xffffffff) > source.own + DEFAULT) continue
+    writer.tallies[c].names[i].user = owner
+    writer.tallies[c].names[i].text = numbered(units, writer.tallies[c].names[i], i)
+    writer.exports[c].delete(key)
+    const job = jobOf.get(owner)
+    if (job != null && !again.includes(job)) again.push(job)
+  }
+  return again
+}
+const NOBODY = -3
+
+/// The value of a constant that is so short that nobody needs its name, or nothing.
+function constantOf(units: Unit[], want: Want): string {
+  if (want.module < 0 || want.member != "" || units[want.module].form != Form.Script) return ""
+  const source = units[want.module].source
+  if (source == null || want.symbol >= source.own) return ""
+  const { value } = source.names.symbols[want.symbol]
+  return value == "" || !isStill(units, want.module, want.symbol) ? "" : `(${value})`
+}
+
+/// Whether nothing gives a symbol another value after its first.
+function isStill(units: Unit[], id: i64, symbol: i64): bool {
+  const source = units[id].source
+  if (source == null) return false
+  return symbol >= source.own || !source.names.symbols[symbol].written && !source.names.symbols[symbol].again
+}
+
+/// Names in the modules of a chunk that no variable of the chunk can have.
+function takenIn(units: Unit[], chunk: Chunk): Map<string, bool> {
+  let taken = new Map<string, bool>()
+  for (const word of RESERVED) taken.set(word.clone(), true)
+  for (const id of chunk.modules) {
+    const source = units[id].source
+    if (source == null) continue
+    for (const name of source.names.free) if (!taken.has(name)) taken.set(name.clone(), true)
+    for (const symbol of source.names.symbols) if (symbol.isInner && !taken.has(source.names.names[symbol.name])) taken.set(source.names.names[symbol.name].clone(), true)
+  }
+  return taken
+}
+
+/// Something that needs a name: a slot, or below 0 the variable -1 - `what` of the chunk.
+struct Ranked { what: i64, count: i64 }
+
+/// Gives the shortest names to what is used most. A variable of the chunk can have the name of one inside of a function, if no
+/// place between that one and its uses needs both. Returns the names of the slots.
+function shortNames(small: Small[], mut tallies: Tally[], mut asked: i64[], mut helps: i64[][]): string[][] {
+  const all: string[][] = []
+  let from = 0
+  for (let c = 0; c < tallies.length; c++) {
+    let to = from
+    while (to < small.length && small[to].chunk == c) to++
+    let taken = new Map<string, bool>()
+    for (const word of RESERVED) taken.set(word.clone(), true)
+    // What dead code has asked of `helpers.amy` is not needed.
+    for (let i = 0; i < helps[c].length; i++) helps[c][i] = 0
+    const ranked: Ranked[] = []
+    for (let i = from; i < to; i++) {
+      for (const name of small[i].code.free) if (!taken.has(name)) taken.set(name.clone(), true)
+      while (ranked.length < small[i].code.code.slots.length) ranked.push({ what: ranked.length, count: 0 })
+      const { slots } = small[i].code.code
+      for (let slot = 0; slot < slots.length; slot++) ranked[slot].count += slots[slot] as i64
+    }
+    const slots = ranked.length
+    const words = (slots + 63) / 64
+    // For each variable of the chunk, a bit for each slot in its way.
+    const near: u64[] = Array.withRoom(words * tallies[c].names.length)
+    for (let i = 0; i < words * tallies[c].names.length; i++) near.push(0)
+    for (let i = 0; i < tallies[c].names.length; i++) ranked.push({ what: -1 - i, count: 0 })
+    for (let i = from; i < to; i++) for (const one of small[i].code.code.seen) {
+      ranked[slots + one.global as i64].count += one.count as i64
+      for (let w = 0; w < one.taken.length && w < words; w++) near[one.global as i64 * words + w] |= one.taken[w]
+      const { key } = tallies[c].names[one.global as i64]
+      if (key > -100 && key < 0) asked[c] |= 1 << (-1 - key)
+      if (key <= -100) {
+        helps[c][-100 - key]++
+        for (const other of helpersIn(LOWERING[-100 - key][1])) helps[c][other]++
+      }
+    }
+    ranked.sort((a, b) => b.count - a.count)
+    // Who has each name: the slot, and the variables of the chunk that have it as well.
+    const names: string[] = []
+    const slotOf: i64[] = []
+    const globalOf: i64[] = []
+    const own: string[] = []
+    for (let i = 0; i < slots; i++) own.push("")
+    let number = 0
+    let nextSlot = 0
+    let nextGlobal = 0
+    for (const { what } of ranked) {
+      let at = what >= 0 ? nextSlot : nextGlobal
+      // The helpers have all names with one letter for themselves, also when they use each other.
+      const isLong = what < 0 && tallies[c].names[-1 - what].key <= -100
+      while (true) {
+        while (at >= names.length) {
+          while (taken.has(shortName(number))) number++
+          names.push(shortName(number))
+          number++
+          slotOf.push(-1)
+          globalOf.push(-1)
+        }
+        const slot = what >= 0 ? what : slotOf[at]
+        const global = what < 0 ? -1 - what : globalOf[at]
+        const isFree = what >= 0 ? slotOf[at] < 0 : globalOf[at] < 0 && !(isLong && names[at].length < 2)
+        if (isFree && (slot < 0 || global < 0 || (near[global * words + (slot >> 6)] >> ((slot & 63) as u64) & 1) == 0)) break
+        at++
+      }
+      if (what >= 0) {
+        slotOf[at] = what
+        own[what] = names[at].clone()
+        while (nextSlot < names.length && slotOf[nextSlot] >= 0) nextSlot++
+      } else {
+        globalOf[at] = -1 - what
+        tallies[c].names[-1 - what].text = names[at].clone()
+        while (nextGlobal < names.length && globalOf[nextGlobal] >= 0) nextGlobal++
+      }
+    }
+    all.push(own)
+    from = to
+  }
+  return all
+}
 
 /// The name of an export as the key of an object.
 function field(name: string): string {
@@ -948,22 +1378,30 @@ function textOf(writer: Writer, c: i64, want: Want): string {
   return key.startsWith("\"") ? `${name}[${key}]` : `${name}.${key}`
 }
 
+function meantOf(units: Unit[], writer: Writer, c: i64, want: Want): string {
+  const value = writer.minify ? constantOf(units, want) : ""
+  return value == "" ? textOf(writer, c, want) : value
+}
 function wordsOf(units: Unit[], linker: Linker, writer: Writer, chunks: Chunk[], everywhere: i64[], helpers: string[], id: i64): Words {
   const unit = units[id]
   const c = writer.chunkOf[id]
-  let words: Words = { symbols: new Map(), requests: [], members: new Map() }
+  let words: Words = { symbols: new Map(), requests: [], members: new Map(), helpers: new Map() }
   const source = unit.source
   if (source == null) return words
   for (let symbol = 0; symbol < source.names.symbols.length; symbol++) {
-    if (source.names.symbols[symbol].slot >= 0) continue
+    if (source.names.symbols[symbol].isInner) continue
     const from = linker.imports[id].get(symbol)
-    if (from != null) words.symbols.set(symbol, textOf(writer, c, linker.bound[id][from]))
+    if (from != null) words.symbols.set(symbol, meantOf(units, writer, c, linker.bound[id][from]))
     else {
       const name = writer.tallies[c].textOf(id << 32 | symbol)
       if (name != "") words.symbols.set(symbol, name)
     }
   }
-  for (const [use, want] of linker.members[id]) words.members.set(use, textOf(writer, c, want))
+  if (source.lowered != "") for (let i = 0; i < writer.helps[c].length; i++) {
+    const name = writer.tallies[c].textOf(-100 - i)
+    if (name != "") words.helpers.set(LOWERING[i][0].clone(), name)
+  }
+  for (const [use, want] of linker.members[id]) words.members.set(use, meantOf(units, writer, c, want))
   for (let i = 0; i < unit.script.requests.length; i++) words.requests.push(unit.script.loose ? `__r[${i}]()` : requestOf(units, writer, chunks, everywhere, helpers, c, id, i))
   return words
 }
@@ -977,6 +1415,8 @@ function requestOf(units: Unit[], writer: Writer, chunks: Chunk[], everywhere: i
     const want = asked(units, to, request.use)
     if (want.module < 0) return `${helpers[LOST]}(${JSON.stringify(request.spec)})`
     const name = textOf(writer, c, want)
+    // What Node gives as `default` is what a module of CommonJS exports.
+    if (units[to].form == Form.External && request.use == Use.Require) return `(${name}.default??${name})`
     return units[to].form == Form.Common && request.use == Use.Require ? `${name}()` : name
   }
   if (units[to].form == Form.External) return `import(${JSON.stringify(units[to].path)})`

@@ -1,0 +1,147 @@
+//! Queries of `@media` inside of each other: `print` in `(width > 1px)` is `print and (width > 1px)`. Pure.
+import { isPart, lower, quoteEnd, word as named } from "./text"
+
+struct Query { modifier: string = "", type: string = "", conditions: string[] = [], isOr: bool = false }
+
+/// The queries of a list, each written as Sass does. The second text is what is wrong.
+export function queriesIn(text: string): [string[], string] {
+  const all: string[] = []
+  for (const piece of piecesOf(text, ",")) {
+    const query = parsed(piece.trim())
+    if (query == null) return [[], `\`${text}\` is no query of @media`]
+    all.push(written(query))
+  }
+  return [all, ""]
+}
+
+/// All that fit to a query of both lists, or `null` if CSS has no words for that. Empty if nothing can fit.
+export function merged(a: string[], b: string[]): string[] | null {
+  const all: string[] = []
+  for (const one of a) for (const two of b) {
+    const x = parsed(one)
+    const y = parsed(two)
+    if (x == null || y == null) return null
+    const [query, isPossible] = both(x, y)
+    if (!isPossible) return null
+    if (query != "") all.push(query)
+  }
+  return all
+}
+
+/// The parts between those `byte` that are not in parentheses.
+export function piecesOf(text: string, byte: u8): string[] {
+  const all: string[] = []
+  let depth = 0
+  let start = 0
+  let i = 0
+  while (i < text.length) {
+    const one = text[i]
+    if (one == "\"" || one == "'") { i = quoteEnd(text, i); continue }
+    if (one == "\\") { i += 2; continue }
+    if (one == "(" || one == "[" || one == "{") depth++
+    if (one == ")" || one == "]" || one == "}") depth--
+    if (one == byte && depth == 0) { all.push(text.slice(start, i).clone()); start = i + 1 }
+    i++
+  }
+  all.push(text.slice(start, text.length).clone())
+  return all
+}
+
+function parsed(text: string): Query | null {
+  // Words and what is in parentheses, in turns.
+  const parts: string[] = []
+  let i = 0
+  while (i < text.length) {
+    if (text[i] <= " ") { i++; continue }
+    const start = i
+    if (text[i] == "(") {
+      let depth = 0
+      while (i < text.length) {
+        const byte = text[i]
+        if (byte == "\"" || byte == "'") { i = quoteEnd(text, i); continue }
+        if (byte == "(") depth++
+        if (byte == ")") depth--
+        i++
+        if (depth == 0) break
+      }
+      if (depth != 0) return null
+    } else {
+      while (i < text.length && (isPart(text[i]) || text[i] == "\\")) i += text[i] == "\\" ? 2 : 1
+      if (i == start || i > text.length) return null
+      // `and(…)` would be a function.
+      const word = lower(text.slice(start, i))
+      if (i < text.length && text[i] == "(" && (word == "and" || word == "or" || word == "not")) return null
+    }
+    parts.push(text[start] == "(" ? text.slice(start, i).clone() : named(text.slice(start, i)))
+  }
+  if (parts.length == 0) return null
+  let query: Query = {}
+  let at = 0
+  if (parts[0][0] != "(") {
+    if (lower(parts[0]) == "not" && parts.length == 2 && parts[1][0] == "(") return { conditions: [`(not ${parts[1]})`] }
+    if (parts.length > 1 && parts[1][0] != "(" && lower(parts[1]) != "and") { query.modifier = parts[0].clone(); at = 1 }
+    query.type = parts[at].clone()
+    at++
+    if (at == parts.length) return query
+    if (lower(parts[at]) != "and" || at + 1 == parts.length) return null
+    at++
+    if (lower(parts[at]) == "not") {
+      if (at + 2 != parts.length || parts[at + 1][0] != "(") return null
+      query.conditions.push(`(not ${parts[at + 1]})`)
+      return query
+    }
+  }
+  query.isOr = at + 1 < parts.length && lower(parts[at + 1]) == "or"
+  for (; at < parts.length; at += 2) {
+    if (parts[at][0] != "(") return null
+    query.conditions.push(parts[at].clone())
+    if (at + 1 < parts.length && (lower(parts[at + 1]) != (query.isOr ? "or" : "and") || at + 2 == parts.length)) return null
+  }
+  return query
+}
+
+function written(query: Query): string {
+  let out = ""
+  if (query.modifier != "") out += `${query.modifier} `
+  out += query.type
+  if (query.type != "" && query.conditions.length > 0) out += " and "
+  if (query.conditions.length == 1 && query.conditions[0].startsWith("(not ")) return `${out}not ${query.conditions[0].slice(5, query.conditions[0].length - 1)}`
+  return out + query.conditions.join(query.isOr ? " or " : " and ")
+}
+
+/// Their text, which is empty if nothing fits to both, and whether there can be one.
+function both(a: Query, b: Query): [string, bool] {
+  const no: [string, bool] = ["", false]
+  const none: [string, bool] = ["", true]
+  if (a.isOr || b.isOr) return no
+  const type = lower(a.type)
+  const other = lower(b.type)
+  if (type == "" && other == "") return [written({ conditions: joined(a, b) }), true]
+  const isNot = lower(a.modifier) == "not"
+  const isOtherNot = lower(b.modifier) == "not"
+  const isAny = type == "" || type == "all"
+  const isOtherAny = other == "" || other == "all"
+  if (isNot != isOtherNot) {
+    if (type == other) {
+      const isEmpty = isNot ? a.conditions.every(one => b.conditions.includes(one)) : b.conditions.every(one => a.conditions.includes(one))
+      return isEmpty ? none : no
+    }
+    if (isAny || isOtherAny) return no
+    return [written(isNot ? b : a), true]
+  }
+  if (isNot) {
+    if (type != other) return no
+    if (a.conditions.length > b.conditions.length) return b.conditions.every(one => a.conditions.includes(one)) ? [written(a), true] : no
+    return a.conditions.every(one => b.conditions.includes(one)) ? [written(b), true] : no
+  }
+  if (!isAny && !isOtherAny && type != other) return none
+  const conditions = joined(a, b)
+  if (isAny) return [written({ modifier: b.modifier.clone(), type: isOtherAny && type == "" ? "" : b.type.clone(), conditions }), true]
+  if (isOtherAny) return [written({ modifier: a.modifier.clone(), type: a.type.clone(), conditions }), true]
+  return [written({ modifier: a.modifier == "" ? b.modifier.clone() : a.modifier.clone(), type: a.type.clone(), conditions }), true]
+}
+function joined(a: Query, b: Query): string[] {
+  const all = a.conditions.map(x => x.clone())
+  for (const one of b.conditions) all.push(one.clone())
+  return all
+}

@@ -1,7 +1,14 @@
 import { settings } from "./env"
-import { FileInfo, remove, writeFile } from "fs"
+import { keysOf, mistakeIn } from "./json"
+import { meant } from "./near"
+import { placed } from "./places"
+import { FileInfo, fileInfo, readFile, remove, writeFile } from "fs"
 import { test } from "test"
-import { scopeStyle, shrinkStyle } from "./css"
+import { styleTargets, targetsOf } from "./browsers"
+import { scopeStyle } from "./css"
+import { knownOf, shrinkTree } from "./cssmin"
+import { lowerTree, olderOf } from "./csstargets"
+import { printTree, treeOf } from "./csstree"
 import { alternatives, fits } from "./glob"
 import { Change, Graph, Type } from "./graph"
 import { Form, Unit, findCircles, link, newUnit } from "./link"
@@ -9,14 +16,19 @@ import { scanPage, scanStyle } from "./scan"
 import { Edit, Use, problemAt, readScript } from "./script"
 import { replaceUses } from "./scope"
 import { Bundle, bundle } from "./bundle"
-import { mapOf } from "./maps"
+import { Mark, mapOf } from "./maps"
+import { minify, named, shortName } from "./minify"
+import { LISTED, newMemory, recall } from "./memory"
 import { newPacker, openPack } from "./pack"
+import { lacksOf, lowerText } from "./lower"
+import { makeFolder } from "./folders"
 import { asked, routesOf } from "./proxy"
 import { read } from "./read"
+import { newResolver } from "./resolve"
 import { Known } from "./source"
 import { filled, hashesOf, markOf, printOf } from "./stamp"
 import { asksOf, sheetOf } from "./style"
-import { compile } from "./types"
+import { DEFINED, compile } from "./types"
 import { Language } from "../jsparse/scan"
 import { joinPath, urlOf } from "./url"
 import { acceptKey, textFrame } from "./websocket"
@@ -197,10 +209,45 @@ test("a CSS module renames its own names, and nothing that only looks like one",
   t.is(scopeStyle("@keyframes a { } .b { animation: global(a) 1s, local(a) 2s }", "_1").text, "@keyframes a_1 { } .b_1 { animation: a 1s, a_1 2s }")
 })
 
+/// A style sheet as a build writes it for some browsers.
+function styleFor(targets: string, text: string): string throws {
+  let tree = treeOf(text)
+  let warnings: string[] = []
+  const known = try styleTargets(try targetsOf(targets))
+  lowerTree(mut tree, olderOf(known.copy(), true), mut warnings)
+  shrinkTree(mut tree, knownOf(known.copy()))
+  return printTree(tree, true)
+}
+
 test("a small style sheet means the same, also for browsers that need a prefix", t => {
-  t.is(shrinkStyle("/* a */ .a > .b , c { x : 1px  2px ; } /*! b */ d{--e: ;f:url( g h )}"), ".a > .b,c{x :1px 2px}/*! b */ d{--e: ;f:url( g h )}")
-  t.is(shrinkStyle(".a { user-select: none; mask: url(a;b) } mask:hover { text-decoration: none }"), ".a{-webkit-user-select:none;user-select:none;-webkit-mask:url(a;b);mask:url(a;b)}mask:hover{text-decoration:none}")
-  t.is(shrinkStyle(".a { -webkit-hyphens: none; hyphens: auto; text-decoration: underline red }"), ".a{-webkit-hyphens:none;hyphens:auto;-webkit-text-decoration:underline red;text-decoration:underline red}")
+  for (const pair of [
+    ["/* a */ .a > .b , c { x : 1px  2px ; } /*! b */ d{--e: ;f:url( g h )}", "/*! b */\n.a>.b,c{x:1px 2px}d{--e: ;f:url(g h)}"],
+    [".a { user-select: none; mask: url(a;b) } mask:hover { text-decoration: none }", ".a{-webkit-user-select:none;user-select:none;-webkit-mask:url(a;b);mask:url(a;b)}mask:hover{text-decoration:none}"],
+    [".a { -webkit-hyphens: none; hyphens: auto; -ms-hyphens: none; text-decoration: underline red }", ".a{-webkit-hyphens:none;hyphens:auto;-ms-hyphens:none;-webkit-text-decoration:underline red;text-decoration:underline red}"],
+    // One that `!important`, a variable or an unknown value stands between is not merged.
+    ["a{margin-top:1px;margin-right:1px;margin-bottom:1px;margin-left:1px}b{margin-top:1px;margin-right:1px;margin-bottom:1px;margin-left:1px!important}", "a{margin:1px}b{margin-top:1px;margin-right:1px;margin-bottom:1px;margin-left:1px!important}"],
+    ["a{color:red;color:new(1)}b{color:new(1);color:red}c{padding:var(--a);padding-left:0px}", "a{color:red;color:new(1)}b{color:red}c{padding:var(--a);padding-left:0}"],
+    // Never over another rule, and never what could mean something else.
+    [".a{color:red}.b{color:blue}.a{top:0}.b{top:0}", ".a{color:red}.b{color:#00f}.a,.b{top:0}"],
+    ["a{--x: 0px  1px;flex:1 0px;width:calc(100% - 0px);transform:none!ie}", "a{--x:0px  1px;flex:1 0px;width:100%;transform:none!ie}"],
+    // What is broken harms nobody.
+    ["a{b:c;d;e:f}g{h:i", "a{b:c;d;e:f}g{h:i}"], ["}a{color:red}", "}a{color:red}"],
+  ]) t.is(try styleFor("", pair[0]), pair[1])
+})
+
+test("a selector that a browser does not know takes no others with it", t => {
+  t.is(try styleFor("", "a:hover,b:has(c,d),e{x:1;&:has(f),&.g{y:2}}@media (a),(b){h:has(i){j:k}}"), "a:hover,e{x:1}b:has(c,d){x:1}:is(a:hover,b:has(c,d),e):has(f){y:2}:is(a:hover,b:has(c,d),e).g{y:2}@media(a),(b){h:has(i){j:k}}")
+})
+
+test("new CSS is rewritten for the browsers that a project names, and only for them", t => {
+  for (const pair of [
+    ["safari15", "@custom-media --s (width >= 40rem);.a{&:hover{inset:0}@media (--s){.b &{color:red}}}", ".a:hover{inset:0}@media(min-width:40rem){.b .a{color:red}}"],
+    ["safari15", "@media (40rem < width <= 60rem) and (hover){a{b:c}}", "@media(min-width:40.001rem) and (max-width:60rem) and (hover){a{b:c}}"],
+    ["safari15", ".a{color:oklch(50% .1 20);--b:oklch(50% .1 20)}", ".a{color:#944a4b;color:oklch(50% .1 20);--b:#944a4b}@supports(color:oklab(0% 0 0)){.a{--b:oklch(50% .1 20)}}"],
+    ["chrome80", ".a{inset:0 1px;padding-inline:1px 2px;margin-block:3px}", ".a{top:0;right:1px;bottom:0;left:1px;padding-inline-start:1px;padding-inline-end:2px;margin-block-start:3px;margin-block-end:3px}"],
+    ["safari17", ".a{user-select:none;backdrop-filter:none;hyphens:auto}", ".a{-webkit-user-select:none;user-select:none;-webkit-backdrop-filter:none;backdrop-filter:none;hyphens:auto}"],
+    ["chrome130", ".a{-webkit-user-select:none;user-select:none;&:hover{color:light-dark(red,oklch(50% .1 20))}}", ".a{user-select:none;&:hover{color:light-dark(red,oklch(50% .1 20))}}"],
+  ]) t.is(try styleFor(pair[0], pair[1]), pair[2])
 })
 
 test("a glob means the files of its pattern", t => {
@@ -211,12 +258,15 @@ test("a glob means the files of its pattern", t => {
   t.ok(!fits("/[a-c]?[!x]*", "/b1x"))
 })
 
+/// What a target lacks, or nothing if nobody knows it.
+function lacking(target: string): u64 { try { return try lacksOf(target) } catch { return 0 } }
+
 /// The modules of these files, `[path, text]` each, as `project.amy` makes them. A page loads all that stands in it.
-function unitsOf(files: string[][], minify: bool): Unit[] {
+function unitsOf(files: string[][], minify: bool, target: string = "es2025"): Unit[] {
   const units: Unit[] = []
   const at = (from: string, spec: string): i64 => files.findIndex(file => file[0] == (joinPath(from, spec) ?? "")) ?? -1
   for (const file of files) {
-    const known: Known | null = { env: new Map(), minify }
+    const known: Known | null = { env: new Map(), minify, target: target.clone(), lacks: lacking(target) }
     const path = file[0]
     let { text, script, source } = read(path, file[1].clone(), {}, known)
     let unit = newUnit(path)
@@ -277,6 +327,12 @@ test("many `export *` in one file give what a few would", t => {
   for (const name of ["twice", "gone"]) t.ok(build(name, "").problems.includes(`/all.js has no export \`${name}\``))
   // Only a run can tell what a module for Node has, so all others come first.
   t.ok(build("m8, gone", `export * from "./node.js"`).chunks[0].text.includes("console.log(m8, import_node.gone)"))
+  // In circles, every way is gone once (#192). What is ambiguous further down stays that.
+  const round = (last: string): Bundle => bundle(unitsOf([["/index.html", "./main.js"], ["/main.js", `import { y } from "./index.js"\nconsole.log(y)`],
+    ["/index.js", `export * from "./a.js"\nexport * from "./group.js"\n${last}`], ["/a.js", `export * from "./index.js"`],
+    ["/group.js", `export * from "./a.js"\nexport * from "./c.js"\nexport * from "./d.js"`], ["/c.js", "export const y = 2"], ["/d.js", last == "" ? "" : "export const y = 3"]], false), [0], false, false)
+  t.ok(round("").chunks[0].text.includes("y = 2"))
+  t.ok(round(`export * from "./c.js"`).problems.includes("/index.js has no export `y`"))
 })
 
 test("what nobody uses goes, also single variables and members of modules", t => {
@@ -288,10 +344,96 @@ test("what nobody uses goes, also single variables and members of modules", t =>
   const made = bundle(unitsOf(files, true), [0], true, false)
   t.is(made.problems, "")
   const { text } = made.chunks[0]
-  t.is(["\"3\"", "\"4\"", "\"5\"", "=3"].filter(part => text.includes(part)).join(), "")
-  t.is(["=>", "\"2\"", "side()", "=2", ".size", "?.size"].filter(part => !text.includes(part)).join(), "")
+  t.is(["`3`", "`4`", "`5`", "=3"].filter(part => text.includes(part)).join(), "")
+  // A constant that is short stands where its name was, also in another module.
+  t.is(["`2`", "side()", ",2)", ".size", "?.size"].filter(part => !text.includes(part)).join(), "")
+  // What has to run needs its name, also if nobody asks for it.
+  t.ok(bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", "import './b.js'"], ["/b.js", "export default new Map(x())"]], false), [0], false, false).chunks[0].text.includes("const b_default=new Map(x())"))
+  // So does a statement that only gives a variable its value, unless somebody needs that.
+  const sets = (more: string): string => bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", `let A, b = 1\nif (typeof c === "function") { A = class extends c {} }\n${more}`]], false), [0], false, false).chunks[0].text
+  t.ok(!sets("console.log(b)").includes("class") && sets("console.log(A)").includes("class"))
   // A `(` may follow what is gone.
   t.ok(bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", "const a = b(), c = 1\n;(d)()"]], false), [0], false, false).chunks[0].text.includes("b();"))
+})
+
+test("new syntax is rewritten for browsers that lack it, and only for these", t => {
+  const text = `const o = {a: 1, ...p}
+x ||= y?.b ?? c ** 2
+class A { #n = 1; get() { return this.#n } }
+async function f() { try { await o.m?.(1_000) } catch {} }
+`
+  const made = (target: string): string => {
+    const { text: out, error } = lowerText(text, lacking(target), target, DEFINED, 250)
+    return error == "" ? out : error
+  }
+  t.is(made("es2022"), text)
+  const old = made("es2015")
+  t.is(["...", "||=", "?.", "??", "**", "#n", "async function", "await ", "1_000", "catch {"].filter(part => old.includes(part)).join(), "")
+  // Each value is worked out once, in the old order.
+  t.ok(old.includes("(x||(x=((_a=(y==null?void 0:y.b))!=null?_a:__$pow(c,2))))"))
+  t.ok(made("es2020").includes("y?.b ?? c ** 2"))
+  t.is(lowerText("1\nif (a) b(/(?<=a)b/)", lacking("chrome60"), "chrome60", DEFINED, 250).error.split(",")[0], "2:10: chrome 60.0 does not know `(?<=a)` in regular expressions")
+  // Its text is parsed again. What has become too deep must not be lost.
+  const deep = unitsOf([["/a.js", `console.log(${"a??".repeat(3000)}1)`]], false, "es2015")
+  t.ok(deep[0].script.error.includes("nested too deeply"))
+  // A long sum is as deep as it is long.
+  t.is(unitsOf([["/a.js", `const a = ${"1+".repeat(20000)}1`]], true)[0].script.error, "")
+  // Functions of `helpers.amy` use names with one letter, so none of them may be called like that.
+  const small = bundle(unitsOf([["/index.html", "./a.js"], ["/a.js", `class A { @d #n = 1; get n() { return this.#n } }\nnew A().n`]], true), [0], true, false)
+  t.is(small.chunks[0].text.split(";").filter(part => part.startsWith("var ") && part.slice(5, 6) == "=").join(), "")
+})
+
+test("TypeScript means what `tsconfig.json` says", t => {
+  const folder = "/tmp/amybuild-config-test"
+  makeFolder(`${folder}/src`)
+  makeFolder(`${folder}/tools`)
+  try writeFile(`${folder}/tsconfig.json`, `{ "files": [], "references": [{ "path": "./tools.json" }, { "path": "./app.json" }] }`)
+  try writeFile(`${folder}/tools.json`, `{ "include": ["tools"], "compilerOptions": { "jsx": "react", "jsxFactory": "h" } }`)
+  try writeFile(`${folder}/app.json`, `{ "include": ["src/**/*"], "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`)
+  let resolver = newResolver()
+  const text = "@d class A { @d m(a: B): void {} }"
+  t.is(compile("<a/>", Language.Tsx, resolver.options(`${folder}/tools/a.tsx`)).text, `h("a",null)`)
+  const old = compile(text, Language.TypeScript, resolver.options(`${folder}/src/a.ts`)).text
+  t.ok(old.includes(`__meta("design:paramtypes",[(typeof B=="function"?B:Object)])`))
+  // Without the setting, it is the decorator of the language.
+  t.is(compile(text, Language.TypeScript, {}).text.split(" ").filter(part => part != "").join(" "), "@d class A { @d m(a ) {} }")
+  // Fields of parameters come first, and a namespace can have its own name in it.
+  t.ok(compile("class A { b = 1; constructor(private a: B) {} }", Language.TypeScript, {}).text.includes("{a; b = 1"))
+  t.ok(compile("namespace A.B { export const B = 1 }", Language.TypeScript, {}).text.includes("B_1.B=B;"))
+})
+
+test("small code does the same", t => {
+  const small = (text: string): string => {
+    const { code } = minify(text.clone(), false, false, false)
+    let marks: Mark[] = []
+    return named(code, code.slots.map((_, i) => shortName(i)), [], mut marks)
+  }
+  // `random.mjs` finds far more than anybody would think of. These are mistakes that it or a package has shown.
+  for (const pair of [
+    // Two of the fields become one, and the object is still used.
+    ["f(function(c, d) { const t = { x: 0 }; c && (d ? t.x = 1 : t.x = 2); k.r = t })", "f(function(e,t){let n={x:0};e&&(n.x=t?1:2),k.r=n});"],
+    // A constant does not take another value, also not at the top, where all others are a `var`.
+    ["const a = g(); try { a = h } catch { i(a) }", "const e=g();try{e=h}catch{i(e)}"],
+    ["f(() => { const a = g(); try { a = a ? h : a } catch { i(a) } })", "f(()=>{const e=g();try{e=e&&h}catch{i(e)}});"],
+    ["f(x => (x ? null : \"a\") ?? y)", "f(e=>(e?null:`a`)??y);"],
+    ["f(a => ({ ...a ? {} : { b: 1 } }))", "f(e=>({...!e&&{b:1}}));"],
+    ["f(a => `$${\"{\"}${a}`)", "f(e=>`\\${${e}`);"],
+  ]) t.is(small(pair[0]), pair[1])
+})
+
+test("a build uses what the last one has made small, and nothing else", t => {
+  const path = "/tmp/amybuild-small-test"
+  const files = (name: string): string[][] => [["/index.html", "./a.js"], ["/a.js", `import { b } from "./b.js"\nconsole.log(b(${name}))`], ["/b.js", "export function b(value) { return [value, value] }"]]
+  const build = (name: string, kept: string): string => bundle(unitsOf(files(name), true), [0], true, false, kept).chunks[0].text
+  const first = build("one", path)
+  t.ok((try readFile(path)).length > 100)
+  t.is(first, build("one", ""))
+  t.is(build("one", path), first)
+  t.is(build("two", path), build("two", ""))
+  // One that is not whole is none.
+  try writeFile(path, (try readFile(path)).slice(0, 90))
+  t.is(build("one", path), first)
+  try remove(path)
 })
 
 test("a style sheet has those in it that it imports, and a CSS module the names of others", t => {
@@ -302,6 +444,13 @@ test("a style sheet has those in it that it imports, and a CSS module the names 
   const own = (made.names.get("a") ?? "").split(" ")[0]
   t.is(made.text, `@import "https://x.y/z.css";\n\n@layer base{@supports (display: grid){@media print{ .b${own.slice(1, own.length)} { cursor: url(/base/up.cur) }}}}\n.${own} {  background: url([3]?x) }`)
   const other = sheetOf(units, 2, "/", _ => "")
+  const values = unitsOf([
+    ["/a.module.css", `@value main: #123; @value far as near from "./b.module.css"; .a { color: main; &:hover { composes: near-by } width: near; container: box / size } @container box (width > near) { }`],
+    ["/b.module.css", "@value one: 1px; @value far: calc(one * 2);"]], false)
+  const known = sheetOf(values, 0, "/", _ => "")
+  const end = (known.names.get("a") ?? "a").split(" ")[0].slice(1, 7).clone()
+  t.is(known.text.trim(), `.a${end} { color: #123; &:hover { } width: calc(1px * 2); container: box${end} / size } @container box${end} (width > calc(1px * 2)) { }`)
+  t.is(`${known.names.get("a") ?? ""} ${known.names.get("main") ?? ""}`, `a${end} near-by${end} #123`)
   t.is(made.names.get("a") ?? "", `${own} ${other.names.get("c") ?? ""}`)
   t.is((made.names.get("a") ?? "").split(" ").length, 3)
 })
@@ -365,9 +514,68 @@ test("a pack gives back only what is still the same", t => {
   try remove(path)
 })
 
+test("what the last run found out counts only as long as all that it follows from", t => {
+  const folder = "/tmp/amybuild-memory-test"
+  const path = `${folder}.paths`
+  makeFolder(folder)
+  const answer = (): string => {
+    const memory = recall(path)
+    return memory.answers.get("a.js") ?? "none"
+  }
+  const info = fileInfo(folder)
+  const line = info == null ? "" : `d${folder}\t${info.modified} ${info.changed}`
+  const whole = `amybuild paths 2\n${line}\nr${folder}/lost\t-\naa.js\t/a.js\namybuild paths 2`
+  try writeFile(path, whole)
+  t.is(answer(), "/a.js")
+  try writeFile(path, whole.slice(0, whole.length - 3))
+  t.is(answer(), "none")
+  try writeFile(path, whole)
+  try writeFile(`${folder}/new.js`, "")
+  t.is(answer(), "none")
+  // It changed so late that somebody may have looked before.
+  let memory = newMemory()
+  memory.fact(LISTED, folder, "")
+  memory.answer("a.js", "/a.js")
+  try remove(path)
+  memory.keep(path)
+  t.is(answer(), "none")
+  try remove(`${folder}/new.js`)
+})
+
 test("a source map leads back through types that are gone, with the old names", t => {
   // `foo<T>(1)` was read as `foo(1)` and printed as `x(1)`.
   const map = mapOf("x(1);\ny", [{ module: 7, start: 0, marks: [{ to: 0, from: 0, isName: true }, { to: 2, from: 4, isName: false }, { to: 6, from: 8, isName: true }] }],
     _ => ({ path: "/a.ts", text: "foo<T>(1)\n\nbar", moves: [{ to: 3, from: 3, isName: false }, { to: 3, from: 6, isName: false }] }))
   t.is(map, `{"version":3,"sources":["a.ts"],"sourcesContent":["foo<T>(1)\\n\\nbar"],"names":["foo","bar"],"mappings":"AAAAA,EAAO;AAEPC"}`)
+  // Functions go to the end, so a map can also lead back.
+  const back = mapOf("y;x", [{ module: 7, start: 0, marks: [{ to: 0, from: 5, isName: true }, { to: 2, from: 0, isName: true }] }], _ => ({ path: "/a.ts", text: "foo\n\nbar", moves: [] }))
+  t.ok(back.includes(`"mappings":"AAEAA,EAFAC"`))
+})
+
+test("a file that a script names while it runs becomes an import of its own", t => {
+  const has = (text: string, part: string): bool => placed(text, "/src/a.js", []).includes(part)
+  t.ok(has(`show(new URL("./a.png", import.meta.url))`, `import __place1 from "./a.png?place"`))
+  t.ok(has(`new Worker(new URL("./w.ts", import.meta.url))`, `"./w.ts?worker&url"`))
+  t.ok(has("import(`./pages/${name}.js`)", `import.meta.glob("./pages/*.js")`))
+  for (const text of [`new URL("https://a.b", import.meta.url)`, `new URL("./a.png", document.baseURI)`, "import(name)"]) t.is(placed(text, "/src/a.js", []), text)
+})
+
+test("a mistake in JSON has its place, and a name that is not there a suggestion", t => {
+  for (const text of [`{"a": [1, -0.5e3, "\\u00e9"], "b": {}}`, " null ", "[]"]) t.is(mistakeIn(text), -1)
+  for (const [text, at] of [[`{"a": 1,}`, 8], ["[1 2]", 3], ["01", 0], ["{a: 1}", 1], ["[", 1], [`{"a": 1} x`, 9]] as [string, i64][]) t.is(mistakeIn(text), at)
+  t.is(keysOf(`{"a": {"b": 1}, "c": ["d"]}`).join(), "a,c")
+  t.is(meant("usestate", ["useRef", "useState"]), ". Did you mean `useState`?")
+  t.is(meant("lodash", ["react", "d3"]), "")
+})
+
+test("a library offers its exports in each format", t => {
+  const files = [["/lib.html", "./start.js"], ["/start.js", `import("./index.js")`], ["/index.js", "export const twice = n => n * 2"]]
+  const ends = ["es", "cjs", "umd"].map(format => {
+    const made = bundle(unitsOf(files, false), [0], false, false, "", false, { isLibrary: true, whole: format == "umd" ? 2 : -1, format, name: "Lib" })
+    t.is(made.problems, "")
+    return made.chunks[made.chunks.length - 1].text
+  })
+  t.ok(ends[0].includes("export{twice}"))
+  t.ok(ends[1].includes(`"twice",{enumerable:true`))
+  t.ok(ends[2].includes("define.amd") && ends[2].includes("Lib"))
 })

@@ -1,0 +1,38 @@
+//! What somebody may have meant who wrote a name that is not there.
+
+/// `. Did you mean ...?` with the most similar of `names`, or nothing if none is close.
+export function meant(name: string, names: string[]): string {
+  if (name.length < 3) return ""
+  let best = ""
+  // One mistake in three letters, and two that are swapped count as one.
+  let least = name.length / 3 + 1
+  for (const other of names) {
+    if (other.length < 3 || other.length > name.length + least || name.length > other.length + least) continue
+    const steps = between(name, other)
+    if (steps < least) { least = steps; best = other.clone() }
+  }
+  return best == "" ? "" : `. Did you mean \`${best}\`?`
+}
+
+/// Large and small letters count as the same.
+function same(a: u8, b: u8): bool { return a == b || (a | 32) == (b | 32) && (a | 32) >= "a" && (a | 32) <= "z" }
+
+/// How many letters have to change, come, go or swap.
+function between(a: string, b: string): i64 {
+  let older: i64[] = []
+  let before: i64[] = []
+  for (let j = 0; j <= b.length; j++) before.push(j)
+  for (let i = 1; i <= a.length; i++) {
+    let row = [i]
+    for (let j = 1; j <= b.length; j++) {
+      let cost = before[j - 1] + (same(a[i - 1], b[j - 1]) ? 0 : 1)
+      if (before[j] + 1 < cost) cost = before[j] + 1
+      if (row[j - 1] + 1 < cost) cost = row[j - 1] + 1
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && older[j - 2] + 1 < cost) cost = older[j - 2] + 1
+      row.push(cost)
+    }
+    older = before
+    before = row
+  }
+  return before[b.length]
+}

@@ -1,0 +1,211 @@
+//! The modules that the last build has made small, for the next one. A module is known by the text that it was made from, and
+//! that only has names of its own (`Own` in `bundle.amy`), so a change in one file leaves all others as they are.
+//!
+//! After the first line comes each module: how many bytes it has, two hashes of its text, and what `pack` writes. The length of
+//! the whole file stands at its end. A file is never changed, only replaced by a whole new one.
+import { embedText, fileInfo, readFile, remove } from "fs"
+import { Minified } from "./minify"
+import { Seen, Spot } from "./write"
+
+extern function creat(path: Ptr<u8>, mode: i32): i32
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function close(file: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function getpid(): i32
+
+/// Another minifier makes something else of the same text. These are all files that it consists of.
+const PARTS = [embedText("./ast.amy"), embedText("./fold.amy"), embedText("./keep.amy"), embedText("./minify.amy"), embedText("./names.amy"), embedText("./shrink.amy"), embedText("./write.amy"),
+  embedText("../jsparse/characters.amy"), embedText("../jsparse/parse.amy"), embedText("../jsparse/scan.amy"), embedText("../jsparse/tree.amy")]
+/// All of it is text, so it can be copied in one piece: a number has five or six bits in each byte.
+const DIGITS = "0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmno"
+/// Digits of a number that always has the same length.
+const END = 11
+const HASHES = 22
+
+export struct Stamp { one: u64, two: u64 }
+
+/// Two hashes that have nothing in common, since nobody compares the texts themselves.
+export function stampOf(text: string, flags: u64): Stamp {
+  let one: u64 = 14695981039346656037 ^ flags
+  let two: u64 = 0x9e3779b97f4a7c15 + text.length as u64
+  const whole = text.length - text.length % 8
+  for (let i = 0; i <= whole; i += 8) {
+    const word = i < whole ? wordAt(text, i, 8) : wordAt(text, i, text.length - whole)
+    one = (one ^ word) * 1099511628211
+    one ^= one >> 32
+    two = (two + word) * 0xff51afd7ed558ccd
+    two ^= two >> 29
+  }
+  return { one, two }
+}
+function wordAt(text: string, at: i64, size: i64): u64 {
+  let word: u64 = 0
+  for (let i = size - 1; i >= 0; i--) word = word << 8 | text[at + i] as u64
+  return word
+}
+
+struct Place { start: i64, end: i64, two: u64 }
+
+export struct Keeper { text: string = "", places: Map<u64, Place> }
+
+function firstLine(): string {
+  let all = ""
+  for (const part of PARTS) { const { one, two } = stampOf(part, 0); all += `${one}${two} ` }
+  const { one, two } = stampOf(all, 0)
+  return `amybuild small ${one} ${two}\n`
+}
+
+/// An empty one if there is none, or if it is of another minifier or not whole.
+export function openKeeper(path: string): Keeper {
+  let keeper: Keeper = { places: new Map() }
+  if (path == "" || fileInfo(path) == null) return keeper
+  let text = ""
+  try { text = try readFile(path) } catch { return keeper }
+  const line = firstLine()
+  const end = text.length - END
+  if (end < line.length || !text.startsWith(line) || numberAt(text, end) as i64 != text.length) return keeper
+  let at = line.length
+  while (at < end) {
+    const size = numberAt(text, at) as i64
+    const start = at + END + HASHES
+    if (size < 0 || size > end - start) return { places: new Map() }
+    keeper.places.set(numberAt(text, at + END), { start, end: start + size, two: numberAt(text, at + 2 * END) })
+    at = start + size
+  }
+  keeper.text = text
+  return keeper
+}
+
+extend Keeper {
+  /// What was made of the text with this stamp.
+  find(stamp: Stamp): Minified | null {
+    const place = this.places.get(stamp.one)
+    return place == null || place.two != stamp.two ? null : unpack(this.text, place.start)
+  }
+}
+
+/// One module for the next build. Without `bytes`, it is one of the last build.
+export struct Keepsake { stamp: Stamp, bytes: string }
+
+/// Writes them to `path`. It only saves time, so nobody hears of it if that fails.
+export function keep(path: string, last: Keeper, all: Keepsake[]) {
+  let own = path.clone()
+  let out = firstLine()
+  for (const { stamp, bytes } of all) {
+    const { start, end } = last.places.get(stamp.one) ?? { start: 0, end: 0, two: 0 }
+    const isNew = bytes.length > 0
+    putNumber(mut out, (isNew ? bytes.length : end - start) as u64)
+    putNumber(mut out, stamp.one)
+    putNumber(mut out, stamp.two)
+    out.push(isNew ? bytes : last.text.slice(start, end))
+  }
+  putNumber(mut out, (out.length + END) as u64)
+  unsafe {
+    own += `.${getpid()}`
+    const from = `${own}\0`
+    const to = `${path}\0`
+    const file = creat(__address(from.bytes()[0]), 0o666)
+    if (file < 0) return
+    const whole = write(file, __address(out.bytes()[0]), out.length) == out.length
+    if (close(file) == 0 && whole && rename(__address(from.bytes()[0]), __address(to.bytes()[0])) == 0) return
+  }
+  try { try remove(own) } catch {}
+}
+
+function putDigit(mut out: string, digit: i64) { out.push(DIGITS.slice(digit, digit + 1)) }
+function putNumber(mut out: string, value: u64) { for (let i = 0; i < END; i++) putDigit(mut out, (value >> ((i * 6) as u64) & 63) as i64) }
+function numberAt(text: string, at: i64): u64 {
+  let value: u64 = 0
+  for (let i = 0; i < END; i++) value |= (text[at + i] - 48) as u64 << (i * 6) as u64
+  return value
+}
+/// Five bits in each byte, and the sixth says that there are more.
+function put(mut out: string, value: u64) {
+  let rest = value
+  while (rest > 31) { putDigit(mut out, (rest & 31) as i64 | 32); rest = rest >> 5 }
+  putDigit(mut out, rest as i64)
+}
+function putText(mut out: string, text: string) {
+  put(mut out, text.length as u64)
+  out.push(text)
+}
+
+/// Marks of a source map are not in it.
+export function pack(small: Minified): string {
+  let out = ""
+  const { text, spots, slots, seen, opens, closes } = small.code
+  put(mut out, (opens ? 1 : 0) | (closes ? 2 : 0))
+  putText(mut out, text)
+  putText(mut out, small.legal)
+  put(mut out, small.free.length as u64)
+  for (const name of small.free) putText(mut out, name)
+  put(mut out, spots.length as u64)
+  let before: u32 = 0
+  for (const { at, name, short } of spots) {
+    put(mut out, (at - before) as u64)
+    put(mut out, (name < 0 ? (-1 - name) as u64 << 2 | 1 : name as u64 << 2) | (short ? 2 : 0))
+    before = at
+  }
+  put(mut out, slots.length as u64)
+  for (const count of slots) put(mut out, count as u64)
+  put(mut out, seen.length as u64)
+  for (const { global, count, taken } of seen) {
+    put(mut out, global as u64)
+    put(mut out, count as u64)
+    put(mut out, taken.length as u64)
+    for (const word of taken) put(mut out, word)
+  }
+  return out
+}
+
+struct Cursor { at: i64 }
+
+function next(text: string, mut cursor: Cursor): i64 { return word(text, mut cursor) as i64 }
+function word(text: string, mut cursor: Cursor): u64 {
+  let value: u64 = 0
+  let shift: u64 = 0
+  while (true) {
+    const digit = (text[cursor.at] - 48) as u64
+    cursor.at += 1
+    value |= (digit & 31) << shift
+    if (digit < 32) return value
+    shift += 5
+  }
+}
+function nextText(text: string, mut cursor: Cursor): string {
+  const size = next(text, mut cursor)
+  cursor.at += size
+  return text.slice(cursor.at - size, cursor.at).clone()
+}
+
+function unpack(all: string, start: i64): Minified {
+  let cursor: Cursor = { at: start }
+  const flags = next(all, mut cursor)
+  const text = nextText(all, mut cursor)
+  const legal = nextText(all, mut cursor)
+  const free: string[] = []
+  for (let i = next(all, mut cursor); i > 0; i--) free.push(nextText(all, mut cursor))
+  let count = next(all, mut cursor)
+  const spots: Spot[] = Array.withRoom(count)
+  let at: u32 = 0
+  for (; count > 0; count--) {
+    at += next(all, mut cursor) as u32
+    const name = next(all, mut cursor)
+    const number = (name >> 2) as i32
+    spots.push({ at, name: (name & 1) != 0 ? -1 - number : number, short: (name & 2) != 0 })
+  }
+  count = next(all, mut cursor)
+  const slots: i32[] = Array.withRoom(count)
+  for (; count > 0; count--) slots.push(next(all, mut cursor) as i32)
+  count = next(all, mut cursor)
+  const seen: Seen[] = Array.withRoom(count)
+  for (; count > 0; count--) {
+    const global = next(all, mut cursor) as i32
+    const uses = next(all, mut cursor) as i32
+    const words = next(all, mut cursor)
+    const taken: u64[] = Array.withRoom(words)
+    for (let i = 0; i < words; i++) taken.push(word(all, mut cursor))
+    seen.push({ global, count: uses, taken })
+  }
+  return { code: { text, spots, slots, seen, marks: [], opens: (flags & 1) != 0, closes: (flags & 2) != 0 }, free, legal, problem: "" }
+}

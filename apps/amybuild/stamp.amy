@@ -2,8 +2,64 @@
 //! others in its content. So a chunk is written with a mark in the place of each hash, as long as the hash itself, and all
 //! are filled in at the end. Pure: texts in, texts out.
 
-/// Where they all are, below the folder of the result.
+/// Where they all are, below the folder of the result, if nobody says otherwise.
 export const ASSETS = "assets/"
+
+/// How files are called: `[name]`, `[hash]`, `[ext]`, and `[extname]` with its dot.
+export struct Naming { folder: string = ASSETS, entry: string = "", chunk: string = "", asset: string = "" }
+
+/// `pattern` with everything in its place. A name cannot lead out of the folder of the result.
+export function nameBy(pattern: string, name: string, hash: string, ending: string): string {
+  let out = ""
+  let done = 0
+  let at = pattern.indexOf("[")
+  while (at != null) {
+    const end = pattern.indexOf("]", at)
+    if (end == null) break
+    const word = pattern.slice(at + 1, end)
+    const value = word == "name" ? name : word == "hash" || word.startsWith("hash:") ? hash : word == "ext" ? ending : word == "extname" ? `.${ending}` : word == "format" ? "es" : null
+    if (value != null) {
+      out.push(pattern.slice(done, at))
+      out.push(value)
+      done = end + 1
+    }
+    at = pattern.indexOf("[", end + 1)
+  }
+  out.push(pattern.slice(done, pattern.length))
+  const parts = out.split("/").filter(part => part != "" && part != "." && part != "..")
+  return parts.join("/")
+}
+
+/// How a file of the result reaches another one: `./b.js`, `../js/b.js`.
+export function between(from: string, to: string): string {
+  const here = from.split("/")
+  const there = to.split("/")
+  let same = 0
+  while (same + 1 < here.length && same + 1 < there.length && here[same] == there[same]) same++
+  let out = here.length - same > 1 ? "" : "./"
+  for (let i = same + 1; i < here.length; i++) out += "../"
+  return `${out}${there.slice(same, there.length).join("/")}`
+}
+
+/// A place in a text that names another file: from where to where, and the chunk that it means.
+export struct Mention { start: i64, end: i64, chunk: i64, isStyle: bool }
+
+/// All relative names of chunks in `text`. `names` are what they are called without the mark.
+export function mentionsIn(text: string, names: string[]): Mention[] {
+  const all: Mention[] = []
+  let at = text.indexOf("~")
+  while (at != null) {
+    const chunk = markAt(text, at)
+    if (chunk >= 0 && chunk < names.length) {
+      const isStyle = text[at + 1] == "s"
+      const start = at - names[chunk].length - 3
+      const end = at + 9 + (isStyle ? 4 : 3)
+      if (start >= 0 && end <= text.length && text.slice(start, start + 2) == "./") all.push({ start, end, chunk, isStyle })
+      at = text.indexOf("~", at + 9)
+    } else at = text.indexOf("~", at + 1)
+  }
+  return all
+}
 
 /// Stands for the hash of chunk 12, or that of its style sheet: `~c100012~` or `~s100012~`.
 export function markOf(chunk: i64, isStyle: bool): string { return `~${isStyle ? "s" : "c"}${(100000 + chunk).toString()}~` }
@@ -53,12 +109,14 @@ export function filled(text: string, hashes: Hashes): string {
 }
 
 /// `/pictures/logo.svg` with this content is `assets/logo-k3j5h2g4a.svg`. What was Sass is CSS by now.
-export function assetOf(path: string, content: string): string {
+export function assetOf(path: string, content: string, naming: Naming = {}): string {
   const parts = path.split("/")
   const name = parts[parts.length - 1]
   let dot = name.length
   for (let i = 1; i < name.length; i++) if (name[i] == ".") dot = i
-  return `${ASSETS}${name.slice(0, dot)}-${hashOf(content)}${name.endsWith(".scss") ? ".css" : name.slice(dot, name.length)}`
+  const ending = [".scss", ".sass", ".less", ".styl"].some(one => name.endsWith(one)) ? ".css" : name.slice(dot, name.length)
+  if (naming.asset != "") return nameBy(naming.asset, name.slice(0, dot), hashOf(content), ending.slice(ending == "" ? 0 : 1, ending.length))
+  return `${naming.folder}${name.slice(0, dot)}-${hashOf(content)}${ending}`
 }
 
 /// As long as a mark, so that no column moves.

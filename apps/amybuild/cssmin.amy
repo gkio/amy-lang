@@ -1,0 +1,806 @@
+//! Makes a style sheet smaller without changing what a page looks like: shorter values and selectors, parts of one property
+//! together, and neighbouring rules as one. Pure.
+//!
+//! What it never does: move a rule over another one, bring a selector that some browser may not know into the list of
+//! another rule, take a declaration away for one that some browser may not understand, or touch custom properties.
+
+import { shrinkStyle } from "./css"
+import { Feature, Targets, supports } from "./browsers"
+import { namedColor } from "./csscolors"
+import { Decl, Kind, Rule, Tree, isWord, lower, over } from "./csstree"
+import { shrinkList, splitList, strange } from "./cssselect"
+import { Mark, Style, Value, callName, isLength, isOpen, partsOf, readValue, shrinkValue, sides, writeTokens } from "./cssvalues"
+
+/// What the browsers know, asked once for a whole build.
+export struct Known {
+  targets: Targets
+  hexAlpha: bool
+  spaceColors: bool
+  range: bool
+  inset: bool
+  minMax: bool
+  viewport: bool
+  container: bool
+  oklab: bool
+  lab: bool
+  mix: bool
+  placeContent: bool
+  placeItems: bool
+  placeSelf: bool
+  twoOverflows: bool
+  gap: bool
+  boxes: bool
+  logical: bool
+  sticky: bool
+  /// Whether all targets know what every browser has had since 2015, such as `flex`.
+  isRecent: bool
+}
+
+export function knownOf(own targets: Targets): Known {
+  return {
+    hexAlpha: supports(targets, Feature.HexAlpha), spaceColors: supports(targets, Feature.SpaceColors), range: supports(targets, Feature.MediaRange), inset: supports(targets, Feature.Inset),
+    minMax: supports(targets, Feature.MinMax) && supports(targets, Feature.Clamp), viewport: supports(targets, Feature.ViewportUnits), container: supports(targets, Feature.ContainerUnits),
+    oklab: supports(targets, Feature.Oklab), lab: supports(targets, Feature.Lab) && supports(targets, Feature.ColorFunction), mix: supports(targets, Feature.ColorMix),
+    placeContent: supports(targets, Feature.PlaceContent), placeItems: supports(targets, Feature.PlaceItems), placeSelf: supports(targets, Feature.PlaceSelf),
+    twoOverflows: supports(targets, Feature.OverflowTwoValues), gap: supports(targets, Feature.Gap), boxes: supports(targets, Feature.Container), logical: supports(targets, Feature.LogicalMarginShorthand) && supports(targets, Feature.LogicalPaddingShorthand),
+    sticky: supports(targets, Feature.Sticky), isRecent: supports(targets, Feature.Flex) && supports(targets, Feature.Keyframes), targets,
+  }
+}
+
+/// Makes a whole sheet smaller.
+export function shrinkTree(mut tree: Tree, known: Known) { shrinkRules(mut tree.rules, known, Kind.Group) }
+
+function shrinkRules(mut rules: Rule[], known: Known, around: Kind) {
+  for (let i = 0; i < rules.length; i++) shrinkHead(mut rules[i], known, around)
+  fuse(mut rules)
+  for (let i = 0; i < rules.length; i++) {
+    shrinkBlock(mut rules[i], known)
+    shrinkRules(mut rules[i].rules, known, rules[i].kind)
+  }
+  if (around != Kind.Frames) outdate(mut rules, known)
+  settle(mut rules, known)
+}
+
+/// The selector or condition, and each value.
+function shrinkHead(mut rule: Rule, known: Known, around: Kind) {
+  switch (rule.kind) {
+    case Kind.Style: rule.head = shrinkList(rule.head).join(",")
+    case Kind.Frame: rule.head = splitList(rule.head).map(x => isWord(x, "from") ? "0%" : x == "100%" ? "to" : lower(x)).join(",")
+    case Kind.Group: rule.head = rule.name == "media" || rule.name == "container" ? shrinkCondition(rule.head, known.range || rule.name == "container") : rule.name == "scope" ? shrinkScope(rule.head) : shrinkCondition(rule.head, false)
+    case Kind.Statement: rule.head = rule.name == "import" ? shrinkImport(rule.head, known) : rule.name == "layer" ? splitList(rule.head).join(",") : rule.name == "charset" ? rule.head.clone() : shrinkCondition(rule.head, false)
+    case Kind.Raw: rule.head = shrinkStyle(rule.head)
+    case Kind.Values: if (rule.name == "page") rule.head = splitList(rule.head).join(",")
+    case Kind.Frames: if (rule.head.startsWith("\"") && !rule.head.includes(" ")) {
+      const name = rule.head.slice(1, rule.head.length - 1).clone()
+      if (shrinkList(`[a="${name}"]`)[0] == `[a=${name}]` && name != "none" && name != "default" && !isWide(name)) rule.head = name
+    }
+    default: {}
+  }
+}
+
+function shrinkScope(head: string): string {
+  let out = ""
+  let at = 0
+  while (at < head.length) {
+    const end = over(head, at)
+    if (head[at] == "(") out += `(${shrinkList(head.slice(at + 1, end - 1)).join(",")})`
+    else out.push(head.slice(at, end))
+    at = end
+  }
+  return out
+}
+
+function shrinkImport(head: string, known: Known): string {
+  const value = readValue(head)
+  if (value.tokens.length == 0) return head.clone()
+  const first = value.tokens[0]
+  let address = head.slice(first.start, first.end).clone()
+  let end = first.end
+  if (first.mark == Mark.Url) address = `"${address.slice(4, address.length - 1).trim()}"`
+  else if (first.mark == Mark.Call && first.close == 2) {
+    address = head.slice(value.tokens[1].start, value.tokens[1].end).clone()
+    end = value.tokens[2].end
+  } else if (first.mark != Mark.Text) return head.clone()
+  const rest = shrinkCondition(head.slice(end, head.length).trim(), known.range)
+  return rest == "" ? address : `${address} ${rest}`
+}
+
+/// `(min-width: 640px)` as `(width>=640px)`, and no spaces that mean nothing.
+export function shrinkCondition(head: string, hasRange: bool): string {
+  const value = readValue(head)
+  if (!value.isWhole) return head.clone()
+  let out = ""
+  condition(value, 0, value.tokens.length, hasRange, 0, mut out)
+  return out.startsWith("all and ") ? out.slice(8, out.length).clone() : out
+}
+
+function condition(value: Value, from: i64, to: i64, hasRange: bool, depth: i64, mut out: string) {
+  let i = from
+  while (i < to) {
+    const token = value.tokens[i]
+    const word = value.text.slice(token.start, token.end)
+    if (token.mark == Mark.Space) {
+      const last: u8 = out == "" ? 0x20 : out[out.length - 1]
+      const next: u8 = i + 1 < to ? value.text[value.tokens[i + 1].start] : 0x20
+      const isTight = (byte: u8) => byte == "," || byte == "(" && last == byte || byte == ":" || byte == "<" || byte == ">" || byte == "=" || byte == " "
+      if (!isTight(last) && !isTight(next) && last != "/" && next != "/") out.push(" ")
+      i++
+      continue
+    }
+    if (token.mark == Mark.Open) {
+      out.push("(")
+      const start = i + 1
+      const colon = pastSpace(value, start + 1)
+      // `(min-width: a)`, and nothing more complicated.
+      if (hasRange && colon < token.close && value.tokens[start].mark == Mark.Name && value.text[value.tokens[colon].start] == ":") {
+        const name = lower(value.text.slice(value.tokens[start].start, value.tokens[start].end))
+        const plain = name.startsWith("min-") || name.startsWith("max-") ? name.slice(4, name.length) : ""
+        if (plain == "width" || plain == "height" || plain == "aspect-ratio" || plain == "resolution" || plain == "inline-size" || plain == "block-size") {
+          out += `${plain}${name.startsWith("min-") ? ">=" : "<="}`
+          size(value, pastSpace(value, colon + 1), token.close, mut out)
+          out.push(")")
+          i = token.close + 1
+          continue
+        }
+      }
+      condition(value, start, token.close, hasRange, depth + 1, mut out)
+      out.push(")")
+      i = token.close + 1
+      continue
+    }
+    if (token.mark == Mark.Call) {
+      out.push(word)
+      // The conditions of `selector()` and `style()` stay as they are.
+      let inner = ""
+      if (depth > 0 || callName(value, i) == "calc") writeTokens(value, i + 1, token.close, { isMath: true, isKept: true }, mut inner)
+      else inner = value.text.slice(token.end, value.tokens[token.close].start).trim().clone()
+      out.push(inner)
+      out.push(")")
+      i = token.close + 1
+      continue
+    }
+    if (depth > 0 && (token.mark == Mark.Number || token.mark == Mark.Size)) size(value, i, i + 1, mut out)
+    else out.push(word)
+    i++
+  }
+}
+
+function pastSpace(value: Value, at: i64): i64 { return at < value.tokens.length && value.tokens[at].mark == Mark.Space ? at + 1 : at }
+
+/// A zero keeps its unit: some features need one.
+function size(value: Value, from: i64, to: i64, mut out: string) { writeTokens(value, from, to, { isKept: true }, mut out) }
+
+/// Conditions that follow each other and are the same become one.
+function fuse(mut rules: Rule[]) {
+  let count = 0
+  for (let i = 0; i < rules.length; i++) {
+    const isSame = count > 0 && rules[i].kind == Kind.Group && rules[count - 1].kind == Kind.Group && rules[i].name == rules[count - 1].name && rules[i].head == rules[count - 1].head
+    // Two layers, scopes or the like without a name are not the same one.
+    if (isSame && (rules[i].head != "" || rules[i].name == "starting-style") && rules[i].name != "scope") {
+      let inner = turned(mut rules[i].rules)
+      add(mut inner, mut rules[count - 1].rules)
+      continue
+    }
+    if (count > 0 && rules[i].kind == Kind.Statement && rules[i].name == "layer" && rules[count - 1].kind == Kind.Statement && rules[count - 1].name == "layer") {
+      const more = rules[i].head.clone()
+      rules[count - 1].head += `,${more}`
+      continue
+    }
+    if (count != i) rules.swap(count, i)
+    count++
+  }
+  while (rules.length > count) rules.pop()
+}
+
+/// Takes all rules out of a list, the last one first.
+export function turned(mut from: Rule[]): Rule[] {
+  const out: Rule[] = []
+  while (from.length > 0) {
+    const one = from.pop()
+    if (one != null) out.push(one)
+  }
+  return out
+}
+
+/// Puts what `turned` gave behind the others, in the right order again.
+export function add(mut from: Rule[], mut to: Rule[]) {
+  while (from.length > 0) {
+    const one = from.pop()
+    if (one != null) to.push(one)
+  }
+}
+
+function shrinkBlock(mut rule: Rule, known: Known) {
+  if (rule.decls.length == 0) return
+  // The boxes of a page have properties too.
+  const isPage = rule.name == "page" || rule.name.includes("-") && (rule.name.startsWith("top-") || rule.name.startsWith("bottom-") || rule.name.startsWith("left-") || rule.name.startsWith("right-"))
+  const isProperty = rule.kind == Kind.Values && !isPage && rule.name != "font-face"
+  for (mut decl of rule.decls) if (decl.name != "" && !decl.name.startsWith("--")) decl.value = isProperty ? shrinkValue("", decl.value, true) : shrinkValue(decl.name, decl.value, known.hexAlpha)
+  if (rule.kind == Kind.Values && !isPage) return
+  // A frame ignores what is important.
+  if (rule.kind == Kind.Frame && rule.decls.some(decl => decl.important)) return
+  shrinkDecls(mut rule.decls, known)
+}
+
+/// The declarations of one block, whose values are short already.
+export function shrinkDecls(mut decls: Decl[], known: Known) {
+  if (decls.length < 2) return
+  const gone: bool[] = decls.map(_ => false)
+  hidden(decls, gone, known)
+  for (const isImportant of [false, true]) {
+    if (isImportant && !decls.some(decl => decl.important)) continue
+    const groups = groupsOf(decls, isImportant)
+    if ((groups & 1) != 0) {
+      four("margin", ["margin-top", "margin-right", "margin-bottom", "margin-left"], Group.Margin, isImportant, mut decls, gone, known)
+      if (known.logical) for (const axis of ["inline", "block"]) four(`margin-${axis}`, [`margin-${axis}-start`, `margin-${axis}-end`], Group.Margin, isImportant, mut decls, gone, known)
+    }
+    if ((groups & 2) != 0) {
+      four("padding", ["padding-top", "padding-right", "padding-bottom", "padding-left"], Group.Padding, isImportant, mut decls, gone, known)
+      if (known.logical) for (const axis of ["inline", "block"]) four(`padding-${axis}`, [`padding-${axis}-start`, `padding-${axis}-end`], Group.Padding, isImportant, mut decls, gone, known)
+    }
+    if ((groups & 4) != 0 && known.inset) four("inset", ["top", "right", "bottom", "left"], Group.Inset, isImportant, mut decls, gone, known)
+    if ((groups & 8) != 0) borders(isImportant, mut decls, gone, known)
+    if ((groups & 16) != 0) four("border-radius", ["border-top-left-radius", "border-top-right-radius", "border-bottom-right-radius", "border-bottom-left-radius"], Group.Radius, isImportant, mut decls, gone, known)
+    if ((groups & 32) != 0) {
+      if (known.twoOverflows) four("overflow", ["overflow-x", "overflow-y"], Group.Rest, isImportant, mut decls, gone, known)
+      if (known.gap) four("gap", ["row-gap", "column-gap"], Group.Rest, isImportant, mut decls, gone, known)
+      if (known.placeContent) four("place-content", ["align-content", "justify-content"], Group.Rest, isImportant, mut decls, gone, known)
+      if (known.placeItems) four("place-items", ["align-items", "justify-items"], Group.Rest, isImportant, mut decls, gone, known)
+      if (known.placeSelf) four("place-self", ["align-self", "justify-self"], Group.Rest, isImportant, mut decls, gone, known)
+      all("flex-flow", ["flex-direction", "flex-wrap"], isImportant, mut decls, gone, known)
+      all("flex", ["flex-grow", "flex-shrink", "flex-basis"], isImportant, mut decls, gone, known)
+      all("list-style", ["list-style-position", "list-style-image", "list-style-type"], isImportant, mut decls, gone, known)
+      all("outline", ["outline-width", "outline-style", "outline-color"], isImportant, mut decls, gone, known)
+      if (known.boxes) all("container", ["container-name", "container-type"], isImportant, mut decls, gone, known)
+      all("column-rule", ["column-rule-width", "column-rule-style", "column-rule-color"], isImportant, mut decls, gone, known)
+    }
+  }
+  painted(mut decls, gone, known)
+  if (!gone.includes(true)) return
+  let count = 0
+  for (let i = 0; i < decls.length; i++) {
+    if (gone[i]) continue
+    if (count != i) decls.swap(count, i)
+    count++
+  }
+  while (decls.length > count) decls.pop()
+}
+
+/// Properties that can change the same thing belong to one group.
+enum Group { None, Margin, Padding, Inset, Border, Radius, Rest, All }
+
+function groupOf(name: string): Group {
+  if (name.length < 3) return name == "" ? Group.All : Group.None
+  switch (name[0]) {
+    case "m": return name.startsWith("margin") ? Group.Margin : Group.None
+    case "p": return name.startsWith("padding") ? Group.Padding : name.startsWith("place-") ? Group.Rest : Group.None
+    case "t": return name == "top" ? Group.Inset : Group.None
+    case "r": return name == "right" ? Group.Inset : name == "row-gap" ? Group.Rest : Group.None
+    case "l": return name == "left" ? Group.Inset : name.startsWith("list-style") ? Group.Rest : Group.None
+    case "i": return name.startsWith("inset") ? Group.Inset : Group.None
+    case "b": {
+      if (name == "bottom") return Group.Inset
+      if (!name.startsWith("border") || name == "border-spacing" || name == "border-collapse") return Group.None
+      return name.endsWith("radius") ? Group.Radius : Group.Border
+    }
+    case "a": return name == "all" ? Group.All : name.startsWith("align-") ? Group.Rest : Group.None
+    case "f": return name.startsWith("flex") ? Group.Rest : Group.None
+    case "o": return name.startsWith("overflow") || name.startsWith("outline") ? Group.Rest : Group.None
+    case "g": return name == "gap" || name.startsWith("grid-") && name.endsWith("gap") ? Group.Rest : Group.None
+    case "j": return name.startsWith("justify-") ? Group.Rest : Group.None
+    case "c": return name.startsWith("column") || name.startsWith("container") ? Group.Rest : Group.None
+    default: return Group.None
+  }
+}
+
+/// A bit for each group with at least two declarations.
+function groupsOf(decls: Decl[], isImportant: bool): i64 {
+  let once = 0
+  let twice = 0
+  for (const decl of decls) {
+    if (decl.important != isImportant) continue
+    let bit = 0
+    switch (groupOf(decl.name)) {
+      case Group.Margin: bit = 1
+      case Group.Padding: bit = 2
+      case Group.Inset: bit = 4
+      case Group.Border: bit = 8
+      case Group.Radius: bit = 16
+      case Group.Rest: bit = 32
+      default: continue
+    }
+    twice |= once & bit
+    once |= bit
+  }
+  return twice
+}
+
+/// Takes away what a later declaration hides in every browser.
+function hidden(decls: Decl[], gone: bool[], known: Known) {
+  // Of custom properties there can be thousands, and only the same name means the same.
+  const last = new Map<string, i64>()
+  for (let i = decls.length - 1; i >= 0; i--) {
+    const decl = decls[i]
+    if (!decl.name.startsWith("--")) continue
+    const later = last.get(decl.name) ?? -1
+    if (later >= 0 && (!decl.important || decls[later].important)) { gone[i] = true; continue }
+    if (later >= 0) gone[later] = true
+    last.set(decl.name, i)
+  }
+  for (let i = 0; i < decls.length; i++) {
+    const decl = decls[i]
+    if (decl.name == "" || decl.name.startsWith("--")) continue
+    for (let k = i + 1; k < decls.length; k++) {
+      if (gone[k]) continue
+      const later = decls[k]
+      if (later.name == decl.name && later.value == decl.value && later.important == decl.important) { gone[i] = true; break }
+      if (decl.important && !later.important) {
+        if (later.name == decl.name && isSure(decl.name, decl.value, known)) gone[k] = true
+        continue
+      }
+      if ((later.name == decl.name || covers(later.name, decl.name, known)) && isSure(later.name, later.value, known)) { gone[i] = true; break }
+    }
+  }
+}
+
+/// Whether a declaration of `short` sets all that `name` does.
+export function covers(short: string, name: string, known: Known): bool {
+  if (name.length <= short.length && short != "inset") return false
+  switch (short) {
+    case "margin": case "padding": return name.startsWith(short)
+    case "margin-inline": case "margin-block": case "padding-inline": case "padding-block": return known.logical && name.startsWith(short)
+    case "inset": return known.inset && (name == "top" || name == "right" || name == "bottom" || name == "left" || name.startsWith("inset-"))
+    case "border": return groupOf(name) == Group.Border
+    case "border-radius": return groupOf(name) == Group.Radius
+    case "border-width": case "border-style": case "border-color": return groupOf(name) == Group.Border && name.endsWith(short.slice(6, short.length))
+    case "border-top": case "border-right": case "border-bottom": case "border-left": return name.startsWith(short) && !name.endsWith("radius")
+    case "background": return name.startsWith("background-") && name != "background-blend-mode"
+    case "font": return name == "font-size" || name == "font-family" || name == "font-weight" || name == "font-style" || name == "font-stretch" || name == "line-height" || name.startsWith("font-variant")
+    case "flex": return name == "flex-grow" || name == "flex-shrink" || name == "flex-basis"
+    case "flex-flow": return name == "flex-direction" || name == "flex-wrap"
+    case "transition": case "animation": case "list-style": return name.startsWith(short)
+    case "outline": return name != "outline-offset" && name.startsWith("outline-")
+    case "overflow": return name == "overflow-x" || name == "overflow-y"
+    case "gap": return known.gap && (name == "row-gap" || name == "column-gap")
+    case "grid-row": case "grid-column": return name == `${short}-start` || name == `${short}-end`
+    case "grid-area": return name.startsWith("grid-row") || name.startsWith("grid-column")
+    default: return false
+  }
+}
+
+/// Whether every target takes this value, so that nothing in front of it is needed.
+export function isSure(name: string, text: string, known: Known): bool {
+  if (name.startsWith("--")) return true
+  if (name[0] == "-" || name == "") return false
+  // Whoever knows `var()` takes the declaration, whatever is in it.
+  if (text.includes("var(")) return true
+  if (text == "") return false
+  const value = readValue(text)
+  if (!value.isWhole) return false
+  let isTop = true
+  let until = 0
+  for (let i = 0; i < value.tokens.length; i++) {
+    if (i >= until) isTop = true
+    const token = value.tokens[i]
+    const word = value.text.slice(token.start, token.end)
+    switch (token.mark) {
+      case Mark.Name: if (word == "xxx-large" || word == "sticky" && !known.sticky || word.endsWith("flex") && !known.isRecent || !isOldWord(word) && !(name == "font-family" || name == "animation-name" || name == "font" || name == "will-change")) return false
+      case Mark.Call: {
+        if (!isOldCall(value, i, known)) return false
+        if (isTop) { isTop = false; until = token.close + 1 }
+      }
+      // A forgotten unit makes the whole declaration wrong.
+      case Mark.Number: if (isTop && word != "0" && !takesNumber(name)) return false
+      case Mark.Size: {
+        const unit = lower(value.text.slice(token.unit, token.end))
+        switch (unit) {
+          case "px": case "em": case "rem": case "ex": case "ch": case "vw": case "vh": case "vmin": case "vmax": case "cm": case "mm": case "in": case "pt": case "pc": case "deg": case "rad": case "turn": case "grad": case "s": case "ms": case "fr": {}
+          default: if (!isLength(unit) || !(unit.startsWith("cq") ? known.container : unit.length > 2 && unit[1] == "v" && known.viewport)) return false
+        }
+      }
+      case Mark.Hash: if (word.length != 4 && word.length != 7 && !(known.hexAlpha && (word.length == 5 || word.length == 9))) return false
+      case Mark.Open: if (word != "(") return false
+      default: {}
+    }
+  }
+  return true
+}
+
+function takesNumber(name: string): bool {
+  switch (name) {
+    case "opacity": case "z-index": case "line-height": case "flex": case "flex-grow": case "flex-shrink": case "order": case "font-weight": case "font": case "zoom": case "animation": case "animation-iteration-count":
+    case "scale": case "orphans": case "widows": case "aspect-ratio": case "tab-size": case "columns": case "column-count": case "fill-opacity": case "stroke-opacity": case "stroke-width": case "stroke-miterlimit": case "stroke-dasharray": case "stroke-dashoffset": return true
+    default: return name.startsWith("grid-") || name.startsWith("border-image")
+  }
+}
+
+function isOldCall(value: Value, at: i64, known: Known): bool {
+  if (!known.isRecent) return false
+  switch (callName(value, at)) {
+    case "calc": case "url": case "translate": case "translatex": case "translatey": case "translatez": case "translate3d": case "scale": case "scalex": case "scaley": case "scale3d": case "rotate": case "rotatex": case "rotatey": case "rotatez": case "skew": case "skewx": case "skewy": case "matrix": case "matrix3d": case "perspective": return true
+    case "cubic-bezier": case "steps": case "minmax": case "repeat": case "counter": case "counters": case "polygon": case "circle": case "ellipse": case "blur": case "brightness": case "contrast": case "drop-shadow": case "grayscale": case "hue-rotate": case "invert": case "opacity": case "saturate": case "sepia": return true
+    case "rgb": case "rgba": case "hsl": case "hsla": return !value.text.includes("from") && (known.spaceColors || value.text.slice(value.tokens[at].end, value.tokens[value.tokens[at].close].start).includes(","))
+    case "min": case "max": case "clamp": return known.minMax
+    case "oklch": case "oklab": return known.oklab && !value.text.includes("from")
+    case "lab": case "lch": return known.lab && !value.text.includes("from")
+    case "color-mix": return known.mix
+    // With one or two places at a color, which not all know.
+    case "linear-gradient": case "radial-gradient": return true
+    default: return false
+  }
+}
+
+/// Words that all browsers have known for many years, whatever they stand for.
+function isOldWord(word: string): bool {
+  switch (lower(word)) {
+    case "auto": case "none": case "inherit": case "initial": case "unset": case "normal": case "0": case "transparent": case "currentcolor": return true
+    case "block": case "inline": case "inline-block": case "flex": case "inline-flex": case "grid": case "inline-grid": case "table": case "table-cell": case "table-row": case "list-item": case "contents": return true
+    case "absolute": case "relative": case "fixed": case "static": case "sticky": case "left": case "right": case "top": case "bottom": case "center": case "middle": case "baseline": case "text-top": case "text-bottom": case "sub": case "super": return true
+    case "hidden": case "visible": case "scroll": case "collapse": case "separate": case "row": case "column": case "row-reverse": case "column-reverse": case "wrap": case "nowrap": case "wrap-reverse": return true
+    case "flex-start": case "flex-end": case "space-between": case "space-around": case "stretch": case "start": case "end": return true
+    case "solid": case "dashed": case "dotted": case "double": case "groove": case "ridge": case "inset": case "outset": case "thin": case "medium": case "thick": return true
+    case "border-box": case "content-box": case "padding-box": case "no-repeat": case "repeat": case "repeat-x": case "repeat-y": case "cover": case "contain": case "both": case "horizontal": case "vertical": return true
+    case "bold": case "bolder": case "lighter": case "italic": case "oblique": case "uppercase": case "lowercase": case "capitalize": case "underline": case "line-through": case "overline": case "ellipsis": case "clip": case "justify": return true
+    case "pre": case "pre-wrap": case "pre-line": case "break-word": case "break-all": case "keep-all": case "pointer": case "default": case "text": case "move": case "not-allowed": case "help": case "wait": case "crosshair": case "grab": case "grabbing": return true
+    case "ease": case "linear": case "ease-in": case "ease-out": case "ease-in-out": case "infinite": case "forwards": case "backwards": case "alternate": case "reverse": case "running": case "paused": case "all": return true
+    case "disc": case "circle": case "square": case "decimal": case "inside": case "outside": case "small": case "large": case "larger": case "smaller": case "x-small": case "x-large": case "xx-small": case "xx-large": return true
+    case "to": case "at": case "span": case "dense": case "auto-fill": case "auto-fit": case "min-content": case "max-content": case "manipulation": case "isolate": case "serif": case "sans-serif": case "monospace": return true
+    default: return namedColor(word) >= 0
+  }
+}
+
+function isWide(text: string): bool { return text == "inherit" || text == "initial" || text == "unset" || text == "revert" || text == "revert-layer" }
+
+function sizeOf(name: string, value: string, important: bool): i64 { return name.length + value.length + (important ? 12 : 2) }
+
+/// Two or four parts of a property as one, if nothing between them can matter and every browser knows each of them.
+function four(short: string, names: string[], group: Group, isImportant: bool, mut decls: Decl[], gone: bool[], known: Known) {
+  const cells: string[] = names.map(_ => "")
+  const used: i64[] = []
+  // For corners: the second half, behind the `/`.
+  const others: string[] = names.map(_ => "")
+  let isBlocked = false
+  for (let i = 0; i < decls.length; i++) {
+    if (gone[i] || decls[i].important != isImportant && decls[i].name != "") continue
+    const decl = decls[i]
+    const kind = groupOf(decl.name)
+    if (kind != group && kind != Group.All) continue
+    const place = decl.name == short ? -1 : names.indexOf(decl.name) ?? -2
+    if (place == -2) {
+      if (kind == Group.All || group != Group.Rest) isBlocked = used.length > 0
+      continue
+    }
+    if (isBlocked || isOpen(decl.value) || !isSure(decl.name, decl.value, known)) {
+      // Nothing in front of it can come behind it.
+      used.clear()
+      for (mut cell of cells) cell = ""
+      isBlocked = false
+      if (isOpen(decl.value) || !isSure(decl.name, decl.value, known)) continue
+    }
+    let parts = partsOf(readValue(decl.value), {})
+    const cut = parts.indexOf("/")
+    if (parts.includes(",") || cut != null && group != Group.Radius) return
+    if (place >= 0) {
+      if (parts.length > (group == Group.Radius ? 2 : 1)) return
+      cells[place] = parts[0].clone()
+      others[place] = parts[parts.length - 1].clone()
+    } else {
+      const first = parts.slice(0, cut ?? parts.length)
+      const second = cut == null ? first : parts.slice(cut + 1, parts.length)
+      if (first.length > names.length || second.length > names.length || first.length == 0 || second.length == 0) return
+      for (let k = 0; k < names.length; k++) {
+        cells[k] = first[from(k, first.length)].clone()
+        others[k] = second[from(k, second.length)].clone()
+      }
+    }
+    used.push(i)
+  }
+  if (used.length < 2 || cells.includes("")) return
+  const wide = cells.some(cell => isWide(cell))
+  if (wide && !cells.every(cell => cell == cells[0])) return
+  let value = sides(cells.map(x => x.clone())).join(" ")
+  if (group == Group.Radius && cells != others) value += `/${sides(others.map(x => x.clone())).join(" ")}`
+  let before = 0
+  for (const at of used) before += sizeOf(decls[at].name, decls[at].value, isImportant)
+  if (sizeOf(short, value, isImportant) > before) return
+  for (const at of used) gone[at] = true
+  const last = used[used.length - 1]
+  gone[last] = false
+  decls[last].name = short.clone()
+  decls[last].value = value
+}
+
+/// Which of one to four values is that of a side: top, right, bottom, left.
+function from(side: i64, count: i64): i64 { return side < count ? side : side == 3 && count > 1 ? 1 : count == 1 ? 0 : side - 2 }
+
+/// Parts that are only together what a shorter property says.
+function all(short: string, names: string[], isImportant: bool, mut decls: Decl[], gone: bool[], known: Known) {
+  const places: i64[] = names.map(_ => -1)
+  let count = 0
+  for (let i = 0; i < decls.length; i++) {
+    if (gone[i] || decls[i].important != isImportant && decls[i].name != "") continue
+    const decl = decls[i]
+    if (decl.name == short || decl.name == "" || decl.name == "all") { if (count > 0) return; continue }
+    const place = names.indexOf(decl.name)
+    if (place == null) continue
+    if (places[place] >= 0 || isOpen(decl.value) || isWide(decl.value) || decl.value.includes(" ") || short != "container" && !isSure(decl.name, decl.value, known)) return
+    places[place] = i
+    count++
+  }
+  if (count < names.length) return
+  let last = 0
+  const parts: string[] = []
+  for (const at of places) {
+    if (at > last) last = at
+    parts.push(decls[at].value.clone())
+    gone[at] = true
+  }
+  let value = parts.join(" ")
+  if (short == "container") value = parts[1] == "normal" ? parts[0].clone() : parts.join("/")
+  if (short == "flex-flow") value = parts[1] == "nowrap" ? parts[0].clone() : parts[0] == "row" ? parts[1].clone() : value
+  if (short == "list-style") {
+    const kept = parts.filter((x, i) => x != ["outside", "none", "disc"][i])
+    // `none` alone would be both the picture and the sign.
+    value = parts[1] == "none" && parts[2] == "none" ? parts[0] == "outside" ? "none" : `${parts[0]} none` : kept.length == 0 ? "outside" : kept.join(" ")
+  }
+  gone[last] = false
+  decls[last].name = short.clone()
+  decls[last].value = shrinkValue(short, value, known.hexAlpha)
+}
+
+/// `background: red; background-color: blue` as `background: blue`.
+function painted(mut decls: Decl[], gone: bool[], known: Known) {
+  for (let i = 0; i + 1 < decls.length; i++) {
+    if (gone[i] || decls[i].name != "background" || hexOrName(decls[i].value) == false) continue
+    for (let k = i + 1; k < decls.length; k++) {
+      if (gone[k] || !decls[k].name.startsWith("background") && decls[k].name != "" && decls[k].name != "all") continue
+      if (decls[k].name == "background-color" && decls[k].important == decls[i].important && !isWide(decls[k].value) && isSure("background-color", decls[k].value, known)) {
+        gone[i] = true
+        decls[k].name = "background"
+      }
+      break
+    }
+  }
+}
+
+function hexOrName(value: string): bool { return value != "" && (value[0] == "#" && !value.includes(" ") && !value.includes(",") || namedColor(value) >= 0) }
+
+const SIDES = ["top", "right", "bottom", "left"]
+const KINDS = ["width", "style", "color"]
+
+/// `1px solid red` as width, style and color. Null if one of them cannot be told.
+function lineOf(parts: string[]): string[] | null {
+  const out = ["medium", "none", "currentcolor"]
+  const isSet = [false, false, false]
+  if (parts.length == 0 || parts.length > 3) return null
+  for (const part of parts) {
+    let kind = 2
+    switch (part) {
+      case "solid": case "dashed": case "dotted": case "double": case "none": case "hidden": case "groove": case "ridge": case "inset": case "outset": kind = 1
+      case "thin": case "medium": case "thick": kind = 0
+      default: if (part[0] >= "0" && part[0] <= "9" || part[0] == "." || part.startsWith("calc(")) kind = 0
+    }
+    if (isSet[kind] || isWide(part)) return null
+    isSet[kind] = true
+    out[kind] = part.clone()
+  }
+  return out
+}
+
+function lineText(width: string, style: string, color: string): string {
+  let out = ""
+  if (width != "medium") out = width.clone()
+  if (style != "none") out += `${out == "" ? "" : " "}${style}`
+  if (lower(color) != "currentcolor") out += `${out == "" ? "" : " "}${color}`
+  return out == "" ? "none" : out
+}
+
+/// Width, style and color of four sides. `border` alone also takes away a picture (`border-image`), so it is only written
+/// where one was.
+function borders(isImportant: bool, mut decls: Decl[], gone: bool[], known: Known) {
+  // By side, then by kind.
+  const cells: string[] = []
+  for (let i = 0; i < 12; i++) cells.push("")
+  let used: i64[] = []
+  let hasAll = false
+  for (let i = 0; i < decls.length; i++) {
+    if (gone[i] || decls[i].important != isImportant && decls[i].name != "") continue
+    const decl = decls[i]
+    const group = groupOf(decl.name)
+    if (group != Group.Border && group != Group.All) continue
+    const isKnown = !isOpen(decl.value) && isSure(decl.name, decl.value, known)
+    const name = decl.name.length > 6 ? decl.name.slice(7, decl.name.length) : ""
+    const parts = isKnown ? partsOf(readValue(decl.value), {}) : []
+    let isRead = isKnown && !parts.some(part => part == "," || part == "/" || isWide(part))
+    if (isRead) {
+      const kind = KINDS.indexOf(name) ?? -1
+      const side = SIDES.indexOf(name) ?? -1
+      const cut = name.indexOf("-") ?? 0
+      const one = SIDES.indexOf(name.slice(0, cut)) ?? -1
+      const what = cut > 0 ? KINDS.indexOf(name.slice(cut + 1, name.length)) ?? -1 : -1
+      if (decl.name == "border" || side >= 0) {
+        const line = lineOf(parts)
+        if (line == null) isRead = false
+        else {
+          for (let k = 0; k < 12; k++) if (side < 0 || k / 3 == side) cells[k] = line[k % 3].clone()
+          if (side < 0) hasAll = true
+        }
+      } else if (kind >= 0 && parts.length > 0 && parts.length < 5) {
+        for (let k = 0; k < 4; k++) cells[k * 3 + kind] = parts[from(k, parts.length)].clone()
+      } else if (one >= 0 && what >= 0 && parts.length == 1) cells[one * 3 + what] = parts[0].clone()
+      else isRead = false
+    }
+    if (isRead) used.push(i)
+    else {
+      // Something that is not understood: what was before stays before it.
+      if (used.length > 1) return
+      used = []
+      hasAll = false
+      for (mut cell of cells) cell = ""
+    }
+  }
+  if (used.length < 2) return
+  let best: string[] = []
+  let least = 0
+  for (const at of used) least += sizeOf(decls[at].name, decls[at].value, isImportant)
+  const consider = (made: string[]) => {
+    let size = 0
+    for (let i = 0; i < made.length; i += 2) size += sizeOf(made[i], made[i + 1], isImportant)
+    if (made.length > 0 && size < least) {
+      least = size
+      best = made.map(x => x.clone())
+    }
+  }
+  if (hasAll) {
+    for (let base = 0; base < 4; base++) {
+      const made = ["border", lineText(cells[base * 3], cells[base * 3 + 1], cells[base * 3 + 2])]
+      const bySide = made.map(x => x.clone())
+      for (let side = 0; side < 4; side++) {
+        const isSame = cells[side * 3] == cells[base * 3] && cells[side * 3 + 1] == cells[base * 3 + 1] && cells[side * 3 + 2] == cells[base * 3 + 2]
+        if (!isSame) { bySide.push(`border-${SIDES[side]}`); bySide.push(lineText(cells[side * 3], cells[side * 3 + 1], cells[side * 3 + 2])) }
+      }
+      consider(bySide)
+      for (let kind = 0; kind < 3; kind++) {
+        const parts = [0, 1, 2, 3].map(side => cells[side * 3 + kind].clone())
+        if (!parts.every(part => part == cells[base * 3 + kind])) { made.push(`border-${KINDS[kind]}`); made.push(sides(parts).join(" ")) }
+      }
+      consider(made)
+    }
+  } else {
+    const byKind: string[] = []
+    const bySide: string[] = []
+    for (let kind = 0; kind < 3; kind++) {
+      const parts = [0, 1, 2, 3].map(side => cells[side * 3 + kind].clone())
+      if (!parts.includes("")) { byKind.push(`border-${KINDS[kind]}`); byKind.push(sides(parts).join(" ")) }
+      else for (let side = 0; side < 4; side++) if (parts[side] != "") { byKind.push(`border-${SIDES[side]}-${KINDS[kind]}`); byKind.push(parts[side].clone()) }
+    }
+    for (let side = 0; side < 4; side++) {
+      const parts = [0, 1, 2].map(kind => cells[side * 3 + kind].clone())
+      if (!parts.includes("")) { bySide.push(`border-${SIDES[side]}`); bySide.push(lineText(parts[0], parts[1], parts[2])) }
+      else for (let kind = 0; kind < 3; kind++) if (parts[kind] != "") { bySide.push(`border-${SIDES[side]}-${KINDS[kind]}`); bySide.push(parts[kind].clone()) }
+    }
+    consider(byKind)
+    consider(bySide)
+  }
+  // More declarations than before would need room between the others.
+  if (best.length == 0 || best.length / 2 > used.length) return
+  const first = used.length - best.length / 2
+  for (let i = 0; i < used.length; i++) {
+    gone[used[i]] = i < first
+    if (i < first) continue
+    decls[used[i]].name = best[(i - first) * 2].clone()
+    decls[used[i]].value = best[(i - first) * 2 + 1].clone()
+  }
+}
+
+/// Takes declarations away that a later rule with the same selector has too, in the same list of rules. All that lies between
+/// them wins or loses against the later one just the same.
+function outdate(mut rules: Rule[], known: Known) {
+  const places = new Map<string, i64[]>()
+  const names = new Map<string, i64>()
+  for (let i = 0; i < rules.length; i++) {
+    const kind = rules[i].kind
+    if (kind == Kind.Frames) {
+      // Of the same name, the last one counts.
+      const key = `@${rules[i].name} ${rules[i].head}`
+      const before = names.get(key) ?? -1
+      if (before >= 0) empty(mut rules[before])
+      names.set(key, i)
+      continue
+    }
+    if (kind != Kind.Style || rules[i].decls.length == 0) continue
+    const earlier = places.getOrInsert(rules[i].head, [])
+    // A few are enough: this must not take longer the more there are.
+    for (let k = earlier.length > 4 ? earlier.length - 4 : 0; k < earlier.length; k++) {
+      const at = earlier[k]
+      const gone: bool[] = rules[at].decls.map(_ => false)
+      let count = 0
+      for (let d = 0; d < rules[at].decls.length; d++) {
+        const old = rules[at].decls[d]
+        if (old.name == "") continue
+        for (const next of rules[i].decls) {
+          if (old.important && !next.important || next.name != old.name && !covers(next.name, old.name, known)) continue
+          if (next.name == old.name && next.value == old.value && next.important == old.important || isSure(next.name, next.value, known)) { gone[d] = true; count++; break }
+        }
+      }
+      if (count == 0) continue
+      let kept = 0
+      for (let d = 0; d < gone.length; d++) {
+        if (gone[d]) continue
+        if (kept != d) rules[at].decls.swap(kept, d)
+        kept++
+      }
+      while (rules[at].decls.length > kept) rules[at].decls.pop()
+    }
+    earlier.push(i)
+  }
+}
+
+function empty(mut rule: Rule) { rule = { kind: Kind.Style } }
+
+/// Leaves out what is empty, and makes one of two neighbours with the same selector or the same declarations.
+function settle(mut rules: Rule[], known: Known) {
+  let count = 0
+  let run: Run = { seen: new Map() }
+  for (let i = 0; i < rules.length; i++) {
+    if (isEmpty(rules[i])) continue
+    if (rules[i].kind == Kind.Group && rules[i].name == "layer" && rules[i].rules.length == 0) {
+      // The order of layers counts, also without anything in them.
+      const head = rules[i].head.clone()
+      rules[i] = { kind: Kind.Statement, name: "layer", head }
+    }
+    if (count != i) rules.swap(count, i)
+    count++
+    while (count > 1 && merged(mut rules, count - 2, known, mut run)) count--
+  }
+  while (rules.length > count) rules.pop()
+}
+
+function isEmpty(rule: Rule): bool {
+  if (rule.decls.length > 0 || rule.rules.length > 0) return false
+  return rule.kind == Kind.Style || rule.kind == Kind.Loose || rule.kind == Kind.Frame || rule.kind == Kind.Group && !(rule.name == "layer" && rule.head != "")
+}
+
+/// The selectors of the rule at `at`, which many others may be joined with, and what is strange in them.
+struct Run { at: i64 = -1, key: string = "", seen: Map<string, bool> }
+
+/// Joins the rule at `at` with the next one, if that is the same for every browser.
+function merged(mut rules: Rule[], at: i64, known: Known, mut run: Run): bool {
+  const kind = rules[at].kind
+  if (kind != rules[at + 1].kind || kind != Kind.Style && kind != Kind.Frame && kind != Kind.Statement) return false
+  if (kind == Kind.Statement) {
+    if (rules[at].name != "layer" || rules[at + 1].name != "layer") return false
+    const more = rules[at + 1].head.clone()
+    rules[at].head += `,${more}`
+    return true
+  }
+  if (rules[at].rules.length > 0) return false
+  if (rules[at].head == rules[at + 1].head) {
+    run.at = -1
+    let inner = turned(mut rules[at + 1].rules)
+    const old = rules[at].decls.length
+    for (let i = 0; i < rules[at + 1].decls.length; i++) {
+      const decl = rules[at + 1].decls[i]
+      const copy: Decl = { name: decl.name.clone(), value: decl.value.clone(), important: decl.important }
+      rules[at].decls.push(copy)
+    }
+    if (kind == Kind.Style && old > 0) shrinkDecls(mut rules[at].decls, known)
+    add(mut inner, mut rules[at].rules)
+    return true
+  }
+  if (rules[at + 1].rules.length > 0 || rules[at].decls.length != rules[at + 1].decls.length) return false
+  if (rules[at].decls != rules[at + 1].decls) return false
+  if (run.at != at) {
+    run.at = at
+    run.key = kind == Kind.Style ? strange(rules[at].head, known.targets) : ""
+    run.seen.clear()
+    for (const one of splitList(rules[at].head)) run.seen.set(one.clone(), true)
+  }
+  if (kind == Kind.Style && strange(rules[at + 1].head, known.targets) != run.key) return false
+  for (const one of splitList(rules[at + 1].head)) {
+    if (run.seen.has(one)) continue
+    run.seen.set(one.clone(), true)
+    rules[at].head += `,${one}`
+  }
+  return true
+}

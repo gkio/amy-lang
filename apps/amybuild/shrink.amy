@@ -1,475 +1,1083 @@
-//! Shorter ways to write the same, as edits of the text around the parts of a node. A parent comes before its parts. What it
-//! has written for them already is `QUIET`: such a node is left alone, and so is one of which only a part remains. Pure.
+//! Goes through a tree and writes statements in shorter ways: what never runs or is never used goes, `if` becomes an expression,
+//! expressions meet with commas, and a value goes to the only place that reads it. `fold.amy` does the same for one expression.
+//! Pure.
+//!
+//! One walk does all of it, the parts of a node before the node itself. What one step makes possible for something that was
+//! passed already, the next walk finds. Most programs need no third one.
 
-import { ASYNC, COMPUTED, HAS_BODY, HAS_INIT, HAS_TEST, HAS_VALUE, Kind, OPTIONAL, SHORTHAND, Tree, CONST, DIRECTIVE, LET } from "../jsparse/tree"
 import { Token } from "../jsparse/token"
-import { JOINED, LISTED, Places, QUIET } from "./names"
-import { Edit } from "./script"
+import { ASYNC, DIRECTIVE, GENERATOR, HAS_BODY, HAS_INIT, HAS_NAME, HAS_PARAMETER, HAS_TEST, HAS_UPDATE, HAS_VALUE, Kind, LET, OPTIONAL, USING, VAR } from "../jsparse/tree"
+import { Ast, DECLARE, READ, Sort } from "./ast"
 
-/// Ends a text that is the end of a statement. It gets a semicolon unless a brace follows.
-export const STOP = "\n"
+/// Most modules need two. What only something dead has used is found one round later, and there can be long chains of it.
+const ROUNDS = 20
 
-// How tightly something holds together. In a place that needs more, it has to stand in parentheses.
-const SEQUENCE = 0
-const ASSIGN = 1
-const CHOICE = 2
-const EITHER = 3
-const BOTH = 4
-const PREFIX = 15
-const POSTFIX = 16
-const CALLED = 18
+/// Where statements stand in a row. At the end of a function, `return` says nothing, and at the end of a loop `continue`.
+enum Place { Root, Function, Loop, Case, Block }
 
-export function shrink(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
-  const start = tree.start(node)
-  if (places.steady && tree.kind(node) == Kind.Variables && (tree.flags(node) & 7) == CONST && (places.meanings[node] & JOINED) == 0) {
-    edits.push({ start, end: start + "const".length, text: "let" })
+/// What came of looking for the place of a value.
+enum Search { Goes, Done, Stops }
+
+/// If it is needed `early`, somebody can ask for a `let` before it is there, and has to be told.
+export function shrink(mut ast: Ast, early: bool) {
+  for (let i = 0; i < ROUNDS && (i == 0 || ast.changed); i++) {
+    ast.changed = false
+    const root = ast.root
+    const first = ast.statements(ast.child(root))
+    const now1 = ast.arrange(first, Place.Root)
+    ast.items[root].child = now1 as i32
   }
-  if ((places.meanings[node] & QUIET) != 0) return
-  const end = tree.end(node)
-  const last = tree.last(node)
-  switch (tree.kind(node)) {
-    // A semicolon alone. As the body of a loop, it must not go with the brace behind it.
-    case Kind.Empty: edits.push({ start, end, text: (places.meanings[node] & LISTED) != 0 ? "" : ";" })
-    case Kind.Block: case Kind.Case: statements(tree, node, mut places, mut edits)
-    case Kind.If: choice(tree, node, mut places, mut edits)
-    case Kind.While: case Kind.ForIn: case Kind.ForOf: unwrap(tree, last, false, mut places, mut edits)
-    case Kind.For:
-      unwrap(tree, last, false, mut places, mut edits)
-      // `for (var a = ("b" in c); ; )` needs its parentheses.
-      if (tree.has(node, HAS_INIT)) {
-        const init = tree.firstPart(node)
-        if (tree.source(init).includes("in")) for (let part = tree.nodes[init].first as i64; part <= init; part++) if (tree.kind(part) == Kind.Paren) places.meanings[part] |= QUIET
-      }
-    case Kind.Arrow: arrow(tree, node, mut places, mut edits)
-    case Kind.Return: case Kind.Throw: if (last != 0) bare(tree, last, SEQUENCE, true, mut places, mut edits)
-    case Kind.ExpressionStatement: bare(tree, last, SEQUENCE, false, mut places, mut edits)
-    case Kind.Assign: case Kind.Default: case Kind.Spread: case Kind.Yield: if (last != 0) bare(tree, last, ASSIGN, true, mut places, mut edits)
-    case Kind.Declarator: case Kind.Field: case Kind.Accessor: if (tree.has(node, HAS_VALUE)) bare(tree, last, ASSIGN, true, mut places, mut edits)
-    case Kind.Unary: case Kind.Await: bare(tree, last, PREFIX, true, mut places, mut edits)
-    case Kind.Array: case Kind.Sequence: case Kind.Template:
-      const least = tree.kind(node) == Kind.Template ? SEQUENCE : ASSIGN
-      for (let part = last; part != 0; part = tree.before(node, part)) bare(tree, part, least, tree.start(part) > start, mut places, mut edits)
-    case Kind.Call:
-      for (let part = last; part != 0; part = tree.before(node, part)) {
-        const isCallee = tree.before(node, part) == 0
-        bare(tree, part, isCallee ? CALLED : ASSIGN, !isCallee, mut places, mut edits)
-      }
-    case Kind.New:
-      let part = last
-      for (; tree.before(node, part) != 0; part = tree.before(node, part)) bare(tree, part, ASSIGN, true, mut places, mut edits)
-      if (part == last && tree.end(part) < end && !isFollowed(tree.text, end)) edits.push({ start: tree.end(part), end, text: "" })
-    case Kind.Conditional:
-      const chosen = tree.before(node, last)
-      bare(tree, last, ASSIGN, true, mut places, mut edits)
-      bare(tree, chosen, ASSIGN, true, mut places, mut edits)
-      bare(tree, tree.before(node, chosen), EITHER, false, mut places, mut edits)
-    case Kind.Logical: case Kind.Binary:
-      const left = tree.before(node, last)
-      const least = rank(tree, node)
-      const token = tree.flags(node)
-      if (token != Token.Coalesce as u8) {
-        bare(tree, left, token == Token.Power as u8 ? POSTFIX : least, false, mut places, mut edits)
-        const inner = inside(tree, last)
-        const isSame = tree.kind(node) == Kind.Logical && tree.kind(inner) == Kind.Logical && tree.flags(inner) == token
-        bare(tree, last, isSame ? least : least + 1, true, mut places, mut edits)
-      }
-      compare(tree, node, left, last, mut edits)
-    case Kind.Member: bare(tree, tree.before(node, last), CALLED, false, mut places, mut edits)
-    case Kind.Index:
-      const object = tree.before(node, last)
-      bare(tree, object, CALLED, false, mut places, mut edits)
-      const name = nameIn(tree, last)
-      if (name != "" && tree.kind(object) != Kind.Number) edits.push({ start: tree.end(object), end, text: `${tree.has(node, OPTIONAL) ? "?." : "."}${name}` })
-      else bare(tree, last, SEQUENCE, true, mut places, mut edits)
-    case Kind.Property:
-      if (tree.has(node, SHORTHAND)) return
-      if ((tree.flags(node) & 3) == 0) bare(tree, last, ASSIGN, true, mut places, mut edits)
-      const key = tree.before(node, last)
-      const name = tree.has(node, COMPUTED) || key == 0 ? "" : nameIn(tree, key)
-      // This one has a meaning of its own.
-      if (name != "" && name != "__proto__") edits.push({ start: tree.start(key), end: tree.end(key), text: name })
-    case Kind.True: if (!isFollowed(tree.text, end)) edits.push({ start, end, text: "!0" })
-    case Kind.False: if (!isFollowed(tree.text, end)) edits.push({ start, end, text: "!1" })
-    case Kind.Number:
-      const short = shortNumber(tree.source(node))
-      if (short != "" && !isFollowed(tree.text, end)) edits.push({ start, end, text: short })
-    default: {}
-  }
+  if (!ast.sealed && !early) ast.level()
 }
 
-/// Whether something is done with the value right away, as in `a.b`, `a()` or `a ** b`.
-export function isFollowed(text: string, end: i64): bool {
-  let at = end
-  while (at < text.length && text[at] <= " ") at++
-  return at < text.length && (text[at] == "." || text[at] == "[" || text[at] == "(" || text[at] == "*" || text[at] == "?" || text[at] == "`")
-}
-
-// ---- expressions ----
-
-function rank(tree: Tree, node: i64): i64 {
-  switch (tree.kind(node)) {
-    case Kind.Sequence: return SEQUENCE
-    case Kind.Assign: case Kind.Arrow: case Kind.Yield: return ASSIGN
-    case Kind.Conditional: return CHOICE
-    case Kind.Logical: case Kind.Binary:
-      const token = tree.flags(node)
-      if (token <= Token.Either as u8) return EITHER
-      if (token == Token.Both as u8) return BOTH
-      if (token <= Token.And as u8) return 5 + (token - Token.Or as u8) as i64
-      if (token <= Token.NotSame as u8) return 8
-      if (token <= Token.GreaterEqual as u8 || token > Token.Power as u8) return 9
-      return token <= Token.ShiftRightZero as u8 ? 10 : token <= Token.Minus as u8 ? 11 : token <= Token.Percent as u8 ? 12 : 13
-    case Kind.Unary: case Kind.Await: return PREFIX
-    case Kind.Update: return POSTFIX
-    // These are not what they seem if a dot or a parenthesis follows.
-    case Kind.Chain: case Kind.Number: case Kind.True: case Kind.False: return CALLED - 1
-    case Kind.New: return tree.text[tree.end(node) - 1] == ")" ? CALLED : CALLED - 1
-    default: return CALLED
-  }
-}
-
-/// What stands in parentheses, or the node itself.
-function inside(tree: Tree, node: i64): i64 {
-  let inner = node
-  while (tree.kind(inner) == Kind.Paren) inner--
-  return inner
-}
-
-/// Whether it would mean something else at the start of a statement or behind an arrow.
-function opens(tree: Tree, node: i64, places: Places): bool {
-  const text = tree.text
-  const start = tree.start(node)
-  if (text[start] == "{") return true
-  for (const word of ["function", "class", "let", "async"]) if (start + word.length <= text.length && text.slice(start, start + word.length) == word) return true
-  if (!places.pruned) return false
-  // What remains of something may begin with anything.
-  for (let at = node; at != 0; at = tree.firstPart(at)) if ((places.meanings[at] & QUIET) != 0) return true
-  return false
-}
-
-/// Takes the parentheses around `node` away, if the place needs no more than `least`. It is at the start of a statement
-/// or may be, unless `isInside`.
-function bare(tree: Tree, node: i64, least: i64, isInside: bool, mut places: Places, mut edits: Edit[]) {
-  if (tree.kind(node) != Kind.Paren || (places.meanings[node] & QUIET) != 0) return
-  const inner = inside(tree, node)
-  const isPruned = (places.meanings[inner] & QUIET) != 0
-  if ((isPruned ? ASSIGN : rank(tree, inner)) < least || !isInside && opens(tree, inner, places)) return
-  // `a || (b ?? c)` is a mistake without them.
-  if (least > EITHER - 1 && tree.kind(inner) == Kind.Logical && tree.flags(inner) == Token.Coalesce as u8) return
-  edits.push({ start: tree.start(node), end: tree.start(inner), text: "" })
-  edits.push({ start: tree.end(inner), end: tree.end(node), text: "" })
-  for (let one = inner + 1; one <= node; one++) places.meanings[one] |= QUIET
-  if (tree.kind(inner) == Kind.New) places.meanings[inner] |= QUIET
-}
-
-/// `typeof a === "undefined"` is `typeof a > "u"`: no other type comes behind that letter.
-function compare(tree: Tree, node: i64, left: i64, right: i64, mut edits: Edit[]) {
-  const token = tree.flags(node)
-  if (tree.kind(node) != Kind.Binary || token < Token.Equal as u8 || token > Token.NotSame as u8) return
-  const isMirrored = tree.kind(left) == Kind.String
-  const type = isMirrored ? right : left
-  const value = isMirrored ? left : right
-  if (tree.kind(value) != Kind.String || tree.kind(type) != Kind.Unary || tree.flags(type) != Token.Typeof as u8) return
-  const isEqual = token == Token.Equal as u8 || token == Token.Same as u8
-  if (tree.end(value) - tree.start(value) == 11 && tree.text.slice(tree.start(value) + 1, tree.end(value) - 1) == "undefined") {
-    if (isMirrored) edits.push({ start: tree.start(left), end: tree.start(right), text: isEqual ? "\"u\"<" : "\"u\">" })
-    else edits.push({ start: tree.end(left), end: tree.end(right), text: isEqual ? ">\"u\"" : "<\"u\"" })
-  } else edits.push({ start: tree.end(left), end: tree.start(right), text: isEqual ? "==" : "!=" })
-}
-
-/// What a string says, if that can be a name.
-function nameIn(tree: Tree, node: i64): string {
-  if (tree.kind(node) != Kind.String) return ""
-  const text = tree.text.slice(tree.start(node) + 1, tree.end(node) - 1)
-  if (text == "" || text[0] >= "0" && text[0] <= "9") return ""
-  for (const byte of text.bytes()) if (!((byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "_" || byte == "$")) return ""
-  return text.clone()
-}
-
-/// `.5` for `0.5` and `1e3` for `1000`. Nothing if it is short already.
-function shortNumber(text: string): string {
-  if (text.length > 2 && text[0] == "0" && text[1] == ".") return text.slice(1, text.length).clone()
-  if (text.length < 4 || text[0] < "1" || text[0] > "9") return ""
-  let zeros = 0
-  for (const byte of text.bytes()) {
-    if (byte < "0" || byte > "9") return ""
-    zeros = byte == "0" ? zeros + 1 : 0
-  }
-  return zeros < 3 ? "" : `${text.slice(0, text.length - zeros)}e${zeros}`
-}
-
-/// `(a) => { return b }` is `a=>b`.
-function arrow(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
-  const body = tree.last(node)
-  const parameter = tree.before(node, body)
-  if (parameter != 0 && tree.before(node, parameter) == 0 && tree.kind(parameter) == Kind.Name) {
-    const from = tree.start(node) + (tree.has(node, ASYNC) ? 5 : 0)
-    if (tree.text.slice(from, tree.start(parameter)).includes("(")) {
-      edits.push({ start: from, end: tree.start(parameter), text: "" })
-      edits.push({ start: tree.end(parameter), end: arrowAfter(tree.text, tree.end(parameter)), text: "" })
-    }
-  }
-  if (!tree.has(node, HAS_BODY)) { bare(tree, body, ASSIGN, false, mut places, mut edits); return }
-  if (!isValue(tree, body, places)) return
-  let first = body
-  while (tree.kind(first) == Kind.Block || tree.kind(first) == Kind.If || tree.kind(first) == Kind.Return || tree.kind(first) == Kind.ExpressionStatement) first = tree.firstPart(first)
-  const isApart = opens(tree, first, places)
-  let writer: Writer = { from: tree.start(body), glue: isApart ? "(" : "" }
-  value(tree, body, mut writer, mut places, mut edits)
-  writer.end(tree.end(body), isApart ? ")" : "", mut edits)
-}
-
-/// Where `=>` begins.
-function arrowAfter(text: string, from: i64): i64 {
-  let at = from
-  while (text[at] != "=" || text[at + 1] != ">") {
-    if (text[at] == "/" && text[at + 1] == "/") at = text.indexOf("\n", at) ?? at + 1
-    else if (text[at] == "/" && text[at + 1] == "*") at = (text.indexOf("*/", at + 2) ?? at) + 2
-    else at++
-  }
-  return at
-}
-
-// ---- statements ----
-
-/// Strings expressions together that stood in statements. Whatever is between two of them goes.
-struct Writer {
-  from: i64
-  glue: string = ""
-
-  mut piece(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
-    if (this.glue != "" || tree.start(node) > this.from) edits.push({ start: this.from, end: tree.start(node), text: this.glue.clone() })
-    // The text in front was written, so it is at no start any more.
-    bare(tree, node, ASSIGN, this.glue != "", mut places, mut edits)
-    this.from = tree.end(node)
-    this.glue = ""
-  }
-  mut end(at: i64, text: string, mut edits: Edit[]) {
-    this.glue += text
-    if (this.glue != "" || at > this.from) edits.push({ start: this.from, end: at, text: this.glue.clone() })
-  }
-}
-
-/// `then` of an `if` without `else`, or 0.
-function thenOf(tree: Tree, node: i64): i64 {
-  if (tree.kind(node) != Kind.If) return 0
-  const last = tree.last(node)
-  return tree.before(node, tree.before(node, last)) == 0 ? last : 0
-}
-
-/// Whether a statement always returns something, and does nothing else that is no expression.
-function isValue(tree: Tree, node: i64, places: Places): bool {
-  if ((places.meanings[node] & QUIET) != 0) return false
-  switch (tree.kind(node)) {
-    case Kind.Return: return tree.last(node) != 0
-    case Kind.If:
-      const last = tree.last(node)
-      return thenOf(tree, node) == 0 && isValue(tree, last, places) && isValue(tree, tree.before(node, last), places)
-    case Kind.Block:
-      let part = tree.last(node)
-      if (part == 0 || !isValue(tree, part, places)) return false
-      part = tree.before(node, part)
-      while (part != 0 && isEarly(tree, part, places)) part = tree.before(node, part)
-      while (part != 0 && isExpression(tree, part, places)) part = tree.before(node, part)
-      return part == 0
-    default: return false
-  }
-}
-
-/// `if (a) return b`
-function isEarly(tree: Tree, node: i64, places: Places): bool {
-  const then = thenOf(tree, node)
-  return then != 0 && (places.meanings[node] & QUIET) == 0 && isValue(tree, then, places)
-}
-
-function isExpression(tree: Tree, node: i64, places: Places): bool {
-  return tree.kind(node) == Kind.ExpressionStatement && (places.meanings[node] & QUIET) == 0 && !tree.has(node, DIRECTIVE)
-}
-
-/// Writes what a statement returns, as `isValue` allows it.
-function value(tree: Tree, node: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]) {
-  places.meanings[node] |= QUIET
-  switch (tree.kind(node)) {
-    case Kind.Return: operand(tree, tree.last(node), ASSIGN, mut writer, mut places, mut edits)
-    case Kind.If:
-      const parts = tree.parts(node)
-      operand(tree, parts[0], EITHER, mut writer, mut places, mut edits)
-      writer.glue += "?"
-      value(tree, parts[1], mut writer, mut places, mut edits)
-      if (parts.length < 3) return
-      writer.glue += ":"
-      value(tree, parts[2], mut writer, mut places, mut edits)
-    default:
-      const parts = tree.parts(node)
-      const isList = tree.kind(parts[0]) == Kind.ExpressionStatement
-      if (isList) writer.glue += "("
-      for (const part of parts) {
-        if (tree.kind(part) == Kind.ExpressionStatement) {
-          places.meanings[part] |= QUIET
-          operand(tree, tree.last(part), ASSIGN, mut writer, mut places, mut edits)
-          writer.glue += ","
-        } else {
-          value(tree, part, mut writer, mut places, mut edits)
-          if (thenOf(tree, part) != 0) writer.glue += ":"
+extend Ast {
+  /// At the top of a chunk there are only `var`s, so that all of them can stand in one list, also those of other modules.
+  mut level() {
+    const isWritten = this.vars.some(one => one.sort == Sort.Constant && one.writes > 0)
+    let before = 0
+    for (let node = this.child(this.root); node != 0; node = this.next(node)) {
+      if (this.kind(node) == Kind.Variables && (this.flags(node) & 7) < USING && !(isWritten && this.hasWritten(node))) {
+        this.items[node].flags = VAR
+        if (before != 0 && this.kind(before) == Kind.Variables && this.flags(before) == VAR) {
+          const end = this.last(before)
+          this.items[end].next = this.items[node].child
+          this.items[before].next = this.items[node].next
+          node = before
         }
       }
-      if (isList) writer.glue += ")"
+      before = node
+    }
   }
-}
 
-function operand(tree: Tree, node: i64, least: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]) {
-  const isLoose = rank(tree, node) < least
-  if (isLoose) writer.glue += "("
-  writer.piece(tree, node, mut places, mut edits)
-  if (isLoose) writer.glue += ")"
-}
+  /// Whether a constant of these gets another value somewhere. That fails, and a `var` would take it.
+  hasWritten(node: i64): bool {
+    if (this.kind(node) == Kind.Name) return this.isLocal(node) && (this.items[node].role & DECLARE) != 0 && this.vars[this.items[node].symbol].sort == Sort.Constant && this.vars[this.items[node].symbol].writes > 0
+    for (let part = this.child(node); part != 0; part = this.next(part)) if (this.hasWritten(part)) return true
+    return false
+  }
 
-/// Statements in a row.
-function statements(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
-  let next = 0
-  let part = tree.last(node)
-  if (part == 0) return
-  // `if (a) return b; return c` is `return a?b:c`.
-  if (tree.kind(part) == Kind.Return && isValue(tree, part, places)) {
-    let first = part
-    while (tree.before(node, first) != 0 && isEarly(tree, tree.before(node, first), places)) first = tree.before(node, first)
-    if (first != part) {
-      let writer: Writer = { from: tree.start(first), glue: "return" }
-      const all: i64[] = []
-      for (let one = part; one != first; one = tree.before(node, one)) all.push(one)
-      all.push(first)
-      while (all.length > 0) {
-        const one = all.pop() ?? 0
-        value(tree, one, mut writer, mut places, mut edits)
-        if (one != part) writer.glue += ":"
+  // ---- going through ----
+
+  /// Anything that is no statement. Gives what stands in its place.
+  mut visit(node: i64): i64 {
+    switch (this.kind(node)) {
+      case Kind.Name: return this.visitName(node)
+      case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.String: case Kind.TemplateElement: return node
+      case Kind.Arrow: case Kind.FunctionExpression: this.visitFunction(node); return node
+      case Kind.Tagged:
+        const tag = this.child(node)
+        const template = this.next(tag)
+        // The parts of the text are what the function gets, so they stay as they are.
+        this.visitParts(template)
+        const other = this.keepCallee(tag, this.visit(tag))
+        this.items[other].next = template as i32
+        this.items[node].child = other as i32
+        return node
+      case Kind.Call:
+        const callee = this.child(node)
+        const wasKind = this.kind(callee)
+        this.visitParts(node)
+        const now = this.child(node)
+        const rest = this.next(now)
+        const other = isLink(wasKind) ? now : this.guard(now)
+        this.items[other].next = rest as i32
+        this.items[node].child = other as i32
+        return this.tidy(node)
+      case Kind.StaticBlock:
+        const first = this.statements(this.child(node))
+        const now2 = this.arrange(first, Place.Block)
+        this.items[node].child = now2 as i32
+        return node
+      case Kind.ClassExpression:
+        const name = this.child(node)
+        if (this.has(node, HAS_NAME) && !this.sealed && this.isDeadName(this.items[name].symbol, 0)) {
+          this.forget(name)
+          this.items[node].child = this.items[name].next
+          this.items[node].flags &= ~HAS_NAME
+        }
+      default: {}
+    }
+    const wasLink = isLink(this.kind(this.child(node)))
+    this.visitParts(node)
+    if (this.is(node, Kind.Unary, Token.Delete) && !wasLink) { const now3 = this.guard(this.child(node)); this.items[node].child = now3 as i32 }
+    return this.tidy(node)
+  }
+  mut visitParts(node: i64) {
+    let before = 0
+    let part = this.child(node)
+    while (part != 0) {
+      const next = this.next(part)
+      const now = this.visit(part)
+      if (now != part) {
+        if (before == 0) this.items[node].child = now as i32
+        else this.items[before].next = now as i32
       }
-      writer.end(tree.end(part), STOP, mut edits)
+      this.items[now].next = next as i32
+      before = now
+      part = next
     }
   }
-  // `const a = 1; let b = 2` is `let a=1,b=2`.
-  for (; part != 0; part = tree.before(node, part)) {
-    if (next != 0 && tree.kind(part) == Kind.Variables && tree.kind(next) == Kind.Variables && joins(tree, part, places.steady) != 0 && joins(tree, part, places.steady) == joins(tree, next, places.steady)) {
-      edits.push({ start: tree.end(tree.last(part)), end: tree.start(tree.firstPart(next)), text: "," })
-      places.meanings[part] |= QUIET
-      places.meanings[next] |= JOINED
+  mut visitName(node: i64): i64 {
+    const { symbol, role } = this.items[node]
+    if (role != READ || this.sealed) return node
+    if (symbol < 0) {
+      if (this.source(node) == "undefined") return this.nothing()
+      if (this.source(node) == "Infinity") {
+        const one = this.literal(Kind.Number, "1")
+        const zero = this.literal(Kind.Number, "0")
+        return this.binary(Token.Slash, one, zero)
+      }
+      return node
     }
-    if (tree.kind(node) == Kind.Case && tree.has(node, HAS_TEST) && tree.before(node, part) == 0) return
-    next = part
+    if (this.vars[symbol].inside) this.vars[symbol].own += 1
+    const value = this.vars[symbol].value as i64
+    if (value == 0) return node
+    this.forget(node)
+    this.changed = true
+    return this.copy(value)
   }
-}
-
-/// Declarations with the same number can share their word. 0 is for none. If nothing changes a constant, it is a `let`.
-export function joins(tree: Tree, node: i64, steady: bool): u8 {
-  const kind = tree.flags(node) & 7
-  return tree.kind(node) != Kind.Variables || kind > CONST ? 0 : steady && kind == CONST ? LET + 1 : kind + 1
-}
-
-/// `{ a() }` as the body of something is `a()`, and `{ a(); b() }` is `a(),b()`.
-function unwrap(tree: Tree, node: i64, hasElse: bool, mut places: Places, mut edits: Edit[]) {
-  if (tree.kind(node) != Kind.Block || (places.meanings[node] & QUIET) != 0) return
-  const last = tree.last(node)
-  if (last == 0 || (places.meanings[last] & QUIET) != 0) return
-  let first = last
-  while (tree.before(node, first) != 0) {
-    if (!isExpression(tree, first, places)) return
-    first = tree.before(node, first)
+  /// Of something without names.
+  mut copy(node: i64): i64 {
+    const inner = this.child(node) == 0 ? 0 : this.copy(this.child(node))
+    const { kind, flags, from, to } = this.items[node]
+    this.items.push({ kind, flags, role: 0, from, to, child: inner as i32, next: 0, symbol: -1 })
+    return this.items.length - 1
   }
-  if (first != last && !isExpression(tree, first, places)) return
-  const kind = tree.kind(last)
-  if (kind == Kind.Function || kind == Kind.Class || kind == Kind.Empty || kind == Kind.Variables && (tree.flags(last) & 7) != 0) return
-  if (hasElse && dangles(tree, last, places)) return
-  places.meanings[node] |= QUIET
-  edits.push({ start: tree.start(node), end: tree.start(first), text: "" })
-  for (let part = last; part != first; part = tree.before(node, part)) {
-    const before = tree.before(node, part)
-    edits.push({ start: tree.end(tree.last(before)), end: tree.start(part), text: "," })
-    places.meanings[before] |= QUIET
-  }
-  edits.push({ start: tree.end(last), end: tree.end(node), text: "" })
-}
 
-/// Whether an `else` behind the statement would belong to something in it.
-function dangles(tree: Tree, node: i64, places: Places): bool {
-  let at = node
-  while (true) {
-    if ((places.meanings[at] & QUIET) != 0) return true
-    switch (tree.kind(at)) {
-      case Kind.If: if (thenOf(tree, at) != 0) return true
-      case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.Labeled: case Kind.With: {}
-      case Kind.Block: if (tree.last(at) == 0 || tree.before(at, tree.last(at)) != 0) return false
+  /// `a.b()` gives `a` to the function as `this`, and `eval()` sees all names. If only now such a thing is called, that must not happen.
+  mut guard(callee: i64): i64 {
+    if (!isLink(this.kind(callee)) && !this.isFree(callee, "eval")) return callee
+    const zero = this.literal(Kind.Number, "0")
+    return this.two(Kind.Sequence, 0, zero, callee)
+  }
+  mut keepCallee(before: i64, now: i64): i64 { return isLink(this.kind(before)) ? now : this.guard(now) }
+
+  mut visitFunction(node: i64) {
+    let part = this.child(node)
+    let before = 0
+    if (this.kind(node) != Kind.Arrow && this.has(node, HAS_NAME)) {
+      const symbol = this.items[part].symbol
+      if (this.kind(node) == Kind.FunctionExpression && symbol >= 0 && !this.sealed && this.vars[symbol].reads == 0 && this.vars[symbol].writes == 0) {
+        this.forget(part)
+        this.items[node].child = this.items[part].next
+        this.items[node].flags &= ~HAS_NAME
+      } else before = part
+      part = this.next(part)
+    }
+    while (part != 0) {
+      const next = this.next(part)
+      const isBody = next == 0
+      let now = part
+      if (!isBody || this.kind(part) != Kind.Block) now = this.visit(part)
+      else {
+        const first = this.statements(this.child(part))
+        const now4 = this.arrange(first, Place.Function)
+        this.items[part].child = now4 as i32
+      }
+      if (isBody && this.kind(node) == Kind.Arrow) {
+        if (this.kind(now) == Kind.Block) {
+          const only = this.child(now)
+          if (only != 0 && this.kind(only) == Kind.Return && this.child(only) != 0 && this.next(only) == 0) {
+            now = this.child(only)
+            this.items[node].flags &= ~HAS_BODY
+          }
+        } else if (this.isVoid(now)) {
+          // `()=>{}` is shorter than `()=>void 0`.
+          this.forget(now)
+          now = this.put(Kind.Block, 0, now, 0)
+          this.items[node].flags |= HAS_BODY
+        }
+      }
+      if (before == 0) this.items[node].child = now as i32
+      else this.items[before].next = now as i32
+      this.items[now].next = next as i32
+      before = now
+      part = next
+    }
+  }
+
+  /// Visits statements in a row, and gives the first one that is left.
+  mut statements(first: i64): i64 {
+    let start = 0
+    let before = 0
+    let node = first
+    while (node != 0) {
+      const next = this.next(node)
+      const now = this.statement(node)
+      if (now != 0) {
+        this.items[now].next = 0
+        if (before == 0) start = now
+        else this.items[before].next = now as i32
+        before = now
+      }
+      node = next
+    }
+    return start
+  }
+  /// The body of something. It cannot be missing.
+  mut inner(node: i64, place: Place): i64 {
+    if (this.kind(node) == Kind.Block) {
+      const first = this.statements(this.child(node))
+      return this.wrap(this.arrange(first, place))
+    }
+    const now = this.statement(node)
+    if (now == 0) return this.put(Kind.Empty, 0, node, 0)
+    this.items[now].next = 0
+    return this.wrap(this.arrange(now, place))
+  }
+  /// One statement of a list.
+  mut wrap(first: i64): i64 {
+    if (first == 0) return this.put(Kind.Empty, 0, 0, 0)
+    if (this.next(first) == 0 && !this.needsScope(first)) return first
+    return this.put(Kind.Block, 0, first, first)
+  }
+  needsScope(node: i64): bool {
+    const kind = this.kind(node)
+    return kind == Kind.Function || kind == Kind.Class || kind == Kind.Variables && (this.flags(node) & 7) != VAR
+  }
+
+  /// Gives what stands in the place of a statement, or 0.
+  mut statement(node: i64): i64 {
+    const first = this.child(node)
+    switch (this.kind(node)) {
+      case Kind.Empty: return 0
+      case Kind.ExpressionStatement:
+        if (this.has(node, DIRECTIVE)) return this.sealed ? node : 0
+        const plain = this.visit(first)
+        const value = this.unused(plain)
+        if (value == 0) return 0
+        this.items[value].next = 0
+        this.items[node].child = value as i32
+        return node
+      case Kind.Block:
+        const inner = this.statements(first)
+        const now5 = this.arrange(inner, Place.Block)
+        this.items[node].child = now5 as i32
+        return this.child(node) == 0 ? 0 : node
+      case Kind.Variables:
+        for (let one = first; one != 0; one = this.next(one)) {
+          this.enter(this.child(one))
+          this.visitParts(one)
+          this.leave(this.child(one))
+          // Without a value it is `undefined` as well.
+          if ((this.flags(node) & 7) == LET && this.has(one, HAS_VALUE) && this.kind(this.child(one)) == Kind.Name && this.isVoid(this.second(one))) {
+            this.forget(this.second(one))
+            this.items[this.items[one].child].next = 0
+            this.items[one].flags &= ~HAS_VALUE
+          }
+          this.remember(node, one)
+        }
+        return node
+      case Kind.Function:
+        this.enter(first)
+        this.visitFunction(node)
+        this.leave(first)
+        this.findHollow(first, node)
+        return node
+      case Kind.Class:
+        this.visitParts(node)
+        return node
+      case Kind.If:
+        const second = this.next(first)
+        const third = this.next(second)
+        const test = this.visit(first)
+        const yes = this.inner(second, Place.Block)
+        const no = third == 0 ? 0 : this.inner(third, Place.Block)
+        return this.decide(test, yes, no)
+      case Kind.Return: case Kind.Throw:
+        if (first != 0) {
+          const value = this.visit(first)
+          this.items[value].next = 0
+          this.items[node].child = value as i32
+          if (this.kind(node) == Kind.Return && this.isVoid(value)) {
+            this.forget(value)
+            this.items[node].child = 0
+          }
+        }
+        return node
+      case Kind.While:
+        const body = this.next(first)
+        const test = this.visit(first)
+        const inner = this.inner(body, Place.Loop)
+        const loop = this.two(Kind.For, HAS_TEST, test, inner)
+        return this.tidyLoop(loop)
+      case Kind.DoWhile:
+        const last = this.next(first)
+        const inner = this.inner(first, Place.Loop)
+        const test = this.truthy(this.visit(last))
+        return this.two(Kind.DoWhile, 0, inner, test)
+      case Kind.For:
+        let part = first
+        let before = 0
+        while (part != 0) {
+          const next = this.next(part)
+          let now = part
+          if (next == 0) now = this.inner(part, Place.Loop)
+          else if (this.kind(part) == Kind.Variables) for (let one = this.child(part); one != 0; one = this.next(one)) this.visitParts(one)
+          else now = this.visit(part)
+          if (before == 0) this.items[node].child = now as i32
+          else this.items[before].next = now as i32
+          this.items[now].next = next as i32
+          before = now
+          part = next
+        }
+        return this.tidyLoop(node)
+      case Kind.ForIn: case Kind.ForOf:
+        const second = this.next(first)
+        const third = this.next(second)
+        if (this.kind(first) == Kind.Variables) this.visitParts(this.child(first))
+        const left = this.kind(first) == Kind.Variables ? first : this.visit(first)
+        const list = this.visit(second)
+        const body = this.inner(third, Place.Loop)
+        this.items[left].next = list as i32
+        this.items[list].next = body as i32
+        this.items[body].next = 0
+        this.items[node].child = left as i32
+        return node
+      case Kind.Labeled:
+        const body = this.next(first)
+        const now = this.inner(body, Place.Block)
+        if (this.kind(now) == Kind.Empty) return 0
+        this.items[first].next = now as i32
+        this.items[now].next = 0
+        return node
+      case Kind.Switch: this.visitSwitch(node); return node
+      case Kind.Try: return this.visitTry(node)
+      case Kind.Break: case Kind.Continue: case Kind.Debugger: return node
+      default: this.visitParts(node); return node
+    }
+  }
+
+  mut visitSwitch(node: i64) {
+    const first = this.child(node)
+    const rest = this.next(first)
+    const asked = this.visit(first)
+    this.items[asked].next = rest as i32
+    this.items[node].child = asked as i32
+    for (let one = rest; one != 0; one = this.next(one)) {
+      // `case 1: default:` is `default:`.
+      while (this.next(one) != 0 && this.has(one, HAS_TEST) && this.next(this.child(one)) == 0 && this.isFixed(this.child(one)) && !this.has(this.next(one), HAS_TEST)) {
+        const { flags, child, next } = this.items[this.next(one)]
+        this.items[one].flags = flags
+        this.items[one].child = child
+        this.items[one].next = next
+      }
+      let from = this.child(one)
+      let test = 0
+      if (this.has(one, HAS_TEST)) {
+        const next = this.next(from)
+        test = this.visit(from)
+        from = next
+      }
+      const visited = this.statements(from)
+      let body = this.arrange(visited, Place.Case)
+      // Nothing comes behind the last one, so it needs no `break`.
+      if (this.next(one) == 0 && body != 0) {
+        let before = 0
+        let last = body
+        while (this.next(last) != 0) { before = last; last = this.next(last) }
+        if (this.kind(last) == Kind.Break && this.child(last) == 0) {
+          if (before == 0) body = 0
+          else this.items[before].next = 0
+        }
+      }
+      if (test == 0) this.items[one].child = body as i32
+      else {
+        this.items[test].next = body as i32
+        this.items[one].child = test as i32
+      }
+    }
+  }
+
+  mut visitTry(node: i64): i64 {
+    let part = this.child(node)
+    while (part != 0) {
+      const block = this.kind(part) == Kind.Catch ? this.last(part) : part
+      const inner = this.statements(this.child(block))
+      const now6 = this.arrange(inner, Place.Block)
+      this.items[block].child = now6 as i32
+      if (this.kind(part) == Kind.Catch && this.has(part, HAS_PARAMETER)) {
+        const name = this.child(part)
+        if (this.isLocal(name) && !this.sealed && this.vars[this.items[name].symbol].reads == 0 && this.vars[this.items[name].symbol].writes == 0) {
+          this.forget(name)
+          this.items[part].child = block as i32
+          this.items[part].flags &= ~HAS_PARAMETER
+        } else if (this.kind(name) != Kind.Name) {
+          const now = this.visit(name)
+          this.items[now].next = block as i32
+          this.items[part].child = now as i32
+        }
+      }
+      part = this.next(part)
+    }
+    // Nothing in it can fail.
+    const block = this.child(node)
+    if (this.child(block) != 0) return node
+    let last = this.next(block)
+    if (this.kind(last) == Kind.Catch) {
+      const next = this.next(last)
+      if (this.hasVar(last)) return node
+      this.forget(last)
+      last = next
+    }
+    if (last == 0 || this.child(last) == 0) return 0
+    this.items[last].next = 0
+    return last
+  }
+
+  mut enter(name: i64) {
+    if (!this.isLocal(name)) return
+    this.vars[this.items[name].symbol].inside = true
+    this.vars[this.items[name].symbol].own = 0
+  }
+  mut leave(name: i64) { if (this.isLocal(name)) this.vars[this.items[name].symbol].inside = false }
+  /// Whether a function that nothing replaces does nothing.
+  mut findHollow(name: i64, node: i64) {
+    if (this.items[name].symbol < 0 || (this.flags(node) & (ASYNC | GENERATOR)) != 0) return
+    let part = this.child(node)
+    while (this.next(part) != 0) {
+      if (this.kind(part) != Kind.Name) return
+      part = this.next(part)
+    }
+    if (this.kind(part) != Kind.Block || this.child(part) != 0) return
+    mut one = this.vars[this.items[name].symbol]
+    if (one.writes == 0 && one.declares == 1) one.hollow = true
+  }
+  /// A constant that is short stands everywhere instead of its name.
+  mut remember(node: i64, declarator: i64) {
+    const name = this.child(declarator)
+    if (this.sealed || (this.flags(node) & 7) >= USING || this.kind(name) != Kind.Name) return
+    if (!this.has(declarator, HAS_VALUE)) {
+      // Nothing ever gives it a value.
+      const symbol = this.items[name].symbol
+      if (this.vars[symbol].writes == 0 && this.vars[symbol].declares == 1 && !this.vars[symbol].shared && this.vars[symbol].reads > 0) { const none = this.nothing(); this.vars[symbol].value = none as i32 }
+      return
+    }
+    if ((this.flags(node) & 7) == VAR) return
+    const value = this.next(name)
+    if (this.kind(value) == Kind.Arrow || this.kind(value) == Kind.FunctionExpression) this.findHollow(name, value)
+    if (!this.isFixed(value)) return
+    const isShort = this.lengthOf(value) <= 5 || this.kind(value) == Kind.Unary || this.kind(value) == Kind.False
+    mut one = this.vars[this.items[name].symbol]
+    if ((isShort || one.reads == 1 && !one.shared) && one.writes == 0 && one.declares == 1) one.value = value as i32
+  }
+
+  // ---- loops ----
+
+  mut tidyLoop(node: i64): i64 {
+    let before = 0
+    if (this.has(node, HAS_INIT)) {
+      before = this.child(node)
+      if (this.kind(before) != Kind.Variables) {
+        const next = this.next(before)
+        const init = this.unused(before)
+        if (init == 0) this.items[node].flags &= ~HAS_INIT
+        else this.items[init].next = next as i32
+        this.items[node].child = (init == 0 ? next : init) as i32
+        before = init
+      }
+    }
+    if (this.has(node, HAS_TEST)) {
+      const old = before == 0 ? this.child(node) : this.next(before)
+      const next = this.next(old)
+      const test = this.truthy(old)
+      const isAlways = this.truthOf(test) == 1 && this.isPure(test)
+      if (isAlways) {
+        this.forget(test)
+        this.items[node].flags &= ~HAS_TEST
+      } else this.items[test].next = next as i32
+      const now = isAlways ? next : test
+      if (before == 0) this.items[node].child = now as i32
+      else this.items[before].next = now as i32
+      if (!isAlways) before = test
+    }
+    if (this.has(node, HAS_UPDATE)) {
+      const old = before == 0 ? this.child(node) : this.next(before)
+      const next = this.next(old)
+      const update = this.unused(old)
+      if (update == 0) this.items[node].flags &= ~HAS_UPDATE
+      else this.items[update].next = next as i32
+      const now = update == 0 ? next : update
+      if (before == 0) this.items[node].child = now as i32
+      else this.items[before].next = now as i32
+    }
+    return node
+  }
+
+  // ---- if ----
+
+  /// The statement for `if (test) yes else no`. `no` can be 0.
+  mut decide(asked: i64, yes: i64, no: i64): i64 {
+    const test = this.truthy(asked)
+    if (this.kind(yes) == Kind.Empty) return no == 0 || this.kind(no) == Kind.Empty ? this.plain(test) : this.decide(this.negate(test), no, 0)
+    if (no != 0 && this.kind(no) == Kind.Empty) return this.decide(test, yes, 0)
+    const known = this.truthOf(test)
+    if (known >= 0 && !this.hasVar(known == 1 ? no : yes)) {
+      this.forget(known == 1 ? no : yes)
+      const chosen = known == 1 ? yes : no
+      const rest = this.plain(test)
+      if (rest == 0) return chosen
+      if (chosen == 0) return rest
+      const block = this.two(Kind.Block, 0, rest, chosen)
+      const now7 = this.arrange(rest, Place.Block)
+      this.items[block].child = now7 as i32
+      return block
+    }
+    if (this.kind(yes) == Kind.ExpressionStatement) {
+      const a = this.child(yes)
+      if (no == 0) return this.plain(this.when(test, a, true))
+      if (this.kind(no) == Kind.ExpressionStatement) return this.plain(this.choice(test, a, this.child(no)))
+    }
+    if (no == 0) {
+      // `if (a) if (b) c` is `if (a && b) c`.
+      if (this.kind(yes) == Kind.If && this.third(yes) == 0) {
+        const inner = this.child(yes)
+        const then = this.next(inner)
+        const both = this.chain(Token.Both, test, inner)
+        return this.two(Kind.If, 0, both, then)
+      }
+      return this.two(Kind.If, 0, test, yes)
+    }
+    if (this.kind(yes) == Kind.Return && this.kind(no) == Kind.Return && this.child(yes) != 0 && this.child(no) != 0) {
+      const value = this.choice(test, this.child(yes), this.child(no))
+      return this.one(Kind.Return, 0, value)
+    }
+    if (this.kind(yes) == Kind.Throw && this.kind(no) == Kind.Throw) {
+      const value = this.choice(test, this.child(yes), this.child(no))
+      return this.one(Kind.Throw, 0, value)
+    }
+    if (this.isUpsideDown(test)) {
+      const other = this.flip(test, true)
+      return this.three(Kind.If, 0, other, no, yes)
+    }
+    return this.three(Kind.If, 0, test, yes, no)
+  }
+
+  /// A statement that only does what the expression does, or 0.
+  mut plain(node: i64): i64 {
+    const value = this.unused(node)
+    return value == 0 ? 0 : this.one(Kind.ExpressionStatement, 0, value)
+  }
+
+  /// Whether something in it is a `var`, which all of the function can see.
+  hasVar(node: i64): bool {
+    if (node == 0) return false
+    switch (this.kind(node)) {
+      case Kind.Variables: return (this.flags(node) & 7) == VAR
+      case Kind.Block: case Kind.If: case Kind.For: case Kind.ForIn: case Kind.ForOf: case Kind.While: case Kind.DoWhile: case Kind.Labeled: case Kind.Switch: case Kind.Case: case Kind.Try: case Kind.Catch:
+        for (let part = this.child(node); part != 0; part = this.next(part)) if (this.hasVar(part)) return true
+        return false
       default: return false
     }
-    at = tree.last(at)
+  }
+
+  // ---- statements in a row ----
+
+  /// `first` and all behind it were visited. Gives the first one of what stands there instead.
+  mut arrange(first: i64, place: Place): i64 {
+    if (first == 0) return 0
+    let out: i64[] = []
+    let rest = first
+    let isDead = false
+    // Functions are there from the start, wherever they stand. Behind all others, they are in nobody's way.
+    let functions: i64[] = []
+    if (!this.sealed) {
+      let before = 0
+      for (let node = first; node != 0; node = this.next(node)) {
+        if (this.kind(node) != Kind.Function) { before = node; continue }
+        functions.push(node)
+        if (before == 0) rest = this.next(node)
+        else this.items[before].next = this.items[node].next
+      }
+    }
+    while (rest != 0) {
+      const node = rest
+      rest = this.next(node)
+      this.items[node].next = 0
+      const kind = this.kind(node)
+      if (isDead && !(kind == Kind.Function || this.hasVar(node))) {
+        this.forget(node)
+        this.changed = true
+        continue
+      }
+      switch (kind) {
+        case Kind.Empty: continue
+        case Kind.Block:
+          let isOpen = true
+          if (place == Place.Root || this.sealed) for (let one = this.child(node); one != 0; one = this.next(one)) if (this.needsScope(one)) isOpen = false
+          if (isOpen) {
+            const inner = this.child(node)
+            if (inner != 0) {
+              const end = this.last(node)
+              this.items[end].next = rest as i32
+              rest = inner
+            }
+          } else out.push(node)
+        case Kind.Variables: this.declare(node, mut out)
+        case Kind.Function:
+          if (this.sealed) out.push(node)
+          else functions.push(node)
+        case Kind.Class:
+          const symbol = this.has(node, HAS_NAME) ? this.items[this.child(node)].symbol : -1
+          if (symbol >= 0 && this.isDeadName(symbol, node) && this.isPureClass(node)) {
+            this.forget(node)
+            this.changed = true
+          } else out.push(node)
+        case Kind.ExpressionStatement:
+          this.settle(node, mut out)
+          const value = this.child(node)
+          const last = out.length == 0 ? 0 : out[out.length - 1]
+          if (last != 0 && this.kind(last) == Kind.ExpressionStatement) {
+            const whole = this.comma(this.child(last), value)
+            this.items[whole].next = 0
+            this.items[last].child = whole as i32
+          } else out.push(node)
+        case Kind.Return: case Kind.Throw:
+          if (this.child(node) != 0) {
+            this.settle(node, mut out)
+            const before = this.takeBefore(mut out)
+            if (before != 0) {
+              const whole = this.comma(before, this.child(node))
+              const value = this.kind(whole) == Kind.Sequence ? this.tidySequence(whole) : whole
+              this.items[value].next = 0
+              this.items[node].child = value as i32
+            }
+          }
+          out.push(node)
+          isDead = true
+        case Kind.Break: case Kind.Continue:
+          out.push(node)
+          isDead = true
+        case Kind.Switch: case Kind.If:
+          this.settle(node, mut out)
+          const before = this.takeBefore(mut out)
+          if (before != 0) {
+            const test = this.child(node)
+            const next = this.next(test)
+            const whole = this.comma(before, test)
+            this.items[this.kind(whole) == Kind.Sequence ? this.last(whole) : whole].next = 0
+            this.items[whole].next = next as i32
+            this.items[node].child = whole as i32
+          }
+          if (kind == Kind.Switch) { out.push(node); continue }
+          const done = this.branch(node, rest, place, mut out)
+          if (done >= 0) rest = done
+        case Kind.For:
+          this.enterLoop(node, mut out)
+          out.push(node)
+        case Kind.ForIn: case Kind.ForOf:
+          this.settle(node, mut out)
+          out.push(node)
+        default: out.push(node)
+      }
+    }
+    this.close(mut out, place)
+    let start = 0
+    for (let i = functions.length - 1; i >= 0; i--) {
+      const node = functions[i]
+      if (this.isDeadName(this.items[this.child(node)].symbol, node)) {
+        this.forget(node)
+        continue
+      }
+      this.items[node].next = start as i32
+      start = node
+    }
+    for (let i = out.length - 1; i >= 0; i--) {
+      this.items[out[i]].next = start as i32
+      start = out[i]
+    }
+    return start
+  }
+
+  /// The expression of the statement before, if it is nothing else.
+  mut takeBefore(mut out: i64[]): i64 {
+    if (out.length == 0 || this.kind(out[out.length - 1]) != Kind.ExpressionStatement) return 0
+    const last = out.pop() ?? 0
+    return this.child(last)
+  }
+
+  /// Whether nobody uses it, or only the value that it gets at `node` does.
+  isDeadName(symbol: i32, node: i64): bool {
+    if (symbol < 0 || this.sealed) return false
+    const one = this.vars[symbol]
+    if (one.shared || one.writes != 0) return false
+    // What was counted on the way may be gone since then.
+    return one.reads == 0 || one.reads <= one.own && this.readsIn(node, symbol) == one.reads
+  }
+  readsIn(node: i64, symbol: i32): i32 {
+    if (this.kind(node) == Kind.Name) return this.items[node].symbol == symbol && (this.items[node].role & READ) != 0 ? 1 : 0
+    let count: i32 = 0
+    for (let part = this.child(node); part != 0; part = this.next(part)) count += this.readsIn(part, symbol)
+    return count
+  }
+
+  /// An `if` in a row. Gives what is still to be done behind it.
+  mut branch(node: i64, rest: i64, place: Place, mut out: i64[]): i64 {
+    const test = this.child(node)
+    const yes = this.next(test)
+    const no = this.next(yes)
+    const jump = this.jumpOf(yes)
+    if (jump != 0) {
+      const isEnd = place == Place.Loop && this.kind(jump) == Kind.Continue && this.child(jump) == 0 || place == Place.Function && this.kind(jump) == Kind.Return && this.child(jump) == 0
+      if (isEnd) {
+        // `if (a) return; b()` at the end of a function is `if (!a) b()`.
+        let canMove = true
+        for (let one = rest; one != 0; one = this.next(one)) if (this.needsScope(one)) canMove = false
+        if (no != 0 && this.kind(no) == Kind.Block) for (let one = this.child(no); one != 0; one = this.next(one)) if (this.needsScope(one)) canMove = false
+        if (canMove) {
+          let all = rest
+          if (no != 0) {
+            this.items[no].next = rest as i32
+            all = no
+          }
+          const behind = this.wrap(this.arrange(all, place))
+          let made = 0
+          if (jump == yes) made = this.decide(this.negate(test), behind, 0)
+          else {
+            const list = this.child(yes)
+            let last = list
+            while (this.next(last) != jump) last = this.next(last)
+            this.items[last].next = 0
+            made = this.decide(test, this.wrap(this.arrange(list, Place.Block)), behind)
+          }
+          this.changed = true
+          if (made != 0) this.add(made, mut out)
+          return 0
+        }
+      }
+      // `if (a) return b; else c()` needs no `else`.
+      if (no != 0) {
+        this.items[yes].next = 0
+        out.push(node)
+        this.items[no].next = rest as i32
+        return no
+      }
+      // `if (a) return; if (b) return` is `if (a || b) return`.
+      const last = out.length == 0 ? 0 : out[out.length - 1]
+      if (last != 0 && this.kind(last) == Kind.If && this.third(last) == 0 && this.same(this.second(last), yes)) {
+        this.forget(yes)
+        const then = this.second(last)
+        const either = this.chain(Token.Either, this.child(last), test)
+        this.items[last].child = either as i32
+        this.items[either].next = then as i32
+        return -1
+      }
+    }
+    out.push(node)
+    return -1
+  }
+  /// Adds a statement, with the expression before it if both are nothing else.
+  mut add(node: i64, mut out: i64[]) {
+    if (this.kind(node) == Kind.ExpressionStatement) {
+      const before = this.takeBefore(mut out)
+      if (before != 0) {
+        const whole = this.comma(before, this.child(node))
+        this.items[whole].next = 0
+        this.items[node].child = whole as i32
+      }
+    }
+    out.push(node)
+  }
+  /// The statement that leaves at the end of `node`, or 0.
+  jumpOf(node: i64): i64 {
+    const last = this.kind(node) == Kind.Block && this.child(node) != 0 ? this.last(node) : node
+    const kind = this.kind(last)
+    return kind == Kind.Return || kind == Kind.Throw || kind == Kind.Break || kind == Kind.Continue ? last : 0
+  }
+
+  /// `a(); for (;;)` is `for (a();;)`.
+  mut enterLoop(node: i64, mut out: i64[]) {
+    if (out.length == 0) return
+    const last = out[out.length - 1]
+    const init = this.has(node, HAS_INIT) ? this.child(node) : 0
+    if (this.kind(last) == Kind.ExpressionStatement && (init == 0 || this.kind(init) != Kind.Variables)) {
+      const value = this.child(last)
+      if (this.hasIn(value)) return
+      out.pop()
+      if (init == 0) {
+        this.items[value].next = this.items[node].child
+        this.items[node].child = value as i32
+        this.items[node].flags |= HAS_INIT
+        return
+      }
+      const next = this.next(init)
+      this.items[init].next = 0
+      const whole = this.comma(value, init)
+      this.items[whole].next = next as i32
+      this.items[node].child = whole as i32
+      return
+    }
+    if (this.kind(last) == Kind.Variables && (this.flags(last) & 7) == VAR && (init == 0 || this.kind(init) == Kind.Variables && (this.flags(init) & 7) == VAR) && !this.isShared(last)) {
+      if (this.hasIn(last)) return
+      out.pop()
+      if (init == 0) {
+        this.items[last].next = this.items[node].child
+        this.items[node].child = last as i32
+        this.items[node].flags |= HAS_INIT
+        return
+      }
+      const end = this.last(last)
+      this.items[end].next = this.items[init].child
+      this.items[init].child = this.items[last].child
+    }
+  }
+  /// `for (a in b;;)` would be another loop, so such a value needs parentheses there.
+  hasIn(node: i64): bool {
+    if (this.is(node, Kind.Binary, Token.In)) return true
+    if (this.kind(node) == Kind.FunctionExpression) return false
+    for (let part = this.child(node); part != 0; part = this.next(part)) if (this.hasIn(part)) return true
+    return false
+  }
+  isShared(variables: i64): bool {
+    for (let one = this.child(variables); one != 0; one = this.next(one)) {
+      const name = this.child(one)
+      if (this.kind(name) != Kind.Name || this.items[name].symbol >= 0 && this.vars[this.items[name].symbol].global >= 0) return true
+    }
+    return false
+  }
+
+  /// What only the end of a row allows.
+  mut close(mut out: i64[], place: Place) {
+    if (place == Place.Function) {
+      while (out.length > 0 && this.kind(out[out.length - 1]) == Kind.Return) {
+        const last = out[out.length - 1]
+        const value = this.child(last)
+        if (value == 0) { out.pop(); continue }
+        // `return void a()` at the end is `a()`.
+        if (!this.is(value, Kind.Unary, Token.Void)) return this.join(mut out)
+        out.pop()
+        const plain = this.plain(value)
+        if (plain != 0) this.add(plain, mut out)
+      }
+    }
+    if (place == Place.Loop && out.length > 0 && this.kind(out[out.length - 1]) == Kind.Continue && this.child(out[out.length - 1]) == 0) out.pop()
+    this.join(mut out)
+  }
+
+  /// `if (a) return b; return c` is `return a ? b : c`.
+  mut join(mut out: i64[]) {
+    while (out.length > 1) {
+      const last = out[out.length - 1]
+      const kind = this.kind(last)
+      if (kind != Kind.Return && kind != Kind.Throw) return
+      const before = out[out.length - 2]
+      const value = this.child(last)
+      if (this.kind(before) == Kind.ExpressionStatement) {
+        if (value == 0) return
+        const whole = this.comma(this.child(before), value)
+        out.pop()
+        out.pop()
+        out.push(this.one(kind, 0, whole))
+        continue
+      }
+      if (this.kind(before) != Kind.If || this.third(before) != 0) return
+      const test = this.child(before)
+      const yes = this.next(test)
+      if (this.kind(yes) != kind) return
+      const other = this.child(yes)
+      out.pop()
+      out.pop()
+      if (value == 0 && other == 0) {
+        const plain = this.plain(test)
+        if (plain != 0) out.push(plain)
+        const end = this.put(Kind.Return, 0, 0, 0)
+        out.push(end)
+        return
+      }
+      const a = other == 0 ? this.nothing() : other
+      const b = value == 0 ? this.nothing() : value
+      const whole = this.choice(test, a, b)
+      out.push(this.one(kind, 0, whole))
+    }
+  }
+
+  // ---- variables ----
+
+  /// Adds variables one by one: those that nobody uses go, and the others stand beside those before them.
+  mut declare(node: i64, mut out: i64[]) {
+    const flags = this.flags(node)
+    let part = this.child(node)
+    if ((flags & 7) >= USING) { out.push(node); return }
+    while (part != 0) {
+      const next = this.next(part)
+      this.items[part].next = 0
+      const name = this.child(part)
+      const hasValue = this.has(part, HAS_VALUE)
+      if (hasValue) this.settle(part, mut out)
+      const last = out.length == 0 ? 0 : out[out.length - 1]
+      const isOpen = last != 0 && this.kind(last) == Kind.Variables && this.flags(last) == flags
+      if (this.kind(name) == Kind.Name && this.isDeadName(this.items[name].symbol, part) && this.vars[this.items[name].symbol].declares == 1) {
+        if (!hasValue) {
+          this.forget(part)
+          this.changed = true
+          part = next
+          continue
+        }
+        const value = this.next(name)
+        // In the middle of others, what it does would tear them apart. And if it does something, it may read itself.
+        if (this.isPure(value) || (!isOpen || next == 0) && this.vars[this.items[name].symbol].reads == 0) {
+          this.forget(name)
+          this.changed = true
+          const plain = this.plain(value)
+          if (plain != 0) this.add(plain, mut out)
+          part = next
+          continue
+        }
+      }
+      if (isOpen) {
+        const end = this.last(last)
+        this.items[end].next = part as i32
+      } else out.push(this.one(Kind.Variables, flags, part))
+      part = next
+    }
+  }
+
+  /// If the variable right before is only read here, its value goes to where it is read: `let a = b(); return a.c` is `return b().c`.
+  mut settle(node: i64, mut out: i64[]) {
+    if (this.sealed) return
+    while (out.length > 0) {
+      const last = out[out.length - 1]
+      if (this.kind(last) != Kind.Variables || (this.flags(last) & 7) >= USING) return
+      let before = 0
+      let part = this.child(last)
+      while (this.next(part) != 0) { before = part; part = this.next(part) }
+      const name = this.child(part)
+      if (this.kind(name) != Kind.Name || !this.has(part, HAS_VALUE)) return
+      const symbol = this.items[name].symbol
+      if (symbol < 0) return
+      const { reads, writes, declares, shared, value: known } = this.vars[symbol]
+      if (reads != 1 || writes != 0 || declares != 1 || shared || known != 0) return
+      const value = this.next(name)
+      // The part of a statement that runs first, and only once.
+      let from = this.child(node)
+      if (this.kind(node) == Kind.Declarator || this.kind(node) == Kind.ForIn || this.kind(node) == Kind.ForOf) from = this.next(from)
+      if (from == 0 || !(this.isLasting(value) ? this.place(from, symbol, value) : this.fill(from, symbol, value, this.isPure(value)) == Search.Done)) return
+      this.vars[symbol].declares -= 1
+      this.changed = true
+      if (before == 0) out.pop()
+      else this.items[before].next = 0
+    }
+  }
+
+  /// Puts a value that lasts where a variable is read. Functions may run more than once or later, so not there.
+  mut place(node: i64, symbol: i32, value: i64): bool {
+    switch (this.kind(node)) {
+      case Kind.Name:
+        if (this.items[node].symbol != symbol || this.items[node].role != READ) return false
+        this.replace(node, value)
+        return true
+      case Kind.FunctionExpression: case Kind.Arrow: case Kind.ClassExpression: return false
+      default: {}
+    }
+    for (let part = this.child(node); part != 0; part = this.next(part)) if (this.place(part, symbol, value)) return true
+    return false
+  }
+  mut replace(node: i64, value: i64) {
+    this.forget(node)
+    const next = this.items[node].next
+    this.items[node] = this.items[value]
+    this.items[node].next = next
+  }
+
+  /// Looks for the only place that reads a variable, in the order in which things run, and puts the value there. It stops at
+  /// what must not run before the value. If the value is `calm`, only what does something is in its way.
+  mut fill(node: i64, symbol: i32, value: i64, calm: bool): Search {
+    const kind = this.kind(node)
+    const first = this.child(node)
+    switch (kind) {
+      case Kind.Name:
+        if (this.items[node].symbol == symbol) {
+          if (this.items[node].role != READ) return Search.Stops
+          this.replace(node, value)
+          return Search.Done
+        }
+        return this.isSteady(node) || calm && this.isPure(node) ? Search.Goes : Search.Stops
+      case Kind.This: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.String: case Kind.BigInt: case Kind.Regex: case Kind.Hole: case Kind.TemplateElement:
+      case Kind.FunctionExpression: case Kind.Arrow: case Kind.ImportMeta: case Kind.NewTarget: return Search.Goes
+      case Kind.Unary: if (this.token(node) == Token.Delete as u8) return Search.Stops
+      case Kind.Update: return Search.Stops
+      case Kind.Member:
+        const found = this.fill(first, symbol, value, calm)
+        return found != Search.Goes ? found : this.isPure(node) ? Search.Goes : Search.Stops
+      case Kind.Index:
+        const found = this.fill(first, symbol, value, calm)
+        if (found != Search.Goes) return found
+        if (calm || !this.isMaybe(node)) return this.fill(this.next(first), symbol, value, calm) == Search.Done ? Search.Done : Search.Stops
+        return Search.Stops
+      case Kind.Logical:
+        const found = this.fill(first, symbol, value, calm)
+        if (found != Search.Goes) return found
+        if (!calm) return Search.Stops
+      case Kind.Conditional:
+        const found = this.fill(first, symbol, value, calm)
+        if (found != Search.Goes) return found
+        if (!calm) return Search.Stops
+      case Kind.Assign:
+        if (this.kind(first) == Kind.Name) {
+          if (this.token(node) != Token.Assign as u8) {
+            if (!calm) return Search.Stops
+          }
+        } else if (this.kind(first) == Kind.Member || this.kind(first) == Kind.Index) {
+          if (this.token(node) != Token.Assign as u8 && !calm) return Search.Stops
+          const object = this.child(first)
+          const inObject = this.fill(object, symbol, value, calm)
+          if (inObject != Search.Goes) return inObject
+          if (this.kind(first) == Kind.Index) {
+            const inKey = this.fill(this.next(object), symbol, value, calm)
+            if (inKey != Search.Goes) return inKey
+          }
+          if (this.token(node) != Token.Assign as u8) return Search.Stops
+        } else return Search.Stops
+        return this.fill(this.next(first), symbol, value, calm) == Search.Done ? Search.Done : Search.Stops
+      case Kind.Call: case Kind.New: case Kind.Tagged:
+        // `let a = b.c; a()` must not become `b.c()`.
+        if (this.kind(first) == Kind.Name && this.items[first].symbol == symbol && (isLink(this.kind(value)) || this.isFree(value, "eval"))) return Search.Stops
+        const found = this.fill(first, symbol, value, calm)
+        if (found != Search.Goes) return found
+        if (kind == Kind.Tagged || !calm && this.isMaybe(node)) return Search.Stops
+        for (let part = this.next(first); part != 0; part = this.next(part)) {
+          const inPart = this.fill(part, symbol, value, calm)
+          if (inPart != Search.Goes) return inPart
+        }
+        return Search.Stops
+      case Kind.Chain: return this.fill(first, symbol, value, calm)
+      case Kind.Spread: case Kind.Await: case Kind.Yield:
+        if (first != 0 && this.fill(first, symbol, value, calm) == Search.Done) return Search.Done
+        return Search.Stops
+      case Kind.Template:
+        for (let part = first; part != 0; part = this.next(part)) {
+          const inPart = this.fill(part, symbol, value, calm)
+          if (inPart != Search.Goes) return inPart
+        }
+        return Search.Goes
+      case Kind.Binary: case Kind.Sequence: case Kind.Array: case Kind.Object: {}
+      case Kind.Property:
+        // A name in front of the colon is no variable.
+        const key = this.next(first)
+        if (this.kind(first) != Kind.Name || this.items[first].role != 0) {
+          const inKey = this.fill(first, symbol, value, calm)
+          if (inKey != Search.Goes) return inKey
+        }
+        return this.fill(key, symbol, value, calm)
+      default: return Search.Stops
+    }
+    for (let part = kind == Kind.Logical || kind == Kind.Conditional ? this.next(first) : first; part != 0; part = this.next(part)) {
+      const found = this.fill(part, symbol, value, calm)
+      if (found != Search.Goes) return found
+    }
+    // What the node does with its parts must not come before the value either.
+    return this.isPure(node) ? Search.Goes : Search.Stops
+  }
+  /// Whether something in front of it can end the chain, so that what is in it may never run.
+  isMaybe(node: i64): bool {
+    let at = node
+    while (this.kind(at) == Kind.Member || this.kind(at) == Kind.Index || this.kind(at) == Kind.Call) {
+      if (this.has(at, OPTIONAL)) return true
+      at = this.child(at)
+    }
+    return false
   }
 }
 
-/// Whether a branch is nothing but expressions.
-function isPlain(tree: Tree, node: i64, places: Places): bool {
-  if (tree.kind(node) != Kind.Block) return isExpression(tree, node, places)
-  if (tree.last(node) == 0 || (places.meanings[node] & QUIET) != 0) return false
-  for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (!isExpression(tree, part, places)) return false
-  return true
-}
 
-/// Writes a branch that is plain.
-function branch(tree: Tree, node: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]) {
-  places.meanings[node] |= QUIET
-  const parts = tree.kind(node) == Kind.Block ? tree.parts(node) : [node]
-  if (parts.length > 1) writer.glue += "("
-  for (let i = 0; i < parts.length; i++) {
-    places.meanings[parts[i]] |= QUIET
-    if (i > 0) writer.glue += ","
-    operand(tree, tree.last(parts[i]), ASSIGN, mut writer, mut places, mut edits)
-  }
-  if (parts.length > 1) writer.glue += ")"
-}
-
-function choice(tree: Tree, node: i64, mut places: Places, mut edits: Edit[]) {
-  const parts = tree.parts(node)
-  const test = parts[0]
-  const hasElse = parts.length > 2
-  let writer: Writer = { from: tree.start(node) }
-  if (hasElse && isValue(tree, node, places)) {
-    writer.glue = "return"
-    value(tree, node, mut writer, mut places, mut edits)
-    writer.end(tree.end(node), STOP, mut edits)
-    return
-  }
-  const isPlainThen = isPlain(tree, parts[1], places) && !opens(tree, inside(tree, test), places)
-  if (hasElse && isPlainThen && isPlain(tree, parts[2], places)) {
-    operand(tree, test, EITHER, mut writer, mut places, mut edits)
-    writer.glue += "?"
-    branch(tree, parts[1], mut writer, mut places, mut edits)
-    writer.glue += ":"
-    branch(tree, parts[2], mut writer, mut places, mut edits)
-    writer.end(tree.end(node), STOP, mut edits)
-    return
-  }
-  if (!hasElse && isPlainThen && isShort(tree, test, parts[1], mut writer, mut places, mut edits)) {
-    writer.end(tree.end(node), STOP, mut edits)
-    return
-  }
-  bare(tree, test, SEQUENCE, true, mut places, mut edits)
-  unwrap(tree, parts[1], hasElse, mut places, mut edits)
-  if (hasElse) unwrap(tree, parts[2], false, mut places, mut edits)
-}
-
-/// `if (a) b()` is `a&&b()`, and `if (!a) b()` is `a||b()`. False if that needs parentheses.
-function isShort(tree: Tree, test: i64, then: i64, mut writer: Writer, mut places: Places, mut edits: Edit[]): bool {
-  const only = tree.kind(then) == Kind.Block ? tree.last(then) : then
-  if (tree.kind(then) == Kind.Block && tree.before(then, only) != 0) return false
-  const done = inside(tree, tree.last(only))
-  const isNot = tree.kind(test) == Kind.Unary && tree.flags(test) == Token.Bang as u8
-  const left = isNot ? inside(tree, test - 1) : inside(tree, test)
-  const least = isNot ? EITHER : BOTH
-  if ((places.meanings[left] & QUIET) != 0 || (places.meanings[done] & QUIET) != 0) return false
-  if (rank(tree, left) < least || rank(tree, done) < least || isCoalesce(tree, left) || isCoalesce(tree, done) || opens(tree, left, places)) return false
-  for (let one = left + 1; one <= test; one++) places.meanings[one] |= QUIET
-  for (let one = done + 1; one <= then; one++) places.meanings[one] |= QUIET
-  writer.piece(tree, left, mut places, mut edits)
-  writer.glue = isNot ? "||" : "&&"
-  writer.piece(tree, done, mut places, mut edits)
-  return true
-}
-
-function isCoalesce(tree: Tree, node: i64): bool { return tree.kind(node) == Kind.Logical && tree.flags(node) == Token.Coalesce as u8 }
+function isLink(kind: Kind): bool { return kind == Kind.Member || kind == Kind.Index || kind == Kind.Chain }

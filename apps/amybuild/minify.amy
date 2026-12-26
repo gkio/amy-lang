@@ -1,0 +1,92 @@
+//! From the text of one module, as it stands in its chunk, to one without anything that could be left out. All steps are in
+//! files of their own: `ast.amy` is the tree, `shrink.amy` and `fold.amy` make it smaller, and `write.amy` writes it. Pure, so
+//! many threads can do it at once. Only the final names are missing, since they depend on all modules of a chunk.
+
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { numberOf, plant } from "./ast"
+import { Mark } from "./maps"
+import { readNames, readPlaces } from "./names"
+import { shrink } from "./shrink"
+import { Compact, write } from "./write"
+
+/// `free` are names that the browser has to know, or that stay as they are. `legal` has the comments that must not go.
+export struct Minified { code: Compact, free: string[], legal: string, problem: string }
+
+/// `loose` is for old code that a module could not contain, `early` if others need it that run before it, and `marked` asks for marks of a source map.
+export function minify(own text: string, loose: bool, early: bool, marked: bool): Minified {
+  const tree = parse(text, Language.JavaScript, loose ? Goal.Script : Goal.Module)
+  // The file was checked when it was read.
+  const { problem } = tree
+  if (problem != null) return { code: { text: "", spots: [], slots: [], seen: [], marks: [] }, free: [], legal: "", problem: problem.message.clone() }
+  let legal = ""
+  for (const { start, end } of tree.comments) {
+    const comment = tree.text.slice(start as i64, end as i64)
+    if (isLegal(comment) && !legal.includes(comment)) legal += `${comment}\n`
+  }
+  let places = readPlaces(tree)
+  const names = readNames(tree, mut places, [], false)
+  if (loose) names.sealed = true
+  const free = names.free.filter(name => numberOf(name) < 0)
+  if (names.sealed) for (const symbol of names.symbols) free.push(names.names[symbol.name].clone())
+  const original = tree.text.length
+  let ast = plant(tree, places, names)
+  if (!ast.isShallow) {
+    for (const use of names.uses) if (use.symbol >= 0) free.push(ast.text.slice(use.from as i64, use.to as i64).clone())
+    return { code: { text: ast.text.clone(), spots: [], slots: [], seen: [], marks: [] }, free, legal, problem: "" }
+  }
+  shrink(mut ast, early)
+  const code = write(ast, marked, original)
+  return { code, free, legal, problem: "" }
+}
+
+function isLegal(comment: string): bool {
+  return comment.startsWith("/*!") || comment.startsWith("//!") || comment.includes("@license") || comment.includes("@preserve")
+}
+
+/// Puts the names in. `slots` are those of variables inside of functions, and `globals` those of the chunk.
+export function named(code: Compact, slots: string[], globals: string[], mut marks: Mark[]): string {
+  let out = ""
+  let from = 0
+  let mark = 0
+  for (const { at, name, short } of code.spots) {
+    const to = at as i64
+    const text = name >= 0 ? slots[name as i64] : globals[-1 - name as i64]
+    let end = to
+    if (short) {
+      // `{ a: a }` is `{ a }`.
+      const key = to - 1 - text.length
+      if (key > from - 1 && key > 0 && (code.text[key - 1] == "{" || code.text[key - 1] == ",") && code.text.slice(key, to - 1) == text) end = key
+    }
+    while (mark < code.marks.length && code.marks[mark].to as i64 <= to) {
+      const place = code.marks[mark].to as i64
+      marks.push({ to: (out.length + (place > end ? end : place) - from) as u32, from: code.marks[mark].from, isName: code.marks[mark].isName })
+      mark++
+    }
+    out.push(code.text.slice(from, end))
+    out.push(text)
+    from = to
+  }
+  for (; mark < code.marks.length; mark++) marks.push({ to: (out.length + code.marks[mark].to as i64 - from) as u32, from: code.marks[mark].from, isName: code.marks[mark].isName })
+  out.push(code.text.slice(from, code.text.length))
+  return out
+}
+
+/// What JavaScript has another meaning for.
+export const RESERVED = ["do", "if", "in", "as", "is", "of", "for", "let", "new", "try", "var", "case", "else", "enum", "eval", "null", "this", "true", "void", "with", "await", "async", "break",
+  "catch", "class", "const", "false", "super", "throw", "while", "yield", "delete", "export", "import", "public", "return", "static", "switch", "typeof", "default", "extends", "finally",
+  "package", "private", "continue", "debugger", "function", "arguments", "interface", "protected", "implements", "instanceof", "undefined"]
+
+/// Short names, one after the other.
+export function shortName(count: i64): string {
+  const letters = "etnriaoscludfpmhg_vybxSCwTEDOkAjMNPFILRzBVHUWGKqJYXZQ$0123456789"
+  let i = count
+  let name = letters.slice(i % 54, i % 54 + 1).clone()
+  i = i / 54
+  while (i > 0) {
+    i--
+    name.push(letters.slice(i % 64, i % 64 + 1))
+    i = i / 64
+  }
+  return name
+}

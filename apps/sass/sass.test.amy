@@ -1,5 +1,6 @@
 import { test } from "test"
 import { Compiled, SassFile, compile } from "./compile"
+import { parseIndented } from "./indented"
 import { namesOf } from "./names"
 import { parse } from "./parse"
 
@@ -52,7 +53,7 @@ test("a mixin sees its own file, and its content the one that it stands in", t =
   t.is(css(["@use 'tools' with ($size: 5px); $size: 9px; .a { @include tools.box(1px) { c: $size } }", tools], ["tools"]), ".a { a: 1px 2px 5px \"x\"; } .a:hover { c: 9px; }")
   t.is(css(["@use 'index' as *; .a { @include box(1px, $b: 3px); d: $size }", "@forward 'tools'", tools], ["index", "tools"]), ".a { a: 1px 3px 1px \"x\"; d: 1px; }")
   t.is(css(["@use 'a'; @use 'b'; .c { x: 1 }", "@use 'b'; .a { x: 1 }", ".b { x: 1 }"], ["a", "b"]), ".b { x: 1; } .a { x: 1; } .c { x: 1; }")
-  t.is(namesOf("../a/b").join(" "), "../a/_b.scss ../a/b.scss ../a/b.css ../a/b/_index.scss ../a/b/index.scss")
+  t.is(namesOf("../a/b").join(" "), "../a/_b.scss ../a/b.scss ../a/_b.sass ../a/b.sass ../a/_b.css ../a/b.css ../a/b/_index.scss ../a/b/index.scss ../a/b/_index.sass ../a/b/index.sass")
 })
 
 test("what is wrong or not supported is said, with its place", t => {
@@ -62,7 +63,39 @@ test("what is wrong or not supported is said, with its place", t => {
   t.is(css(["@use 'gone'"]), "0:6 cannot find gone")
   t.is(css(["@use 'b'", "@use 'c'", "@forward 'b'"], ["b", "c"]), "2:10 b uses this file, so neither can be first")
   t.is(css(["@mixin a { @include a } .b { @include a }"]), "0:20 a calls itself without an end")
-  t.is(css(["$a: 10px; .a { b: $a / 2 }"]).slice(0, 36), "0:21 `/` may or may not divide here;")
-  t.is(css([".a { @extend .b }"]).slice(0, 28), "0:5 @extend is not supported")
-  t.is(css([".a { color: darken(red, 1%) }"]), "0:12 the function darken() is not supported yet")
+  t.is(css(["%p { a: b } @media print { .a { @extend %p } }"]), "0:32 a rule inside of @media can only extend what is inside of the same @media")
+  t.is(css([".a { b: color.adjust(red, $hue: 1deg) }"]), "0:8 there is no color here")
+})
+
+test("colors are calculated in the space that they are in", t => {
+  t.is(css(["@use 'sass:color'; $c: #336699; .a { b: lighten($c, 10%) mix($c, red, 25%) rgba($c, .5); c: color.adjust($c, $hue: 60deg); d: color.to-space(oklch(60% 0.1 20deg), rgb); e: color.scale($c, $lightness: -20%) }"]), ".a { b: rgb(25%, 50%, 75%) rgb(80%, 10%, 15%) rgba(51, 102, 153, 0.5); c: rebeccapurple; d: rgb(70.6861843345%, 40.2336725835%, 40.4540822378%); e: rgb(16%, 32%, 48%); }")
+})
+
+test("a rule that extends another one is in its selector, also where that stands before it or in another file", t => {
+  t.is(css(["@use 'base'; .b .c { @extend .a; @extend %none !optional; x: 1 } @media print { .a { y: 2 } }", "%p { p: 1 } .a:hover, .z { @extend %p; w: 0 }"], ["base"]), ".a:hover, .b .c:hover, .z { p: 1; } .a:hover, .b .c:hover, .z { w: 0; } .b .c { x: 1; } @media print { .a, .b .c { y: 2; } }")
+  t.is(css(["@use 'sass:selector'; .a { b: selector.unify('.a.b', '.c'); c: selector.extend('.a .b', '.b', '.c > .d'); d: selector.is-superselector('.a', '.a.b') }"]), ".a { b: .a.b.c; c: .a .b, .a .c > .d; d: true; }")
+})
+
+test("what a file forwards, loads and gives to its content", t => {
+  const base = "$size: 1px !default; $own: 2; @mixin box($x) { @content($x * 2, $size) } @function twice($x) { @return $x * 2 }"
+  t.is(css(["@use 'index' as i with ($b-size: 3px); .a { @include i.b-box(4) using ($x, $size: 0) { c: $x $size i.$b-size } }", "@forward 'base' as b-* hide b-twice", base], ["index", "base"]), ".a { c: 8 3px 3px; }")
+  t.is(css(["@use 'index' as i; .a { b: i.$b-own }", "@forward 'base' as b-* show $b-size", base], ["index", "base"]), "0:27 there is no variable i.$b-own")
+  t.is(css(["@use 'sass:meta'; .a { @include meta.load-css('base', $with: (c: 5)) }", "$c: 1 !default; .b { c: $c; &:hover { d: e } }"], ["base"]), ".a .b { c: 5; } .a .b:hover { d: e; }")
+})
+
+test("a property goes back into its rule if a query of it stands behind the outer one", t => {
+  t.is(css(["@media print { .a { b: 1; @media (color) { b: 2 } c: 3; @media (hover) { d: 4 } e: 5 } }"]), "@media print { .a { b: 1; c: 3; e: 5; } } @media print and (color) { .a { b: 2; } } @media print and (hover) { .a { d: 4; } }")
+})
+
+test("lines that are moved in are the same as blocks, and stay on their line", t => {
+  const text = "=box($a)\n  a: $a\n  &:hover,\n  .b &\n    @content\n\n// no\n  no\n.a > b\n  +box((1px +\n    2px))\n    c: d // no\n  @if 1 == 2\n    e: f\n  @else\n    g: url(a//b)\n"
+  t.is(compile([{ sheet: parseIndented(text), targets: [] }], 0).css.replaceAll("\n", " ").trim(), ".a > b { a: 3px; } .a > b:hover, .b .a > b { c: d; } .a > b { g: url(a//b); }")
+  const wrong = parseIndented(".a\n    b: c\n  d: e\n")
+  t.is(`${wrong.at} ${wrong.problem}`, "14 this line is not moved in like those before it")
+})
+
+test("a url() counts from the file in which it stands", t => {
+  const parts = parse("$i: url('i/a.png'); .b { a: url(./i/b.png) url(/c.png) url(data:d); --e: url(e.png); f: $i }")
+  const main = parse("@use 'x'; .a { a: url(a.png) x.$i }")
+  t.is(compile([{ sheet: main, targets: [1], folder: "/p/pages" }, { sheet: parts, targets: [], folder: "/p/theme" }], 0).css.replaceAll("\n", " ").trim(), ".b { a: url(../theme/i/b.png) url(/c.png) url(data:d); --e: url(../theme/e.png); f: url(\"../theme/i/a.png\"); } .a { a: url(a.png) url(\"../theme/i/a.png\"); }")
 })

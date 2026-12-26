@@ -1,0 +1,193 @@
+//! Regular expressions for browsers that do not know all of their syntax, for `lower.amy`. Pure.
+
+/// What a regular expression needs, as bits.
+export const DOT_ALL: i64 = 1
+export const INDICES: i64 = 2
+export const SETS: i64 = 4
+export const LOOKBEHIND: i64 = 8
+export const NAMED: i64 = 16
+export const TWICE: i64 = 32
+export const MODIFIERS: i64 = 64
+export const PROPERTIES: i64 = 128
+
+/// `text` is all of it, from the first slash to the flags.
+export function needsOf(text: string): i64 {
+  const end = lastSlash(text)
+  const flags = text.slice(end + 1, text.length)
+  const isUnicode = flags.includes("u") || flags.includes("v")
+  let needs = (flags.includes("s") ? DOT_ALL : 0) | (flags.includes("d") ? INDICES : 0) | (flags.includes("v") ? SETS : 0)
+  const names: string[] = []
+  let depth = 0
+  for (let at = 1; at < end; at++) {
+    const byte = text[at]
+    if (byte == "\\") {
+      at++
+      if (isUnicode && (text[at] | 32) == "p") needs |= PROPERTIES
+    } else if (byte == "[") { if (depth == 0 || flags.includes("v")) depth++ }
+    else if (byte == "]") { if (depth > 0) depth-- }
+    else if (byte == "(" && depth == 0 && at + 2 < end && text[at + 1] == "?") {
+      const next = text[at + 2]
+      if (next == "<" && (text[at + 3] == "=" || text[at + 3] == "!")) needs |= LOOKBEHIND
+      else if (next == "<") {
+        const name = text.slice(at + 3, text.indexOf(">", at) ?? end)
+        needs |= NAMED | (names.includes(name) ? TWICE : 0)
+        names.push(name.clone())
+      } else if (next == "i" || next == "m" || next == "s" || next == "-") needs |= MODIFIERS
+    }
+  }
+  return needs
+}
+
+export function lastSlash(text: string): i64 {
+  let at = text.length - 1
+  while (at > 0 && text[at] != "/") at--
+  return at
+}
+
+/// Without what `lacks` says. Nothing if that is not possible.
+export function olderRegex(text: string, lacks: i64): string {
+  const end = lastSlash(text)
+  let writer: Writer = { sets: (lacks & SETS) != 0, dots: (lacks & DOT_ALL) != 0 && text.slice(end, text.length).includes("s") }
+  if ((needsOf(text) & lacks & ~(DOT_ALL | SETS)) != 0) return ""
+  let flags = text.slice(end + 1, text.length).clone()
+  if (writer.sets) {
+    if (!flags.includes("v")) writer.sets = false
+    flags = flags.replaceAll("v", "u")
+  }
+  if (writer.dots) flags = flags.replaceAll("s", "")
+  let out = ""
+  let at = 1
+  while (at < end) {
+    const byte = text[at]
+    if (byte == "\\") {
+      if (writer.sets && isStrings(text, at)) return ""
+      out.push(text.slice(at, at + 2))
+      at += 2
+    } else if (byte == "." && writer.dots) { out.push("[^]"); at++ }
+    else if (byte == "[") {
+      if (writer.sets) {
+        writer.at = at
+        out.push(writer.class(text).atom())
+        if (writer.failed) return ""
+        at = writer.at
+      } else {
+        const from = at
+        while (text[at] != "]") at += text[at] == "\\" ? 2 : 1
+        at++
+        out.push(text.slice(from, at))
+      }
+    } else { out.push(text.slice(at, at + 1)); at++ }
+  }
+  return `/${out}/${flags}`
+}
+
+/// `\p{RGI_Emoji}` and the like mean texts of several characters, which only the browser has.
+function isStrings(text: string, at: i64): bool {
+  if (text[at + 1] != "p") return false
+  const name = text.slice(at + 3, text.indexOf("}", at) ?? at + 3)
+  return name.startsWith("RGI_") || name == "Basic_Emoji" || name == "Emoji_Keycap_Sequence"
+}
+
+/// A class of the `v` flag. `plain` can stand between brackets, and `others` are patterns for one character each. `texts` have more than one.
+struct Class {
+  plain: string = ""
+  others: string[] = []
+  texts: string[] = []
+  /// It ends in `]` alone, so nothing can be added.
+  atom(): string {
+    if (this.others.length == 0 && this.texts.length == 0) return `[${this.plain}]`
+    const all = this.texts.map(x => x)
+    all.sort((a, b) => b.length - a.length)
+    const hasEmpty = all.length > 0 && all[all.length - 1] == ""
+    if (hasEmpty) all.pop()
+    if (this.plain != "") all.push(`[${this.plain}]`)
+    for (const one of this.others) all.push(one.clone())
+    if (hasEmpty) all.push("")
+    return all.length == 1 ? all[0].clone() : `(?:${all.join("|")})`
+  }
+}
+
+struct Writer {
+  sets: bool
+  dots: bool
+  at: i64 = 0
+  failed: bool = false
+
+  /// From `[` on, to behind its `]`.
+  mut class(text: string): Class {
+    this.at++
+    const isNot = text[this.at] == "^"
+    if (isNot) this.at++
+    let all: Class = {}
+    // Of `a--b` and `a&&b`, all that follows the first.
+    let rest: Class[] = []
+    let sign = ""
+    while (!this.failed && text[this.at] != "]") {
+      const two = text.slice(this.at, this.at + 2)
+      if (two == "--" || two == "&&") { sign = two.clone(); this.at += 2 }
+      const one = this.operand(text)
+      if (sign != "") { rest.push(one); continue }
+      all.plain += one.plain
+      for (const other of one.others) all.others.push(other.clone())
+      for (const other of one.texts) all.texts.push(other.clone())
+    }
+    this.at++
+    if (sign != "") {
+      if (all.texts.length > 0 || rest.some(one => one.texts.length > 0)) this.failed = true
+      let test = ""
+      for (const one of rest) test += `(?${sign == "--" ? "!" : "="}${one.atom()})`
+      all = { others: [`(?:${test}${all.atom()})`] }
+    }
+    if (!isNot) return all
+    if (all.others.length == 0) return { others: [`[^${all.plain}]`] }
+    return { others: [`(?:(?!${all.atom()})[^])`] }
+  }
+
+  /// A class inside, a text, a range or one character.
+  mut operand(text: string): Class {
+    if (text[this.at] == "[") return this.class(text)
+    if (text[this.at] == "\\" && text[this.at + 1] == "q") {
+      const end = text.indexOf("}", this.at) ?? text.length
+      let out: Class = {}
+      for (const one of text.slice(this.at + 3, end).split("|")) {
+        if (one != "" && this.isOne(one)) out.plain += one
+        else out.texts.push(one.clone())
+      }
+      this.at = end + 1
+      return out
+    }
+    if (isStrings(text, this.at)) this.failed = true
+    let plain = this.character(text)
+    if (text[this.at] == "-" && text[this.at + 1] != "-") {
+      this.at++
+      plain += "-"
+      plain += this.character(text)
+    }
+    return { plain }
+  }
+
+  isOne(text: string): bool {
+    if (text[0] == "\\") return text.length == 2 || text[1] == "u" && text.indexOf("\\", 1) == null && (text[2] == "{" ? text.endsWith("}") : text.length == 6) || text[1] == "x" && text.length == 4
+    return text.length == widthOf(text[0])
+  }
+
+  mut character(text: string): string {
+    const from = this.at
+    if (text[from] != "\\") {
+      this.at += widthOf(text[from])
+      return text.slice(from, this.at).clone()
+    }
+    const next = text[from + 1]
+    this.at += 2
+    if (next == "p" || next == "P" || next == "u" && text[from + 2] == "{") this.at = (text.indexOf("}", from) ?? from) + 1
+    else if (next == "u") this.at += 4
+    else if (next == "x") this.at += 2
+    else if (next == "c") this.at += 1
+    // With `u`, these may have no backslash.
+    for (const byte of "&!#%,:;<=>@`~\"'".bytes()) if (byte == next) return text.slice(from + 1, from + 2).clone()
+    return text.slice(from, this.at).clone()
+  }
+}
+
+/// How many bytes the character has that begins with this one.
+function widthOf(byte: u8): i64 { return byte < 0x80 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4 }

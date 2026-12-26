@@ -29,7 +29,38 @@ function ns(id) {
   return space
 }
 made.ns = ns
-made.load = (id) => Promise.resolve().then(() => need(id)).then(() => ns(id))
+made.load = (id) => isWhole(id) ? Promise.resolve().then(() => need(id)).then(() => ns(id)) : open(id).then(() => need(id)).then(() => ns(id))
+
+/* Whether a module and all that it needs are here. What stands behind "import()" is only sent when it is asked for. */
+function isWhole(id) {
+  const seen = new Set([id])
+  for (const one of seen) {
+    if (!defs[one]) return false
+    if (ran[one] !== 1) for (const dep of defs[one][0]) seen.add(dep)
+  }
+  return true
+}
+/* The version of the project that this page has. */
+let version = Number(__at.split('.')[1])
+const opening = new Map()
+function open(id) {
+  let job = opening.get(id)
+  if (!job) opening.set(id, job = ask(id).finally(() => opening.delete(id)))
+  return job
+}
+async function ask(id) {
+  while (!isWhole(id)) {
+    const have = new Uint8Array((defs.length >> 3) + 1)
+    for (let i = 0; i < defs.length; i++) if (defs[i]) have[i >> 3] |= 1 << (i & 7)
+    const answer = await fetch(__base + '@amybuild/open/' + id, { method: 'POST', body: have })
+    if (!answer.ok) throw new Error('cannot load module ' + id + ': the server says ' + answer.status)
+    const { at, code } = await answer.json()
+    /* An edit was faster, so this may be older than what is here. */
+    if (at < version) continue
+    take(code, [])
+    if (code.length === 0) break
+  }
+}
 
 function require(id) {
   if (typeof id !== 'number') throw Object.assign(new Error('Cannot find module ' + JSON.stringify(id)), { code: 'MODULE_NOT_FOUND' })
@@ -52,6 +83,7 @@ function need(id) {
     return state === 1 ? undefined : state
   }
   if (!defs[id]) {
+    console.debug('[amybuild] this page is out of date: module ' + id + ' is not here')
     location.reload()
     throw new Error('this page is out of date')
   }
@@ -99,15 +131,18 @@ async function slowly(id, deps, make, meta, circle) {
   }
 }
 
-/* The modules of each script of the page, in the order in which they run. */
+/* The modules of each script of the page, in the order in which they run. The first script runs now, and each other one where it
+   stands in the page: there may be a script between them that is no module, and has something for the next. */
 function go(scripts) {
-  for (const order of scripts) {
+  const run = () => {
     try {
       let job
-      for (const id of order) job = need(id)
+      for (const id of scripts.shift() ?? []) job = need(id)
       job?.catch(reportError)
     } catch (error) { reportError(error) }
   }
+  Object.defineProperty(globalThis, '__amybuild', { value: run })
+  run()
 }
 
 /* "import()" of a name that is only known now. The server has to say which module that is, and what it needs. */
@@ -115,7 +150,7 @@ const known = new Map()
 async function loadAt(url, options) {
   if (url.origin !== location.origin) return import(url.href, options)
   if (!known.has(url.pathname)) {
-    const answer = await fetch('/@amybuild/module' + url.pathname)
+    const answer = await fetch(__base + '@amybuild/module/' + url.pathname.slice(url.pathname.startsWith(__base) ? __base.length : 1))
     if (!answer.ok) return import(url.href, options)
     const { id, code } = await answer.json()
     take(code, [])
@@ -124,10 +159,32 @@ async function loadAt(url, options) {
   return made.load(known.get(url.pathname))
 }
 
+/* Who wants to hear of an update, by the names that Vite has for it. */
+const listeners = []
+async function tell(event, data) {
+  for (const [name, callback] of [...listeners]) if (name === event) await callback(data)
+}
+/* To the server. Its answer comes over the socket, so that has to be there first. */
+let opened
+const isOpen = new Promise((done) => { opened = done })
+const say = async (body) => {
+  await isOpen
+  fetch(__base + '@amybuild/message', { method: 'POST', body: JSON.stringify(body), keepalive: true }).catch(() => {})
+}
+async function reload() {
+  await tell('vite:beforeFullReload', { type: 'full-reload' })
+  location.reload()
+}
+
 function metaOf(id, path) {
   const url = location.origin + path
   const data = hots[id]?.data ?? {}
-  const entry = hots[id] = { self: [], deps: [], dispose: [], data }
+  /* The new version says again what it wants to hear. */
+  for (const one of hots[id]?.heard ?? []) {
+    const at = listeners.indexOf(one)
+    if (at >= 0) listeners.splice(at, 1)
+  }
+  const entry = hots[id] = { self: [], deps: [], dispose: [], prune: [], heard: [], data }
   return {
     url,
     env: __env,
@@ -146,7 +203,25 @@ function metaOf(id, path) {
         if (typeof deps === 'function' || deps === undefined) entry.self.push(deps)
         else entry.deps.push({ deps: [].concat(deps), callback, list: Array.isArray(deps) })
       },
+      acceptExports(names, callback) { entry.self.push(callback) },
       dispose(callback) { entry.dispose.push(callback) },
+      prune(callback) { entry.prune.push(callback) },
+      decline() {},
+      invalidate(message) {
+        tell('vite:invalidate', { path, message, firstInvalidatedBy: path })
+        if (message) console.debug('[amybuild] ' + path + ' does not want its new version: ' + message)
+        say({ event: '', data: String(id) })
+      },
+      send(event, data) { say({ event, data: JSON.stringify(data ?? null) }) },
+      on(event, callback) {
+        const one = [event, callback]
+        listeners.push(one)
+        entry.heard.push(one)
+      },
+      off(event, callback) {
+        const at = listeners.findIndex((one) => one[0] === event && one[1] === callback)
+        if (at >= 0) listeners.splice(at, 1)
+      },
     },
   }
 }
@@ -228,6 +303,7 @@ let queue = Promise.resolve()
 let stale = false
 
 function overlay(message) {
+  if (!__overlay) return message && console.error(message)
   let box = document.querySelector('amybuild-overlay')
   if (!message) return box?.remove()
   if (!box) {
@@ -284,44 +360,73 @@ function take(code, disposed) {
   }
 }
 
-async function update({ updates, disposed, code }) {
+async function update({ updates, disposed, about, code }) {
   take(code, disposed)
-  if (!disposed.some((id) => ran[id] !== undefined)) return
+  if (isUnseen(about) || !disposed.some((id) => ran[id] !== undefined)) return
   /* Without somebody who takes it, the old page is all there is. */
-  const jobs = updates.map(({ boundary, id }) => {
+  /* Who has not run yet will run as it is then. */
+  const jobs = updates.filter(({ boundary }) => ran[boundary] !== undefined).map(({ boundary, id }) => {
     const entry = hots[boundary]
     const callbacks = !entry ? [] : boundary === id
       ? entry.self.map((callback) => ({ callback }))
       : entry.deps.filter((one) => one.deps.includes(id))
     return { id, callbacks }
   })
-  if (stale || jobs.some((job) => job.callbacks.length === 0)) return location.reload()
+  if (stale || jobs.some((job) => job.callbacks.length === 0)) return reload()
+  const news = { type: 'update', updates: updates.map(({ boundary, id }) => ({ type: 'js-update', path: defs[boundary]?.[3] ?? '', acceptedPath: defs[id]?.[3] ?? '', timestamp: Date.now() })) }
+  await tell('vite:beforeUpdate', news)
   for (const id of disposed) {
     ran[id] = undefined
     for (const dispose of hots[id]?.dispose.splice(0) ?? []) dispose(hots[id].data)
   }
   for (const { id, callbacks } of jobs) {
+    if (!isWhole(id)) await open(id)
     const job = need(id)
     if (job) await job
     for (const { callback, list, deps } of callbacks) callback?.(list ? deps.map((dep) => dep === id ? ns(id) : undefined) : ns(id))
   }
   refresh()
+  await tell('vite:afterUpdate', news)
 }
 
-function handle(message) {
-  if (message.type === 'reload') return location.reload()
-  if (message.type === 'errors') return overlay(message.message)
-  if (message.type === 'css') return restyle(message)
+const isUnseen = (about) => about.length > 0 && about.every((id) => ran[id] === undefined)
+
+async function handle(message) {
+  if (message.at > version) version = message.at
+  if (message.type === 'reload') {
+    if (!isUnseen(message.about)) return reload()
+    /* This page has never run them. When it does, it gets them as they are then. */
+    for (const id of message.about) defs[id] = undefined
+    return
+  }
+  if (message.type === 'errors') {
+    if (message.message) await tell('vite:error', { type: 'error', err: { message: message.message, stack: '' } })
+    return overlay(message.message)
+  }
+  if (message.type === 'custom') return tell(message.path, JSON.parse(message.text))
+  if (message.type === 'vite') {
+    const own = JSON.parse(message.text)
+    if (own.type === 'custom') return tell(own.event, own.data)
+    if (own.type === 'full-reload') return reload()
+    if (own.type === 'error') return overlay(own.err?.message)
+    return
+  }
+  if (message.type === 'css') {
+    if (ran[message.id] === undefined) defs[message.id] = undefined
+    return restyle(message)
+  }
   return update(message)
 }
 
 let connected = false
 function connect() {
-  const socket = new WebSocket('ws://' + location.host + '/@amybuild/socket/' + __at)
+  const socket = new WebSocket(location.protocol.replace('http', 'ws') + '//' + location.host + __base + '@amybuild/socket/' + __at)
   socket.onopen = () => {
     /* Whatever changed while the connection was gone is unknown. */
     if (connected) location.reload()
     connected = true
+    opened()
+    tell('vite:ws:connect', { webSocket: socket })
   }
   socket.onmessage = (event) => {
     const message = JSON.parse(event.data)
@@ -331,10 +436,13 @@ function connect() {
       overlay(String(error?.stack ?? error))
     })
   }
-  socket.onclose = () => setTimeout(connected ? reconnect : connect, 200)
+  socket.onclose = () => {
+    if (connected) tell('vite:ws:disconnect', { webSocket: socket })
+    setTimeout(connected ? reconnect : connect, 200)
+  }
 }
 function reconnect() {
-  fetch('/@amybuild/client.js').then(() => location.reload(), () => setTimeout(reconnect, 200))
+  fetch(__base + '@amybuild/client.js').then(() => location.reload(), () => setTimeout(reconnect, 200))
 }
 connect()
 return [defs, made, go]

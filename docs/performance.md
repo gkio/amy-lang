@@ -105,7 +105,7 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
   maps of both builds named the causes: one `const a = 1, b = 2, …` with hundreds of names, kept for one of them, modules sent on with `import * as z` and `export { z }`, and CSS modules whose names nobody used.
 - **Decision:** each variable of a declaration at the top is a part of its own, `z.a` follows `a` through any number of modules, and a CSS module comes with the first name that is used.
 - **Numbers:** JavaScript 3.6 % smaller to 2.0 % larger than Vite's, CSS 4 % smaller. Time and memory of the builds stay the same, and so do the files of the generated projects.
-- **Still open:** with gzip up to 5 % larger than Vite's.
+- What was still open, up to 5 % more than Vite's with gzip, was [the minifier](#amybuild-makes-a-module-small-in-a-tree-that-can-change-315).
 
 ### AmyBuild finds the names of a CSS module by a map
 
@@ -113,6 +113,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** a map from the name to its place in the list, which keeps the order. `composes` goes from the classes of its rule straight to their places.
 - **Cost:** two maps for each sheet. 2,000 sheets with two classes each take 3 % more instructions and no more time.
 - **Numbers:** M instructions of a whole build with one sheet, before and after: 5,000 classes 1,374 → 179, 20,000: 17,698 → 652, 80,000: 326,387 → 2,591 (22.5 → 0.2 s of processor time). With `composes` in each of 20,000: 124,453 → 798. The files are the same.
+
+### AmyBuild reads values of CSS only where something can come of it
+
+- **Why:** to merge rules and to help older browsers, a build now reads style sheets as rules and values. The first version took 21 ms for Bulma, 764 kB, where Lightning CSS takes 13. Two loops compared each declaration of a block with all
+  others, and Bulma has blocks with a thousand custom properties. And each value was read for new colors, and each declaration copied into a new rule, though nearly none has anything to rewrite. Lists had the same: a selector that joined a list was compared with all in it.
+- **Decision:** custom properties are found by name in a map, since only the same name can hide one. A look at the bytes (`concerns` in `csstargets.amy`) says whether a value can have something new in it, and a block without any keeps its declarations. A list with more than 16 selectors has a map, which stays while the next rules join it.
+- **Numbers**, M1 Max at load 30 to 100, least of 25: Bulma 21.0 → 8.2 ms, Bootstrap 5.2 → 4.3, 1,500 classes of Tailwind 4.2 → 3.3. Lightning CSS takes 12.9, 5.1 and 4.8. 2,500 rules in a row with the same declarations 149 → 2 ms, one rule with 10,000 selectors 245 → 2.5. Bulma allocates 20 MB in 104,000 pieces.
+- **Cost:** a build of three apps with 200 kB of CSS each takes 2 to 6 % more processor time than without all this. On the clock it is 0 to 8 % more, up to 13 ms at the median, and which one has the fastest run changes, so a busy computer cannot tell more. All sheets are done on several threads, as before.
+- **Still open:** a block with thousands of different ordinary properties still compares each with each. 2,500 take 15 ms, and nobody writes that.
+- **Not taken:** merging over all sheets of a chunk again. It saves 0.1 to 0.2 kB of 28 to 41 with gzip, and all would be read twice.
 
 ### AmyBuild looks into a large `export *` file once
 
@@ -122,17 +132,92 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Not taken:** a map for every `export *`. In a chain of files that send each other on, each would list all names behind it.
 - **Cost:** 1 MB more at the peak for 5,000 modules, of 57.
 - **Numbers:** M instructions of a whole build, before and after: 2,500 modules 2,747 → 1,595, 5,000: 8,333 → 3,881, 10,000: 28,227 → 11,752 (4.7 → 2.5 s of processor time). 10,000 with their names written out take 10,400. The files are the same.
-- **Still open:** the development server does the same search in `find` of `link.amy`. A circle of `export *` with more than one way round takes exponential time, as before: six small files 7 s.
+- **Circles** ([#192](https://github.com/gkio/amy-lang/issues/192)): with more than one way round, the time doubled with each file. Now a search keeps the pairs of module and name that it has asked, as ResolveExport of the language does, and asks none twice.
+  Only modules with an `export *` are written down, since only there ways part. The development server has the same search in `find` of `link.amy`. Six small files: a build 5.7 s → 2 ms, the page in development 8.6 s → at once.
+
+### AmyBuild asks once whether a file has something too new for a browser ([#308](https://github.com/gkio/amy-lang/issues/308))
+
+- **Decision:** `lower` goes through the list of nodes once, and a table says for each kind whether it could matter for these browsers. Only if one does, a new text is made from the tree, and that is read again. So a file without new
+  syntax takes the same way as before.
+- **Not taken:** to change the tree in place. All that follows, such as names, positions and what a statement does, comes from reading a text, and only the few files that need it are read twice.
+- **What it had cost first:** `aboveOf` in `types.amy` looked for what stands around a node by going on to the end of the file, for each class and enum. From the root down, it only touches the siblings on the way: 32 M instructions less.
+- **Numbers** (private project, 4,789 modules, M1 Max, in turns): without `--target` 87 → 88 ms, 453 → 463 ms of processor time, 2,744 → 2,874 M instructions, the same memory. With `--target es2019` 102 ms and 3.4 % larger files, with `es2017`
+  103 ms and 4.2 %.
+- **A trap when comparing:** two versions that write another format of `.paths` delete each other's file, so in turns both are always cold. That looked like 10 % slower. Give each its own.
+
+### A row of operators is a loop, and only deep code gets a large stack ([#183](https://github.com/gkio/amy-lang/issues/183))
+
+- **Why:** `a + b + c` is a tree as deep as the row is long, and a light task has 256 KB of stack. A sum of 100,000 parts ended the program in `isPure`.
+- **Decision:** what goes along such a row is a loop. What is really nested, such as brackets, is read with a limit of 250 first. If that is not enough, the file is read again on a thread of its own with 8 MB and the limit of the parser, which ends
+  in an error with its line.
+- **Not taken:** a thread with a large stack for each file. Hardly any file needs it.
+- **Cost:** a deep file is read twice. For all others nothing that can be measured.
+
+### AmyBuild remembers what an import means, until a folder changes
+
+- **Why:** only one thread knows the project, and in a private project with 4,800 modules it spent 85 % of the reading in `resolve`, while nine others waited. It listed 1,383 folders and called `realpath` 1,388 times for 94
+  packages, in every build. The same cause as in [the table](#the-causes-behind-the-findings): asking again although nothing changed.
+- **Decision:** a link is followed once in a run. And all answers go into a file, with what they follow from: the dates of each folder that was listed and of each `package.json` and `tsconfig.json`, where each link led, and what was
+  not there. The next run checks these facts on all threads. If all hold, all answers do. If one does not, all are forgotten, so no answer can be wrong because of a rule that somebody forgot. As in `pack.amy`, nothing is kept that
+  changed within two seconds before the run.
+- **Not taken:** to keep single answers after a change. Then each would need to know what it follows from.
+- **No gain:** to follow the link to a package without listing `node_modules` first. The same number of folders is listed, since something else in them is asked for.
+- **Cost:** 4 MB beside the pack, 8 ms to read it, at the same time as the pack. The first run is not slower.
+- **Numbers** (three apps, M1 Max, in turns, files all the same): a build 214 → 123 ms, 644 → 474 ms of processor time. Without anything from the last run 261 → 231 ms.
+
+### AmyBuild looks at finished modules on all threads
+
+- **Why:** after reading, each step for each module ran on the first thread, although nothing changes there any more: what each import means, the words for each name, style sheets as JavaScript. Each style sheet was even made three times, twice
+  for its names and once for its rules. At the end, 8 ms went into freeing the project, right before the program ended.
+- **Decision:** `parallelMap` for these steps, one pass for each style sheet, and the project lives until `quit`.
+- **Numbers:** the same app, on top of the one above: 123 → 97 ms, and without anything from the last run 231 → 201 ms, with the same processor time.
+- **Still on one thread:** finding what is needed (`Linker.finish`, 8 ms) and counting names (5 ms).
+
+### AmyBuild uses the name of a variable again as soon as nobody sees it
+
+- **Why:** a variable got the first name behind all those of the functions around it, also of those that its function never uses. So the same short names stood in other places in similar code, and gzip found less that repeats.
+- **Decision:** as in oxc, a variable gets the first name that is free in all scopes between its declaration and its uses.
+- **Numbers:** JavaScript with gzip of two real apps 1,005.7 → 980.3 kB and 886.0 → 862.2, 0.3 % smaller without gzip. Vite's are 963.6 and 853.4.
+- The rest of the gap was in how statements are written: see [the next entry](#amybuild-makes-a-module-small-in-a-tree-that-can-change-315).
+
+### AmyBuild makes a module small in a tree that can change ([#315](https://github.com/gkio/amy-lang/issues/315))
+
+- **Why:** with the same minifier (oxc) behind both, our result was 1 % smaller than Vite's, so tree shaking was fine, and 21 kB of gzip in 980 were missing in how statements are written. All shorter ways were edits of the source text over
+  a tree that cannot change. One edit could not build on another, and what became dead through one stayed.
+- **Decision:** the linker writes each module as plain text with numbers for the names of the chunk. That is parsed into a tree that can change (`ast.amy`), and one walk after another makes it shorter until nothing changes
+  (`shrink.amy`, `fold.amy`). As in oxc and esbuild, the counts of reads and writes of each variable stay right during the walk. What only dead code of a module used lets others be made again without it. Each module is made small on
+  its own, so all threads work, and what the last build has made small is kept (`keep.amy`), found by two hashes of the text.
+- **What each brings**, as gzip that a real app of 953 kB gains if only this is off: constants 5.5 kB, unused names and what they were set to 5.4, values that go to their only reader 5.3, comparisons and arithmetic such as `a==null` 4.3,
+  constants of other modules 4.2, `a?b:c` in shorter ways 2.1, commas and `return` in one 1.8, `if` as an expression 1.4 (29 kB without gzip), one `var` for neighbors 1.3, `&&` and `||` 1.0, calls 0.6, templates 0.6, assignments 0.5,
+  a second pass over modules that others need less of 0.5, `a?.b` 0.4.
+- **Removed, since it brought nothing:** objects that only get fields but are never read, a `break` as the condition of its loop, `\u00e4` as the letter itself (100 to 200 bytes each).
+- **Other tries without a gain:** the shortest names for what is used most, before the order of appearance (8 kB larger with gzip), names of the module before those of functions, functions first in a chunk. Functions last make it 1 kB smaller.
+  Exact room for the nodes and a table for names of one letter: 0 to 1 % of the instructions.
+- **Not taken:** edits of the text in several rounds, which would parse it again each time. A second walk costs 12 % of the minifier. Up to 20 cost 2 % more than two, since most modules stop there, and one
+  package (`effect`) becomes 13 % smaller by them.
+- **Cost:** a second parse and a tree for each module that is new. A build without anything from the last one takes 16 % more processor time, 13 to 18 % more time, 38 % more allocated bytes and 7 % more memory at its peak. 4 MB beside
+  the pack. The kept modules have to be copied in one piece: byte by byte, that took 10 ms.
+- **Numbers** (three real apps, JavaScript with gzip, and Vite's): 982.1 → 953.2 kB (963.6), 863.9 → 838.4 (853.4), 1,041.8 → 1,014.7 (1,088.3). Processor time of a build in turns 451 → 414 ms, since it no longer makes everything small
+  again, and without anything from the last one 780 → 904 ms. In a build, allocated bytes 535 → 551 MB, copied 175 → 179, peak 96.5 → 99.6 MB; without the last one 626 → 864, 213 → 233 and 102.6 → 109.7.
+- **Still open:** oxc still finds 2.7 kB (0.3 %) in our result, 2.1 of it in names. React's own files as modules instead of functions would save 4 kB with gzip on a page with one button.
 
 ### Sass is compiled without a tree of the result ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** compilers for Sass run a sheet into a tree of CSS and print that, since `@media` and nested rules move out of the rule around them. That is one object for each rule and property.
 - **Decision:** the result only needs to know which blocks are open. Each property asks for its place, and the difference to what is open is closed and opened. Values without Sass in them, nearly all,
   are found while parsing and copied as text. A file that many sheets share is parsed once and only read afterwards.
-- **Not taken:** `@extend`, which changes rules that were written before and would need the tree. It is an error.
-- **Cost:** nested queries are not joined into one, which browsers read just as well.
+- **`@extend`** changes rules that were written before. It needs no tree either: if a file has one, the output remembers where the selector of each rule belongs, and they are put in at the end. All others only ask whether there is one.
 - **Numbers:** 550 sheets on one thread, with reading them: 14 ms, grass (Rust) 60, native Dart Sass 262. Without reading 3.2 ms, so that is where any further gain would be.
 - **No gain in time:** exact room for the list of nodes. It saved 5 % of the allocated bytes.
+
+### Sass that is complete, without paying for it in each sheet
+
+- **Why:** with all of the language (`@extend`, color spaces, real `calc()`, selectors that are read and not only joined), plain sheets that use none of it took twice as long at first.
+- **Decision:** the parser marks what is simple, and the rest of the program only asks for the mark. One look over a statement finds its end and whether it has Sass in it, not one look each. A selector that is already
+  written as Sass writes it is joined as text. A name is looked up once for each run of a file, and its number is kept. The finished text is moved out and not copied.
+- **Check what a check costs:** whether all keys of a map differ was asked by comparing each with each. A map of 16,000 keys took 0.8 s, and 0.1 s with a table from the 33rd key on.
+- **Numbers** (M1 Max, busy, old and new in turns, the best of 40 rounds): 562 small sheets 12.7 → 14.4 ms, 560 sheets of Bootstrap, Bulma and Material 21.1 → 19.7, three large sheets of plain CSS 5.1 → 7.1.
+- **Still open:** the small sheets need 6 % more instructions and 5.2 instead of 4.3 MB. In the plain CSS, a tenth of the values is `calc()`, `hsl()` or `rgba()`, which were copied before and are calculated now.
 
 ### AmyBuild copies `public` without having it in memory
 
@@ -1005,6 +1090,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 - **Why:** The collision check compared each public file with all earlier public files, even though their paths are distinct.
 - **Decision:** Check only the prefix of outputs that were generated before the public directory walk. Generated files still win on matching paths.
 - **Measured:** Full build with 10,000 public files: 397 to 117 ms on Linux x86-64 and 1,112 to 917 ms on Apple Silicon. Eight alternating measured runs after two warm-ups. Four fixtures emitted identical files, including generated files that collide with public files at the root and in a subdirectory.
+
+### AmyBuild asks JavaScript only what it was not asked before
+
+- **Cause:** a config and its plugins need Node, whose start alone takes longer than a whole build.
+- **Now:** answers are kept with the size and date of all files that they follow from, and Node only starts for a question without one. Only plugins whose answers follow
+  from their question are remembered.
+- **Emptying the folder** asked for the real path of every file, 86 ms with 4,789 modules. Now only if there are files that the last build has not written, once for each folder.
+  A repeated build with a config went from 180 to 94 ms.
+- **`import()` in `dev`** is read when a page asks for it. The first script of a large app is 13.1 instead of 16.4 MB, but a page that opens a route at once is not faster: 890 to 990 ms
+  either way. It helps with routes that nobody opens.
+- **Open:** a repeated build takes 94 ms, the first version without plugins and the new minifier 81 ms. `profile --collect path` names no line of the program for it.
 
 ### AmyRepo opens a workspace by its dates ([#118](https://github.com/gkio/amy-lang/issues/118))
 

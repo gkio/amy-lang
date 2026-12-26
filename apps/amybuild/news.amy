@@ -1,0 +1,20 @@
+//! What the crawl of a project hears: files that were read, and answers of plugins. Both come over one channel, so it takes
+//! whatever is ready first.
+
+import { Sender } from "channels"
+import { FileInfo } from "fs"
+import { Read } from "./read"
+
+/// How far a file has come. `Raw` is the text as it is, `Plain` the same without types, and `Whole` all there is to know.
+export enum Phase { Raw, Plain, Whole }
+
+/// `kept` says that the text comes from the pack. If a new one is made, `raw` is what is in the file.
+export struct Loaded { id: i64, found: bool = false, content: Read = {}, info: FileInfo = { size: -1, modified: 0, changed: 0 }, kept: bool = false, raw: string = "", phase: Phase = Phase.Whole }
+
+/// `problem` is what went wrong in JavaScript, or nothing.
+export struct Reply { tag: i64, problem: string = "", parts: string[] = [] }
+
+export struct News { loaded: Loaded | null = null, reply: Reply | null = null }
+
+/// `tag` comes back with the answer, for those who ask more than one thing.
+export struct Question { op: string, parts: string[], tag: i64 = 0, to: Sender<News> }

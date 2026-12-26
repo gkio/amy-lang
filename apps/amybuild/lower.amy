@@ -1,0 +1,1950 @@
+//! Writes new JavaScript for browsers that do not know it yet. Pure: a tree in, text out, which is then read again like any other.
+//!
+//! Each node becomes a text made of the texts of its parts, so what changes can lie inside of something else that changes. What
+//! has nothing in it that a target lacks is copied from the source in one piece. As in esbuild, all of it is one pass, and a
+//! class is taken apart at once: only then fields, private names, static blocks and decorators keep their order.
+
+import { Group } from "tasks"
+import { unescaped } from "../jsparse/characters"
+import { parse } from "../jsparse/parse"
+import { Goal, Language } from "../jsparse/scan"
+import { Token } from "../jsparse/token"
+import {
+  ASYNC, AWAIT, AWAIT_USING, COMPUTED, CONST, CONSTRUCTOR, DELEGATE, DIRECTIVE, ESCAPED, GENERATOR, GET, HAS_BODY, HAS_DECLARATION, HAS_INIT, HAS_NAME,
+  HAS_PARAMETER, HAS_PARENT, HAS_VALUE, Kind, OPTIONAL, SET, SHORTHAND, STATIC, Tree, USING, VAR
+} from "../jsparse/tree"
+import { Feature, Targets, lacking, supports, targetsOf } from "./browsers"
+import { declared, helpersIn } from "./helpers"
+import { Mark } from "./maps"
+import { DOT_ALL, NAMED, PROPERTIES, SETS, lastSlash, needsOf, olderRegex } from "./regex"
+import { Span, bound, problemAt } from "./script"
+import { Fields, aboveOf } from "./types"
+
+// ---- what a browser can lack ----
+
+const CHAIN: u64 = 0x1
+const COALESCE: u64 = 0x2
+const LOGICAL: u64 = 0x4
+const POWER: u64 = 0x8
+const SPREAD: u64 = 0x10
+const REST: u64 = 0x20
+const CATCH: u64 = 0x40
+const WAITING: u64 = 0x80
+const WAITING_GENERATOR: u64 = 0x100
+const WAITING_LOOP: u64 = 0x200
+const FIELD: u64 = 0x400
+const STATIC_FIELD: u64 = 0x800
+const PRIVATE_FIELD: u64 = 0x1000
+const PRIVATE_METHOD: u64 = 0x2000
+const PRIVATE_IN: u64 = 0x4000
+const STATIC_BLOCK: u64 = 0x8000
+const ACCESSOR: u64 = 0x10000
+const DECORATOR: u64 = 0x20000
+const DISPOSE: u64 = 0x40000
+const DISPOSE_LATER: u64 = 0x80000
+const SEPARATOR: u64 = 0x100000
+const BIG: u64 = 0x200000
+const TOP_WAIT: u64 = 0x400000
+const TEMPLATE: u64 = 0x800000
+const COMMA: u64 = 0x1000000
+/// Those of `regex.amy` are behind this one.
+const REGEX = 32
+const REGEXES: u64 = 0xff00000000
+
+// Not for a browser, but these mean something else in another place.
+const THIS: u64 = 0x10000000000
+const SUPER: u64 = 0x20000000000
+const AWAITS: u64 = 0x40000000000
+const ARGUMENTS: u64 = 0x80000000000
+const PRIVATE: u64 = 0x100000000000
+const YIELD_ALL: u64 = 0x200000000000
+const TARGET: u64 = 0x400000000000
+
+/// What even the newest browser lacks, so a page that is developed needs it as well.
+export const ALWAYS: u64 = 0x30000
+
+struct Lack { bit: u64, feature: Feature, what: string }
+const LACKS: Lack[] = [
+  { bit: CHAIN, feature: Feature.OptionalChaining, what: "`?.`" }, { bit: COALESCE, feature: Feature.NullishCoalescing, what: "`??`" },
+  { bit: LOGICAL, feature: Feature.LogicalAssignment, what: "`??=`" }, { bit: POWER, feature: Feature.Exponent, what: "`**`" },
+  { bit: SPREAD, feature: Feature.ObjectSpread, what: "`{ ...a }`" }, { bit: REST, feature: Feature.ObjectRest, what: "`{ ...a }`" },
+  { bit: CATCH, feature: Feature.OptionalCatch, what: "`catch {}`" }, { bit: WAITING, feature: Feature.AsyncFunctions, what: "`async`" },
+  { bit: WAITING_GENERATOR, feature: Feature.AsyncGenerators, what: "async generators" }, { bit: WAITING_LOOP, feature: Feature.ForAwait, what: "`for await`" },
+  { bit: FIELD, feature: Feature.ClassFields, what: "fields" }, { bit: STATIC_FIELD, feature: Feature.ClassStaticFields, what: "static fields" },
+  { bit: PRIVATE_FIELD, feature: Feature.PrivateFields, what: "private fields" }, { bit: PRIVATE_METHOD, feature: Feature.PrivateMethods, what: "private methods" },
+  { bit: PRIVATE_IN, feature: Feature.PrivateIn, what: "`#a in b`" }, { bit: STATIC_BLOCK, feature: Feature.ClassStaticBlocks, what: "static blocks" },
+  { bit: DISPOSE, feature: Feature.Using, what: "`using`" }, { bit: DISPOSE_LATER, feature: Feature.AwaitUsing, what: "`await using`" },
+  { bit: SEPARATOR, feature: Feature.NumericSeparators, what: "`1_000`" }, { bit: BIG, feature: Feature.BigInt, what: "`1n`" },
+  { bit: TOP_WAIT, feature: Feature.TopLevelAwait, what: "`await` outside of functions" }, { bit: TEMPLATE, feature: Feature.TemplateRevision, what: "this escape in a template" },
+  { bit: COMMA, feature: Feature.TrailingCommaInParameters, what: "`f(a,)`" },
+  { bit: 0x100000000, feature: Feature.RegexDotAll, what: "the flag `s` of regular expressions" }, { bit: 0x200000000, feature: Feature.RegexIndices, what: "the flag `d` of regular expressions" },
+  { bit: 0x400000000, feature: Feature.RegexSets, what: "what the flag `v` can do in regular expressions" }, { bit: 0x800000000, feature: Feature.RegexLookbehind, what: "`(?<=a)` in regular expressions" },
+  { bit: 0x1000000000, feature: Feature.RegexNamedGroups, what: "groups with a name in regular expressions" }, { bit: 0x2000000000, feature: Feature.RegexDuplicateNames, what: "two groups with one name in regular expressions" },
+  { bit: 0x4000000000, feature: Feature.RegexModifiers, what: "`(?i:a)` in regular expressions" }, { bit: 0x8000000000, feature: Feature.RegexUnicodeProperties, what: "`\\p{a}` in regular expressions" },
+]
+
+/// All that one of the targets lacks, as bits for `lower`. `target` is as `targetsOf` takes it.
+export function lacksOf(target: string): u64 throws {
+  const targets = try targetsOf(target)
+  let lacks = ALWAYS
+  for (const one of LACKS) if (!supports(targets, one.feature)) lacks |= one.bit
+  // Whoever has no async functions has neither of these.
+  if ((lacks & WAITING) != 0) lacks |= WAITING_GENERATOR | WAITING_LOOP
+  return lacks
+}
+
+/// What the node itself needs, whatever is in it.
+function ownOf(tree: Tree, node: i64, lacks: u64): u64 {
+  const flags = tree.flags(node)
+  switch (tree.kind(node)) {
+    case Kind.Chain: return CHAIN
+    case Kind.Logical: return flags == Token.Coalesce as u8 ? COALESCE : 0
+    case Kind.Binary: return (flags == Token.Power as u8 ? POWER : 0) | (tree.kind(tree.firstPart(node)) == Kind.PrivateName ? PRIVATE_IN : 0)
+    case Kind.Assign: return flags == Token.PowerAssign as u8 ? POWER : flags >= Token.BothAssign as u8 && flags <= Token.CoalesceAssign as u8 ? LOGICAL : 0
+    case Kind.Object:
+      for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (tree.kind(part) == Kind.Spread) return SPREAD
+      return 0
+    case Kind.ObjectPattern: return tree.last(node) != 0 && tree.kind(tree.last(node)) == Kind.Rest ? REST : 0
+    case Kind.Catch: return (flags & HAS_PARAMETER) == 0 ? CATCH : 0
+    case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow:
+      const comma: u64 = (lacks & COMMA) != 0 && commaOf(tree, node) > 0 ? COMMA : 0
+      return (flags & ASYNC) == 0 ? comma : comma | ((flags & GENERATOR) != 0 && tree.kind(node) != Kind.Arrow ? WAITING_GENERATOR : WAITING)
+    case Kind.Call: case Kind.New: return (lacks & COMMA) != 0 && commaOf(tree, node) > 0 ? COMMA : 0
+    case Kind.ForOf: return (flags & AWAIT) != 0 ? WAITING_LOOP : 0
+    case Kind.Field:
+      const key = keyOf(tree, node)
+      return tree.kind(key) == Kind.PrivateName ? PRIVATE_FIELD : (flags & STATIC) != 0 ? STATIC_FIELD : FIELD
+    case Kind.Method: return tree.kind(keyOf(tree, node)) == Kind.PrivateName ? PRIVATE_METHOD : 0
+    case Kind.Accessor: return ACCESSOR
+    case Kind.Decorator: return DECORATOR
+    case Kind.StaticBlock: return STATIC_BLOCK
+    case Kind.Variables: return (flags & 7) == USING ? DISPOSE : (flags & 7) == AWAIT_USING ? DISPOSE_LATER : 0
+    case Kind.Number: return (lacks & SEPARATOR) != 0 && tree.source(node).includes("_") ? SEPARATOR : 0
+    case Kind.BigInt: return BIG
+    case Kind.Regex: return (lacks & REGEXES) != 0 ? (needsOf(tree.source(node)) as u64) << (REGEX as u64) : 0
+    case Kind.Tagged: return (lacks & TEMPLATE) != 0 && hasNoMeaning(tree, tree.last(node)) ? TEMPLATE : 0
+    case Kind.This: return THIS
+    case Kind.Super: return SUPER
+    case Kind.NewTarget: return TARGET
+    case Kind.Await: return AWAITS
+    case Kind.PrivateName: return PRIVATE
+    case Kind.Yield: return (flags & DELEGATE) != 0 ? YIELD_ALL : 0
+    case Kind.Name: return tree.end(node) - tree.start(node) == 9 && tree.source(node) == "arguments" ? ARGUMENTS : 0
+    default: return 0
+  }
+}
+
+/// Which of `lacks` a node can need, for each kind that needs any.
+struct Watch { kind: Kind, bits: u64 }
+const WATCHES: Watch[] = [
+  { kind: Kind.Chain, bits: CHAIN }, { kind: Kind.Logical, bits: COALESCE }, { kind: Kind.Binary, bits: POWER | PRIVATE_IN },
+  { kind: Kind.Assign, bits: POWER | LOGICAL }, { kind: Kind.Object, bits: SPREAD }, { kind: Kind.ObjectPattern, bits: REST },
+  { kind: Kind.Catch, bits: CATCH }, { kind: Kind.Function, bits: WAITING | WAITING_GENERATOR | COMMA },
+  { kind: Kind.FunctionExpression, bits: WAITING | WAITING_GENERATOR | COMMA }, { kind: Kind.Arrow, bits: WAITING | WAITING_GENERATOR | COMMA },
+  { kind: Kind.Call, bits: COMMA }, { kind: Kind.New, bits: COMMA }, { kind: Kind.ForOf, bits: WAITING_LOOP },
+  { kind: Kind.Field, bits: FIELD | STATIC_FIELD | PRIVATE_FIELD }, { kind: Kind.Method, bits: PRIVATE_METHOD },
+  { kind: Kind.Accessor, bits: ACCESSOR }, { kind: Kind.Decorator, bits: DECORATOR }, { kind: Kind.StaticBlock, bits: STATIC_BLOCK },
+  { kind: Kind.Variables, bits: DISPOSE | DISPOSE_LATER }, { kind: Kind.Number, bits: SEPARATOR }, { kind: Kind.BigInt, bits: BIG },
+  { kind: Kind.Regex, bits: REGEXES }, { kind: Kind.Tagged, bits: TEMPLATE },
+]
+
+function keyOf(tree: Tree, member: i64): i64 {
+  for (const part of tree.parts(member)) if (tree.kind(part) != Kind.Decorator) return part
+  return 0
+}
+
+/// Whether a template has an escape that means nothing, which only a tag may see.
+function hasNoMeaning(tree: Tree, template: i64): bool {
+  for (const part of tree.parts(template)) if (tree.kind(part) == Kind.TemplateElement && isBroken(tree.source(part))) return true
+  return false
+}
+function isBroken(text: string): bool {
+  let at = text.indexOf("\\") ?? text.length
+  while (at + 1 < text.length) {
+    const next = text[at + 1]
+    if (next >= "1" && next <= "9" || next == "0" && at + 2 < text.length && text[at + 2] >= "0" && text[at + 2] <= "9") return true
+    if (next == "x" && !isHex(text, at + 2, 2)) return true
+    if (next == "u" && !isHex(text, at + 2, 4)) {
+      if (at + 2 >= text.length || text[at + 2] != "{") return true
+      const end = text.indexOf("}", at) ?? 0
+      if (end <= at + 3 || !isHex(text, at + 3, end - at - 3) || end - at - 3 > 6 && text[at + 3] != "0") return true
+    }
+    at = text.indexOf("\\", at + 2) ?? text.length
+  }
+  return false
+}
+function isHex(text: string, at: i64, count: i64): bool {
+  if (at + count > text.length) return false
+  for (const byte of text.slice(at, at + count).bytes()) if (!(byte >= "0" && byte <= "9" || (byte | 32) >= "a" && (byte | 32) <= "f")) return false
+  return true
+}
+
+/// The first `await` outside of functions, or 0.
+function waitOutside(tree: Tree): i64 {
+  let found = 0
+  let node = tree.root() - 1
+  while (node > 0) {
+    const kind = tree.kind(node)
+    if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow) { node = tree.nodes[node].first as i64 - 1; continue }
+    if (kind == Kind.Await || kind == Kind.ForOf && tree.has(node, AWAIT) || kind == Kind.Variables && (tree.flags(node) & 7) == AWAIT_USING) found = node
+    node--
+  }
+  return found
+}
+
+// ---- the work ----
+
+/// The text, with where each piece of it was before, or why there is none.
+export struct Lowered {
+  text: string = ""
+  moves: Mark[] = []
+  error: string = ""
+  /// Where other statements can come first: behind `"use strict"`.
+  head: i64 = 0
+  /// What may fail in one of the browsers nevertheless.
+  doubt: string = ""
+}
+
+/// Where the code stands that is written.
+struct Around {
+  /// What `this` is, if it is not itself.
+  self: string = ""
+  /// The object that `super` starts from, if the code is no method any more.
+  home: string = ""
+  /// Functions that read `super[key]`, and that give an object to change it, for a generator in a method.
+  reads: string = ""
+  writes: string = ""
+  /// What stands for `super(...)`.
+  parent: string = ""
+  arguments: string = ""
+  /// Fields are worked out in a constructor now, but have no `new.target`.
+  isField: bool = false
+  /// How to wait: 0 is `await`, 1 is for an async function that is a generator now, and 2 for an async generator.
+  waits: i64 = 0
+}
+
+/// A private name of a class that is taken apart. `store` knows the objects that have it.
+struct Hidden { name: string, store: string, get: string = "", set: string = "", isField: bool = false, isMethod: bool = false }
+/// All of a class. A class that stays as it is only hides the names of those around it.
+struct Scope { names: Hidden[] = [], isKept: bool = false }
+
+/// An expression the first time, and what stands for its value from then on.
+struct Twice { first: string, again: string }
+
+struct Decorated { node: i64, flags: i64, key: string, list: string }
+
+struct Lower {
+  lacks: u64
+  target: string
+  /// Fields are given with `=`, as TypeScript does it without `useDefineForClassFields`.
+  assigns: bool
+  marked: bool
+  /// For each node, what it and all below need.
+  below: u64[]
+  /// What needs another text in the place where we are.
+  mask: u64 = 0
+  names: Map<string, bool>
+  /// The next number for a name that is taken.
+  counts: Map<string, i64>
+  /// Variables for each function that is open.
+  temps: string[][] = []
+  arounds: Around[] = []
+  scopes: Scope[] = []
+  hiding: i64 = 0
+  /// For the next function: what `super` starts from, the start of its body, and what stands for `super(...)`.
+  nextHome: string = ""
+  nextStart: string = ""
+  nextParent: string = ""
+  /// Behind this statement comes this text.
+  afterNode: i64 = -1
+  afterText: string = ""
+  at: i64 = -1
+  message: string = ""
+  doubt: string = ""
+
+  mut fail(tree: Tree, node: i64, bits: u64) {
+    if (this.at >= 0) return
+    this.at = tree.start(node)
+    for (const one of LACKS) if ((one.bit & bits & this.lacks) != 0) {
+      let who = ""
+      try { who = lacking(try targetsOf(this.target), one.feature) } catch {}
+      this.message = `${who} does not know ${one.what}, and there is no other way to write it`
+      return
+    }
+  }
+
+  // ---- small things ----
+
+  isLacking(bit: u64): bool { return (this.lacks & bit) != 0 }
+  dirty(node: i64): bool { return (this.below[node] & this.mask) != 0 }
+  needs(node: i64, bit: u64): bool { return (this.below[node] & this.lacks & bit) != 0 }
+  around(): ref Around { return this.arounds[this.arounds.length - 1] }
+
+  mut enter(own around: Around) {
+    this.arounds.push(around)
+    this.look()
+  }
+  mut leave() {
+    this.arounds.pop()
+    this.look()
+  }
+  mut look() {
+    const { self, home, reads, parent, arguments, waits, isField } = this.arounds[this.arounds.length - 1]
+    let mask = this.lacks
+    if (self != "") mask |= THIS
+    if (home != "" || reads != "" || parent != "") mask |= SUPER
+    if (arguments != "") mask |= ARGUMENTS
+    if (isField) mask |= TARGET
+    if (waits > 0) mask |= AWAITS | WAITING_LOOP | DISPOSE_LATER
+    if (waits > 1) mask |= YIELD_ALL
+    if (this.hiding > 0) mask |= PRIVATE
+    this.mask = mask
+  }
+  /// The same place, inside of an arrow function.
+  inner(): Around {
+    const { self, home, reads, writes, parent, arguments, isField } = this.around()
+    return { isField, self: self.clone(), home: home.clone(), reads: reads.clone(), writes: writes.clone(), parent: parent.clone(), arguments: arguments.clone() }
+  }
+
+  mut fresh(base: string): string {
+    let own = base.includes("\\") ? "a" : base.startsWith("#") ? base.slice(1, base.length).clone() : base.clone()
+    let name = `_${own}`
+    let i = this.counts.get(own) ?? 2
+    for (; this.names.has(name); i++) name = `_${own}${i}`
+    this.counts.set(own.clone(), i)
+    this.names.set(name.clone(), true)
+    return name
+  }
+  /// A variable of the function that is open.
+  mut temp(): string {
+    const name = this.fresh("a")
+    this.temps[this.temps.length - 1].push(name.clone())
+    return name
+  }
+  /// Their declaration. It stands at the end, where `var` is as good as at the start.
+  mut variables(): string {
+    const all = this.temps.pop() ?? []
+    return all.length == 0 ? "" : `;var ${all.join(",")};`
+  }
+
+  /// A piece of the source. A mark in front says where it was.
+  slice(tree: Tree, from: i64, to: i64): string { return this.marked ? `\x01${from}\x02${tree.text.slice(from, to)}` : tree.text.slice(from, to).clone() }
+  source(tree: Tree, node: i64): string { return this.slice(tree, tree.start(node), tree.end(node)) }
+
+  /// The source between two places, with the parts of `node` in there as they are now.
+  mut region(tree: Tree, node: i64, from: i64, to: i64): string {
+    let out = ""
+    let at = from
+    for (const part of tree.parts(node)) {
+      const start = leftOf(tree, part)
+      if (start < from || tree.end(part) > to || !this.dirty(part)) continue
+      if (start > at) out.push(this.slice(tree, at, start))
+      out.push(this.code(tree, part))
+      at = tree.end(part)
+    }
+    const comma = this.isLacking(COMMA) ? commaOf(tree, node) : 0
+    if (comma >= at && comma > 0 && comma < to) {
+      out.push(this.slice(tree, at, comma))
+      at = comma + 1
+    }
+    if (to > at) out.push(this.slice(tree, at, to))
+    return out
+  }
+  mut whole(tree: Tree, node: i64): string { return this.region(tree, node, leftOf(tree, node), tree.end(node)) }
+
+  // ---- a node ----
+
+  mut code(tree: Tree, node: i64): string {
+    if (!this.dirty(node)) return this.slice(tree, leftOf(tree, node), tree.end(node))
+    return isLong(tree.kind(node)) ? this.long(tree, node) : this.one(tree, node)
+  }
+
+  /// `a + b + c` and `a.b().c()` are as deep as they are long, so no function calls itself for these.
+  mut long(tree: Tree, node: i64): string {
+    const above: i64[] = []
+    let at = node
+    while (isLong(tree.kind(at)) && this.dirty(at) && !this.isSpecial(tree, at)) {
+      above.push(at)
+      at = tree.firstPart(at)
+    }
+    let out = this.dirty(at) ? this.one(tree, at) : this.slice(tree, leftOf(tree, at), tree.end(at))
+    while (above.length > 0) {
+      const next = above.pop() ?? 0
+      out.push(this.region(tree, next, tree.end(at), tree.end(next)))
+      at = next
+    }
+    return out
+  }
+
+  /// Whether one of the kinds of `isLong` needs more than its parts.
+  isSpecial(tree: Tree, node: i64): bool {
+    switch (tree.kind(node)) {
+      case Kind.Logical: return tree.flags(node) == Token.Coalesce as u8 && this.isLacking(COALESCE)
+      case Kind.Binary: return tree.flags(node) == Token.Power as u8 && this.isLacking(POWER) || tree.kind(tree.firstPart(node)) == Kind.PrivateName && this.isHidden(tree, tree.firstPart(node))
+      case Kind.Member: case Kind.Index: return this.isTaken(tree, node)
+      case Kind.Call: case Kind.Tagged:
+        if (tree.kind(node) == Kind.Tagged && this.isLacking(TEMPLATE) && hasNoMeaning(tree, tree.last(node))) return true
+        let callee = tree.firstPart(node)
+        if (tree.kind(callee) == Kind.Super) return this.around().parent != ""
+        const isApart = tree.kind(callee) == Kind.Paren
+        while (tree.kind(callee) == Kind.Paren) callee--
+        return this.isTaken(tree, callee) || isApart && tree.kind(callee) == Kind.Chain && this.isRewritten(tree, callee)
+      default: return false
+    }
+  }
+
+  /// Whether `node` is `a.#b` or `super.b` in a place where neither can stand.
+  isTaken(tree: Tree, node: i64): bool {
+    const kind = tree.kind(node)
+    if (kind != Kind.Member && kind != Kind.Index) return false
+    if (kind == Kind.Member && tree.kind(node - 1) == Kind.PrivateName) return this.isHidden(tree, node - 1)
+    if (tree.kind(tree.firstPart(node)) != Kind.Super) return false
+    const { home, reads } = this.around()
+    return home != "" || reads != ""
+  }
+  isHidden(tree: Tree, name: i64): bool { return this.hiding > 0 && this.hidden(tree, name) != null }
+  hidden(tree: Tree, name: i64): Hidden | null {
+    const text = privateName(tree, name)
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const found = this.scopes[i].names.find(one => one.name == text)
+      if (found == null) continue
+      if (this.scopes[i].isKept) return null
+      return { name: found.name.clone(), store: found.store.clone(), get: found.get.clone(), set: found.set.clone(), isField: found.isField, isMethod: found.isMethod }
+    }
+    return null
+  }
+  isRewritten(tree: Tree, chain: i64): bool {
+    if (this.isLacking(CHAIN)) return true
+    for (let at = chain - 1; tree.kind(at) == Kind.Member || tree.kind(at) == Kind.Index || tree.kind(at) == Kind.Call; at = tree.firstPart(at)) if (this.isTaken(tree, at)) return true
+    return false
+  }
+
+  mut one(tree: Tree, node: i64): string {
+    switch (tree.kind(node)) {
+      case Kind.This: return this.selfText()
+      case Kind.NewTarget: return this.around().isField ? "(void 0)" : this.source(tree, node)
+      case Kind.Name: return this.around().arguments != "" && tree.source(node) == "arguments" ? this.around().arguments.clone() : this.source(tree, node)
+      case Kind.Number: return tree.source(node).replaceAll("_", "")
+      case Kind.BigInt: case Kind.Regex: return this.literal(tree, node)
+      case Kind.Paren: return `(${this.code(tree, node - 1)})`
+      case Kind.Chain: return this.isRewritten(tree, node) ? this.chain(tree, node, 0).first : this.whole(tree, node)
+      case Kind.Logical: return this.coalesce(tree, node)
+      case Kind.Binary: return this.binary(tree, node)
+      case Kind.Member: case Kind.Index: return this.withSelf(tree, node, false).first
+      case Kind.Call: return this.call(tree, node)
+      case Kind.Tagged: return this.tagged(tree, node)
+      case Kind.New: return this.make(tree, node)
+      case Kind.Unary: return this.unary(tree, node)
+      case Kind.Update: return this.update(tree, node)
+      case Kind.Assign: return this.assign(tree, node)
+      case Kind.Object: return this.needs(node, SPREAD) && hasSpread(tree, node) ? this.object(tree, node) : this.whole(tree, node)
+      case Kind.Await:
+        const waited = this.code(tree, node - 1)
+        return this.wait(waited)
+      case Kind.Yield: return this.around().waits > 1 && tree.has(node, DELEGATE) ? `yield*__$yieldAll(${this.code(tree, node - 1)})` : this.whole(tree, node)
+      case Kind.Function: case Kind.FunctionExpression: case Kind.Arrow: return this.callable(tree, node)
+      case Kind.Property: return (tree.flags(node) & 3) != 0 ? this.method(tree, node) : this.property(tree, node)
+      case Kind.Default: case Kind.Declarator: return this.namedPart(tree, node)
+      case Kind.Method: return this.method(tree, node)
+      case Kind.Field: return this.field(tree, node)
+      case Kind.Accessor: return this.accessor(tree, node)
+      case Kind.StaticBlock: return this.staticBlock(tree, node)
+      case Kind.Class: return this.classLike(tree, node, "", true)
+      case Kind.ClassExpression: return this.classLike(tree, node, "", false)
+      case Kind.ExportDefault: return this.exportDefault(tree, node)
+      case Kind.ExportNamed: return `export ${this.region(tree, node, tree.has(node, HAS_DECLARATION) ? leftOf(tree, tree.last(node)) : tree.start(node) + 6, tree.end(node))}`
+      case Kind.If: return this.choice(tree, node)
+      case Kind.Block: return this.block(tree, node, "")
+      case Kind.Case: return this.statements(tree, node, tree.start(node), tree.end(node), "")
+      case Kind.Catch: return this.caught(tree, node)
+      case Kind.Variables: return this.declarations(tree, node)
+      case Kind.For: case Kind.ForIn: case Kind.ForOf: return this.loop(tree, node, "")
+      case Kind.Labeled: return this.labeled(tree, node)
+      default: return this.whole(tree, node)
+    }
+  }
+
+  selfText(): string { return this.around().self == "" ? "this" : this.around().self.clone() }
+
+  /// Numbers as `1n` and regular expressions. Some can only be written so that a browser which lacks them reads the file, and fails if it
+  /// gets there. Then `doubt` says so.
+  mut literal(tree: Tree, node: i64): string {
+    const needs = this.below[node] & this.lacks
+    const text = tree.source(node)
+    if (tree.kind(node) == Kind.BigInt) {
+      const digits = text.slice(0, text.length - 1).replaceAll("_", "")
+      const above = aboveOf(tree, node)
+      const around = tree.kind(above)
+      if ((around == Kind.Property || around == Kind.Method || around == Kind.Field || around == Kind.Accessor) && !tree.has(above, COMPUTED) && keyOf(tree, above) == node) {
+        return digits.length > 1 && digits[0] == "0" ? `[BigInt("${digits}")]` : `"${digits}"`
+      }
+      this.warn(tree, node, BIG)
+      return `/* @__PURE__ */BigInt("${digits}")`
+    }
+    const named = ((PROPERTIES | NAMED) as u64) << (REGEX as u64)
+    const older = olderRegex(text, ((needs & ~named) >> (REGEX as u64)) as i64)
+    if (older == "") {
+      const fatal = needs & ~named & ~((DOT_ALL | SETS) as u64 << (REGEX as u64))
+      this.fail(tree, node, fatal != 0 ? fatal : needs & ~named)
+      return ""
+    }
+    if ((needs & named) == 0) return older
+    this.warn(tree, node, named)
+    const end = lastSlash(older)
+    return `/* @__PURE__ */new RegExp(${JSON.stringify(older.slice(1, end))},"${older.slice(end + 1, older.length)}")`
+  }
+  mut warn(tree: Tree, node: i64, bits: u64) {
+    if (this.doubt != "") return
+    const before = this.message.clone()
+    this.message = ""
+    const at = this.at
+    this.at = -1
+    this.fail(tree, node, bits)
+    const text = problemAt(tree.text, tree.start(node), this.message)
+    this.doubt = text.slice(0, (text.indexOf("\n") ?? text.length)).replaceAll(", and there is no other way to write it", ", so this fails there when it runs")
+    this.at = at
+    this.message = before
+  }
+
+  wait(value: string): string {
+    const how = this.around().waits
+    return how == 0 ? `(await ${value})` : how == 1 ? `(yield ${value})` : `(yield new __$await(${value}))`
+  }
+
+  /// An expression that is needed several times, and worked out once.
+  mut once(tree: Tree, node: i64): Twice {
+    const text = this.code(tree, node)
+    if (isSimple(tree, node)) return { first: text.clone(), again: text }
+    const again = this.temp()
+    return { first: `(${again}=${text})`, again }
+  }
+
+  // ---- operators ----
+
+  mut coalesce(tree: Tree, node: i64): string {
+    // A long row is as deep as it is long.
+    const row = [node]
+    let left = tree.firstPart(node)
+    while (tree.kind(left) == Kind.Logical && this.isSpecial(tree, left)) {
+      row.push(left)
+      left = tree.firstPart(left)
+    }
+    const { first, again } = this.once(tree, left)
+    let out = ""
+    while (row.length > 0) {
+      const other = this.code(tree, tree.last(row.pop() ?? node))
+      if (out == "") { out = `(${first}!=null?${again}:${other})`; continue }
+      const kept = this.temp()
+      out = `((${kept}=${out})!=null?${kept}:${other})`
+    }
+    return out
+  }
+
+  mut binary(tree: Tree, node: i64): string {
+    const right = tree.last(node)
+    const left = tree.before(node, right)
+    if (tree.kind(left) == Kind.PrivateName) {
+      const hidden = this.hidden(tree, left)
+      return hidden == null ? this.whole(tree, node) : `__$in(${hidden.store},${this.code(tree, right)})`
+    }
+    return `__$pow(${this.code(tree, left)},${this.code(tree, right)})`
+  }
+
+  mut unary(tree: Tree, node: i64): string {
+    let inner = node - 1
+    while (tree.kind(inner) == Kind.Paren) inner--
+    if (tree.flags(node) == Token.Delete as u8 && tree.kind(inner) == Kind.Chain && this.isRewritten(tree, inner)) return this.chain(tree, inner, 2).first
+    return this.whole(tree, node)
+  }
+
+  mut make(tree: Tree, node: i64): string {
+    const callee = tree.firstPart(node)
+    if (!this.dirty(callee) || tree.kind(callee) == Kind.Paren) return this.whole(tree, node)
+    // A call in it would be what `new` ends at.
+    return `new (${this.code(tree, callee)})${this.region(tree, node, tree.end(callee), tree.end(node))}`
+  }
+
+  /// How `a.#b` is read. `object` is text that stands there once.
+  readHidden(object: string, hidden: Hidden): string {
+    if (hidden.isField) return `__$get(${object},${hidden.store})`
+    if (hidden.isMethod) return `__$method(${object},${hidden.store},${hidden.get})`
+    return `__$get(${object},${hidden.store},${hidden.get == "" ? "0" : hidden.get})`
+  }
+  /// An object whose `_` is the place of `a.#b`.
+  wrapHidden(object: string, hidden: Hidden): string {
+    if (hidden.isField) return `__$wrap(${object},${hidden.store})`
+    return `__$wrap(${object},${hidden.store},${hidden.set == "" ? "0" : hidden.set},${hidden.get == "" ? "0" : hidden.isMethod ? `()=>${hidden.get}` : hidden.get})`
+  }
+
+  /// The key of `a.b` or `a[b]` as an expression.
+  mut keyText(tree: Tree, node: i64): string { return tree.kind(node) == Kind.Member ? `"${tree.source(node - 1)}"` : this.code(tree, node - 1) }
+
+  /// A member, or anything else that is called. `again` is what the function gets as `this`, nothing if there is none.
+  mut withSelf(tree: Tree, node: i64, isCalled: bool): Twice {
+    let at = node
+    while (tree.kind(at) == Kind.Paren) at--
+    const kind = tree.kind(at)
+    if (kind == Kind.Chain && this.isRewritten(tree, at)) return this.chain(tree, at, 1)
+    if (kind != Kind.Member && kind != Kind.Index) return { first: this.code(tree, node), again: "" }
+    const object = tree.firstPart(at)
+    if (tree.kind(object) == Kind.Super) {
+      const self = this.selfText()
+      const { home, reads } = this.around()
+      if (home == "" && reads == "") return { first: this.whole(tree, at), again: self }
+      const start = home != "" ? `__$super(${home},${self},` : `${reads}(`
+      return { first: `${start}${this.keyText(tree, at)})`, again: self }
+    }
+    if (isCalled && tree.kind(at - 1) == Kind.PrivateName && isSimple(tree, object)) {
+      // Its getter may change the variable that has the object.
+      const hidden = this.hidden(tree, at - 1)
+      if (hidden != null && !hidden.isField && !hidden.isMethod && tree.kind(object) == Kind.Name) {
+        const kept = this.temp()
+        const text = this.code(tree, object)
+        return { first: this.readHidden(`${kept}=${text}`, hidden), again: kept }
+      }
+    }
+    const { first, again } = isCalled ? this.once(tree, object) : ({ first: this.code(tree, object), again: "" } as Twice)
+    return { first: this.memberOf(tree, at, first), again }
+  }
+
+  /// `object.b`, `object.#b` or `object[b]`.
+  mut memberOf(tree: Tree, node: i64, object: string): string {
+    if (tree.kind(node) == Kind.Index) return `${object}[${this.code(tree, node - 1)}]`
+    const hidden = tree.kind(node - 1) == Kind.PrivateName ? this.hidden(tree, node - 1) : null
+    // `1.a` would be a mistake.
+    const digit = object[object.length - 1]
+    return hidden != null ? this.readHidden(object, hidden) : digit >= "0" && digit <= "9" && tree.kind(tree.firstPart(node)) == Kind.Number ? `(${object}).${this.source(tree, node - 1)}` : `${object}.${this.source(tree, node - 1)}`
+  }
+
+  /// What stands between the parentheses of a call.
+  mut argumentsOf(tree: Tree, node: i64): string {
+    const callee = tree.firstPart(node)
+    if (tree.last(node) == callee) return ""
+    let open = skip(tree.text, tree.end(callee))
+    if (tree.text[open] == "?") open = skip(tree.text, open + 2)
+    return this.region(tree, node, open + 1, tree.end(tree.last(node)))
+  }
+
+  mut call(tree: Tree, node: i64): string {
+    const callee = tree.firstPart(node)
+    if (tree.kind(callee) == Kind.Super) return `${this.around().parent}${this.region(tree, node, tree.end(callee), tree.end(node))}`
+    const { first, again } = this.withSelf(tree, callee, true)
+    const values = this.argumentsOf(tree, node)
+    return again == "" ? `${first}(${values})` : `${first}.call(${again}${values == "" ? "" : ","}${values})`
+  }
+
+  mut tagged(tree: Tree, node: i64): string {
+    const template = tree.last(node)
+    const tag = tree.before(node, template)
+    const { first, again } = this.isTaken(tree, tag) || tree.kind(tag) == Kind.Paren ? this.withSelf(tree, tag, true) : ({ first: this.code(tree, tag), again: "" } as Twice)
+    if (!this.isLacking(TEMPLATE) || !hasNoMeaning(tree, template)) return `${first}${again == "" ? "" : `.bind(${again})`}${this.code(tree, template)}`
+    let cooked = ""
+    let raw = ""
+    let values = ""
+    for (const part of tree.parts(template)) {
+      if (tree.kind(part) != Kind.TemplateElement) { values += `,${this.code(tree, part)}`; continue }
+      const text = tree.source(part)
+      if (raw != "") { cooked += ","; raw += "," }
+      cooked += isBroken(text) ? "void 0" : `\`${text}\``
+      raw += JSON.stringify(text)
+    }
+    // Each time the same one, as with a template.
+    const kept = this.fresh("template")
+    this.temps[0].push(kept.clone())
+    return `${first}${again == "" ? "(" : `.call(${again},`}${kept}||(${kept}=__$template([${cooked}],[${raw}]))${values})`
+  }
+
+  /// `a?.b.c(d)?.e` becomes `(a==null||(b=a.b.c(d))==null?void 0:b.e)`. `how` is 1 if it is called, so that `again` is what the
+  /// function belongs to, 2 if it is deleted, and 3 if nobody wants the value.
+  mut chain(tree: Tree, node: i64, how: i64): Twice {
+    // From the last one to the first that may be missing.
+    const links: i64[] = []
+    let at = node - 1
+    let count = 0
+    while (tree.kind(at) == Kind.Member || tree.kind(at) == Kind.Index || tree.kind(at) == Kind.Call) {
+      links.push(at)
+      if (mayMiss(tree, at)) count = links.length
+      at = tree.firstPart(at)
+    }
+    if (count > 0) while (links.length > count) links.pop()
+    const base = tree.firstPart(links[links.length - 1])
+    let tests = ""
+    let self = ""
+    let out = ""
+    if (tree.kind(links[links.length - 1]) == Kind.Call) {
+      const { first, again } = this.withSelf(tree, base, true)
+      out = first
+      self = again
+    } else out = this.code(tree, base)
+    let isPlain = isSimple(tree, base) && tree.source(base) != "eval"
+    for (let i = links.length - 1; i >= 0; i--) {
+      const link = links[i]
+      if (mayMiss(tree, link)) {
+        if (tests != "") tests += "||"
+        if (isPlain) tests += `${out}==null`
+        else {
+          const kept = this.temp()
+          tests += `(${kept}=${out})==null`
+          out = kept
+          isPlain = true
+        }
+      }
+      if (tree.kind(link) == Kind.Call) {
+        const values = this.argumentsOf(tree, link)
+        out = self == "" ? `${out}(${values})` : `${out}.call(${self}${values == "" ? "" : ","}${values})`
+        self = ""
+        isPlain = false
+        continue
+      }
+      const isNext = i > 0 ? tree.kind(links[i - 1]) == Kind.Call && (mayMiss(tree, links[i - 1]) || this.isTaken(tree, link)) : how == 1
+      self = ""
+      if (isNext) {
+        self = out.clone()
+        if (!isPlain) {
+          self = this.temp()
+          out = `(${self}=${out})`
+        }
+      }
+      out = this.memberOf(tree, link, out)
+      isPlain = false
+    }
+    if (tests == "") return { first: how == 2 ? `delete ${out}` : out, again: self }
+    return { first: how == 2 ? `(${tests}||delete ${out})` : how == 3 ? `${tests}||${out}` : `(${tests}?void 0:${out})`, again: self }
+  }
+
+  // ---- objects and patterns ----
+
+  mut object(tree: Tree, node: i64): string {
+    const parts = tree.parts(node)
+    let out = ""
+    let at = 0
+    while (at < parts.length) {
+      if (tree.kind(parts[at]) == Kind.Spread) {
+        out = `__$spread(${out == "" ? "{}" : out},${this.code(tree, parts[at] - 1)})`
+        at++
+        continue
+      }
+      const from = at
+      let isPlain = true
+      while (at < parts.length && tree.kind(parts[at]) != Kind.Spread && (out == "" || at == from || !isPrototype(tree, parts[at]))) {
+        if ((tree.flags(parts[at]) & 3) == GET || (tree.flags(parts[at]) & 3) == SET) isPlain = false
+        at++
+        if (out != "" && isPrototype(tree, parts[at - 1])) break
+      }
+      if (out != "" && isPrototype(tree, parts[from])) {
+        const kept = this.temp()
+        out = `((typeof (${kept}=${this.code(tree, parts[from] - 1)})=="object"||typeof ${kept}=="function")?Object.setPrototypeOf(${out},${kept}):${out})`
+        continue
+      }
+      const group = `{${this.region(tree, node, tree.start(parts[from]), tree.end(parts[at - 1]))}}`
+      out = out == "" ? group : `${isPlain ? "__$spread" : "__$props"}(${out},${group})`
+    }
+    return out
+  }
+
+  mut property(tree: Tree, node: i64): string {
+    if (tree.has(node, SHORTHAND)) {
+      const text = this.code(tree, node - 1)
+      return tree.kind(node - 1) == Kind.Name && tree.source(node - 1) == "arguments" ? `arguments:${text}` : text
+    }
+    return this.namedPart(tree, node)
+  }
+
+  /// `a = value` and `a: value`, where a class without a name gets this one.
+  mut namedPart(tree: Tree, node: i64): string {
+    const value = tree.last(node)
+    const name = tree.before(node, value)
+    if (name == 0 || tree.kind(node) == Kind.Declarator && !tree.has(node, HAS_VALUE) || !isNameless(tree, value) || tree.has(node, COMPUTED)) return this.whole(tree, node)
+    return `${this.region(tree, node, tree.start(node), tree.start(value))}${this.named(tree, value, nameText(tree, name))}`
+  }
+  mut named(tree: Tree, value: i64, name: string): string {
+    return isNameless(tree, value) && this.dirty(value) ? this.classLike(tree, value, name, false) : this.code(tree, value)
+  }
+
+  /// What gets a value: a name, a member or a pattern.
+  mut goal(tree: Tree, node: i64): string {
+    if (!this.dirty(node)) return this.source(tree, node)
+    switch (tree.kind(node)) {
+      case Kind.Paren: return this.goal(tree, node - 1)
+      case Kind.Member: case Kind.Index: return this.isTaken(tree, node) ? `${this.place(tree, node)}._` : this.code(tree, node)
+      case Kind.ObjectPattern: case Kind.ArrayPattern: case Kind.Rest:
+        let out = ""
+        let at = tree.start(node)
+        for (const part of tree.parts(node)) {
+          out.push(this.slice(tree, at, tree.start(part)))
+          out.push(this.goal(tree, part))
+          at = tree.end(part)
+        }
+        return `${out}${this.slice(tree, at, tree.end(node))}`
+      case Kind.Property:
+        const value = tree.last(node)
+        if (tree.has(node, SHORTHAND)) return this.goal(tree, value)
+        return `${this.region(tree, node, tree.start(node), tree.start(value))}${this.goal(tree, value)}`
+      case Kind.Default:
+        const first = tree.firstPart(node)
+        return `${this.goal(tree, first)}=${this.named(tree, node - 1, tree.kind(first) == Kind.Name ? tree.source(first) : "")}`
+      default: return this.code(tree, node)
+    }
+  }
+
+  /// An object whose `_` is the place of a member that `isTaken`.
+  mut place(tree: Tree, node: i64): string {
+    const object = tree.firstPart(node)
+    if (tree.kind(object) != Kind.Super) {
+      const hidden = this.hidden(tree, node - 1)
+      const text = this.code(tree, object)
+      return hidden == null ? text : this.wrapHidden(text, hidden)
+    }
+    const self = this.selfText()
+    const key = this.keyText(tree, node)
+    const { home, writes } = this.around()
+    return home != "" ? `__$superWrap(${home},${self},${key})` : `${writes}(${key})`
+  }
+
+  /// Takes a pattern apart that has `...rest` of an object in it. Each piece is one `pattern = value`, in their order. A `fixed` value can
+  /// be asked for again.
+  mut pieces(tree: Tree, node: i64, value: string, fixed: bool, mut out: string[]) {
+    if (!this.needs(node, REST)) { out.push(`${this.goal(tree, node)}=${value}`); return }
+    const parts = tree.parts(node)
+    switch (tree.kind(node)) {
+      case Kind.Paren: this.pieces(tree, node - 1, value, fixed, mut out)
+      case Kind.Default:
+        const kept = fixed ? value.clone() : this.temp()
+        const { mask } = this
+        const other = this.code(tree, parts[1])
+        this.pieces(tree, parts[0], `${fixed ? value : `(${kept}=${value})`}===void 0?${other}:${kept}`, false, mut out)
+      case Kind.ObjectPattern:
+        const kept = fixed ? value.clone() : this.temp()
+        let next = fixed ? value.clone() : `(${kept}=${value})`
+        const hasRest = tree.kind(parts[parts.length - 1]) == Kind.Rest
+        let group = ""
+        let keys = ""
+        for (const part of parts) {
+          const inner = tree.last(part)
+          if (tree.kind(part) == Kind.Rest) {
+            if (group != "") { out.push(`{${group}}=${next}`); next = kept.clone(); group = "" }
+            out.push(`${this.goal(tree, inner)}=__$rest(${next},[${keys}])`)
+            continue
+          }
+          const isShort = tree.has(part, SHORTHAND)
+          const key = isShort ? (tree.kind(inner) == Kind.Name ? inner : tree.firstPart(inner)) : tree.before(part, inner)
+          let own = tree.source(key).clone()
+          let access = tree.kind(key) == Kind.Name ? `.${own}` : `[${own}]`
+          let name = tree.kind(key) == Kind.Name ? `"${own}"` : tree.kind(key) == Kind.Number ? `${own}+""` : own.clone()
+          if (tree.has(part, COMPUTED)) {
+            own = this.code(tree, key)
+            if (hasRest) {
+              name = this.temp()
+              own = `${name}=__$key(${own})`
+            }
+            own = `[${own}]`
+            access = own.clone()
+          }
+          keys += `${keys == "" ? "" : ","}${name}`
+          if (this.needs(part, REST) && (this.below[inner] & REST) != 0) {
+            if (group != "") { out.push(`{${group}}=${next}`); next = kept.clone(); group = "" }
+            this.pieces(tree, inner, `${next}${access}`, false, mut out)
+            next = kept.clone()
+          } else group += `${group == "" ? "" : ","}${isShort ? this.goal(tree, inner) : `${own}:${this.goal(tree, inner)}`}`
+        }
+        if (group != "") out.push(`{${group}}=${next}`)
+      case Kind.ArrayPattern:
+        const kept = this.temp()
+        const hasRest = tree.kind(parts[parts.length - 1]) == Kind.Rest
+        let next = `(${kept}=__$take(${value},${hasRest ? "1/0" : parts.length.toString()}))`
+        let group = ""
+        for (let i = 0; i < parts.length; i++) {
+          const isRest = tree.kind(parts[i]) == Kind.Rest
+          if (this.needs(parts[i], REST)) {
+            if (group != "") { out.push(`[${group}]=${next}`); next = kept.clone(); group = "" }
+            if (isRest) this.pieces(tree, tree.last(parts[i]), `${next}.slice(${i})`, false, mut out)
+            else this.pieces(tree, parts[i], `${next}[${i}]`, false, mut out)
+            next = kept.clone()
+          } else if (tree.kind(parts[i]) == Kind.Hole) { if (group != "") group += "," }
+          else group += `${group == "" ? ",".repeat(i) : group.endsWith(",") ? "" : ","}${this.goal(tree, parts[i])}${i + 1 < parts.length ? "," : ""}`
+        }
+        if (group != "") out.push(`[${group}]=${next}`)
+      default: out.push(`${this.goal(tree, node)}=${value}`)
+    }
+  }
+
+  // ---- giving values ----
+
+  mut update(tree: Tree, node: i64): string {
+    let inner = node - 1
+    while (tree.kind(inner) == Kind.Paren) inner--
+    if (!this.isTaken(tree, inner)) return this.whole(tree, node)
+    const at = tree.start(node)
+    const text = `${this.place(tree, inner)}._`
+    return tree.text[at] == "+" && tree.text[at + 1] == "+" || tree.text[at] == "-" && tree.text[at + 1] == "-" ? `${tree.text.slice(at, at + 2)}${text}` : `${text}${tree.text.slice(tree.end(node) - 2, tree.end(node))}`
+  }
+
+  /// A place that is read and then maybe written. What it stands in is worked out once.
+  mut twice(tree: Tree, node: i64): Twice {
+    let at = node
+    while (tree.kind(at) == Kind.Paren) at--
+    const kind = tree.kind(at)
+    if (kind != Kind.Member && kind != Kind.Index) { const text = this.goal(tree, at); return { first: text.clone(), again: text } }
+    if (this.isTaken(tree, at)) {
+      const kept = this.temp()
+      return { first: `(${kept}=${this.place(tree, at)})._`, again: `${kept}._` }
+    }
+    const object = tree.firstPart(at)
+    let { first, again } = tree.kind(object) == Kind.Super ? ({ first: "super", again: "super" } as Twice) : this.once(tree, object)
+    if (kind == Kind.Member) return { first: `${first}.${this.source(tree, at - 1)}`, again: `${again}.${this.source(tree, at - 1)}` }
+    const key = at - 1
+    if (tree.kind(key) == Kind.String || tree.kind(key) == Kind.Number) {
+      const text = this.code(tree, key)
+      return { first: `${first}[${text}]`, again: `${again}[${text}]` }
+    }
+    const { first: from, again: to } = this.once(tree, key)
+    return { first: `${first}[${from}]`, again: `${again}[${to}]` }
+  }
+
+  mut assign(tree: Tree, node: i64): string {
+    const value = tree.last(node)
+    let goal = tree.before(node, value)
+    while (tree.kind(goal) == Kind.Paren) goal--
+    const token = tree.flags(node)
+    const kind = tree.kind(goal)
+    const name = kind == Kind.Name ? tree.source(goal).clone() : ""
+    if (token == Token.PowerAssign as u8 && this.isLacking(POWER)) {
+      const { first, again } = this.twice(tree, goal)
+      return `${first}=__$pow(${again},${this.code(tree, value)})`
+    }
+    if (token >= Token.BothAssign as u8 && token <= Token.CoalesceAssign as u8 && this.isLacking(LOGICAL)) {
+      const { first, again } = this.twice(tree, goal)
+      const text = this.named(tree, value, name)
+      if (token == Token.BothAssign as u8) return `(${first}&&(${again}=${text}))`
+      if (token == Token.EitherAssign as u8) return `(${first}||(${again}=${text}))`
+      if (!this.isLacking(COALESCE)) return `(${first}??(${again}=${text}))`
+      if (kind == Kind.Name) return `(${first}!=null?${first}:${again}=${text})`
+      const kept = this.temp()
+      return `((${kept}=${first})!=null?${kept}:${again}=${text})`
+    }
+    if (token == Token.Assign as u8) {
+      if ((kind == Kind.ObjectPattern || kind == Kind.ArrayPattern) && this.needs(goal, REST)) {
+        const kept = this.temp()
+        let out: string[] = []
+        const text = this.code(tree, value)
+        this.pieces(tree, goal, kept, true, mut out)
+        return `(${kept}=${text},${out.join(",")},${kept})`
+      }
+      if (this.isTaken(tree, goal) && tree.kind(tree.firstPart(goal)) != Kind.Super) {
+        const hidden = this.hidden(tree, goal - 1)
+        const object = this.code(tree, tree.firstPart(goal))
+        if (hidden != null) return `__$set(${object},${hidden.store},${this.code(tree, value)}${hidden.isField ? "" : `,${hidden.set == "" ? "0" : hidden.set}`})`
+      }
+    }
+    const first = tree.before(node, value)
+    return `${this.goal(tree, first)}${this.slice(tree, tree.end(first), tree.start(value))}${this.named(tree, value, name)}`
+  }
+
+  // ---- functions ----
+
+  /// Text of the function or arrow `node`, from its first word on, or from the parenthesis if it is a method.
+  mut callable(tree: Tree, node: i64): string {
+    const isArrow = tree.kind(node) == Kind.Arrow
+    const flags = tree.flags(node)
+    const isGenerator = !isArrow && (flags & GENERATOR) != 0
+    const isAsync = (flags & ASYNC) != 0
+    const how = isAsync ? (isGenerator ? (this.isLacking(WAITING_GENERATOR) ? 2 : 0) : this.isLacking(WAITING) ? 1 : 0) : 0
+    const start = this.nextStart
+    let around = isArrow ? this.inner() : ({ home: this.nextHome, parent: this.nextParent } as Around)
+    this.nextStart = ""
+    this.nextHome = ""
+    this.nextParent = ""
+    const parts = tree.parts(node)
+    const body = parts[parts.length - 1]
+    const first = !isArrow && (flags & HAS_NAME) != 0 ? 1 : 0
+    const values = parts.slice(first, parts.length - 1).map(x => x)
+    if (how > 0) return this.waiting(tree, node, values, around, how)
+    this.enter(around)
+    let head = ""
+    let prefix = start
+    if (values.some(one => this.needs(one, REST))) {
+      const isMethod = !isArrow && tree.text[tree.start(node)] == "("
+      head = `${isAsync && !isMethod ? "async " : ""}${isArrow || isMethod ? "" : `function${isGenerator ? "*" : ""} ${first == 1 ? this.source(tree, parts[0]) : ""}`}(${this.values(tree, values, mut prefix)})${isArrow ? "=>" : ""}`
+      // It stands in front of the fields, which are the only other thing here.
+    } else head = this.region(tree, node, tree.start(node), tree.start(body))
+    const text = `${head}${this.body(tree, node, body, prefix)}`
+    this.leave()
+    return text
+  }
+
+  /// The body of a function with a scope of its own. An arrow that needs variables gets a block.
+  mut body(tree: Tree, node: i64, body: i64, prefix: string): string {
+    this.temps.push([])
+    if (tree.kind(node) != Kind.Arrow || tree.has(node, HAS_BODY)) return this.block(tree, body, prefix, true)
+    const text = this.code(tree, body)
+    const variables = this.variables()
+    return variables == "" && prefix == "" ? text : `{${prefix}return ${text}${variables}}`
+  }
+
+  /// Parameters. What has to be taken apart gets a name, and `prefix` does the rest at the start of the body.
+  mut values(tree: Tree, all: i64[], mut prefix: string): string {
+    let out = ""
+    let list: string[] = []
+    let isLate = false
+    for (const one of all) {
+      if (out != "") out += ","
+      const kind = tree.kind(one)
+      if (this.needs(one, REST)) {
+        isLate = true
+        const name = this.fresh("a")
+        if (kind == Kind.Rest) {
+          out += `...${name}`
+          this.pieces(tree, tree.last(one), name, true, mut list)
+        } else if (kind == Kind.Default) {
+          // A function has as many parameters as there are before the first default value.
+          out += `${name}=${this.code(tree, tree.last(one))}`
+          this.pieces(tree, tree.firstPart(one), name, true, mut list)
+        } else {
+          out += name
+          this.pieces(tree, one, name, true, mut list)
+        }
+      } else if (isLate && kind != Kind.Name && kind != Kind.Rest) {
+        // It may want what the one before has only now.
+        const name = this.fresh("a")
+        out += kind == Kind.Default ? `${name}=void 0` : name
+        if (kind == Kind.Default) list.push(`${this.goal(tree, tree.firstPart(one))}=${name}===void 0?${this.code(tree, tree.last(one))}:${name}`)
+        else list.push(`${this.goal(tree, one)}=${name}`)
+      } else out += this.goal(tree, one)
+    }
+    if (list.length > 0) prefix = `var ${list.join(",")};${prefix}`
+    return out
+  }
+
+  /// `async function f(a) { await a }` becomes `function f(a){return __$async(this,null,function*(){yield a})}`.
+  mut waiting(tree: Tree, node: i64, values: i64[], own given: Around, how: i64): string {
+    let around = given
+    const isArrow = tree.kind(node) == Kind.Arrow
+    const body = tree.last(node)
+    const isPlain = values.every(one => tree.kind(one) == Kind.Name)
+    let before = ""
+    let outer = ""
+    let list = "null"
+    // The variables of default values belong outside.
+    this.temps.push([])
+    if (isPlain) {
+      for (const one of values) outer += `${outer == "" ? "" : ","}${this.source(tree, one)}`
+      if ((this.below[body] & ARGUMENTS) != 0 && around.arguments == "") list = "arguments"
+    } else {
+      // The names only say how many there are. A mistake in a default value has to end the promise, so these wait inside.
+      let count = values.findIndex(one => tree.kind(one) == Kind.Default || tree.kind(one) == Kind.Rest) ?? values.length
+      for (let i = 0; i < count; i++) outer += `${outer == "" ? "" : ","}${this.fresh("a")}`
+      list = "arguments"
+      if (isArrow) {
+        if (count < values.length) outer += `${outer == "" ? "" : ","}...${this.fresh("a")}`
+        list = `[${outer}]`
+        if ((this.below[node] & ARGUMENTS) != 0 && around.arguments == "") {
+          around.arguments = this.fresh("arguments")
+          before += `var ${around.arguments}=arguments;`
+        }
+      }
+    }
+    const isSuper = (this.below[node] & SUPER) != 0 && around.home == "" && around.reads == ""
+    if (isSuper) {
+      around.reads = this.fresh("super")
+      around.writes = this.fresh("place")
+      before += `var ${around.reads}=k=>super[k],${around.writes}=(k,g=()=>super[k],s=v=>super[k]=v)=>({get _(){return g()},set _(v){s(v)}});`
+    }
+    const self = around.self != "" || (this.below[node] & (THIS | SUPER)) == 0 ? "null" : "this"
+    around.waits = how
+    this.enter(around)
+    let prefix = ""
+    // In old code, `arguments` changes along with the parameters.
+    const inner = isPlain ? (list == "arguments" && !isArrow ? outer.clone() : "") : this.values(tree, values, mut prefix)
+    let text = this.body(tree, node, body, prefix)
+    if (isArrow && !tree.has(node, HAS_BODY) && !text.startsWith("{return ") && !text.startsWith("{var ")) text = `{return ${text}}`
+    this.leave()
+    text = `${how == 1 ? "__$async" : "__$asyncGenerator"}(${self},${list},function*(${inner})${text})`
+    const variables = this.variables()
+    if (isArrow) return before == "" && variables == "" ? `(${outer})=>${text}` : `(${outer})=>{${before}return ${text}${variables}}`
+    const isMethod = tree.text[tree.start(node)] == "("
+    const name = tree.has(node, HAS_NAME) ? this.source(tree, tree.firstPart(node)) : ""
+    return `${isMethod ? "" : `function ${name}`}(${outer}){${before}return ${text}${variables}}`
+  }
+
+  /// Whether a function is written as something else than an async one.
+  isWaiting(tree: Tree, node: i64): bool { return tree.has(node, ASYNC) && this.isLacking(tree.has(node, GENERATOR) ? WAITING_GENERATOR : WAITING) }
+
+  mut method(tree: Tree, node: i64): string {
+    const inner = tree.last(node)
+    const key = tree.before(node, inner)
+    if (!this.isWaiting(tree, inner)) return `${this.region(tree, node, tree.start(node), tree.start(inner))}${this.callable(tree, inner)}`
+    const isStatic = tree.kind(node) == Kind.Method && tree.has(node, STATIC)
+    return `${isStatic ? "static " : ""}${tree.has(node, COMPUTED) ? `[${this.code(tree, key)}]` : this.source(tree, key)}${this.callable(tree, inner)}`
+  }
+
+  // ---- statements ----
+
+  mut block(tree: Tree, node: i64, prefix: string, isBody: bool = false): string {
+    const text = this.statements(tree, node, tree.start(node) + 1, tree.end(node) - 1, prefix)
+    return `{${text}${isBody ? this.variables() : ""}}`
+  }
+
+  isDisposing(tree: Tree, statement: i64): bool {
+    if (tree.kind(statement) != Kind.Variables) return false
+    const kind = tree.flags(statement) & 7
+    return kind == USING && this.isLacking(DISPOSE) || kind == AWAIT_USING && (this.isLacking(DISPOSE_LATER) || this.around().waits > 0)
+      || kind == USING && this.isLacking(DISPOSE_LATER) && !this.isLacking(DISPOSE) && false
+  }
+
+  /// Statements between two places. `prefix` comes behind the directives.
+  mut statements(tree: Tree, node: i64, from: i64, to: i64, prefix: string): string {
+    const parts = tree.parts(node)
+    const disposes = parts.some(one => this.isDisposing(tree, one))
+    if (disposes && tree.kind(node) == Kind.Program) return this.disposingModule(tree, parts, from, to)
+    let out = ""
+    let at = from
+    let isFirst = true
+    let isOpen = prefix != ""
+    for (const part of parts) {
+      const start = leftOf(tree, part)
+      if (tree.kind(node) == Kind.Case && isFirst && at == from && start < (skipCase(tree, node))) {
+        // What the case compares with.
+        if (!this.dirty(part)) continue
+        out.push(this.slice(tree, at, start))
+        out.push(this.code(tree, part))
+        at = tree.end(part)
+        continue
+      }
+      if (isOpen && !(tree.kind(part) == Kind.ExpressionStatement && tree.has(part, DIRECTIVE))) {
+        out.push(this.slice(tree, at, start))
+        out.push(prefix)
+        at = start
+        isOpen = false
+      }
+      if (this.dirty(part)) {
+        out.push(this.slice(tree, at, start))
+        // It may start with a parenthesis now, and go on with a line that has no semicolon.
+        if (!isFirst && tree.kind(part) == Kind.ExpressionStatement) out.push(";")
+        out.push(this.code(tree, part))
+        at = tree.end(part)
+      }
+      isFirst = false
+      if (part == this.afterNode) {
+        out.push(this.slice(tree, at, tree.end(part)))
+        out.push(`;${this.afterText}`)
+        at = tree.end(part)
+      }
+    }
+    out.push(this.slice(tree, at, to))
+    if (isOpen) out.push(prefix)
+    if (!disposes) return out
+    return this.disposing(out, parts.some(one => tree.kind(one) == Kind.Variables && (tree.flags(one) & 7) == AWAIT_USING), "let", this.stack())
+  }
+
+  /// The name of what the block that is open has to free. It is always the same for a block, since `declarations` asks for it as well.
+  stack(): string { return "__$stack" }
+
+  /// A block that frees what it has at its end.
+  mut disposing(text: string, isAsync: bool, word: string, stack: string): string {
+    const error = this.fresh("error")
+    const failed = this.fresh("failed")
+    const caught = this.fresh("e")
+    const kept = this.fresh("done")
+    const end = `__$dispose(${stack},${error},${failed})`
+    return `${word} ${stack}=[],${error},${failed};try{${text}}catch(${caught}){${error}=${caught};${failed}=!0}finally{${isAsync ? `let ${kept}=${end};${kept}&&${this.wait(kept)}` : end}}`
+  }
+
+  mut declarations(tree: Tree, node: i64): string {
+    const kind = tree.flags(node) & 7
+    const disposes = this.isDisposing(tree, node)
+    if (!disposes && !this.needs(node, REST)) return this.whole(tree, node)
+    const word = kind == VAR ? "var" : kind == CONST || disposes ? "const" : kind == USING ? "using" : kind == AWAIT_USING ? "await using" : "let"
+    const parts = tree.parts(node)
+    return `${word} ${this.declarators(tree, node, disposes)}${this.slice(tree, tree.end(parts[parts.length - 1]), tree.end(node))}`
+  }
+  mut declarators(tree: Tree, node: i64, disposes: bool): string {
+    let out: string[] = []
+    const isAsync = (tree.flags(node) & 7) == AWAIT_USING
+    for (const part of tree.parts(node)) {
+      const pattern = tree.firstPart(part)
+      if (disposes) out.push(`${this.source(tree, pattern)}=__$using(${this.stack()},${this.named(tree, tree.last(part), tree.source(pattern))}${isAsync ? ",!0" : ""})`)
+      else if (this.needs(pattern, REST)) this.pieces(tree, pattern, this.code(tree, tree.last(part)), false, mut out)
+      else out.push(this.code(tree, part))
+    }
+    return out.join(",")
+  }
+
+  /// All of a module stands in a `try`, but what others import has to be outside.
+  mut disposingModule(tree: Tree, parts: i64[], from: i64, to: i64): string {
+    let outside = ""
+    let inside = ""
+    let given = ""
+    let isAsync = false
+    const give = (mut given: string, name: string, other: string) => { given += `${given == "" ? "" : ","}${name}${other == "" ? "" : ` as ${other}`}` }
+    let names = ""
+    for (const part of parts) {
+      let one = part
+      const kind = tree.kind(part)
+      const isExport = kind == Kind.ExportNamed && tree.has(part, HAS_DECLARATION)
+      if (isExport) one = tree.last(part)
+      if (kind == Kind.Import || kind == Kind.ExportAll || kind == Kind.ExportNamed && !isExport || kind == Kind.Hashbang || tree.kind(one) == Kind.Function || kind == Kind.ExportDefault && tree.kind(part - 1) == Kind.Function) {
+        outside += `${this.code(tree, part)}\n`
+        continue
+      }
+      if (kind == Kind.ExportDefault) {
+        const inner = tree.last(part)
+        const isNamed = tree.kind(inner) == Kind.Class && tree.has(inner, HAS_NAME)
+        const name = isNamed ? this.className(tree, inner) : this.fresh("default")
+        inside += `var ${name}=${tree.kind(inner) == Kind.Class ? this.classLike(tree, inner, isNamed ? "" : "default", false) : this.named(tree, inner, "default")};\n`
+        give(mut names, name, "default")
+      } else if (tree.kind(one) == Kind.Class) {
+        const name = this.className(tree, one)
+        inside += `var ${name}=${this.classLike(tree, one, "", false)};\n`
+        if (isExport) give(mut names, name, "")
+      } else if (tree.kind(one) == Kind.Variables) {
+        if ((tree.flags(one) & 7) == AWAIT_USING) isAsync = true
+        inside += `var ${this.declarators(tree, one, this.isDisposing(tree, one))};\n`
+        let all: Span[] = []
+        if (isExport) for (const inner of tree.parts(one)) bound(tree, tree.firstPart(inner), mut all)
+        for (const span of all) give(mut names, span.of(tree.text), "")
+      } else inside += `;${this.code(tree, part)}\n`
+    }
+    if (names != "") given = `export{${names}};`
+    return `${outside}${this.disposing(inside, isAsync, "var", this.stack())}${given}`
+  }
+  className(tree: Tree, node: i64): string {
+    for (const part of tree.parts(node)) if (tree.kind(part) == Kind.Name) return tree.source(part).clone()
+    return ""
+  }
+
+  /// `else if` is as deep as it is long.
+  mut choice(tree: Tree, node: i64): string {
+    let out = ""
+    let at = node
+    while (true) {
+      const last = tree.last(at)
+      const isMore = tree.kind(last) == Kind.If && this.dirty(last)
+      out.push(this.region(tree, at, tree.start(at), isMore ? tree.start(last) : tree.end(at)))
+      if (!isMore) return out
+      at = last
+    }
+  }
+
+  mut caught(tree: Tree, node: i64): string {
+    const body = tree.last(node)
+    const parameter = tree.before(node, body)
+    if (parameter == 0) return this.isLacking(CATCH) ? `catch(${this.fresh("e")})${this.code(tree, body)}` : this.whole(tree, node)
+    if (!this.needs(parameter, REST)) return this.whole(tree, node)
+    const name = this.fresh("e")
+    let list: string[] = []
+    this.pieces(tree, parameter, name, true, mut list)
+    return `catch(${name})${this.block(tree, body, `let ${list.join(",")};`)}`
+  }
+
+  /// A label belongs to the loop, which may stand in something else now.
+  mut labeled(tree: Tree, node: i64): string {
+    let labels = ""
+    let at = node
+    while (tree.kind(at) == Kind.Labeled) {
+      labels += `${tree.source(tree.firstPart(at))}:`
+      at = tree.last(at)
+    }
+    const kind = tree.kind(at)
+    return kind == Kind.For || kind == Kind.ForIn || kind == Kind.ForOf ? this.loop(tree, at, labels) : `${labels}${this.code(tree, at)}`
+  }
+
+  mut loop(tree: Tree, node: i64, labels: string): string {
+    const parts = tree.parts(node)
+    const head = parts[0]
+    const body = parts[parts.length - 1]
+    const isDeclared = tree.kind(head) == Kind.Variables
+    const disposes = this.isDisposing(tree, head)
+    const isLater = disposes && (tree.flags(head) & 7) == AWAIT_USING
+    if (tree.kind(node) == Kind.For) {
+      if (!disposes || !tree.has(node, HAS_INIT)) return `${labels}${this.whole(tree, node)}`
+      const text = `const ${this.declarators(tree, head, true)};${labels}for(${this.region(tree, node, tree.end(head), tree.end(node))}`
+      return `{${this.disposing(text, isLater, "let", this.stack())}}`
+    }
+    const waits = tree.kind(node) == Kind.ForOf && tree.has(node, AWAIT) && (this.isLacking(WAITING_LOOP) || this.around().waits > 0)
+    if (!waits && !disposes && !this.needs(head, REST)) {
+      if (isDeclared) return `${labels}${this.whole(tree, node)}`
+      return `${labels}${this.slice(tree, tree.start(node), tree.start(head))}${this.goal(tree, head)}${this.region(tree, node, tree.end(head), tree.end(node))}`
+    }
+    // Each round gets its value under another name, and gives it to what stood there.
+    const right = this.code(tree, parts[1])
+    const value = waits ? this.temp() : this.fresh("a")
+    const from = waits ? `${value}.value` : value.clone()
+    let start = ""
+    if (disposes) start = `const ${this.source(tree, tree.firstPart(tree.firstPart(head)))}=__$using(${this.stack()},${from}${isLater ? ",!0" : ""});`
+    else if (isDeclared) {
+      const kind = tree.flags(head) & 7
+      let list: string[] = []
+      this.pieces(tree, tree.firstPart(tree.firstPart(head)), from, false, mut list)
+      start = `${kind == VAR ? "var" : kind == CONST ? "const" : "let"} ${list.join(",")};`
+    } else {
+      let list: string[] = []
+      this.pieces(tree, head, from, false, mut list)
+      start = `(${list.join(",")});`
+    }
+    let text = `${start}${this.code(tree, body)}`
+    if (disposes) text = this.disposing(text, isLater, "let", this.stack())
+    if (!waits) return `${labels}for${tree.has(node, AWAIT) && tree.kind(node) == Kind.ForOf ? " await" : ""}(const ${value} ${tree.kind(node) == Kind.ForIn ? "in" : "of"} ${right}){${text}}`
+    const all = this.temp()
+    const more = this.temp()
+    const error = this.temp()
+    const caught = this.fresh("e")
+    return `{${error}=${more}=void 0;try{${labels}for(${all}=__$forAwait(${right});${more}=!(${value}=${this.wait(`${all}.next()`)}).done;${more}=!1){${text}}}catch(${caught}){${error}=[${caught}]}finally{try{${more}&&(${value}=${all}.return)&&${this.wait(`${value}.call(${all})`)}}finally{if(${error})throw ${error}[0]}}}`
+  }
+
+  mut exportDefault(tree: Tree, node: i64): string {
+    const inner = tree.last(node)
+    if (tree.kind(inner) != Kind.Class && !isNameless(tree, inner)) return this.whole(tree, node)
+    if (tree.kind(inner) != Kind.Class || !tree.has(inner, HAS_NAME)) return `export default ${this.classLike(tree, inner, "default", false)};`
+    const text = this.classLike(tree, inner, "", true)
+    return text.startsWith("let ") ? `${text}export{${this.className(tree, inner)} as default};` : `export default ${text}`
+  }
+
+  // ---- classes ----
+
+  /// 0 if it can stay, 1 if only its static blocks cannot, and 2 if it has to be taken apart.
+  plan(tree: Tree, node: i64): i64 {
+    if (tree.kind(tree.firstPart(node)) == Kind.Decorator) return 2
+    const body = tree.last(node)
+    let hasBlock = false
+    if ((this.below[body] & this.lacks & (FIELD | STATIC_FIELD | PRIVATE_FIELD | PRIVATE_METHOD | PRIVATE_IN | STATIC_BLOCK | ACCESSOR | DECORATOR)) == 0) return 0
+    for (const one of tree.parts(body)) {
+      const kind = tree.kind(one)
+      if (kind == Kind.StaticBlock) { if (this.isLacking(STATIC_BLOCK)) hasBlock = true; continue }
+      if (tree.kind(tree.firstPart(one)) == Kind.Decorator) return 2
+      if (kind == Kind.Accessor) { if (this.isLacking(PRIVATE_FIELD | FIELD | STATIC_FIELD)) return 2 }
+      else if ((ownOf(tree, one, 0) & this.lacks) != 0) return 2
+      if (tree.kind(keyOf(tree, one)) == Kind.PrivateName && this.needs(body, PRIVATE_IN)) return 2
+    }
+    return !hasBlock ? 0 : this.isLacking(STATIC_FIELD | PRIVATE_FIELD) ? 2 : 1
+  }
+
+  /// `name` is what a class without one is called because of where it stands.
+  mut classLike(tree: Tree, node: i64, name: string, isStatement: bool): string {
+    if (this.plan(tree, node) == 2) return this.apart(tree, node, name, isStatement)
+    let scope: Scope = { isKept: true }
+    if (this.hiding > 0) for (const one of tree.parts(tree.last(node))) {
+      if (tree.kind(one) == Kind.StaticBlock) continue
+      const key = keyOf(tree, one)
+      if (tree.kind(key) == Kind.PrivateName) scope.names.push({ name: privateName(tree, key), store: "" })
+    }
+    const body = tree.last(node)
+    const head = this.region(tree, node, tree.start(node), tree.start(body))
+    this.scopes.push(scope)
+    const text = `${head}${this.whole(tree, body)}`
+    this.scopes.pop()
+    return text
+  }
+
+  mut field(tree: Tree, node: i64): string {
+    if (!tree.has(node, HAS_VALUE)) return this.whole(tree, node)
+    const value = node - 1
+    const head = this.region(tree, node, tree.start(node), tree.start(value))
+    this.enter({})
+    const text = this.named(tree, value, tree.has(node, COMPUTED) ? "" : nameText(tree, keyOf(tree, node)))
+    this.leave()
+    return `${head}${text}${this.slice(tree, tree.end(value), tree.end(node))}`
+  }
+
+  /// `accessor a = 1` becomes `#a=1;get a(){return this.#a}set a(v){this.#a=v}`.
+  mut accessor(tree: Tree, node: i64): string {
+    const key = keyOf(tree, node)
+    const word = tree.has(node, STATIC) ? "static " : ""
+    const isPrivate = tree.kind(key) == Kind.PrivateName
+    let value = ""
+    if (tree.has(node, HAS_VALUE)) {
+      this.enter({})
+      value = `=${this.named(tree, node - 1, tree.has(node, COMPUTED) ? "" : nameText(tree, key))}`
+      this.leave()
+    }
+    if (isPrivate) return `${word}${tree.source(key)}${value};`
+    const name = `#${this.fresh(tree.kind(key) == Kind.Name ? tree.source(key) : "a")}`
+    let first = tree.source(key).clone()
+    let again = first.clone()
+    if (tree.has(node, COMPUTED)) {
+      const kept = this.temp()
+      first = `[${kept}=__$key(${this.code(tree, key)})]`
+      again = `[${kept}]`
+    }
+    return `${word}${name}${value};${word}get ${first}(){return this.${name}}${word}set ${again}(v){this.${name}=v}`
+  }
+
+  mut staticBlock(tree: Tree, node: i64): string {
+    this.enter({})
+    this.temps.push([])
+    const open = tree.text.indexOf("{", tree.start(node)) ?? 0
+    const text = `{${this.statements(tree, node, open + 1, tree.end(node) - 1, "")}${this.variables()}}`
+    this.leave()
+    return this.isLacking(STATIC_BLOCK) ? `static #${this.fresh("a")}=(()=>${text})();` : `static${text}`
+  }
+
+  /// Writes a class without all that is new in it: fields and private names go into the constructor, and what is static comes
+  /// behind it. If that needs more than the class, a function around it keeps the names apart, and lets it go if nobody uses it.
+  mut apart(tree: Tree, node: i64, name: string, isStatement: bool): string {
+    const parts = tree.parts(node)
+    let at = 0
+    while (tree.kind(parts[at]) == Kind.Decorator) at++
+    const isDecorated = at > 0
+    const own = tree.has(node, HAS_NAME) ? tree.source(parts[at]).clone() : ""
+    const parent = tree.has(node, HAS_PARENT) ? parts[parts.length - 2] : 0
+    const body = parts[parts.length - 1]
+    const members = tree.parts(body)
+    const hasDecorators = isDecorated || members.some(one => tree.kind(one) != Kind.StaticBlock && tree.kind(tree.firstPart(one)) == Kind.Decorator)
+    // What is worked out while the class is made has to stay in its order.
+    const hoists = hasDecorators || members.some(one => (tree.kind(one) == Kind.Field || tree.kind(one) == Kind.Accessor) && tree.has(one, COMPUTED) && !isSteady(tree, keyOf(tree, one)))
+    const isWaiting = isOutside(tree, node, Kind.Await)
+    const isYielding = isOutside(tree, node, Kind.Yield) || isWaiting && this.around().waits > 0
+    // Its own decorators are worked out where the class stands, so its name is that from outside.
+    let list = ""
+    for (let i = 0; i < at; i++) list += `${i == 0 ? "" : ","}${this.code(tree, parts[i] - 1)}`
+    let classDecorators = ""
+    if (isDecorated) {
+      classDecorators = this.fresh("list")
+      list = `[${list}]`
+    }
+    this.temps.push([])
+    const me = this.fresh("class")
+    let start = ""
+    let initials = ""
+    if (hasDecorators) initials = this.fresh("decorators")
+    let above = parent == 0 ? "" : this.code(tree, parent)
+    if (hoists && parent != 0) {
+      const kept = this.fresh("parent")
+      start += `let ${kept}=${above};`
+      above = kept
+    }
+    if (hasDecorators) start += `let ${initials}=__$decorators(${above});`
+
+    // ---- its private names ----
+    // If only the other fields have to go, those that are private stay, and only get their values in the constructor.
+    const keeps = !hasDecorators && !this.isLacking(PRIVATE_FIELD | PRIVATE_METHOD | PRIVATE_IN)
+    const hasBlocks = !this.isLacking(STATIC_BLOCK)
+    let scope: Scope = { isKept: keeps }
+    const brand = this.fresh("own")
+    const staticBrand = this.fresh("static")
+    let hasBrand = false
+    let hasStaticBrand = false
+    let stores = ""
+    for (const one of members) {
+      if (tree.kind(one) == Kind.StaticBlock) continue
+      const key = keyOf(tree, one)
+      if (tree.kind(key) != Kind.PrivateName) continue
+      const text = privateName(tree, key)
+      if (keeps) { scope.names.push({ name: text, store: "" }); continue }
+      const kind = tree.kind(one)
+      const isStatic = tree.has(one, STATIC)
+      if (kind == Kind.Field || kind == Kind.Accessor && tree.kind(tree.firstPart(one)) != Kind.Decorator) {
+        scope.names.push({ name: text.clone(), store: this.fresh(text), isField: true })
+        stores += `,${scope.names[scope.names.length - 1].store}=new WeakMap`
+        continue
+      }
+      if (isStatic) hasStaticBrand = true
+      else hasBrand = true
+      let place = scope.names.findIndex(known => known.name == text) ?? -1
+      if (place < 0) {
+        place = scope.names.length
+        scope.names.push({ name: text.clone(), store: isStatic ? staticBrand.clone() : brand.clone(), isMethod: kind == Kind.Method && (tree.flags(one) & 3) == 0 })
+      }
+      if (kind == Kind.Accessor || (tree.flags(one) & 3) != SET) scope.names[place].get = this.fresh(text)
+      if (kind == Kind.Accessor || (tree.flags(one) & 3) == SET) scope.names[place].set = this.fresh(text)
+    }
+    if (hasBrand) stores += `,${brand}=new WeakSet`
+    if (hasStaticBrand) stores += `,${staticBrand}=new WeakSet`
+    this.scopes.push(scope)
+    if (!keeps) this.hiding++
+    this.look()
+
+    // ---- its members ----
+    // In which place of the list each field with decorators has its own. The calls come in this order.
+    let decorated: i64[] = []
+    for (const isField of [false, true]) for (const isStatic of [true, false]) for (const one of members) {
+      const kind = tree.kind(one)
+      if (kind == Kind.StaticBlock || tree.kind(tree.firstPart(one)) != Kind.Decorator || (kind == Kind.Field) != isField || tree.has(one, STATIC) != isStatic) continue
+      decorated.push(one)
+    }
+    const calls: string[] = decorated.map(_ => "")
+    const slotOf = (one: i64): i64 => {
+      let slot = 4
+      for (const other of decorated) {
+        if (other == one) return slot
+        if (tree.kind(other) != Kind.Method) slot += 2
+      }
+      return -1
+    }
+    let make = 0
+    for (const one of members) if (tree.kind(one) == Kind.Method && (tree.flags(one) & 3) == CONSTRUCTOR) make = one
+    const collides = make != 0 && this.collides(tree, make, members)
+    let inside = ""
+    let hidden = ""
+    let fields = ""
+    let statics = ""
+    let isCalm = !hasDecorators && !hoists && (parent == 0 || tree.kind(parent) == Kind.Name)
+    this.temps.push([])
+    for (const one of members) {
+      const kind = tree.kind(one)
+      if (one == make) continue
+      if (keeps && kind == Kind.StaticBlock && hasBlocks) { inside += this.code(tree, one); isCalm = false; continue }
+      if (keeps && kind != Kind.StaticBlock && tree.kind(keyOf(tree, one)) == Kind.PrivateName && (kind != Kind.Field || tree.has(one, STATIC) || !tree.has(one, HAS_VALUE))) {
+        if (kind != Kind.Method && tree.has(one, HAS_VALUE) && !isQuiet(tree, one - 1)) isCalm = false
+        inside += `${this.code(tree, one)};`
+        continue
+      }
+      const isStatic = kind == Kind.StaticBlock || tree.has(one, STATIC)
+      const around: Around = isStatic && !(keeps && hasBlocks) ? { self: me.clone(), home: me.clone(), isField: true } : isStatic ? {} : { isField: true, home: collides ? `${me}.prototype` : "" }
+      if (kind == Kind.StaticBlock) {
+        isCalm = false
+        // Its variables belong to the class, not to a constructor.
+        const kept = this.temps.pop() ?? []
+        this.enter(around)
+        const open = tree.text.indexOf("{", tree.start(one)) ?? 0
+        const text = this.statements(tree, one, open + 1, tree.end(one) - 1, "")
+        statics += hasVar(tree, one) ? `(()=>{${text}})();` : `{${text}}`
+        this.leave()
+        this.temps.push(kept)
+        continue
+      }
+      const key = keyOf(tree, one)
+      const isPrivate = tree.kind(key) == Kind.PrivateName
+      const isComputed = tree.has(one, COMPUTED)
+      const flags = tree.flags(one)
+      const how = flags & 3
+      const variables = this.temps.pop() ?? []
+      // ---- decorators and name
+      let own = ""
+      const place = decorated.indexOf(one) ?? -1
+      if (place >= 0) {
+        let all = ""
+        for (const part of tree.parts(one)) if (tree.kind(part) == Kind.Decorator) all += `${all == "" ? "" : ","}${this.code(tree, part - 1)}`
+        own = this.fresh("list")
+        start += `let ${own}=[${all}];`
+      }
+      let title = !isComputed && tree.kind(key) == Kind.Name || isPrivate ? `"${tree.source(key)}"` : this.code(tree, key)
+      let written = isComputed ? `[${title}]` : tree.source(key).clone()
+      if (isComputed && !isSteady(tree, key) && hoists) {
+        const kept = this.fresh("key")
+        start += `let ${kept}=__$key(${title});`
+        title = kept.clone()
+        written = `[${kept}]`
+      }
+      if (tree.kind(key) == Kind.Number && place >= 0) title += `+""`
+      const known = isPrivate && !keeps ? this.hidden(tree, key) : null
+      if (isPrivate && keeps) inside += `${tree.source(key)};`
+      const word = isStatic ? "static " : ""
+      const bits = (isStatic ? 8 : 0) + (isPrivate ? 16 : 0)
+      if (kind == Kind.Method) {
+        const inner = tree.last(one)
+        const sign = this.isWaiting(tree, inner) ? "" : `${tree.has(inner, ASYNC) ? "async " : ""}${tree.has(inner, GENERATOR) ? "*" : ""}`
+        if (known != null) {
+          // Only a method in an object has this name and cannot be used with `new`.
+          const full = `"${how == GET ? "get " : how == SET ? "set " : ""}${tree.source(key)}"`
+          this.nextHome = isStatic ? me.clone() : `${me}.prototype`
+          const target = how == SET ? known.set : known.get
+          hidden += `,${target}={${sign}${full}${this.callable(tree, inner)}}[${full}]`
+          if (place >= 0) calls[place] = `${target}=__$decorate(${initials},${bits + (how == 0 ? 1 : how as i64 + 1)},${title},${own},${known.store},${target});`
+        } else {
+          inside += `${word}${how == GET ? "get " : how == SET ? "set " : ""}${sign}${written}${this.callable(tree, inner)}`
+          if (place >= 0) calls[place] = `__$decorate(${initials},${bits + (how == 0 ? 1 : how as i64 + 1)},${title},${own},${me});`
+        }
+        this.temps.push(variables)
+        continue
+      }
+      // ---- a field
+      const isAccessor = kind == Kind.Accessor
+      let store = ""
+      if (isAccessor && (known == null || !known.isField)) {
+        store = this.fresh(tree.kind(key) == Kind.Name || isPrivate ? tree.source(key) : "a")
+        stores += `,${store}=new WeakMap`
+        if (place < 0) inside += `${word}get ${written}(){return __$get(this,${store})}${word}set ${written}(v){__$set(this,${store},v)}`
+        else if (known != null) {
+          const pair = this.fresh("pair")
+          hidden += `,${known.get},${known.set},${pair}`
+          calls[place] = `${pair}=__$decorate(${initials},${bits + 4},${title},${own},${known.store},${store});${known.get}=${pair}.get;${known.set}=${pair}.set;`
+        } else {
+          calls[place] = `__$decorate(${initials},${bits + 4},${title},${own},${me},${store});`
+        }
+      } else if (place >= 0) calls[place] = `__$decorate(${initials},${bits + 5},${title},${own},${known == null ? me : known.store});`
+      const target = isStatic && !(keeps && hasBlocks) ? me.clone() : "this"
+      // Variables of a static field belong to the class, and others to the constructor.
+      let waiting: string[] = []
+      if (isStatic) waiting = variables
+      else this.temps.push(variables)
+      this.enter(around)
+      let value = "void 0"
+      if (tree.has(one, HAS_VALUE)) {
+        value = this.named(tree, one - 1, isComputed ? "" : nameText(tree, key))
+        if (isStatic && !isQuiet(tree, one - 1)) isCalm = false
+      }
+      this.leave()
+      if (isStatic) this.temps.push(waiting)
+      let more = ""
+      if (place >= 0) {
+        const slot = slotOf(one)
+        value = `__$run(${initials},${slot * 2},${target}${value == "void 0" ? "" : `,${value}`})`
+        more = `__$run(${initials},${slot * 2 + 3},${target});`
+      }
+      let text = ""
+      if (isPrivate && keeps) text = `this.${tree.source(key)}=${value};`
+      else if (store != "") text = `__$add(${target},${store},${value});`
+      else if (known != null) text = `__$add(${target},${known.store},${value});`
+      else if (this.assigns && place < 0) text = `${target}${isComputed || tree.kind(key) != Kind.Name ? `[${title}]` : `.${tree.source(key)}`}=${value};`
+      else text = `__$field(${target},${title},${value});`
+      if (isStatic && keeps && hasBlocks) inside += `static{${text}}`
+      else if (isStatic) statics += text + more
+      else fields += text + more
+    }
+
+    // ---- the constructor ----
+    let first = hasBrand ? `__$add(this,${brand});` : ""
+    if (decorated.some(one => tree.kind(one) != Kind.Field && !tree.has(one, STATIC))) first += `__$run(${initials},5,this);`
+    fields = first + fields
+    const variables = this.variables()
+    if (variables != "") fields = `${variables.slice(1, variables.length)}${fields}`
+    if (collides && fields != "") {
+      const kept = this.fresh("fields")
+      hidden += `,${kept}=function(){${fields}}`
+      fields = `${kept}.call(this);`
+    }
+    if (make != 0) inside = `constructor${this.constructed(tree, tree.last(make), fields, parent != 0)}${inside}`
+    else if (fields != "") inside = `constructor(${parent != 0 ? ")" : ")"}{${parent != 0 ? "super(...arguments);" : ""}${fields}}${inside}`
+    this.scopes.pop()
+    if (!keeps) this.hiding--
+    this.look()
+
+    // ---- all together ----
+    let end = ""
+    for (const call of calls) end += call
+    if (isDecorated) end += `${own == "" ? "" : `${own}=`}${me}=__$decorate(${initials},0,${JSON.stringify(own == "" ? name : own)},${classDecorators},${me});`
+    else if (hasDecorators) end += `__$metadata(${initials},${me});`
+    if (decorated.some(one => tree.kind(one) != Kind.Field && tree.has(one, STATIC))) end += `__$run(${initials},3,${me});`
+    if (hasStaticBrand) end += `__$add(${me},${staticBrand});`
+    end += statics
+    if (isDecorated) end += `__$run(${initials},1,${me});`
+    const names = stores + hidden
+    const isNamed = own != "" && !isDecorated
+    const text = `class ${isNamed ? own : ""}${above == "" ? "" : `${isNamed ? " " : ""}extends ${above}`}{${inside}}`
+    if (start == "" && names == "" && end == "") {
+      // Only the constructor is new.
+      const mine = this.temps.pop() ?? []
+      for (const one of mine) this.temps[this.temps.length - 1].push(one.clone())
+      return text
+    }
+    if (stores != "") start = `let ${stores.slice(1, stores.length)};${start}`
+    if (hidden != "") start += `let ${hidden.slice(1, hidden.length)};`
+    const title = JSON.stringify(own == "" ? name : own)
+    const isUsed = end.includes(me) || names.includes(me) || text.includes(me)
+    let result = own == "" ? me.clone() : own.clone()
+    if (isNamed) start += `${text}${isUsed ? `let ${me}=${own};` : ""}`
+    else {
+      const value = title == "\"\"" ? `(0,${text})` : `{${title}:${text}}[${title}]`
+      start += own == "" ? `let ${me}=${value};` : `let ${me};let ${own}=${me}=${value};`
+    }
+    const inner = `{${start}${end}return ${result}${this.variables()}}`
+    let all = `((${classDecorators})=>${inner})(${list})`
+    if (isYielding) all = `(yield*(function*(${classDecorators})${inner}).call(${this.selfText()}${isDecorated ? "," : ""}${list}))`
+    else if (isWaiting) all = `(await(async(${classDecorators})=>${inner})(${list}))`
+    else if (isCalm) all = `/* @__PURE__ */${all}`
+    return isStatement ? `let ${own}=${all};` : all
+  }
+
+  /// The constructor from its parenthesis on. `fields` run at its start, or as soon as there is a `this`.
+  mut constructed(tree: Tree, node: i64, fields: string, isDerived: bool): string {
+    if (fields == "" || !isDerived) {
+      this.nextStart = fields.clone()
+      return this.callable(tree, node)
+    }
+    let count = 0
+    let only = 0
+    let at = node - 1
+    while (at > tree.nodes[node].first as i64) {
+      const kind = tree.kind(at)
+      if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.ClassBody) { at = tree.nodes[at].first as i64 - 1; continue }
+      if (kind == Kind.Call && tree.kind(tree.firstPart(at)) == Kind.Super) { count++; only = at }
+      at--
+    }
+    const body = tree.last(node)
+    if (count == 1 && tree.kind(only + 1) == Kind.ExpressionStatement && tree.parts(body).includes(only + 1)) {
+      const before = this.afterNode
+      const text = this.afterText
+      this.afterNode = only + 1
+      this.afterText = fields.clone()
+      const made = this.callable(tree, node)
+      this.afterNode = before
+      this.afterText = text
+      return made
+    }
+    const name = this.fresh("super")
+    this.nextStart = `let ${name}=(...a)=>{super(...a);${fields}return this};`
+    this.nextParent = name
+    return this.callable(tree, node)
+  }
+
+  /// Whether a value of a field uses a name that means something else in the constructor.
+  collides(tree: Tree, make: i64, members: i64[]): bool {
+    const inner = tree.last(make)
+    let spans: Span[] = []
+    const parts = tree.parts(inner)
+    for (let i = 0; i < parts.length - 1; i++) bound(tree, parts[i], mut spans)
+    let at = parts[parts.length - 1]
+    while (at > tree.nodes[parts[parts.length - 1]].first as i64) {
+      const kind = tree.kind(at)
+      if (kind == Kind.Function || kind == Kind.Class) for (const part of tree.parts(at)) if (tree.kind(part) == Kind.Name) { bound(tree, part, mut spans); break }
+      if (kind == Kind.Declarator) bound(tree, tree.firstPart(at), mut spans)
+      if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.Arrow || kind == Kind.ClassBody) at = tree.nodes[at].first as i64 - 1
+      else at--
+    }
+    if (spans.length == 0) return false
+    for (const one of members) {
+      if (tree.kind(one) != Kind.Field && tree.kind(one) != Kind.Accessor || !tree.has(one, HAS_VALUE) || tree.has(one, STATIC)) continue
+      for (let node = tree.nodes[one - 1].first as i64; node < one; node++) {
+        if (tree.kind(node) != Kind.Name || tree.kind(node + 1) == Kind.Member && tree.last(node + 1) == node) continue
+        const text = tree.source(node)
+        if (spans.some(span => span.of(tree.text) == text)) return true
+      }
+    }
+    return false
+  }
+}
+
+// ---- about nodes ----
+
+/// What `part` of `node` keeps for itself: `this` in a function is not that of the place around it.
+function hiddenBy(tree: Tree, node: i64, part: i64): u64 {
+  const kind = tree.kind(part)
+  if (kind == Kind.Function || kind == Kind.FunctionExpression || kind == Kind.StaticBlock) return THIS | SUPER | TARGET | AWAITS | ARGUMENTS | YIELD_ALL
+  const own: u64 = kind == Kind.Arrow ? AWAITS | YIELD_ALL : 0
+  return (tree.kind(node) == Kind.Field || tree.kind(node) == Kind.Accessor) && tree.has(node, HAS_VALUE) && part == node - 1 ? own | THIS | SUPER | TARGET : own
+}
+
+/// Where a node begins, with the decorators that stand in front of an `export`.
+function leftOf(tree: Tree, node: i64): i64 {
+  const start = tree.start(node)
+  const first = tree.start(tree.nodes[node].first as i64)
+  if (first >= start) return start
+  // The decorator itself begins before its first part.
+  let at = node
+  while (tree.kind(at) != Kind.Decorator && tree.last(at) != 0) at = tree.firstPart(at)
+  return tree.start(at)
+}
+
+function isLong(kind: Kind): bool {
+  return kind == Kind.Binary || kind == Kind.Logical || kind == Kind.Member || kind == Kind.Index || kind == Kind.Call || kind == Kind.Tagged
+}
+
+/// Asking for it a second time gives the same, and does nothing.
+function isSimple(tree: Tree, node: i64): bool { return tree.kind(node) == Kind.Name || tree.kind(node) == Kind.This }
+
+function privateName(tree: Tree, node: i64): string { return tree.has(node, ESCAPED) ? unescaped(tree.source(node)) : tree.source(node).clone() }
+
+function hasSpread(tree: Tree, node: i64): bool {
+  for (let part = tree.last(node); part != 0; part = tree.before(node, part)) if (tree.kind(part) == Kind.Spread) return true
+  return false
+}
+
+/// `__proto__: a`, which is no property.
+function isPrototype(tree: Tree, node: i64): bool {
+  if (tree.kind(node) != Kind.Property || (tree.flags(node) & (COMPUTED | SHORTHAND | 3)) != 0) return false
+  const key = tree.source(tree.firstPart(node))
+  return key == "__proto__" || key == "\"__proto__\"" || key == "'__proto__'"
+}
+
+/// `import.meta.env?.A`: the first is always there, and a build looks for these words.
+function mayMiss(tree: Tree, node: i64): bool { return tree.has(node, OPTIONAL) && tree.source(tree.firstPart(node)) != "import.meta.env" }
+
+function isNameless(tree: Tree, node: i64): bool { return tree.kind(node) == Kind.ClassExpression && !tree.has(node, HAS_NAME) }
+
+/// The name that a key gives to a function or a class.
+function nameText(tree: Tree, key: i64): string {
+  const text = tree.source(key)
+  if (tree.kind(key) == Kind.String) return text.slice(1, text.length - 1).clone()
+  return tree.kind(key) == Kind.Name || tree.kind(key) == Kind.PrivateName || tree.kind(key) == Kind.Number ? text.clone() : ""
+}
+
+/// A key in brackets that is the same each time, so it can stand where the field is made.
+function isSteady(tree: Tree, key: i64): bool {
+  return tree.kind(key) == Kind.String || tree.kind(key) == Kind.Number || tree.kind(key) == Kind.Member && tree.source(key).startsWith("Symbol.")
+}
+
+/// A value that does nothing when it is worked out.
+function isQuiet(tree: Tree, node: i64): bool {
+  switch (tree.kind(node)) {
+    case Kind.Name: case Kind.Null: case Kind.True: case Kind.False: case Kind.Number: case Kind.BigInt: case Kind.String: case Kind.Regex:
+    case Kind.FunctionExpression: case Kind.Arrow: case Kind.Hole: return true
+    case Kind.Paren: case Kind.Unary: return !tree.source(node).startsWith("delete") && isQuiet(tree, node - 1)
+    case Kind.Array: case Kind.Object: return tree.parts(node).every(part => isQuiet(tree, part))
+    case Kind.Property: return !tree.has(node, COMPUTED) && isQuiet(tree, node - 1)
+    default: return false
+  }
+}
+
+function hasVar(tree: Tree, node: i64): bool {
+  for (let at = tree.nodes[node].first as i64; at < node; at++) if (tree.kind(at) == Kind.Variables && (tree.flags(at) & 7) == VAR || tree.kind(at) == Kind.Function) return true
+  return false
+}
+
+/// Whether there is an `await` or `yield` in the head or in the keys of a class.
+function isOutside(tree: Tree, node: i64, kind: Kind): bool {
+  let at = node - 1
+  const first = tree.nodes[node].first as i64
+  while (at >= first) {
+    const own = tree.kind(at)
+    if (own == Kind.Function || own == Kind.FunctionExpression || own == Kind.Arrow || own == Kind.StaticBlock) { at = tree.nodes[at].first as i64 - 1; continue }
+    if (own == kind) return true
+    at--
+  }
+  return false
+}
+
+/// Where the comma behind the last argument or parameter is, or 0.
+function commaOf(tree: Tree, node: i64): i64 {
+  const kind = tree.kind(node)
+  const isCall = kind == Kind.Call || kind == Kind.New
+  if (!isCall && kind != Kind.Function && kind != Kind.FunctionExpression && kind != Kind.Arrow) return 0
+  const last = isCall ? tree.last(node) : tree.before(node, tree.last(node))
+  if (last == 0 || isCall && last == tree.firstPart(node)) return 0
+  const at = skip(tree.text, tree.end(last))
+  return tree.text[at] == "," ? at : 0
+}
+
+/// The next byte that is neither space nor comment.
+function skip(text: string, from: i64): i64 {
+  let at = from
+  while (at < text.length) {
+    if (text[at] <= " ") at++
+    else if (text[at] == "/" && at + 1 < text.length && text[at + 1] == "/") at = text.indexOf("\n", at) ?? text.length
+    else if (text[at] == "/" && at + 1 < text.length && text[at + 1] == "*") at = (text.indexOf("*/", at + 2) ?? text.length - 2) + 2
+    else break
+  }
+  return at
+}
+
+/// Where the statements of a `case` begin at the earliest.
+function skipCase(tree: Tree, node: i64): i64 {
+  const first = tree.firstPart(node)
+  // Its flag says whether there is a value.
+  return first != 0 && (tree.flags(node) & 2) != 0 ? tree.end(first) : tree.start(node)
+}
+
+// ---- from outside ----
+
+/// The same with the functions that it calls, for code that cannot see those of a chunk.
+export function withHelpers(made: Lowered): string {
+  return `${made.text.slice(0, made.head)}${made.head > 0 ? ";" : ""}${declared(helpersIn(made.text), [])}${made.text.slice(made.head, made.text.length)}`
+}
+
+/// For a module that is developed. If nothing is new in it, `text` is what it was.
+export function lowerText(text: string, lacks: u64, target: string, fields: Fields, deepest: i64): Lowered {
+  const made = lower(parse(text.clone(), Language.JavaScript, Goal.Module, deepest), lacks, target, fields, false)
+  if (made == null) return { text: text.clone() }
+  return made.error != "" ? { error: made.error.clone() } : { text: withHelpers(made) }
+}
+
+/// Whether a browser lacks what the bundler itself writes.
+export function isOld(lacks: u64): bool { return (lacks & (CHAIN | SPREAD)) != 0 }
+
+/// How deep a tree may be for the stack of a light task.
+const SHALLOW = 40
+
+function isDeep(tree: Tree): bool {
+  const depths: i32[] = Array.withRoom(tree.nodes.length)
+  for (const _ of tree.nodes) depths.push(0)
+  for (let node = tree.nodes.length - 1; node > 0; node--) {
+    const own = depths[node]
+    if (own > SHALLOW) return true
+    const kind = tree.kind(node)
+    for (let part = tree.last(node); part != 0; part = tree.before(node, part)) depths[part] = own + (isLong(kind) && tree.before(node, part) == 0 ? 0 : 1)
+  }
+  return false
+}
+
+/// Rewrites a module, or gives `null` if there is nothing in it that `all` has.
+export function lower(tree: Tree, all: u64, target: string, fields: Fields, marked: bool): Lowered | null {
+  const lacks = fields == Fields.Given ? all | FIELD | STATIC_FIELD : all
+  const assigns = fields != Fields.Defined
+  // Most files need nothing, so this goes through the nodes once, and only asks further where it could matter.
+  let watched: bool[256]
+  for (let kind = 0; kind < 256; kind++) watched[kind] = false
+  for (const one of WATCHES) if ((one.bits & lacks) != 0) watched[one.kind as i64] = true
+  let found = false
+  for (let node = 1; node < tree.nodes.length; node++) {
+    if (!watched[tree.nodes[node].kind as i64]) continue
+    if ((ownOf(tree, node, lacks) & lacks) != 0) { found = true; break }
+  }
+  if ((lacks & TOP_WAIT) != 0) {
+    const place = waitOutside(tree)
+    if (place != 0) {
+      let work: Lower = { lacks, target, assigns, marked, below: [], names: new Map(), counts: new Map() }
+      work.fail(tree, place, TOP_WAIT)
+      return { error: problemAt(tree.text, work.at, work.message) }
+    }
+  }
+  if (!found) return null
+  if (!isDeep(tree)) return rewritten(tree, lacks, target, assigns, marked)
+  const group = new Group()
+  const made = group.thread(() => rewritten(tree, lacks, target, assigns, marked))
+  return made.join()
+}
+
+function rewritten(tree: Tree, lacks: u64, target: string, assigns: bool, marked: bool): Lowered {
+  let work: Lower = { lacks, target, assigns, marked: marked && !tree.text.includes("\x01"), below: Array.withRoom(tree.nodes.length), names: new Map(), counts: new Map() }
+  for (let node = 0; node < tree.nodes.length; node++) {
+    let all: u64 = 0
+    if (node > 0) {
+      all = ownOf(tree, node, lacks)
+      for (let part = tree.last(node); part != 0; part = tree.before(node, part)) all |= work.below[part] & ~hiddenBy(tree, node, part)
+      if (tree.kind(node) == Kind.Name && !work.names.has(tree.source(node))) work.names.set(tree.source(node).clone(), true)
+      else if (tree.kind(node) == Kind.PrivateName) work.names.set(tree.source(node).slice(1, tree.source(node).length).clone(), true)
+    }
+    work.below.push(all)
+  }
+  work.temps.push([])
+  work.enter({})
+  let text = work.statements(tree, tree.root(), 0, tree.text.length, "")
+  const variables = work.variables()
+  if (variables != "") text += `\n${variables}`
+  if (work.at >= 0) return { error: problemAt(tree.text, work.at, work.message) }
+  // Nothing in front of these has changed.
+  let head = 0
+  for (const one of tree.parts(tree.root())) {
+    if (tree.kind(one) != Kind.Hashbang && !(tree.kind(one) == Kind.ExpressionStatement && tree.has(one, DIRECTIVE))) break
+    head = tree.end(one)
+  }
+  if (!work.marked) return { text, head, doubt: work.doubt }
+  let made = unmarked(text)
+  made.head = head
+  made.doubt = work.doubt
+  return made
+}
+
+/// Takes the marks out of a text, and says where they were.
+function unmarked(text: string): Lowered {
+  let out = ""
+  const moves: Mark[] = []
+  let at = 0
+  while (true) {
+    const next = text.indexOf("\x01", at) ?? text.length
+    out.push(text.slice(at, next))
+    if (next == text.length) return { text: out, moves }
+    const end = text.indexOf("\x02", next) ?? next
+    moves.push({ to: out.length as u32, from: (parseInt(text.slice(next + 1, end)) ?? 0) as u32, isName: false })
+    at = end + 1
+  }
+}
+
+/// Where a text was that has moved twice: `later` leads into the text that `earlier` starts from.
+export function composed(later: Mark[], earlier: Mark[]): Mark[] {
+  if (earlier.length == 0) return later.map(x => x)
+  const out: Mark[] = []
+  for (let i = 0; i < later.length; i++) {
+    const { to, from } = later[i]
+    const size = i + 1 < later.length ? later[i + 1].to - to : 0xffffffff as u32 - to
+    let low = 0
+    let high = earlier.length
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (earlier[middle].to <= from) low = middle + 1
+      else high = middle
+    }
+    out.push({ to, from: low == 0 ? from : earlier[low - 1].from + (from - earlier[low - 1].to), isName: false })
+    for (; low < earlier.length && earlier[low].to - from < size; low++) out.push({ to: to + (earlier[low].to - from), from: earlier[low].from, isName: false })
+  }
+  return out
+}

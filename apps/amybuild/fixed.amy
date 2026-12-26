@@ -1,0 +1,82 @@
+//! Constants that a module offers to others. Pure.
+
+import { CONST, HAS_DECLARATION, Kind, Tree } from "../jsparse/tree"
+import { Fixed } from "./script"
+
+/// What a module exports that never changes and is short. Pure.
+export function fixedOf(tree: Tree): Fixed[] {
+  const all: Fixed[] = []
+  const inside: Fixed[] = []
+  for (const part of tree.parts(tree.root())) {
+    const kind = tree.kind(part)
+    if (kind == Kind.ExportDefault) {
+      const value = shortOf(tree, tree.last(part))
+      if (value != "") all.push({ name: "default", value })
+      continue
+    }
+    const isExport = kind == Kind.ExportNamed && tree.has(part, HAS_DECLARATION)
+    const node = isExport ? tree.last(part) : part
+    if (isExport && tree.kind(node) == Kind.Variables && (tree.flags(node) & 7) != CONST) {
+      for (const one of tree.parts(node)) {
+        const name = tree.firstPart(one)
+        if (tree.kind(name) != Kind.Name || tree.last(one) == name) continue
+        const value = shortOf(tree, tree.last(one))
+        const writers = value == "" ? null : writersOf(tree, tree.source(name))
+        if (writers != null) all.push({ name: tree.source(name).clone(), value, writers })
+      }
+      continue
+    }
+    if (tree.kind(node) == Kind.Variables && (tree.flags(node) & 7) == CONST) {
+      for (const one of tree.parts(node)) {
+        const name = tree.firstPart(one)
+        if (tree.kind(name) != Kind.Name || tree.last(one) == name) continue
+        const value = shortOf(tree, tree.last(one))
+        if (value == "") continue
+        if (isExport) all.push({ name: tree.source(name).clone(), value })
+        else inside.push({ name: tree.source(name).clone(), value })
+      }
+    } else if (kind == Kind.ExportNamed && inside.length > 0) {
+      for (const one of tree.parts(part)) {
+        if (tree.kind(one) != Kind.ExportSpecifier) continue
+        const at = inside.findIndex(fixed => fixed.name == tree.source(tree.firstPart(one)))
+        if (at != null) all.push({ name: tree.source(tree.last(one)).clone(), value: inside[at].value.clone() })
+      }
+    }
+  }
+  return all
+}
+
+/// The exported functions that give `name` another value, or `null` if somebody else does, or if the module calls one itself.
+function writersOf(tree: Tree, name: string): string[] | null {
+  const writers: string[] = []
+  for (const part of tree.parts(tree.root())) {
+    let writes = false
+    for (let node = tree.nodes[part].first as i64; node < part; node++) {
+      const kind = tree.kind(node)
+      if ((kind == Kind.Assign || kind == Kind.Update) && tree.source(tree.firstPart(node)) == name) writes = true
+      // `[a, b] = c` and `for (a of b)` say it in other ways.
+      if (kind == Kind.ArrayPattern || kind == Kind.ObjectPattern || kind == Kind.ForIn || kind == Kind.ForOf) {
+        if (tree.source(node).includes(name)) writes = true
+      }
+    }
+    if (!writes) continue
+    const inner = tree.kind(part) == Kind.ExportNamed && tree.has(part, HAS_DECLARATION) ? tree.last(part) : part
+    if (tree.kind(inner) != Kind.Function || inner == part) return null
+    writers.push(tree.source(tree.firstPart(inner)).clone())
+  }
+  for (const writer of writers) {
+    let count = 0
+    for (let node = 1; node < tree.nodes.length; node++) if (tree.kind(node) == Kind.Name && tree.source(node) == writer) count++
+    if (count != 1) return null
+  }
+  return writers
+}
+
+/// A value that takes no more room than its name, or nothing.
+function shortOf(tree: Tree, node: i64): string {
+  switch (tree.kind(node)) {
+    case Kind.True: case Kind.False: case Kind.Null: return tree.source(node).clone()
+    case Kind.Number: return tree.end(node) - tree.start(node) <= 4 ? tree.source(node).clone() : ""
+    default: return ""
+  }
+}

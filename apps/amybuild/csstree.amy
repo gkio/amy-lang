@@ -1,0 +1,337 @@
+//! Style sheets as rules and declarations: `treeOf` reads one, and `printTree` writes it, small or for people. Pure. Values
+//! and selectors stay texts here; what they mean is the business of `cssvalues` and `cssselect`. What is no proper CSS is
+//! kept as it stands.
+
+export enum Kind {
+  /// `a { }`: `head` is the selector.
+  Style,
+  /// `@media x { }` and others that have rules in them: `name` is `media`, `head` is `x`.
+  Group,
+  /// `@font-face { }` and others with declarations of their own, which are no properties of an element.
+  Values,
+  Frames,
+  /// `from { }` in `@keyframes`.
+  Frame,
+  /// Declarations that stand behind a nested rule, or directly in a nested `@media`.
+  Loose,
+  /// `@import x;` and all that has no block.
+  Statement,
+  /// What nobody here understands, in `head`, and written as it was.
+  Raw,
+}
+
+/// Without a name, `value` is something that is no proper declaration, such as `*zoom: 1`.
+export struct Decl { name: string, value: string, important: bool = false }
+
+export struct Rule { kind: Kind, name: string = "", head: string = "", decls: Decl[] = [], rules: Rule[] = [] }
+
+/// `comments` are those with `/*!`, which have to stay.
+export struct Tree { rules: Rule[] = [], comments: string[] = [] }
+
+/// What is nested deeper than this stays as it was written.
+const DEEP = 100
+
+struct Reader { text: string, at: i64 = 0, comments: string[] = [] }
+
+export function treeOf(text: string): Tree {
+  let reader: Reader = { text: text.clone() }
+  let rules: Rule[] = []
+  // Outside of all rules, there are none.
+  let none: Decl[] = []
+  while (true) {
+    space(mut reader)
+    if (reader.at >= text.length) break
+    if (text.slice(reader.at, text.length).startsWith("<!--")) { reader.at += 4; continue }
+    if (text.slice(reader.at, text.length).startsWith("-->")) { reader.at += 3; continue }
+    if (text[reader.at] == ";") { reader.at++; continue }
+    item(mut reader, 0, mut rules, mut none, Kind.Group)
+  }
+  let { comments } = reader
+  return { rules, comments }
+}
+
+/// Behind spaces and comments. Those that have to stay are kept.
+function space(mut reader: Reader) {
+  const text = reader.text
+  while (reader.at < text.length) {
+    if (text[reader.at] <= " ") reader.at++
+    else if (text[reader.at] == "/" && reader.at + 1 < text.length && text[reader.at + 1] == "*") {
+      const end = over(text, reader.at)
+      if (reader.at + 2 < text.length && text[reader.at + 2] == "!" && !reader.comments.includes(text.slice(reader.at, end))) reader.comments.push(text.slice(reader.at, end).clone())
+      reader.at = end
+    } else break
+  }
+}
+
+/// Behind a comment, a text in quotes, an escaped byte, or a pair of brackets that starts at `at`. Else the next byte.
+export function over(text: string, at: i64): i64 {
+  const byte = text[at]
+  const size = text.length
+  if (byte == "\\") return at + 2 < size ? at + 2 : size
+  if (byte == "/" && at + 1 < size && text[at + 1] == "*") return (text.indexOf("*/", at + 2) ?? size - 2) + 2
+  if (byte == "\"" || byte == "'") {
+    let i = at + 1
+    while (i < size && text[i] != byte) i += text[i] == "\\" ? 2 : 1
+    return i < size ? i + 1 : size
+  }
+  if (byte != "(" && byte != "[") return at + 1
+  if (byte == "(" && at >= 3 && isWord(text.slice(at - 3, at), "url")) {
+    let i = at + 1
+    while (i < size && text[i] <= " ") i++
+    if (i < size && text[i] != "\"" && text[i] != "'") {
+      while (i < size && text[i] != ")") i += text[i] == "\\" ? 2 : 1
+      return i < size ? i + 1 : size
+    }
+  }
+  const close: u8 = byte == "(" ? 0x29 : 0x5d
+  // An open bracket must not swallow the rest of the file one byte at a time in each other.
+  let depth = 1
+  let i = at + 1
+  while (i < size) {
+    const here = text[i]
+    if (here == byte) { depth++; i++ }
+    else if (here == close) {
+      depth--
+      i++
+      if (depth == 0) return i
+    }
+    else if (here == "\"" || here == "'" || here == "\\" || here == "/") i = over(text, i)
+    else i++
+  }
+  return size
+}
+
+/// Whether `text` is `word`, which has only small letters, in any case.
+export function isWord(text: string, word: string): bool {
+  if (text.length != word.length) return false
+  for (let i = 0; i < text.length; i++) if (text[i] != word[i] && !(text[i] >= "A" && text[i] <= "Z" && (text[i] | 32) == word[i])) return false
+  return true
+}
+
+/// With small letters from A to Z.
+export function lower(text: string): string {
+  let first = 0
+  while (first < text.length && !(text[first] >= "A" && text[first] <= "Z")) first++
+  if (first == text.length) return text.clone()
+  const letters = "abcdefghijklmnopqrstuvwxyz"
+  let out = text.slice(0, first).clone()
+  let from = first
+  for (let i = first; i < text.length; i++) {
+    if (text[i] < "A" || text[i] > "Z") continue
+    out.push(text.slice(from, i))
+    const at = text[i] as i64 - 65
+    out.push(letters.slice(at, at + 1))
+    from = i + 1
+  }
+  out.push(text.slice(from, text.length))
+  return out
+}
+
+export function isNameByte(byte: u8): bool {
+  return (byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || byte == "-" || byte == "_" || byte == "\\" || byte > 127
+}
+
+/// Behind the name that starts at `at`.
+export function nameEnd(text: string, at: i64): i64 {
+  let i = at
+  while (i < text.length && isNameByte(text[i])) i += text[i] == "\\" ? 2 : 1
+  return i < text.length ? i : text.length
+}
+
+/// Reads one rule or declaration into `rules` or `decls`. `around` is what it stands in.
+function item(mut reader: Reader, depth: i64, mut rules: Rule[], mut decls: Decl[], around: Kind) {
+  const text = reader.text
+  const start = reader.at
+  if (text[start] == "@") { atRule(mut reader, depth, mut rules, around); return }
+  const nameTo = nameEnd(text, start)
+  const isCustom = depth > 0 && text.slice(start, nameTo).startsWith("--") && nameTo < text.length && text[nameTo] == ":"
+  let at = start
+  while (at < text.length) {
+    const byte = text[at]
+    if (byte == "{") {
+      if (!isCustom) break
+      at = closed(text, at)
+      continue
+    }
+    if (depth > 0 && (byte == ";" || byte == "}")) break
+    at = byte == "\"" || byte == "'" || byte == "\\" || byte == "(" || byte == "[" || byte == "/" ? over(text, at) : at + 1
+  }
+  if (at >= text.length || text[at] != "{") {
+    // Outside of all rules, this is nothing.
+    if (depth > 0) declaration(text.slice(start, at), mut decls)
+    reader.at = at < text.length && text[at] == ";" ? at + 1 : at
+    return
+  }
+  const kind = around == Kind.Frames ? Kind.Frame : Kind.Style
+  if (depth >= DEEP) { raw(mut reader, closed(text, at), mut rules); return }
+  let rule: Rule = { kind, head: text.slice(start, at).trim().clone() }
+  reader.at = at + 1
+  body(mut reader, depth + 1, mut rule)
+  rules.push(rule)
+}
+
+/// Behind the brace that ends what starts at `at`.
+function closed(text: string, at: i64): i64 {
+  let depth = 0
+  let i = at
+  while (i < text.length) {
+    const byte = text[i]
+    if (byte == "{") depth++
+    if (byte == "}") {
+      depth--
+      if (depth == 0) return i + 1
+    }
+    i = byte == "{" || byte == "}" ? i + 1 : over(text, i)
+  }
+  return text.length
+}
+
+function raw(mut reader: Reader, end: i64, mut rules: Rule[]) {
+  rules.push({ kind: Kind.Raw, head: reader.text.slice(reader.at, end).trim().clone() })
+  reader.at = end
+}
+
+/// All up to the closing brace, and behind it.
+function body(mut reader: Reader, depth: i64, mut rule: Rule) {
+  let loose: Decl[] = []
+  while (true) {
+    space(mut reader)
+    const byte: u8 = reader.at < reader.text.length ? reader.text[reader.at] : 0x7d
+    if (byte == ";") { reader.at++; continue }
+    if (byte == "}") break
+    const count = rule.rules.length
+    // What stands in front of all rules is of this one. The rest keeps its place.
+    if (count == 0 && rule.kind != Kind.Group) item(mut reader, depth, mut rule.rules, mut rule.decls, rule.kind)
+    else {
+      let made: Rule[] = []
+      item(mut reader, depth, mut made, mut loose, rule.kind)
+      if (made.length > 0) settle(mut loose, mut rule.rules)
+      while (made.length > 0) {
+        const one = made.pop()
+        if (one != null) rule.rules.push(one)
+      }
+    }
+  }
+  settle(mut loose, mut rule.rules)
+  if (reader.at < reader.text.length) reader.at++
+}
+
+function settle(mut loose: Decl[], mut rules: Rule[]) {
+  if (loose.length == 0) return
+  let rule: Rule = { kind: Kind.Loose }
+  for (const decl of loose) rule.decls.push({ name: decl.name.clone(), value: decl.value.clone(), important: decl.important })
+  loose.clear()
+  rules.push(rule)
+}
+
+function declaration(text: string, mut decls: Decl[]) {
+  const end = nameEnd(text, 0)
+  let at = end
+  while (at < text.length && (text[at] <= " " || text[at] == "/" && at + 1 < text.length && text[at + 1] == "*")) at = text[at] == "/" ? over(text, at) : at + 1
+  if (end == 0 || at >= text.length || text[at] != ":") {
+    if (text.trim() != "") decls.push({ name: "", value: text.trim().clone() })
+    return
+  }
+  const isCustom = text.startsWith("--")
+  let value = text.slice(at + 1, text.length).trim()
+  let important = false
+  if (value.length >= 10 && isWord(value.slice(value.length - 9, value.length), "important")) {
+    let mark = value.length - 9
+    while (mark > 0 && value[mark - 1] <= " ") mark--
+    if (mark > 0 && value[mark - 1] == "!") {
+      important = true
+      value = value.slice(0, mark - 1).trimEnd()
+    }
+  }
+  decls.push({ name: isCustom ? text.slice(0, end).clone() : lower(text.slice(0, end)), value: value.clone(), important })
+}
+
+function atRule(mut reader: Reader, depth: i64, mut rules: Rule[], around: Kind) {
+  const text = reader.text
+  const start = reader.at
+  const nameTo = nameEnd(text, start + 1)
+  const name = lower(text.slice(start + 1, nameTo))
+  let at = nameTo
+  while (at < text.length && text[at] != ";" && text[at] != "{" && !(depth > 0 && text[at] == "}")) at = over(text, at)
+  const head = text.slice(nameTo, at < text.length ? at : text.length).trim().clone()
+  if (at >= text.length || text[at] != "{") {
+    rules.push({ kind: Kind.Statement, name, head })
+    reader.at = at < text.length && text[at] == ";" ? at + 1 : at
+    return
+  }
+  const isBox = around == Kind.Values && (name.startsWith("top-") || name.startsWith("bottom-") || name.startsWith("left-") || name.startsWith("right-"))
+  const kind = isBox ? Kind.Values : kindOf(name)
+  if (kind == Kind.Raw || depth >= DEEP) { raw(mut reader, closed(text, at), mut rules); return }
+  let rule: Rule = { kind, name, head }
+  reader.at = at + 1
+  body(mut reader, depth + 1, mut rule)
+  rules.push(rule)
+}
+
+function kindOf(name: string): Kind {
+  switch (name) {
+    case "media": case "supports": case "layer": case "container": case "scope": case "starting-style": case "-moz-document": return Kind.Group
+    case "font-face": case "page": case "property": case "counter-style": case "position-try": case "font-palette-values": case "view-transition": case "viewport": case "-ms-viewport": return Kind.Values
+    case "keyframes": case "-webkit-keyframes": case "-moz-keyframes": case "-o-keyframes": return Kind.Frames
+    default: return Kind.Raw
+  }
+}
+
+/// The text of a tree: as small as it gets, or with a line for each declaration.
+export function printTree(tree: Tree, isSmall: bool): string {
+  let out = ""
+  let from = 0
+  // Nothing may stand in front of it.
+  while (from < tree.rules.length && tree.rules[from].name == "charset") { writeRule(tree.rules[from], isSmall, 0, true, mut out); from++ }
+  for (const comment of tree.comments) {
+    out.push(comment)
+    out.push("\n")
+  }
+  for (let i = from; i < tree.rules.length; i++) writeRule(tree.rules[i], isSmall, 0, i + 1 == tree.rules.length, mut out)
+  return out
+}
+
+function writeRule(rule: Rule, isSmall: bool, depth: i64, isLast: bool, mut out: string) {
+  // One that is gone.
+  if (rule.kind == Kind.Style && rule.head == "") return
+  if (!isSmall && rule.kind != Kind.Loose) indent(depth, mut out)
+  if (rule.kind == Kind.Raw) { out.push(rule.head); if (!isSmall) out.push("\n"); return }
+  if (rule.kind == Kind.Loose) {
+    declarations(rule.decls, isSmall, depth, mut out)
+    if (isSmall && !isLast && rule.decls.length > 0) out.push(";")
+    return
+  }
+  if (rule.name != "") {
+    out.push("@")
+    out.push(rule.name)
+    // `@media(` is fine for browsers of today, and `@supports not` is not.
+    if (rule.head != "" && !(isSmall && rule.name == "page" && rule.head[0] == ":") && !(isSmall && rule.name != "charset" && (rule.head[0] == "(" && rule.name != "container" || rule.head[0] == "\""))) out.push(" ")
+  }
+  out.push(rule.head)
+  if (rule.kind == Kind.Statement) { out.push(isSmall ? ";" : ";\n"); return }
+  out.push(isSmall || rule.head == "" && rule.name == "" ? "{" : " {\n")
+  declarations(rule.decls, isSmall, depth + 1, mut out)
+  if (isSmall && rule.decls.length > 0 && rule.rules.length > 0) out.push(";")
+  for (let i = 0; i < rule.rules.length; i++) writeRule(rule.rules[i], isSmall, depth + 1, i + 1 == rule.rules.length, mut out)
+  if (!isSmall) indent(depth, mut out)
+  out.push(isSmall ? "}" : "}\n")
+}
+
+function indent(depth: i64, mut out: string) { for (let i = 0; i < depth; i++) out.push("  ") }
+
+function declarations(decls: Decl[], isSmall: bool, depth: i64, mut out: string) {
+  for (let i = 0; i < decls.length; i++) {
+    const decl = decls[i]
+    if (!isSmall) indent(depth, mut out)
+    else if (i > 0) out.push(";")
+    if (decl.name != "") {
+      out.push(decl.name)
+      out.push(isSmall ? ":" : ": ")
+      // Nothing at all is no value for older browsers.
+      if (decl.value == "" && isSmall) out.push(" ")
+    }
+    out.push(decl.value)
+    if (decl.important) out.push(isSmall ? "!important" : " !important")
+    if (!isSmall) out.push(";\n")
+  }
+}

@@ -1,0 +1,92 @@
+//! WebAssembly as a module: what stands in the head of the file says what it imports and exports. Pure.
+
+/// `import init from "./a.wasm?init"` gives a function that starts it, and `import { add } from "./a.wasm"` what it exports.
+export function wasmText(path: string, bytes: string): string {
+  const own = path.slice(0, path.indexOf("?") ?? path.length)
+  const parts = own.split("/")
+  const from = JSON.stringify(`./${parts[parts.length - 1]}?url`)
+  // Not every server says what it is, and then the browser has to have it whole.
+  const start = `import u from ${from};const start=async(i)=>{const r=await fetch(u);if((r.headers.get("content-type")||"").startsWith("application/wasm"))return(await WebAssembly.instantiateStreaming(r,i)).instance;return(await WebAssembly.instantiate(await r.arrayBuffer(),i)).instance};`
+  if (path.endsWith("?init")) return `${start}export default (i={})=>start(i);`
+  const { imports, exports } = partsOf(bytes)
+  let out = start
+  let given = ""
+  const modules: string[] = []
+  for (const name of imports) {
+    if (modules.includes(name)) continue
+    out += `import * as m${modules.length} from ${JSON.stringify(name)};`
+    given += `${JSON.stringify(name)}:m${modules.length},`
+    modules.push(name.clone())
+  }
+  out += `const{exports:e}=await start({${given}});`
+  for (let i = 0; i < exports.length; i++) out += `const e${i}=e[${JSON.stringify(exports[i])}];export{e${i} as ${JSON.stringify(exports[i])}};`
+  return out
+}
+
+struct Parts { imports: string[] = [], exports: string[] = [] }
+
+/// Sections stand behind each other: a number, a size, and that many bytes. The second has the imports, the seventh the exports.
+function partsOf(bytes: string): Parts {
+  let parts: Parts = {}
+  let at = 8
+  while (at < bytes.length) {
+    const kind = bytes[at]
+    at++
+    const size = numberAt(bytes, mut at)
+    const end = at + size
+    if (kind == 2) {
+      let i = at
+      for (let left = numberAt(bytes, mut i); left > 0 && i < end; left--) {
+        parts.imports.push(nameAt(bytes, mut i))
+        nameAt(bytes, mut i)
+        const what = bytes[i]
+        i++
+        // A function has a type, a table one more than a memory, and a global two bytes.
+        if (what == 0) numberAt(bytes, mut i)
+        else if (what == 1) { i++; limits(bytes, mut i) }
+        else if (what == 2) limits(bytes, mut i)
+        else if (what == 3) i += 2
+        else { i++; numberAt(bytes, mut i) }
+      }
+    }
+    if (kind == 7) {
+      let i = at
+      for (let left = numberAt(bytes, mut i); left > 0 && i < end; left--) {
+        parts.exports.push(nameAt(bytes, mut i))
+        i++
+        numberAt(bytes, mut i)
+      }
+    }
+    at = end
+  }
+  return parts
+}
+
+function limits(bytes: string, mut at: i64) {
+  const flags = bytes[at]
+  at++
+  numberAt(bytes, mut at)
+  if ((flags & 1) != 0) numberAt(bytes, mut at)
+}
+
+function nameAt(bytes: string, mut at: i64): string {
+  const size = numberAt(bytes, mut at)
+  const start = at < bytes.length ? at : bytes.length
+  const end = start + size < bytes.length ? start + size : bytes.length
+  at = end
+  return bytes.slice(start, end).clone()
+}
+
+/// Seven bits in each byte, the lowest first.
+function numberAt(bytes: string, mut at: i64): i64 {
+  let value = 0
+  let shift = 0
+  while (at < bytes.length && shift < 35) {
+    const byte = bytes[at] as i64
+    at++
+    value |= (byte & 127) << shift
+    shift += 7
+    if (byte < 128) break
+  }
+  return value
+}

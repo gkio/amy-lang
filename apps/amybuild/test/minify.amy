@@ -1,0 +1,23 @@
+//! Reads programs from standard input, with `\0` between them, and writes them back in the same way, as a build makes them
+//! small. For `random.mjs`, and to look at one: `echo 'let a = 1; f(a)' | amy run minify.amy`.
+
+import { RESERVED, minify, named, shortName } from "../minify"
+import { readInput, writeOutput } from "fs"
+
+function small(text: string): string {
+  const { code, free, problem, legal } = minify(text.clone(), false, false, false)
+  if (problem != "") return `mistake: ${problem}`
+  const order = code.slots.map((_, i) => i)
+  order.sort((a, b) => (code.slots[b] - code.slots[a]) as i64)
+  const names = code.slots.map(_ => "")
+  let next = 0
+  for (const slot of order) {
+    while (RESERVED.includes(shortName(next)) || free.includes(shortName(next))) next++
+    names[slot] = shortName(next)
+    next++
+  }
+  let marks = []
+  return named(code, names, [], mut marks)
+}
+
+try writeOutput((try readInput()).split("\0").map(text => small(text)).join("\0"))

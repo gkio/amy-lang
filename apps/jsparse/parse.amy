@@ -19,21 +19,24 @@ import {
 } from "./tree"
 
 /// How deep things can contain each other. Each level takes some hundred bytes of the stack.
-const DEEPEST = 2000
+export const DEEPEST = 2000
 
 /// The tree of a text. If it is no program, `problem` of the tree says why.
-export function parse(own text: string, language: Language, goal: Goal): Tree {
-  return parseAgain({ text, nodes: [], long: [], comments: [], problem: null }, language, goal)
+/// `deepest` is for whoever has little room on the stack: 256 KB are enough for 300.
+export function parse(own text: string, language: Language, goal: Goal, deepest: i64 = DEEPEST): Tree {
+  return parseAgain({ text, nodes: [], long: [], comments: [], problem: null }, language, goal, deepest)
 }
 
 /// The same for the text that is in a tree now. It uses the memory of that tree again.
-export function parseAgain(own old: Tree, language: Language, goal: Goal): Tree {
+export function parseAgain(own old: Tree, language: Language, goal: Goal, deepest: i64 = DEEPEST): Tree {
   let parser = startParser(old, language, goal)
+  // It counts up to `DEEPEST`.
+  parser.depth = DEEPEST - deepest
   parser.program()
   // In a module, `await` waits and `<!--` is no comment, but that something is one can turn out only behind it.
   const again = goal == Goal.Either && parser.onlyScript && (parser.imports || parser.tree.problem != null)
   const tree = finish(parser)
-  return again ? parseAgain(tree, language, Goal.Module) : tree
+  return again ? parseAgain(tree, language, Goal.Module, deepest) : tree
 }
 
 enum Head { Yes, No, Maybe }

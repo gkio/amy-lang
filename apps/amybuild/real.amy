@@ -1,0 +1,18 @@
+//! Where a path really leads.
+
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+extern function free(memory: Ptr<u8>)
+extern function strlen(text: Ptr<u8>): i64
+
+/// The path without any links in it, or `null` if there is nothing.
+export function realOf(path: string): string | null {
+  const name = `${path}\0`
+  const bytes = name.bytes()
+  unsafe {
+    const real = realpath(__address(bytes[0]), null)
+    if (real == null) return null
+    const text = __text(real, strlen(real)).clone()
+    free(real)
+    return text
+  }
+}

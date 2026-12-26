@@ -1,0 +1,276 @@
+//! What `calc()`, `min()`, `sin()` and the other calculations of CSS are, as far as it is known before the browser runs. Pure.
+import { DEG, Heap, PERCENT, Type, Value, numeric } from "./value"
+import { isClose, isFinite, isLess, isNaN, isMinusZero, kindOf, modulo } from "./number"
+import { lower } from "./text"
+import { E, abs, acos, asin, atan, atan2, ceil, cos, exp, floor, log, pow, round, sin, sqrt, tan } from "math"
+
+const DEGREES = 57.29577951308232
+
+/// How many arguments a calculation can have at most, 99 if any number, or 0 if this is none.
+export function roomOf(name: string): i64 {
+  switch (name) {
+    case "calc": case "sqrt": case "sin": case "cos": case "tan": case "asin": case "acos": case "atan": case "abs": case "exp": case "sign": return 1
+    case "min": case "max": case "hypot": return 99
+    case "pow": case "atan2": case "log": case "mod": case "rem": case "calc-size": return 2
+    case "round": case "clamp": return 3
+    default: return 0
+  }
+}
+/// These are also functions of Sass, which take what no calculation can.
+export function isOld(name: string): bool { return name == "min" || name == "max" || name == "round" || name == "abs" }
+
+extend Heap {
+  /// Whether two numbers can be added in CSS.
+  fits(a: Value, b: Value): bool { return a.unit == b.unit || a.unit != 0 && b.unit != 0 && this.ratio(a.unit, b.unit) != null }
+  /// What stands in a calculation: a number, a text that only the browser knows, a sum, or another calculation.
+  mut asPart(value: Value): Value {
+    switch (value.type) {
+      case Type.Number: return numeric(value.number, value.unit)
+      case Type.Operation: case Type.Text: return value
+      case Type.Calc: {
+        if (this.text(this.item(value.start)) != "calc") return value
+        const inner = this.item(value.start as i64 + 1)
+        if (inner.type != Type.Text) return inner
+        const text = this.text(inner)
+        let needs = lower(text.slice(0, text.length < 4 ? text.length : 4)) == "var("
+        for (let i = 0; i < text.length; i++) if (text[i] <= " " || text[i] == "/" || text[i] == "*") needs = true
+        const all = `(${text})`
+        return needs ? this.word(all) : inner
+      }
+      default: return this.fail(`${this.shown(value)} cannot be in a calculation`)
+    }
+  }
+  /// Whether all numbers from `from` on could be added, as far as it is known.
+  mut checkUnits(from: i64) {
+    for (let i = from; i < this.stack.length; i++) {
+      const one = this.stack[i]
+      if (one.type != Type.Number) continue
+      if (this.isComplex(one.unit)) { this.fail(`${this.shown(one)} cannot be in a calculation`); return }
+      for (let k = i + 1; k < this.stack.length; k++) {
+        const two = this.stack[k]
+        if (two.type != Type.Number || one.unit == two.unit || this.isComplex(two.unit)) continue
+        const a = one.unit == 0 ? 0 : kindOf(this.unitOf(one))
+        const b = two.unit == 0 ? 0 : kindOf(this.unitOf(two))
+        if (one.unit == 0 || two.unit == 0 || a != b && a > 0 && b > 0) { this.fail(`the units of ${this.shown(one)} and ${this.shown(two)} do not fit together`); return }
+      }
+    }
+  }
+  /// `left + right` in a calculation. If that `isOld`, a number without a unit fits to all others.
+  mut sum(sign: u8, a: Value, b: Value, isOld: bool): Value {
+    const left = this.asPart(a)
+    let right = this.asPart(b)
+    const areNumbers = left.type == Type.Number && right.type == Type.Number
+    if (sign == "*" || sign == "/") return areNumbers ? this.product(left, right, sign == "/") : this.pairAs(left, right, sign as i64, Type.Operation)
+    if (areNumbers && (this.fits(left, right) || isOld && (left.unit == 0 || right.unit == 0))) return this.calculate(sign == "+" ? "+" : "-", left, right)
+    const from = this.stack.length
+    this.stack.push(left)
+    this.stack.push(right)
+    this.checkUnits(from)
+    this.stack.pop()
+    this.stack.pop()
+    let real = sign
+    if (right.type == Type.Number && isLess(right.number, 0.0)) {
+      right = numeric(0.0 - right.number, right.unit)
+      real = sign == "+" ? "-" : "+"
+    }
+    return this.pairAs(left, right, real as i64, Type.Operation)
+  }
+
+  /// The calculation of all that is on the stack from `from` on, which it takes away.
+  mut calculation(name: string, from: i64, isOld: bool): Value {
+    if (name != "pow") this.simplify(from)
+    if (this.problem != "") return this.leave(from, numeric(0.0))
+    const count = this.stack.length - from
+    const a = this.stack[from]
+    const isNumber = a.type == Type.Number
+    switch (name) {
+      case "calc": {
+        if (isNumber || a.type == Type.Calc) return this.leave(from, a)
+        return this.open(name, from)
+      }
+      case "calc-size": {
+        this.checkCount(from, 2)
+        return this.open(name, from)
+      }
+      case "min": case "max": {
+        let best = a
+        for (let i = from; i < this.stack.length; i++) {
+          const one = this.stack[i]
+          if (one.type != Type.Number || one.unit != best.unit && one.unit != 0 && best.unit != 0 && this.ratio(one.unit, best.unit) == null) {
+            this.checkUnits(from)
+            return this.open(name, from)
+          }
+          const other = this.inUnit(one, best.unit) ?? 0.0
+          if (name == "min" ? isLess(other, best.number) : isLess(best.number, other)) best = one
+        }
+        return this.leave(from, best)
+      }
+      case "hypot": {
+        this.checkUnits(from)
+        let sum = 0.0
+        for (let i = from; i < this.stack.length; i++) {
+          const one = this.stack[i]
+          if (one.type != Type.Number || !isNumber || a.unit == PERCENT || !this.fits(one, a)) return this.open(name, from)
+          const other = this.inUnit(one, a.unit) ?? 0.0
+          sum += other * other
+        }
+        return this.leave(from, numeric(sqrt(sum), a.unit))
+      }
+      case "clamp": {
+        if (count == 3) {
+          const b = this.stack[from + 1]
+          const c = this.stack[from + 2]
+          if (isNumber && b.type == Type.Number && c.type == Type.Number && this.fits(a, b) && this.fits(a, c)) return this.leave(from, this.clamped(a, b, c))
+        }
+        this.checkUnits(from)
+        this.checkCount(from, 3)
+        return this.open(name, from)
+      }
+      case "round": return this.rounded(from, isOld)
+      case "pow": {
+        this.checkCount(from, 2)
+        this.simplify(from)
+        if (count < 2) return this.open(name, from)
+        const base = this.stack[from]
+        const exponent = this.stack[from + 1]
+        if (base.type != Type.Number || exponent.type != Type.Number) return this.open(name, from)
+        return this.leave(from, this.power(base, exponent))
+      }
+      case "log": {
+        for (let i = from; i < this.stack.length; i++) if (this.stack[i].type != Type.Number) return this.open(name, from)
+        const other = count > 1 ? this.stack[from + 1] : numeric(E)
+        return this.leave(from, this.logarithm(a, other, count > 1))
+      }
+      case "atan2": case "mod": case "rem": {
+        this.checkCount(from, 2)
+        this.checkUnits(from)
+        if (count < 2) return this.open(name, from)
+        const b = this.stack[from + 1]
+        if (!isNumber || b.type != Type.Number || !this.fits(a, b) || name == "atan2" && (a.unit == PERCENT || b.unit == PERCENT)) return this.open(name, from)
+        if (name == "atan2") return this.leave(from, this.angle(a, b))
+        const other = this.inUnit(b, a.unit) ?? 0.0
+        let rest = modulo(a.number, other)
+        if (name == "rem" && isNegative(other) != isNegative(a.number)) {
+          if (!isFinite(other) && !isNaN(other)) return this.leave(from, a)
+          rest = rest == 0.0 ? 0.0 - rest : rest - other
+          if (rest == 0.0 && isNegative(a.number)) rest = -0.0
+        }
+        return this.leave(from, numeric(rest, a.unit))
+      }
+      case "abs": return isNumber ? this.leave(from, numeric(abs(a.number), a.unit)) : this.open(name, from)
+      case "sign": {
+        if (!isNumber || a.unit == PERCENT && a.number != 0.0 && !isNaN(a.number)) return this.open(name, from)
+        return this.leave(from, a.number == 0.0 || isNaN(a.number) ? a : numeric(a.number > 0.0 ? 1.0 : -1.0, a.unit))
+      }
+      default: {
+        if (!isNumber) return this.open(name, from)
+        return this.leave(from, this.withOne(name, a))
+      }
+    }
+  }
+  mut simplify(from: i64) {
+    for (let i = from; i < this.stack.length; i++) {
+      const own = this.stack[i]
+      const part = this.asPart(own)
+      this.stack[i] = part
+    }
+  }
+  /// `name(…)` for the browser.
+  mut open(name: string, from: i64): Value {
+    const own = this.word(name)
+    this.stack.push(own)
+    for (let i = this.stack.length - 1; i > from; i--) this.stack.swap(i, i - 1)
+    return this.takenAs(from, 0, Type.Calc)
+  }
+  mut checkCount(from: i64, count: i64) {
+    const has = this.stack.length - from
+    if (has == count) return
+    for (let i = from; i < this.stack.length; i++) if (this.stack[i].type == Type.Text) return
+    this.fail(`this needs ${count} values, and has ${has}`)
+  }
+  mut withoutUnit(value: Value): f64 {
+    if (value.unit != 0) this.fail(`${this.shown(value)} should have no unit`)
+    return value.number
+  }
+
+  // ---- the same for `sass:math` ----
+
+  mut withOne(name: string, value: Value): Value {
+    const x = value.number
+    switch (name) {
+      case "sqrt": return numeric(sqrt(this.withoutUnit(value)))
+      case "exp": return numeric(exp(this.withoutUnit(value)))
+      case "asin": return numeric(asin(this.withoutUnit(value)) * DEGREES, DEG)
+      case "acos": return numeric(acos(this.withoutUnit(value)) * DEGREES, DEG)
+      case "atan": return numeric(atan(this.withoutUnit(value)) * DEGREES, DEG)
+      default: {
+        const unit = this.unit("rad")
+        const radians = this.inUnit(value, unit)
+        if (radians == null) return this.fail(`${this.shown(value)} is no angle`)
+        return numeric(name == "sin" ? sin(radians) : name == "cos" ? cos(radians) : tan(radians))
+      }
+    }
+  }
+  mut power(base: Value, exponent: Value): Value {
+    const x = this.withoutUnit(base)
+    const y = this.withoutUnit(exponent)
+    // As JavaScript has it.
+    return numeric((x == 1.0 || x == -1.0) && y - y != 0.0 ? 0.0 / 0.0 : pow(x, y))
+  }
+  mut logarithm(value: Value, base: Value, hasBase: bool): Value {
+    const x = this.withoutUnit(value)
+    const y = this.withoutUnit(base)
+    return numeric(hasBase ? log(x) / log(y) : log(x))
+  }
+  mut angle(y: Value, x: Value): Value {
+    const other = this.inUnit(x, y.unit)
+    if (other == null) return this.fail(`the units of ${this.shown(y)} and ${this.shown(x)} do not fit together`)
+    return numeric(atan2(y.number, other) * DEGREES, DEG)
+  }
+  mut clamped(low: Value, value: Value, high: Value): Value {
+    const number = this.inUnit(value, low.unit)
+    const most = this.inUnit(high, low.unit)
+    if (number == null || most == null) return this.fail(`the units of ${this.shown(low)}, ${this.shown(value)} and ${this.shown(high)} do not fit together`)
+    if (low.number > most || isClose(low.number, most) || low.number > number || isClose(low.number, number)) return low
+    return number > most || isClose(number, most) ? high : value
+  }
+
+  mut rounded(from: i64, isOld: bool): Value {
+    const count = this.stack.length - from
+    const first = this.stack[from]
+    if (count == 1) {
+      if (first.type != Type.Number || first.unit != 0 && !isOld) return this.open("round", from)
+      return this.leave(from, numeric(round(first.number), first.unit))
+    }
+    const second = this.stack[from + 1]
+    const way = first.type == Type.Text ? this.text(first).clone() : ""
+    const hasWay = way == "nearest" || way == "up" || way == "down" || way == "to-zero"
+    if (count == 2 && hasWay && second.type != Type.Text) return this.fail(`round(${way}, …) also needs a step`)
+    if (count == 3 && !hasWay && !this.isSpecial(first, true)) return this.fail(`${this.shown(first)} should be nearest, up, down or to-zero`)
+    const number = this.stack[this.stack.length - 2]
+    const step = this.stack[this.stack.length - 1]
+    if (count == 3 && !hasWay || number.type != Type.Number || step.type != Type.Number) return this.open("round", from)
+    this.checkUnits(this.stack.length - 2)
+    if (!this.fits(number, step)) return this.open("round", from)
+    return this.leave(from, numeric(stepped(hasWay ? way : "nearest", number.number, this.inUnit(step, number.unit) ?? 0.0), number.unit))
+  }
+}
+
+function isNegative(x: f64): bool { return x < 0.0 || isMinusZero(x) }
+function stepped(way: string, number: f64, step: f64): f64 {
+  if (step == 0.0 || isNaN(step) || isNaN(number) || !isFinite(number) && !isFinite(step)) return 0.0 / 0.0
+  if (!isFinite(number)) return number
+  if (!isFinite(step)) {
+    if (number == 0.0) return number
+    if (way == "up") return number > 0.0 ? 1.0 / 0.0 : -0.0
+    if (way == "down") return number < 0.0 ? -1.0 / 0.0 : 0.0
+    return number > 0.0 ? 0.0 : -0.0
+  }
+  const times = number / step
+  switch (way) {
+    case "nearest": return round(times) * step
+    case "up": return (step < 0.0 ? floor(times) : ceil(times)) * step
+    case "down": return (step < 0.0 ? ceil(times) : floor(times)) * step
+    default: return (number < 0.0 ? ceil(times) : floor(times)) * step
+  }
+}

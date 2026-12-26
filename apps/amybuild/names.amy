@@ -1,8 +1,5 @@
 //! Which name in a JavaScript module means which variable. Two passes over the tree, both from the root down: the first finds
 //! what is declared where, the second what each use means. Pure.
-//!
-//! Variables inside of functions get a slot instead of a name. Those that never see each other can share one, so a few
-//! dozen slots are enough for any program, and the ones used most get the shortest names. esbuild does it like this.
 
 import { unescaped } from "../jsparse/characters"
 import { Token } from "../jsparse/token"
@@ -13,9 +10,11 @@ import { COMPUTED, CONST, ESCAPED, HAS_BODY, HAS_NAME, HAS_PARAMETER, HAS_TEST, 
 /// an `import`: if `a` is all of a module, only `b` of it is meant.
 export enum Role { Plain, Short, Called, Declared, Member }
 
-/// `slot` is -1 for one that all of the module can see. `name` is a place in `names`.
-/// `at` is where it is declared first, and `again` if that is not the only place. A `fixed` one is a constant.
-export struct Symbol { name: i64, slot: i64 = -1, count: i64 = 0, at: i64 = -1, again: bool = false, fixed: bool = false }
+/// `isInner` says that it is inside of a function, and only seen there. `name` is a place in `names`.
+/// `at` is where it is declared first, and `again` if that is not the only place. A `fixed` one is a constant, and a `written` one
+/// gets another value somewhere. `value` is what stands behind a constant of the module itself, if that is short, and a `hollow`
+/// one is a function that does nothing.
+export struct Symbol { name: i64, isInner: bool = false, at: i64 = -1, again: bool = false, fixed: bool = false, written: bool = false, value: string = "", hollow: bool = false }
 
 /// `symbol` is -1 for something that the browser has to know.
 export struct NameUse { from: u32, to: u32, symbol: i32, role: Role }
@@ -29,16 +28,17 @@ export struct Names {
   free: string[]
   /// Those of the whole module, by name.
   top: Map<string, i64>
-  /// How many slots it needs.
-  slots: i64
   /// `eval` can see every name.
   sealed: bool
   /// Nothing gives a constant another value. If something does, it has to fail.
   steady: bool = true
+  /// Where that happens first, and where a name is declared again that cannot be, or -1.
+  assigned: i64 = -1
+  twice: i64 = -1
 }
 
 /// `node` opens it, and all from `first` to there are in it.
-struct Scope { node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool, symbols: i64[] = [], slots: i64 = 0 }
+struct Scope { node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool, symbols: i64[] = [] }
 
 /// What a part means to the node around it. The first is an expression.
 const USE: u8 = 0
@@ -60,8 +60,6 @@ export const HEAD: u8 = 32
 export const LISTED: u8 = 64
 /// Whoever stands above has written it already, or only a part of it remains.
 export const QUIET: u8 = 128
-/// Of a declaration: its word is gone, since it goes on with the one before.
-export const JOINED: u8 = 8
 
 export struct Places {
   scopes: Scope[] = []
@@ -70,9 +68,6 @@ export struct Places {
   meanings: u8[]
   /// Nodes that declare a name.
   declared: i64[] = []
-  /// Something in it never runs.
-  pruned: bool = false
-  steady: bool = true
 
   mut open(node: i64, first: i64, parent: i64, isFunction: bool, isBody: bool = false): i64 {
     this.scopes.push({ node, first, parent, isFunction, isBody })
@@ -132,13 +127,15 @@ export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon:
   const root = tree.root()
 
   let table: Table = {
-    all: { names: [], symbols: [], uses: [], free: [], top: new Map(), slots: 0, sealed: false },
+    all: { names: [], symbols: [], uses: [], free: [], top: new Map(), sealed: false },
     ids: new Map(), inScope: new Map(),
   }
   const symbolAt: i32[] = tree.nodes.map(_ => -1 as i32)
 
   // ---- what is declared ----
   if (isCommon) for (const name of ["exports", "module"]) table.declare(mut reader.scopes, 0, table.id(name))
+  /// The node that declares each symbol first.
+  const firsts: i64[] = []
   // In the order of the text, where parameters come before the variables of the body.
   for (let i = reader.declared.length - 1; i >= 0; i--) {
     const node = reader.declared[i]
@@ -150,21 +147,19 @@ export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon:
     const symbol = outer ?? table.declare(mut reader.scopes, scope, name)
     symbolAt[node] = symbol as i32
     if ((reader.meanings[node] & 7) == FIXED) table.all.symbols[symbol].fixed = true
-    if (table.all.symbols[symbol].at >= 0) table.all.symbols[symbol].again = true
-    else table.all.symbols[symbol].at = tree.start(node)
+    while (firsts.length <= symbol) firsts.push(0)
+    if (table.all.symbols[symbol].at >= 0) {
+      table.all.symbols[symbol].again = true
+      if (outer == null && table.all.twice < 0 && (isLexical(tree, node) || isLexical(tree, firsts[symbol]))) table.all.twice = tree.start(node)
+    } else {
+      table.all.symbols[symbol].at = tree.start(node)
+      firsts[symbol] = node
+    }
   }
   let { all, ids } = table
-  for (let i = 0; i < reader.scopes.length; i++) {
-    const parent = reader.scopes[i].parent
-    let slot = parent < 0 ? 0 : reader.scopes[parent].slots
-    if (i > 0 || isCommon) {
-      for (const symbol of reader.scopes[i].symbols) {
-        all.symbols[symbol].slot = slot
-        slot++
-      }
-    } else for (const symbol of reader.scopes[i].symbols) all.top.set(all.names[all.symbols[symbol].name], symbol)
-    reader.scopes[i].slots = slot
-    if (slot > all.slots) all.slots = slot
+  for (let i = 0; i < reader.scopes.length; i++) for (const symbol of reader.scopes[i].symbols) {
+    if (i > 0 || isCommon) all.symbols[symbol].isInner = true
+    else all.top.set(all.names[all.symbols[symbol].name], symbol)
   }
 
   // ---- what is used ----
@@ -206,8 +201,10 @@ export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon:
       const role = (meaning & SHORT) != 0 ? Role.Short : (meaning & CALLED) != 0 ? Role.Called : isDeclared ? Role.Declared : Role.Plain
       all.uses.push({ from: tree.start(node) as u32, to: tree.end(node) as u32, symbol: symbol as i32, role })
       if (symbol >= 0) {
-        all.symbols[symbol].count += 1
-        if ((meaning & 7) == WRITTEN && all.symbols[symbol].fixed) all.steady = false
+        if ((meaning & 7) == WRITTEN) {
+          all.symbols[symbol].written = true
+          if (all.symbols[symbol].fixed) { all.steady = false; all.assigned = tree.start(node) }
+        }
       } else {
         if (!isFree[name]) all.free.push(all.names[name].clone())
         isFree[name] = true
@@ -218,6 +215,22 @@ export function readNames(tree: Tree, mut reader: Places, dead: i64[], isCommon:
   }
   for (let i = 0; i < all.uses.length / 2; i++) all.uses.swap(i, all.uses.length - 1 - i)
   return all
+}
+
+/// Whether a name belongs to a `let`, `const`, `class` or `import`, which no other declaration can share it with.
+function isLexical(tree: Tree, node: i64): bool {
+  if (node <= 0) return false
+  let at = node + 1
+  while (at < tree.nodes.length) {
+    if (tree.nodes[at].first as i64 > node) { at++; continue }
+    switch (tree.kind(at)) {
+      case Kind.Variables: return (tree.flags(at) & 7) != VAR
+      case Kind.Class: case Kind.ImportDefault: case Kind.ImportNamespace: case Kind.ImportSpecifier: return true
+      case Kind.Function: case Kind.Catch: case Kind.Block: case Kind.Program: return false
+      default: at++
+    }
+  }
+  return false
 }
 
 /// Says for each part of a node in which scope it is and what it means.

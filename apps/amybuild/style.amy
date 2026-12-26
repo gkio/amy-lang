@@ -4,8 +4,9 @@
 //!
 //! `targets` of a style sheet has the module that each of `asksOf` leads to, or -1.
 
-import { scopeStyle } from "./css"
-import { Unit } from "./link"
+import { lettersOf, Local, boxesIn, constantsOf, inserted, scopeStyle, statementEnd, withConstants } from "./css"
+import { insertMedia } from "./csstargets"
+import { Form, Unit } from "./link"
 import { Link, scanStyle } from "./scan"
 import { isExternal, joinPath, urlOf } from "./url"
 
@@ -20,23 +21,111 @@ export function asksOf(path: string, text: string): Ask[] {
   for (const local of made.locals) for (const part of local.parts) {
     if (part.from != "" && !asks.some(ask => ask.link == Link.Names && ask.spec == part.from)) asks.push({ spec: part.from.clone(), link: Link.Names })
   }
+  for (const one of constantsOf(text)) {
+    if (one.from != "" && !asks.some(ask => ask.link == Link.Names && ask.spec == one.from)) asks.push({ spec: one.from.clone(), link: Link.Names })
+  }
   return asks
 }
 
 /// A CSS module: its classes are only its own.
-export function isScoped(path: string): bool { return path.endsWith(".module.css") || path.endsWith(".module.scss") }
+export function isScoped(path: string): bool {
+  if (!path.includes(".module.")) return false
+  return [".module.css", ".module.scss", ".module.sass", ".module.less", ".module.styl"].some(ending => path.endsWith(ending))
+}
 
 export struct Sheet {
   text: string
   /// What a script gets, by name. Nothing if it is no CSS module.
   names: Map<string, string>
+  /// What some browser does not know, and cannot be helped with.
+  warnings: string[] = []
 }
 
-/// `base` is where the page stands on its server, and `address` says what the browser calls a file.
-export function sheetOf(units: Unit[], id: i64, base: string, address: (id: i64) => string): Sheet {
+/// Several style sheets as one. What others import from outside has to be in front of all rules.
+export function joinSheets(texts: string[]): string {
+  if (texts.length == 1) return texts[0].clone()
+  let front = ""
+  let rest = ""
+  for (const text of texts) {
+    let at = 0
+    let isIn = text.includes("@import") || text.includes("@charset")
+    while (isIn) {
+      while (at < text.length && text[at] <= " ") at++
+      const more = text.slice(at, text.length)
+      if (!more.startsWith("@import") && !more.startsWith("@charset") && !more.startsWith("@layer") || more.indexOf(";") == null) break
+      const end = statementEnd(text, at)
+      if (end >= text.length || more.slice(0, end - at).includes("{")) break
+      if (!more.startsWith("@charset")) front.push(text.slice(at, end + 1))
+      else if (!front.startsWith("@charset")) front = `${text.slice(at, end + 1)}${front}`
+      at = end + 1
+    }
+    rest.push(text.slice(at, text.length))
+  }
+  return `${front}${rest}`
+}
+
+/// `base` is where the page stands on its server, `address` says what the browser calls a file, and `pattern` is for the names
+/// of CSS modules, as `suffixOf` takes it.
+export function sheetOf(units: Unit[], id: i64, base: string, address: (id: i64) => string, pattern: string = ""): Sheet {
   let outside = ""
-  const rules = whole(units, id, [], base, address, mut outside)
-  return { text: `${outside}${isScoped(units[id].path) ? scopeStyle(rules, suffixOf(units[id].path)).text : rules}`, names: namesOf(units, id, 0) }
+  let rules = whole(units, id, [], base, address, mut outside)
+  if (rules.includes("@custom-media")) rules = insertMedia(rules)
+  if (!isScoped(units[id].path)) return { text: `${outside}${rules}`, names: new Map() }
+  const constants = constantsIn(units, id, rules, base, address, 0)
+  if (constants.size > 0) rules = withConstants(rules, constants)
+  const shared: string[] = []
+  // ponytail: while a page is developed, a file that begins to ask for a container of another one needs that one saved again.
+  if (rules.includes("container-name") || rules.includes("container:")) for (let i = 0; i < units.length; i++) if (i != id && units[i].form == Form.Style) for (const name of boxesIn(units[i].text)) shared.push(name.clone())
+  const made = scopeStyle(rules, suffixOf(units[id].path, pattern), shared)
+  const names = namesIn(units, id, made.locals, 0, pattern)
+  for (const [name, value] of constants) if (!names.has(name)) names.set(name.clone(), value.clone())
+  return { text: `${outside}${made.text}`, names }
+}
+
+/// What each `@value` of a CSS module stands for, also those of other files.
+function constantsIn(units: Unit[], id: i64, text: string, base: string, address: (id: i64) => string, depth: i64): Map<string, string> {
+  const out = new Map<string, string>()
+  const own = constantsOf(text)
+  if (own.length == 0 || depth > 16) return out
+  const asks = own.some(one => one.from != "") ? asksOf(units[id].path, units[id].text) : []
+  for (const one of own) {
+    if (one.from == "") {
+      let value = ""
+      inserted(one.text, 0, one.text.length, false, out, mut value)
+      out.set(one.name.clone(), value)
+      continue
+    }
+    const ask = asks.findIndex(x => x.link == Link.Names && x.spec == one.from)
+    const to = ask == null ? -1 : units[id].targets[ask]
+    if (to < 0) continue
+    let outside = ""
+    const found = constantsIn(units, to, whole(units, to, [], base, address, mut outside), base, address, depth + 1)
+    const theirs = found.get(one.theirs)
+    if (theirs != null) out.set(one.name.clone(), theirs.clone())
+  }
+  return out
+}
+
+function upper(letter: string): string {
+  const at = "abcdefghijklmnopqrstuvwxyz".indexOf(letter)
+  return at == null ? letter.clone() : "ABCDEFGHIJKLMNOPQRSTUVWXYZ".slice(at, at + 1).clone()
+}
+
+/// How the names of a CSS module are written for scripts, as `localsConvention` of Vite says: `camelCase` and `dashes` add
+/// another spelling, and those with `Only` have nothing else. `dashes` leaves all but `-` alone.
+export function spelled(names: Map<string, string>, convention: string): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const [name, value] of names) {
+    if (!convention.endsWith("Only")) out.set(name.clone(), value.clone())
+    if (convention == "") continue
+    let made = ""
+    for (const part of (convention.startsWith("camel") ? name.replaceAll("_", "-") : name).split("-")) {
+      if (part == "") continue
+      made += made == "" ? part : `${upper(part.slice(0, 1))}${part.slice(1, part.length)}`
+    }
+    if (made != "" && !out.has(made)) out.set(made, value.clone())
+  }
+  return out
 }
 
 /// The rules of a style sheet, with those that it imports in their places. `outside` gets what other servers have, since that
@@ -114,20 +203,24 @@ function wrapped(rules: string, own conditions: string): string {
 
 /// What each class of a CSS module is called now, with all that it composes.
 // ponytail: `composes … from` inside of a style sheet that a CSS module imports is not followed.
-function namesOf(units: Unit[], id: i64, depth: i64): Map<string, string> {
-  const names = new Map<string, string>()
+function namesOf(units: Unit[], id: i64, depth: i64, pattern: string): Map<string, string> {
   const unit = units[id]
   // Files that compose from each other in a circle mean nothing.
-  if (depth > 16 || !isScoped(unit.path)) return names
+  if (depth > 16 || !isScoped(unit.path)) return new Map()
   let outside = ""
-  const made = scopeStyle(whole(units, id, [], "", _ => "", mut outside), suffixOf(unit.path))
-  const asks = asksOf(unit.path, unit.text)
-  for (const local of made.locals) {
+  return namesIn(units, id, scopeStyle(whole(units, id, [], "", _ => "", mut outside), suffixOf(unit.path, pattern)).locals, depth, pattern)
+}
+
+function namesIn(units: Unit[], id: i64, locals: Local[], depth: i64, pattern: string): Map<string, string> {
+  const names = new Map<string, string>()
+  const unit = units[id]
+  const asks = locals.some(local => local.parts.some(part => part.from != "")) ? asksOf(unit.path, unit.text) : []
+  for (const local of locals) {
     let value = ""
     for (const part of local.parts) {
       const ask = part.from == "" ? null : asks.findIndex(one => one.link == Link.Names && one.spec == part.from)
       const to = ask == null ? -1 : unit.targets[ask]
-      const theirs = to < 0 ? new Map<string, string>() : namesOf(units, to, depth + 1)
+      const theirs = to < 0 ? new Map<string, string>() : namesOf(units, to, depth + 1, pattern)
       value += `${value == "" ? "" : " "}${theirs.get(part.name) ?? part.name}`
     }
     names.set(local.name.clone(), value)
@@ -135,15 +228,42 @@ function namesOf(units: Unit[], id: i64, depth: i64): Map<string, string> {
   return names
 }
 
-/// Makes the names of a file different from those of others, in the same way on every computer.
-function suffixOf(path: string): string {
-  let hash: u32 = 2166136261
-  for (const byte of path.slice(path.indexOf("/node_modules/") ?? 0, path.length).bytes()) hash = (hash ^ byte as u32) * 16777619
-  const digits = "abcdefghijklmnopqrstuvwxyz0123456789"
-  let out = "_"
-  for (let i = 0; i < 5; i++) {
-    out.push(digits.slice((hash % 36) as i64, (hash % 36) as i64 + 1))
-    hash /= 36
+/// Makes the names of a file different from those of others, in the same way on every computer. `pattern` is
+/// `generateScopedName` of Vite, or nothing for ours: `_` and five letters behind each name.
+function suffixOf(path: string, pattern: string): string {
+  const own = path.slice(path.indexOf("/node_modules/") ?? 0, path.length)
+  if (pattern == "") return `_${lettersOf(own, 5)}`
+  const parts = own.split("/")
+  const file = parts[parts.length - 1]
+  let dot = file.length
+  for (let i = 1; i < file.length; i++) if (file[i] == ".") dot = i
+  let out = ""
+  let done = 0
+  let at = pattern.indexOf("[")
+  while (at != null) {
+    const end = pattern.indexOf("]", at)
+    if (end == null) break
+    out += tidied(pattern.slice(done, at))
+    const words = pattern.slice(at + 1, end).split(":")
+    const count = parseInt(words[words.length - 1])
+    switch (words[0]) {
+      case "local": out += "[local]"
+      case "name": out += tidied(file.slice(0, dot))
+      case "ext": out += tidied(file.slice(dot + 1 < file.length ? dot + 1 : file.length, file.length))
+      case "folder": out += tidied(parts.length > 1 ? parts[parts.length - 2] : "")
+      case "path": out += tidied(own.slice(1, own.length - file.length))
+      default: out += `[hash:${count ?? 20}|${own.replaceAll("]", "")}]`
+    }
+    done = end + 1
+    at = pattern.indexOf("[", done)
   }
+  out += tidied(pattern.slice(done, pattern.length))
+  return out.includes("[") ? out : `${out}[local]`
+}
+
+/// As it can stand in a name.
+function tidied(text: string): string {
+  let out = ""
+  for (let i = 0; i < text.length; i++) out.push(text[i] >= 128 || text[i] == "-" || text[i] == "_" || text[i] >= "0" && text[i] <= "9" || text[i] >= "a" && text[i] <= "z" || text[i] >= "A" && text[i] <= "Z" ? text.slice(i, i + 1) : "-")
   return out
 }

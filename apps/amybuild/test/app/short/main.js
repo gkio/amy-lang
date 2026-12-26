@@ -138,3 +138,17 @@ for await (const y of gen()) log('gen', y)
 log(n)
 globalThis.result = out
 console.log(out.join('\n'))
+
+// Names that are free again are used again, but never where somebody can still see the old one.
+const scopes = (first, second = () => first) => {
+  const seen = []
+  { let one = 1; seen.push(one) }
+  { let two = 2; var late = () => two; seen.push(two) }
+  for (let i = 0; i < 3; i++) { const own = i * 2; seen.push(() => own + i) }
+  try { throw 5 } catch (error) { let inner = error + 1; seen.push(() => inner + error) }
+  switch (first) { case 7: let chosen = 8; seen.push(chosen) }
+  if (first) { hoisted = 9; var hoisted; seen.push(function self(n) { return n ? self(n - 1) + hoisted : 0 }(2)) }
+  { const third = 3; seen.push((other = third) => { const deep = other; return [deep, third, late()] }) }
+  return [...seen.map((one) => typeof one == 'function' ? one() : one), second()]
+}
+console.log(JSON.stringify(scopes(7)))

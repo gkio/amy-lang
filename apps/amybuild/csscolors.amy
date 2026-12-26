@@ -1,0 +1,392 @@
+//! Colors: `rgbOf` reads those that are eight bits of red, green and blue, `wideOf` all with fixed numbers, and the rest turns
+//! one into another as "CSS Color 4" says. Pure.
+
+import { abs, atan2, cos, floor, max, min, pow, round, sin, sqrt } from "math"
+import { isWord, lower } from "./csstree"
+
+/// Red, green and blue from 0 to 255, and `alpha` from 0 to 1.
+export struct Rgb { red: i64, green: i64, blue: i64, alpha: f64 = 1.0 }
+
+/// Names, and what they mean as one number.
+struct Named { name: string, value: i64 }
+const NAMES: Named[] = [
+  { name: "aliceblue", value: 0xf0f8ff }, { name: "antiquewhite", value: 0xfaebd7 }, { name: "aqua", value: 0x00ffff }, { name: "aquamarine", value: 0x7fffd4 },
+  { name: "azure", value: 0xf0ffff }, { name: "beige", value: 0xf5f5dc }, { name: "bisque", value: 0xffe4c4 }, { name: "black", value: 0x000000 },
+  { name: "blanchedalmond", value: 0xffebcd }, { name: "blue", value: 0x0000ff }, { name: "blueviolet", value: 0x8a2be2 }, { name: "brown", value: 0xa52a2a },
+  { name: "burlywood", value: 0xdeb887 }, { name: "cadetblue", value: 0x5f9ea0 }, { name: "chartreuse", value: 0x7fff00 }, { name: "chocolate", value: 0xd2691e },
+  { name: "coral", value: 0xff7f50 }, { name: "cornflowerblue", value: 0x6495ed }, { name: "cornsilk", value: 0xfff8dc }, { name: "crimson", value: 0xdc143c },
+  { name: "cyan", value: 0x00ffff }, { name: "darkblue", value: 0x00008b }, { name: "darkcyan", value: 0x008b8b }, { name: "darkgoldenrod", value: 0xb8860b },
+  { name: "darkgray", value: 0xa9a9a9 }, { name: "darkgreen", value: 0x006400 }, { name: "darkgrey", value: 0xa9a9a9 }, { name: "darkkhaki", value: 0xbdb76b },
+  { name: "darkmagenta", value: 0x8b008b }, { name: "darkolivegreen", value: 0x556b2f }, { name: "darkorange", value: 0xff8c00 }, { name: "darkorchid", value: 0x9932cc },
+  { name: "darkred", value: 0x8b0000 }, { name: "darksalmon", value: 0xe9967a }, { name: "darkseagreen", value: 0x8fbc8f }, { name: "darkslateblue", value: 0x483d8b },
+  { name: "darkslategray", value: 0x2f4f4f }, { name: "darkslategrey", value: 0x2f4f4f }, { name: "darkturquoise", value: 0x00ced1 }, { name: "darkviolet", value: 0x9400d3 },
+  { name: "deeppink", value: 0xff1493 }, { name: "deepskyblue", value: 0x00bfff }, { name: "dimgray", value: 0x696969 }, { name: "dimgrey", value: 0x696969 },
+  { name: "dodgerblue", value: 0x1e90ff }, { name: "firebrick", value: 0xb22222 }, { name: "floralwhite", value: 0xfffaf0 }, { name: "forestgreen", value: 0x228b22 },
+  { name: "fuchsia", value: 0xff00ff }, { name: "gainsboro", value: 0xdcdcdc }, { name: "ghostwhite", value: 0xf8f8ff }, { name: "gold", value: 0xffd700 },
+  { name: "goldenrod", value: 0xdaa520 }, { name: "gray", value: 0x808080 }, { name: "green", value: 0x008000 }, { name: "greenyellow", value: 0xadff2f },
+  { name: "grey", value: 0x808080 }, { name: "honeydew", value: 0xf0fff0 }, { name: "hotpink", value: 0xff69b4 }, { name: "indianred", value: 0xcd5c5c },
+  { name: "indigo", value: 0x4b0082 }, { name: "ivory", value: 0xfffff0 }, { name: "khaki", value: 0xf0e68c }, { name: "lavender", value: 0xe6e6fa },
+  { name: "lavenderblush", value: 0xfff0f5 }, { name: "lawngreen", value: 0x7cfc00 }, { name: "lemonchiffon", value: 0xfffacd }, { name: "lightblue", value: 0xadd8e6 },
+  { name: "lightcoral", value: 0xf08080 }, { name: "lightcyan", value: 0xe0ffff }, { name: "lightgoldenrodyellow", value: 0xfafad2 }, { name: "lightgray", value: 0xd3d3d3 },
+  { name: "lightgreen", value: 0x90ee90 }, { name: "lightgrey", value: 0xd3d3d3 }, { name: "lightpink", value: 0xffb6c1 }, { name: "lightsalmon", value: 0xffa07a },
+  { name: "lightseagreen", value: 0x20b2aa }, { name: "lightskyblue", value: 0x87cefa }, { name: "lightslategray", value: 0x778899 }, { name: "lightslategrey", value: 0x778899 },
+  { name: "lightsteelblue", value: 0xb0c4de }, { name: "lightyellow", value: 0xffffe0 }, { name: "lime", value: 0x00ff00 }, { name: "limegreen", value: 0x32cd32 },
+  { name: "linen", value: 0xfaf0e6 }, { name: "magenta", value: 0xff00ff }, { name: "maroon", value: 0x800000 }, { name: "mediumaquamarine", value: 0x66cdaa },
+  { name: "mediumblue", value: 0x0000cd }, { name: "mediumorchid", value: 0xba55d3 }, { name: "mediumpurple", value: 0x9370db }, { name: "mediumseagreen", value: 0x3cb371 },
+  { name: "mediumslateblue", value: 0x7b68ee }, { name: "mediumspringgreen", value: 0x00fa9a }, { name: "mediumturquoise", value: 0x48d1cc }, { name: "mediumvioletred", value: 0xc71585 },
+  { name: "midnightblue", value: 0x191970 }, { name: "mintcream", value: 0xf5fffa }, { name: "mistyrose", value: 0xffe4e1 }, { name: "moccasin", value: 0xffe4b5 },
+  { name: "navajowhite", value: 0xffdead }, { name: "navy", value: 0x000080 }, { name: "oldlace", value: 0xfdf5e6 }, { name: "olive", value: 0x808000 },
+  { name: "olivedrab", value: 0x6b8e23 }, { name: "orange", value: 0xffa500 }, { name: "orangered", value: 0xff4500 }, { name: "orchid", value: 0xda70d6 },
+  { name: "palegoldenrod", value: 0xeee8aa }, { name: "palegreen", value: 0x98fb98 }, { name: "paleturquoise", value: 0xafeeee }, { name: "palevioletred", value: 0xdb7093 },
+  { name: "papayawhip", value: 0xffefd5 }, { name: "peachpuff", value: 0xffdab9 }, { name: "peru", value: 0xcd853f }, { name: "pink", value: 0xffc0cb },
+  { name: "plum", value: 0xdda0dd }, { name: "powderblue", value: 0xb0e0e6 }, { name: "purple", value: 0x800080 }, { name: "rebeccapurple", value: 0x663399 },
+  { name: "red", value: 0xff0000 }, { name: "rosybrown", value: 0xbc8f8f }, { name: "royalblue", value: 0x4169e1 }, { name: "saddlebrown", value: 0x8b4513 },
+  { name: "salmon", value: 0xfa8072 }, { name: "sandybrown", value: 0xf4a460 }, { name: "seagreen", value: 0x2e8b57 }, { name: "seashell", value: 0xfff5ee },
+  { name: "sienna", value: 0xa0522d }, { name: "silver", value: 0xc0c0c0 }, { name: "skyblue", value: 0x87ceeb }, { name: "slateblue", value: 0x6a5acd },
+  { name: "slategray", value: 0x708090 }, { name: "slategrey", value: 0x708090 }, { name: "snow", value: 0xfffafa }, { name: "springgreen", value: 0x00ff7f },
+  { name: "steelblue", value: 0x4682b4 }, { name: "tan", value: 0xd2b48c }, { name: "teal", value: 0x008080 }, { name: "thistle", value: 0xd8bfd8 },
+  { name: "tomato", value: 0xff6347 }, { name: "turquoise", value: 0x40e0d0 }, { name: "violet", value: 0xee82ee }, { name: "wheat", value: 0xf5deb3 },
+  { name: "white", value: 0xffffff }, { name: "whitesmoke", value: 0xf5f5f5 }, { name: "yellow", value: 0xffff00 }, { name: "yellowgreen", value: 0x9acd32 },
+]
+
+/// Names that are shorter than six digits, or than three.
+const SHORT: Named[] = [
+  { name: "red", value: 0xff0000 }, { name: "tan", value: 0xd2b48c }, { name: "azure", value: 0xf0ffff }, { name: "beige", value: 0xf5f5dc },
+  { name: "bisque", value: 0xffe4c4 }, { name: "brown", value: 0xa52a2a }, { name: "coral", value: 0xff7f50 },
+  { name: "gold", value: 0xffd700 }, { name: "gray", value: 0x808080 }, { name: "green", value: 0x008000 }, { name: "indigo", value: 0x4b0082 }, { name: "ivory", value: 0xfffff0 },
+  { name: "khaki", value: 0xf0e68c }, { name: "linen", value: 0xfaf0e6 }, { name: "maroon", value: 0x800000 }, { name: "navy", value: 0x000080 }, { name: "olive", value: 0x808000 },
+  { name: "orange", value: 0xffa500 }, { name: "orchid", value: 0xda70d6 }, { name: "peru", value: 0xcd853f }, { name: "pink", value: 0xffc0cb }, { name: "plum", value: 0xdda0dd },
+  { name: "purple", value: 0x800080 }, { name: "salmon", value: 0xfa8072 }, { name: "sienna", value: 0xa0522d }, { name: "silver", value: 0xc0c0c0 }, { name: "skyblue", value: 0x87ceeb },
+  { name: "snow", value: 0xfffafa }, { name: "teal", value: 0x008080 }, { name: "tomato", value: 0xff6347 }, { name: "violet", value: 0xee82ee }, { name: "wheat", value: 0xf5deb3 },
+]
+
+/// The number behind a name such as `red`, or -1.
+export function namedColor(name: string): i64 {
+  if (name.length < 3 || name.length > 20) return -1
+  // Sorted, so halving finds it.
+  let from = 0
+  let to = NAMES.length
+  const word = lower(name)
+  while (from < to) {
+    const middle = (from + to) / 2
+    if (NAMES[middle].name == word) return NAMES[middle].value
+    if (NAMES[middle].name < word) from = middle + 1
+    else to = middle
+  }
+  return -1
+}
+
+export function digitOf(byte: u8): i64 {
+  if (byte >= "0" && byte <= "9") return byte as i64 - 48
+  if ((byte | 32) >= "a" && (byte | 32) <= "f") return (byte | 32) as i64 - 87
+  return -1
+}
+
+/// `#abc`, `#abcd`, `#aabbcc` and `#aabbccdd`, or null if it is none.
+export function hexColor(text: string): Rgb | null {
+  const size = text.length - 1
+  if (size != 3 && size != 4 && size != 6 && size != 8 || text[0] != "#") return null
+  for (let i = 1; i <= size; i++) if (digitOf(text[i]) < 0) return null
+  const wide = size > 4
+  const part = (i: i64) => wide ? digitOf(text[1 + i * 2]) * 16 + digitOf(text[2 + i * 2]) : digitOf(text[1 + i]) * 17
+  return { red: part(0), green: part(1), blue: part(2), alpha: size == 4 || size == 8 ? part(3) as f64 / 255.0 : 1.0 }
+}
+
+const DIGITS = "0123456789abcdef"
+
+function hex(value: i64, mut out: string) {
+  out.push(DIGITS.slice(value / 16, value / 16 + 1))
+  out.push(DIGITS.slice(value % 16, value % 16 + 1))
+}
+
+/// The shortest text for a color. `hasAlpha` says that all browsers know `#rrggbbaa`.
+export function printRgb(color: Rgb, hasAlpha: bool): string {
+  const value = color.red * 65536 + color.green * 256 + color.blue
+  const alpha = round(color.alpha * 255.0) as i64
+  if (color.alpha >= 1.0) {
+    for (const one of SHORT) if (one.value == value) return one.name.clone()
+  } else if (!hasAlpha) {
+    if (value == 0 && alpha == 0) return "transparent"
+    return `rgba(${color.red},${color.green},${color.blue},${decimal(color.alpha)})`
+  }
+  let out = "#"
+  hex(color.red, mut out)
+  hex(color.green, mut out)
+  hex(color.blue, mut out)
+  if (color.alpha < 1.0) hex(alpha, mut out)
+  for (let i = 1; i < out.length; i += 2) if (out[i] != out[i + 1]) return out
+  let short = "#"
+  for (let i = 1; i < out.length; i += 2) short.push(out.slice(i, i + 1))
+  return short
+}
+
+/// Without the zero in front, and with at most six digits behind the point.
+export function decimal(value: f64): string {
+  const rounded = round(value * 1000000.0) / 1000000.0
+  const text = rounded.toString()
+  if (text.includes("e")) return "0"
+  if (text.startsWith("0.")) return text.slice(1, text.length).clone()
+  return text.startsWith("-0.") ? `-${text.slice(2, text.length)}` : text
+}
+
+/// Whether eight bits of `alpha` read back as the same number, so that `#rrggbbaa` changes nothing.
+export function isExactAlpha(alpha: f64): bool {
+  const bits = round(alpha * 255.0)
+  for (const scale of [100.0, 1000.0]) {
+    const back = round(bits / 255.0 * scale) / scale
+    if (round(back * 255.0) == bits) return abs(back - alpha) < 0.0000001
+  }
+  return false
+}
+
+/// A color with numbers of any size. `space` is one of the names in `color()`, or `lab`, `lch`, `oklab`, `oklch`, `hsl`, `hwb`.
+/// A part that is `none` is NaN.
+export struct Wide { space: string, a: f64, b: f64, c: f64, alpha: f64 = 1.0 }
+
+type Three = [f64, f64, f64]
+
+function times(m: f64[], v: Three): Three {
+  const [x, y, z] = v
+  return [m[0] * x + m[1] * y + m[2] * z, m[3] * x + m[4] * y + m[5] * z, m[6] * x + m[7] * y + m[8] * z]
+}
+
+const RGB_XYZ: f64[] = [0.41239079926595934, 0.357584339383878, 0.1804807884018343, 0.21263900587151027, 0.715168678767756, 0.07219231536073371, 0.01933081871559182, 0.11919477979462598, 0.9505321522496607]
+const XYZ_RGB: f64[] = [3.2409699419045226, -1.537383177570094, -0.4986107602930034, -0.9692436362808796, 1.8759675015077202, 0.04155505740717559, 0.05563007969699366, -0.20397695888897652, 1.0569715142428786]
+const P3_XYZ: f64[] = [0.4865709486482162, 0.26566769316909306, 0.1982172852343625, 0.2289745640697488, 0.6917385218365064, 0.079286914093745, 0.0, 0.04511338185890264, 1.043944368900976]
+const XYZ_P3: f64[] = [2.493496911941425, -0.9313836179191239, -0.40271078445071684, -0.8294889695615747, 1.7626640603183463, 0.023624685841943577, 0.03584583024378447, -0.07617238926804182, 0.9568845240076872]
+const A98_XYZ: f64[] = [0.5766690429101305, 0.1855582379065463, 0.1882286462349947, 0.29734497525053605, 0.6273635662554661, 0.07529145849399788, 0.02703136138641234, 0.07068885253582723, 0.9913375368376388]
+const REC_XYZ: f64[] = [0.6369580483012914, 0.14461690358620832, 0.1688809751641721, 0.2627002120112671, 0.6779980715188708, 0.05930171646986196, 0.0, 0.028072693049087428, 1.060985057710791]
+const PRO_XYZ: f64[] = [0.7977604896723027, 0.13518583717574031, 0.0313493495815248, 0.2880711282292934, 0.7118432178101014, 0.00008565396060525902, 0.0, 0.0, 0.8251046025104602]
+const D50_D65: f64[] = [0.9554734527042182, -0.023098536874261423, 0.0632593086610217, -0.028369706963208136, 1.0099954580058226, 0.021041398966943008, 0.012314001688319899, -0.020507696433477912, 1.3303659366080753]
+const D65_D50: f64[] = [1.0479298208405488, 0.022946793341019088, -0.05019222954313557, 0.029627815688159344, 0.990434484573249, -0.01707382502938514, -0.009243058152591178, 0.015055144896577895, 0.7518742899580008]
+const XYZ_LMS: f64[] = [0.819022437996703, 0.3619062600528904, -0.1288737815209879, 0.0329836539323885, 0.9292868615863434, 0.0361446663506424, 0.0481771893596242, 0.2642395317527308, 0.6335478284694309]
+const LMS_XYZ: f64[] = [1.2268798758459243, -0.5578149944602171, 0.2813910456659647, -0.0405757452148008, 1.112286803280317, -0.0717110580655164, -0.0763729366746601, -0.4214933324022432, 1.5869240198367816]
+const LMS_OKLAB: f64[] = [0.210454268309314, 0.7936177747023054, -0.0040720430116193, 1.9779985324311684, -2.42859224204858, 0.450593709617411, 0.0259040424655478, 0.7827717124575296, -0.8086757549230774]
+const OKLAB_LMS: f64[] = [1.0, 0.3963377773761749, 0.2158037573099136, 1.0, -0.1055613458156586, -0.0638541728258133, 1.0, -0.0894841775298119, -1.2914855480194092]
+const PI: f64 = 3.141592653589793
+
+function bend(x: f64): f64 { return x < 0.0 ? -bendUp(-x) : bendUp(x) }
+function bendUp(x: f64): f64 { return x > 0.0031308 ? 1.055 * pow(x, 1.0 / 2.4) - 0.055 : 12.92 * x }
+function flat(x: f64): f64 { return x < 0.0 ? -flatUp(-x) : flatUp(x) }
+function flatUp(x: f64): f64 { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4) }
+function signed(x: f64, power: f64): f64 { return x < 0.0 ? -pow(-x, power) : pow(x, power) }
+function zero(x: f64): f64 { return x != x ? 0.0 : x }
+function three(v: Three, f: (x: f64) => f64): Three {
+  const [x, y, z] = v
+  return [f(x), f(y), f(z)]
+}
+
+/// From two parts around the middle to a distance and an angle in degrees.
+function polar(a: f64, b: f64): [f64, f64] {
+  const angle = atan2(b, a) * 180.0 / PI
+  return [sqrt(a * a + b * b), angle < 0.0 ? angle + 360.0 : angle]
+}
+
+function hslToRgb(h: f64, s: f64, l: f64): Three {
+  const part = (n: f64) => {
+    const all = n + h / 30.0
+    const k = all - floor(all / 12.0) * 12.0
+    return l - s * min(l, 1.0 - l) * max(-1.0, min(min(k - 3.0, 9.0 - k), 1.0))
+  }
+  return [part(0.0), part(8.0), part(4.0)]
+}
+
+/// What it is as light of X, Y and Z under daylight (D65).
+function xyzOf(color: Wide): Three {
+  const v: Three = [zero(color.a), zero(color.b), zero(color.c)]
+  const [x, y, z] = v
+  switch (color.space) {
+    case "srgb": return times(RGB_XYZ, three(v, flat))
+    case "srgb-linear": return times(RGB_XYZ, v)
+    case "display-p3": return times(P3_XYZ, three(v, flat))
+    case "display-p3-linear": return times(P3_XYZ, v)
+    case "a98-rgb": return times(A98_XYZ, three(v, n => signed(n, 563.0 / 256.0)))
+    case "prophoto-rgb": return times(D50_D65, times(PRO_XYZ, three(v, n => abs(n) <= 16.0 / 512.0 ? n / 16.0 : signed(n, 1.8))))
+    case "rec2020": return times(REC_XYZ, three(v, n => {
+      const size = abs(n)
+      const made = size < 0.018053968510807 * 4.5 ? size / 4.5 : pow((size + 0.09929682680944) / 1.09929682680944, 1.0 / 0.45)
+      return n < 0.0 ? -made : made
+    }))
+    case "hsl": return times(RGB_XYZ, three(hslToRgb(x, y / 100.0, z / 100.0), flat))
+    case "hwb": {
+      const white = y / 100.0
+      const black = z / 100.0
+      if (white + black >= 1.0) {
+        const gray = white / (white + black)
+        return times(RGB_XYZ, three([gray, gray, gray], flat))
+      }
+      return times(RGB_XYZ, three(three(hslToRgb(x, 1.0, 0.5), n => n * (1.0 - white - black) + white), flat))
+    }
+    case "xyz-d50": return times(D50_D65, v)
+    case "lab": {
+      const fy = (x + 16.0) / 116.0
+      const fx = y / 500.0 + fy
+      const fz = fy - z / 200.0
+      const back = (n: f64) => n * n * n > 216.0 / 24389.0 ? n * n * n : (116.0 * n - 16.0) / (24389.0 / 27.0)
+      const high = x > 8.0 ? fy * fy * fy : x / (24389.0 / 27.0)
+      return times(D50_D65, [back(fx) * 0.3457 / 0.3585, high, back(fz) * (1.0 - 0.3457 - 0.3585) / 0.3585])
+    }
+    case "lch": return xyzOf({ space: "lab", a: x, b: y * cos(z * PI / 180.0), c: y * sin(z * PI / 180.0) })
+    case "oklab": return times(LMS_XYZ, three(times(OKLAB_LMS, v), n => n * n * n))
+    case "oklch": return xyzOf({ space: "oklab", a: x, b: y * cos(z * PI / 180.0), c: y * sin(z * PI / 180.0) })
+    default: return v
+  }
+}
+
+/// The same color in another space.
+export function convert(color: Wide, space: string): Wide {
+  if (color.space == space) return { space: space.clone(), a: color.a, b: color.b, c: color.c, alpha: color.alpha }
+  // On the way over light, a gray would get a little color.
+  if (color.space == "oklab" && space == "oklch" || color.space == "lab" && space == "lch") return around(color, space)
+  const xyz = xyzOf(color)
+  const make = (v: Three) => {
+    const [a, b, c] = v
+    return { space: space.clone(), a, b, c, alpha: color.alpha } as Wide
+  }
+  switch (space) {
+    case "srgb": return make(three(times(XYZ_RGB, xyz), bend))
+    case "srgb-linear": return make(times(XYZ_RGB, xyz))
+    case "display-p3": return make(three(times(XYZ_P3, xyz), bend))
+    case "xyz-d50": return make(times(D65_D50, xyz))
+    case "lab": {
+      const [x, y, z] = times(D65_D50, xyz)
+      const up = (n: f64) => n > 216.0 / 24389.0 ? pow(n, 1.0 / 3.0) : (24389.0 / 27.0 * n + 16.0) / 116.0
+      const fx = up(x / (0.3457 / 0.3585))
+      const fy = up(y)
+      const fz = up(z / ((1.0 - 0.3457 - 0.3585) / 0.3585))
+      return make([116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)])
+    }
+    case "lch": return around(convert(color, "lab"), space)
+    case "oklab": return make(times(LMS_OKLAB, three(times(XYZ_LMS, xyz), n => signed(n, 1.0 / 3.0))))
+    case "oklch": return around(convert(color, "oklab"), space)
+    case "hsl": {
+      const [red, green, blue] = three(times(XYZ_RGB, xyz), bend)
+      const high = max(red, max(green, blue))
+      const low = min(red, min(green, blue))
+      const light = (high + low) / 2.0
+      const wide = high - low
+      if (wide < 0.0000001) return make([0.0, 0.0, light * 100.0])
+      const full = light <= 0.0 || light >= 1.0 ? 0.0 : (high - light) / min(light, 1.0 - light)
+      let hue = 0.0
+      if (high == red) hue = (green - blue) / wide + (green < blue ? 6.0 : 0.0)
+      else if (high == green) hue = (blue - red) / wide + 2.0
+      else hue = (red - green) / wide + 4.0
+      return make([hue * 60.0, full * 100.0, light * 100.0])
+    }
+    case "hwb": {
+      const [red, green, blue] = three(times(XYZ_RGB, xyz), bend)
+      const hue = convert(color, "hsl").a
+      return make([hue, min(red, min(green, blue)) * 100.0, (1.0 - max(red, max(green, blue))) * 100.0])
+    }
+    default: return make(xyz)
+  }
+}
+
+function around(color: Wide, space: string): Wide {
+  const [far, angle] = polar(zero(color.b), zero(color.c))
+  const isGray = far < (space == "lch" ? 0.0015 : 0.000004)
+  return { space: space.clone(), a: color.a, b: isGray ? 0.0 : far, c: isGray ? 0.0 : angle, alpha: color.alpha }
+}
+
+/// Whether red, green and blue in `space` are all from 0 to 1.
+export function fits(color: Wide, space: string): bool {
+  const { a, b, c } = convert(color, space)
+  const within = (n: f64) => n >= -0.0001 && n <= 1.0001
+  return within(a) && within(b) && within(c)
+}
+
+/// The nearest color that a screen with sRGB or P3 can show: with the same light and hue and less color.
+export function squeezed(color: Wide, space: string): Wide {
+  if (fits(color, space)) return clipped(convert(color, space))
+  const start = convert(color, "oklch")
+  const light = zero(start.a)
+  if (light >= 1.0) return clipped({ space: space.clone(), a: 1.0, b: 1.0, c: 1.0, alpha: color.alpha })
+  if (light <= 0.0) return clipped({ space: space.clone(), a: 0.0, b: 0.0, c: 0.0, alpha: color.alpha })
+  const less = (chroma: f64) => convert({ space: "oklch", a: light, b: chroma, c: start.c, alpha: color.alpha }, space)
+  const apart = (made: Wide) => {
+    const x = convert(made, "oklab")
+    const y = convert(clipped(made), "oklab")
+    return sqrt((x.a - y.a) * (x.a - y.a) + (x.b - y.b) * (x.b - y.b) + (x.c - y.c) * (x.c - y.c))
+  }
+  let low = 0.0
+  let high = zero(start.b)
+  let made = less(high)
+  if (apart(made) < 0.02) return clipped(made)
+  let isInside = true
+  while (high - low > 0.0001) {
+    const middle = (low + high) / 2.0
+    made = less(middle)
+    if (isInside && fits(made, space)) { low = middle; continue }
+    const far = apart(made)
+    if (far < 0.02) {
+      if (0.02 - far < 0.0001) return clipped(made)
+      isInside = false
+      low = middle
+    } else high = middle
+  }
+  return clipped(made)
+}
+
+function clipped(color: Wide): Wide {
+  return { space: color.space.clone(), a: max(0.0, min(1.0, color.a)), b: max(0.0, min(1.0, color.b)), c: max(0.0, min(1.0, color.c)), alpha: color.alpha }
+}
+
+export function toRgb(color: Wide): Rgb {
+  const made = squeezed(color, "srgb")
+  const part = (n: f64) => round(n * 255.0) as i64
+  return { red: part(made.a), green: part(made.b), blue: part(made.c), alpha: zero(color.alpha) }
+}
+
+export function fromRgb(color: Rgb): Wide {
+  return { space: "srgb", a: color.red as f64 / 255.0, b: color.green as f64 / 255.0, c: color.blue as f64 / 255.0, alpha: color.alpha }
+}
+
+/// The angle that two colors meet at, on the way that `how` names.
+function meet(from: f64, to: f64, share: f64, how: string): f64 {
+  if (from != from) return to
+  if (to != to) return from
+  let a = from - floor(from / 360.0) * 360.0
+  let b = to - floor(to / 360.0) * 360.0
+  const way = b - a
+  switch (how) {
+    case "longer":
+      if (way > 0.0 && way < 180.0) a += 360.0
+      else if (way > -180.0 && way <= 0.0) b += 360.0
+    case "increasing": if (b < a) b += 360.0
+    case "decreasing": if (a < b) a += 360.0
+    default:
+      if (way > 180.0) a += 360.0
+      else if (way < -180.0) b += 360.0
+  }
+  const made = a * (1.0 - share) + b * share
+  return made - floor(made / 360.0) * 360.0
+}
+
+/// `color-mix(in space how hue, first, second share)`. `total` below 1 makes it clearer.
+export function mix(first: Wide, second: Wide, share: f64, total: f64, space: string, how: string): Wide {
+  const place = place(space)
+  const near = (color: Wide) => {
+    const made = convert(color, space)
+    // A gray has no hue of its own.
+    const isGray = space == "oklch" && made.b < 0.000004 || space == "lch" && made.b < 0.0015 || space == "hsl" && made.b < 0.0001 || space == "hwb" && made.b + made.c >= 99.9999
+    if (!isGray || color.space == space) return made
+    const none = 0.0 / 0.0
+    return { space: made.space.clone(), a: place == 0 ? none : made.a, b: made.b, c: place == 2 ? none : made.c, alpha: made.alpha } as Wide
+  }
+  const x = near(first)
+  const y = near(second)
+  const other = 1.0 - share
+  const alphaX = x.alpha != x.alpha ? y.alpha : x.alpha
+  const alphaY = y.alpha != y.alpha ? x.alpha : y.alpha
+  const alpha = alphaX * other + alphaY * share
+  const part = (a: f64, b: f64, i: i64) => {
+    if (i == place) return meet(a, b, share, how)
+    const from = a != a ? b : a
+    const to = b != b ? a : b
+    return alpha == 0.0 ? from * other + to * share : (from * alphaX * other + to * alphaY * share) / alpha
+  }
+  return { space: space.clone(), a: part(x.a, y.a, 0), b: part(x.b, y.b, 1), c: part(x.c, y.c, 2), alpha: alpha * total }
+}
+
+/// Which part of a space is an angle, or -1.
+function place(space: string): i64 { return space == "hsl" || space == "hwb" ? 0 : space == "lch" || space == "oklch" ? 2 : -1 }

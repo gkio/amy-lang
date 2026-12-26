@@ -1,0 +1,449 @@
+//! Regular expressions of JavaScript, as filters of plugins and names of aliases use them. Pure.
+//!
+//! They work on bytes. What does not fit that, such as `\p{L}` or a letter of another alphabet inside of `[...]`, is `null` instead of
+//! a wrong answer. Whoever gets that has to ask somebody who knows more.
+
+enum Step { Byte, Any, Class, Split, Jump, Save, Start, End, Edge, NoEdge, Ahead, NotAhead, Behind, NotBehind, Again, Mark, Moved, Match }
+
+/// One step. `a` and `b` are where to go on, `a` first, or what the step is about.
+struct Op { step: Step, a: i64 = 0, b: i64 = 0 }
+
+export struct Pattern {
+  _ops: Op[]
+  /// 256 bits for each class.
+  _classes: u64[]
+  _groups: i64
+  _marks: i64
+  _lines: bool
+  _fold: bool
+
+  /// Where the first match in `text` starts and ends, and each of its groups, or -1 for one that took no part.
+  find(text: string, from: i64 = 0): i64[] | null {
+    for (let at = from; at <= text.length; at++) {
+      const places = this._at(text, at)
+      if (places != null) return places
+    }
+    return null
+  }
+
+  matches(text: string): bool { return this.find(text) != null }
+
+  /// `text` with what the first match becomes, where `$1` and `$&` mean parts of it. All matches with `everywhere`.
+  replaced(text: string, by: string, everywhere: bool): string {
+    let out = ""
+    let done = 0
+    let places = this.find(text)
+    while (places != null) {
+      out.push(text.slice(done, places[0]))
+      let i = 0
+      while (i < by.length) {
+        const next = i + 1 < by.length ? by[i + 1] : 0
+        if (by[i] == "$" && next == "$") { out.push("$"); i += 2; continue }
+        if (by[i] == "$" && next == "&") { out.push(text.slice(places[0], places[1])); i += 2; continue }
+        if (by[i] == "$" && next >= "1" && next <= "9") {
+          const group = (next - 48) as i64 * 2
+          if (group + 1 < places.length) {
+            if (places[group] >= 0) out.push(text.slice(places[group], places[group + 1]))
+            i += 2
+            continue
+          }
+        }
+        out.push(by.slice(i, i + 1))
+        i++
+      }
+      done = places[1]
+      if (!everywhere) break
+      if (places[1] == places[0]) {
+        if (done >= text.length) break
+        out.push(text.slice(done, done + 1))
+        done++
+      }
+      places = this.find(text, done)
+    }
+    out.push(text.slice(done, text.length))
+    return out
+  }
+
+  _at(text: string, at: i64): i64[] | null {
+    let places: i64[] = []
+    for (let i = 0; i < this._groups * 2 + 2; i++) places.push(-1)
+    let marks: i64[] = []
+    for (let i = 0; i < this._marks; i++) marks.push(-1)
+    places[0] = at
+    const end = this._run(0, text, at, -1, mut places, mut marks)
+    if (end < 0) return null
+    places[1] = end
+    return places
+  }
+
+  /// Where a match from `op` on ends, or -1. With `must`, only one that ends there counts.
+  _run(op: i64, text: string, start: i64, must: i64, mut places: i64[], mut marks: i64[]): i64 {
+    // What to try next if this way leads nowhere: a step, a place in the text, and what was in a place before.
+    let back: i64[] = []
+    let pc = op
+    let at = start
+    while (true) {
+      const { step, a, b } = this._ops[pc]
+      let ok = true
+      switch (step) {
+        case Step.Byte:
+          ok = at < text.length && (text[at] as i64 == a || this._fold && text[at] as i64 == b)
+          if (ok) { at++; pc++ }
+        case Step.Any:
+          ok = at < text.length && (a == 1 || text[at] != "\n" && text[at] != "\r")
+          if (ok) {
+            // A whole character.
+            at++
+            while (at < text.length && (text[at] & 0xc0) == 0x80) at++
+            pc++
+          }
+        case Step.Class:
+          ok = at < text.length && (this._classes[a * 4 + (text[at] >> 6) as i64] & (1 as u64) << ((text[at] & 63) as u64)) != 0
+          if (ok) {
+            const wide = text[at] >= 0xc0
+            at++
+            while (wide && at < text.length && (text[at] & 0xc0) == 0x80) at++
+            pc++
+          }
+        case Step.Split:
+          back.push(b); back.push(at); back.push(-1); back.push(0)
+          pc = a
+        case Step.Jump: pc = a
+        case Step.Save:
+          back.push(-1); back.push(0); back.push(a); back.push(places[a])
+          places[a] = at
+          pc++
+        case Step.Mark:
+          back.push(-2); back.push(0); back.push(a); back.push(marks[a])
+          marks[a] = at
+          pc++
+        case Step.Moved: ok = marks[a] != at; pc++
+        case Step.Start: ok = at == 0 || this._lines && text[at - 1] == "\n"; pc++
+        case Step.End: ok = at == text.length || this._lines && text[at] == "\n"; pc++
+        case Step.Edge: ok = isEdge(text, at); pc++
+        case Step.NoEdge: ok = !isEdge(text, at); pc++
+        case Step.Ahead: ok = this._run(pc + 1, text, at, -1, mut places, mut marks) >= 0; pc = a
+        case Step.NotAhead: ok = this._run(pc + 1, text, at, -1, mut places, mut marks) < 0; pc = a
+        case Step.Behind: ok = this._ends(pc + 1, text, at, mut places, mut marks); pc = a
+        case Step.NotBehind: ok = !this._ends(pc + 1, text, at, mut places, mut marks); pc = a
+        case Step.Again:
+          const from = places[a * 2]
+          const size = from < 0 ? 0 : places[a * 2 + 1] - from
+          ok = at + size <= text.length && (size <= 0 || text.slice(from, from + size) == text.slice(at, at + size))
+          if (ok) { at += size > 0 ? size : 0; pc++ }
+        case Step.Match: ok = must < 0 || at == must; if (ok) return at
+      }
+      if (ok) continue
+      let found = false
+      while (back.length > 0) {
+        const old = back.pop() ?? 0
+        const place = back.pop() ?? 0
+        const where = back.pop() ?? 0
+        const next = back.pop() ?? 0
+        if (next == -1) places[place] = old
+        else if (next == -2) marks[place] = old
+        else {
+          pc = next
+          at = where
+          found = true
+          break
+        }
+      }
+      if (!found) return -1
+    }
+  }
+
+  _ends(op: i64, text: string, at: i64, mut places: i64[], mut marks: i64[]): bool {
+    for (let from = at; from >= 0; from--) if (this._run(op, text, from, at, mut places, mut marks) >= 0) return true
+    return false
+  }
+}
+
+function isWord(byte: u8): bool { return byte >= "a" && byte <= "z" || byte >= "A" && byte <= "Z" || byte >= "0" && byte <= "9" || byte == "_" }
+function isEdge(text: string, at: i64): bool { return (at > 0 && isWord(text[at - 1])) != (at < text.length && isWord(text[at])) }
+
+struct Reader {
+  text: string
+  at: i64 = 0
+  ops: Op[] = []
+  classes: u64[] = []
+  groups: i64 = 0
+  marks: i64 = 0
+  fold: bool
+  dotAll: bool
+  names: string[] = []
+  failed: bool = false
+
+  peek(): u8 { return this.at < this.text.length ? this.text[this.at] : 0 }
+  mut takes(word: string): bool {
+    if (!this.text.slice(this.at, this.text.length).startsWith(word)) return false
+    this.at += word.length
+    return true
+  }
+
+  mut either() {
+    const start = this.ops.length
+    this.sequence()
+    if (this.peek() != "|") return
+    let ends: i64[] = []
+    let from = start
+    while (this.takes("|")) {
+      this.insert(from, { step: Step.Split, a: from + 1 })
+      ends.push(this.ops.length)
+      this.ops.push({ step: Step.Jump })
+      this.ops[from].b = this.ops.length
+      from = this.ops.length
+      this.sequence()
+    }
+    for (const end of ends) this.ops[end].a = this.ops.length
+  }
+
+  /// Puts a step in front of others, which then lead one further.
+  mut insert(at: i64, op: Op) {
+    this.ops.push({ step: Step.Match })
+    for (let i = this.ops.length - 1; i > at; i--) this.ops[i] = moved(this.ops[i - 1], 1, at)
+    this.ops[at] = op
+  }
+
+  mut sequence() {
+    while (this.at < this.text.length && this.peek() != "|" && this.peek() != ")" && !this.failed) this.piece()
+  }
+
+  mut piece() {
+    const start = this.ops.length
+    const groups = this.groups
+    this.atom()
+    const sign = this.peek()
+    let least = 1
+    let most = 1
+    if (sign == "*") { least = 0; most = -1; this.at++ }
+    else if (sign == "+") { most = -1; this.at++ }
+    else if (sign == "?") { least = 0; this.at++ }
+    else if (sign == "{") {
+      const end = this.text.indexOf("}", this.at) ?? -1
+      const inside = end < 0 ? "" : this.text.slice(this.at + 1, end)
+      const comma = inside.indexOf(",") ?? inside.length
+      const low = parseInt(inside.slice(0, comma))
+      if (low != null) {
+        least = low
+        most = comma == inside.length ? low : parseInt(inside.slice(comma + 1, inside.length)) ?? -1
+        this.at = end + 1
+      }
+    }
+    if (least == 1 && most == 1) return
+    const isLazy = this.takes("?")
+    const end = this.ops.length
+    const size = end - start
+    if ((least > most ? least : most) * size > 20000 || groups < 0) { this.failed = true; return }
+    const own = this.ops.slice(start, end).map(op => ({ step: op.step, a: op.a, b: op.b } as Op))
+    while (this.ops.length > start) this.ops.pop()
+    for (let i = 0; i < least; i++) this.again(own, start)
+    if (most < 0) {
+      const top = this.ops.length
+      const mark = this.marks
+      this.marks++
+      this.ops.push({ step: Step.Split })
+      this.ops.push({ step: Step.Mark, a: mark })
+      this.again(own, start)
+      this.ops.push({ step: Step.Moved, a: mark })
+      this.ops.push({ step: Step.Jump, a: top })
+      this.fork(top, isLazy)
+    } else {
+      let forks: i64[] = []
+      for (let i = least; i < most; i++) {
+        forks.push(this.ops.length)
+        this.ops.push({ step: Step.Split })
+        this.again(own, start)
+      }
+      for (const fork of forks) this.fork(fork, isLazy)
+    }
+  }
+
+  /// One way goes on behind the split, and the other one to the end.
+  mut fork(at: i64, isLazy: bool) {
+    this.ops[at].a = isLazy ? this.ops.length : at + 1
+    this.ops[at].b = isLazy ? at + 1 : this.ops.length
+  }
+
+  /// The steps of an atom once more, which started at `start` when they were made.
+  mut again(own: Op[], start: i64) {
+    const by = this.ops.length - start
+    for (const op of own) this.ops.push(moved(op, by, 0))
+  }
+
+  mut atom() {
+    const byte = this.peek()
+    this.at++
+    switch (byte) {
+      case "^": this.ops.push({ step: Step.Start })
+      case "$": this.ops.push({ step: Step.End })
+      case ".": this.ops.push({ step: Step.Any, a: this.dotAll ? 1 : 0 })
+      case "(": this.group()
+      case "[": this.set()
+      case "\\": this.escape()
+      case "*": case "+": case "?": this.failed = true
+      default: this.byte(byte)
+    }
+  }
+
+  mut byte(byte: u8) {
+    const letter = byte | 32
+    const other = letter >= "a" && letter <= "z" ? byte ^ 32 : byte
+    this.ops.push({ step: Step.Byte, a: byte as i64, b: other as i64 })
+    // The rest of a character, so that `*` behind it means all of it.
+    if (byte >= 0xc0) {
+      this.failed = true
+    }
+  }
+
+  mut group() {
+    let look: Step | null = null
+    if (this.takes("?:")) {}
+    else if (this.takes("?=")) look = Step.Ahead
+    else if (this.takes("?!")) look = Step.NotAhead
+    else if (this.takes("?<=")) look = Step.Behind
+    else if (this.takes("?<!")) look = Step.NotBehind
+    else {
+      if (this.takes("?<")) {
+        const end = this.text.indexOf(">", this.at) ?? this.text.length
+        this.at = end + 1
+      } else if (this.peek() == "?") { this.failed = true; return }
+      this.groups++
+      const group = this.groups
+      this.ops.push({ step: Step.Save, a: group * 2 })
+      this.either()
+      this.ops.push({ step: Step.Save, a: group * 2 + 1 })
+      if (!this.takes(")")) this.failed = true
+      return
+    }
+    const start = this.ops.length
+    if (look != null) this.ops.push({ step: look })
+    this.either()
+    if (look != null) {
+      this.ops.push({ step: Step.Match })
+      this.ops[start].a = this.ops.length
+    }
+    if (!this.takes(")")) this.failed = true
+  }
+
+  mut class(bits: u64[]) {
+    this.ops.push({ step: Step.Class, a: this.classes.length / 4 })
+    for (const word of bits) this.classes.push(word)
+  }
+
+  mut escape() {
+    const byte = this.peek()
+    if (byte == "b" || byte == "B") { this.at++; this.ops.push({ step: byte == "b" ? Step.Edge : Step.NoEdge }); return }
+    if (byte >= "1" && byte <= "9") {
+      this.at++
+      this.ops.push({ step: Step.Again, a: (byte - 48) as i64 })
+      return
+    }
+    const known = classOf(byte)
+    if (known != null) { this.at++; this.class(known); return }
+    const plain = this.escaped()
+    if (plain >= 0) this.byte(plain as u8)
+  }
+
+  /// The byte that an escape means, behind its `\`.
+  mut escaped(): i64 {
+    const byte = this.peek()
+    this.at++
+    switch (byte) {
+      case "n": return 10
+      case "r": return 13
+      case "t": return 9
+      case "v": return 11
+      case "f": return 12
+      case "0": return 0
+      case "x": case "u":
+        const size = byte == "x" ? 2 : 4
+        const digits = this.text.slice(this.at, this.at + size > this.text.length ? this.text.length : this.at + size)
+        this.at += size
+        let value = 0
+        for (const digit of digits.bytes()) {
+          const low = digit | 32
+          const one = digit >= "0" && digit <= "9" ? (digit - 48) as i64 : low >= "a" && low <= "f" ? (low - 87) as i64 : 256
+          value = value * 16 + one
+        }
+        if (value < 128 && digits.length == size) return value
+        this.failed = true
+        return -1
+      case "p": case "P": case "k": case "c": this.failed = true; return -1
+      default: return byte as i64
+    }
+  }
+
+  mut set() {
+    let bits: u64[] = [0, 0, 0, 0]
+    const isNot = this.takes("^")
+    let last = -1
+    while (this.at < this.text.length && this.peek() != "]") {
+      let byte = this.peek() as i64
+      this.at++
+      if (byte > 127) { this.failed = true; return }
+      if (byte == 92) {
+        const known = classOf(this.peek())
+        if (known != null) {
+          this.at++
+          for (let i = 0; i < 4; i++) bits[i] |= known[i]
+          last = -1
+          continue
+        }
+        if (this.peek() == "b") { this.at++; byte = 8 }
+        else byte = this.escaped()
+        if (byte < 0) return
+      } else if (byte == 45 && last >= 0 && this.at < this.text.length && this.peek() != "]") {
+        byte = this.peek() as i64
+        this.at++
+        if (byte == 92) byte = this.escaped()
+        if (byte < last || byte > 127) { this.failed = true; return }
+        for (let one = last; one <= byte; one++) this.add(mut bits, one)
+        last = -1
+        continue
+      }
+      this.add(mut bits, byte)
+      last = byte
+    }
+    if (!this.takes("]")) this.failed = true
+    if (isNot) for (let i = 0; i < 4; i++) bits[i] = ~bits[i]
+    this.class(bits)
+  }
+
+  add(mut bits: u64[], byte: i64) {
+    bits[byte >> 6] |= (1 as u64) << ((byte & 63) as u64)
+    const letter = byte | 32
+    if (this.fold && letter >= 97 && letter <= 122) bits[(byte ^ 32) >> 6] |= (1 as u64) << (((byte ^ 32) & 63) as u64)
+  }
+}
+
+/// A step whose targets from `from` on are `by` further.
+function moved(op: Op, by: i64, from: i64): Op {
+  const leads = op.step == Step.Split || op.step == Step.Jump || op.step == Step.Ahead || op.step == Step.NotAhead || op.step == Step.Behind || op.step == Step.NotBehind
+  return { step: op.step, a: leads && op.a >= from ? op.a + by : op.a, b: op.step == Step.Split && op.b >= from ? op.b + by : op.b }
+}
+
+function classOf(letter: u8): u64[] | null {
+  const low = letter | 32
+  if (low != "d" && low != "w" && low != "s") return null
+  let bits: u64[] = [0, 0, 0, 0]
+  for (let byte = 0; byte < 128; byte++) {
+    const one = byte as u8
+    const isIn = low == "d" ? one >= "0" && one <= "9" : low == "w" ? isWord(one) : one == " " || one >= 9 && one <= 13
+    if (isIn) bits[byte >> 6] |= (1 as u64) << ((byte & 63) as u64)
+  }
+  if (letter != low) for (let i = 0; i < 4; i++) bits[i] = ~bits[i]
+  return bits
+}
+
+/// `source` is what stands between the slashes. `null` if only JavaScript itself can say what it means.
+export function patternOf(source: string, flags: string): Pattern | null {
+  for (const byte of source.bytes()) if (byte > 127) return null
+  if (flags.includes("v") || flags.includes("y")) return null
+  let reader: Reader = { text: source.clone(), fold: flags.includes("i"), dotAll: flags.includes("s") }
+  reader.either()
+  if (reader.failed || reader.at < source.length) return null
+  reader.ops.push({ step: Step.Match })
+  let { ops, classes, groups, marks, fold } = reader
+  return { _ops: ops, _classes: classes, _groups: groups, _marks: marks, _lines: flags.includes("m"), _fold: fold }
+}

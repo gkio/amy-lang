@@ -1,16 +1,22 @@
 //! The development server. One thread looks at the files, one serves each connection, and they take turns with the
 //! project, so that nobody sees it half changed. Threads, not light tasks: the parser needs the stack.
 
-import { Route, forward, isName } from "./proxy"
+import { Event } from "./host"
+import { News } from "./news"
+import { Route, consult, forward, isName } from "./proxy"
+import { Test, testOf } from "./settings"
 import { Channel, Sender } from "channels"
 import { exists } from "fs"
 import { Mutex } from "shared"
-import { Socket, listen } from "net"
+import { Listener, Socket, listen } from "net"
 import { Group } from "tasks"
+import { EnvPlan, copyOf, withSettings } from "./env"
 import { Change } from "./graph"
-import { Project, Text, openPage } from "./project"
-import { urlOf } from "./url"
+import { Page, Project, Text, openPage } from "./project"
+import { textOf, urlOf } from "./url"
 import { acceptKey, textFrame } from "./websocket"
+
+extern function system(command: Ptr<u8>): i32
 
 /// What `client.amy` understands.
 struct Update { boundary: i64, id: i64 }
@@ -21,7 +27,49 @@ struct Message {
   text: string = ""
   updates: Update[] = []
   disposed: i64[] = []
+  /// What has changed itself, if that is all.
+  about: i64[] = []
   code: Text[] = []
+  /// The version of the project that this makes of a page.
+  at: i64 = 0
+  id: i64 = -1
+}
+
+/// What a page says by itself: an event of a plugin, or without a name the module that does not want its new version.
+struct Word { event: string, data: string }
+
+/// Who may ask, and what else belongs into each answer.
+export struct Rules {
+  hosts: string[] = []
+  /// Headers, each with its end.
+  extra: string = ""
+  /// Where the page is, with a `/` at both ends.
+  base: string = "/"
+  /// An address that nobody knows gets the page.
+  isSingle: bool = true
+  /// The server of the plugins, and whether it wants to see every request, or only those for one of `proxies`.
+  front: i64 = 0
+  isAsked: bool = false
+  proxies: Test[] = []
+  /// Plugins change the pages.
+  isShaped: bool = false
+
+  asks(target: string): bool { return this.front > 0 && (this.isAsked || this.isProxied(target)) }
+  isProxied(target: string): bool { return this.proxies.some(one => one.pattern != null ? one.hits(target, false) : target.startsWith(one.source)) }
+
+  /// Only names that this computer has for itself, its addresses, and those that the settings allow: a page on the web must
+  /// not read the files through a name of its own that leads here.
+  allows(host: string): bool {
+    const name = host.startsWith("[") ? host.slice(0, (host.indexOf("]") ?? 0) + 1) : host.slice(0, host.indexOf(":") ?? host.length)
+    if (name == "localhost" || name.endsWith(".localhost") || name == "[::1]") return true
+    if (name != "" && name.split(".").length == 4 && name.split(".").every(part => parseInt(part) != null)) return true
+    return this.hosts.some(one => one == "*" || one == name || one.startsWith(".") && (name.endsWith(one) || name == one.slice(1, one.length)))
+  }
+  /// A page of this server, and not of another one.
+  isOwn(origin: string, host: string): bool {
+    const at = origin.indexOf("://")
+    return at != null && origin.slice(at + 3, origin.length) == host && this.allows(host)
+  }
 }
 
 /// How long to wait, in milliseconds, for the system to say that a file changed. Looking anyway covers what it does not
@@ -35,15 +83,62 @@ struct Hub {
   clients: Sender<string>[] = []
   /// The problems that the pages show.
   told: string = ""
+  /// The config has changed.
+  restart: bool = false
+
+  /// What plugins say by themselves.
+  mut hear(event: Event) {
+    switch (event.op) {
+      case "send": if (event.parts.length > 0) send(mut this.clients, { type: "vite", text: event.parts[0].clone() })
+      case "watch": this.project.watchFor(event.parts)
+      case "restart": this.restart = true
+      case "invalidate": case "reload":
+        for (let id = 0; id < this.project.states.length; id++) {
+          const isMeant = event.parts.length > 0 && (event.parts[0] == "" || this.project.nameOf(this.project.units[id].path) == event.parts[0])
+          if (isMeant && this.project.states[id].plugged && !this.project.redone.includes(id)) this.project.redone.push(id)
+        }
+        // Only `reload` means that pages hear of it now. The others get it with the next load.
+        this.look([])
+      default: {}
+    }
+  }
+
+  /// What a page says.
+  mut listen(word: Word) {
+    if (word.event != "") {
+      try { try this.project.plugins.wait("message", [word.event.clone(), word.data.clone()]) } catch (error) { printError(error.message) }
+      return
+    }
+    const id = parseInt(word.data) ?? -1
+    if (id < 0 || id >= this.project.units.length) return
+    let change: Change = {}
+    this.project.graph.pass(id, mut change)
+    for (const one of change.replaced) if (!this.project.fresh.includes(one)) this.project.fresh.push(one)
+    announce(mut this.project, change, mut this.clients)
+  }
 
   mut look(changed: i64[]) {
     const change = this.project.poll(changed)
+    if (change.restart) this.restart = true
     const problems = this.project.problems()
     if (problems != this.told) {
       this.told = problems.clone()
+      if (problems != "") printError(problems)
       send(mut this.clients, { type: "errors", message: problems })
     }
     announce(mut this.project, change, mut this.clients)
+  }
+
+  /// What a page needs for an `import()`. All hear of the mistakes in it.
+  mut open(id: i64, have: u8[]): Page {
+    const page = this.project.opened(id, have)
+    const problems = this.project.problems()
+    if (problems != this.told) {
+      this.told = problems.clone()
+      if (problems != "") printError(problems)
+      send(mut this.clients, { type: "errors", message: problems })
+    }
+    return page
   }
 
   /// `at` is the version that the page has.
@@ -59,13 +154,13 @@ struct Hub {
 function announce(mut project: Project, change: Change, mut clients: Sender<string>[]) {
   if (change.reload) {
     print("reload")
-    send(mut clients, { type: "reload" })
+    send(mut clients, { type: "reload", about: change.about.map(x => x), at: project.version })
     return
   }
   for (const id of change.styles) {
     const path = project.graph.modules[id].path
     print(`style ${path}`)
-    send(mut clients, { type: "css", path: urlOf(path, 0), text: project.style(id) })
+    send(mut clients, { type: "css", path: urlOf(path, 0), text: project.style(id), id, at: project.version })
   }
   if (change.updates.length == 0) return
   const updates: Update[] = []
@@ -75,7 +170,7 @@ function announce(mut project: Project, change: Change, mut clients: Sender<stri
   }
   const code = project.texts(project.fresh.map(x => x))
   project.fresh.clear()
-  send(mut clients, { type: "update", updates, disposed: change.replaced.map(x => x), code })
+  send(mut clients, { type: "update", updates, disposed: change.replaced.map(x => x), about: change.about.map(x => x), code, at: project.version })
 }
 
 function send(mut clients: Sender<string>[], message: Message) {
@@ -88,7 +183,7 @@ function send(mut clients: Sender<string>[], message: Message) {
   }
 }
 
-struct Connection { socket: Socket, port: i64, root: string }
+struct Connection { socket: Socket, port: i64, root: string, env: EnvPlan }
 
 /// The value of a header of a request, or an empty text.
 function header(head: string, name: string): ref string {
@@ -102,15 +197,9 @@ function header(head: string, name: string): ref string {
   return head.slice(0, 0)
 }
 
-/// Only this computer, by the names that it has for itself: a page on the web must not read the files through a name of
-/// its own that leads here.
-function isLocal(host: string, port: i64): bool {
-  return host == `localhost:${port}` || host == `127.0.0.1:${port}`
-}
-
 /// After anything but 200 and 404, the connection ends, and whoever wants more needs a new one.
-function answer(mut socket: Socket, status: string, type: string, body: string, headOnly: bool) throws {
-  let out = `HTTP/1.1 ${status}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\nCache-Control: no-store\r\n${status.startsWith("200") || status.startsWith("404") ? "" : "Connection: close\r\n"}\r\n`
+function answer(mut socket: Socket, status: string, type: string, body: string, headOnly: bool, extra: string = "") throws {
+  let out = `HTTP/1.1 ${status}\r\nContent-Type: ${type}\r\nContent-Length: ${body.length}\r\nCache-Control: no-store\r\n${extra}${status.startsWith("200") || status.startsWith("404") ? "" : "Connection: close\r\n"}\r\n`
   // A large one is not worth a copy.
   const apart = body.length > 65536
   if (!headOnly && !apart) out.push(body)
@@ -118,7 +207,7 @@ function answer(mut socket: Socket, status: string, type: string, body: string, 
   if (!headOnly && apart) try socket.write(body)
 }
 
-function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[]) throws {
+function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[], rules: Rules) throws {
   let request = ""
   while (true) {
     let end = request.indexOf("\r\n\r\n")
@@ -130,8 +219,9 @@ function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[]) thro
     }
     const head = request.slice(0, end + 2)
     const line = head.slice(0, head.indexOf("\r\n") ?? 0).split(" ")
-    if (line.length != 3 || !isLocal(header(head, "host"), connection.port)) {
-      try answer(mut connection.socket, "403 Forbidden", "text/plain", "Only from this computer", false)
+    if (line.length != 3 || !rules.allows(header(head, "host"))) {
+      const name = header(head, "host")
+      try answer(mut connection.socket, "403 Forbidden", "text/plain", line.length != 3 ? "What is this?" : `"${name.slice(0, name.indexOf(":") ?? name.length)}" may not ask this server. Add it to server.allowedHosts of the config to allow that.`, false)
       return
     }
     const method = line[0].clone()
@@ -140,7 +230,7 @@ function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[]) thro
       // With what is added here, another page could do more than its own server lets it.
       const origin = header(head, "origin")
       const length = parseInt(header(head, "content-length")) ?? 0
-      if (origin != "" && !(origin.startsWith("http://") && isLocal(origin.slice(7, origin.length), connection.port))) try answer(mut connection.socket, "403 Forbidden", "text/plain", "Only from this page", false)
+      if (origin != "" && !rules.isOwn(origin, header(head, "host"))) try answer(mut connection.socket, "403 Forbidden", "text/plain", "Only from this page", false)
       else if (header(head, "transfer-encoding") != "" || length < 0) try answer(mut connection.socket, "411 Length Required", "text/plain", "How long is it?", false)
       else try { try forward(mut connection.socket, routes[at], head, request.slice(end + 4, request.length), length) } catch (e) {
         printError(`${line[1]}: ${e}`)
@@ -148,32 +238,98 @@ function talk(mut connection: Connection, hub: Mutex<Hub>, routes: Route[]) thro
       }
       return
     }
+    let address = line[1].clone()
+    if (address.startsWith(`${rules.base}@amybuild/`)) address = address.slice(rules.base.length - 1, address.length).clone()
+    if (address == "/@amybuild/message" && method == "POST") {
+      const length = parseInt(header(head, "content-length")) ?? 0
+      if (!rules.isOwn(header(head, "origin"), header(head, "host")) || length > 1 << 24) return
+      while (request.length < end + 4 + length) if (try connection.socket.read(mut request) == 0) return
+      const word: Word = try JSON.parse(request.slice(end + 4, end + 4 + length))
+      hub.use(state => { state.listen(word) })
+      try answer(mut connection.socket, "200 OK", "text/plain", "", false)
+      request = request.slice(end + 4 + length, request.length).clone()
+      continue
+    }
+    // A page opens something behind an `import()`, and says what it has.
+    if (address.startsWith("/@amybuild/open/") && method == "POST") {
+      const length = parseInt(header(head, "content-length")) ?? 0
+      if (!rules.isOwn(header(head, "origin"), header(head, "host")) || length > 1 << 24) return
+      while (request.length < end + 4 + length) if (try connection.socket.read(mut request) == 0) return
+      const have = request.slice(end + 4, end + 4 + length).bytes().map(x => x)
+      const page = hub.use(state => state.open(parseInt(address.slice(16, address.length)) ?? -1, have))
+      try answer(mut connection.socket, page.status == 200 ? "200 OK" : "404 Not Found", page.type, page.body, false)
+      request = request.slice(end + 4 + length, request.length).clone()
+      continue
+    }
+    if (!address.startsWith("/@amybuild/") && rules.asks(address)) {
+      const length = parseInt(header(head, "content-length")) ?? 0
+      try {
+        const next = try consult(mut connection.socket, rules.front, head, request.slice(end + 4, request.length), length)
+        // It has answered.
+        if (next == "") return
+        address = next
+      } catch (e) {
+        try answer(mut connection.socket, "502 Bad Gateway", "text/plain", `${e}`, false)
+        return
+      }
+    }
+    if (method == "OPTIONS" && rules.extra.includes("Access-Control-")) {
+      try answer(mut connection.socket, "200 OK", "text/plain", "", false, rules.extra)
+      request = request.slice(end + 4, request.length).clone()
+      continue
+    }
     if (method != "GET" && method != "HEAD") {
       try answer(mut connection.socket, "405 Method Not Allowed", "text/plain", "Only GET", false)
       return
     }
-    const target = line[1].slice(0, line[1].indexOf("?") ?? line[1].length)
+    if (rules.base != "/") {
+      if (address.startsWith(rules.base)) address = address.slice(rules.base.length - 1, address.length).clone()
+      else if (address == "/" || `${address.slice(0, address.indexOf("?") ?? address.length)}/` == rules.base) {
+        try answer(mut connection.socket, "302 Found", "text/plain", "", false, `Location: ${rules.base}\r\n`)
+        request = request.slice(end + 4, request.length).clone()
+        continue
+      }
+    }
+    const target = address.slice(0, address.indexOf("?") ?? address.length)
     if (target.startsWith("/@amybuild/socket/")) {
       const origin = header(head, "origin")
-      if (!origin.startsWith("http://") || !isLocal(origin.slice(7, origin.length), connection.port)) return
+      if (!rules.isOwn(origin, header(head, "host"))) return
       const key = header(head, "sec-websocket-key").clone()
       try listenFor(mut connection, hub, key, target.slice(18, target.length))
       return
     }
-    let page = openPage(connection.root, target) ?? hub.use(state => state.project.get(target))
+    const root = connection.root.clone()
+    const shape = (path: string, text: string): string => rules.isShaped ? shaped(hub, root, path, text) : text.clone()
+    let page = openPage(connection.root, target, rules.base, shape) ?? hub.use(state => state.project.get(target))
     // An address that only the router of the page knows.
-    if (page.status == 404 && header(head, "accept").includes("text/html")) page = openPage(connection.root, "/") ?? page
-    try answer(mut connection.socket, page.status == 200 ? "200 OK" : "404 Not Found", page.type, page.body, method == "HEAD")
+    if (page.status == 404 && rules.isSingle && header(head, "accept").includes("text/html")) page = openPage(connection.root, "/", rules.base, shape) ?? page
+    if (page.path != "") page.body = withSettings(page.body, connection.env, connection.root, true, rules.base)
+    try answer(mut connection.socket, page.status == 200 ? "200 OK" : "404 Not Found", page.type, page.body, method == "HEAD", rules.extra)
     // From now on, changes of it matter.
     if (page.path != "") hub.use(state => { state.project.prepare(page.path) })
     request = request.slice(end + 4, request.length).clone()
   }
 }
 
+/// A page as plugins want it. They are asked while others can use the project.
+function shaped(hub: Mutex<Hub>, root: string, path: string, text: string): string {
+  let answers = new Channel<News>(1)
+  hub.use(state => { state.project.plugins.ask("page", ["all", path.clone(), `${root}${path}`, text.clone()], 0, answers.sender()) })
+  try {
+    const news = try answers.receive()
+    const reply = news == null ? null : news.reply
+    if (reply == null) return text.clone()
+    if (reply.problem == "" && reply.parts.length > 0) return reply.parts[0].clone()
+    printError(reply.problem)
+  } catch {}
+  return text.clone()
+}
+
 function listenFor(mut connection: Connection, hub: Mutex<Hub>, key: string, at: string) throws {
-  try connection.socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`)
+  // Before the page knows of it, since it may ask for something at once.
   const messages = new Channel<string>(64)
   hub.use(state => state.join(messages.sender(), at))
+  try connection.socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`)
   while (true) {
     const message = try messages.receive()
     if (message == null) return
@@ -184,16 +340,44 @@ function listenFor(mut connection: Connection, hub: Mutex<Hub>, key: string, at:
 }
 
 /// A connection that breaks is nobody's problem.
-function serveOne(own connection: Connection, hub: Mutex<Hub>, routes: Route[]) {
-  try { try talk(mut connection, hub, routes) } catch (gone) {}
+function serveOne(own connection: Connection, hub: Mutex<Hub>, routes: Route[], rules: Rules) {
+  try { try talk(mut connection, hub, routes, rules) } catch (gone) {}
 }
 
-/// `host` is the address of this computer that others reach. They still have to call it `localhost`, as from outside of a container.
-export function serve(own project: Project, port: i64, host: string, own routes: Route[]) throws {
-  let ear = try listen(port, host == "localhost" ? "127.0.0.1" : host)
+/// Listens on `port`, or on the next one that is free if it does not have to be this one.
+function earAt(port: i64, address: string, isStrict: bool): Listener throws {
+  for (let i = 0; i < 50 && !isStrict; i++) try { return try listen(port + i, address) } catch (error) {
+    if (error.code != "EADDRINUSE" || port == 0) throw error
+  }
+  return try listen(port, address)
+}
+
+/// `host` is the address of this computer that others reach. `events` is what plugins say by themselves. Ends if all has to
+/// start again, since the config is another one.
+export function serve(own project: Project, port: i64, host: string, own routes: Route[], env: EnvPlan, mut events: Channel<Event>, again: () => void) throws {
+  const settings = project.plugins.settings
+  const isFront = settings.isFront
+  let ear = try earAt(isFront ? 0 : port, isFront || host == "localhost" ? "127.0.0.1" : host, settings.strictPort)
+  let rules: Rules = { base: project.base.clone(), hosts: settings.allowedHosts.map(x => x.clone()), isSingle: settings.appType == "spa", isShaped: project.plugins.has("transformIndexHtml"), proxies: settings.proxies.map(one => testOf(one)) }
+  for (const line of settings.headers) rules.extra += `${line}\r\n`
+  if (settings.cors) rules.extra += "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
+  let shown = ear.port
+  // Plugins hear of the server before they see any module, since some work in another way then.
+  if (isFront || settings.proxies.length > 0 || project.plugins.has("configureServer") || project.plugins.isNarrow()) {
+    const got = try project.plugins.wait("serve", [`${ear.port}`])
+    rules.front = parseInt(got[0]) ?? 0
+    rules.isAsked = got[1] == "1"
+    if (isFront) shown = parseInt(got[2]) ?? shown
+  }
   const root = project.root.clone()
-  print(`amybuild serves ${root} at http://localhost:${ear.port}`)
-  const hub = new Mutex({ project } as Hub)
+  const start = settings.isHttps ? "https" : "http"
+  const page = settings.open.clone()
+  print(`amybuild serves ${root} at ${start}://localhost:${shown}${project.base}`)
+  if (host != "localhost") print(`others reach it at the address of this computer, on port ${shown}`)
+  if (page != "") openBrowser(page.includes("://") ? page : `${start}://localhost:${shown}${page.startsWith(project.base) ? "" : project.base.slice(0, project.base.length - 1)}${page}`)
+  let own = project
+  own.watchSources()
+  const hub = new Mutex({ project: own } as Hub)
   const group = new Group()
   const signal = hub.use(state => state.project.watcher.signal())
   group.thread(() => {
@@ -203,14 +387,32 @@ export function serve(own project: Project, port: i64, host: string, own routes:
     hub.use(state => { if (exists(`${root}/index.html`)) state.project.prepare("/index.html") })
     while (true) {
       signal.wait(wait, mut changed)
-      wait = hub.use(state => {
+      const isOver = hub.use(state => {
         state.look(changed)
-        return state.project.unsettled() ? 1 : state.project.deaf ? DEAF_PATIENCE : PATIENCE
+        wait = state.project.unsettled() ? 1 : state.project.deaf ? DEAF_PATIENCE : PATIENCE
+        return state.restart
       })
+      if (isOver) again()
+    }
+  })
+  group.thread(() => {
+    while (true) {
+      let event: Event | null = null
+      try { event = try events.receive() } catch {}
+      if (event == null) return
+      hub.use(state => { state.hear(event) })
     }
   })
   while (true) {
     const socket = try ear.accept()
-    group.thread(connection => serveOne(connection, hub, routes), { socket, port: ear.port, root: root.clone() } as Connection)
+    group.thread(connection => serveOne(connection, hub, routes, rules), { socket, port: ear.port, root: root.clone(), env: copyOf(env) } as Connection)
   }
+}
+
+/// Shows an address in the browser of this computer.
+export function openBrowser(url: string) {
+  // Only what is an address, since a shell reads it.
+  for (const byte of url.bytes()) if (!((byte | 32) >= "a" && (byte | 32) <= "z" || byte >= "0" && byte <= "9" || ":/.-_~%?=&#".includes(textOf([byte])))) return
+  const command = `(open '${url}' || xdg-open '${url}') >/dev/null 2>&1 &\0`
+  unsafe { system(__address(command.bytes()[0])) }
 }

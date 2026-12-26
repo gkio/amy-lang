@@ -1,17 +1,27 @@
-//! `sass input.scss`: prints the CSS.
+//! `sass input.scss` or `sass input.sass`: prints the CSS.
 import { exists, readFile, writeOutput } from "fs"
 import { args, quit } from "process"
 import { SassFile, compile } from "./compile"
-import { namesOf } from "./names"
+import { parseIndented } from "./indented"
+import { isSame, namesOf, tidied } from "./names"
 import { parse } from "./parse"
+import { Kind, Sheet } from "./sheet"
 
+let folders: string[] = []
+let paths: string[] = []
 const words = args()
-if (words.length != 1) {
-  printError("usage: sass <file.scss>")
+for (let i = 0; i < words.length; i++) {
+  const word = words[i]
+  if (word.startsWith("--load-path=")) folders.push(`${word.slice(12, word.length)}/`)
+  else if ((word == "-I" || word == "--load-path") && i + 1 < words.length) { i++; folders.push(`${words[i]}/`) }
+  else if (word.startsWith("-") || paths.length > 0) { paths = []; break }
+  else paths.push(tidied(word))
+}
+if (paths.length != 1) {
+  printError("usage: sass [--load-path=<folder>] <file>")
   quit(2)
 }
-const paths = [words[0].clone()]
-const ids = new Map<string, i64>()
+let ids = new Map<string, i64>()
 ids.set(paths[0], 0)
 const files: SassFile[] = []
 for (let i = 0; i < paths.length; i++) {
@@ -20,26 +30,32 @@ for (let i = 0; i < paths.length; i++) {
     printError(e)
     quit(1)
   }
-  const sheet = parse(text)
+  const sheet = paths[i].endsWith(".sass") ? parseIndented(text) : parse(text, paths[i].endsWith(".css"))
   const targets: i64[] = []
   const folder = paths[i].slice(0, paths[i].length - (paths[i].split("/").pop() ?? "").length).clone()
-  for (const need of sheet.needs) {
-    let target = -1
-    for (const name of namesOf(need.spec)) {
-      const path = `${folder}${name}`
-      if (!exists(path)) continue
-      target = ids.getOrInsert(path, paths.length)
-      if (target == paths.length) paths.push(path)
-      break
-    }
-    targets.push(target)
-  }
+  for (const need of sheet.needs) targets.push(targetOf(folder, folders, need.spec, sheet.nodes[need.node].kind == Kind.Import, mut ids, mut paths))
   files.push({ sheet, targets })
 }
-const { css, problem, file, at } = compile(files, 0)
+const { css, problem, file, at, notes } = compile(files, 0)
+for (const note of notes) printError(`${placeOf(paths[note.file], files[note.file].sheet, note.at)}: ${note.isWarning ? "warning: " : ""}${note.text}`)
 if (problem != "") {
-  const before = files[file].sheet.text.slice(0, at)
-  printError(`${paths[file]}:${before.split("\n").length}: ${problem}`)
+  printError(`${placeOf(paths[file], files[file].sheet, at)}: ${problem}`)
   quit(1)
 }
 try writeOutput(css)
+
+function targetOf(folder: string, folders: string[], spec: string, isImport: bool, mut ids: Map<string, i64>, mut paths: string[]): i64 {
+  const names = namesOf(spec, isImport)
+  if (names.length == 0) return -1
+  for (let k = -1; k < folders.length; k++) for (let i = 0; i < names.length; i++) {
+    const before = k < 0 ? folder : folders[k]
+    const path = tidied(names[i].startsWith("/") ? names[i] : before + names[i])
+    if (!exists(path)) continue
+    for (let other = i + 1; other < names.length; other++) if (isSame(names[i], names[other]) && exists(before + names[other])) return -2
+    const target = ids.getOrInsert(path, paths.length)
+    if (target == paths.length) paths.push(path)
+    return target
+  }
+  return -1
+}
+function placeOf(path: string, sheet: Sheet, at: i64): string { return `${path}:${sheet.text.slice(0, at).split("\n").length}` }

@@ -1,0 +1,108 @@
+//! Whether a text is JSON. A browser would only say so when it runs, or not at all, since a build writes it as JavaScript.
+
+/// Where the first mistake is, or -1 if there is none. Without calling itself, since files can be as deep as they like.
+export function mistakeIn(text: string): i64 {
+  let at = 0
+  // What each open bracket is, and whether a value has to come now, may come, or was there.
+  const open: u8[] = []
+  let state = VALUE
+  while (true) {
+    while (at < text.length && (text[at] == " " || text[at] == "\n" || text[at] == "\r" || text[at] == "\t")) at++
+    if (at == 0 && text.startsWith("\u{feff}")) { at = 3; continue }
+    if (at >= text.length) return open.length == 0 && state == DONE ? -1 : at
+    const byte = text[at]
+    const around = open.length == 0 ? 0 as u8 : open[open.length - 1]
+    if (state == DONE) {
+      if (byte == "," && around != 0) { state = around == "{" ? KEY : VALUE; at++; continue }
+      if (byte == "}" && around == "{" || byte == "]" && around == "[") { open.pop(); at++; continue }
+      return at
+    }
+    if (byte == "}" && state == FIRST_KEY || byte == "]" && state == FIRST) { open.pop(); state = DONE; at++; continue }
+    if (state == KEY || state == FIRST_KEY) {
+      const end = textEnd(text, at)
+      if (end < 0) return at
+      at = end
+      while (at < text.length && (text[at] == " " || text[at] == "\n" || text[at] == "\r" || text[at] == "\t")) at++
+      if (at >= text.length || text[at] != ":") return at
+      at++
+      state = VALUE
+      continue
+    }
+    if (byte == "{" || byte == "[") { open.push(byte); state = byte == "{" ? FIRST_KEY : FIRST; at++; continue }
+    const end = byte == "\"" ? textEnd(text, at) : byte == "-" || byte >= "0" && byte <= "9" ? numberEnd(text, at) : wordEnd(text, at)
+    if (end < 0) return at
+    at = end
+    state = DONE
+  }
+  return -1
+}
+
+const VALUE = 0
+const DONE = 1
+const KEY = 2
+/// Right behind a bracket, where it may also close again.
+const FIRST = 3
+const FIRST_KEY = 4
+
+function textEnd(text: string, start: i64): i64 {
+  if (text[start] != "\"") return -1
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] == "\"") return i + 1
+    if (text[i] < " ") return -1
+    if (text[i] == "\\") {
+      i++
+      if (i >= text.length || !"\"\\/bfnrtu".includes(text.slice(i, i + 1))) return -1
+    }
+  }
+  return -1
+}
+
+function digits(text: string, start: i64): i64 {
+  let at = start
+  while (at < text.length && text[at] >= "0" && text[at] <= "9") at++
+  return at
+}
+
+function numberEnd(text: string, start: i64): i64 {
+  const first = text[start] == "-" ? start + 1 : start
+  let at = digits(text, first)
+  if (at == first || text[first] == "0" && at > first + 1) return -1
+  if (at < text.length && text[at] == ".") {
+    const end = digits(text, at + 1)
+    if (end == at + 1) return -1
+    at = end
+  }
+  if (at < text.length && (text[at] | 32) == "e") {
+    at++
+    if (at < text.length && (text[at] == "+" || text[at] == "-")) at++
+    const end = digits(text, at)
+    if (end == at) return -1
+    at = end
+  }
+  return at
+}
+
+function wordEnd(text: string, start: i64): i64 {
+  for (const word of ["true", "false", "null"]) if (text.slice(start, text.length).startsWith(word)) return start + word.length
+  return -1
+}
+
+/// The keys of the outermost object, as they are written. The text has to be JSON.
+export function keysOf(text: string): string[] {
+  const keys: string[] = []
+  let depth = 0
+  let at = 0
+  while (at < text.length) {
+    const byte = text[at]
+    if (byte == "{" || byte == "[") depth++
+    if (byte == "}" || byte == "]") depth--
+    if (byte != "\"") { at++; continue }
+    const end = textEnd(text, at)
+    if (end < 0) break
+    let behind = end
+    while (behind < text.length && (text[behind] == " " || text[behind] == "\n" || text[behind] == "\r" || text[behind] == "\t")) behind++
+    if (depth == 1 && behind < text.length && text[behind] == ":") keys.push(text.slice(at + 1, end - 1))
+    at = end
+  }
+  return keys
+}

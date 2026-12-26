@@ -75,12 +75,18 @@ export function scanPage(text: string): PageRef[] {
     let kind = ""
     let rel = ""
     let url: PageRef | null = null
-    const assets: PageRef[] = []
+    let assets: PageRef[] = []
+    // What a page says about itself for others: `<meta property="og:image" content="...">`.
+    let about: PageRef | null = null
+    let isPicture = false
+    let isLeft = false
     while (i < text.length && text[i] != ">") {
       if (!isNamePart(text[i])) { i++; continue }
       const nameStart = i
       while (i < text.length && isNamePart(text[i])) i++
       const name = text.slice(nameStart, i)
+      // Whoever writes this wants it as it is.
+      if (name == "vite-ignore") isLeft = true
       i = skipSpace(text, i)
       if (i >= text.length || text[i] != "=") continue
       i = skipSpace(text, i + 1)
@@ -100,9 +106,18 @@ export function scanPage(text: string): PageRef[] {
       if (name == "rel") rel = value.clone()
       if (name == "src" && tag == "script") url = { start, end, spec: value.clone(), part: Part.Script, from: open, to: 0 }
       else if (name == "href" && tag == "link") url = { start, end, spec: value.clone(), part: Part.Style, from: open, to: 0 }
-      else if (name == "src" || name == "poster") assets.push({ start, end, spec: value.clone(), part: Part.Asset, from: open, to: 0 })
+      else if (name == "src" || name == "poster" || name == "data" && tag == "object" || (name == "href" || name == "xlink:href") && (tag == "use" || tag == "image")) assets.push({ start, end, spec: value.clone(), part: Part.Asset, from: open, to: 0 })
+      else if (name == "srcset" || name == "imagesrcset") choices(text, start, end, open, mut assets)
+      else if (name == "style" && value.includes("url(") && !value.includes("&")) shown(value, start, open, mut assets)
+      else if (name == "content" && tag == "meta") about = { start, end, spec: value.clone(), part: Part.Asset, from: open, to: 0 }
+      else if ((name == "property" || name == "name") && tag == "meta") isPicture = PICTURES.includes(value)
     }
     at = i + 1
+    if (isLeft) {
+      if (tag == "script" || tag == "style") at = text.indexOf(`</${tag}`, at) ?? text.length
+      continue
+    }
+    if (about != null && isPicture) refs.push({ start: about.start, end: about.end, spec: about.spec.clone(), part: Part.Asset, from: open, to: at })
     for (const asset of assets) refs.push({ start: asset.start, end: asset.end, spec: asset.spec.clone(), part: Part.Asset, from: open, to: at })
     if (tag == "link" && url != null) {
       const isStyle = rel == "stylesheet"
@@ -116,8 +131,35 @@ export function scanPage(text: string): PageRef[] {
       if (url != null) refs.push({ start: url.start, end: url.end, spec: url.spec.clone(), part: Part.Script, from: open, to })
       else if (at < close) refs.push({ start: at, end: close, spec: "", part: Part.Inline, from: open, to })
     }
+    if (tag == "style" && at < close) {
+      let inside: PageRef[] = []
+      shown(text.slice(at, close), at, open, mut inside)
+      for (const one of inside) refs.push({ start: one.start, end: one.end, spec: one.spec.clone(), part: Part.Asset, from: open, to: close })
+    }
     at = close
   }
+}
+
+const PICTURES = ["og:image", "og:image:url", "og:image:secure_url", "og:audio", "og:audio:secure_url", "og:video", "og:video:secure_url", "twitter:image", "msapplication-tileimage", "msapplication-square70x70logo", "msapplication-square150x150logo", "msapplication-wide310x150logo", "msapplication-square310x310logo", "msapplication-config"]
+
+/// The addresses in `a.png 1x, b.png 2x`. A comma only ends one if a space is behind it, or behind what it says of its size.
+function choices(text: string, start: i64, end: i64, from: i64, mut refs: PageRef[]) {
+  let at = start
+  while (at < end) {
+    while (at < end && (text[at] <= " " || text[at] == ",")) at++
+    const first = at
+    while (at < end && text[at] > " ") at++
+    let last = at
+    while (last > first && text[last - 1] == ",") last--
+    if (last > first) refs.push({ start: first, end: last, spec: text.slice(first, last).clone(), part: Part.Asset, from, to: 0 })
+    if (last < at) continue
+    while (at < end && text[at] != ",") at++
+  }
+}
+
+/// The addresses in the rules `css`, which stand at `start` of the page.
+function shown(css: string, start: i64, from: i64, mut refs: PageRef[]) {
+  for (const ref of scanStyle(css)) if (ref.link == Link.Address) refs.push({ start: start + ref.start, end: start + ref.end, spec: ref.spec.clone(), part: Part.Asset, from, to: 0 })
 }
 
 function begins(text: string, at: i64, word: string): bool {

@@ -7,6 +7,8 @@
 //!
 //! `__d` has the modules by number, `__e` what they export, and `__m` is `import.meta`. See `client.amy` for who runs it.
 
+import { keysOf } from "./json"
+import { meant } from "./near"
 import { replaceUses } from "./scope"
 import { Edit, Script, Use, problemAt } from "./script"
 import { Source } from "./source"
@@ -14,13 +16,16 @@ import { plain, urlOf } from "./url"
 
 /// `None` is one that never could be read. `Common` is written for Node, `Url` a file that a script only wants the address of,
 /// `Empty` what a browser does not have, `Style` a style sheet that a script imports, and `Text` a file as a text.
-export enum Form { None, Script, Common, Json, Url, External, Empty, Style, Text }
+/// `Worker` starts a script of its own, and `Sheet` is the text of a style sheet. What they are about is their one target.
+export enum Form { None, Script, Common, Json, Url, External, Empty, Style, Text, Worker, Sheet }
 
 export struct Unit {
   path: string
   form: Form
   /// There is no such file, and there never was.
   missing: bool
+  /// Only an `import()` leads to it, and no page has asked for it yet. It is not even read.
+  asleep: bool = false
   /// The last version without a mistake in it.
   text: string
   script: Script
@@ -59,33 +64,55 @@ export function newUnit(path: string): Unit {
 // ---- what a name means ----
 
 /// Where an export comes from. Two that are the same name in the same module are the same thing.
-struct Binding { found: bool, live: bool, module: i64, at: i64 }
+struct Binding { found: bool, live: bool, module: i64, at: i64, ambiguous: bool = false }
 
 const MISSING: Binding = { found: false, live: false, module: -1, at: 0 }
 
 /// The empty name is the default export.
-function find(units: Unit[], id: i64, name: string, depth: i64): Binding {
+/// The name that was asked of a module that passes on all of others.
+export struct Asked { module: i64, name: string }
+/// So many modules can send a name on, one to the next.
+export const FAR = 1000
+
+function find(units: Unit[], id: i64, name: string): Binding {
+  let asked: Asked[] = []
+  return search(units, id, name, 0, mut asked)
+}
+
+/// Like `search` of `bundle.amy`, which says more about `asked` and what is ambiguous.
+function search(units: Unit[], id: i64, name: string, depth: i64, mut asked: Asked[]): Binding {
   const unit = units[id]
-  if (unit.form == Form.Url) return name == "" ? { found: true, live: false, module: id, at: 0 } : MISSING
+  if (unit.form == Form.Url || unit.form == Form.Worker || unit.form == Form.Sheet) return name == "" ? { found: true, live: false, module: id, at: 0 } : MISSING
+  if (unit.form == Form.Json && name != "" && !keysOf(unit.text).includes(name)) return MISSING
   if (unit.form != Form.Script) return { found: true, live: false, module: id, at: 0 }
   // Two modules that only send each other on have no such name.
-  if (depth > 64) return MISSING
+  if (depth > FAR) return MISSING
   for (const one of unit.script.exports) {
     if (one.name.of(unit.text) != name) continue
     if (one.request < 0) return { found: true, live: one.live, module: id, at: one.local.from as i64 }
     const to = unit.targets[one.request]
     if (one.whole) return { found: true, live: false, module: to, at: -1 }
-    return find(units, to, one.local.of(unit.text), depth + 1)
+    return search(units, to, one.local.of(unit.text), depth + 1, mut asked)
   }
-  if (name == "") return MISSING
+  if (name == "" || unit.script.stars.length == 0) return MISSING
+  for (const one of asked) if (one.module == id && one.name == name) return MISSING
+  asked.push({ module: id, name: name.clone() })
   let result = MISSING
   for (const star of unit.script.stars) {
-    const one = find(units, unit.targets[star], name, depth + 1)
+    const one = search(units, unit.targets[star], name, depth + 1, mut asked)
+    if (one.ambiguous) return one
     if (!one.found) continue
-    if (result.found && (result.module != one.module || result.at != one.at)) return MISSING
+    if (result.found && (result.module != one.module || result.at != one.at)) return { found: false, live: false, module: -1, at: 0, ambiguous: true }
     result = one
   }
   return result
+}
+
+/// What is wrong if `unit` is asked for a name that it does not have. The empty name is the default one.
+export function lacking(unit: Unit, name: string): string {
+  if (name == "") return `${unit.path} has no default export`
+  const names = unit.form == Form.Json ? keysOf(unit.text) : unit.script.exports.map(one => one.name.of(unit.text))
+  return `${unit.path} has no export \`${name}\`${meant(name, names)}`
 }
 
 /// The names that `export * from` this module gives to others.
@@ -150,9 +177,9 @@ function offers(units: Unit[], id: i64, mut rest: string): string {
       continue
     }
     const to = unit.targets[one.request]
-    if (bothTyped(units, id, to) && !one.whole && !find(units, to, one.local.of(unit.text), 0).found) continue
+    if (bothTyped(units, id, to) && !one.whole && !find(units, to, one.local.of(unit.text)).found) continue
     if (one.whole) give(mut out, name, `__e.ns(${to})`, unit.cyclic)
-    else give(mut out, name, read(to, one.local.of(unit.text)), unit.cyclic || find(units, to, one.local.of(unit.text), 0).live)
+    else give(mut out, name, read(to, one.local.of(unit.text)), unit.cyclic || find(units, to, one.local.of(unit.text)).live)
   }
   if (unit.script.stars.length == 0) return out
   const own = unit.script.exports.map(one => one.name.of(unit.text).clone())
@@ -165,7 +192,7 @@ function offers(units: Unit[], id: i64, mut rest: string): string {
     namesOf(units, to, mut seen, mut some)
     for (const name of some) {
       if (own.includes(name) || names.includes(name)) continue
-      const binding = find(units, id, name, 0)
+      const binding = find(units, id, name)
       if (!binding.found) continue
       names.push(name.clone())
       if (all || unit.used.includes(name)) give(mut out, name, read(to, name), unit.cyclic || binding.live)
@@ -173,6 +200,16 @@ function offers(units: Unit[], id: i64, mut rest: string): string {
     }
   }
   return out
+}
+
+/// A worker has a page without anything but its script, which nobody sees.
+export const WORKER_PAGE = ".worker.html"
+
+/// What a module that stands for a worker exports. `url` is JavaScript.
+export function workerOf(path: string, url: string): string {
+  if (path.endsWith("&url")) return url.clone()
+  const what = path.includes("?shared") ? "SharedWorker" : "Worker"
+  return `function(o){return new ${what}(${url},{type:"module",name:o&&o.name})}`
 }
 
 /// The text of one module for the browser. Every line of the file is one line of it.
@@ -183,7 +220,10 @@ export function link(units: Unit[], id: i64): Code {
   switch (unit.form) {
     case Form.None: code.text = `${head}function(){throw Object.assign(new Error(${JSON.stringify(`${unit.path} cannot be used`)}),{code:"MODULE_NOT_FOUND"})}),0];\n`
     case Form.External: code.text = `${head}async function(){return await import(${JSON.stringify(unit.path)})}),2];\n`
-    case Form.Url: code.text = `${head}function(){return{default:${JSON.stringify(urlOf(plain(unit.path), 0))}}}),32];\n`
+    case Form.Worker: code.text = `${head}function(){return{default:${workerOf(unit.path, JSON.stringify(`${unit.text}/@amybuild/page${urlOf(plain(unit.path), 0)}${WORKER_PAGE}.js`))}}}),32];\n`
+    // Written by the project, which knows how to paint it.
+    case Form.Sheet: {}
+    case Form.Url: code.text = `${head}function(){return{default:${JSON.stringify(`${unit.text}${urlOf(plain(unit.path), 0)}`)}}}),32];\n`
     case Form.Json: code.text = `${head}function(){const v=JSON.parse(${JSON.stringify(unit.text)});return{...v,default:v}}),32];\n`
     case Form.Text: code.text = `${head}function(){return{default:${JSON.stringify(unit.text)}}}),32];\n`
     case Form.Empty: code.text = `${head}function(){return{default:{}}}),32];\n`
@@ -260,12 +300,11 @@ function linkScript(units: Unit[], id: i64, head: string, mut code: Code) {
         }
         continue
       }
-      const binding = find(units, to, name, 0)
+      const binding = find(units, to, name)
       // Only the name of a type, which nobody can know without looking into the other file.
       if (!binding.found && script.typed && units[to].script.typed && script.exports.some(other => other.request == request && other.local.from == one.name.from)) continue
       if (!binding.found && code.problem == "") {
-        const what = name == "" ? "default export" : `export \`${name}\``
-        code.problem = problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, `${units[to].path} has no ${what}`)
+        code.problem = problemAt(unit.text, (one.name.isEmpty() ? one.local.from : one.name.from) as i64, lacking(units[to], name))
       }
       if (near || binding.live) {
         names.push(local.clone())

@@ -1,5 +1,5 @@
-//! A style sheet in Sass (`.scss`), parsed. All nodes are in one list and only point into the text, so a sheet costs little
-//! memory, and many compilations can read the same one at once.
+//! A style sheet in Sass, parsed. All nodes are in one list and only point into the text, so a sheet costs little memory, and
+//! many compilations can read the same one at once.
 
 /// What a node is. `start` and `end` are the part of the text that is named first; behind it are its children in their order.
 export enum Kind {
@@ -7,75 +7,118 @@ export enum Kind {
   Nothing,
 
   // Statements
-  Rule,        // selector: Template? statement*; PLAIN
-  Property,    // name: Template? value; PLAIN
+  Rule,        // selector: Template? statement*; PLAIN SIMPLE
+  Property,    // name: Template? value; PLAIN CUSTOM
   Prefix,      // name: Template? statement*, as in `font: { size: 1px }`; PLAIN
-  Variable,    // name: value; DEFAULT GLOBAL
-  At,          // name: prelude? Block?
+  Variable,    // name or space.name: value; DEFAULT GLOBAL
+  At,          // name: Template? prelude? Block?; PLAIN
+  Media,       // : queries Block
+  Supports,    // : condition Block
   Block,       // : statement*
-  Mixin,       // name: Parameter* Block
+  Mixin,       // name: Parameter* Block; CONTENT
   Function,    // name: Parameter* Block
   Parameter,   // name: value?; REST
-  Include,     // name: Argument* Block?
-  Content,     // :
+  Include,     // name: Argument* Using? Block?
+  Using,       // : Parameter*
+  Content,     // : Argument*
   Return,      // : value
   If,          // : value Block (If | Block)?
   Each,        // : Name* value Block
-  Name,        // name
+  Name,        // name, with its `$` if it is one of a variable
   For,         // name: from to Block; THROUGH
   While,       // : value Block
-  Use,         // namespace: Argument*; the file is in `uses`
-  Forward,     // :
+  Use,         // namespace, or `*`: Argument*; the file is in `needs`
+  Forward,     // prefix: Argument* Name*; SHOW HIDE
   Import,      // :
+  Extend,      // : Template; OPTIONAL
   Fail,        // : value
-  AtRoot,      // : Template? statement*
-  Comment,     // the comment, which is one that has to stay
+  Warn,        // : value
+  Debug,       // : value
+  AtRoot,      // : Template? statement*; QUERY
+  Comment,     // : Template, which is one that has to stay
 
   // Values
-  Raw,         // the text itself
+  Raw,         // the text itself; CALL, which also has a value that says the same
   Template,    // : (Raw | Hole | value)*
   Hole,        // : value, whose quotes do not count
+  Word,        // a word without quotes
   Quoted,      // what is between the quotes: (Raw | Hole)*; PLAIN
   Number,      // the number with its unit
+  Color,       // a name, or the digits with #
+  True,        // :
+  False,       // :
   Get,         // name or space.name
-  Call,        // name or space.name: Argument*
+  Call,        // name or space.name: Template? Argument*; PLAIN
   Argument,    // name, or nothing: value; REST
   Binary,      // the operator: left right; LITERAL
   Minus,       // : value
   Plus,        // : value
+  Over,        // : value, as in `/2`
   Not,         // : value
-  List,        // : value*; COMMA SLASH BRACKETS
-  Map,         // : (key value)*
+  List,        // : value*; COMMA SLASH SPACE BRACKETS
+  Map,         // : (key value)*; PLAIN, if no key can be there twice
   Paren,       // : value
   Parent,      // &
+  Choice,      // : (condition value)*, the `if(a: b; else: c)` of CSS, where a condition is one of
+  Asks,        // : value, as in `sass(value)`
+  Both,        // `and` or `or`: condition*
+  Unless,      // : condition
+  Group,       // : condition
 }
 
 /// The text between `start` and `end` is all of it, without `#{}` and without comments.
 export const PLAIN = 1
+/// A property that starts with `--`.
+export const CUSTOM = 2
+/// A selector of which nothing has to be looked at again.
+export const SIMPLE = 2
 export const DEFAULT = 1
 export const GLOBAL = 2
 export const REST = 1
 export const THROUGH = 1
+export const CONTENT = 1
+export const SHOW = 1
+export const HIDE = 2
+export const OPTIONAL = 1
+export const QUERY = 1
+export const CALL = 1
 /// Both sides of a `/` are numbers that are written there, so it may be no division, as in `font: 12px/16px`.
 export const LITERAL = 1
 export const COMMA = 1
 export const SLASH = 2
 export const BRACKETS = 4
+/// Without one of COMMA, SLASH and SPACE, a list has not enough in it to tell.
+export const SPACE = 8
+/// The values that a `$rest...` has taken.
+export const ARGS = 16
 
-export struct Node { kind: Kind, flags: u8 = 0, start: u32 = 0, end: u32 = 0, child: u32 = 0, next: u32 = 0 }
+/// `name` is its place in the `names` of the sheet, or 0 if it has none.
+export struct Node { kind: Kind, flags: u8 = 0, name: u16 = 0, start: u32 = 0, end: u32 = 0, child: u32 = 0, next: u32 = 0 }
 
-/// Another file that a sheet needs. `node` is the `@use`, `@forward` or `@import`, and `start` is where the name stands.
+/// Another file that a sheet needs. `node` is the `@use`, `@forward`, `@import` or `meta.load-css()`, and `start` is where the name stands.
 export struct Need { node: i64, start: i64, spec: string }
 
+/// A name that is used in a sheet, each only once. `dot` is where the one of another file ends, or -1, and `builtin` the function of Sass that
+/// is called like this, or -1.
+export struct Name { start: i64, end: i64, dot: i64, builtin: i64 }
+
 export struct Sheet {
+  /// What was written, and behind it what the parser has made of some parts of it.
   text: string = ""
   nodes: Node[] = []
   /// The first statement.
   first: i64 = 0
   needs: Need[] = []
+  names: Name[] = []
+  /// Whether it has a `url()`.
+  hasAddress: bool = false
+  /// All variables with `!global`, also those that no statement ever gets to.
+  globals: i64[] = []
+  isCss: bool = false
+  hasExtend: bool = false
   /// What is wrong, and where.
   problem: string = ""
   at: i64 = 0
 
-  source(node: Node): ref string { return this.text.slice(node.start as i64, node.end as i64) }
+  source(node: Node): ref string { return this.text.slice(node.start, node.end) }
 }

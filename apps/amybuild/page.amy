@@ -35,9 +35,15 @@ export function allFrom(units: Unit[], id: i64): i64[] {
   let order: Order = {}
   walk(units, id, mut seen, mut order)
   for (let i = 0; i < order.ids.length; i++) if (hasRequests(units[order.ids[i]])) {
-    for (const target of units[order.ids[i]].targets) walk(units, target, mut seen, mut order)
+    for (const target of units[order.ids[i]].targets) if (!units[target].asleep) walk(units, target, mut seen, mut order)
   }
   return order.ids.map(x => x)
+}
+
+/// What has to be there before a module can run, without what is there already. `have` has a bit for each of those.
+export function lackOf(units: Unit[], id: i64, have: u8[]): i64[] {
+  // One that it has can lead to one that it lacks. `require` leads to some that nothing has to run before.
+  return allFrom(units, id).filter(i => i >> 3 >= have.length || (have[i >> 3] >> ((i & 7) as u8) & 1) == 0)
 }
 
 /// Where each line of the bundle comes from. `lines` is how many are in front, and `original` gives the text of the file.
@@ -74,7 +80,7 @@ function ordersOf(units: Unit[], page: i64): Order[] {
   for (let i = 0; i < all.length; i++) {
     if (!hasRequests(units[all[i]])) continue
     const count = later.ids.length
-    for (const target of units[all[i]].targets) walk(units, target, mut seen, mut later)
+    for (const target of units[all[i]].targets) if (!units[target].asleep) walk(units, target, mut seen, mut later)
     for (let j = count; j < later.ids.length; j++) all.push(later.ids[j])
   }
   later.starts.clear()

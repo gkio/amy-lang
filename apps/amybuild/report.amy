@@ -1,0 +1,175 @@
+//! What a build says about itself for others: `manifest.json`, with which a server finds the files of a page, and the licences
+//! of all packages that are in it. Both as Vite writes them.
+
+import { readFile, readFolder } from "fs"
+import { Chunk } from "./bundle"
+import { Form } from "./link"
+import { Project } from "./project"
+
+function quoted(names: string[]): string { return `[${names.map(name => `\n      ${JSON.stringify(name)}`).join(",")}\n    ]` }
+
+/// `scripts` and `styles` are what the chunks are called now, and `assets` the files by their module.
+export function manifest(project: Project, chunks: Chunk[], scripts: string[], styles: string[], assets: Map<i64, string>): string {
+  const lines: [string, string][] = []
+  const key = (c: i64): string => {
+    const module = chunks[c].page >= 0 ? chunks[c].page : chunks[c].entry
+    if (module >= 0) return nameIn(project, module)
+    const parts = scripts[c].split("/")
+    return `_${parts[parts.length - 1]}`
+  }
+  // The first that shows a file has it.
+  const shown: string[] = []
+  for (let c = 0; c < chunks.length; c++) {
+    // An entry that is a style sheet has no script. It comes below.
+    if (chunks[c].page >= 0 && project.units[chunks[c].page].path.endsWith(".css.entry.html")) continue
+    const parts: string[] = [`"file": ${JSON.stringify(scripts[c])}`, `"name": ${JSON.stringify(chunks[c].name)}`]
+    const module = chunks[c].page >= 0 ? chunks[c].page : chunks[c].entry
+    if (module >= 0) {
+      parts.push(`"src": ${JSON.stringify(key(c))}`)
+      parts.push(chunks[c].page >= 0 ? `"isEntry": true` : `"isDynamicEntry": true`)
+    }
+    if (chunks[c].imports.length > 0) parts.push(`"imports": ${quoted(chunks[c].imports.map(to => key(to)))}`)
+    // What a chunk loads later stands in it as `import()`.
+    const later: string[] = []
+    const files: string[] = []
+    for (const id of chunks[c].modules) for (let i = 0; i < project.units[id].targets.length; i++) {
+      const to = project.units[id].targets[i]
+      if (to < 0) continue
+      const file = assets.get(to)
+      if (file != null && !shown.includes(file)) { files.push(file.clone()); shown.push(file.clone()) }
+      const other = chunks.findIndex(one => one.entry == to && one.page < 0)
+      if (other != null && other != c && !later.includes(key(other))) later.push(key(other))
+    }
+    if (later.length > 0) parts.push(`"dynamicImports": ${quoted(later)}`)
+    if (styles[c] != "") parts.push(`"css": ${quoted([styles[c].clone()])}`)
+    if (files.length > 0) parts.push(`"assets": ${quoted(files)}`)
+    lines.push([key(c), `{\n    ${parts.join(",\n    ")}\n  }`])
+  }
+  for (const [id, file] of assets) if (project.units[id].form == Form.Url || project.units[id].path.endsWith("css")) {
+    const name = nameIn(project, id)
+    if (!lines.some(line => line[0] == name)) lines.push([name.clone(), `{\n    "file": ${JSON.stringify(file)},\n    "src": ${JSON.stringify(name)}${project.graph.ids.has(`${project.units[id].path}.entry.html`) ? `,\n    "isEntry": true` : ""}\n  }`])
+  }
+  lines.sort((a, b) => a[0] < b[0] ? -1 : 1)
+  return `{\n${lines.map(line => `  ${JSON.stringify(line[0])}: ${line[1]}`).join(",\n")}\n}`
+}
+
+/// For a server that knows which modules it has used: the files that the browser needs for each, but for what the page loads
+/// anyway. Like the list of Vite.
+export function serverList(project: Project, chunks: Chunk[], scripts: string[], styles: string[], assets: Map<i64, string>, base: string): string {
+  const all = new Map<string, i64>()
+  const lists: string[][] = []
+  const names: string[] = []
+  const add = (id: i64, file: string) => {
+    const name = nameIn(project, id)
+    let at = all.get(name) ?? -1
+    if (at < 0) {
+      at = lists.length
+      all.set(name.clone(), at)
+      names.push(name)
+      lists.push([])
+    }
+    if (file != "" && !lists[at].includes(`${base}${file}`)) lists[at].push(`${base}${file}`)
+  }
+  for (let c = 0; c < chunks.length; c++) {
+    const shown: string[] = []
+    for (const id of chunks[c].modules) for (const to of project.units[id].targets) {
+      const file = to < 0 ? null : assets.get(to)
+      if (file != null && !shown.includes(file)) shown.push(file.clone())
+    }
+    for (let i = 0; i < chunks[c].modules.length + chunks[c].styles.length; i++) {
+      const id = i < chunks[c].modules.length ? chunks[c].modules[i] : chunks[c].styles[i - chunks[c].modules.length]
+      add(id, chunks[c].page >= 0 ? "" : scripts[c])
+      if (chunks[c].page < 0 && styles[c] != "") add(id, styles[c])
+      for (const file of shown) add(id, file)
+    }
+  }
+  const order = names.map((_, i) => i)
+  order.sort((a, b) => names[a] < names[b] ? -1 : 1)
+  return `{\n${order.map(i => `  ${JSON.stringify(names[i])}: ${quoted(lists[i])}`).join(",\n")}\n}`
+}
+
+/// A module as seen from the folder of the project.
+function nameIn(project: Project, id: i64): string {
+  const name = project.nameOf(project.units[id].path)
+  const start = `${project.root}/`
+  const short = name.startsWith(start) ? name.slice(start.length, name.length) : name
+  const own = short.slice(0, short.indexOf("?") ?? short.length)
+  return (own.endsWith(".entry.html") ? own.slice(0, own.length - 11) : own).clone()
+}
+
+struct Package { name: string = "", version: string = "0.0.0" }
+struct Licence { name: string, version: string, identifier: string, text: string }
+
+/// The licences of all packages with a module in the result.
+export function licences(project: Project, chunks: Chunk[], isJson: bool): string {
+  const seen = new Map<string, bool>()
+  const all: Licence[] = []
+  const ids: i64[] = []
+  for (const chunk of chunks) {
+    for (const id of chunk.modules) ids.push(id)
+    for (const id of chunk.styles) ids.push(id)
+  }
+  for (const id of ids) {
+    const file = project.states[id].file
+    const folder = packageOf(file)
+    if (folder == "" || seen.has(folder)) continue
+    seen.set(folder.clone(), true)
+    try {
+      const text = try readFile(`${folder}/package.json`)
+      const own: Package = try JSON.parse(text)
+      if (own.name == "" || all.some(one => one.name == own.name && one.version == own.version)) continue
+      let kind = ""
+      try { const told: Told = try JSON.parse(text); kind = told.license.clone() } catch {}
+      all.push({ name: own.name.clone(), version: own.version.clone(), identifier: kind.trim().clone(), text: textIn(folder) })
+    } catch {}
+  }
+  all.sort((a, b) => `${a.name}@${a.version}` < `${b.name}@${b.version}` ? -1 : 1)
+  if (isJson) {
+    const parts = all.map(one => {
+      let out = `  {\n    "name": ${JSON.stringify(one.name)},\n    "version": ${JSON.stringify(one.version)}`
+      if (one.identifier != "") out += `,\n    "identifier": ${JSON.stringify(one.identifier)}`
+      if (one.text != "") out += `,\n    "text": ${JSON.stringify(one.text)}`
+      return `${out}\n  }`
+    })
+    return parts.length == 0 ? "[]" : `[\n${parts.join(",\n")}\n]`
+  }
+  if (all.length == 0) return "# Licenses\n\nThe app does not bundle any dependencies with licenses.\n"
+  let out = "# Licenses\n\nThe app bundles dependencies which contain the following licenses:\n"
+  for (const one of all) {
+    out += `\n## ${one.name} - ${one.version}${one.identifier == "" ? "" : ` (${one.identifier})`}\n`
+    if (one.text != "") out += `\n${one.text}\n`
+  }
+  return out
+}
+struct Told { license: string = "" }
+
+/// The folder of the package that a file belongs to.
+function packageOf(file: string): string {
+  const mark = "/node_modules/"
+  let at = file.indexOf(mark)
+  if (at == null) return ""
+  let last = at
+  while (at != null) { last = at; at = file.indexOf(mark, at + 1) }
+  const start = last + mark.length
+  let end = file.indexOf("/", start) ?? file.length
+  if (file[start] == "@") end = file.indexOf("/", end + 1) ?? file.length
+  return file.slice(0, end).clone()
+}
+
+/// Whether `name` starts with `word`, in letters of any size.
+function isStart(name: string, word: string): bool {
+  if (name.length < word.length) return false
+  for (let i = 0; i < word.length; i++) if ((name[i] | 32) != word[i]) return false
+  return true
+}
+
+function textIn(folder: string): string {
+  try {
+    const names = (try readFolder(folder)).map(entry => entry.name.clone())
+    names.sort((a, b) => a < b ? -1 : 1)
+    for (const name of names) {
+      if (["license", "licence", "copying"].some(word => isStart(name, word))) return (try readFile(`${folder}/${name}`)).trim().clone()
+    }
+  } catch {}
+  return ""
+}

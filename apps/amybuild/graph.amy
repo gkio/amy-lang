@@ -32,6 +32,10 @@ export struct Change {
   styles: i64[] = []
   /// Modules whose new version is going to run.
   replaced: i64[] = []
+  /// The scripts that it is about, if it is about nothing else. A page that has run none of them can stay as it is.
+  about: i64[] = []
+  /// The config is another one, so all has to start again.
+  restart: bool = false
 }
 
 export struct Graph {
@@ -82,10 +86,25 @@ export struct Graph {
         let above: i64[] = []
         if (!this.climb(one, mut above, mut change)) change.reload = true
       }
+      // Whoever has its text runs again.
+      for (const one of seen) for (const importer of this.modules[one].importers.map(x => x)) {
+        if (this.modules[importer].type != Type.Other) continue
+        let above: i64[] = []
+        if (!this.climb(importer, mut above, mut change)) change.reload = true
+      }
       return
     }
     let above: i64[] = []
     if (!this.climb(id, mut above, mut change)) change.reload = true
+  }
+
+  /// The module `id` does not want its new version after all, so others above have to take it.
+  mut pass(id: i64, mut change: Change) {
+    const was = this.modules[id].selfAccepts
+    this.modules[id].selfAccepts = false
+    let above: i64[] = []
+    if (this.modules[id].importers.length == 0 || !this.climb(id, mut above, mut change)) change.reload = true
+    this.modules[id].selfAccepts = was
   }
 
   /// Looks for who accepts the change, on every way up from `id`. False if there is a way without one.

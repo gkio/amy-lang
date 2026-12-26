@@ -1,67 +1,65 @@
 //! Runs a style sheet and writes the CSS while it does. Pure: sheets in, text out, so many can be compiled at once.
 //!
-//! There is no tree of the result. CSS wants flat rules in the order of the text, so it is enough to know which blocks are
-//! open: `into` closes and opens what lies between those and the place of the next property. A rule without properties never
-//! opens. Values without Sass in them are pieces of the text and go straight to the result.
+//! Values without Sass in them are pieces of the text and go straight to the result, see `output.amy`.
 import { round } from "math"
-import { selectorIn } from "./selector"
-import { COMMA, DEFAULT, GLOBAL, Kind, LITERAL, Node, PLAIN, REST, SLASH, Sheet, THROUGH } from "./sheet"
-import { DIVISION, Type, Value, builtIn, converted, copy, countOf, isBlank, isTrue, itemOf, named, nothing, numberOf, numeric, onlyLooks, operate, shown, textOf, truth, valueIn, word, write } from "./value"
+import { isBeside, moved, wayTo } from "./address"
+import { isOld, roomOf } from "./calc"
+import { colorNamed, fromNumber } from "./color"
+import { Extender, newExtender } from "./extend"
+import { BUILTINS, Do, builtinNamed } from "./functions"
+import { merged, piecesOf, queriesIn } from "./media"
+import { APPLY, Definition, FUNCTIONS, Found, LOADCSS, MIXINS, Setting, VARIABLES, World, forwardedAs, newWorld } from "./modules"
+import { isWhole } from "./number"
+import { Output, newOutput } from "./output"
+import { isCssCall } from "./parse"
+import { nested, newBook } from "./selector"
+import { isSelecting } from "./selectors"
+import { ARGS, CALL, COMMA, CONTENT, CUSTOM, DEFAULT, GLOBAL, Kind, LITERAL, Node, OPTIONAL, PLAIN, QUERY, REST, SHOW, SIMPLE, HIDE, SPACE, Sheet, THROUGH } from "./sheet"
+import { hexOf, isDigit, lower, unprefixed } from "./text"
+import { BUILTIN, Heap, Look, PLAINCSS, Type, Value, isTrue, isWord, newHeap, nothing, numeric, plainNumber, truth } from "./value"
 
-/// A sheet, and which of the files each of its `needs` leads to. -1 for the modules of Sass itself.
-export struct SassFile { sheet: Sheet, targets: i64[] }
+/// A sheet, and which of the files each of its `needs` leads to. -1 for the modules of Sass itself and if there is none, and -2 if there are two.
+/// `folder` is where it is, without a `/` at its end: with that, each `url()` counts from the file in which it stands.
+export struct SassFile { sheet: Sheet, targets: i64[], folder: string = "" }
+
+/// What `@warn` or `@debug` has to say.
+export struct Note { isWarning: bool, text: string, file: i64, at: i64 }
 
 /// If there is a `problem`, it is at the byte `at` of `file`.
-export struct Compiled { css: string = "", problem: string = "", file: i64 = 0, at: i64 = 0 }
+export struct Compiled { css: string = "", problem: string = "", file: i64 = 0, at: i64 = 0, notes: Note[] = [] }
 
 /// How often a mixin or a function can be inside of another, or of itself.
-const DEEPEST = 100
+const DEEPEST = 200
 /// How often `@while` and `@for` can go round.
-const LONGEST = 100000
+const LONGEST = 1000000
 
-struct Variable { name: string, value: Value }
-/// A mixin or a function. It sees what is in its own module.
-struct Definition { name: string, file: i64, node: i64, module: i64 }
+struct Variable { name: i64, value: Value }
+/// Something that only a block has: a mixin or a function that is defined there, or whatever a file forwards that is imported there. `at` is its
+/// place in `definitions` or `globals`.
+struct Local { name: i64, what: i64, at: i64, scope: i64 }
 
-/// What a file offers to those that use it. One of Sass itself only has a name.
-struct Module {
-  file: i64
-  builtIn: string = ""
-  variables: Variable[] = []
-  mixins: Definition[] = []
-  functions: Definition[] = []
-  /// The modules that it uses, with the name that it gives them. `*` needs none. Those that it forwards are only for others.
-  uses: Used[] = []
-  forwards: i64[] = []
-  isRunning: bool = false
-}
-struct Used { name: string, module: i64 }
-
-/// A block of the result: a rule with all of its selectors, or something like `@media`. Rules are always the innermost.
-struct Place {
-  text: string
-  parent: i64
-  /// No other place ever has the same.
-  number: i64
-  isRule: bool
-  /// Inside of `@at-root`: rules do not start with this one.
-  isLoose: bool = false
-}
-
-/// Variables from `first` on, and where to look for all others. -1 is the module.
+/// Variables from `first` on, and where to look for all others. -1 is the module. A `isFlow` one is a loop or an `@if`.
 struct Scope { parent: i64, first: i64, isFlow: bool }
 
-/// The block behind an `@include`, with everything around it.
-struct Content { node: i64, file: i64, module: i64, scope: i64, before: i64 }
+/// The block behind an `@include`, with everything around it, and the first of the values that it takes.
+struct Content { node: i64, takes: i64, file: i64, table: i64, module: i64, view: i64, scope: i64, before: i64, inMixin: bool }
 
-/// A variable: of the module, or of all that are in blocks if that is -1.
-struct Spot { module: i64, at: i64 }
-const NOWHERE: Spot = { module: -1, at: -1 }
+/// What is known about one of the `names` of a sheet: its number, or that of what is behind the dot, and the module in front of it. `at` is what that
+/// module has with this name: one of the `globals` or `definitions`, or one of the functions of Sass itself.
+struct Known { id: i64 = -1, module: i64 = -1, at: i64 = -1, isBuiltin: bool = false }
+
+/// A variable: one of the `variables` in blocks, or one of the `globals`. -1 if there is none, and -2 if there are several.
+struct Spot { isLocal: bool, at: i64 }
 
 struct Runner {
-  out: string = ""
-  /// `@import` of CSS has to be in front of everything.
-  head: string = ""
+  world: World
+  heap: Heap
+  out: Output
+  extender: Extender
+  hasExtend: bool
+  notes: Note[] = []
+  /// The file that becomes CSS.
+  root: i64
   problem: string = ""
   problemFile: i64 = 0
   problemAt: i64 = 0
@@ -69,177 +67,593 @@ struct Runner {
   /// Where the statement that runs is written, and in whose name.
   file: i64 = 0
   module: i64 = 0
-  modules: Module[] = []
+  view: i64 = 0
+  /// For each file that runs, what is known about its names, and which of these it is now.
+  known: Known[][] = []
+  table: i64 = 0
   /// What somebody has said with `with` about the variables of the module that runs.
-  settings: Variable[] = []
+  config: i64 = -1
+  /// Where the rules of the file that is loaded go for `@extend`, also those from a mixin of another one.
+  store: i64 = -1
+  /// The module of each file.
+  loaded: Map<i64, i64>
+  /// Those whose CSS is there already. `meta.load-css()` starts with none.
+  shown: Map<i64, i64>
+  isAgain: bool = false
+  imports: i64[] = []
 
-  places: Place[] = []
+  /// The block that is open, and the one of the closest rule or -1.
   place: i64 = 0
-  /// The numbers of the places whose `{` is written, from the outside to the inside.
-  open: i64[] = []
-  count: i64 = 0
+  rule: i64 = -1
+  /// Inside of `@at-root`: rules do not start with that one.
+  isLoose: bool = false
   inFrames: bool = false
+  /// Inside of something like `@font-face`, where properties need no rule.
+  inOther: bool = false
+  inSupports: bool = false
+  /// The queries around, and all that they were made of.
+  media: string = ""
+  sources: string[] = []
+  /// The files that are loaded now are inside of the rule that is open here.
+  isInner: bool = false
+  /// `@at-root` cannot leave this place, and rules without another around them are in the selector `base`.
+  floor: i64 = 0
+  base: string = ""
+  /// `font-` inside of `font: {`.
   prefix: string = ""
 
   scopes: Scope[] = []
   scope: i64 = -1
   variables: Variable[] = []
+  locals: Local[] = []
   contents: Content[] = []
   content: i64 = -1
   depth: i64 = 0
   isCalled: bool = false
-  returned: Value[] = []
+  inMixin: bool = false
+  hasReturned: bool = false
+  result: Value
+  /// Some function of a sheet has the name of one that is usually from CSS.
+  hidesCss: bool = false
+  /// How the values of the last `$list...` were separated.
+  separator: i64 = 0
 }
 
 export function compile(files: SassFile[], id: i64): Compiled {
-  let runner: Runner = {}
-  runner.places.push({ text: "", parent: -1, number: 0, isRule: false })
-  runner.load(files, id)
-  runner.closeTo(0)
-  if (runner.problem != "") return { problem: runner.problem.clone(), file: runner.problemFile, at: runner.problemAt }
-  let { out, head } = runner
-  return { css: head == "" ? out : head + out }
+  let runner: Runner = {
+    root: id, world: newWorld(), heap: newHeap(), hasExtend: false, out: newOutput(false), extender: newExtender(newBook()), loaded: new Map(), shown: new Map(), result: nothing(),
+  }
+  if (extendsIn(files, id)) {
+    runner.hasExtend = true
+    runner.out.hasBlocks = true
+  }
+  const root = runner.load(files, id, -1)
+  if (runner.problem == "" && runner.hasExtend) runner.extendAll([root])
+  const { problem } = runner
+  if (problem != "") return { problem: problem.clone(), file: runner.problemFile, at: runner.problemAt, notes: runner.notes.map(one => copyOf(one)) }
+  if (!runner.hasExtend && runner.out.head == "") {
+    runner.out.closeTo(0)
+    let { out, notes } = runner
+    let { text: css } = out
+    return { css, notes }
+  }
+  const css = runner.out.finished(runner.selectors())
+  return { css, notes: runner.notes.map(one => copyOf(one)) }
+}
+function copyOf(note: Note): Note { return { isWarning: note.isWarning, text: note.text.clone(), file: note.file, at: note.at } }
+
+/// Whether one of the files that this one needs has an `@extend`.
+function extendsIn(files: SassFile[], id: i64): bool {
+  if (files[id].sheet.hasExtend) return true
+  if (files[id].targets.length == 0) return false
+  const all = [id]
+  for (let i = 0; i < all.length; i++) for (const target of files[all[i]].targets) {
+    if (target < 0 || all.includes(target)) continue
+    if (files[target].sheet.hasExtend) return true
+    all.push(target)
+  }
+  return false
 }
 
 extend Runner {
-  mut fail(message: string, node: Node): void {
+  mut fail(message: string, node: Node) {
     if (this.problem != "") return
     this.problem = message.clone()
     this.problemFile = this.file
     this.problemAt = node.start as i64
   }
-  isOver(): bool { return this.problem != "" || this.returned.length > 0 }
+  /// Takes over what went wrong with a value.
+  mut check(node: Node): bool {
+    if (this.heap.problem == "") return this.problem == ""
+    const problem = this.heap.problem.clone()
+    this.fail(problem, node)
+    return false
+  }
+  isOver(): bool { return this.hasReturned || this.problem != "" }
+  mut wrong(files: SassFile[], file: i64) {
+    if (this.problem != "") return
+    this.problem = files[file].sheet.problem.clone()
+    this.problemFile = file
+    this.problemAt = files[file].sheet.at
+  }
 
-  // ---- modules ----
+  // ---- files ----
 
-  /// Runs a file once and returns its module.
-  mut load(files: SassFile[], file: i64, own settings: Variable[] = []): i64 {
-    const known = this.modules.findIndex(one => one.file == file)
-    if (known != null) return known
-    const id = this.modules.length
-    this.modules.push({ file })
-    if (files[file].sheet.problem != "") {
-      this.problem = files[file].sheet.problem.clone()
-      this.problemFile = file
-      this.problemAt = files[file].sheet.at
-      return id
+  /// The module of a file, which runs if it has not yet. `config` are its settings.
+  mut load(files: SassFile[], file: i64, config: i64): i64 {
+    const known = this.loaded.get(file)
+    if (known != null) {
+      if (this.world.modules[known].isRunning) return -1
+      if (!this.shown.has(file)) this.runAgain(files, file)
+      return known
     }
-    const { file: oldFile, module, place, scope, content } = this
+    if (files[file].sheet.problem != "") { this.wrong(files, file); return 0 }
+    const id = this.world.add(file, "")
+    this.loaded.set(file, id)
+    this.world.modules[id].config = config
+    const { floor, isInner } = this
+    const base = this.base.clone()
+    if (isInner) this.descend()
+    this.isInner = false
+    const isMuted = this.shown.has(file)
+    if (!isMuted) this.shown.set(file, id)
+    const { store } = this
+    if (this.hasExtend) {
+      this.store = this.extender.store()
+      this.world.modules[id].store = this.store
+    }
+
+    const { file: oldFile, module, view, config: oldConfig, place, rule, isLoose, inFrames, inOther, scope, content } = this
+    const prefix = this.prefix.clone()
+    const { table } = this
     this.file = file
+    this.newTable(files[file].sheet)
     this.module = id
-    this.place = 0
+    this.world.views.push([])
+    this.view = this.world.views.length - 1
+    this.config = config
+    this.place = this.floor
+    if (isMuted) this.place = this.out.add({ text: "", parent: this.floor, isHidden: true })
+    this.rule = -1
+    this.isLoose = false
+    this.inFrames = false
+    this.inOther = false
+    this.prefix = ""
     this.scope = -1
     this.content = -1
-    const before = this.settings.map(one => ({ name: one.name.clone(), value: copy(one.value) } as Variable))
-    this.settings = settings
-    this.modules[id].isRunning = true
+    this.world.modules[id].isRunning = true
     this.run(files, files[file].sheet.first)
-    this.modules[id].isRunning = false
-    this.settings = before
+    for (const at of files[file].sheet.globals) {
+      const name = this.world.id(files[file].sheet.source(files[file].sheet.nodes[at]))
+      if (!this.world.modules[id].variables.has(name)) this.world.set(id, name, nothing())
+    }
+    this.world.modules[id].isRunning = false
     this.file = oldFile
+    this.table = table
     this.module = module
+    this.view = view
+    this.config = oldConfig
     this.place = place
+    this.rule = rule
+    this.isLoose = isLoose
+    this.inFrames = inFrames
+    this.inOther = inOther
+    this.prefix = prefix
     this.scope = scope
     this.content = content
+    this.floor = floor
+    this.base = base
+    this.isInner = isInner
+    this.store = store
     return id
   }
-
-  mut use(files: SassFile[], node: Node, at: i64): void {
-    const need = files[this.file].sheet.needs.findIndex(one => one.node == at) ?? 0
-    const spec = files[this.file].sheet.needs[need].spec
-    const target = files[this.file].targets[need]
-    if (node.kind == Kind.Import) {
-      if (target < 0) return this.fail(`cannot find ${spec}`, node)
-      if (this.depth > DEEPEST) return this.fail("these files import each other", node)
-      if (files[target].sheet.problem != "") {
-        this.problem = files[target].sheet.problem.clone()
-        this.problemFile = target
-        this.problemAt = files[target].sheet.at
-        return
-      }
-      // As if it stood here.
-      const file = this.file
-      this.file = target
-      this.depth++
-      this.run(files, files[target].sheet.first)
-      this.depth--
-      this.file = file
-      return
+  /// Only for the CSS of a file: what it gives to others is there already.
+  mut runAgain(files: SassFile[], file: i64) {
+    const isAgain = this.isAgain
+    const known: [i64, i64][] = []
+    for (const [one, module] of this.loaded) known.push([one, module])
+    const old = this.loaded.get(file)
+    if (!isAgain) this.loaded = new Map()
+    else this.loaded.delete(file)
+    this.isAgain = true
+    // Its settings count once more.
+    const settings: Setting[] = []
+    const config = old == null ? -1 : this.world.modules[old].config
+    if (config >= 0) for (const at of this.world.configs[config]) {
+      const { name, value } = this.world.settings[at]
+      settings.push({ name, value })
     }
-    let id = 0
-    if (target < 0) {
-      if (!spec.startsWith("sass:")) return this.fail(`cannot find ${spec}`, node)
-      id = this.modules.length
-      this.modules.push({ file: -1, builtIn: spec.slice(5, spec.length).clone() })
-    } else {
-      const settings: Variable[] = []
-      for (let child = node.child as i64; child != 0; child = files[this.file].sheet.nodes[child].next as i64) {
-        const one = files[this.file].sheet.nodes[child]
-        const name = nameOf(files[this.file].sheet.source(one))
-        const isTaken = node.kind == Kind.Forward && (one.flags & DEFAULT) != 0 && this.settings.some(known => known.name == name)
-        const value = this.evaluate(files, one.child as i64)
-        if (!isTaken && value.type != Type.Null) settings.push({ name, value })
-      }
-      // What a file forwards can be set through it.
-      if (node.kind == Kind.Forward) for (const one of this.settings) {
-        if (!settings.some(known => known.name == one.name)) settings.push({ name: one.name.clone(), value: copy(one.value) })
-      }
-      id = this.load(files, target, settings)
-      if (this.modules[id].isRunning) return this.fail(`${spec} uses this file, so neither can be first`, node)
-    }
-    if (node.kind == Kind.Forward) {
-      this.modules[this.module].forwards.push(id)
-      // Whoever imports a file gets what it forwards.
-      if (this.modules[this.module].file != this.file) this.modules[this.module].uses.push({ name: "*", module: id })
-    }
-    else this.modules[this.module].uses.push({ name: nameOf(files[this.file].sheet.source(node)), module: id })
+    this.load(files, file, this.world.config(settings))
+    this.isAgain = isAgain
+    if (isAgain) return
+    this.loaded = new Map()
+    for (const [one, module] of known) this.loaded.set(one, module)
   }
 
-  /// The module that is called `name` here, or -1.
-  moduleOf(name: string): i64 {
-    for (const one of this.modules[this.module].uses) if (one.name == name) return one.module
+  mut newTable(sheet: Sheet) {
+    const all: Known[] = []
+    all.reserve(sheet.names.length)
+    for (const _ of sheet.names) all.push({})
+    this.known.push(all)
+    this.table = this.known.length - 1
+  }
+  /// What is known about the name of a node, which has to have one.
+  mut knownOf(sheet: Sheet, node: Node): Known {
+    const at = node.name as i64
+    if (at > 0 && this.known[this.table][at].id >= 0) return this.known[this.table][at]
+    const source = sheet.source(node)
+    const dot = at > 0 ? sheet.names[at].dot : dotIn(source) ?? -1
+    let known: Known = {}
+    if (dot < 0) known.id = this.world.id(source)
+    else {
+      const space = this.world.id(source.slice(0, dot))
+      known.module = this.world.moduleOf(this.view, space)
+      if (known.module < 0) return known
+      known.id = this.world.id(source.slice(source[dot + 1] == "$" ? dot + 2 : dot + 1, source.length))
+    }
+    if (at > 0) this.known[this.table][at] = known
+    return known
+  }
+  /// Where a variable of another module is. A mistake if there is none.
+  mut outside(sheet: Sheet, node: Node): i64 {
+    const known = this.knownOf(sheet, node)
+    if (known.at >= 0) return known.at
+    const at = known.module < 0 ? -1 : this.world.variableIn(known.module, known.id)
+    if (at < 0) {
+      const source = sheet.source(node)
+      this.fail(known.module < 0 ? `there is no ${source.slice(0, source.indexOf(".") ?? 0)} here` : `there is no variable ${source}`, node)
+    } else if (node.name > 0) this.known[this.table][node.name].at = at
+    return at
+  }
+
+  mut targetOf(files: SassFile[], at: i64): i64 {
+    const { needs } = files[this.file].sheet
+    for (let i = 0; i < needs.length; i++) if (needs[i].node == at) return i
     return -1
   }
 
-  // ---- blocks of the result ----
+  mut use(files: SassFile[], node: Node, at: i64) {
+    const sheet = files[this.file].sheet
+    const need = this.targetOf(files, at)
+    if (need < 0) return
+    const spec = sheet.needs[need].spec
+    const target = files[this.file].targets[need]
+    if (node.kind == Kind.Import) return this.bring(files, target, spec, node)
 
-  mut add(text: string, parent: i64, isRule: bool, isLoose: bool = false): i64 {
-    this.count++
-    this.places.push({ text: text.clone(), parent, number: this.count, isRule, isLoose })
-    return this.places.length - 1
-  }
+    const isForward = node.kind == Kind.Forward
+    let prefix = ""
+    const names: string[] = []
+    let mode = 0
+    if (isForward) {
+      prefix = sheet.source(node).replaceAll("_", "-")
+      mode = (node.flags & (SHOW | HIDE)) as i64
+    }
+    const settings: Setting[] = []
+    const guarded: i64[] = []
+    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+      const one = sheet.nodes[child]
+      if (one.kind == Kind.Name) { names.push(sheet.source(one).replaceAll("_", "-")); continue }
+      const name = this.world.id(sheet.source(one))
+      if ((one.flags & DEFAULT) != 0) guarded.push(name)
+      settings.push({ name, value: nothing(), file: this.file, at: one.start as i64 - 1 })
+    }
+    if (target < 0) {
+      if (!spec.startsWith("sass:")) return this.fail(target == -2 ? `there are two files that ${spec} could mean` : `cannot find ${spec}`, node)
+      const name = spec.slice(5, spec.length).clone()
+      if (name != "color" && name != "list" && name != "map" && name != "math" && name != "meta" && name != "selector" && name != "string") return this.fail(`there is no ${spec}`, node)
+      if (settings.length > 0) return this.fail(`${spec} has no settings`, node)
+      let id = this.world.modules.findIndex(one => one.builtIn == name) ?? -1
+      if (id < 0) id = this.world.add(-1, name)
+      return this.link(files, node, id, prefix, names, mode)
+    }
 
-  /// Makes `place` the innermost block that is open.
-  mut into(place: i64): void {
-    const last = this.open.length
-    if (last > 0 && this.open[last - 1] == this.places[place].number) return
-    this.closeTo(this.reach(place))
+    const isRunning = this.loaded.has(target) && this.world.modules[this.loaded.get(target) ?? 0].isRunning
+    if (isRunning) return this.fail(`${spec} uses this file, so neither can be first`, node)
+    let upstream = -1
+    if (isForward) upstream = this.world.through(this.config, forwardedAs(target, prefix, names.map(x => x.clone()), mode))
+    let place = 0
+    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+      const one = sheet.nodes[child]
+      if (one.kind == Kind.Name) continue
+      const { name } = settings[place]
+      const given = guarded.includes(name) ? this.world.settingOf(upstream, name) : -1
+      if (given >= 0) this.world.useSetting(given)
+      if (given >= 0 && this.world.settings[given].value.type != Type.Null) settings[place].value = this.world.settings[given].value
+      else {
+        const value = this.evaluate(files, one.child as i64)
+        settings[place].value = plainNumber(value)
+      }
+      place++
+    }
+    if (this.problem != "") return
+    const own = settings.length
+    const mine = settings.map(x => x.name)
+    if (isForward) for (const one of this.world.configs[upstream].map(x => x)) {
+      const { name, value, isUsed, file, at: spot } = this.world.settings[one]
+      if (!isUsed && !mine.includes(name)) settings.push({ name, value, parent: one, file, at: spot })
+    }
+    const isKnown = this.loaded.has(target)
+    const config = settings.length == 0 ? -1 : this.world.config(settings)
+    const id = this.load(files, target, config)
+    if (this.problem != "") return
+    if (own > 0 && isKnown && this.world.modules[id].config != config) {
+      for (const name of mine) if (this.world.couldSet(id, name)) return this.fail(`${spec} was already loaded, so it cannot be changed using \`with\``, node)
+    }
+    if (config >= 0 && !isKnown) this.checkConfig(config, own)
+    else if (own > 0) this.checkConfig(config, own)
+    this.link(files, node, id, prefix, names, mode)
   }
-  /// Opens it and all around it. Returns how many that are.
-  mut reach(place: i64): i64 {
-    if (place == 0) return 0
-    const above = this.reach(this.places[place].parent)
-    const number = this.places[place].number
-    if (this.open.length > above && this.open[above] == number) return above + 1
-    this.closeTo(above)
-    this.out.push(this.places[place].text)
-    this.out.push(" {\n")
-    this.open.push(number)
-    return above + 1
-  }
-  mut closeTo(count: i64): void {
-    while (this.open.length > count) {
-      this.open.pop()
-      this.out.push("}\n")
+  /// The first `count` settings have to have a use.
+  mut checkConfig(config: i64, count: i64) {
+    for (let i = 0; i < count && this.problem == ""; i++) {
+      const { name, isUsed, file, at } = this.world.settings[this.world.configs[config][i]]
+      if (isUsed) continue
+      this.problem = `there is no $${this.world.words[name]} with !default`
+      this.problemFile = file
+      this.problemAt = at
     }
   }
+  /// Gives the file that runs the name for a module.
+  mut link(files: SassFile[], node: Node, id: i64, prefix: string, own names: string[], mode: i64) {
+    if (node.kind == Kind.Forward) {
+      const twice = this.world.forward(this.module, id, prefix, names, mode, false)
+      if (twice != "") this.fail(`two of the files that are forwarded here have ${twice}`, node)
+      return
+    }
+    const name = this.world.id(files[this.file].sheet.source(node))
+    if (name != this.world.all && this.world.moduleOf(this.view, name) >= 0) return this.fail(`there is another file that is called ${this.world.words[name]} here`, node)
+    if (name == this.world.all) {
+      const twice = this.world.sharedVariable(this.module, id)
+      if (twice != "") return this.fail(`this file also has a variable $${twice}`, node)
+    }
+    this.world.modules[this.module].uses.push(id)
+    this.world.views[this.view].push({ name, module: id })
+  }
 
-  /// The closest block around `place` that is no rule.
-  outer(place: i64): i64 { return this.places[place].isRule ? this.places[place].parent : place }
+  /// As if the file stood here.
+  mut bring(files: SassFile[], target: i64, spec: string, node: Node) {
+    if (target < 0) return this.fail(target == -2 ? `there are two files that ${spec} could mean` : `cannot find ${spec}`, node)
+    if (files[target].sheet.problem != "") return this.wrong(files, target)
+    const isRunning = this.loaded.has(target) && this.world.modules[this.loaded.get(target) ?? 0].isRunning
+    if (this.imports.includes(target) || isRunning || target == this.file) return this.fail("these files import each other", node)
+    const { file, view, config, module, table } = this
+    this.imports.push(target)
+    this.file = target
+    this.newTable(files[target].sheet)
+    const { needs } = files[target].sheet
+    let hasModules = false
+    let hasForwards = false
+    for (const need of needs) {
+      const { kind } = files[target].sheet.nodes[need.node]
+      if (kind == Kind.Use || kind == Kind.Forward) hasModules = true
+      if (kind == Kind.Forward) hasForwards = true
+    }
+    if (!hasModules) this.run(files, files[target].sheet.first)
+    else {
+      // What it uses is only for itself, and its CSS comes here also if it was somewhere else already.
+      this.world.views.push([])
+      this.view = this.world.views.length - 1
+      if (hasForwards) this.config = this.world.config(this.allVariables())
+      const old: [i64, i64][] = []
+      for (const [one, id] of this.shown) old.push([one, id])
+      this.shown = new Map()
+      const { isInner } = this
+      this.isInner = true
+      const forwards = this.world.modules[module].forwards.length
+      const uses = this.world.modules[module].uses.length
+      const first = this.extender.boxes.length
+      let needsEnd = this.hasExtend
+      let at = files[target].sheet.first
+      while (at != 0 && !this.isOver()) {
+        // What it uses is extended on its own first. `@use` and `@forward` stand before everything else.
+        const { kind } = files[target].sheet.nodes[at]
+        if (needsEnd && kind != Kind.Use && kind != Kind.Forward && kind != Kind.Variable && kind != Kind.Comment) { this.settle(module, uses, first); needsEnd = false }
+        this.statement(files, at)
+        at = files[target].sheet.nodes[at].next as i64
+      }
+      if (needsEnd) this.settle(module, uses, first)
+      this.isInner = isInner
+      this.shown = new Map()
+      for (const [one, id] of old) this.shown.set(one, id)
+      const isNested = this.scope >= 0
+      for (let i = forwards; i < this.world.modules[module].forwards.length; i++) this.bringIn(module, i)
+      while (isNested && this.world.modules[module].forwards.length > forwards) this.world.modules[module].forwards.pop()
+    }
+    this.imports.pop()
+    this.file = file
+    this.table = table
+    this.view = view
+    this.config = config
+  }
+  /// What an imported file forwards is as if the importer had it.
+  mut bringIn(module: i64, at: i64) {
+    this.world.modules[module].forwards[at].isImported = true
+    const { module: from } = this.world.modules[module].forwards[at]
+    const prefix = this.world.modules[module].forwards[at].prefix.clone()
+    for (let what = VARIABLES; what <= FUNCTIONS; what++) for (const name of this.world.names(from, what)) {
+      const outer = prefix == "" ? name : this.world.id(prefix + this.world.words[name])
+      if (this.world.inner(this.world.modules[module].forwards[at], outer, what == VARIABLES) < 0) continue
+      if (this.scope >= 0) {
+        const place = what == VARIABLES ? this.world.variableIn(from, name) : this.world.callableIn(from, name, what == MIXINS).definition
+        if (place >= 0) this.locals.push({ name: outer, what, at: place, scope: this.scopes.length - 1 })
+        continue
+      }
+      if (what == VARIABLES) this.world.modules[module].variables.delete(outer)
+      else if (what == MIXINS) this.world.modules[module].mixins.delete(outer)
+      else this.world.modules[module].functions.delete(outer)
+    }
+    if (this.scope >= 0) return
+    // The last one counts.
+    for (let i = at; i > 0; i--) this.world.modules[module].forwards.swap(i, i - 1)
+  }
+  mut allVariables(): Setting[] {
+    const all: Setting[] = []
+    for (const [name, slot] of this.world.modules[this.module].variables) all.push({ name, value: this.world.globals[slot] })
+    // The first of the files that are imported counts.
+    for (let i = this.world.modules[this.module].forwards.length - 1; i >= 0; i--) {
+      const { isImported, module } = this.world.modules[this.module].forwards[i]
+      if (!isImported) continue
+      for (const name of this.world.names(module, VARIABLES)) {
+        const prefix = this.world.modules[this.module].forwards[i].prefix.clone()
+        const outer = prefix == "" ? name : this.world.id(prefix + this.world.words[name])
+        if (this.world.inner(this.world.modules[this.module].forwards[i], outer, true) < 0) continue
+        const slot = this.world.variableIn(module, name)
+        if (slot >= 0) all.push({ name: outer, value: this.world.globals[slot] })
+      }
+    }
+    for (const one of this.variables) all.push({ name: one.name, value: one.value })
+    for (const one of this.locals) if (one.what == VARIABLES) all.push({ name: one.name, value: this.world.globals[one.at] })
+    // The last one of each name.
+    for (let i = 0; i < all.length / 2; i++) all.swap(i, all.length - 1 - i)
+    return all
+  }
+  /// The files that are loaded now are inside of the rule that is open here.
+  mut descend() {
+    const around = this.rule >= 0 ? this.out.places[this.rule].text.clone() : ""
+    if (around != "") this.base = this.base == "" ? around : nested(this.base, around, false).text
+    this.floor = this.place
+  }
+
+  /// `meta.load-css()`, whose values are on the stack from `from` on.
+  mut loadCss(files: SassFile[], node: Node, from: i64) {
+    const url = this.heap.stack[from]
+    const values = this.heap.stack[from + 1]
+    const text = this.heap.asText(url, "url")
+    if (!this.check(node)) return
+    let target = -3
+    for (let child = node.child as i64; child != 0; child = files[this.file].sheet.nodes[child].next as i64) {
+      const need = this.targetOf(files, child)
+      if (need >= 0) target = files[this.file].targets[need]
+    }
+    if (target == -3) return this.fail("the name of the file has to stand here in quotes, so that it is known before all others", node)
+    if (target < 0) return this.fail(target == -2 ? `there are two files that ${text} could mean` : `cannot find ${text}`, node)
+    const known = this.loaded.get(target)
+    if (known != null && this.world.modules[known].isRunning) return this.fail(`${text} is running already`, node)
+    let config = -1
+    if (values.type != Type.Null) {
+      const map = this.heap.asMap(values, "with")
+      const settings: Setting[] = []
+      for (let i = map.start as i64; i < map.end as i64; i += 2) {
+        const key = this.heap.item(i)
+        const name = this.world.id(this.heap.asText(key, "with"))
+        settings.push({ name, value: this.heap.item(i + 1), file: this.file, at: node.start as i64 })
+      }
+      if (known != null) for (const one of settings) if (this.world.couldSet(known, one.name)) return this.fail(`${text} was already loaded, so it cannot be changed using \`with\``, node)
+      config = this.world.config(settings)
+    }
+    const old: [i64, i64][] = []
+    for (const [one, id] of this.shown) old.push([one, id])
+    this.shown = new Map()
+    const { isInner } = this
+    const first = this.extender.boxes.length
+    this.isInner = true
+    this.load(files, target, config)
+    const root = this.shown.get(target)
+    if (config >= 0) this.checkConfig(config, this.world.configs[config].length)
+    if (this.hasExtend && root != null && this.problem == "") {
+      this.extendAll([root])
+      this.adopt(first)
+    }
+    this.isInner = isInner
+    this.shown = new Map()
+    for (const [one, id] of old) this.shown.set(one, id)
+  }
+
+  // ---- @extend ----
+
+  /// What modules extend counts for all that they use. The order is that from the last one to the first.
+  mut extendAll(roots: i64[]) {
+    let sorted: i64[] = []
+    let seen: i64[] = []
+    for (const root of roots) this.sort(root, mut sorted, mut seen)
+    const asks: [i64, i64][] = []
+    let downstream: i64[][] = []
+    // Also those further away.
+    let below: i64[][] = []
+    for (const _ of this.extender.stores) { downstream.push([]); below.push([]) }
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      const { store } = this.world.modules[sorted[i]]
+      for (let k = 0; k < this.extender.stores[store].asks.length; k++) asks.push([store, k])
+      for (const [other, k] of asks) {
+        const { target } = this.extender.stores[other].asks[k]
+        const isBelow = other == store || below[store].includes(other) && !this.extender.isPrivate(target)
+        if (isBelow && this.extender.stores[store].boxes.has(target)) this.extender.stores[other].asks[k].isOptional = true
+      }
+      const others = downstream[store].map(x => x)
+      if (others.length > 0) this.extender.addStores(store, others)
+      if (this.extender.stores[store].sources.size == 0) continue
+      for (const used of this.world.modules[sorted[i]].uses.map(x => x)) {
+        const upstream = this.world.modules[this.shownModule(used)].store
+        if (upstream < 0 || upstream == store) continue
+        if (!downstream[upstream].includes(store)) downstream[upstream].push(store)
+        if (!below[upstream].includes(store)) below[upstream].push(store)
+        for (const other of below[store].map(x => x)) if (!below[upstream].includes(other)) below[upstream].push(other)
+      }
+    }
+    for (const [store, k] of asks) {
+      const { target, isOptional, file, at } = this.extender.stores[store].asks[k]
+      if (isOptional || this.problem != "") continue
+      this.problem = `there is no ${this.extender.book.simples[target].text} to extend; with !optional, this would be no mistake`
+      this.problemFile = file
+      this.problemAt = at
+    }
+    if (roots.length > 0) this.checkExtender(roots[0])
+  }
+  /// The same for what an imported file uses, which is then as if it stood here.
+  mut settle(module: i64, uses: i64, first: i64) {
+    const roots = this.world.modules[module].uses.slice(uses, this.world.modules[module].uses.length).map(used => this.shownModule(used))
+    while (this.world.modules[module].uses.length > uses) this.world.modules[module].uses.pop()
+    const { isInner } = this
+    this.extendAll(roots)
+    this.adopt(first)
+    this.isInner = isInner
+  }
+  mut checkExtender(module: i64) {
+    if (this.extender.book.problem == "" || this.problem != "") return
+    this.problem = this.extender.book.problem.clone()
+    this.problemFile = this.world.modules[module].file
+  }
+  /// Of a file that ran again, the module whose CSS counts here.
+  shownModule(module: i64): i64 {
+    const { file } = this.world.modules[module]
+    return file < 0 ? module : this.shown.get(file) ?? module
+  }
+  sort(module: i64, mut sorted: i64[], mut seen: i64[]) {
+    if (seen.includes(module) || this.world.modules[module].store < 0) return
+    seen.push(module)
+    for (const used of this.world.modules[module].uses) this.sort(this.shownModule(used), mut sorted, mut seen)
+    sorted.push(module)
+  }
+  /// The rules that `load-css` has brought belong to the module that runs, inside of the rule here.
+  mut adopt(first: i64) {
+    const last = this.extender.boxes.length
+    const { store } = this
+    const around = this.rule >= 0 ? this.out.places[this.rule].text.clone() : ""
+    const news: i64[] = []
+    for (let box = first; box < last; box++) {
+      news.push(box)
+      if (this.extender.boxes[box].isAdopted) continue
+      let list = this.extender.boxes[box].list.map(x => x)
+      if (around != "") {
+        const outer = this.extender.book.read(around)
+        list = this.extender.book.nest(list, outer, true)
+      }
+      const media = this.extender.boxes[box].media.clone()
+      const other = this.extender.addRule(store, list, media)
+      this.extender.boxes[box].isAdopted = true
+      news[box - first] = other
+    }
+    for (let i = this.out.blocks.length - 1; i >= 0; i--) {
+      const { box } = this.out.blocks[i]
+      if (box >= first && box < last) this.out.blocks[i].box = news[box - first]
+    }
+  }
+  /// The text for each box, or nothing if no browser should see it.
+  selectors(): string[] { return this.extender.boxes.map(box => this.extender.book.written(box.list, false)) }
 
   // ---- statements ----
 
-  mut run(files: SassFile[], first: i64): void {
+  mut run(files: SassFile[], first: i64) {
     let at = first
     while (at != 0 && !this.isOver()) {
       this.statement(files, at)
@@ -248,21 +662,22 @@ extend Runner {
   }
 
   /// Runs it with variables of its own.
-  mut block(files: SassFile[], first: i64, isFlow: bool): void {
+  mut block(files: SassFile[], first: i64, isFlow: bool) {
     if (first == 0) return
     const old = this.scope
     this.enter(old, isFlow)
     this.run(files, first)
     this.leave(old)
   }
-  mut enter(parent: i64, isFlow: bool): void {
+  mut enter(parent: i64, isFlow: bool) {
     this.scopes.push({ parent, first: this.variables.length, isFlow })
     this.scope = this.scopes.length - 1
   }
-  mut leave(old: i64): void {
-    const first = this.scopes[this.scopes.length - 1].first
+  mut leave(old: i64) {
+    const { first } = this.scopes[this.scopes.length - 1]
     while (this.variables.length > first) this.variables.pop()
     this.scopes.pop()
+    while (this.locals.length > 0 && this.locals[this.locals.length - 1].scope >= this.scopes.length) this.locals.pop()
     this.scope = old
   }
 
@@ -273,32 +688,12 @@ extend Runner {
       case Kind.Property: this.property(files, node)
       case Kind.Rule: {
         const isPlain = (node.flags & PLAIN) != 0
-        const body = isPlain ? node.child as i64 : sheet.nodes[node.child as i64].next as i64
-        if (isPlain) this.rule(files, sheet.source(node), body, node)
-        else {
-          const text = this.textIn(files, node.child as i64)
-          this.rule(files, text.trim(), body, node)
-        }
-      }
-      case Kind.At: this.directive(files, node)
-      case Kind.Include: this.include(files, node)
-      case Kind.Content: {
-        if (this.content < 0) return
-        const { node: body, file, module, scope, before } = this.contents[this.content]
-        const { file: oldFile, module: oldModule, scope: oldScope, content } = this
-        this.file = file
-        this.module = module
-        this.content = before
-        this.enter(scope, false)
-        this.run(files, body)
-        this.leave(oldScope)
-        this.file = oldFile
-        this.module = oldModule
-        this.content = content
+        if (isPlain) return this.addRule(files, sheet.source(node), node.child as i64, node)
+        const text = this.textIn(files, node.child as i64)
+        this.addRule(files, text.trim(), sheet.nodes[node.child as i64].next as i64, node)
       }
       case Kind.Variable: this.assign(files, node)
-      case Kind.Mixin: this.modules[this.module].mixins.push({ name: nameOf(sheet.source(node)), file: this.file, node: at, module: this.module })
-      case Kind.Function: this.modules[this.module].functions.push({ name: nameOf(sheet.source(node)), file: this.file, node: at, module: this.module })
+      case Kind.Include: this.include(files, node)
       case Kind.If: {
         const condition = this.evaluate(files, node.child as i64)
         const then = sheet.nodes[node.child as i64].next as i64
@@ -307,370 +702,808 @@ extend Runner {
         if (sheet.nodes[chosen].kind == Kind.Block) this.block(files, sheet.nodes[chosen].child as i64, true)
         else this.statement(files, chosen)
       }
-      case Kind.Each: this.each(files, node)
-      case Kind.For: {
-        const from = this.evaluate(files, node.child as i64)
-        const second = sheet.nodes[node.child as i64].next as i64
-        const to = this.evaluate(files, second)
-        const body = sheet.nodes[sheet.nodes[second].next as i64].child as i64
-        if (from.type != Type.Number || to.type != Type.Number) return this.fail("@for needs numbers", node)
-        const name = nameOf(sheet.source(node))
-        const end = converted(from, to) ?? to.number
-        const step = from.number <= end ? 1 : -1
-        const last = round(end) as i64 - ((node.flags & THROUGH) != 0 ? 0 : step)
-        for (let i = from.number as i64; (last - i) * step >= 0 && !this.isOver(); i += step) {
-          const old = this.scope
-          this.enter(old, true)
-          this.variables.push({ name, value: numeric(i as f64, from.text) })
-          this.run(files, body)
-          this.leave(old)
-        }
+      case Kind.Return: {
+        const value = this.evaluate(files, node.child as i64)
+        this.result = plainNumber(value)
+        this.hasReturned = true
       }
+      case Kind.At: this.directive(files, node)
+      case Kind.Media: this.addMedia(files, node)
+      case Kind.Supports: {
+        this.inSupports = true
+        const condition = this.textIn(files, node.child as i64)
+        this.inSupports = false
+        this.wrap(files, `@supports ${condition}`, sheet.nodes[sheet.nodes[node.child as i64].next as i64].child as i64, node)
+      }
+      case Kind.Content: this.runContent(files, node)
+      case Kind.Mixin: case Kind.Function: this.define(sheet, node, at)
+      case Kind.Each: this.each(files, node)
+      case Kind.For: this.count(files, node)
       case Kind.While: {
         const body = sheet.nodes[sheet.nodes[node.child as i64].next as i64].child as i64
         let rounds = 0
+        const old = this.scope
+        this.enter(old, true)
         while (!this.isOver()) {
           const isMore = this.evaluate(files, node.child as i64)
-          if (!isTrue(isMore)) return
-          this.block(files, body, true)
+          if (!isTrue(isMore)) break
+          this.run(files, body)
           rounds++
           if (rounds > LONGEST) this.fail("this @while never ends", node)
         }
+        this.leave(old)
       }
       case Kind.Block: this.run(files, node.child as i64)
       case Kind.Use: case Kind.Forward: case Kind.Import: this.use(files, node, at)
       case Kind.Prefix: {
         const isPlain = (node.flags & PLAIN) != 0
         const name = isPlain ? sheet.source(node).clone() : this.textIn(files, node.child as i64)
+        if (this.isBare()) return this.fail("this has to be in a rule", node)
         const old = this.prefix.clone()
         this.prefix = `${old}${name}-`
         this.block(files, isPlain ? node.child as i64 : sheet.nodes[node.child as i64].next as i64, false)
         this.prefix = old
       }
-      case Kind.AtRoot: {
-        const place = this.place
-        const outer = this.outer(place)
-        if (node.flags != 0) {
-          const text = this.textIn(files, node.child as i64)
-          const around = this.places[place].isRule ? this.places[place].text.clone() : ""
-          const { text: selector, problem } = selectorIn(around, text.trim(), true)
-          if (problem != "") return this.fail(problem, node)
-          this.place = this.add(selector, outer, true)
-          this.block(files, sheet.nodes[node.child as i64].next as i64, false)
-        } else {
-          const text = this.places[place].text.clone()
-          this.place = this.places[place].isRule ? this.add(text, outer, true, true) : place
-          this.block(files, node.child as i64, false)
-        }
-        this.back(place)
-      }
-      case Kind.Return: {
-        const value = this.evaluate(files, node.child as i64)
-        if (!this.isCalled) return this.fail("@return is only for functions", node)
-        this.returned.push(value)
-      }
+      case Kind.AtRoot: this.toRoot(files, node)
+      case Kind.Extend: this.extend(files, node)
       case Kind.Fail: {
         const value = this.evaluate(files, node.child as i64)
-        this.fail(textOf(value), node)
+        this.fail(isWord(value) ? this.heap.text(value).clone() : this.heap.shown(value), node)
+      }
+      case Kind.Warn: case Kind.Debug: {
+        const value = this.evaluate(files, node.child as i64)
+        const isWarning = node.kind == Kind.Warn
+        const text = isWord(value) ? this.heap.text(value).clone() : isWarning ? this.heap.css(value) : this.heap.shown(value)
+        if (this.check(node) && !this.isAgain) this.notes.push({ isWarning, text, file: this.file, at: node.start as i64 })
       }
       case Kind.Comment: {
-        this.into(this.place)
-        this.out.push(sheet.source(node))
-        this.out.push("\n")
+        if (this.isCalled) return
+        const text = this.textIn(files, node.child as i64)
+        if (this.out.places[this.place].isHidden) return
+        this.out.into(this.place)
+        this.out.text.push(text)
+        this.out.text.push("\n")
       }
       default: this.fail("this is not expected here", node)
     }
   }
 
-  /// Goes back to a place from one that was made after it.
-  mut back(place: i64): void {
-    while (this.places.length > place + 1) this.places.pop()
-    this.place = place
-  }
+  /// Whether there is nothing around that could have properties.
+  isBare(): bool { return (this.rule < 0 || this.isLoose) && !this.inOther && !this.inFrames }
 
-  mut rule(files: SassFile[], text: string, body: i64, node: Node): void {
-    const place = this.place
-    if (this.inFrames) this.place = this.add(text, this.outer(place), true)
-    else {
-      const { isRule, isLoose } = this.places[place]
-      if (isRule && this.places[place].text == "") return
-      const { text: selector, problem } = selectorIn(isRule ? this.places[place].text : "", text, isLoose)
-      if (problem != "") return this.fail(problem, node)
-      this.place = this.add(selector, this.outer(place), true)
+  mut addRule(files: SassFile[], text: string, body: i64, node: Node) {
+    if (this.prefix != "") return this.fail("this cannot be inside of a property", node)
+    const { place, rule, isLoose } = this
+    const room = this.out.places.length
+    if (this.inFrames) {
+      if (this.out.places[place].isRule && this.rule != place) return this.fail("there cannot be a rule in this one", node)
+      const steps = piecesOf(text, ",").map(one => one.trim().clone())
+      for (const step of steps) if (!isStep(step)) return this.fail(`\`${step}\` should be from, to or a number with %`, node)
+      const all = steps.join(", ")
+      this.place = this.out.add({ text: all, parent: this.out.outer(place), isRule: true })
+      this.block(files, body, false)
+      this.place = place
+      this.out.back(room)
+      return
     }
+    const { isCss } = files[this.file].sheet
+    const isKept = rule >= 0 && (this.out.places[rule].isCss || isCss && text.includes("&"))
+    let own = ""
+    // Empty if it is the same.
+    let shown = ""
+    let isWhole = true
+    if (isCss && (rule < 0 || isKept)) {
+      own = text.clone()
+      if (rule < 0 && (own.startsWith(">") || own.startsWith("+") || own.startsWith("~"))) return this.fail("CSS has no rules that start with a sign", node)
+    } else if ((node.flags & SIMPLE) != 0 && (rule < 0 || isLoose || this.isSimple(rule) && !text.includes(","))) {
+      own = rule < 0 || isLoose ? text.clone() : `${this.out.places[rule].text} ${text}`
+    } else {
+      const made = nested(rule >= 0 ? this.out.places[rule].text : "", text, isLoose, (node.flags & PLAIN) != 0)
+      if (made.problem != "") return this.fail(made.problem, node)
+      let { text: all, shown: visible } = made
+      isWhole = all.length == visible.length
+      own = all
+      if (!isWhole) shown = visible
+    }
+    let box = -1
+    if (this.hasExtend) {
+      const isOwn = this.extender.book.isCss
+      this.extender.book.isCss = isCss
+      const list = this.extender.book.read(own)
+      this.extender.book.isCss = isOwn
+      const media = this.media.clone()
+      box = this.extender.addRule(this.store, list, media)
+      this.checkExtender(this.module)
+    }
+    // With `@extend`, `adopt` does this.
+    if (this.base != "" && !isKept && box < 0) {
+      const { shown: visible } = nested(this.base, own, false)
+      shown = visible
+      isWhole = false
+    }
+    this.place = this.out.add({ text: own, shown, isWhole, parent: isKept ? place : this.out.outer(place), isRule: true, isCss, box })
+    this.rule = this.place
+    this.isLoose = false
     this.block(files, body, false)
-    this.back(place)
+    this.place = place
+    this.rule = rule
+    this.isLoose = isLoose
+    this.out.back(room)
   }
 
-  mut property(files: SassFile[], node: Node): void {
+  /// Whether something in this rule only needs its selector in front.
+  isSimple(rule: i64): bool {
+    return this.out.places[rule].isWhole && !this.out.places[rule].text.includes(",")
+  }
+
+  mut property(files: SassFile[], node: Node) {
     const sheet = files[this.file].sheet
-    if (this.place == 0) return this.fail("this has to be in a rule", node)
-    // Only for `@extend`, which would give it a name.
-    if (this.places[this.place].text == "") return
+    if (this.isBare()) return this.fail("this has to be in a rule", node)
     const isPlain = (node.flags & PLAIN) != 0
     const child = isPlain ? node.child as i64 : sheet.nodes[node.child as i64].next as i64
     const value = sheet.nodes[child]
-    if (isPlain && value.kind == Kind.Raw) {
-      this.into(this.place)
-      this.out.push(this.prefix)
-      this.out.push(sheet.source(node))
-      this.out.push(": ")
-      this.out.push(sheet.source(value))
-      this.out.push(";\n")
+    if ((node.flags & CUSTOM) != 0 && this.prefix != "") return this.fail("a name with -- cannot be inside of another property", node)
+    if (isPlain && value.kind == Kind.Raw && (!this.hidesCss || (value.flags & CALL) == 0) && !this.isElsewhere(files, sheet)) {
+      if (this.out.places[this.place].isHidden) return
+      this.out.into(this.place)
+      if (this.prefix != "") this.out.text.push(this.prefix)
+      if (value.start == node.end + 2 && sheet.text[node.end] == ":" && sheet.text[node.end + 1] == " ") this.out.text.push(sheet.text.slice(node.start, value.end))
+      else {
+        this.out.text.push(sheet.source(node))
+        this.out.text.push(": ")
+        this.out.text.push(sheet.source(value))
+      }
+      this.out.text.push(";\n")
       return
     }
-    const name = isPlain ? sheet.source(node).clone() : this.textIn(files, node.child as i64)
+    const name = isPlain ? "" : this.textIn(files, node.child as i64)
+    const isCustom = isPlain ? sheet.source(node).startsWith("--") : name.startsWith("--")
+    if (isCustom && this.prefix != "") return this.fail("a name with -- cannot be inside of another property", node)
+    let made = nothing()
     let text = ""
-    if (value.kind == Kind.Template || value.kind == Kind.Raw) text = this.textIn(files, child)
+    const isText = value.kind == Kind.Raw && (!this.hidesCss || (value.flags & CALL) == 0) || value.kind == Kind.Template
+    if (isText) text = this.textIn(files, child)
     else {
-      const made = this.evaluate(files, child)
-      if (made.type == Type.Map) return this.fail(`${shown(made)} is no value for CSS`, node)
-      if (isBlank(made)) return
-      write(made, mut text, false)
+      made = this.evaluate(files, value.kind == Kind.Raw ? value.child as i64 : child)
+      if (this.problem != "") return
+      if (made.type == Type.List && made.start == made.end && !this.heap.hasBrackets(made)) return this.fail("() is no value for CSS", value.start > 0 ? value : node)
+      if (this.heap.isBlank(made) && !isCustom) return
     }
-    if (this.problem != "" || text == "" && !name.startsWith("--")) return
-    this.into(this.place)
-    this.out += `${this.prefix}${name}: ${text};\n`
+    if (this.problem != "") return
+    const isHidden = this.out.places[this.place].isHidden
+    if (!isHidden) {
+      if (isText && text == "" && !isCustom) return
+      this.out.into(this.place)
+      this.out.text.push(this.prefix)
+      this.out.text.push(isPlain ? sheet.source(node) : name)
+      this.out.text.push(": ")
+    }
+    if (isText) { if (!isHidden) this.out.text.push(text) }
+    else if (isHidden) this.heap.css(made)
+    else this.heap.write(made, mut this.out.text, Look.Css)
+    if (!isHidden) this.out.text.push(";\n")
+    if (this.heap.problem != "") this.check(value.start > 0 ? value : node)
   }
 
-  mut directive(files: SassFile[], node: Node): void {
+  mut directive(files: SassFile[], node: Node) {
     const sheet = files[this.file].sheet
-    const name = sheet.source(node)
-    const child = node.child as i64
-    const prelude = this.textIn(files, child)
+    if (this.prefix != "") return this.fail("this cannot be inside of a property", node)
+    const isPlain = (node.flags & PLAIN) != 0
+    const name = isPlain ? sheet.source(node).clone() : this.textIn(files, node.child as i64)
+    const child = isPlain ? node.child as i64 : sheet.nodes[node.child as i64].next as i64
+    const prelude = this.textIn(files, child).trim().clone()
     const text = prelude == "" ? `@${name}` : `@${name} ${prelude}`
     const body = sheet.nodes[child].next as i64
     if (this.problem != "") return
+    const { place } = this
+    const room = this.out.places.length
     if (body == 0) {
-      if (name == "import") this.head += `${text};\n`
       // The result is UTF-8 anyway.
-      else if (name != "charset") {
-        this.into(this.outer(this.place))
-        this.out += `${text};\n`
+      if (name == "charset" || this.out.places[place].isHidden) return
+      if (name == "import" && place == 0) this.out.head += `${text};\n`
+      else {
+        this.out.into(place)
+        this.out.text += `${text};\n`
       }
       return
     }
-    const place = this.place
-    const inFrames = this.inFrames
-    const inner = this.add(text, this.outer(place), false)
-    this.place = inner
-    const isFrames = name.endsWith("keyframes")
-    if (isFrames) this.inFrames = true
-    else if (this.places[place].isRule && name != "font-face") {
-      const around = this.places[place].text.clone()
-      this.place = this.add(around, inner, true, this.places[place].isLoose)
-    }
+    const { inFrames, inOther } = this
+    const own = lower(unprefixed(name))
+    if (own == "keyframes") this.inFrames = true
+    else this.inOther = true
     const first = sheet.nodes[body].child as i64
+    const inner = this.out.add({ text, parent: this.isNested() ? place : this.out.outer(place) })
+    this.out.keep(inner)
+    this.place = inner
+    if (this.rule >= 0 && !this.isLoose && !this.inFrames && name != "font-face" && !this.isNested()) this.place = this.out.copy(this.rule, inner)
     this.block(files, first, false)
-    // An empty `@layer` still says which one comes first.
-    if (first == 0 && name != "media" && name != "supports" && name != "container") this.into(inner)
     this.inFrames = inFrames
-    this.back(place)
+    this.inOther = inOther
+    this.place = place
+    this.out.back(room)
+  }
+  /// In a file of CSS, everything stays inside of its rule.
+  isNested(): bool {
+    let at = this.rule < 0 || this.isLoose ? 0 : this.out.places[this.rule].parent
+    while (at > 0) {
+      if (this.out.places[at].isRule) return true
+      at = this.out.places[at].parent
+    }
+    return false
   }
 
-  mut each(files: SassFile[], node: Node): void {
+  /// `@media` and `@supports` go around the rule that they are in.
+  mut wrap(files: SassFile[], text: string, first: i64, node: Node) {
+    if (this.prefix != "") return this.fail("this cannot be inside of a property", node)
+    if (this.problem != "") return
+    const { place } = this
+    const room = this.out.places.length
+    const isNested = this.isNested()
+    this.place = this.out.add({ text: text.clone(), parent: isNested ? place : this.out.outer(place) })
+    if (this.rule >= 0 && !this.isLoose && !isNested) this.place = this.out.copy(this.rule, this.place)
+    this.block(files, first, false)
+    this.place = place
+    this.out.back(room)
+  }
+
+  mut addMedia(files: SassFile[], node: Node) {
     const sheet = files[this.file].sheet
-    const names: string[] = []
+    const first = sheet.nodes[node.child as i64]
+    const body = sheet.nodes[first.next as i64].child as i64
+    let text = this.textIn(files, node.child as i64)
+    if (this.problem != "") return
+    if (this.prefix != "") return this.fail("this cannot be inside of a property", node)
+    let queries: string[] = []
+    if (first.kind == Kind.Template || this.media != "" || text.includes("\\")) {
+      const [list, problem] = queriesIn(text)
+      if (problem != "") return this.fail(problem, node)
+      queries = list.map(x => x.clone())
+      text = queries.join(", ")
+    }
+    if (this.isNested()) return this.wrap(files, `@media ${text}`, body, node)
+    const { place } = this
+    const room = this.out.places.length
+    const media = this.media.clone()
+    const sources = this.sources.map(x => x.clone())
+    let parent = this.out.outer(place)
+    let news: string[] = []
+    if (media != "") {
+      const around = piecesOf(media, ",").map(x => x.trim().clone())
+      const both = merged(around, queries)
+      if (both != null) {
+        if (both.length == 0) return
+        for (const one of sources) news.push(one.clone())
+        for (const one of around) news.push(one.clone())
+        for (const one of queries) news.push(one.clone())
+        text = both.join(", ")
+        while (parent > 0 && (this.out.places[parent].isRule || this.isOf(parent, news))) parent = this.out.places[parent].parent
+      }
+    }
+    this.media = text.clone()
+    this.sources = news
+    this.place = this.out.add({ text: `@media ${text}`, parent, isMedia: true })
+    if (this.rule >= 0 && !this.isLoose) this.place = this.out.copy(this.rule, this.place)
+    this.block(files, body, false)
+    this.media = media
+    this.sources = sources
+    this.place = place
+    this.out.back(room)
+  }
+  /// Whether all queries of a place are among these.
+  isOf(place: i64, queries: string[]): bool {
+    if (!this.out.places[place].isMedia) return false
+    const text = this.out.places[place].text
+    return piecesOf(text.slice(7, text.length), ",").every(one => queries.some(other => other == one.trim()))
+  }
+
+  mut toRoot(files: SassFile[], node: Node) {
+    const sheet = files[this.file].sheet
+    let isWith = false
+    let names = ["rule"]
+    let first = node.child as i64
+    if ((node.flags & QUERY) != 0) {
+      const text = lower(this.textIn(files, first))
+      first = sheet.nodes[first].next as i64
+      const colon = text.indexOf(":") ?? 0
+      const word = colon == 0 ? "" : text.slice(1, colon).trim()
+      if (word != "with" && word != "without" || !text.endsWith(")")) return this.fail("this should be `(with: …)` or `(without: …)`", node)
+      isWith = word == "with"
+      names = text.slice(colon + 1, text.length - 1).replaceAll("\"", "").replaceAll("'", "").split(" ").map(x => x.trim().clone()).filter(x => x != "")
+      if (names.length == 0) return this.fail("there should be a name here, such as media", node)
+    }
+    const isAll = names.includes("all")
+    // From the inside to the outside, those that stay.
+    const kept: i64[] = []
+    let at = this.place
+    let isWhole = true
+    while (at > this.floor) {
+      const isOut = isAll ? !isWith : names.includes(this.kindOf(at)) != isWith
+      if (isOut) isWhole = false
+      else kept.push(at)
+      at = this.out.places[at].parent
+    }
+    if (isWhole) return this.block(files, first, false)
+    const { place, rule, isLoose, inFrames, inOther } = this
+    const room = this.out.places.length
+    const media = this.media.clone()
+    const sources = this.sources.map(x => x.clone())
+    // Those that are around everything else can stay as they are.
+    let parent = this.floor
+    while (kept.length > 0 && this.out.places[kept[kept.length - 1]].parent == parent) parent = kept.pop() ?? 0
+    let hasOther = false
+    for (let i = kept.length - 1; i >= 0; i--) parent = this.out.copy(kept[i], parent)
+    let up = parent
+    while (up > this.floor) {
+      const kind = this.kindOf(up)
+      if (kind != "rule" && kind != "media" && kind != "supports") hasOther = true
+      up = this.out.places[up].parent
+    }
+    this.place = parent
+    const isRuleOut = (isAll || names.includes("rule")) != isWith
+    if (isRuleOut) this.isLoose = true
+    if ((isAll || names.includes("media")) != isWith) { this.media = ""; this.sources = [] }
+    if ((isAll || names.includes("keyframes")) != isWith) this.inFrames = false
+    if (!hasOther) this.inOther = false
+    this.block(files, first, false)
+    this.media = media
+    this.sources = sources
+    this.inFrames = inFrames
+    this.inOther = inOther
+    this.isLoose = isLoose
+    this.rule = rule
+    this.place = place
+    this.out.back(room)
+  }
+  kindOf(place: i64): string {
+    if (this.out.places[place].isRule) return "rule"
+    const text = this.out.places[place].text
+    return lower(text.slice(1, text.indexOf(" ") ?? text.length))
+  }
+
+  mut extend(files: SassFile[], node: Node) {
+    if (this.rule < 0 || this.isLoose || this.prefix != "") return this.fail("@extend only means something in a rule", node)
+    const text = this.textIn(files, node.child as i64).trim().clone()
+    if (this.problem != "") return
+    const { box } = this.out.places[this.rule]
+    if (box < 0) return
+    this.extender.book.mayHaveParent = false
+    const targets = this.extender.book.read(text)
+    this.extender.book.mayHaveParent = true
+    if (this.extender.book.problem != "") { this.fail(this.extender.book.problem, node); return }
+    const media = this.media.clone()
+    for (const id of targets) {
+      const { signs } = this.extender.book.complexes[id]
+      const parts = this.extender.book.partsOf(id)
+      if (signs > 0 || parts.length != 1 || parts[0].signs > 0) return this.fail(`${text} has more than one part, so nothing can extend it`, node)
+      const simples = this.extender.book.compounds[parts[0].compound].simples.map(x => x)
+      if (simples.length != 1) return this.fail(`${text} has to be written as several selectors with commas`, node)
+      const list = this.extender.boxes[box].list.map(x => x)
+      this.extender.addExtend(this.store, list, simples[0], (node.flags & OPTIONAL) != 0, media, this.file, node.start as i64)
+    }
+    if (this.extender.book.problem != "") this.fail(this.extender.book.problem, node)
+  }
+
+  mut each(files: SassFile[], node: Node) {
+    const sheet = files[this.file].sheet
+    const names: i64[] = []
     let child = node.child as i64
     while (sheet.nodes[child].kind == Kind.Name) {
-      names.push(nameOf(sheet.source(sheet.nodes[child])))
+      names.push(this.knownOf(sheet, sheet.nodes[child]).id)
       child = sheet.nodes[child].next as i64
     }
     const list = this.evaluate(files, child)
     const body = sheet.nodes[sheet.nodes[child].next as i64].child as i64
-    for (let i = 0; i < countOf(list) && !this.isOver(); i++) {
-      const old = this.scope
-      const item = itemOf(list, i)
-      this.enter(old, true)
-      if (names.length == 1) this.variables.push({ name: names[0].clone(), value: item })
-      else for (let k = 0; k < names.length; k++) this.variables.push({ name: names[k].clone(), value: k < countOf(item) ? itemOf(item, k) : nothing() })
+    if (this.problem != "") return
+    // All rounds share their variables.
+    const old = this.scope
+    this.enter(old, true)
+    const base = this.variables.length
+    for (const name of names) this.variables.push({ name, value: nothing() })
+    for (let i = 0; i < this.heap.countOf(list) && !this.isOver(); i++) {
+      if (names.length == 1) {
+        const value = this.heap.itemOf(list, i)
+        this.variables[base].value = plainNumber(value)
+      } else for (let k = 0; k < names.length; k++) {
+        // A pair of a map needs no list of its own.
+        let value = nothing()
+        if (list.type == Type.Map) { if (k < 2) value = this.heap.item(list.start as i64 + i * 2 + k) }
+        else {
+          const item = this.heap.itemOf(list, i)
+          if (k < this.heap.countOf(item)) value = this.heap.itemOf(item, k)
+        }
+        this.variables[base + k].value = plainNumber(value)
+      }
       this.run(files, body)
-      this.leave(old)
     }
+    this.leave(old)
   }
 
-  // ---- variables ----
-
-  /// Where `name` is, which can be one of another module: `space.name`.
-  find(name: string): Spot {
-    const dot = name.indexOf(".")
-    if (dot != null) {
-      const module = this.moduleOf(name.slice(0, dot))
-      return module < 0 ? NOWHERE : this.offered(module, name.slice(dot + 1, name.length), 0)
+  mut count(files: SassFile[], node: Node) {
+    const sheet = files[this.file].sheet
+    const from = this.evaluate(files, node.child as i64)
+    const second = sheet.nodes[node.child as i64].next as i64
+    const to = this.evaluate(files, second)
+    const body = sheet.nodes[sheet.nodes[second].next as i64].child as i64
+    if (this.problem != "") return
+    if (from.type != Type.Number || to.type != Type.Number) return this.fail("@for needs numbers", node)
+    const end = this.heap.inUnit(to, from.unit)
+    if (end == null) return this.fail(`the units of ${this.heap.shown(from)} and ${this.heap.shown(to)} do not fit together`, node)
+    if (!isWhole(from.number) || !isWhole(end)) return this.fail("@for needs whole numbers", node)
+    const name = this.knownOf(sheet, node).id
+    const first = round(from.number) as i64
+    const step = from.number <= end ? 1 : -1
+    const last = round(end) as i64 - ((node.flags & THROUGH) != 0 ? 0 : step)
+    const old = this.scope
+    let rounds = 0
+    if (first == round(end) as i64 && (node.flags & THROUGH) == 0) return
+    this.enter(old, true)
+    const base = this.variables.length
+    this.variables.push({ name, value: nothing() })
+    for (let i = first; (last - i) * step >= 0 && !this.isOver(); i += step) {
+      this.variables[base].value = numeric(i as f64, from.unit)
+      this.run(files, body)
+      rounds++
+      if (rounds > LONGEST) this.fail("this @for takes too long", node)
     }
-    let scope = this.scope
-    let end = this.variables.length
+    this.leave(old)
+  }
+
+  // ---- names ----
+
+  /// What the blocks around have with this name, or -1.
+  localOf(name: i64, what: i64): i64 {
+    if (this.locals.length == 0) return -1
+    let { scope } = this
+    while (scope >= 0) {
+      for (let i = this.locals.length - 1; i >= 0; i--) {
+        const one = this.locals[i]
+        if (one.scope == scope && one.name == name && one.what == what) return one.at
+      }
+      scope = this.scopes[scope].parent
+    }
+    return -1
+  }
+  /// Where `name` is.
+  find(name: i64): Spot {
+    if (this.locals.length > 0) {
+      const local = this.localOf(name, VARIABLES)
+      if (local >= 0) return { isLocal: false, at: local }
+    }
+    let { scope } = this
     while (scope >= 0) {
       const { parent, first } = this.scopes[scope]
-      end = scope + 1 < this.scopes.length ? this.scopes[scope + 1].first : this.variables.length
-      for (let i = end - 1; i >= first; i--) if (this.variables[i].name == name) return { module: -1, at: i }
+      const end = scope + 1 < this.scopes.length ? this.scopes[scope + 1].first : this.variables.length
+      for (let i = end - 1; i >= first; i--) if (this.variables[i].name == name) return { isLocal: true, at: i }
       scope = parent
     }
-    return this.outside(name)
+    return { isLocal: false, at: this.world.variableFrom(this.module, this.view, name) }
   }
-  /// A variable of the module, or of one that it uses without a name.
-  outside(name: string): Spot {
-    const own = this.modules[this.module].variables.findIndex(one => one.name == name)
-    if (own != null) return { module: this.module, at: own }
-    for (const one of this.modules[this.module].uses) {
-      if (one.name != "*") continue
-      const spot = this.offered(one.module, name, 0)
-      if (spot.at >= 0) return spot
-    }
-    return NOWHERE
-  }
-  /// A variable that others can see.
-  offered(module: i64, name: string, depth: i64): Spot {
-    if (name.startsWith("-")) return NOWHERE
-    const own = this.modules[module].variables.findIndex(one => one.name == name)
-    if (own != null) return { module, at: own }
-    if (depth < DEEPEST) for (const other of this.modules[module].forwards) {
-      const spot = this.offered(other, name, depth + 1)
-      if (spot.at >= 0) return spot
-    }
-    return NOWHERE
-  }
+  valueAt(spot: Spot): Value { return spot.isLocal ? this.variables[spot.at].value : this.world.globals[spot.at] }
 
-  mut assign(files: SassFile[], node: Node): void {
-    const name = nameOf(files[this.file].sheet.source(node))
-    const isGlobal = (node.flags & GLOBAL) != 0
-    if (name.includes(".")) {
-      const spot = this.find(name)
-      if (spot.at < 0) return this.fail(`there is no variable ${name}`, node)
+  mut assign(files: SassFile[], node: Node) {
+    const sheet = files[this.file].sheet
+    const isDefault = (node.flags & DEFAULT) != 0
+    const { id: name, module } = this.knownOf(sheet, node)
+    if (name < 0 || module >= 0) {
+      let slot = this.outside(sheet, node)
+      if (slot < 0) return
+      if (this.world.modules[module].builtIn != "") return this.fail("this can only be read", node)
+      slot = this.world.assignedIn(module, name)
+      if (isDefault && this.world.globals[slot].type != Type.Null) return
       const value = this.evaluate(files, node.child as i64)
-      this.modules[spot.module].variables[spot.at].value = value
+      this.world.globals[slot] = plainNumber(value)
       return
     }
-    let spot = NOWHERE
-    if (isGlobal || this.scope < 0) spot = this.outside(name)
-    else {
-      spot = this.find(name)
-      // A block has its own, unless it is only an `@if` or a loop outside of all others.
-      if (spot.module >= 0) {
-        let scope = this.scope
-        while (scope >= 0 && this.scopes[scope].isFlow) scope = this.scopes[scope].parent
-        if (scope >= 0 || spot.module != this.module) spot = NOWHERE
-      }
-    }
-    if ((node.flags & DEFAULT) != 0) {
-      if (this.scope < 0 || isGlobal) {
-        const wanted = this.settings.findIndex(one => one.name == name)
-        if (wanted != null && spot.at < 0) {
-          const value = copy(this.settings[wanted].value)
-          this.modules[this.module].variables.push({ name, value })
-          return
+    const isGlobal = (node.flags & GLOBAL) != 0
+    if (isGlobal || this.scope < 0) {
+      if (isDefault) {
+        if (this.scope < 0) {
+          this.world.modules[this.module].configurable.set(name, true)
+          const setting = this.world.settingOf(this.config, name)
+          if (setting >= 0) {
+            this.world.useSetting(setting)
+            const { value } = this.world.settings[setting]
+            if (value.type != Type.Null) return this.setGlobal(name, value, node)
+          }
         }
+        const spot = this.find(name)
+        if (spot.at >= 0 && this.valueAt(spot).type != Type.Null) return
       }
+      const value = this.evaluate(files, node.child as i64)
+      return this.setGlobal(name, plainNumber(value), node)
+    }
+    if (isDefault) {
+      const spot = this.find(name)
       if (spot.at >= 0 && this.valueAt(spot).type != Type.Null) return
     }
-    const value = this.certain(files, node.child as i64)
-    if (spot.at >= 0 && spot.module < 0) this.variables[spot.at].value = value
-    else if (spot.at >= 0) this.modules[spot.module].variables[spot.at].value = value
-    else if (isGlobal || this.scope < 0) this.modules[this.module].variables.push({ name, value })
+    const made = this.evaluate(files, node.child as i64)
+    const value = plainNumber(made)
+    const spot = this.find(name)
+    if (spot.isLocal) { this.variables[spot.at].value = value; return }
+    if (this.locals.length > 0 && this.localOf(name, VARIABLES) >= 0) { this.world.globals[spot.at] = value; return }
+    // A block has its own, unless it is only an `@if` or a loop outside of all others.
+    let { scope } = this
+    while (scope >= 0 && this.scopes[scope].isFlow) scope = this.scopes[scope].parent
+    const own = scope < 0 ? this.world.variableIn(this.module, name, false) : -1
+    if (own >= 0) this.world.globals[own] = value
     else this.variables.push({ name, value })
+  }
+  mut setGlobal(name: i64, value: Value, node: Node) {
+    const slot = this.world.variableFrom(this.module, this.view, name)
+    if (slot == -2) return this.fail(`several of the files that are used here have a variable $${this.world.words[name]}`, node)
+    if (slot >= 0) this.world.globals[slot] = value
+    else this.world.set(this.module, name, value)
+  }
+
+  mut define(sheet: Sheet, node: Node, at: i64) {
+    const isMixin = node.kind == Kind.Mixin
+    const name = this.knownOf(sheet, node).id
+    const id = this.world.definitions.length
+    this.world.definitions.push({ name, file: this.file, table: this.table, node: at, module: this.module, view: this.view, scope: this.scope })
+    if (!isMixin && isCssCall(this.world.words[name])) this.hidesCss = true
+    if (this.scope >= 0) this.locals.push({ name, what: isMixin ? MIXINS : FUNCTIONS, at: id, scope: this.scopes.length - 1 })
+    else if (isMixin) this.world.modules[this.module].mixins.set(name, id)
+    else this.world.modules[this.module].functions.set(name, id)
+  }
+  /// What `name` or `space.name` calls. A definition of -2 means that there are several.
+  mut callable(source: string, isMixin: bool, node: Node): Found {
+    const dot = dotIn(source)
+    if (dot == null) {
+      const name = this.world.id(source)
+      return this.called(name, isMixin, node)
+    }
+    const space = this.world.id(source.slice(0, dot))
+    const module = this.world.moduleOf(this.view, space)
+    if (module < 0) { this.fail(`there is no ${source.slice(0, dot)} here`, node); return {} }
+    const inside = this.world.id(source.slice(dot + 1, source.length))
+    return this.world.callableIn(module, inside, isMixin)
+  }
+  /// The same for the name of a node.
+  mut calledBy(sheet: Sheet, node: Node, isMixin: bool): Found {
+    const known = this.knownOf(sheet, node)
+    if (known.at >= 0) return known.isBuiltin ? { builtin: known.at } : { definition: known.at }
+    if (known.id < 0) { this.fail(`there is no ${sheet.source(node).slice(0, sheet.source(node).indexOf(".") ?? 0)} here`, node); return {} }
+    if (known.module < 0) return this.called(known.id, isMixin, node)
+    const found = this.world.callableIn(known.module, known.id, isMixin)
+    const at = found.definition >= 0 ? found.definition : found.builtin
+    if (at >= 0 && node.name > 0) this.known[this.table][node.name] = { id: known.id, module: known.module, at, isBuiltin: found.definition < 0 }
+    return found
+  }
+  mut called(name: i64, isMixin: bool, node: Node): Found {
+    const local = this.localOf(name, isMixin ? MIXINS : FUNCTIONS)
+    if (local >= 0) return { definition: local }
+    const found = this.world.callableFrom(this.module, this.view, name, isMixin)
+    if (found.definition == -2) this.fail(`several of the files that are used here have ${this.world.words[name]}`, node)
+    return found
   }
 
   // ---- mixins and functions ----
 
-  /// The mixin or function `name`, or `null`.
-  definition(name: string, isMixin: bool): Definition | null {
-    const dot = name.indexOf(".")
-    if (dot != null) {
-      const module = this.moduleOf(name.slice(0, dot))
-      return module < 0 ? null : this.defined(module, name.slice(dot + 1, name.length), isMixin, 0)
-    }
-    const own = this.defined(this.module, name, isMixin, DEEPEST)
-    if (own != null) return own
-    for (const one of this.modules[this.module].uses) {
-      if (one.name != "*") continue
-      const found = this.defined(one.module, name, isMixin, 0)
-      if (found != null) return found
-    }
-    return null
-  }
-  defined(module: i64, name: string, isMixin: bool, depth: i64): Definition | null {
-    if (module != this.module && name.startsWith("-")) return null
-    const all = isMixin ? this.modules[module].mixins : this.modules[module].functions
-    for (let i = all.length - 1; i >= 0; i--) if (all[i].name == name) return { name: name.clone(), file: all[i].file, node: all[i].node, module: all[i].module }
-    if (depth < DEEPEST) for (const other of this.modules[module].forwards) {
-      const found = this.defined(other, name, isMixin, depth + 1)
-      if (found != null) return found
-    }
-    return null
-  }
-
-  mut include(files: SassFile[], node: Node): void {
+  /// Puts the values of the arguments from `first` on on the stack: those without a name, and then each name with its value. Returns how many
+  /// have none.
+  mut gather(files: SassFile[], first: i64): i64 {
     const sheet = files[this.file].sheet
-    const name = nameOf(sheet.source(node))
-    const found = this.definition(name, true)
-    if (found == null) return this.fail(`there is no mixin ${name}`, node)
-    let body = 0
-    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) if (sheet.nodes[child].kind == Kind.Block) body = child
-    const args = this.values(files, node.child as i64)
-    if (this.isOver()) return
-    const content = this.content
-    if (body != 0) this.contents.push({ node: sheet.nodes[body].child as i64, file: this.file, module: this.module, scope: this.scope, before: content })
-    this.content = body != 0 ? this.contents.length - 1 : -1
-    this.call(files, found, args, node)
-    if (body != 0) this.contents.pop()
-    this.content = content
+    const from = this.heap.stack.length
+    let names: Value[] = []
+    this.separator = 0
+    let hasRest = false
+    let rest = from
+    for (let child = first; child != 0 && sheet.nodes[child].kind == Kind.Argument && this.problem == ""; child = sheet.nodes[child].next as i64) {
+      const node = sheet.nodes[child]
+      const made = this.evaluate(files, node.child as i64)
+      const value = plainNumber(made)
+      if ((node.flags & REST) == 0) {
+        if (node.start == node.end) {
+          this.heap.stack.push(value)
+          // One behind a `...` still comes before all of that.
+          if (hasRest) { for (let i = this.heap.stack.length - 1; i > rest; i--) this.heap.stack.swap(i, i - 1) }
+          rest++
+        } else {
+          const source = sheet.source(node)
+          names.push(source.includes("_") ? this.heap.word(source.replaceAll("_", "-")) : this.heap.word(source))
+          names.push(value)
+        }
+        continue
+      }
+      let map = value
+      if (value.type == Type.List && value.start != value.end || !hasRest && value.type != Type.Map) {
+        if (hasRest) this.fail("this has to be a map with names", node)
+        for (let i = 0; i < this.heap.countOf(value); i++) {
+          const one = this.heap.itemOf(value, i)
+          this.heap.stack.push(one)
+        }
+        this.separator = this.heap.separatorOf(value)
+        map = value.type == Type.List && (value.flags & ARGS) != 0 ? this.heap.item(value.end) : nothing()
+      }
+      hasRest = true
+      if (map.type == Type.Map) for (let i = map.start as i64; i < map.end as i64; i += 2) {
+        const key = this.heap.item(i)
+        if (!isWord(key)) { this.fail(`${this.heap.shown(key)} is no name for a value`, node); break }
+        const text = this.heap.text(key).replaceAll("_", "-")
+        let at = 0
+        while (at < names.length && this.heap.text(names[at]) != text) at += 2
+        const own = this.heap.word(text)
+        if (at == names.length) { names.push(own); names.push(this.heap.item(i + 1)) }
+        else names[at + 1] = this.heap.item(i + 1)
+      }
+    }
+    const count = this.heap.stack.length - from
+    for (const one of names) this.heap.stack.push(one)
+    return count
   }
 
-  /// Runs the body of a mixin or a function.
-  mut call(files: SassFile[], what: Definition, own args: Variable[], node: Node): void {
-    if (this.depth >= DEEPEST) return this.fail(`${what.name} calls itself without an end`, node)
-    const { file, module, scope, prefix } = this
+  /// Gives the parameters from `child` on their values, which `gather` has put on the stack from `from` on. Returns the first node behind them.
+  mut take(files: SassFile[], first: i64, from: i64, count: i64, what: string, node: Node, caller: i64): i64 {
+    const sheet = files[this.file].sheet
+    const start = this.variables.length
+    const names = (this.heap.stack.length - from - count) / 2
+    let used = 0
+    let place = 0
+    let child = first
+    let wrong = ""
+    while (child != 0 && sheet.nodes[child].kind == Kind.Parameter && wrong == "") {
+      const parameter = sheet.nodes[child]
+      const name = this.knownOf(sheet, parameter).id
+      child = parameter.next as i64
+      if ((parameter.flags & REST) != 0) {
+        const mark = this.heap.stack.length
+        for (let i = 0; i < names; i++) {
+          const key = this.heap.stack[from + count + i * 2]
+          const text = this.heap.text(key)
+          let isTaken = false
+          for (let k = start; k < this.variables.length; k++) if (this.world.words[this.variables[k].name] == text) isTaken = true
+          if (isTaken) continue
+          const value = this.heap.stack[from + count + i * 2 + 1]
+          this.heap.stack.push(key)
+          this.heap.stack.push(value)
+        }
+        const map = this.heap.takenAs(mark, 0, Type.Map)
+        const at = this.heap.items.length as u32
+        for (; place < count; place++) this.heap.items.push(this.heap.stack[from + place])
+        const value: Value = { type: Type.List, flags: ((this.separator == 0 ? COMMA : this.separator) | ARGS) as u8, start: at, end: this.heap.items.length as u32 }
+        this.heap.items.push(map)
+        this.variables.push({ name, value })
+        used = names
+        break
+      }
+      const at = names == 0 ? -1 : this.heap.named(this.world.words[name], from + count, names)
+      if (place < count) {
+        if (at >= 0) wrong = `$${this.world.words[name]} is there twice`
+        this.variables.push({ name, value: this.heap.stack[from + place] })
+        place++
+      } else if (at >= 0) {
+        this.variables.push({ name, value: this.heap.stack[at] })
+        used++
+      } else if (parameter.child != 0) {
+        const value = this.evaluate(files, parameter.child as i64)
+        this.variables.push({ name, value: plainNumber(value) })
+      } else wrong = `${what} needs a value for $${this.world.words[name]}`
+    }
+    if (wrong == "" && place < count) wrong = `${what} takes ${place} value${place == 1 ? "" : "s"}, and got ${count}`
+    if (wrong == "" && used < names) {
+      for (let i = 0; i < names && wrong == ""; i++) {
+        const text = this.heap.text(this.heap.stack[from + count + i * 2])
+        let isTaken = false
+        for (let k = start; k < this.variables.length; k++) if (this.world.words[this.variables[k].name] == text) isTaken = true
+        if (!isTaken) wrong = `${what} has no $${text}`
+      }
+    }
+    this.heap.leave(from, nothing())
+    if (wrong != "") {
+      const { file } = this
+      this.file = caller
+      this.fail(wrong, node)
+      this.file = file
+    }
+    while (child != 0 && sheet.nodes[child].kind == Kind.Parameter) child = sheet.nodes[child].next as i64
+    return child
+  }
+
+  /// Runs the body of a mixin or a function, whose values are on the stack from `from` on.
+  mut call(files: SassFile[], what: Definition, from: i64, count: i64, node: Node) {
+    if (this.depth >= DEEPEST) return this.fail(`${this.world.words[what.name]} calls itself without an end`, node)
+    const { file, module, view, scope, table } = this
     this.depth++
     this.file = what.file
+    this.table = what.table
     this.module = what.module
-    this.enter(-1, false)
-    const sheet = files[what.file].sheet
-    let taken = 0
-    let place = 0
-    let child = sheet.nodes[what.node].child as i64
-    let wrong = ""
-    while (sheet.nodes[child].kind == Kind.Parameter && wrong == "") {
-      const parameter = sheet.nodes[child]
-      const name = nameOf(sheet.source(parameter))
-      if ((parameter.flags & REST) != 0) {
-        const items: Value[] = []
-        for (; place < args.length; place++) if (args[place].name == "") { items.push(copy(args[place].value)); taken++ }
-        this.variables.push({ name, value: { type: Type.List, items, flags: COMMA } })
-      } else {
-        const at = args.findIndex(one => one.name == name)
-        while (place < args.length && args[place].name != "") place++
-        if (at != null || place < args.length) {
-          this.variables.push({ name, value: copy(args[at ?? place].value) })
-          taken++
-          if (at == null) place++
-        } else if (parameter.child != 0) {
-          const value = this.certain(files, parameter.child as i64)
-          this.variables.push({ name, value })
-        } else wrong = `${what.name} needs a value for $${name}`
-      }
-      child = parameter.next as i64
-    }
-    if (wrong == "" && taken < args.length) wrong = `${what.name} does not take all of these values`
-    if (wrong == "") this.run(files, sheet.nodes[child].child as i64)
+    this.view = what.view
+    this.enter(what.scope < this.scopes.length ? what.scope : -1, false)
+    const name = this.world.words[what.name].clone()
+    const body = this.take(files, files[what.file].sheet.nodes[what.node].child as i64, from, count, name, node, file)
+    if (this.problem == "") this.run(files, files[what.file].sheet.nodes[body].child as i64)
     this.leave(scope)
     this.file = file
+    this.table = table
     this.module = module
+    this.view = view
     this.depth--
-    if (wrong != "") this.fail(wrong, node)
   }
 
-  /// The arguments from `first` on, with their names.
-  mut values(files: SassFile[], first: i64): Variable[] {
+  mut include(files: SassFile[], node: Node) {
     const sheet = files[this.file].sheet
-    const all: Variable[] = []
-    for (let child = first; child != 0 && sheet.nodes[child].kind == Kind.Argument; child = sheet.nodes[child].next as i64) {
-      const node = sheet.nodes[child]
-      const value = this.certain(files, node.child as i64)
-      if ((node.flags & REST) == 0) all.push({ name: nameOf(sheet.source(node)), value })
-      else if (value.type == Type.Map) for (let i = 0; i < value.items.length; i += 2) all.push({ name: textOf(value.items[i]), value: copy(value.items[i + 1]) })
-      else for (let i = 0; i < countOf(value); i++) all.push({ name: "", value: itemOf(value, i) })
+    const found = this.calledBy(sheet, node, true)
+    if (this.problem != "") return
+    if (found.definition < 0 && found.builtin < 0) return this.fail(`there is no mixin ${sheet.source(node)}`, node)
+    let body = 0
+    let takes = 0
+    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+      if (sheet.nodes[child].kind == Kind.Block) body = child
+      if (sheet.nodes[child].kind == Kind.Using) takes = sheet.nodes[child].child as i64
     }
-    return all
+    const from = this.heap.stack.length
+    const count = this.gather(files, node.child as i64)
+    if (this.problem != "") return
+    const { content } = this
+    if (body != 0) this.contents.push({ node: sheet.nodes[body].child as i64, takes, file: this.file, table: this.table, module: this.module, view: this.view, scope: this.scope, before: content, inMixin: this.inMixin })
+    const own = body != 0 ? this.contents.length - 1 : -1
+    if (found.builtin >= 0) this.includeOwn(files, found.builtin, from, count, own, node)
+    else this.apply(files, found.definition, from, count, own, node)
+    if (body != 0) this.contents.pop()
+  }
+  mut apply(files: SassFile[], definition: i64, from: i64, count: i64, own: i64, node: Node) {
+    const { content } = this
+    const what = this.world.definitions[definition]
+    if (own >= 0 && (files[what.file].sheet.nodes[what.node].flags & CONTENT) == 0) return this.fail(`${this.world.words[what.name]} has no @content`, node)
+    const { inMixin } = this
+    this.content = own
+    this.inMixin = true
+    this.call(files, what, from, count, node)
+    this.content = content
+    this.inMixin = inMixin
+  }
+  /// `meta.load-css` and `meta.apply`
+  mut includeOwn(files: SassFile[], id: i64, from: i64, count: i64, own: i64, node: Node): void {
+    this.heap.bind(id == LOADCSS ? "url with=" : "mixin args...", from, count)
+    if (!this.check(node)) return
+    if (id == LOADCSS) {
+      if (own >= 0) return this.fail("load-css has no @content", node)
+      this.loadCss(files, node, from)
+      this.heap.leave(from, nothing())
+      return
+    }
+    const mixin = this.heap.stack[from]
+    const args = this.heap.stack[from + 1]
+    this.heap.leave(from, nothing())
+    if (mixin.type != Type.Mixin) return this.fail(`$mixin: ${this.heap.shown(mixin)} is no mixin`, node)
+    const all = this.spread(args)
+    if ((mixin.flags & BUILTIN) != 0) this.includeOwn(files, mixin.start as i64, from, all, own, node)
+    else this.apply(files, mixin.start as i64, from, all, own, node)
+  }
+  /// Puts the values of a `$list...` on the stack, and its names. Returns how many have none.
+  mut spread(args: Value): i64 {
+    for (let i = args.start; i < args.end; i++) this.heap.stack.push(this.heap.items[i])
+    const map = this.heap.item(args.end)
+    for (let i = map.start; i < map.end; i++) this.heap.stack.push(this.heap.items[i])
+    return (args.end - args.start) as i64
+  }
+
+  mut runContent(files: SassFile[], node: Node) {
+    if (this.content < 0) return
+    const { node: body, takes, file, table, module, view, scope, before, inMixin } = this.contents[this.content]
+    const from = this.heap.stack.length
+    const count = this.gather(files, node.child as i64)
+    if (this.problem != "") return
+    if (this.depth >= DEEPEST) return this.fail("there are too many @content inside of each other", node)
+    const { file: oldFile, module: oldModule, view: oldView, scope: oldScope, content, inMixin: oldMixin, table: oldTable } = this
+    this.depth++
+    this.table = table
+    this.inMixin = inMixin
+    this.file = file
+    this.module = module
+    this.view = view
+    this.content = before
+    this.enter(scope, false)
+    this.take(files, takes, from, count, "the block", node, oldFile)
+    this.run(files, body)
+    this.leave(oldScope)
+    this.file = oldFile
+    this.table = oldTable
+    this.module = oldModule
+    this.view = oldView
+    this.content = content
+    this.inMixin = oldMixin
+    this.depth--
   }
 
   // ---- values ----
@@ -678,28 +1511,35 @@ extend Runner {
   /// The text of a template.
   mut textIn(files: SassFile[], at: i64): string {
     const sheet = files[this.file].sheet
-    if (sheet.nodes[at].kind != Kind.Template) return sheet.source(sheet.nodes[at]).clone()
+    if (sheet.nodes[at].kind != Kind.Template) return this.isElsewhere(files, sheet) ? this.beside(files, sheet.source(sheet.nodes[at])) : sheet.source(sheet.nodes[at]).clone()
     return this.pieces(files, sheet.nodes[at].child as i64)
   }
-  mut pieces(files: SassFile[], first: i64): string {
+  /// Text with each `url()` in it as the first of all files has to call it.
+  beside(files: SassFile[], text: string): string {
+    return text.includes("(") ? moved(text, wayTo(files[this.root].folder, files[this.file].folder)) : text.clone()
+  }
+  /// Whether there is a `url()` in this sheet that the first of all files has to call something else.
+  isElsewhere(files: SassFile[], sheet: Sheet): bool { return sheet.hasAddress && files[this.file].folder != files[this.root].folder }
+  mut pieces(files: SassFile[], first: i64, isQuoted: bool = false): string {
     const sheet = files[this.file].sheet
     let text = ""
+    const { inSupports } = this
     for (let child = first; child != 0; child = sheet.nodes[child].next as i64) {
       const node = sheet.nodes[child]
-      if (node.kind == Kind.Raw) text.push(sheet.source(node))
-      else {
-        const value = this.evaluate(files, node.kind == Kind.Hole ? node.child as i64 : child)
-        write(value, mut text, node.kind == Kind.Hole)
+      if (node.kind == Kind.Raw) {
+        if (this.isElsewhere(files, sheet)) text.push(this.beside(files, sheet.source(node)))
+        else text.push(sheet.source(node))
+        continue
       }
+      const isHole = node.kind == Kind.Hole && (!inSupports || sheet.source(node).startsWith("#{"))
+      if (isHole) this.inSupports = false
+      const value = this.evaluate(files, node.kind == Kind.Hole ? node.child as i64 : child)
+      this.inSupports = inSupports
+      if (isQuoted && isWord(value)) { text.push(this.heap.text(value)); continue }
+      this.heap.write(value, mut text, isHole ? Look.Bare : Look.Css)
+      this.check(node)
     }
     return text
-  }
-
-  /// A value that somebody could calculate with, so it cannot be something like `100% / 2`.
-  mut certain(files: SassFile[], at: i64): Value {
-    const value = this.evaluate(files, at)
-    if (value.type == Type.List && (value.flags & SLASH) != 0) this.fail(DIVISION, files[this.file].sheet.nodes[at])
-    return value
   }
 
   mut evaluate(files: SassFile[], at: i64): Value {
@@ -707,165 +1547,555 @@ extend Runner {
     const sheet = files[this.file].sheet
     const node = sheet.nodes[at]
     switch (node.kind) {
-      case Kind.Raw: return valueIn(sheet.source(node))
       case Kind.Nothing: return nothing()
-      case Kind.Template: return word(this.pieces(files, node.child as i64))
-      case Kind.Quoted: return { type: Type.Quoted, text: (node.flags & PLAIN) != 0 ? sheet.source(node).clone() : this.pieces(files, node.child as i64) }
-      case Kind.Number: return numberOf(sheet.source(node))
+      case Kind.Number: return this.numberOf(sheet.source(node))
+      case Kind.Word: return this.heap.word(this.isElsewhere(files, sheet) ? this.beside(files, sheet.source(node)) : sheet.source(node))
       case Kind.Get: return this.variable(files, node)
-      case Kind.Call: return this.result(files, node)
-      case Kind.Binary: return this.binary(files, node)
-      case Kind.Minus: case Kind.Plus: {
-        const value = this.evaluate(files, node.child as i64)
-        const isMinus = node.kind == Kind.Minus
-        if (value.type == Type.Number) return numeric(isMinus ? -value.number : value.number, value.text)
-        return word(`${isMinus ? "-" : "+"}${shown(value)}`)
+      case Kind.Quoted: {
+        if ((node.flags & PLAIN) != 0) return this.heap.quoted(sheet.source(node))
+        return this.heap.quoted(this.pieces(files, node.child as i64, true))
       }
-      case Kind.Not: return truth(!isTrue(this.evaluate(files, node.child as i64)))
-      case Kind.List: case Kind.Map: {
-        const items: Value[] = []
-        for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) items.push(this.evaluate(files, child))
-        return { type: node.kind == Kind.Map ? Type.Map : Type.List, items, flags: node.kind == Kind.Map ? 0 : node.flags }
-      }
+      case Kind.Call: return this.answer(files, node, at)
+      case Kind.Color: return this.colorOf(sheet.source(node))
+      case Kind.True: return truth(true)
+      case Kind.False: return truth(false)
+      case Kind.Raw: return this.heap.word(this.isElsewhere(files, sheet) ? this.beside(files, sheet.source(node)) : sheet.source(node))
+      case Kind.Template: return this.heap.word(this.pieces(files, node.child as i64))
       case Kind.Paren: {
-        return this.certain(files, node.child as i64)
+        const value = this.evaluate(files, node.child as i64)
+        return plainNumber(value)
       }
-      case Kind.Parent: return this.places[this.place].isRule ? word(this.places[this.place].text.clone()) : nothing()
+      case Kind.List: case Kind.Map: {
+        const from = this.heap.stack.length
+        for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+          const value = this.evaluate(files, child)
+          if (node.kind == Kind.Map && (node.flags & PLAIN) == 0 && (this.heap.stack.length - from) % 2 == 0) {
+            for (let i = from; i < this.heap.stack.length; i += 2) if (this.heap.same(this.heap.stack[i], value)) { this.fail(`${this.heap.shown(value)} is there twice`, sheet.nodes[child]); break }
+          }
+          this.heap.stack.push(value)
+        }
+        return node.kind == Kind.Map ? this.heap.takenAs(from, 0, Type.Map) : this.heap.taken(from, node.flags as i64)
+      }
+      case Kind.Binary: return this.binary(files, node)
+      case Kind.Minus: case Kind.Plus: case Kind.Over: {
+        const value = this.evaluate(files, node.child as i64)
+        const sign = node.kind == Kind.Minus ? "-" : node.kind == Kind.Plus ? "+" : "/"
+        if (value.type == Type.Number && node.kind != Kind.Over) return numeric(node.kind == Kind.Minus ? -value.number : value.number, value.unit)
+        if (value.type == Type.Calc && node.kind != Kind.Over) { this.fail(`cannot calculate ${sign}${this.heap.shown(value)}`, node); return nothing() }
+        const text = `${sign}${this.heap.css(value)}`
+        this.check(node)
+        return this.heap.word(text)
+      }
+      case Kind.Not: {
+        const value = this.evaluate(files, node.child as i64)
+        return truth(!isTrue(value))
+      }
+      case Kind.Parent: return this.rule < 0 ? nothing() : this.heap.selectorValue(this.out.places[this.rule].text)
+      case Kind.Choice: return this.choice(files, node)
       default: this.fail("this is not a value", node)
     }
     return nothing()
   }
 
-  /// The value of a variable, where it stands.
-  valueAt(spot: Spot): ref Value { return spot.module < 0 ? this.variables[spot.at].value : this.modules[spot.module].variables[spot.at].value }
-
-  /// The variable that is the argument `at`, if its value can be looked at where it stands while the arguments behind it are worked out.
-  held(files: SassFile[], at: i64): Spot {
-    const sheet = files[this.file].sheet
-    const node = sheet.nodes[at]
-    if (node.kind != Kind.Argument || node.flags != 0 || node.start != node.end || sheet.nodes[node.child as i64].kind != Kind.Get) return NOWHERE
-    for (let other = node.next as i64; other != 0; other = sheet.nodes[other].next as i64) if (this.canAssign(sheet, other)) return NOWHERE
-    const spot = this.find(nameOf(sheet.source(sheet.nodes[node.child as i64])))
-    // That one is a mistake, see `certain`.
-    return spot.at >= 0 && (this.valueAt(spot).flags & SLASH) != 0 ? NOWHERE : spot
+  mut numberOf(text: string): Value {
+    let i = 0
+    const isMinus = text[0] == "-"
+    if (isMinus || text[0] == "+") i++
+    let whole = 0
+    let digits = 0
+    while (i < text.length && isDigit(text[i])) { whole = whole * 10 + text[i] as i64 - 48; i++; digits++ }
+    let below = 1.0
+    if (i + 1 < text.length && text[i] == "." && isDigit(text[i + 1])) {
+      i++
+      while (i < text.length && isDigit(text[i])) { whole = whole * 10 + text[i] as i64 - 48; i++; digits++; below *= 10.0 }
+    } else if (i < text.length && text[i] == ".") i++
+    let hasPower = i + 1 < text.length && (text[i] | 32) == "e" && (isDigit(text[i + 1]) || i + 2 < text.length && (text[i + 1] == "-" || text[i + 1] == "+") && isDigit(text[i + 2]))
+    let number = whole as f64 / below
+    if (digits > 15 || hasPower) {
+      if (hasPower) {
+        i += 2
+        while (i < text.length && isDigit(text[i])) i++
+      }
+      const start = text[0] == "+" ? 1 : 0
+      number = parseFloat(text.slice(start, i)) ?? 0.0
+    } else if (isMinus) number = -number
+    return numeric(number, i == text.length ? 0 : this.heap.unit(text.slice(i, text.length)))
   }
-  /// Whether a function of a sheet is called in it, which could give any variable another value.
-  canAssign(sheet: Sheet, at: i64): bool {
-    const node = sheet.nodes[at]
-    if (node.kind == Kind.Call && this.definition(nameOf(sheet.source(node)), false) != null) return true
-    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) if (this.canAssign(sheet, child)) return true
-    return false
+  /// A name, or `#` and digits.
+  mut colorOf(text: string): Value {
+    if (text[0] != "#") {
+      const paint = colorNamed(text)
+      return paint == null ? this.heap.word(text) : this.heap.colorAs(paint, text)
+    }
+    let all = 0
+    const isShort = text.length < 6
+    for (let i = 1; i < text.length; i++) {
+      const digit = hexOf(text[i])
+      all = isShort ? all * 256 + digit * 17 : all * 16 + digit
+    }
+    if (text.length == 4 || text.length == 7) return this.heap.colorAs(fromNumber(all), text)
+    let paint = fromNumber(all >> 8)
+    paint.alpha = (all & 255) as f64 / 255.0
+    return this.heap.color(paint)
   }
 
   mut variable(files: SassFile[], node: Node): Value {
-    const source = files[this.file].sheet.source(node)
-    // `space.$name`
-    const name = nameOf(source)
-    const spot = this.find(name)
-    if (spot.at >= 0) return copy(this.valueAt(spot))
-    const dot = name.indexOf(".")
-    const module = dot == null ? -1 : this.moduleOf(name.slice(0, dot))
-    if (module >= 0 && this.modules[module].builtIn == "math") {
-      if (name.endsWith(".pi")) return numeric(3.141592653589793)
-      if (name.endsWith(".e")) return numeric(2.718281828459045)
+    const sheet = files[this.file].sheet
+    const { id: name, module } = this.knownOf(sheet, node)
+    if (name < 0 || module >= 0) {
+      const slot = this.outside(sheet, node)
+      return slot < 0 ? nothing() : this.world.globals[slot]
     }
-    let place = node
+    const spot = this.find(name)
+    if (spot.at >= 0) return this.valueAt(spot)
+    const source = sheet.source(node)
     // Where the `$` is.
-    if (dot == null) place.start -= 1
-    this.fail(`there is no variable $${name}`, place)
+    let place = node
+    if (place.start > 0) place.start -= 1
+    this.fail(spot.at == -2 ? `several of the files that are used here have a variable $${source}` : `there is no variable $${source}`, place)
     return nothing()
   }
 
   mut binary(files: SassFile[], node: Node): Value {
     const sheet = files[this.file].sheet
     const sign = sheet.source(node)
-    let left = this.evaluate(files, node.child as i64)
+    const left = this.evaluate(files, node.child as i64)
     const second = sheet.nodes[node.child as i64].next as i64
     if (sign == "and") return isTrue(left) ? this.evaluate(files, second) : left
     if (sign == "or") return isTrue(left) ? left : this.evaluate(files, second)
     const right = this.evaluate(files, second)
     if (this.problem != "") return nothing()
-    let problem = ""
-    if (node.flags == LITERAL) return { type: Type.List, items: [left, right], flags: SLASH }
-    const value = operate(sign, left, right, mut problem)
-    if (sign == "/" && value.type == Type.Number || value.type == Type.List) problem = DIVISION
-    if (problem != "") this.fail(problem, node)
+    let value = this.heap.operate(sign, sign == "/" ? left : plainNumber(left), sign == "/" ? right : plainNumber(right))
+    if (!this.check(node)) return nothing()
+    // It can still be `12px/16px`.
+    if (node.flags == LITERAL && value.type == Type.Number && left.type == Type.Number && right.type == Type.Number) {
+      value.start = this.heap.pair(left, right, 0).start + 1
+    }
     return value
   }
 
-  mut result(files: SassFile[], node: Node): Value {
+  /// The `if(condition: value; else: value)` of CSS. What only the browser knows stays.
+  mut choice(files: SassFile[], node: Node): Value {
     const sheet = files[this.file].sheet
-    const name = nameOf(sheet.source(node))
-    if (name == "if") {
-      // Only one of the two is ever looked at.
-      const condition = node.child as i64
-      const then = condition == 0 ? 0 : sheet.nodes[condition].next as i64
-      const other = then == 0 ? 0 : sheet.nodes[then].next as i64
-      if (other == 0) {
-        this.fail("if() needs three values", node)
+    let out = ""
+    for (let child = node.child as i64; child != 0 && this.problem == "";) {
+      const second = sheet.nodes[child].next as i64
+      const condition = this.ask(files, child)
+      child = sheet.nodes[second].next as i64
+      if (condition.type == Type.False) continue
+      const value = this.evaluate(files, second)
+      if (condition.type == Type.True && out == "") return value
+      if (out != "") out.push("; ")
+      out.push(condition.type == Type.True ? "else" : this.heap.text(condition))
+      out.push(": ")
+      this.heap.write(value, mut out, Look.Css)
+      this.check(node)
+      if (condition.type == Type.True) break
+    }
+    return out == "" ? nothing() : this.heap.word(`if(${out})`)
+  }
+  /// True, false, or a text for the browser.
+  mut ask(files: SassFile[], at: i64): Value {
+    const sheet = files[this.file].sheet
+    const node = sheet.nodes[at]
+    switch (node.kind) {
+      case Kind.True: return truth(true)
+      case Kind.Asks: {
+        const value = this.evaluate(files, node.child as i64)
+        return truth(isTrue(value))
+      }
+      case Kind.Unless: {
+        const value = this.ask(files, node.child as i64)
+        if (value.type != Type.Text) return truth(value.type == Type.False)
+        const text = `not ${this.heap.text(value)}`
+        return this.heap.word(text)
+      }
+      case Kind.Group: {
+        const value = this.ask(files, node.child as i64)
+        if (value.type != Type.Text) return value
+        const text = `(${this.heap.text(value)})`
+        return this.heap.word(text)
+      }
+      case Kind.Both: {
+        const word = sheet.source(node).clone()
+        const isAnd = word == "and"
+        let out = ""
+        let isNext = false
+        let count = 0
+        let isGroup = false
+        for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+          const one = sheet.nodes[child]
+          if (one.kind == Kind.Raw && one.start == one.end) { isNext = true; continue }
+          const value = this.ask(files, child)
+          if (value.type != Type.Text) {
+            if ((value.type == Type.True) != isAnd) return value
+            continue
+          }
+          if (out != "") out.push(isNext || word == "" ? " " : ` ${word} `)
+          isNext = false
+          count++
+          isGroup = one.kind == Kind.Group
+          out.push(this.heap.text(value))
+        }
+        if (count == 1 && isGroup) out = out.slice(1, out.length - 1).clone()
+        return out == "" ? truth(isAnd) : this.heap.word(out)
+      }
+      default: return this.heap.word(this.textIn(files, at))
+    }
+  }
+
+  mut answer(files: SassFile[], node: Node, at: i64): Value {
+    const sheet = files[this.file].sheet
+    const isPlain = (node.flags & PLAIN) != 0
+    const from = this.heap.stack.length
+    const first = isPlain ? node.child as i64 : sheet.nodes[node.child as i64].next as i64
+    let name = ""
+    let found: Found = {}
+    if (!isPlain) name = this.textIn(files, node.child as i64)
+    else {
+      const source = sheet.source(node)
+      if (!sheet.isCss && !(source[0] == "-" && source.startsWith("--"))) {
+        found = this.calledBy(sheet, node, false)
+        if (this.problem != "") return nothing()
+        if (found.definition < 0 && found.builtin < 0) {
+          if (source == "if") return this.oldChoice(files, node)
+          if (source.includes(".")) { this.fail(`there is no function ${source}()`, node); return nothing() }
+        }
+      }
+      if (found.definition < 0 && found.builtin < 0) {
+        const small = lower(source)
+        if (roomOf(small) > 0 && (!isOld(small) || this.isSafe(sheet, first, true))) return this.calculated(files, node, small, first)
+        if (sheet.isCss && !isAlsoCss(source) && builtinNamed("", source) >= 0) { this.fail("CSS has no such function", node); return nothing() }
+        if (!sheet.isCss) found = { builtin: node.name > 0 ? sheet.names[node.name].builtin : builtinNamed("", source) }
+        if (found.builtin < 0) name = source.clone()
+      }
+    }
+    const count = this.gather(files, first)
+    if (this.problem != "") return nothing()
+    if (count == 1 && this.isElsewhere(files, sheet) && this.heap.stack[from].type == Type.Quoted && lower(name) == "url") {
+      const inner = sheet.nodes[sheet.nodes[first].child as i64]
+      const address = this.heap.text(this.heap.stack[from]).clone()
+      if (inner.kind == Kind.Quoted && (inner.flags & PLAIN) != 0 && isBeside(address)) {
+        const whole = this.heap.quoted(wayTo(files[this.root].folder, files[this.file].folder) + (address.startsWith("./") ? address.slice(2, address.length) : address))
+        this.heap.stack[from] = whole
+      }
+    }
+    return this.invoke(files, found, name, from, count, node)
+  }
+  /// Calls something with the values on the stack from `from` on. If there is nothing of that `name`, it is for the browser.
+  mut invoke(files: SassFile[], found: Found, name: string, from: i64, count: i64, node: Node): Value {
+    if (found.definition >= 0) {
+      const { isCalled, content, inMixin } = this
+      this.isCalled = true
+      this.inMixin = false
+      this.content = -1
+      const what = this.world.definitions[found.definition]
+      this.call(files, what, from, count, node)
+      this.isCalled = isCalled
+      this.inMixin = inMixin
+      this.content = content
+      if (!this.hasReturned) { this.fail(`${this.world.words[this.world.definitions[found.definition].name]}() ended without @return`, node); return nothing() }
+      this.hasReturned = false
+      return this.result
+    }
+    if (found.builtin >= 0) {
+      const way = this.heap.bind(BUILTINS[found.builtin].takes, from, count)
+      let value = nothing()
+      if (this.heap.problem == "") {
+        const { job } = BUILTINS[found.builtin]
+        if (isSelecting(job)) value = this.heap.selecting(job, from)
+        else if (isAboutModules(job)) value = this.about(files, job, from, node)
+        else value = this.heap.answer(found.builtin, from, way)
+      }
+      this.check(node)
+      return this.heap.leave(from, plainNumber(value))
+    }
+    if (this.heap.stack.length > from + count) { this.fail(`${name}() is a function of CSS, which has no names for values`, node); return nothing() }
+    const value = this.heap.asCss(name, from)
+    this.check(node)
+    return this.heap.leave(from, value)
+  }
+
+  /// `if($condition, $then, $else)`: only one of the two is ever looked at.
+  mut oldChoice(files: SassFile[], node: Node): Value {
+    const sheet = files[this.file].sheet
+    const spots: i64[] = [0, 0, 0]
+    let place = 0
+    let hasRest = false
+    for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+      const one = sheet.nodes[child]
+      const name = sheet.source(one)
+      if ((one.flags & REST) != 0) { hasRest = true; continue }
+      const at = one.start == one.end ? place : name == "condition" ? 0 : name == "if-true" ? 1 : name == "if-false" ? 2 : 3
+      if (at > 2 || spots[at] != 0) { this.fail("if() takes $condition, $if-true and $if-false", node); return nothing() }
+      spots[at] = one.child as i64
+      place++
+    }
+    if (hasRest) {
+      const from = this.heap.stack.length
+      const count = this.gather(files, node.child as i64)
+      this.heap.bind("condition if-true if-false", from, count)
+      if (!this.check(node)) return nothing()
+      const value = this.heap.stack[isTrue(this.heap.stack[from]) ? from + 1 : from + 2]
+      return this.heap.leave(from, value)
+    }
+    if (place != 3) { this.fail("if() needs three values", node); return nothing() }
+    const condition = this.evaluate(files, spots[0])
+    const value = this.evaluate(files, spots[isTrue(condition) ? 1 : 2])
+    return plainNumber(value)
+  }
+
+  // ---- calculations ----
+
+  /// Whether all from `at` on can be in a `calc()`. The arguments of a call can only be values without names.
+  isSafe(sheet: Sheet, first: i64, areArguments: bool): bool {
+    for (let at = first; at != 0; at = sheet.nodes[at].next as i64) {
+      const node = sheet.nodes[at]
+      if (areArguments) {
+        if (node.start != node.end || node.flags != 0 || !this.isSafe(sheet, node.child as i64, false)) return false
+        continue
+      }
+      switch (node.kind) {
+        case Kind.Number: case Kind.Get: case Kind.Call: case Kind.Choice: {}
+        case Kind.Template: {
+          const first = sheet.nodes[node.child as i64]
+          const text = first.kind == Kind.Raw ? sheet.source(first) : ""
+          if (!isPartOfSum(text)) return false
+        }
+        case Kind.Word: if (!isPartOfSum(sheet.source(node))) return false
+        case Kind.Binary: {
+          const sign = sheet.source(node)
+          if (sign != "+" && sign != "-" && sign != "*" && sign != "/" || !this.isSafe(sheet, node.child as i64, false)) return false
+        }
+        case Kind.Paren: if (!this.isSafe(sheet, node.child as i64, false)) return false
+        case Kind.List: if ((node.flags & SPACE) == 0 || !this.isSafe(sheet, node.child as i64, false)) return false
+        default: return false
+      }
+    }
+    return true
+  }
+  mut calculated(files: SassFile[], node: Node, name: string, first: i64): Value {
+    const sheet = files[this.file].sheet
+    const from = this.heap.stack.length
+    const isMixed = isOld(name)
+    for (let child = first; child != 0; child = sheet.nodes[child].next as i64) {
+      const one = sheet.nodes[child]
+      if (one.start != one.end && sheet.nodes[one.child as i64].kind != Kind.Nothing) { this.fail("a calculation has no names for its values", node); return nothing() }
+      if ((one.flags & REST) != 0) { this.fail("a calculation cannot have `...`", node); return nothing() }
+      const part = this.part(files, one.child as i64, isMixed)
+      this.heap.stack.push(part)
+    }
+    if (!this.check(node)) return nothing()
+    const count = this.heap.stack.length - from
+    const room = roomOf(name)
+    if (count == 0 || count > room) { this.fail(count == 0 ? `${name}() needs a value` : `${name}() takes ${room} value${room == 1 ? "" : "s"}, and got ${count}`, node); return nothing() }
+    const value = this.inSupports ? this.heap.open(name, from) : this.heap.calculation(name, from, isMixed)
+    this.check(node)
+    return value
+  }
+  /// A part of a calculation.
+  mut part(files: SassFile[], at: i64, isMixed: bool): Value {
+    if (this.problem != "") return nothing()
+    const sheet = files[this.file].sheet
+    const node = sheet.nodes[at]
+    switch (node.kind) {
+      case Kind.Paren: {
+        const value = this.part(files, node.child as i64, isMixed)
+        if (value.type != Type.Text) return value
+        const text = `(${this.heap.text(value)})`
+        return this.heap.word(text)
+      }
+      case Kind.Word: {
+        const text = sheet.source(node)
+        if (!isPartOfSum(text)) return this.noPart(node)
+        switch (lower(text)) {
+          case "pi": return numeric(3.141592653589793)
+          case "e": return numeric(2.718281828459045)
+          case "infinity": return numeric(1.0 / 0.0)
+          case "-infinity": return numeric(-1.0 / 0.0)
+          case "nan": return numeric(0.0 / 0.0)
+          default: return this.heap.word(text)
+        }
+      }
+      case Kind.Template: return this.heap.word(this.pieces(files, node.child as i64))
+      case Kind.Binary: {
+        const sign = sheet.source(node)
+        if (sign != "+" && sign != "-" && sign != "*" && sign != "/") return this.noPart(node)
+        if (sign == "+" || sign == "-") {
+          const before = node.start > 0 ? sheet.text[node.start as i64 - 1] : 32
+          const after = (node.end as i64) < sheet.text.length ? sheet.text[node.end as i64] : 32
+          if (before > " " && before != "/" || after > " " && after != "/") { this.fail(`there has to be a space on both sides of the ${sign}`, node); return nothing() }
+        }
+        const byte = sheet.text[node.start as i64]
+        const left = this.part(files, node.child as i64, isMixed)
+        const right = this.part(files, sheet.nodes[node.child as i64].next as i64, isMixed)
+        const value = this.inSupports ? this.heap.pairAs(left, right, byte as i64, Type.Operation) : this.heap.sum(byte, left, right, isMixed)
+        this.check(node)
+        return value
+      }
+      case Kind.Number: case Kind.Get: case Kind.Call: case Kind.Choice: {
+        const value = this.evaluate(files, at)
+        if (this.problem != "") return nothing()
+        if (value.type == Type.Number || value.type == Type.Calc || value.type == Type.Text) return plainNumber(value)
+        this.fail(`${this.heap.shown(value)} cannot be in a calculation`, node)
         return nothing()
       }
-      const is = isTrue(this.evaluate(files, sheet.nodes[condition].child as i64))
-      return this.evaluate(files, sheet.nodes[is ? then : other].child as i64)
+      case Kind.List: {
+        if ((node.flags & SPACE) == 0) return this.noPart(node)
+        let out = ""
+        let wasText = true
+        for (let child = node.child as i64; child != 0; child = sheet.nodes[child].next as i64) {
+          const value = this.part(files, child, isMixed)
+          if (this.problem != "") return nothing()
+          const isText = value.type == Type.Text
+          if (!isText && !wasText) { this.fail("there should be a sign such as + between these, with spaces around it", sheet.nodes[child]); return nothing() }
+          wasText = isText
+          if (out != "") out.push(" ")
+          const needs = value.type == Type.Operation && sheet.nodes[child].kind == Kind.Paren
+          if (needs) out.push("(")
+          this.heap.write(value, mut out, Look.Css)
+          if (needs) out.push(")")
+        }
+        return this.heap.word(out)
+      }
+      default: return this.noPart(node)
     }
-    const found = this.definition(name, false)
-    if (found == null && name.startsWith("-") && this.definition(name.slice(1, name.length), false) != null) {
-      this.fail(`there should be a space behind this -`, node)
-      return nothing()
+  }
+  mut noPart(node: Node): Value {
+    this.fail("this cannot be in a calculation", node)
+    return nothing()
+  }
+
+  // ---- functions about what there is ----
+
+  mut about(files: SassFile[], job: Do, from: i64, node: Node): Value {
+    const count = this.heap.stack.length - from
+    const a = count > 0 ? this.heap.stack[from] : nothing()
+    const b = count > 1 ? this.heap.stack[from + 1] : nothing()
+    const c = count > 2 ? this.heap.stack[from + 2] : nothing()
+    switch (job) {
+      case Do.ContentExists: {
+        if (!this.inMixin) return this.heap.fail("content-exists() only means something in a mixin")
+        return truth(this.content >= 0)
+      }
+      case Do.AcceptsContent: {
+        if (a.type != Type.Mixin) return this.heap.fail(`$mixin: ${this.heap.shown(a)} is no mixin`)
+        if ((a.flags & BUILTIN) != 0) return truth(a.start as i64 == APPLY)
+        const { file, node: at } = this.world.definitions[a.start as i64]
+        return truth((files[file].sheet.nodes[at].flags & CONTENT) != 0)
+      }
+      case Do.Call: {
+        const all = this.spread(b)
+        const start = this.heap.stack.length - all - (this.heap.item(b.end).end - this.heap.item(b.end).start) as i64
+        if (isWord(a)) {
+          const text = this.heap.text(a).clone()
+          let found = this.callable(text, false, node)
+          if (found.definition < 0 && found.builtin < 0) found = { builtin: builtinNamed("", text) }
+          return this.invoke(files, found, text, start, all, node)
+        }
+        if (a.type != Type.Function) return this.heap.fail(`$function: ${this.heap.shown(a)} is no function`)
+        const name = this.heap.text(this.heap.item(a.end)).clone()
+        const found: Found = (a.flags & PLAINCSS) != 0 ? {} : (a.flags & BUILTIN) != 0 ? { builtin: a.start as i64 } : { definition: a.start as i64 }
+        return this.invoke(files, found, name, start, all, node)
+      }
+      default: {}
     }
-    const dot = name.indexOf(".")
-    const module = dot == null ? -1 : this.moduleOf(name.slice(0, dot))
-    const own = dot == null ? name.clone() : module < 0 ? "" : named(this.modules[module].builtIn, name.slice(dot + 1, name.length))
-    const spot = found == null && onlyLooks(own) ? this.held(files, node.child as i64) : NOWHERE
-    const args = this.values(files, spot.at < 0 ? node.child as i64 : sheet.nodes[node.child as i64].next as i64)
-    if (this.problem != "") return nothing()
-    if (found != null) {
-      const isCalled = this.isCalled
-      const content = this.content
-      this.isCalled = true
-      this.content = -1
-      this.call(files, found, args, node)
-      this.isCalled = isCalled
-      this.content = content
-      const value = this.returned.pop()
-      if (value == null) this.fail(`${name}() ended without @return`, node)
-      return value ?? nothing()
+    // The others start with a name.
+    const isList = job == Do.ModuleVariables || job == Do.ModuleFunctions || job == Do.ModuleMixins
+    const text = this.heap.asText(a, isList ? "module" : "name")
+    const space = isList ? text.clone() : job == Do.GetFunction ? (c.type == Type.Null ? "" : this.heap.asText(c, "module")) : b.type == Type.Null ? "" : this.heap.asText(b, "module")
+    if (this.heap.problem != "") return nothing()
+    let module = -1
+    if (space != "") {
+      const id = this.world.id(space)
+      module = this.world.moduleOf(this.view, id)
+      if (module < 0) return this.heap.fail(`$module: there is no ${space} here`)
     }
-    if (own == "") {
-      this.fail(module >= 0 && this.modules[module].builtIn != "" ? `the function ${name}() is not supported yet` : `there is no function ${name}()`, node)
-      return nothing()
+    if (isList) {
+      const mark = this.heap.stack.length
+      const what = job == Do.ModuleVariables ? VARIABLES : job == Do.ModuleMixins ? MIXINS : FUNCTIONS
+      const { builtIn } = this.world.modules[module]
+      if (builtIn != "" && what != VARIABLES) {
+        if (what == FUNCTIONS) for (let i = 0; i < BUILTINS.length; i++) if (BUILTINS[i].module == builtIn) this.pushNamed(BUILTINS[i].name, Type.Function, BUILTIN, i)
+        if (what == MIXINS && builtIn == "meta") { this.pushNamed("load-css", Type.Mixin, BUILTIN, LOADCSS); this.pushNamed("apply", Type.Mixin, BUILTIN, APPLY) }
+      } else for (const name of this.world.names(module, what)) {
+        const word = this.world.words[name].clone()
+        if (what == VARIABLES) {
+          const key = this.heap.quoted(word)
+          this.heap.stack.push(key)
+          this.heap.stack.push(this.world.globals[this.world.variableIn(module, name)])
+          continue
+        }
+        const { definition, builtin } = this.world.callableIn(module, name, what == MIXINS)
+        this.pushNamed(word, what == MIXINS ? Type.Mixin : Type.Function, definition >= 0 ? 0 : BUILTIN, definition >= 0 ? definition : builtin)
+      }
+      return this.heap.takenAs(mark, 0, Type.Map)
     }
-    const list: Value[] = []
-    // In the place of the one that is held, so that the others keep their numbers.
-    if (spot.at >= 0) list.push(nothing())
-    let hasNames = false
-    // From the end, since only `pop` gives a value away.
-    for (let i = 0; i < args.length / 2; i++) args.swap(i, args.length - 1 - i)
-    while (true) {
-      let one = args.pop()
-      if (one == null) break
-      if (one.name != "") hasNames = true
-      list.push(one.value)
+    const name = this.world.id(text)
+    switch (job) {
+      case Do.VariableExists: case Do.GlobalVariableExists: {
+        const at = job == Do.VariableExists ? this.find(name).at : module >= 0 ? this.world.variableIn(module, name) : this.world.variableFrom(this.module, this.view, name)
+        return at == -2 ? this.heap.fail(`several of the files that are used here have a variable $${text}`) : truth(at >= 0)
+      }
+      default: {}
     }
-    let problem = ""
-    const none = nothing()
-    const first = spot.at >= 0 ? this.valueAt(spot) : list.length > 0 ? list[0] : none
-    const made = hasNames ? null : builtIn(own, first, list, mut problem)
-    if (hasNames) problem = `${name}() cannot be called with names yet`
-    if (problem != "") this.fail(problem, node)
-    if (made != null) return made
-    // One of CSS.
-    let text = `${sheet.source(node)}(`
-    for (let i = 0; i < list.length; i++) {
-      if (i > 0) text.push(", ")
-      write(list[i], mut text, false)
+    const isMixin = job == Do.MixinExists || job == Do.GetMixin
+    let found: Found = {}
+    if (module >= 0) found = this.world.callableIn(module, name, isMixin)
+    else if (!text.includes(".")) found = this.callable(text, isMixin, node)
+    if (!isMixin && module < 0 && found.definition < 0 && found.builtin < 0) found = { builtin: builtinNamed("", this.world.words[name]) }
+    const isThere = found.definition >= 0 || found.builtin >= 0 || job == Do.FunctionExists && module < 0 && text == "if"
+    if (job == Do.FunctionExists || job == Do.MixinExists) return truth(isThere)
+    const mark = this.heap.stack.length
+    if (job == Do.GetFunction && isTrue(b)) {
+      if (module >= 0) return this.heap.fail("$css and $module cannot both be there")
+      this.pushNamed(text, Type.Function, PLAINCSS, 0)
+    } else {
+      if (!isThere) return this.heap.fail(`there is no ${isMixin ? "mixin" : "function"} ${text}`)
+      this.pushNamed(text, isMixin ? Type.Mixin : Type.Function, found.definition >= 0 ? 0 : BUILTIN, found.definition >= 0 ? found.definition : found.builtin)
     }
-    return word(text + ")")
+    const made = this.heap.stack[mark + 1]
+    return this.heap.leave(mark, made)
+  }
+  /// Puts a name and the function or mixin that has it on the stack.
+  mut pushNamed(name: string, type: Type, flags: i64, start: i64) {
+    const key = this.heap.quoted(name)
+    this.heap.stack.push(key)
+    const end = this.heap.items.length as u32
+    this.heap.items.push(key)
+    this.heap.stack.push({ type, flags: flags as u8, start: start as u32, end })
   }
 }
 
-/// `a_b` and `a-b` are the same name.
-function nameOf(text: string): string {
-  if (text.includes("$")) return nameOf(text.replaceAll("$", ""))
-  return text.includes("_") ? text.replaceAll("_", "-") : text.clone()
+function isAboutModules(job: Do): bool {
+  switch (job) {
+    case Do.ContentExists: case Do.AcceptsContent: case Do.Call: case Do.ModuleVariables: case Do.ModuleFunctions: case Do.ModuleMixins: case Do.VariableExists: return true
+    case Do.GlobalVariableExists: case Do.FunctionExists: case Do.MixinExists: case Do.GetFunction: case Do.GetMixin: return true
+    default: return false
+  }
+}
+/// Whether a word can be in a calculation, unlike `!important`, `#a`, `u+1` and `url()`.
+function isPartOfSum(text: string): bool {
+  if (text == "") return true
+  return text[0] != "!" && text[0] != "#" && !(text.length > 1 && text[1] == "+") && !(text.length > 3 && text[3] == "(")
+}
+/// Where the name of a module ends, if there is one in front.
+function dotIn(source: string): i64 | null {
+  const dot = source.indexOf(".")
+  return dot != null && dot > 0 && source[dot - 1] == "\\" ? null : dot
+}
+/// Functions of Sass that are also some of CSS.
+function isAlsoCss(name: string): bool {
+  switch (name) {
+    case "abs": case "alpha": case "color": case "grayscale": case "hsl": case "hsla": case "hwb": case "invert": case "lab": case "lch": case "max": case "min": return true
+    case "oklab": case "oklch": case "opacity": case "rgb": case "rgba": case "round": case "saturate": return true
+    default: return false
+  }
+}
+/// `from`, `to` or `50%`
+function isStep(text: string): bool {
+  if (text == "from" || text == "to") return true
+  if (!text.endsWith("%") || text.length < 2) return false
+  for (let i = 0; i < text.length - 1; i++) if (!isDigit(text[i]) && text[i] != "." && !(i == 0 && (text[i] == "+" || text[i] == "-")) && (text[i] | 32) != "e" && text[i] != "-" && text[i] != "+") return false
+  return true
 }
