@@ -305,13 +305,15 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** if all that a function returns is a part of what it only reads, `lend.rs` makes a second version of it, which returns a borrow as if it said `: ref string`. Calls that only look at the result, or give it a name, get that one, also through interfaces, `?:`, `??`, `switch`
   and other such functions.
 - **Never a new mistake:** this is a step of its own after the whole program was found to be right. Functions with such calls go through the ownership pass once more, now with the calls that lend. Where the owner of the text changes, moves or ends while the text
-  is in use, or a task uses it, that call goes to the version that copies.
+  is in use, that call goes to the version that copies.
+- **The step decides nothing about safety:** it only turns `return x` into `return &x` and a call into `*call`, which is what the check of the types makes of `: ref string`, and the ownership pass decides, as for a program that somebody wrote like that. If the
+  new code changes more than the old one, or an arrow function uses other parts of what is around it, the old one stays.
 - **Not taken:** only one version, which always lends, with a copy where a caller keeps the text. It is shorter, but the program is then checked as if it said `ref string`, and one of the cases was refused. Making the second version while the program is checked was
   no good either: that checks functions in another order, and two that call each other then needed a type that they had not needed before.
-- **Copies as before:** functions with a `mut` parameter, with a literal of more than 23 bytes among the results (it needs no memory now, and a copy of it would), with raw pointers, or that can fail, `string | null`, arrow functions, functions that call each other in a circle, and the library, which says
+- **Copies as before:** functions with a `mut` parameter, with a literal of more than 23 bytes among the results (it needs no memory now, and a copy of it would), with raw pointers, or that can fail, all calls in a function that starts tasks or handles errors, `string | null`, arrow functions, functions that call each other in a circle, and the library, which says
   `ref string` itself. So does `const text = this.source()` if anything in `this` changes while `text` is in use, where `const text = this.text` needs no copy.
-- **Cost:** 0.5 to 1.3 % more instructions for the compiler (AmyBrew 12.37 → 12.53 G, AmyShrink 976 → 986 M), and the same memory.
-- **Numbers:** the 4,096 calls: 268.5 MB → 65.5 KB copied, 4,101 → 5 allocations, the same as with `ref string`. Of all programs here, AmyBrew, AmyShrink, Amy Edit and `stats` have such calls.
+- **Cost:** 0.3 to 1.5 % more instructions for the compiler (AmyBrew 11.66 → 11.84 G, AmyShrink 953 → 959 M), and the same memory.
+- **Numbers:** the 4,096 calls: 268.5 MB → 65.5 KB copied, 4,101 → 5 allocations, the same as with `ref string`. Of all programs here, AmyBrew, AmyShrink, Amy Edit and `stats` have such calls, most of them AmyBrew: 387. AmyBuild has none: of its 1,501 hidden copies for 1,500 modules, 1,500 are in a `mut` method that returns `string | null` and new texts too.
 
 ### Light tasks share their work, and leave no trace while they wait
 

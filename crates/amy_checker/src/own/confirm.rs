@@ -20,7 +20,7 @@ use amy_hir::{Binding, Intrinsic, E, K, L};
 pub(super) type Fact = (Path, usize);
 
 /// What an arrow function relies on for one of the variables that it uses.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Need {
     steps: Vec<Step>,
     tag: usize,

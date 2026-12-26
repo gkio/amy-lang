@@ -114,7 +114,7 @@ impl Checker<'_> {
 }
 
 /// What a function uses of the variables around it.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Used {
     pub parts: Vec<(L, Part)>,
     /// Those of which a kept function in it has a copy, and where that uses them.

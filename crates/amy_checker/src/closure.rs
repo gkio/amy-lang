@@ -497,6 +497,7 @@ impl Checker<'_> {
         let function = self.finish(None, params, code);
         self.f = outer;
         let function = Function { fails: self.closures[id].fails, ..function? };
+        self.name_written(Of::Instance(self.closures[id].function));
         // Each captured variable was declared in this order.
         let captured: Vec<L> = (0..function.locals.len()).filter(|l| [Binding::Captured, Binding::Taken].contains(&function.locals[*l].binding)).collect();
         let used = std::mem::take(&mut self.used);
@@ -509,9 +510,7 @@ impl Checker<'_> {
         // The function around this one has to confirm it.
         self.f.followed.extend(used.needs.iter().map(|(_, need)| need.at()));
         self.closures[id].needs = numbered(used.needs, at);
-        let instance = self.closures[id].function;
-        self.name_written(Of::Instance(instance));
-        self.instances[instance].state = State::Done(Box::new(function));
+        self.instances[self.closures[id].function].state = State::Done(Box::new(function));
         Ok(())
     }
 

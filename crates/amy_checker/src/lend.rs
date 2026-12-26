@@ -4,12 +4,18 @@
 //! This is a step of its own, after the whole program was found to be right, so it can never be the reason for a mistake. It goes
 //! through the ownership pass once more with functions that call others for a text, as they were before that pass. Calls
 //! whose result is only looked at, or gets a name, use the version that lends. What the text is a part of can be in the way then,
-//! because it changes, moves or ends too early, or because a task uses it. Such a call goes to the function as it is written,
-//! which copies.
+//! because it changes, moves or ends too early. Such a call goes to the function as it is written, which copies.
 //!
-//! For the ownership pass, a version that lends is like any other function that returns a borrow. There is one if all that the
-//! function returns belongs to parameters that it only reads, or to the program itself. Nothing is lent where raw pointers
-//! are used, since nobody can tell there how long a text is needed, and the library says `ref string` itself where that matters.
+//! Nothing here decides whether that is safe. It only writes down what the program would be if somebody had written `: ref string`:
+//! `return x` becomes `return &x`, a call becomes `*call`, and the ownership pass checks that as it checks any program. A name
+//! that changes later cannot be one of a borrow, but a `const` text never does, or the program would have been refused. Others
+//! rely on what a function changes, and on what an arrow function uses of the variables around it. Both are compared, and if the new
+//! code does anything else there, the function stays as it was.
+//!
+//! There is a version that lends if all that the function returns belongs to parameters that it only reads, or to the program
+//! itself. Nothing is lent where raw pointers are used, since nobody can tell there how long a text is needed. Nor is it in a
+//! function that starts tasks or handles errors: that is where a text would have to outlive most, and little is gained. The
+//! library says `ref string` itself where that matters.
 use super::*;
 
 /// How often a function is tried, each time without the calls that were in the way.
@@ -31,6 +37,8 @@ pub(super) struct Written {
     /// What the ownership pass needs to know about its frame.
     failing: usize,
     followed: Set<Span>,
+    /// What it uses of the variables around it, which the function there relies on.
+    used: Used,
 }
 
 /// Which function that is: an instance, or one of those that run.
@@ -68,13 +76,15 @@ impl Checker<'_> {
             code: code.clone(),
             failing: self.f.failing,
             followed: self.f.followed.clone(),
+            used: Used::default(),
         });
     }
 
-    /// Says which function the last one is.
+    /// Says which function the last one is, right after the ownership pass.
     pub(super) fn name_written(&mut self, of: Of) {
         if let Some(written) = self.lenders.last.take() {
-            self.lenders.written.push((of, written.into()));
+            let used = self.used.clone();
+            self.lenders.written.push((of, Written { used, ..written }.into()));
         }
     }
 
@@ -83,14 +93,22 @@ impl Checker<'_> {
         let mut next = self.instances.len();
         for (of, written) in self.lenders.written.clone() {
             let Some((locals, code)) = self.asks_lender(&written.code).then(|| self.own_lent(&written, false)).flatten() else { continue };
-            let function = match of {
-                Of::Main(i) => &mut mains[i],
-                Of::Instance(id) => match &mut self.instances[id].state {
+            let before = match of {
+                Of::Main(i) => &mains[i],
+                Of::Instance(id) => match &self.instances[id].state {
                     State::Done(function) => function,
                     _ => unreachable!("the program is right"),
                 },
             };
-            (function.locals, function.code) = (locals, code);
+            let after = Function { params: before.params.clone(), locals, code, ..*before };
+            // Its callers rely on what it leaves alone.
+            if !self.changes_no_more(before, &after) {
+                continue;
+            }
+            match of {
+                Of::Main(i) => mains[i] = after,
+                Of::Instance(id) => self.instances[id].state = State::Done(after.into()),
+            }
         }
         // Copies of texts, if there were none so far.
         self.functions(&mut next);
@@ -115,7 +133,7 @@ impl Checker<'_> {
             let mut more: Vec<Implied> = self.found.drain().collect();
             if more.is_empty() {
                 if let Ok(locals) = owned {
-                    done = Some((locals, code));
+                    done = (self.used == written.used).then_some((locals, code));
                     break;
                 }
                 // Perhaps it works if only calls whose result has no name lend it.
@@ -190,9 +208,10 @@ impl Checker<'_> {
         found
     }
 
-    /// Whether raw pointers or functions of C are used in `e`.
+    /// Whether raw pointers or functions of C are used in `e`, tasks are started, or errors are handled, which is done with pointers.
     fn is_raw(&self, e: &E) -> bool {
-        let mut raw = matches!(self.types.kind(e.ty), T::Ptr(_)) || matches!(e.k, K::Call(Callee::Extern(_), _));
+        let starts_tasks = matches!(e.k, K::Call(Callee::Fn(id), _) if self.works.contains_key(&id));
+        let mut raw = starts_tasks || matches!(self.types.kind(e.ty), T::Ptr(_)) || matches!(e.k, K::Call(Callee::Extern(_), _));
         e.each(&mut |child| raw = raw || self.is_raw(child));
         raw
     }
