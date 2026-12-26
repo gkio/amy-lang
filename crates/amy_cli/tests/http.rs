@@ -529,6 +529,7 @@ try serve(0, app => {
   app.post("/users", request => { const user: User = try request.json(); return Response.json(user, 201); });
   app.post("/form", request => ({ body: request.form("a b") ?? "none", headers: [cookie("seen", "a;b", { maxAge: 60 })] }));
   app.delete("/form", () => ({ status: 204 }));
+  app.post("/:any", () => ({ status: 204 }));
   app.all("/away", () => Response.redirect("/users/1/a"));
   app.get("/pieces", (request, reply) => {
     try reply.start({ type: "text/event-stream" });

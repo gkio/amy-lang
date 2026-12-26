@@ -598,6 +598,8 @@ export struct App {
     if (!fits(this._request._text.slice(this._from, this._to), path, "", mut nothing)) return false;
     const asked = this._request.method();
     if (method != "" && asked != method && !(asked == "HEAD" && method == "GET")) {
+      // Several routes can fit, such as one for a card and one for all files.
+      for (const known of this._allowed.split(", ")) if (known == method) return false;
       if (this._allowed != "") this._allowed += ", ";
       this._allowed += method;
       return false;
