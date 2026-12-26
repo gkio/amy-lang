@@ -330,6 +330,15 @@ impl Checker<'_> {
         Ok(node(K::Struct(values.into_iter().enumerate().collect()), ty, span))
     }
 
+    /// Says why nothing in `choice` can be changed through `what`.
+    fn changed_choice(&self, choice: &E, what: &str) -> String {
+        // `map.get(key) ?? []`
+        if matches!(&choice.k, K::Seq(_, choice) if matches!(&choice.k, K::If(_, _, other) if matches!(&other.k, K::Deref(table) if matches!(table.k, K::Table(_))))) {
+            return LOST_CHANGE.into();
+        }
+        format!("{what} is one of several values, and later changed; change the one you mean directly")
+    }
+
     /// Declares `name` and gives it the value `init`.
     pub(super) fn binding(&mut self, bind: Bind, name: Id<Expr>, ty: Ty, init: E, span: Span) -> Res<E> {
         let (name, at) = self.declared(name);
@@ -344,11 +353,7 @@ impl Checker<'_> {
         let changed = bind == Bind::Const && self.is_changed(span);
         let claimed = self.f.followed.contains(&init.span).then_some(init.span);
         if changed && self.chooses(&init) {
-            // `map.get(key) ?? []`
-            if matches!(&init.k, K::Seq(_, choice) if matches!(&choice.k, K::If(_, _, other) if matches!(&other.k, K::Deref(table) if matches!(table.k, K::Table(_))))) {
-                return err(span, LOST_CHANGE);
-            }
-            return err(span, format!("`{name}` is one of several values, and later changed; change the one you mean directly"));
+            return err(span, self.changed_choice(&init, &format!("`{name}`")));
         }
         let borrows = bind == Bind::Mut || changed && init.is_place();
         if bind == Bind::Const {
@@ -531,6 +536,11 @@ impl Checker<'_> {
             let error: Res<()> = err(array.span, format!("{} has no keys and values to loop over; its items have no parts", self.show(array.ty)));
             return self.loop_anyway(error, &[name], body, span);
         }
+        let changes = bind == Bind::Mut || bind == Bind::Const && self.is_changed(span);
+        if changes && self.chooses(&array) {
+            // Its parameters would count as only read, and nothing would say that the loop is not done with them.
+            self.mistake(array.span, self.changed_choice(&array, "this"))?;
+        }
         if !array.is_place() {
             // The loop is the only user of this array, and keeps it until it is done. One of several that have names
             // already stays whose it is, and is only borrowed: `for (const x of first ?? second)`.
@@ -540,7 +550,6 @@ impl Checker<'_> {
         if bind == Bind::Const {
             self.link(span, &array);
         }
-        let changes = bind == Bind::Mut || bind == Bind::Const && self.is_changed(span);
         if changes {
             self.require_mutable(&mut array, true)?;
         }

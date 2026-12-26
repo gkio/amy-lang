@@ -1,0 +1,7 @@
+struct Row { n: i64 }
+function add(rows: Row[], others: Row[]) { for (const row of rows.length > 1 ? rows : others) row.n += 1 }
+function replace(rows: Row[], others: Row[] | null) { for (mut row of others ?? rows) row = { n: 2 } }
+add([{ n: 1 }], [{ n: 1 }])
+replace([{ n: 1 }], null)
+//! 2: this is one of several values, and later changed; change the one you mean directly
+//! 3: this is one of several values, and later changed; change the one you mean directly
