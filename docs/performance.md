@@ -8,7 +8,6 @@ make something faster, so that you do not search where others have searched, or 
 - [How to find a large cost](#how-to-find-a-large-cost), and [what misled us](#what-misled-us)
 - [The causes behind the findings](#the-causes-behind-the-findings)
 - [Decisions](#decisions): what was changed, what was rejected, what it costs
-- [In review](#in-review)
 - [Open](#open): found, not fixed, each with a program that shows it
 - [Tried and dropped](#tried-and-dropped)
 - [Measured and fine](#measured-and-fine)
@@ -434,6 +433,16 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 | `amybrew list`, 60 packages | 5.7 → 3.4 ms | 12.8 → 9.0 M | 5.7 → 2.7 MB |
 | `amybrew info jq` | 7.2 → 4.4 ms | 16.0 → 10.9 M | 7.0 → 4.0 MB |
 
+### A group that ends early looks for tasks only if some can wait in it ([#99](https://github.com/gkio/amy-lang/pull/99))
+
+- **Why:** a group that ends early looks at every light task of the program. If a group is cancelled in which n tasks have a group each, all n of them did so again.
+- **Decision:** no look if all tasks of the group are over, or if a group around it was cancelled, since whoever did that looks for everything below. Limits that run out together share one.
+- **Rejected:** a list of tasks for each group. It made more cases cheap, but Skynet took 2 % more instructions.
+- **Numbers** (Linux server, one run each, before → after): ending 4,000 tasks with a group each took 963 → 107 ms with one thread, 3,744 → 562 with 4 and 2,548 → 579 with 16.
+  Starting and joining a task, and leaving a group whose tasks are over, take the same.
+- **Safe because** the one report of the race detector was another mistake, at the end of the program, which [#201](https://github.com/gkio/amy-lang/pull/201) fixed. With that fix, 10,000 schedules
+  passed. A model of three tasks in nested groups never hangs in any order of steps, and does if one of the two conditions is wrong.
+
 ### Other work of the same days
 
 | Change | Commit | Result |
@@ -464,14 +473,6 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Why:** The checker searched the declaration and the values already given for each field.
 - **Decision:** Index names once per literal at 64 or more declared fields and track supplied fields by index. Keep the allocation-free scan for smaller structs.
 - **Measured:** Six 4,096-field literals, with release compiler builds and LLVM excluded. Apple Silicon: checking 94.0 to 10.6 ms, fresh process 115.9 to 30.9 ms (medians of 12 alternating samples). Linux x86-64: fresh-process CPU 200.8 to 64.8 ms, with 13.44 MiB peak RSS on both.
-
-## In review
-
-On 25 December 2026, built and not on `main`. The pull request says where each stands. Whoever merges one moves it to [Decisions](#decisions).
-
-| | What | Gain | What to know |
-| --- | --- | --- | --- |
-| [#99](https://github.com/gkio/amy-lang/pull/99) | a cancelled group wakes only what waits in it | next to 16,000 waiting tasks: 1 ms → 0.2 µs | High risk: a mistake is a task that waits for ever |
 
 ## Open
 
