@@ -65,20 +65,28 @@ shelf.books.set("Emma", 3)
 print(shelf.books)
 //= {Emma: 3}
 
-// Whoever takes out the oldest entry each time does not pass all those that went before, which would take minutes here.
+// Texts in a map may end like its bracket.
+const braces = new Map<string, string>()
+braces.set("{", "x{")
+braces.set("b", "y")
+print(braces)
+//= {{: x{, b: y}
+
+// Whoever takes out the oldest entry each time does not pass all those that went before, which would take minutes here. Also if
+// an older one stays.
 const queue = new Map<i64, i64>()
 for (let i = 0; i < 1200000; i++) queue.set(i, i)
 for (let i = 0; i < 1200000; i += 3) queue.delete(i)
 let taken = 0
 let last = -1
 let inOrder = true
-while (queue.size > 0) {
+while (queue.size > 1) {
   let oldest = -1
-  for (const [key, _] of queue) { oldest = key; break }
+  for (const [key, _] of queue) if (key != 1) { oldest = key; break }
   if (oldest <= last || !queue.delete(oldest)) inOrder = false
   last = oldest
   taken++
 }
 queue.set(5, 6)
 print(`${taken} ${last} ${inOrder} ${queue}`)
-//= 800000 1199999 true {5: 6}
+//= 799999 1199999 true {1: 1, 5: 6}

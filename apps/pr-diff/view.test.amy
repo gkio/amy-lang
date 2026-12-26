@@ -1,0 +1,9 @@
+import { test } from "test"
+import { changed } from "./view"
+
+test("finds the words that differ in two lines", t => {
+  const words = (a: string, b: string): string => { const [from, x, y] = changed(a, b); return from < 0 ? "-" : `${a.slice(from, x)}|${b.slice(from, y)}` }
+  t.is(words("  const total = count", "  const totals = count"), "total|totals")
+  t.is(words("return a", "return a + b"), "| + b")
+  t.is(words("one thing", "other words here"), "-")
+})

@@ -26,8 +26,9 @@ mod confirm;
 
 use super::change::{Spared, Way};
 use super::iterate::ITEM;
-use super::body::WHOLE;
+use super::body::{SPLIT, WHOLE};
 use super::group::Work;
+use super::update::UNCHANGED;
 use super::{node, Checker, Implied, Why};
 pub(super) use confirm::{numbered, Need};
 use confirm::Fact;
@@ -75,6 +76,7 @@ impl Checker<'_> {
             catches: Vec::new(),
             loans: Vec::new(),
             borrows: Map::default(),
+            parts: Set::default(),
             uses: Map::default(),
             busy: Vec::new(),
             groups: Vec::new(),
@@ -114,7 +116,7 @@ impl Checker<'_> {
 }
 
 /// What a function uses of the variables around it.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Used {
     pub parts: Vec<(L, Part)>,
     /// Those of which a kept function in it has a copy, and where that uses them.
@@ -159,6 +161,8 @@ struct Pass<'c, 'a> {
     /// For each local holding a borrow, what it borrows. Empty for parameters, whose borrows
     /// outlive the function.
     borrows: Map<L, Vec<Loan>>,
+    /// Those of them that are a part of a text, as `const name = line.split(";")[0]`.
+    parts: Set<L>,
     /// How many uses of each local are still ahead.
     uses: Map<L, u32>,
     /// Locals whose borrow the enclosing expressions and loops still need, even if no use of the
@@ -534,6 +538,56 @@ impl Pass<'_, '_> {
         match self.conflict(path, |loan| loan.holder.is_some() && loan.exclusive) {
             Some(loan) => Err(Diag { span, msg: msg(), note: Some((loan.span, self.changing(loan))) }),
             None => Ok(()),
+        }
+    }
+
+    /// Lets a text that is put together where a function `returns` it take over the memory of the one that it starts with, as in
+    /// `return out + word`. Copying all of that each time would take the square of the time in a loop.
+    ///
+    /// Only what belongs to this function can be taken over, and only if the parts behind it do not use it, no borrow of it is in
+    /// use, and no error in a part leads to code that is still in this function. Then this is an ordinary move, which the rest of
+    /// this pass checks like all others.
+    fn take_over(&mut self, returns: &mut E) {
+        let code = match &mut returns.k {
+            K::Choice(_, value) => return self.take_over(value),
+            K::If(_, a, b) => {
+                self.take_over(a);
+                return self.take_over(b);
+            }
+            K::Seq(code, _) => code,
+            _ => return,
+        };
+        // `let text = ""`, or with room for all parts, and `first.format(mut text)`. See `concat` in `body.rs`.
+        let [E { k: K::Let(_, Some(start)), .. }, E { k: K::Call(Callee::Fn(add), args), .. }, parts @ ..] = &mut code[..] else { return };
+        let of_core = |c: &Checker, function: usize, name: &str| {
+            c.instances[function].decl.is_some_and(|decl| c.decls[decl].module == 0 && c.decls[decl].func.name.text() == name)
+        };
+        let room = match &start.k {
+            K::Str(text) if text.text().is_empty() => None,
+            K::Call(Callee::Fn(made), room) if of_core(self.c, *made, "textWithRoom") => Some(room[0].clone()),
+            _ => return,
+        };
+        let [E { k: K::Borrow(first, false), .. }, text] = &mut args[..] else { return };
+        if first.ty != STR || !of_core(self.c, *add, "format") || !first.is_place() || self.is_lent(first) {
+            return;
+        }
+        let path = Path::of(first, self.c).expect("a part of a variable");
+        let mut used = self.c.implied.contains(&Implied::Copied(first.span)) || !self.catches.is_empty() && parts.iter().any(E::can_fail);
+        parts.iter().for_each(|part| locals_in(part, &mut |l| used |= l == path.root));
+        if used || self.conflict(&path, |_| true).is_some() || self.lent(&path, |_| true).is_some() {
+            return;
+        }
+        **start = std::mem::replace(&mut **first, node(K::Void, VOID, start.span));
+        match room {
+            Some(room) => {
+                *add = self.c.core("expectMore");
+                args.swap(0, 1);
+                args[1] = room;
+            }
+            None => {
+                locals_in(text, &mut |l| *self.uses.get_mut(&l).expect("counted before the walk") -= 1);
+                code.remove(1);
+            }
         }
     }
 
@@ -943,6 +997,12 @@ impl Pass<'_, '_> {
 
     /// The same for what `path` names. If a function is to change it, it may be `given` only for the rest of that.
     fn changeable(&mut self, path: &Path, at: Span, action: &str, given: Option<Given>) -> Res<()> {
+        // The next attempt compiles that line as it is written, and only that one says what is wrong. See `update.rs`.
+        let unchanged = self.conflicts(path, |_| true).filter_map(|loan| loan.holder).find(|l| self.locals[*l].name.text() == UNCHANGED);
+        if let Some(l) = unchanged {
+            self.c.imply(Implied::Copied(self.locals[l].span));
+            return Ok(());
+        }
         if action == "change" {
             self.forget(path, at);
             self.note(path, true);
@@ -951,9 +1011,12 @@ impl Pass<'_, '_> {
                 return Err(self.frozen(*l, at, *kept));
             }
         }
-        if let Some(loan) = self.lent(path, |_| true) {
+        if let Some(loan) = self.lent(path, |_| true).cloned() {
+            if self.copies_parts(&loan, at, "a task uses a part of it while it can change") {
+                return Ok(());
+            }
             let msg = format!("cannot {action} `{}` here", self.locals[path.root].name);
-            return Err(Diag { span: at, msg, note: still(loan, at) });
+            return Err(Diag { span: at, msg, note: still(&loan, at) });
         }
         let why = "what it is a part of can change while it is in use";
         let loans = self.conflicts(path, |_| true).cloned().collect();
@@ -966,7 +1029,7 @@ impl Pass<'_, '_> {
                 self.c.imply_copy(Implied::Copied(place), why, at, false)
             }
         };
-        if copied {
+        if copied || self.copies_parts(&loan, at, why) {
             return Ok(());
         }
         let name = self.locals[path.root].name;
@@ -975,6 +1038,17 @@ impl Pass<'_, '_> {
             return Err(Diag { span: at, msg: format!("cannot use `{name}` here"), note: Some((loan.span, self.changing(&loan))) });
         }
         Err(Diag { span: at, msg: format!("cannot {action} `{name}` here"), note: Some((loan.span, "this still borrows it")) })
+    }
+
+    /// Whether what `loan` borrows from is a text that was split, and no longer has to be borrowed. In a loop over the parts, the
+    /// text can be a copy instead, and a part that has a name can be one itself.
+    fn copies_parts(&mut self, loan: &Loan, at: Span, why: &'static str) -> bool {
+        let of_split = |l: L| self.locals[l].name.text() == SPLIT || self.parts.contains(&l);
+        let from = self.borrows.iter().filter(|(l, loans)| of_split(**l) && loans.iter().any(|own| own.path.overlaps(&loan.path)));
+        let places: Vec<_> = from.map(|(l, _)| self.locals[*l].span).collect();
+        // All of them at once, since each new one takes another round.
+        let new = places.into_iter().filter(|place| self.c.imply_copy(Implied::Copied(*place), why, at, false));
+        new.count() > 0
     }
 
     /// Walks a borrow, which goes to the function in `to` if that is known.
@@ -1143,13 +1217,18 @@ impl Pass<'_, '_> {
                 self.sources(b, holder);
             }
             K::Call(callee, args) if self.is_borrow(e.ty) => {
-                let decl = if let Callee::Fn(function) = callee { self.c.instances[*function].decl } else { None };
+                let function = if let Callee::Fn(function) = callee { Some(*function) } else { None };
+                let (decl, first) = (function.and_then(|function| self.c.instances[function].decl), self.loans.len());
                 // Nothing a function passed in borrows can be returned: it only gives back values of its own.
                 let lends = |(i, a): &(usize, &E)| {
                     self.is_borrow(a.ty) && !self.c.is_passed_function(a.ty) && !decl.is_some_and(|decl| self.c.lends_nothing(decl, *i))
                 };
                 for (_, arg) in args.iter().enumerate().filter(lends).collect::<Vec<_>>() {
                     self.sources(arg, holder);
+                }
+                // If one of them is in the way, the version of the function that copies will do.
+                if holder.is_none() && function.is_some_and(|function| self.c.is_lender(function)) {
+                    self.loans[first..].iter_mut().for_each(|loan| loan.span = e.span);
                 }
             }
             K::Closure(captures) => {
@@ -1364,6 +1443,10 @@ impl Pass<'_, '_> {
             }
             let start = self.started(init);
             self.value(init)?;
+            if binding == Binding::Const && self.locals[l].name.text() == UNCHANGED && let K::Borrow(map, _) = &init.k {
+                // `map.set(...)` as it is written asks for this before its arguments, so the same programs are refused.
+                self.writable(map, "change")?;
+            }
             if binding == Binding::Const {
                 for lent in self.flow.lent.iter_mut().filter(|lent| start == Some(lent.start)) {
                     lent.task = Some(l);
@@ -1376,6 +1459,9 @@ impl Pass<'_, '_> {
                 let Local { ty, span, .. } = self.locals[l];
                 self.outlives(&loans, outer, init.span, (ty, span))?;
                 self.borrows.insert(l, loans);
+                if self.borrows_text(self.locals[l].ty) && self.c.parts.iter().any(|part| init.span.lo <= part.lo && part.hi <= init.span.hi) {
+                    self.parts.insert(l);
+                }
             }
             if let Some(whole) = save {
                 let (ty, span) = (init.ty, init.span);
@@ -1752,6 +1838,7 @@ impl Pass<'_, '_> {
                 catches: self.catches.clone(),
                 loans: self.loans.clone(),
                 borrows: self.borrows.clone(),
+                parts: self.parts.clone(),
                 uses: self.uses.clone(),
                 busy: self.busy.clone(),
                 groups: self.groups.clone(),
@@ -1924,6 +2011,9 @@ impl Pass<'_, '_> {
 
     fn return_(&mut self, e: &mut E) -> Res<()> {
         let K::Return(value) = &mut e.k else { unreachable!() };
+        if let Some(value) = value {
+            self.take_over(value);
+        }
         match value {
             Some(nothing) if nothing.ty == VOID => {
                 self.value(nothing)?;
@@ -2014,8 +2104,9 @@ struct Shrinks {
     given: bool,
 }
 
-/// Finds the texts that only ever become a part of what they are, as in `rest = rest.slice(at, rest.length)`. Such a `let`
-/// can borrow like a `const`: what it borrows at first has all that it will ever be, so nothing is copied when it gets shorter.
+/// Finds the texts that only ever become a part of what they are, as in `rest = rest.slice(at, rest.length)`, or that never
+/// change. Such a `let` can borrow like a `const`: what it borrows at first has all that it will ever be, so nothing is copied
+/// when it gets shorter.
 /// A loop that takes a word from the start of a text in each round would copy all that is left of it each time.
 struct Shrinking<'c> {
     types: &'c Types,
@@ -2036,6 +2127,10 @@ impl Shrinking<'_> {
         }
         let mut look = Shrinking { types: &c.types, loops: 0, declared: Map::default(), found: Map::default(), given: Set::default(), others: Set::default() };
         look.at(code);
+        // One that is never changed is a `const` that somebody wrote as `let`. The compiler's own variables stay as they are.
+        for l in look.declared.keys().filter(|l| !locals[**l].name.text().starts_with('(')) {
+            look.found.entry(*l).or_default();
+        }
         look.found.retain(|l, _| is_text(*l) && !look.others.contains(l));
         look.found.iter_mut().for_each(|(l, shrinks)| shrinks.given = look.given.contains(l));
         look.found

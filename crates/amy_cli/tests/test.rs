@@ -3,6 +3,7 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 const IMPORT: &str = "import { test } from \"test\"\n";
 
@@ -383,6 +384,74 @@ fn files_do_not_see_each_other() {
     assert_eq!((ran.err.matches("error ").count(), ran.status), (2, Some(1)), "{}", ran.err);
 }
 
+/// If tests take a while, those that only calculate run next to others. Nothing shows it, whatever ends a file or fills the log,
+/// and files that could disturb each other still run one after another, here with a function that they import and keep.
+#[test]
+fn files_that_run_next_to_others_stay_in_order() {
+    let project = Project::new("beside");
+    project.write("store.amy", "import { readFile, writeFile } from \"fs\"
+export struct Store {
+  save: (text: string, wait: () => bool) => bool
+}
+export function open(): Store {
+  return { save: (text, wait) => {
+    try writeFile(\"shared.txt\", text) catch print(\"cannot write\")
+    return wait() && (try readFile(\"shared.txt\") catch \"\") == text
+  } }
+}");
+    let mut wanted = String::new();
+    for i in 0..48 {
+        let (test, last) = match i % 8 {
+            0 | 4 => (format!("const store = open()\ntest(\"alone\", t => t.ok(store.save(\"{i}\", () => work({i}))))"), ""),
+            1 if i > 40 => ("test(\"ends\", t => t.is([1][work(1) ? 1 : 0], 1))".into(), "incomplete"),
+            2 if i > 40 => ("import { quit } from \"process\"\nif (work(1)) quit(0)".into(), "incomplete"),
+            3 if i < 20 => ("test(\"much\", t => { for (let i = 0; i < 20000; i++) print(`${i} is a line of which there are many`); t.ok(true) })".into(), ""),
+            _ => (format!("test(\"calculates\", t => t.ok(work({i})))"), ""),
+        };
+        let import = if i % 4 == 0 { "import { open } from \"./store\"\n" } else { "" };
+        project.tests(&format!("{i:02}.test.amy"), &format!("{import}function work(n: i64): bool {{ let s = n; for (let i = 0; i < 1000000; i++) s = s * 31 + (s >> 7) + i; return s != 0 }}\nprint(\"start {i}\")\n{test}\nprint(\"end {i}\")"));
+        wanted += &format!("start {i}\n{}\n", if last.is_empty() { format!("end {i}") } else { format!("  ✖ {i:02}.test.amy") });
+    }
+    let ran = project.run(&["test"]);
+    let lines = ran.out.lines().filter(|line| ["start", "end", "  ✖ 4"].iter().any(|start| line.starts_with(start)) && !line.contains('›'));
+    assert_eq!(lines.map(|line| line.to_string() + "\n").collect::<String>(), wanted);
+    has(&ran, &["  46 passed   1 failed   2 files incomplete   47 total   TIME\n"]);
+    let alone = project.run(&["test", "--one-by-one"]);
+    assert!((alone.out, alone.err, alone.status) == (ran.out, ran.err, ran.status), "it prints something else one by one");
+}
+
+/// Whatever ends a file that runs next to others, such as a system without memory: alone, it passes.
+#[test]
+fn a_file_that_only_fails_next_to_others_passes() {
+    let project = Project::new("killed");
+    for name in ["a", "b"] {
+        project.tests(&format!("{name}.test.amy"), "test(\"calculates\", t => { let s = 1; for (let i = 0; i < 100000000; i++) s = s * 31 + (s >> 7) + i; t.ok(s != 0) })");
+    }
+    // The first process runs `a`, and its helper `b`, which it has to be doing when it is killed. On a busy computer it needs longer
+    // to begin, but `b` takes many times as long as that. If it had not begun, all passes without a word.
+    let killed_after = |time: u64| {
+        let mut running = project.command(&["test"]).stdout(Stdio::piped()).spawn().unwrap();
+        let helper = loop {
+            let children = Command::new("pgrep").args(["-P", &running.id().to_string()]).output().unwrap();
+            if let Some(helper) = String::from_utf8(children.stdout).unwrap().lines().nth(1) {
+                break helper.to_string();
+            }
+            // On a busy computer, all of it can be over before `pgrep` has looked.
+            if let Some(status) = running.try_wait().unwrap() {
+                assert!(status.success());
+                return false;
+            }
+        };
+        std::thread::sleep(Duration::from_millis(time));
+        Command::new("kill").args(["-9", &helper]).output().unwrap();
+        let output = running.wait_with_output().unwrap();
+        let out = String::from_utf8(output.stdout).unwrap();
+        assert!(output.status.success() && out.contains("\n  2 passed   2 total"), "{out}");
+        out.contains("b.test.amy\n    It failed next to other files, but passes alone")
+    };
+    assert!([100, 500, 2500].into_iter().any(killed_after), "nothing says that a file failed");
+}
+
 /// Several threads compile a big file, each a part of it. Nobody can tell. A block at the end keeps the same file in one piece.
 #[test]
 fn big_files_run_in_order() {
@@ -520,6 +589,12 @@ test(\"a text behind another\", t => {
     texts[0] = texts[0] + \"and one\"
     texts[texts.length - 1] = `${texts[texts.length - 1]}${1.5} of ${texts.length}`
   })
+  const found = new Map<string, string>()
+  found.set(\"a\", texts.pop() ?? \"\")
+  t.within({ allocations: 0, copies: 0 }, () => {
+    found.set(\"a\", (found.get(\"a\") ?? \"\") + \", \" + found.size)
+    found.set(\"a\", `${found.get(\"a\") ?? \"\"}, and ${1.5}`)
+  })
 })
 
 test(\"counts without a list\", t => {
@@ -528,6 +603,12 @@ test(\"counts without a list\", t => {
   t.within({ allocations: 0, copies: 0 }, () => {
     const pairs = [[1, 2], [3, 4]]
     t.is(pairs[list.length - 2][0], 3)
+  })
+  const row = \"a part with more than 23 bytes;b\".repeat(9)
+  t.within({ allocations: 0, copies: 0 }, () => {
+    let size = row.split(\";\").length + row.split(\";\")[1].length
+    for (const part of row.split(\";\")) size += part.trim().length
+    t.is(size, 320)
   })
 })
 ";
@@ -599,12 +680,44 @@ test(\"the last use of a text moves it\", t => {
   t.within({ allocations: 1, copies: 1 }, () => { names.clear(); const person: Person = { name: word(0), age: 1 }; names.push(person.name) })
   t.is(names.length, 1)
 })
+struct Page { text: string | null }
+function add(own text: string, i: i64): string { return i == 5 ? text : `${text}${i} ` }
+test(\"a text that is extended by its last use grows in place\", t => {
+  const words: string[] = []
+  for (let i = 0; i < 1000; i++) words.push(\"word\")
+  const page: Page = { text: null }
+  t.within({ allocations: 12, copies: 1 }, () => { t.is(words.reduce((out, w) => out + w + \" \", \"\").length, 5000) })
+  t.within({ allocations: 12, copies: 1 }, () => { page.text = null; for (const w of words) page.text = (page.text ?? \"\") + w + \" \"; t.is((page.text ?? \"\").length, 5000) })
+  t.within({ allocations: 12, copies: 1 }, () => { let out = \"\"; for (let i = 0; i < 1000; i++) out = add(out, i); t.is(out.length, 3888) })
+})
 function behind(text: string, start: string): string { let rest = text; while (rest.startsWith(start)) rest = rest.slice(start.length, rest.length); return rest }
 test(\"a text that gets shorter is not copied\", t => {
   const text = word(0)
   t.within({ allocations: 0, copies: 0 }, () => { let n = 0; let rest = text; while (rest.length > 0) { rest = rest.slice(1, rest.length); n += 1 } t.is(n, 35) })
   t.within({ allocations: 1, copies: 1 }, () => { let rest = word(0); while (rest.length > 30) rest = rest.slice(1, rest.length); t.is(rest.length, 30) })
   t.within({ allocations: 1, copies: 1 }, () => { t.is(behind(text, \"a \").length, 33) })
+})
+test(\"a small map that becomes empty keeps its memory\", t => {
+  const map = new Map<i64, i64>()
+  const use = () => { for (let i = 0; i < 20; i++) map.set(i, i); map.clear(); map.set(1, 1); map.delete(1) }
+  use()
+  t.within({ allocations: 0 }, use)
+})
+interface Titled { title(): string }
+struct Doc { text: string, hint: string | null
+  source(): string { return this.text }
+  title(): string { return this.hint ?? this.source() }
+}
+function lengthOf<T extends Titled>(it: T): i64 { return it.title().length }
+test(\"a method that returns a text lends it to who only looks at it\", t => {
+  const doc: Doc = { text: word(0), hint: null }
+  t.within({ allocations: 0, copies: 0 }, () => { const text = doc.source(); t.is(text.length + lengthOf(doc), 70) })
+  t.within({ allocations: 1, copies: 1 }, () => { let text = doc.title(); t.is(text.length, 35) })
+})
+struct File { name: string, folder: string | null }
+test(\"a text is compared with one that can be null where both are\", t => {
+  const files: File[] = [{ name: word(0), folder: word(0) }, { name: word(1), folder: null }]
+  t.within({ allocations: 0, copies: 0 }, () => { let n = 0; for (const file of files) if (file.folder == file.name || file.name != file.folder) n += 1; t.is(n, 2) })
 })
 ",
     );

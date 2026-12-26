@@ -1,0 +1,10 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function domain(mail: string): string | null { //!
+  const at = mail.indexOf("@") //!
+  if (at == null) return null //!
+  return mail.slice(at + 1, mail.length) //!
+} //!
+let total = 0
+for (let i = 0; i < n; i++) { const d = domain("someone@a-long-domain-name.example.org"); if (d != null) total += d.length } //!
+print(total)

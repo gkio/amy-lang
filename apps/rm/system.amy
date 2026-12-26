@@ -1,0 +1,419 @@
+//! What macOS and Linux offer and Amy's library does not have: working from an open folder instead of from a path, renaming
+//! without replacing, and going on without the terminal. Everything here takes names that are one part of a path, except where
+//! it says so.
+import { systemError } from "system"
+
+extern function openat(folder: i32, name: Ptr<u8>, flags: i32, ...): i32
+extern function unlinkat(folder: i32, name: Ptr<u8>, flags: i32): i32
+extern function fstatat(folder: i32, name: Ptr<u8>, to: Ptr<u64>, flags: i32): i32
+extern function fstat(file: i32, to: Ptr<u64>): i32
+extern function lseek(file: i32, at: i64, from: i32): i64
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64
+extern function fsync(file: i32): i32
+extern function flock(file: i32, how: i32): i32
+extern function mkdir(path: Ptr<u8>, mode: i32): i32
+extern function rename(from: Ptr<u8>, to: Ptr<u8>): i32
+extern function close(file: i32): i32
+extern function dup2(from: i32, to: i32): i32
+extern function chdir(path: Ptr<u8>): i32
+extern function fork(): i32
+extern function setsid(): i32
+extern function getuid(): u32
+extern function getpwuid_r(id: u32, to: Ptr<Ptr<u8>>, room: Ptr<u8>, size: i64, found: Ptr<Ptr<u8>>): i32
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function getentropy(to: Ptr<u8>, size: i64): i32
+extern function realpath(path: Ptr<u8>, to: Ptr<u8>): Ptr<u8>
+extern function getrlimit(what: i32, to: Ptr<u64>): i32
+extern function setrlimit(what: i32, from: Ptr<u64>): i32
+extern function sysconf(what: i32): i64
+extern function strlen(text: Ptr<u8>): i64
+extern function clock_gettime(which: i32, to: Ptr<i64>): i32
+extern function localtime_r(at: Ptr<i64>, to: Ptr<i32>): Ptr<i32>
+extern function uname(to: Ptr<u8>): i32
+/// For the few calls that only one of the two systems has a function for, since a program with the name of one that is not there
+/// would not even be linked. It returns an `int` on macOS and a `long` on Linux, whose lower half is the same number.
+extern function syscall(number: i64, ...): i32
+
+// ---- Which system ----
+
+/// What has another number or place on each system. An Amy program is the same file for all of them, so this is found out when
+/// it starts.
+export struct System {
+  linux: bool
+  here: i32
+  noFollow: i32
+  onlyFolder: i32
+  /// `O_SEARCH` or `O_PATH`: for a folder in which something is done but whose names are not read, which needs fewer rights.
+  search: i32
+  closeOnExec: i32
+  create: i32
+  exclusive: i32
+  /// `AT_REMOVEDIR` and `AT_SYMLINK_NOFOLLOW`.
+  removeFolder: i32
+  itself: i32
+  /// Where `readdir` has the kind and the name, and `stat` the mode, the owner and the size.
+  kindAt: i64
+  nameAt: i64
+  modeAt: i64
+  ownerAt: i64
+  sizeAt: i64
+  readCall: i64
+  renameCall: i64
+  /// `RENAME_EXCL` or `RENAME_NOREPLACE`.
+  noReplace: u32
+  openFiles: i32
+  /// Whether `openat2` is there, which refuses to enter another mount, even one of the same disk.
+  staysOnMount: bool
+}
+
+export function thisSystem(): System {
+  // Six names, each with room for 256 bytes on macOS and 65 on Linux.
+  let names: u8[1536]
+  unsafe { uname(__address(names[0])) }
+  if (names[0] == "D") return {
+    linux: false, here: -2, noFollow: 0x100, onlyFolder: 0x100000, search: 0x40000000, closeOnExec: 0x1000000, create: 0x200, exclusive: 0x800,
+    removeFolder: 0x80, itself: 0x20, kindAt: 20, nameAt: 21, modeAt: 4, ownerAt: 16, sizeAt: 96,
+    // SYS_getdirentries64 and SYS_renameatx_np.
+    readCall: 344, renameCall: 488, noReplace: 4, openFiles: 8, staysOnMount: false,
+  }
+  // The fifth is "x86_64" or "aarch64".
+  const intel = names[260] == "x"
+  let system: System = {
+    linux: true, here: -100, noFollow: intel ? 0x20000 : 0x8000, onlyFolder: intel ? 0x10000 : 0x4000, search: 0x200000,
+    closeOnExec: 0x80000, create: 0x40, exclusive: 0x80, removeFolder: 0x200, itself: 0x100, kindAt: 18, nameAt: 19, modeAt: intel ? 24 : 16,
+    ownerAt: intel ? 28 : 24, sizeAt: 48,
+    // SYS_getdents64 and SYS_renameat2.
+    readCall: intel ? 217 : 61, renameCall: intel ? 316 : 276, noReplace: 1, openFiles: 7, staysOnMount: false,
+  }
+  // Linux has `openat2` since 5.6, and some containers forbid it.
+  const probe = openOnMount(system, system.here, ".")
+  if (probe >= 0) { closeFile(probe); system.staysOnMount = true }
+  return system
+}
+
+// ---- What is there ----
+
+export enum Kind { None, File, Folder, Link, Other }
+
+/// What has a name. `device` and `inode` say which file it is, whatever its name.
+export struct Entry { kind: Kind, device: u64, inode: u64, owner: i64, size: i64 }
+
+const nothing: Entry = { kind: Kind.None, device: 0, inode: 0, owner: -1, size: 0 }
+
+function entryOf(system: System, found: u64[]): Entry {
+  unsafe {
+    const bytes = __address(found[0]) as Ptr<u8>
+    const mode = (__address(bytes[system.modeAt]) as Ptr<u16>)[0]
+    const owner = (__address(bytes[system.ownerAt]) as Ptr<u32>)[0]
+    const type = mode >> 12
+    return {
+      kind: type == 8 ? Kind.File : type == 4 ? Kind.Folder : type == 10 ? Kind.Link : Kind.Other,
+      // It has 32 bits on macOS.
+      device: system.linux ? found[0] : found[0] & 0xffffffff,
+      inode: found[1], owner: owner as i64, size: found[system.sizeAt / 8] as i64,
+    }
+  }
+}
+
+/// What has this name in an open folder: the link itself, not what it leads to.
+export function entryIn(system: System, folder: i32, name: string): Entry { return look(system, folder, name, system.itself) }
+
+/// What is at a path, after all links.
+export function entryAt(system: System, path: string): Entry { return look(system, system.here, path, 0) }
+
+function look(system: System, folder: i32, name: string, how: i32): Entry {
+  const text = `${name}\0`
+  let found: u64[32]
+  unsafe { if (fstatat(folder, __address(text.bytes()[0]), __address(found[0]), how) != 0) return nothing }
+  return entryOf(system, found.slice(0, 32))
+}
+
+export function entryOfFile(system: System, file: i32): Entry {
+  let found: u64[32]
+  unsafe { if (fstat(file, __address(found[0])) != 0) return nothing }
+  return entryOf(system, found.slice(0, 32))
+}
+
+/// The whole path without links, or `null` if there is nothing or the path is too long for the system.
+export function realPath(path: string): string | null {
+  const text = `${path}\0`
+  let room: u8[4097]
+  unsafe {
+    if (realpath(__address(text.bytes()[0]), __address(room[0])) == null) return null
+    return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+// ---- Folders ----
+
+/// Opens a folder by a path that the user wrote, through links, to use it as `folder` below but not to read it. -1 if that does not work.
+export function openPath(system: System, path: string): i32 {
+  const text = `${path}\0`
+  unsafe { return openat(system.here, __address(text.bytes()[0]), system.search | system.onlyFolder | system.closeOnExec) }
+}
+
+/// Opens a folder in another one, but no link, nothing that is not a folder, and with `openat2` no other mount. -1 if it is not one.
+/// This does not look first and open then, since something else could have the name in between.
+export function openIn(system: System, folder: i32, name: string): i32 {
+  if (system.staysOnMount) return openOnMount(system, folder, name)
+  const text = `${name}\0`
+  unsafe { return openat(folder, __address(text.bytes()[0]), system.onlyFolder | system.noFollow | system.closeOnExec) }
+}
+
+/// Whether a folder can be opened, but only on another mount than the folder it is in.
+export function isMounted(system: System, folder: i32, name: string): bool {
+  if (!system.staysOnMount) return false
+  const inside = openOnMount(system, folder, name)
+  if (inside >= 0) { closeFile(inside); return false }
+  const text = `${name}\0`
+  unsafe {
+    const file = openat(folder, __address(text.bytes()[0]), system.onlyFolder | system.noFollow | system.closeOnExec)
+    if (file < 0) return false
+    closeFile(file)
+    return true
+  }
+}
+
+function openOnMount(system: System, folder: i32, name: string): i32 {
+  const text = `${name}\0`
+  // `struct open_how`: the flags, the mode, and RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS. 437 is SYS_openat2.
+  let how: u64[3]
+  how[0] = (system.onlyFolder | system.noFollow | system.closeOnExec) as u64
+  how[2] = 5
+  unsafe { return syscall(437, folder, __address(text.bytes()[0]), __address(how[0]), 24 as i64) }
+}
+
+/// The folder that an open one is in.
+export function openAbove(system: System, folder: i32): i32 {
+  const text = "..\0"
+  unsafe { return openat(folder, __address(text.bytes()[0]), system.onlyFolder | system.noFollow | system.closeOnExec) }
+}
+
+/// Puts the next entries of an open folder into `room` from `at` on, as the system has them. How many bytes, 0 at the end, -1 if it failed.
+export function readEntries(system: System, folder: i32, mut room: u8[], at: i64): i64 {
+  let start = 0
+  unsafe { return syscall(system.readCall, folder, __address(room[at]), room.length - at, __address(start)) as i64 }
+}
+
+/// Reads an open folder from its beginning again.
+export function readAgain(folder: i32) { unsafe { lseek(folder, 0, 0) } }
+
+export enum Found { Folder, Unknown, Other, Dot }
+
+/// The entry at `at` of what `readEntries` gave: what it is, where its name begins and ends, and where the next entry is.
+export function entryHere(system: System, room: u8[], at: i64): [Found, i64, i64] {
+  const next = at + (room[at + 16] as i64 | room[at + 17] as i64 << 8)
+  const name = at + system.nameAt
+  if (room[name] == "." && (room[name + 1] == 0 || room[name + 1] == "." && room[name + 2] == 0)) return [Found.Dot, name, next]
+  const kind = room[at + system.kindAt]
+  // DT_DIR and DT_UNKNOWN.
+  return [kind == 4 ? Found.Folder : kind == 0 ? Found.Unknown : Found.Other, name, next]
+}
+
+// ---- Changing something ----
+
+/// Deletes a file, a link, or whatever is no folder. Whether it is gone. The name is at `name` of what `readEntries` gave.
+export function unlinkHere(folder: i32, room: u8[], name: i64): bool { unsafe { return unlinkat(folder, __address(room[name]), 0) == 0 } }
+
+/// That name as text.
+export function nameHere(room: u8[], name: i64): string { unsafe { return __text(__address(room[name]), strlen(__address(room[name]))).clone() } }
+
+export function unlinkIn(folder: i32, name: string): bool {
+  const text = `${name}\0`
+  unsafe { return unlinkat(folder, __address(text.bytes()[0]), 0) == 0 }
+}
+
+/// Deletes a folder if it is empty.
+export function removeFolderIn(system: System, folder: i32, name: string): bool {
+  const text = `${name}\0`
+  unsafe { return unlinkat(folder, __address(text.bytes()[0]), system.removeFolder) == 0 }
+}
+
+/// Gives something another name, and fails with `EEXIST` if that is taken. It never replaces anything.
+export function renameIn(system: System, from: i32, old: string, to: i32, name: string): bool {
+  const before = `${old}\0`
+  const after = `${name}\0`
+  unsafe { return syscall(system.renameCall, from, __address(before.bytes()[0]), to, __address(after.bytes()[0]), system.noReplace) == 0 }
+}
+
+export function closeFile(file: i32) { unsafe { close(file) } }
+
+// ---- Small files ----
+
+/// Makes a new file that nobody else can read, and takes its lock. -1 if that does not work. The lock belongs to the open file, so a
+/// process that `goBehind` makes has it too, and it is free when all that have the file open are gone, however they ended.
+export function createLocked(system: System, path: string): i32 {
+  const text = `${path}\0`
+  unsafe {
+    const file = openat(system.here, __address(text.bytes()[0]), system.create | system.exclusive | system.closeOnExec | 2, 0o600 as i32)
+    if (file < 0) return -1
+    // LOCK_EX | LOCK_NB. Somebody can have looked at the file before it was locked, and thrown it away, since it was empty.
+    if (flock(file, 6) == 0) {
+      const mine = entryOfFile(system, file)
+      const there = entryAt(system, path)
+      if (mine.device == there.device && mine.inode == there.inode) return file
+    }
+    close(file)
+    return -1
+  }
+}
+
+/// Opens such a file and takes its lock. -1 if there is none, or if somebody else has the lock.
+export function openLocked(system: System, path: string): i32 {
+  const text = `${path}\0`
+  unsafe {
+    const file = openat(system.here, __address(text.bytes()[0]), system.noFollow | system.closeOnExec | 2)
+    if (file < 0) return -1
+    if (flock(file, 6) == 0) return file
+    close(file)
+    return -1
+  }
+}
+
+/// Adds to the end of an open file, and waits until the disk has it. Whether that worked.
+export function append(file: i32, text: string): bool {
+  unsafe {
+    lseek(file, 0, 2)
+    let done = 0
+    while (done < text.length) {
+      const count = write(file, __address(text.bytes()[done]), text.length - done)
+      if (count <= 0) return false
+      done += count
+    }
+    return fsync(file) == 0
+  }
+}
+
+export function readAll(file: i32): string {
+  let text = ""
+  unsafe {
+    let room: u8[4096] = __uninit()
+    lseek(file, 0, 0)
+    while (true) {
+      const count = read(file, __address(room[0]), 4096)
+      if (count <= 0) return text
+      text += __text(__address(room[0]), count)
+    }
+  }
+}
+
+/// Moves a file to another path on the same disk. Whether that worked.
+export function moveFile(from: string, to: string): bool {
+  const before = `${from}\0`
+  const after = `${to}\0`
+  unsafe { return rename(__address(before.bytes()[0]), __address(after.bytes()[0])) == 0 }
+}
+
+/// Makes a folder that only this user can open, and those that it is in. Whether it is there.
+export function makeFolders(system: System, path: string): bool {
+  const kind = entryAt(system, path).kind
+  if (kind != Kind.None) return kind == Kind.Folder
+  let end = path.length - 1
+  while (end > 0 && path[end] != "/") end--
+  if (end > 0 && !makeFolders(system, path.slice(0, end))) return false
+  const text = `${path}\0`
+  unsafe { return mkdir(__address(text.bytes()[0]), 0o700) == 0 || entryAt(system, path).kind == Kind.Folder }
+}
+
+// ---- The user and the process ----
+
+export function userNumber(): i64 { unsafe { return getuid() as i64 } }
+
+/// The home folder of a user in the list of the system, or `null`. On macOS another process is asked, which takes 2 to 3 ms.
+export function homeInList(system: System, user: i64): string | null {
+  // A `passwd` has 72 bytes on macOS and 48 on Linux, and its texts are in `room`.
+  let entry: u64[16]
+  let room: u8[4096]
+  let found: u64[1]
+  unsafe {
+    const fields = __address(entry[0]) as Ptr<Ptr<u8>>
+    if (getpwuid_r(user as u32, fields, __address(room[0]), 4096, __address(found[0]) as Ptr<Ptr<u8>>) != 0 || found[0] == 0) return null
+    // At byte 32 on Linux and at 48 on macOS.
+    const home = fields[system.linux ? 4 : 6]
+    return home == null ? null : __text(home, strlen(home)).clone()
+  }
+}
+
+export function environment(name: string): string | null {
+  const key = `${name}\0`
+  unsafe {
+    const value = getenv(__address(key.bytes()[0]))
+    return value == null ? null : __text(value, strlen(value)).clone()
+  }
+}
+
+/// Nanoseconds since 1970.
+export function unixTime(): i64 {
+  let time: i64[2]
+  unsafe { clock_gettime(0, __address(time[0])) }
+  return time[0] * 1000000000 + time[1]
+}
+
+/// Such as `2026-12-26 09:05`, where this computer is.
+export function dateOf(time: i64): string {
+  let seconds = time / 1000000000
+  // `struct tm` begins with the second, minute, hour, day, the month from 0 and the years since 1900.
+  let parts: i32[16]
+  unsafe { localtime_r(__address(seconds), __address(parts[0])) }
+  const two = (n: i32): string => `${n < 10 ? "0" : ""}${n}`
+  return `${parts[5] + 1900}-${two(parts[4] + 1)}-${two(parts[3])} ${two(parts[2])}:${two(parts[1])}`
+}
+
+/// 32 letters that nobody can guess.
+export function newId(): string {
+  let bytes: u8[16]
+  unsafe { if (getentropy(__address(bytes[0]), 16) != 0) panic("the system has no random numbers") }
+  const digits = "0123456789abcdef"
+  let text = ""
+  for (const byte of bytes) {
+    text += digits.slice((byte >> 4) as i64, (byte >> 4) as i64 + 1)
+    text += digits.slice((byte & 15) as i64, (byte & 15) as i64 + 1)
+  }
+  return text
+}
+
+/// Lets this program have many files open, and returns how many. macOS allows 256 at first, and more than 10,240 can be refused.
+export function openMoreFiles(system: System): i64 {
+  let limit: u64[2]
+  unsafe {
+    if (getrlimit(system.openFiles, __address(limit[0])) != 0) return 256
+    if (limit[0] < 10240) {
+      const before = limit[0]
+      limit[0] = limit[1] < 10240 ? limit[1] : 10240
+      if (setrlimit(system.openFiles, __address(limit[0])) != 0) limit[0] = before
+    }
+  }
+  return limit[0] < 10240 ? limit[0] as i64 : 10240
+}
+
+export function processors(system: System): i64 { unsafe { return sysconf(system.linux ? 84 : 58) } }
+
+export enum Side { Before, Behind, Failed }
+
+/// Makes a second process that goes on from here without the terminal, and says which of the two this one is. Has to be called
+/// before the first thread starts. `keep` are the files that the new one still needs.
+export function goBehind(system: System, keep: i32[]): Side {
+  unsafe {
+    const child = fork()
+    if (child < 0) return Side.Failed
+    if (child > 0) return Side.Before
+    setsid()
+    // Whoever reads what this program prints waits until nobody can write there any more, and that goes for any other file that it was given.
+    const path = "/dev/null\0"
+    const none = openat(system.here, __address(path.bytes()[0]), 2)
+    for (let file: i32 = 0; file < 3; file++) dup2(none, file)
+    for (let file: i32 = 3; file < 256; file++) if (!keep.includes(file)) close(file)
+    // A disk could not be ejected while this is in one of its folders.
+    const root = "/\0"
+    chdir(__address(root.bytes()[0]))
+    return Side.Behind
+  }
+}
+
+/// Why the last call failed, as in `Permission denied`, with the code that C has for it. Has to be asked before anything else is called.
+export function reason(): Error {
+  const error = systemError("", "")
+  // It begins with the two texts, which are empty here, and what is between them.
+  return new Error(error.message.slice(3, error.message.length), error.code.clone())
+}

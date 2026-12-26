@@ -45,6 +45,66 @@ fn builds_only_what_changed() {
     assert_eq!((output.stdout, fs::read_to_string(&calls).unwrap().lines().count()), (b"one word\n".to_vec(), 4));
 }
 
+/// After an edit of a large program, only the units that it changed are compiled, and the program is the one of a clean build.
+/// A kept unit that is not whole is made again.
+#[test]
+fn compiles_only_the_units_that_changed() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("units-test");
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let (clang, calls, source) = (folder.join("clang"), folder.join("calls"), folder.join("program.amy"));
+    fs::write(&clang, format!("#!/bin/sh\necho called >> '{}'\nexec clang \"$@\"\n", calls.display())).unwrap();
+    fs::set_permissions(&clang, fs::Permissions::from_mode(0o755)).unwrap();
+    let write = |more: &str| {
+        let function = |i: i64| {
+            let more = if i == 90 { more } else { "" };
+            format!("function f{i}(xs: i64[], mut seen: string[]): i64 {{\n{more}  let sum = 0\n  for (const x of xs) if (x % {i} == 0) {{ sum += x; seen.push(`${{x}} by {i}`) }}\n  return sum + xs[{i}]\n}}\n")
+        };
+        let all: String = (2..300).map(function).collect();
+        let sum: Vec<String> = (2..300).map(|i| format!("f{i}(xs, seen)")).collect();
+        fs::write(&source, format!("{all}struct Pair {{ name: string, n: i64 }}\nconst pairs: Pair[] = [{{ name: \"one\", n: 1 }}, {{ name: \"two\", n: 2 }}]\nfor (const pair of pairs) print(pair.name)\nconst seen: string[] = []\nconst xs: i64[] = []\nfor (let i = 0; i < 300; i++) xs.push(i)\nprint({})\nprint(seen.length)\nprint(f299([1], seen))\n", sum.join(" + "))).unwrap();
+    };
+    // What it prints, how often clang was called for that, and the program.
+    let run = |cache: &str| {
+        let _ = fs::remove_file(&calls);
+        let cache = folder.join(cache);
+        let output = Command::new(env!("CARGO_BIN_EXE_amy")).env("XDG_CACHE_HOME", &cache).env("AMY_CLANG", &clang).arg("run").arg(&source).output().unwrap();
+        let said = String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
+        let mut programs: Vec<_> = fs::read_dir(cache.join("amy")).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_none()).collect();
+        programs.sort_by_key(|path| fs::metadata(path).unwrap().modified().unwrap());
+        (said, fs::read_to_string(&calls).unwrap().lines().count(), programs.pop().unwrap())
+    };
+    write("");
+    let (_, all, _) = run("one");
+    write("  if (xs.length > 1000) print(\"so many\")\n");
+    let (said, some, program) = run("one");
+    let kept = fs::read_dir(folder.join("one/amy")).unwrap().filter(|entry| entry.as_ref().unwrap().path().extension().is_some_and(|kind| kind == "unit")).count();
+    // One call for each unit, one to ask clang for its options, and one to put the units together.
+    assert_eq!(all + some, kept + 4);
+    assert!(all > 8 && some < all / 2, "{some} calls of clang after an edit, and {all} for everything");
+    // Such a report reads the tables of the units, and says places after the edit.
+    assert!(said.contains("f299") && said.contains(":1500:"), "{said}");
+    let (clean, _, clean_program) = run("two");
+    assert_eq!(said, clean);
+    assert!(fs::read(&program).unwrap() == fs::read(clean_program).unwrap(), "it is another program than that of a clean build");
+
+    let whole = fs::read(&program).unwrap();
+    for (at, entry) in fs::read_dir(folder.join("one/amy")).unwrap().enumerate() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|kind| kind != "unit") {
+            fs::remove_file(path).unwrap();
+            continue;
+        }
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        if at % 2 == 0 { bytes.truncate(middle) } else { bytes[middle] ^= 1 }
+        fs::write(path, bytes).unwrap();
+    }
+    let (again, calls, program) = run("one");
+    assert_eq!((again, calls), (said, all));
+    assert!(fs::read(program).unwrap() == whole, "a damaged unit was taken");
+}
+
 /// The same name can be another file, and what can be read only once is left to the compiler.
 #[test]
 fn reads_what_it_was_told_to() {

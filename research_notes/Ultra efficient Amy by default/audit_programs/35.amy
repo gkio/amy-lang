@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Person { name: string, age: i64 }
+const people: Person[] = []
+for (let i = 0; i < n; i++) people.push({ name: `a person with a long name ${(i * 7919) % n}`, age: i })
+people.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0) //!
+print(people[0].age)

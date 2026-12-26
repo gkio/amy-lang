@@ -1,0 +1,45 @@
+//! Which commit is next: the newest, and of the same date the one that was found first. A heap.
+
+struct Next { date: i64, turn: i64, id: i64 }
+
+export struct Queue {
+  _waiting: Next[]
+  _turn: i64 = 0
+
+  static new(): Queue { return { _waiting: [] } }
+
+  mut add(date: i64, id: i64) {
+    const next: Next = { date, turn: this._turn, id }
+    this._turn += 1
+    let at = this._waiting.length
+    this._waiting.push(next)
+    while (at > 0) {
+      const above = (at - 1) / 2
+      if (!isBefore(next, this._waiting[above])) break
+      this._waiting[at] = this._waiting[above]
+      at = above
+    }
+    this._waiting[at] = next
+  }
+
+  mut take(): i64 | null {
+    if (this._waiting.length == 0) return null
+    const first = this._waiting[0].id
+    const last = this._waiting.pop()
+    const count = this._waiting.length
+    if (last != null && count > 0) {
+      let at = 0
+      while (at * 2 + 1 < count) {
+        let below = at * 2 + 1
+        if (below + 1 < count && isBefore(this._waiting[below + 1], this._waiting[below])) below += 1
+        if (!isBefore(this._waiting[below], last)) break
+        this._waiting[at] = this._waiting[below]
+        at = below
+      }
+      this._waiting[at] = last
+    }
+    return first
+  }
+}
+
+function isBefore(a: Next, b: Next): bool { return a.date != b.date ? a.date > b.date : a.turn < b.turn }

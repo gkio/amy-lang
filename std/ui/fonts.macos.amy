@@ -3,7 +3,7 @@
 import { classOf, constant, release, retain, send, send1, textFor } from "ui/objc";
 import { SMALL, changed } from "ui/css/letters";
 import { floor, max } from "math";
-import { Face, GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
+import { Breaker, Face, GlyphWanted, Paragraph, Picture, Shaping } from "ui/text";
 
 extern framework "AppKit";
 extern framework "CoreText";
@@ -162,16 +162,17 @@ export function shape(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
     const look = lookFor(fonts, wanted);
     paragraph.lineHeight = fonts.looks[look].lineHeight;
     paragraph.baseline = fonts.looks[look].baseline;
-    const text = CFStringCreateWithBytes(null, wanted[0].text, wanted[0].length, 0x08000100, false);
-    const count = text == null ? 0 : CFStringGetLength(text);
+    countBytes(fonts, wanted[0].text, wanted[0].length);
+    let once: Breaker = {};
+    const breaker = wanted[0].breaker == null ? __address(once) : wanted[0].breaker;
+    // One that is not as long as this text was made of another one, so it cannot say anything about it.
+    if (breaker[0].own == null || breaker[0].length != fonts.bytes.length - 1) breaker[0] = breakerOf(wanted, fonts.looks[look].attributes);
+    const typesetter = breaker[0].own;
+    const count = breaker[0].length;
     if (count == 0) {
       paragraph.lines.push({ from: 0, to: 0, first: 0, last: 0, width: 0.0 });
-      release(text);
       return;
     }
-    countBytes(fonts, wanted[0].text, wanted[0].length);
-    const styled = CFAttributedStringCreate(null, text, fonts.looks[look].attributes);
-    const typesetter = CTTypesetterCreateWithAttributedString(styled);
     let from = 0;
     while (from < count) {
       // It also ends lines where the text does.
@@ -186,12 +187,30 @@ export function shape(wanted: Ptr<Shaping>, into: Ptr<Paragraph>) {
     if (wanted[0].text[wanted[0].length - 1] == "\n") {
       paragraph.lines.push({ from: wanted[0].length, to: wanted[0].length, first: paragraph.glyphs.length, last: paragraph.glyphs.length, width: 0.0 });
     }
-    release(typesetter);
-    release(styled);
-    release(text);
-    if (wanted[0].room > 100000000.0) findLeast(paragraph, wanted[0].text, wanted[0].length);
+    if (wanted[0].room > 100000000.0) {
+      findLeast(paragraph, wanted[0].text, wanted[0].length);
+      // One word has the same lines at every width.
+      if (paragraph.least >= paragraph.width) breaker[0] = {};
+    }
   }
 }
+
+/// Nothing if the text is empty or no UTF-8.
+function breakerOf(wanted: Ptr<Shaping>, attributes: Ptr<u8>): Breaker {
+  unsafe {
+    const text = CFStringCreateWithBytes(null, wanted[0].text, wanted[0].length, 0x08000100, false);
+    const length = text == null ? 0 : CFStringGetLength(text);
+    let made: Breaker = {};
+    if (length > 0) {
+      const styled = CFAttributedStringCreate(null, text, attributes);
+      made = { own: CTTypesetterCreateWithAttributedString(styled), length, free: __codeHere(freeBreaker(null, null)) };
+      release(styled);
+    }
+    release(text);
+    return made;
+  }
+}
+function freeBreaker(own: Ptr<u8>, unused: Ptr<u8>) { release(own); }
 
 /// The system counts in units of 16 bits: this finds the byte that each of them begins with.
 function countBytes(mut fonts: Fonts, text: Ptr<u8>, length: i64) {

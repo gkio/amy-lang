@@ -10,7 +10,7 @@
 //! function, which can run any number of times. It relies on what is known where it is made: from there on it borrows what it uses, so nobody
 //! else can change that.
 use super::{Pass, Path, Step};
-use crate::Implied;
+use crate::{update::UNCHANGED, Implied};
 use amy_ast::UnOp;
 use amy_common::source::Span;
 use amy_hir::types::{Ty, T};
@@ -20,7 +20,7 @@ use amy_hir::{Binding, Intrinsic, E, K, L};
 pub(super) type Fact = (Path, usize);
 
 /// What an arrow function relies on for one of the variables that it uses.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct Need {
     steps: Vec<Step>,
     tag: usize,
@@ -222,6 +222,10 @@ impl Pass<'_, '_> {
         if around && ahead.is_none() {
             // The function around this one has to know, where it makes this one.
             self.used.needs.push((path.root, Need { steps: path.steps, tag, at }));
+            return;
+        }
+        // Another attempt follows anyway, in which a line of `update.rs` is what is written, and may need no such check.
+        if self.locals.iter().any(|l| l.name.text() == UNCHANGED && self.c.found.contains(&Implied::Copied(l.span))) {
             return;
         }
         let lost = self.lost.iter().rev().find(|(known, _)| *known == path).map(|(_, by)| *by);

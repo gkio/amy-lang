@@ -34,6 +34,19 @@ test("values are calculated, and what is CSS stays as it is", t => {
   t.is(css(["@function twice($x) { @if $x > 9 { @return none } @else if $x == 1 { @return one } @return $x * 2 } .a { b: twice(1) twice(2) twice($x: 10); c: rgba(#fff, .5) }"]), ".a { b: one 4 none; c: rgba(255, 255, 255, 0.5); }")
 })
 
+test("a function that only looks at a variable does not copy it, and sees what it was before the next argument", t => {
+  const swap = "$m: (a: 1, b: 2); @function other($k) { $m: (a: 3) !global; @return $k }"
+  t.is(css([`${swap} .a { x: map-get($m, other(b)); y: map-get($m, a); z: nth(5 6 7, -1) index(5 6 7, 6) length($m) map-has-key($m, b) }`]), ".a { x: 2; y: 3; z: 7 2 1 false; }")
+
+  let text = "$m: (none: 0"
+  for (let i = 0; i < 100; i++) text += `, "a name that needs memory of its own ${i}": ${i}`
+  text += "); .a {"
+  for (let i = 0; i < 100; i++) text += ` x: map-get($m, none) length($m) nth($m, 1);`
+  const files: SassFile[] = [{ sheet: parse(text + "}"), targets: [] }]
+  // One copy of the map alone needs 100.
+  t.within({ allocations: 6000 }, () => { t.is(compile(files, 0).problem, "") })
+})
+
 test("a mixin sees its own file, and its content the one that it stands in", t => {
   const tools = "$size: 1px !default; $-own: 'x'; @mixin box($a, $b: $a * 2, $rest...) { a: $a $b $rest $size $-own; &:hover { @content } }"
   t.is(css(["@use 'tools' with ($size: 5px); $size: 9px; .a { @include tools.box(1px) { c: $size } }", tools], ["tools"]), ".a { a: 1px 2px 5px \"x\"; } .a:hover { c: 9px; }")

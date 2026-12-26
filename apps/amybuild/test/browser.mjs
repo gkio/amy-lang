@@ -24,6 +24,10 @@ fs.cpSync(new URL('packages', import.meta.url).pathname, path.join(root, 'node_m
 fs.writeFileSync(path.join(root, '.env'), 'HIDDEN=secret\nVITE_OPEN="open" # for all\n')
 fs.symlinkSync(path.join(temporary, 'secret.txt'), path.join(root, 'link.txt'))
 const file = (name) => path.join(root, name)
+fs.mkdirSync(file('public/data'), { recursive: true })
+// So large that it is copied without being read before.
+const plain = 'as it is\n'.repeat(10000)
+fs.writeFileSync(file('public/data/plain.txt'), plain)
 const write = (name, text) => fs.writeFileSync(file(name), text)
 
 const running = []
@@ -63,6 +67,7 @@ const builds = [['--no-minify'], []].map((flags, i) => {
   const short = fs.readFileSync(path.join(out, 'short/index.html'), 'utf8').match(/src="\/?(.*?)"/)[1]
   const run = (from) => execFileSync(process.execPath, ['--input-type=module', '-'], { input: fs.readFileSync(from), encoding: 'utf8' })
   assert.equal(run(path.join(out, short)), run(file('short/main.js')))
+  assert.equal(fs.readFileSync(path.join(out, 'data/plain.txt'), 'utf8'), plain)
   // Rules that nobody can use are not there.
   const styles = fs.readdirSync(path.join(out, 'assets')).filter((name) => name.endsWith('.css')).map((name) => fs.readFileSync(path.join(out, 'assets', name), 'utf8')).join('')
   assert.deepEqual([styles.includes('box'), styles.includes('lonely')], [true, false])

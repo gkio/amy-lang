@@ -54,7 +54,7 @@ Positions and lengths are bytes. What borrows costs nothing; a text that you sto
 | `s.slice(from, to)` | borrows; both are needed, `0 <= from <= to <= length`, otherwise the program stops |
 | `s.indexOf(part, from = 0): i64 \| null`, `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrow; without spaces, tabs and line ends, also `\r` |
-| `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text |
+| `s.split(separator): string[]` | the separator cannot be empty; `"".split(",")` has one empty text. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make no array and copy nothing |
 | `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | new text; there is no `replace` |
 | `s += other`, `s.push(other)`, `s.clear()` | change a `let` |
 
@@ -100,9 +100,11 @@ print(numbers.length)
 | --- | --- |
 | `embedText(path): string`, `embedBytes(path): u8[]` | a file that becomes a part of the program while compiling: `const page = embedText("./page.html")`. The path is written out, begins with `./` or `../`, and stays inside of the project (the folder with `.git`). Bytes are borrowed: `.clone()` to keep or change them |
 | `readFile(path): string throws`, `writeFile(path, text) throws` | whole files; `writeFile` replaces what was there, and a crash in the middle leaves half a file: for data that matters, write another one and [rename](#not-there) it |
+| `appendFile(path, text) throws` | adds to the end of a file, or creates it. If the program stops in the middle, a part of the text is there: end each line with `\n`, and leave out a last one without it |
+| `copyFile(from, to) throws` | the same as reading and writing the whole file, without having it in memory. On the disk of a Mac, a new copy of a large file shares the content and takes no time or room |
 | `exists(path): bool`, `remove(path) throws` | |
 | `fileInfo(path): FileInfo \| null` | `info.size` in bytes and `info.modified`, nanoseconds since 1970, without opening the file; `null` if there is none. `info.changed` is a date that no program can set: a cache of what is in files compares all three, since npm gives all files the same `modified` |
-| `watchFiles(): FileWatcher throws` | `watcher.add(path): i64` for a file and `addFolder(path)` for a folder give a number, or -1; `const signal = watcher.signal()` gives a `ChangeSignal`, then `signal.wait(ms, mut changed: i64[]): bool` waits for a change and puts those numbers into `changed`; `add` again after a change |
+| `watchFiles(): FileWatcher throws` | `watcher.add(path): i64` for a file and `addFolder(path)` for a folder give a number, or -1 if the system refuses or, on macOS, too few files would be left to open (from about 60,000 on): look at those yourself now and then; `const signal = watcher.signal()` gives a `ChangeSignal`, then `signal.wait(ms, mut changed: i64[]): bool` waits for a change and puts those numbers into `changed`; `add` again after a change |
 | `readFolder(path): FolderEntry[] throws` | `entry.name` without the folder, `entry.isFolder`; sort them yourself |
 
 | `openFile(path): File throws`, `file.read(mut text): i64 throws` | for large files: adds up to 64 KiB to `text`, returns how many bytes, 0 at the end; `text.clear()` in between |
@@ -149,7 +151,7 @@ through the set ones 24 times if one of 1,000 is, but slower if half of them are
 ## `"clock"`
 
 `now()` is nanoseconds since some moment, for measuring: `(now() - start) / 1000000` are milliseconds. `sleep(ms)` and
-`sleepUntil(time)` wait and keep the thread; in tasks, use `sleep` from `"tasks"`.
+`sleepUntil(time)` wait. In light tasks they let others go on, but a cancelled group does not end them: `sleep` from `"tasks"` does.
 
 ## `"terminal"`
 
@@ -200,7 +202,7 @@ for as long as the sound should last. `Sound` and `Voice` are what `add` and `pl
 - `"ui"`: windows with text, buttons and inputs, see [ui.md](ui.md).
 - `"test"`: `test(name, t => { t.is(actual, expected); t.ok(condition) })`, `t.within(budget, work)` with a `Budget`, see [tools.md](tools.md#tests).
 - `"tasks"`: `Group`, `sleep`, `checkCancelled`, `restart`; `"shared"`: `Mutex`, `Atomic`; `"channels"`: `Channel`, `Sender`; `"net"`: `listen`, `connectTo`, `Listener`,
-  `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Answer`: see [concurrency.md](concurrency.md).
+  `Socket`, `watched`; `"http"`: `serve`, `Server`, `Request`, `Response`, `Reply`, `files`, `cookie`: see [concurrency.md](concurrency.md).
 - `"bench"`: `compare("a", n => ..., "b", n => ...)` for `amy bench`, see [tools.md](tools.md#commands).
 - `"cleanup"`: `atEnd(data, action)` returns a `Cleanup` with `run()` and `disarm()`, see [language.md](language.md#panics).
 - `"system"`: `systemError("cannot open", path)` makes an `Error` right after a C function has failed, see [unsafe.md](unsafe.md).

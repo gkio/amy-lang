@@ -1,0 +1,43 @@
+// A `let` text that never changes borrows, as a `const` does: whoever writes `let` out of habit pays nothing for it. What it
+// borrows may still change or end, and it may be kept: then it has a text of its own.
+struct Person { name: string, seen: i64
+  mut rename(): i64 { this.name = "renamed, and the old text is gone"; return 1; }
+  mut renamed(): string { let name = this.name; this.rename(); return `${name}, not ${this.name}`; }
+  mut given(): string { let name = this.name; return name; }
+}
+function long(name: string): string { return `${name} and long enough to need memory of its own`; }
+function measured(people: Person[]): i64 { let total = 0; for (const p of people) { let name = p.name; total += name.length; } return total; }
+function kept(people: Person[]): string[] { let all: string[] = []; for (const p of people) { let name = p.name; all.push(name); } return all; }
+function outlived(): string {
+  let found = "";
+  { const inner: Person = { name: long("inner"), seen: 0 }; let name = inner.name; found = name; }
+  return found;
+}
+function popped(mut people: Person[]): string { let name = people[people.length - 1].name; people.pop(); people.push({ name: long("pushed"), seen: 0 }); return `${name}!`; }
+function longer(text: string): string { return `${text}, longer`; }
+function captured(p: Person): () => string { let name = p.name; return () => `${name}?`; }
+function either(p: Person, other: bool): i64 { let name = other ? p.name : "nobody"; return name.length; }
+function raw(): string {
+  const whole = `a text behind a ${"pointer"}`;
+  const bytes = whole.bytes();
+  unsafe { const at = __address(bytes[0]); let first = __text(at, bytes.length); at[0] = 33; return `${first}!`; }
+}
+
+let people: Person[] = [];
+for (let i = 0; i < 3; i++) people.push({ name: long(`person ${i}`), seen: i });
+print(measured(people));
+print(kept(people));
+print(`${people[0].renamed()} ${people[0].given()}`);
+print(outlived());
+print(popped(people));
+print(`${longer(people[1].name)} ${either(people[1], true)} ${either(people[1], false)}`);
+print(captured(people[1])());
+print(raw());
+//= 150
+//= [person 0 and long enough to need memory of its own, person 1 and long enough to need memory of its own, person 2 and long enough to need memory of its own]
+//= person 0 and long enough to need memory of its own, not renamed, and the old text is gone renamed, and the old text is gone
+//= inner and long enough to need memory of its own
+//= person 2 and long enough to need memory of its own!
+//= person 1 and long enough to need memory of its own, longer 50 6
+//= person 1 and long enough to need memory of its own?
+//= a text behind a pointer!

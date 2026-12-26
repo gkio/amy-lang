@@ -98,6 +98,23 @@ fn memory_is_used_again() {
     assert!(often * 4 < once * 5, "{often} instead of {once}");
 }
 
+/// So does the memory of large blocks. macOS alone would keep that of each size.
+#[test]
+fn large_blocks_are_used_again() {
+    let [one, all] = [40, 3].map(|first| {
+        let code = format!("let total = 0
+for (let size = {first}; size <= 40; size++) {{
+  const xs: u8[] = Array.withRoom(size * 1000000)
+  for (let i = 0; i < size * 1000000; i++) xs.push(i as u8)
+  total += xs[size]
+}}
+print(total)
+");
+        peak(&mut Command::new(build(&format!("blocks_from_{first}"), &code)))
+    });
+    assert!(all < 2 * one, "{all} instead of {one}");
+}
+
 /// A function that calls itself last takes no more stack for it, also if the result is a struct, or the rest of what is made.
 #[test]
 fn last_calls_that_make_a_struct_are_loops() {
@@ -130,6 +147,22 @@ fn long_texts_are_expected_where_bytes_are_read() {
     assert!(asks.contains("!prof !5") && !asks.contains("!prof !7"), "{asks}");
 }
 
+/// LLVM would not read `xs[i]` before it knows that it is needed, and then goes on item by item with a jump for each. Fractions have
+/// to be added up in order anyway, and a loop that ends early does not read on.
+#[test]
+fn items_behind_a_condition_are_read_without_a_jump() {
+    let ir = |name: &str, item: &str, body: &str| {
+        let code = format!("function chosen(xs: {item}[], on: bool[]): {item} {{\n  let s: {item} = 0\n  for (let i = 0; i < xs.length; i++) {body}\n  return s\n}}\nprint(chosen([1, 2, 3], [true, false, true]))\n");
+        let output = amy().arg("ir").arg(source(name, &code)).output().unwrap();
+        let ir = String::from_utf8(output.stdout).unwrap();
+        let is_it = |f: &&str| f.lines().any(|l| l.starts_with("define ") && l.contains("\"chosen:"));
+        ir.split("\n}\n").find(is_it).expect("the function is there").contains("= select i1 ")
+    };
+    assert!(ir("sum_behind", "i32", "if (on[i]) s += xs[i]"));
+    assert!(!ir("fractions_behind", "f64", "if (on[i]) s += xs[i]"));
+    assert!(!ir("break_behind", "i32", "{ if (on[i]) break; s += xs[i] }"));
+}
+
 /// LLVM takes far longer for one long function than for many short ones, and the top level runs only once. So it calls most
 /// of its functions, but not those in a loop, nor those that get an arrow function.
 #[test]
@@ -151,7 +184,7 @@ fn a_long_top_level_calls_its_functions() {
     assert!(!arrows.is_empty() && !arrows.contains(&true), "{main}");
 }
 
-/// `amy run` cuts a program of this size into units. It still computes the same, and a report has the calls of all units.
+/// `amy run` and `amy build --quick` cut a program of this size into units. It still computes the same, and a report has the calls of all units.
 #[test]
 fn a_program_can_be_in_units() {
     let xs: Vec<i64> = (0..400).map(|i| i * 7).collect();
@@ -178,13 +211,30 @@ print(step0(seen, xs, 0))
 print(seen.all.join(\", \"))
 print(step100(seen, xs, 101))
 ";
-    let output = amy().arg("run").arg(source("units", &code)).output().unwrap();
-    let report = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{total}\n{}\n", all.join(", ")), "{report}");
-    let calls: Vec<&str> = report.lines().filter_map(|line| line.trim().strip_prefix("at ")?.split(' ').next()).collect();
-    let expected: Vec<String> = (100..400).rev().map(|i| format!("step{i}")).chain(["main".to_string()]).collect();
-    assert!(calls.len() > 10 && calls.iter().all(|call| expected.iter().any(|name| name == call)), "{report}");
-    assert!(calls.is_sorted_by_key(|call| expected.iter().position(|name| name == call)) && calls.first() == Some(&"step399"), "{report}");
+    let path = source("units", &code);
+    let program = path.with_extension("");
+    assert!(amy().args(["build", "--quick"]).arg(&path).arg("-o").arg(&program).status().unwrap().success());
+    let mut run = amy();
+    run.arg("run").arg(&path);
+    for mut command in [run, Command::new(program)] {
+        let output = command.output().unwrap();
+        let report = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{total}\n{}\n", all.join(", ")), "{report}");
+        let calls: Vec<&str> = report.lines().filter_map(|line| line.trim().strip_prefix("at ")?.split(' ').next()).collect();
+        let expected: Vec<String> = (100..400).rev().map(|i| format!("step{i}")).chain(["main".to_string()]).collect();
+        assert!(calls.len() > 10 && calls.iter().all(|call| expected.iter().any(|name| name == call)), "{report}");
+        assert!(calls.is_sorted_by_key(|call| expected.iter().position(|name| name == call)) && calls.first() == Some(&"step399"), "{report}");
+    }
+}
+
+/// The IR of the function `name` in a program, once `clang` has optimized it.
+fn optimized(program: &str, code: &str, name: &str) -> String {
+    let path = source(program, code).with_extension("ll");
+    std::fs::write(&path, amy().arg("ir").arg(path.with_extension("amy")).output().unwrap().stdout).unwrap();
+    let output = Command::new("clang").args(["-O3", "-S", "-emit-llvm", "-o", "-"]).arg(&path).output().unwrap();
+    let ir = String::from_utf8(output.stdout).unwrap();
+    let start = format!("@\"{name}:");
+    ir.split("\n}\n").find(|f| f.lines().any(|l| l.starts_with("define") && l.contains(&start))).expect("it is called").into()
 }
 
 /// LLVM reads and writes many bytes at once, but no bits.
@@ -194,12 +244,38 @@ fn many_bools_are_handled_at_once() {
 const xs = [true, false]
 invert(xs)
 print(xs)\n";
-    let path = source("bools", code).with_extension("ll");
-    std::fs::write(&path, amy().arg("ir").arg(path.with_extension("amy")).output().unwrap().stdout).unwrap();
-    let output = Command::new("clang").args(["-O3", "-S", "-emit-llvm", "-o", "-"]).arg(&path).output().unwrap();
-    let ir = String::from_utf8(output.stdout).unwrap();
-    let invert = ir.split("\n}\n").find(|f| f.lines().any(|l| l.starts_with("define") && l.contains("@\"invert:"))).expect("it is called");
+    let invert = optimized("bools", code, "invert");
     assert!(invert.contains("store <"), "{invert}");
+}
+
+/// LLVM can only do that if it knows how long the checks of the indexes hold, for which a length must not be negative.
+/// Of a parameter it learns that in another way than of a field.
+#[test]
+fn many_pixels_are_handled_at_once() {
+    let sum = |from: &str| format!("({from}[i * 4] as i64 + {from}[i * 4 + 1] as i64 * 2 + {from}[i * 4 + 2] as i64) >> 2");
+    let code = format!(
+        "import {{ args }} from \"process\"
+function grey(pixels: u8[], mut to: u8[], count: i64) {{ __noInline(); for (let i = 0; i < count; i++) to[i] = ({}) as u8 }}
+struct Picture {{
+  pixels: u8[]
+  shades: u8[]
+  mut shade(count: i64) {{ __noInline(); for (let i = 0; i < count; i++) this.shades[i] = ({}) as u8 }}
+}}
+// Nothing that LLVM could work out.
+let pictures: Picture[] = []
+for (let i = 0; i < args().length; i++) pictures.push({{ pixels: args()[i].bytes().map(x => x), shades: [0] }})
+for (mut picture of pictures) {{
+  picture.shade(args().length)
+  grey(picture.pixels, mut picture.shades, args().length)
+}}
+print(pictures.length)\n",
+        sum("pixels"),
+        sum("this.pixels")
+    );
+    for name in ["grey", "Picture.shade"] {
+        let loops = optimized("pixels", &code, name);
+        assert!(loops.contains("store <"), "{loops}");
+    }
 }
 
 /// Apple's clang moves instructions that occur often into functions of their own, unless it is told not to. In the

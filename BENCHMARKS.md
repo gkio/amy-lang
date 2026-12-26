@@ -5,7 +5,7 @@
 [work on several threads](#work-on-several-threads), `benchmarks/json/run.py` reading and writing JSON,
 `benchmarks/jsonfmt/run.py` [formatting it](#formatting-json), `benchmarks/jsparse/run.py` [parsing JavaScript and TypeScript](#parsing-javascript-and-typescript),
 `benchmarks/log/run.py` messages
-and failures, `benchmarks/tree/run.py` printing what is in a folder, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/game/run.py`
+and failures, `benchmarks/tree/run.py` printing what is in a folder, `benchmarks/calls/run.py` a [larger program](apps/calls/README.md), `benchmarks/rm/run.py` [deleting folders](apps/rm/README.md#how-fast-it-is), `benchmarks/game/run.py`
 [what a game needs](#what-a-game-needs), `benchmarks/test/run.py` [running tests](#running-tests), and `benchmarks/light/run.py`
 [light tasks](#light-tasks). The first two use the languages
 whose compilers they find. Raw results are in [`benchmarks/results`](benchmarks/results);
@@ -1037,7 +1037,7 @@ without a change to a source file.
 - `cargo test` does not optimize, nor does `amy test`; Go always does.
 - `go test` runs with `-count=1`, as it would otherwise repeat the last result without running anything.
 - Amy, Rust and Go check types. Bun and Node remove them without looking, and find such mistakes when a line runs, if at all.
-- Amy, Go and Bun run tests one after another here. Rust runs them on all cores, and Node a process for each file.
+- Amy, Go and Bun ran tests one after another here. Since then, Amy runs files that only calculate next to each other if they take a while. Rust runs them on all cores, and Node a process for each file.
 
 - Of 100,000 tests, a tool gets 60 seconds. Rust and Go were not tried with 100,000 files, as nobody would write one package that way.
 

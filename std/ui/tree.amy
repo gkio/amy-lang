@@ -113,6 +113,9 @@ export struct Node {
   /// Of what is in it, for one that scrolls.
   content: f64 = 0.0
   paragraph: i64 = -1
+  /// Nothing. It fills the end of a node, so that two with the same fields are the same to the byte, as `goOn` compares them. If a new
+  /// field changes that, this has to become smaller, larger or go.
+  rest: i32 = 0
   clip: i64 = 0
 }
 

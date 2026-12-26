@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const names: string[] = []
+for (let i = 0; i < n; i++) names.push(`  a person with a long name ${i} `)
+const loud = names.map(x => x + "!") //!
+print(loud.length)

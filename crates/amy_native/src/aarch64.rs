@@ -25,8 +25,12 @@ pub const ARGUMENTS: [R; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 pub const INCOMING: (R, i32) = (29, 16);
 /// C uses only the first two.
 pub const RESULTS: [R; 4] = [0, 1, 2, 3];
+/// Where a C function finds the address for a result that is too large for them.
+pub const RESULT_ADDRESS: Option<R> = Some(8);
 /// Whether further arguments of a C function that takes any number of them go where the others do.
 pub const VARIADIC_IN_REGISTERS: bool = cfg!(not(target_os = "macos"));
+/// Whether arguments of a C function that are on the stack only take as many bytes there as they have.
+pub const PACKED: bool = cfg!(target_os = "macos");
 
 /// The code of a unit.
 #[derive(Default)]
@@ -91,7 +95,6 @@ impl Machine {
     /// Fills in the size of the frame of the function that ends here.
     pub fn end(&mut self, used: u32, _outgoing: u32) {
         let size = used.next_multiple_of(16);
-        assert!(size < 1 << 24, "the frame of a function is too large");
         let steps = [0xd140_03ff | (size >> 12) << 10, 0xd100_03ff | (size & 0xfff) << 10];
         for (at, step) in steps.into_iter().enumerate() {
             self.code[self.frame + 4 * at..][..4].copy_from_slice(&step.to_le_bytes());
@@ -130,15 +133,20 @@ impl Machine {
 
     pub fn call(&mut self, symbol: Symbol) {
         if let Symbol::External(_) = symbol {
-            self.address(CALLEE, symbol, 0);
-            return self.call_register();
+            // The usual register for this can have the address for the result.
+            self.address(EXTRA, symbol, 0);
+            return self.call_address(EXTRA);
         }
         self.relocate(Kind::Relative, symbol, 0);
         self.word(0x9400_0000);
     }
 
     pub fn call_register(&mut self) {
-        self.word(0xd63f_0000 | u32::from(CALLEE) << 5);
+        self.call_address(CALLEE);
+    }
+
+    fn call_address(&mut self, register: R) {
+        self.word(0xd63f_0000 | u32::from(register) << 5);
     }
 
     /// Ends the program, which never happens.

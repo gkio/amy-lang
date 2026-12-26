@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+let state: i64[] = []
+for (let i = 0; i < 100; i++) state.push(i)
+for (let i = 0; i < n; i++) { state = state.filter(x => x != i % 200); state.push(i % 200) } //!
+print(state.length)

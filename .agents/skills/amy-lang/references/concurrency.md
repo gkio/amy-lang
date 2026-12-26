@@ -120,12 +120,12 @@ Or one task has the value, gets messages, and answers through a channel that com
 
 ## Web server
 
-`answer` handles all requests at the same time, one light task for each connection. A handler can read what is around it
+`serve` handles all requests at the same time, one light task for each connection. A handler can read what is around it
 and send into channels, but change nothing:
 
 ```ts
 import { Channel, Sender } from "channels"
-import { serve } from "http"
+import { Response, serve } from "http"
 import { Group, sleep } from "tasks"
 
 struct Get { key: string, reply: Sender<string> }
@@ -157,79 +157,58 @@ function ask(orders: Sender<Order>, key: string): string | null throws {
   return try answer.receive()
 }
 
-/// `name` from `a=1&name=x`, as it was sent: for text that people type, use `decode` from below on it.
-function parameter(query: string, name: string): string | null {
-  for (const part of query.split("&")) if (part.startsWith(`${name}=`)) return part.slice(name.length + 1, part.length)
-  return null
-}
+struct Found { value: string }
 
 const orders = new Channel<Order>(64)
 const store = orders.sender()
 const group = new Group()
 group.task(own => keep(own), orders)
 
-const server = try serve(8080)
-print(`http://127.0.0.1:${server.port}`)
-try server.answer(request => {
-  if (request.method() != "GET") return { body: "Only GET", status: 405 }
-  const key = parameter(request.query(), "key") ?? ""
-  if (request.path() == "/set") {
-    try store.send({ key, value: parameter(request.query(), "value") ?? "" })
-    return { body: "ok" }
+try serve(8080, request => {
+  const set = request.match("POST /keys/:key")
+  if (set != null) {
+    try store.send({ key: set.get("key").clone(), value: request.body().clone() })
+    return { status: 204 }
   }
-  if (request.path() == "/slow") { try sleep(500); return { body: "done" } }     // nobody else waits for this
-  const value = try ask(store, key)
-  if (value == null) return { body: "Not found", status: 404 }
-  return { body: `{"value":${JSON.stringify(value)}}`, type: "application/json" }
-})
+  const get = request.match("GET /keys/:key")
+  if (get != null) {
+    const value = try ask(store, get.get("key"))
+    if (value != null) return Response.json({ value } as Found)
+  }
+  if (request.match("GET /slow") != null) { try sleep(500); return { body: "done" } }     // nobody else waits for this
+  return { body: "Not found", status: 404 }
+}, { listening: port => print(`http://127.0.0.1:${port}`) })
 ```
 
 Without waiting inside of requests, a loop is simpler, and it can change ordinary variables, since it answers one request
 after the other:
 
 ```ts
-import { serve } from "http"
+import { Server } from "http"
 
-let server = try serve(8080)
+let server = try new Server(8080)
 let visits = 0
 while (true) {
   const request = server.next()
   visits += 1
-  if (request.path() == "/") server.respond(request, `Visit ${visits}`)
-  else server.respond(request, "Not found", 404)       // (request, body, status, type)
+  if (request.path() == "/") server.respond(request, { body: `Visit ${visits}` })
+  else server.respond(request, { body: "Not found", status: 404 })
 }
 ```
 
-- `serve(port, address = "127.0.0.1")`: port 0 takes a free one, `"0.0.0.0"` lets others connect. `EADDRINUSE`: the port is taken.
-- A `Request` has `method()`, `path()`, `query()`, `header(name): string | null` and `body()`, as they were sent:
-  use `decode` from below for `%20` and `+`. A handler returns an `Answer`: `{ body, status: 200, type: "text/plain; charset=utf-8" }`.
-- If a handler fails, the answer has the status 500 and the error is printed.
-- `answer(handler, patience = 60000)` closes a connection whose client takes longer than this many milliseconds for its next request,
-  or for 64 KiB of a longer one, or to take as much of an answer. The time of the handler does not count. `next` has no such limit.
-- HTTP/1.1 only. No HTTPS, other headers in answers, or bodies in chunks: put another server in front.
-
-```ts
-function digit(byte: u8): i64 {
-  if (byte >= "0" && byte <= "9") return (byte - "0") as i64
-  const lower = byte | 32
-  return lower >= "a" && lower <= "f" ? lower as i64 - 87 : -1
-}
-
-/// `a%20b+c` as `a b c`.
-function decode(part: string): string {
-  const bytes: u8[] = []
-  for (let i = 0; i < part.length; i++) {
-    const escaped = part[i] == "%" && i + 2 < part.length && digit(part[i + 1]) >= 0 && digit(part[i + 2]) >= 0
-    if (escaped) {
-      bytes.push((digit(part[i + 1]) * 16 + digit(part[i + 2])) as u8)
-      i += 2
-    } else bytes.push(part[i] == "+" ? 32 : part[i])
-  }
-  if (bytes.length == 0) return ""
-  unsafe { return __text(__address(bytes[0]), bytes.length).clone() }      // the bytes as text
-}
-print(decode("caf%C3%A9+au%20lait"))                   // café au lait
-```
+- `serve(port, handler, options = {})` with `ServeOptions`: `address: "0.0.0.0"` lets others connect, `patience: 60000` milliseconds for a client to send its next
+  request or take an answer, `largestBody` in bytes, `listening: port => ...` once it is ready. Port 0 takes a free one. `EADDRINUSE`: the port is taken.
+- A `Request` has `match("GET /users/:id")`, which returns a `Match` with `get("id")`, or `null`; `/files/*` has `get("*")`. `query(name)`, `form(name)`, `cookie(name)` and
+  `header(name)` return a text or `null`, `const user: User = try request.json()` the body as a type. `method()`, `url()`, `path()` and `body()` are as they were sent, and
+  `address()` is that of the client.
+- A handler returns a `Response`: `{ body: "", status: 200, type: "text/plain; charset=utf-8", headers: [["x-name", "value"]] }`, of which all can be left out, or
+  `Response.json(value, 201)`, `Response.html(text)`, `Response.redirect("/login")`, `try Response.file("a.pdf")`, or `files("public", asset.get("*"))` for a folder.
+- `headers: [cookie("session", id, { maxAge: 86400, secure: true })]` sets a cookie, see `CookieOptions`.
+- To add the same headers to all, wrap the handler: `let response = route(request); response.headers.push(["access-control-allow-origin", "*"]); return response`.
+- If a handler fails, the answer has the status 500 and the error is printed. `throw new Error("no such column", "BAD_REQUEST")` gives 400 with that message.
+- In pieces, such as events: `(request, mut reply) => { try reply.start({ type: "text/event-stream" }); try reply.write("data: 1\n\n"); return {} }`. `reply` is a `Reply`.
+- `encodeURIComponent(text)` and `decodeURIComponent(text)` are for parts of addresses.
+- HTTP/1.1 only. No HTTPS or compression: put another server in front.
 
 ## TCP
 
@@ -261,8 +240,9 @@ while (true) {
 - **A channel stays open for as long as any sender exists.** A sender in a variable of the block that receives keeps
   `receive()` waiting for ever. Pass it on as the argument of the task, as above.
 - **Tasks that calculate keep their thread.** Many of them in a `group.task` stop all others. Use `run` or `thread`.
-- **`readFile`, C functions and `sleep` from `"clock"` keep the thread as well.** In tasks and handlers, use `sleep` from
-  `"tasks"`, and for the others `group.thread` and `join`. Otherwise a server answers only a few requests at a time.
+- **`readFile` and C functions keep the thread as well.** In tasks and handlers, use `group.thread` and `join` for them. Otherwise a
+  server answers only a few requests at a time.
+- **`sleep` from `"clock"` waits to the end, also if the group is cancelled.** The one from `"tasks"` ends then. Both let others go on.
 - A light task has 256 KiB of stack, so no deep recursion in it: `the stack of 256 KB is full`. A `group.thread` has 8 MB.
 - If all tasks wait for each other, the program hangs without a message.
 - A server does not end by itself. When you test one, start it in the background and stop it by its process number.

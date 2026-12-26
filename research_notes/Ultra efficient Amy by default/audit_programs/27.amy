@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const m = new Map<string, i64>()
+for (let i = 0; i < n; i++) m.set(`key with a long name ${n - i}`, i)
+const keys: string[] = [] //!
+for (const [k, _] of m) keys.push(k) //!
+keys.sort() //!
+print(keys.length)

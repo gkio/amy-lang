@@ -8,6 +8,8 @@ extern function amy_cleanups(): Ptr<Registry>;
 extern function amy_store(number: Ptr<i64>, value: i64): void;
 extern function amy_swap(number: Ptr<i64>, value: i64): i64;
 extern function amy_call(code: Ptr<u8>, node: Ptr<Node>, unused: Ptr<Node>): void;
+/// A light task that sleeps between 1 and -1 keeps its thread. `by` and `ending` are threads.
+extern function amy_stay(more: i64): void;
 extern function pthread_self(): i64;
 extern function sched_yield(): i32;
 extern function usleep(microseconds: u32): i32;
@@ -116,7 +118,9 @@ export function run(node: Ptr<Node>) {
 
 function act(node: Ptr<Node>) {
   unsafe {
+    amy_stay(1);
     amy_call(node[0].code, node, node);
+    amy_stay(-1);
     const registry = hold();
     remove(registry, node);
     release(registry);

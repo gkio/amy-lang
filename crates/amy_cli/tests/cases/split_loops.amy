@@ -1,0 +1,76 @@
+// Whoever only goes through the parts of a text, or wants one of them, gets them borrowed from the text. The text may change
+// meanwhile all the same. Run sanitized, a text that should have been a copy is memory that was freed.
+import { Group } from "tasks";
+function long(name: string): string { return `${name}, and long enough to need memory of its own`; }
+
+function show(text: string, separator: string) {
+  let parts = "";
+  for (const part of text.split(separator)) parts += `[${part}]`;
+  print(`${parts} ${text.split(separator).length} ${text.split(separator)[0]}`);
+}
+show("", ","); show(",", ","); show("a,", ","); show(",a", ","); show("a--b--", "--"); show("ab", "abc");
+//= [] 1 
+//= [][] 2 
+//= [a][] 2 a
+//= [][a] 2 
+//= [a][b][] 3 a
+//= [ab] 1 ab
+// Bytes are looked at in blocks of 64.
+for (const n of [63, 64, 65, 128]) print(`${`${"x".repeat(n)},y`.split(",")[1]} ${`${"x".repeat(n)},`.split(",").length} ${"x".repeat(n).split(",")[0].length}`);
+//= y 2 63
+//= y 2 64
+//= y 2 65
+//= y 2 128
+
+let text = `${long("a")};b;c`;
+for (const part of text.split(";")) { text = `${part}!`; print(text); }
+//= a, and long enough to need memory of its own!
+//= b!
+//= c!
+text = `${long("first")};${long("second")}`;
+const second = text.split(";")[1];
+text = long("new");
+print(second);
+//= second, and long enough to need memory of its own
+
+function longest(own text: string): string {
+  let best = "";
+  for (const part of text.split(";")) { if (part == "") continue; if (part == "end") break; if (part.length > best.length) best = part; }
+  text = "gone";
+  return best;
+}
+print(longest(`a;;${long("b")};end;${long("a longer one")}`));
+//= b, and long enough to need memory of its own
+
+function later(own text: string) {
+  for (const part of text.split(";")) {
+    const group = new Group();
+    group.run(() => { print(part); });
+    text = "gone";
+  }
+}
+later(`${long("task")};b`);
+//= task, and long enough to need memory of its own
+//= b
+
+function one(own text: string) {
+  const group = new Group();
+  const part = text.split(";")[1];
+  group.run(() => { print(part); });
+  text = "gone";
+}
+one(`a;${long("a part for a task")}`);
+//= a part for a task, and long enough to need memory of its own
+
+ref struct Look { text: string }
+let looked = `a;${long("seen")}`;
+const seen = looked.split(";")[1];
+const look: Look = { text: seen };
+looked = "gone";
+print(look.text);
+//= seen, and long enough to need memory of its own
+
+struct Rope { n: i64, split(by: string): string[] { return [`${by}${this.n}`]; } }
+const rope: Rope = { n: 3 };
+for (const part of rope.split("r")) print(part);
+//= r3

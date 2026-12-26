@@ -1,8 +1,8 @@
-import { serve } from "http";
+import { Server } from "http";
 
-let server = try serve(8101);
+let server = try new Server(8101);
 while (true) {
   const request = server.next();
-  if (request.path() == "/hello") server.respond(request, "Hello, World!");
-  else server.respond(request, "Not found", 404);
+  if (request.path() == "/hello") server.respond(request, { body: "Hello, World!" });
+  else server.respond(request, { body: "Not found", status: 404 });
 }

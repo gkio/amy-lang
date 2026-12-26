@@ -138,6 +138,27 @@ fn light_tasks() {
     try_schedules("light", &["1"]);
 }
 
+/// The `sleep` that cannot fail lets other light tasks go on too, but not in a function that C calls, and nobody ends it early.
+#[test]
+fn pauses_of_light_tasks() {
+    try_schedules("pauses", &[]);
+}
+
+/// Threads share the stacks they are done with, so there are not more and more of them.
+#[test]
+fn stacks_of_light_tasks() {
+    try_schedules("stacks", &["2"]);
+    let output = run(&build("stacks", &[]), &["40"], 4, 1).unwrap();
+    assert!(output.status.success() && output.stdout == b"done\n", "{output:?}");
+}
+
+/// A thread for light tasks that sleeps does not keep the memory that others free for it.
+#[test]
+fn memory_of_threads_that_sleep() {
+    let output = run(&build("reuse", &[]), &[], 4, 1).unwrap();
+    assert!(output.status.success() && output.stdout == b"done\n", "{output:?}");
+}
+
 /// One at a time gets into a mutex, also if it waits there, and an atomic counts everything.
 #[test]
 fn shared_values() {

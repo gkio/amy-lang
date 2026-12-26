@@ -2,10 +2,15 @@
 //! second, and begins at some moment that means nothing.
 import { nanoseconds, waitUntil } from "clock/system";
 
+/// Defined by the compiler, and empty in a program without light tasks. In a light task, this lets others go on until the time
+/// `until`, unless the task has to stay on its thread.
+extern function amy_sleepLightly(until: i64): void;
+
 /// The time in nanoseconds, of which a second has 1,000,000,000. Only the difference of two such times says anything.
 export function now(): i64 { return nanoseconds(); }
 
-/// Waits for at least that many milliseconds, of which a second has 1,000. Zero and less is no wait at all.
+/// Waits for at least that many milliseconds, of which a second has 1,000. Zero and less is no wait at all. A light task lets
+/// others go on meanwhile. If its group is cancelled, it still waits to the end: `sleep` from `"tasks"` does not.
 ///
 /// A loop that waits like this in every round gets later and later, by the time its own work takes. Use `sleepUntil`.
 export function sleep(milliseconds: i64) {
@@ -27,5 +32,7 @@ export function sleep(milliseconds: i64) {
 export function sleepUntil(time: i64) {
   if (nanoseconds() >= time) return;
   flush();
+  unsafe { amy_sleepLightly(time); }
+  // Returns at once if that has waited.
   waitUntil(time);
 }

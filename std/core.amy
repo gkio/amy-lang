@@ -46,6 +46,7 @@ extern function signal(number: i32, action: Ptr<u8>): Ptr<u8>;
 extern function raise(signal: i32): i32;
 extern function getrlimit(what: i32, limit: Ptr<i64>): i32;
 extern function mprotect(memory: Ptr<u8>, size: i64, access: i32): i32;
+extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, offset: i64): Ptr<u8>;
 extern function pipe(files: Ptr<i32>): i32;
 extern function amy_aside(): Ptr<u8>;
 extern function amy_onMac(): bool;
@@ -355,8 +356,9 @@ export struct Map<K, V> {
   _places: Ptr<u32>
   /// The number of places, which is a power of two, less one. 0 if there is no memory yet.
   _mask: i64
-  /// Which entries were deleted, as far as any were.
-  _deleted: bool[]
+  /// Which entries were deleted, as far as any were: 0 for one that is left. Behind `_gone`, the first and the last of some
+  /// deleted ones in a row say how many these are, so that a loop passes them in one step. Others say anything but 0.
+  _deleted: u32[]
 
   static new(): Map<K, V> {
     return { size: 0, _entries: null, _used: 0, _gone: 0, _places: null, _mask: 0, _deleted: [] };
@@ -418,9 +420,7 @@ export struct Map<K, V> {
       const position = this._position(at);
       __drop(this._entries[position]);
       this._places[at] = (~this._mask) as u32;
-      while (this._deleted.length < this._used) this._deleted.push(false);
-      this._deleted[position] = true;
-      if (position == this._gone) this._gone = this._next(position + 1) as u32;
+      this._mark(position);
     }
     this.size -= 1;
     // Otherwise a loop over few entries would have to pass many deleted ones.
@@ -428,13 +428,37 @@ export struct Map<K, V> {
     return true;
   }
 
+  /// Writes down that an entry was deleted, and joins it with deleted ones next to it.
+  mut _mark(position: i64) {
+    // One more than there are, so that there is always one behind it.
+    while (this._deleted.length <= this._used) this._deleted.push(0);
+    unsafe {
+      const row = __address(this._deleted[position]);
+      if (position == this._gone) {
+        // After a row there is one that is left. As a loop, the processor can guess that and need not wait for the number.
+        let next = 1;
+        while (row[next] != 0) next += row[next];
+        row[0] = 1;
+        this._gone += next as u32;
+        return;
+      }
+      const before = row[-1];
+      const after = row[1];
+      const all = before + 1 + after;
+      row[0] = all;
+      row[-(before as i64)] = all;
+      row[after] = all;
+    }
+  }
+
   mut clear() {
+    if (this._used == 0) return;
     this._dropEntries();
     this.size = 0;
     this._used = 0;
     this._gone = 0;
     this._deleted.clear();
-    if (this._mask > 0) this._rebuild();
+    this._rebuild();
   }
 
   forEach(visit: (value: V, key: K) => void) {
@@ -446,8 +470,9 @@ export struct Map<K, V> {
   format(mut out: string) {
     out.push("{");
     unsafe {
-      for (let i = this._next(0); i < this._used; i = this._next(i + 1)) {
-        if (out[out.length - 1] != "{") out.push(", ");
+      const first = this._next(0);
+      for (let i = first; i < this._used; i = this._next(i + 1)) {
+        if (i > first) out.push(", ");
         this._entries[i].key.format(mut out);
         out.push(": ");
         this._entries[i].value.format(mut out);
@@ -490,9 +515,9 @@ export struct Map<K, V> {
   /// The first entry from `i` on that was not deleted.
   _next(i: i64): i64 {
     let at = i;
-    while (at < this._deleted.length && this._deleted[at]) {
+    while (at < this._deleted.length && this._deleted[at] != 0) {
       if (at < this._gone) return this._gone;
-      at++;
+      at += this._deleted[at];
     }
     return at;
   }
@@ -504,6 +529,10 @@ export struct Map<K, V> {
     // A fifth has to be free, or a map that always gets as many keys as it loses would do this all the time.
     while (places / 2 <= this.size + this.size / 4) places *= 2;
     if (places > 1 << 31) stopNow("the map is too large");
+    const size = __size<Entry<K, V>>();
+    const before = this._mask == 0 ? 0 : this._mask + 1;
+    // A small one that becomes empty keeps its memory, since often as many entries come next.
+    if (this.size == 0 && before > 8 && before / 2 * size <= LARGEST_BOX) places = before;
     unsafe {
       if (this._deleted.length > 0) {
         let kept = 0;
@@ -513,14 +542,15 @@ export struct Map<K, V> {
         }
         this._used = kept as u32;
         this._gone = 0;
-        this._deleted = [];
+        if (places == before) this._deleted.clear(); else this._deleted = [];
       }
-      const memory = enlarge(this._entries as Ptr<u8>, places / 2 * __size<Entry<K, V>>());
-      release(this._places as Ptr<u8>, (this._mask + 1) * 4);
-      const empty = calloc(places, 4);
-      if (empty == null) stopNow("out of memory");
-      this._entries = memory as Ptr<Entry<K, V>>;
-      this._places = empty as Ptr<u32>;
+      if (places != before) {
+        this._entries = resize(this._entries as Ptr<u8>, before / 2 * size, this._used as i64 * size, places / 2 * size) as Ptr<Entry<K, V>>;
+        if (before > 0) freeBox(this._places as Ptr<u8>, before * 4);
+        this._places = (places * 4 > LARGEST_BOX ? present(calloc(places, 4)) : takeBox(places * 4)) as Ptr<u32>;
+      }
+      // What comes from `calloc` is empty already.
+      if (places == before || places * 4 <= LARGEST_BOX) for (let i = 0; i < places; i++) this._places[i] = 0;
       this._mask = places - 1;
       findSecrets();
       for (let i = 0; i < this._used; i++) {
@@ -542,8 +572,8 @@ export struct Map<K, V> {
     if (this._mask == 0) return;
     this._dropEntries();
     unsafe {
-      release(this._entries as Ptr<u8>, (this._mask + 1) / 2 * __size<Entry<K, V>>());
-      release(this._places as Ptr<u8>, (this._mask + 1) * 4);
+      freeBox(this._entries as Ptr<u8>, (this._mask + 1) / 2 * __size<Entry<K, V>>());
+      freeBox(this._places as Ptr<u8>, (this._mask + 1) * 4);
     }
   }
 }
@@ -565,13 +595,46 @@ function findSecrets() {
     if (__threaded()) holdOutput();
     if (amy_load(last) == 0) {
       let found: u64[2];
-      if (getentropy(__address(found[0]) as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
-      // Neither can be 0, and an odd factor keeps every bit.
+      // Neither can be 0, and an odd factor keeps every bit. About one of four spreads keys well enough.
+      while (!spreads(found[1] as i64)) {
+        if (getentropy(__address(found[0]) as Ptr<u8>, 16) != 0) stopNow("the system has no random numbers");
+        found[1] |= 1;
+      }
       secrets[0] = found[0] | 1;
-      amy_store(last, (found[1] | 1) as i64);
+      amy_store(last, found[1] as i64);
     }
     if (__threaded()) releaseOutput();
   }
+}
+
+/// Whether whole numbers with a usual distance, such as 1, 2, 3 or 10, 20, 30, get places far from each other in a map if `mix`
+/// multiplies them by this. The place then moves by the same step from each key to the next. If that is about half of all
+/// places, for example, the keys crowd in two parts, and a map can look at hundreds of places for each. So this calculates how
+/// many keys it takes to come back to less than two places from the first, with Euclid's algorithm. Few are bad. Two, since a
+/// key that is deleted and set again needs a second place.
+function spreads(factor: i64): bool {
+  const distances: i64[8] = [1, 2, 4, 8, 10, 16, 100, 1000];
+  for (const distance of distances) {
+    // For maps with 128 to 4 million places, which are the bits from 32 on, see `Map._first`.
+    for (let bits = 7; bits <= 22; bits++) {
+      // How far the keys are from the first one, in parts of a place: the nearest so far, and the one before it.
+      let before = 1 << (32 + bits);
+      let nearest = factor * distance & (before - 1);
+      let keysBefore = 0;
+      let keys = 1;
+      while (nearest >> 33 != 0) {
+        const times = before / nearest;
+        const rest = before - times * nearest;
+        const more = keysBefore + times * keys;
+        before = nearest;
+        nearest = rest;
+        keysBefore = keys;
+        keys = more;
+      }
+      if (keys * 64 < 1 << bits) return false;
+    }
+  }
+  return true;
 }
 
 /// Multiplies two numbers and mixes the halves of the result, so that every bit depends on every other. From wyhash
@@ -805,7 +868,19 @@ struct Depot {
   /// Where the pages begin that were never used, and how many there are.
   fresh: Ptr<Page>
   left: i64
+  /// Where the large blocks begin, and how many there are. The first one holds a `Large` for each. See `takeLarge`.
+  larges: i64
+  made: i64
+  /// Those that nobody uses and that kept their memory, how many bytes that is, and how many more than `LARGE` it may be.
+  large: Ptr<Large>
+  kept: i64
+  moreKept: i64
+  /// Those whose memory the system has back.
+  bareLarge: Ptr<Large>
 }
+
+/// What is known about a large block: the next one that nobody uses, and how many bytes of it may have memory.
+struct Large { next: Ptr<Large>, used: i64 }
 
 /// Every page starts at a multiple of its size, so the address of a box says which page it is in.
 const PAGE = 65536;
@@ -819,6 +894,9 @@ const PAGES = 16;
 /// Of larger boxes, too few would fit in a page.
 const LARGEST_BOX = 1024;
 const LARGE_BLOCK = 4194304;
+/// So many addresses belong to each block of `takeLarge`, and so much memory is kept in those that nobody uses.
+const LARGE = 67108864;
+const MOST_LARGE = 1024;
 
 /// Whether boxes come from pages. Not in programs that check their own use of memory or tell `amy profile` about it.
 extern function amy_hasPages(): bool;
@@ -850,7 +928,10 @@ function takeBox(size: i64): Ptr<u8> { return present(tryBox(size)); }
 /// The same, or null if there is no memory left.
 function tryBox(size: i64): Ptr<u8> {
   unsafe {
-    if (!amy_hasPages() || size > LARGEST_BOX) return malloc(size);
+    if (!amy_hasPages() || size > LARGEST_BOX) {
+      const large = isLarge(size) ? takeLarge(size) : null;
+      return large == null ? malloc(size) : large;
+    }
     const shelves = amy_shelves();
     if (shelves == null) return firstBox(size);
     const page = shelves[shelfOf(size)].page;
@@ -976,7 +1057,24 @@ function releaseDepot() { unsafe { if (amy_shares()) amy_store(__address(amy_dep
 function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
   unsafe {
     if (size >= LARGE_BLOCK) amy_store(amy_hasGrown(), 1);
-    return present(realloc(memory, size));
+    const large = largeOf(memory);
+    if (large == null) return present(realloc(memory, size));
+    if (size <= LARGE) { note(large, size); return memory; }
+    const other = present(malloc(size));
+    memcpy(other, memory, large[0].used);
+    keepLarge(large);
+    return other;
+  }
+}
+
+/// Gives `used` bytes a block of `size` bytes instead of `room`. Unlike `enlarge`, both can be from a page, and `room` can be 0.
+function resize(memory: Ptr<u8>, room: i64, used: i64, size: i64): Ptr<u8> {
+  unsafe {
+    if (room > LARGEST_BOX && size > LARGEST_BOX || !amy_hasPages() && room > 0) return enlarge(memory, size);
+    const moved = takeBox(size);
+    if (used > 0) memcpy(moved, memory, used);
+    if (room > 0) freeBox(memory, room);
+    return moved;
   }
 }
 
@@ -984,8 +1082,81 @@ function enlarge(memory: Ptr<u8>, size: i64): Ptr<u8> {
 /// without using it again, unless the program says before that it does not need the contents.
 function release(memory: Ptr<u8>, size: i64) {
   unsafe {
+    const large = largeOf(memory);
+    if (large != null) { keepLarge(large); return; }
     if (size >= LARGE_BLOCK && amy_load(amy_hasGrown()) != 0) amy_giveBack(memory, size);
     free(memory);
+  }
+}
+
+/// macOS 27 uses a freed block of more than 2 MiB again only for one of exactly the same size, and keeps the memory of all others.
+/// So these come from one range of addresses, 64 MiB for each. Any of them can take the place of any other, and grows where it
+/// is. Addresses that nobody writes to need no memory.
+function isLarge(size: i64): bool { unsafe { return amy_onMac() && amy_hasPages() && size > 2097152 && size <= LARGE; } }
+
+/// What is known about a block of `takeLarge`, or null for any other. Only the address decides that. So it does not matter
+/// how a block was made, or which size somebody thinks that it has.
+function largeOf(memory: Ptr<u8>): Ptr<Large> {
+  unsafe {
+    if (!amy_onMac() || !amy_hasPages()) return null;
+    const start = amy_load(__address(amy_depot()[0].larges));
+    const at = (memory as i64) - start;
+    return start == 0 || at < 0 || at >= MOST_LARGE * LARGE ? null : __address((amy_pointer(start) as Ptr<Large>)[at / LARGE]);
+  }
+}
+
+/// The other way round: where the block is that this belongs to.
+function blockOf(large: Ptr<Large>): Ptr<u8> {
+  unsafe {
+    const start = amy_load(__address(amy_depot()[0].larges));
+    return amy_pointer(start + ((large as i64) - start) / __size<Large>() * LARGE);
+  }
+}
+
+function note(large: Ptr<Large>, size: i64) { unsafe { if (large[0].used < size) large[0].used = size; } }
+
+/// Null if all are in use, or if the system has no such range. Then `malloc` has to do.
+function takeLarge(size: i64): Ptr<u8> {
+  __noInline();
+  unsafe {
+    mut depot = holdDepot()[0];
+    if (depot.made == 0) {
+      // To read and write, only for this process, and without a promise that there is memory for all of it.
+      const start = mmap(null, MOST_LARGE * LARGE, 3, 0x1042, -1, 0) as i64;
+      depot.made = start == -1 ? MOST_LARGE : 1;
+      if (start != -1) amy_store(__address(depot.larges), start);
+    }
+    let large = depot.large;
+    if (large != null) { depot.large = large[0].next; depot.kept -= large[0].used; }
+    else if (depot.bareLarge != null) {
+      large = depot.bareLarge;
+      depot.bareLarge = large[0].next;
+      depot.moreKept += large[0].used;
+      large[0].used = 0;
+    }
+    else if (depot.made < MOST_LARGE) { large = __address((amy_pointer(depot.larges) as Ptr<Large>)[depot.made]); depot.made += 1; }
+    releaseDepot();
+    if (large == null) return null;
+    note(large, size);
+    return blockOf(large);
+  }
+}
+
+/// Leaves a large block to the next one. How many keep their memory follows the rule for `FEWEST_SPARES`.
+function keepLarge(large: Ptr<Large>) {
+  __noInline();
+  unsafe {
+    mut depot = holdDepot()[0];
+    const stays = depot.kept + large[0].used <= LARGE + depot.moreKept;
+    if (stays) { large[0].next = depot.large; depot.large = large; depot.kept += large[0].used; }
+    releaseDepot();
+    if (stays) return;
+    // That takes long, so not while others wait.
+    amy_giveBack(blockOf(large), large[0].used);
+    holdDepot();
+    large[0].next = depot.bareLarge;
+    depot.bareLarge = large;
+    releaseDepot();
   }
 }
 
@@ -1120,8 +1291,9 @@ function grow<T>(items: Ptr<T>, length: i64, room: i64, least: i64): Memory<T> {
   if (least < 0 || more > 9223372036854775807 / __size<T>()) stopNow("the array is too large");
   unsafe {
     const old = items as Ptr<u8>;
-    // Memory from a page cannot grow where it is.
-    if (room * size > LARGEST_BOX || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
+    // Memory from a page cannot grow where it is, and what becomes large moves once.
+    const stays = room * size > LARGEST_BOX && (!isLarge(more * size) || largeOf(old) != null);
+    if (stays || !amy_hasPages() && room > 0) return { items: enlarge(old, more * size) as Ptr<T>, room: more };
     const moved = takeBox(more * size);
     if (length > 0) memcpy(moved, old, length * size);
     if (room > 0) freeBox(old, room * size);
@@ -1248,6 +1420,70 @@ function splitAt(text: string, byte: u8): string[] {
   return parts;
 }
 
+/// How far a loop over `text.split(separator)` got. The compiler makes no array for it: it calls `startParts`, and then
+/// `endPart` as long as `hasPart`. Remembers the matches of 64 bytes, as looking anew for each part takes longer than copying it.
+struct Parts {
+  from: i64
+  /// The bytes before it are looked at, and `found` has those matches that are still to come.
+  at: i64
+  found: u64
+}
+
+function startParts(separator: string): Parts {
+  if (separator.length == 0) panic("cannot split at an empty string");
+  return { from: 0, at: 0, found: 0 };
+}
+
+function hasPart(text: string, parts: Parts): bool { return parts.from <= text.length; }
+
+/// Where the part ends that starts at `parts.from`, which then is where the next one starts.
+function endPart(text: string, separator: string, mut parts: Parts): i64 {
+  const to = separator.length == 1 ? endAt(text, separator[0], mut parts) : text.indexOf(separator, parts.from) ?? text.length;
+  parts.from = to + separator.length;
+  return to;
+}
+
+function endAt(text: string, byte: u8, mut parts: Parts): i64 {
+  while (parts.found == 0 && parts.at + 64 <= text.length) {
+    unsafe {
+      const block = __address(text._bytes._items[parts.at]);
+      parts.found = amy_matches(block, block, byte, byte);
+    }
+    parts.at += 64;
+  }
+  if (parts.found != 0) {
+    const to = parts.at - 64 + trailingZeros(parts.found);
+    parts.found &= parts.found - 1;
+    return to;
+  }
+  let to = parts.at > parts.from ? parts.at : parts.from;
+  while (to < text.length && text[to] != byte) to++;
+  return to;
+}
+
+function cutPart(text: string, from: i64, to: i64): ref string { return text.slice(from, to); }
+
+/// `text.split(separator).length`.
+function countParts(text: string, separator: string): i64 {
+  let parts = startParts(separator);
+  let count = 0;
+  for (; hasPart(text, parts); count++) endPart(text, separator, mut parts);
+  return count;
+}
+
+/// `text.split(separator)[n]`, without the other parts.
+function partAt(text: string, separator: string, n: i64): ref string {
+  let parts = startParts(separator);
+  let count = 0;
+  while (hasPart(text, parts)) {
+    const from = parts.from;
+    const to = endPart(text, separator, mut parts);
+    if (count == n) return text.slice(from, to);
+    count++;
+  }
+  outside(n, count, false);
+}
+
 function isSpace(byte: u8): bool { return byte == " " || byte >= 9 && byte <= 13; }
 
 function copyText(text: string): string { return text.clone(); }
@@ -1257,6 +1493,10 @@ function copyTextOrNull(text: string | null): string | null { return text == nul
 function sameText(a: string, b: string): bool {
   unsafe { return a.length == b.length && sameBytes(a._bytes._items, b._bytes._items, a.length); }
 }
+
+/// Only one of the two can be null. Making a `T | null` of the other one would copy it.
+function sameOrNull<T>(a: T | null, b: T): bool { return a != null && a == b; }
+function sameAsOrNull<T>(a: T, b: T | null): bool { return b != null && a == b; }
 
 /// Below 0 if `a` comes before `b`, and above 0 if it comes after it. The order of the bytes is that of the characters.
 function compareText(a: string, b: string): i64 {
@@ -1307,8 +1547,8 @@ extend<T> T[] {
   /// items have to be strings or plain data.
   mut fill(value: T) { for (let i = 0; i < this.length; i++) this[i] = value; }
 
-  /// Combines all items into one value, from the first to the last.
-  reduce<U>(combine: (result: U, item: T, index: i64) => U, own start: U): U {
+  /// Combines all items into one value, from the first to the last. `combine` gets the result so far to keep.
+  reduce<U>(combine: (own result: U, item: T, index: i64) => U, own start: U): U {
     let result = start;
     for (let i = 0; i < this.length; i++) result = combine(result, this[i], i);
     return result;
@@ -2068,9 +2308,18 @@ export function parseFloat(text: string): f64 | null {
   if (!found) return null;
   if (at < text.length) {
     if (text[at] != "e" && text[at] != "E") return null;
-    const exponent = parseInt(text.slice(at + 1, text.length));
-    if (exponent == null) return null;
-    power += exponent;
+    at++;
+    const down = at < text.length && text[at] == "-";
+    if (down || at < text.length && text[at] == "+") at++;
+    if (at == text.length) return null;
+    let exponent = 0;
+    for (; at < text.length; at++) {
+      const digit = text[at] - 48;
+      if (digit > 9) return null;
+      // More digits would wrap around to an exponent that looks harmless.
+      if (exponent < 1 << 32) exponent = exponent * 10 + digit;
+    }
+    power += down ? -exponent : exponent;
   }
   if (count <= 19 && power >= -290 && power <= 288) {
     const size = float(digits, power);

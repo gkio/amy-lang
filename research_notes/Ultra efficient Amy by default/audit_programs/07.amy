@@ -1,0 +1,5 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const lines: string[] = [] //!
+for (let i = 0; i < n; i++) lines.push(`line number ${i} of the whole page`) //!
+print(lines.join("\n").length) //!

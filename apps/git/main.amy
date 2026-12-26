@@ -1,0 +1,144 @@
+//! Git, faster where that is possible. What this program does not do itself, the real git does.
+//!
+//!   amygit status [--short | --porcelain | -z] [-uno | -unormal | -uall]
+//!   amygit log --oneline [-n COUNT] [BRANCH]
+//!   amygit rev-list [--count] [-n COUNT] BRANCH
+//!   amygit ...                         runs git
+//!
+//! With `AMYGIT_STRICT=1`, it says why it would run git, and ends with status 3 instead.
+import { exists, readFile, writeOutput } from "fs"
+import { args, quit } from "process"
+import { Shape } from "./commit"
+import { printLog } from "./log"
+import { openStore } from "./objects"
+import { Repo, openRepo, readHead, readRef, small } from "./repo"
+import { Format, Style, describeHead, inLetters, inWords } from "./show"
+import { Untracked, readStatus } from "./status"
+import { HAND_OVER, Name, becomeGit, environment, handOver, isTerminal, parseName } from "./system"
+
+function run(words: string[]) throws {
+  if (words.length > 0 && words[0] == "status") try status(words)
+  else if (words.length > 0 && (words[0] == "log" || words[0] == "rev-list")) try log(words)
+  else throw handOver("a command that only git has")
+}
+
+function log(words: string[]) throws {
+  const isLog = words[0] == "log"
+  let shape = Shape.Name
+  let limit = -1
+  let start = ""
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i]
+    if (word == "--oneline" && isLog) shape = Shape.OneLine
+    else if (word == "--count" && !isLog) shape = Shape.Count
+    else if (word == "-n" && i + 1 < words.length) { i += 1; limit = try countIn(words[i]) }
+    else if (word.startsWith("--max-count=")) limit = try countIn(word.slice(12, word.length))
+    else if (word.startsWith("-n")) limit = try countIn(word.slice(2, word.length))
+    else if (word.startsWith("-") && word.length > 1 && word[1] >= "0" && word[1] <= "9") limit = try countIn(word.slice(1, word.length))
+    else if (!word.startsWith("-") && start == "") start = word.clone()
+    else throw handOver(`the option ${word}`)
+  }
+  if (isLog && shape != Shape.OneLine) throw handOver("the long format")
+  // A terminal gets colors, names of branches and a pager.
+  if (isLog && isTerminal(1)) throw handOver("a log for a terminal")
+  if (!isLog && start == "") throw handOver("no commit")
+  const repo = try openRepo()
+  for (const [name, _] of repo.settings) if (isLog && (name.startsWith("log.") || name.startsWith("format.") || name.startsWith("i18n.") || name.startsWith("color.") || name == "core.abbrev" || name.startsWith("diff."))) throw handOver(name)
+  for (const file of ["shallow", "info/grafts", "refs/replace"]) if (exists(`${repo.shared}/${file}`)) throw handOver(file)
+  if (try exists(`${repo.shared}/packed-refs`) && hasReplaced(repo)) throw handOver("refs/replace")
+  const commit = try findCommit(repo, start == "" ? "HEAD" : start)
+  const store = try openStore(`${repo.shared}/objects`)
+  const useGraph = try repo.isSet("core.commitgraph", true)
+  const count = try printLog(store, commit, shape, limit, useGraph)
+  if (shape == Shape.Count) print(count)
+}
+
+function hasReplaced(repo: Repo): bool throws { return try readFile(`${repo.shared}/packed-refs`).includes(" refs/replace/") }
+
+function countIn(text: string): i64 throws {
+  const count = parseInt(text)
+  if (count == null || count < 0) throw handOver(`the count ${text}`)
+  return count
+}
+
+/// What `HEAD`, 40 digits or a branch lead to. Anything that could mean more than one thing is for git.
+function findCommit(repo: Repo, name: string): Name throws {
+  if (name == "HEAD") {
+    const head = try readHead(repo)
+    if (head.commit == null) throw handOver("no commit yet")
+    return head.commit
+  }
+  const digits = parseName(name)
+  if (digits != null) return digits
+  for (const c of name.bytes()) if (c <= " " || c == "^" || c == "~" || c == ":" || c == "@" || c == "{" || c == "*" || c == "?" || c == "[") throw handOver(`the commit ${name}`)
+  if (try name.includes("..") || exists(name) || exists(`${repo.folder}/${name}`) || isRef(repo, `refs/${name}`) || isRef(repo, `refs/tags/${name}`)) throw handOver(`the commit ${name}`)
+  const own = try readRef(repo, `refs/heads/${name}`)
+  const other = try readRef(repo, `refs/remotes/${name}`)
+  if (own != null && other == null) return own
+  if (own == null && other != null) return other
+  throw handOver(`the commit ${name}`)
+}
+
+function isRef(repo: Repo, name: string): bool throws { return try readRef(repo, name) != null }
+
+function status(words: string[]) throws {
+  let format = Format.Long
+  let untracked = ""
+  for (let i = 1; i < words.length; i++) {
+    switch (words[i]) {
+      case "--porcelain": case "--porcelain=v1": case "--porcelain=1": format = try only(format, Format.Porcelain)
+      case "-s": case "--short": format = try only(format, Format.Short)
+      case "-z": format = try only(format == Format.Porcelain ? Format.Long : format, Format.Zeros)
+      case "-uno": case "--untracked-files=no": untracked = "no"
+      case "-unormal": case "--untracked-files=normal": untracked = "normal"
+      case "-u": case "-uall": case "--untracked-files": case "--untracked-files=all": untracked = "all"
+      default: throw handOver(`the option ${words[i]}`)
+    }
+  }
+  const repo = try openRepo()
+  const isForPeople = format == Format.Long || format == Format.Short
+  if (isForPeople) for (const [name, _] of repo.settings) {
+    const isKnown = name == "color.ui" || name == "color.status"
+    if (name.startsWith("color.") && !isKnown || name.startsWith("status.") && name != "status.showuntrackedfiles" && name != "status.relativepaths"
+      || name.startsWith("advice.") || name.startsWith("column.")) throw handOver(name)
+  }
+  if (untracked == "") untracked = repo.setting("status.showuntrackedfiles") ?? "normal"
+  const mode = untracked == "no" ? Untracked.None : untracked == "all" ? Untracked.All : Untracked.Normal
+  if (mode == Untracked.Normal && untracked != "normal") throw handOver("status.showUntrackedFiles")
+  // This is known to be for git before all files are looked at.
+  const head = format == Format.Long ? try describeHead(repo) : ""
+  const status = try readStatus(repo, mode)
+  // Only the formats for people start at the current folder and have colors.
+  const fromHere = try repo.isSet("status.relativepaths", true)
+  const style: Style = {
+    format, colors: try isForPeople && hasColors(repo), quoted: try repo.isSet("core.quotepath", true), prefix: isForPeople && fromHere ? repo.prefix : "",
+  }
+  const out = format == Format.Long ? `${head}${inWords(status, mode, style, head.includes("\nNo commits yet\n"))}` : inLetters(status, style)
+  if (out != "") try writeOutput(out)
+}
+
+function only(before: Format, next: Format): Format throws {
+  if (before != Format.Long && before != next) throw handOver("two formats")
+  return next
+}
+
+function hasColors(repo: Repo): bool throws {
+  const value = small(repo.setting("color.status") ?? repo.setting("color.ui") ?? "auto")
+  switch (value) {
+    case "always": return true
+    case "never": case "false": case "no": case "off": case "0": return false
+    case "auto": case "true": case "yes": case "on": case "1": return isTerminal(1) && (environment("TERM") ?? "dumb") != "dumb"
+    default: throw handOver(`color.ui = ${value}`)
+  }
+}
+
+const words = args()
+try { run(words) } catch (e) {
+  if (e.code == HAND_OVER) {
+    if (environment("AMYGIT_STRICT") == null) becomeGit(words)
+    printError(`amygit: only git can do this: ${e.message}`)
+    quit(3)
+  }
+  printError(`fatal: ${e.message}`)
+  quit(128)
+}

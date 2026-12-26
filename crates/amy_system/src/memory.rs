@@ -3,6 +3,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_short, c_void};
 use std::fs::File;
 use std::io::{Error, ErrorKind};
 use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -46,6 +48,8 @@ mod system {
     /// All libraries of this process.
     pub const EVERYWHERE: *mut c_void = -2isize as *mut c_void;
     pub const SIGBUS: c_int = 10;
+    pub const PAGES: c_int = 200;
+    pub const PAGE_SIZE: c_int = 29;
     pub type PollCount = c_uint;
 }
 #[cfg(target_os = "linux")]
@@ -55,9 +59,11 @@ mod system {
     pub const UNRESERVED: c_int = 0x4000;
     pub const EVERYWHERE: *mut c_void = std::ptr::null_mut();
     pub const SIGBUS: c_int = 7;
+    pub const PAGES: c_int = 85;
+    pub const PAGE_SIZE: c_int = 30;
     pub type PollCount = c_ulong;
 }
-use system::{ANONYMOUS, EVERYWHERE, PollCount, SIGBUS, UNRESERVED};
+use system::{ANONYMOUS, EVERYWHERE, PAGES, PAGE_SIZE, PollCount, SIGBUS, UNRESERVED};
 
 /// Rust ignores SIGPIPE, and has its own actions for SIGSEGV and SIGBUS. Programs start with the defaults.
 const CHANGED: [c_int; 3] = [13, 11, SIGBUS];
@@ -80,8 +86,7 @@ pub struct Memory {
 // SAFETY: nothing else has the address, so it is like a `Vec<u8>`.
 unsafe impl Send for Memory {}
 
-/// For programs that are in a file. Those that were just compiled go into a `Room`.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// For programs that come from another process. Those that were just compiled go into a `Room`.
 impl Memory {
     pub fn new(size: usize) -> Option<Memory> {
         map(size, PRIVATE).map(|start| Memory { start: start.cast(), size })
@@ -120,6 +125,11 @@ impl Drop for Memory {
         // SAFETY: `new` got it, and nothing that borrows it is left.
         unsafe { munmap(self.start.cast(), self.size) };
     }
+}
+
+/// Whether the system runs what a program wrote into memory. Some are set up not to.
+pub fn can_have_code() -> bool {
+    Memory::new(PAGE).is_some_and(|memory| memory.into_code(PAGE).is_ok())
 }
 
 /// Machine code that can run.
@@ -274,11 +284,44 @@ pub fn open_mathematics() -> bool {
     true
 }
 
+/// Libraries of the system. Only a linker knows where to look for others.
+pub struct Libraries(#[cfg(target_os = "macos")] Vec<Library>);
+
+impl Libraries {
+    /// Opens those with these names, or returns `None` if one is not of the system.
+    pub fn open(names: &[String]) -> Option<Libraries> {
+        // Here, clang would look for them in other folders first.
+        let elsewhere = !names.is_empty() && std::env::var_os("LIBRARY_PATH").is_some();
+        if elsewhere { None } else { Self::of_the_system(names) }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn of_the_system(names: &[String]) -> Option<Libraries> {
+        let system = |path: String| open(&CString::new(path).ok()?);
+        let named = |name: &String| system(format!("/usr/lib/lib{name}.dylib")).or_else(|| system(format!("/System/Library/Frameworks/{name}.framework/{name}")));
+        // Every process has the first one already.
+        [open(c"/usr/lib/libSystem.B.dylib")].into_iter().chain(names.iter().map(named)).collect::<Option<_>>().map(Libraries)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn of_the_system(names: &[String]) -> Option<Libraries> {
+        names.iter().all(|name| name == "m" && open_mathematics()).then_some(Libraries())
+    }
+
+    /// The address of a C function in one of them.
+    pub fn function(&self, name: &CStr) -> Option<u64> {
+        #[cfg(target_os = "macos")]
+        return self.0.iter().find_map(|library| function_of(library, name));
+        #[cfg(not(target_os = "macos"))]
+        function(name)
+    }
+}
+
 /// A library that is open for as long as the process lasts.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub struct Library(*mut c_void);
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub fn open(path: &CStr) -> Option<Library> {
     unsafe extern "C" {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
@@ -290,7 +333,7 @@ pub fn open(path: &CStr) -> Option<Library> {
 }
 
 /// The address of a C function in a library.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[cfg(target_os = "macos")]
 pub fn function_of(library: &Library, name: &CStr) -> Option<u64> {
     // SAFETY: the text ends with a zero, and nothing closes a library.
     let address = unsafe { dlsym(library.0, name.as_ptr()) };
@@ -314,6 +357,44 @@ pub fn is_running(process: u32) -> bool {
     const NOTHING: c_int = 0;
     // SAFETY: this only asks.
     unsafe { kill(process as c_int, NOTHING) == 0 || Error::last_os_error().kind() == ErrorKind::PermissionDenied }
+}
+
+/// From now on, the system ends this process as soon as it uses a file, the network, another process or anything else outside of
+/// itself, instead of doing that. It can still use its memory, and what is open. Returns whether that works: not inside of
+/// another sandbox.
+#[cfg(target_os = "macos")]
+pub fn shut_in() -> bool {
+    // The last one is for `sandbox_init` itself.
+    const RULES: &CStr = c"(version 1)(deny default (with send-signal SIGKILL))(allow signal (target self))(allow mach-priv-host-port)";
+    // Apple advises against it, so it may be gone one day.
+    let Some(address) = function(c"sandbox_init") else { return false };
+    // If it does not work, it also prints that, which nobody wants to know.
+    let (Ok(nothing), Ok(errors)) = (File::options().write(true).open("/dev/null"), std::io::stderr().as_fd().try_clone_to_owned()) else { return false };
+    let mut problem: *mut c_char = std::ptr::null_mut();
+    // SAFETY: that is its type in `sandbox.h`, and the text ends with a zero. The files are open.
+    unsafe {
+        let start: unsafe extern "C" fn(*const c_char, u64, *mut *mut c_char) -> c_int = std::mem::transmute(address);
+        dup2(nothing.as_raw_fd(), 2);
+        let works = start(RULES.as_ptr(), 0, &mut problem) == 0;
+        dup2(errors.as_raw_fd(), 2);
+        works
+    }
+}
+
+/// How much memory this computer has, in bytes.
+pub fn size() -> u64 {
+    unsafe extern "C" {
+        fn sysconf(name: c_int) -> std::ffi::c_long;
+    }
+    // SAFETY: these only ask.
+    let (pages, page) = unsafe { (sysconf(PAGES), sysconf(PAGE_SIZE)) };
+    pages.max(0) as u64 * page.max(0) as u64
+}
+
+/// Ends this process at once, whatever its other threads are doing.
+pub fn exit_now(status: i32) -> ! {
+    // SAFETY: nothing comes after it.
+    unsafe { _exit(status) }
 }
 
 /// What a C function was given to read.
@@ -389,4 +470,24 @@ pub fn wait_for(file: BorrowedFd, time: Duration) -> Result<bool, Error> {
         -1 if Error::last_os_error().kind() != ErrorKind::Interrupted => Err(Error::last_os_error()),
         found => Ok(found > 0),
     }
+}
+
+/// `amy test` relies on this: a helper that does more than calculate ends, and nobody else notices anything.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_process_that_is_shut_in_cannot_open_files() {
+    let ends = |run: fn()| {
+        let shut_in = || {
+            if !shut_in() {
+                return 2;
+            }
+            run();
+            0
+        };
+        // SAFETY: the copy only needs memory, which macOS makes sure of when it copies a process with threads.
+        let copy = unsafe { fork_and(std::io::stdout().as_fd(), shut_in) };
+        copy.and_then(|mut copy| copy.wait()).unwrap()
+    };
+    assert_eq!(ends(|| drop(std::hint::black_box(vec![1; 1 << 20]))).code(), Some(0));
+    assert_eq!(ends(|| drop(File::open("/dev/null"))).signal(), Some(KILLED));
 }

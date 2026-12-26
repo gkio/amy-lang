@@ -73,6 +73,7 @@ impl Checker<'_> {
                     if let Some(result) = self.chain_end(base, name, args, span)? {
                         return Ok(result);
                     }
+                    let map = base;
                     let mut base = match self.expr(base, None) {
                         // It is a chain, and a chain has no such method.
                         Err(mut unused) if unused.msg == super::iterate::UNUSED => {
@@ -88,7 +89,10 @@ impl Checker<'_> {
                         && let Some(parts) = self.text_parts(only)
                     {
                         self.require_mutable(&mut base, true)?;
-                        return self.append_parts(base, parts, None, span);
+                        return self.append_parts(base, parts, Vec::new(), span);
+                    }
+                    if name.text() == "set" && let Some(update) = self.update(&base, map, args, at, span)? {
+                        return Ok(update);
                     }
                     if self.holds_function(&base, name) {
                         let function = self.field(base, name, at)?;

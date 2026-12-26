@@ -1,0 +1,9 @@
+import { test } from "test"
+import { pullOf } from "./fetch"
+
+function read(text: string): string { const pull = pullOf(text); return pull == null ? "" : pull.url() }
+
+test("takes addresses as people paste them", t => {
+  for (const text of [" github.com/a/b.c/pull/12 ", "a/b.c#12", "https://github.com/a/b.c/pull/12/files#diff-1"]) t.is(read(text), "https://github.com/a/b.c/pull/12")
+  for (const text of ["", "a/b", "https://github.com/a/b/issues/1", "-x/b#1", "a/b;c#1"]) t.is(read(text), "")
+})

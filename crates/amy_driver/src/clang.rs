@@ -1,6 +1,5 @@
 //! `clang`, which turns LLVM IR into programs.
 use amy_codegen::Mode;
-use amy_codegen::units::Unit;
 use amy_common::look;
 use amy_common::target::Target;
 use std::ffi::OsString;
@@ -85,6 +84,31 @@ pub fn link_arguments(libraries: &[String]) -> Vec<String> {
     told.iter().map(|library| format!("-l{library}")).collect()
 }
 
+/// Has the first call of something in these frameworks load them, and not the start of the program. The module names them as
+/// well, but cannot say this: the linker would believe it and forget to load them. `loads_late` says whether it did all of it.
+pub fn late(frameworks: &[String]) -> Vec<String> {
+    frameworks.iter().map(|name| format!("-Wl,-delay_framework,{name}")).collect()
+}
+
+/// Whether a program has the code that loads a framework before a call, and is for macOS 15 or later, the first one that knows this.
+pub fn loads_late(program: &Path) -> bool {
+    const SEGMENT: usize = 0x19;
+    const MADE_FOR: usize = 0x32;
+    let bytes = std::fs::read(program).unwrap_or_default();
+    let word = |at: usize| bytes.get(at..at + 4).map_or(0, |word| u32::from_le_bytes(word.try_into().expect("these are four")) as usize);
+    let (mut at, mut loads, mut knows) = (32, false, false);
+    let commands = if word(0) == 0xfeed_facf { word(16) } else { 0 };
+    for _ in 0..commands {
+        match word(at) {
+            SEGMENT => loads |= (0..word(at + 64)).any(|i| bytes.get(at + 72 + i * 80..).is_some_and(|section| section.starts_with(b"__delay_stubs\0"))),
+            MADE_FOR => knows = word(at + 12) >= 15 << 16,
+            _ => {}
+        }
+        at += word(at + 4);
+    }
+    loads && knows
+}
+
 /// Starts `clang`, which then waits for the IR to make `output` from.
 pub fn start(clang: &mut Command, output: &Path, libraries: &[String]) -> Result<Child, String> {
     // The linker takes from a library what it knows by then to be missing, so they come last.
@@ -98,27 +122,10 @@ pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
     end(clang, written)
 }
 
-/// Compiles the units of a program at the same time, each into a file next to `output`, and has `linker` make `output` of them.
-pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, output: &Path, libraries: &[String]) -> Result<(), String> {
-    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", output.display()).into()).collect();
-    let started: Vec<_> = objects.iter().map(|object| start(command(mode).arg("-c"), object, &[])).collect();
-    // It reads everything before it starts to work, so none of them waits for long.
-    let given = started.into_iter().zip(units).map(|(clang, unit)| {
-        let mut clang = clang?;
-        let mut input = clang.stdin.take().expect("`start` makes a pipe");
-        let written = unit.iter().try_for_each(|part| input.write_all(part.as_bytes()));
-        Ok((clang, written))
-    });
-    let given: Vec<Result<_, String>> = given.collect();
-    let ended: Vec<Result<(), String>> = given.into_iter().map(|given| given.and_then(|(clang, written)| end(clang, written))).collect();
-    let made = ended.into_iter().collect::<Result<(), String>>().and_then(|()| {
-        let linker = linker.args(&objects).arg("-o").arg(output).args(link_arguments(libraries)).stdin(Stdio::null()).stderr(Stdio::piped()).spawn();
-        end(linker.map_err(|e| look::error(&format!("cannot run clang: {e}")))?, Ok(()))
-    });
-    for object in &objects {
-        let _ = std::fs::remove_file(object);
-    }
-    made
+/// Has `linker` make `output` of several object files.
+pub fn link_all(linker: &mut Command, objects: &[PathBuf], output: &Path, libraries: &[String]) -> Result<(), String> {
+    let linker = linker.args(objects).arg("-o").arg(output).args(link_arguments(libraries)).stdin(Stdio::null()).stderr(Stdio::piped()).spawn();
+    end(linker.map_err(|e| look::error(&format!("cannot run clang: {e}")))?, Ok(()))
 }
 
 /// Waits for a clang that has all of its input.

@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function risky(i: i64): i64 throws { if (i % 2 == 0) throw new Error(`the number ${i} is even, which is bad`); return i } //!
+let total = 0
+for (let i = 0; i < n; i++) total += try risky(i) catch 0 //!
+print(total)

@@ -59,8 +59,8 @@ try {
     store(built, out.startsWith("/") ? out : `${built.root}/${out}`)
     let total = 0
     for (const output of built.outputs) {
-      total += output.text.length
-      print(`${out}/${output.path}  ${(output.text.length as f64 / 1000.0).toString()} kB`)
+      total += output.size
+      print(`${out}/${output.path}  ${(output.size as f64 / 1000.0).toString()} kB`)
     }
     print(`${built.modules} modules in ${built.outputs.length} files, ${total / 1000} kB, ${(now() - start) / 1000000} ms`)
     // The system frees all of it at once.

@@ -1276,6 +1276,7 @@ export struct Screen {
       ui.width = width as f64;
       ui.height = height as f64;
       ui.still = true;
+      ui.checks = getenv("AMY_UI_CHECK\0"._bytes._items) != null;
       return { _ui: ui };
     }
   }
@@ -1417,6 +1418,9 @@ export struct Screen {
   /// How many boxes were laid out with a style sheet. One counts again whenever it is tried with another size.
   boxes(): i64 { return this._ui.counts.boxes; }
 
+  /// How often everything got its place. A picture in which a sheet only turns, moves, fades or colors something does not count.
+  layouts(): i64 { return this._ui.counts.layouts; }
+
   /// Everything in the window as a screen reader gets it, and where it is: one line for each, with those inside of a
   /// block further to the right.
   format(mut out: string) {
@@ -1481,6 +1485,7 @@ function openKit(): Ptr<Kit> throws {
   }
 }
 
+extern function getenv(name: Ptr<u8>): Ptr<u8>;
 extern function amy_call as amy_close(code: Ptr<u8>, kit: Ptr<u8>, unused: Ptr<u8>): void;
 
 function closeKit(own: Ptr<u8>, unused: Ptr<u8>) {
@@ -1498,7 +1503,7 @@ function useFonts(ui: Ptr<Ui>, kit: Ptr<Kit>) {
   unsafe {
     ui[0].texts.shape = kit == null ? __codeHere(shapePlain(null, null)) : __codeHere(shape(null, null));
     ui[0].texts.fonts = kit == null ? null : __address(kit[0].fonts) as Ptr<u8>;
-    ui[0].texts.forget(true);
+    ui[0].texts.forget();
   }
 }
 

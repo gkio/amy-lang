@@ -6,13 +6,15 @@ use amy_codegen::{Mode, Generated};
 use amy_common::look;
 use amy_common::stack::on_big_stack;
 use amy_common::target::Target;
-use amy_driver::{Input, cache, clang, recorded, web};
+use amy_driver::{Input, cache, clang, recorded, units, web};
 use amy_driver::loader::Loads;
 use amy_system::heap;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use amy_driver::object;
 use std::convert::Infallible;
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
+use std::fmt::Display;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -27,8 +29,11 @@ const USAGE: &str = "usage:
   amy watch <file.amy> [args...]   run, and again whenever a file of the program changes. It compiles
                                    without optimizing, to start sooner
   amy test [file or folder]        run tests: a file, or every `*.test.amy` in a folder and those inside it
+  amy test --one-by-one [folder]   the same, but never two files at the same time, also if they only calculate
   amy bench <file.amy> [args...]   say which of two functions is faster, for programs that import `bench`
   amy build <file.amy> [-o <out>]  compile to a native binary
+  amy build --quick <file.amy>     the same, on several processors. A large program is there two to four times sooner,
+                                   but can be a few percent slower, so leave it out for what others get
   amy build --wasm <file.amy>      make a folder with a web page that runs the program, for any web server
   amy run --wasm <file.amy>        run it as WebAssembly in Node, which has no windows
   amy record <file.amy> [args...]  run, and keep what the program does often. `amy record --more` adds to it
@@ -72,6 +77,7 @@ fn main() -> ExitCode {
         // Not for people: how `run` and `watch` start what they compiled.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         ["load", ref program @ ..] if !program.is_empty() => object::run(program).map(|never| match never {}),
+        ["run-packed", ref program @ ..] if !program.is_empty() => run_packed(program).map(|never| match never {}),
         ["version" | "--version" | "-V"] => {
             println!("{}", version());
             return ExitCode::SUCCESS;
@@ -88,8 +94,7 @@ fn main() -> ExitCode {
         }
         ["run", file, ref rest @ ..] => run(Input::File(file), mode, rest).map(|never| match never {}),
         ["watch", file, ref rest @ ..] => watch::watch(file, soon, rest).map(|never| match never {}),
-        ["test"] => amy_test_runner::test(None, soon),
-        ["test", path] if !path.starts_with('-') => amy_test_runner::test(Some(path), soon),
+        ["test", ref rest @ ..] if let Some((path, alone)) = tests(rest) => amy_test_runner::test(path, soon, alone),
         ["bench", file, ref rest @ ..] => amy_profiler::bench(file, rest),
         ["build", ref options @ ..] => match Build::read(options, mode) {
             Ok(build) => build.run().map(|()| ExitCode::SUCCESS),
@@ -122,6 +127,16 @@ fn main() -> ExitCode {
         look::show(&report);
         ExitCode::FAILURE
     })
+}
+
+/// What `amy test` should run, and whether no two files at the same time. `None` if that makes no sense.
+fn tests<'a>(args: &[&'a str]) -> Option<(Option<&'a str>, bool)> {
+    let (alone, args) = args.split_first().filter(|(first, _)| **first == "--one-by-one").map_or((false, args), |(_, rest)| (true, rest));
+    match args {
+        [] => Some((None, alone)),
+        [path] if !path.starts_with('-') => Some((Some(path), alone)),
+        _ => None,
+    }
 }
 
 fn usage() -> ExitCode {
@@ -192,6 +207,8 @@ struct Build<'a> {
     cpu: Option<&'a str>,
     target: Target,
     recorded: bool,
+    /// In units, see `units.rs`.
+    quick: bool,
     kind: Kind,
     identity: Option<&'a str>,
     profile: Option<&'a str>,
@@ -208,7 +225,7 @@ enum Kind {
 impl<'a> Build<'a> {
     /// Options come first, in any order.
     fn read(mut args: &[&'a str], mode: Mode) -> Result<Build<'a>, String> {
-        let mut build = Build { file: "", output: None, mode, cpu: None, target: Target::HERE, recorded: false, kind: Kind::Program, identity: None, profile: None };
+        let mut build = Build { file: "", output: None, mode, cpu: None, target: Target::HERE, recorded: false, quick: false, kind: Kind::Program, identity: None, profile: None };
         while let [option, rest @ ..] = args
             && option.starts_with("--")
         {
@@ -221,6 +238,7 @@ impl<'a> Build<'a> {
                 Some(("--notarize", name)) => { build.profile = Some(name); continue }
                 None if *option == "--wasm" => { build.target = Target::WEB; continue }
                 None if *option == "--recorded" => { build.recorded = true; continue }
+                None if *option == "--quick" => { build.quick = true; continue }
                 None if *option == "--library" => Kind::Library,
                 None if *option == "--app" => Kind::App,
                 None if *option == "--dmg" => Kind::Disk,
@@ -240,6 +258,9 @@ impl<'a> Build<'a> {
         };
         if build.target != Target::HERE && (build.kind != Kind::Program || build.recorded) {
             return Err("`--target` is for programs, without `--library`, `--app`, `--dmg` and `--recorded`".into());
+        }
+        if build.quick && (build.target != Target::HERE || build.kind != Kind::Program || mode != Mode::Fast || build.cpu.is_some() || build.recorded) {
+            return Err("`--quick` is for programs of this computer, without any other option".into());
         }
         if build.target.web() && (mode != Mode::Fast || build.cpu.is_some()) {
             return Err("programs for the web are built without `--sanitize` and `--cpu`".into());
@@ -280,32 +301,59 @@ impl<'a> Build<'a> {
 
     /// `more` is for clang.
     fn compile(&self, output: &Path, more: &[OsString]) -> Result<(), String> {
-        let (compiled, mut clang) = if self.kind == Kind::Library {
-            (on_big_stack(|| amy_driver::compile_library(self.file, self.mode))?, clang::library(self.mode, output))
-        } else {
-            let compiled = on_big_stack(|| amy_driver::compile_for(self.target, Input::File(self.file), self.mode, &mut Vec::new()))?;
-            (compiled, clang::command_for(self.mode, self.target))
+        let is_library = self.kind == Kind::Library;
+        let compiled = on_big_stack(|| match is_library {
+            true => amy_driver::compile_library(self.file, self.mode),
+            false => amy_driver::compile_for(self.target, Input::File(self.file), self.mode, &mut Vec::new()),
+        })?;
+        let recorded = self.recorded.then(|| recorded::flag(self.file, &compiled)).transpose()?;
+        let Generated { ir, libraries, late, .. } = compiled;
+        let clang = || {
+            let mut clang = if is_library { clang::library(self.mode, output) } else { clang::command_for(self.mode, self.target) };
+            // On ARM, `-march` takes the version of the architecture.
+            clang.args(&recorded).args(self.cpu.map(|name| format!("{}={name}", if self.target.arm { "-mcpu" } else { "-march" })));
+            clang
         };
-        if self.recorded {
-            clang.arg(recorded::flag(self.file, &compiled)?);
-        }
-        let Generated { ir, libraries, .. } = compiled;
-        // On ARM, `-march` takes the version of the architecture.
-        clang.args(self.cpu.map(|name| format!("{}={name}", if self.target.arm { "-mcpu" } else { "-march" })));
         if self.target.linux() && !Target::HERE.linux() {
             let object = output.with_extension(format!("{}.o", std::process::id()));
-            let made = clang::finish(clang::start(clang.arg("-c"), &object, &[])?, &ir);
+            let made = clang::finish(clang::start(clang().arg("-c"), &object, &[])?, &ir);
             let linked = made.and_then(|()| clang::link_with_zig(self.target, &object, output, &libraries));
             let _ = std::fs::remove_file(&object);
             return linked;
         }
-        clang::finish(clang::start(clang.args(more), output, &libraries)?, &ir)
+        if self.quick && units::are_worth_it(&ir) {
+            // Not next to the program, since nobody would delete them there if a signal ends this.
+            let folder = std::env::temp_dir().join(format!("amy-build.{:016x}", RandomState::new().hash_one(())));
+            std::fs::create_dir(&folder).map_err(|e| look::error(&format!("cannot create {}: {e}", folder.display())))?;
+            let made = units::compile(&ir, self.mode, &mut clang(), &folder.join("unit"), output, &libraries);
+            let _ = std::fs::remove_dir_all(&folder);
+            // Otherwise it is compiled in one piece, which works or says what is wrong.
+            if made.is_ok() {
+                return Ok(());
+            }
+        }
+        if !late.is_empty() {
+            let made = clang::finish(clang::start(clang().args(more).args(clang::late(&late)), output, &libraries)?, &ir);
+            if made.is_ok() && clang::loads_late(output) {
+                return Ok(());
+            }
+            // An older linker, or a program for an older macOS. Then the frameworks are loaded at the start.
+        }
+        clang::finish(clang::start(clang().args(more), output, &libraries)?, &ir)
     }
 }
 
 fn record(file: &str, args: &[&str], more: bool) -> Result<ExitCode, String> {
     let ended = recorded::record(&compile(file, Mode::Fast, &mut Vec::new())?, args, more)?;
     Ok(ExitCode::from(ended.code().map_or(1, |code| code as u8)))
+}
+
+/// Runs what `amy_native` packed. `args` are the file with that and then the arguments of the program.
+fn run_packed(args: &[&str]) -> Result<Infallible, String> {
+    let failed = |e: &dyn Display| look::error(&format!("cannot run {}: {e}", args[0]));
+    let program = std::fs::read(args[0]).map_err(|e| failed(&e))?;
+    let args: Vec<CString> = args.iter().map(|a| CString::new(*a).expect("arguments contain no zero")).collect();
+    amy_native::run(program, &args).map_err(|e| failed(&e))
 }
 
 fn run(input: Input<'_>, mode: Mode, args: &[&str]) -> Result<Infallible, String> {

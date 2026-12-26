@@ -465,7 +465,7 @@ function connectWindow(page) {
 
 /// The fonts, by the number that the program knows them by. A letter is a number too: its place in `letters`.
 const fonts = [];
-const forgetFonts = () => { for (const font of fonts) { font.words.clear(); font.wide.clear(); font.metrics = null; } };
+const forgetFonts = () => { for (const font of fonts) { font.words.clear(); font.older.clear(); font.wide.clear(); font.metrics = null; } };
 /// Scripts whose letters change with those around them, so that a word is only right as a whole.
 const JOINED = /[\u0590-\u08ff\u0900-\u109f\u1780-\u17ff\u1800-\u18af\ufb1d-\ufdff\ufe70-\ufeff]/;
 const FROM_RIGHT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
@@ -473,6 +473,8 @@ const FROM_RIGHT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
 const WIDE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]|\p{Extended_Pictographic}/u;
 const NOT_FIRST = /^[、。，．・：；？！゛゜ヽヾゝゞ々ー）］｝」』】〕〉》〙〗〟’”ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ)\]}!?,.:;%]/;
 const NOT_LAST = /[（［｛「『【〔〈《〘〖〝‘“(\[{$£¥]$/;
+/// Letters between which a long word can be measured in parts: what they look like does not depend on others far away.
+const PLAIN = /^[\x20-\x7e]$/;
 const COLORED = /\p{Emoji_Presentation}|\ufe0f/u;
 const splitter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 const lettersIn = text => /^[\x20-\x7e\u00a0-\u02ff\u0370-\u0482\u048a-\u0530]*$/.test(text) || !splitter ? [...text] : Array.from(splitter.segment(text), part => part.segment);
@@ -498,13 +500,24 @@ function connectFonts(page) {
     const back = FROM_RIGHT.test(word);
     const whole = JOINED.test(word) ? word.trimEnd() : "";
     pen.font = font.css;
-    const total = pen.measureText(word).width;
     const found = [];
     let [byte, text, before] = [0, "", 0];
+    // Where `text` begins, and how many letters it has.
+    let [from, count] = [0, 0];
+    const plain = letter => PLAIN.test(letter) || WIDE.test(letter);
     letters.forEach((letter, i) => {
+      // Measuring all of a long word for each of its letters would take the square of its length. So it goes on with the last four, which
+      // is enough for a ligature and for letters that move closer together. Browsers also add up widths with 32 bits: 4,000 letters are off
+      // by more than a point, and parts are not.
+      if (count >= 32 && !whole && plain(letter) && letters.slice(i - 4, i).every(plain)) {
+        text = letters.slice(i - 4, i).join("");
+        from = before - (pen.measureText(text).width - widthOf(font, letters[i - 1]));
+        count = 4;
+      }
       text += letter;
+      count += 1;
       // How far it is from the first one, with what the font says about each two of them.
-      const at = i === 0 ? 0 : whole ? before : Math.max(pen.measureText(text).width - widthOf(font, letter), before);
+      const at = i === 0 ? 0 : whole ? before : Math.max(from + pen.measureText(text).width - widthOf(font, letter), before);
       if (i > 0) found[i - 1].width = at - found[i - 1].at;
       const ends = i > 0 && (/[-\u2010\u2013\u2014\u200b/]$/.test(letters[i - 1]) && !/^\d/.test(letter) || WIDE.test(letter) || WIDE.test(letters[i - 1])) && !NOT_FIRST.test(letter) && !NOT_LAST.test(letters[i - 1]);
       // A word whose letters are joined is drawn with the first of them. The others only say where the cursor can be.
@@ -513,8 +526,17 @@ function connectFonts(page) {
       byte += encoder.encode(letter).length;
       before = whole ? pen.measureText(text).width : at;
     });
-    if (found.length > 0) found.at(-1).width = total - found.at(-1).at;
+    if (found.length > 0) found.at(-1).width = from + pen.measureText(text).width - found.at(-1).at;
     return { found, bytes: byte };
+  };
+  /// Words come again and again, so each is only measured once. After 10,000, a new map begins, and what is still used moves over from the
+  /// old one. So a text with more words than that does not lose any of them.
+  const knownWord = (font, word) => {
+    let known = font.words.get(word);
+    if (known) return known;
+    known = font.older.get(word) ?? (word === "\n" ? { found: [{ number: 65535, kind: 8, byte: 0, width: 0 }], bytes: 1 } : wordOf(font, word));
+    font.words.set(word, known);
+    return known;
   };
 
   return {
@@ -525,7 +547,7 @@ function connectFonts(page) {
       names.push(mono ? 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace' : "system-ui, sans-serif");
       const css = `${italic ? "italic " : ""}${weight} ${height}px ${names.join(", ")}`;
       let number = fonts.findIndex(font => font.css === css);
-      if (number < 0) { number = fonts.length; fonts.push({ css, words: new Map(), wide: new Map(), letters: [], numbers: new Map(), metrics: null }); }
+      if (number < 0) { number = fonts.length; fonts.push({ css, words: new Map(), older: new Map(), wide: new Map(), letters: [], numbers: new Map(), metrics: null }); }
       // Rounded to whole points, so of a font that is large.
       if (!fonts[number].metrics) {
         pen.font = css.replace(`${height}px`, "1000px");
@@ -540,13 +562,8 @@ function connectFonts(page) {
     ui_shape(number, at, size, into) {
       const font = fonts[number];
       const text = page.text(at, size);
-      // Words come again and again, so each is only measured once.
-      if (font.words.size > 20000) font.words.clear();
-      const words = text.match(/\n|[^\s\n]*[^\S\n]*/g).filter(word => word !== "").map(word => {
-        let known = font.words.get(word);
-        if (!known) { known = word === "\n" ? { found: [{ number: 65535, kind: 8, byte: 0, width: 0 }], bytes: 1 } : wordOf(font, word); font.words.set(word, known); }
-        return known;
-      });
+      if (font.words.size > 10000) { font.older = font.words; font.words = new Map(); }
+      const words = text.match(/\n|[^\s\n]*[^\S\n]*/g).filter(word => word !== "").map(word => knownWord(font, word));
       const total = words.reduce((sum, word) => sum + word.found.length, 0);
       const room = page.room(total * 16);
       const [whole, parts] = [new Int32Array(page.memory.buffer, room, total * 4), new Float32Array(page.memory.buffer, room, total * 4)];

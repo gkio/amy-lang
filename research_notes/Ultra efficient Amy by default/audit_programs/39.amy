@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const words: string[] = []
+for (let i = 0; i < n; i++) words.push("a text that gets longer " + ".".repeat(i % 50))
+let longest = ""
+for (const w of words) if (w.length >= longest.length) longest = w //!
+print(longest.length)

@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function line(text: string, prefix: string = "a prefix of more than 23 bytes: "): i64 { return prefix.length + text.length }
+let total = 0
+for (let i = 0; i < n; i++) total += line("x") //!
+print(total)

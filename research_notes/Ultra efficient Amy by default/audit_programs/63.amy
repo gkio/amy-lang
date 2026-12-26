@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function isKeyword(word: string): bool { const all = ["if", "else", "while", "for", "return", "break", "continue", "function", "struct", "const", "let", "import"]; return all.includes(word) } //!
+let total = 0
+for (let i = 0; i < n; i++) if (isKeyword("return")) total++ //!
+print(total)

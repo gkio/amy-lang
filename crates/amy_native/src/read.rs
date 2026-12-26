@@ -2,6 +2,7 @@
 //!
 //! What needs no code of its own is gone afterwards: taking values apart and putting them together, adding a constant to an
 //! address, and making an unsigned number wider. Every number is kept in 64 bits, and those it does not use are zero.
+use super::cpu::RESULT_ADDRESS;
 use amy_ast::intern::Map;
 use std::ops::Range;
 
@@ -62,6 +63,12 @@ impl Type {
 
     pub fn parts(&self) -> &[Scalar] {
         &self.parts[..self.count as usize]
+    }
+
+    /// The parts, and how C passes them.
+    fn roles(&self, result: Option<u8>) -> impl Iterator<Item = (Scalar, Role)> + '_ {
+        let role = move |n| if n == 0 { Role::First(u32::from(self.count)) } else { Role::Other };
+        self.parts().iter().enumerate().map(move |(n, part)| (*part, result.map_or_else(|| role(n), Role::Result)))
     }
 
     /// The parts, and where each is in memory.
@@ -168,9 +175,21 @@ impl Test {
     }
 }
 
+/// How C passes a number, which can be a part of a struct.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Role {
+    /// The first of this many that belong together: they are all in registers or all on the stack.
+    First(u32),
+    /// One of the others.
+    Other,
+    /// It has this register, and does not count as an argument: the address for a result.
+    Result(u8),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Argument {
     pub ty: Scalar,
+    pub role: Role,
     pub operand: Operand,
     /// C wants to see the sign in all bits of a small number.
     pub signed: bool,
@@ -254,7 +273,7 @@ impl Life {
 
 /// What C passes to a function and expects from it.
 pub struct FromC {
-    pub parameters: Vec<Scalar>,
+    pub parameters: Vec<(Scalar, Role)>,
     /// Whether the sign has to be in all bits of the result.
     pub signed: bool,
     pub result: Type,
@@ -492,6 +511,13 @@ impl<'a> Reader<'a> {
 
     fn ty(&mut self) -> Option<Type> {
         self.spaces();
+        if self.symbol(b'[').is_some() {
+            let count = self.count().filter(|count| *count as usize <= MOST)? as u8;
+            self.word(b"x").then_some(())?;
+            let item = self.scalar()?;
+            self.symbol(b']')?;
+            return Some(Type { parts: [item; MOST], count, fields: std::array::from_fn(|field| count.min(field as u8)) });
+        }
         if self.peek() != b'{' {
             return match self.name() {
                 b"void" => Some(Type::VOID),
@@ -856,16 +882,16 @@ impl<'a> Reader<'a> {
         while self.symbol(b')').is_none() {
             let ty = self.ty()?;
             if let Symbol::ForC(_) = symbol {
-                parameters.extend_from_slice(ty.parts());
-            }
-            // Promises for LLVM, up to the name.
-            while self.peek() != b'%' {
-                if self.peek() == b'\n' {
-                    return None;
+                // What C passes and in which way depends on these, so nothing unknown may be among them.
+                let (result, _) = self.promises()?;
+                parameters.extend(ty.roles(result));
+                self.spaces();
+            } else {
+                while !matches!(self.peek(), b'%' | b'\n') {
+                    self.at += 1;
                 }
-                self.at += 1;
             }
-            self.at += 1;
+            self.symbol(b'%')?;
             let name = self.name();
             self.make(f, name, ty);
             self.comma();
@@ -925,6 +951,40 @@ impl<'a> Reader<'a> {
                 self.at += 1;
             }
         }
+    }
+
+    /// What is said about an argument or parameter after its type: the register, if it is the address for a result of C, and
+    /// whether C wants a small number with its sign. Stops at the first unknown word.
+    fn promises(&mut self) -> Option<(Option<u8>, bool)> {
+        let result = self.result_address()?;
+        let mut signed = false;
+        loop {
+            if self.word(b"signext") {
+                signed = true;
+            } else if self.word(b"align") {
+                self.count()?;
+            } else if self.word(b"alignstack") {
+                self.symbol(b'(')?;
+                self.count()?;
+                self.symbol(b')')?;
+            } else if !(self.word(b"zeroext") || self.word(b"noalias") || self.word(b"nocapture")) {
+                return Some((result, signed));
+            }
+        }
+    }
+
+    /// The register for an address where a C function puts its result, if this is one. Fails for what no register is for.
+    fn result_address(&mut self) -> Option<Option<u8>> {
+        if self.word(b"byval") {
+            return None;
+        }
+        if !self.word(b"sret") {
+            return Some(None);
+        }
+        self.symbol(b'(')?;
+        self.size()?;
+        self.symbol(b')')?;
+        Some(Some(RESULT_ADDRESS?))
     }
 
     /// Short functions have several instructions in a line.
@@ -1250,7 +1310,7 @@ impl<'a> Reader<'a> {
         let start = f.arguments.len() as u32;
         for operand in operands {
             self.uses(f, *operand);
-            f.arguments.push(Argument { ty: Scalar::I64, operand: *operand, signed: false });
+            f.arguments.push(Argument { ty: Scalar::I64, role: Role::First(1), operand: *operand, signed: false });
         }
         let callee = Callee::Symbol(self.named(helper, Symbol::External));
         f.most_arguments = f.most_arguments.max(operands.len());
@@ -1281,19 +1341,10 @@ impl<'a> Reader<'a> {
         let start = f.arguments.len();
         while self.symbol(b')').is_none() {
             let ty = self.ty()?;
-            let mut signed = false;
-            loop {
-                if self.word(b"signext") {
-                    signed = true;
-                } else if self.word(b"align") {
-                    self.count()?;
-                } else if !(self.word(b"zeroext") || self.word(b"noalias") || self.word(b"nocapture")) {
-                    break;
-                }
-            }
+            let (result, signed) = self.promises()?;
             let (at, count) = self.operands(f, ty)?;
-            for (part, at) in ty.parts().iter().zip(at..at + count) {
-                f.arguments.push(Argument { ty: *part, operand: f.operands[at as usize], signed });
+            for ((ty, role), at) in ty.roles(result).zip(at..at + count) {
+                f.arguments.push(Argument { ty, role, operand: f.operands[at as usize], signed });
             }
             self.comma();
         }

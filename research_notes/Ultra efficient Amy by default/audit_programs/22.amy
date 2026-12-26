@@ -1,0 +1,9 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const groups = new Map<i64, i64[]>()
+for (let i = 0; i < n; i++) {
+  if (!groups.has(i % 10)) groups.set(i % 10, []) //!
+  const list = groups.get(i % 10) //!
+  if (list != null) list.push(i) //!
+}
+print(groups.size)

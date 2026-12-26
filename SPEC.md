@@ -430,7 +430,8 @@ Declared with `mut` instead of `const`, it can also give that place another valu
 `row = [7]`.
 
 Choosing between borrowed values borrows as well: `const name = nick ?? fullName` copies neither. That holds wherever
-the choice is only looked at, as in `(short ? a : b).length` and `for (const x of short ? a : b)`. After a borrowed value
+the choice is only looked at, as in `(short ? a : b).length` and `for (const x of short ? a : b)`. Nothing can be changed
+through such a choice, also not the items in that loop; change the one you mean directly. After a borrowed value
 that may be `null`, an empty array can stand in: `const group = groups.get(name) ?? []` borrows what the map has, or an
 empty array that needs no memory. Nothing can be added to it; `groups.getOrInsert(name, [])` gives the one in the map.
 
@@ -676,7 +677,7 @@ no such item.
 | `xs.sort(compare)` | sorts in place; `compare(a, b)` is below 0 if `a` comes first and above 0 if `b` does, and items for which it is 0 keep their order; strings do not need it. The result has to be of a type that goes below 0, so for `u8[]` write `a as i64 - b as i64` |
 | `xs.map(f)`, `xs.forEach(f)` | call `f(item, index)` for every item; `map` returns the results |
 | `xs.filter(test)` | copies of the items that pass, which have to be strings or plain data |
-| `xs.reduce(f, start)` | combines all items with `f(result, item, index)` |
+| `xs.reduce(f, start)` | combines all items with `f(result, item, index)`, which gets `result` to keep, so it can also change it and return it |
 | `xs.find(test)`, `xs.findIndex(test)` | the first item that passes, borrowed, or where it is; or `null` |
 | `xs.some(test)`, `xs.every(test)` | whether any or all pass |
 | `Array.withRoom(n)` | an empty array with memory for `n` items |
@@ -773,7 +774,7 @@ and has two bytes.
 | `s.trim()`, `s.trimStart()`, `s.trimEnd()` | borrows what is left without spaces, tabs and line breaks |
 | `s.indexOf(part, from = 0)` | the first place of `part`, or `null`, also if `from` is past the end |
 | `s.includes(part)`, `s.startsWith(part)`, `s.endsWith(part)` | |
-| `s.split(separator)` | copies of the parts, as a `string[]` |
+| `s.split(separator)` | copies of the parts, as a `string[]`. `for (const part of s.split(x))`, `s.split(x)[i]` and `s.split(x).length` make neither the array nor the copies |
 | `s.replaceAll(part, other)`, `s.repeat(n)`, `s.clone()` | a new string |
 
 `parseInt(s)` and `parseFloat(s)` return the number a string holds. Unlike in JavaScript, they return
@@ -1325,7 +1326,11 @@ or from the top level, where it keeps the thread waiting. These let others go on
 - `read`, `write` and `accept` of a connection
 - `send` and `receive` of a channel
 - `join`, and the end of a group
-- `sleep(milliseconds)` from `"tasks"`
+- `sleep(milliseconds)` from `"tasks"`, and `sleep` and `sleepUntil` from [`"clock"`](#time)
+
+The two kinds of `sleep` differ in what happens if the group is cancelled: the one from `"tasks"` ends with an error, so it needs a `try`. The
+one from `"clock"` cannot fail and waits to the end. It keeps the thread in a function that C has called, since C may hold a lock that only
+this thread can give back, and in what [`atEnd`](#panics) does.
 
 Everything else keeps the thread: calculating, `readFile`, C functions, and `print` if nobody reads what was printed.
 Nothing interrupts a task that calculates. Tasks of the other threads go on, but as many such tasks as there are threads
@@ -1374,8 +1379,7 @@ import { Group, restart } from "tasks"
 
 const group = new Group()
 try group.task(() => try restart(() => {
-  const server = try serve(8080)
-  try server.answer(request => ({ body: "Hello" }))
+  try serve(8080, request => ({ body: "Hello" }))
 }))
 ```
 
@@ -1626,12 +1630,16 @@ Whoever imports `checksum` does not have to know. `extern framework "AudioToolbo
 macOS. Only the name counts, without `lib`, a path or options. A library is part of the program only if the program can
 call something in it. The linker looks for it where it always does, and in the folders of `LIBRARY_PATH`.
 
+Libraries are loaded when the program starts. In a program from `amy build` that needs no others, `Security` and `CoreFoundation` are only
+loaded by the first call of something in them, or when `dlsym` does not find a name without them.
+
 ## Standard library
 
 Available everywhere: `print(value)`, `panic(message)`, `parseInt(text)`, `parseFloat(text)` and
 `value.toString()`.
 
-`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `remove(path) throws`, `exists(path): bool`,
+`"fs"`: `readFile(path): string throws`, `writeFile(path, text) throws`, `appendFile(path, text) throws` adds to the end of a file
+or creates it, `copyFile(from, to) throws`, `remove(path) throws`, `exists(path): bool`,
 `fileInfo(path): FileInfo | null` says how long a file is (`size`, in bytes) and when it was last changed (`modified`,
 nanoseconds since 1970) without opening it. Programs can set that date to any other. `changed` is when anything about the file
 was last changed, which none can set: who keeps what is in a file compares all three. `watchFiles(): FileWatcher throws` has the system say when files change.
@@ -1812,7 +1820,8 @@ for (let frame = 0; frame < 3; frame++) {
 ```
 
 The system can wake a program up later than it asked for, and does so by up to a few milliseconds if the computer is busy.
-Neither uses the processor while it waits.
+Neither uses the processor while it waits. In a [light task](#light-tasks), both let others go on meanwhile. The thread may be busy with
+one of them when the time is over, so what has to be on time to the millisecond belongs into a `group.thread`.
 
 ### Terminal
 
@@ -1962,49 +1971,100 @@ Screen readers get the same parts, names and values, and can do the same.
 `"http"`: a server for HTTP/1.1.
 
 ```ts
-import { serve } from "http"
+import { cookie, Response, serve } from "http"
 
-const server = try serve(8080)
-try server.answer(request => {
-  const name = request.header("x-name") ?? "you"
-  if (request.path() == "/hello") return { body: `Hello ${name}` }
+struct User { name: string }
+
+try serve(8080, request => {
+  if (request.match("GET /") != null) return { body: "Hello" }
+  const user = request.match("GET /users/:id")
+  if (user != null) return { body: `User ${user.get("id")}, page ${request.query("page") ?? "1"}` }
+  if (request.match("POST /users") != null) {
+    const user: User = try request.json()
+    return Response.json(user, 201)
+  }
+  if (request.match("POST /login") != null) return { status: 303, headers: [["location", "/"], cookie("session", "x7")] }
   return { body: "Not found", status: 404 }
 })
 ```
 
-| | |
+`serve(port, handler, options = {})` answers every request with what `handler` returns for it, many at the same time. The options are `address = "127.0.0.1"`
+(`"0.0.0.0"` lets other computers connect), `patience = 60000`, `largestBody` (16 MiB) and `listening: port => ...`, which is called once clients can
+connect. Port 0 means any that is free. It fails if it cannot listen there, with `EADDRINUSE` if the port is taken.
+
+| A request has | |
 | --- | --- |
-| `serve(port, address = "127.0.0.1")` | a server; fails if it cannot listen there, with `EADDRINUSE` if the port is taken; `"0.0.0.0"` lets other computers connect |
-| `server.answer(handler, patience = 60000)` | answers every request with what `handler` returns for it, many at the same time |
-| `server.next()` | waits for the next request from any connection |
-| `server.respond(request, body, status = 200, type = "text/plain; charset=utf-8")` | answers it |
-| `request.method()`, `.path()`, `.query()`, `.body()` | borrow parts of the request, as they were sent |
-| `request.header(name)` | the value of a header, or `null` |
+| `match(pattern)` | `null`, or what stands in the places of the names: `get("id")` for `"GET /users/:id"`, `get("*")` for all behind `"/assets/*"`. Without a method, each fits. `GET` also fits `HEAD` |
+| `query(name)`, `form(name)`, `cookie(name)` | the value of a field behind the `?`, of a form in the body, or of a cookie, without escapes, or `null` |
+| `json()` | the body as the type that is wanted. If it does not fit, the client gets 400 with the reason |
+| `header(name)` | the value of a header, or `null` |
+| `method()`, `url()`, `path()`, `body()` | borrow parts of the request, as they were sent. `url()` is the path with the query |
+| `address()` | that of the client, or of the server in front |
 
-There are two ways to answer, and a program uses one of them:
+| An answer is a `Response` | |
+| --- | --- |
+| `{ body, status, type, headers }` | each can be left out. `status` is 200, `type` plain text, `headers` a list as in `[["cache-control", "no-store"]]` |
+| `Response.json(value, status = 200)`, `Response.html(text, status = 200)` | with the type for that |
+| `Response.redirect(to, status = 303)` | sends the client to another address |
+| `Response.file(path)` | a file, read while it is sent. Clients that have it get 304, and those that want a part get only that. Fails if there is none |
+| `files(folder, path)` | the same for a path that a client asks for, or 404. Nothing outside of the folder, no names that start with a dot, and `index.html` for a folder |
+| `cookie(name, value, options = {})` | the header that sets a cookie. Scripts cannot read it, unless `httpOnly` is `false`. More options: `maxAge` in seconds, `path`, `secure`, `sameSite = "Lax"` |
 
-- **`answer` serves many requests at the same time.** Each connection has a [light task](#light-tasks), so a handler
-  that waits, for example for another server, keeps nobody else waiting. The rules for tasks hold: handlers can read
-  what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values). A handler returns
-  `body` and, if they are not `200` and plain text, `status` and `type`. If it fails, the error is printed and the
-  answer has the status 500. `answer` goes on until the group of its task is cancelled. Then it finishes the answers that
-  handlers are busy with, and closes the connections. A client has `patience` milliseconds for its next request, or for
-  64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed, so silent ones do not keep others out.
-- **`next` and `respond` handle one request after the other**, on one thread for all connections. The program can keep
-  what it knows in ordinary variables, but nobody else gets an answer meanwhile. A request that gets no answer before
-  the next call of `next` is answered with status 500.
+`encodeURIComponent(text)` and `decodeURIComponent(text)` are those of JavaScript, except that what is no escape stays as it is.
+
+**An answer in pieces** is for what takes long or never ends. The handler takes a second parameter for that:
+
+```ts
+import { serve } from "http"
+import { sleep } from "tasks"
+
+try serve(8080, (request, mut reply) => {
+  try reply.start({ type: "text/event-stream" })
+  for (let i = 0; i < 10; i++) { try reply.write(`data: ${i}\n\n`); try sleep(1000) }
+  return {}
+})
+```
+
+`start` sends all but the rest of the body, and `write` a piece. It waits while the client is too slow, and fails once it is gone. What the handler returns then ends the
+answer, with its body as the last piece. If it fails instead, the connection breaks off, so nobody takes the answer for a complete one. For `HEAD`, `write` fails with the code
+`"NO_BODY"`, which ends the answer as it should unless the handler catches it.
+
+- Each connection has a [light task](#light-tasks), so a handler that waits, for example for another server, keeps nobody else waiting. The rules for tasks
+  hold: handlers can read what is around them but not change it, unless it is in a [`Mutex` or an `Atomic`](#shared-values).
+- If a handler fails, the error is printed and the answer has the status 500. That also goes for a header with a line break, which would start another one, and for
+  `content-length`, `connection` and the like, which the server writes itself. An error with the code `"BAD_REQUEST"` gives 400 and its message.
+- `serve` goes on until the group of its task is cancelled. Then it waits for the handlers that are busy, sends of their answers what the clients take at once, and closes the
+  connections. So a large answer to a slow client breaks off.
+- A client has `patience` milliseconds for its next request, or for 64 KiB of a longer one, and as long to take as much of an answer. Then its connection is closed,
+  so silent ones do not keep others out.
+
+**One request after the other**, on one thread for all connections, is for programs that keep what they know in ordinary variables. Nobody else gets an answer meanwhile:
+
+```ts
+import { Server } from "http"
+
+let server = try new Server(8080)              // and the address, `"127.0.0.1"` if left out
+let visits = 0
+while (true) {
+  const request = server.next()
+  visits += 1
+  server.respond(request, { body: `Visit ${visits}` })
+}
+```
+
+`server.port` says which port it is. A request that gets no answer before the next call of `next` is answered with status 500. There are no time limits
+and no pieces, and a file is read as a whole.
 
 Either way, connections stay open between requests, and the answers on one of them have the order of its requests. A server
 raises the limit of open files as far as the system lets it. If there are too many nevertheless, new connections wait until others end. A client that asks before it sends a large body, with
-`Expect: 100-continue` as `curl` does, is told at once to go on. The server refuses malformed requests, bodies
-over 16 MiB, heads over 64 KiB and, for now, bodies sent in chunks. `next` has no time limits. There are no other
-headers in answers and no HTTPS yet, so do not put it on the internet without another server in front.
+`Expect: 100-continue` as `curl` does, is told at once to go on. The server refuses malformed requests, bodies that are too long and heads over 64 KiB. Bodies in
+chunks arrive as one. There is no HTTPS, HTTP/2 or compression, and forms with files (`multipart/form-data`) are not taken apart: put another server in front for the first three.
 
 ## Tests
 
 `amy test` runs every file that ends in `.test.amy` in the current folder and those inside it, `amy test <folder>` those in
 another one, and `amy test <file>` one file, whatever its name is. Hidden files and folders, `target`, `node_modules` and
-links to folders are skipped. Files run in the order of their paths, tests in the order in which they are written.
+links to folders are skipped. Files are reported in the order of their paths, and tests run in the order in which they are written.
 
 ```ts
 import { test, Test } from "test"
@@ -2092,6 +2152,16 @@ Tests are compiled without optimizing. `amy test --sanitize` also checks them fo
 runs many files, one after another. Safe code cannot notice, but what C functions change for the whole process, such as
 the current folder, stays changed.
 
+If that takes a while, others help it, one process for each fast processor. They only run files that calculate and print. As soon as
+a file can reach files, the network, other processes, the terminal, sound, a window, the time, threads or a C function that
+the compiler does not know, also through what it imports, it runs after the others of that kind and never next to them. So tests
+can share a port or a file, and nothing has to be marked. What is printed is the same either way. `amy test --one-by-one` never runs
+two files at the same time.
+
+On macOS, the system makes sure of that too: it ends such a helper before that does anything that others could notice. If a file
+fails next to others and that may be the reason, it runs again alone at the end. On macOS that is so if its process was killed, on
+Linux after any failure. If all its tests pass then, they count as passed, and the report says so.
+
 Tests run every time, and nothing stays on the disk. Only with `--sanitize`, and for files that use a C library or something else that needs
 `clang`, are there executables. They are kept as those of `amy run` are.
 
@@ -2110,6 +2180,7 @@ it in Node. Programs do and print the same as elsewhere, with these differences:
   `Cross-Origin-Embedder-Policy: require-corp`. Without them, tasks run one after the other, each when somebody waits for it, with the same results.
 - **A task that waits keeps its thread.** If all threads are busy, one that waits for a task, a channel, a `Mutex` or the time runs another task meanwhile, and goes on after that
   one. So tasks that wait for each other in turns need a thread each, and `group.thread` does not make one more. If none can go on, the program ends with "all tasks wait for one another".
+  With `sleep` from `"clock"`, the thread runs nothing else.
 - `sleep` lets the page go on if the browser can put a program aside (Chrome 137, Firefox 153, Safari 27 and later). In older ones it keeps the page busy.
 - Calls can be nested less deep: 6,000 to 15,000 times, as the browser decides how large the stack is.
 - Panics and errors nobody caught say what happened, but not where.

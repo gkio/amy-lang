@@ -1,0 +1,43 @@
+// Both servers get a request with a head of 10,000 bytes and a body in 50 pieces.
+import { Channel } from "channels"
+import { Server, serve } from "http"
+import { connectTo } from "net"
+import { Group, sleep } from "tasks"
+
+function upload(port: i64) throws {
+  let socket = try connectTo(port)
+  try socket.write(`POST / HTTP/1.1\r\nHost: x\r\nX: ${"a".repeat(10000)}\r\nContent-Length: 50\r\n\r\n`)
+  // Pieces that come together on a busy computer are read together, which is less work.
+  for (let i = 0; i < 50; i++) { try sleep(2); try socket.write("b") }
+  let answer = ""
+  while (!answer.endsWith("b".repeat(50))) if (try socket.read(mut answer) == 0) throw new Error("no answer")
+}
+
+// The server goes away at the end, and sends its last answer then.
+function answerOne(own server: Server) {
+  const request = server.next()
+  server.respond(request, { body: request.body().clone() })
+}
+
+function oneByOne() throws {
+  const server = try new Server(0)
+  const port = server.port
+  const group = new Group()
+  try group.task(() => { try upload(port) })
+  answerOne(server)
+}
+
+function atOnce() throws {
+  const ports = new Channel<i64>(1)
+  const ready = ports.sender()
+  const group = new Group()
+  try group.task(own => {
+    let tells = own
+    try serve(0, request => ({ body: request.body().clone() }), { listening: port => { try { tells.send(port) } catch {} } })
+  }, ready)
+  try upload(try ports.receive() ?? 0)
+  try group.cancel()
+}
+
+try oneByOne()
+try { try atOnce() } catch (error) { if (error.code != "CANCELLED") throw error }

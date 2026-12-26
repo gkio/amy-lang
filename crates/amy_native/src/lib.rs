@@ -1,15 +1,18 @@
 //! Translates LLVM IR from `amy_codegen` into machine code in memory, without `clang`.
 //!
-//! For programs that run only once, like tests: the code is slower than what LLVM makes of it, but there within
-//! microseconds. Whatever this does not know is an error, and then `clang` can do it.
+//! For programs that run only once, like tests, or until their source changes: the code is slower than what LLVM makes of it,
+//! but there within microseconds. Whatever this does not know is an error, and then `clang` can do it.
 #[cfg(target_arch = "aarch64")]
 #[path = "aarch64.rs"]
 mod cpu;
 #[cfg(target_arch = "x86_64")]
 #[path = "x86_64.rs"]
 mod cpu;
+mod pack;
 mod read;
 mod translate;
+
+pub use pack::{pack, run};
 
 use amy_ast::intern::Map;
 use amy_codegen::Generated;
@@ -18,7 +21,7 @@ use amy_system::memory::{self, PAGE, Place, Room};
 use cpu::Machine;
 use read::{Function, Globals, Reader, Symbol};
 use std::cell::Cell;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use translate::Translator;
 
 /// How an address goes into the code.
@@ -73,12 +76,17 @@ impl Unit {
 }
 
 /// Translates a program and puts it into the room. Functions of the system can be replaced by others.
-pub fn compile(Generated { ir, libraries, places }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
+pub fn compile(Generated { ir, libraries, places, .. }: &Generated, replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
     // Only the linker knows where to look for them, except for the one with mathematics.
     if let Some(library) = libraries.iter().find(|library| *library != "m" || !memory::open_mathematics()) {
         return Err(format!("the library {library} is missing"));
     }
-    link(&Unit::translate(ir)?, places, replaced, room)
+    let unit = Unit::translate(ir)?;
+    let (image, bytes) = link(&unit, places, |size| room.take(size))?;
+    let place = Place { start: bytes.as_ptr().addr() as u64, code: image.code, size: image.size };
+    let replaced = |name: &str| replaced.iter().find(|(other, _)| *other == name).map(|(_, function)| *function as u64);
+    image.settle(bytes, place.start, &unit.globals.names, |name| replaced(name).or_else(|| system(name, memory::function)))?;
+    Ok(Program { place, mains: image.mains })
 }
 
 /// A program in the room.
@@ -88,14 +96,55 @@ pub struct Program {
     pub mains: Vec<usize>,
 }
 
+/// A program as if it started at address 0, and what is still missing.
+struct Image {
+    /// How much of it is machine code.
+    machine: usize,
+    /// The same with constants, in whole pages. All that comes after it is zeros.
+    code: usize,
+    size: usize,
+    mains: Vec<usize>,
+    /// Where it has addresses of its own.
+    own: Vec<u32>,
+    /// Where it needs those of functions that it does not have, and the numbers of their names.
+    others: Vec<(u32, u32)>,
+}
+
+impl Image {
+    /// Fills in the addresses of a program that is at `start` now.
+    fn settle(&self, bytes: &mut [u8], start: u64, names: &[impl AsRef<[u8]>], find: impl Fn(&str) -> Option<u64>) -> Result<(), String> {
+        for at in &self.own {
+            let address: &mut [u8; 8] = bytes[*at as usize..].first_chunk_mut().expect("an address has 8 bytes");
+            *address = (u64::from_le_bytes(*address) + start).to_le_bytes();
+        }
+        let mut found = vec![0; names.len()];
+        for (at, name) in &self.others {
+            let known = &mut found[*name as usize];
+            if *known == 0 {
+                let name = str::from_utf8(names[*name as usize].as_ref()).expect("the code generator writes text");
+                *known = find(name).ok_or_else(|| format!("{name} is missing"))?;
+            }
+            if (*at as usize) < self.machine {
+                let relocation = Relocation { at: *at, kind: Kind::Absolute, symbol: Symbol::External(*name), plus: 0 };
+                cpu::link(bytes, start, &relocation, *known).expect("any address can be there in full");
+            } else {
+                bytes[*at as usize..][..8].copy_from_slice(&known.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The name of the table that `call_table` makes.
 const CALLS: &str = "amy.calls";
+/// Where it says where the code starts and ends.
+const ENDS: [usize; 2] = [16, 40];
 /// What `Places::pack` made.
 const PLACES: &str = "amy.places";
 
 /// The table that LLVM would make of the calls that a failure can come from, in the third version of its format.
 /// `std/core.amy` reads it. It has one function with all calls in it, and one that is only there to say where the code ends.
-fn call_table(calls: &[(u32, u32)], start: u64, end: u64) -> Vec<u8> {
+fn call_table(calls: &[(u32, u32)], end: usize) -> Vec<u8> {
     const VERSION: u32 = 3;
     /// How a constant is stored, and how many values a call has: three say how it was made, the last of them that one
     /// number follows.
@@ -105,8 +154,8 @@ fn call_table(calls: &[(u32, u32)], start: u64, end: u64) -> Vec<u8> {
     let mut add = |numbers: &[u32]| numbers.iter().for_each(|n| table.extend_from_slice(&n.to_le_bytes()));
     let count = calls.len() as u32;
     add(&[VERSION, 2, 0, count]);
-    add(&[start as u32, (start >> 32) as u32, 0, 0, count, 0]);
-    add(&[end as u32, (end >> 32) as u32, 0, 0, 0, 0]);
+    add(&[0, 0, 0, 0, count, 0]);
+    add(&[end as u32, 0, 0, 0, 0, 0]);
     for (returns_to, place) in calls {
         add(&[0, 0, *returns_to, VALUES << 16]);
         for value in [0, 0, 1, *place] {
@@ -117,8 +166,8 @@ fn call_table(calls: &[(u32, u32)], start: u64, end: u64) -> Vec<u8> {
     table
 }
 
-/// Puts a program into the room: the code, then the constants, then memory that starts out as zeros.
-fn link(unit: &Unit, places: &[u8], replaced: &[(&str, *const ())], room: &Room) -> Result<Program, String> {
+/// Puts a program together: the code, then the constants, then memory that starts out as zeros. `take` gives memory for it.
+fn link<'a>(unit: &Unit, places: &[u8], take: impl FnOnce(usize) -> Option<&'a mut [u8]>) -> Result<(Image, &'a mut [u8]), String> {
     const ALIGNED: usize = 16;
     let place = |end: &mut usize, size: usize| {
         let start = *end;
@@ -126,29 +175,28 @@ fn link(unit: &Unit, places: &[u8], replaced: &[(&str, *const ())], room: &Room)
         start
     };
     let machine_size = unit.machine.code.len();
-    // Only its size matters yet.
-    let table_size = call_table(&unit.calls, 0, 0).len();
+    let calls = call_table(&unit.calls, machine_size);
     let mut end = machine_size.next_multiple_of(ALIGNED);
     let constants = place(&mut end, unit.globals.bytes.len());
-    let table = place(&mut end, table_size);
+    let table = place(&mut end, calls.len());
     let packed = place(&mut end, places.len());
     let code = end.next_multiple_of(PAGE);
     end = code;
     let zeros: Vec<usize> = unit.globals.zeros.iter().map(|(_, size)| place(&mut end, *size)).collect();
-    let bytes = room.take(end.next_multiple_of(PAGE)).ok_or("no memory for the program")?;
-    let place = Place { start: bytes.as_ptr().addr() as u64, code, size: bytes.len() };
-    let base = place.start;
-    bytes[table..][..table_size].copy_from_slice(&call_table(&unit.calls, base, base + machine_size as u64));
+    let size = end.next_multiple_of(PAGE);
+    let bytes = take(size).ok_or("no memory for the program")?;
+    let mut image = Image { machine: machine_size, code, size, mains: Vec::new(), own: ENDS.map(|at| (table + at) as u32).into(), others: Vec::new() };
 
     let mut numbered = Numbered::default();
-    let mut named: Map<&str, u64> = replaced.iter().map(|(name, function)| (*name, *function as u64)).collect();
+    let mut named: Map<&str, u64> = Map::default();
+    bytes[table..][..calls.len()].copy_from_slice(&calls);
     bytes[packed..][..places.len()].copy_from_slice(places);
-    named.insert(CALLS, base + table as u64);
-    named.insert(PLACES, base + packed as u64);
+    named.insert(CALLS, table as u64);
+    named.insert(PLACES, packed as u64);
     // One is just `main`, and several have their number after it.
     let mut mains = Vec::new();
     for (symbol, at) in &unit.functions {
-        let address = base + u64::from(*at);
+        let address = u64::from(*at);
         let (Symbol::Named(name) | Symbol::External(name)) = symbol else {
             numbered.set(*symbol, address);
             continue;
@@ -161,8 +209,9 @@ fn link(unit: &Unit, places: &[u8], replaced: &[(&str, *const ())], room: &Room)
         named.insert(name, address);
     }
     mains.sort();
+    image.mains = mains.into_iter().map(|(_, at)| at).collect();
     for data in &unit.globals.constants {
-        let address = base + (constants + data.bytes.start) as u64;
+        let address = (constants + data.bytes.start) as u64;
         match data.symbol {
             Symbol::Named(name) => drop(named.insert(unit.name(name), address)),
             symbol => numbered.set(symbol, address),
@@ -170,37 +219,41 @@ fn link(unit: &Unit, places: &[u8], replaced: &[(&str, *const ())], room: &Room)
     }
     for ((symbol, _), at) in unit.globals.zeros.iter().zip(&zeros) {
         let Symbol::Named(name) = symbol else { return Err(format!("{symbol:?} is zeros")) };
-        named.insert(unit.name(*name), base + *at as u64);
+        named.insert(unit.name(*name), *at as u64);
     }
 
-    // Where names lead, as far as something needed them already.
-    let mut found: Vec<u64> = vec![0; unit.globals.names.len()];
-    let mut address = |symbol: Symbol| {
-        let (Symbol::Named(index) | Symbol::External(index)) = symbol else {
-            return numbered.get(symbol).ok_or_else(|| format!("{symbol:?} is missing"));
-        };
-        let known = &mut found[index as usize];
-        if *known == 0 {
-            let name = unit.name(index);
-            *known = named.get(name).copied().or_else(|| system(name)).ok_or_else(|| format!("{name} is missing"))?;
-        }
-        Ok(*known)
+    // Where names lead, as far as something needed them already: into the program, or elsewhere.
+    let mut found: Vec<Option<Result<u64, u32>>> = vec![None; unit.globals.names.len()];
+    let mut address = |symbol: Symbol| match symbol {
+        Symbol::Named(name) | Symbol::External(name) => Ok(*found[name as usize].get_or_insert_with(|| named.get(unit.name(name)).copied().ok_or(name))),
+        _ => numbered.get(symbol).map(Ok).ok_or_else(|| format!("{symbol:?} is missing")),
     };
     bytes[constants..][..unit.globals.bytes.len()].copy_from_slice(&unit.globals.bytes);
     for (at, symbol) in &unit.globals.addresses {
-        bytes[constants + at..][..8].copy_from_slice(&address(*symbol)?.to_le_bytes());
+        let at = constants + at;
+        match address(*symbol)? {
+            Ok(own) => {
+                bytes[at..][..8].copy_from_slice(&own.to_le_bytes());
+                image.own.push(at as u32);
+            }
+            Err(name) => image.others.push((at as u32, name)),
+        }
     }
     let machine = &mut bytes[..machine_size];
     machine.copy_from_slice(&unit.machine.code);
     for relocation in &unit.machine.relocations {
-        cpu::link(machine, base, relocation, address(relocation.symbol)?).ok_or("an address is too far away")?;
+        match (address(relocation.symbol)?, relocation) {
+            (Err(name), Relocation { kind: Kind::Absolute, plus: 0, .. }) => image.others.push((relocation.at, name)),
+            (Ok(own), Relocation { kind, .. }) if *kind != Kind::Absolute => cpu::link(machine, 0, relocation, own).ok_or("an address is too far away")?,
+            _ => return Err(format!("the program does not say where {:?} is", relocation.symbol)),
+        }
     }
-    Ok(Program { place, mains: mains.into_iter().map(|(_, at)| at).collect() })
+    Ok((image, bytes))
 }
 
-/// The addresses of what has a number in its name, for each kind of name. Those that are not there are 0.
+/// The addresses of what has a number in its name, for each kind of name. Those that are not there are `None`.
 #[derive(Default)]
-struct Numbered([Vec<u64>; 6]);
+struct Numbered([Vec<Option<u64>>; 6]);
 
 impl Numbered {
     fn table(symbol: Symbol) -> (usize, usize) {
@@ -220,24 +273,24 @@ impl Numbered {
         let (kind, number) = Self::table(symbol);
         let addresses = &mut self.0[kind];
         if addresses.len() <= number {
-            addresses.resize(number + 1, 0);
+            addresses.resize(number + 1, None);
         }
-        addresses[number] = address;
+        addresses[number] = Some(address);
     }
 
     fn get(&self, symbol: Symbol) -> Option<u64> {
         let (kind, number) = Self::table(symbol);
-        self.0[kind].get(number).copied().filter(|address| *address != 0)
+        self.0[kind].get(number).copied().flatten()
     }
 }
 
-/// The address of a function that is not part of the program.
-fn system(name: &str) -> Option<u64> {
+/// The address of a function that is not part of the program, which can be one `of_c`.
+fn system(name: &str, of_c: impl Fn(&CStr) -> Option<u64>) -> Option<u64> {
     if name == "amy_change" {
         return Some(change as *const () as u64);
     }
     let helper = HELPERS.iter().find(|(helper, _)| *helper == name).map(|(_, function)| *function as u64);
-    helper.or_else(|| memory::function(&CString::new(name).ok()?))
+    helper.or_else(|| of_c(&CString::new(name).ok()?))
 }
 
 /// Goes on with another stack. The arguments are in registers, where the code looks for them.

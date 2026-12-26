@@ -220,7 +220,7 @@ fn leaves_out_one_cost() {
         said["costs"].as_array().unwrap_or_else(|| panic!("{said}")).iter().map(|row| (row["cost"].as_str().unwrap().to_string(), row.clone())).collect::<HashMap<_, _>>()
     };
     // Nearly all it does is to copy.
-    let copies = of("copies", "copies.amy", "function again(text: string): string { return text }\nconst all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = again(all); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
+    let copies = of("copies", "copies.amy", "const all = \"some words \".repeat(100000);\nlet sum = 0;\nfor (let i = 0; i < 300; i++) { const copy = all.clone(); if (copy.endsWith(\" \")) sum += copy.length }\nprint(sum);\n");
     assert!(copies["copies"]["verdict"] == "found" && copies["copies"]["share"].as_f64() > Some(0.2), "{copies:?}");
 
     // The original changes after it was copied, so the copy has to be one. What a `drop` of the program does has to stay.
@@ -232,6 +232,10 @@ fn leaves_out_one_cost() {
     // A map asks for memory in its own way, and grows.
     let map = of("allocations,growth", "map.amy", "const all = new Map<i64, i64>();\nfor (let i = 0; i < 100000; i++) all.set(i, i);\nprint(all.size);\n");
     assert!(map.values().all(|row| row["verdict"] != "refused"), "{map:?}");
+
+    // Large arrays that grow next to each other do not write into the next one.
+    let arrays = of("allocations", "arrays.amy", "const a: i64[] = Array.withRoom(300000);\nconst b: i64[] = Array.withRoom(300000);\nfor (let i = 0; i < 1000000; i++) { a.push(i); b.push(-i) }\nlet sum = 0;\nfor (let i = 0; i < a.length; i++) sum = sum * 3 + a[i] - b[i];\nprint(sum);\n");
+    assert_ne!(arrays["allocations"]["verdict"], "refused", "{arrays:?}");
 
     // 8 GB in all, of which it holds 8 MB at a time.
     let large = of("frees", "large.amy", "let sum = 0;\nfor (let i = 0; i < 1000; i++) { let xs: i64[] = []; xs.reserve(1 << 20); xs.push(i); sum += xs.length }\nprint(sum);\n");
@@ -295,6 +299,16 @@ print(sum)
     let run = amy.run(&["--collect", "memory", program.to_str().unwrap()]);
     assert!(run["metrics"]["copied_bytes"].as_u64() < Some(150_000), "{run}");
     assert!(run["metrics"]["allocations"].as_u64() < Some(100), "{run}");
+}
+
+/// The pieces of a body can be much smaller than the head before them. Reading that again for each took a million rounds here.
+#[test]
+fn a_server_reads_a_head_once_for_all_pieces_of_a_body() {
+    let amy = Profiler::new("pieces");
+    let run = amy.run(&["--collect", "counts", "tests/profile/pieces.amy"]);
+    let rows = amy.rows(&run, "counts");
+    let rounds: Vec<Value> = rows.into_iter().filter(|row| row["what"] == "iterations" && row["at"].as_str().unwrap().starts_with("amy:std/http.amy:")).collect();
+    assert!((20_000..100_000).contains(&sum(&rounds, "runs")), "{rounds:?}");
 }
 
 /// Clang knows much about `malloc`, and once left out what tells samples in it from the profiler's own.

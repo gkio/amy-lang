@@ -141,7 +141,8 @@ There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
-[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyShrink](apps/amyshrink/README.md)
+[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [`amygit`](apps/git/README.md) answers `git status` and
+`git log` on all processors. [AmyShrink](apps/amyshrink/README.md)
 makes videos smaller at top quality and measures every frame of the result. [AmyRepo](apps/amyrepo/README.md) says which
 projects and tasks a change means in a repository with many of them. [`kanban`](apps/kanban/README.md) is a board for people
 and agents: a web server without accounts, where the address is the key.
@@ -181,6 +182,19 @@ amybrew install ripgrep
   <img alt="Bar charts. Searching for wget: AmyBrew 11 ms, Homebrew 501 ms. Installing jq: AmyBrew 80 ms, Homebrew 4.8 s. Installing an app, Sloth: AmyBrew 81 ms, Homebrew 2.1 s." src="apps/amybrew/images/speed-light.svg">
 </picture>
 
+### amyrm
+
+<img align="right" alt="Amy holds a green shovel" src="assets/mascot/shovel.webp" width="128" height="150">
+
+[amyrm](apps/rm/README.md) deletes folders without the wait: with 50,000 files you can go on after 9 ms instead of 4.2 s. The space
+follows in the background, and `--bury` keeps what you may want back:
+
+```sh
+target/release/amy build apps/rm/main.amy -o ~/.local/bin/amyrm
+amyrm node_modules
+amyrm --bury old-project && amyrm --undo
+```
+
 ### Amy Equalizer
 
 <img align="right" alt="Amy plays an electric guitar" src="assets/mascot/rocker.webp" width="135" height="150">
@@ -194,16 +208,18 @@ amy build --dmg apps/equalizer/main.amy -o AmyEqualizer.dmg
 
 <img alt="The equalizer: rows for Output, Boost and Input, and one for each app with a brass slider, red lamps and an output. The ten bands of Music are open." src="apps/equalizer/images/music.webp" width="520">
 
-### Amy Edit and System Status
+### Amy Edit, PR Diff and System Status
 
 <img align="right" alt="The panel of System Status: storage, battery, processors, memory, network and other disks" src="apps/stats/images/panel.webp" width="190">
 
 [Amy Edit](apps/edit/README.md) is a text editor with many cursors and 56 themes that opens 100 MB in 19 ms.
-[System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. Both are
-apps of about 0.5 MB to download:
+[PR Diff](apps/pr-diff/README.md) reads pull requests of GitHub, and scrolls through 5,394 files with 120 pictures a second.
+[System Status](apps/stats/README.md) shows in the menu bar how a Mac is doing, down to the free space of each disk. All are
+small apps:
 
 ```sh
 amy build --dmg apps/edit/main.amy -o AmyEdit.dmg
+amy build --dmg apps/pr-diff/main.amy -o PRDiff.dmg
 amy build --dmg apps/stats/main.amy -o SystemStatus.dmg
 ```
 
@@ -370,16 +386,22 @@ print(JSON.stringify(user))      // {"name":"Ann","age":null,"tags":["admin"]}
 **A web server** is in the library:
 
 ```ts
-import { serve } from "http"
+import { files, Response, serve } from "http"
 
-const server = try serve(8080)
-try server.answer(request => {
-  if (request.path() == "/") return { body: "Hello" }
-  return { body: `There is no ${request.path()}`, status: 404 }
+struct User { name: string, age: i64 }
+
+try serve(8080, request => {
+  if (request.match("GET /") != null) return Response.html("<h1>Hello</h1>")
+  const user = request.match("GET /users/:name")
+  if (user != null) return Response.json({ name: user.get("name").clone(), age: 31 } as User)
+  const asset = request.match("GET /assets/*")
+  if (asset != null) return files("public", asset.get("*"))
+  return { body: "Not found", status: 404 }
 })
 ```
 
-It answers many requests at the same time. One that waits, for a channel or another server, keeps no other waiting.
+It answers many requests at the same time. One that waits, for a channel or another server, keeps no other waiting. JSON, forms, cookies, redirects,
+files and answers in pieces are there too.
 
 **A failure says where it was** and which calls led there, also in an optimized program whose source is gone:
 
@@ -513,6 +535,7 @@ amy test                      # every `*.test.amy` in this folder and those insi
 amy test shop                 # those in the folder `shop`
 amy test shop/cart.test.amy   # one file
 amy test --sanitize           # also looks for mistakes in `unsafe` code; slower
+amy test --one-by-one         # never two files at the same time, also if they only calculate
 ```
 
 To test your own code, `export` it and import it like anywhere else. In `shop/cart.amy`:
@@ -810,7 +833,7 @@ made Amy faster and smaller, what is still slow, and what was tried without a ga
 | **Terminal** | keys, drawing, size | mouse, pasted text, being told of a new size |
 | **Sound** | up to 32 at once, from memory | reading sound files, recording |
 | **C libraries** | structs, functions with any number of arguments, functions for C, linking, making libraries for C | making bindings from headers, and headers for libraries |
-| **Network** | a server for HTTP/1.1 with time limits for clients, connections over TCP | HTTPS, requests to others, IPv6 |
+| **Network** | a server for HTTP/1.1 with routes, JSON, forms, cookies, files, answers in pieces and time limits for clients, connections over TCP | HTTPS, requests to others, IPv6 |
 | **Concurrency** | `parallelMap`, groups of tasks and threads, light tasks, channels, mutexes, atomics, time limits; no data races | |
 | **Tools** | `run`, `watch`, `test`, `build`, `profile`, `--sanitize`, a language server | formatter, packages; renaming and finding uses in an editor |
 | **Systems** | macOS, Linux | Windows |

@@ -1,7 +1,11 @@
 import { test } from "test"
 import { exists, writeFile } from "fs"
-import { partOf, takeOver } from "./fetch"
+import { Listener, listen } from "net"
+import { Mutex } from "shared"
+import { Group } from "tasks"
+import { Download, fetchAll, partOf, takeOver } from "./fetch"
 import { readSettings } from "./settings"
+import { sha256OfText } from "./verify"
 import { environment, makeFolders, processId, removeAll, start, wait } from "./unix"
 
 test("takes over only what a program that is gone has left", (t) => {
@@ -20,4 +24,41 @@ test("takes over only what a program that is gone has left", (t) => {
   t.is(exists(`${folder}/b--jq2.99999999.amybrew.incomplete`), true)
   try removeAll(settings.cache)
   wait(other)
+})
+
+const BIG = "0123456789abcdefghijklmno"
+const SMALL = "small"
+
+/// A server on a bad line: each connection breaks after ten bytes of the file.
+function serveBadly(mut ear: Listener, asked: Mutex<string[]>) throws {
+  while (true) {
+    let socket = try ear.accept()
+    let text = ""
+    while (!text.includes("\r\n\r\n")) if (try socket.read(mut text) == 0) break
+    const file = text.startsWith("GET /big ") ? BIG : SMALL
+    const range = text.split("bytes=")
+    const start = range.length < 2 ? 0 : parseInt(range[1].split("-")[0]) ?? 0
+    asked.use(list => { list.push(`${file} from ${start}`) })
+    const head = start == 0 ? "200 OK" : `206 Partial Content\r\nContent-Range: bytes ${start}-${file.length - 1}/${file.length}`
+    const end = start + 10 < file.length ? start + 10 : file.length
+    try socket.write(`HTTP/1.1 ${head}\r\nContent-Length: ${file.length - start}\r\nConnection: close\r\n\r\n${file.slice(start, end)}`)
+  }
+}
+
+test("goes on where a connection broke, and loads nothing twice", (t) => {
+  let settings = readSettings()
+  settings.cache = `${environment("TMPDIR") ?? "/tmp/"}amybrew-line-${processId()}`
+  let ear = try listen(0)
+  const asked = new Mutex([] as string[])
+  const files = [BIG, SMALL].map(text => ({ url: `http://127.0.0.1:${ear.port}/${text == BIG ? "big" : "small"}`, sum: sha256OfText(text), name: "file", link: "" } as Download))
+  try {
+    const group = new Group()
+    try group.task(own => try serveBadly(mut own, asked), ear)
+    t.is(try fetchAll(settings, files), ["", ""])
+    group.cancel()
+  } catch (e) { t.is(e.code, "CANCELLED") }
+  const list = asked.use(list => list.map(line => line))
+  list.sort()
+  t.is(list, [`${BIG} from 0`, `${BIG} from 10`, `${BIG} from 20`, `${SMALL} from 0`])
+  try removeAll(settings.cache)
 })

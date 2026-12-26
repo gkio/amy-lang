@@ -6,21 +6,21 @@
 import { Css, BLOCKS, BUTTONS, CANVASES, CHECKBOXES, HEADINGS, IMAGES, INPUTS, LISTS, OPTIONS, RADIOS, ROWS, SEPARATORS, SLIDERS, SPLITTERS, Seen, TEXTS, WINDOW, boundTo, filled, inline, judge, newCss, resolve, rulesFor, scopeOf, scopeOfSpan, scopeWith, sweep, use } from "ui/css/sheet";
 import { declare, finish, inherit, resolved, take } from "ui/css/apply";
 import { drawTree } from "ui/css/draw";
-import { Flow, NO, has, hides, outOfFlow, pointsOf } from "ui/css/box";
+import { Flow, NO, carries, has, hides, holderOf, isMoved, outOfFlow, pointsOf } from "ui/css/box";
 import { layOutFlow } from "ui/css/flow";
 import { FIRST, LARGE, SMALL, changed } from "ui/css/letters";
-import { MIDWAY, Motions, begin, colors, end, moved } from "ui/css/motion";
+import { MIDWAY, Motions, PAINTED, begin, colors, end, moved } from "ui/css/motion";
 import { Prop } from "ui/css/property";
 import { exact, word } from "ui/css/scan";
 import {
   ACTIVE, AT_BETWEEN, AT_CENTER, AT_END, AT_NORMAL, AT_START, AT_STRETCH, AUTO, BLOCK, CHECKED, CLIP, COLUMN, COLUMN_REVERSE, CONTENTS, DISABLED, EMPTY, FIXED, FLEX, FOCUS, FOCUS_VISIBLE, FOCUS_WITHIN,
-  HIDDEN, HOVER, Known, LAST, LAST_OF_TYPE, LIMITS, Limit, NONE, NORMAL, NOWRAP, NO_SIZE, PLACEHOLDER, POINTS, ROW, SCROLL, SOLID, START, STATIC, STICKY, Size, Styled, WRAP, plain,
-  copyOf,
+  HIDDEN, HOVER, Known, LAST, LAST_OF_TYPE, Limit, NONE, NORMAL, NOWRAP, NO_SIZE, PLACEHOLDER, POINTS, ROW, SCROLL, SOLID, START, STATIC, STICKY, Size, Styled, WRAP, plain,
+  copyOf, sizeWithin,
 } from "ui/css/style";
 import { Value, What, color, sumOf } from "ui/css/value";
 import { append } from "ui/css/property";
-import { Painter } from "ui/paint";
-import { Job, Task, Ui, contains, current } from "ui/state";
+import { Painter, newPainter } from "ui/paint";
+import { Job, Task, Ui, arrange as placeAll, contains, current, goBack, same } from "ui/state";
 import { Face, Texts } from "ui/text";
 import { Theme, mix, opacity } from "ui/theme";
 import { placeParts } from "ui/layout";
@@ -37,12 +37,16 @@ struct Dresser {
   initial: Styled
   /// Computed styles, and where the one is for a node with the same parent, rules and fields.
   styles: Styled[] = []
+  /// The same without what is only painted. The layout gets nothing else to see.
+  forms: Styled[] = []
   limits: Limit[] = []
   made: Map<i64, i64>
   // One for each node.
   known: Known[] = []
   parents: i64[] = []
   looks: i64[] = []
+  /// Which of the `forms` it has.
+  fits: i64[] = []
   /// The styles for what is inside of each: those without what moves, unless that is taken over.
   outers: i64[] = []
   spans: i64[] = []
@@ -50,10 +54,14 @@ struct Dresser {
   reach: f64[] = []
   names: i64[] = []
   flow: Flow
+  /// For `check`.
+  other: Flow[] = []
   motions: Motions = {}
   /// The passes for which sheets were given, and nodes dressed.
   pass: i64 = 0
   dressed: i64 = 0
+  /// How many sheets the last pass had.
+  sheets: i64 = 0
   /// The themes that a sheet made, by the names that it set.
   themes: Theme[] = []
   /// A number for each theme of the window, the same for equal ones.
@@ -82,7 +90,7 @@ export function css(text: string) {
     mut own = (ui.engine.state as Ptr<Dresser>)[0];
     if (own.pass != ui.pass) {
       own.pass = ui.pass;
-      if (own.css.pool.source.length > MOST_TEXT) { own.css = newCss(own.css.dark); own.css.width = -1.0; forget(own); own.motions = {}; own.themed.clear(); own.themes.clear(); }
+      if (own.css.pool.source.length > MOST_TEXT) { own.css = newCss(own.css.dark); own.css.width = -1.0; forget(own); own.motions = {}; own.themed.clear(); own.themes.clear(); own.sheets = -1; }
     }
     if (use(own.css, text, ui.pass)) tell(own);
   }
@@ -103,8 +111,10 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
       return;
     }
     mut own = (ui[0].engine.state as Ptr<Dresser>)[0];
+    if (task[0].job == Job.GoOn) { task[0].changed = goOn(own, ui[0]); return; }
+    if (task[0].job == Job.Compare) { compare(mut own, mut ui[0]); return; }
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
-    if (task[0].job == Job.Paint) { drawTree(own.flow, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
+    if (task[0].job == Job.Paint) { drawTree(own.flow, own.styles._items, own.looks._items, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
     own.flow.whole = ui[0].most > 0.0;
     if (task[0].job == Job.Height) { task[0].height = arrange(own, ui[0], task[0].width, NO); return; }
@@ -117,6 +127,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
 /// The styles are kept until this pass is over, for what goes from them to another one.
 function forget(mut own: Dresser) {
   own.made.clear();
+  own.forms.clear();
   own.limits.clear();
   own.flow.era += 1;
   own.motions.older = [];
@@ -432,7 +443,10 @@ function dress(mut own: Dresser, mut ui: Ui) {
   sweep(own.css, ui.pass);
   if (own.styles.length > MOST_STYLES + 2 * ui.trees[1].nodes.length) forget(own);
   know(own, ui);
+  const lively = ui.lively;
+  ui.lively = false;
   own.looks.clear();
+  own.fits.clear();
   own.outers.clear();
   own.keys.clear();
   for (let i = 0; i < ui.themes.length; i++) own.keys.push(keyOf(ui.themes[i]));
@@ -465,11 +479,13 @@ function dress(mut own: Dresser, mut ui: Ui) {
         settle(made, usual, outer, ui.trees[1].nodes[i], ui.themes[ui.trees[1].nodes[i].theme], own.limits);
         made.face = faceOf(own.css, ui.texts, made);
         at = own.styles.length;
+        own.forms.push(formOf(made, own.initial));
         own.styles.push(made);
         own.made.set(key, at);
       }
       // ponytail: the body runs for each picture while something moves. With a `wear` that can be undone, only this would.
       const now = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, at, i == 0 ? -1 : around);
+      own.fits.push(now == at ? at : fitOf(own, at, now));
       own.looks.push(now);
       own.outers.push(own.styles[now].heirs == 0 ? at : now);
       if (i == 0 && own.styles[at].fontSize != own.css.rootSize && own.known[0].type != 0) own.css.rootSize = own.styles[at].fontSize;
@@ -479,8 +495,145 @@ function dress(mut own: Dresser, mut ui: Ui) {
     wear(own, ui, i);
   }
   end(own.motions, ui);
+  ui.moves = ui.lively;
+  ui.lively = ui.lively || lively;
+  own.sheets = 0;
+  for (const sheet of own.css.sheets) if (sheet.on) own.sheets += 1;
   own.css.rootSize = theme.size;
   if (own.css.complaints.length > 0) tell(own);
+}
+
+/// All of a style that the layout gets to see, with a number for it as the key of what it answers. So another color lays out
+/// nothing, and the layout cannot miss a change: what is taken out here, it does not know at all. A new field stays in.
+function formOf(made: Styled, initial: Styled): Styled {
+  let own = copyOf(made);
+  own.moved = carries(made);
+  for (const prop of PAINTED) take(prop, false, own, initial);
+  take(Prop.Transition, false, own, initial);
+  take(Prop.Animation, false, own, initial);
+  own.names = 0;
+  own.heirs = 0;
+  // Gaps between fields are the same, since all styles are copies of one. If they were not, there would only be a layout more.
+  unsafe { own.like = __text(__address(own) as Ptr<u8>, __size<Styled>())._hash() as i64 & 0x7fffffffffffffff; }
+  return own;
+}
+
+/// Which form a node has that shows the style `now` on its way to `at`. As long as only something moves that is taken out, it is
+/// that of `at`, or the same with another `moved`.
+function fitOf(mut own: Dresser, at: i64, now: i64): i64 {
+  if (now == own.forms.length) own.forms.push(copyOf(own.forms[at]));
+  if (own.styles[now].like >= 0) { own.forms[now] = formOf(own.styles[now], own.initial); return now; }
+  const moved = carries(own.styles[now]);
+  if (moved == own.forms[at].moved) return at;
+  const like = join(own.forms[at].like, 1) & 0x7fffffffffffffff;
+  if (own.forms[now].like != like) {
+    own.forms[now] = copyOf(own.forms[at]);
+    own.forms[now].moved = moved;
+    own.forms[now].like = like;
+  }
+  return now;
+}
+
+/// What `goOn` is for: what turns or moves a box as it is painted, how much of it can be seen, and colors that nothing inside takes over.
+/// Whatever is not here is worked out in full, also what is only painted but goes on to what is inside or changes the order, such as `color`
+/// and `z-index`. `background: red` also says that there is no picture, and only painting asks for that.
+const ALONE = [
+  Prop.Transform, Prop.Translate, Prop.Rotate, Prop.Scale, Prop.Opacity,
+  Prop.Background, Prop.Images, Prop.ImagePlace, Prop.ImageSize, Prop.ImageRepeat, Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor, Prop.OutlineColor,
+];
+
+/// Goes on with what the sheets move, for a body that said the same as in the last pass. Returns false if that is not enough, for
+/// example because something came to its end. Then `dress` does all of it, as if this had not been. The last picture before the window
+/// rests is always one of those.
+function goOn(mut own: Dresser, mut ui: Ui): bool {
+  // The body can have asked for the next picture as well.
+  const lively = ui.lively;
+  ui.lively = false;
+  const went = goOnWith(own, ui);
+  if (went) ui.moves = ui.lively;
+  ui.lively = lively || went && ui.lively;
+  return went;
+}
+function goOnWith(mut own: Dresser, mut ui: Ui): bool {
+  let sheets = 0;
+  for (const sheet of own.css.sheets) if (sheet.on) { if (sheet.pass != ui.pass) return false; sheets += 1; }
+  if (sheets != own.sheets || own.looks.length != ui.trees[1].nodes.length) return false;
+  for (const mover of own.motions.movers) {
+    for (const run of mover.runs) if (!ALONE.includes(run.prop)) return false;
+    for (const play of mover.plays) for (const prop of play.props) if (!ALONE.includes(prop) && prop != Prop.AnimationEase) return false;
+  }
+  begin(own.motions, ui.pass);
+  let fits = true;
+  for (let k = 0; k < own.motions.movers.length && fits; k++) fits = goOnAt(own, ui, ui.nodeOf(own.motions.movers[k].id));
+  const went = fits && ui.lively;
+  if (went) { own.dressed = ui.pass; allDressed(own, ui); } else unbegin(own, ui);
+  return went;
+}
+
+/// `moved` only marks what it is asked for.
+function allDressed(own: Dresser, mut ui: Ui) { for (const node of ui.trees[1].nodes) ui.slots.items[node.slot].dressed = own.motions.pass; }
+
+/// Makes a pass that has begun as if it had not, before `dress` does it. Otherwise that would come after itself, and take the numbers of
+/// styles that it has just forgotten for those of the last pass.
+function unbegin(mut own: Dresser, mut ui: Ui) {
+  own.motions.pass = own.motions.last;
+  allDressed(own, ui);
+}
+
+function goOnAt(mut own: Dresser, mut ui: Ui, i: i64): bool {
+  // The window has another identity than its slot, and parts of a canvas do not know their style.
+  if (i <= 0 || own.known[i].type == 0) return false;
+  const [turns, layered] = [isMoved(own.styles[own.looks[i]]), isLayer(own.styles[own.looks[i]])];
+  const at = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, ui.slots.items[ui.trees[1].nodes[i].slot].look, own.outers[ui.trees[1].nodes[i].parent]);
+  // Each style has a form at the same number, also one that only begins to move here.
+  if (at == own.forms.length) own.forms.push(copyOf(own.forms[ui.slots.items[ui.trees[1].nodes[i].slot].look]));
+  const made = own.styles[at];
+  // It ends, or what is in it is placed in another way from now on, or painted in another order.
+  if (at != own.looks[i] || isMoved(made) != turns || isLayer(made) != layered) return false;
+  const said = ui.said.nodes[i];
+  mut node = ui.trees[1].nodes[i];
+  if (made.background != node.background) {
+    // What a control does under the pointer is only gone while it has another color than its own, as `wear` says.
+    if ((said.hover >= 0 || said.pressed >= 0) && (node.theme != said.theme || made.background == said.background)) return false;
+    node.background = made.background;
+    node.hover = -1;
+    node.pressed = -1;
+  }
+  if (node.borderWidth > 0.0) node.border = made.borders[1];
+  const end = node.end;
+  if (turns) for (let k = i; k < end; k++) {
+    // Whatever is turned in it as well has a turn of its own.
+    const t = ui.turned[k];
+    const old = ui.turns[t];
+    if (k == i || t != ui.turned[ui.trees[1].nodes[k].parent]) ui.turns[t] = turnOf(own, ui, k, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: old.left, top: old.top, right: old.right, bottom: old.bottom, up: old.up });
+  }
+  return true;
+}
+
+/// For tests: works out in full what only went on, and stops the program if a node has another place or is painted in another way then.
+function compare(mut own: Dresser, mut ui: Ui) {
+  const [slots, counts, moving] = [ui.slots.items.map(slot => slot), ui.counts, ui.moving];
+  // What fades in the slots goes on with each picture, so it is put back.
+  const draw = (own: Dresser, mut ui: Ui): Painter => {
+    let painter = newPainter();
+    painter.scale = ui.scale;
+    unsafe { drawTree(own.flow, own.styles._items, own.looks._items, ui, painter); }
+    for (let i = 0; i < slots.length; i++) { mut slot = ui.slots.items[i]; slot.hover = slots[i].hover; slot.press = slots[i].press; slot.on = slots[i].on; }
+    return painter;
+  };
+  const short = draw(own, mut ui);
+  const [order, turned] = [ui.order.map(i => i), ui.turned.map(i => i)];
+  goBack(ui);
+  unbegin(own, ui);
+  own.dressed = -1;
+  placeAll(ui);
+  const full = draw(own, mut ui);
+  // Only glides ask for this, and set it again after this.
+  for (let i = 0; i < ui.trees[1].nodes.length; i++) ui.trees[0].nodes[i].fresh = ui.trees[1].nodes[i].fresh;
+  if (!same(ui.trees[0].nodes, ui.trees[1].nodes) || !same(order, ui.order) || !same(turned, ui.turned)) panic("something that moves went on, and then things were in other places than if all was worked out");
+  if (!same(short.quads, full.quads) || !same(short.numbers, full.numbers)) panic("something that moves went on, and then looked different than if all was worked out");
+  ui.counts = counts;
+  ui.moving = moving;
 }
 
 /// Gives a node and all that is in it the theme that the names in this scope make.
@@ -528,8 +681,7 @@ function settle(mut own: Styled, usual: Styled, outer: Styled, node: Node, theme
       const all: Size = { part: 1.0, by: POINTS };
       if (node.givenWidth >= 0.0 && own.most[0].by == NO_SIZE && own.size[0].points == node.givenWidth) own.most[0] = all;
       if (node.minWidth > 0.0 && own.least[0].by == POINTS && own.least[0].points == node.minWidth) {
-        limits.push({ low: own.least[0], high: all, less: true, loose: true });
-        own.least[0] = { part: 1.0, by: LIMITS + limits.length - 1 };
+        own.least[0] = sizeWithin(limits, { low: own.least[0], high: all, less: true, loose: true });
       }
     }
     own.usual = row ? (box && free(1) ? AT_STRETCH : AT_CENTER) : node.shape == Shape.Text ? AT_START : AT_STRETCH;
@@ -600,8 +752,8 @@ function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
   unsafe {
     own.flow.nodes = ui.trees[1].nodes._items;
     own.flow.slots = ui.slots.items._items;
-    own.flow.looks = own.looks._items;
-    own.flow.styles = own.styles._items;
+    own.flow.looks = own.fits._items;
+    own.flow.styles = own.forms._items;
     own.flow.texts = __address(ui.texts);
     own.flow.letters = __address(ui.trees[1].letters);
     own.flow.limits = __address(own.limits);
@@ -609,15 +761,26 @@ function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
   }
   const high = layOutFlow(own.flow, ui.trees[1].nodes.length, width, height);
   ui.counts.boxes += own.flow.asked - own.flow.known;
+  if (ui.checks) check(own, ui.trees[1].nodes.length, width, height);
   return high;
 }
 
-/// The box that something `absolute` or `fixed` is placed in.
-function holderOf(own: Dresser, i: i64): i64 {
-  const style = own.styles[own.looks[i]];
-  let box = own.flow.work[i].up;
-  while (box > 0 && (style.position == FIXED || own.styles[own.looks[box]].position == STATIC)) box = own.flow.work[box].up;
-  return box;
+/// For tests: lays out everything once more without what is known from before, and stops the program if a node has another
+/// place or another text then.
+function check(mut own: Dresser, count: i64, width: f64, height: f64) {
+  if (own.other.length == 0) own.other.push({ nodes: null, slots: null, looks: null, styles: null, texts: null, letters: null, limits: null, css: null });
+  mut other = own.other[0];
+  other.nodes = own.flow.nodes; other.slots = own.flow.slots; other.looks = own.flow.looks; other.styles = own.flow.styles;
+  other.texts = own.flow.texts; other.letters = own.flow.letters; other.limits = own.flow.limits; other.css = own.flow.css;
+  other.whole = own.flow.whole;
+  other.era += 1;
+  layOutFlow(other, count, width, height);
+  for (let i = 0; i < count; i++) {
+    const [a, b] = [own.flow.work[i], other.work[i]];
+    const same = a.up == b.up && a.leaf == b.leaf && a.paragraph == b.paragraph && (a.whole == b.whole || b.whole < 0) && a.at[0] == b.at[0] && a.at[1] == b.at[1] && a.size[0] == b.size[0] && a.size[1] == b.size[1]
+      && a.edges[0] == b.edges[0] && a.edges[1] == b.edges[1] && a.edges[2] == b.edges[2] && a.edges[3] == b.edges[3];
+    if (!same && b.up >= 0) panic(`the layout kept an old answer for node ${i}: ${a.at} ${a.size} texts ${a.whole} ${a.paragraph}, and it should be ${b.at} ${b.size} texts ${b.whole} ${b.paragraph}`);
+  }
 }
 
 /// Turns the places in parents into places in the window, with everything that is scrolled.
@@ -666,12 +829,13 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
       y = ui.trees[1].nodes[box].y + work.at[1];
       clip = own.states[box];
       if (outOfFlow(style)) {
-        // It moves only with what scrolls around the box that it is placed in.
-        const holder = holderOf(own, i);
+        // It moves only with what scrolls around the box that it is placed in, so its place is counted from there.
+        const holder = holderOf(own.flow, i);
         clip = own.states[holder];
-        if (style.position == FIXED) { clip = 0; y += scrolled(ui, 0); }
-        while (box != holder) { y += scrolled(ui, box); box = own.flow.work[box].up; }
-        y -= scrolled(ui, holder);
+        x = ui.trees[1].nodes[holder].x + work.at[0];
+        y = ui.trees[1].nodes[holder].y + work.at[1];
+        for (; box != holder; box = own.flow.work[box].up) { x += own.flow.work[box].at[0]; y += own.flow.work[box].at[1]; }
+        if (style.position == FIXED && holder == 0) clip = 0; else y -= scrolled(ui, holder);
       } else y -= scrolled(ui, box);
       if (style.position == STICKY) y = stuck(own, ui, i, y);
     }
@@ -679,7 +843,7 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
     ui.trees[1].nodes[i].y = y;
     ui.trees[1].nodes[i].width = work.size[0];
     ui.trees[1].nodes[i].height = work.size[1];
-    if (isMoved(style)) clip = turn(own, ui, i, style, clip);
+    if (isMoved(style)) clip = turn(own, ui, i, clip);
     ui.trees[1].nodes[i].clip = clip;
     ui.trees[1].nodes[i].radius = orNone(pointsOf(own.flow, style.corners[0], work.size[0]));
     ui.trees[1].nodes[i].content = max(work.size[1], own.reach[i]);
@@ -699,23 +863,26 @@ function findPlaces(mut own: Dresser, mut ui: Ui) {
 }
 /// Turns a node with everything in it. Returns the clip for that, which has no edges: those of what is around it are on
 /// the screen, where nothing is turned.
-function turn(own: Dresser, mut ui: Ui, i: i64, style: Styled, clip: i64): i64 {
+function turn(own: Dresser, mut ui: Ui, i: i64, clip: i64): i64 {
   if (ui.turned.length == 0) for (let k = 0; k <= i; k++) ui.turned.push(-1);
-  const node = ui.trees[1].nodes[i];
-  const [x, y] = [node.x + orNone(pointsOf(own.flow, style.origin[0], node.width)), node.y + orNone(pointsOf(own.flow, style.origin[1], node.height))];
-  const up = ui.turned[i];
   const outer = ui.trees[1].clips[clip];
-  let made: Turn = { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up };
-  if (up >= 0) made = ui.turns[up];
-  made.up = up;
+  ui.turns.push(turnOf(own, ui, i, { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, left: outer.left, top: outer.top, right: outer.right, bottom: outer.bottom, up: ui.turned[i] }));
+  ui.turned[i] = ui.turns.length - 1;
+  ui.trees[1].clips.push({ left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 });
+  return ui.trees[1].clips.length - 1;
+}
+/// The turn of a node. `outer` turns nothing, and says what clips it and which turn is around it.
+function turnOf(own: Dresser, ui: Ui, i: i64, outer: Turn): Turn {
+  const node = ui.trees[1].nodes[i];
+  const style = own.styles[own.looks[i]];
+  const [x, y] = [node.x + orNone(pointsOf(own.flow, style.origin[0], node.width)), node.y + orNone(pointsOf(own.flow, style.origin[1], node.height))];
+  let made = outer.up >= 0 ? ui.turns[outer.up] : outer;
+  made.up = outer.up;
   made = after(made, 1.0, 0.0, 0.0, 1.0, x + orNone(pointsOf(own.flow, style.move[0], node.width)), y + orNone(pointsOf(own.flow, style.move[1], node.height)));
   if (style.turn != 0.0) made = rotated(made, style.turn);
   made = after(made, style.scale[0], 0.0, 0.0, style.scale[1], 0.0, 0.0);
   made = through(own, made, style.transform.from, style.transform.to, style.fontSize, node.width, node.height);
-  ui.turns.push(after(made, 1.0, 0.0, 0.0, 1.0, -x, -y));
-  ui.turned[i] = ui.turns.length - 1;
-  ui.trees[1].clips.push({ left: -1.0e6, top: -1.0e6, right: 1.0e6, bottom: 1.0e6 });
-  return ui.trees[1].clips.length - 1;
+  return after(made, 1.0, 0.0, 0.0, 1.0, -x, -y);
 }
 const TO_ARC = 0.017453292519943295;
 
@@ -802,7 +969,6 @@ function stuck(own: Dresser, ui: Ui, i: i64, y: f64): f64 {
 
 // ---- what is above what ----
 
-function isMoved(own: Styled): bool { return own.transform.to > own.transform.from || own.turn != 0.0 || own.move[0].points != 0.0 || own.move[1].points != 0.0 || own.move[0].part != 0.0 || own.move[1].part != 0.0 || own.scale[0] != 1.0 || own.scale[1] != 1.0; }
 /// Whether everything in it is between the same two layers of the window.
 function isLayer(own: Styled): bool { return own.layered || own.opacity < 1.0 || own.position == FIXED || own.position == STICKY || isMoved(own); }
 function isRaised(own: Styled): bool { return own.position != STATIC || isLayer(own); }

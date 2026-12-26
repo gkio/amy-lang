@@ -1,0 +1,41 @@
+// Tasks that begin on some threads and end on others. Each thread goes on with the stacks that others are done with, instead
+// of making new ones for ever.
+import { args } from "process";
+import { Channel, Sender } from "channels";
+import { now } from "clock";
+import { Atomic } from "shared";
+import { Group } from "tasks";
+
+/// Where the function that calls this is on its stack.
+extern function amy_frame(): Ptr<u8>;
+
+/// Starts tasks that all wait at the same time, on other threads than the one on which most of them end. Returns where they were.
+function places(count: i64): i64[] throws {
+  let places = new Channel<i64>(0);
+  let ends: Sender<i64>[] = [];
+  for (let i = 0; i < count; i++) ends.push(places.sender());
+  const begun = new Atomic(0);
+  const group = new Group();
+  // Until all have begun, this keeps its thread to itself. If there is no other one, it stops that after a while.
+  const all = try group.task(places => {
+    for (const start = now(); begun.load() < count && now() - start < 20000000;) {}
+    let found: i64[] = [];
+    while (true) {
+      const place = try places.receive();
+      if (place == null) return found;
+      found.push(place);
+    }
+  }, places);
+  while (true) {
+    const end = ends.pop();
+    if (end == null) return try all.join();
+    try group.task(end => { begun.add(1); unsafe { try end.send(amy_frame() as i64); } }, end);
+  }
+}
+
+const rounds = parseInt(args()[0]) ?? 1;
+const seen = new Map<i64, bool>();
+for (let i = 0; i < rounds; i++) for (const place of try places(200)) seen.set(place, true);
+// 201 tasks at the same time, and 64 stacks that each of 4 threads keeps for its next ones. More threads run only two rounds.
+if (seen.size > 500) print(`${seen.size} stacks for 200 tasks at a time`);
+print("done");

@@ -344,22 +344,35 @@ fn a_library_serves_c() {
     }
 }
 
-/// `amy test` translates most programs itself. What it does not know belongs to `clang`, and there is none here.
+/// `amy test` and `amy watch` translate most programs themselves. There is no `clang` here that could do it for them.
 #[test]
-fn are_never_wrong_in_memory() {
+fn go_to_c_from_memory() {
     let folder = folder("structs-in-memory");
-    let program = "import { test } from \"test\"
-extern struct Complex { re: f64, im: f64 }
+    let start = "import { test } from \"test\"\ntest(\"structs\", t => t.ok(true))\n";
+    let program = "extern struct Complex { re: f64, im: f64 }
 extern struct Division { quotient: i64, rest: i64 }
 extern function csqrt(z: Complex): Complex
 extern function ldiv(a: i64, b: i64): Division
-test(\"division\", t => { unsafe { const d = ldiv(-47, 10); t.ok(d.quotient == -4 && d.rest == -7) } })\n";
-    let root = "test(\"root\", t => { unsafe { const z = csqrt({ re: 3, im: -4 }); t.ok(z.re == 2 && z.im == -1) } })\n";
-    for (name, text) in [("whole", program.to_string()), ("floats", format!("{program}{root}"))] {
-        fs::write(folder.join(format!("{name}.test.amy")), text).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_amy")).current_dir(&folder).env("AMY_CLANG", "/nonexistent").args(["test", &format!("{name}.test.amy")]).output().unwrap();
-        let said = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success() || name == "floats" && said.contains("cannot run `/nonexistent`"), "{said}");
+extern function snprintf(to: Ptr<u8>, size: i64, format: Ptr<u8>, ...): i32
+const text = [0 as u8, 0, 0, 0, 0, 0, 0, 0]
+const format = \"%d %.1f\\0\".bytes()
+unsafe {
+  const [z, d] = [csqrt({ re: 3, im: -4 }), ldiv(-47, 10)]
+  print(`${z.re} ${z.im} ${d.quotient} ${d.rest} ${snprintf(__address(text[0]), 8, __address(format[0]), 7 as i32, 2.5)} ${text}`)
+}\n";
+    fs::write(folder.join("system.test.amy"), [start, program].concat()).unwrap();
+    // On x86-64, some are on the stack, which only `clang` can do.
+    let all = if cfg!(target_arch = "aarch64") { structs() } else { Vec::new() };
+    // Nothing finds functions of a program in memory by their names, so C cannot call those here.
+    let without = |text: String, what: &str| text.lines().filter(|line| !line.contains(what)).collect::<Vec<_>>().join("\n");
+    fs::write(folder.join("all.test.amy"), [start, &without(without(amy_side(&all), "extern library"), "\"name\"")].concat()).unwrap();
+    fs::write(folder.join("structs.c"), without(c_side(&all), "u64 name")).unwrap();
+    run(Command::new("clang").current_dir(&folder).args(["-O1", "-w", "-shared", "-fPIC", "-o", "structs.so", "structs.c"]));
+    let loaded = if cfg!(target_os = "macos") { "DYLD_INSERT_LIBRARIES" } else { "LD_PRELOAD" };
+    for (name, expected) in [("system", "2 -1 -4 -7 5 [55, 32, 50, 46, 53, 0, 0, 0]\n"), ("all", "done\n")] {
+        let mut amy = Command::new(env!("CARGO_BIN_EXE_amy"));
+        let said = run(amy.current_dir(&folder).env("AMY_CLANG", "/nonexistent").env(loaded, folder.join("structs.so")).args(["test", &format!("{name}.test.amy")]));
+        assert!(said.contains(&format!("structs\n{expected}")), "{said}");
     }
 }
 

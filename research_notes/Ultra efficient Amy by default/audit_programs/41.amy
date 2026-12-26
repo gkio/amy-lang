@@ -1,0 +1,10 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Ping { id: i64 }
+struct Text { from: string, to: string, body: string }
+type Message = Ping | Text
+const all: Message[] = []
+for (let i = 0; i < n; i++) all.push({ id: i } as Ping) //!
+let total = 0
+for (const m of all) { switch (m) { case Ping: total += m.id; break; case Text: total += m.body.length } }
+print(total)

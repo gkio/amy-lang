@@ -1,0 +1,79 @@
+import { writeFile } from "fs"
+import { test, Test } from "test"
+import { examine, Examined, shown } from "./target"
+import { closeFile, makeFolders, newId, openPath, realPath, removeFolderIn, System, thisSystem, unlinkIn } from "./system"
+
+extern function setenv(name: Ptr<u8>, value: Ptr<u8>, replace: i32): i32
+extern function symlink(target: Ptr<u8>, path: Ptr<u8>): i32
+extern function chdir(path: Ptr<u8>): i32
+
+function link(target: string, path: string) {
+  const from = `${target}\0`
+  const to = `${path}\0`
+  unsafe { symlink(__address(from.bytes()[0]), __address(to.bytes()[0])) }
+}
+function useHome(path: string) {
+  const name = "HOME\0"
+  const value = `${path}\0`
+  unsafe { setenv(__address(name.bytes()[0]), __address(value.bytes()[0]), 1) }
+}
+function enter(path: string) { const text = `${path}\0`; unsafe { chdir(__address(text.bytes()[0])) } }
+
+/// Everything here is in a new folder of its own, and nothing is deleted but what this test has made, by its name.
+const system = thisSystem()
+const temporary = realPath("/tmp") ?? panic("no /tmp")
+const place = `${temporary}/amyrm-test-${newId()}`
+makeFolders(system, `${place}/home/work/deep`)
+try writeFile(`${place}/home/file`, "text")
+link("home/work", `${place}/link`)
+link("nowhere", `${place}/broken`)
+useHome(`${place}/home`)
+enter(`${place}/home/work/deep`)
+
+function refused(system: System, path: string): string {
+  const { refused, targets } = examine(system, [path])
+  return refused.length == 1 && targets.length == 0 ? refused[0].slice(path.length + 2, refused[0].length).clone() : `${refused} ${targets.length}`
+}
+
+test("the home folder by any path", t => {
+  for (const path of ["home", "home/", "home/work/../../home", "link/../../home"]) t.is(refused(system, `${place}/${path}`), "it is a home folder, or contains one")
+  t.is(refused(system, place), "it is a home folder, or contains one")
+})
+
+test("the current folder by any path", t => {
+  for (const path of ["../deep", "../../work", `${place}/link/deep`]) t.is(refused(system, path), "it is the current folder, or contains it")
+})
+
+test("one that is refused keeps the others", t => {
+  const found = examine(system, [`${place}/home/file`, "", `${place}/home`])
+  t.is(found.refused.length, 2)
+  t.is(found.targets.length, 1)
+})
+
+test("a link is itself, also with a slash behind it", t => {
+  const { targets, refused, missing } = examine(system, [`${place}/link/`, `${place}/broken`, `${place}/none`])
+  t.is(refused.length, 0)
+  t.is(targets.length, 2)
+  t.ok(targets.every(target => !target.isFolder))
+  t.is(targets[0].name, "link")
+  t.is(missing, [`${place}/none`])
+})
+
+test("finds the size and the real folder of a file", t => {
+  const { targets } = examine(system, ["../../file"])
+  t.is(targets[0].size, 4)
+  t.is(targets[0].realFolder ?? "", `${place}/home`)
+})
+
+test("shows a path as one line", t => { t.is(shown("a\nb\x1b[2Jé"), "a\\nb\\x1b[2Jé") })
+
+test("takes the test's folder away again", t => {
+  enter("/")
+  const top = openPath(system, place)
+  for (const name of ["link", "broken", "home/file"]) t.ok(unlinkIn(top, name))
+  for (const name of ["home/work/deep", "home/work", "home"]) t.ok(removeFolderIn(system, top, name))
+  closeFile(top)
+  const above = openPath(system, temporary)
+  t.ok(removeFolderIn(system, above, place.slice(temporary.length + 1, place.length)))
+  closeFile(above)
+})

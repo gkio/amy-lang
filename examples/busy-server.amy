@@ -5,12 +5,9 @@ import { serve } from "http"
 import { Mutex } from "shared"
 import { sleep } from "tasks"
 
-const server = try serve(8080)
-print(`http://127.0.0.1:${server.port}`)
-
 // Several answers are in progress at once, so they take turns to count.
 const visits = new Mutex(new Map<string, i64>())
-try server.answer(request => {
+try serve(8080, request => {
   const count = visits.use(all => {
     const count = (all.get(request.path()) ?? 0) + 1
     all.set(request.path(), count)
@@ -23,4 +20,4 @@ try server.answer(request => {
     return { body: "That took two seconds\n" }
   }
   return { body: `There is no ${request.path()}\n`, status: 404 }
-})
+}, { listening: port => print(`http://127.0.0.1:${port}`) })

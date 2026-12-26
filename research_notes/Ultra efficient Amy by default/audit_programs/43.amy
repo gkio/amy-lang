@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function each(n: i64, f: (i: i64) => void) { for (let i = 0; i < n; i++) f(i) }
+const name = "a name of more than 23 bytes"
+let total = 0
+each(n, i => { total += name.length + i }) //!
+print(total)

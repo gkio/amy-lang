@@ -1,35 +1,55 @@
 //! An HTTP/1.1 server. There are two ways to answer requests, which read and write them with the same functions.
 //!
-//! With `next` and `respond`, one thread serves all connections: it waits until some have sent something, hands their
-//! requests to the program one by one, and sends what the program answers. Idle connections have no buffers. The server
+//! With `serve`, each connection has a light task, and the program answers many requests at the same time. A connection
+//! has buffers of its own, and lets go of large ones when it has nothing to do. If there are many, those that are silent for longer
+//! have no task either: see `http/resting`.
+//!
+//! With a `Server`, one thread serves all connections: `next` waits until some have sent something and hands their
+//! requests to the program one by one, and `respond` sends what the program answers. Idle connections have no buffers. The server
 //! has one for reading and one for writing, and a connection only keeps what was cut off: the start of a request, or the
 //! rest of an answer.
-//!
-//! With `answer`, each connection has a light task, and the program answers many requests at the same time. A connection
-//! has buffers of its own, and lets go of large ones when it has nothing to do.
 
-import { Watcher, soon, watcher } from "http/system";
-import { Listener, Socket, watched } from "net";
+import { Channel } from "channels";
+import { File as Content, exists, fileInfo } from "fs";
+import { Resting, Tired, bellOf, exchange, resting, tell } from "http/resting";
+import { Watcher, linger, neverWait, socketOptions, soon, watcher } from "http/system";
+import { Listener, Socket, listen } from "net";
 import { File, openEar } from "net/sockets";
+import { Atomic, Mutex } from "shared";
 import { Group, sleep } from "tasks";
-import { shouldStop } from "threads/pool";
+import { poll, sourceOf } from "threads/poller";
+import { systemError } from "system";
+import { amy_pointer, shouldStop } from "threads/pool";
 
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
 extern function send(file: i32, from: Ptr<u8>, size: i64, flags: i32): i64;
 extern function shutdown(file: i32, how: i32): i32;
 extern function close(file: i32): i32;
+extern function getpeername(file: i32, address: Ptr<u8>, mut size: i32): i32;
+extern function open(path: Ptr<u8>, flags: i32): i32;
+extern function setsockopt(file: i32, level: i32, option: i32, value: Ptr<i32>, size: i32): i32;
+extern function lseek(file: i32, offset: i64, from: i32): i64;
+extern function pread(file: i32, to: Ptr<u8>, size: i64, at: i64): i64;
+extern function memmove(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>;
 extern function time(result: Ptr<i64>): i64;
 /// Defined by the compiler.
 extern function amy_neverWait(file: i32): i32;
 
 function largestHead(): i64 { return 1 << 16; }
-function largestBody(): i64 { return 1 << 24; }
+const LARGEST_BODY = 16777216;
+/// A line in front of a chunk says how long that is. Nobody needs more for it.
+function longestLine(): i64 { return 256; }
 /// How many bytes a client has to send or take in the time that it gets, if the request or the answer is longer than that.
 function leastPart(): i64 { return 1 << 16; }
 /// Up to this size, the body of an answer is copied behind its head. Larger ones are sent from where they are, unless more requests
 /// have arrived already: then answers up to `leastPart` are sent together.
 function largestCopy(): i64 { return 1 << 12; }
+/// How many milliseconds are between two looks at who is silent. Whoever is at two of them has no task until the next request, which then
+/// takes about 0.04 ms more of a processor. So this is long for those who ask again and again, but short next to `patience`. If that is less than
+/// `leastPause` allows, no connection rests.
+function pauseOf(patience: i64): i64 { return patience / 16 < 1000 ? patience / 16 : 1000; }
+function leastPause(): i64 { return 50; }
 
 // ---- requests ----
 
@@ -40,8 +60,17 @@ struct Head {
   methodEnd: i64
   targetEnd: i64
   fields: i64
+  /// Where the body starts, or 0 as long as the head is not complete.
   body: i64
+  bodyEnd: i64
+  /// Where the request ends. If the body comes in chunks, that is 0 until the last one is there.
   end: i64
+  /// Where the next chunk starts that was not looked at, or 0 if there are none.
+  chunk: i64
+  /// Where to go on with the headers behind the last chunk, or 0 before the first one.
+  trailer: i64
+  /// Whether the client only knows HTTP/1.0.
+  old: bool
   /// Whether the connection stays open afterwards.
   keep: bool
   /// Whether the client waits for `goOn` before it sends the body.
@@ -54,21 +83,51 @@ export struct Request {
   _start: i64
   _head: Head
   _number: i64
+  _socket: i64
 
   method(): ref string { return this._part(0, this._head.methodEnd); }
 
-  /// The path as it was sent, without the query and with escapes such as `%20`.
-  path(): ref string {
-    const target = this._target();
-    return target.slice(0, target.indexOf("?") ?? target.length);
+  /// The path and the query, as they were sent.
+  url(): ref string {
+    const target = this._part(this._head.methodEnd + 1, this._head.targetEnd);
+    // Clients may send the whole address, as they do to a proxy.
+    if (!target.startsWith("http://") && !target.startsWith("https://")) return target;
+    const path = target.indexOf("/", 8);
+    return path == null ? "/" : target.slice(path, target.length);
   }
 
-  /// What follows the `?`, or an empty string.
-  query(): ref string {
-    const target = this._target();
-    const mark = target.indexOf("?") ?? target.length - 1;
-    return target.slice(mark + 1, target.length);
+  /// The path as it was sent, without the query and with escapes such as `%20`.
+  path(): ref string {
+    const url = this.url();
+    return url.slice(0, url.indexOf("?") ?? url.length);
   }
+
+  /// Whether the request is one for `pattern`, such as `"GET /users/:id"`, and what stands in the places of the names. A name stands for
+  /// one part of the path, and `*` at the end for all that is left, which can be nothing. Without a method, each fits.
+  /// `GET` also fits `HEAD`: that is the same answer without its body.
+  match(pattern: string): Match | null {
+    const space = pattern.indexOf(" ");
+    if (space != null) {
+      const [wanted, method] = [pattern.slice(0, space), this.method()];
+      if (method != wanted && !(method == "HEAD" && wanted == "GET")) return null;
+    }
+    const path = this.path();
+    const first = space == null ? 0 : space + 1;
+    let found: Match = { _parts: [] };
+    if (!fits(path, pattern, first, false, mut found)) return null;
+    fits(path, pattern, first, true, mut found);
+    return found;
+  }
+
+  /// The value of a field behind the `?`, without escapes. The first one if there are several.
+  query(name: string): string | null {
+    const url = this.url();
+    const mark = url.indexOf("?");
+    return mark == null ? null : fieldOf(url.slice(mark + 1, url.length), name);
+  }
+
+  /// The value of a field of a form, which browsers send as the body. Not of one with files, `multipart/form-data`.
+  form(name: string): string | null { return fieldOf(this.body(), name); }
 
   /// The value of a header, whatever the case of its name. The first one if there are several.
   header(name: string): ref string | null {
@@ -83,29 +142,144 @@ export struct Request {
     return null;
   }
 
-  body(): ref string { return this._part(this._head.body, this._head.end); }
+  /// The value of a cookie, without the escapes that `cookie` makes.
+  cookie(name: string): string | null {
+    for (const part of (this.header("cookie") ?? "").split(";")) {
+      const one = part.trim();
+      const end = one.indexOf("=");
+      if (end != null && one.slice(0, end) == name) return decodeURIComponent(one.slice(end + 1, one.length));
+    }
+    return null;
+  }
 
-  _target(): ref string { return this._part(this._head.methodEnd + 1, this._head.targetEnd); }
+  body(): ref string { return this._part(this._head.body, this._head.bodyEnd); }
+
+  /// The value that the body has as JSON. If it is not what the program wants, the error has the code `"BAD_REQUEST"`. If the
+  /// handler does not catch that, the client gets the status 400 and the message.
+  json<T>(): T throws {
+    try { const value: T = try JSON.parse(this.body()); return value; } catch (error) { throw new Error(error.message, "BAD_REQUEST"); }
+  }
+
+  /// The address of the client, or of the server in front of this one. An empty text if the client is gone.
+  address(): string {
+    let place: u8[16];
+    let size: i32 = 16;
+    unsafe { if (getpeername(this._socket as i32, __address(place[0]), mut size) != 0) return ""; }
+    return `${place[4]}.${place[5]}.${place[6]}.${place[7]}`;
+  }
 
   _part(from: i64, to: i64): ref string { return this._text.slice(this._start + from, this._start + to); }
 }
 
-/// What a request is answered with.
-export struct Answer {
-  body: string
-  status: i64 = 200
-  type: string = "text/plain; charset=utf-8"
+/// What stands in the places of the names in a pattern.
+export struct Match {
+  _parts: [string, string][]
+
+  /// The part of the path for `name`, without escapes. `get("*")` is what the star stands for.
+  get(name: string): ref string {
+    for (const [each, value] of this._parts) if (each == name) return value;
+    panic(`the pattern has no \`${name}\``);
+  }
+}
+
+/// Whether a path is one for the pattern that begins at `first`. `found` gets the parts if somebody `wants` them: most patterns do not fit,
+/// and should cost no memory.
+function fits(path: string, pattern: string, first: i64, wants: bool, mut found: Match): bool {
+  let [p, at] = [first, 0];
+  while (p < pattern.length) {
+    const starts = p > first && pattern[p - 1] == "/";
+    if (starts && pattern[p] == "*" && p + 1 == pattern.length) {
+      if (wants) found._parts.push(["*", decodeURIComponent(path.slice(at, path.length))]);
+      return true;
+    }
+    if (starts && pattern[p] == ":") {
+      const [last, end] = [pattern.indexOf("/", p) ?? pattern.length, path.indexOf("/", at) ?? path.length];
+      if (end == at) return false;
+      if (wants) found._parts.push([pattern.slice(p + 1, last).clone(), decodeURIComponent(path.slice(at, end))]);
+      p = last;
+      at = end;
+      continue;
+    }
+    if (at >= path.length) return false;
+    const code = escaped(path, at);
+    // An escaped slash is a part of a name, and none between two.
+    if (code == 47 || (code < 0 ? path[at] as i64 : code) != pattern[p] as i64) return false;
+    at += code < 0 ? 1 : 3;
+    p++;
+  }
+  return at == path.length;
+}
+
+/// The value of a field in `a=1&name=x`.
+function fieldOf(fields: string, name: string): string | null {
+  for (const part of fields.split("&")) {
+    const end = part.indexOf("=") ?? part.length;
+    const key = part.slice(0, end);
+    if (key != name && !((key.includes("%") || key.includes("+")) && unescape(key, true) == name)) continue;
+    return unescape(part.slice(end < part.length ? end + 1 : end, part.length), true);
+  }
+  return null;
+}
+
+/// The byte that `%20` stands for at `at`, or -1 if there is none.
+function escaped(text: string, at: i64): i64 {
+  if (text[at] != "%" || at + 2 >= text.length) return -1;
+  const [high, low] = [digitOf(text[at + 1]), digitOf(text[at + 2])];
+  return high < 0 || low < 0 ? -1 : high * 16 + low;
+}
+
+/// The value of a hexadecimal digit, or -1.
+function digitOf(byte: u8): i64 {
+  if (byte >= "0" && byte <= "9") return byte as i64 - 48;
+  const small = lower(byte);
+  return small >= "a" && small <= "f" ? small as i64 - 87 : -1;
+}
+
+function unescape(text: string, plus: bool): string {
+  let out = "";
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const isSpace = plus && text[i] == "+";
+    const code = isSpace ? 32 : escaped(text, i);
+    if (code < 0) continue;
+    out.push(text.slice(from, i));
+    out._outside(1);
+    unsafe { mut bytes = out._bytes; bytes._items[bytes.length] = code as u8; bytes.length += 1; }
+    if (!isSpace) i += 2;
+    from = i + 1;
+  }
+  out.push(text.slice(from, text.length));
+  return out;
+}
+
+/// `a%20b` as `a b`. Unlike in JavaScript, what is no escape stays as it is. Nobody checks that the bytes are UTF-8.
+export function decodeURIComponent(text: string): string { return unescape(text, false); }
+
+/// `a b` as `a%20b`, for a part of an address.
+export function encodeURIComponent(text: string): string {
+  const digits = "0123456789ABCDEF";
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const byte = text[i];
+    const isPlain = isLetter(byte) || byte >= "0" && byte <= "9" || "-_.!~*'()".bytes().includes(byte);
+    if (isPlain) { out.push(text.slice(i, i + 1)); continue; }
+    const [high, low] = [byte as i64 / 16, byte as i64 % 16];
+    out.push("%");
+    out.push(digits.slice(high, high + 1));
+    out.push(digits.slice(low, low + 1));
+  }
+  return out;
 }
 
 function refuse(status: i64): Head {
-  return { status: status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, end: 0, keep: false, asks: false };
+  return { status, methodEnd: 0, targetEnd: 0, fields: 0, body: 0, bodyEnd: 0, end: 0, chunk: 0, trailer: 0, old: false, keep: false, asks: false };
 }
 
 /// Reads the head of the request that `text` starts with.
 ///
 /// Refuses whatever another server in front of this one could understand differently: that is how
 /// one request gets smuggled into another.
-function readHead(text: string): Head {
+function readHead(text: string, largestBody: i64): Head {
   const end = text.slice(0, text.length < largestHead() ? text.length : largestHead()).indexOf("\r\n\r\n");
   if (end == null) return refuse(text.length < largestHead() ? 0 : 431);
 
@@ -123,20 +297,28 @@ function readHead(text: string): Head {
   let asks = false;
   let hosts = 0;
   let size: i64 | null = null;
+  let chunked = false;
   let at = lineEnd + 2;
   while (at < end) {
     const fieldEnd = text.indexOf("\r\n", at) ?? end;
     const field = text.slice(at, fieldEnd);
     const colon = field.indexOf(":") ?? 0;
     const name = field.slice(0, colon);
-    const value = field.slice(colon + (colon < field.length ? 1 : 0), field.length).trim();
-    if (!isName(name) || !isText(value)) return refuse(400);
+    const sent = field.slice(colon + (colon < field.length ? 1 : 0), field.length);
+    // Before `trim`, which also takes away line breaks: another server could see the end of the line there.
+    if (!isName(name) || !isText(sent)) return refuse(400);
+    const value = sent.trim();
     if (sameName(name, "host")) hosts++;
-    if (sameName(name, "transfer-encoding")) return refuse(501);
+    if (sameName(name, "transfer-encoding")) {
+      // HTTP/1.0 has no chunks, and twice in chunks is something else.
+      if (old || chunked) return refuse(400);
+      if (!sameName(value, "chunked")) return refuse(501);
+      chunked = true;
+    }
     if (sameName(name, "content-length")) {
       const number = parseInt(value);
       if (size != null || number == null || value[0] < "0") return refuse(400);
-      if (number > largestBody()) return refuse(413);
+      if (number > largestBody) return refuse(413);
       size = number;
     }
     // HTTP/1.0 has no such answer: a server in between would take it for the last one.
@@ -149,16 +331,76 @@ function readHead(text: string): Head {
     }
     at = fieldEnd + 2;
   }
-  if (hosts > 1 || hosts == 0 && !old) return refuse(400);
+  if (hosts > 1 || hosts == 0 && !old || chunked && size != null) return refuse(400);
 
   const body = end + 4;
   const last = body + (size ?? 0);
-  return {
-    status: last <= text.length ? 200 : 0, methodEnd: methodEnd, targetEnd: targetEnd,
-    fields: lineEnd + 2, body: body, end: last, keep: keep,
+  let head: Head = {
+    status: 0, methodEnd, targetEnd, fields: lineEnd + 2, body, bodyEnd: chunked ? body : last, end: chunked ? 0 : last,
+    chunk: chunked ? body : 0, trailer: 0, old, keep,
     // Whoever has begun with the body does not wait.
-    asks: asks && text.length == body && last > body,
+    asks: asks && text.length == body && (chunked || last > body),
   };
+  readBody(text, mut head, largestBody);
+  return head;
+}
+
+/// Looks at what has arrived of a body since the last time. What is refused closes the connection: nobody knows where the next
+/// request would begin.
+function readBody(text: string, mut head: Head, largestBody: i64) {
+  if (head.chunk == 0) { if (text.length >= head.end) head.status = 200; return; }
+  while (true) {
+    const line = head.chunk;
+    const longest = line + longestLine();
+    const lineEnd = text.slice(0, text.length < longest ? text.length : longest).indexOf("\r\n", line);
+    if (lineEnd == null) { if (text.length >= longest) head = refuse(400); return; }
+    const size = sizeOf(text.slice(line, lineEnd));
+    if (size == null) { head = refuse(400); return; }
+    if (size == 0) { readTrailers(text, mut head, lineEnd + 2); return; }
+    // The lines between the chunks take room too.
+    if (head.bodyEnd - head.body + size > largestBody || line - head.body > 2 * largestBody + largestHead()) { head = refuse(413); return; }
+    const next = lineEnd + 2 + size;
+    if (text.length < next + 2) return;
+    if (text[next] != "\r" || text[next + 1] != "\n") { head = refuse(400); return; }
+    head.bodyEnd += size;
+    head.chunk = next + 2;
+  }
+}
+
+/// What can come behind the last chunk: more headers, which nobody asks for, and an empty line.
+function readTrailers(text: string, mut head: Head, first: i64) {
+  let at = head.trailer == 0 ? first : head.trailer;
+  while (true) {
+    const end = text.indexOf("\r\n", at);
+    if ((end ?? text.length) - first > largestHead()) { head = refuse(431); return; }
+    if (end == null) { head.trailer = at; return; }
+    if (end == at) { head.end = at + 2; head.status = 200; return; }
+    const field = text.slice(at, end);
+    const colon = field.indexOf(":") ?? 0;
+    if (!isName(field.slice(0, colon)) || !isText(field)) { head = refuse(400); return; }
+    at = end + 2;
+  }
+}
+
+/// The size of a chunk, from the line in front of it. What can follow it there means nothing to anybody.
+function sizeOf(line: string): i64 | null {
+  let [size, i] = [0, 0];
+  while (i < line.length && digitOf(line[i]) >= 0) { size = size * 16 + digitOf(line[i]); i++; if (i > 15) return null; }
+  return i == 0 || i < line.length && line[i] != ";" || !isText(line) ? null : size;
+}
+
+/// Puts the chunks of the request at `start` together, where the first one is.
+function joinChunks(mut text: string, start: i64, mut head: Head) {
+  if (head.chunk == 0) return;
+  let [from, to] = [start + head.body, start + head.body];
+  while (true) {
+    const lineEnd = text.indexOf("\r\n", from) ?? from;
+    const size = sizeOf(text.slice(from, lineEnd)) ?? 0;
+    if (size == 0) break;
+    unsafe { const items = text._bytes._items; memmove(__address(items[to]), __address(items[lineEnd + 2]), size); }
+    from = lineEnd + 2 + size + 2;
+    to += size;
+  }
 }
 
 /// Tells a client that its body is welcome. The answer follows once that is there.
@@ -167,8 +409,7 @@ function goOn(): string { return "HTTP/1.1 100 Continue\r\n\r\n"; }
 /// Whether `text` can be the name of a header or a method.
 function isName(text: string): bool {
   for (const byte of text.bytes()) {
-    const letter = (byte | 32) >= "a" && (byte | 32) <= "z";
-    if (!letter && !(byte >= "0" && byte <= "9") && !"!#$%&'*+-.^_`|~".bytes().includes(byte)) return false;
+    if (!isLetter(byte) && !(byte >= "0" && byte <= "9") && !"!#$%&'*+-.^_`|~".bytes().includes(byte)) return false;
   }
   return text.length > 0;
 }
@@ -191,9 +432,116 @@ function sameName(a: string, b: string): bool {
   return true;
 }
 
+function isLetter(byte: u8): bool { return (byte | 32) >= "a" && (byte | 32) <= "z"; }
+
 function lower(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte; }
 
-// ---- the server ----
+// ---- what a program answers ----
+
+/// What a request is answered with. All fields can be left out: `{ body: "Not found", status: 404 }`.
+export struct Response {
+  body: string = ""
+  status: i64 = 200
+  /// The `Content-Type`.
+  type: string = "text/plain; charset=utf-8"
+  /// More headers, such as `["cache-control", "no-store"]`. The same name can be there several times.
+  headers: [string, string][] = []
+  /// Sent instead of the body. `Response.file` makes it.
+  file: Sent | null = null
+
+  static json<T>(value: T, status: i64 = 200): Response { return { body: JSON.stringify(value), status, type: "application/json" }; }
+
+  static html(own body: string, status: i64 = 200): Response { return { body, status, type: "text/html; charset=utf-8" }; }
+
+  /// Sends the client to another address. With 303 it asks for that with `GET`, with 307 and 308 in the same way as before.
+  /// 301 and 308 are for ever.
+  static redirect(own to: string, status: i64 = 303): Response { return { status, headers: [["location", to]] }; }
+
+  /// The content of a file, which is read while it is sent. The end of its name says what type it has. A client that has it
+  /// already gets 304, and one that asks for a part gets only that. Fails if there is no such file.
+  static file(path: string): Response throws {
+    // First, so that a file that changes meanwhile is fetched again, and not taken for the new one.
+    const info = fileInfo(path);
+    if (path.includes("\0")) throw new Error("a path cannot have a zero byte", "EINVAL");
+    const name = path + "\0";
+    let number: i32 = -1;
+    // Of a pipe, the system would wait for somebody who writes to it, and with it all light tasks of this thread.
+    unsafe { number = open(name._bytes._items, neverWait()); }
+    if (number < 0) throw systemError("cannot open", path);
+    const file: Content = { _number: number, _path: path.clone() };
+    let byte: u8[1];
+    // 2 is SEEK_END. A folder can be opened, but not read.
+    let size = -1;
+    unsafe { if (pread(number, __address(byte[0]), 1, 0) >= 0) size = lseek(number, 0, 2); }
+    if (size < 0 || info == null) throw new Error(`cannot send "${path}": this is no file with a size`, "EISDIR");
+    unsafe { lseek(number, 0, 0); }
+    return { type: typeOf(path).clone(), file: { file, size, tag: `"${size}-${info.changed}"` } };
+  }
+}
+
+/// A file to send, and what tells one version of it from another.
+struct Sent { file: Content, size: i64, tag: string }
+
+/// The file at `path` in `folder`, or 404. `path` is what a request asks for, without escapes, as in
+/// `files("public", asset.get("*"))` for the pattern `"GET /assets/*"`. If it is a folder, that is the `index.html` in it.
+/// Nothing outside of `folder` can be asked for, and nothing with a name that starts with a dot, except for `.well-known`. Links are followed.
+export function files(folder: string, path: string): Response {
+  const missing: Response = { body: "Not Found", status: 404 };
+  if (path.includes("\0") || path.includes("\\")) return missing;
+  for (const part of path.split("/")) if (part.startsWith(".") && part != ".well-known") return missing;
+  // Without a folder, this would be the root of the disk.
+  let whole = `${folder == "" ? "." : folder}/${path}`;
+  if (whole.endsWith("/")) whole += "index.html";
+  try { return try Response.file(whole); } catch (error) {
+    if (error.code != "EISDIR" || !exists(`${whole}/index.html`)) return missing;
+  }
+  // Without the slash, the addresses in the page would be next to the folder and not in it.
+  let last = 0;
+  for (let i = 0; i < path.length; i++) if (path[i] == "/") last = i + 1;
+  return Response.redirect(`./${encodeURIComponent(path.slice(last, path.length))}/`, 308);
+}
+
+/// What a file has, by the end of its name.
+function typeOf(path: string): ref string {
+  let dot = path.length;
+  for (let i = path.length - 1; i >= 0 && path[i] != "/"; i--) if (path[i] == ".") { dot = i + 1; break; }
+  const end = path.slice(dot, path.length);
+  for (const [name, type] of TYPES) if (sameName(name, end)) return type;
+  return "application/octet-stream";
+}
+
+const TYPES: [string, string][] = [
+  ["html", "text/html; charset=utf-8"], ["css", "text/css; charset=utf-8"], ["js", "text/javascript; charset=utf-8"],
+  ["mjs", "text/javascript; charset=utf-8"], ["json", "application/json"], ["map", "application/json"], ["svg", "image/svg+xml"],
+  ["png", "image/png"], ["jpg", "image/jpeg"], ["jpeg", "image/jpeg"], ["webp", "image/webp"], ["avif", "image/avif"], ["gif", "image/gif"],
+  ["ico", "image/x-icon"], ["woff2", "font/woff2"], ["woff", "font/woff"], ["ttf", "font/ttf"], ["wasm", "application/wasm"],
+  ["txt", "text/plain; charset=utf-8"], ["md", "text/markdown; charset=utf-8"], ["csv", "text/csv; charset=utf-8"],
+  ["xml", "application/xml"], ["webmanifest", "application/manifest+json"], ["pdf", "application/pdf"], ["zip", "application/zip"],
+  ["gz", "application/gzip"], ["mp4", "video/mp4"], ["webm", "video/webm"], ["mp3", "audio/mpeg"], ["wav", "audio/wav"],
+];
+
+export struct CookieOptions {
+  /// In seconds. Without it, the cookie ends with the browser, and 0 deletes it.
+  maxAge: i64 | null = null
+  path: string = "/"
+  /// Whether scripts of the page cannot read it.
+  httpOnly: bool = true
+  /// Whether it is only sent over HTTPS.
+  secure: bool = false
+  /// `"Strict"`, `"Lax"` or `"None"`: whether it is also sent if another site asks.
+  sameSite: string = "Lax"
+}
+
+/// The header that sets a cookie: `headers: [cookie("session", id)]`. `request.cookie` returns the same value.
+export function cookie(name: string, value: string, options: CookieOptions = {}): [string, string] {
+  let text = `${name}=${encodeURIComponent(value)}; Path=${options.path}; SameSite=${options.sameSite}`;
+  if (options.maxAge != null) text += `; Max-Age=${options.maxAge}`;
+  if (options.httpOnly) text += "; HttpOnly";
+  if (options.secure) text += "; Secure";
+  return ["set-cookie", text];
+}
+
+// ---- one request after the other ----
 
 struct Connection {
   open: bool
@@ -207,15 +555,15 @@ struct Connection {
   slow: bool
   /// Whether to close it once everything is sent.
   closing: bool
-  /// Whether the client knows that it can send the body of the request that is not complete.
-  told: bool
+  /// What is known of the request that is not complete.
+  head: Head
   /// Whether everything is sent and the client knows. Closing at once would make the system throw
   /// away answers that are still on their way if the client goes on sending.
   finished: bool
 }
 
 function unused(): Connection {
-  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, told: false, finished: false };
+  return { open: false, received: "", unsent: "", sent: 0, slow: false, closing: false, head: refuse(0), finished: false };
 }
 
 export struct Server {
@@ -242,55 +590,62 @@ export struct Server {
   _second: i64
   _date: string
 
+  /// Listens on a port. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of
+  /// this computer. Only programs on this computer can connect, unless `address` is `"0.0.0.0"`.
+  static new(port: i64, address: string = "127.0.0.1"): Server throws {
+    const ear = try openEar(port, address);
+    let ears = try watcher();
+    ears.add(ear.file.number);
+    return {
+      port: ear.port, _listener: ear.file, _paused: false, _connections: [], _watcher: ears,
+      _at: 0, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
+      _number: 0, _waiting: false, _second: 0, _date: "",
+    };
+  }
+
   /// Waits for a request from any connection. The one before gets the status 500 if the program has
   /// not answered it.
   mut next(): Request {
-    if (this._waiting) this._answer("", 500, "text/plain", false);
+    if (this._waiting) this._answer({ status: 500 }, false);
     while (true) {
       if (!this._busy) { this._find(); continue; }
       if (this._connections[this._socket()].closing) { this._leave(this._send()); continue; }
       // A few requests can ask for a lot. While the client does not take it, the next ones have to wait.
       if (this._answers.length > leastPart() && !this._send()) { this._leave(false); continue; }
-      const head = readHead(this._received.slice(this._done, this._received.length));
-      // The same head comes here again if the client was too slow for the answers before it.
-      if (head.asks && !this._connections[this._socket()].told) this._answers.push(goOn());
-      this._connections[this._socket()].told = head.asks;
+      const at = this._socket();
+      const arrived = this._received.slice(this._done, this._received.length);
+      let head = this._connections[at].head;
+      if (head.body == 0) head = readHead(arrived, LARGEST_BODY); else readBody(arrived, mut head, LARGEST_BODY);
+      if (head.asks) this._answers.push(goOn());
+      head.asks = false;
+      this._connections[at].head = head.status == 0 ? head : refuse(0);
       if (head.status == 0) { this._leave(this._send()); continue; }
-      this._connections[this._socket()].closing = !head.keep;
-      if (head.status != 200) { this._answer(reason(head.status), head.status, "text/plain", false); continue; }
+      this._connections[at].closing = !head.keep;
+      if (head.status != 200) { this._answer({ body: reason(head.status).clone(), status: head.status }, false); continue; }
 
-      const text = this._received.slice(this._done, this._done + head.end).clone();
+      let text = this._received.slice(this._done, this._done + head.end).clone();
+      joinChunks(mut text, 0, mut head);
       this._done += head.end;
       this._number++;
       this._waiting = true;
-      return { _text: text, _start: 0, _head: head, _number: this._number };
+      return { _text: text, _start: 0, _head: head, _number: this._number, _socket: at };
     }
   }
 
-  /// Answers the request that `next` returned last.
-  mut respond(request: Request, body: string, status: i64 = 200, type: string = "text/plain; charset=utf-8") {
+  /// Answers the request that `next` returned last. If that does not work, such as with a line break in a header, the error is
+  /// printed, and the client gets the status 500. A file is read as a whole, so large ones are for `serve`.
+  mut respond(request: Request, own response: Response) {
     if (!this._waiting || request._number != this._number) panic("this request has been answered already");
-    requireValid(status, type);
-    this._answer(body, status, type, request.method() == "HEAD");
-  }
-
-  /// Answers every request with what `handler` returns for it, instead of `next` and `respond`. Each connection has a
-  /// light task, so this can answer many requests at the same time, and those of one connection in their order. If
-  /// `handler` fails, the error is printed, and the answer has the status 500. This goes on until the group of the
-  /// task it runs in is cancelled. Then the connections are closed, after the answers that `handler` is busy with.
-  ///
-  /// A client has `patience` milliseconds for its next request, or for 64 KiB of it, and as long to take as much of an answer.
-  /// After that, its connection is closed. Otherwise silent ones would keep all that the system allows.
-  own answer<E>(handler: (request: Request) => Answer throws E, patience: i64 = 60000) throws {
-    let ear = listenerOf(mut this);
-    const group = new Group();
-    while (true) group.task(socket => { talk(mut socket, handler, patience); }, try nextClient(mut ear));
+    let answer = checked(response);
+    if (answer.file != null) answer = loaded(request, answer);
+    this._answer(answer, request.method() == "HEAD");
   }
 
   /// `headOnly` leaves out the body, but not its length.
-  mut _answer(body: string, status: i64, type: string, headOnly: bool) {
+  mut _answer(response: Response, headOnly: bool) {
     this._waiting = false;
-    writeAnswer(mut this._answers, this._date, body, status, type, headOnly, this._connections[this._socket()].closing);
+    writeHead(mut this._answers, this._date, response, response.body.length, this._connections[this._socket()].closing);
+    if (hasBody(response.status) && !headOnly) this._answers.push(response.body);
   }
 
   _socket(): i64 { return this._watcher.socket(this._at); }
@@ -360,8 +715,10 @@ export struct Server {
       if (broken) this._close(); else this._leave(false);
       return;
     }
-    const count = this._receive();
-    if (count == 0 || count < 0 && broken) { this._close(); return; }
+    const arrived = this._receive();
+    if (arrived == 0 || arrived < 0 && broken) { this._close(); return; }
+    // With only a piece of a body, there is nothing to do yet, and the head before it would be read again for each.
+    const count = this._received.length < this._connections[at].head.end ? -1 : arrived;
     if (this._connections[at].finished) this._done = this._received.length;
     if (count < 0 || this._connections[at].finished) this._leave(true);
   }
@@ -445,14 +802,131 @@ export struct Server {
 
 // ---- many requests at the same time ----
 
-/// Takes the socket that connections arrive at from a server.
-function listenerOf(mut server: Server): Listener {
-  if (server._connections.length > 0) panic("this server has handed out requests with `next` already");
-  unsafe {
-    const file: File = { number: server._listener.number };
-    server._watcher.change(file.number, false, false);
-    server._listener.number = -1;
-    return { port: server.port, _socket: watched(file) };
+export struct ServeOptions {
+  /// Only programs on this computer can connect, unless this is `"0.0.0.0"`.
+  address: string = "127.0.0.1"
+  /// How many milliseconds a client has for its next request, or for 64 KiB of it, and as long to take as much of an answer.
+  /// After that, its connection is closed. Otherwise silent ones would keep all that the system allows.
+  patience: i64 = 60000
+  /// Longer bodies get the status 413.
+  largestBody: i64 = LARGEST_BODY
+  /// Called with the port once clients can connect. That is useful for port 0, which means any that is free.
+  listening: ((port: i64) => void) | null = null
+}
+
+/// Answers every request with what `handler` returns for it. Each connection has a light task, so this can answer many
+/// requests at the same time, and those of one connection in their order. If `handler` fails, the error is printed, and the
+/// answer has the status 500. Only an error with the code `"BAD_REQUEST"` is the mistake of the client: that gets 400 and the message.
+///
+/// A handler that wants to send its answer in pieces takes a second parameter, `mut reply`: see `Reply`.
+///
+/// This goes on until the group of the task it runs in is cancelled. Then it waits for the handlers that are busy, sends of their answers
+/// what the clients take at once, and closes the connections. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of this computer.
+export function serve<E>(port: i64, handler: (request: Request, mut reply: Reply) => Response throws E, own options: ServeOptions = {}) throws {
+  const patience = options.patience;
+  // Sums with it must fit into 64 bits, also for whoever writes the largest number for "no limit".
+  const largestBody = options.largestBody < 1 << 60 ? options.largestBody : 1 << 60;
+  let ear = try listen(port, options.address);
+  const listening = options.listening;
+  if (listening != null) listening(ear.port);
+  const all = resting(pauseOf(patience) >= leastPause());
+  const rests = all.queue >= 0;
+  const queue = all.queue;
+  const events = all.events;
+  const clients = new Mutex(all);
+  // 1 while there are so many that silent ones should rest. It only changes while `clients` is locked: whoever sees a 1 is looked after.
+  const crowded = new Atomic<i64>(0);
+  const starts = new Channel<bool>(1);
+  const start = starts.sender();
+  const group = new Group();
+  if (rests) {
+    group.task(own => { lookAfter(own, clients, crowded, patience); }, starts);
+    group.task(() => { wakeUp(queue, events, clients, crowded, handler, patience, largestBody); });
+  }
+  while (true) {
+    const socket = try nextClient(mut ear);
+    const first = clients.use(all => { const first = all.enter(socket); if (all.crowded()) crowded.store(1); return first; });
+    if (first) try start.send(true);
+    group.task(own => { talk(own, clients, crowded, handler, patience, largestBody); }, socket);
+  }
+}
+
+/// Sends an answer in pieces, while the handler still works on it:
+///
+///     try serve(8080, (request, mut reply) => {
+///       try reply.start({ type: "text/event-stream" })
+///       while (true) { try reply.write(`data: ${now()}\n\n`); try sleep(1000) }
+///       return {}
+///     })
+///
+/// What the handler returns then ends the answer: if it has a body, that is the last piece. If the handler fails instead, the
+/// connection breaks off, so that the client does not take what it has for all of it.
+///
+/// For `HEAD`, and for a status without a body, `write` fails with the code `"NO_BODY"` once the head is sent. If the handler does not
+/// catch that, the answer is complete.
+export struct Reply {
+  /// Where the socket is, which `answerAll` borrows for longer than this is used.
+  _socket: i64
+  /// What is still to be sent. Before a handler starts to write, these are the answers before its own.
+  _out: string
+  _date: string
+  _patience: i64
+  /// The request that is being answered: whether its client only knows HTTP/1.0, whether it only wants the head, and whether the
+  /// connection stays open.
+  _old: bool
+  _headOnly: bool
+  _keep: bool
+  _started: bool
+  /// Whether sending has failed, so that nobody knows what has arrived.
+  _broken: bool
+
+  /// Sends the status, the type and the headers, and the body as a first piece if there is one.
+  mut start(own head: Response) throws {
+    if (this._started) panic("this answer has started already");
+    try check(head);
+    if (head.file != null) throw new Error("a file is sent in pieces anyway: return it", "EINVAL");
+    this._started = true;
+    if (this._old) this._keep = false;
+    if (!hasBody(head.status)) this._headOnly = true;
+    writeHead(mut this._out, this._date, head, this._old ? -2 : -1, !this._keep);
+    this._piece(head.body);
+    try this._send();
+  }
+
+  /// Sends a piece, and waits while the client is too slow. Fails if the client is gone, or takes too long. Without `start`, the answer is plain text.
+  mut write(text: string) throws {
+    if (!this._started) try this.start({});
+    // Nothing would be sent, so nobody would notice that the client is gone.
+    if (this._headOnly) throw new Error("this answer has no body", "NO_BODY");
+    this._piece(text);
+    try this._send();
+  }
+
+  mut _piece(text: string) {
+    // An empty chunk would be the last one.
+    if (this._headOnly || text.length == 0) return;
+    if (this._old) { this._out.push(text); return; }
+    writeHex(mut this._out, text.length);
+    this._out.push("\r\n");
+    this._out.push(text);
+    this._out.push("\r\n");
+  }
+
+  /// Ends the answer. The rest is sent with what follows.
+  mut _end(last: string) {
+    this._piece(last);
+    if (!this._old && !this._headOnly) this._out.push("0\r\n\r\n");
+  }
+
+  mut _send() throws {
+    if (this._broken) throw new Error("this answer has broken off already", "EPIPE");
+    this._broken = true;
+    unsafe {
+      mut socket = (amy_pointer(this._socket) as Ptr<Socket>)[0];
+      try sendAll(mut socket, this._out, this._patience);
+    }
+    this._broken = false;
+    empty(mut this._out);
   }
 }
 
@@ -466,9 +940,72 @@ function nextClient(mut ear: Listener): Socket throws {
   }
 }
 
-/// Answers all requests of one connection. When it breaks, or the server ends, nobody is left to tell.
-function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64) {
-  try { try answerAll(mut socket, handler, patience); } catch (gone) {}
+/// Answers the requests of one connection, until it has nothing more to say for now. When it breaks, or the server ends, nobody is
+/// left to tell.
+function talk<E>(own socket: Socket, clients: Mutex<Resting>, crowded: Atomic<i64>, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64) {
+  const number = socket._file.number;
+  let here: Socket | null = socket;
+  let canRest = true;
+  try {
+    while (here != null) {
+      const silent = try answerAll(mut here, handler, patience, largestBody, crowded, canRest);
+      if (!silent) break;
+      clients.use(all => { all.rest(mut here); });
+      // If it is still here, it waits as if there was no list.
+      canRest = false;
+    }
+  } catch (gone) {}
+  if (here != null) clients.use(all => { all.leave(number); });
+}
+
+/// Gives connections that rest a task again when their clients go on.
+function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, crowded: Atomic<i64>, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64) {
+  unsafe {
+    const news = amy_pointer(events) as Ptr<i64>;
+    const group = new Group();
+    let ready: Socket[] = [];
+    let bell = bellOf(queue);
+    let seen = bell.count();
+    while (bell.wait(seen)) {
+      seen = bell.count();
+      while (true) {
+        const count = poll(queue, news, 0);
+        if (count == 0) break;
+        clients.use(all => { for (let i = 0; i < count; i++) all.take(sourceOf(news, i), mut ready); });
+        while (true) {
+          const socket = ready.pop();
+          if (socket == null) break;
+          group.task(own => { talk(own, clients, crowded, handler, patience, largestBody); }, socket);
+        }
+      }
+    }
+    // The server ends. These do not wait for the answers that handlers are busy with.
+    clients.use(all => { all.end(mut ready); });
+    while (ready.length > 0) ready.pop();
+  }
+}
+
+/// Looks for connections that are silent: whoever has a task can rest, and whoever rests for too long is closed.
+function lookAfter(own starts: Channel<bool>, clients: Mutex<Resting>, crowded: Atomic<i64>, patience: i64) {
+  let late: Socket[] = [];
+  let tired: Tired[] = [];
+  try {
+    if (try starts.receive() == null) return;
+    while (true) {
+      const some = clients.use(all => {
+        const some = all.look(patience, mut late, mut tired);
+        crowded.store(all.crowded() ? 1 : 0);
+        return some;
+      });
+      while (late.length > 0) late.pop();
+      while (true) {
+        const next = tired.pop();
+        if (next == null) break;
+        tell(next);
+      }
+      if (some) try sleep(pauseOf(patience)); else { const more = try starts.receive(); if (more == null) return; }
+    }
+  } catch (end) {}
 }
 
 /// Receives the beginning of the next request if it comes soon.
@@ -481,14 +1018,16 @@ function comesSoon(mut socket: Socket, mut text: string): bool {
 }
 
 /// Receives the rest of a request. Returns false if the client sends no more.
-function receiveRest(mut socket: Socket, mut request: Request, patience: i64): bool throws {
+function receiveRest(mut socket: Socket, mut request: Request, patience: i64, largestBody: i64): bool throws {
   const group = new Group();
   try group.limit(patience);
   let next = request._text.length + leastPart();
   while (request._head.status == 0) {
     if (request._head.asks) try socket.write(goOn());
     if (try socket.read(mut request._text) == 0) return false;
-    request._head = readHead(request._text);
+    // The head does not change with the pieces of a body, and it can be much longer than they are.
+    if (request._head.body == 0) request._head = readHead(request._text, largestBody);
+    else { request._head.asks = false; readBody(request._text, mut request._head, largestBody); }
     if (request._text.length < next) continue;
     next = request._text.length + leastPart();
     try group.limit(patience);
@@ -504,78 +1043,207 @@ function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
   }
 }
 
-function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64) throws {
-  let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0 };
-  let answers = "";
+/// Returns true if the client has nothing to say for now, which only happens if there are many and `canRest`, and false if the
+/// connection is over.
+function answerAll<E>(mut socket: Socket, handler: (request: Request, mut reply: Reply) => Response throws E, patience: i64, largestBody: i64, crowded: Atomic<i64>, canRest: bool): bool throws {
+  let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0, _socket: socket._file.number };
+  let reply: Reply = { _socket: 0, _out: "", _date: "", _patience: patience, _old: false, _headOnly: false, _keep: true, _started: false, _broken: false };
+  unsafe { reply._socket = __address(socket) as i64; }
   let second = 0;
-  let date = "";
   let large = false;
   while (true) {
-    request._head = readHead(request._text.slice(request._start, request._text.length));
+    request._head = readHead(request._text.slice(request._start, request._text.length), largestBody);
     // The client may wait for these before it sends the rest.
-    if (answers.length > 0 && (request._head.status == 0 || answers.length > largestHead())) {
-      try sendAll(mut socket, answers, patience);
-      answers._clear();
+    if (reply._out.length > 0 && (request._head.status == 0 || reply._out.length > largestHead())) {
+      try sendAll(mut socket, reply._out, patience);
+      reply._out._clear();
     }
     if (request._head.status == 0) {
       // Idle, unless the next request has begun: many at once arrive in pieces, and then the buffer is needed again at once.
       if (request._start == request._text.length) {
-        empty(mut answers);
+        empty(mut reply._out);
         if (large) request._text._clear();
-        if (large && soon() > 0 && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
+        if (large && soon() > 0 && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text, largestBody); else empty(mut request._text);
+        if (canRest && crowded.load() != 0 && request._text.length == 0) {
+          request._start = 0;
+          // Without a time limit: somebody looks after those that are silent.
+          const count = try socket._readSoon(mut request._text);
+          if (count <= 0) return count < 0;
+          continue;
+        }
       }
       else if (request._start > 0) request._text = request._text.slice(request._start, request._text.length).clone();
       request._start = 0;
-      const complete = try receiveRest(mut socket, mut request, patience);
-      if (!complete) return;
+      const complete = try receiveRest(mut socket, mut request, patience, largestBody);
+      if (!complete) return false;
     }
     const status = request._head.status;
-
-    const answer = status == 200 ? answerOf(request, handler) : { body: reason(status), status: status, type: "text/plain" };
+    if (status == 200) joinChunks(mut request._text, request._start, mut request._head);
     unsafe {
       const now = time(null);
-      if (now != second) { second = now; date = dateText(now); }
+      if (now != second) { second = now; reply._date = dateText(now); }
+    }
+    const isHead = status == 200 && request.method() == "HEAD";
+    reply._old = request._head.old;
+    reply._keep = request._head.keep;
+    reply._headOnly = isHead;
+    reply._started = false;
+
+    let answer = status == 200 ? answerOf(request, handler, mut reply) : { body: reason(status).clone(), status };
+    if (answer == null || reply._broken) {
+      // With HTTP/1.0, the end of the connection would be the end of the answer. So this one ends with an error.
+      if (reply._old) unsafe { let now: i32[2]; now[0] = 1; setsockopt(socket._file.number as i32, socketOptions(), linger(), __address(now[0]), 8); }
+      return false;
     }
     // Whoever stops the server lets the requests that it has begun with get their answers.
-    const keep = request._head.keep && !shouldStop();
-    const headOnly = status == 200 && request.method() == "HEAD" || !hasBody(answer.status);
-    const last = request._start + request._head.end == request._text.length;
-    const apart = !headOnly && answer.body.length > (last ? largestCopy() : leastPart());
-    writeAnswer(mut answers, date, answer.body, answer.status, answer.type, headOnly || apart, !keep);
-    if (apart) {
-      // The body as it is. A copy would need as much memory again, and stay with a connection that is idle from now on.
-      const sent = socket._offer(answers, answer.body);
-      const rest = sent < answers.length ? 0 : sent - answers.length;
-      if (rest == 0) try sendAll(mut socket, answers.slice(sent, answers.length), patience);
-      answers._clear();
-      try sendAll(mut socket, answer.body.slice(rest, answer.body.length), patience);
+    const keep = reply._keep && !shouldStop();
+    if (reply._started) {
+      // The head has said already whether the connection stays open.
+      reply._end(answer.body);
+      if (reply._keep && !keep) { try sendAll(mut socket, reply._out, patience); return false; }
+    }
+    else if (answer.file != null) {
+      const part = partOf(request, mut answer);
+      writeHead(mut reply._out, reply._date, answer, part.size, !keep);
+      if (!isHead && hasBody(answer.status)) {
+        const whole = try sendFile(mut socket, mut reply._out, mut answer, part, patience);
+        if (!whole) return false;
+      }
+    }
+    else {
+      const headOnly = isHead || !hasBody(answer.status);
+      const last = request._start + request._head.end == request._text.length;
+      const apart = !headOnly && answer.body.length > (last ? largestCopy() : leastPart());
+      writeHead(mut reply._out, reply._date, answer, answer.body.length, !keep);
+      if (!headOnly && !apart) reply._out.push(answer.body);
+      if (apart) {
+        // The body as it is. A copy would need as much memory again, and stay with a connection that is idle from now on.
+        const sent = socket._offer(reply._out, answer.body);
+        const rest = sent < reply._out.length ? 0 : sent - reply._out.length;
+        if (rest == 0) try sendAll(mut socket, reply._out.slice(sent, reply._out.length), patience);
+        reply._out._clear();
+        try sendAll(mut socket, answer.body.slice(rest, answer.body.length), patience);
+      }
     }
     request._start += request._head.end;
     large = request._head.end > leastPart();
     if (!keep) break;
   }
 
-  try sendAll(mut socket, answers, patience);
-  empty(mut answers);
+  try sendAll(mut socket, reply._out, patience);
+  empty(mut reply._out);
   // Closing at once would make the system throw away answers that are still on their way if the client goes on sending.
   socket.finish();
   const group = new Group();
   try group.limit(patience);
   while (true) {
     empty(mut request._text);
-    if (try socket.read(mut request._text) == 0) return;
+    if (try socket.read(mut request._text) == 0) return false;
   }
 }
 
-function answerOf<E>(request: Request, handler: (request: Request) => Answer throws E): Answer {
+/// `null` if the handler failed after it had started to write: then the client must not take that for all.
+function answerOf<E>(request: Request, handler: (request: Request, mut reply: Reply) => Response throws E, mut reply: Reply): Response | null {
   try {
-    const answer = try handler(request);
-    requireValid(answer.status, answer.type);
+    const answer = try handler(request, mut reply);
+    if (!reply._started) try check(answer);
+    else if (answer.file != null) throw new Error("a file cannot follow after `start`", "EINVAL");
     return answer;
   } catch (error) {
-    if (!shouldStop()) printError(error);
-    return { body: "", status: 500, type: "text/plain" };
+    if (reply._headOnly && reply._started && error.code == "NO_BODY") return {};
+    if (!reply._started && error.code == "BAD_REQUEST") return { body: error.message.clone(), status: 400 };
+    // A client that leaves is no mistake of the program.
+    if (!shouldStop() && !(reply._started && ["EPIPE", "ECONNRESET", "TIMEOUT"].includes(error.code))) printError(error);
+    return reply._started ? null : { status: 500 };
   }
+}
+
+// ---- files ----
+
+/// What is sent of a file.
+struct Part { from: i64, size: i64 }
+
+/// Finds out how much of a file a client wants, and adds the headers and the status for that.
+function partOf(request: Request, mut answer: Response): Part {
+  const file = answer.file;
+  if (file == null) return { from: 0, size: answer.body.length };
+  const [size, tag] = [file.size, file.tag.clone()];
+  answer.headers.push(["etag", tag]);
+  answer.headers.push(["accept-ranges", "bytes"]);
+  // With another status, the file is a page about what went wrong.
+  if (answer.status != 200) return { from: 0, size };
+  const reads = request.method() == "GET" || request.method() == "HEAD";
+  for (const known of (reads ? request.header("if-none-match") ?? "" : "").split(",")) {
+    const one = known.trim();
+    if (one == "*" || (one.startsWith("W/") ? one.slice(2, one.length) : one) == tag) { answer.status = 304; return { from: 0, size: 0 }; }
+  }
+  const range = request.header("range") ?? "";
+  const condition = request.header("if-range");
+  // Of several parts, a server may send all.
+  if (request.method() != "GET" || !range.startsWith("bytes=") || range.includes(",") || condition != null && condition != tag) return { from: 0, size };
+  const wanted = range.slice(6, range.length);
+  const dash = wanted.indexOf("-");
+  if (dash == null) return { from: 0, size };
+  const [first, last] = [numberOf(wanted.slice(0, dash)), numberOf(wanted.slice(dash + 1, wanted.length))];
+  if (first == null && last == null || first != null && last == null && dash + 1 < wanted.length || first == null && dash > 0) return { from: 0, size };
+  // `-500` are the last 500.
+  const from = first ?? (last != null && last < size ? size - last : 0);
+  const to = first == null || last == null || last >= size ? size : last + 1;
+  if (first != null && last != null && last < first) return { from: 0, size };
+  if (from >= size || to == from) {
+    answer.status = 416;
+    answer.headers.push(["content-range", `bytes */${size}`]);
+    return { from: 0, size: 0 };
+  }
+  answer.status = 206;
+  answer.headers.push(["content-range", `bytes ${from}-${to - 1}/${size}`]);
+  return { from, size: to - from };
+}
+
+/// Digits and nothing else.
+function numberOf(text: string): i64 | null {
+  for (const byte of text.bytes()) if (byte < "0" || byte > "9") return null;
+  return parseInt(text);
+}
+
+/// Sends the head in `out` and a part of a file behind it. Returns false if the file is shorter by now: then nobody can say where the
+/// answer ends, but by closing the connection.
+function sendFile(mut socket: Socket, mut out: string, mut answer: Response, part: Part, patience: i64): bool throws {
+  mut sent = answer.file;
+  if (sent == null || part.size == 0) return true;
+  unsafe { lseek(sent.file._number, part.from, 0); }
+  let left = part.size;
+  while (left > 0) {
+    const count = try sent.file.read(mut out);
+    if (count == 0) { try sendAll(mut socket, out, patience); return false; }
+    if (count > left) out = out.slice(0, out.length - (count - left)).clone();
+    left -= count < left ? count : left;
+    // The end can go with the next answer.
+    if (left == 0 && out.length < largestCopy()) return true;
+    try sendAll(mut socket, out, patience);
+    out._clear();
+  }
+  empty(mut out);
+  return true;
+}
+
+/// An answer with a file as one with a body.
+function loaded(request: Request, own response: Response): Response {
+  let answer = response;
+  const part = partOf(request, mut answer);
+  let body = "";
+  try {
+    mut sent = answer.file;
+    if (sent != null && part.size > 0) {
+      unsafe { lseek(sent.file._number, part.from, 0); }
+      while (body.length < part.size) { const count = try sent.file.read(mut body); if (count == 0) break; }
+      if (body.length < part.size) throw new Error("the file is shorter by now", "EIO");
+    }
+  } catch (error) { printError(error); return { status: 500 }; }
+  if (body.length > part.size) body = body.slice(0, part.size).clone();
+  answer.body = body;
+  answer.file = null;
+  return answer;
 }
 
 /// Leaves nothing of a text. Its memory stays for what comes next, unless it is a lot: most connections then say nothing for
@@ -586,30 +1254,59 @@ function empty(mut text: string) {
 
 // ---- answers ----
 
-function requireValid(status: i64, type: string) {
-  if (status < 200 || status > 999) panic("not the status of an answer");
-  if (!isText(type)) panic("a content type cannot contain line breaks");
+/// Fails if an answer has something in it that a client could take for more than one, or for the start of the next one.
+function check(answer: Response) throws {
+  if (answer.status < 200 || answer.status > 999) throw new Error(`${answer.status} is not the status of an answer`, "EINVAL");
+  if (!isText(answer.type)) throw new Error("the type of an answer has a line break or another control character", "EINVAL");
+  for (const [name, value] of answer.headers) {
+    if (!isName(name)) throw new Error(`"${name}" cannot be the name of a header`, "EINVAL");
+    if (!isText(value)) throw new Error(`the header "${name}" has a line break or another control character`, "EINVAL");
+    for (const own of ["content-length", "transfer-encoding", "connection", "date"]) {
+      if (sameName(name, own)) throw new Error(`the server writes the header "${name}" itself`, "EINVAL");
+    }
+  }
+}
+
+/// The answer, or 500 if it cannot be sent.
+function checked(own answer: Response): Response {
+  try { check(answer); } catch (error) { printError(error); return { status: 500 }; }
+  return answer;
 }
 
 /// These two never have a body, and saying otherwise confuses clients.
 function hasBody(status: i64): bool { return status != 204 && status != 304; }
 
-/// `headOnly` leaves out the body, but not its length. `closing` says that this is the last answer.
-function writeAnswer(mut out: string, date: string, body: string, status: i64, type: string, headOnly: bool, closing: bool) {
+/// `size` is the length of the body, -1 if it comes in chunks, or less if it ends with the connection. `closing` says that this is the last answer.
+function writeHead(mut out: string, date: string, answer: Response, size: i64, closing: bool) {
+  const status = answer.status;
   out.push("HTTP/1.1 ");
   status.format(mut out);
   out.push(" ");
   out.push(reason(status));
   out.push("\r\nDate: ");
   out.push(date);
+  let type = answer.type;
+  for (const [name, value] of answer.headers) {
+    if (sameName(name, "content-type")) { type = value; continue; }
+    out.push("\r\n");
+    out.push(name);
+    out.push(": ");
+    out.push(value);
+  }
   if (hasBody(status)) {
-    out.push("\r\nContent-Type: ");
-    out.push(type);
-    out.push("\r\nContent-Length: ");
-    body.length.format(mut out);
+    if (type != "" && !(size == 0 && status >= 300 && status < 400)) {
+      out.push("\r\nContent-Type: ");
+      out.push(type);
+    }
+    if (size >= 0) { out.push("\r\nContent-Length: "); size.format(mut out); }
+    if (size == -1) out.push("\r\nTransfer-Encoding: chunked");
   }
   out.push(closing ? "\r\nConnection: close\r\n\r\n" : "\r\nConnection: keep-alive\r\n\r\n");
-  if (hasBody(status) && !headOnly) out.push(body);
+}
+
+function writeHex(mut out: string, n: i64) {
+  if (n >= 16) writeHex(mut out, n / 16);
+  out.push("0123456789abcdef".slice(n % 16, n % 16 + 1));
 }
 
 /// A time in seconds since 1970 as HTTP writes it: `Sun, 06 Nov 1994 08:49:37 GMT`.
@@ -636,47 +1333,38 @@ function dateText(time: i64): string {
 
 function twoDigits(n: i64): string { return n < 10 ? `0${n}` : `${n}`; }
 
-/// Exchanges two texts without copying them.
-function exchange(mut a: string, mut b: string) {
-  unsafe {
-    let kept = __read(a);
-    __write(a, __read(b));
-    __write(b, kept);
-  }
-}
-
-/// Starts a server. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of
-/// this computer. Only programs on this computer can connect, unless `address` is `"0.0.0.0"`.
-export function serve(port: i64, address: string = "127.0.0.1"): Server throws {
-  const ear = try openEar(port, address);
-  let ears = try watcher();
-  ears.add(ear.file.number);
-  return {
-    port: ear.port, _listener: ear.file, _paused: false, _connections: [], _watcher: ears,
-    _at: 0, _busy: false, _received: "", _answers: "", _done: 0, _sent: 0,
-    _number: 0, _waiting: false, _second: 0, _date: "",
-  };
-}
-
 /// The words that go with a status.
 function reason(status: i64): ref string {
   if (status == 200) return "OK";
   if (status == 201) return "Created";
+  if (status == 202) return "Accepted";
   if (status == 204) return "No Content";
+  if (status == 206) return "Partial Content";
   if (status == 301) return "Moved Permanently";
   if (status == 302) return "Found";
+  if (status == 303) return "See Other";
   if (status == 304) return "Not Modified";
+  if (status == 307) return "Temporary Redirect";
+  if (status == 308) return "Permanent Redirect";
   if (status == 400) return "Bad Request";
   if (status == 401) return "Unauthorized";
   if (status == 403) return "Forbidden";
   if (status == 404) return "Not Found";
   if (status == 405) return "Method Not Allowed";
+  if (status == 408) return "Request Timeout";
+  if (status == 409) return "Conflict";
+  if (status == 410) return "Gone";
   if (status == 413) return "Content Too Large";
+  if (status == 415) return "Unsupported Media Type";
+  if (status == 416) return "Range Not Satisfiable";
+  if (status == 422) return "Unprocessable Content";
   if (status == 429) return "Too Many Requests";
   if (status == 431) return "Request Header Fields Too Large";
   if (status == 500) return "Internal Server Error";
   if (status == 501) return "Not Implemented";
+  if (status == 502) return "Bad Gateway";
   if (status == 503) return "Service Unavailable";
+  if (status == 504) return "Gateway Timeout";
   if (status == 505) return "HTTP Version Not Supported";
   return "";
 }

@@ -101,6 +101,28 @@ for (let i = 5; i < 2; i++) none.push(i);
 print(none.length);
 //= 0
 
+// Items that are only read behind a condition: each round reads them first, if they are there.
+function addChosen(on: bool[], size: i32[], xs: i64[]): i64 {
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < on.length; i++) {
+    if (on[i] && size[i] > 2) { sum += xs[i]; count++; } else sum -= on[i] ? 100 : 1000;
+  }
+  return sum * 10 + count;
+}
+print(addChosen([true, false, true, true], [2, 9, 3, 4], [1, 2, 3, 40]));
+//= -10568
+// Nobody asks for what is missing here.
+print(addChosen([true, false, true, false, false], [2, 9, 3], [1, 2, 3]));
+//= -30969
+function bothSet(a: u8[], b: u8[]): i64 {
+  let n = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] == 7 && b[i] > 200) n++;
+  return n;
+}
+print(bothSet(bytes(1000, 7), bytes(1000, 201)) + bothSet(bytes(300, 1), bytes(250, 201)) + bothSet(bytes(9, 1), []));
+//= 1000
+
 // The error is reported where it happens, after everything before it.
 function readTooFar(rows: i64[][], n: i64): i64 {
   let sum = 0;
@@ -110,4 +132,4 @@ function readTooFar(rows: i64[][], n: i64): i64 {
 print(readTooFar([[1, 2, 3]], 3));
 //= 6
 readTooFar([[1, 2, 3]], 4);
-//! 107: Index 3 is outside an array of length 3
+//! 129: Index 3 is outside an array of length 3

@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct P { name: string, age: i64
+  label(): string { return `${this.name} is ${this.age} years old` } } //!
+const p: P = { name: "a rather long name", age: 3 }
+let total = 0
+for (let i = 0; i < n; i++) total += p.label().length //!
+print(total)

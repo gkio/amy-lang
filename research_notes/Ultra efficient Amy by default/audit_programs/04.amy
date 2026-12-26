@@ -1,0 +1,5 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+let out = ""
+for (let i = 0; i < n; i++) out = out + (i > 0 ? "," : "") + i.toString() //!
+print(out.length)

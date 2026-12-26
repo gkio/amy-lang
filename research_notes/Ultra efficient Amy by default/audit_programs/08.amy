@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const words: string[] = []
+for (let i = 0; i < n; i++) words.push("word")
+const all = words.reduce((out, w) => out + w + " ", "") //!
+print(all.length)

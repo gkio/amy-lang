@@ -1,0 +1,227 @@
+//! Which files git leaves out: the rules of `.gitignore`, written after `man gitignore`.
+
+/// The rules of one file. `base` is the path of its folder with `/` at the end, or nothing for the root.
+export struct Rules { base: string, rules: Rule[] }
+
+enum Shape { Same, End, Wild }
+
+struct Rule {
+  text: string
+  /// Starts with `!`.
+  keeps: bool
+  /// Ends with `/`.
+  onlyFolders: bool
+  /// Has a `/` in it, so that it is for the path from `base` on and not only for the last name.
+  whole: bool
+  shape: Shape
+}
+
+export function readRules(text: string, base: string): Rules {
+  const rules: Rule[] = []
+  let at = text.startsWith("\u{feff}") ? 3 : 0
+  while (at < text.length) {
+    const end = text.indexOf("\n", at) ?? text.length
+    const rule = readRule(text.slice(at, end > at && end < text.length && text[end - 1] == "\r" ? end - 1 : end))
+    if (rule != null) rules.push(rule)
+    at = end + 1
+  }
+  return { base, rules }
+}
+
+function readRule(line: string): Rule | null {
+  if (line == "" || line[0] == "#") return null
+  let end = line.length
+  // Spaces at the end do not count, except after a backslash.
+  while (end > 0 && line[end - 1] == " " && !isEscaped(line, end - 1)) end -= 1
+  let start = 0
+  const keeps = line[0] == "!"
+  if (keeps) start = 1
+  const onlyFolders = end > start && line[end - 1] == "/"
+  if (onlyFolders) end -= 1
+  if (end <= start) return null
+  const whole = line.slice(start, end).includes("/")
+  if (line[start] == "/") start += 1
+  const text = line.slice(start, end)
+  const shape = !isSpecial(text) ? Shape.Same : text[0] == "*" && !whole && !isSpecial(text.slice(1, text.length)) ? Shape.End : Shape.Wild
+  return { text, keeps, onlyFolders, whole, shape }
+}
+
+function isEscaped(line: string, at: i64): bool {
+  let count = 0
+  while (count < at && line[at - 1 - count] == "\\") count += 1
+  return count % 2 == 1
+}
+
+function isSpecial(text: string): bool {
+  for (const c of text.bytes()) if (c == "*" || c == "?" || c == "[" || c == "\\") return true
+  return false
+}
+
+/// What the last rule that fits says: true to leave it out, false to keep it, `null` if none fits. `nameStart` is where the
+/// last name of the path starts.
+export function decide(rules: Rules, path: string, nameStart: i64, isFolder: bool, fold: bool): bool | null {
+  for (let i = rules.rules.length - 1; i >= 0; i--) {
+    const rule = rules.rules[i]
+    if (rule.onlyFolders && !isFolder) continue
+    const text = path.slice(rule.whole ? rules.base.length : nameStart, path.length)
+    const fits = rule.shape == Shape.Same ? isSame(rule.text, text, fold)
+      : rule.shape == Shape.End ? endsWith(text, rule.text, fold)
+      : glob(rule.text, text, fold)
+    if (fits) return !rule.keeps
+  }
+  return null
+}
+
+function isSame(a: string, b: string, fold: bool): bool {
+  if (!fold || a.length != b.length) return a == b
+  for (let i = 0; i < a.length; i++) if (lower(a[i], true) != lower(b[i], true)) return false
+  return true
+}
+
+function endsWith(text: string, rule: string, fold: bool): bool {
+  const length = rule.length - 1
+  return length <= text.length && isSame(rule.slice(1, rule.length), text.slice(text.length - length, text.length), fold)
+}
+
+function lower(c: u8, fold: bool): u8 { return fold && c >= "A" && c <= "Z" ? c + 32 : c }
+
+/// Whether a pattern with `*`, `**`, `?` and `[a-z]` fits a whole path. Only the last `*` and the last `**` are tried again
+/// with more text, which is enough, so it never takes longer than the two lengths multiplied.
+export function glob(pattern: string, text: string, fold: bool): bool {
+  let p = 0
+  let t = 0
+  // Where to go on after the last `*`, and after the last `**`, and how much of the text these have by now.
+  let star = -1
+  let starText = 0
+  let deep = -1
+  let deepText = 0
+  // `**/` only ends where a name starts.
+  let deepNames = false
+  while (true) {
+    let fits = false
+    if (p == pattern.length) {
+      if (t == text.length) return true
+    } else if (pattern[p] == "*") {
+      let after = p
+      while (after < pattern.length && pattern[after] == "*") after += 1
+      const alone = after - p >= 2 && (p == 0 || pattern[p - 1] == "/") && (after == pattern.length || pattern[after] == "/")
+      if (alone) {
+        if (after == pattern.length) return true
+        deep = after + 1
+        deepText = t
+        deepNames = true
+        star = -1
+        p = deep
+      } else {
+        star = after
+        starText = t
+        p = after
+      }
+      continue
+    } else if (t < text.length) {
+      const c = text[t]
+      const want = pattern[p]
+      if (want == "?") {
+        fits = c != "/"
+        p += 1
+      } else if (want == "[") {
+        const end = c == "/" ? -1 : inClass(pattern, p, c, fold)
+        fits = end > 0
+        p = fits ? end : p
+      } else {
+        if (want == "\\") p += 1
+        fits = p < pattern.length && lower(pattern[p], fold) == lower(c, fold)
+        p += 1
+      }
+      t += 1
+    }
+    if (fits) continue
+    if (star >= 0 && starText < text.length && text[starText] != "/") {
+      starText += 1
+      t = starText
+      p = star
+    } else if (deep >= 0) {
+      const slash = text.indexOf("/", deepText)
+      if (slash == null) return false
+      deepText = slash + 1
+      t = deepText
+      p = deep
+      star = -1
+    } else return false
+  }
+}
+
+/// Where the class that starts at `start` ends if it has `c` in it, otherwise -1.
+function inClass(pattern: string, start: i64, c: u8, fold: bool): i64 {
+  let at = start + 1
+  const not = at < pattern.length && (pattern[at] == "!" || pattern[at] == "^")
+  if (not) at += 1
+  let found = false
+  let before: u8 = 0
+  const small = lower(c, fold)
+  const large = fold && small >= "a" && small <= "z" ? small - 32 : small
+  for (let first = true; ; first = false) {
+    if (at >= pattern.length) return -1
+    let next = pattern[at]
+    if (next == "]" && !first) break
+    if (next == "[" && at + 1 < pattern.length && pattern[at + 1] == ":") {
+      const end = pattern.indexOf("]", at + 2)
+      if (end == null) return -1
+      if (pattern[end - 1] == ":" && end - 1 >= at + 2) {
+        const known = hasKind(pattern.slice(at + 2, end - 1), small, large)
+        if (known == null) return -1
+        found = found || known
+        before = 0
+        at = end + 1
+        continue
+      }
+    }
+    if (next == "-" && before != 0 && at + 1 < pattern.length && pattern[at + 1] != "]") {
+      at += 1
+      if (pattern[at] == "\\") at += 1
+      if (at >= pattern.length) return -1
+      next = pattern[at]
+      found = found || small >= before && small <= next || large >= before && large <= next
+      before = 0
+    } else {
+      if (next == "\\") {
+        at += 1
+        if (at >= pattern.length) return -1
+        next = pattern[at]
+      }
+      found = found || lower(next, fold) == small
+      before = next
+    }
+    at += 1
+  }
+  return found != not ? at + 1 : -1
+}
+
+function hasKind(kind: string, c: u8, large: u8): bool | null {
+  const digit = c >= "0" && c <= "9"
+  const isLarge = large >= "A" && large <= "Z"
+  const isSmall = c >= "a" && c <= "z"
+  const letter = isLarge || isSmall
+  const visible = c > 32 && c < 127
+  switch (kind) {
+    case "alnum": return digit || letter
+    case "alpha": return letter
+    case "blank": return c == " " || c == "\t"
+    case "cntrl": return c < 32 || c == 127
+    case "digit": return digit
+    case "graph": return visible
+    case "lower": return isSmall
+    case "print": return visible || c == " "
+    case "punct": return visible && !digit && !letter
+    case "space": return c == " " || c >= 9 && c <= 13
+    case "upper": return isLarge
+    case "xdigit": return digit || (c | 32) >= "a" && (c | 32) <= "f"
+    default: return null
+  }
+}
+
+extend Rules {
+  copy(): Rules {
+    return { base: this.base, rules: this.rules.map(rule => { return { text: rule.text, keeps: rule.keeps, onlyFolders: rule.onlyFolders, whole: rule.whole, shape: rule.shape } as Rule }) }
+  }
+}

@@ -15,6 +15,7 @@ import { ceil, max, min } from "math";
 export extern function amy_ui(): Ptr<Ptr<Ui>>;
 extern function amy_call as amy_serve(code: Ptr<u8>, ui: Ptr<Ui>, task: Ptr<Task>): void;
 extern function amy_call as amy_describe(code: Ptr<u8>, ui: Ptr<Ui>, body: Ptr<u8>): void;
+extern function memcmp(a: Ptr<u8>, b: Ptr<u8>, size: i64): i32;
 
 /// So often a window is described in a row, if each time something in it is done or has another size.
 const MOST_PASSES = 8;
@@ -23,9 +24,11 @@ const BAR = 12.0;
 /// How long the cursor shows and does not show, and how long it blinks, in nanoseconds.
 export const BLINK = 530000000;
 export const BLINKS = 10600000000;
+/// So many nanoseconds after all was worked out, it is again, even if nothing seems to be new.
+const LONGEST = 1000000000;
 
 /// What a window with a sheet asks for. Only `css` knows who does it, so that programs without one do not contain that.
-export enum Job { Place, Height, States, Paint, End }
+export enum Job { Place, Height, States, Paint, GoOn, Compare, End }
 export struct Task { job: Job, width: f64 = 0.0, height: f64 = 0.0, changed: bool = false, painter: Ptr<u8> = null }
 export struct Engine {
   code: Ptr<u8> = null
@@ -39,6 +42,21 @@ export function serve(engine: Engine, ui: Ptr<Ui>, task: Task): Task {
     else amy_serve(engine.code, ui, __address(own));
   }
   return own;
+}
+
+/// What the body said in the last pass that was worked out in full, while a sheet moves something. If it says the same again, only what moves
+/// is worked out. The rules change nodes and themes, so there is a copy of those from before.
+struct Said {
+  /// The last pass for which this holds, or -1, and when all of it was worked out.
+  pass: i64 = -1
+  at: i64 = 0
+  nodes: Node[] = []
+  letters: i64 = 0
+  /// All that the window has now, and how many of them the body made.
+  themes: Theme[] = []
+  given: i64 = 0
+  /// A number for everything else that places and looks depend on.
+  around: i64 = 0
 }
 
 /// How often things happened, for measuring.
@@ -74,6 +92,9 @@ export struct Ui {
   apple: bool = true
   /// Whether nothing should move by itself.
   still: bool = false
+  /// Whether each layout with a sheet is compared with one that knows nothing from before, and whatever only goes on with all of it
+  /// worked out.
+  checks: bool = false
   /// When this is, in nanoseconds of `now`.
   time: i64 = 0
   /// When it was painted before that.
@@ -89,6 +110,9 @@ export struct Ui {
   busy: bool = false
   /// Whether the body wants to run again for the next picture.
   lively: bool = false
+  /// Whether a sheet moves something, and what the body said then.
+  moves: bool = false
+  said: Said = {}
   /// What the body listens to, what of that is new since it began to run, and what was before: a bit for each `Change`.
   listens: i64 = 0
   news: i64 = 0
@@ -297,11 +321,19 @@ export function settle(ui: Ptr<Ui>) {
   unsafe {
     mut own = ui[0];
     if (own.busy || own.error != null || own.closed) return;
+    let settled = false;
     for (let i = 0; i < MOST_PASSES; i++) {
       describe(ui);
       if (own.error != null || own.closed) return;
       if (own.again) continue;
-      // Right before the nodes get their texts: this gives other numbers to those that are left.
+      if (i == 0 && goOn(ui)) {
+        settled = !restate(ui);
+        if (settled) break;
+        continue;
+      }
+      own.said.pass = -1;
+      if (own.moves) keepSaid(own);
+      // Right before the nodes get their texts: the numbers of those that go can stand for others then.
       own.texts.prune();
       arrange(own);
       if (own.leap != 0) { endLeap(own); continue; }
@@ -320,13 +352,88 @@ export function settle(ui: Ptr<Ui>) {
       }
       const rolled = own.rolled;
       own.rolled = false;
-      if (!resized(own) && !rolled && !restate(ui)) break;
+      settled = !resized(own) && !rolled && !restate(ui);
+      if (settled) break;
     }
+    if (!settled) own.said.pass = -1;
+    else if (own.said.pass >= 0) finishSaid(own);
     own.again = false;
     own.stale = true;
     if (own.glides.used) glide(own);
     if (own.slots.items.length > own.trees[1].nodes.length * 2 + 64) tidy(own);
   }
+}
+
+// ---- what only moves ----
+
+/// Whether the first items of two lists are the same to the byte. New fields count as well then. Bytes at the end of a struct that
+/// belong to no field can differ, which only means that more is worked out than needed. A node has none, see `Node.rest`.
+function begin<T>(a: T[], b: T[], count: i64): bool {
+  unsafe { return count == 0 || memcmp(a._items as Ptr<u8>, b._items as Ptr<u8>, count * __size<T>()) == 0; }
+}
+export function same<T>(a: T[], b: T[]): bool { return a.length == b.length && begin(a, b, a.length); }
+
+/// Keeps what the body said, before the rules change it.
+function keepSaid(mut ui: Ui) {
+  ui.said.pass = ui.pass;
+  ui.said.at = ui.time;
+  ui.said.nodes.clear();
+  ui.said.nodes.reserve(ui.trees[1].nodes.length);
+  for (const node of ui.trees[1].nodes) ui.said.nodes.push(node);
+  ui.said.letters = ui.trees[1].letters.length;
+  ui.said.given = ui.themes.length;
+}
+
+/// The rest of it, once everything has its place. Without something that moves, the copy is not needed any more.
+function finishSaid(mut ui: Ui) {
+  if (!ui.moves) { ui.said = {}; return; }
+  ui.said.themes = ui.themes.map(theme => theme);
+  ui.said.around = around(ui);
+}
+
+/// A number for everything that places and looks depend on besides what the body says. Each event counts, whatever it did, such as
+/// a new size or another look of the system. Without an event come: another screen (`scale`), fonts that arrive late (`texts.era`), and what
+/// a program does itself, such as `focus`. Colors, dark mode, the size of letters and whether things fade are in the themes, which `goOn`
+/// compares, and the size of a picture is in its node.
+function around(ui: Ui): i64 {
+  const exact = (n: f64): i64 => { unsafe { return (__address(n) as Ptr<i64>)[0]; } };
+  let key = join(join(join(exact(ui.width), exact(ui.height)), exact(ui.scale)), ui.still ? 1 : 0);
+  key = join(key, exact(ui.most));
+  key = join(join(join(key, ui.counts.events), ui.focus), join(ui.texts.era, ui.texts.items.length));
+  for (const node of ui.trees[1].nodes) if (node.scroll) key = join(key, exact(ui.slots.items[node.slot].scroll));
+  return key;
+}
+
+/// If the body said the same as last time, to the byte, then rules, places and texts are the same as well, and only what a sheet moves
+/// goes on. The body itself always runs, since it can show something that nobody told the window about. Returns false if anything else is
+/// new, or may be: then nothing of this counts, and all of it is worked out. Should something be forgotten here, a window is right again
+/// within a second, and before it rests.
+function goOn(ui: Ptr<Ui>): bool {
+  unsafe {
+    mut own = ui[0];
+    // Of the two trees, the first one is the last that was worked out.
+    const [old, now] = [__address(own.trees[0]), __address(own.trees[1])];
+    if (!own.moves || own.said.pass != own.pass - 1 || own.time - own.said.at >= LONGEST || own.popups.length > 0) return false;
+    if (own.leap != 0 || own.leapTo != 0 || own.loose || own.rolled || own.reveal || own.follow) return false;
+    if (!same(now[0].nodes, own.said.nodes) || now[0].letters.length != own.said.letters) return false;
+    if (own.said.letters > 0 && memcmp(now[0].letters._bytes._items, old[0].letters._bytes._items, own.said.letters) != 0) return false;
+    if (!same(now[0].named, old[0].named) || !same(now[0].marks, old[0].marks) || !same(now[0].points, old[0].points)) return false;
+    if (!same(now[0].turns, old[0].turns) || !same(now[0].limits, old[0].limits) || !same(now[0].pictures, old[0].pictures)) return false;
+    if (own.themes.length != own.said.given || !begin(own.themes, own.said.themes, own.said.given)) return false;
+    own.trees.swap(0, 1);
+    for (let i = own.said.given; i < own.said.themes.length; i++) own.themes.push(own.said.themes[i]);
+    if (around(own) != own.said.around || !serve(own.engine, ui, { job: Job.GoOn }).changed) { goBack(own); return false; }
+    own.said.pass = own.pass;
+    own.over = own.inside() ? find(own, own.x, own.y) : 0;
+    if (own.checks) serve(own.engine, ui, { job: Job.Compare });
+    return true;
+  }
+}
+
+/// To what the body said, as no rule changed it yet.
+export function goBack(mut ui: Ui) {
+  ui.trees.swap(0, 1);
+  while (ui.themes.length > ui.said.given) ui.themes.pop();
 }
 
 function glide(mut ui: Ui) {

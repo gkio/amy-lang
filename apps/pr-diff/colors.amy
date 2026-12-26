@@ -1,0 +1,30 @@
+//! The colors of GitHub, light and dark.
+import { mix } from "ui"
+
+export struct Colors {
+  dark: bool
+  back: i64, side: i64, muted: i64, border: i64, text: i64, quiet: i64, accent: i64, good: i64, bad: i64
+  /// Lines, their numbers and words: first what comes, then what goes, then the head of a hunk.
+  addLine: i64, addNumber: i64, addWord: i64, delLine: i64, delNumber: i64, delWord: i64, hunkLine: i64, hunkNumber: i64
+  chosen: i64
+  /// In the order of `Tone`.
+  tones: i64[]
+}
+
+export function colors(dark: bool): Colors {
+  if (dark) {
+    const back = 0x0d1117
+    return {
+      dark, back, side: 0x0d1117, muted: 0x151b23, border: 0x3d444d, text: 0xf0f6fc, quiet: 0x9198a1, accent: 0x4493f8, good: 0x3fb950, bad: 0xf85149,
+      addLine: mix(back, 0x2ea043, 0.15), addNumber: mix(back, 0x3fb950, 0.3), addWord: mix(back, 0x2ea043, 0.5), delLine: mix(back, 0xf85149, 0.1), delNumber: mix(back, 0xf85149, 0.3),
+      delWord: mix(back, 0xf85149, 0.45), hunkLine: mix(back, 0x388bfd, 0.1), hunkNumber: mix(back, 0x388bfd, 0.25), chosen: 0x1e4273,
+      tones: [0xf0f6fc, 0x9198a1, 0xa5d6ff, 0x79c0ff, 0xff7b72, 0xffa657, 0xd2a8ff, 0x79c0ff, 0xff7b72, 0x7ee787, 0x79c0ff],
+    }
+  }
+  const back = 0xffffff
+  return {
+    dark, back, side: 0xffffff, muted: 0xf6f8fa, border: 0xd1d9e0, text: 0x1f2328, quiet: 0x59636e, accent: 0x0969da, good: 0x1a7f37, bad: 0xd1242f,
+    addLine: 0xdafbe1, addNumber: 0xaceebb, addWord: 0xaceebb, delLine: 0xffebe9, delNumber: 0xffcecb, delWord: mix(back, 0xff8182, 0.5), hunkLine: 0xddf4ff, hunkNumber: 0xb6e3ff, chosen: 0xbbdfff,
+    tones: [0x1f2328, 0x59636e, 0x0a3069, 0x0550ae, 0xcf222e, 0x953800, 0x6639ba, 0x0550ae, 0xcf222e, 0x116329, 0x0550ae],
+  }
+}

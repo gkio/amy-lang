@@ -94,12 +94,18 @@ fn leaves_nothing_behind() {
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     let main = folder.join("main.amy");
-    let program = |text: &str| {
-        format!("extern function getpid(): i32\nextern function sleep(seconds: i32): i32\nunsafe {{ print(`{text} ${{getpid()}}`); sleep(1000) }}\n")
-    };
-    for signal_name in ["-HUP", "-TERM"] {
+    fs::write(folder.join("own.c"), "int own(void) { return 0; }\n").unwrap();
+    for command in ["clang -c own.c", "ar rcs libown.a own.o"] {
+        assert!(Command::new("sh").current_dir(&folder).args(["-c", command]).status().unwrap().success());
+    }
+    // Amy makes the first program itself. The second one has a library that only `clang` can find.
+    for (signal_name, clang, library, own) in [("-HUP", "/nonexistent", "", "0"), ("-TERM", "clang", "extern library \"own\"\nextern function own(): i32\n", "own()")] {
+        let program = |text: &str| {
+            format!("{library}extern function getpid(): i32\nextern function sleep(seconds: i32): i32\nunsafe {{ print(`{text} ${{getpid() + {own}}}`); sleep(1000) }}\n")
+        };
         fs::write(&main, program("one")).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_amy"));
+        command.env("AMY_CLANG", clang).env("LIBRARY_PATH", &folder);
         let mut amy = Watching(command.env("XDG_CACHE_HOME", &folder).arg("watch").arg(&main).stdout(Stdio::piped()).spawn().unwrap());
         let output = lines(amy.0.stdout.take().unwrap());
         output.recv_timeout(PATIENCE).unwrap();
@@ -167,4 +173,29 @@ unsafe {{ print(`{word}${{[1, 2, 3].parallelMap(x => x * x)[2]}} ${{getpid()}}`)
     assert!(signal(&amy.0.id().to_string(), "-TERM"));
     amy.0.wait().unwrap();
     assert!(!signal(&last, "-0"), "the program runs on without `amy watch`");
+}
+
+/// On macOS each watched file is an open one. Whatever else the program opens has to fit next to them.
+#[test]
+fn watching_leaves_files_to_open() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("watch-many");
+    fs::create_dir_all(&folder).unwrap();
+    let (main, program) = (folder.join("main.amy"), folder.join("main"));
+    fs::write(
+        &main,
+        "import { readFile, watchFiles, writeFile } from \"fs\";
+let watcher = try watchFiles();
+let watched: i64[] = [];
+for (let i = 0; i < 100; i++) { try writeFile(`${i}.txt`, \"old\"); watched.push(watcher.add(`${i}.txt`)); }
+try writeFile(\"0.txt\", \"new\");
+let changed: i64[] = [];
+print(watcher.signal().wait(5000, mut changed) && changed.includes(watched[0]));
+print(try readFile(\"0.txt\"));
+",
+    )
+    .unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_amy")).arg("build").arg(&main).arg("-o").arg(&program).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let output = Command::new("sh").args(["-c", "ulimit -n 64; exec ./main"]).current_dir(&folder).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\nnew\n", "{}", String::from_utf8_lossy(&output.stderr));
 }

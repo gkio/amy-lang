@@ -1,0 +1,54 @@
+//! Every step of the window without a window, with its time: `amy run steps.amy x.diff`.
+import { Channel } from "channels"
+import { readFile } from "fs"
+import { args } from "process"
+import { Mutex } from "shared"
+import { Screen } from "ui"
+import { App, Job, Shared } from "./app"
+import { read } from "./patch"
+
+extern function clock_gettime_nsec_np(which: u32): u64
+/// What this thread used of a processor, so that other programs do not count.
+function now(): i64 { unsafe { return clock_gettime_nsec_np(16) as i64 } }
+
+const diffs = new Channel<Job>(8)
+const infos = new Channel<Job>(8)
+let app = new App(diffs.sender(), infos.sender())
+app.open(args()[0])
+const shared = new Mutex({} as Shared)
+const text = try readFile(args()[0])
+let start = now()
+const part = [read(text)]
+print(`read ${(now() - start) / 1000} us`)
+shared.use(s => { s.wants(1); const p = part.pop(); if (p != null) s.parts.push(p); s.done = true })
+let screen = new Screen(900, 632)
+function step(name: string, mut app: App, mut screen: Screen, shared: Mutex<Shared>) {
+  const start = now()
+  screen.show(() => app.show(shared))
+  print(`${name} ${(now() - start) / 1000} us, ${app.view.lines} lines, y ${app.view.y}`)
+}
+step("first", app, screen, shared)
+step("second", app, screen, shared)
+app.view.y = 100000.0
+step("far", app, screen, shared)
+const pages = 2000
+for (const split of [true, false]) {
+  app.view.split = split
+  app.view.touch()
+  step(split ? "split" : "unified", app, screen, shared)
+  let times: i64[] = []
+  for (let i = 0; i < pages; i++) {
+    app.view.y = app.view.end() * i as f64 / pages as f64
+    const start = now()
+    screen.show(() => app.show(shared))
+    const time = (now() - start) / 1000
+    times.push(time)
+    if (time > 4000) {
+      const again = now()
+      screen.show(() => app.show(shared))
+      print(`  slow: ${time} us, then ${(now() - again) / 1000} us, ${app.view.lines} lines, ${app.items[app.view.shown[app.view.first]].path}`)
+    }
+  }
+  times.sort((a, b) => a - b)
+  print(`${pages} places: p50 ${times[pages / 2]} us, p99 ${times[pages * 99 / 100]} us, worst ${times[pages - 1]} us`)
+}

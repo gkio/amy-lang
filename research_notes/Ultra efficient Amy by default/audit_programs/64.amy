@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct User { name: string, age: i64 }
+const users: User[] = []
+for (let i = 0; i < n; i++) users.push({ name: `a user with a long name ${i}`, age: i })
+for (let i = 0; i < n; i++) users[i] = { name: users[i].name, age: users[i].age + 1 } //!
+print(users.length)

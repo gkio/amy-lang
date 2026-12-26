@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const m = new Map<[i64, i64], i64>()
+for (let i = 0; i < 100; i++) m.set([i, i + 1], i)
+let total = 0
+for (let i = 0; i < n; i++) total += m.get([i % 100, i % 100 + 1]) ?? 0 //!
+print(total)

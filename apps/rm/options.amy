@@ -1,0 +1,52 @@
+//! What somebody asks amyrm to do.
+
+export enum Action { Delete, Bury, Undo, List, Empty, Help }
+
+export struct Options {
+  action: Action
+  paths: string[]
+  /// Return only when the space is free too.
+  wait: bool
+  /// Say nothing about what is not there.
+  force: bool
+}
+
+/// The words of the command, or what is wrong with them.
+export function readOptions(words: string[]): Options throws {
+  const options: Options = { action: Action.Delete, paths: [], wait: false, force: false }
+  let onlyPaths = false
+  for (const word of words) {
+    if (onlyPaths || word == "-" || !word.startsWith("-")) options.paths.push(word)
+    else if (word == "--") onlyPaths = true
+    else if (word == "--wait") options.wait = true
+    else if (word == "--force") options.force = true
+    else if (word == "--recursive") { }
+    else if (word.startsWith("--") || word == "-h") {
+      const action = actionOf(word)
+      if (action == null) throw new Error(`there is no option ${word}`, "USAGE")
+      if (options.action != Action.Delete && options.action != action) throw new Error(`${word} does not go together with another command`, "USAGE")
+      options.action = action
+    }
+    // What `rm` takes, one by one or together. All others change what is deleted or ask before, so ignoring them would be wrong.
+    else for (const letter of word.slice(1, word.length).bytes()) {
+      if (letter == "f") options.force = true
+      else if (letter != "r" && letter != "R") throw new Error(`there is no option ${word}`, "USAGE")
+    }
+  }
+  const takesPaths = options.action == Action.Delete || options.action == Action.Bury
+  if (!takesPaths && options.action != Action.Help && options.paths.length > 0) throw new Error("this command takes no paths", "USAGE")
+  // As with `rm -f`, so that a script can pass a list that is empty.
+  if (takesPaths && options.paths.length == 0 && !options.force) throw new Error("which paths?", "USAGE")
+  return options
+}
+
+function actionOf(word: string): Action | null {
+  switch (word) {
+    case "--bury": return Action.Bury
+    case "--undo": return Action.Undo
+    case "--buried": return Action.List
+    case "--empty": return Action.Empty
+    case "--help": case "-h": return Action.Help
+    default: return null
+  }
+}

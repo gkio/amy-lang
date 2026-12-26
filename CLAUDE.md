@@ -115,6 +115,16 @@ what is swapped room of a fixed size and one middle, and let a test compare the 
 **React, do not ask in a loop.** Listen with `changed` or to an event of the system, and `wake()` the window. A timer is only for what the
 system counts and never announces, such as the load or traffic. Try each event for real: some never come, and some come too early.
 
+## When you delete files and folders
+
+Use `amyrm PATH...` instead of `rm` and `rm -rf`, if it is installed. No need to mention it. The names are free at once, and the space
+follows in the background.
+
+- `amyrm --bury PATH...` for what somebody could miss. `amyrm --undo` brings back the last one.
+- `amyrm --wait PATH...` before a measurement, or if the space is needed at once.
+- It never asks, so what you may not delete with `rm`, you may not delete with it either.
+- Keep `rm` in scripts, tests and CI, since others do not have `amyrm`.
+
 ## Testing discipline (mandatory)
 
 - Write the minimum number of tests necessary to catch meaningful regressions.

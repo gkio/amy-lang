@@ -8,10 +8,11 @@
 | | |
 | --- | --- |
 | `amy -e 'print(2 + 3)' [args]` | runs a line of code; the best way to try something. Imports of files start in the current folder |
-| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()`. It compiles a large program in parts, which can cost it a few percent of its speed, so compare speed with `amy build` |
+| `amy run file.amy [args]` | compiles if anything changed, and runs. All that comes after the file goes to `args()`. It compiles a large program in parts, after an edit only those that changed, which can cost it a few percent of its speed, so compare speed with `amy build` |
 | `amy watch file.amy [args]` | runs again after each change; does not end by itself, so start it in the background |
 | `amy test [file or folder]` | runs `*.test.amy` |
 | `amy build file.amy -o out` | an optimized executable that needs nothing else; without `-o`, it is named like the file |
+| `amy build --quick file.amy` | the same, on several processors. A large program is there two to four times sooner, but can be a few percent slower: for trying things out, not for releases or for measuring speed |
 | `amy build --target=linux-x64 file.amy` | the program for another computer: `linux-arm64`, `linux-x64`, `macos-arm64`, `macos-x64`. A Mac makes all four; for Linux it needs `zig` as linker, and the program then runs from glibc 2.30 on. Linux makes both for Linux, the other processor needs the package `gcc-aarch64-linux-gnu`. C libraries for it are taken from the folders in `LIBRARY_PATH`. `--cpu` goes with it. Libraries, apps and `--recorded` are only for this computer |
 | `amy build --wasm app.amy -o site` | a folder for any web server: `app.wasm`, `app.js`, `index.html`. `amy run --wasm app.amy` runs it in Node. Needs `wasm-ld` (`brew install lld`; Zig and Rust have it too). Windows of `"ui"` fill the page, with WebGL 2. No `"fs"`, `"net"`, `"http"`, `"terminal"`, `"audio"`, `"bench"` and no functions of C; tasks use all processors only if the server sends `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`, and run one after the other if not; one that waits keeps its thread, so tasks that wait for each other in turns can end with "all tasks wait for one another"; 6,000 nested calls at least; no places in panics. See "Programs for the web" in SPEC.md |
 | `amy build --cpu=native file.amy` | the same, with all that this processor can do. It does not run on older ones; `--cpu=x86-64-v3` is for those since about 2013 |
@@ -67,6 +68,8 @@ for (const n of [1, 2]) test(`${n} is small`, t => isSmall(t, n))
   if an error leaves it, so `t.is(try parse("5"), 5)` needs no `catch`, or if it checks nothing. A panic ends the whole file, so it cannot be tested for.
 - `name.test.amy` imports what `name.amy` exports. That file cannot have statements at the top level.
 - Status: 0 all passed, 1 something failed, 2 there were no tests.
+- Files that only calculate and print run next to each other. All others (files, network, processes, time, threads, C) run one after
+  another, so they can share a port or a path. Nothing has to be marked. `amy test --one-by-one` runs all of them one after another.
 - `amy test file.amy` runs one file. A single test cannot be chosen by name.
 
 ## Every state
@@ -179,15 +182,15 @@ end by itself: `--timeout 10`.
 | Looks harmless | Instead |
 | --- | --- |
 | `out = part + out` in a loop: copies all of it each time | `out += part`, or `print` each part; output is collected anyway |
-| `m.set(k, (m.get(k) ?? "") + x)`, `out = (out ?? "") + x`: the same | `m.getOrInsert(k, "") += x`, `if (out == null) out = x; else out += x` |
-| `xs.reduce((out, x) => out + x, "")`: the same | `xs.join("")`, or a loop with `out += x` |
+| `const old = m.get(k) ?? ""` and then `m.set(k, old + x)`: the same, and two lookups | `m.getOrInsert(k, "") += x`, or `m.set(k, (m.get(k) ?? "") + x)` in one line |
+| `xs.values().reduce((out, x) => out + x, "")`, and `out = add(out, x)` if `add` only borrows `out`: the same | `xs.reduce(...)` of the array itself; `function add(own out: string, x: string): string { return out + x }` |
 | `xs.find`, `xs.includes`, `xs.indexOf` inside a loop | a `Map` with an index |
 | a loop of your own that leaves at the first number that fits, as in `if (x == 5) return i` | `indexOf`, `includes` and `==` look at 8 to 16 numbers at once: 3 times faster for `i64`, 15 for `u8` |
 | a `Map` or a table of your own for fixed words, such as keywords | `switch (word) { case "if": ... }` looks at the length first: 52 words take 4 ns, and nothing is allocated |
-| `text.split("\n")` of a large file: a copy of every line | `indexOf("\n", at)` and `slice`, which copy nothing |
+| `const lines = text.split("\n")` of a large file: a copy of every line | `for (const line of text.split("\n"))`, which copies nothing |
 | a large text made of another large one, as in `` `<${big}>` `` or `push(x.repeat(n))`: both exist at once, 202 MB for a text of 100 MB | `push` small parts to one text: 104 MB |
 | a text that is stored in a struct or an array and used again afterwards, or that something else keeps: a copy (`implicit-copy`) | keep a number or an index; texts up to 23 bytes need no memory of their own, and the last use of a text, also as `out.push(person.name)`, moves it |
-| a method that returns a text it has, as in `source(): string { return this.text }`: a copy at each call, 0.18 s for 64,000 calls with 64 KB | `source(): ref string`: 0.002 s |
+| a function that returns a text it was given, as in `source(): string { return this.text }`: a copy at each call, if it has a `mut` parameter, can fail or returns `string \| null`, or if what the text is in changes while the result is in use | `source(): ref string`. Others lend the text by themselves to callers that only look at it |
 | `(Ping \| User)[]`: each item is as large as the largest member, 191 MB for a million `Ping` of 8 bytes | an array for each type |
 | a list of more than 1 KB of constants inside of a function: made at each call | a `const` outside of functions, which is data in the program |
 | `const text = this.text`, then a call that changes `this.text`: a copy (`implicit-copy`). A call that only does `this.at += 1` needs none | read what you need before that call |
@@ -195,6 +198,7 @@ end by itself: `--timeout 10`.
 | all items in an array only to go over them once | handle each item where it is made |
 | `push` of a known number of items: the array moves as it grows | `Array.withRoom(n)` |
 | a text or array that grew by `push` and is kept for long: up to half of its room is empty | keep `text.clone()`, which takes only what it needs. In AmyBuild, 6,000 such texts held 8.6 MB for nothing. Not worth it for what is soon gone |
+| `writeFile(path, text)` of everything after each small change, or `readFile` and `writeFile` to add a line: 6 ms for 16 MB | `appendFile(path, line)`: 0.03 ms at any size. Read the lines again at the start, and write everything now and then, as `apps/kanban` does |
 | many files are opened on macOS: 10 to 14 µs each against 1 µs for `fileInfo`, and more threads do not help, they only burn time (`IORWLock` in `--collect kernel`) | open fewer: compare `size`, `modified` and `changed` of `fileInfo` with those of the last run, and keep the texts in one file. AmyBuild: 72 to 30 ms for 6,300 files. Fewer readers, as in Bun, gained nothing |
 | files or folders are made, renamed or deleted while others are opened, or right before: opening takes twice as long for the next 100 ms | write at the end, all at once. In a benchmark, delete nothing between two runs |
 | `i64` in millions of items | `u8`, `u16`, `u32`; Amy orders the fields itself |

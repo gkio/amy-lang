@@ -1,9 +1,9 @@
 //! Files.
 import { systemError } from "system";
 import { lastError, forgetError } from "system/errors";
-import { kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, endWatch, takeEvents } from "fs/system";
+import { appending, cloneFile, kindAt, nameAt, modifiedAt, sizeAt, newQueue, watchPath, endWatch, takeEvents } from "fs/system";
 
-extern function open(path: Ptr<u8>, flags: i32): i32;
+extern function open(path: Ptr<u8>, flags: i32, ...): i32;
 extern function creat(path: Ptr<u8>, mode: i32): i32;
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64;
 extern function write(file: i32, from: Ptr<u8>, size: i64): i64;
@@ -113,9 +113,63 @@ export function writeFile(path: string, text: string) throws {
   unsafe {
     let file: File = { _number: creat(name._bytes._items, 0o666), _path: "" };
     if (file._number < 0) throw systemError("cannot create", path);
-    if (!writeAll(file._number, text._bytes)) throw systemError("cannot write", path);
-    // A full disk may only show here.
-    if (file._close() != 0) throw systemError("cannot write", path);
+    try writeTo(mut file, path, text);
+  }
+}
+
+/// Adds a text to the end of a file, or creates it. What is there already is neither read nor written again. If this fails,
+/// a part of the text can be in the file.
+export function appendFile(path: string, text: string) throws {
+  const name = try cText(path);
+  unsafe {
+    let file: File = { _number: open(name._bytes._items, appending, 0o666 as i32), _path: "" };
+    if (file._number < 0) throw systemError("cannot open", path);
+    try writeTo(mut file, path, text);
+  }
+}
+
+function writeTo(mut file: File, path: string, text: string) throws {
+  if (!writeAll(file._number, text._bytes)) throw systemError("cannot write", path);
+  // A full disk may only show here.
+  if (file._close() != 0) throw systemError("cannot write", path);
+}
+
+/// Does what `writeFile(to, readFile(from))` does, with only a piece of the file in memory. If there is nothing at `to` yet, and the
+/// disk is one of a Mac, large files share their content until one of them changes. Then this takes no time and no room.
+export function copyFile(from: string, to: string) throws {
+  const old = try cText(from);
+  const name = try cText(to);
+  unsafe { if (cloneFile(old._bytes._items, name._bytes._items)) return; }
+  let file = try openFile(from);
+  let piece = "";
+  // Before anything happens to what is there.
+  try fill(mut file, mut piece);
+  unsafe {
+    if (isSameFile(old._bytes._items, name._bytes._items)) return;
+    let copy: File = { _number: creat(name._bytes._items, 0o666), _path: "" };
+    if (copy._number < 0) throw systemError("cannot create", to);
+    while (piece.length > 0) {
+      if (!writeAll(copy._number, piece._bytes)) throw systemError("cannot write", to);
+      piece.clear();
+      try fill(mut file, mut piece);
+    }
+    if (copy._close() != 0) throw systemError("cannot write", to);
+  }
+}
+
+/// Reads up to a megabyte. Written in smaller pieces, the same bytes take longer.
+function fill(mut file: File, mut piece: string) throws {
+  while (piece.length < 1 << 20) if (try file.read(mut piece) == 0) return;
+}
+
+/// Whether both names lead to one file. Making it anew would lose what is in it.
+function isSameFile(a: Ptr<u8>, b: Ptr<u8>): bool {
+  let one: i64[32];
+  let other: i64[32];
+  unsafe {
+    if (stat(a, __address(one[0])) != 0 || stat(b, __address(other[0])) != 0) return false;
+    // The disk and the number of the file on it come first on all systems. macOS has more in the upper half of the first.
+    return one[0] as u32 == other[0] as u32 && one[1] == other[1];
   }
 }
 

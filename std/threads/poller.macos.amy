@@ -54,6 +54,14 @@ export function watch(poller: i32, socket: i32, source: Ptr<u8>, writes: bool): 
   }
 }
 
+/// Has `poll` report once that a socket can be read, also if it can already: EV_ADD and EV_ONESHOT. Returns false if the system refuses.
+export function watchOnce(poller: i32, socket: i32, source: Ptr<u8>): bool {
+  unsafe {
+    let event: Event = { file: socket, what: READ | 0x110000, data: 0, source: source, more: 0, most: 0 };
+    return kevent64(poller, __address(event), 1, null, 0, 0, null) == 0;
+  }
+}
+
 /// Waits until some sockets are ready, for that many nanoseconds, or without end if that is less than 0. Returns how many.
 export function poll(poller: i32, events: Ptr<i64>, nanoseconds: i64): i64 {
   unsafe {

@@ -2,6 +2,7 @@
 pub mod abi;
 pub mod debug;
 mod escapes;
+mod flat;
 mod mode;
 pub mod places;
 mod powers;
@@ -18,6 +19,7 @@ use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
+use crate::flat::Flat;
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
 use crate::powers::powers_of_ten;
@@ -36,6 +38,31 @@ done:
 }
 ";
 const NO_CLEAN_UP: &str = "define internal void @amy_cleanUp(ptr %text, i64 %length) alwaysinline nounwind { ret void }\n";
+
+/// For `sleep` of `"clock"`: `amy_light` has a function of `threads/light` once there are light tasks. It lets others go on until a
+/// time, or notes that the task stays on its thread. Without light tasks, neither of the two does anything.
+const SLEEP_LIGHTLY: &str = "define internal void @amy_sleepLightly(i64 %until) noinline ATTRIBUTES {
+  %function = load atomic ptr, ptr @amy.light acquire, align 8
+  %none = icmp eq ptr %function, null
+  br i1 %none, label %done, label %some
+some:
+  call void %function(i64 %until, i64 0)
+  br label %done
+done:
+  ret void
+}
+";
+const STAY: &str = "define internal void @amy_stay(i64 %more) noinline ATTRIBUTES {
+  %function = load atomic ptr, ptr @amy.light acquire, align 8
+  %none = icmp eq ptr %function, null
+  br i1 %none, label %done, label %some
+some:
+  call void %function(i64 0, i64 %more)
+  br label %done
+done:
+  ret void
+}
+";
 
 
 /// The LLVM type of a borrowed array or string.
@@ -495,6 +522,9 @@ done:
     ("amy_rarely", "define internal void @amy_rarely(ptr %code, ptr %a, ptr %b) noinline cold ATTRIBUTES {\n  call void %code(ptr %a, ptr %b)\n  ret void\n}\n"),
     ("amy_settle", "define internal void @amy_settle() alwaysinline ATTRIBUTES {\n  fence seq_cst\n  ret void\n}\n"),
     ("amy_relax", RELAX),
+    ("amy_light", "@amy.light = internal global ptr null\ndefine internal ptr @amy_light() alwaysinline ATTRIBUTES { ret ptr @amy.light }\n"),
+    ("amy_sleepLightly", "define internal void @amy_sleepLightly(i64 %until) alwaysinline ATTRIBUTES { ret void }\n"),
+    ("amy_stay", "define internal void @amy_stay(i64 %more) alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_mine", MINE),
     ("amy_setMine", SET_MINE),
 ];
@@ -624,14 +654,14 @@ const OWN_SET_MINE: &str = "define internal void @amy_setMine(i64 %key, ptr %p) 
 
 /// Where the shelves of this thread are, for `std/core.amy`.
 const ONE_THREAD_HAS_SHELVES: &str = "
-@amy.depot = internal global [8 x ptr] zeroinitializer
+@amy.depot = internal global [14 x ptr] zeroinitializer
 define internal ptr @amy_shelves() alwaysinline nounwind { ret ptr @amy.shelves }
 define internal void @amy_setShelves(ptr %shelves, ptr %leave) alwaysinline nounwind { ret void }
 ";
 /// The first shelves are there for whoever comes first. The key makes the system call `amy.threadEnds`, also for threads
 /// that C started. As it has to be there before the first box, the program starts with that.
 const THREADS_HAVE_SHELVES: &str = "
-@amy.depot = internal global [8 x ptr] [ptr null, ptr null, ptr null, ptr null, ptr null, ptr @amy.shelves, ptr null, ptr null], align 128
+@amy.depot = internal global [14 x ptr] [ptr null, ptr null, ptr null, ptr null, ptr null, ptr @amy.shelves, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null, ptr null], align 128
 @amy.shelvesKey = internal global i64 0
 @amy.leaveShelves = internal global ptr null
 define internal void @amy.threadEnds(ptr %shelves) nounwind {
@@ -799,6 +829,37 @@ const POWERS: &str = "amy_powersOfTen";
 /// The same for the table of [`escapes`].
 const ESCAPED: &str = "amy_escaped";
 
+/// `dlsym` for programs whose frameworks wait for the first call. What is only looked for by its name, such as a constant, would not
+/// be there before that.
+const FIND_BY_NAME: &str = "
+define internal ptr @amy.dlsym(ptr %library, ptr %name) noinline nounwind {
+  %found = call ptr @dlsym(ptr %library, ptr %name)
+  %missing = icmp eq ptr %found, null
+  br i1 %missing, label %load, label %done
+load:
+LOAD  %again = call ptr @dlsym(ptr %library, ptr %name)
+  br label %done
+done:
+  %address = phi ptr [ %found, %0 ], [ %again, %load ]
+  ret ptr %address
+}
+";
+
+/// The frameworks that can wait for the first call of something in them. A program is only trusted with that if all it asks for is
+/// known to be found then as well. These two are C and nothing else, and what is in them is reached by calling it, as Amy has no
+/// variables of C and no addresses of its functions, or by `dlsym`, see `FIND_BY_NAME`. Whatever else a program names could look for
+/// something in a way that nobody sees here: other libraries, Objective-C, or a function that finds others by their names. Then
+/// everything is loaded at the start. So it is in libraries, whose programs are unknown, and on Intel, where nobody tried it.
+fn can_wait(program: &Program, mode: Mode, kind: Kind) -> &'static [&'static str] {
+    const KNOWN: &[&str] = &["CoreFoundation", "Security"];
+    const BY_NAME: [&str; 11] = ["CFBundle", "CFPlugIn", "NS", "class_", "dlopen", "dyld_", "_dyld_get", "_dyld_image", "_dyld_lookup", "_dyld_register", "objc_"];
+    let trusted = |library: &Library| if library.framework { KNOWN.contains(&library.name.text()) } else { library.name.text() == "m" };
+    let asks = |external: &Extern| BY_NAME.iter().any(|start| external.name.text().starts_with(start));
+    let fits = kind == Kind::Program && program.target.mac() && program.target.arm && !mode.checks();
+    let known = fits && program.libraries.iter().flatten().all(trusted) && !program.externs.iter().any(asks);
+    if known && program.libraries.iter().flatten().any(|library| library.framework) { KNOWN } else { &[] }
+}
+
 /// What counts as an allocation or a copy for the budget of a test: the number that `spend` in `std/test.amy` has for it.
 /// The last argument of each is a size.
 const SPENDING: [(&str, usize); 6] = [("malloc", 0), ("calloc", 0), ("realloc", 0), ("aligned_alloc", 0), ("memcpy", 1), ("memmove", 1)];
@@ -870,6 +931,8 @@ pub struct Generated {
     pub ir: String,
     /// By name, such as "z" for libz.
     pub libraries: Vec<String>,
+    /// Those of them that are frameworks which the first call can load. See `clang::late`.
+    pub late: Vec<String>,
     /// For a program in memory, the calls that a failure can come from.
     pub places: Vec<u8>,
 }
@@ -923,7 +986,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     let in_memory = kind == Kind::InMemory;
     let layouts = layouts(&program.types, &program.shapes, program.target);
     let sharing = sharing(&program.types, &program.shapes);
-    let (stops, calls, ordinary, circles) = stops(program, sources, mode);
+    let (stops, calls, ordinary, circles, sleeps) = stops(program, sources, mode);
     let attributes = match mode {
         // LLVM would call `strlen` for the loop in the function that stands for it.
         _ if program.target.web() => "nounwind \"no-builtin-strlen\"",
@@ -946,6 +1009,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         calls,
         ordinary,
         circles,
+        sleeps,
         hands_over: hands_over(program),
         places: Places::default(),
         layouts,
@@ -956,6 +1020,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
         declared: own.iter().chain(optional.clone().map(|(name, _)| name)).chain(special).chain(change).copied().chain(web::names().filter(|_| web)).map(|name| name.to_string()).collect(),
         asked: Set::default(),
         called: Set::default(),
+        late: can_wait(program, mode, kind),
         stored: Map::default(),
         known: Set::default(),
         wanted: Vec::new(),
@@ -1075,6 +1140,7 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
             let own = (program.target.linux() || web) && kind == Kind::Program;
             // `amy test` translates programs without `clang`, and knows no assembly.
             let direct = program.target.mac() && program.target.arm && mode != Mode::Quick && !mode.checks();
+            let light = g.called.contains("amy_light") && g.called.contains("amy_sleepLightly");
             let definition = match *name {
                 "amy_relax" if program.target.arm => RELAX_ON_ARM,
                 "amy_canSleep" if program.target.mac() => CAN_SLEEP_ON_MAC,
@@ -1083,6 +1149,8 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
                 "amy_mine" if own => OWN_MINE,
                 "amy_mine" if direct => DIRECT_MINE,
                 "amy_setMine" if own => OWN_SET_MINE,
+                "amy_sleepLightly" if light => SLEEP_LIGHTLY,
+                "amy_stay" if light => STAY,
                 _ => definition,
             };
             // LLVM may use the address of such a variable again after a call. A light task can be on another thread by then.
@@ -1132,9 +1200,9 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind) -> Obser
     for id in FIRST_LOOP..FIRST_LOOP + g.loops {
         writeln!(g.module, "!{id} = distinct !{{!{id}, !6}}").unwrap();
     }
-    let libraries = g.libraries();
+    let (libraries, late) = g.libraries();
     let ir = g.debug.take().map(|debug| debug.finish(&g.module)).unwrap_or(g.module);
-    Observed { generated: Generated { ir, libraries, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() }
+    Observed { generated: Generated { ir, libraries, late, places }, counters: g.counters, functions: g.known.len(), copied: program.copied.clone() }
 }
 
 struct Gen<'a> {
@@ -1150,7 +1218,9 @@ struct Gen<'a> {
     /// Those that do more than report a failure.
     ordinary: Set<Wanted>,
     /// See `circles`.
-    circles: Map<Wanted, usize>,
+    circles: Circles,
+    /// Those that lead to `sleep` of `"clock"`.
+    sleeps: Set<Wanted>,
     places: Places,
     layouts: Map<Ty, Layout>,
     /// Types whose values can be where one of another type was.
@@ -1164,6 +1234,8 @@ struct Gen<'a> {
     /// The files whose `extern` functions are called, and the names of these functions.
     asked: Set<usize>,
     called: Set<&'static str>,
+    /// See `can_wait`.
+    late: &'static [&'static str],
     /// Functions called so far, and those among them still to be generated.
     known: Set<Wanted>,
     wanted: Vec<Wanted>,
@@ -1240,10 +1312,14 @@ struct Code {
     small: Vec<(Path, String)>,
     /// Arrays in a loop where the index is known to be in bounds.
     inside: Vec<*const E>,
+    /// The variable that the statement right before made, if that is 0.
+    zero: Option<L>,
     /// The arguments of calls to `push` that need not look for room.
     roomy: Vec<*const E>,
     /// Texts of which the function reads single bytes.
     scanned: Vec<Path>,
+    /// Whether LLVM gets to know that lengths are not negative, see `LENGTH`.
+    tells_lengths: bool,
     /// The addresses of each `bool` that is an item of an array, which is read and written as a byte.
     bytes: Set<String>,
     /// The addresses of local variables that are not in a slot of their own.
@@ -1287,6 +1363,15 @@ const UNLIKELY: &str = ", !prof !5";
 const LIKELY: &str = ", !prof !7";
 /// The byte is 0 or 1.
 const BOOLEAN: &str = ", !range !8";
+/// A length is never negative: nothing makes an array larger than its memory, and `__view` and `__text` ask for the same.
+/// Once LLVM knows that, it can tell in which round a loop finds `i * 4 + 1` out of bounds, and do many items at once until
+/// then. Without it, the index might wrap around first.
+///
+/// Not for the array inside of a text: a short text has letters there. And only in functions with an index like `i * 4`, since
+/// others gain nothing, and finding primes took 5 % longer. But not where one `looks_back`.
+const LENGTH: &str = ", !range !9";
+/// The same for a parameter.
+const GIVEN_LENGTH: &str = " range(i64 0, -9223372036854775808)";
 const TAGS: &str = r#"
 !0 = !{!"memory"}
 !1 = !{!"address or length of an array", !0}
@@ -1297,9 +1382,10 @@ const TAGS: &str = r#"
 !6 = !{!"llvm.loop.interleave.count", i32 1}
 !7 = !{!"branch_weights", i32 2000, i32 1}
 !8 = !{i8 0, i8 2}
+!9 = !{i64 0, i64 -9223372036854775808}
 "#;
 /// The number after the last one in `TAGS`.
-const FIRST_LOOP: usize = 9;
+const FIRST_LOOP: usize = 10;
 
 /// How many calls of the top level LLVM may build into it. See `stays_apart`.
 const BUILT_IN: usize = 64;
@@ -1328,18 +1414,21 @@ fn borrowed(program: &Program, t: Ty) -> Ty {
 
 /// Functions, each with those that it calls or that call it.
 type Calls = Map<Wanted, Vec<Wanted>>;
+/// See `circles`.
+type Circles = Map<Wanted, usize>;
 
 /// Where the program can fail: the functions that look at who called them, those that check an index or a divisor, and
 /// everything that calls one of them. Only calls of these tell where they are, so the others stay as they were. Running
 /// out of memory is not a reason: nearly everything can. Also returns what each function calls, and which functions do
-/// more than report a failure. A report does not say where in itself it was. The last are the `circles`: their calls say
-/// where they are as well, in case the stack gets full, but those that lead to them do not.
-fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Calls, Set<Wanted>, Map<Wanted, usize>) {
+/// more than report a failure. A report does not say where in itself it was. Then come the `circles`: their calls say
+/// where they are as well, in case the stack gets full, but those that lead to them do not. The last are those that lead to
+/// `sleep` of `"clock"`.
+fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Calls, Set<Wanted>, Circles, Set<Wanted>) {
     fn visit(e: &E, look: &mut impl FnMut(&E)) {
         look(e);
         e.each(&mut |child| visit(child, look));
     }
-    let (mut stops, mut calls) = (Set::default(), Map::default());
+    let (mut stops, mut calls, mut sleeps) = (Set::default(), Map::default(), Set::default());
     for (id, f) in program.functions.iter().enumerate() {
         let id = Wanted::Function(id);
         let mut called = Vec::new();
@@ -1362,6 +1451,7 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
                 K::Call(Callee::Fn(id), _) | K::Code(id, _) | K::ForC(id, _) => called.push(Wanted::Function(*id)),
                 K::Call(Callee::Kept, args) => called.push(Wanted::Any(borrowed(program, args[0].ty))),
                 K::Drop(place) | K::Replace(place, _) => called.push(Wanted::Drop(place.ty)),
+                K::Call(Callee::Extern(function), _) if program.externs[*function].name.text() == "amy_sleepLightly" => _ = sleeps.insert(id),
                 _ => {}
             }
             // With a budget, an allocation has to say where it is, as a failure does.
@@ -1390,9 +1480,11 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
             callers.entry(*one).or_default().push(*caller);
         }
     }
-    let mut next: Vec<Wanted> = stops.iter().copied().collect();
-    while let Some(id) = next.pop() {
-        next.extend(callers.get(&id).into_iter().flatten().filter(|caller| stops.insert(**caller)));
+    for found in [&mut stops, &mut sleeps] {
+        let mut next: Vec<Wanted> = found.iter().copied().collect();
+        while let Some(id) = next.pop() {
+            next.extend(callers.get(&id).into_iter().flatten().filter(|caller| found.insert(**caller)));
+        }
     }
     // C starts with some, and what drops a value is not in the code yet.
     let mut next: Vec<Wanted> = program.shapes.drops.values().chain(called_by_c(program)).map(|id| Wanted::Function(*id)).collect();
@@ -1424,13 +1516,13 @@ fn stops(program: &Program, sources: &Sources, mode: Mode) -> (Set<Wanted>, Call
             next.extend(callers.get(&id).into_iter().flatten().filter(|caller| frees(caller)));
         }
     }
-    (stops, calls, ordinary, circles)
+    (stops, calls, ordinary, circles, sleeps)
 }
 
 /// The functions that can call themselves, also by way of others, each with a number for all that call each other. Those
 /// of the standard library that only call each other so often as a number has digits or a list has threads are left out.
 /// This goes through the calls twice, the second time backwards, as Kosaraju's algorithm does.
-fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: &Calls, callers: &Calls) -> Map<Wanted, usize> {
+fn circles(program: &Program, sources: &Sources, ordinary: &Set<Wanted>, calls: &Calls, callers: &Calls) -> Circles {
     let ends = [program.panic, program.outside, program.report].map(Wanted::Function);
     let mut left: Set<Wanted> = ordinary.iter().copied().filter(|id| !ends.contains(id)).collect();
     let (mut seen, mut done) = (Set::default(), Vec::new());
@@ -1775,6 +1867,46 @@ impl<'a> Counted<'a> {
     }
 }
 
+/// Whether a function uses `xs[at + 3]` and then an item before it, such as `xs[at]`, or some `xs[at + k]`. LLVM leaves out the
+/// second check, since the first one covers it. If it knew more about the length, it would turn the first one into
+/// `i != length / 4` and no longer see that. Blending two pictures then took up to 1.9 times as long.
+///
+/// `seen` has the indexes until here: the array, where it starts and what is added, if that is a constant.
+fn looks_back<'a>(types: &Types, e: &'a E, seen: &mut Vec<(&'a E, &'a E, Option<i128>)>) -> bool {
+    if let K::Index(array, index) = &e.k
+        && types.is_slice(array.ty)
+    {
+        let (start, added) = match &index.k {
+            K::Bin(BinOp::Add, start, added) => (&**start, if let K::Int(added) = added.k { Some(added) } else { None }),
+            _ => (&**index, Some(0)),
+        };
+        let covers = |before: Option<i128>| match (before, added) {
+            (Some(before), Some(added)) => before > added,
+            (Some(known), None) | (None, Some(known)) => known > 0,
+            (None, None) => false,
+        };
+        if seen.iter().any(|(other, from, before)| covers(*before) && same(from, start) && same(other, array)) {
+            return true;
+        }
+        seen.push((array, start, added));
+    }
+    let mut found = false;
+    e.each(&mut |child| found = found || looks_back(types, child, seen));
+    found
+}
+
+/// Whether both are written the same way, from variables and numbers.
+fn same(a: &E, b: &E) -> bool {
+    match (&a.k, &b.k) {
+        (K::Local(a), K::Local(b)) => a == b,
+        (K::Int(a), K::Int(b)) => a == b,
+        (K::Field(a, i), K::Field(b, j)) => i == j && same(a, b),
+        (K::Deref(a), K::Deref(b)) => same(a, b),
+        (K::Bin(one, a, b), K::Bin(other, c, d)) => one == other && same(a, c) && same(b, d),
+        _ => false,
+    }
+}
+
 /// The variable a place is in, or is reached from.
 fn root(place: &E) -> Option<L> {
     match &place.k {
@@ -2071,8 +2203,8 @@ done:
     }
 
     /// The names of the libraries of the files that use theirs, each once, and what has the linker of macOS look for them
-    /// without being told by whoever starts it. One that needs another has to come before it.
-    fn libraries(&mut self) -> Vec<String> {
+    /// without being told by whoever starts it. One that needs another has to come before it. Then those of them that can wait.
+    fn libraries(&mut self) -> (Vec<String>, Vec<String>) {
         let asked = self.p.libraries.iter().enumerate().rev().filter(|(module, _)| self.asked.contains(module));
         let all: Vec<Library> = asked.flat_map(|(_, libraries)| libraries).copied().collect();
         let once: Vec<Library> = all.iter().enumerate().filter(|(i, library)| !all[i + 1..].contains(library)).map(|(_, library)| *library).collect();
@@ -2085,12 +2217,25 @@ done:
                 writeln!(self.module, "!{} = !{{!\"{option}{}\"}}", first + i, library.name).unwrap();
             }
         }
-        once.iter().map(|library| library.name.to_string()).collect()
+        let names: Vec<_> = once.iter().map(|library| library.name.to_string()).collect();
+        let late: Vec<_> = names.iter().filter(|name| self.late.contains(&name.as_str())).cloned().collect();
+        if !self.late.is_empty() && self.called.contains("dlsym") {
+            let mut load = String::new();
+            for name in &late {
+                let place = format!("/System/Library/Frameworks/{name}.framework/{name}");
+                writeln!(self.module, "@amy.framework.{name} = private unnamed_addr constant [{} x i8] c\"{place}\\00\"", place.len() + 1).unwrap();
+                // 2 is RTLD_NOW.
+                writeln!(load, "  call ptr @dlopen(ptr @amy.framework.{name}, i32 2)").unwrap();
+            }
+            self.declare("dlopen", "ptr @dlopen(ptr, i32)");
+            self.module.push_str(&FIND_BY_NAME.replace("LOAD", &load));
+        }
+        (names, late)
     }
 
     /// C leaves the upper bits of small numbers undefined on some systems and wants them filled on others, so this
     /// expects nothing of what it gets and says what it returns. An arrow function also wants the variables around it,
-    /// of which there are none.
+    /// of which there are none. What C holds can belong to the thread, so a light task that sleeps in here stays on it.
     fn function_for_c(&mut self, id: usize, name: &str, linkage: &str) {
         self.want(Wanted::Function(id));
         let function = self.symbol(id);
@@ -2147,7 +2292,12 @@ done:
             None => format!("  {}call{convention} {ret} {function}({args})\n", if ret == "void" { "" } else { "%result = " }),
         };
         let returned = if ret == "void" { "" } else { " %result" };
-        writeln!(self.module, "define{linkage}{ext} {ret} @{name}({params}) {}{FRAME} {{\n{body}{end}  ret {ret}{returned}\n}}", self.attributes).unwrap();
+        let mut call = end;
+        if self.sleeps.contains(&Wanted::Function(id)) {
+            self.called.insert("amy_stay");
+            call = format!("  call void @amy_stay(i64 1)\n{call}  call void @amy_stay(i64 -1)\n");
+        }
+        writeln!(self.module, "define{linkage}{ext} {ret} @{name}({params}) {}{FRAME} {{\n{body}{call}  ret {ret}{returned}\n}}", self.attributes).unwrap();
     }
 
     /// Whether this is what a function has of the variables around it, and nothing that C passes.
@@ -2340,6 +2490,8 @@ done:
             self.code.takes_address = has(&f.code, &|e| matches!(e.k, K::Borrow(..)) && matches!(self.p.types.kind(e.ty), T::Ptr(_)));
             self.code.views = has(&f.code, &|e| matches!(&e.k, K::View(array, _) if matches!(array.k, K::Borrow(..))));
             self.scanned(&f.code);
+            self.code.tells_lengths = has(&f.code, &|e| matches!(&e.k, K::Index(array, index) if self.p.types.is_slice(array.ty) && has(index, &|e| matches!(e.k, K::Bin(BinOp::Mul, ..)))))
+                && !looks_back(&self.p.types, &f.code, &mut Vec::new());
         }
         // The statements of the program itself are not written as a function.
         let place = if id.is_none() { f.code.first_span() } else { Some(f.code.span) };
@@ -2364,7 +2516,7 @@ done:
             let (ty, slot) = (f.locals[*l].ty, numbered("%s", *l));
             if self.ll(ty) == VIEW {
                 // Two parameters, since only a plain pointer can be promised not to alias.
-                params.push(format!("ptr{}{captures} %p{l}, i64 %p{l}.length", self.promises(ty)));
+                params.push(format!("ptr{}{captures} %p{l}, i64{} %p{l}.length", self.promises(ty), self.length(GIVEN_LENGTH)));
                 emit!(self, "store ptr %p{l}, ptr {slot}");
                 let length = self.offset(&slot, 8);
                 emit!(self, "store i64 %p{l}.length, ptr {length}");
@@ -2779,6 +2931,11 @@ done:
         if self.mode == Mode::Quick { "" } else { hint }
     }
 
+    /// What LLVM may rely on about a length, where that helps.
+    fn length(&self, range: &'static str) -> &'static str {
+        if self.code.tells_lengths { range } else { "" }
+    }
+
     /// What the ownership rules guarantee about a borrowed parameter, for LLVM to rely on.
     /// Nothing else changes the memory during the call, and only a `mut` borrow changes it.
     fn promises(&self, t: Ty) -> String {
@@ -3080,12 +3237,8 @@ done:
                 self.drop_at(place.ty, &address, e.span)
             }
             K::Un(op, a) => {
-                let (ty, value) = (self.ll(a.ty), self.value(a));
-                match op {
-                    UnOp::Neg if self.p.types.is_float(a.ty) => self.op(format_args!("fneg {ty} {value}")),
-                    UnOp::Neg => self.op(format_args!("sub {ty} 0, {value}")),
-                    UnOp::Not | UnOp::BitNot => self.op(format_args!("xor {ty} {value}, -1")),
-                }
+                let value = self.value(a);
+                self.unary(*op, a.ty, &value)
             }
             K::Bin(op, a, b) => {
                 let (x, y) = (self.value(a), self.value(b));
@@ -3136,7 +3289,7 @@ done:
             }
             K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
             K::Loop { cond, step, body } => {
-                let end = self.name("end");
+                let (end, from_zero) = (self.name("end"), self.code.zero.take());
                 let parts = [&**cond, &**body, &**step];
                 let counter = self.counter("iterations", Some(e.span));
                 if self.mode == Mode::Quick {
@@ -3150,10 +3303,20 @@ done:
                 let pushes = counted.as_ref().map(|c| c.pushes(&self.p.names)).unwrap_or_default();
                 let rows = looks_up_rows(body);
                 let lookups = counted.as_ref().filter(|_| rows || !pushes.is_empty()).map(Counted::lookups).unwrap_or_default();
+                // From another number than 0, LLVM would not see that the items are there. Nobody measured it in a browser yet.
+                let flat = counted.as_ref().filter(|c| from_zero == Some(c.counter) && !self.p.target.web()).and_then(|c| c.flat(self.p.target.basic));
                 match counted {
                     Some(counted) if !counters.is_empty() => {
                         let slow = self.check_ahead(&counted, &counted.lookups(), &[]);
-                        self.count_in_blocks(parts, counter, &counted, &counters, &end);
+                        self.count_in_blocks(parts, counter, &counted, &counters, flat.as_ref().map(|flat| (flat, &*slow)), &end);
+                        self.label(slow);
+                        self.round(parts, counter, &end, true);
+                    }
+                    Some(counted) if let Some(flat) = &flat => {
+                        let (slow, limit) = (self.name("slow"), self.value(counted.limit));
+                        let first = self.op(format_args!("load i64, ptr {}", self.local(counted.counter)));
+                        self.check_items(flat, &slow, &first, &limit);
+                        self.round_of(parts, counter, &end, true, Some((flat, &slow)));
                         self.label(slow);
                         self.round(parts, counter, &end, true);
                     }
@@ -3215,7 +3378,11 @@ done:
     }
 
     fn run(&mut self, code: &[E]) -> String {
-        for e in code {
+        for (i, e) in code.iter().enumerate() {
+            self.code.zero = match i.checked_sub(1).map(|before| &code[before].k) {
+                Some(K::Let(l, Some(value))) if matches!(value.k, K::Int(0)) => Some(*l),
+                _ => None,
+            };
             self.value(e);
         }
         String::new()
@@ -3376,7 +3543,12 @@ done:
     }
 
     /// One round of a loop, after which it goes on with what is generated next, or `again` from the start.
-    fn round(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
+    fn round(&mut self, parts: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
+        self.round_of(parts, counter, end, again, None);
+    }
+
+    /// The same, without a jump in the body if there is `flat`, which comes with the label of the ordinary version.
+    fn round_of(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool, flat: Option<(&Flat, &str)>) {
         let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
         self.code.loops.push((end.to_string(), next.clone()));
         emit!(self, "br label %{test}");
@@ -3392,7 +3564,10 @@ done:
         emit!(self, "br i1 {more}, label %{run}, label %{end}");
         self.label(run);
         self.count(counter);
-        self.value(body);
+        match flat {
+            Some((flat, slow)) => self.flat_body(body, flat, slow),
+            None => drop(self.value(body)),
+        }
         emit!(self, "br label %{next}");
         self.label(next);
         self.value(step);
@@ -3526,7 +3701,7 @@ done:
 
     /// Runs a loop in blocks that are short enough to count in bytes, and adds these to the real counters after each.
     /// LLVM handles as many items at a time as fit in a register, and with counters of 64 bits those are two.
-    fn count_in_blocks(&mut self, parts @ [cond, ..]: [&E; 3], counter: Option<usize>, counted: &Counted, counters: &[&E], end: &str) {
+    fn count_in_blocks(&mut self, parts @ [cond, ..]: [&E; 3], counter: Option<usize>, counted: &Counted, counters: &[&E], flat: Option<(&Flat, &str)>, end: &str) {
         let [test, start, done] = ["blocks", "block", "counted"].map(|l| self.name(l));
         let stop = self.temporary(I64);
         let counters: Vec<_> = counters.iter().map(|place| (*place, self.temporary(U8))).collect();
@@ -3545,6 +3720,9 @@ done:
         let long = self.op(format_args!("icmp ugt i64 {left}, {BLOCK}"));
         let last = self.op(format_args!("add i64 {first}, {BLOCK}"));
         let last = self.op(format_args!("select i1 {long}, i64 {last}, i64 {limit}"));
+        if let Some((flat, slow)) = flat {
+            self.check_items(flat, slow, &first, &last);
+        }
         emit!(self, "store i64 {last}, ptr {stop}");
         self.code.small = counters.iter().map(|(place, small)| (path(place).expect("counters are variables"), small.clone())).collect();
         self.code.stop = Some(stop);
@@ -3552,7 +3730,7 @@ done:
         // not see that the end of a block is not after the limit. With these checks it would not vectorise the loop.
         let counts = |index: &E| matches!(index.k, K::Local(l) if l == counted.counter);
         self.code.inside = counted.lookups().iter().filter(|(_, index)| counts(index)).map(|(array, _)| *array as *const E).collect();
-        self.round(parts, counter, &done, true);
+        self.round_of(parts, counter, &done, true, flat);
         self.code.inside.clear();
         self.code.stop = None;
         self.code.small.clear();
@@ -3961,7 +4139,7 @@ done:
         let before = self.code.block.clone();
         self.line(&["br i1 ", &is_long, ", label %", &long, ", label %", &end, self.hint(if is_scanned { LIKELY } else { UNLIKELY })]);
         self.label(long.clone());
-        let (items, length) = self.array_at(address);
+        let (items, length) = self.array_at(address, "");
         self.line(&["br label %", &end]);
         self.label(end);
         let items = self.made(&["phi ptr [ ", address, ", %", &before, " ], [ ", &items, ", %", &long, " ]"]);
@@ -3970,14 +4148,18 @@ done:
 
     /// Where the items of an array or a text are that is at this address, and how many.
     fn items_at(&mut self, array: &E, address: &str) -> (String, String) {
-        if self.is_own_text(array) { self.text_at(address, array) } else { self.array_at(address) }
+        if self.is_own_text(array) {
+            return self.text_at(address, array);
+        }
+        self.array_at(address, self.length(LENGTH))
     }
 
-    fn array_at(&mut self, address: &str) -> (String, String) {
+    /// `known` is what LLVM may rely on about the length.
+    fn array_at(&mut self, address: &str, known: &str) -> (String, String) {
         let header = self.hint(HEADER);
         let items = self.made(&["load ptr, ptr ", address, header]);
         let length = self.offset(address, 8);
-        (items, self.made(&["load i64, ptr ", &length, header]))
+        (items, self.made(&["load i64, ptr ", &length, header, known]))
     }
 
     fn view(&mut self, items: &str, length: &str) -> String {
@@ -4008,7 +4190,7 @@ done:
         let (items, length) = match &e.k {
             K::Local(_) | K::Field(..) | K::Index(..) | K::Member(..) | K::Deref(_) => {
                 let address = self.address(e);
-                self.array_at(&address)
+                self.array_at(&address, "")
             }
             K::Borrow(whole, _) => match &whole.k {
                 K::Str(text) => (self.string(text.text()), text.text().len().to_string()),
@@ -4064,7 +4246,8 @@ done:
                 ways = external.params.iter().copied().zip(passed).collect();
                 result = returned;
                 let fixed: Vec<_> = external.params.iter().map(|t| self.ll(*t)).collect();
-                (if external.variadic { format!("({}, ...) @{}", fixed.join(", "), external.name) } else { format!("@{}", external.name) }, true, false)
+                let name = if !self.late.is_empty() && external.name.text() == "dlsym" { "amy.dlsym" } else { external.name.text() };
+                (if external.variadic { format!("({}, ...) @{name}", fixed.join(", ")) } else { format!("@{name}") }, true, false)
             }
             Callee::Kept => {
                 let (_, _, Passed::Whole(function)) = values.remove(0) else { unreachable!("not a view") };
@@ -4182,6 +4365,15 @@ done:
         let operand = |v: String| if v.is_empty() { "poison".to_string() } else { v };
         let (ty, a, b) = (self.ll(ty), operand(a), operand(b));
         self.op(format_args!("phi {ty} [ {a}, %{after_yes} ], [ {b}, %{after_no} ]"))
+    }
+
+    fn unary(&mut self, op: UnOp, ty: Ty, value: &str) -> String {
+        let (float, ty) = (self.p.types.is_float(ty), self.ll(ty));
+        match op {
+            UnOp::Neg if float => self.op(format_args!("fneg {ty} {value}")),
+            UnOp::Neg => self.op(format_args!("sub {ty} 0, {value}")),
+            UnOp::Not | UnOp::BitNot => self.op(format_args!("xor {ty} {value}, -1")),
+        }
     }
 
     /// `divisor` is the right operand, inspected to skip checks a constant makes pointless.

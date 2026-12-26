@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct List { items: string[]
+  add(name: string) { this.items.push(name) } } //!
+const list: List = { items: [] }
+for (let i = 0; i < n; i++) list.add(`a person with a long name ${i}`) //!
+print(list.items.length)

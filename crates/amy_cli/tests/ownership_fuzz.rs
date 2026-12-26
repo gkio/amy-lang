@@ -817,7 +817,7 @@ impl Gen {
             0 => format!("text = {a};"),
             1 => format!("words.push({a}); words.push({b});"),
             2 => format!("words[0] = {a};"),
-            3 => format!("const {name} = {a}; words[0] = {b}; text = {b}; n += {name}.length;"),
+            3 => format!("{} {name} = {a}; words[0] = {b}; text = {b}; n += {name}.length;", ["const", "let"][self.rng.below(2)]),
             4 => format!("let {name} = {a}; {name} += {b}; note = {name}; n += {name}.length;"),
             5 => format!("n += store(words, {a}, {b});"),
             6 => format!("for (let {name} = 0; {name} < 2; {name}++) {{ words.push({a}); n += once(() => {{ words.push({b}); return words.length; }}); }}"),
@@ -1360,7 +1360,7 @@ fn texts(rng: &mut Rng, places: &[&str], loops: usize, depth: usize) -> String {
         let (from, to) = (places[rng.below(places.len())], places[rng.below(2)]);
         let condition = format!("(n + sum) % {} == 0", 2 + rng.below(3));
         let inner = |rng: &mut Rng| texts(rng, places, loops, depth + 1);
-        code += &match rng.below(if depth < 3 { 16 } else { 10 }) {
+        code += &match rng.below(if depth < 3 { 19 } else { 12 }) {
             0..3 => format!("out.push({from}.name COPY);"),
             3 => format!("{{ const city = {from}.city; if (city != null) out.push(city COPY); }}"),
             4 => format!("{to}.name = {from}.name COPY;"),
@@ -1370,10 +1370,19 @@ fn texts(rng: &mut Rng, places: &[&str], loops: usize, depth: usize) -> String {
             8 if loops > 0 => format!("if ({condition}) {};", ["continue", "break"][rng.below(2)]),
             8 => format!("if ({condition}) return sum;"),
             9 => format!("if ({condition}) throw new Error({from}.name COPY);"),
-            10 => format!("{{ const part = {from}.name.slice(0, 9); out.push({from}.name COPY); sum += part.length + (part[8] as i64); }}"),
-            11 => format!("{{ const size = () => {from}.name.length; out.push({from}.name COPY); sum += size(); }}"),
-            12 | 13 => format!("if ({condition}) {{\n{}}} else {{\n{}}}", inner(rng), inner(rng)),
-            14 => format!("for (let i = 0; i < 2; i++) {{\nsum += i;\n{}}}", texts(rng, places, loops + 1, depth + 1)),
+            10 => {
+                let part = |rng: &mut Rng| behind(rng, &["`${AT}`", "(AT ?? \"none\")", "`${AT ?? \"none\"}|`", "otherCity(mut AT, n)"], &format!("{to}.city"));
+                format!("{to}.city = (({to}.city ?? \"started \") COPY) + {} + {};", part(rng), part(rng))
+            }
+            11 => {
+                let part = behind(rng, &["all", "all.length", "x", "i", "other(mut all, n)"], "").replace("try odd", "even");
+                format!("sum += out.reduce((all, x, i) => all COPY + x.slice(0, 5) + {part}, {from}.name).length;")
+            }
+            12 => format!("{{ const part = {from}.name.slice(0, 9); out.push({from}.name COPY); sum += part.length + (part[8] as i64); }}"),
+            13 => format!("{{ const size = () => {from}.name.length; out.push({from}.name COPY); sum += size(); }}"),
+            14 | 15 => format!("if ({condition}) {{\n{}}} else {{\n{}}}", inner(rng), inner(rng)),
+            16 => format!("for (let i = 0; i < 2; i++) {{\nsum += i;\n{}}}", texts(rng, places, loops + 1, depth + 1)),
+            17 => format!("try {{\nif (n > 1000) throw new Error(\"no\");\n{}}} catch (e) {{\nout.push(e.message);\n}}", inner(rng)),
             _ if places.len() < 3 => {
                 let round = texts(rng, &["p", "q", "next"], loops + 1, depth + 1);
                 format!("for (let next = rest.pop(); next != null; next = rest.pop()) {{\nsum += next.age;\n{round}}}")
@@ -1385,12 +1394,52 @@ fn texts(rng: &mut Rng, places: &[&str], loops: usize, depth: usize) -> String {
     code
 }
 
+/// Something to put behind the text `at`: one of `more`, or what can fail, or has nothing to do with it.
+fn behind(rng: &mut Rng, more: &[&str], at: &str) -> String {
+    let others = ["\", \"", "n", "text(n)", "out.length", "`${try odd(n)}`", "`${try odd(n + 1)}`"];
+    let i = rng.below(others.len() + more.len());
+    others.iter().chain(more).nth(i).expect("one of them").replace("AT", at)
+}
+
+/// A function that returns a longer text than the one it gets for itself. What it adds can use that one, change it or fail.
+fn longer_text(id: usize, rng: &mut Rng) -> String {
+    let returns = |rng: &mut Rng| {
+        let mut text = || {
+            let at = ["t", "t", "p.name"][rng.below(3)];
+            let part = |rng: &mut Rng| behind(rng, &["AT", "AT.length", "start(AT)", "part", "same", "other(mut AT, n)", "once(() => AT.length)"], at);
+            let (a, b) = (part(rng), part(rng));
+            if rng.below(2) == 0 { format!("{at} COPY + {a} + {b}") } else { format!("`${{{at} COPY}}${{{a}}} and a part that is always there, ${{{b}}}`") }
+        };
+        let (one, another) = (text(), text());
+        if rng.below(3) == 0 { format!("return n % 2 == 0 ? {one} : {another};") } else { format!("return {one};") }
+    };
+    let mut code = format!("function g{id}(own t: string, own p: Person, mut out: string[], n: i64): string throws {{\nconst part = t.slice(0, 9);\nconst same = {};\n", ["t", "p.name"][rng.below(2)]);
+    for _ in 0..rng.below(4) {
+        code += &match rng.below(6) {
+            0 => "out.push(t);".to_string(),
+            1 => format!("if (n % 3 == 0) {}", returns(rng)),
+            2 => format!("for (let i = 0; i < 3; i++) {{ if (i == n) {} t += i; }}", returns(rng)),
+            3 => format!("try {{ if (n > 1000) throw new Error(\"no\"); {} }} catch (e) {{ out.push(e.message + t + p.name); }}", returns(rng)),
+            4 => "{ const size = () => t.length; if (n % 3 == 1) return t COPY + size() + size(); }".to_string(),
+            _ => "t = p.name;".to_string(),
+        };
+        code.push('\n');
+    }
+    code + &returns(rng) + "\n}\n"
+}
+
 /// Every such program is right, and does the same as one with a copy wherever a text is given away.
 fn check_texts(seed: u64) {
     let mut rng = Rng(seed);
     let mut source = "struct Person { name: string, city: string | null, age: i64 }
 function text(i: i64): string { return `a text that needs memory of its own, ${i}`; }
 function person(i: i64): Person { return { name: text(i), city: i % 2 == 0 ? null : text(i + 100), age: i }; }
+function odd(n: i64): string throws { if (n % 4 == 1) throw new Error(`${n} is odd`); return `${n}`; }
+function even(n: i64): string { return `${n * 2}`; }
+function start(text: string): ref string { return text.slice(0, 9); }
+function once(f: () => i64): i64 { return f(); }
+function otherCity(mut text: string | null, n: i64): i64 { text = n % 3 == 0 ? null : `another text for ${n}`; return n; }
+function other(mut text: string, n: i64): i64 { text += ` more for ${n}`; return n; }
 "
     .to_string();
     for id in 0..FUNCTIONS / 4 {
@@ -1402,10 +1451,12 @@ function person(i: i64): Person { return { name: text(i), city: i % 2 == 0 ? nul
             source += &texts(&mut rng, &["p", "q"], 0, 0);
         }
         source += "return sum + p.name.length + people.length;\n}\n";
+        source += &longer_text(id, &mut rng);
     }
     source += "let out: string[] = [];\n";
     for id in 0..FUNCTIONS / 4 {
-        writeln!(source, "for (let n = 0; n < 5; n++) {{\ntry {{ print(`f{id} ${{try f{id}(mut out, n)}}`); }} catch (e) {{ print(e.message); }}\nprint(out); out.clear();\n}}").unwrap();
+        writeln!(source, "for (let n = 0; n < 5; n++) {{\ntry {{ print(`f{id} ${{try f{id}(mut out, n)}}`); }} catch (e) {{ print(e.message); }}
+try {{ print(try g{id}(text(n), person(n), mut out, n)); }} catch (e) {{ print(e.message); }}\nprint(out); out.clear();\n}}").unwrap();
     }
     let [moved, copied] = [("moved", ""), ("copied", ".clone()")].map(|(name, copy)| {
         let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("texts-{seed}-{name}.amy"));
@@ -1624,6 +1675,7 @@ fn on_page(it: &str, rng: &mut Rng, depth: usize) -> String {
 /// A function that names texts of a page and uses them after something was done to it.
 fn read_page(id: usize, rng: &mut Rng) -> String {
     let places = [
+        "p.source()§", "p.known()§", "p.picked(n)§", "named(p.notes)§",
         "p.text§", "p.text§", "p.title§", "p.note.name§", "p.names[0]§", "p.notes[0].name§", "p.text.slice(1, p.text.length - 1)§", "(p.hint ?? p.text)§",
         "(n % 2 == 0 ? p.title : p.names[0])§", "p.shown()§", "longer(p.text, p.note.name)§",
     ];
@@ -1654,10 +1706,14 @@ struct Note { name: string, size: i64
 struct Page { title: string, text: string, hint: string | null, note: Note, names: string[], notes: Note[], at: i64
   shown(): ref string { return this.text; }
   noted(): ref Note { return this.note; }
+  source(): string { return this.text; }
+  known(): string { return this.hint ?? this.note.name; }
+  picked(n: i64): string { return n % 2 == 0 ? this.names[0] : this.source(); }
   mut moved(): string { const old = this.title; this.title = fresh(old.length); return old; }
 "#;
 const AROUND_PAGES: &str = r#"
 function fresh(n: i64): string { return n % 2 == 0 ? `in ${n % 10}` : `a text with number ${n} that is too long to be stored in place`; }
+function named(notes: Note[]): string { for (const note of notes) if (note.size % 3 > 0) return note.name; return "none"; }
 function newNote(n: i64): Note { return { name: fresh(n), size: n }; }
 function newPage(n: i64): Page { return { title: fresh(n / 2), text: fresh(n), hint: n % 3 == 0 ? null : fresh(n / 4), note: newNote(n / 8), names: [fresh(n), fresh(n + 1)], notes: [newNote(n + 1)], at: n }; }
 function replaced(mut p: Page, n: i64) { p = newPage(n); }

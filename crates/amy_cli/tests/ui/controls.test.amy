@@ -199,6 +199,31 @@ test("the cursor follows text from right to left", t => {
   t.is(name, "ab xשלום")
 })
 
+test("the cursor goes through a word from right to left, also if a number follows", t => {
+  // The number is seen between "abc" and the word, so the letters of the word are not next to the ones around them.
+  let name = "abc שלום 12 "
+  let screen = new Screen(400, 200)
+  try {
+    // Only the fonts of the system put a whole line in order.
+    screen.real()
+    screen.show(() => write(mut name))
+    screen.type(Key.Tab)
+    screen.show(() => write(mut name))
+    screen.type(Key.Home)
+    let places: f64[] = []
+    for (let i = 0; i < 9; i++) {
+      screen.show(() => write(mut name))
+      places.push(screen.cursor())
+      screen.type(Key.Right)
+    }
+    let wrong: f64[] = []
+    for (let i = 4; i < 8; i++) if (places[i] <= places[8] || (i > 4 && places[i] >= places[i - 1])) wrong.push(places[i])
+    t.is(wrong, [])
+  } catch (error) {
+    t.ok(error.code == "ENODEV" || error.code == "ENOSYS")
+  }
+})
+
 function counted(mut screen: Screen, mut name: string, count: i64) {
   screen.show(() => { text(`${count}`); input(mut name, "Name"); text(`${count} times`) })
 }

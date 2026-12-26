@@ -1,0 +1,218 @@
+//! Where a repository is, what its settings say, and where its branches point to.
+import { exists, readFile } from "fs"
+import { Name, currentFolder, environment, handOver, isFolder, parseName } from "./system"
+
+extern function _NSGetEnviron(): Ptr<Ptr<Ptr<u8>>>
+extern function strlen(text: Ptr<u8>): i64
+extern function stat(path: Ptr<u8>, to: Ptr<u8>): i32
+extern function geteuid(): u32
+
+export struct Repo {
+  /// The worktree. `prefix` is where we are in it, with `/` at the end, or nothing.
+  root: string
+  prefix: string
+  /// `.git`, or its part for this worktree, and what all worktrees share.
+  folder: string
+  shared: string
+  settings: Map<string, string>
+
+  setting(name: string): string | null {
+    const value = this.settings.get(name)
+    return value == null ? null : value.clone()
+  }
+  /// A setting that is yes or no.
+  isSet(name: string, otherwise: bool): bool throws {
+    const value = this.settings.get(name)
+    if (value == null) return otherwise
+    switch (small(value)) {
+      case "true": case "yes": case "on": case "1": return true
+      case "false": case "no": case "off": case "0": case "": return false
+      default: throw handOver(`${name} = ${value}`)
+    }
+  }
+}
+
+/// Variables of git that change nothing about the answers here.
+const harmless: string[] = ["GIT_PAGER", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_AUTHOR_", "GIT_COMMITTER_", "GIT_SSH", "GIT_ASKPASS", "GIT_TERMINAL_PROMPT",
+  "GIT_OPTIONAL_LOCKS", "GIT_MERGE_AUTOEDIT", "GIT_EXEC_PATH"]
+
+export function openRepo(): Repo throws {
+  unsafe {
+    const all = _NSGetEnviron()[0]
+    for (let i = 0; all[i] != null; i++) {
+      if (all[i][0] != "G") continue
+      const line = __text(all[i], strlen(all[i]))
+      if (line.startsWith("GIT_") && !harmless.some(name => line.startsWith(name))) throw handOver(line.slice(0, line.indexOf("=") ?? line.length))
+    }
+  }
+  const here = try currentFolder()
+  let root = here.clone()
+  while (true) {
+    const git = root == "/" ? "/.git" : `${root}/.git`
+    if (exists(git)) {
+      const folder = isFolder(git) ? git : try leadsTo(git, root)
+      if (exists(`${folder}/HEAD`)) return try repoAt(root, here, folder)
+    }
+    if (root == "/") throw handOver("no repository")
+    // A folder that is a repository itself has no worktree.
+    if (exists(`${root}/HEAD`) && isFolder(`${root}/objects`)) throw handOver("no worktree")
+    root = root.slice(0, lastSlash(root) == 0 ? 1 : lastSlash(root)).clone()
+  }
+}
+
+function repoAt(root: string, here: string, folder: string): Repo throws {
+  if (ownerOf(root) != geteuidHere() || ownerOf(folder) != geteuidHere()) throw handOver("a folder of somebody else")
+  let shared = folder.clone()
+  if (exists(`${folder}/commondir`)) {
+    const other = try readFile(`${folder}/commondir`)
+    shared = joined(folder, other.trim())
+  }
+  const settings = new Map<string, string>()
+  const home = environment("HOME") ?? ""
+  const places = ["/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/etc/gitconfig", "/opt/homebrew/etc/gitconfig",
+    `${environment("XDG_CONFIG_HOME") ?? `${home}/.config`}/git/config`, `${home}/.gitconfig`, `${shared}/config`]
+  for (const path of places) if (exists(path)) try readSettings(path, settings, home, 0)
+  const repo: Repo = { root: root.clone(), prefix: here.length > root.length ? `${here.slice(root == "/" ? 1 : root.length + 1, here.length)}/` : "", folder: folder.clone(), shared, settings }
+  if (try repo.settings.has("core.worktree") || repo.isSet("core.bare", false)) throw handOver("another worktree")
+  if (try repo.isSet("extensions.worktreeconfig", false)) throw handOver("settings of the worktree")
+  if (small(repo.setting("extensions.objectformat") ?? "sha1") != "sha1") throw handOver("another kind of names")
+  if (small(repo.setting("extensions.refstorage") ?? "files") != "files") throw handOver("another kind of branches")
+  return repo
+}
+
+function geteuidHere(): i64 { unsafe { return geteuid() as i64 } }
+function ownerOf(path: string): i64 {
+  const name = `${path}\0`
+  let about: u64[18]
+  // `st_uid` is the fifth number of 4 bytes.
+  unsafe { return stat(__address(name.bytes()[0]), __address(about[0]) as Ptr<u8>) == 0 ? about[2] as i64 & 0xffffffff : -1 }
+}
+
+/// `.git` can be a file that says where the folder is.
+function leadsTo(file: string, root: string): string throws {
+  const text = try readFile(file)
+  if (!text.startsWith("gitdir: ")) throw handOver("a broken .git")
+  return joined(root, text.slice(8, text.length).trimEnd())
+}
+
+function joined(folder: string, path: string): string { return path.startsWith("/") ? path.clone() : `${folder}/${path}` }
+function lastSlash(path: string): i64 {
+  for (let i = path.length - 1; i >= 0; i--) if (path[i] == "/") return i
+  return 0
+}
+
+export function small(text: string): string {
+  let out = ""
+  const letters = "abcdefghijklmnopqrstuvwxyz"
+  for (let i = 0; i < text.length; i++) {
+    const at = text[i] as i64 - 65
+    out += at >= 0 && at < 26 ? letters.slice(at, at + 1) : text.slice(i, i + 1)
+  }
+  return out
+}
+
+/// Adds the settings of a file as `section.name` or `section.part.name`. The last one counts.
+function readSettings(path: string, settings: Map<string, string>, home: string, depth: i64) throws {
+  if (depth > 9) throw handOver("settings that include each other")
+  const text = try readFile(path)
+  let section = ""
+  let at = text.startsWith("\u{feff}") ? 3 : 0
+  while (at < text.length) {
+    const c = text[at]
+    if (c <= " ") { at += 1; continue }
+    if (c == "#" || c == ";") { at = text.indexOf("\n", at) ?? text.length; continue }
+    if (c == "[") {
+      const end = text.indexOf("]", at) ?? text.length
+      const quote = text.indexOf("\"", at)
+      if (quote != null && quote < end) {
+        section = `${small(text.slice(at + 1, quote).trim())}.`
+        at = quote + 1
+        while (at < text.length && text[at] != "\"") {
+          if (text[at] == "\\") at += 1
+          if (at < text.length) section += text.slice(at, at + 1)
+          at += 1
+        }
+        at = (text.indexOf("]", at) ?? text.length) + 1
+      } else {
+        section = small(text.slice(at + 1, end).trim())
+        at = end + 1
+      }
+      continue
+    }
+    const start = at
+    while (at < text.length && text[at] != "=" && text[at] != "\n" && text[at] != "#" && text[at] != ";") at += 1
+    const name = `${section}.${small(text.slice(start, at).trim())}`
+    let value = "true"
+    if (at < text.length && text[at] == "=") {
+      at += 1
+      value = ""
+      let quoted = false
+      // Spaces count only if something follows.
+      let spaces = 0
+      while (at < text.length && text[at] != "\n") {
+        const next = text[at]
+        at += 1
+        if (next == "\"") { quoted = !quoted; continue }
+        if (!quoted && (next == "#" || next == ";")) { at = text.indexOf("\n", at - 1) ?? text.length; break }
+        if (!quoted && (next == " " || next == "\t" || next == "\r")) { if (value != "") spaces += 1; continue }
+        if (spaces > 0) { value += " ".repeat(spaces); spaces = 0 }
+        if (next == "\\" && at < text.length) {
+          const escaped = text[at]
+          at += 1
+          if (escaped == "\n") continue
+          value += escaped == "n" ? "\n" : escaped == "t" ? "\t" : escaped == "b" ? "\u{8}" : text.slice(at - 1, at)
+          continue
+        }
+        value += text.slice(at - 1, at)
+      }
+    }
+    if (name.startsWith("includeif.")) throw handOver("settings with conditions")
+    if (name == "include.path") {
+      const other = value.startsWith("~/") ? `${home}/${value.slice(2, value.length)}` : joined(path.slice(0, lastSlash(path)), value)
+      if (exists(other)) try readSettings(other, settings, home, depth + 1)
+      continue
+    }
+    // Several rules for one remote are more than one value can say.
+    if (name.endsWith(".fetch") && settings.has(name)) value = "several"
+    settings.set(name, value)
+  }
+}
+
+export struct Head {
+  /// `refs/heads/main`, or `null` if a commit itself is checked out.
+  branch: string | null
+  /// `null` if the branch has no commit yet.
+  commit: Name | null
+}
+
+export function readHead(repo: Repo): Head throws {
+  const text = try readFile(`${repo.folder}/HEAD`)
+  if (!text.startsWith("ref:")) {
+    const commit = parseName(text.trim())
+    if (commit == null) throw handOver("a broken HEAD")
+    return { branch: null, commit }
+  }
+  const branch = text.slice(4, text.length).trim()
+  return { branch: branch.clone(), commit: try readRef(repo, branch) }
+}
+
+/// Where a branch or tag points to.
+export function readRef(repo: Repo, name: string): Name | null throws {
+  let next = name.clone()
+  for (let depth = 0; depth < 6; depth++) {
+    const path = `${repo.shared}/${next}`
+    if (exists(path) && !isFolder(path)) {
+      const text = try readFile(path)
+      if (text.startsWith("ref:")) { next = text.slice(4, text.length).trim().clone(); continue }
+      const commit = parseName(text.trim())
+      if (commit == null) throw handOver(`a broken ${next}`)
+      return commit
+    }
+    const packed = `${repo.shared}/packed-refs`
+    if (!exists(packed)) return null
+    const text = try readFile(packed)
+    const at = text.indexOf(` ${next}\n`)
+    return at == null || at < 40 ? null : parseName(text.slice(at - 40, at))
+  }
+  throw handOver("branches that lead to each other")
+}

@@ -27,7 +27,7 @@ export struct Line {
 
 export struct Paragraph {
   key: i64
-  /// When it was used last.
+  /// When it was used last, or -1 if it is gone and its number is free.
   used: i64 = 0
   lines: Line[] = []
   glyphs: Glyph[] = []
@@ -37,6 +37,20 @@ export struct Paragraph {
   /// How far the lines are apart, and where letters stand in them.
   lineHeight: f64 = 0.0
   baseline: f64 = 0.0
+  /// Only of a text without a limit, for all others with it.
+  breaker: Breaker = {}
+}
+
+/// What a system made of a text to end its lines anywhere. Making it is what takes long, so it stays for other widths. Nobody
+/// else frees `own` or keeps it: it goes when this does, and this is a part of its paragraph.
+export struct Breaker {
+  own: Ptr<u8> = null
+  /// How long the text is as the system counts.
+  length: i64 = 0
+  /// The function that frees it.
+  free: Ptr<u8> = null
+
+  mut drop() { unsafe { if (this.own != null) amy_free(this.free, this.own, null); } }
 }
 
 /// What only a sheet can say about letters. `families` are names with line breaks between them, the best one first.
@@ -56,6 +70,8 @@ export struct Shaping {
   /// Or null. Then it counts instead of `bold`, and `mono` if it has families.
   face: Ptr<Face> = null
   faceNumber: i64 = 0
+  /// What there is of this text, or room for it if a system has something to keep. Null if it should not.
+  breaker: Ptr<Breaker> = null
 }
 
 /// What a glyph looks like, as the system draws it.
@@ -77,17 +93,24 @@ export struct GlyphWanted { font: i64, id: i64, quarter: i64, scale: f64, fonts:
 
 export extern function amy_call as amy_shape(code: Ptr<u8>, wanted: Ptr<Shaping>, into: Ptr<Paragraph>): void;
 export extern function amy_call as amy_draw(code: Ptr<u8>, wanted: Ptr<GlyphWanted>, into: Ptr<Picture>): void;
+extern function amy_call as amy_free(code: Ptr<u8>, own: Ptr<u8>, unused: Ptr<u8>): void;
 
 export const NO_LIMIT = 1000000000.0;
 /// So many passes after its last use, a paragraph goes.
 const PATIENCE = 120;
 /// After so many new glyphs, all go that the last pass did not use: each letter written into a long text shapes all of it.
 const MOST_GLYPHS = 20000;
+/// What is kept to break texts has room for so many letters, of which macOS needs 24 bytes for each. A text counts as 64
+/// more. The texts after that are shaped for each width.
+const MOST_KEPT = 1000000;
+const PER_TEXT = 64;
 
 export struct Texts {
   /// Number 0 is none.
   faces: Face[] = []
   items: Paragraph[] = []
+  /// The numbers in `items` that the next paragraphs get.
+  free: i64[] = []
   places: Map<i64, i64>
   /// The function of the system that shapes, and what it knows about fonts.
   shape: Ptr<u8>
@@ -98,6 +121,10 @@ export struct Texts {
   shaped: i64 = 0
   /// How many glyphs were made since something was forgotten.
   glyphs: i64 = 0
+  /// How many letters breakers are kept for, or more: those that are gone are only taken off when there is no more room, and
+  /// at most once in a pass.
+  kept: i64 = 0
+  counted: i64 = -1
   /// Goes up when the numbers of paragraphs stand for others.
   era: i64 = 0
 
@@ -110,10 +137,21 @@ export struct Texts {
     return this.faces.length;
   }
 
-  /// The number of the paragraph with this text and look.
-  mut find(text: string, size: f64, bold: bool, mono: bool, room: f64, face: i64 = 0): i64 {
+  /// Whether one more text of this length can be kept for other widths.
+  mut hasRoom(length: i64): bool {
+    if (this.kept + length > MOST_KEPT && this.counted != this.now) {
+      this.counted = this.now;
+      this.kept = 0;
+      for (const item of this.items) if (item.breaker.own != null) this.kept += item.breaker.length + PER_TEXT;
+    }
+    return this.kept + length <= MOST_KEPT;
+  }
+
+  /// The number of the paragraph with this text and look. `breaks` says of one without a limit that others may follow.
+  mut find(text: string, size: f64, bold: bool, mono: bool, room: f64, face: i64 = 0, breaks: bool = false): i64 {
     const look = ((size * 64.0) as i64 * 4 + (bold ? 2 : 0) + (mono ? 1 : 0)) ^ face << 40;
-    const key = (text._hash() as i64 ^ look * 0x1e3779b97f4a7c15) + (room * 8.0) as i64 * 0x3f58476d1ce4e5b9;
+    const own = text._hash() as i64 ^ look * 0x1e3779b97f4a7c15;
+    const key = own + roomKey(room);
     const known = this.places.get(key);
     if (known != null) {
       const at = known;
@@ -123,43 +161,50 @@ export struct Texts {
     let paragraph: Paragraph = { key: key, used: this.now };
     const bytes = text._bytes;
     paragraph.glyphs.reserve(bytes.length);
+    const whole = room == NO_LIMIT ? -1 : this.places.get(own + roomKey(NO_LIMIT)) ?? -1;
     unsafe {
+      let breaker = whole < 0 ? __address(paragraph.breaker) : __address(this.items[whole].breaker);
+      const isNew = breaker[0].own == null;
+      if (isNew && (whole < 0 && !breaks || !this.hasRoom(bytes.length))) breaker = null;
       // For the system, a font of size 0 is one of the usual size.
-      const wanted: Shaping = { text: bytes._items, length: size > 0.0 ? bytes.length : 0, size: size > 0.0 ? size : 0.01, bold: bold, mono: mono, room: room, fonts: this.fonts, face: face == 0 ? null : __address(this.faces[face - 1]), faceNumber: face };
+      const wanted: Shaping = { text: bytes._items, length: size > 0.0 ? bytes.length : 0, size: size > 0.0 ? size : 0.01, bold: bold, mono: mono, room: room, fonts: this.fonts, face: face == 0 ? null : __address(this.faces[face - 1]), faceNumber: face, breaker };
       amy_shape(this.shape, __address(wanted), __address(paragraph));
+      if (isNew && breaker != null && breaker[0].own != null) this.kept += breaker[0].length + PER_TEXT;
     }
     this.shaped += 1;
     this.glyphs += paragraph.glyphs.length;
-    this.items.push(paragraph);
-    this.places.set(key, this.items.length - 1);
-    return this.items.length - 1;
+    const free = this.free.pop();
+    const at = free == null ? this.items.length : free;
+    if (at == this.items.length) this.items.push(paragraph); else this.items[at] = paragraph;
+    this.places.set(key, at);
+    return at;
   }
 
-  /// Forgets what has not been used for long. Only before `arrange`, since nodes know the numbers.
+  /// Forgets what has not been used for long. All others keep their numbers, since the layout knows them from pass to pass.
+  /// Only before `arrange`, which says what is in use: the numbers of those that are gone soon stand for others.
   mut prune() {
     this.now += 1;
     const patience = this.glyphs > MOST_GLYPHS ? 2 : PATIENCE;
     if (this.now % patience != 0) return;
     if (patience == 2) this.glyphs = 0;
-    let kept = 0;
     for (let i = 0; i < this.items.length; i++) {
-      if (this.now - this.items[i].used >= patience) continue;
-      if (kept != i) this.items.swap(kept, i);
-      kept += 1;
+      if (this.items[i].used < 0 || this.now - this.items[i].used < patience) continue;
+      this.places.delete(this.items[i].key);
+      this.items[i] = { key: 0, used: -1 };
+      this.free.push(i);
     }
-    if (kept == this.items.length) return;
-    while (this.items.length > kept) this.items.pop();
-    this.forget(false);
   }
 
-  /// Finds the places anew, or forgets everything, as after a change of the scale.
-  mut forget(all: bool) {
+  /// Forgets everything, as after a change of the scale.
+  mut forget() {
     this.era += 1;
-    if (all) this.items.clear();
+    this.items.clear();
+    this.free.clear();
     this.places.clear();
-    for (let i = 0; i < this.items.length; i++) this.places.set(this.items[i].key, i);
   }
 }
+
+function roomKey(room: f64): i64 { return (room * 8.0) as i64 * 0x3f58476d1ce4e5b9; }
 
 extend Paragraph {
   height(): f64 { return this.lines.length as f64 * this.lineHeight; }
@@ -178,20 +223,19 @@ extend Paragraph {
   xOf(at: i64, early: bool = false): f64 {
     if (this.lines.length == 0) return 0.0;
     const line = this.lines[this.lineOf(at, early)];
-    // Glyphs are in the order in which they are seen, so the last one before `at` can be anywhere.
-    let after = 0.0;
-    let last = -1;
+    // Glyphs are in the order in which they are seen, so the one with the letter, and the one that is read after it, can be
+    // anywhere. Asking `endOf` for each of them would go over the line as often as it has letters.
+    let own = -1;
+    let next = line.to;
     for (let i = line.first; i < line.last; i++) {
-      const glyph = this.glyphs[i];
-      // Of several letters in one glyph, each gets the same part of it.
-      const next = this.endOf(line, i);
-      if (at >= glyph.at && at < next) {
-        const share = (at - glyph.at) as f64 / (next - glyph.at) as f64;
-        return glyph.x + (glyph.back ? 1.0 - share : share) * glyph.width;
-      }
-      if (next <= at && next > last) { last = next; after = glyph.back ? glyph.x : glyph.x + glyph.width; }
+      const begin = this.glyphs[i].at;
+      if (begin > at) { if (begin < next) next = begin; } else if (own < 0 || begin > this.glyphs[own].at) own = i;
     }
-    return at <= line.from && line.first < line.last && !this.glyphs[line.first].back ? 0.0 : after;
+    if (own < 0) return 0.0;
+    const glyph = this.glyphs[own];
+    // Of several letters in one glyph, each gets the same part of it. After the last one is the end of the line.
+    const share = at < next ? (at - glyph.at) as f64 / (next - glyph.at) as f64 : 1.0;
+    return glyph.x + (glyph.back ? 1.0 - share : share) * glyph.width;
   }
 
   /// The byte after the last one that a glyph stands for.

@@ -1,7 +1,7 @@
 //! `amybuild build`: reads a project, lets `bundle` make the chunks, and writes files that any server can hand out. Everything
 //! but the pages has a hash of its content in its name, so browsers can keep it for ever.
 
-import { exists, fileInfo, readFile, readFolder, remove, writeFile } from "fs"
+import { copyFile, exists, fileInfo, openFile, readFile, readFolder, remove, writeFile } from "fs"
 import { Chunk, bundle, closure, fileOf } from "./bundle"
 import { shrinkStyle } from "./css"
 import { Type } from "./graph"
@@ -21,8 +21,11 @@ import { isExternal, joinPath } from "./url"
 export struct Plan { folder: string = ".", pages: string[], base: string = "/", minify: bool = true, maps: bool = false, env: EnvPlan = {} }
 
 /// A file of the result, below its folder.
-/// `named` says that the name has a hash of the whole content in it.
-export struct Output { path: string, text: string, named: bool = false }
+/// `named` says that the name has a hash of the whole content in it. Instead of `text` it can have the file that it is a copy of.
+export struct Output { path: string, text: string, named: bool = false, from: string = "", size: i64 }
+
+/// From so many bytes on, a file does not have to be in memory. For smaller ones that would only be more work.
+const LARGE = 65536
 
 export struct Built { root: string, outputs: Output[], modules: i64 }
 
@@ -34,7 +37,22 @@ struct Builder {
   /// What each file that keeps its content is called now, by its module, and the same for the style sheets of pages.
   assets: Map<i64, string>
 
-  mut put(path: string, own text: string) { this.outputs.push({ path: path.clone(), text }) }
+  mut put(path: string, own text: string) {
+    const size = text.length
+    this.outputs.push({ path: path.clone(), text, size })
+  }
+
+  /// Hands out a file as it is. A large one is only read when it is written, and maybe not even then.
+  mut share(path: string, from: string) throws {
+    const info = fileInfo(from)
+    if (info == null || info.size < LARGE) {
+      this.put(path, try readFile(from))
+      return
+    }
+    // One that cannot be read is no part of the result.
+    try openFile(from)
+    this.outputs.push({ path: path.clone(), text: "", from: from.clone(), size: info.size })
+  }
 
   /// Hands out all files that only their address matters of.
   mut collect() throws {
@@ -191,19 +209,23 @@ export function build(plan: Plan): Built throws {
     }
     if (styles[c] != "") builder.put(`${ASSETS}${filled(fileOf(chunks, c, true), hashes)}`, styles[c].clone())
   }
-  copyPublic(`${root}/public`, "", mut builder)
+  const generated = builder.outputs.length
+  copyPublic(`${root}/public`, "", generated, mut builder)
   let { outputs, project } = builder
   outputs.sort((a, b) => a.path < b.path ? -1 : 1)
   return { root: root.clone(), outputs, modules: project.units.length }
 }
 
 /// What is in `public` goes along as it is, unless a page has the same name.
-function copyPublic(folder: string, path: string, mut builder: Builder) {
+function copyPublic(folder: string, path: string, generated: i64, mut builder: Builder) {
   try {
     for (const entry of try readFolder(`${folder}${path}`)) {
       const inner = `${path}/${entry.name}`
-      if (isFolder(`${folder}${inner}`)) copyPublic(folder, inner, mut builder)
-      else if (!builder.outputs.some(one => one.path == inner.slice(1, inner.length))) builder.put(inner.slice(1, inner.length), try readFile(`${folder}${inner}`))
+      if (isFolder(`${folder}${inner}`)) copyPublic(folder, inner, generated, mut builder)
+      else {
+        const name = inner.slice(1, inner.length)
+        if (!builder.outputs.slice(0, generated).some(one => one.path == name)) try builder.share(name, `${folder}${inner}`)
+      }
     }
   } catch {}
 }
@@ -235,6 +257,10 @@ export function store(built: Built, folder: string) throws {
   }
   try built.outputs.parallelMap(output => {
     const path = `${folder}/${output.path}`
+    if (output.from != "") {
+      try copyFile(output.from, path)
+      return true
+    }
     // The last build has written the same. A half-written file is shorter.
     const info = output.named && old.has(output.path) ? fileInfo(path) : null
     if (info == null || info.size != output.text.length) try writeFile(path, output.text)

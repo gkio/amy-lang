@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct User { name: string
+  getName(): string { return this.name } } //!
+const user: User = { name: "a name of more than 23 bytes" }
+let total = 0
+for (let i = 0; i < n; i++) total += user.getName().length //!
+print(total)

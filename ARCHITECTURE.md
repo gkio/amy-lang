@@ -15,7 +15,7 @@ source → tokens → syntax tree → typed tree → typed tree with explicit dr
 | `crates/` | the compiler and its tools, in the crates below |
 | `std/` | the standard library, written in Amy. It is a crate too, `amy_std`, so that the compiler has it built in |
 | `editors/` | the extension for VS Code |
-| `apps/` | programs in Amy that people use, or that others import: `jsonfmt`, a formatter for JSON, `calls`, which shows what a function uses, `usage`, which adds up what coding agents cost, `jsparse`, a parser for JavaScript and TypeScript, `sass`, a compiler for style sheets, and `amyrepo`, which says what a change means in a repository with many projects |
+| `apps/` | programs in Amy that people use, or that others import: `jsonfmt`, a formatter for JSON, `calls`, which shows what a function uses, `usage`, which adds up what coding agents cost, `jsparse`, a parser for JavaScript and TypeScript, `sass`, a compiler for style sheets, `amyrepo`, which says what a change means in a repository with many projects, `git`, which answers `git status` and `git log`, and `rm`, which deletes folders on several threads |
 | `examples/` | short programs that show the language |
 | `benchmarks/` | Amy against other languages, with the results that [BENCHMARKS.md](BENCHMARKS.md) shows |
 | `docs/` | the language server, the profiler, `amy tla`, and what was learned from others |
@@ -26,7 +26,7 @@ A crate uses only crates from lines below its own, which `cargo` makes sure of:
 | --- | --- |
 | `amy_cli` | the command `amy`, `amy watch`, and in `crates/amy_cli/tests/` all tests that run the command |
 | `amy_lsp`, `amy_profiler`, `amy_test_runner`, `amy_tla` | what `amy lsp`, `amy profile` with `amy bench`, `amy test` and `amy tla` do. They do not know each other |
-| `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` |
+| `amy_native` | LLVM IR to machine code in memory without `clang`, for `amy test` and `amy watch` |
 | `amy_driver` | reads files and their imports, runs the steps, calls `clang`, keeps built programs |
 | `amy_codegen` | typed tree to LLVM IR |
 | `amy_checker` | syntax tree to typed tree: names, types, ownership |
@@ -49,7 +49,8 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | **`amy_cli`** `watch.rs`, `events.rs` | runs a program again whenever one of its files changes |
 | **`amy_test_runner`** `lib.rs` | compiles test files, runs them and starts again after a crash |
 | `find.rs`, `pieces.rs`, and `part.rs` in `amy_checker` | which files are tests, how a big one is divided, and what a part of one does |
-| `orders.rs`, `log.rs`, `run.rs`, `report.rs` | what the process with the tests runs, what it tells, reading and printing that |
+| `processes.rs`, `orders.rs` | the processes with the tests, and what each of them runs |
+| `log.rs`, `run.rs`, `report.rs` | what they tell, reading and printing that |
 | **`amy_system`** `memory.rs`, `heap.rs`, `usage.rs` | what Rust's compiler cannot check: machine code, shared memory, processes; memory for threads that compile; clocks |
 | **`amy_checker`** `lib.rs`, `body.rs`, `call.rs` | names, types, generics, narrowing of `T \| null` |
 | `fail.rs` | `throw`, `try` and `catch` |
@@ -64,6 +65,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `again.rs` | a loop for each function that calls itself last |
 | `stack.rs` | short arrays that need no memory of their own |
 | `facts.rs` | what a function can do besides returning a value |
+| `reach.rs` | which test files nothing outside of their program notices, so that they can run next to others |
 | `join.rs` | one loop for array calls that follow each other, such as `xs.map(f).filter(g)` |
 | `whole.rs` | equality, hashes and copies of whole values |
 | `limit.rs` | interfaces, and the check of functions where they are written |
@@ -71,17 +73,18 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `own.rs` | who owns what, which borrows are in the way, where values are dropped |
 | `own/confirm.rs` | whether a checked field is still what the check said, wherever `follow.rs` relied on it |
 | `change.rs` | which part of a struct a function changes, so that a text in another part needs no copy |
+| `lend.rs` | versions of functions that lend the text they return, for callers that only look at it |
 | `inspect.rs` | the names of fields and members, for `inspect` in `std/log.amy` |
 | `ask.rs` | what an editor asks: what a name is, and which could stand somewhere |
 | `keep.rs` | keeps imports checked while someone edits the file that uses them |
 | **`amy_common`** `source.rs`, `excerpt.rs`, `look.rs` | where things are in the source, lines of it with marks, and colours |
 | `target.rs` | the system and the processor that a program is made for. `Loader` and `Program` have one; nothing after them asks what the compiler itself was built for |
 | `phases.rs` | how long each step of the compiler takes, for `amy profile build` |
-| **`amy_codegen`** `lib.rs`, `powers.rs` | typed tree to LLVM IR, and the powers of ten for printing floats |
+| **`amy_codegen`** `lib.rs`, `flat.rs`, `powers.rs` | typed tree to LLVM IR, loops without jumps, and the powers of ten for printing floats |
 | `abi.rs` | how C passes structs on each processor |
 | `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
-| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time |
+| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time, and only what changed after an edit |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
@@ -129,20 +132,32 @@ its `main`, as `tcc -run` and LLVM's JITLink do. If nothing was compiled, that i
 have. If there is anything else, it links an executable after all. Small programs are as fast as from an executable, since the
 machine code is the same.
 
-**`run` compiles a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
-change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
+**`run` and `build --quick` compile a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
+change of a large program and its start. So `units.rs` cuts the finished IR into modules of about 2,000 lines or more, 100 at most, which
 are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
 to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
 their code. A function with one caller is in the unit of that caller, and variables that only one unit uses stay unknown to the others. That is
 how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
 table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
-about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
-module, since its programs are compiled once and run often.
+about it.
 
-**`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
-`crates/amy_cli/tests/cases/array_methods.amy` `clang` takes 70 ms instead of 210. The program itself can be up to 55 times slower, so
-`run` and `build` optimize. The next `clang` is started before there is anything to compile, because starting it takes
-as long as compiling a small program.
+**The object file of each unit is kept, so an edit compiles only the units that it changed**, one or two for most edits. `units.rs` of
+`amy_driver` finds it by a hash of the text of the unit and of what `clang -###` answers: its version and every option for the
+compiler inside of it. For that, the text of a unit may not change with the rest of the program. In the finished IR it would, since
+functions, texts and places of calls are numbered from the start. So in units, functions have a hash of what they do in place of the number, if several
+have the same name, and all that no other unit knows has a number of its own there. The places of calls do too, and `places.rs` replaces these numbers in the
+table that LLVM writes into the object file. What is about the whole program is in a small last unit. The program is cut before functions
+whose name says so by its hash, as rsync cuts files, so all other cuts stay where they are after an edit. Each file ends with a hash of its contents, and one that is not
+whole is made again. If anything goes wrong with units, the program is compiled in one piece. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
+module unless it is asked for `--quick`, since its programs are compiled once and run often.
+
+**`watch` compiles without optimizing, and without `clang` where it can.** Someone who has just saved a file waits for the result. So `amy_native`
+makes the program, as for tests (see below), and writes it into a file as if it was at address 0, with a list of where addresses
+are missing (`pack.rs`). A new `amy` process reads that and fills them in. The program itself can be over 55 times slower, so
+`run` and `build` optimize. If a program has something that `amy_native` does not know, such as a library that is not of the system,
+`clang -O0` compiles it, from then on until `amy watch` ends. The next `clang` is then started before there is anything to compile, because
+starting it takes as long as compiling a small program. The process that compiles looks up every C function before it
+hands a program over, so the new one never finds out that something is missing.
 
 **A test runs where it is written.** `test(name, body)` calls `body` at once. The other ways were a list of tests that runs at the
 end, which would have to keep arrow functions after the variables they use are gone, and code that the compiler collects
@@ -151,7 +166,7 @@ a parameter of the standard library can have `__caller` as its default.
 
 **Tests do not go through `clang`.** Starting it takes 8 ms, and it needs far more time than everything before it. So
 `amy_native` turns the LLVM IR into machine code itself: one pass, no optimizing, the last few values in registers, and all else in
-memory. That is slower code, but most tests run for microseconds. It reads the IR that `clang` gets from `amy watch`, so there is only one code
+memory. That is slower code, but most tests run for microseconds. It reads the IR that `clang -O0` gets, so there is only one code
 generator, which leaves out hints and versions of loops that only help an optimizer. `crates/amy_cli/tests/native.rs` compares what programs print with what `clang` makes of them. It knows arm64 and x86-64, on macOS
 and Linux. What it does not know, such as libraries that need a linker, still becomes an executable.
 
@@ -206,6 +221,11 @@ only these two kinds of access have one, and a test compares random programs wit
 over a `bool[]` could use SIMD. Variables and fields stay `i1`, which means the same bytes in memory. LLVM follows a variable of one
 bit best, and if it saw a byte in a field, `if (man.active) sum += man.pay` would become a jump for each item.
 
+**A loop without jumps where the compiler knows more than LLVM** (`flat.rs`). In `if (on[i]) sum += xs[i]`, LLVM may not read `xs[i]` before it
+knows `on[i]`, so it cannot do several rounds at once. In loops that only add up, a round reads such items first, each after a look
+whether it is there, and `select` says what is added. If one is missing, the ordinary loop goes on from that round. LLVM
+leaves these looks out, since the limits were compared before the loop.
+
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
 at compile time and costs nothing extra.
@@ -245,6 +265,13 @@ only ever becomes a part of itself, `own.rs` lets it borrow as a `const` does (`
 that it will ever be, so nothing new has to be checked. Whoever gets it to keep gets a copy of what is left. A new text, as in
 `let rest = read()`, stays whole in a variable of its own until `rest` ends, but only if `rest` gets shorter in a loop and nobody
 gets it to keep: otherwise one copy is cheaper. Where the borrow is in the way of anything, the variable owns its text as before.
+
+**A function that returns a part of what it reads has two versions.** `source(): string { return this.text }` promises a text of its own,
+so it copies. For callers that only look at the result, `lend.rs` makes a version that returns a borrow. That is a step of its own, after the
+whole program was found to be right, so it cannot be the reason for a mistake. Functions with such calls go through the ownership pass once
+more, as they were before it: what the call returns is a borrow of all its arguments, like any other. Whatever that is in the way of
+gets the version that copies, in that call only. `lend.rs` never decides that something is safe. It only turns `return x` into `return &x` and
+a call into `*call`, as the check of the types does for `: ref string`, so a mistake in it gives a program that the ownership pass refuses.
 
 **No lifetime annotations.** Borrows live in local variables only, and a returned borrow counts as
 borrowed from every borrowed argument. This rejects some correct programs that Rust accepts with
@@ -305,6 +332,10 @@ with one loop through `this`. For `xs.filter(f).reduce(g, 0)`, a new function is
 with an item before its own work; then the call before that one is taken into it as well. It is not done if `facts.rs` says that more than
 one of the functions does more than compute. That works out from the code of each function, and of all it calls, whether it changes
 something of its caller, prints or waits, can end the program, may not end, or cannot be known. Flix has the same in its types.
+
+**The parts of a text are no array if nobody keeps them.** `for (const part of text.split(x))`, `text.split(x)[i]` and `text.split(x).length`
+become calls that go through the text (`split_apart`). This happens before the ownership check, which then sees a part as what it is, a borrow
+of the text, and copies whatever has to outlive that. It needs no rules of its own, except that a task that uses a part asks for a copy too.
 
 **Interfaces only exist while checking.** An interface is a struct whose methods have no bodies. A function that only has type
 parameters with `extends` is checked like for any other type, with that struct in the place of each, once everything else is done
@@ -463,8 +494,9 @@ must not move. That rules out stacks that grow by moving, as in Go. Turning such
 `async`, would need a second kind of function. So each task gets 256 KiB of addresses and a page that nobody may touch
 below them. Changing the task means saving 6 registers on x86-64 or 20 on arm64 and loading others. A thread keeps 64
 stacks for the next tasks. It gets them from the system 64 at a time, opens 16 at once while no other thread does, and those it does not keep only lose their memory,
-not their addresses. Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all
-threads of a program share one list of what addresses are for.
+not their addresses. They go to a list from which every thread takes, since a task often ends on another thread than it began on.
+Asking for each and returning it cost twice as much for 80,000 tasks on four threads, because all threads of a program share one
+list of what addresses are for.
 
 - *Who wakes a task.* Each wait has a number. A sender, the clock, the system and whoever cancels can all try to end it.
   They exchange the number for a reason in one atomic step, which only one can do, and only that one makes the task ready.
@@ -512,15 +544,37 @@ threads of a program share one list of what addresses are for.
   two events for each request instead of one. A thread that has no others also does not look before it sleeps, since a sleeping one hears at
   once of what is ready. Both together save a web server on one thread a sixth of its processor time. `epoll` only says that
   writing goes on if it did not before, so on Linux both directions are registered together.
+- *`sleep` of `"clock"`* knows nothing of light tasks, or each program that waits would contain them. The compiler puts a call there that is empty
+  in a program without them, and otherwise goes to a function that they leave in `amy.light`. A task counts how many calls from C and
+  actions of `atEnd` it is in, if they can sleep. In these it sleeps on its thread, as in Go and Java: a lock of C belongs to the thread that took it.
 - *`kqueue` without waiting.* `kevent` with a time of 0 sleeps for about 50 µs on macOS. `kevent64` has a flag that means now, and
   takes 0.2 µs.
 - *Sanitizers.* They are told of each change of stacks, or they would report valid accesses. They are also told that a change by itself
   orders nothing. A race between two tasks on one thread would be hidden otherwise.
 
 **The web server is written twice only where it waits.** `next` waits for all connections at once and keeps the state of
-each in a list. `answer` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
-answer and refusing what is malformed are the same functions. `answer` sends all answers that are ready together, before it
+each in a list. `serve` has a light task for each, so its state is in ordinary variables. Reading a request, writing an
+answer and refusing what is malformed are the same functions. `serve` sends all answers that are ready together, before it
 waits for more requests. A connection begins with room for 2 KiB, which doubles whenever a read fills it.
+
+- *Why routes are matched in the handler.* A list of routes with a function each, as Express has it, would need functions that are kept. These cannot fail, cannot go
+  to another thread, and take what they use along, so all of them could not share one store. `request.match` needs none of that, and allocates only for what it finds.
+- *Why pieces are written by the handler.* For the same reason: `reply` is lent to it for as long as it runs. Whoever does not want it leaves out the parameter.
+- *Chunks* are checked as they arrive and put together where they are once the last one is there. What is refused in the middle of a body closes the connection, since nobody
+  knows where the next request would begin.
+
+**A silent connection has no task.** A light task that waits keeps at least one page of stack, 16 KB on a Mac, and most connections are silent
+most of the time. So if there are more than 256 and `serve` has heard nothing from one for 1 to 2 seconds, its task ends, and its socket goes into
+the list of `http/resting`. When the client goes on, it gets a new task. With fewer connections, each waits in its task with a time limit.
+
+- *Who notices.* One task looks through all connections each second, from the moment there are more than 256 until there are none. Whether connections may
+  rest only changes under the lock that also says whether somebody looks, so none ever waits without a time limit and without somebody who looks.
+  If one is in the same wait as the last time, that wait
+  is ended with `LATE`. A time limit for each connection would cost something for each request, and one that runs out looks at every light task of the program.
+- *Why no request is lost.* The socket is put into the list first and then registered in a second `kqueue` or `epoll`, which reports it once, also if
+  something had arrived before. The first queue has that one as one more file. A connection that is found wrongly gets a task, hears nothing, and rests again.
+- *Without it.* If the system has no more files or cannot watch a socket, the connection keeps its task and waits with a time limit. The same if
+  `patience` is less than 0.8 seconds.
 
 **The ends of channels go first.** A block waits for its tasks, and a task may wait for a channel whose other end belongs to the
 block. So the ownership pass drops those that nobody can use any more before that wait, although everything else in the block has to
@@ -561,6 +615,15 @@ rest.
 **Libraries are named in the source and reach the linker in the object file.** macOS has a place for that in every object,
 which both the linker and `object.rs` read. On Linux, `clang` gets them as `-l` after the program. Only libraries of functions
 that the program can call are named, so `import` alone makes no program larger or slower to start.
+
+**`Security` and `CoreFoundation` wait for the first call.** Loading them takes longer than everything else in the start of a small
+program. So `amy build` has the linker put a check in front of each such call (`-delay_framework`). The system still looks at the start
+whether they and all that is called in them are there, so what is missing is reported as before. A constant found with `dlsym` is not
+ready yet, so if a name is missing, `@amy.dlsym` loads both and asks again.
+Every doubt means loading at the start, with the same code as without all this: `can_wait` trusts a program only if it names no other
+library, no Objective-C and no function that finds things by their names. `clang::loads_late` then reads the finished program. Without the
+checks, or for a macOS before 15, it is built again the usual way. The linker needs the option from clang: if the object file says it, the
+framework is marked, but there are no checks, and the first call runs into a library that was never prepared.
 
 **The device never waits for the program.** Sounds reach the mixer through a ring with one writer and one reader, without a
 lock. The thread of the device takes no memory, frees none and prints nothing. The samples of a sound stay until the
@@ -624,6 +687,10 @@ It never goes back to `malloc`, which rarely finds a use for such a block: readi
 took 14 MiB that way and 11 without. Of more than 256 empty pages, the system gets the memory back, but not the addresses.
 If such a page is needed again after all, one more may stay from then on: a program that frees and takes 50 MB again and again
 spent half of its time on asking for the same memory.
+
+**Large blocks on macOS come from one range of addresses**, 64 MiB for each of 2 MiB or more, because the system uses a freed one
+again only for exactly the same size. Up to 64 MiB of freed ones keep their memory for the next. Whether a block is one of them,
+only its address says. See `largeOf` in `std/core.amy`.
 
 **Each thread has pages of its own**, as in mimalloc, so that no thread waits for another one to get or free a box. Whoever frees
 a box of another thread puts it into a list of that thread, which takes the whole list at once when a page is used up. A list for

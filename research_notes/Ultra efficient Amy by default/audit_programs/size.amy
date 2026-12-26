@@ -1,0 +1,17 @@
+struct P0 { x: i64, y: i64 }
+struct Rec { name: string, age: i64, note: string | null }
+struct Small { a: bool, b: i64, c: bool }
+struct Sorted { b: i64, a: bool, c: bool }
+struct Ping { id: i64 }
+struct Text { from: string, to: string, body: string }
+struct Tree { left: Tree | null, value: i64, right: Tree | null }
+enum Color { Red, Green }
+type Id = i64 | string
+type Message = Ping | Text
+type Num = i64 | f64
+function size<T>(): i64 { const xs: T[] = Array.withRoom(1); unsafe { return __size<T>() } }
+print(`string ${size<string>()} string|null ${size<string | null>()} array ${size<i64[]>()} array|null ${size<i64[] | null>()}`)
+print(`i64 ${size<i64>()} i64|null ${size<i64 | null>()} i32|null ${size<i32 | null>()} f64|null ${size<f64 | null>()} u8|null ${size<u8 | null>()} bool ${size<bool>()} bool|null ${size<bool | null>()} enum ${size<Color>()} enum|null ${size<Color | null>()}`)
+print(`P0 ${size<P0>()} P0|null ${size<P0 | null>()} Rec ${size<Rec>()} Rec|null ${size<Rec | null>()} Small ${size<Small>()} Sorted ${size<Sorted>()} Tree ${size<Tree>()} Tree|null ${size<Tree | null>()}`)
+print(`i64|string ${size<Id>()} Ping|Text ${size<Message>()} Message|null ${size<Message | null>()} i64|f64 ${size<Num>()}`)
+print(`Map<string,i64> ${size<Map<string, i64>>()} Error ${size<Error>()} kept ${size<(x: i64) => i64>()} kept|null ${size<((x: i64) => i64) | null>()} i64[4] ${size<i64[4]>()}`)

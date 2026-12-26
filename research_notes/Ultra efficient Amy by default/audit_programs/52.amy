@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+let text = ""
+for (let i = 0; i < n; i++) text += "word "
+let total = 0
+for (const word of text.split(" ")) total += word.length //!
+print(total)

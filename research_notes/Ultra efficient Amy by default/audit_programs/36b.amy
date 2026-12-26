@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Person { id: i64, name: string }
+const people: Person[] = []
+for (let i = 0; i < n; i++) people.push({ id: i, name: `person ${i}` })
+let total = 0
+for (let i = 0; i < n; i++) { const p = people.find(p => p.id == i); if (p != null) total += p.name.length } //!
+print(total)

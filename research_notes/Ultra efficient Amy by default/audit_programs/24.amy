@@ -1,0 +1,5 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const texts = new Map<i64, string>()
+for (let i = 0; i < n; i++) texts.set(i % 2, (texts.get(i % 2) ?? "") + `${i},`) //!
+print(texts.size)

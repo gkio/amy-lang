@@ -9,6 +9,7 @@
 //! copied and everything else moves in. It can be called through any number of borrows at once, so it cannot change them.
 use super::call::{Arg, Target};
 use super::follow::Root;
+use super::lend::Of;
 use super::own::{numbered, Need, Part};
 use super::{node, Checker, Frame, Instance, Item, State};
 use amy_ast::{Arrow, Expr, ExprKind, Mode, Param, Signature, TyExpr, TyKind};
@@ -117,13 +118,20 @@ impl Checker<'_> {
     }
 
     /// The function `e`, which is written as `id`, if it can be called as `wanted`.
-    pub(super) fn fitting(&mut self, e: E, id: Id<Expr>, wanted: FnType) -> Res<E> {
+    pub(super) fn fitting(&mut self, e: E, id: Id<Expr>, mut wanted: FnType) -> Res<E> {
         let Expr { span, .. } = self.ast().exprs[id];
         let (given, fails) = match *self.types.kind(e.ty) {
             T::Closure(closure, _) if e.is_place() => (self.kept_ty(&self.closures[closure].signature.clone()), self.closures[closure].fails),
             T::Function(..) => (e.ty, false),
             _ => return err(span, format!("expected {}, found {}", self.show_fn(&wanted), self.show(e.ty))),
         };
+        // Whoever calls it is made for the function that it gets. So if it has a value to give away, it can also lend it. A task
+        // is started by a function for all.
+        if wanted.how != Use::Task && let T::Function(_, modes) = self.types.kind(given) {
+            for ((_, mode), _) in wanted.params.iter_mut().zip(modes).filter(|((_, wanted), mode)| (*wanted, **mode) == (Mode::Own, Mode::Borrow)) {
+                *mode = Mode::Borrow;
+            }
+        }
         let expected = self.kept_ty(&wanted);
         if !self.types.unify(given, expected) {
             // An arrow function may ignore the last arguments, but this one is there already.
@@ -496,6 +504,7 @@ impl Checker<'_> {
         let function = self.finish(None, params, code);
         self.f = outer;
         let function = Function { fails: self.closures[id].fails, ..function? };
+        self.name_written(Of::Instance(self.closures[id].function));
         // Each captured variable was declared in this order.
         let captured: Vec<L> = (0..function.locals.len()).filter(|l| [Binding::Captured, Binding::Taken].contains(&function.locals[*l].binding)).collect();
         let used = std::mem::take(&mut self.used);

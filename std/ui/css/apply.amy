@@ -4,7 +4,7 @@ import { INHERIT, INITIAL, Prop, REVERT, Said, UNSET } from "ui/css/property";
 import { Css, resolve } from "ui/css/sheet";
 import { word } from "ui/css/scan";
 import {
-  AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, LIMITS, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE, NO_OFFSET } from "ui/css/style";
+  AT_AUTO, AUTO, CLIP, CURRENT, FILL, FIT, HIDDEN, LEAST, Limit, Line, MOST, NONE, NORMAL, NOWRAP, POINTS, SCROLL, Size, Span, Styled, VISIBLE, NO_OFFSET, sizeWithin } from "ui/css/style";
 import { Theme } from "ui/theme";
 import { max, min } from "math";
 
@@ -45,8 +45,7 @@ function whole(css: Css, mut limits: Limit[], sum: Sum, em: f64): Size {
   const high = whole(css, limits, css.pool.sums[sum.b], em);
   // Without percentages, it is known now.
   if (low.by == POINTS && high.by == POINTS && low.part == high.part) return (low.points < high.points) == (sum.op == 1) ? low : high;
-  limits.push({ low, high, less: sum.op == 1 });
-  return { part: 1.0, by: LIMITS + limits.length - 1 };
+  return sizeWithin(limits, { low, high, less: sum.op == 1 });
 }
 
 /// A length without a percentage.

@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Reader { rest: string
+  next(): u8 { const c = this.rest[0]; this.rest = this.rest.slice(1, this.rest.length); return c } } //!
+const reader: Reader = { rest: "x".repeat(n) }
+let total = 0
+for (let i = 0; i < n; i++) total += reader.next() as i64 //!
+print(total)

@@ -41,6 +41,7 @@ impl Kept {
     /// Starts with the modules in `EVERYWHERE`.
     pub fn new(library: &'static [Loaded], sources: &'static Sources) -> Kept {
         let mut c = Checker::new(Vec::new(), sources, Set::default());
+        c.only_mistakes = true;
         let library = c.settled(library).expect("the library is right");
         Kept { imports: c.mark(), library, c }
     }
@@ -50,6 +51,8 @@ impl Kept {
     pub fn import(&mut self, modules: &'static [Loaded], sources: &'static Sources) -> Option<()> {
         self.c.sources = sources;
         self.c.rewind(&self.library);
+        // What was implied about other versions of these files says nothing about this one.
+        self.c.implied.clone_from(&self.library.implied);
         self.imports = self.c.mark();
         self.imports = self.c.settled(modules)?;
         Some(())
@@ -104,7 +107,8 @@ impl Checker<'static> {
     /// Checks modules that are not the file to run, and returns the mark after them. Fails if something is wrong.
     fn settled(&mut self, modules: &'static [Loaded]) -> Option<Mark> {
         let before = self.mark();
-        let (first, base) = (self.modules.len(), modules.first().map_or(0, |m| m.source.base));
+        // A file has its place before those that it imports, but comes after them here.
+        let (first, base) = (self.modules.len(), modules.iter().map(|m| m.source.base).min().unwrap_or(0));
         let mut spared = Map::default();
         loop {
             self.modules.extend(modules);
