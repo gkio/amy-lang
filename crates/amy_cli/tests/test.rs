@@ -481,6 +481,8 @@ function fails(n: i64): i64 { if (n > 3) throw new Error(`${n} is too much`); re
         assert_eq!(parts.2, Some(status), "{name}");
     };
     check("values", &format!("{values}{many}"), &["make first\nmake bob 2\nin 0 first bob 2 yes\n", "in 89 first bob 2 yes\n", "drop bob 2\ndrop first\n", "  90 passed   90 total"], 0);
+    let kept = "const kept: Loud = { name: \"kept\" }\nconst all: Loud[] = [{ name: \"one\" }]\n";
+    check("constants with a drop", &format!("{values}{kept}{many}"), &["in 89 first bob 2 yes\n", "drop one\ndrop kept\n", "  90 passed   90 total"], 0);
     check("nothing shared", &many.replace("${first.name} ${last.name} ${maybe ?? \"no\"}", "").replace("seed", "2").replace("names", "[\"ann\", \"bob 2\"]"), &["  90 passed   90 total"], 0);
     check("a failure", &format!("{values}{many}{}{many}", "test(\"wrong\", t => t.is(seed, 3))\n"), &["  180 passed   1 failed   181 total", "Expected   3\n    Actual     2\n"], 1);
     check("the end", &format!("{values}{many}test(\"ends\", t => quit(0))\n{many}"), &["1 file incomplete", "in 89 "], 1);
