@@ -172,6 +172,14 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Decision:** an atomic load first. The lock is only taken by who makes the numbers.
 - **Numbers:** 400,000 small maps with 8 threads 1.18 → 0.42 s. `sched_yield` was called 1.6 million times, now never.
 
+### Small maps take their memory from Amy's own pages ([#179](https://github.com/gkio/amy-lang/pull/179))
+
+- **Why:** each map asked the system for its entries and its places, and gave both back, while arrays and texts up to 1 KiB have long had boxes from the pages of their thread. For a map with one entry that was more than half of the time.
+- **Decision:** `_rebuild` and `drop` use `takeBox` and `freeBox`, as arrays do, so another thread can free a map too. Blocks over 1 KiB still grow with `realloc`. If the number of places stays the same, a map only empties them and takes no memory at all.
+- **Emptied maps:** `clear()` on an empty map does nothing now. A map whose entries need at most 1 KiB keeps its memory when it becomes empty, since often as many come next. Larger ones still give it back.
+- **Cost:** a million entries take the same time, and a million live maps the same memory. An emptied map can keep up to 1 KiB for entries, and its places.
+- **Numbers:** one map for each round, M cycles: 3 million with 1 number 308 → 144, 1 million with 10 numbers 530 → 224, 3 million with 1 text 361 → 181, 1 million with 10 texts 715 → 369. For each round, cycles: `clear()` of an empty map 96 → 2, add one and delete it 130 → 28, `clear()` and add 10 568 → 71.
+
 ### Texts are extended in place, however it is written ([#83](https://github.com/gkio/amy-lang/pull/83))
 
 - **Why:** `t += x` and `t = t + x` appended in place. `` t = `${t}${x}` `` and `a[i] = a[i] + x` copied the whole text at each step, and ESLint's `prefer-template` rewrites the first form into the second.
