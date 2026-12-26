@@ -193,6 +193,15 @@ fn never_runs_an_old_program() {
         file.set_len(file.metadata().unwrap().len() / 2).unwrap();
     }
     main("notes that were cut off", "5 and 3.14");
+    let programs = || fs::read_dir(folder.join("amy")).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_none());
+    for share in [0, 1, 99] {
+        for program in programs() {
+            let file = File::options().write(true).open(program).unwrap();
+            file.set_len(file.metadata().unwrap().len() * share / 100).unwrap();
+        }
+        // The second time, it was replaced.
+        main("programs that were cut off", "5 and 3.14");
+    }
     for n in 10..13 {
         number("deep/n.amy", n);
         let all = [(); 4].map(|()| command(amy, &["run", "main.amy"]).spawn().unwrap());

@@ -1,0 +1,38 @@
+// The groups of all loops that are left end first, and what their tasks borrow stays until then.
+import { Group } from "tasks"
+import { Atomic } from "shared"
+struct Guard { name: string, mut drop() { print(`- ${this.name}`) } }
+function work(guard: Guard, n: i64): i64 { let sum = guard.name.length; for (let i = 0; i <= n; i++) sum += i; return sum }
+outer: for (let i = 0; i < 3; i++) {
+  const a: Guard = { name: `a${i}` }
+  const first = new Group()
+  const one = first.task(() => work(a, 10))
+  for (const n of [1, 2]) {
+    const b: Guard = { name: `b${i}${n}` }
+    const second = new Group()
+    const two = second.task(() => work(b, n))
+    if (i == 0 && n == 2) continue outer
+    if (i == 1) break outer
+    print(two.join())
+  }
+  print(one.join())
+}
+print("done")
+
+// Each round of the outer loop starts tasks of its own, although a `for...in` is around the call.
+struct Point { x: i64, y: i64 }
+const point: Point = { x: 1, y: 2 }
+const sum = new Atomic(0)
+{
+  const group = new Group()
+  for (let i = 0; i < 4; i++) for (const key in point) { const n = i; group.run(() => { sum.add(n) }) }
+}
+print(sum.load())
+//= 4
+//= - b01
+//= - b02
+//= - a0
+//= - b11
+//= - a1
+//= done
+//= 12

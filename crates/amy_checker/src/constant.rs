@@ -137,12 +137,30 @@ impl<'a> Checker<'a> {
                 self.f = Frame::new(VOID);
                 self.constant(id).and_then(|value| self.finish(None, Vec::new(), value)).err()
             } else if !variables.contains(&module) || self.modules[module].module.exported.contains(&name) || self.implied.contains(&Implied::Table(span)) {
-                self.table(id).err()
+                let cut = entries.iter().any(|entry| entry.file == module && !entry.is_whole());
+                self.table(id).err().or_else(|| (cut && self.shows_drop(id)).then(|| Diag::new(span, "only the whole file can tell when this is dropped")))
             } else {
                 None
             };
             self.errors.extend(checked);
         }
+    }
+
+    /// Whether a `drop` of the program runs when this constant goes away, which it never does if it is a table.
+    fn shows_drop(&self, id: usize) -> bool {
+        let (mut next, mut seen) = (Vec::from_iter(self.constants[id].table.map(|(ty, _)| ty)), Set::default());
+        while let Some(ty) = next.pop() {
+            if !self.shapes.needs_drop(ty) || !seen.insert(ty) {
+                continue;
+            }
+            if self.shapes.drops.contains_key(&ty) && self.home(ty).is_some_and(|home| !self.modules[home].standard) {
+                return true;
+            }
+            // What an array or a map of the library has is behind a pointer, so only its type says it.
+            next.extend(self.types.kind(ty).parts());
+            next.extend(self.shapes.fields.get(&ty).into_iter().flat_map(|fields| fields.iter().map(|(_, field)| *field)));
+        }
+        false
     }
 
     /// What `id` is, if it always has the same value. Otherwise the part of it that is in the way.

@@ -85,8 +85,8 @@ export struct Parser {
     while (!this._is(Token.End)) this._statement()
     this._closeScope()
     // These are left if the file has a mistake.
-    this._scopes.cut(0)
-    this._open.cut(0)
+    this._scopes.truncate(0)
+    this._open.truncate(0)
     if (this.failedAt == none) return null
     let line = 1
     for (let i = 0; i < this.failedAt; i++) if (this._scan.text[i] == "\n") line += 1
@@ -141,11 +141,11 @@ export struct Parser {
   mut _goBack(to: Mark) {
     this._scan.now = to.place
     this.failedAt = none
-    this.facts.definitions.cut(to.definitions)
-    this.facts.references.cut(to.references)
-    this._bindings.cut(to.bindings)
-    this._hoisted.cut(to.hoisted)
-    this._open.cut(to.open)
+    this.facts.definitions.truncate(to.definitions)
+    this.facts.references.truncate(to.references)
+    this._bindings.truncate(to.bindings)
+    this._hoisted.truncate(to.hoisted)
+    this._open.truncate(to.open)
   }
 
   // ---- names ----
@@ -196,7 +196,7 @@ export struct Parser {
     if (scope == null) return
     if (scope.isFunction) {
       for (let i = scope.hoisted; i < this._hoisted.length; i++) this._bindings.push(this._hoisted[i])
-      this._hoisted.cut(scope.hoisted)
+      this._hoisted.truncate(scope.hoisted)
     }
     while (this._places.length < this.facts.names.count()) this._places.push(0)
     for (let i = scope.bindings; i < this._bindings.length; i++) {
@@ -217,10 +217,10 @@ export struct Parser {
         this.facts.references[at].to = this._bindings[place - 1].to
       }
     }
-    this._open.cut(left)
+    this._open.truncate(left)
     if (this._scopes.length == 0) this._connectExports()
     for (let i = scope.bindings; i < this._bindings.length; i++) this._places[this._bindings[i].name] = 0
-    this._bindings.cut(scope.bindings)
+    this._bindings.truncate(scope.bindings)
   }
 
   /// Finds out what the exported names stand for.
@@ -513,7 +513,7 @@ export struct Parser {
     const to = this._define(Kind.Function, now.name, now.start)
     if (this._callable(to, none) || this._ambient) this._bind(now.name, Meaning.Definition, to)
     // One of several signatures, before the function itself.
-    else this.facts.definitions.cut(to)
+    else this.facts.definitions.truncate(to)
     this._eat(Token.Semicolon)
   }
 
@@ -623,7 +623,7 @@ export struct Parser {
     if (this._is(Token.OpenParen) || this._is(Token.Less)) {
       const to = named ? this._define(Kind.Method, now.name, now.start) : none
       if (named) this.facts.definitions[to].isStatic = isStatic
-      if (!this._callable(to, this._self) && to != none && !this._ambient) this.facts.definitions.cut(to)
+      if (!this._callable(to, this._self) && to != none && !this._ambient) this.facts.definitions.truncate(to)
       this._eat(Token.Semicolon)
       return
     }
@@ -1024,7 +1024,7 @@ export struct Parser {
     if (canBeValue) {
       this._next()
       goesOn = this._parametersOrValues()
-      if (this.failedAt != none) { this._scopes.pop(); this._bindings.cut(start.bindings); return Found.Value }
+      if (this.failedAt != none) { this._scopes.pop(); this._bindings.truncate(start.bindings); return Found.Value }
     }
     const before = this._mark()
     if (!canBeValue && this._isWord(Word.Async) && this._peek().token != Token.Arrow) this._next()
@@ -1058,7 +1058,7 @@ export struct Parser {
     this._noArrows.set(place, true)
     if (!canBeValue) { this._goBack(start); return Found.Nothing }
     this._goBack(before)
-    this._bindings.cut(start.bindings)
+    this._bindings.truncate(start.bindings)
     if (goesOn) this._sequence(false)
     this._expect(Token.CloseParen)
     this._follow(none, true)

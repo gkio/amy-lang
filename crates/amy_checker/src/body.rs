@@ -126,6 +126,7 @@ impl Checker<'_> {
                 self.f.in_unsafe = outer;
                 block?
             }
+            StmtKind::If(cond, then, other) if let Some(holds) = self.known_by_type(cond)? => self.block(if holds { then } else { other }, span)?,
             StmtKind::If(cond, then, other) => {
                 let (cond, yes, no) = self.test(cond)?;
                 self.f.known = yes;
@@ -153,27 +154,36 @@ impl Checker<'_> {
                 Ok(node(K::Block(code), ty, span))
             })?,
             StmtKind::Return(value) => self.return_(value, usize::MAX, span)?,
-            StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() && self.f.jump.is_some() => self.jump(matches!(kind, StmtKind::Continue), span)?,
-            StmtKind::Break | StmtKind::Continue if self.f.loops.is_empty() => {
-                return err(span, "not inside a loop that can be left early; `for...in` is none");
-            }
-            StmtKind::Break | StmtKind::Continue => {
-                let k = if let StmtKind::Break = kind { K::Break } else { K::Continue };
-                *self.f.loops.last_mut().unwrap() |= matches!(k, K::Break);
-                let outer = self.f.groups.iter().filter(|g| g.loops < self.f.loops.len()).count();
-                let mut code = self.end_groups(outer, usize::MAX, span)?;
-                let jump = node(k, NEVER, span);
-                if code.is_empty() {
-                    return Ok(jump);
-                }
-                code.push(jump);
-                node(K::Block(code), NEVER, span)
-            }
+            StmtKind::Break(further) => self.leave_loop(false, further, span)?,
+            StmtKind::Continue(further) => self.leave_loop(true, further, span)?,
             StmtKind::Throw(value) => self.throw(value, span)?,
+            StmtKind::Try { body, name, handler } if self.only_passes_on(name, handler)? => self.block(body, span)?,
             StmtKind::Try { body, name, handler } => self.try_catch(body, name, handler, span)?,
             StmtKind::ForOf { bind, name, iter, body } => self.scoped(|c| c.for_of(bind, name, iter, body, span))?,
             StmtKind::ForIn { name, object, body } => self.for_in(name, object, body, span)?,
         })
+    }
+
+    /// `break`, or `continue` to `go_on`, for the loop that is this much `further` out than the innermost one.
+    pub(super) fn leave_loop(&mut self, go_on: bool, further: usize, span: Span) -> Res<E> {
+        let around = self.f.loops.len();
+        if further >= around && self.f.jump.is_some() {
+            return self.jump_further(go_on, further - around, span);
+        }
+        let at = around.checked_sub(further + 1);
+        let Some((at, Some(left))) = at.map(|at| (at, &mut self.f.loops[at])) else {
+            return err(span, "not inside a loop that can be left early; `for...in` is none");
+        };
+        *left |= !go_on;
+        let further = self.f.loops[at + 1..].iter().flatten().count();
+        let outer = self.f.groups.iter().filter(|g| g.loops <= at).count();
+        let mut code = self.end_groups(outer, usize::MAX, span)?;
+        let jump = node(if go_on { K::Continue(further) } else { K::Break(further) }, NEVER, span);
+        if code.is_empty() {
+            return Ok(jump);
+        }
+        code.push(jump);
+        Ok(node(K::Block(code), NEVER, span))
     }
 
     /// `return value`. The groups of tasks after the first `done` have come to the end of their blocks.
@@ -433,7 +443,7 @@ impl Checker<'_> {
         let after = node(K::Bin(BinOp::Add, position().into(), int(1).into()), I64, span);
         let next = self.of_map(map, "_next", after, span)?;
         let step = node(K::Assign(position().into(), next.into()), VOID, span);
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let mut round = Vec::new();
         let mut entry = self.of_map(map, "_entryAt", position(), span)?;
         if changes {
@@ -489,7 +499,7 @@ impl Checker<'_> {
             return self.loop_anyway(error, &[key], body, span);
         };
         let (key, at) = self.declared(key);
-        let loops = std::mem::take(&mut self.f.loops);
+        self.f.loops.push(None);
         let mut code = Vec::new();
         for (field, _) in fields.iter() {
             let round = self.require_visible(*field, home, object.span).and_then(|()| self.scoped(|c| {
@@ -506,7 +516,7 @@ impl Checker<'_> {
                 e
             })?);
         }
-        self.f.loops = loops;
+        self.f.loops.pop();
         let ty = if code.iter().any(|round| round.ty == NEVER) { NEVER } else { VOID };
         Ok(node(K::Block(code), ty, span))
     }
@@ -575,7 +585,7 @@ impl Checker<'_> {
         let test = node(K::Bin(BinOp::Lt, counter(), length.into()), BOOL, span);
         let one = node(K::Int(1), I64, span);
         let step = node(K::OpAssign(BinOp::Add, counter(), one.into()), VOID, span);
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let item = node(K::Index(self.place_of(view, span).into(), counter()), args[0], span);
         let item = if changes { self.borrow(item, true) } else { item };
         let binding = match bind {
@@ -625,7 +635,7 @@ impl Checker<'_> {
         let start = self.call_core("startParts", vec![separator.clone()], at)?;
         let parts = self.keep(start, Binding::Let, &mut code);
         let more = self.call_core("hasPart", vec![text.clone(), parts.clone()], span)?;
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let mut round = Vec::new();
         let from = node(K::Field(parts.clone().into(), 0), I64, span);
         let from = self.keep(from, Binding::Const, &mut round);
@@ -653,7 +663,7 @@ impl Checker<'_> {
         // Whatever is still known now holds in every round, and also after a `break`.
         self.forget_changed(span);
         let always = self.f.known.clone();
-        self.f.loops.push(false);
+        self.f.loops.push(Some(false));
         let (cond, yes, no) = match cond {
             Some(cond) => self.test(cond)?,
             None => (node(K::Bool(true), BOOL, span), always.clone(), always.clone()),
@@ -669,7 +679,7 @@ impl Checker<'_> {
         };
         self.f.known = yes;
         let body = self.block(body, span)?;
-        let breaks = self.f.loops.pop().unwrap();
+        let breaks = self.f.loops.pop().flatten().expect("it is a loop");
         self.f.known = if breaks { always } else { no };
         let ty = if matches!(cond.k, K::Bool(true)) && !breaks { NEVER } else { VOID };
         Ok(node(K::Loop { cond: cond.into(), step: step.into(), body: body.into() }, ty, span))
@@ -844,6 +854,7 @@ impl Checker<'_> {
             }
             _ => self.subject(subject, &mut code)?,
         };
+        let l = self.member_left(l, span, &mut code)?;
         let ty = self.place_of(l, span).ty;
         let (all, before) = (self.tags(ty), self.f.known.clone());
         let looks_inside = cases.any(|case| self.looks_inside(case, ty));
@@ -859,14 +870,21 @@ impl Checker<'_> {
             }
             // Whether one of the labels fits, and what is known then.
             let mut fits: Option<(E, Known)> = None;
-            let mut names = Vec::new();
-            for case in &arm.cases {
-                let label = if looks_inside { self.case(l, case, &mut rows, &mut names) } else { self.label(l, &case.label, &mut values) };
+            let (mut names, mut which) = (Vec::new(), None);
+            for (i, case) in arm.cases.iter().enumerate() {
+                let mut parts = Vec::new();
+                let label = if looks_inside { self.case(l, case, &mut rows, &mut parts) } else { self.label(l, &case.label, &mut values) };
                 if let (Ok((test, ..)), Some(Shape::Value(Some(Plain::Text(text)))), true) = (&label, values.get(texts.len()), ty == STR) {
                     texts.push((*text, ways.len(), test.clone()));
                 }
                 let unknown = (node(K::Void, NEVER, span), self.f.known.clone(), self.f.known.clone());
-                let (test, yes, no) = self.go_on(label, unknown)?;
+                let (mut test, yes, no) = self.go_on(label, unknown)?;
+                if !parts.is_empty() && i + 1 < arm.cases.len() {
+                    let last = node(K::Int(arm.cases.len() as i128 - 1), I64, span);
+                    let which = which.get_or_insert_with(|| self.keep(last, Binding::Let, &mut code));
+                    test = self.noted(test, which, i);
+                }
+                names.push(parts);
                 fits = Some(match fits {
                     Some((other, known)) => {
                         let always = node(K::Bool(true), BOOL, span);
@@ -877,11 +895,10 @@ impl Checker<'_> {
                 self.f.known = no;
             }
             let (test, known) = fits.expect("there is a label");
-            if let ([_, _, ..], Some((name, _))) = (&arm.cases[..], names.first()) {
-                self.mistake(self.ast().exprs[*name].span, "a `case` that names a part cannot share its code with another one; give each its own")?;
-            }
+            let shared = self.shared_names(&arm.cases, &names, which.as_ref())?;
             let left = std::mem::replace(&mut self.f.known, known);
-            ways.push((test, self.arm(arm, &names, &mut ends)?));
+            let way = self.arm(arm, &shared, &names[1..], &mut ends)?;
+            ways.push((test, way, which.is_some()));
             self.f.known = left;
         }
         let missing = if looks_inside {
@@ -899,14 +916,17 @@ impl Checker<'_> {
                 if covers_all {
                     self.mistake(arm.span, "there is a `case` for everything, so `default` never runs")?;
                 }
-                self.arm(arm, &[], &mut ends)?
+                self.arm(arm, &[], &[], &mut ends)?
             }
             None if let Some(names) = missing => {
                 self.mistake(span, format!("this `switch` has no `case` for {names}, and no `default`"))?;
                 node(K::Void, VOID, span)
             }
-            // One of them has to fit, so the last needs no test.
-            None if covers_all && let Some((_, last)) = ways.pop() => last,
+            // One of them has to fit, so the last needs no test, except to find out which of its cases it is.
+            None if covers_all && let Some((test, last, asks)) = ways.pop() => {
+                let ty = last.ty;
+                if asks { node(K::Block(vec![test, last]), ty, span) } else { last }
+            }
             None => {
                 ends.push(self.f.known.clone());
                 node(K::Void, VOID, span)
@@ -914,11 +934,11 @@ impl Checker<'_> {
         };
         if texts.len() > FEW_TEXTS && texts.len() == arms.iter().map(|arm| arm.cases.len()).sum::<usize>() {
             let found = self.find_text(l, texts, &mut code, span)?;
-            for (i, (test, _)) in ways.iter_mut().enumerate() {
+            for (i, (test, ..)) in ways.iter_mut().enumerate() {
                 *test = node(K::Bin(BinOp::Eq, found.clone().into(), node(K::Int(i as i128), I64, span).into()), BOOL, test.span);
             }
         }
-        while let Some((test, way)) = ways.pop() {
+        while let Some((test, way, _)) = ways.pop() {
             let ty = if way.ty == NEVER && rest.ty == NEVER { NEVER } else { VOID };
             rest = node(K::If(test.into(), way.into(), rest.into()), ty, span);
         }
@@ -926,6 +946,22 @@ impl Checker<'_> {
         let ty = rest.ty;
         code.push(rest);
         Ok(node(K::Block(code), ty, span))
+    }
+
+    /// If a local is known to be a member that is a choice as well, a `switch` in `span` is about that: it has the same name in
+    /// there, unless something gives the whole another value.
+    fn member_left(&mut self, l: L, span: Span, code: &mut Vec<E>) -> Res<L> {
+        let (name, whole) = (self.f.locals[l].name, self.place_of(l, span).ty);
+        if !self.types.is_union(self.present(whole)) || self.changed(span).iter().any(|(_, other)| *other == name) {
+            return Ok(l);
+        }
+        let part = self.known_place(l, None, span)?;
+        if part.ty == whole || part.ty == self.present(whole) || self.tags(part.ty).is_empty() {
+            return Ok(l);
+        }
+        let inner = self.declare(name, part.ty, Binding::Const, span);
+        code.push(node(K::Let(inner, Some(part.into())), VOID, span));
+        Ok(inner)
     }
 
     /// Which of the `texts` a local is, each with its number and a test for it, or -1. Its length rules out nearly all of them at once, as in Zig's
@@ -946,13 +982,15 @@ impl Checker<'_> {
         Ok(self.keep(found, Binding::Const, code))
     }
 
-    /// Checks what a `case` runs. If it gets to its end, what is known there is one of the `ends`.
-    fn arm(&mut self, arm: &Arm, names: &[(Id<Expr>, E)], ends: &mut Vec<Known>) -> Res<E> {
+    /// Checks what a `case` runs. If it gets to its end, what is known there is one of the `ends`. The `others` are what the names are
+    /// called in the other cases that share this code.
+    fn arm(&mut self, arm: &Arm, names: &[(Id<Expr>, E)], others: &[Vec<(Id<Expr>, E)>], ends: &mut Vec<Known>) -> Res<E> {
         let body = if names.is_empty() {
             self.block(arm.body, arm.span)?
         } else {
             self.scoped(|c| {
                 let mut code = c.name_parts(names)?;
+                others.iter().flatten().for_each(|(name, _)| c.look(*name));
                 let body = c.block(arm.body, arm.span)?;
                 let ty = body.ty;
                 code.push(body);
@@ -1012,20 +1050,25 @@ impl Checker<'_> {
                     }
                     _ => {
                         let value = self.expr(id, Some(place.ty))?;
-                        let shape = match value.k {
-                            K::Int(i) if matches!(self.types.kind(value.ty), T::Enum(_)) => tagged(i as usize + 1),
-                            K::Bool(b) => tagged(b as usize + 1),
-                            K::Int(n) => Shape::Value(Some(Plain::Int(n))),
-                            K::Float(n) => Shape::Value(Some(Plain::Float(n))),
-                            K::Str(text) => Shape::Value(Some(Plain::Text(text))),
-                            _ => Shape::Value(None),
-                        };
-                        (shape, self.operate(BinOp::Eq, place, value, span)?, span)
+                        (self.shape_of(&value), self.operate(BinOp::Eq, place, value, span)?, span)
                     }
                 }
             }
             _ => unreachable!("only a pattern"),
         })
+    }
+
+    /// What a `case` with this value asks for.
+    pub(super) fn shape_of(&self, value: &E) -> Shape {
+        let tagged = |tag| Shape::Tag(tag, Shape::Any.into());
+        match value.k {
+            K::Int(i) if matches!(self.types.kind(value.ty), T::Enum(_)) => tagged(i as usize + 1),
+            K::Bool(b) => tagged(b as usize + 1),
+            K::Int(n) => Shape::Value(Some(Plain::Int(n))),
+            K::Float(n) => Shape::Value(Some(Plain::Float(n))),
+            K::Str(text) => Shape::Value(Some(Plain::Text(text))),
+            _ => Shape::Value(None),
+        }
     }
 
     /// Whether a label is a list of what to ask of the parts of a tuple.
@@ -1352,7 +1395,7 @@ impl Checker<'_> {
     }
 
     /// Puts a value that is always the same in a table without a name.
-    fn in_table(&mut self, value: E) -> E {
+    pub(super) fn in_table(&mut self, value: E) -> E {
         let (ty, span) = (value.ty, value.span);
         self.tables.push(value);
         let borrow = self.types.add(T::Ref(ty));
@@ -1609,7 +1652,7 @@ impl Checker<'_> {
             })?);
         }
         let ty = self.types.array(item);
-        if self.f.constant {
+        if self.f.constant || values.is_empty() {
             return Ok(node(K::Items(values), ty, span));
         }
         let mut code = Vec::new();
@@ -1765,6 +1808,7 @@ impl Checker<'_> {
                 }
                 e
             }
+            ExprKind::Cond(cond, a, b) if let Some(holds) = self.known_by_type(cond)? => self.expr(if holds { a } else { b }, hint)?,
             ExprKind::Cond(cond, a, b) => {
                 let before = self.f.known.clone();
                 let (cond, yes, no) = self.test(cond)?;
@@ -1830,7 +1874,12 @@ impl Checker<'_> {
         let Some(i) = fields.iter().position(|(n, _)| *n == name) else {
             if let Ok(method) = self.method(base, name, span) {
                 // `this` is its first parameter.
-                let call = if self.decls[method.decl].func.params.len() == 1 { format!("() => ....{name}()") } else { format!("x => ....{name}(x)") };
+                let of = match &method.receiver {
+                    Some(E { k: K::Local(l), .. }) => self.f.locals[*l].name.text(),
+                    Some(E { k: K::Deref(of) | K::Borrow(of, _), .. }) if let K::Local(l) = of.k => self.f.locals[l].name.text(),
+                    _ => "value",
+                };
+                let call = if self.decls[method.decl].func.params.len() == 1 { format!("() => {of}.{name}()") } else { format!("x => {of}.{name}(x)") };
                 return err(span, format!("`{name}` is a method, which can only be called; for a function that does that, write `{call}`"));
             }
             let meant = self.meant(ty, name);

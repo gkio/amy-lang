@@ -32,8 +32,9 @@ pub struct Change {
 /// Why something did not come to its end.
 pub enum Stop {
     Return(Value),
-    Break,
-    Continue,
+    /// How many loops further out the one is that this is about.
+    Break(usize),
+    Continue(usize),
     Panic(Span, String),
     /// Something that a model cannot have.
     Refused(Diag),
@@ -315,8 +316,10 @@ impl<'a> Machine<'a> {
             K::Loop { cond, step, body } => {
                 while self.condition(cond)? {
                     match self.value(body).map_err(|stop| *stop) {
-                        Ok(_) | Err(Stop::Continue) => {}
-                        Err(Stop::Break) => break,
+                        Ok(_) | Err(Stop::Continue(0)) => {}
+                        Err(Stop::Break(0)) => break,
+                        Err(Stop::Break(further)) => return Err(Stop::Break(further - 1).into()),
+                        Err(Stop::Continue(further)) => return Err(Stop::Continue(further - 1).into()),
                         Err(stop) => return Err(stop.into()),
                     }
                     self.value(step)?;
@@ -335,9 +338,9 @@ impl<'a> Machine<'a> {
                 let value = value.as_ref().map_or(Ok(Value::Void), |value| self.value(value))?;
                 return Err(Stop::Return(value).into());
             }
-            K::Break => return Err(Stop::Break.into()),
+            K::Break(further) => return Err(Stop::Break(*further).into()),
             K::Again => unreachable!("`amy tla` gets the program without this"),
-            K::Continue => return Err(Stop::Continue.into()),
+            K::Continue(further) => return Err(Stop::Continue(*further).into()),
             K::Call(Callee::Fn(id), args) => self.function(*id, args, e.span)?,
             K::Call(Callee::Extern(id), _) => {
                 return self.refuse(e.span, &format!("the function `{}` of C", self.program.externs[*id].name));
