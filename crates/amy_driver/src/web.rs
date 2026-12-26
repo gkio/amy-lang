@@ -12,8 +12,9 @@ use std::process::{Command, ExitStatus};
 /// calls at the end of a function that need no stack.
 const FEATURES: [&str; 6] = ["-msimd128", "-mbulk-memory", "-msign-ext", "-mnontrapping-fptoint", "-mmutable-globals", "-mtail-call"];
 /// The stack is first in memory, so that one that is full ends the program instead of changing other values. The last 16 MB are
-/// left out: no address begins with the byte that stands for no function.
-const LINK: [&str; 11] = ["--no-entry", "--export=main", "--export-table", "--allow-undefined", "--gc-sections", "--strip-all", "--stack-first", "-zstack-size=1048576", "--max-memory=4278190080", "-O2", "--compress-relocations"];
+/// left out: no address begins with the byte that stands for no function. If a function is declared in two ways, the linker only warns
+/// and has the program crash where it is called, so a warning is an error.
+const LINK: [&str; 12] = ["--fatal-warnings", "--no-entry", "--export=main", "--export-table", "--allow-undefined", "--gc-sections", "--strip-all", "--stack-first", "-zstack-size=1048576", "--max-memory=4278190080", "-O2", "--compress-relocations"];
 /// For programs with threads: all of them have the same memory, which the page makes, and variables of their own.
 const SHARED: [&str; 4] = ["--shared-memory", "--import-memory", "--export=__wasm_init_tls", "--export=__tls_size"];
 

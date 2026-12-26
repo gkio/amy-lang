@@ -156,7 +156,7 @@ impl Look<'_> {
                 // `amy_sleepLightly` lets a task wait from wherever it is.
                 "amy_call" | "amy_sleepLightly" => self.unknown = true,
                 "amy_onStack" => self.unknown = true,
-                "amy_park" => self.direct.push(self.park),
+                "amy_letWait" => self.direct.push(self.park),
                 "amy_rarely" => match args[0].k {
                     K::Code(id, _) => self.direct.push(id),
                     _ => self.unknown = true,
