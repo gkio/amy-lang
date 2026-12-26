@@ -7,7 +7,7 @@ import { Css, BLOCKS, BUTTONS, CANVASES, CHECKBOXES, HEADINGS, IMAGES, INPUTS, L
 import { declare, finish, inherit, resolved, take } from "ui/css/apply";
 import { drawTree } from "ui/css/draw";
 import { Flow, NO, has, hides, outOfFlow, pointsOf } from "ui/css/box";
-import { layOutFlow } from "ui/css/flow";
+import { carries, layOutFlow } from "ui/css/flow";
 import { FIRST, LARGE, SMALL, changed } from "ui/css/letters";
 import { MIDWAY, Motions, PAINTED, begin, colors, end, moved } from "ui/css/motion";
 import { Prop } from "ui/css/property";
@@ -37,12 +37,16 @@ struct Dresser {
   initial: Styled
   /// Computed styles, and where the one is for a node with the same parent, rules and fields.
   styles: Styled[] = []
+  /// The same without what is only painted. The layout gets nothing else to see.
+  forms: Styled[] = []
   limits: Limit[] = []
   made: Map<i64, i64>
   // One for each node.
   known: Known[] = []
   parents: i64[] = []
   looks: i64[] = []
+  /// Which of the `forms` it has.
+  fits: i64[] = []
   /// The styles for what is inside of each: those without what moves, unless that is taken over.
   outers: i64[] = []
   spans: i64[] = []
@@ -104,7 +108,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
     }
     mut own = (ui[0].engine.state as Ptr<Dresser>)[0];
     if (task[0].job == Job.States) { task[0].changed = restate(own, ui[0]); return; }
-    if (task[0].job == Job.Paint) { drawTree(own.flow, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
+    if (task[0].job == Job.Paint) { drawTree(own.flow, own.styles._items, own.looks._items, ui[0], (task[0].painter as Ptr<Painter>)[0]); return; }
     if (own.dressed != ui[0].pass) { own.dressed = ui[0].pass; dress(own, ui[0]); }
     own.flow.whole = ui[0].most > 0.0;
     if (task[0].job == Job.Height) { task[0].height = arrange(own, ui[0], task[0].width, NO); return; }
@@ -117,6 +121,7 @@ function work(ui: Ptr<Ui>, task: Ptr<Task>) {
 /// The styles are kept until this pass is over, for what goes from them to another one.
 function forget(mut own: Dresser) {
   own.made.clear();
+  own.forms.clear();
   own.limits.clear();
   own.flow.era += 1;
   own.motions.older = [];
@@ -433,6 +438,7 @@ function dress(mut own: Dresser, mut ui: Ui) {
   if (own.styles.length > MOST_STYLES + 2 * ui.trees[1].nodes.length) forget(own);
   know(own, ui);
   own.looks.clear();
+  own.fits.clear();
   own.outers.clear();
   own.keys.clear();
   for (let i = 0; i < ui.themes.length; i++) own.keys.push(keyOf(ui.themes[i]));
@@ -464,13 +470,18 @@ function dress(mut own: Dresser, mut ui: Ui) {
         putAll(own, made, outer, usual, ui.trees[1].nodes[i].given, found, span, false);
         settle(made, usual, outer, ui.trees[1].nodes[i], ui.themes[ui.trees[1].nodes[i].theme], own.limits);
         made.face = faceOf(own.css, ui.texts, made);
-        made.like = shapeOf(made, own.initial);
         at = own.styles.length;
+        own.forms.push(formOf(made, own.initial));
         own.styles.push(made);
         own.made.set(key, at);
       }
       // ponytail: the body runs for each picture while something moves. With a `wear` that can be undone, only this would.
       const now = moved(own.motions, own.css, own.styles, own.limits, own.initial, ui, i, at, i == 0 ? -1 : around);
+      if (now == own.forms.length) own.forms.push(copyOf(own.forms[at]));
+      // As long as only something moves that is taken out, the layout gets to see the same as without it.
+      const still = now == at || own.styles[now].like < 0 && carries(own.styles[now]) == own.forms[at].moved;
+      if (!still) own.forms[now] = formOf(own.styles[now], own.initial);
+      own.fits.push(still ? at : now);
       own.looks.push(now);
       own.outers.push(own.styles[now].heirs == 0 ? at : now);
       if (i == 0 && own.styles[at].fontSize != own.css.rootSize && own.known[0].type != 0) own.css.rootSize = own.styles[at].fontSize;
@@ -484,16 +495,19 @@ function dress(mut own: Dresser, mut ui: Ui) {
   if (own.css.complaints.length > 0) tell(own);
 }
 
-/// A number for all in a style that the layout can ask for, so that another color lays out nothing. What is only painted is
-/// taken out before, so a new field counts until somebody says otherwise.
-function shapeOf(made: Styled, initial: Styled): i64 {
+/// All of a style that the layout gets to see, with a number for it as the key of what it answers. So another color lays out
+/// nothing, and the layout cannot miss a change: what is taken out here, it does not know at all. A new field stays in.
+function formOf(made: Styled, initial: Styled): Styled {
   let own = copyOf(made);
+  own.moved = carries(made);
   for (const prop of PAINTED) take(prop, false, own, initial);
   take(Prop.Transition, false, own, initial);
   take(Prop.Animation, false, own, initial);
   own.names = 0;
+  own.heirs = 0;
   // Gaps between fields are the same, since all styles are copies of one. If they were not, there would only be a layout more.
-  unsafe { return __text(__address(own) as Ptr<u8>, __size<Styled>())._hash() as i64 & 0x7fffffffffffffff; }
+  unsafe { own.like = __text(__address(own) as Ptr<u8>, __size<Styled>())._hash() as i64 & 0x7fffffffffffffff; }
+  return own;
 }
 
 /// Gives a node and all that is in it the theme that the names in this scope make.
@@ -612,8 +626,8 @@ function arrange(mut own: Dresser, mut ui: Ui, width: f64, height: f64): f64 {
   unsafe {
     own.flow.nodes = ui.trees[1].nodes._items;
     own.flow.slots = ui.slots.items._items;
-    own.flow.looks = own.looks._items;
-    own.flow.styles = own.styles._items;
+    own.flow.looks = own.fits._items;
+    own.flow.styles = own.forms._items;
     own.flow.texts = __address(ui.texts);
     own.flow.letters = __address(ui.trees[1].letters);
     own.flow.limits = __address(own.limits);

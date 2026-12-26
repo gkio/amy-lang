@@ -139,7 +139,7 @@ function note(mut made: Styled, prop: Prop, key: i64) {
   if (isInherited(prop)) made.heirs = join(made.heirs, all);
 }
 
-/// The properties that change nothing about where things are. Whatever is not here counts for the layout.
+/// The properties that change nothing about where things are. The layout does not get to see them.
 export const PAINTED = [
   Prop.ZIndex, Prop.BorderTopColor, Prop.BorderRightColor, Prop.BorderBottomColor, Prop.BorderLeftColor, Prop.CornerTopLeft, Prop.CornerTopRight,
   Prop.CornerBottomRight, Prop.CornerBottomLeft, Prop.Color, Prop.Background, Prop.Images, Prop.ImagePlace, Prop.ImageSize, Prop.ImageRepeat,

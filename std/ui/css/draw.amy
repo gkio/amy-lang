@@ -95,7 +95,7 @@ function quad(mut painter: Painter, shell: Shell, clip: Clip, kind: i64, color: 
 
 // ---- the window ----
 
-export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
+export function drawTree(flow: Flow, styles: Ptr<Styled>, looks: Ptr<i64>, mut ui: Ui, mut painter: Painter) {
   const count = ui.trees[1].nodes.length;
   let veils: Veil[] = [];
   veils.reserve(count);
@@ -112,7 +112,7 @@ export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
   for (let i = 0; i < count; i++) {
     const node = ui.trees[1].nodes[i];
     const outer: Veil = i == 0 ? { share: 1.0, mask: 0, turn: 0 } : veils[node.parent];
-    const style = styleOf(flow.styles, flow.looks, i);
+    const style = styleOf(styles, looks, i);
     let veil = outer;
     if (i > 0 && ui.trees[1].nodes[node.parent].shape != Shape.Canvas) veil.share *= style.opacity;
     const turned = ui.turned.length > 0 ? ui.turned[i] : -1;
@@ -132,7 +132,7 @@ export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
     if (i > 0) {
       if (fresh) { if (parent > 0) painter.numbers[veils[i].turn + 10] = parent as f32; veils[i].mask = 0; } else veils[i].mask = parent;
     }
-    const style = styleOf(flow.styles, flow.looks, i);
+    const style = styleOf(styles, looks, i);
     const own = veils[i].mask;
     const cuts = style.overflow[0] != VISIBLE || style.overflow[1] != VISIBLE || node.role == Role.Image;
     if (!cuts || !node.seen && node.width == 0.0) { inner.push(own); continue; }
@@ -150,7 +150,7 @@ export function drawTree(flow: Flow, mut ui: Ui, mut painter: Painter) {
     const node = ui.trees[1].nodes[i];
     if (!node.seen || veils[i].share <= 0.0) continue;
     const clip = ui.trees[1].clips[node.clip];
-    const style = styleOf(flow.styles, flow.looks, i);
+    const style = styleOf(styles, looks, i);
     const more = reachOf(flow, style, node);
     if (node.x - more >= clip.right || node.y - more >= clip.bottom || node.x + node.width + more <= clip.left || node.y + node.height + more <= clip.top) continue;
     painter.share = veils[i].share;

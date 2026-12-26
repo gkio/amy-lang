@@ -212,10 +212,12 @@ export struct Styled {
   animation: Span
   playing: Span[6]
   paused: bool = false
-  /// A number for all that the layout has to know about it, and one that changes with what everything inside takes over
-  /// while something moves.
+  /// While something moves: a number that changes with what the layout has to know, and one that changes with what is taken
+  /// over by everything inside. For the layout, `like` is a number for all of the style, and `moved` says whether `fixed`
+  /// counts from here.
   like: i64 = -1
   heirs: i64 = 0
+  moved: bool = false
 
   // Whether `@container` asks for its size.
   container: i64

@@ -299,16 +299,17 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** `let rest = read()` of which little is needed for long keeps the whole text until `rest` ends: 524 → 787 KB at the peak for 256 KB. A block around `rest` ends it earlier.
 - **Numbers:** the words of a text of 1 MB, bytes copied: 99.96 GB → 1.05 MB, 190,650 → 4 allocations, the same as with an index.
 
-### What is only painted is no part of the key for a layout
+### The layout does not get to see what is only painted
 
 - **Why:** the answers of a layout are kept as long as the key of a box is the same, and the number of its style was a part of that. Another color is another style, so a hover laid out the box, all that is around it, and
   because styles depend on the one around them, all that is in it.
-- **Decision:** the key has a hash of the style in which everything that is only painted is taken out before (`shapeOf` in `std/ui/css/engine.amy`). `PAINTED` in `motion.amy` lists that once, for animations too.
-  A property or field that nobody put there counts for the layout: forgetting one costs time, but never shows an old layout. What `min()` makes is found again instead of added, else an equal style would have another hash.
-- **Not taken:** finding the styles of what is inside by what they can inherit, instead of by the style around them. It needs to know which rules say `inherit` or `var()`, and saved less than 1 %, since equal nodes share one
-  style and both styles of a hover are kept.
-- **Cost:** one more hash for each new style, not for each node. The first picture and a resize take the same within 0.5 %.
-- **Numbers:** 400 cards with 1,605 nodes, instructions for one picture: hover of a card 6.91 → 4.42 M, of the box around all of them 17.9 → 4.43 M, with 6,407 → 0 boxes laid out. 6,405 nodes: 27.3 → 17.6 and 71.7 → 17.6 M.
+- **Decision:** the layout gets a copy of each style in which all that is only painted is taken out (`formOf` in `std/ui/css/engine.amy`), and the key is a hash of that copy. So it cannot keep an answer that has become wrong: what is
+  not in the key, it does not know. `PAINTED` in `motion.amy` says what is taken out, for animations too. A new field stays in, and a wrong entry in the list shows at once, since that property then does nothing. What `min()` makes is
+  found again instead of added, else an equal style would have another hash.
+- **Not taken:** only a hash without these fields, while the layout reads the whole style. It costs no memory, but whoever reads one of the fields later gets a window that sometimes shows an old layout. And finding the styles of
+  what is inside by what they can inherit, instead of by the style around them: that has to know which rules say `inherit` or `var()`, and saved less than 1 %.
+- **Cost:** COST
+- **Numbers:** NUMBERS
 - **Still open:** the rest is the body that runs again, and the walk over all nodes for their styles and places.
 
 ### Light tasks share their work, and leave no trace while they wait
