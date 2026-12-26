@@ -1,0 +1,349 @@
+//! What macOS offers and the library does not have: folders with everything about their files, files as memory, SHA-1, and
+//! other programs.
+import { systemError } from "system"
+
+extern function openat(folder: i32, path: Ptr<u8>, flags: i32, ...): i32
+extern function close(file: i32): i32
+extern function read(file: i32, to: Ptr<u8>, size: i64): i64
+extern function readlinkat(folder: i32, path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
+extern function getattrlistbulk(folder: i32, wanted: Ptr<u32>, to: Ptr<u8>, size: i64, options: u64): i32
+extern function stat(path: Ptr<u8>, to: Ptr<u8>): i32
+extern function fstatat(folder: i32, path: Ptr<u8>, to: Ptr<u8>, options: i32): i32
+extern function fstat(file: i32, to: Ptr<u8>): i32
+extern function mmap(at: Ptr<u8>, size: i64, access: i32, flags: i32, file: i32, from: i64): Ptr<u8>
+extern function munmap(at: Ptr<u8>, size: i64): i32
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+extern function getenv(name: Ptr<u8>): Ptr<u8>
+extern function setenv(name: Ptr<u8>, value: Ptr<u8>, replace: i32): i32
+extern function strlen(text: Ptr<u8>): i64
+extern function getcwd(into: Ptr<u8>, size: u64): Ptr<u8>
+extern function execvp(name: Ptr<u8>, words: Ptr<Ptr<u8>>): i32
+extern function isatty(file: i32): i32
+extern function CC_SHA1_Init(state: Ptr<u8>): i32
+extern function CC_SHA1_Update(state: Ptr<u8>, data: Ptr<u8>, size: u32): i32
+extern function CC_SHA1_Final(to: Ptr<u8>, state: Ptr<u8>): i32
+
+/// The code of an error that means: only the real git knows the exact answer.
+export const HAND_OVER = "HAND_OVER"
+
+export function handOver(why: string): Error { return new Error(why, HAND_OVER) }
+
+// ---- Addresses that can go to another thread ----
+
+export function number(address: Ptr<u8>): i64 { let copy = address; unsafe { return (__address(copy) as Ptr<i64>)[0] } }
+export function pointer(address: i64): Ptr<u8> { let copy = address; unsafe { return (__address(copy) as Ptr<Ptr<u8>>)[0] } }
+
+// ---- Text ----
+
+export function environment(name: string): string | null {
+  const key = `${name}\0`
+  unsafe {
+    const value = getenv(__address(key.bytes()[0]))
+    return value == null ? null : __text(value, strlen(value)).clone()
+  }
+}
+
+export function isTerminal(file: i64): bool { unsafe { return isatty(file as i32) == 1 } }
+
+export function currentFolder(): string throws {
+  let room: u8[4096]
+  unsafe {
+    if (getcwd(__address(room[0]), 4096) == null) throw systemError("cannot find the current folder", ".")
+    return __text(__address(room[0]), strlen(__address(room[0]))).clone()
+  }
+}
+
+/// Becomes the real git. `AMYGIT_INSIDE` ends the circle if that is this program under another name.
+export function becomeGit(words: string[]): never {
+  if (environment("AMYGIT_INSIDE") != null) panic("`git` in PATH is amygit itself")
+  const all: string[] = ["git\0"]
+  for (const word of words) all.push(`${word}\0`)
+  const key = "AMYGIT_INSIDE\0"
+  const one = "1\0"
+  unsafe {
+    const list = malloc((all.length + 1) * 8) as Ptr<Ptr<u8>>
+    for (let i = 0; i < all.length; i++) list[i] = __address(all[i].bytes()[0])
+    list[all.length] = null
+    setenv(__address(key.bytes()[0]), __address(one.bytes()[0]), 1)
+    execvp(__address(all[0].bytes()[0]), list)
+  }
+  panic("cannot start git")
+}
+
+// ---- Files ----
+
+/// A file as memory. It is only read, and pages come in when they are touched.
+export struct Mapped {
+  address: i64
+  size: i64
+
+  text(): ref string { unsafe { return __text(pointer(this.address), this.size) } }
+  mut drop() { unsafe { if (this.size > 0) munmap(pointer(this.address), this.size) } }
+}
+
+export function mapFile(path: string): Mapped throws {
+  const name = `${path}\0`
+  // `struct stat` of macOS has the size in its thirteenth 8 bytes.
+  let about: i64[18]
+  unsafe {
+    // -2 is AT_FDCWD, and 0x1000000 O_CLOEXEC.
+    const file = openat(-2, __address(name.bytes()[0]), 0x1000000)
+    if (file < 0) throw systemError("cannot open", path)
+    if (fstat(file, __address(about[0]) as Ptr<u8>) != 0 || about[12] == 0) {
+      close(file)
+      return { address: 0, size: 0 }
+    }
+    // PROT_READ and MAP_PRIVATE.
+    const at = mmap(null, about[12], 1, 2, file, 0)
+    close(file)
+    const address = number(at)
+    if (address == -1) throw systemError("cannot map", path)
+    return { address, size: about[12] }
+  }
+}
+
+export function isFolder(path: string): bool {
+  const name = `${path}\0`
+  let about: u64[18]
+  unsafe { return stat(__address(name.bytes()[0]), __address(about[0]) as Ptr<u8>) == 0 && (about[0] >> 32 & 0xf000) == 0x4000 }
+}
+
+/// Opens a folder of the worktree to name files from there, or returns -1.
+export function openFolder(path: string): i32 {
+  const name = `${path}\0`
+  unsafe { return openat(-2, __address(name.bytes()[0]), 0x1100000) }
+}
+
+// ---- Folders ----
+
+export enum Kind { File, Folder, Link, Other }
+
+const ROOM = 65536
+
+/// Goes through a folder. One call of the system brings the names, sizes and times of hundreds of files.
+export struct Listing {
+  _buffer: Ptr<u8>
+  _folder: i32 = -1
+  _left: i64 = 0
+  _at: i64 = 0
+  _next: i64 = 0
+  _count: i64 = 0
+
+  static new(): Listing {
+    unsafe {
+      const buffer = malloc(ROOM)
+      if (buffer == null) panic("out of memory")
+      return { _buffer: buffer }
+    }
+  }
+
+  /// `path` starts at the folder `root`. No part of it may be a link. Returns false if there is no such folder.
+  mut open(root: i32, path: string): bool throws {
+    this.close()
+    const name = path == "" ? ".\0" : `${path}\0`
+    // O_DIRECTORY, O_CLOEXEC and O_NOFOLLOW_ANY.
+    unsafe { this._folder = openat(root, __address(name.bytes()[0]), 0x100000 | 0x1000000 | 0x20000000) }
+    this._left = 0
+    this._count = 0
+    if (this._folder >= 0) return true
+    const error = systemError("cannot open", path)
+    if (error.code == "ENOENT" || error.code == "ENOTDIR" || error.code == "ELOOP") return false
+    throw error
+  }
+
+  mut next(): bool throws {
+    if (this._left == 0) {
+      // ATTR_CMN_: RETURNED_ATTRS, NAME, OBJTYPE, MODTIME, CHGTIME, OWNERID, GRPID, ACCESSMASK, FILEID. ATTR_FILE_DATALENGTH.
+      let wanted: u32[6]
+      wanted[0] = 5
+      wanted[1] = 0x82038c09
+      wanted[4] = 0x200
+      unsafe { this._left = getattrlistbulk(this._folder, __address(wanted[0]), this._buffer, ROOM, 0) as i64 }
+      if (this._left < 0) throw systemError("cannot read", "a folder")
+      if (this._left == 0) return false
+      this._next = 0
+    }
+    this._at = this._next
+    this._next += this._four(0)
+    this._left -= 1
+    // A file system that leaves something out would make every file look changed.
+    if (this._four(4) != 0x82038c09) throw new Error("the file system does not say all about its files", HAND_OVER)
+    return true
+  }
+
+  about(): About {
+    return {
+      kind: this.kind(), modified: this._eight(36), modifiedRest: this._eight(44), changed: this._eight(52), changedRest: this._eight(60),
+      owner: this._four(68), group: this._four(72), mode: this._four(76), inode: this._eight(80) & 0xffffffff, size: this._eight(88),
+    }
+  }
+  name(): ref string {
+    const start = this._at + 24 + this._four(24)
+    unsafe { return __text(__address(this._buffer[start]), this._four(28) - 1) }
+  }
+  kind(): Kind {
+    const type = this._four(32)
+    return type == 1 ? Kind.File : type == 2 ? Kind.Folder : type == 5 ? Kind.Link : Kind.Other
+  }
+
+  _four(at: i64): i64 {
+    let n: u32 = 0
+    unsafe { memcpy(__address(n) as Ptr<u8>, __address(this._buffer[this._at + at]), 4) }
+    return n as i64
+  }
+  _eight(at: i64): i64 {
+    let n: i64 = 0
+    unsafe { memcpy(__address(n) as Ptr<u8>, __address(this._buffer[this._at + at]), 8) }
+    return n
+  }
+
+  mut close() { unsafe { if (this._folder >= 0) close(this._folder) } this._folder = -1 }
+  mut drop() { this.close(); unsafe { free(this._buffer) } }
+}
+
+/// What the system says about one file.
+export struct About { kind: Kind, modified: i64, modifiedRest: i64, changed: i64, changedRest: i64, owner: i64, group: i64, mode: i64, inode: i64, size: i64 }
+
+/// `null` if there is none, or if a link leads there. `path` starts at the folder `root`.
+export function askAbout(root: i32, path: string): About | null {
+  const name = `${path}\0`
+  let found: i64[18]
+  // AT_SYMLINK_NOFOLLOW_ANY.
+  unsafe { if (fstatat(root, __address(name.bytes()[0]), __address(found[0]) as Ptr<u8>, 0x800) != 0) return null }
+  const mode = found[0] >> 32 & 0xffff
+  const type = mode >> 12
+  return {
+    kind: type == 8 ? Kind.File : type == 4 ? Kind.Folder : type == 10 ? Kind.Link : Kind.Other, modified: found[6], modifiedRest: found[7],
+    changed: found[8], changedRest: found[9], owner: found[2] & 0xffffffff, group: found[2] >> 32 & 0xffffffff, mode, inode: found[1] & 0xffffffff, size: found[12],
+  }
+}
+
+// ---- SHA-1 ----
+
+/// The name of an object: 20 bytes in three numbers, in an order that is that of the bytes.
+export struct Name {
+  a: u64
+  b: u64
+  c: u32
+
+  format(mut out: string) {
+    let digits: u8[40]
+    for (let i = 0; i < 40; i++) {
+      const digit = (i < 16 ? this.a >> (60 - i * 4) as u64 : i < 32 ? this.b >> (124 - i * 4) as u64 : this.c as u64 >> (156 - i * 4) as u64) & 15
+      digits[i] = (digit < 10 ? digit + 48 : digit + 87) as u8
+    }
+    unsafe { out += __text(__address(digits[0]), 40) }
+  }
+}
+
+export const NO_NAME: Name = { a: 0, b: 0, c: 0 }
+
+/// Reads 20 bytes. The caller has checked that they are there.
+export function nameAt(bytes: Ptr<u8>, at: i64): Name {
+  unsafe { return { a: bigEight(bytes, at), b: bigEight(bytes, at + 8), c: bigFour(bytes, at + 16) as u32 } }
+}
+
+/// The largest byte first, as git writes all numbers.
+export function bigFour(bytes: Ptr<u8>, at: i64): i64 {
+  unsafe { return (bytes[at] as u32 << 24 | bytes[at + 1] as u32 << 16 | bytes[at + 2] as u32 << 8 | bytes[at + 3] as u32) as i64 }
+}
+export function bigEight(bytes: Ptr<u8>, at: i64): u64 { return bigFour(bytes, at) as u64 << 32 | bigFour(bytes, at + 4) as u64 }
+
+/// 40 digits, or `null` if it is something else.
+export function parseName(text: string): Name | null {
+  if (text.length != 40) return null
+  const parts: u64[5] = [0, 0, 0, 0, 0]
+  for (let i = 0; i < 40; i++) {
+    const c = text[i]
+    const digit = c >= "0" && c <= "9" ? c - "0" : c >= "a" && c <= "f" ? c - "a" + 10 : 255
+    if (digit == 255) return null
+    parts[i / 8] = parts[i / 8] << 4 | digit as u64
+  }
+  return { a: parts[0] << 32 | parts[1], b: parts[2] << 32 | parts[3], c: parts[4] as u32 }
+}
+
+export function isLess(a: Name, b: Name): bool { return a.a < b.a || a.a == b.a && (a.b < b.b || a.b == b.b && a.c < b.c) }
+
+/// How many digits two names have in common at the start.
+export function sameDigits(a: Name, b: Name): i64 {
+  if (a.a != b.a) return zerosAhead(a.a ^ b.a) / 4
+  if (a.b != b.b) return 16 + zerosAhead(a.b ^ b.b) / 4
+  return a.c == b.c ? 40 : 32 + (zerosAhead((a.c ^ b.c) as u64) - 32) / 4
+}
+function zerosAhead(n: u64): i64 {
+  let count = 0
+  let rest = n
+  for (let half: u64 = 32; half > 0; half /= 2) if (rest >> (64 - half) == 0) { count += half as i64; rest <<= half }
+  return count
+}
+
+/// Gets a name out of bytes that come in pieces.
+export struct Hash {
+  // `CC_SHA1_CTX` has 96 bytes.
+  _state: u64[12]
+
+  static new(): Hash {
+    let state: u64[12]
+    unsafe { CC_SHA1_Init(__address(state[0]) as Ptr<u8>) }
+    return { _state: state }
+  }
+  mut add(bytes: Ptr<u8>, size: i64) {
+    unsafe {
+      const state = __address(this._state[0]) as Ptr<u8>
+      const most = 1 << 30
+      for (let at = 0; at < size; at += most) CC_SHA1_Update(state, __address(bytes[at]), (size - at < most ? size - at : most) as u32)
+    }
+  }
+  mut addText(text: string) { unsafe { if (text != "") this.add(__address(text.bytes()[0]), text.length) } }
+  mut finish(): Name {
+    let sum: u8[20]
+    unsafe {
+      CC_SHA1_Final(__address(sum[0]), __address(this._state[0]) as Ptr<u8>)
+      return nameAt(__address(sum[0]), 0)
+    }
+  }
+}
+
+/// What a file of the worktree is called as a blob, as it is, and whether it has a carriage return in it.
+export struct Blob { name: Name, returns: bool }
+
+/// `null` if the file has gone, or has another size by now.
+export function hashFile(root: i32, path: string, size: i64): Blob | null {
+  const name = `${path}\0`
+  let hash = new Hash()
+  hash.addText(`blob ${size}\0`)
+  let returns = false
+  let done = 0
+  unsafe {
+    const file = openat(root, __address(name.bytes()[0]), 0x1000000)
+    if (file < 0) return null
+    const room = 1 << 17
+    const buffer = malloc(room)
+    while (true) {
+      const count = read(file, buffer, room)
+      if (count <= 0) break
+      returns = returns || __text(buffer, count).includes("\r")
+      hash.add(buffer, count)
+      done += count
+    }
+    free(buffer)
+    close(file)
+  }
+  return done == size ? { name: hash.finish(), returns } : null
+}
+
+/// What a link of the worktree is called as a blob.
+export function hashLink(root: i32, path: string): Name | null {
+  const name = `${path}\0`
+  unsafe {
+    let room: u8[4096] = __uninit()
+    const size = readlinkat(root, __address(name.bytes()[0]), __address(room[0]), 4096)
+    if (size < 0) return null
+    let hash = new Hash()
+    hash.addText(`blob ${size}\0`)
+    hash.add(__address(room[0]), size)
+    return hash.finish()
+  }
+}

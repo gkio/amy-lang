@@ -1,0 +1,348 @@
+//! Commits, trees and files as git stores them: each in a file of its own, or thousands in a pack, many of these as the
+//! difference to another one.
+import { FolderEntry, exists, readFolder, readFile } from "fs"
+import { Inflater, SPARE } from "./inflate"
+import { Mapped, Name, bigFour, bigEight, handOver, mapFile, nameAt, pointer, sameDigits } from "./system"
+
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+extern function memcpy(to: Ptr<u8>, from: Ptr<u8>, size: i64): Ptr<u8>
+
+/// As in a pack.
+export enum Type { None, Commit, Tree, Blob, Tag }
+
+/// Memory that is not cleared first.
+export struct Bytes {
+  address: Ptr<u8> = null
+  size: i64 = 0
+
+  text(): ref string { unsafe { return __text(this.address, this.size) } }
+  mut drop() { unsafe { free(this.address) } }
+}
+
+function room(size: i64): Bytes {
+  unsafe {
+    const address = malloc(size + SPARE)
+    if (address == null) panic("out of memory")
+    return { address, size }
+  }
+}
+
+export struct Found { type: Type, bytes: Bytes }
+
+export struct Pack {
+  data: Mapped
+  index: Mapped
+  count: i64
+  /// The number of its first object among those of all packs.
+  first: i64
+  path: string
+
+  /// Where an object starts, or -1.
+  find(name: Name): i64 { const at = this.search(name); return at < 0 ? -1 : this.place(at) }
+  nameOf(i: i64): Name { return nameAt(pointer(this.index.address), NAMES + i * 20) }
+  /// The place of a name in the index, or -1 minus the place where it would be.
+  search(name: Name): i64 {
+    const bytes = pointer(this.index.address)
+    const first = (name.a >> 56) as i64
+    let low = first == 0 ? 0 : bigFour(bytes, 8 + first * 4 - 4)
+    let high = bigFour(bytes, 8 + first * 4)
+    while (low < high) {
+      const middle = (low + high) / 2
+      const here = nameAt(bytes, NAMES + middle * 20)
+      if (here == name) return middle
+      if (here.a < name.a || here.a == name.a && (here.b < name.b || here.b == name.b && here.c < name.c)) low = middle + 1
+      else high = middle
+    }
+    return -1 - low
+  }
+  place(i: i64): i64 {
+    const bytes = pointer(this.index.address)
+    const place = bigFour(bytes, NAMES + this.count * 24 + i * 4)
+    return place < 1 << 31 ? place : bigEight(bytes, NAMES + this.count * 28 + (place - (1 << 31)) * 8) as i64
+  }
+}
+
+/// Where the names start in the index of a pack: behind its mark, its version and 256 sums.
+const NAMES = 1032
+
+/// All objects of a repository. Threads can share it, since it only reads.
+export struct Store {
+  folders: string[]
+  packs: Pack[]
+
+  /// How many objects all packs have. One that is in several counts several times.
+  count(): i64 { return this.packs.length == 0 ? 0 : this.packs[this.packs.length - 1].first + this.packs[this.packs.length - 1].count }
+  /// The number of an object, which is that in the first pack that has it, or -1.
+  idOf(name: Name): i64 {
+    for (const pack of this.packs) {
+      const at = pack.search(name)
+      if (at >= 0) return pack.first + at
+    }
+    return -1
+  }
+  nameOf(id: i64): Name {
+    let p = 0
+    while (id >= this.packs[p].first + this.packs[p].count) p += 1
+    return this.packs[p].nameOf(id - this.packs[p].first)
+  }
+
+  /// How many digits a name shares at most with another one. Only those next to it can share the most.
+  sharedDigits(id: i64, name: Name): i64 {
+    let most = 0
+    for (const pack of this.packs) {
+      const found = id >= pack.first && id < pack.first + pack.count ? id - pack.first : pack.search(name)
+      const at = found < 0 ? -1 - found : found
+      for (let i = at - 1; i <= at + 1; i++) {
+        if (i < 0 || i >= pack.count) continue
+        const other = pack.nameOf(i)
+        const same = other == name ? 0 : sameDigits(other, name)
+        if (same > most) most = same
+      }
+    }
+    return most
+  }
+
+  /// The objects of a pack in the order in which they are stored.
+  orderOf(p: i64): Order throws {
+    const pack = this.packs[p]
+    const path = `${pack.path}.rev`
+    if (exists(path)) {
+      const file = try mapFile(path)
+      if (file.size == 12 + pack.count * 4 + 40) return { file, sorted: [] }
+    }
+    const sorted: i64[] = Array.withRoom(pack.count)
+    for (let i = 0; i < pack.count; i++) sorted.push(i)
+    sorted.sort((a, b) => pack.place(a) - pack.place(b))
+    return { file: { address: 0, size: 0 }, sorted }
+  }
+
+  /// What an object is, from its head and those that it builds on.
+  kindAt(p: i64, i: i64): Type {
+    const pack = this.packs[p]
+    let place = pack.place(i)
+    while (place >= 12 && place < pack.data.size - 20) {
+      const entry = readEntry(pointer(pack.data.address), place)
+      if (entry.kind == 7) place = pack.find(nameAt(pointer(pack.data.address), entry.at - 20))
+      else if (entry.kind == 6 && entry.back > 0) place -= entry.back
+      else return typeOf(entry.kind)
+    }
+    return Type.None
+  }
+}
+
+/// Git's `.rev` file, or the same worked out.
+export struct Order {
+  file: Mapped
+  sorted: i64[]
+  at(i: i64): i64 { return this.file.size > 0 ? bigFour(pointer(this.file.address), 12 + i * 4) : this.sorted[i] }
+}
+
+export function openStore(folder: string): Store throws {
+  let store: Store = { folders: [folder.clone()], packs: [] }
+  for (let i = 0; i < store.folders.length; i++) {
+    const here = store.folders[i].clone()
+    const others = `${here}/info/alternates`
+    if (exists(others)) for (const line of try readFile(others).split("\n")) {
+      if (line != "" && line[0] != "#") store.folders.push(line[0] == "/" ? line.clone() : `${here}/${line}`)
+    }
+    if (store.folders.length > 20) throw handOver("many alternates")
+    if (!exists(`${here}/pack`)) continue
+    for (const entry of try readFolder(`${here}/pack`)) {
+      if (!entry.name.endsWith(".idx")) continue
+      const path = `${here}/pack/${entry.name.slice(0, entry.name.length - 4)}`
+      const index = try mapFile(`${path}.idx`)
+      const data = try mapFile(`${path}.pack`)
+      if (index.size < NAMES + 40 || data.size < 32) throw new Error(`${path}.idx is broken`)
+      const bytes = pointer(index.address)
+      if (bigFour(bytes, 0) != 0xff744f63 || bigFour(bytes, 4) != 2) throw handOver("an old kind of pack")
+      const count = bigFour(bytes, NAMES - 4)
+      if (index.size < NAMES + count * 28 + 40) throw new Error(`${path}.idx is broken`)
+      store.packs.push({ data, index, count, first: store.count(), path })
+    }
+  }
+  return store
+}
+
+/// Reads objects. Each thread has its own, for the tables of the decoder.
+export struct Reader {
+  _inflater: Inflater
+
+  static new(): Reader { return { _inflater: new Inflater() } }
+
+  mut read(store: Store, name: Name): Found throws {
+    for (const pack of store.packs) {
+      const place = pack.find(name)
+      if (place >= 0) return try this._fromPack(store, pack, place)
+    }
+    return try this._loose(store, name)
+  }
+
+  /// Object `i` of pack `p`.
+  mut readAt(store: Store, p: i64, i: i64): Found throws { return try this._fromPack(store, store.packs[p], store.packs[p].place(i)) }
+
+  mut _loose(store: Store, name: Name): Found throws {
+    const digits = `${name}`
+    for (const folder of store.folders) {
+      const path = `${folder}/${digits.slice(0, 2)}/${digits.slice(2, 40)}`
+      if (!exists(path)) continue
+      const file = try mapFile(path)
+      // The size is in the text itself, so guess it.
+      let guess = file.size * 4 + 256
+      while (true) {
+        const whole = room(guess)
+        const size = this._inflater.unpack(pointer(file.address), file.size, whole.address, guess)
+        if (size == -2) { guess *= 4; continue }
+        if (size < 0) throw new Error(`object ${digits} is broken`)
+        const text = whole.text()
+        const end = text.slice(0, size).indexOf("\0")
+        if (end == null) throw new Error(`object ${digits} is broken`)
+        const type = typeNamed(text.slice(0, end))
+        const bytes = room(size - end - 1)
+        unsafe { memcpy(bytes.address, __address(whole.address[end + 1]), size - end - 1) }
+        return { type, bytes }
+      }
+    }
+    throw new Error(`object ${digits} is missing`)
+  }
+
+  mut _fromPack(store: Store, pack: Pack, start: i64): Found throws {
+    const data = pointer(pack.data.address)
+    const end = pack.data.size - 20
+    // The differences on the way to an object that is there as a whole.
+    const deltas: Entry[] = []
+    let place = start
+    let base: Bytes = {}
+    let type = Type.None
+    while (true) {
+      if (place < 12 || place >= end) throw new Error("a pack is broken")
+      const entry = readEntry(data, place)
+      if (entry.kind == 6) {
+        if (entry.back <= 0) throw new Error("a pack is broken")
+        deltas.push(entry)
+        place -= entry.back
+      } else if (entry.kind == 7) {
+        deltas.push(entry)
+        const name = nameAt(data, entry.at - 20)
+        place = pack.find(name)
+        if (place < 0) {
+          let other = try this.read(store, name)
+          type = other.type
+          base = own(mut other)
+          break
+        }
+      } else {
+        type = typeOf(entry.kind)
+        base = try this._unpack(data, entry, end)
+        break
+      }
+    }
+    while (true) {
+      const entry = deltas.pop()
+      if (entry == null) break
+      const delta = try this._unpack(data, entry, end)
+      base = try applied(base, delta)
+    }
+    return { type, bytes: base }
+  }
+
+  mut _unpack(data: Ptr<u8>, entry: Entry, end: i64): Bytes throws {
+    const bytes = room(entry.size)
+    unsafe {
+      if (this._inflater.unpack(__address(data[entry.at]), end - entry.at, bytes.address, entry.size) != entry.size) throw new Error("a pack is broken")
+    }
+    return bytes
+  }
+}
+
+function own(mut found: Found): Bytes {
+  const bytes: Bytes = { address: found.bytes.address, size: found.bytes.size }
+  found.bytes.address = null
+  return bytes
+}
+
+function typeOf(kind: i64): Type {
+  return kind == 1 ? Type.Commit : kind == 2 ? Type.Tree : kind == 3 ? Type.Blob : kind == 4 ? Type.Tag : Type.None
+}
+function typeNamed(head: string): Type {
+  return head.startsWith("commit ") ? Type.Commit : head.startsWith("tree ") ? Type.Tree : head.startsWith("blob ") ? Type.Blob
+    : head.startsWith("tag ") ? Type.Tag : Type.None
+}
+
+/// The head of an object in a pack. `at` is where its bytes start, and `back` how far before it that is what it differs from.
+struct Entry { kind: i64, size: i64, at: i64, back: i64 }
+
+function readEntry(data: Ptr<u8>, start: i64): Entry {
+  unsafe {
+    let at = start
+    let byte = data[at] as i64
+    at += 1
+    const kind = byte >> 4 & 7
+    let size = byte & 15
+    let shift = 4
+    while ((byte & 128) != 0 && shift < 60) {
+      byte = data[at] as i64
+      at += 1
+      size |= (byte & 127) << shift
+      shift += 7
+    }
+    let back = 0
+    if (kind == 6) {
+      byte = data[at] as i64
+      at += 1
+      back = byte & 127
+      while ((byte & 128) != 0 && back < 1 << 50) {
+        byte = data[at] as i64
+        at += 1
+        back = (back + 1) << 7 | byte & 127
+      }
+    } else if (kind == 7) at += 20
+    return { kind, size, at, back }
+  }
+}
+
+/// What comes out if a difference is applied to `base`.
+function applied(base: Bytes, delta: Bytes): Bytes throws {
+  const bad = "a difference in a pack is broken"
+  const from = delta.address
+  let at = 0
+  let sizes: i64[2]
+  unsafe {
+    for (let i = 0; i < 2; i++) {
+      let shift = 0
+      while (true) {
+        if (at >= delta.size || shift > 56) throw new Error(bad)
+        const byte = from[at] as i64
+        at += 1
+        sizes[i] |= (byte & 127) << shift
+        shift += 7
+        if ((byte & 128) == 0) break
+      }
+    }
+    if (sizes[0] != base.size) throw new Error(bad)
+    const result = room(sizes[1])
+    let out = 0
+    while (at < delta.size) {
+      const what = from[at] as i64
+      at += 1
+      if ((what & 128) != 0) {
+        // Up to 7 bytes follow. Behind the end there is room that can be read.
+        let place = 0
+        let size = 0
+        for (let i = 0; i < 4; i++) if ((what >> i & 1) != 0) { place |= from[at] as i64 << i * 8; at += 1 }
+        for (let i = 0; i < 3; i++) if ((what >> (i + 4) & 1) != 0) { size |= from[at] as i64 << i * 8; at += 1 }
+        if (size == 0) size = 65536
+        if (size > base.size - place || size > result.size - out) throw new Error(bad)
+        memcpy(__address(result.address[out]), __address(base.address[place]), size)
+        out += size
+      } else {
+        if (what == 0 || what > delta.size - at || what > result.size - out) throw new Error(bad)
+        memcpy(__address(result.address[out]), __address(from[at]), what)
+        at += what
+        out += what
+      }
+    }
+    if (out != result.size || at != delta.size) throw new Error(bad)
+    return result
+  }
+}

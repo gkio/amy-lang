@@ -141,7 +141,8 @@ There is more to run in [`examples`](examples): `wc.amy` counts words, `tree.amy
 is a web server, and `dungeon.amy` is a game for the terminal. Larger programs are in [`apps`](apps):
 [`jsonfmt`](apps/jsonfmt/README.md) formats JSON, [`calls`](apps/calls/README.md) shows what a function in a TypeScript
 project uses, [`jsparse`](apps/jsparse/README.md) reads JavaScript and TypeScript, for other programs to import, and
-[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [AmyShrink](apps/amyshrink/README.md)
+[`amyusage`](apps/usage/README.md) adds up what Claude Code and Codex cost. [`amygit`](apps/git/README.md) answers `git status` and
+`git log` on all processors. [AmyShrink](apps/amyshrink/README.md)
 makes videos smaller at top quality and measures every frame of the result. [AmyRepo](apps/amyrepo/README.md) says which
 projects and tasks a change means in a repository with many of them. [`kanban`](apps/kanban/README.md) is a board for people
 and agents: a web server without accounts, where the address is the key.

@@ -80,6 +80,17 @@ Ten causes explain nearly all findings. Look for them first.
 
 Each says why, what was decided, what was not taken, and what it costs. The pull request has all measurements.
 
+### AmyGit looks at each folder once, and unpacks commits before it knows their order
+
+- **Why:** of 1.05 s for `git status` with 50,000 files, 0.97 were one thread that walked through all folders for new files, after others had asked about each tracked file. `git log --oneline` unpacks one commit after the other.
+- **Decision:** the index names all folders, so they are the list of work, with nothing to find out level by level and no lock. One `getattrlistbulk` for a folder answers what is changed, gone and new. For the history, only the order
+  needs one thread. Packs keep commits next to each other, so all threads unpack them and write their lines first. A wrong guess costs time only.
+- **Floor:** a C program that only walks over these folders takes as long as `amygit status`.
+- **What a fair comparison found:** with a commit-graph, `git rev-list --count` needed a tenth of the processor time of our first version. It never unpacks a commit. Now neither do we.
+- **Not taken:** to stop unpacking behind the subject of a commit. About a quarter less, but the checksum is at the end, and a damaged commit would look whole. Also listing folders for `-uno`: with nothing new to find, a question for each file costs less.
+- **No gain:** in the decoder, tables of 9 or 11 bits instead of 10, no index checks while making them, and sorting codes without a branch. Making tables is 40 % of the time for texts of 700 bytes, and stays that.
+- **Numbers:** in the [README of the app](../apps/git/README.md).
+
 ### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** for each `import()`, two tables say which modules it needs and which are there already. With a byte for each module they were the largest memory of a build with thousands of `import()`s, and

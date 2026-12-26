@@ -1,0 +1,154 @@
+//! Reads commits, and writes the line of each.
+import { Store } from "./objects"
+import { Name, isLess, parseName, sameDigits } from "./system"
+
+extern library "iconv"
+extern function iconv_open(to: Ptr<u8>, from: Ptr<u8>): i64
+extern function iconv(converter: i64, from: Ptr<Ptr<u8>>, left: Ptr<i64>, to: Ptr<Ptr<u8>>, room: Ptr<i64>): i64
+extern function iconv_close(converter: i64): i32
+extern function malloc(size: i64): Ptr<u8>
+extern function free(memory: Ptr<u8>): void
+
+export enum Shape { Count, Name, OneLine }
+
+/// What the line of a commit has. `least` is the number of digits, and `loose` the names of objects outside of packs.
+export struct Lines { shape: Shape, least: i64, loose: Name[] }
+
+/// Some commits. All values are in a few arrays, so that a commit needs no memory of its own.
+export struct Batch {
+  ids: i64[]
+  dates: i64[]
+  /// The numbers of the parents. Those that no pack has are -1 minus their place in `strangers`.
+  parents: i64[]
+  parentEnds: i64[]
+  strangers: Name[]
+  text: string
+  textEnds: i64[]
+}
+
+export function newBatch(): Batch { return { ids: [], dates: [], parents: [], parentEnds: [], strangers: [], text: "", textEnds: [] } }
+
+export function addCommit(store: Store, lines: Lines, id: i64, name: Name, text: string, mut batch: Batch) throws {
+  const broken = "a commit is broken"
+  // `tree`, 40 digits and a line break, and then the same for each parent.
+  if (!text.startsWith("tree ") || text.length < 46) throw new Error(broken)
+  let at = 46
+  while (at + 48 <= text.length && text.slice(at, at + 7) == "parent ") {
+    const parent = parseName(text.slice(at + 7, at + 47))
+    if (parent == null) throw new Error(broken)
+    const number = store.idOf(parent)
+    if (number >= 0) batch.parents.push(number)
+    else { batch.strangers.push(parent); batch.parents.push(-batch.strangers.length) }
+    at += 48
+  }
+  batch.ids.push(id)
+  batch.parentEnds.push(batch.parents.length)
+  batch.dates.push(dateOf(text, at))
+  if (lines.shape == Shape.Name) batch.text += `${name}\n`
+  else if (lines.shape == Shape.OneLine) {
+    batch.text += `${name}`.slice(0, digitsFor(store, lines, id, name))
+    batch.text += " "
+    const body = text.indexOf("\n\n", at - 1)
+    if (body != null) {
+      const encoding = encodingOf(text.slice(at, body + 1))
+      if (encoding == "") addSubject(text.slice(body + 2, text.length), mut batch.text)
+      else addSubject(inUtf8(text.slice(body + 2, text.length), encoding), mut batch.text)
+    }
+    batch.text += "\n"
+  }
+  batch.textEnds.push(batch.text.length)
+}
+
+/// The names of its parents.
+export function parentsOf(text: string): Name[] throws {
+  const parents: Name[] = []
+  for (let at = 46; at + 48 <= text.length && text.slice(at, at + 7) == "parent "; at += 48) {
+    const parent = parseName(text.slice(at + 7, at + 47))
+    if (parent == null) throw new Error("a commit is broken")
+    parents.push(parent)
+  }
+  return parents
+}
+
+/// When it was committed, in seconds since 1970. What is no date is 0, as in git.
+export function dateOf(text: string, start: i64): i64 {
+  if (!text.slice(start, text.length).startsWith("author")) return 0
+  const line = text.indexOf("\n", start)
+  if (line == null || !text.slice(line + 1, text.length).startsWith("committer")) return 0
+  const end = text.indexOf("\n", line + 1)
+  if (end == null) return 0
+  let at = end
+  while (at > line + 1 && text[at - 1] != ">") at -= 1
+  while (at < end && isSpace(text[at])) at += 1
+  let date = 0
+  for (; at < end && text[at] >= "0" && text[at] <= "9"; at++) date = date * 10 + (text[at] - "0") as i64
+  return date
+}
+
+function isSpace(c: u8): bool { return c == " " || c == "\t" || c == "\n" || c == "\r" }
+
+/// The lines up to the first empty one, as one line.
+function addSubject(message: string, mut out: string) {
+  const end = message.indexOf("\0") ?? message.length
+  let at = 0
+  let first = true
+  while (at < end) {
+    const lineEnd = message.indexOf("\n", at) ?? end
+    const stop = lineEnd < end ? lineEnd : end
+    let last = stop
+    while (last > at && isSpace(message[last - 1])) last -= 1
+    if (last == at) { if (!first) return }
+    else {
+      if (!first) out += " "
+      out += message.slice(at, last)
+      first = false
+    }
+    at = stop + 1
+  }
+}
+
+function encodingOf(head: string): string {
+  const at = head.indexOf("\nencoding ")
+  if (at == null) return ""
+  const name = head.slice(at + 10, head.indexOf("\n", at + 1) ?? head.length)
+  return name == "UTF-8" || name == "utf-8" || name == "UTF8" || name == "utf8" ? "" : name.clone()
+}
+
+/// A message in UTF-8, or as it is if that does not work.
+function inUtf8(text: string, encoding: string): string {
+  const to = "UTF-8\0"
+  const from = `${encoding}\0`
+  if (text == "") return ""
+  unsafe {
+    const converter = iconv_open(__address(to.bytes()[0]), __address(from.bytes()[0]))
+    if (converter == -1) return text.clone()
+    const size = text.length * 4 + 16
+    const room = malloc(size)
+    let input = __address(text.bytes()[0])
+    let left = text.length
+    let output = room
+    let free_ = size
+    const failed = iconv(converter, __address(input), __address(left), __address(output), __address(free_)) == -1 || left != 0
+    iconv_close(converter)
+    const result = failed ? text.clone() : __text(room, size - free_).clone()
+    free(room)
+    return result
+  }
+}
+
+/// How many digits tell this name from all others.
+function digitsFor(store: Store, lines: Lines, id: i64, name: Name): i64 {
+  let most = store.sharedDigits(id, name)
+  let low = 0
+  let high = lines.loose.length
+  while (low < high) {
+    const middle = (low + high) / 2
+    if (isLess(lines.loose[middle], name)) low = middle + 1
+    else high = middle
+  }
+  for (let i = low - 1; i <= low + 1; i++) if (i >= 0 && i < lines.loose.length && lines.loose[i] != name) {
+    const same = sameDigits(lines.loose[i], name)
+    if (same > most) most = same
+  }
+  return most + 1 > lines.least ? most + 1 : lines.least
+}

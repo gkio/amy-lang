@@ -1,0 +1,151 @@
+//! Git's commit-graph: the parents and dates of commits in one table, so that a walk need not unpack any of them.
+import { exists, writeOutput } from "fs"
+import { dateOf, parentsOf } from "./commit"
+import { Reader, Store, Type } from "./objects"
+import { Queue } from "./queue"
+import { Mapped, Name, bigEight, bigFour, isLess, mapFile, nameAt, pointer } from "./system"
+
+struct Graph {
+  file: Mapped
+  count: i64
+  /// Where the sums, the names, the commits and the further parents start.
+  sums: i64
+  names: i64
+  data: i64
+  edges: i64
+
+  nameOf(i: i64): Name { return nameAt(pointer(this.file.address), this.names + i * 20) }
+  date(i: i64): i64 {
+    const at = this.data + i * 36 + 28
+    return (bigFour(pointer(this.file.address), at) & 3) << 32 | bigFour(pointer(this.file.address), at + 4)
+  }
+  find(name: Name): i64 {
+    const bytes = pointer(this.file.address)
+    const first = (name.a >> 56) as i64
+    let low = first == 0 ? 0 : bigFour(bytes, this.sums + first * 4 - 4)
+    let high = bigFour(bytes, this.sums + first * 4)
+    while (low < high) {
+      const middle = (low + high) / 2
+      const here = this.nameOf(middle)
+      if (here == name) return middle
+      if (isLess(here, name)) low = middle + 1
+      else high = middle
+    }
+    return -1
+  }
+  /// Adds the parents of commit `i` to `out`, which is empty.
+  parents(i: i64, out: i64[]) throws {
+    const bytes = pointer(this.file.address)
+    const at = this.data + i * 36 + 20
+    const first = bigFour(bytes, at)
+    const second = bigFour(bytes, at + 4)
+    if (first != NONE) out.push(first)
+    if (second != NONE) {
+      if (second < MORE) out.push(second)
+      else for (let edge = this.edges + (second - MORE) * 4; this.edges > 0 && edge + 4 <= this.file.size; edge += 4) {
+        const parent = bigFour(bytes, edge)
+        out.push(parent & (MORE - 1))
+        if (parent >= MORE) break
+      }
+    }
+    for (const parent of out) if (parent >= this.count) throw new Error("the commit-graph is broken")
+  }
+}
+
+const NONE = 0x70000000
+const MORE = 0x80000000
+
+/// `null` if there is none, or one of a kind that this does not read. Then the commits are read themselves.
+export function openGraph(store: Store): Graph | null throws {
+  for (const folder of store.folders) {
+    const path = `${folder}/info/commit-graph`
+    if (!exists(path)) continue
+    const file = try mapFile(path)
+    const bytes = pointer(file.address)
+    // Version 1, with SHA-1, and no other graphs below it.
+    if (file.size < 1100 || bigFour(bytes, 0) != 0x43475048 || (bigFour(bytes, 4) & 0xffff00ff) != 0x01010000) return null
+    const chunks = bigFour(bytes, 4) >> 8 & 255
+    const graph: Graph = { file, count: 0, sums: 0, names: 0, data: 0, edges: 0 }
+    if (graph.file.size < 8 + (chunks + 1) * 12) return null
+    for (let i = 0; i < chunks; i++) {
+      const at = bigEight(bytes, 12 + i * 12) as i64
+      if (at <= 0 || at >= graph.file.size) return null
+      switch (bigFour(bytes, 8 + i * 12)) {
+        case 0x4f494446: graph.sums = at
+        case 0x4f49444c: graph.names = at
+        case 0x43444154: graph.data = at
+        case 0x45444745: graph.edges = at
+        default: { }
+      }
+    }
+    if (graph.sums == 0 || graph.names == 0 || graph.data == 0 || graph.sums + 1024 > graph.file.size) return null
+    graph.count = bigFour(bytes, graph.sums + 1020)
+    if (graph.names + graph.count * 20 > graph.file.size || graph.data + graph.count * 36 > graph.file.size) return null
+    return graph
+  }
+  return null
+}
+
+/// Prints the names of the commits that lead to `start`, or only counts them. A graph has the parents of all that it has, so
+/// only commits that are newer than it are read.
+export function walkGraph(store: Store, graph: Graph, start: Name, prints: bool, limit: i64): i64 throws {
+  const seen: u8[] = Array.withRoom(graph.count + 1)
+  for (let i = 0; i < graph.count; i++) seen.push(0)
+  const others = new Map<Name, i64>()
+  const names: Name[] = []
+  let reader = new Reader()
+  let queue = new Queue()
+  // For the number of all, any order will do.
+  const ordered = prints || limit >= 0
+  const stack: i64[] = []
+  const parents: i64[] = []
+  let out = ""
+  let count = 0
+  const first = numberOf(graph, start, others, names, seen)
+  seen[first] = 1
+  if (ordered) queue.add(0, first)
+  else stack.push(first)
+  while (count != limit) {
+    const id = ordered ? queue.take() : stack.pop()
+    if (id == null) break
+    count += 1
+    parents.clear()
+    if (id < graph.count) {
+      if (prints) { graph.nameOf(id).format(mut out); out += "\n" }
+      try graph.parents(id, parents)
+    } else {
+      const name = names[id - graph.count]
+      if (prints) out += `${name}\n`
+      const found = try reader.read(store, name)
+      if (found.type != Type.Commit) throw new Error(`object ${name} is no commit`)
+      for (const parent of try parentsOf(found.bytes.text())) parents.push(numberOf(graph, parent, others, names, seen))
+    }
+    for (const parent of parents) {
+      if (seen[parent] != 0) continue
+      seen[parent] = 1
+      if (!ordered) stack.push(parent)
+      else if (parent < graph.count) queue.add(graph.date(parent), parent)
+      else {
+        const found = try reader.read(store, names[parent - graph.count])
+        const text = found.bytes.text()
+        const above = try parentsOf(text)
+        queue.add(dateOf(text, 46 + above.length * 48), parent)
+      }
+    }
+    if (out.length > 1 << 18) { try writeOutput(out); out.clear() }
+  }
+  if (out != "") try writeOutput(out)
+  return count
+}
+
+function numberOf(graph: Graph, name: Name, others: Map<Name, i64>, names: Name[], seen: u8[]): i64 {
+  const at = graph.find(name)
+  if (at >= 0) return at
+  const known = others.get(name)
+  if (known != null) return known
+  const next = seen.length
+  others.set(name, next)
+  names.push(name)
+  seen.push(0)
+  return next
+}
