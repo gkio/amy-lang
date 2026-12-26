@@ -124,6 +124,10 @@ try:
                     git("config", key, value, cwd=root)
         if r.random() < 0.3: git("config", "color.status", r.choice(["always", "never"]), cwd=root)
         if r.random() < 0.1: git("config", "core.quotepath", "false", cwd=root)
+        if r.random() < 0.2:
+            # Starts at the worktree, wherever git runs.
+            git("config", "core.excludesfile", ".git/own", cwd=root)
+            with open(f"{root}/.git/own", "w") as f: f.write(r.choice(RULES))
         if r.random() < 0.3: git("gc", "-q", cwd=root)
         for _ in range(r.randrange(1, 4)):
             change(r, root)
@@ -133,7 +137,7 @@ try:
                 if some: git("add", "-f", "--", *some, cwd=root, check=False)
             if r.random() < 0.2: git("rm", "-rq", "--cached", "--ignore-unmatch", name(r), cwd=root, check=False)
             for words in WAYS:
-                result = ask(root, words, r.choice(folders(root)) if words[-1] in ("-s", "status") else root)
+                result = ask(root, words, r.choice(folders(root)) if "--porcelain" not in words and "-z" not in words else root)
                 if result is None: failed = True; break
                 if result: handed[result] = handed.get(result, 0) + 1
                 else: same += 1

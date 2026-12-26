@@ -4,6 +4,8 @@ import { systemError } from "system"
 
 extern function openat(folder: i32, path: Ptr<u8>, flags: i32, ...): i32
 extern function close(file: i32): i32
+extern function chdir(path: Ptr<u8>): i32
+extern function fchdir(folder: i32): i32
 extern function read(file: i32, to: Ptr<u8>, size: i64): i64
 extern function readlinkat(folder: i32, path: Ptr<u8>, to: Ptr<u8>, size: i64): i64
 extern function getattrlistbulk(folder: i32, wanted: Ptr<u32>, to: Ptr<u8>, size: i64, options: u64): i32
@@ -88,8 +90,8 @@ export function mapFile(path: string): Mapped throws {
   // `struct stat` of macOS has the size in its thirteenth 8 bytes.
   let about: i64[18]
   unsafe {
-    // -2 is AT_FDCWD, and 0x1000000 O_CLOEXEC.
-    const file = openat(-2, __address(name.bytes()[0]), 0x1000000)
+    // O_CLOEXEC.
+    const file = openat(HERE, __address(name.bytes()[0]), 0x1000000)
     if (file < 0) throw systemError("cannot open", path)
     if (fstat(file, __address(about[0]) as Ptr<u8>) != 0 || about[12] == 0) {
       close(file)
@@ -110,10 +112,26 @@ export function isFolder(path: string): bool {
   unsafe { return stat(__address(name.bytes()[0]), __address(about[0]) as Ptr<u8>) == 0 && (about[0] >> 32 & 0xf000) == 0x4000 }
 }
 
-/// Opens a folder of the worktree to name files from there, or returns -1.
-export function openFolder(path: string): i32 {
-  const name = `${path}\0`
-  unsafe { return openat(-2, __address(name.bytes()[0]), 0x1100000) }
+/// AT_FDCWD: paths start at the current folder.
+const HERE: i32 = -2
+
+/// Goes to a folder, and back at the end. With paths that start at an open folder instead, each question locks that folder,
+/// so all threads wait for one another.
+export struct Visit {
+  _back: i32
+
+  static to(path: string, isHere: bool): Visit throws {
+    if (isHere) return { _back: -1 }
+    const names = [".\0", `${path}\0`]
+    unsafe {
+      // O_DIRECTORY and O_CLOEXEC.
+      const back = openat(HERE, __address(names[0].bytes()[0]), 0x1100000)
+      if (back < 0) throw handOver("the current folder cannot be opened")
+      if (chdir(__address(names[1].bytes()[0])) != 0) { close(back); throw handOver("the worktree cannot be opened") }
+      return { _back: back }
+    }
+  }
+  mut drop() { unsafe { if (this._back >= 0) { fchdir(this._back); close(this._back) } } }
 }
 
 // ---- Folders ----
@@ -139,12 +157,12 @@ export struct Listing {
     }
   }
 
-  /// `path` starts at the folder `root`. No part of it may be a link. Returns false if there is no such folder.
-  mut open(root: i32, path: string): bool throws {
+  /// No part of `path` may be a link. Returns false if there is no such folder.
+  mut open(path: string): bool throws {
     this.close()
     const name = path == "" ? ".\0" : `${path}\0`
     // O_DIRECTORY, O_CLOEXEC and O_NOFOLLOW_ANY.
-    unsafe { this._folder = openat(root, __address(name.bytes()[0]), 0x100000 | 0x1000000 | 0x20000000) }
+    unsafe { this._folder = openat(HERE, __address(name.bytes()[0]), 0x100000 | 0x1000000 | 0x20000000) }
     this._left = 0
     this._count = 0
     if (this._folder >= 0) return true
@@ -206,12 +224,12 @@ export struct Listing {
 /// What the system says about one file.
 export struct About { kind: Kind, modified: i64, modifiedRest: i64, changed: i64, changedRest: i64, owner: i64, group: i64, mode: i64, inode: i64, size: i64 }
 
-/// `null` if there is none, or if a link leads there. `path` starts at the folder `root`.
-export function askAbout(root: i32, path: string): About | null {
+/// `null` if there is none, or if a link leads there.
+export function askAbout(path: string): About | null {
   const name = `${path}\0`
   let found: i64[18]
   // AT_SYMLINK_NOFOLLOW_ANY.
-  unsafe { if (fstatat(root, __address(name.bytes()[0]), __address(found[0]) as Ptr<u8>, 0x800) != 0) return null }
+  unsafe { if (fstatat(HERE, __address(name.bytes()[0]), __address(found[0]) as Ptr<u8>, 0x800) != 0) return null }
   const mode = found[0] >> 32 & 0xffff
   const type = mode >> 12
   return {
@@ -310,14 +328,14 @@ export struct Hash {
 export struct Blob { name: Name, returns: bool }
 
 /// `null` if the file has gone, or has another size by now.
-export function hashFile(root: i32, path: string, size: i64): Blob | null {
+export function hashFile(path: string, size: i64): Blob | null {
   const name = `${path}\0`
   let hash = new Hash()
   hash.addText(`blob ${size}\0`)
   let returns = false
   let done = 0
   unsafe {
-    const file = openat(root, __address(name.bytes()[0]), 0x1000000)
+    const file = openat(HERE, __address(name.bytes()[0]), 0x1000000)
     if (file < 0) return null
     const room = 1 << 17
     const buffer = malloc(room)
@@ -335,11 +353,11 @@ export function hashFile(root: i32, path: string, size: i64): Blob | null {
 }
 
 /// What a link of the worktree is called as a blob.
-export function hashLink(root: i32, path: string): Name | null {
+export function hashLink(path: string): Name | null {
   const name = `${path}\0`
   unsafe {
     let room: u8[4096] = __uninit()
-    const size = readlinkat(root, __address(name.bytes()[0]), __address(room[0]), 4096)
+    const size = readlinkat(HERE, __address(name.bytes()[0]), __address(room[0]), 4096)
     if (size < 0) return null
     let hash = new Hash()
     hash.addText(`blob ${size}\0`)

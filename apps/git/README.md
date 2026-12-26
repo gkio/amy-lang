@@ -19,14 +19,15 @@ one thread suffers more from that than one with ten, so the times flatter `amygi
 | | git, ms | amygit, ms | git, CPU ms | amygit, CPU ms | git, MB | amygit, MB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `status`, 50,001 files | 462 | 100 | 491 | 376 | 17 | 9 |
-| `status -uno`, the same | **62** | 70 | 296 | 284 | 18 | 9 |
+| `status -uno`, the same | 67 | **61** | 288 | 245 | 19 | 9 |
 | `log --oneline`, 83,404 commits of git | 3,958 | 112 | 845 | 445 | 71 | 63 |
 | `log --oneline -n 10`, the same | 20 | 16 | 9 | 7 | 7 | 5 |
 | `rev-list HEAD`, the same | 2,844 | 157 | 747 | 466 | 69 | 59 |
 | `rev-list HEAD` with a commit-graph | 251 | 28 | 131 | 18 | 22 | 7 |
 | `rev-list --count HEAD` with a commit-graph | 46 | 18 | 36 | 9 | 21 | 5 |
 
-`status -uno` is slower than git, by 13 % in 86 rounds. Twenty threads instead of ten, as git has, change nothing about that. Why is not known.
+`status -uno` has little to gain: both programs mostly wait for macOS, which has to say something about each file. Its row was measured
+later than the others, in 180 rounds with 50,001 files in 4,220 folders.
 
 ## Why it is faster
 

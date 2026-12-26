@@ -91,6 +91,18 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **No gain:** in the decoder, tables of 9 or 11 bits instead of 10, no index checks while making them, and sorting codes without a branch. Making tables is 40 % of the time for texts of 700 bytes, and stays that.
 - **Numbers:** in the [README of the app](../apps/git/README.md).
 
+### `amygit status -uno` asks from the current folder, not from an open one
+
+- **Why:** it took 12 % longer than git and 15 % more time in the kernel, for the same 50,001 questions on half as many threads. All threads named the files from one open folder (`fstatat(root, path)`). For that,
+  macOS looks up the descriptor and takes and gives back a reference to that folder, each time under its lock ([`nameiat`](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c)), so ten
+  threads wait for one another. An open folder for each thread does not help, since the lock belongs to the folder and not to the descriptor. Git goes to the worktree and uses `lstat`.
+- **Decision:** go to the worktree as git does, and back at the end, since the real git may have to run from where we were. The rest of `status` names its files the same way.
+- **Floor:** a C program with nothing but these questions, 10 threads, medians in turns: from an open folder 62.8 ms (311 in the kernel), the same with one for each thread 61.2 (303), from the current folder 49.5 (236).
+- **Not taken:** `pthread_fchdir_np`, a current folder for each thread: 49.6, and it is no public function. 6, 8 or 20 threads: 54.9, 50.3 and 49.9 ms. As many parts as threads, as git has them, instead of 384 files each: 52.9. Opening each
+  folder and asking for bare names, or `getattrlistbulk`: 76 and 48 % more time in the kernel than `lstat`.
+- **Also fixed:** a relative `core.excludesfile` starts at the worktree, also when `status` runs in a folder of it.
+- **Numbers:** 180 rounds in turns, git 67.1 ms: 79.9 → 61.4 ms, in the kernel 292 → 229 ms. Plain `status` opens only folders, of which there are few: the same.
+
 ### AmyBuild plans its chunks with one bit for each module ([#45](https://github.com/gkio/amy-lang/issues/45))
 
 - **Why:** for each `import()`, two tables say which modules it needs and which are there already. With a byte for each module they were the largest memory of a build with thousands of `import()`s, and
@@ -1306,7 +1318,7 @@ Do not start again without new facts.
 | Telling LLVM in every function that a length is not negative | blending two pictures 179 → 335 M cycles, copying what is not clear 160 → 235, `sieve` 566 → 598 with 19 % fewer instructions. In blending, LLVM turns the check of `top[i * 4 + 3]` into `i != length / 4` and no longer sees that it covers `top[i * 4 + k]`. Rust with plain indexes takes 394 as well. `llvm.assume`, a parameter with the highest bit cleared, and `-disable-lftr` lose as well, or most of the gain. An upper limit adds nothing |
 | Proofs that remove bounds checks | leaving out all of them gains at most 5 % |
 | Opening files by a short path, `openat` or `chdir`, or with ten threads instead of four | 5,000 files take 46 to 51 ms either way |
-| Asking for dates by a short path: `fstatat`, `chdir` or `getattrlistat` | 120,000 places take 95 ms with four threads by whole paths, and 129, 100 and 128 ms so |
+| Asking for dates by a short path: `fstatat`, `chdir` or `getattrlistat` | 120,000 places take 95 ms with four threads by whole paths, and 129, 100 and 128 ms so. With `fstatat`, all threads [wait for one lock](#amygit-status--uno-asks-from-the-current-folder-not-from-an-open-one) |
 | Asking FSEvents which files changed since the last run | it [loses changes](#amyrepo-runs-tasks-and-mostly-does-not-118), also with a file that is written last |
 | Reuse the memory for `xs = xs.map(f)` | the same time, only the peak falls |
 | Swiss tables for `Map`, guessing the target of indirect calls, passing small structs as fields, columns instead of rows | no gain that repeats. The numbers are in the last comments of [#68](https://github.com/gkio/amy-lang/issues/68) to [#75](https://github.com/gkio/amy-lang/issues/75) |
