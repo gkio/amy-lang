@@ -92,7 +92,8 @@ try group.thread(changes => {
   }
 }, syncs)
 
-try serve(port, request => {
+// The first part of each address is the key, and what follows it says what to do, with any method.
+try serve(port, app => app.all("/*", request => {
   const path = request.path()
   const slash = path.indexOf("/", 1) ?? path.length
   if (!sameKey(path.slice(1, slash), key)) return Response.html(login, path == "/" ? 200 : 404)
@@ -121,4 +122,4 @@ try serve(port, request => {
     printError(e)
     return { body: `this is changed, but could not be saved: ${e.message}\n`, status: 500 }
   }
-}, { address: (words.at(2) ?? "127.0.0.1").clone(), listening: port => printError(`The board is on port ${port}`) })
+}), { address: (words.at(2) ?? "127.0.0.1").clone(), listening: port => printError(`The board is on port ${port}`) })

@@ -164,19 +164,16 @@ const store = orders.sender()
 const group = new Group()
 group.task(own => keep(own), orders)
 
-try serve(8080, request => {
-  const set = request.match("POST /keys/:key")
-  if (set != null) {
-    try store.send({ key: set.get("key").clone(), value: request.body().clone() })
+try serve(8080, app => {
+  app.post("/keys/:key", request => {
+    try store.send({ key: request.param("key"), value: request.body().clone() })
     return { status: 204 }
-  }
-  const get = request.match("GET /keys/:key")
-  if (get != null) {
-    const value = try ask(store, get.get("key"))
-    if (value != null) return Response.json({ value } as Found)
-  }
-  if (request.match("GET /slow") != null) { try sleep(500); return { body: "done" } }     // nobody else waits for this
-  return { body: "Not found", status: 404 }
+  })
+  app.get("/keys/:key", request => {
+    const value = try ask(store, request.param("key"))
+    return value == null ? { status: 404 } : Response.json({ value } as Found)
+  })
+  app.get("/slow", () => { try sleep(500); return Response.text("done") })     // nobody else waits for this
 }, { listening: port => print(`http://127.0.0.1:${port}`) })
 ```
 
@@ -184,29 +181,30 @@ Without waiting inside of requests, a loop is simpler, and it can change ordinar
 after the other:
 
 ```ts
-import { Server } from "http"
+import { Response, Server } from "http"
 
 let server = try new Server(8080)
 let visits = 0
 while (true) {
-  const request = server.next()
-  visits += 1
-  if (request.path() == "/") server.respond(request, { body: `Visit ${visits}` })
-  else server.respond(request, { body: "Not found", status: 404 })
+  server.answer(app => {                               // waits for one request, and answers it
+    app.get("/", () => { visits += 1; return Response.text(`Visit ${visits}`) })
+  })
 }
 ```
 
-- `serve(port, handler, options = {})` with `ServeOptions`: `address: "0.0.0.0"` lets others connect, `patience: 60000` milliseconds for a client to send its next
+- An `App` has `get`, `post`, `put`, `patch`, `delete`, `all(path, handler)`, `on(method, path, handler)`, `files("/assets/*", "public")`,
+  `use(request => allowed ? null : { status: 401 })` and `header(name, value)` for what comes after it. The first route that fits answers. 404 and 405 come by themselves.
+- **The function with the routes runs for each request.** Open files, make a `Mutex` and count outside of it.
+- `serve(port, routes, options = {})` with `ServeOptions`: `address: "0.0.0.0"` lets others connect, `patience: 60000` milliseconds for a client to send its next
   request or take an answer, `largestBody` in bytes, `listening: port => ...` once it is ready. Port 0 takes a free one. `EADDRINUSE`: the port is taken.
-- A `Request` has `match("GET /users/:id")`, which returns a `Match` with `get("id")`, or `null`; `/files/*` has `get("*")`. `query(name)`, `form(name)`, `cookie(name)` and
+- A `Request` has `param("id")` for the route `/users/:id`, and `param("*")` for `/files/*`. `query(name)`, `form(name)`, `cookie(name)` and
   `header(name)` return a text or `null`, `const user: User = try request.json()` the body as a type. `method()`, `url()`, `path()` and `body()` are as they were sent, and
   `address()` is that of the client.
 - A handler returns a `Response`: `{ body: "", status: 200, type: "text/plain; charset=utf-8", headers: [["x-name", "value"]] }`, of which all can be left out, or
-  `Response.json(value, 201)`, `Response.html(text)`, `Response.redirect("/login")`, `try Response.file("a.pdf")`, or `files("public", asset.get("*"))` for a folder.
+  `Response.text(text)`, `Response.json(value, 201)`, `Response.html(text)`, `Response.redirect("/login")`, `try Response.file("a.pdf")`, or `files("public", request.param("*"))` for a folder.
 - `headers: [cookie("session", id, { maxAge: 86400, secure: true })]` sets a cookie, see `CookieOptions`.
-- To add the same headers to all, wrap the handler: `let response = route(request); response.headers.push(["access-control-allow-origin", "*"]); return response`.
 - If a handler fails, the answer has the status 500 and the error is printed. `throw new Error("no such column", "BAD_REQUEST")` gives 400 with that message.
-- In pieces, such as events: `(request, mut reply) => { try reply.start({ type: "text/event-stream" }); try reply.write("data: 1\n\n"); return {} }`. `reply` is a `Reply`.
+- In pieces, such as events: `(request, reply) => { try reply.start({ type: "text/event-stream" }); try reply.write("data: 1\n\n"); return {} }`. `reply` is a `Reply`.
 - `encodeURIComponent(text)` and `decodeURIComponent(text)` are for parts of addresses.
 - HTTP/1.1 only. No HTTPS or compression: put another server in front.
 

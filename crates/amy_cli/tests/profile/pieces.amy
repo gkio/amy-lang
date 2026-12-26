@@ -1,6 +1,6 @@
 // Both servers get a request with a head of 10,000 bytes and a body in 50 pieces.
 import { Channel } from "channels"
-import { Server, serve } from "http"
+import { Response, Server, serve } from "http"
 import { connectTo } from "net"
 import { Group, sleep } from "tasks"
 
@@ -15,8 +15,7 @@ function upload(port: i64) throws {
 
 // The server goes away at the end, and sends its last answer then.
 function answerOne(own server: Server) {
-  const request = server.next()
-  server.respond(request, { body: request.body().clone() })
+  server.answer(app => { app.post("/", request => Response.text(request.body().clone())) })
 }
 
 function oneByOne() throws {
@@ -33,7 +32,7 @@ function atOnce() throws {
   const group = new Group()
   try group.task(own => {
     let tells = own
-    try serve(0, request => ({ body: request.body().clone() }), { listening: port => { try { tells.send(port) } catch {} } })
+    try serve(0, app => { app.post("/", request => Response.text(request.body().clone())) }, { listening: port => { try { tells.send(port) } catch {} } })
   }, ready)
   try upload(try ports.receive() ?? 0)
   try group.cancel()
