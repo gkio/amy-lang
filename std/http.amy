@@ -6,13 +6,18 @@
 //! rest of an answer.
 //!
 //! With `answer`, each connection has a light task, and the program answers many requests at the same time. A connection
-//! has buffers of its own, and lets go of large ones when it has nothing to do.
+//! has buffers of its own, and lets go of large ones when it has nothing to do. One that is silent for longer has no task either:
+//! see `http/resting`.
 
+import { Channel } from "channels";
+import { Resting, Tired, bellOf, exchange, resting, tell } from "http/resting";
 import { Watcher, watcher } from "http/system";
 import { Listener, Socket, watched } from "net";
 import { File, openEar } from "net/sockets";
+import { Mutex } from "shared";
 import { Group, sleep } from "tasks";
-import { shouldStop } from "threads/pool";
+import { poll, sourceOf } from "threads/poller";
+import { amy_pointer, shouldStop } from "threads/pool";
 
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
@@ -32,6 +37,11 @@ function leastPart(): i64 { return 1 << 16; }
 function largestCopy(): i64 { return 1 << 12; }
 /// So many milliseconds a connection keeps the memory of a large request for the next one. Whoever sends many of them goes on by then.
 function soon(): i64 { return 100; }
+/// How many milliseconds are between two looks at who is silent. Whoever is at two of them has no task until the next request, which then
+/// takes about 0.04 ms more of a processor. So this is long for those who ask again and again, but short next to `patience`. If that is less than
+/// `leastPause` allows, no connection rests.
+function pauseOf(patience: i64): i64 { return patience / 16 < 1000 ? patience / 16 : 1000; }
+function leastPause(): i64 { return 50; }
 
 // ---- requests ----
 
@@ -285,8 +295,24 @@ export struct Server {
   /// After that, its connection is closed. Otherwise silent ones would keep all that the system allows.
   own answer<E>(handler: (request: Request) => Answer throws E, patience: i64 = 60000) throws {
     let ear = listenerOf(mut this);
+    const all = resting(pauseOf(patience) >= leastPause());
+    const rests = all.queue >= 0;
+    const queue = all.queue;
+    const events = all.events;
+    const clients = new Mutex(all);
+    const starts = new Channel<bool>(1);
+    const start = starts.sender();
     const group = new Group();
-    while (true) group.task(socket => { talk(mut socket, handler, patience); }, try nextClient(mut ear));
+    if (rests) {
+      group.task(own => { lookAfter(own, clients, patience); }, starts);
+      group.task(() => { wakeUp(queue, events, clients, handler, patience); });
+    }
+    while (true) {
+      const socket = try nextClient(mut ear);
+      const first = clients.use(all => all.enter(socket));
+      if (first && rests) try start.send(true);
+      group.task(own => { talk(own, clients, handler, patience, rests); }, socket);
+    }
   }
 
   /// `headOnly` leaves out the body, but not its length.
@@ -468,9 +494,67 @@ function nextClient(mut ear: Listener): Socket throws {
   }
 }
 
-/// Answers all requests of one connection. When it breaks, or the server ends, nobody is left to tell.
-function talk<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64) {
-  try { try answerAll(mut socket, handler, patience); } catch (gone) {}
+/// Answers the requests of one connection, until it has nothing more to say for now. When it breaks, or the server ends, nobody is
+/// left to tell.
+function talk<E>(own socket: Socket, clients: Mutex<Resting>, handler: (request: Request) => Answer throws E, patience: i64, rests: bool) {
+  const number = socket._file.number;
+  let here: Socket | null = socket;
+  let canRest = rests;
+  try {
+    while (here != null) {
+      const silent = try answerAll(mut here, handler, patience, canRest);
+      if (!silent) break;
+      clients.use(all => { all.rest(mut here); });
+      // If it is still here, it waits as if there was no list.
+      canRest = false;
+    }
+  } catch (gone) {}
+  if (here != null) clients.use(all => { all.leave(number); });
+}
+
+/// Gives connections that rest a task again when their clients go on.
+function wakeUp<E>(queue: i32, events: i64, clients: Mutex<Resting>, handler: (request: Request) => Answer throws E, patience: i64) {
+  unsafe {
+    const news = amy_pointer(events) as Ptr<i64>;
+    const group = new Group();
+    let ready: Socket[] = [];
+    let bell = bellOf(queue);
+    let seen = bell.count();
+    while (bell.wait(seen)) {
+      seen = bell.count();
+      while (true) {
+        const count = poll(queue, news, 0);
+        if (count == 0) break;
+        clients.use(all => { for (let i = 0; i < count; i++) all.take(sourceOf(news, i), mut ready); });
+        while (true) {
+          const socket = ready.pop();
+          if (socket == null) break;
+          group.task(own => { talk(own, clients, handler, patience, true); }, socket);
+        }
+      }
+    }
+    // The server ends. These do not wait for the answers that handlers are busy with.
+    clients.use(all => { all.end(mut ready); });
+    while (ready.length > 0) ready.pop();
+  }
+}
+
+/// Looks for connections that are silent: whoever has a task can rest, and whoever rests for too long is closed.
+function lookAfter(own starts: Channel<bool>, clients: Mutex<Resting>, patience: i64) {
+  let late: Socket[] = [];
+  let tired: Tired[] = [];
+  try {
+    while (true) {
+      const some = clients.use(all => all.look(patience, mut late, mut tired));
+      while (late.length > 0) late.pop();
+      while (true) {
+        const next = tired.pop();
+        if (next == null) break;
+        tell(next);
+      }
+      if (some) try sleep(pauseOf(patience)); else { const more = try starts.receive(); if (more == null) return; }
+    }
+  } catch (end) {}
 }
 
 /// Receives the beginning of the next request if it comes soon.
@@ -506,7 +590,8 @@ function sendAll(mut socket: Socket, answers: string, patience: i64) throws {
   }
 }
 
-function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64) throws {
+/// Returns true if the client has nothing to say for now, which only happens if `canRest`, and false if the connection is over.
+function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer throws E, patience: i64, canRest: bool): bool throws {
   let request: Request = { _text: "", _start: 0, _head: refuse(0), _number: 0 };
   let answers = "";
   let second = 0;
@@ -525,11 +610,18 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
         empty(mut answers);
         if (large) request._text._clear();
         if (large && comesSoon(mut socket, mut request._text)) request._head = readHead(request._text); else empty(mut request._text);
+        if (canRest && request._text.length == 0) {
+          request._start = 0;
+          // Without a time limit: somebody looks after those that are silent.
+          const count = try socket._readSoon(mut request._text);
+          if (count <= 0) return count < 0;
+          continue;
+        }
       }
       else if (request._start > 0) request._text = request._text.slice(request._start, request._text.length).clone();
       request._start = 0;
       const complete = try receiveRest(mut socket, mut request, patience);
-      if (!complete) return;
+      if (!complete) return false;
     }
     const status = request._head.status;
 
@@ -565,7 +657,7 @@ function answerAll<E>(mut socket: Socket, handler: (request: Request) => Answer 
   try group.limit(patience);
   while (true) {
     empty(mut request._text);
-    if (try socket.read(mut request._text) == 0) return;
+    if (try socket.read(mut request._text) == 0) return false;
   }
 }
 
@@ -637,15 +729,6 @@ function dateText(time: i64): string {
 }
 
 function twoDigits(n: i64): string { return n < 10 ? `0${n}` : `${n}`; }
-
-/// Exchanges two texts without copying them.
-function exchange(mut a: string, mut b: string) {
-  unsafe {
-    let kept = __read(a);
-    __write(a, __read(b));
-    __write(b, kept);
-  }
-}
 
 /// Starts a server. It fails if the port is taken, with the code "EADDRINUSE", or if the address is not one of
 /// this computer. Only programs on this computer can connect, unless `address` is `"0.0.0.0"`.

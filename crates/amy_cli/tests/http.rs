@@ -626,6 +626,43 @@ fn idle_connections_keep_no_large_buffers() {
     server.stop();
 }
 
+/// Most connections say nothing most of the time. After a while they have no task any more, so the next ones use the same stacks again,
+/// of which the handler needs 190 KB here. That changes nothing for the clients: some go on, some leave, and some take too long.
+#[test]
+fn silent_connections_need_no_stack() {
+    let deep = "function deep(n: i64): i64 {\n  if (n == 0) return 1;\n  const parts = [n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7];\n  return parts[deep(n - 1) % 8] % 8;\n}\n";
+    let ends = "return { body: text, status: 201, type: \"text/html\" };\n    }";
+    let program = AT_ONCE.replace(ends, &format!("if (path == \"/deep\") return {{ body: `${{deep(2400)}}` }};\n      {ends}, 4000"));
+    let server = Server::start_with("silence", &format!("{deep}{program}"), &[], &[("AMY_WORKERS", "1")]);
+    let before = server.memory();
+    let ask = |stream: &mut BufReader<TcpStream>| {
+        stream.get_mut().write_all(b"GET /deep HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(read_answer(stream).1.len(), 1);
+    };
+    let mut silent = Vec::new();
+    let mut start = Instant::now();
+    for _ in 0..3 {
+        start = Instant::now();
+        let mut streams: Vec<_> = (0..30).map(|_| BufReader::new(server.connect())).collect();
+        streams.iter_mut().for_each(ask);
+        silent.push(streams);
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+    // 30 stacks are 6 MB, and 90 would be 18.
+    let grown = server.memory().saturating_sub(before);
+    assert!(grown < 11_000, "{grown} KB for 90 connections that say nothing");
+
+    let mut streams = silent.pop().unwrap();
+    let mut late = streams.split_off(20);
+    drop(streams.split_off(10));
+    streams.iter_mut().for_each(ask);
+    for stream in &mut late {
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0, "a silent connection gets something");
+    }
+    assert!((4000..18_000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+    server.stop();
+}
+
 /// With `next`, all connections share a buffer, and a few bytes can ask for a lot.
 #[test]
 fn keeps_only_what_clients_are_too_slow_for() {

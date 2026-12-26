@@ -405,6 +405,19 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Numbers:** 1,000 idle connections that fetched 1 MB each: 968 → 12 MiB. On a quiet Linux server, 9 runs in turns, cycles for each request: 40 answers of 1 MB at once -28 %,
   uploads of 1 MB -4 % and of 16 MB +1 %. 2,000 answers of 13 B and up to 100 of 60 kB at once need the same instructions within 3 %, and their cycles differ by more from run to run.
 
+### A silent connection has no task
+
+- **Why:** each connection of `server.answer` had a light task that waited for the next request. That keeps at least one page of stack, 16 KB on a Mac, and all that the deepest call of the handler ever used.
+- **Decision:** after 1 to 2 seconds of silence the task ends, and only the socket stays, in a list. The system reports when it can be read again, and then it gets a new task. One task looks through
+  all connections each second, instead of a time limit for each of them.
+- **Rejected:** *resting after 0.1 s*, with a time limit for each wait. It saves memory sooner, but a request after such a pause takes twice the processor time, and clients that ask twice a second are common. *Accepting in a light task too*:
+  not needed for this.
+- **Numbers** (M1 Max, busy, one to three runs each, both with [shared stacks](#threads-share-the-stacks-they-are-done-with)): 16,000 idle connections 322 → 40 to 45 MB, 8,000 that came one after another 162 → 10 to 13. 300 whose handler used 190 KB of stack 59 → 20. Requests one after
+  another, with a pause of 1 ms, and with new connections need the same instructions within 3 %.
+- **What it costs:** a request after 2 to 3 seconds of silence takes 57 → 81 to 95 µs of a processor, since a task ends and another one begins. Without the shared stacks, that would also leave more and more of them. Looking takes 0.07 ms a second for 16,000 connections. A silent connection is closed up to a sixteenth
+  of `patience` later than before, at most about 2 s, never earlier. A server is 34 KB larger. If `patience` is less than 0.8 s, nothing rests.
+- **Not measured:** Linux. A page is 4 KB there, so it should be about 8 KB for each connection with a small handler.
+
 ### Each `bool` of an array is a byte ([#98](https://github.com/gkio/amy-lang/pull/98), [#164](https://github.com/gkio/amy-lang/issues/164))
 
 - **Why:** items were read and written as `i1`. LLVM handles many bytes at once, but single bits one by one. So every loop over a `bool[]` took one item at a time.
@@ -536,7 +549,7 @@ for (let i = 0; i < xs.length; i++) { const x = xs[i]; if (on[i] != 0) s += x } 
 ### 15. Memory
 
 - **A union is as large as its largest member**, in each item. A million `Ping` of 8 bytes in a `(Ping | User)[]` take 191 MB, and at most 10 as `Ping[]`. Rust does the same. Boxes for members that are much larger than the others would fix it, for one allocation each.
-- **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls.
+- **A light task that waits keeps its deepest stack:** 126 KB instead of 17 after a recursion of 800 calls. Silent connections of `server.answer` do not any more, since they have no task.
 - **Freeing at the end** is 14 to 57 % on top for programs that only build data. What only frees memory could be left out at the end of the program.
 - **`print(text)` of a whole file** needs twice the memory of `writeOutput`.
 
@@ -605,7 +618,7 @@ No need to look again, unless something there has changed.
 ## Never checked
 
 - Most of the findings on Linux and x86-64. What was checked there says so.
-- Networks with loss, more than 8,000 connections, handlers with tasks of their own while many connections are idle.
+- Networks with loss, more than 16,000 connections, handlers with tasks of their own while many connections are idle.
 - Time on the graphics processor, real windows, many images, text from right to left.
 - False sharing between `Atomic`s, groups in groups in groups, a mutex with 10,000 system threads.
 - A disk that has nothing in memory yet, and network drives.

@@ -8,7 +8,7 @@ import { File, newSocket, openEar, placeOf } from "net/sockets";
 import { systemError } from "system";
 import { lastError, mustWait } from "system/errors";
 import { cancellation, usePool } from "threads/pool";
-import { CLOSED, DONE, Side, Source, freeSource, isOver, newSource, signalsOf, takeTurn, waitForSide } from "threads/light";
+import { CLOSED, DONE, LATE, Side, Source, freeSource, isOver, newSource, signalsOf, takeTurn, waitForSide } from "threads/light";
 
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
 extern function connect(file: i32, address: Ptr<u8>, size: i32): i32;
@@ -102,6 +102,14 @@ export struct Socket {
   /// Adds what has arrived to the end of `text`, and waits if that is nothing. Returns how many bytes, or 0 once the
   /// other side sends no more.
   mut read(mut text: string): i64 throws {
+    while (true) {
+      const count = try this._readSoon(mut text);
+      if (count >= 0) return count;
+    }
+  }
+
+  /// The same, but returns less than 0 if somebody ends the wait with `LATE`.
+  mut _readSoon(mut text: string): i64 throws {
     unsafe {
       const me = usePool();
       takeTurn(me);
@@ -123,7 +131,8 @@ export struct Socket {
           if (why == 4) continue;
           if (!mustWait(why)) throw systemError("cannot read from", "a connection");
         }
-        try waitFor(mut this, side, seen);
+        const news = try waitFor(mut this, side, seen);
+        if (!news) return -1;
       }
     }
   }
@@ -167,9 +176,11 @@ export struct Socket {
 /// Takes over a file that never lets a thread wait.
 export function watched(own file: File): Socket { return { _file: file, _source: newSource(usePool()), _empty: -1, _room: 2048 }; }
 
-function waitFor(mut socket: Socket, side: Ptr<Side>, seen: i64) throws {
+/// Returns false if somebody ended the wait with `LATE`: then there is nothing new, and whoever wants to can wait again.
+function waitFor(mut socket: Socket, side: Ptr<Side>, seen: i64): bool throws {
   flush();
   const reason = waitForSide(usePool(), socket._file.number as i32, socket._source, side, seen);
   if (reason == CLOSED) throw systemError("cannot watch", "a connection");
-  if (reason != DONE) throw cancellation();
+  if (reason != DONE && reason != LATE) throw cancellation();
+  return reason == DONE;
 }
