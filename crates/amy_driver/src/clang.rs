@@ -1,6 +1,5 @@
 //! `clang`, which turns LLVM IR into programs.
 use amy_codegen::Mode;
-use amy_codegen::units::Unit;
 use amy_common::look;
 use amy_common::target::Target;
 use std::ffi::OsString;
@@ -98,27 +97,10 @@ pub fn finish(mut clang: Child, ir: &str) -> Result<(), String> {
     end(clang, written)
 }
 
-/// Compiles the units of a program at the same time, each into a file next to `output`, and has `linker` make `output` of them.
-pub fn finish_units(mode: Mode, units: &[Unit], linker: &mut Command, output: &Path, libraries: &[String]) -> Result<(), String> {
-    let objects: Vec<PathBuf> = (0..units.len()).map(|unit| format!("{}.{unit}.o", output.display()).into()).collect();
-    let started: Vec<_> = objects.iter().map(|object| start(command(mode).arg("-c"), object, &[])).collect();
-    // It reads everything before it starts to work, so none of them waits for long.
-    let given = started.into_iter().zip(units).map(|(clang, unit)| {
-        let mut clang = clang?;
-        let mut input = clang.stdin.take().expect("`start` makes a pipe");
-        let written = unit.iter().try_for_each(|part| input.write_all(part.as_bytes()));
-        Ok((clang, written))
-    });
-    let given: Vec<Result<_, String>> = given.collect();
-    let ended: Vec<Result<(), String>> = given.into_iter().map(|given| given.and_then(|(clang, written)| end(clang, written))).collect();
-    let made = ended.into_iter().collect::<Result<(), String>>().and_then(|()| {
-        let linker = linker.args(&objects).arg("-o").arg(output).args(link_arguments(libraries)).stdin(Stdio::null()).stderr(Stdio::piped()).spawn();
-        end(linker.map_err(|e| look::error(&format!("cannot run clang: {e}")))?, Ok(()))
-    });
-    for object in &objects {
-        let _ = std::fs::remove_file(object);
-    }
-    made
+/// Has `linker` make `output` of several object files.
+pub fn link_all(linker: &mut Command, objects: &[PathBuf], output: &Path, libraries: &[String]) -> Result<(), String> {
+    let linker = linker.args(objects).arg("-o").arg(output).args(link_arguments(libraries)).stdin(Stdio::null()).stderr(Stdio::piped()).spawn();
+    end(linker.map_err(|e| look::error(&format!("cannot run clang: {e}")))?, Ok(()))
 }
 
 /// Waits for a clang that has all of its input.

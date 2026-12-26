@@ -1,7 +1,7 @@
 //! Keeps the programs `amy run` has built, so that running one again does not build it again.
-use amy_codegen::{Generated, Mode, units};
+use amy_codegen::{Generated, Mode};
 use amy_common::look;
-use crate::{Input, clang};
+use crate::{Input, clang, units};
 use crate::loader::{Contents, is_unchanged};
 use std::fmt::Write;
 use std::fs::{self, File};
@@ -86,11 +86,12 @@ impl Programs {
     /// Compiles into `unfinished`. A large program is cut into units, which is several times faster but costs it a few
     /// percent of its speed. So `amy build` and `amy profile` do without.
     fn compile(&mut self, ir: &str) -> Result<(), String> {
-        let processors = std::thread::available_parallelism().map_or(1, |n| n.get());
-        if let Some(units) = (self.mode == Mode::Fast).then(|| units::split(ir, processors)).flatten() {
+        if self.mode == Mode::Fast && units::are_worth_it(ir) {
             self.close();
             let mut linker = if self.in_memory() { clang::merge() } else { self.clang() };
-            return clang::finish_units(self.mode, &units, &mut linker, &self.unfinished, &self.libraries);
+            if units::compile(ir, self.mode, &mut linker, &self.unfinished, &self.libraries).is_ok() {
+                return Ok(());
+            }
         }
         // Someone may have stopped the one that waited.
         let waiting = self.waiting.take().and_then(|mut clang| matches!(clang.try_wait(), Ok(None)).then_some(clang));

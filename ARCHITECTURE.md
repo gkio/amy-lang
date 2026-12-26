@@ -81,7 +81,7 @@ new belongs into the lowest crate that has all it needs. Of each crate, `lib.rs`
 | `abi.rs` | how C passes structs on each processor |
 | `web.rs` | what WebAssembly lacks: memory from the page, functions that C has elsewhere |
 | `places.rs` | what a program knows about its source, for reports of failures |
-| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time |
+| `units.rs` | cuts a large program into units, so that several `clang` compile it at the same time, and only what changed after an edit |
 | `debug.rs` | tells LLVM which line code comes from, only for `amy profile` |
 | **`amy_lsp`** | the language server; [docs/language-server.md](docs/language-server.md) says how it works |
 | **`amy_profiler`** | `amy profile`; [docs/profiler.md](docs/profiler.md) says how it works. `runtime.c` is the part that runs in the program |
@@ -130,13 +130,22 @@ have. If there is anything else, it links an executable after all. Small program
 machine code is the same.
 
 **`run` compiles a large program in units.** One `clang` uses one processor, and that took nearly all of the seconds between a
-change of a large program and its start. So `units.rs` cuts the finished IR into up to eight modules of at least 8,000 lines, which
+change of a large program and its start. So `units.rs` cuts the finished IR into modules of about 2,000 lines or more, 100 at most, which
 are compiled at the same time and put together. LLVM cannot build a function into another module, so what makes programs fast has
 to be there: functions of up to 100 lines are in each unit that calls them, marked `available_externally`, so that only one unit has
 their code. A function with one caller is in the unit of that caller, and variables that only one unit uses stay unknown to the others. That is
 how [rustc](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html) and [ThinLTO](https://clang.llvm.org/docs/ThinLTO.html) do it. Each unit has its own
 table of calls for reports, and `amy_units` says how many there are. It works on the text and not in the generator, so nothing else has to know
-about it. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
+about it.
+
+**The object file of each unit is kept, so an edit compiles only the units that it changed**, one or two for most edits. `units.rs` of
+`amy_driver` finds it by a hash of the text of the unit and of what `clang -###` answers: its version and every option for the
+compiler inside of it. For that, the text of a unit may not change with the rest of the program. In the finished IR it would, since
+functions, texts and places of calls are numbered from the start. So in units, functions have a hash of what they do in place of the number, if several
+have the same name, and all that no other unit knows has a number of its own there. The places of calls do too, and `places.rs` replaces these numbers in the
+table that LLVM writes into the object file. What is about the whole program is in a small last unit. The program is cut before functions
+whose name says so by its hash, as rsync cuts files, so all other cuts stay where they are after an edit. Each file ends with a hash of its contents, and one that is not
+whole is made again. If anything goes wrong with units, the program is compiled in one piece. What it costs is in [docs/performance.md](docs/performance.md#a-large-program-is-compiled-in-units-6). `build` keeps one
 module, since its programs are compiled once and run often.
 
 **`watch` compiles without optimizing.** Someone who has just saved a file waits for the result, and for
