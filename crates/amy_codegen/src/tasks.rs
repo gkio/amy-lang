@@ -92,7 +92,7 @@ impl Tasks {
         self.waits.get(&Wanted::Function(id)).copied().unwrap_or_default()
     }
 
-    /// Whether a function can wait in a task without a stack.
+    /// Whether a function can wait in a task without a stack. One that never waits shares a stack with others of its kind, which is faster.
     pub(crate) fn is_plain(&self, id: usize) -> bool {
         self.waits(id) == Waits::Plainly
     }
@@ -124,11 +124,6 @@ impl Tasks {
             }
         }
         false
-    }
-
-    /// Whether a task can do without a stack that runs this function. Without `park`, nobody asks.
-    pub(crate) fn fits(&self, id: usize) -> bool {
-        self.park.is_some() && self.waits(id) != Waits::Deeply
     }
 
     /// What a function calls that can wait, and that has a frame below its own.
@@ -193,12 +188,8 @@ impl Look<'_> {
 
 /// What runs a task, from its beginning and after each wait. While it waits, `at` says where its frame is, and otherwise that is null.
 /// The frame begins with this function, for `GO_ON`.
-pub(crate) fn definition(symbol: &str, body: &str, room: Option<Room>, [new, free]: [&str; 2], attributes: &str) -> String {
+pub(crate) fn definition(symbol: &str, body: &str, room: Room, [new, free]: [&str; 2], attributes: &str) -> String {
     let head = format!("\ndefine internal void {symbol}(ptr %at, ptr %task, ptr %captured) {attributes}");
-    let Some(room) = room else {
-        // It never waits.
-        return format!("{head} {{\nentry:\n  call void {body}(ptr %task, ptr %captured)\n  ret void\n}}\n");
-    };
     // Blocks begin at a multiple of 8. If that is not enough, there is room to begin later.
     let whole = room.size + if room.align > 8 { 24 } else { 8 };
     let begin = match room.align {

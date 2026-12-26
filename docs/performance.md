@@ -617,8 +617,10 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **Cost:** a task goes back into the function that waited through all that called it, a few instructions for each. Programs with light tasks are a few percent larger. A block has room for every variable that somebody has the address of, also those that
   are not needed at the wait.
 - **Numbers** (busy M1 Max, median of 7 runs in turns, `benchmarks/light`): 10,000 waiting tasks 178 → 17 MB, 0.13 → 0.01 s of a processor, 410 → 53 million instructions. Two tasks that answer each other, for each round, 102 → 75 ns with one thread and
-  103 → 76 with 8. Tasks that wait before they are joined 103 → 75 ns, and with 8 threads 106 → 77. A million tasks that start others, one thread: 166 → 129 ms. Only starting and joining one after the other: 83 → 79 ns with one thread, and
-  no difference that repeats with 8.
+  103 → 76 with 8. Tasks that wait before they are joined 103 → 75 ns, and with 8 threads 106 → 77. Skynet, a million tasks that start others: 158 → 119 ms with one thread, 32 → 18.5 with 8.
+- **What it must not cost:** tasks that end without a wait gain nothing from this. In the first version they went this way too, each through the loop of its thread, and starting 300,000 took 28 → 37 ms with 8 threads. Now
+  a task that cannot wait shares a stack with others of its kind as before, and a fiber whose task is over takes the next one itself. That is level again: 24.0 and 26.4 ms with one thread, 32.9 and 32.4 with 4, 37.6 and 40.7 with 8, where
+  the quartiles overlap (41 rounds, up to 3 % more instructions).
 - **Still open:** 1.7 KB for each task is mostly `Worker`, which keeps 384 bytes of distance between threads that a task without places does not need.
 
 ### Light tasks share their work, and leave no trace while they wait

@@ -2178,7 +2178,7 @@ done:
     }
 
     fn task(&mut self, id: usize) {
-        self.want(if self.tasks.is_plain(id) { Wanted::Flat(id) } else { Wanted::Function(id) });
+        self.want(Wanted::Flat(id));
         self.starts.push(id);
         [self.p.take_box, self.p.free_box].into_iter().for_each(|id| self.want(Wanted::Function(id)));
     }
@@ -2188,9 +2188,9 @@ done:
         let mut rooms = Map::default();
         let mut wide = false;
         for id in std::mem::take(&mut self.starts) {
-            let room = self.tasks.is_plain(id).then(|| self.finish_steps(id, &mut rooms));
-            wide |= room.is_some_and(|room| room.align > 8);
-            let body = if room.is_some() { self.flat_symbol(id) } else { self.symbol(id) };
+            let room = self.finish_steps(id, &mut rooms);
+            wide |= room.align > 8;
+            let body = self.flat_symbol(id);
             let boxes = [self.p.take_box, self.p.free_box].map(|id| self.symbol(id));
             let attributes = [self.attributes, &self.frame(Some(Wanted::Function(id)))].concat();
             self.module.push_str(&tasks::definition(&self.task_symbol(id), &body, room, boxes.each_ref().map(|name| &**name), &attributes));
@@ -3319,7 +3319,7 @@ done:
             K::Keep(id, closure) => self.keep(*id, closure),
             K::Intrinsic(Intrinsic::Flat, _, code) => {
                 let K::Code(id, _) = code[0].k else { unreachable!("`own.rs` made it") };
-                if !self.tasks.fits(id) {
+                if !self.tasks.is_plain(id) {
                     return "null".into();
                 }
                 self.want(Wanted::Task(id));

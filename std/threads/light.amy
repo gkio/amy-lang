@@ -692,29 +692,40 @@ function serve(root: Ptr<Fiber>) {
   }
 }
 
-/// Goes on with a task without a stack until it waits or is over, or begins with the one that the thread has just taken.
+/// Goes on with a task without a stack until it waits or is over, or begins with the one that the thread has just taken. After one that
+/// is over, it begins with the next at once, if that needs no stack either.
 function runFlat(root: Ptr<Fiber>, fiber: Ptr<Fiber>) {
   unsafe {
     const light = root[0].light;
-    light[0].turns = fiber[0].turns != 0 ? fiber[0].turns : TURNS;
-    fiber[0].turns = 0;
-    light[0].kept = false;
-    amy_set(__address(light[0].changes), light[0].changes + 1);
     fiber[0].light = light;
     amy_set(__address(fiber[0].away), 0);
     goOnAs(root, fiber);
-    if (fiber[0].frame != null) amy_goOn(__address(fiber[0].frame));
-    else {
-      const task = light[0].task;
-      light[0].task = null;
-      beginFlat(fiber, task);
+    while (true) {
+      light[0].turns = fiber[0].turns != 0 ? fiber[0].turns : TURNS;
+      fiber[0].turns = 0;
+      light[0].kept = false;
+      amy_set(__address(light[0].changes), light[0].changes + 1);
+      if (fiber[0].frame != null) amy_goOn(__address(fiber[0].frame));
+      else {
+        const task = light[0].task;
+        light[0].task = null;
+        beginFlat(fiber, task);
+      }
+      if (fiber[0].frame != null) {
+        goOnAs(fiber, root);
+        // From here on, another thread can go on with it. Whoever woke it before waits for this.
+        amy_store(__address(fiber[0].away), 1);
+        return;
+      }
+      fiber[0].worker.group = null;
+      tellOver(fiber[0].group, fiber[0].owner);
+      const next = pick(light, fiber);
+      if (next == fiber) continue;
+      goOnAs(fiber, root);
+      light[0].wanted = next;
+      keepFlat(light, fiber);
+      return;
     }
-    goOnAs(fiber, root);
-    // From here on, another thread can go on with it. Whoever woke it before waits for this.
-    if (fiber[0].frame != null) { amy_store(__address(fiber[0].away), 1); return; }
-    fiber[0].worker.group = null;
-    tellOver(fiber[0].group, fiber[0].owner);
-    keepFlat(light, fiber);
   }
 }
 
@@ -750,10 +761,12 @@ function keepFlat(light: Ptr<Light>, fiber: Ptr<Fiber>) {
   }
 }
 
-/// A fiber for the task that a thread has just taken: `free` or another one with a stack, or one without if it needs none.
+/// A fiber for the task that a thread has just taken: with a stack, or without one if it needs none. That is `free` if it fits.
 function fiberFor(light: Ptr<Light>, free: Ptr<Fiber>): Ptr<Fiber> {
   unsafe {
-    if (light[0].task[0].at != FLAT) return free != null ? free : spareFiber(light);
+    const needsNone = light[0].task[0].at == FLAT;
+    if (free != null && free[0].flat == needsNone) return free;
+    if (!needsNone) return spareFiber(light);
     const flat = light[0].flat;
     if (flat != null) {
       light[0].flat = flat[0].next;
