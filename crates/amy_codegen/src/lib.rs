@@ -19,6 +19,7 @@ use amy_hir::{Callee, Function, Intrinsic, E, K, L, SPECIAL_NAMES};
 use amy_hir::types::{Ty, Types, ARRAY, BOOL, F64, I64, MAP, NEVER, STR, T, U8, VOID};
 use crate::abi::{Leaf, Left, Rules, Way};
 use crate::debug::Debug;
+use crate::flat::Flat;
 use amy_checker::layout::{layouts, scalar, sharing, Layout};
 use crate::places::Places;
 use crate::powers::powers_of_ten;
@@ -1241,9 +1242,8 @@ struct Code {
     small: Vec<(Path, String)>,
     /// Arrays in a loop where the index is known to be in bounds.
     inside: Vec<*const E>,
-    /// Whether the body of the loop has no jumps, and then the condition under which the code in question counts. See `flat.rs`.
-    flat: bool,
-    mask: Option<String>,
+    /// The variable that the statement right before made, if that is 0.
+    zero: Option<L>,
     /// The arguments of calls to `push` that need not look for room.
     roomy: Vec<*const E>,
     /// Texts of which the function reads single bytes.
@@ -3084,12 +3084,8 @@ done:
                 self.drop_at(place.ty, &address, e.span)
             }
             K::Un(op, a) => {
-                let (ty, value) = (self.ll(a.ty), self.value(a));
-                match op {
-                    UnOp::Neg if self.p.types.is_float(a.ty) => self.op(format_args!("fneg {ty} {value}")),
-                    UnOp::Neg => self.op(format_args!("sub {ty} 0, {value}")),
-                    UnOp::Not | UnOp::BitNot => self.op(format_args!("xor {ty} {value}, -1")),
-                }
+                let value = self.value(a);
+                self.unary(*op, a.ty, &value)
             }
             K::Bin(op, a, b) => {
                 let (x, y) = (self.value(a), self.value(b));
@@ -3108,10 +3104,6 @@ done:
                 let place = self.local(*l);
                 self.write(init, &place)
             }
-            K::Assign(place, value) if let Some(mask) = self.code.mask.clone() && matches!(place.k, K::Local(_)) => {
-                self.change(None, place, value, &mask);
-                String::new()
-            }
             K::Assign(place, value) | K::Replace(place, value) => {
                 // The value is finished before the store, since it may read the place it replaces.
                 let single = self.compares_singly(value);
@@ -3129,18 +3121,8 @@ done:
             K::OpAssign(_, place, _) if self.small(place).is_some() => {
                 let small = self.small(place).expect("just looked").to_string();
                 let count = self.op(format_args!("load i8, ptr {small}"));
-                let count = match self.code.mask.clone() {
-                    Some(mask) => {
-                        let one = self.op(format_args!("zext i1 {mask} to i8"));
-                        self.op(format_args!("add i8 {count}, {one}"))
-                    }
-                    None => self.op(format_args!("add i8 {count}, 1")),
-                };
+                let count = self.op(format_args!("add i8 {count}, 1"));
                 emit!(self, "store i8 {count}, ptr {small}");
-                String::new()
-            }
-            K::OpAssign(op, place, value) if let Some(mask) = self.code.mask.clone() => {
-                self.change(Some(*op), place, value, &mask);
                 String::new()
             }
             K::OpAssign(op, place, value) => {
@@ -3152,10 +3134,9 @@ done:
                 self.note_use(place, &address);
                 String::new()
             }
-            K::If(..) if let Some(mask) = self.code.mask.clone() => self.flat_if(e, &mask),
             K::If(cond, then, other) => self.branch(cond, then, other, e.ty, None),
             K::Loop { cond, step, body } => {
-                let end = self.name("end");
+                let (end, from_zero) = (self.name("end"), self.code.zero.take());
                 let parts = [&**cond, &**body, &**step];
                 let counter = self.counter("iterations", Some(e.span));
                 if self.mode == Mode::Quick {
@@ -3169,26 +3150,20 @@ done:
                 let pushes = counted.as_ref().map(|c| c.pushes(&self.p.names)).unwrap_or_default();
                 let rows = looks_up_rows(body);
                 let lookups = counted.as_ref().filter(|_| rows || !pushes.is_empty()).map(Counted::lookups).unwrap_or_default();
-                // Nobody measured this in a browser yet.
-                let flat = counted.as_ref().filter(|_| !self.p.target.web()).and_then(|c| c.flat(self.p.target.basic));
+                // From another number than 0, LLVM would not see that the items are there. Nobody measured it in a browser yet.
+                let flat = counted.as_ref().filter(|c| from_zero == Some(c.counter) && !self.p.target.web()).and_then(|c| c.flat(self.p.target.basic));
                 match counted {
                     Some(counted) if !counters.is_empty() => {
                         let slow = self.check_ahead(&counted, &counted.lookups(), &[]);
-                        self.code.flat = flat.is_some();
-                        self.count_in_blocks(parts, counter, &counted, &counters, &end);
-                        self.code.flat = false;
+                        self.count_in_blocks(parts, counter, &counted, &counters, flat.as_ref().map(|flat| (flat, &*slow)), &end);
                         self.label(slow);
                         self.round(parts, counter, &end, true);
                     }
-                    Some(counted) if let Some(flat) = flat => {
-                        // LLVM can move the checks of what is read in any case out of the loop, but not if that writes something.
-                        let lookups = if rows || flat.writes { counted.lookups() } else { flat.early.clone() };
-                        let slow = self.check_ahead(&counted, &lookups, &[]);
-                        self.code.inside = flat.early.iter().map(|(array, _)| *array as *const E).collect();
-                        self.code.flat = true;
-                        self.round(parts, counter, &end, true);
-                        self.code.flat = false;
-                        self.code.inside.clear();
+                    Some(counted) if let Some(flat) = &flat => {
+                        let (slow, limit) = (self.name("slow"), self.value(counted.limit));
+                        let first = self.op(format_args!("load i64, ptr {}", self.local(counted.counter)));
+                        self.check_items(flat, &slow, &first, &limit);
+                        self.round_of(parts, counter, &end, true, Some((flat, &slow)));
                         self.label(slow);
                         self.round(parts, counter, &end, true);
                     }
@@ -3239,10 +3214,6 @@ done:
                 self.terminate(format_args!("br label %again"));
                 String::new()
             }
-            K::Continue if self.code.mask.is_some() => {
-                self.code.mask = Some("false".into());
-                String::new()
-            }
             K::Break | K::Continue => {
                 let (end, next) = self.code.loops.last().unwrap().clone();
                 let target = if matches!(e.k, K::Break) { end } else { next };
@@ -3254,7 +3225,11 @@ done:
     }
 
     fn run(&mut self, code: &[E]) -> String {
-        for e in code {
+        for (i, e) in code.iter().enumerate() {
+            self.code.zero = match i.checked_sub(1).map(|before| &code[before].k) {
+                Some(K::Let(l, Some(value))) if matches!(value.k, K::Int(0)) => Some(*l),
+                _ => None,
+            };
             self.value(e);
         }
         String::new()
@@ -3415,7 +3390,12 @@ done:
     }
 
     /// One round of a loop, after which it goes on with what is generated next, or `again` from the start.
-    fn round(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
+    fn round(&mut self, parts: [&E; 3], counter: Option<usize>, end: &str, again: bool) {
+        self.round_of(parts, counter, end, again, None);
+    }
+
+    /// The same, without a jump in the body if there is `flat`, which comes with the label of the ordinary version.
+    fn round_of(&mut self, [cond, body, step]: [&E; 3], counter: Option<usize>, end: &str, again: bool, flat: Option<(&Flat, &str)>) {
         let [test, run, next] = ["test", "run", "next"].map(|l| self.name(l));
         self.code.loops.push((end.to_string(), next.clone()));
         emit!(self, "br label %{test}");
@@ -3431,9 +3411,10 @@ done:
         emit!(self, "br i1 {more}, label %{run}, label %{end}");
         self.label(run);
         self.count(counter);
-        self.code.mask = self.code.flat.then(|| "true".into());
-        self.value(body);
-        self.code.mask = None;
+        match flat {
+            Some((flat, slow)) => self.flat_body(body, flat, slow),
+            None => drop(self.value(body)),
+        }
         emit!(self, "br label %{next}");
         self.label(next);
         self.value(step);
@@ -3567,7 +3548,7 @@ done:
 
     /// Runs a loop in blocks that are short enough to count in bytes, and adds these to the real counters after each.
     /// LLVM handles as many items at a time as fit in a register, and with counters of 64 bits those are two.
-    fn count_in_blocks(&mut self, parts @ [cond, ..]: [&E; 3], counter: Option<usize>, counted: &Counted, counters: &[&E], end: &str) {
+    fn count_in_blocks(&mut self, parts @ [cond, ..]: [&E; 3], counter: Option<usize>, counted: &Counted, counters: &[&E], flat: Option<(&Flat, &str)>, end: &str) {
         let [test, start, done] = ["blocks", "block", "counted"].map(|l| self.name(l));
         let stop = self.temporary(I64);
         let counters: Vec<_> = counters.iter().map(|place| (*place, self.temporary(U8))).collect();
@@ -3586,6 +3567,9 @@ done:
         let long = self.op(format_args!("icmp ugt i64 {left}, {BLOCK}"));
         let last = self.op(format_args!("add i64 {first}, {BLOCK}"));
         let last = self.op(format_args!("select i1 {long}, i64 {last}, i64 {limit}"));
+        if let Some((flat, slow)) = flat {
+            self.check_items(flat, slow, &first, &last);
+        }
         emit!(self, "store i64 {last}, ptr {stop}");
         self.code.small = counters.iter().map(|(place, small)| (path(place).expect("counters are variables"), small.clone())).collect();
         self.code.stop = Some(stop);
@@ -3593,7 +3577,7 @@ done:
         // not see that the end of a block is not after the limit. With these checks it would not vectorise the loop.
         let counts = |index: &E| matches!(index.k, K::Local(l) if l == counted.counter);
         self.code.inside = counted.lookups().iter().filter(|(_, index)| counts(index)).map(|(array, _)| *array as *const E).collect();
-        self.round(parts, counter, &done, true);
+        self.round_of(parts, counter, &done, true, flat);
         self.code.inside.clear();
         self.code.stop = None;
         self.code.small.clear();
@@ -4223,6 +4207,15 @@ done:
         let operand = |v: String| if v.is_empty() { "poison".to_string() } else { v };
         let (ty, a, b) = (self.ll(ty), operand(a), operand(b));
         self.op(format_args!("phi {ty} [ {a}, %{after_yes} ], [ {b}, %{after_no} ]"))
+    }
+
+    fn unary(&mut self, op: UnOp, ty: Ty, value: &str) -> String {
+        let (float, ty) = (self.p.types.is_float(ty), self.ll(ty));
+        match op {
+            UnOp::Neg if float => self.op(format_args!("fneg {ty} {value}")),
+            UnOp::Neg => self.op(format_args!("sub {ty} 0, {value}")),
+            UnOp::Not | UnOp::BitNot => self.op(format_args!("xor {ty} {value}, -1")),
+        }
     }
 
     /// `divisor` is the right operand, inspected to skip checks a constant makes pointless.

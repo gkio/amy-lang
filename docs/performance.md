@@ -435,16 +435,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
 
 - **Why:** LLVM may not read `xs[i]` before it knows that the program wants it, since the address could be wrong. So it took one item at a time, with a jump for
   each. Moving only the read up is not enough: LLVM put it back behind the condition in most loops.
-- **Decision:** if all of the body can run without a jump, it gets none (`flat.rs`): both sides of each condition are worked out, and the condition chooses what is added.
-  That is so for loops that add up, count or find the largest of whole numbers, or write an item in every round, also with `&&`, `||`, `? :`, `else` and
-  `continue`. Before the loop starts, `check_ahead` looks whether all rounds stay inside of the arrays. If not, the loop runs as before, so nothing is
-  read or reported that the program did not ask for.
+- **Decision:** the body of such a loop has no jump (`flat.rs`): a round reads these items first, works out both sides of each condition, and the condition chooses what is
+  added. That is so for loops that start at 0 and only add up or count whole numbers, also with `&&`, `||`, `? :`, `else` and `const`.
+- **Safe because** each round checks right before such a read whether the item is there. If it is not, the ordinary loop goes on from this round, which has done nothing yet,
+  so nothing is read or reported that the program did not ask for. LLVM finds by itself that these checks always hold, since the limits are compared before the loop.
+  Where it does not find that, the loop is slower, but right. Bytes are counted in blocks of 192, which are checked as a whole.
 - **A limit:** what a round reads and works out in vain is at most 24 bytes, such as two numbers of 64 bits and one step with them. If the condition never holds, the
   processor foresees that, and then more is slower. Without the limit, 5 million items, 100 million in all, took 224 → 185 with one column, 225 → 224 with two,
   223 → 255 with three and 224 → 446 with six.
-- **Left as they are:** loops with `break`, `return`, calls, texts, or a division by anything but a power of two. Sums of fractions, since they have to be added up in order:
-  that leaves no SIMD, and each item then waits for the one before, 3.3 times as long if the processor foresees the jumps. Fractions in a condition are fine. On x86-64
-  without `--cpu`, also loops that compare or multiply integers of 64 bits, which SSE2 cannot do. The web, since nobody measured it.
+- **Left as they are:** sums of fractions, since they have to be added up in order: that leaves no SIMD, and each item then waits for the one before, 3.3 times as long
+  if the processor foresees the jumps. Fractions in a condition are fine. On x86-64 without `--cpu`, also loops that compare or multiply integers of 64 bits, which SSE2
+  cannot do. The web, since nobody measured it. And all else that a loop can do, such as calls, `break`, `continue`, texts, arrays of arrays, or changing an array.
 - **Numbers** (M1 Max in use, M cycles of the whole program for 40 million items, least of 3 runs in turns, half of the items chosen at random):
 
   | | 10,000 items | 160,000 items |
@@ -453,16 +454,17 @@ for (let i = 0; i < xs.length; i++) if (on[i] != 0) s += xs[i]
   | the same with `i32` | 66 → 19 | 358 → 24 |
   | `if (on[i] != 0 && k[i] < 500) s += xs[i]` | 372 → 47 | 614 → 55 |
   | `if (a[i] != 0 && b[i] != 0) n++`, bytes | 315 → 10 | 422 → 17 |
-  | `if (on[i] != 0 && xs[i] > m) m = xs[i]`, `i32` | 64 → 16 | 384 → 24 |
-  | `out[i] = on[i] != 0 ? xs[i] : 0` | 181 → 34 | 434 → 43 |
 
-- **What could have become slower:** 13 kinds of loops whose condition never or always holds are between 4 times faster and 5 % slower. The first loop with 10 million
+- **What could have become slower:** 10 kinds of loops whose condition never or always holds are between 4 times faster and 5 % slower. The first loop with 10 million
   items, far more than the cache holds, 400 million in all, of which 520 M cycles only fill the arrays: 1531 → 761 with 1 % chosen, 4336 → 743 with 50 % and
-  951 → 758 with 99 %. With none chosen, 607 → 592 for 100 million. Loops of 3 to 50 items: from the same to 5 times faster.
+  951 → 758 with 99 %. With none chosen, 607 → 592 for 100 million. Loops of 3 to 50 items: 1.1 to 5 times faster.
 - **Not measured:** x86-64. All loops of the table but the third use SIMD there, and `llvm-mca` expects 0.1 to 2 cycles for an item, where the old ones take 2 to 4 if
   each jump is foreseen and the item is wanted. If it never is, and the arrays are not in the cache, a server with slow memory may lose.
 - **Who has it:** programs with columns in arrays of their own, and masks. No loop of `std/`, `apps/`, `benchmarks/` and `examples/` is one, so their IR is the same.
-- **Still open:** fields of structs in one array (`if (r.on) s += r.pay`), callbacks such as `xs.map((x, i) => on[i] ? x : 0)`, and stores behind a condition.
+- **Tried, and left out so that the rule stays simple:** the largest of some items (384 → 24), `out[i] = on[i] ? xs[i] : 0` (434 → 43), `continue`, and rows of rows. All of them
+  worked in random programs, but each needs a reason of its own why it is right.
+- **Still open:** fields of structs in one array (`if (r.on) s += r.pay`), callbacks such as `xs.map((x, i) => on[i] ? x : 0)`, loops that do not start at 0, and stores
+  behind a condition.
 
 ### Other work of the same days
 

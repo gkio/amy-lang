@@ -207,8 +207,9 @@ over a `bool[]` could use SIMD. Variables and fields stay `i1`, which means the 
 bit best, and if it saw a byte in a field, `if (man.active) sum += man.pay` would become a jump for each item.
 
 **A loop without jumps where the compiler knows more than LLVM** (`flat.rs`). In `if (on[i]) sum += xs[i]`, LLVM may not read `xs[i]` before it
-knows `on[i]`, so it cannot do several rounds at once. Once the check ahead of the loop holds for `xs`, reading is safe in every round. Then the body
-has no branch at all, and `select` says what is added. Only bodies without calls, `break`, errors and changes to where an array is can become that.
+knows `on[i]`, so it cannot do several rounds at once. In loops that only add up, a round reads such items first, each after a look
+whether it is there, and `select` says what is added. If one is missing, the ordinary loop goes on from that round. LLVM
+leaves these looks out, since the limits were compared before the loop.
 
 **One owner per value.** The alternatives were a garbage collector, which costs memory and pauses, and
 reference counting, which costs work on every copy and leaks cycles. With owners, freeing is decided
