@@ -1,0 +1,12 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+let queue: i64[] = []
+for (let i = 0; i < n; i++) queue.push(i)
+let total = 0
+while (queue.length > 0) { //!
+  total += queue[0] //!
+  const rest: i64[] = [] //!
+  for (let i = 1; i < queue.length; i++) rest.push(queue[i]) //!
+  queue = rest //!
+} //!
+print(total)

@@ -1,0 +1,9 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Lexer { text: string, at: i64
+  skip() { this.at += 1 }
+  step(): i64 { const text = this.text; this.skip(); return text.length } } //!
+const lexer: Lexer = { text: "a text of more than 23 bytes".repeat(n), at: 0 }
+let total = 0
+for (let i = 0; i < n; i++) total += lexer.step() //!
+print(total)

@@ -1,0 +1,5 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+let total = 0
+for (let i = 0; i < n; i++) { const parts = "12,a name of more than 23 bytes,3.5".split(","); total += parseInt(parts[0]) ?? 0 } //!
+print(total)

@@ -1,0 +1,10 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Num { value: i64 }
+struct Add { left: Node[], right: Node[] }
+type Node = Num | Add
+function evaluate(node: Node): i64 { switch (node) { case Num: return node.value; case Add: return evaluate(node.left[0]) + evaluate(node.right[0]) } } //!
+const tree: Node = { left: [{ value: 1 }], right: [{ value: 2 }] }
+let total = 0
+for (let i = 0; i < n; i++) total += evaluate(tree) //!
+print(total)

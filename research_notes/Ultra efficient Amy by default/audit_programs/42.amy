@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Button { label: string, run: () => i64 }
+const buttons: Button[] = []
+for (let i = 0; i < n; i++) { const label = `a button with a long name ${i}`; buttons.push({ label, run: () => label.length }) } //!
+let total = 0
+for (const b of buttons) total += b.run()
+print(total)

@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+let total = 0
+let xs: string[] = []
+for (let i = 0; i < n; i++) { const next = xs.map(x => x); next.push("a text with more than 23 bytes"); xs = next }
+total = xs.length
+print(total)

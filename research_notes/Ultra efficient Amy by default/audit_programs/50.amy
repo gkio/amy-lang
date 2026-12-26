@@ -1,0 +1,10 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+import { readFile, writeFile } from "fs"
+let text = ""
+for (let i = 0; i < n; i++) text += `line number ${i} of a file with lines\n`
+try writeFile("tmp-lines.txt", text)
+let total = 0
+const content = try readFile("tmp-lines.txt") //!
+for (const line of content.split("\n")) total += line.length //!
+print(total)

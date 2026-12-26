@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function upper(text: string): string { let out = ""; for (let i = 0; i < text.length; i++) out += text.slice(i, i + 1); return out } //!
+let total = 0
+for (let i = 0; i < n; i++) total += upper("a text of more than 23 bytes, and more").length //!
+print(total)

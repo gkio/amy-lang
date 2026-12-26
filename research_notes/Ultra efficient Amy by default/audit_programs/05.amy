@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function add(text: string, x: i64): string { return text + `${x},` } //!
+let out = ""
+for (let i = 0; i < n; i++) out = add(out, i) //!
+print(out.length)

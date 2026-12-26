@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Address { city: string, zip: string }
+struct User { name: string, address: Address }
+const user: User = { name: "Ann", address: { city: "a city with a very long name", zip: "12345" } }
+let total = 0
+for (let i = 0; i < n; i++) { const city = user.address.city; total += city.length } //!
+print(total)

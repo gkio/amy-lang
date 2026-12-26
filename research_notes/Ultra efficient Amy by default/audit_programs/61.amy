@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Options { title: string = "a title of more than 23 bytes", width: i64 = 80, tags: string[] = [] }
+function show(text: string, options: Options = {}): i64 { return text.length + options.title.length + options.width } //!
+let total = 0
+for (let i = 0; i < n; i++) total += show("x") //!
+print(total)

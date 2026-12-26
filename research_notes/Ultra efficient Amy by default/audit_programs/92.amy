@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function twice(xs: i64[]): i64[] { return xs.map(x => x * 2) } //!
+const xs = [1, 2, 3, 4]
+let total = 0
+for (let i = 0; i < n; i++) total += twice(xs)[0] //!
+print(total)

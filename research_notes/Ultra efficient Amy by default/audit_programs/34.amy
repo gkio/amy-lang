@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const xs: i64[] = []
+for (let i = 0; i < n; i++) xs.push((i * 7919) % n)
+const ys = xs.filter(x => x % 2 == 0).map(x => x * 3) //!
+ys.sort((a, b) => a - b) //!
+print(ys.join(",").length) //!

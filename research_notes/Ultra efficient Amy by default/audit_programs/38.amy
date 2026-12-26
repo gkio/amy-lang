@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Person { name: string, age: i64 }
+const people: Person[] = []
+for (let i = 0; i < n; i++) people.push({ name: `a person with a long name ${i}`, age: i })
+let best = people[0].name //!
+for (const p of people) if (p.name > best) best = p.name //!
+print(best.length)

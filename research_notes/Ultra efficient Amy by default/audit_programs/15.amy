@@ -1,0 +1,8 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Team { members: i64[]
+  all(): ref i64[] { return this.members } } //!
+const team: Team = { members: [1, 2, 3] }
+let total = 0
+for (let i = 0; i < n; i++) total += team.all().length //!
+print(total)

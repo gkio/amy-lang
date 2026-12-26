@@ -1,0 +1,11 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Tree { left: Tree | null, value: i64, right: Tree | null }
+function insert(mut tree: Tree | null, value: i64) {
+  if (tree == null) tree = { left: null, value, right: null } //!
+  else if (value < tree.value) insert(mut tree.left, value)
+  else insert(mut tree.right, value)
+}
+let tree: Tree | null = null
+for (let i = 0; i < n; i++) insert(mut tree, (i * 7919) % n)
+print(tree == null)

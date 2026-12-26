@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function orDefault(a: string, b: string): string { return a.length > 0 ? a : b } //!
+const name = "a name of more than 23 bytes" + n.toString()
+let total = 0
+for (let i = 0; i < n; i++) total += orDefault(name, "nobody").length //!
+print(total)

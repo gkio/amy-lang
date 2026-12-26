@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Page { out: string
+  add(x: string) { this.out = this.out + x } } //!
+const page: Page = { out: "" }
+for (let i = 0; i < n; i++) page.add("some words, ")
+print(page.out.length)

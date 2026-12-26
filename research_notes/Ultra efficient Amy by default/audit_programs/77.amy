@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+struct Point { x: i64, y: i64 }
+const p: Point = { x: 1, y: 2 }
+let total = 0
+for (let i = 0; i < n; i++) total += `the point (${p.x}, ${p.y}) is number ${i}`.length //!
+print(total)

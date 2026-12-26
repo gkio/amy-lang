@@ -1,0 +1,7 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const m = new Map<i64, string>()
+m.set(1, "a value of more than 23 bytes")
+let total = 0
+for (let i = 0; i < n; i++) { const v = m.get(i % 2) ?? "a default of more than 23 bytes"; total += v.length } //!
+print(total)

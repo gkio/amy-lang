@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const word = "a word with more than 23 bytes"
+let total = 0
+for (let i = 0; i < n; i++) if ("  a word with more than 23 bytes ".trim() == word) total++ //!
+print(total)

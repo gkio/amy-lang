@@ -1,0 +1,9 @@
+import { args } from "process"
+struct Person { name: string, age: i64 }
+const n = parseInt(args()[0]) ?? 10
+const people: Person[] = []
+for (let i = 0; i < n; i++) people.push({ name: `a person with a long name ${i}`, age: i })
+function nameOf(p: Person): string { return p.name }
+let total = 0
+for (const p of people) total += nameOf(p).length
+print(total)

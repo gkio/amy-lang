@@ -1,0 +1,5 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+const rows: f64[][] = []
+for (let i = 0; i < n; i++) { const row: f64[] = []; for (let j = 0; j < 16; j++) row.push(0.0); rows.push(row) } //!
+print(rows.length)

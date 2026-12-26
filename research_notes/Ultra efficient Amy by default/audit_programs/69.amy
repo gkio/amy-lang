@@ -1,0 +1,6 @@
+import { args } from "process"
+const n = parseInt(args()[0]) ?? 1000
+function check(x: i64): string { const message = `value ${x} is too large for this place`; if (x >= 0) return ""; return message } //!
+let total = 0
+for (let i = 0; i < n; i++) total += check(i).length //!
+print(total)
