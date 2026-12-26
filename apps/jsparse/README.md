@@ -89,8 +89,8 @@ strict code, `break` without a loop, `await` where nothing can wait, private nam
 allows its modifiers and declarations. It needs 50 to 70 % of the time of `parse`. Bundlers and others who trust their
 programs can leave it out.
 
-**Not covered:** what needs scopes, such as a name that is declared twice, and what needs types. Scopes are in [`jsmodel`](../jsmodel/README.md), which does not look for these mistakes yet. Of the 4,802 wrong programs in
-Test262, `check` finds 4,602, and the other 200 all need scopes. Oxc, Yuku and SWC Next have a pass of their own for these as well.
+**Not covered:** what needs types, and what needs scopes, such as a name that is declared twice. [`jsmodel`](../jsmodel/README.md#mistakes) finds the latter. Of the 4,802 wrong programs in
+Test262, `check` finds 4,602, and `jsmodel` the other 200. Oxc, Yuku and SWC Next have a pass of their own for these as well.
 
 It never crashes and never reads anything that is not its own, whatever the text is: half a million randomly damaged programs
 were read with memory checks. Bytes that are not

@@ -1,0 +1,149 @@
+//! Finds what no engine runs, but only shows when the names are known: `let a; var a`, or `export { a }` without `a`. Pure.
+//!
+//! What a `var` meets on its way out is in the model already. Else only names with two declarations are looked at, which are few.
+import { ASYNC, DECLARE, GENERATOR, HAS_BODY, Kind, Tree } from "../jsparse/tree"
+import { Level, Problem } from "../problems/problem"
+import {
+  AS_TYPE, AS_VALUE, CATCH, CLASS, CONST, ENUM, FUNCTION, IMPORT, LET, MEMBER, NAMESPACE, PARAMETER, STRICT, ScopeKind, TYPE, VALUES, VAR
+} from "./kinds"
+import { Model } from "./model"
+
+/// All of them in the order of the text, each with the place of the first declaration. The tree has to be one without a problem.
+export function mistakes(tree: Tree, model: Model, file: string, isTypeScript: bool): Problem[] {
+  let found: Problem[] = []
+  for (const { node, symbol } of model.crossings) {
+    const other = model.declarationsOf(symbol as i64)[0]
+    found.push(twice(tree, model.nameOf(symbol as i64), file, node < other ? node : other, node < other ? other : node))
+  }
+  for (let i = 0; i < model.symbols.length; i++) if (model.symbols[i].count > 1) again(tree, model, i, file, isTypeScript, mut found)
+  for (let scope = 0; scope < model.scopes.length; scope++) if (model.scopes[scope].kind == ScopeKind.Catch) inCatch(tree, model, scope, file, mut found)
+  // TypeScript leaves out what is only a type, so there it can be fine.
+  if (!isTypeScript) for (const { node, name, symbol, flags } of model.references) {
+    if (symbol >= 0 || (flags & (AS_VALUE | AS_TYPE)) != (AS_VALUE | AS_TYPE) || tree.kind(around(tree, node as i64)) != Kind.ExportSpecifier) continue
+    const place = node as i64
+    found.push({ level: Level.Error, code: "not-declared", message: `\`${model.names[name as i64]}\` is exported, but not declared`, file: file.clone(), start: tree.start(place), end: tree.end(place) })
+  }
+  // One name can collide with two others, as in `catch (e) { var e; let e }`.
+  found.sort((a, b) => b.start - a.start)
+  let last = -1
+  let each: Problem[] = []
+  while (true) {
+    const next = found.pop()
+    if (next == null) return each
+    if (next.start != last) { last = next.start; each.push(next) }
+  }
+}
+
+function twice(tree: Tree, name: string, file: string, first: u32, second: u32): Problem {
+  return {
+    level: Level.Error, code: "declared-twice", message: `\`${name}\` is declared twice`, file: file.clone(), start: tree.start(second as i64), end: tree.end(second as i64),
+    places: [{ file: file.clone(), start: tree.start(first as i64), end: tree.end(first as i64), label: "first declared here" }]
+  }
+}
+
+/// The node that a node is a part of. Only for few, since it looks at all between them.
+function around(tree: Tree, node: i64): i64 {
+  let at = node + 1
+  while (tree.nodes[at].first as i64 > node) at++
+  return at
+}
+
+/// The scope of `catch` has what it declares, and its block may be a scope inside of it.
+function inCatch(tree: Tree, model: Model, scope: i64, file: string, mut found: Problem[]): void {
+  const block = tree.last(model.scopes[scope].node as i64)
+  // Scopes are numbered from the end of the text, but always behind the one around them.
+  for (let inner = scope + 1; inner < model.scopes.length; inner++) {
+    const { node, parent } = model.scopes[inner]
+    if (parent as i64 != scope || node as i64 != block) continue
+    for (const mine of model.symbolsIn(inner)) for (const { name, first } of model.symbolsIn(scope)) {
+      if (mine.name == name && (mine.flags & VALUES) != 0) found.push(twice(tree, model.names[name as i64], file, model.declarations[first as i64], model.declarations[mine.first as i64]))
+    }
+    return
+  }
+}
+
+/// What cannot have the same name in one scope, for each flag from VAR to NAMESPACE.
+const EXCLUDED: u16[] = [
+  LET | CONST | CLASS | ENUM | NAMESPACE,
+  VALUES - IMPORT,
+  VALUES - IMPORT,
+  LET | CONST | CLASS | ENUM,
+  LET | CONST | CLASS | ENUM,
+  VALUES - IMPORT - NAMESPACE,
+  LET | CONST | CLASS | FUNCTION | ENUM,
+  IMPORT,
+  0,
+  VALUES - IMPORT - ENUM - NAMESPACE,
+  MEMBER,
+  VAR | LET | CONST,
+]
+
+/// A name with several declarations in one scope.
+function again(tree: Tree, model: Model, symbol: i64, file: string, isTypeScript: bool, mut found: Problem[]): void {
+  const { scope, flags, first, count } = model.symbols[symbol]
+  const { kind, flags: how } = model.scopes[scope as i64]
+  // At the top of a script or a function, functions are like `var`.
+  const isTop = kind == ScopeKind.Script || kind == ScopeKind.Function || kind == ScopeKind.Arrow || kind == ScopeKind.StaticBlock || kind == ScopeKind.Namespace
+  if (flags == VAR || flags == PARAMETER || flags == (VAR | PARAMETER) || isTop && (flags & ~(VAR | PARAMETER | FUNCTION)) == 0) return
+  let before: u16 = 0
+  // What only says that something is there: `declare class`, or a function without a body.
+  let said: u16 = 0
+  let hasFunction = false
+  let allPlain = true
+  let types: Kind[] = []
+  for (let i = first as i64; i < (first + count) as i64; i++) {
+    const flag = (1 << model.how[i] as i64) as u16
+    const node = model.declarations[i] as i64
+    let isWrong = ((flag == FUNCTION ? before : flag == CLASS ? before | said & ~FUNCTION : before | said) & EXCLUDED[model.how[i] as i64]) != 0 || !isTypeScript && (flag == IMPORT ? before != 0 : (before & IMPORT) != 0)
+    let counts = true
+    if (flag == FUNCTION) {
+      const all = around(tree, node)
+      if (tree.has(all, HAS_BODY)) {
+        const isPlain = !tree.has(all, ASYNC) && !tree.has(all, GENERATOR)
+        // Old scripts can have a function twice in a block.
+        if (!isTop && ((before & VAR) != 0 || hasFunction && ((how & STRICT) != 0 || !isPlain || !allPlain))) isWrong = true
+        hasFunction = true
+        allPlain = allPlain && isPlain
+      } else {
+        isWrong = (before & (LET | CONST | ENUM)) != 0
+        said |= flag
+        counts = false
+      }
+    } else if (flag == VAR && !isTop && hasFunction) isWrong = true
+    else if (flag == CLASS && tree.has(around(tree, node), DECLARE)) {
+      isWrong = (before & (VAR | LET | CONST | CLASS | ENUM) | said & CLASS) != 0
+      said |= flag
+      counts = false
+    }
+    else if (flag == NAMESPACE && !isRun(tree, around(tree, node))) { isWrong = false; counts = false }
+    // The same `infer U` can be there several times.
+    if (isTypeScript && (flag & (TYPE | CLASS | ENUM)) != 0 && kind != ScopeKind.Conditional) {
+      const what = tree.kind(around(tree, node))
+      if (types.some(other => cannotShare(what, other))) isWrong = true
+      types.push(what)
+    }
+    if (isWrong) found.push(twice(tree, model.nameOf(symbol), file, model.declarations[first as i64], node as u32))
+    if (counts) before |= flag
+  }
+}
+
+/// Two types of one name.
+function cannotShare(a: Kind, b: Kind): bool {
+  if (a == Kind.TypeParameter || b == Kind.TypeParameter) return a == b
+  if (a == Kind.TypeAlias || b == Kind.TypeAlias) return true
+  return a == Kind.Interface && b == Kind.Enum || a == Kind.Enum && b == Kind.Interface
+}
+
+/// Whether anything is left of a `namespace` when its types are gone.
+function isRun(tree: Tree, node: i64): bool {
+  const open: i64[] = [node]
+  while (true) {
+    const next = open.pop()
+    if (next == null) return false
+    for (let part = tree.last(next); part != 0; part = tree.before(next, part)) switch (tree.kind(part)) {
+      case Kind.Module: case Kind.ModuleBlock: case Kind.ExportNamed: open.push(part)
+      case Kind.Name: case Kind.QualifiedName: case Kind.String: case Kind.Interface: case Kind.TypeAlias: case Kind.ExportSpecifier: case Kind.Import: case Kind.Empty: continue
+      default: return true
+    }
+  }
+}

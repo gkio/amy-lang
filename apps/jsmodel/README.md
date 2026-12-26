@@ -27,10 +27,26 @@ if (tree.problem == null) {
 | `parentsOf(tree)` | the node around each node. Only for those who ask |
 | `globalsOf(["es2024", "browser"])` | names that are there anyway, and whether they may get another value (`globals.amy`). The lists come from the npm package [`globals`](../../LICENSES/globals.txt), `globals.py` gets new ones |
 
+| `mistakes(tree, model, file, isTypeScript)` | what no engine runs, but only shows when the names are known (`mistakes.amy`), as [problems](../problems/README.md) with both places |
+
 Nothing here calls itself, so a file nested as deep as `jsparse` allows does not end the program. `\u0061` and `a` are one name.
 
 **A function in a block of an old script** can be seen outside of the block too. It has two symbols then, and `twin` of the inner one is the outer one, which has no declaration of its own.
 Who gives them new names has to give both the same.
+
+## Mistakes
+
+`mistakes` finds a name that is declared twice, also by a `var` that goes out through a block with such a `let`, and `export { a }` without an `a`:
+
+```
+error declared-twice: `a` is declared twice
+```
+
+`check` of `jsparse` finds what needs no names. Both together refuse all 4,802 wrong programs of Test262 and accept all 47,812 right ones. Of 24,437 files of VS Code, Vite, Astro and
+packages of npm, they report names in three, all test files that are wrong on purpose.
+
+In TypeScript, what goes together is allowed: overloads, `interface` twice or with a `class`, `enum` and `namespace`, a type and a value. What depends on types in other files is left to a type
+checker: an `import` with the name of something in the file, for example. A function twice at the top of a script is fine in JavaScript.
 
 ## Checked against `@typescript-eslint/scope-manager`
 
@@ -49,6 +65,7 @@ What is not the same, on purpose:
 - **`function f(a = x) { var x }`:** no scope for the parameters. What stands in front of the body does not see what the body declares.
 - **One reference for each name:** theirs has two for `a` in `[a = 1] = b`.
 - **A function in a block of an old script** can be seen outside, as the language says. Theirs cannot.
+- **`if (a) function f() { }`** gives the function a block of its own, as the language says, and so does a label in a block.
 - **`namespace A.B { }`** declares `A`. For theirs it declares nothing.
 - **`export as namespace X`** is no use of `X`, and `<a:b>` in JSX none of `a`. `<this.x>` uses no variable.
 - **`arguments`** has no symbol, but the flag `ARGUMENTS`. If a parameter has this name, it is that parameter.
@@ -63,9 +80,10 @@ writes through `(a satisfies T) = 1`, and names that are only the same without t
 | | Amy | Oxc 0.164.0 | scope-manager 8 |
 | --- | ---: | ---: | ---: |
 | Parser | **15.1 ms** | 24.6 to 24.9 | |
-| Model | **20.4 to 20.6 ms** | 22.3 to 22.4 | 299 |
+| Model | **21.0 to 21.3 ms** | 22.3 to 22.4, with the mistakes | 299 |
+| Mistakes | **0.36 ms** | | |
 | Memory of the program at most, with the text and the tree | **50 MB**, 22 without the model | 84 MB | |
 
-Oxc looks for mistakes in the same pass and links each node with the one around it, so the two do not do exactly the same work.
+Oxc also looks in this pass for some of what `check` finds here (8.2 ms), and links each node with the one around it, so the two do not do exactly the same work.
 
-Not here yet: mistakes such as two `let` of one name (#293), and the way that a program takes (#284). AmyBuild still has scopes of its own in `names.amy` and `scope.amy`.
+Not here yet: the way that a program takes (#284). AmyBuild still has scopes of its own in `names.amy` and `scope.amy`.

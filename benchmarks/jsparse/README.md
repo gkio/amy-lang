@@ -124,7 +124,7 @@ Trees, compared with [estree-conformance](https://github.com/oxc-project/estree-
 | --- | ---: | --- |
 | acorn-jsx | 39 of 39 | |
 | Test262 | 47,812 of 47,812 | |
-| Test262, wrong programs | 4,602 of 4,802 | the other 200 need scopes, such as a name that is declared twice: not covered |
+| Test262, wrong programs | 4,802 of 4,802 | `check` finds 4,602, and the names of [`jsmodel`](../../apps/jsmodel/README.md#mistakes) the other 200 |
 | TypeScript | 10,311 of 10,315 | |
 
 In these four of TypeScript, the expected tree is wrong:
@@ -133,11 +133,14 @@ In these four of TypeScript, the expected tree is wrong:
   loses the character behind an escape with braces in a name.
 - `taggedTemplateNestedInvalidEscape.ts`: `\u{}` has no value.
 
-Two others have the right tree from `parse`, but `check` refuses them, as no engine runs them: `jsdocThisTagWithThisParameter.ts` has a
+Four others have the right tree from `parse`, but are refused, as no engine runs them: `classOverloadForFunction.ts` and `funClodule.ts` have
+a function and a class with one name, `jsdocThisTagWithThisParameter.ts` has a
 parameter called `this` in JavaScript, and `topLevelVarHoistingCommonJS.ts` has `with` in a module, behind `@ts-ignore`.
 
-**Wrong TypeScript programs.** Of 2,859 tests that a parser could refuse, `check` refuses 1,555 and Oxc's parser 1,336, all of them among
-the 1,555. The others need scopes or types, or are wrong only in a comment for JSDoc.
+**Wrong TypeScript programs.** Of 2,860 tests that a parser could refuse, `check` and the names of [`jsmodel`](../../apps/jsmodel/README.md#mistakes) refuse 1,634. Without names and with an
+older `check`, it was 1,555, and Oxc's parser refused 1,336, all of them among these. The others need types, or are wrong only in a comment for JSDoc.
+
+**What the names cost** for `typescript.js`, best of 20, three times over: 15.0 to 15.3 ms for the parser, 8.2 for `check`, 21.0 to 21.3 for the model and 0.36 for the mistakes in it.
 
 **Real projects, compared with Oxc.** VS Code 1.105.0: 6,203 files, 4 differ, since they have two parameters with the same name in strict
 code, which Oxc leaves to its second pass. A private project: 39,350 files, none differs.

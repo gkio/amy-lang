@@ -5,9 +5,9 @@
 import { unescaped } from "../jsparse/characters"
 import { ESCAPED, Kind, Tree } from "../jsparse/tree"
 import {
-  ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, FUNCTION, INITIAL, SPACES, Scope, ScopeKind, TYPES, VALUES, VAR, WRITE
+  ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, CATCH, FUNCTION, INITIAL, SPACES, Scope, ScopeKind, TYPES, VALUES, VAR, WRITE
 } from "./kinds"
-import { Event, FIRST, INIT, Late, WHAT, outerScope, placesOf } from "./places"
+import { Event, FIRST, INIT, Late, WHAT, isPlainCatch, keepsVar, outerScope, placesOf } from "./places"
 
 /// Its declarations are `declarations[first]` to `declarations[first + count]`, and its uses `usesOf[uses]` to `usesOf[uses + useCount]`. `twin` is what a
 /// function in a block of an old script is outside of that block, or -1. Both need one name.
@@ -15,6 +15,9 @@ export struct Symbol { name: u32, scope: u32, first: u32, count: u32 = 0, uses: 
 
 /// `symbol` is -1 if nothing in the file declares it.
 export struct Reference { node: u32, name: u32, scope: u32, symbol: i32, flags: u8 }
+
+/// `var` at `node` leaves a scope in which its name already is `symbol`, as in `{ let a; { var a } }`.
+export struct Crossing { node: u32, symbol: u32 }
 
 export struct Model {
   /// Each name once, without escapes.
@@ -24,6 +27,9 @@ export struct Model {
   symbols: Symbol[]
   /// Nodes: a Name, or the String of a member in an `enum`.
   declarations: u32[]
+  /// How each of these declares it: `1 << how[i]` is the flag, such as LET.
+  how: u8[]
+  crossings: Crossing[]
   /// In the order of the text.
   references: Reference[]
   usesOf: u32[]
@@ -89,8 +95,8 @@ export function modelOf(tree: Tree): Model {
   for (let i = 0; i < RECENT; i++) table.recent.push(-1)
   const names: u32[] = Array.withRoom(places.events.length)
   for (const { node } of places.events) names.push(table.id(tree, node as i64) as u32)
-  let model: Model = { names: table.names, scopes: places.scopes, symbols: [], declarations: [], references: [], usesOf: [] }
-  declare(places.events, names, places.late, mut model)
+  let model: Model = { names: table.names, scopes: places.scopes, symbols: [], declarations: [], how: [], crossings: [], references: [], usesOf: [] }
+  declare(tree, places.events, names, places.late, mut model)
   resolve(tree, places.events, names, mut model)
   sortUses(mut model)
   return model
@@ -129,7 +135,7 @@ struct Table {
 
 /// Makes the symbols. The declarations are put together by scope first, which only takes counting. Then a list with the last symbol of each name says
 /// whether a scope has it already, so no pair of scope and name has to be looked up.
-function declare(events: Event[], names: u32[], late: Late[], mut model: Model) {
+function declare(tree: Tree, events: Event[], names: u32[], late: Late[], mut model: Model) {
   let starts: u32[] = Array.withRoom(model.scopes.length + 1)
   for (let i = 0; i <= model.scopes.length; i++) starts.push(0)
   let total = 0
@@ -177,7 +183,7 @@ function declare(events: Event[], names: u32[], late: Late[], mut model: Model) 
       const event = eventAt(events, node)
       nextLate++
       const name = names[event]
-      if (isHidden(events, names, order, starts, model.scopes, scope, event)) continue
+      if (isHidden(tree, events, names, order, starts, model.scopes, scope, event)) continue
       if (last[name as i64] < first as i32) {
         model.symbols.push({ name, scope: scope as u32, first: 0, flags: VAR })
         last[name as i64] = (model.symbols.length - 1) as i32
@@ -191,10 +197,12 @@ function declare(events: Event[], names: u32[], late: Late[], mut model: Model) 
   let sum: u32 = 0
   for (mut symbol of model.symbols) { symbol.first = sum; sum += symbol.count }
   const places = model.symbols.map(one => one.first)
-  for (let i = 0; i < total; i++) model.declarations.push(0)
+  for (let i = 0; i < total; i++) { model.declarations.push(0); model.how.push(0) }
   for (let i = 0; i < total; i++) {
     const symbol = symbolOf[i] as i64
-    model.declarations[places[symbol] as i64] = events[order[i] as i64].node
+    const { node, what } = events[order[i] as i64]
+    model.declarations[places[symbol] as i64] = node
+    model.how[places[symbol] as i64] = (what & WHAT) - FIRST
     places[symbol]++
   }
   for (const [event, twin] of twins) {
@@ -216,10 +224,10 @@ function eventAt(events: Event[], node: u32): i64 {
 }
 
 /// Whether something between the block of a function and `outer` has its name, so that nobody sees it there.
-function isHidden(events: Event[], names: u32[], order: u32[], starts: u32[], scopes: Scope[], outer: i64, event: i64): bool {
+function isHidden(tree: Tree, events: Event[], names: u32[], order: u32[], starts: u32[], scopes: Scope[], outer: i64, event: i64): bool {
   let scope = scopes[events[event].scope as i64].parent as i64
   while (scope > outer) {
-    for (let i = starts[scope] as i64; i < starts[scope + 1] as i64; i++) if (names[order[i] as i64] == names[event]) return true
+    for (let i = starts[scope] as i64; i < starts[scope + 1] as i64; i++) if (names[order[i] as i64] == names[event] && !(scopes[scope].kind == ScopeKind.Catch && isPlainCatch(tree, scopes[scope].node as i64))) return true
     scope = scopes[scope].parent as i64
   }
   return false
@@ -239,7 +247,8 @@ function resolve(tree: Tree, events: Event[], names: u32[], mut model: Model) {
   for (let i = 0; i < events.length; i++) {
     const { node, scope, what } = events[i]
     const isDeclared = (what & WHAT) >= FIRST
-    if (isDeclared && (what & INIT) == 0) continue
+    const isCrossing = (what & WHAT) == FIRST && scope > 0 && !keepsVar(model.scopes[scope as i64].kind)
+    if (isDeclared && (what & INIT) == 0 && !isCrossing) continue
     if (scope as i64 != here) {
       let target = scope as i64
       while (here != target) {
@@ -262,6 +271,16 @@ function resolve(tree: Tree, events: Event[], names: u32[], mut model: Model) {
       }
     }
     const name = names[i]
+    if (isCrossing) {
+      const target = outerScope(model.scopes, scope as i64)
+      let inner = current[name as i64]
+      while (inner >= 0 && model.symbols[inner as i64].scope as i64 > target) {
+        const { scope: inside, flags: is } = model.symbols[inner as i64]
+        if ((is & VALUES) != 0 && !(is == CATCH && isPlainCatch(tree, model.scopes[inside as i64].node as i64))) model.crossings.push({ node, symbol: inner as u32 })
+        inner = hidden[inner as i64]
+      }
+      if ((what & INIT) == 0) continue
+    }
     const flags = isDeclared ? WRITE | INITIAL | AS_VALUE : FLAGS[(what & WHAT) as i64]
     const can = (flags & AS_SPACE) != 0 ? SPACES : (flags & (AS_VALUE | AS_TYPE)) == AS_VALUE ? VALUES : (flags & AS_VALUE) != 0 ? VALUES | TYPES : TYPES
     let symbol = current[name as i64]

@@ -3,6 +3,7 @@ import { Goal, Language } from "../jsparse/scan"
 import { parse } from "../jsparse/parse"
 import { globalsOf } from "./globals"
 import { ARGUMENTS, AS_SPACE, AS_TYPE, AS_VALUE, READ, UNCERTAIN, WRITE } from "./kinds"
+import { mistakes } from "./mistakes"
 import { modelOf, parentsOf } from "./model"
 
 /// Each reference with the place of its first declaration, `twin` for a function seen outside of its block, `own` for `arguments` or `-`. Behind it
@@ -42,4 +43,19 @@ test("questions about a model", t => {
   t.ok(model.scopes.every(scope => (scope.flags & UNCERTAIN) != 0))
   t.is(parentsOf(tree)[tree.root() - 1] as i64, tree.root())
   t.is((try globalsOf(["es5", "browser"])).get("window") ?? true, false)
+})
+
+test("what no engine runs has both places", t => {
+  const cases: [string, bool, string][] = [
+    ["{ let a; { var a } }", false, "`a` is declared twice 15 6"],
+    ["try { } catch (e) { var e; let e }", false, "`e` is declared twice 31 15"],
+    ["if (1) function f() { } let f; { function g() { } function g() { } }", false, ""],
+    ["export { a, b }; var a", false, "`b` is exported, but not declared 12"],
+    ["interface A { } class A { } type B = 1; const B = 2; type A = 1; export { C }", true, "`A` is declared twice 58 10"],
+  ]
+  for (const [text, isTypeScript, want] of cases) {
+    const tree = parse(text, isTypeScript ? Language.TypeScript : Language.JavaScript, Goal.Either)
+    const found = mistakes(tree, modelOf(tree), "a.js", isTypeScript)
+    t.is(found.map(one => `${one.message} ${one.start}${one.places.map(place => ` ${place.start}`).join()}`).join("; "), want)
+  }
 })
