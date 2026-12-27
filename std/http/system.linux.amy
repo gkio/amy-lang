@@ -77,3 +77,6 @@ export function reuseAddress(): i32 { return 2; }
 export function linger(): i32 { return 13; }
 /// O_NONBLOCK, for `open`.
 export function neverWait(): i32 { return 0x800; }
+
+/// The address in what `getaddrinfo` found, where macOS has the name first.
+export function addressOf(one: Ptr<u8>, other: Ptr<u8>): Ptr<u8> { return one; }

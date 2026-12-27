@@ -126,7 +126,7 @@ export function start(name: string, words: string[] = [], options: ProgramOption
     const failed = posix_spawnp(__address(id), starts[0], actions, attributes, __address(starts[0]), __address(variables[0]));
     posix_spawn_file_actions_destroy(actions);
     posix_spawnattr_destroy(attributes);
-    if (failed != 0) throw errorFor(failed, "cannot start", options.folder == "" ? name : `${name} in ${options.folder}`);
+    if (failed != 0) throw errorFor(failed, "cannot start", options.folder == "" ? name.clone() : `${name} in ${options.folder}`);
     // Writing to a program that is gone is an error from now on, and not the end of this one.
     signal(13, 1);
   }

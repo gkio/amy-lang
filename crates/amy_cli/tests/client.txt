@@ -1,0 +1,61 @@
+/sized: 200 1 "hello"
+/chunked: 200 - "Wikipedia0123456789"
+/open: 200 - "until the end"
+/early: 200 1 "late"
+/none: 204 - ""
+/not-there: 404 - "no"
+/moved/a/b: 200 1 "hello"
+/round: REDIRECTS
+/short: ECONNRESET
+/short-chunk: ECONNRESET
+/bad-chunk: BAD_ANSWER
+/two-lengths: BAD_ANSWER
+/garbage: BAD_ANSWER
+/folded: BAD_ANSWER
+/silent: TIMEOUT
+/stops: TIMEOUT
+/sized: 200 1 ""
+/moved/a/b: 302 - "out"
+/once: 200 1 "once"
+/once: 200 1 "once"
+/once: 200 1 "once"
+GET /echo?q=a%20b HTTP/1.1
+host: 127.0.0.1:PORT
+user-agent: amy
+accept: */*
+Authorization: secret
+x-mine: 1
+
+
+GET /echo HTTP/1.1
+host: 127.0.0.1:OTHER
+user-agent: amy
+accept: */*
+x-mine: 1
+
+
+POST /echo HTTP/1.1
+host: 127.0.0.1:PORT
+user-agent: amy
+accept: */*
+content-length: 2
+content-type: application/json
+
+{}
+GET /echo HTTP/1.1
+host: 127.0.0.1:PORT
+user-agent: amy
+accept: */*
+
+
+1000142
+ftp://a: EINVAL
+nothing: EINVAL
+http://: EINVAL
+http://a:b@c/: EINVAL
+http://a:99999/: EINVAL
+http://a b/: EINVAL
+/sized: EINVAL
+/sized: EINVAL
+Point { x: 1, y: 2 }
+200

@@ -533,6 +533,28 @@ Each says why, what was decided, what was not taken, and what it costs. The pull
 - **What is left:** a head that arrives in pieces itself is still searched from its start for each. It has 64 KiB at most.
 - **Numbers:** instructions of the process for each piece of 1 KB, system included, with a head of 1 and 16 KB: `next` 37,000 and 351,000 → 14,000 and 17,000. `answer` 37,000 and 315,000 → 18,000 and 19,000.
 
+### The client for HTTP keeps connections, and little else ([#171](https://github.com/gkio/amy-lang/issues/171))
+
+- **Decision:** connections rest in a list for each server, with a lock of its own, and the last one used goes first, so the others can get old and go. A body is read straight into the text of whoever asks, and chunks
+  are moved together there. The head stays as it came, and a header is looked for when somebody wants it. A request takes 5 allocations, and its body is copied once.
+- **What blocks goes to another thread:** the system looks names up only in calls that wait, so each one has a thread of its own for that long, and tasks that want the same name wait for one answer, which is good for 30 s. macOS takes
+  5.5 to 10.7 ms to check a certificate. On a thread for light tasks, that would stop all others there. Connections that follow resume the session and need no check.
+- **TLS is rustls** with `aws-lc-rs`, linked in only where a program uses it. `ring` would save 1.4 MB for each such program, but has no key exchange that is safe from quantum computers. With X25519 for both, `aws-lc-rs` made 6,800 instead of 6,300 full
+  handshakes and received 2,570 instead of 2,360 MB/s. With the hybrid key exchange it is 4,500 handshakes, once for each server.
+- **Cost:** a program with HTTPS has 3.1 MB. `amy` itself grew from 9.2 to 16.6 MB, since it contains that library. The code of 345 programs without tasks and connections is the same as before, and a server takes the same cycles for a request.
+- **Numbers:** `benchmarks/client/run.py`, median of 5 runs in turns, client and server on the same M1 Max. Time, processor time for each request, most memory:
+
+| | Amy | Rust (reqwest) | Bun 1.5 | Node 26 |
+| --- | --- | --- | --- | --- |
+| 10,000 small, one after the other | 0.41 s, 30 µs, 2.1 MB | 0.33 s, 15 µs, 2.0 MB | 0.51 s, 30 µs, 26 MB | 0.92 s, 113 µs, 122 MB |
+| 50,000 small, 64 at once | 0.33 s, 20 µs, 5.6 MB | 0.49 s, 48 µs, 29 MB | 0.63 s, 18 µs, 29 MB | 2.30 s, 65 µs, 140 MB |
+| the same, encrypted | 0.38 s, 24 µs, 11 MB | 0.41 s, 44 µs, 16 MB | 0.71 s, 20 µs, 31 MB | 3.06 s, 89 µs, 151 MB |
+| 1 GB in 1,000 answers, 16 at once | 0.14 s, 210 µs, 5.5 MB | 0.12 s, 310 µs, 6.6 MB | 0.14 s, 330 µs, 50 MB | 0.64 s, 1,160 µs, 73 MB |
+| the same, encrypted | 0.29 s, 1,060 µs, 8.2 MB | 0.30 s, 1,220 µs, 10 MB | 0.35 s, 540 µs, 49 MB | 1.39 s, 1,990 µs, 79 MB |
+
+- **What is left:** one request after the other costs twice the processor time of Rust, because other threads look for work each time before they sleep again. With `AMY_WORKERS=1` it is 8 µs and faster than Rust. Bun decrypts with half the processor
+  time, which was not looked into. HTTP/2 was not tried.
+
 ### Threads sleep while another one writes the output ([#86](https://github.com/gkio/amy-lang/pull/86))
 
 - **Why:** whoever has the lock of the output can be in the middle of `write`, which lasts until somebody reads. All threads that print, or that write what was printed before they wait, called `sched_yield` in a loop until then.

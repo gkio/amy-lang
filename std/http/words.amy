@@ -1,0 +1,66 @@
+//! What the server and the client of `http` both need to read heads.
+
+/// Whether `text` can be the name of a header or a method.
+export function isName(text: string): bool {
+  for (const byte of text.bytes()) {
+    if (!isLetter(byte) && !(byte >= "0" && byte <= "9") && !"!#$%&'*+-.^_`|~".bytes().includes(byte)) return false;
+  }
+  return text.length > 0;
+}
+
+export function isTarget(text: string): bool {
+  for (const byte of text.bytes()) if (byte <= " " || byte == 127) return false;
+  return text.length > 0;
+}
+
+/// Whether `text` can be the value of a header. With a line break in it, it would start another.
+export function isText(text: string): bool {
+  for (const byte of text.bytes()) if (byte < " " && byte != "\t" || byte == 127) return false;
+  return true;
+}
+
+/// Compares names of headers, which ignore case.
+export function sameName(a: string, b: string): bool {
+  if (a.length != b.length) return false;
+  for (let i = 0; i < a.length; i++) if (lower(a[i]) != lower(b[i])) return false;
+  return true;
+}
+
+export function isLetter(byte: u8): bool { return (byte | 32) >= "a" && (byte | 32) <= "z"; }
+
+export function lower(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte; }
+
+/// The value of a hexadecimal digit, or -1.
+export function digitOf(byte: u8): i64 {
+  if (byte >= "0" && byte <= "9") return byte as i64 - 48;
+  const small = lower(byte);
+  return small >= "a" && small <= "f" ? small as i64 - 87 : -1;
+}
+
+/// Digits and nothing else.
+export function numberOf(text: string): i64 | null {
+  for (const byte of text.bytes()) if (byte < "0" || byte > "9") return null;
+  return parseInt(text);
+}
+
+/// The value of a header, whatever the case of its name. The first one if there are several. The lines are in `text` from `at` on, and
+/// an empty one ends them.
+export function headerIn(text: string, first: i64, name: string): ref string | null {
+  let at = first;
+  while (at < text.length - 2) {
+    const end = text.indexOf("\r\n", at) ?? text.length;
+    const colon = text.indexOf(":", at) ?? end;
+    if (sameName(text.slice(at, colon), name)) return text.slice(colon + 1, end).trim();
+    at = end + 2;
+  }
+  return null;
+}
+
+/// Exchanges two values without copying them.
+export function exchange<T>(mut a: T, mut b: T) {
+  unsafe {
+    let kept = __read(a);
+    __write(a, __read(b));
+    __write(b, kept);
+  }
+}

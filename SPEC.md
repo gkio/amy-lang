@@ -1544,13 +1544,13 @@ A constant that functions use cannot be any of the three, since it is made while
 
 ### Connections
 
-`"net"` has connections over TCP, to and from IPv4 addresses:
+`"net"` has connections over TCP:
 
 | | |
 | --- | --- |
-| `listen(port, address = "127.0.0.1")` | waits for connections; port 0 is any that is free, and `listener.port` says which |
+| `listen(port, address = "127.0.0.1")` | waits for connections to an IPv4 address; port 0 is any that is free, and `listener.port` says which |
 | `listener.accept()` | the next connection, a `Socket` |
-| `connectTo(port, address = "127.0.0.1")` | connects to another program |
+| `connectTo(port, address = "127.0.0.1")` | connects to another program. The address can be a name, which may have several over IPv4 and IPv6: each gets a head start of 250 ms before the next one is tried too, and the first that answers counts |
 | `socket.read(mut text)` | adds what arrived to `text` and returns how many bytes, or 0 once the other side sends no more |
 | `socket.write(text)` | sends all of it, and waits if the other side is slow |
 | `socket.finish()` | tells the other side that nothing more comes |
@@ -2079,7 +2079,7 @@ generated content, and each text is a box of its own. The code for it is only in
 is let go, and Enter at once. Whoever moves the pointer away before letting go, or presses Escape, has pressed nothing.
 Screen readers get the same parts, names and values, and can do the same.
 
-`"http"`: a server for HTTP/1.1.
+`"http"`: a [client](#requests-to-servers) and a server for HTTP/1.1.
 
 ```ts
 import { cookie, Response, serve } from "http"
@@ -2184,6 +2184,51 @@ Either way, connections stay open between requests, and the answers on one of th
 raises the limit of open files as far as the system lets it. If there are too many nevertheless, new connections wait until others end. A client that asks before it sends a large body, with
 `Expect: 100-continue` as `curl` does, is told at once to go on. The server refuses malformed requests, bodies that are too long and heads over 64 KiB. Bodies in
 chunks arrive as one. There is no HTTPS, HTTP/2 or compression, and forms with files (`multipart/form-data`) are not taken apart: put another server in front for the first three.
+
+### Requests to servers
+
+`"http"` also asks other servers, with `https://` and `http://`:
+
+```ts
+import { get, post } from "http"
+
+struct Release { tag_name: string }
+
+function latest(name: string): Release throws {
+  let answer = try get(`https://api.github.com/repos/${name}/releases/latest`)
+  if (!answer.ok()) throw new Error(`the server says ${answer.status}`)
+  return try answer.json()
+}
+
+function send(own report: string) throws {
+  try post("https://example.org/reports", report, { headers: [["content-type", "application/json"]], patience: 5000 })
+}
+```
+
+| | |
+| --- | --- |
+| `get(url, options)`, `post(url, body, options)`, `fetch(url, options)` | send a request and return when the head of the answer is there |
+| `answer.status`, `answer.ok()` | a status such as 404 is no error; `ok()` is true from 200 to 299 |
+| `answer.header(name)` | a header, or `null` |
+| `answer.text()`, `answer.json()` | the whole body |
+| `answer.read(mut text)` | adds the next piece of the body to `text` and returns how many bytes, or 0 at the end |
+| `answer.url` | what answered, which is another address after a redirect |
+
+The options are `method`, `headers`, `body`, and:
+
+- **`patience`:** for how many milliseconds the server can be silent, 30,000 if left out: before it answers, and between two pieces of the body. Then
+  the request fails with the code `TIMEOUT`. For a limit for all of it, give the group a [limit](#time-limits).
+- **`redirects`:** how many of them are followed, 10 if left out. `authorization`, `cookie` and `host` do not go along to another server. With 0, the
+  redirect itself is the answer.
+- **`trust`:** the text of a PEM file with certificates to trust besides those of the system.
+
+The certificate of a server is always checked, with what the system trusts, and there is no way to turn that off. If it is refused, the code is `CERTIFICATE`, and
+`TLS` if there is no secure connection for another reason. Other codes are `ENOTFOUND` for an unknown name, `EINVAL` for a request that cannot be sent, `BAD_ANSWER`
+for an answer that is not HTTP, `ECONNRESET` for one that ends early, and `REDIRECTS`.
+
+Connections are kept for the next request to the same server, for 55 seconds, by all tasks together. If a server ended one just then, the request is sent again
+on a new one, but not `POST` and `PATCH`, since nobody knows whether the server has seen it. A body stays with the server until it is read, so a large one read in
+pieces needs little memory. There is no HTTP/2, no compression and no proxy, and a program with HTTPS can only be built on a computer like the one it is for.
 
 ## Tests
 

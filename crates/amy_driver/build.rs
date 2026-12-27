@@ -1,9 +1,12 @@
 //! Tells the compiler which one it is, for the notes of `amy run` in `cache.rs`: two that make different programs of the same
 //! source must not take each other's. A version number is the same for every change in between. When and where the executable was
 //! written is in the notes too, but that can be the same for all compilers, as where a build sets all times to 1970.
+//!
+//! It also builds `amy_tls`, the library that programs with HTTPS are linked with, for `tls.rs`.
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn main() {
     let root = Path::new("../..");
@@ -11,6 +14,25 @@ fn main() {
         println!("cargo:rerun-if-changed={}", folder.display());
     }
     println!("cargo:rustc-env=AMY_BUILD={:016x}", identity(root, &std::env::var("TARGET").unwrap()));
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    println!("cargo:rustc-env=AMY_TLS={}", tls().display());
+}
+
+/// Builds the library and returns where it is. A crate cannot ask for the archive of another one, so this calls cargo again, with a
+/// folder of its own, since the one that is used now is locked. It is always optimized: it goes into programs, not into the compiler.
+fn tls() -> PathBuf {
+    let var = |name: &str| std::env::var(name).unwrap();
+    let folder = Path::new(&var("OUT_DIR")).join("tls");
+    let mut cargo = Command::new(var("CARGO"));
+    cargo.args(["rustc", "--release", "--locked", "--package", "amy_tls", "--manifest-path", "../amy_tls/Cargo.toml"]);
+    cargo.args(["--target", &var("TARGET")]).arg("--target-dir").arg(&folder);
+    // What is said there is about the crate that uses this one. With the wrapper of clippy, there would be no library.
+    for name in ["RUSTC_WORKSPACE_WRAPPER", "CARGO_ENCODED_RUSTFLAGS"] {
+        cargo.env_remove(name);
+    }
+    cargo.env("CARGO_PROFILE_RELEASE_STRIP", "debuginfo");
+    assert!(cargo.status().unwrap().success(), "cannot build amy_tls");
+    folder.join(var("TARGET")).join("release/libamy_tls.a")
 }
 
 /// A hash of the source that the compiler is made of, with the standard library, and of the system it is for.

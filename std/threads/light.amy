@@ -477,8 +477,14 @@ function stopLights(lights: Ptr<Lights>, unused: Ptr<u8>) {
       pthread_join(lights[0].watcher, null);
       freeStack(lights[0].stack, STACK);
     }
-    for (let light = lastLight(lights); light != null; light = light[0].next) rouse(light, false);
-    for (let light = lastLight(lights); light != null; light = light[0].next) pthread_join(light[0].thread, null);
+    // One of them may be starting another just now, which is then the last. Once that is over as well, nobody is left who could.
+    let over: Ptr<Light> = null;
+    while (lastLight(lights) != over) {
+      const last = lastLight(lights);
+      for (let light = last; light != over; light = light[0].next) rouse(light, false);
+      for (let light = last; light != over; light = light[0].next) pthread_join(light[0].thread, null);
+      over = last;
+    }
     let light = lastLight(lights);
     while (light != null) {
       const next = light[0].next;

@@ -1,0 +1,30 @@
+// `client URL REQUESTS TASKS CERT`: asks so many times in so many light tasks, and reads each answer in pieces.
+import { readFile } from "fs"
+import { get } from "http"
+import { args } from "process"
+import { Atomic } from "shared"
+import { Group } from "tasks"
+
+const url = args()[0]
+const requests = parseInt(args()[1]) ?? 1
+const tasks = parseInt(args()[2]) ?? 1
+const trust = url.startsWith("https") ? try readFile(args()[3]) : ""
+const sum = new Atomic(0)
+{
+  const group = new Group()
+  for (let i = 0; i < tasks; i++) {
+    try group.task(() => {
+      let text = ""
+      for (let i = 0; i < requests / tasks; i++) {
+        let answer = try get(url, { trust: trust.clone() })
+        while (true) {
+          text.clear()
+          const count = try answer.read(mut text)
+          if (count == 0) break
+          sum.add(count)
+        }
+      }
+    })
+  }
+}
+print(sum.load())

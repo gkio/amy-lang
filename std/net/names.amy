@@ -1,0 +1,111 @@
+//! Finds out which addresses a name has. The system does that, since it knows the network, `/etc/hosts` and whatever a company has
+//! set up. But `getaddrinfo` keeps its thread waiting, for half a minute if no server answers, and nobody can stop it.
+//!
+//! So it gets a thread of its own that nobody waits for: that writes into a pipe, and whoever asked reads there like from any
+//! connection. If they give up, what the thread writes goes nowhere.
+import { addressOf } from "http/system";
+import { File } from "net/sockets";
+import { systemError } from "system";
+
+extern function getaddrinfo(name: Ptr<u8>, service: Ptr<u8>, wanted: Ptr<Found>, first: Ptr<Ptr<Found>>): i32;
+extern function freeaddrinfo(first: Ptr<Found>): void;
+extern function gai_strerror(number: i32): Ptr<u8>;
+extern function strlen(text: Ptr<u8>): i64;
+extern function pipe(ends: Ptr<i32>): i32;
+extern function write(file: i32, from: Ptr<u8>, size: i64): i64;
+extern function close(file: i32): i32;
+extern function signal(number: i32, handler: i64): i64;
+extern function pthread_create(thread: Ptr<i64>, attributes: Ptr<u8>, run: Ptr<u8>, argument: Ptr<u8>): i32;
+extern function pthread_detach(thread: i64): i32;
+/// Defined by the compiler.
+extern function amy_neverWait(file: i32): i32;
+/// Has `--sanitize` not take what a library keeps for memory that this program forgot.
+extern function amy_leavesMemory(): void;
+
+/// `struct addrinfo`. The last two before `next` are in another order on macOS than on Linux.
+export extern struct Found { flags: i32, family: i32, kind: i32, protocol: i32, size: u32, one: Ptr<u8>, other: Ptr<u8>, next: Ptr<Found> }
+
+/// The longest address that is of any use, that of IPv6.
+const LONGEST = 28;
+
+/// Begins to look for a name. What can be read from the result is for `addressesIn`.
+export function askFor(name: string): File throws {
+  if (name == "" || name.length > 255 || name.includes("\0")) throw new Error(`"${name}" is no name of a computer`, "EINVAL");
+  unsafe {
+    let ends: i32[2];
+    if (pipe(__address(ends[0])) != 0) throw systemError("cannot look for", name);
+    const answer: File = { number: ends[0] };
+    // Whoever writes to somebody who is gone gets an error, and not the end of the program.
+    signal(13, 1);
+    // macOS keeps 14 KB after the first one.
+    amy_leavesMemory();
+    const question = malloc(8 + name.length + 1);
+    if (question == null) panic("out of memory");
+    (question as Ptr<i64>)[0] = ends[1];
+    memcpy(__address(question[8]), name._bytes._items, name.length);
+    question[8 + name.length] = 0;
+    let thread = 0;
+    if (amy_neverWait(ends[0]) != 0 || pthread_create(__address(thread), null, __code(look(null)), question) != 0) {
+      free(question);
+      close(ends[1]);
+      throw systemError("cannot look for", name);
+    }
+    pthread_detach(thread);
+    return answer;
+  }
+}
+
+/// What the thread does. It only calls C and has nothing that belongs to a task. Each address goes into the pipe with its length
+/// before it, and instead of them 0 and the reason if there are none.
+function look(question: Ptr<u8>) {
+  unsafe {
+    const to = (question as Ptr<i64>)[0] as i32;
+    // 1 is SOCK_STREAM. Otherwise each address comes several times.
+    let wanted: Found = { flags: 0, family: 0, kind: 1, protocol: 0, size: 0, one: null, other: null, next: null };
+    let first: Ptr<Found> = null;
+    const wrong = getaddrinfo(__address(question[8]), null, __address(wanted), __address(first));
+    free(question);
+    let part: u8[32];
+    if (wrong != 0) {
+      const why = gai_strerror(wrong);
+      part[0] = 0;
+      write(to, __address(part[0]), 1);
+      write(to, why, strlen(why));
+    } else {
+      for (let found = first; found != null; found = found[0].next) {
+        const size = found[0].size as i64;
+        if (size > LONGEST) continue;
+        part[0] = size as u8;
+        memcpy(__address(part[1]), addressOf(found[0].one, found[0].other), size);
+        write(to, __address(part[0]), size + 1);
+      }
+      freeaddrinfo(first);
+    }
+    close(to);
+  }
+}
+
+/// The addresses in an answer, as the system wants them and with this port, in the order in which to try them: as the system says, but
+/// by turns of IPv6 and IPv4, so that it does not take long if one of them does not work here.
+export function addressesIn(answer: string, name: string, port: i64, familyAt: i64): u8[][] throws {
+  const bytes = answer.bytes();
+  if (bytes.length < 2 || bytes[0] == 0) {
+    throw new Error(`cannot find ${name}: ${bytes.length < 2 ? "it has no address" : answer.slice(1, answer.length)}`, "ENOTFOUND");
+  }
+  let [same, others]: [u8[][], u8[][]] = [[], []];
+  for (let at = 0; at < bytes.length; at += bytes[at] as i64 + 1) {
+    let place = bytes.slice(at + 1, at + 1 + bytes[at] as i64).clone();
+    place[2] = (port >> 8) as u8;
+    place[3] = port as u8;
+    if (place[familyAt] == bytes[1 + familyAt]) same.push(place); else others.push(place);
+  }
+  let all: u8[][] = [];
+  same.reverse();
+  others.reverse();
+  while (same.length + others.length > 0) {
+    let [one, other] = [same.pop(), others.pop()];
+    if (one != null) all.push(one);
+    if (other != null) all.push(other);
+  }
+  return all;
+}

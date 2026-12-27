@@ -80,7 +80,9 @@ function failures() throws {
   let ear = try listen(0);
   const port = ear.port;
   try { try listen(port); print("two listen on one port"); } catch (error) { if (error.code != "EADDRINUSE") print(error.message); }
-  try { try connectTo(port, "nowhere"); } catch (error) { if (error.code != "EINVAL") print(error.message); }
+  try { try connectTo(port, ""); print("nobody has a name"); } catch (error) { if (error.code != "EINVAL") print(error.message); }
+  // A name, which can have an address where nobody listens before the one that is right.
+  { let named = try connectTo(port, "localhost"); try ear.accept(); }
   {
     const start = now();
     const group = new Group();
