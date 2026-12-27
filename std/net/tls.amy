@@ -1,0 +1,184 @@
+//! Connections that nobody else can read or change. `crates/amy_tls` knows how that works, which is a library that others maintain
+//! with a few functions around it. It never touches the connection: this file sends and receives, so only the task that asks waits.
+import { Socket } from "net";
+import { Group } from "tasks";
+import { takeTurn } from "threads/light";
+import { usePool } from "threads/pool";
+
+extern library "amy_tls";
+extern function amy_tls_start(host: Ptr<u8>, hostLength: i64, more: Ptr<u8>, moreLength: i64): Ptr<u8>;
+extern function amy_tls_free(session: Ptr<u8>): void;
+extern function amy_tls_take(session: Ptr<u8>, from: Ptr<u8>, length: i64, to: Ptr<u8>, used: Ptr<i64>, count: Ptr<i64>): i32;
+extern function amy_tls_put(session: Ptr<u8>, from: Ptr<u8>, length: i64, to: Ptr<u8>, room: i64): i64;
+extern function amy_tls_end(session: Ptr<u8>): void;
+extern function amy_tls_out(session: Ptr<u8>, length: Ptr<i64>): Ptr<u8>;
+extern function amy_tls_sent(session: Ptr<u8>): void;
+extern function amy_tls_problem(session: Ptr<u8>, length: Ptr<i64>, refused: Ptr<bool>): Ptr<u8>;
+
+/// Has `--sanitize` not take what a library keeps for memory that this program forgot.
+extern function amy_leavesMemory(): void;
+
+/// What `amy_tls_take` returns.
+const FAILED: i32 = -1;
+const BEGINS: i32 = 0;
+const OVER: i32 = 2;
+
+/// How much is encrypted at once, and what that adds to each record of 16 KB at most.
+const PIECE = 65536;
+const ADDED = 64;
+
+/// What the library knows about a connection. One task at a time has it, like a `Socket`.
+export struct TlsSession {
+  _state: Ptr<u8>
+  mut drop() { unsafe { amy_tls_free(this._state); } }
+}
+
+/// A connection to a server, encrypted or not.
+export struct Line {
+  _socket: Socket
+  _tls: TlsSession | null
+  /// What arrived, and how much of that is done with.
+  _arrived: string
+  _done: i64
+  _over: bool
+
+  static plain(own socket: Socket): Line { return { _socket: socket, _tls: null, _arrived: "", _done: 0, _over: false }; }
+
+  /// Agrees with the server on keys, and has the system check that it is `host`. `more` are certificates to trust besides those of the
+  /// system, as PEM. Checking takes several milliseconds, and the first time the certificates of the system are read. A thread does that,
+  /// so that other light tasks go on.
+  static secure(own socket: Socket, host: string, more: string): Line throws {
+    const group = new Group();
+    let line: Line = { _socket: socket, _tls: null, _arrived: "", _done: 0, _over: false };
+    line._tls = group.thread(() => begin(host, more)).join();
+    let text = "";
+    while (true) {
+      const state = group.thread(() => line._take(mut text)).join();
+      // Also if it failed: then this says to the server why.
+      try line._sendOwn();
+      if (state == FAILED) throw line._problem(host);
+      if (state != BEGINS) return line;
+      if (try line._socket.read(mut line._arrived) == 0) throw new Error(`${host} ended the connection before it was secure`, "TLS");
+    }
+  }
+
+  /// Like that of a `Socket`.
+  mut read(mut text: string): i64 throws {
+    if (this._tls == null) return try this._socket.read(mut text);
+    while (true) {
+      const count = try this._decrypted(mut text);
+      if (count > 0 || this._over) return count;
+      // Whoever cuts the connection must not make it look as if that was all.
+      if (try this._socket.read(mut this._arrived) == 0) throw new Error("the connection ended without saying so", "ECONNRESET");
+    }
+  }
+
+  /// The same without a wait: returns less than 0 if nothing has arrived.
+  mut readNow(mut text: string): i64 throws {
+    unsafe { takeTurn(usePool()); }
+    if (this._tls == null) return try this._socket._readNow(mut text);
+    while (true) {
+      const count = try this._decrypted(mut text);
+      if (count > 0 || this._over) return count;
+      const more = try this._socket._readNow(mut this._arrived);
+      if (more <= 0) return more;
+    }
+  }
+
+  mut write(text: string) throws {
+    const tls = this._tls;
+    if (tls == null) { try this._socket.write(text); return; }
+    let sealed = "";
+    unsafe {
+      for (let at = 0; at < text.length; at += PIECE) {
+        const length = text.length - at < PIECE ? text.length - at : PIECE;
+        const room = length + (length / 16384 + 1) * ADDED;
+        sealed._clear();
+        sealed._outside(room);
+        mut bytes = sealed._bytes;
+        const count = amy_tls_put(tls._state, __address(text._bytes._items[at]), length, bytes._items, room);
+        if (count < 0) throw new Error("the connection is over", "ECONNRESET");
+        bytes.length = count;
+        try this._socket.write(sealed);
+      }
+    }
+  }
+
+  /// Lets go of what only a busy connection needs.
+  mut rest() { if (this._done == this._arrived.length) { this._arrived = ""; this._done = 0; } }
+
+  /// Adds what has arrived and is not decrypted yet to the end of `text`. Returns how many bytes.
+  mut _decrypted(mut text: string): i64 throws {
+    if (this._over || this._done == this._arrived.length) return 0;
+    const before = text.length;
+    const state = this._take(mut text);
+    try this._sendOwn();
+    if (state == FAILED) throw this._problem("the server");
+    if (state == OVER) this._over = true;
+    return text.length - before;
+  }
+
+  mut _take(mut text: string): i32 {
+    const tls = this._tls;
+    if (tls == null) return FAILED;
+    unsafe {
+      const length = this._arrived.length - this._done;
+      text._outside(length);
+      mut bytes = text._bytes;
+      mut arrived = this._arrived._bytes;
+      let [used, count] = [0, 0];
+      const state = amy_tls_take(tls._state, __address(arrived._items[this._done]), length, __address(bytes._items[bytes.length]), __address(used), __address(count));
+      bytes.length += count;
+      this._done += used;
+      // The beginning of a record waits for the rest of it, at the start, or else the buffer would grow for ever.
+      const left = length - used;
+      if (this._done > 0) {
+        if (left > 0) memmove(arrived._items, __address(arrived._items[this._done]), left);
+        this._arrived._cut(left);
+        this._done = 0;
+      }
+      return state;
+    }
+  }
+
+  /// Sends what belongs to the encryption and not to the program.
+  mut _sendOwn() throws {
+    const tls = this._tls;
+    if (tls == null) return;
+    unsafe {
+      let length = 0;
+      const out = amy_tls_out(tls._state, __address(length));
+      if (length == 0) return;
+      try this._socket.write(__text(out, length));
+      amy_tls_sent(tls._state);
+    }
+  }
+
+  _problem(host: string): Error {
+    const tls = this._tls;
+    if (tls == null) return new Error("the connection is not encrypted", "TLS");
+    unsafe {
+      let [length, refused] = [0, false];
+      const why = amy_tls_problem(tls._state, __address(length), __address(refused));
+      const reason = __text(why, length);
+      return new Error(refused ? `cannot trust ${host}: its certificate is refused: ${reason}` : `no secure connection to ${host}: ${reason}`, refused ? "CERTIFICATE" : "TLS");
+    }
+  }
+
+  /// Says that this is the end, if that goes without waiting. The socket is closed after this.
+  mut drop() {
+    const tls = this._tls;
+    if (tls == null || this._over) return;
+    unsafe {
+      let length = 0;
+      amy_tls_end(tls._state);
+      const out = amy_tls_out(tls._state, __address(length));
+      if (length > 0) this._socket._offer(__text(out, length), "");
+    }
+  }
+}
+
+function begin(host: string, more: string): TlsSession {
+  // The settings for all connections, and what makes the next one to a server faster.
+  unsafe { amy_leavesMemory(); return { _state: amy_tls_start(host._bytes._items, host.length, more._bytes._items, more.length) }; }
+}

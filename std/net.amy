@@ -4,9 +4,13 @@
 //!     let ear = try listen(8080)
 //!     const group = new Group()
 //!     while (true) try group.task(own => try answer(own), try ear.accept())
-import { File, newSocket, openEar, placeOf } from "net/sockets";
+import { Channel, Sender } from "channels";
+import { familyAt } from "http/system";
+import { addressesIn, askFor } from "net/names";
+import { File, isAddress, newSocket, openEar, placeOf } from "net/sockets";
 import { systemError } from "system";
 import { lastError, mustWait } from "system/errors";
+import { Group } from "tasks";
 import { cancellation, usePool } from "threads/pool";
 import { CLOSED, DONE, LATE, Side, Source, freeSource, isOver, newSource, signalsOf, takeTurn, waitForSide } from "threads/light";
 
@@ -29,14 +33,78 @@ export function listen(port: i64, address: string = "127.0.0.1"): Listener throw
   return { port: ear.port, _socket: watched(ear.file) };
 }
 
-/// Connects to a program that listens. `address` has to be one of IPv4: looking up a name keeps its thread waiting.
+/// Connects to a program that listens. `address` can be a name, such as `"example.com"`. If that has several addresses, all of them
+/// are tried, as browsers do it: the next one after a quarter of a second, and the first that answers is taken.
 export function connectTo(port: i64, address: string = "127.0.0.1"): Socket throws {
-  const place = try placeOf(port, address);
-  const name = `${address}:${port}`;
-  let socket = watched(try newSocket("cannot connect to", name));
+  if (isAddress(address)) return try connectAt(try placeOf(port, address), `${address}:${port}`);
+  return try _connectFirst(try _placesOf(port, address), `${address}:${port}`);
+}
+
+/// The addresses of a name, as the system wants them. Only the task that asks waits. For `"http"`, which keeps them.
+export function _placesOf(port: i64, name: string): u8[][] throws {
+  if (port < 0 || port > 65535) throw new Error(`${port} is not a port`, "EINVAL");
+  let answer = watched(try askFor(name));
+  let text = "";
+  while (try answer.read(mut text) > 0) {}
+  return try addressesIn(text, name, port, familyAt());
+}
+
+/// How long an address has before the next one is tried as well, in milliseconds: what RFC 8305 recommends.
+const HEAD_START = 250;
+
+/// An address to try, and who wants to know how that ends.
+struct Try { place: u8[], name: string, out: Sender<Tried> }
+
+function tryOne(own one: Try) {
+  let tried: Tried = { socket: null, error: null };
+  try { tried.socket = try connectAt(one.place, one.name); } catch (error) { tried.error = error; }
+  // If another one was faster, nobody listens any more.
+  try { try one.out.send(tried); } catch (late) {}
+}
+
+/// How a try ended.
+struct Tried { socket: Socket | null, error: Error | null }
+
+/// Connects to the first of these addresses that answers. All of them belong to the same name.
+export function _connectFirst(places: u8[][], name: string): Socket throws {
+  if (places.length == 1) return try connectAt(places[0], name);
+  let tries = new Channel<Tried>(places.length);
+  // Leaving the block ends the other tries.
+  const group = new Group();
+  let [next, open] = [0, 0];
+  while (true) {
+    if (next < places.length) {
+      group.task(own => tryOne(own), { place: places[next].clone(), name: name.clone(), out: tries.sender() } as Try);
+      next += 1;
+      open += 1;
+    }
+    let ended = try receiveSoon(mut tries, next < places.length ? HEAD_START : 0);
+    if (ended == null) continue;
+    if (ended.socket != null) return ended.socket;
+    open -= 1;
+    if (open == 0 && next == places.length) throw ended.error ?? new Error(`cannot connect to ${name}`);
+  }
+}
+
+/// The next value, or null after so many milliseconds. 0 means that it can take any time.
+function receiveSoon<T>(mut from: Channel<T>, milliseconds: i64): T | null throws {
+  if (milliseconds == 0) return try from.receive();
+  try {
+    const group = new Group();
+    try group.limit(milliseconds);
+    return try from.receive();
+  } catch (error) {
+    if (error.code != "TIMEOUT") throw error;
+    return null;
+  }
+}
+
+/// Connects to an address as the system wants it.
+function connectAt(place: u8[], name: string): Socket throws {
+  let socket = watched(try newSocket("cannot connect to", name, place[familyAt()]));
   unsafe {
     const file = socket._file.number as i32;
-    if (connect(file, place._items, 16) != 0) {
+    if (connect(file, place._items, place.length as i32) != 0) {
       if (!connects(lastError())) throw systemError("cannot connect to", name);
       const side = __address(socket._source[0].write);
       let size: i32 = 16;

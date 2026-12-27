@@ -1,0 +1,22 @@
+[package]
+name = "amy_tls"
+description = "TLS for Amy programs, as a library that is linked into those that use it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+# `cargo test` would only find that there are none.
+test = false
+doctest = false
+
+[dependencies]
+# `ring` would be 1.4 MB smaller in each program, but rustls no longer recommends it. See `docs/performance.md`.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-platform-verifier = "0.7"
+
+[lints]
+workspace = true

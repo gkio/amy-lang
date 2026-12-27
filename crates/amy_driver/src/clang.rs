@@ -1,4 +1,5 @@
 //! `clang`, which turns LLVM IR into programs.
+use crate::tls;
 use amy_codegen::Mode;
 use amy_common::look;
 use amy_common::target::Target;
@@ -81,7 +82,17 @@ pub fn library(mode: Mode, output: &Path) -> Command {
 /// What the linker has to be told about them. On macOS, the program itself says it.
 pub fn link_arguments(libraries: &[String]) -> Vec<String> {
     let told = if cfg!(target_os = "macos") { &[] } else { libraries };
-    told.iter().map(|library| format!("-l{library}")).collect()
+    let mut arguments: Vec<String> = told.iter().map(|library| format!("-l{library}")).collect();
+    if libraries.iter().any(|library| library == tls::NAME) {
+        arguments.push(format!("-L{}", tls::folder().display()));
+        // Most of the library is for what no program does, such as being a server.
+        match cfg!(target_os = "macos") {
+            true => arguments.extend(["-Wl,-dead_strip", "-framework", "Security", "-framework", "CoreFoundation"].map(String::from)),
+            // Clang adds the C library, but not this part of it, which Rust needs too.
+            false => arguments.extend(["-Wl,--gc-sections", "-lm"].map(String::from)),
+        }
+    }
+    arguments
 }
 
 /// Has the first call of something in these frameworks load them, and not the start of the program. The module names them as
@@ -138,6 +149,14 @@ fn end(clang: Child, written: std::io::Result<()>) -> Result<(), String> {
     Ok(())
 }
 
+/// The compiler has the library for HTTPS only for the computer that it was built for.
+pub fn check_target(target: Target, libraries: &[String]) -> Result<(), String> {
+    match target != Target::HERE && libraries.iter().any(|library| library == tls::NAME) {
+        true => Err(look::error("a program that uses HTTPS can only be built on a computer like the one that it is for: this compiler has the library for its own")),
+        false => Ok(()),
+    }
+}
+
 /// Makes a program for Linux of an object file on a Mac, which has neither a linker nor a C library for that. Zig has both
 /// in one download.
 pub fn link_with_zig(target: Target, object: &Path, output: &Path, libraries: &[String]) -> Result<(), String> {
@@ -159,7 +178,11 @@ pub fn link(object: &Path) -> Result<PathBuf, String> {
     let executable = object.with_extension("linked");
     if !crate::cache::is_whole(&executable) {
         let unfinished = object.with_extension(std::process::id().to_string());
-        let status = program().arg(&object).arg("-o").arg(&unfinished).status().map_err(|e| look::error(&format!("cannot run clang: {e}")))?;
+        // Which libraries it needs is written in there, but not where this one is.
+        let option = format!("-l{}", tls::NAME);
+        let needs = std::fs::read(&object).is_ok_and(|bytes| bytes.windows(option.len()).any(|part| part == option.as_bytes()));
+        let libraries = if needs { &[tls::NAME.to_string()][..] } else { &[] };
+        let status = program().arg(&object).arg("-o").arg(&unfinished).args(link_arguments(libraries)).status().map_err(|e| look::error(&format!("cannot run clang: {e}")))?;
         if !status.success() {
             return Err(look::error(&format!("clang cannot make a program of {}", object.display())));
         }

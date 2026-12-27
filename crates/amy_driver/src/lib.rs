@@ -4,6 +4,7 @@ pub mod clang;
 pub mod recorded;
 pub mod loader;
 mod places;
+mod tls;
 pub mod units;
 pub mod web;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

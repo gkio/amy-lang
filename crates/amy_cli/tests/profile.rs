@@ -307,7 +307,7 @@ fn a_server_reads_a_head_once_for_all_pieces_of_a_body() {
     let amy = Profiler::new("pieces");
     let run = amy.run(&["--collect", "counts", "tests/profile/pieces.amy"]);
     let rows = amy.rows(&run, "counts");
-    let rounds: Vec<Value> = rows.into_iter().filter(|row| row["what"] == "iterations" && row["at"].as_str().unwrap().starts_with("amy:std/http.amy:")).collect();
+    let rounds: Vec<Value> = rows.into_iter().filter(|row| row["what"] == "iterations" && row["at"].as_str().unwrap().starts_with("amy:std/http")).collect();
     assert!((20_000..100_000).contains(&sum(&rounds, "runs")), "{rounds:?}");
 }
 

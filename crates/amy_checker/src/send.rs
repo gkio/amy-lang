@@ -73,7 +73,7 @@ impl Checker<'_> {
 
     /// Whether the struct `id` is one end of a channel or of a connection, which the library makes safe for this.
     fn is_end(&self, id: usize) -> bool {
-        self.modules[self.structs[id].module].standard && ["Channel", "Sender", "Socket"].contains(&self.structs[id].decl.name.text())
+        self.modules[self.structs[id].module].standard && ["Channel", "Sender", "Socket", "TlsSession"].contains(&self.structs[id].decl.name.text())
     }
 
     /// Whether the struct `id` is this one of the library, which lets several threads change what it has.

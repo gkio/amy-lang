@@ -13,6 +13,7 @@ import { Channel } from "channels";
 import { File as Content, exists, fileInfo } from "fs";
 import { onStack } from "threads/light";
 import { Late, Silence, silence, tell } from "http/silence";
+import { digitOf, exchange, headerIn, isLetter, isName, isTarget, isText, lower, numberOf, sameName } from "http/words";
 import { Watcher, linger, neverWait, socketOptions, soon, watcher } from "http/system";
 import { Listener, Socket, listen } from "net";
 import { File, openEar } from "net/sockets";
@@ -21,6 +22,8 @@ import { Group, sleep } from "tasks";
 import { poll, sourceOf } from "threads/poller";
 import { systemError } from "system";
 import { amy_pointer, shouldStop } from "threads/pool";
+
+export { Answer, FetchOptions, fetch, get, post } from "http/client";
 
 extern function accept(file: i32, address: Ptr<u8>, size: Ptr<i32>): i32;
 extern function recv(file: i32, to: Ptr<u8>, size: i64, flags: i32): i64;
@@ -125,17 +128,7 @@ export struct Request {
   form(name: string): string | null { return fieldOf(this.body(), name); }
 
   /// The value of a header, whatever the case of its name. The first one if there are several.
-  header(name: string): ref string | null {
-    const text = this._part(0, this._head.body);
-    let at = this._head.fields;
-    while (at < text.length - 2) {
-      const end = text.indexOf("\r\n", at) ?? text.length;
-      const colon = text.indexOf(":", at) ?? end;
-      if (sameName(text.slice(at, colon), name)) return text.slice(colon + 1, end).trim();
-      at = end + 2;
-    }
-    return null;
-  }
+  header(name: string): ref string | null { return headerIn(this._part(0, this._head.body), this._head.fields, name); }
 
   /// The value of a cookie, without the escapes that `cookie` makes.
   cookie(name: string): string | null {
@@ -209,13 +202,6 @@ function escaped(text: string, at: i64): i64 {
   if (text[at] != "%" || at + 2 >= text.length) return -1;
   const [high, low] = [digitOf(text[at + 1]), digitOf(text[at + 2])];
   return high < 0 || low < 0 ? -1 : high * 16 + low;
-}
-
-/// The value of a hexadecimal digit, or -1.
-function digitOf(byte: u8): i64 {
-  if (byte >= "0" && byte <= "9") return byte as i64 - 48;
-  const small = lower(byte);
-  return small >= "a" && small <= "f" ? small as i64 - 87 : -1;
 }
 
 function unescape(text: string, plus: bool): string {
@@ -388,36 +374,6 @@ function joinChunks(mut text: string, start: i64, mut head: Head) {
 
 /// Tells a client that its body is welcome. The answer follows once that is there.
 function goOn(): string { return "HTTP/1.1 100 Continue\r\n\r\n"; }
-
-/// Whether `text` can be the name of a header or a method.
-function isName(text: string): bool {
-  for (const byte of text.bytes()) {
-    if (!isLetter(byte) && !(byte >= "0" && byte <= "9") && !"!#$%&'*+-.^_`|~".bytes().includes(byte)) return false;
-  }
-  return text.length > 0;
-}
-
-function isTarget(text: string): bool {
-  for (const byte of text.bytes()) if (byte <= " " || byte == 127) return false;
-  return text.length > 0;
-}
-
-/// Whether `text` can be the value of a header. With a line break in it, it would start another.
-function isText(text: string): bool {
-  for (const byte of text.bytes()) if (byte < " " && byte != "\t" || byte == 127) return false;
-  return true;
-}
-
-/// Compares names of headers, which ignore case.
-function sameName(a: string, b: string): bool {
-  if (a.length != b.length) return false;
-  for (let i = 0; i < a.length; i++) if (lower(a[i]) != lower(b[i])) return false;
-  return true;
-}
-
-function isLetter(byte: u8): bool { return (byte | 32) >= "a" && (byte | 32) <= "z"; }
-
-function lower(byte: u8): u8 { return byte >= "A" && byte <= "Z" ? byte + 32 : byte; }
 
 // ---- what a program answers ----
 
@@ -1048,15 +1004,6 @@ function nextClient(mut ear: Listener): Socket throws {
   }
 }
 
-/// Exchanges two values without copying them.
-function exchange<T>(mut a: T, mut b: T) {
-  unsafe {
-    let kept = __read(a);
-    __write(a, __read(b));
-    __write(b, kept);
-  }
-}
-
 /// The date for the head of an answer, and the second that it is for.
 struct Today { second: i64, text: string }
 
@@ -1270,12 +1217,6 @@ function partOf(request: Request, mut answer: Response): Part {
   answer.status = 206;
   answer.headers.push(["content-range", `bytes ${from}-${to - 1}/${size}`]);
   return { from, size: to - from };
-}
-
-/// Digits and nothing else.
-function numberOf(text: string): i64 | null {
-  for (const byte of text.bytes()) if (byte < "0" || byte > "9") return null;
-  return parseInt(text);
 }
 
 /// Sends the head in `out` and a part of a file behind it. Returns false if the file is shorter by now: then nobody can say where the

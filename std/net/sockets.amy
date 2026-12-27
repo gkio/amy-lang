@@ -20,6 +20,13 @@ export struct File {
   mut drop() { unsafe { close(this.number as i32); } }
 }
 
+/// Whether this is an address of IPv4, and not a name.
+export function isAddress(text: string): bool {
+  const host = text + "\0";
+  let numbers: u8[4];
+  unsafe { return inet_pton(2, host._bytes._items, __address(numbers[0])) == 1; }
+}
+
 /// An address as the system wants it: the family, the port, and the four numbers of IPv4.
 export function placeOf(port: i64, address: string): u8[] throws {
   if (port < 0 || port > 65535) throw new Error(`${port} is not a port`, "EINVAL");
@@ -36,9 +43,9 @@ export function placeOf(port: i64, address: string): u8[] throws {
 
 /// A socket for TCP that never lets a thread wait. Sending to somebody who is gone is an error from now on, and not the
 /// end of the program.
-export function newSocket(what: string, name: string): File throws {
+export function newSocket(what: string, name: string, family: u8 = 2): File throws {
   unsafe {
-    const file = socket(2, 1, 0);
+    const file = socket(family as i32, 1, 0);
     if (file < 0) throw systemError(what, name);
     const socket: File = { number: file };
     // Send small answers at once. Connections that arrive here inherit this.

@@ -442,6 +442,10 @@ const OPTIONAL: &[(&str, &str)] = &[
     ("amy_mulOverflowsUnsigned", "declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\ndefine internal i1 @amy_mulOverflowsUnsigned(i64 %a, i64 %b) alwaysinline ATTRIBUTES {\n  %pair = call { i64, i1 } @llvm.umul.with.overflow.i64(i64 %a, i64 %b)\n  %over = extractvalue { i64, i1 } %pair, 1\n  ret i1 %over\n}\n"),
     ("amy_environment", "@environ = external global ptr\ndefine internal ptr @amy_environment() alwaysinline ATTRIBUTES {\n  %all = load ptr, ptr @environ\n  ret ptr %all\n}\n"),
     ("amy_cleanups", "@amy.cleanups = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_cleanups() alwaysinline ATTRIBUTES { ret ptr @amy.cleanups }\n"),
+    // What `std/http/client.amy` keeps between requests.
+    ("amy_connections", "@amy.connections = internal global i64 0, align 8\ndefine internal ptr @amy_connections() alwaysinline ATTRIBUTES { ret ptr @amy.connections }\n"),
+    // For a library that keeps memory until the program ends, which looks as if that was forgotten.
+    ("amy_leavesMemory", "@amy.leaves = internal global i64 0, align 8\ndefine internal void @amy_leavesMemory() alwaysinline ATTRIBUTES {\n  store atomic i64 1, ptr @amy.leaves monotonic, align 8\n  ret void\n}\n"),
     ("amy_counts", "define internal void @amy_counts() alwaysinline ATTRIBUTES { ret void }\n"),
     ("amy_fieldOrders", "@amy.fieldOrders = internal global [256 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_fieldOrders() alwaysinline ATTRIBUTES { ret ptr @amy.fieldOrders }\n"),
     ("amy_spent", "@amy.spent = internal global [6 x i64] zeroinitializer, align 8\ndefine internal ptr @amy_spent() alwaysinline ATTRIBUTES { ret ptr @amy.spent }\n"),
@@ -1229,6 +1233,11 @@ fn module(program: &Program, sources: &Sources, mode: Mode, kind: Kind, pass_on:
         // The one of AddressSanitizer keeps 16 bytes from its first call on, which would look like a leak.
         g.declare("qsort", "void @qsort(ptr, i64, i64, ptr)");
         main = main.replacen("  %before =", "  call void @qsort(ptr null, i64 0, i64 1, ptr null)\n  %before =", 1);
+    }
+    if g.called.contains("amy_leavesMemory") {
+        let differs = "  %leaks = icmp ne i64 %before, %after\n";
+        let unknown = "  %leaves = load i64, ptr @amy.leaves\n  %differs = icmp ne i64 %before, %after\n  %knows = icmp eq i64 %leaves, 0\n  %leaks = and i1 %differs, %knows\n";
+        main = main.replacen(differs, unknown, 1);
     }
     let before = if kind == Kind::Library { "  ret void" } else { "  %status = " };
     let key = if shares && !web { KEY_FOR_SHELVES } else { "" };

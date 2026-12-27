@@ -208,7 +208,30 @@ while (true) {
 - If a handler fails, the answer has the status 500 and the error is printed. `throw new Error("no such column", "BAD_REQUEST")` gives 400 with that message.
 - In pieces, such as events: `(request, reply) => { try reply.start({ type: "text/event-stream" }); try reply.write("data: 1\n\n"); return {} }`. `reply` is a `Reply`.
 - `encodeURIComponent(text)` and `decodeURIComponent(text)` are for parts of addresses.
-- HTTP/1.1 only. No HTTPS or compression: put another server in front.
+- HTTP/1.1 only. The server has no HTTPS or compression: put another server in front.
+
+## Asking other servers
+
+```ts
+import { fetch, get, post } from "http"
+
+struct Release { tag_name: string }
+
+let answer = try get("https://api.github.com/repos/gkio/amy-lang/releases/latest")
+if (answer.ok()) { const release: Release = try answer.json(); print(release.tag_name) }
+
+try post("https://example.org/reports", "{}", { headers: [["content-type", "application/json"]] })
+let gone = try fetch("https://example.org/reports/1", { method: "DELETE", patience: 5000 })
+print(gone.status)
+```
+
+- **`answer` has to be `let`:** `text()`, `json()` and `read(mut text)` take the body from the connection. A 404 is no error, so look at `answer.ok()`.
+- For a large body, call `answer.read(mut text)` until it returns 0, and `text.clear()` in between. That needs little memory whatever its size.
+- `patience` is for how long the server can be silent, 30 s if left out. For the whole request, use `group.limit`.
+- Connections are kept and shared by all tasks. For many requests at once, start a `group.task` for each: they wait without a thread.
+- Certificates are always checked. For those of a company, give `trust: try readFile("ca.pem")`.
+- Codes: `TIMEOUT`, `ENOTFOUND`, `ECONNREFUSED`, `ECONNRESET`, `CERTIFICATE`, `TLS`, `BAD_ANSWER`, `REDIRECTS`, `EINVAL`.
+- No HTTP/2, compression, proxies or cookies that are kept.
 
 ## TCP
 
@@ -231,7 +254,7 @@ while (true) {
 }
 ```
 
-`connectTo(port, address = "127.0.0.1")` connects to an IPv4 address; names are not looked up. `socket.read(mut text)` adds to
+`connectTo(port, address = "127.0.0.1")` connects to an address or a name, over IPv6 or IPv4. `socket.read(mut text)` adds to
 `text` and returns the number of bytes, 0 at the end. A message can arrive in several parts, so read until it is complete.
 `socket.finish()` says that nothing more comes. `watched(file)` makes a `Socket` of a descriptor from C.
 

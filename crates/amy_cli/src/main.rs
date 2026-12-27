@@ -308,6 +308,7 @@ impl<'a> Build<'a> {
         })?;
         let recorded = self.recorded.then(|| recorded::flag(self.file, &compiled)).transpose()?;
         let Generated { ir, libraries, late, .. } = compiled;
+        clang::check_target(self.target, &libraries)?;
         let clang = || {
             let mut clang = if is_library { clang::library(self.mode, output) } else { clang::command_for(self.mode, self.target) };
             // On ARM, `-march` takes the version of the architecture.

@@ -1,0 +1,610 @@
+//! The client for HTTP/1.1, with and without encryption: `get`, `post` and `fetch`.
+//!
+//! Connections are kept for the next request to the same server, for the whole program, since a new one takes several round trips
+//! and with encryption most of the work. Each server has a lock of its own, so requests to different ones never wait for each other.
+//!
+//! A body stays with the server until somebody reads it, in pieces of up to 64 KB, so its size does not matter.
+import { familyAt } from "http/system";
+import { digitOf, exchange, headerIn, isName, isText, lower, numberOf, sameName } from "http/words";
+import { Socket, _connectFirst, connectTo, _placesOf } from "net";
+import { isAddress } from "net/sockets";
+import { Line } from "net/tls";
+import { Cache, Mutex } from "shared";
+import { Group } from "tasks";
+import { amy_load, amy_pointer, amy_replace, amy_store, usePool } from "threads/pool";
+import { now } from "threads/system";
+
+/// Defined by the compiler: a number for the whole program, 0 at first.
+extern function amy_connections(): Ptr<i64>;
+extern function amy_call(code: Ptr<u8>, work: Ptr<u8>, captured: Ptr<u8>): void;
+
+/// How long the head of an answer can be.
+const LARGEST_HEAD = 1 << 18;
+/// How long a connection waits for the next request, in nanoseconds, and how many do at each server. Many servers end one after a
+/// minute or 75 seconds, and it is better to be first.
+const REST = 55000000000;
+const MOST_RESTING = 256;
+/// How long the addresses of a name are good. The system does not say it.
+const KNOWN = 30000000000;
+/// A body up to this length goes out together with its head.
+const SMALL_BODY = 16384;
+
+export struct FetchOptions {
+  method: string = "GET"
+  headers: [string, string][] = []
+  body: string = ""
+  /// For how many milliseconds the server can be silent: while it is looked for, before it answers, and between two pieces of the
+  /// body. For a limit for all of it, there is `group.limit`.
+  patience: i64 = 30000
+  /// How many times the server can send this to another address. With 0, the answer that says so is returned.
+  redirects: i64 = 10
+  /// Certificates to trust besides those of the system, as the text of a PEM file, such as those of a company.
+  trust: string = ""
+}
+
+/// Asks for an address with `GET`.
+export function get(url: string, own options: FetchOptions = {}): Answer throws { return try fetch(url, options); }
+
+/// Sends a body to an address with `POST`. It is plain text, unless `headers` has a `content-type`.
+export function post(url: string, own body: string, own options: FetchOptions = {}): Answer throws {
+  options.method = "POST";
+  options.body = body;
+  return try fetch(url, options);
+}
+
+/// Asks for an address, and returns when the head of the answer is there. A status such as 404 is no error.
+export function fetch(url: string, own options: FetchOptions = {}): Answer throws {
+  try check(options);
+  let place = try placeIn(url);
+  for (let left = options.redirects; true; left--) {
+    let answer = try ask(place, options);
+    const to = isRedirect(answer.status) ? answer.header("location") : null;
+    if (to == null || options.redirects == 0) return answer;
+    if (left <= 0) throw new Error(`${url} leads to more than ${options.redirects} other addresses`, "REDIRECTS");
+    let next = try placeFrom(to, place);
+    // As browsers do it. 307 and 308 want the same request again.
+    if (answer.status == 303 && options.method != "HEAD" || answer.status < 303 && options.method == "POST") {
+      options.method = "GET";
+      options.body = "";
+      options.headers.keep(header => !startsWithName(header[0], "content-"));
+    }
+    // What is meant for one server is no business of another.
+    if (next.origin() != place.origin()) {
+      options.headers.keep(header => !["authorization", "cookie", "host"].some(name => sameName(header[0], name)));
+    }
+    // Then its connection can be used again. What takes long is not worth it.
+    answer._skip();
+    place = next;
+  }
+}
+
+function isRedirect(status: i64): bool { return status == 301 || status == 302 || status == 303 || status == 307 || status == 308; }
+
+function startsWithName(name: string, start: string): bool { return name.length >= start.length && sameName(name.slice(0, start.length), start); }
+
+/// Whoever puts texts of others into a request must not be able to make two of it.
+function check(options: FetchOptions) throws {
+  if (!isName(options.method)) throw new Error(`"${options.method}" is no method`, "EINVAL");
+  for (const [name, value] of options.headers) {
+    if (!isName(name) || !isText(value)) throw new Error(`the header "${name}" has a character that is not allowed there`, "EINVAL");
+    if (sameName(name, "content-length") || sameName(name, "transfer-encoding")) throw new Error(`the header "${name}" follows from the body`, "EINVAL");
+  }
+}
+
+// ---- addresses ----
+
+/// What an address consists of. `host` has no brackets, and `path` everything from there on.
+struct Place { secure: bool, host: string, port: i64, path: string }
+
+extend Place {
+  origin(): string { return `${this.secure ? "https" : "http"}://${this.name()}`; }
+  /// The host as it is written in an address, with the port if it is not the usual one.
+  name(): string {
+    const host = this.host.includes(":") ? `[${this.host}]` : this.host.clone();
+    return this.port == (this.secure ? 443 : 80) ? host : `${host}:${this.port}`;
+  }
+}
+
+/// Takes an address apart that was found at `from`, so parts of it can be missing.
+function placeFrom(url: string, from: Place): Place throws {
+  const text = url.trim();
+  if (text.startsWith("//")) return try placeIn(`${from.secure ? "https" : "http"}:${text}`);
+  const colon = text.indexOf(":") ?? text.length;
+  // `mailto:` has a scheme too, but `/a:b` and `?at=10:30` do not.
+  if (colon < text.length && isName(text.slice(0, colon))) return try placeIn(text);
+  return { secure: from.secure, host: from.host.clone(), port: from.port, path: pathIn(text, from.path) };
+}
+
+function placeIn(url: string): Place throws {
+  const text = url.trim();
+  const colon = text.indexOf("://");
+  if (colon == null) throw new Error(`"${url}" is no address of a web server: it has to begin with https:// or http://`, "EINVAL");
+  const scheme = text.slice(0, colon);
+  const secure = sameName(scheme, "https");
+  if (!secure && !sameName(scheme, "http")) throw new Error(`"${url}" is no address of a web server: it has to begin with https:// or http://`, "EINVAL");
+  const rest = text.slice(colon + 3, text.length);
+  let end = 0;
+  while (end < rest.length && rest[end] != "/" && rest[end] != "?" && rest[end] != "#") end++;
+  const server = rest.slice(0, end);
+  if (server.includes("@")) throw new Error("an address with a password in it is not accepted: send it in the header \"authorization\"", "EINVAL");
+  const bracket = server.startsWith("[") ? server.indexOf("]") : null;
+  const hostEnd = bracket != null ? bracket + 1 : server.indexOf(":") ?? server.length;
+  const host = bracket != null ? server.slice(1, bracket) : server.slice(0, hostEnd);
+  let port = secure ? 443 : 80;
+  if (hostEnd < server.length) {
+    const number = numberOf(server.slice(hostEnd + 1, server.length));
+    if (server[hostEnd] != ":" || number == null && hostEnd + 1 < server.length || (number ?? 0) > 65535) throw new Error(`"${url}" has no correct port`, "EINVAL");
+    port = number ?? port;
+  }
+  let name = "";
+  for (const byte of host.bytes()) {
+    if (byte <= " " || byte >= 127 || byte == "%" || byte == "\\") throw new Error(`"${url}" has no correct name of a server`, "EINVAL");
+    name.push(textOf(lower(byte)));
+  }
+  if (name == "") throw new Error(`"${url}" names no server`, "EINVAL");
+  return { secure, host: name, port, path: pathIn(rest.slice(end, rest.length), "/") };
+}
+
+function textOf(byte: u8): string { let one: u8[1]; one[0] = byte; unsafe { return __text(__address(one[0]), 1).clone(); } }
+
+/// The path that `text` means at `from`, without `.` and `..`, and without what comes after `#`, which is not for the server. What cannot
+/// stand in the head of a request gets an escape.
+function pathIn(text: string, from: string): string {
+  const link = text.slice(0, text.indexOf("#") ?? text.length);
+  const old = from.slice(0, from.indexOf("?") ?? from.length);
+  if (link == "") return from.clone();
+  const queryAt = link.indexOf("?") ?? link.length;
+  const path = link.slice(0, queryAt);
+  const whole = path.startsWith("/") ? path.clone() : path == "" ? old.clone() : `${old.slice(0, (old.lastIndexOf("/") ?? 0) + 1)}${path}`;
+  let parts: string[] = [];
+  const all = whole.slice(1, whole.length).split("/");
+  for (let i = 0; i < all.length; i++) {
+    const last = i == all.length - 1;
+    if (all[i] == "..") parts.pop();
+    else if (all[i] != ".") { parts.push(all[i].clone()); continue; }
+    if (last) parts.push("");
+  }
+  let out = "";
+  const full = `/${parts.join("/")}${link.slice(queryAt, link.length)}`;
+  for (const byte of full.bytes()) {
+    if (byte > " " && byte < 127) out.push(textOf(byte));
+    else { out.push("%"); out.push("0123456789ABCDEF".slice((byte >> 4) as i64, (byte >> 4) as i64 + 1)); out.push("0123456789ABCDEF".slice((byte & 15) as i64, (byte & 15) as i64 + 1)); }
+  }
+  return out;
+}
+
+// ---- connections ----
+
+/// A connection without a request, and since when.
+struct Resting { line: Line, since: i64 }
+
+/// The addresses of a name, and until when they are good.
+struct Names { places: u8[][], until: i64 }
+
+/// What the program keeps between requests.
+struct Kept {
+  /// By server, and by what is trusted besides the certificates of the system.
+  lines: Cache<string, Mutex<Resting[]>>
+  names: Cache<string, Mutex<Names>>
+  /// What ends the threads of the program.
+  stop: Ptr<u8>
+}
+
+/// Made by the first request, and there until the program ends.
+function kept(): Ptr<Kept> {
+  unsafe {
+    const place = amy_connections();
+    const known = amy_load(place);
+    if (known != 0) return amy_pointer(known) as Ptr<Kept>;
+    const made = malloc(__size<Kept>()) as Ptr<Kept>;
+    if (made == null) panic("out of memory");
+    const threads = __address(usePool()[0].pool[0].threads);
+    __write(made[0], { lines: new Cache<string, Mutex<Resting[]>>(), names: new Cache<string, Mutex<Names>>(), stop: threads[0].stop });
+    if (amy_replace(place, 0, made as i64) == 1) {
+      // The connections go when all tasks are over, and before the threads do. Nobody else uses this before that.
+      threads[0].stop = __code(end(null, null));
+      return made;
+    }
+    // Another task was faster.
+    __drop(made[0]);
+    free(made as Ptr<u8>);
+    return amy_pointer(amy_load(place)) as Ptr<Kept>;
+  }
+}
+
+function end(pool: Ptr<u8>, unused: Ptr<u8>) {
+  unsafe {
+    const known = kept();
+    const stop = known[0].stop;
+    amy_store(amy_connections(), 0);
+    __drop(known[0]);
+    free(known as Ptr<u8>);
+    amy_call(stop, pool, null);
+  }
+}
+
+function linesOf(server: string): ref Mutex<Resting[]> {
+  unsafe {
+    const all = kept();
+    const none: Resting[] = [];
+    return all[0].lines.get(server) ?? all[0].lines.add(server, new Mutex(none));
+  }
+}
+
+/// A connection to this server that is still good, the one that was used last. The others can then get old and go.
+function restingAt(server: string): Line | null {
+  while (true) {
+    let last = linesOf(server).use(all => all.pop());
+    if (last == null) return null;
+    if (now() - last.since > REST) { linesOf(server).use(all => { all.clear(); }); return null; }
+    // Nothing should come before the next request, but for what belongs to the encryption.
+    let text = "";
+    try { if (try last.line.readNow(mut text) < 0) return last.line; } catch (gone) {}
+  }
+}
+
+function giveBack(server: string, own line: Line) {
+  line.rest();
+  let given: Line | null = line;
+  linesOf(server).use(all => {
+    const time = now();
+    // shortcut: old ones go when another one comes, so a server that is never asked again keeps its last ones until it ends them or
+    // the program does. A task that looks after them is worth it once programs talk to thousands of servers.
+    let old = 0;
+    while (old < all.length && time - all[old].since > REST) old++;
+    if (old == 0 && all.length >= MOST_RESTING) old = 1;
+    if (old > 0) all.keep((_, i) => i >= old);
+    let taken: Line | null = null;
+    exchange(mut taken, mut given);
+    if (taken != null) all.push({ line: taken, since: time });
+  });
+}
+
+/// Connects to a server. Several tasks that want the same one at once look for its name only once.
+function connect(place: Place, trust: string, patience: i64): Line throws {
+  const group = new Group();
+  try group.limit(patience);
+  const socket = try socketTo(place);
+  return place.secure ? try Line.secure(socket, place.host, trust) : Line.plain(socket);
+}
+
+function socketTo(place: Place): Socket throws {
+  if (isAddress(place.host)) return try connectTo(place.port, place.host);
+  unsafe {
+    const all = kept();
+    const nothing: Names = { places: [], until: 0 };
+    const known = all[0].names.get(place.host) ?? all[0].names.add(place.host, new Mutex(nothing));
+    let places = try known.use(found => {
+      if (now() >= found.until) { found.places = try _placesOf(80, place.host); found.until = now() + KNOWN; }
+      return found.places.map(one => one.clone());
+    });
+    for (mut one of places) { one[2] = (place.port >> 8) as u8; one[3] = place.port as u8; }
+    try { return try _connectFirst(places, `${place.host}:${place.port}`); } catch (error) {
+      // The server may have moved.
+      known.use(found => { found.until = 0; });
+      throw error;
+    }
+  }
+}
+
+// ---- requests ----
+
+/// Sends a request and returns when the head of the answer is there.
+function ask(place: Place, options: FetchOptions): Answer throws {
+  const server = options.trust == "" ? place.origin() : `${place.origin()} ${options.trust}`;
+  const head = headOf(place, options);
+  while (true) {
+    let line = restingAt(server);
+    const wasUsed = line != null;
+    if (line == null) line = try told(place, () => try connect(place, options.trust, options.patience));
+    let answer: Answer = {
+      status: 0, url: `${place.origin()}${place.path}`, _head: "", _fields: 0, _line: line,
+      _server: server.clone(), _patience: options.patience, _body: NOTHING, _left: 0, _keep: false, _chunks: noChunks(),
+    };
+    try {
+      try told(place, () => {
+        try answer._send(head, options.body);
+        try answer._receiveHead(options.method == "HEAD");
+      });
+      return answer;
+    } catch (error) {
+      // The server ended a connection just when it was used again. Nobody knows whether it has seen the request, so that is only
+      // sent again if it does the same twice as once.
+      if (!wasUsed || answer._head != "" || error.code == "TIMEOUT" || error.code == "CANCELLED" || !isRepeatable(options.method)) throw error;
+    }
+  }
+}
+
+function isRepeatable(method: string): bool { return ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"].includes(method); }
+
+/// Has an error about the time say which server took too long.
+function told<R>(place: Place, work: () => R throws Error): R throws {
+  try { return try work(); } catch (error) {
+    if (error.code == "TIMEOUT") throw new Error(`${place.origin()} took too long to answer`, "TIMEOUT");
+    throw error;
+  }
+}
+
+function headOf(place: Place, options: FetchOptions): string {
+  let head = `${options.method} ${place.path} HTTP/1.1\r\n`;
+  const has = (wanted: string) => options.headers.some(header => sameName(header[0], wanted));
+  if (!has("host")) head += `host: ${place.name()}\r\n`;
+  // Some servers refuse who does not say this.
+  if (!has("user-agent")) head += "user-agent: amy\r\n";
+  if (!has("accept")) head += "accept: */*\r\n";
+  if (options.body != "" || ["POST", "PUT", "PATCH"].includes(options.method)) {
+    if (options.body != "" && !has("content-type")) head += "content-type: text/plain; charset=utf-8\r\n";
+    head += `content-length: ${options.body.length}\r\n`;
+  }
+  for (const [name, value] of options.headers) head += `${name}: ${value}\r\n`;
+  head += "\r\n";
+  return head;
+}
+
+// ---- answers ----
+
+/// What is still to come of a body: `_left` bytes, chunks, or everything until the server ends the connection.
+enum Body { Nothing, Sized, Chunked, Open }
+const NOTHING = Body.Nothing;
+
+export struct Answer {
+  status: i64
+  /// The address that answered, which is another one after a redirect.
+  url: string
+  /// The head as it came, and behind it what came with it of the body.
+  _head: string
+  _fields: i64
+  /// Null once nothing more comes.
+  _line: Line | null
+  _server: string
+  _patience: i64
+  _body: Body
+  _left: i64
+  _keep: bool
+  _chunks: Chunks
+
+  /// Whether the status is one from 200 to 299.
+  ok(): bool { return this.status >= 200 && this.status < 300; }
+
+  /// The value of a header, whatever the case of its name. The first one if there are several.
+  header(name: string): ref string | null { return headerIn(this._head.slice(0, this._headEnd()), this._fields, name); }
+
+  /// Adds the next piece of the body to the end of `text`, and waits until there is one. Returns how many bytes, or 0 at the end. While
+  /// nobody reads, the server has to wait, so a large body never needs much memory.
+  mut read(mut text: string): i64 throws {
+    try { return try this._read(mut text); } catch (error) {
+      this._line = null;
+      this._body = NOTHING;
+      if (error.code == "TIMEOUT") throw new Error(`${this.url} sent nothing for too long`, "TIMEOUT");
+      throw error;
+    }
+  }
+
+  /// The whole body, or what is left of it.
+  mut text(): string throws {
+    let text = "";
+    // The server can promise what it wants. What is not used needs no memory.
+    if (this._body == Body.Sized && this._left > 65536) text._outside((this._left < 1 << 30 ? this._left : 1 << 30) + 65536);
+    while (try this.read(mut text) > 0) {}
+    return text;
+  }
+
+  /// The value that the body has as JSON.
+  mut json<T>(): T throws {
+    const value: T = try JSON.parse(try this.text());
+    return value;
+  }
+
+  _headEnd(): i64 { return this._chunks.head; }
+
+  mut _read(mut text: string): i64 throws {
+    while (this._body != NOTHING) {
+      const from = text.length;
+      const ahead = this._headEnd();
+      if (this._head.length > ahead) {
+        text.push(this._head.slice(ahead, this._head.length));
+        this._head._cut(ahead);
+      } else if (try receive(mut this._line, mut text, this._patience) == 0) {
+        if (this._body != Body.Open) throw new Error(`${this.url} ended the connection before all of the body was there`, "ECONNRESET");
+        this._end();
+        return 0;
+      }
+      let end = text.length;
+      if (this._body == Body.Sized) {
+        if (end - from > this._left) { end = from + this._left; this._keep = false; }
+        this._left -= end - from;
+        if (this._left == 0) this._end();
+      } else if (this._body == Body.Chunked) {
+        end = this._chunks.join(mut text, from);
+        if (this._chunks.isWrong) throw new Error(`${this.url} sent a body that is not in correct chunks`, "BAD_ANSWER");
+        if (this._chunks.more) this._keep = false;
+        if (this._chunks.isOver) this._end();
+      }
+      text._cut(end);
+      if (end > from) return end - from;
+    }
+    return 0;
+  }
+
+  /// All of the body is there, so the next request can have the connection.
+  mut _end() {
+    this._body = NOTHING;
+    let line: Line | null = null;
+    exchange(mut line, mut this._line);
+    if (this._keep && line != null) giveBack(this._server, line);
+  }
+
+  /// Reads the rest if it is there already.
+  mut _skip() {
+    let rest = "";
+    if (this._body == Body.Sized && this._left <= this._head.length - this._headEnd() || this._body == Body.Chunked) try { try this.read(mut rest); } catch (gone) {}
+  }
+
+  mut _send(head: string, body: string) throws {
+    if (this._line == null) return;
+    const group = new Group();
+    try group.limit(this._patience);
+    if (body.length <= SMALL_BODY) { try this._line.write(`${head}${body}`); return; }
+    try this._line.write(head);
+    for (let at = 0; at < body.length; at += 65536) {
+      try group.limit(this._patience);
+      try this._line.write(body.slice(at, at + 65536 < body.length ? at + 65536 : body.length));
+    }
+  }
+
+  mut _receiveHead(isAskedForHead: bool) throws {
+    let seen = 0;
+    while (true) {
+      const end = this._head.indexOf("\r\n\r\n", seen);
+      if (end == null) {
+        if (this._head.length > LARGEST_HEAD) throw new Error(`${this.url} sent a head that does not end`, "BAD_ANSWER");
+        seen = this._head.length > 3 ? this._head.length - 3 : 0;
+        if (try receive(mut this._line, mut this._head, this._patience) == 0) throw new Error(`${this.url} ended the connection without an answer`, "ECONNRESET");
+        continue;
+      }
+      this._chunks.head = end + 4;
+      try this._readHead(isAskedForHead);
+      // Such as 103, which says what may be of use before the answer is ready.
+      if (this.status >= 200) return;
+      this._head = this._head.slice(end + 4, this._head.length).clone();
+      seen = 0;
+    }
+  }
+
+  mut _readHead(isAskedForHead: bool) throws {
+    const text = this._head.slice(0, this._headEnd());
+    const wrong = () => new Error(`${this.url} sent something that is no answer of HTTP/1.1`, "BAD_ANSWER");
+    const lineEnd = text.indexOf("\r\n") ?? 0;
+    const old = text.startsWith("HTTP/1.0 ");
+    if (!old && !text.startsWith("HTTP/1.1 ") || lineEnd < 12 || lineEnd > 12 && text[12] != " ") throw wrong();
+    const status = numberOf(text.slice(9, 12));
+    // 101 is for who asks for another protocol.
+    if (status == null || status < 100 || status == 101) throw wrong();
+    let [keep, chunked]: [bool, bool] = [!old, false];
+    let size: i64 | null = null;
+    for (let at = lineEnd + 2; at < text.length - 2; ) {
+      const end = text.indexOf("\r\n", at) ?? text.length;
+      const field = text.slice(at, end);
+      const colon = field.indexOf(":") ?? 0;
+      const name = field.slice(0, colon);
+      if (!isName(name)) throw wrong();
+      const value = field.slice(colon + 1, field.length).trim();
+      if (sameName(name, "content-length")) {
+        const number = value == "" ? null : numberOf(value);
+        if (number == null || size != null && size != number) throw wrong();
+        size = number;
+      } else if (sameName(name, "transfer-encoding")) {
+        if (!sameName(value, "chunked") || chunked) throw wrong();
+        chunked = true;
+      } else if (sameName(name, "connection")) {
+        for (const option of value.split(",")) {
+          if (sameName(option.trim(), "close")) keep = false;
+          if (sameName(option.trim(), "keep-alive") && old) keep = true;
+        }
+      }
+      at = end + 2;
+    }
+    this.status = status;
+    this._fields = lineEnd + 2;
+    this._keep = keep;
+    if (status < 200) return;
+    const isEmpty = isAskedForHead || status == 204 || status == 304;
+    if (!isEmpty && (chunked || size == null)) {
+      // With both, two readers could disagree where the answer ends.
+      if (size != null || !chunked) this._keep = false;
+      this._body = chunked ? Body.Chunked : Body.Open;
+      return;
+    }
+    this._body = Body.Sized;
+    this._left = isEmpty ? 0 : size ?? 0;
+    if (this._left == 0) { if (this._head.length > this._headEnd()) this._keep = false; this._end(); }
+  }
+}
+
+/// Adds what comes next to the end of `text`, and returns 0 if nothing does.
+function receive(mut line: Line | null, mut text: string, patience: i64): i64 throws {
+  if (line == null) return 0;
+  // If something is there, no clock is needed.
+  const count = try line.readNow(mut text);
+  if (count >= 0) return count;
+  const group = new Group();
+  try group.limit(patience);
+  return try line.read(mut text);
+}
+
+/// Where in the chunks of a body the last piece ended.
+struct Chunks {
+  /// How long the head of the answer is.
+  head: i64
+  /// In front of a chunk, inside of it, behind it, or behind the last one.
+  at: Part
+  /// Of the chunk: what is left of it, or its size as far as that was read, and how many digits that has.
+  size: i64
+  digits: i64
+  /// How long the line is that is read, all lines behind the last chunk together, and the byte before.
+  line: i64
+  lines: i64
+  last: u8
+  isOver: bool
+  isWrong: bool
+  /// Whether something came behind the end.
+  more: bool
+}
+
+enum Part { Size, Note, Inside, Behind, Trailer }
+
+function noChunks(): Chunks { return { head: 0, at: Part.Size, size: 0, digits: 0, line: 0, lines: 0, last: 0, isOver: false, isWrong: false, more: false }; }
+
+extend Chunks {
+  /// Moves what is in the chunks of `text` from `from` on together, and returns where that ends.
+  mut join(mut text: string, from: i64): i64 {
+    let [at, to] = [from, from];
+    // A short one has no memory of its own yet.
+    text._outside(0);
+    unsafe {
+      mut bytes = text._bytes;
+      while (at < bytes.length && !this.isOver && !this.isWrong) {
+        if (this.at == Part.Inside) {
+          const count = this.size < bytes.length - at ? this.size : bytes.length - at;
+          if (to != at) memmove(__address(bytes._items[to]), __address(bytes._items[at]), count);
+          at += count;
+          to += count;
+          this.size -= count;
+          if (this.size == 0) { this.at = Part.Behind; this.line = 0; }
+          continue;
+        }
+        this.take(bytes._items[at]);
+        at += 1;
+      }
+      if (at < bytes.length) this.more = true;
+    }
+    return to;
+  }
+
+  /// Reads a byte that is not in a chunk.
+  mut take(byte: u8) {
+    const [before, line] = [this.last, this.line];
+    this.last = byte;
+    this.line += 1;
+    if (byte != "\n") {
+      const digit = digitOf(byte);
+      // Nothing but the end of the line comes after `\r`.
+      if (line > 0 && before == "\r" || line > 8192 || this.at == Part.Behind && byte != "\r") this.isWrong = true;
+      else if (this.at != Part.Size || byte == "\r") return;
+      else if (digit < 0) { this.isWrong = this.digits == 0 || byte != ";" && byte != " " && byte != "\t"; this.at = Part.Note; }
+      else { this.size = this.size * 16 + digit; this.digits += 1; this.isWrong = this.digits > 15; }
+      return;
+    }
+    this.line = 0;
+    this.lines += line;
+    if (line == 0 || before != "\r") this.isWrong = true;
+    else if (this.at == Part.Behind) this.at = Part.Size;
+    else if (this.at == Part.Trailer) { this.isOver = line == 1; this.isWrong = this.lines > LARGEST_HEAD; }
+    else {
+      if (this.digits == 0) this.isWrong = true;
+      this.at = this.size == 0 ? Part.Trailer : Part.Inside;
+      this.digits = 0;
+      this.lines = 0;
+    }
+  }
+}

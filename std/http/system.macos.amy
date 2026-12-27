@@ -80,3 +80,6 @@ export function reuseAddress(): i32 { return 4; }
 export function linger(): i32 { return 0x80; }
 /// O_NONBLOCK, for `open`.
 export function neverWait(): i32 { return 4; }
+
+/// The address in what `getaddrinfo` found, where Linux has the name first.
+export function addressOf(one: Ptr<u8>, other: Ptr<u8>): Ptr<u8> { return other; }
